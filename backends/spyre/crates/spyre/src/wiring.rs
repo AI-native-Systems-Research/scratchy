@@ -476,6 +476,36 @@ pub struct LayerWiring {
     pub prefix_v: u32,
 }
 
+/// ⭐ A ROPE BASE θ — the `f32` every rotary frequency is a power of, held as its bits so the
+/// `const`-able structs that carry it still derive `Eq` and `Hash`: `f32` is not structurally-eq,
+/// so equality here is bit equality, inside. Minted from the float and read back as the float;
+/// the bits never leave it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RopeTheta(u32);
+
+impl RopeTheta {
+    /// θ, refused unless finite and positive: a zero, negative or non-finite base has no
+    /// frequencies. A `const fn`, so a baked θ that fails it fails the build.
+    pub const fn new(theta: f32) -> Self {
+        assert!(
+            theta.is_finite() && theta > 0.0,
+            "a rope base θ is finite and positive"
+        );
+        Self(theta.to_bits())
+    }
+
+    #[inline]
+    pub const fn get(self) -> f32 {
+        f32::from_bits(self.0)
+    }
+}
+
+impl std::fmt::Debug for RopeTheta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RopeTheta({:?})", self.get())
+    }
+}
+
 /// Model geometry, baked.
 ///
 /// ⛔ THE WORKER USED TO RE-READ THIS FROM `config.json` AT RUNTIME
@@ -508,15 +538,14 @@ pub struct Geometry {
     /// The fix is the count itself, baked here from the bounds, so the staged row
     /// count and the baked placement cannot disagree.
     pub nqh: u32,
-    /// Rotary base, as bits — `f32` is not structurally-eq, so a `const`-able
-    /// struct cannot hold one and still derive `Eq`. Read via [`Self::rope_theta`].
-    pub rope_theta_bits: u32,
+    /// Rotary base θ. Read via [`Self::rope_theta`].
+    pub rope_theta: RopeTheta,
 }
 
 impl Geometry {
     #[inline]
     pub const fn rope_theta(&self) -> f32 {
-        f32::from_bits(self.rope_theta_bits)
+        self.rope_theta.get()
     }
 }
 
@@ -546,13 +575,13 @@ pub enum RotaryKind {
         /// consumers (sliding: `head_dim`; a uniform model: `head_dim`).
         head_dim: u32,
         /// The class's rope base θ.
-        theta_bits: u32,
+        theta: RopeTheta,
     },
     /// mlx `ProportionalRoPE` — partial rotary whose exponent denominator is
     /// the FULL head dim (gemma-4 global layers: hd 512, rotated 128, θ 1e6).
     Proportional {
         head_dim: u32,
-        theta_bits: u32,
+        theta: RopeTheta,
         /// How many leading dims of the head actually rotate; the rest are
         /// pass-through (freq = ∞ ⇒ cos 1, sin 0).
         rotated: u32,
@@ -567,12 +596,10 @@ impl RotaryKind {
         }
     }
 
-    /// The class's rope base θ, as bits (see [`Geometry::rope_theta_bits`]).
+    /// The class's rope base θ (see [`RopeTheta`]).
     pub const fn theta(self) -> f32 {
         match self {
-            Self::Default { theta_bits, .. } | Self::Proportional { theta_bits, .. } => {
-                f32::from_bits(theta_bits)
-            }
+            Self::Default { theta, .. } | Self::Proportional { theta, .. } => theta.get(),
         }
     }
 }
