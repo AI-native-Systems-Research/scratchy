@@ -177,7 +177,7 @@ fn arena_value_shape(
             };
             let mut embeds = fuf.nodes.iter().filter(embed);
             match (embeds.next(), embeds.next()) {
-                (Some(embed), None) => output(embed.id.0, 0),
+                (Some(embed), None) => output(embed.id.get(), 0),
                 _ => Err("the embedded hidden is not one `Embed` tile's output".to_string()),
             }
         }
@@ -802,14 +802,14 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     .collect();
                 program.weights.has_subtree(&prefix)
             })
-            .map(|id| id.0)
+            .map(|id| id.get())
             .collect();
         let quant = model.quantization.as_ref();
         // A bank's widths, by the weight its op reads: its DSL path is the resolver's prefix.
         let widths = |bank: u32, layer: st::LayerId, body| {
             let qc = quant.expect("MoE widths are read for a quantized model only");
-            let at = Some(UnrollIndex(layer.0 as u64));
-            let prefix = program.weights.path(WeightId(bank)).join(".");
+            let at = Some(UnrollIndex::new(layer.0 as u64));
+            let prefix = program.weights.path(WeightId::new(bank)).join(".");
             let bits = scratchy_forward_compiler_macro::quantization::affine_moe_expert_bits(
                 program, &qc.method, &prefix, at, body,
             );
@@ -1188,7 +1188,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 let shape = &node.outputs[out_slot as usize];
                 let e = extent(shape);
                 let value = scratchy_subtile::handoff::ArenaValue::Tile {
-                    tile: tile_id.0,
+                    tile: tile_id.get(),
                     out: out_slot,
                 };
                 metal_arena_types.value(value, &e);

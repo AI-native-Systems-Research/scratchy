@@ -697,8 +697,8 @@ impl<'a> Ops<'a> {
             if let Some(q) = at[s.source_op].replace(p) {
                 return Err(FoldError::SeveralSteps {
                     op: s.op.name(),
-                    first: StepPos(q as u32),
-                    second: StepPos(p as u32),
+                    first: StepPos::new(q as u32),
+                    second: StepPos::new(p as u32),
                 });
             }
         }
@@ -728,7 +728,7 @@ impl<'a> Ops<'a> {
         Ok(Self {
             lowered,
             ops: at.iter().map(|&p| steps[p].op).collect(),
-            pos: at.iter().map(|&p| StepPos(p as u32)).collect(),
+            pos: at.iter().map(|&p| StepPos::new(p as u32)).collect(),
             slot: at.iter().map(|&p| steps[p].writes).collect(),
             args,
             cols: (0..at.len())
@@ -754,7 +754,7 @@ impl<'a> Ops<'a> {
             .ok_or(FoldError::MissingOperand {
                 step: self.pos[j],
                 op: self.op(j).name(),
-                operand: OperandIx(k),
+                operand: OperandIx::new(k),
             })
     }
 
@@ -790,7 +790,7 @@ impl<'a> Ops<'a> {
     fn operand(&self, j: usize, k: u8) -> StepOperand {
         StepOperand {
             step: self.slot[j],
-            operand: OperandIx(k),
+            operand: OperandIx::new(k),
         }
     }
 
@@ -2228,7 +2228,7 @@ mod tests {
             let sort = SubOp::ExpertSort { experts, k, bundle };
             let combine = SubOp::ExpertCombine {
                 hidden: 64,
-                shared: SharedExpertBound(None),
+                shared: SharedExpertBound::new(None),
             };
             let (gate, up, down) = (ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down);
             let mut v = vec![
@@ -2438,7 +2438,7 @@ mod tests {
                     s[3],
                     StepOperand {
                         step: s[3],
-                        operand: OperandIx(1),
+                        operand: OperandIx::new(1),
                     },
                 )),
             },
@@ -2624,7 +2624,7 @@ mod tests {
             };
             let combine = SubOp::ExpertCombine {
                 hidden: 64,
-                shared: SharedExpertBound(None),
+                shared: SharedExpertBound::new(None),
             };
             let mut v = vec![
                 matmul(gate, 32, vec![Ext(0), Ext(1), Ext(2)]),
@@ -2694,7 +2694,7 @@ mod tests {
             };
             let combine = SubOp::ExpertCombine {
                 hidden: 64,
-                shared: SharedExpertBound(None),
+                shared: SharedExpertBound::new(None),
             };
             let mut v = vec![
                 matmul(ExpertProj::Up, 32, vec![Ext(0), Ext(1), Ext(2)]),
@@ -2920,11 +2920,11 @@ mod tests {
                 v: s[2],
                 q_gain: Some(StepOperand {
                     step: s[4],
-                    operand: OperandIx(1),
+                    operand: OperandIx::new(1),
                 }),
                 k_gain: Some(StepOperand {
                     step: s[8],
-                    operand: OperandIx(1),
+                    operand: OperandIx::new(1),
                 }),
             },
         };
@@ -2951,7 +2951,7 @@ mod tests {
         const V_NOT_READ: FusionTable<Kern> = FusionTable {
             counted: &[CountedOperands {
                 kind: SubOpKind::Mul,
-                before: OperandIx(1),
+                before: OperandIx::new(1),
             }],
             sweeps: SWEEPS,
             rows: None,
@@ -2987,7 +2987,7 @@ mod tests {
         }
 
         // A V encode some other construct expanded is not the writer's: neither encode folds.
-        let elsewhere = ExpansionId(u32::MAX);
+        let elsewhere = ExpansionId::new(u32::MAX);
         l.op_expansion[v] = Some(Expansion {
             id: elsewhere,
             guard: None,
@@ -3089,7 +3089,7 @@ mod tests {
         let (s, f) = fold(&src, bindings.clone(), ops(), &[], &TABLE, SPLIT);
         let at = |j: usize, k| StepOperand {
             step: s[j],
-            operand: OperandIx(k),
+            operand: OperandIx::new(k),
         };
         let scaled = Fusion {
             kernel: Kern::NormAddScale,

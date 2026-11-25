@@ -102,7 +102,7 @@ fn fused_field_name(
         accessor_base(program, up)
     );
     match index {
-        Some(i) => quote::format_ident!("{}_{}", base, i.0),
+        Some(i) => quote::format_ident!("{}_{}", base, i.get()),
         None => quote::format_ident!("{}", base),
     }
 }
@@ -190,7 +190,7 @@ fn weight_of(lowered: &LoweredDecode, ext: usize) -> Option<(WeightId, Option<Un
     match &lowered.bindings()[ext] {
         SourceBinding::Weight { id, index }
         | SourceBinding::WeightScale { id, index }
-        | SourceBinding::BundleTensor { id, index, .. } => Some((WeightId(*id), *index)),
+        | SourceBinding::BundleTensor { id, index, .. } => Some((WeightId::new(*id), *index)),
         _ => None,
     }
 }
@@ -539,7 +539,7 @@ mod tests {
             .expect("fused accessor");
         assert_eq!(
             fused.source_weights,
-            vec![(WeightId(0), None), (WeightId(1), None)],
+            vec![(WeightId::new(0), None), (WeightId::new(1), None)],
             "sources must be gate THEN up — the order the name spells, which is how the load \
              body inverts it"
         );
@@ -601,15 +601,15 @@ mod tests {
                     SourceBinding::EmbeddedHidden,
                     SourceBinding::Weight {
                         id: 0,
-                        index: Some(UnrollIndex(0)),
+                        index: Some(UnrollIndex::new(0)),
                     },
                     SourceBinding::Weight {
                         id: 0,
-                        index: Some(UnrollIndex(1)),
+                        index: Some(UnrollIndex::new(1)),
                     },
                     SourceBinding::Weight {
                         id: 1,
-                        index: Some(UnrollIndex(0)),
+                        index: Some(UnrollIndex::new(0)),
                     },
                 ],
                 vec![gemm(1), gemm(2), norm(3), norm(3)],

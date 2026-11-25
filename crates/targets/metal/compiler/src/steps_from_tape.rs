@@ -239,9 +239,9 @@ impl OpColours {
         let mut arena = SlotMap::new();
         for (i, t) in l.op_tiles.iter().enumerate() {
             let Some((tile, out)) = *t else { continue };
-            arena.insert_at(TileId(tile), out, colour(i)?);
+            arena.insert_at(TileId::new(tile), out, colour(i)?);
             if let Some(c2) = colouring.second_colour_of(steps.slot[i]) {
-                arena.insert_at(TileId(tile), out + 1, c2.index());
+                arena.insert_at(TileId::new(tile), out + 1, c2.index());
             }
         }
         // ⛔ ASCENDING NORM ORDER, AND SHARERS MUST AGREE. The fill used to walk a `HashMap`, so
@@ -257,17 +257,20 @@ impl OpColours {
         for (op, tile) in gains {
             let carried = arena
                 .entries()
-                .any(|((t, s), _)| *t == TileId(tile) && *s == 0);
+                .any(|((t, s), _)| *t == TileId::new(tile) && *s == 0);
             if carried && !filled.contains_key(&tile) {
                 continue;
             }
             let c = colour(op)?;
             match filled.insert(tile, c) {
                 Some(prev) if prev != c => return Err(no(op, Refused::GainAddSharers { tile })),
-                _ => arena.insert_at(TileId(tile), 0, c),
+                _ => arena.insert_at(TileId::new(tile), 0, c),
             }
         }
-        let by_tile = arena.entries().map(|((t, s), c)| ((t.0, *s), *c)).collect();
+        let by_tile = arena
+            .entries()
+            .map(|((t, s), c)| ((t.get(), *s), *c))
+            .collect();
         Ok(Self {
             arena,
             by_tile,
@@ -631,12 +634,12 @@ impl Recording<'_> {
 
     /// The operand a fold names, read as an activation.
     fn read_operand(&self, i: usize, o: StepOperand) -> Result<Slot, StepRefusal> {
-        self.read(self.op_at(i, o.step)?, o.operand.0)
+        self.read(self.op_at(i, o.step)?, o.operand.get())
     }
 
     /// The source a fold's weight operand names.
     fn source_operand(&self, i: usize, o: StepOperand) -> Result<usize, StepRefusal> {
-        self.source_arg(self.op_at(i, o.step)?, o.operand.0)
+        self.source_arg(self.op_at(i, o.step)?, o.operand.get())
     }
 
     /// The source op whose step writes `slot`.
@@ -671,7 +674,9 @@ impl Recording<'_> {
         match &self.l.bindings()[e] {
             SourceBinding::Weight { index, .. }
             | SourceBinding::WeightScale { index, .. }
-            | SourceBinding::BundleTensor { index, .. } => LayerId(index.map_or(0, |u| u.0 as u32)),
+            | SourceBinding::BundleTensor { index, .. } => {
+                LayerId(index.map_or(0, |u| u.get() as u32))
+            }
             _ => LayerId(0),
         }
     }
@@ -936,7 +941,7 @@ impl Recording<'_> {
     fn region(&self, j: usize) -> Result<MoeRegion, StepRefusal> {
         match moe_write(self.op(j)) {
             Some(MoeWrite::Region(r)) => Ok(r),
-            Some(MoeWrite::OverOperand(k)) => self.region(self.step_arg(j, k.0)?),
+            Some(MoeWrite::OverOperand(k)) => self.region(self.step_arg(j, k.get())?),
             Some(MoeWrite::Arena) | None => Err(self.no(j, Refused::NoRegion)),
         }
     }
@@ -1049,7 +1054,7 @@ impl Recording<'_> {
         let SubOp::ExpertCombine { shared, .. } = *self.op(i) else {
             return Err(self.no(i, Refused::FusionShape));
         };
-        if shared.0.is_some() {
+        if shared.get().is_some() {
             let bank = self
                 .group(i)
                 .find(|j| matches!(self.op(*j), SubOp::ExpertMatmul { .. }));
@@ -1119,7 +1124,7 @@ impl Recording<'_> {
             if let Ok(theirs) = self.colours.of(self.l, src)
                 && mine != theirs
             {
-                let operand = k.0;
+                let operand = k.get();
                 return Err(self.no(
                     i,
                     Refused::Clobbers {
@@ -3075,7 +3080,7 @@ mod tests {
         HazardSig {
             reads: reads.iter().map(|s| Slot(*s)).collect(),
             writes: writes.iter().map(|s| Slot(*s)).collect(),
-            group: group.map(ExpansionId),
+            group: group.map(ExpansionId::new),
             ..HazardSig::default()
         }
     }

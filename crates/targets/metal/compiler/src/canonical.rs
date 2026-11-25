@@ -700,7 +700,7 @@ pub fn lower_canonical(
     let head = facts.head_weight.and_then(|head| {
         (backbone_weights.iter().chain(&rolled.lm_weights))
             .flat_map(|r| r.iter())
-            .find(|(_, id)| *id == head.0)
+            .find(|(_, id)| *id == head.get())
             .and_then(|(slot, _)| sources.family(slot))
     });
     let mut as_stored_sources = head.into_iter().collect::<Vec<SourceIx>>();

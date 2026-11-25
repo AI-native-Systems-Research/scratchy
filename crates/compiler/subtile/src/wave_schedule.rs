@@ -302,7 +302,7 @@ mod tests {
     fn in_place_add(op: &ArchOp) -> ColourRule {
         match op {
             SubOp::Elementwise(EwKind::Add) => {
-                ColourRule::FRESH.output(OutputAlias::Operand(crate::tape_steps::OperandIx(1)))
+                ColourRule::FRESH.output(OutputAlias::Operand(crate::tape_steps::OperandIx::new(1)))
             }
             _ => ColourRule::FRESH,
         }

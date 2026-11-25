@@ -161,21 +161,21 @@ impl ColourRule {
 
     pub const fn peel_through(self, k: u8) -> Self {
         Self {
-            peel: Peel::Through(OperandIx(k)),
+            peel: Peel::Through(OperandIx::new(k)),
             ..self
         }
     }
 
     pub const fn pinned_on(self, k: u8) -> Self {
         Self {
-            pinned_on: Some(OperandIx(k)),
+            pinned_on: Some(OperandIx::new(k)),
             ..self
         }
     }
 
     pub const fn delta_when_absorbed(self, k: u8) -> Self {
         Self {
-            delta_when_absorbed: Some(OperandIx(k)),
+            delta_when_absorbed: Some(OperandIx::new(k)),
             ..self
         }
     }
@@ -333,7 +333,7 @@ pub fn colour_tape(
     let steps = steps_of(graph, tape, facts)?;
     let n = steps.len();
     let name = |p: usize| steps[p].op.name();
-    let pos = |p: usize| StepPos(p as u32);
+    let pos = |p: usize| StepPos::new(p as u32);
     let in_step = |p: usize, k: OperandIx| match steps[p].operands.get(k.index()) {
         Some(Operand::Step(q)) => Some(*q),
         _ => None,
@@ -663,15 +663,15 @@ mod tests {
         use SubOp as O;
         const FRESH: ColourRule = ColourRule::FRESH;
         match op {
-            O::Reshape { .. } => FRESH.output(A::Operand(OperandIx(0))).peel_through(0),
+            O::Reshape { .. } => FRESH.output(A::Operand(OperandIx::new(0))).peel_through(0),
             O::Elementwise(EwKind::Add) => FRESH
-                .output(A::Operand(OperandIx(1)))
+                .output(A::Operand(OperandIx::new(1)))
                 .pinned_on(1)
                 .delta_when_absorbed(0),
-            O::Elementwise(EwKind::Gelu) => FRESH.output(A::Operand(OperandIx(0))),
+            O::Elementwise(EwKind::Gelu) => FRESH.output(A::Operand(OperandIx::new(0))),
             O::RmsNorm { .. } => FRESH.output(A::AbsorbedDelta).peel_through(0),
-            O::ScalarMul { .. } => FRESH.output(A::UnitScale(OperandIx(0))).pinned_on(0),
-            O::RopeRotate { .. } => FRESH.output(A::PeeledWhenNormed(OperandIx(0))),
+            O::ScalarMul { .. } => FRESH.output(A::UnitScale(OperandIx::new(0))).pinned_on(0),
+            O::RopeRotate { .. } => FRESH.output(A::PeeledWhenNormed(OperandIx::new(0))),
             O::MatmulTile { .. } => FRESH.reads_across(),
             // A MoE block keeps everything but its weighted sum off the arena.
             O::ExpertCombine { .. } => FRESH,
@@ -984,7 +984,7 @@ mod tests {
             SubOp::ExpertSort { experts, k, bundle },
             SubOp::ExpertCombine {
                 hidden: 64,
-                shared: SharedExpertBound(None),
+                shared: SharedExpertBound::new(None),
             },
         );
         let mut ops = vec![

@@ -145,9 +145,25 @@ fn standalone(emitted: &str) -> String {
         "mod dim {{\n{dim}\n}}\n\
          mod classified {{\n\
          \x20   #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n\
-         \x20   pub struct LocalId(pub u32);\n\
+         \x20   pub struct LocalId(u32);\n\
+         \x20   impl LocalId {{\n\
+         \x20       pub const fn new(v: u32) -> Self {{\n\
+         \x20           Self(v)\n\
+         \x20       }}\n\
+         \x20       pub const fn get(self) -> u32 {{\n\
+         \x20           self.0\n\
+         \x20       }}\n\
+         \x20   }}\n\
          \x20   #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]\n\
-         \x20   pub struct WeightId(pub u32);\n\
+         \x20   pub struct WeightId(u32);\n\
+         \x20   impl WeightId {{\n\
+         \x20       pub const fn new(v: u32) -> Self {{\n\
+         \x20           Self(v)\n\
+         \x20       }}\n\
+         \x20       pub const fn get(self) -> u32 {{\n\
+         \x20           self.0\n\
+         \x20       }}\n\
+         \x20   }}\n\
          }}\n\
          mod typed_shapes {{\n{signatures}\n}}\n\
          {MAIN}",
@@ -179,13 +195,13 @@ fn shape(s: &[dim::Dim]) -> String {
 fn main() {
     let shapes = typed_shapes::traced("Body").expect("typed");
     for (id, s) in &shapes.locals {
-        println!("L {} {}", id.0, shape(s));
+        println!("L {} {}", id.get(), shape(s));
     }
     for (id, s) in &shapes.weights {
-        println!("W {} {}", id.0, shape(s));
+        println!("W {} {}", id.get(), shape(s));
     }
     for ((target, n), s) in &shapes.nested {
-        println!("N {} {} {}", target.0, n, shape(s));
+        println!("N {} {} {}", target.get(), n, shape(s));
     }
     for name in &shapes.program {
         println!("P {name}");
@@ -202,15 +218,15 @@ fn parse_trace(text: &str) -> Inferred {
         let mut id = || -> u32 { words.next().expect("an id").parse().expect("an id") };
         match kind {
             "L" => {
-                let local = LocalId(id());
+                let local = LocalId::new(id());
                 shapes.locals.insert(local, parse_shape(words));
             }
             "W" => {
-                let weight = WeightId(id());
+                let weight = WeightId::new(id());
                 shapes.weights.insert(weight, parse_shape(words));
             }
             "N" => {
-                let target = LocalId(id());
+                let target = LocalId::new(id());
                 let n = id();
                 shapes.nested.insert((target, n), parse_shape(words));
             }

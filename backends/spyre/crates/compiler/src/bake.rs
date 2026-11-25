@@ -4661,7 +4661,7 @@ pub(crate) fn dump_wavefront_mega(
                     })
                     .filter_map(|b| match b {
                         scratchy_subtile::handoff::SourceBinding::Weight { id, index } => Some(
-                            scratchy_forward_compiler_macro::emit::weight_field_name(program, WeightId(*id), *index)
+                            scratchy_forward_compiler_macro::emit::weight_field_name(program, WeightId::new(*id), *index)
                                 .to_string(),
                         ),
                         _ => None,

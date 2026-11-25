@@ -518,12 +518,12 @@ pub fn operands(steps: &[ForwardStep]) -> Vec<Operand> {
     steps
         .iter()
         .map(|s| match s.kernel {
-            ForwardKernel::Decode => Operand::resident(TensorId(0)),
+            ForwardKernel::Decode => Operand::resident(TensorId::new(0)),
             _ => Operand {
                 // Every forward operand is an `Act`, so the neutral `TensorId` handle is exactly
                 // its tid — no synthetic (which would not be distinguishable by tid alone) ever
                 // reaches the host.
-                tensor: TensorId(s.tensor.tid()),
+                tensor: TensorId::new(s.tensor.tid()),
                 transfer: Transfer::ToDevice,
             },
         })
@@ -537,13 +537,13 @@ pub fn tape_steps<'a>(steps: &[ForwardStep], ops: &'a [Operand]) -> Vec<Step<'a>
         .enumerate()
         .map(|(i, s)| match s.kernel {
             ForwardKernel::Decode => Step {
-                kernel: KernelId(i as u32),
+                kernel: KernelId::new(i as u32),
                 site: Site::Device,
                 inputs: &[],
                 outputs: &[],
             },
             _ => Step {
-                kernel: KernelId(i as u32),
+                kernel: KernelId::new(i as u32),
                 site: Site::Host,
                 inputs: &[],
                 outputs: &ops[i..i + 1],

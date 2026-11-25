@@ -189,11 +189,11 @@ fn emit_weight_bindings(
         // primary tensor, `Some(..)` for a tensor of a MULTI-TENSOR bundle.
         let mut bundle_tensor = None;
         let (id, index, is_scale) = match b {
-            SourceBinding::Weight { id, index } => (WeightId(*id), *index, false),
-            SourceBinding::WeightScale { id, index } => (WeightId(*id), *index, true),
+            SourceBinding::Weight { id, index } => (WeightId::new(*id), *index, false),
+            SourceBinding::WeightScale { id, index } => (WeightId::new(*id), *index, true),
             SourceBinding::BundleTensor { id, index, tensor } => {
                 bundle_tensor = Some(*tensor);
-                (WeightId(*id), *index, false)
+                (WeightId::new(*id), *index, false)
             }
             _ => continue,
         };

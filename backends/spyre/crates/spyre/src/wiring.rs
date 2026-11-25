@@ -2678,7 +2678,7 @@ pub fn constant_operands(
     consts
         .iter()
         .map(|(tid, _)| Operand {
-            tensor: TensorId(*tid),
+            tensor: TensorId::new(*tid),
             // A constant is produced on the HOST and read by the device, so it
             // goes up. This is the `ToDevice`-output case — the one the first
             // cut of the player could not express.
@@ -2700,7 +2700,7 @@ pub fn constant_steps(
     use scratchy_subtile::host_tape::{KernelId, Site, Step};
     (0..ops.len())
         .map(|i| Step {
-            kernel: KernelId(i as u32),
+            kernel: KernelId::new(i as u32),
             site: Site::Host,
             inputs: &[],
             outputs: &ops[i..i + 1],
@@ -2746,8 +2746,8 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
     fn host_call(&mut self, k: scratchy_subtile::host_tape::KernelId) -> Result<(), Self::Error> {
         let c = self
             .consts
-            .get(k.0 as usize)
-            .ok_or_else(|| LaunchError(format!("no constant kernel {}", k.0)))?;
+            .get(k.get() as usize)
+            .ok_or_else(|| LaunchError(format!("no constant kernel {}", k.get())))?;
         self.staged = Some((c.0, &c.1));
         Ok(())
     }
@@ -2756,15 +2756,15 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
         let (tid, vals) = self
             .staged
             .take()
-            .ok_or_else(|| LaunchError(format!("h2d t{} with nothing staged", t.0)))?;
+            .ok_or_else(|| LaunchError(format!("h2d t{} with nothing staged", t.get())))?;
         // The step's OPERAND and its KERNEL must name the same tensor. They are
         // built from one list so they agree by construction — which is exactly
         // why checking is cheap and why a future generated tape, where they
         // come from different emission sites, gets the check for free.
-        if tid != t.0 {
+        if tid != t.get() {
             return Err(LaunchError(format!(
                 "step uploads t{} but its kernel produced t{tid}",
-                t.0
+                t.get()
             )));
         }
         self.acts.push((bundle::PlaceId::Act(tid), vals.to_cow()));
@@ -2774,14 +2774,14 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
     fn d2h(&mut self, t: scratchy_subtile::host_tape::TensorId) -> Result<(), Self::Error> {
         Err(LaunchError(format!(
             "d2h t{} — the constant tape reads nothing back",
-            t.0
+            t.get()
         )))
     }
 
     fn launch(&mut self, k: scratchy_subtile::host_tape::KernelId) -> Result<(), Self::Error> {
         Err(LaunchError(format!(
             "launch {} — the constant tape has no device step",
-            k.0
+            k.get()
         )))
     }
 }
@@ -2840,19 +2840,19 @@ mod constant_tape_tests {
     impl Launcher for Trace {
         type Error = ();
         fn h2d(&mut self, t: TensorId) -> Result<(), ()> {
-            self.0.push(format!("h2d {}", t.0));
+            self.0.push(format!("h2d {}", t.get()));
             Ok(())
         }
         fn d2h(&mut self, t: TensorId) -> Result<(), ()> {
-            self.0.push(format!("d2h {}", t.0));
+            self.0.push(format!("d2h {}", t.get()));
             Ok(())
         }
         fn launch(&mut self, k: KernelId) -> Result<(), ()> {
-            self.0.push(format!("launch {}", k.0));
+            self.0.push(format!("launch {}", k.get()));
             Ok(())
         }
         fn host_call(&mut self, k: KernelId) -> Result<(), ()> {
-            self.0.push(format!("host {}", k.0));
+            self.0.push(format!("host {}", k.get()));
             Ok(())
         }
     }

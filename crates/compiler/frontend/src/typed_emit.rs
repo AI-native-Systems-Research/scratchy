@@ -473,9 +473,9 @@ impl Cx<'_, '_> {
     /// names (its shape is still recorded).
     fn binder(&self, id: LocalId) -> String {
         if self.carried.contains(&id) {
-            format!("mut l{}", id.0)
+            format!("mut l{}", id.get())
         } else if self.named.contains(&id) {
-            format!("l{}", id.0)
+            format!("l{}", id.get())
         } else {
             "_".to_string()
         }
@@ -524,8 +524,8 @@ impl Cx<'_, '_> {
                 let text = format!(
                     "let {}: Act<T, {ty}> = tr.bind({}, ops::as_dim(l{}));{}",
                     self.binder(*target),
-                    target.0,
-                    source.0,
+                    target.get(),
+                    source.get(),
                     self.origin(*target)
                 );
                 self.line(depth, &text);
@@ -535,7 +535,7 @@ impl Cx<'_, '_> {
                 let text = format!(
                     "let {} = tr.bind({}, {e});{}",
                     self.binder(*target),
-                    target.0,
+                    target.get(),
                     self.origin(*target)
                 );
                 self.line(depth, &text);
@@ -544,7 +544,7 @@ impl Cx<'_, '_> {
                 let first = targets.first().ok_or("an empty tuple assignment")?;
                 let e = self.top(value, *first)?;
                 let binders: Vec<String> = targets.iter().map(|t| self.binder(*t)).collect();
-                let ids: Vec<String> = targets.iter().map(|t| t.0.to_string()).collect();
+                let ids: Vec<String> = targets.iter().map(|t| t.get().to_string()).collect();
                 let text = format!(
                     "let ({}) = tr.bind_tuple([{}], {e});{}",
                     binders.join(", "),
@@ -559,13 +559,13 @@ impl Cx<'_, '_> {
                 self.line(depth, "for _ in tr.loop_once() {");
                 self.stmts(body, depth + 1)?;
                 for (outer, top) in loop_carry {
-                    self.line(depth + 1, &format!("l{} = l{};", outer.0, top.0));
+                    self.line(depth + 1, &format!("l{} = l{};", outer.get(), top.get()));
                 }
                 self.line(depth, "}");
                 // After the loop its carried-out bindings are the carried variables' last values.
                 for (outer, top) in loop_carry {
                     if self.reads.contains(top) {
-                        self.line(depth, &format!("let l{} = l{};", top.0, outer.0));
+                        self.line(depth, &format!("let l{} = l{};", top.get(), outer.get()));
                     }
                 }
             }
@@ -577,12 +577,12 @@ impl Cx<'_, '_> {
             } => {
                 let finals = |pick: fn(&(LocalId, LocalId, LocalId)) -> LocalId| {
                     let ids: Vec<String> = (merge_carry.iter())
-                        .map(|m| format!("l{}", pick(m).0))
+                        .map(|m| format!("l{}", pick(m).get()))
                         .collect();
                     format!("({},)", ids.join(", "))
                 };
                 let merges: Vec<String> = (merge_carry.iter())
-                    .map(|(m, ..)| format!("m{}", m.0))
+                    .map(|(m, ..)| format!("m{}", m.get()))
                     .collect();
                 self.line(depth, &format!("let ({},) = merge(", merges.join(", ")));
                 self.line(depth + 1, "{");
@@ -598,8 +598,8 @@ impl Cx<'_, '_> {
                     let text = format!(
                         "let {} = tr.bind({}, m{});{}",
                         self.binder(*m),
-                        m.0,
-                        m.0,
+                        m.get(),
+                        m.get(),
                         self.origin(*m)
                     );
                     self.line(depth, &text);
@@ -661,7 +661,7 @@ impl Cx<'_, '_> {
         Ok(format!(
             "let {}: {ty} = tr.bind({}, ops::{op}({}));{}",
             self.binder(target),
-            target.0,
+            target.get(),
             self.expr(source, &mut Nest::of(target))?,
             self.origin(target)
         ))
@@ -685,7 +685,7 @@ impl Cx<'_, '_> {
                 let value = self.value(e, nest)?;
                 let n = nest.next;
                 nest.next += 1;
-                Ok(format!("tr.nested({}, {n}, {value})", nest.target.0))
+                Ok(format!("tr.nested({}, {n}, {value})", nest.target.get()))
             }
             _ => self.value(e, nest),
         }
@@ -693,7 +693,7 @@ impl Cx<'_, '_> {
 
     fn value(&self, e: &Expr, nest: &mut Nest) -> Result<String, String> {
         Ok(match e {
-            Expr::Local(id) => format!("l{}", id.0),
+            Expr::Local(id) => format!("l{}", id.get()),
             Expr::Extern { kind, .. } => format!("inputs.{}", kind.name()),
             Expr::Weight { id, .. } => {
                 let path = self.c.program.weights.path(*id);
@@ -715,7 +715,7 @@ impl Cx<'_, '_> {
                             .collect();
                         format!("ops::{}({})", constructor(bundle.kind), args.join(", "))
                     }
-                    None => format!("tr.weight({}, w.{field})", id.0),
+                    None => format!("tr.weight({}, w.{field})", id.get()),
                 }
             }
             // A sum with a scalar operand offsets the tensor (Gemma's `(1 + w)` norm weight).

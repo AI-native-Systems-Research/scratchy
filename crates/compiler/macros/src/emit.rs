@@ -34,7 +34,7 @@ pub fn weight_field_stem(
 ) -> String {
     let stem = weights.path(id).join("_");
     match index {
-        Some(i) => format!("{stem}_{}", i.0),
+        Some(i) => format!("{stem}_{}", i.get()),
         None => stem,
     }
 }

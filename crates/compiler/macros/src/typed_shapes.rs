@@ -302,7 +302,7 @@ impl Trace {
         self.shapes
             .borrow_mut()
             .locals
-            .insert(LocalId(id), A::shape());
+            .insert(LocalId::new(id), A::shape());
         value
     }
 
@@ -310,7 +310,7 @@ impl Trace {
     pub fn bind_tuple<const N: usize, A: TracedTuple<N>>(&self, ids: [u32; N], value: A) -> A {
         let mut shapes = self.shapes.borrow_mut();
         for (id, shape) in ids.into_iter().zip(A::shapes()) {
-            shapes.locals.insert(LocalId(id), shape);
+            shapes.locals.insert(LocalId::new(id), shape);
         }
         value
     }
@@ -320,13 +320,13 @@ impl Trace {
         self.shapes
             .borrow_mut()
             .weights
-            .insert(WeightId(id), A::shape());
+            .insert(WeightId::new(id), A::shape());
         value
     }
 
     /// Record `value`'s shape as the `n`th nested value of the statement binding local `target`.
     pub fn nested<A: Traced>(&self, target: u32, n: u32, value: A) -> A {
-        (self.shapes.borrow_mut().nested).insert((LocalId(target), n), A::shape());
+        (self.shapes.borrow_mut().nested).insert((LocalId::new(target), n), A::shape());
         value
     }
 
