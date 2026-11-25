@@ -110,7 +110,7 @@ impl SourceManifest {
             self.families.push(family.clone());
             self.families.len() - 1
         });
-        SourceIx(at as u32)
+        SourceIx::new(at as u32)
     }
 
     /// `family`'s index when a row has already interned it, `None` when no row of any canonical
@@ -119,7 +119,7 @@ impl SourceManifest {
         self.families
             .iter()
             .position(|f| f == family)
-            .map(|at| SourceIx(at as u32))
+            .map(|at| SourceIx::new(at as u32))
     }
 
     /// A row's reads, each with the family of the site it reads through. A read through no site
@@ -128,7 +128,7 @@ impl SourceManifest {
         (reads.iter())
             .filter_map(|(site, id)| {
                 let at = self.families.iter().position(|f| f == site)?;
-                Some((SourceIx(at as u32), *id))
+                Some((SourceIx::new(at as u32), *id))
             })
             .collect()
     }
@@ -179,15 +179,15 @@ impl SourceManifest {
             // `device`: the field's device layer, copied out — a typed field's through its handle.
             let (field, device, pat) = match handle(&f.base) {
                 Some((ty, weights)) => {
-                    let s = slot(SourceIx(n));
-                    typed.insert(SourceIx(n));
+                    let s = slot(SourceIx::new(n));
+                    typed.insert(SourceIx::new(n));
                     slots.push(quote! {
                         pub enum #s {}
                         impl ::scratchy_target_metal::tape::typed::Source for #s {
                             type Model = Weights;
                             type Handle = #ty;
                             type Weights = #weights;
-                            const IX: #ids::SourceIx = #ids::SourceIx(#ix);
+                            const IX: #ids::SourceIx = #ids::SourceIx::new(#ix);
                             fn at(w: &Weights, layer: #ids::LayerId) -> &#ty {
                                 w.#base(layer.get())
                             }
@@ -199,7 +199,8 @@ impl SourceManifest {
                 }
                 None => {
                     let field = quote!(self.#base(layer.get()));
-                    (field.clone(), quote!(*#field), quote!(#ids::SourceIx(#ix)))
+                    let ix_const = format_ident!("__IX{}", n);
+                    (field.clone(), quote!(*#field), quote!(#ix_const))
                 }
             };
             use WeightKind as K;
@@ -241,6 +242,15 @@ impl SourceManifest {
             Ok(quote!(#pat => Some(#r::#bundle(#field)),))
         });
         let arms = arms.collect::<Result<Vec<_>, _>>()?;
+        // A family without a source slot matches a const of its index: the field is private.
+        let ix_consts = (0u32..)
+            .zip(&self.families)
+            .filter(|(_, f)| handle(&f.base).is_none())
+            .map(|(n, _)| {
+                let c = format_ident!("__IX{}", n);
+                let ix = proc_macro2::Literal::u32_unsuffixed(n);
+                quote!(const #c: #ids::SourceIx = #ids::SourceIx::new(#ix);)
+            });
         let names = self.families.iter().map(|f| f.base.as_str());
         let layered = self.families.iter().any(|f| f.kind != WeightKind::CosSin);
         let layer = if layered {
@@ -253,6 +263,7 @@ impl SourceManifest {
             (quote!(_ix), quote!(None))
         } else {
             let body = quote! {
+                #(#ix_consts)*
                 match ix {
                     #(#arms)*
                     _ => None,
@@ -288,7 +299,7 @@ pub struct Resolver {
 
 /// The source slot marker of family `ix`, beside the model's `Weights`.
 pub fn slot(ix: SourceIx) -> proc_macro2::Ident {
-    format_ident!("__Source{}", ix.0)
+    format_ident!("__Source{}", ix.get())
 }
 
 /// How a preset binds a gated MLP's gate and up projections.
@@ -443,7 +454,7 @@ fn decode_barriers(t: &Assembled, flags: &[Fence], m: u64) -> usize {
         num_tokens: rows,
         num_seqs: rows,
         // A decode step samples its every row.
-        sampled_rows: scratchy_target_metal::tape::ids::SampledRowCount(rows),
+        sampled_rows: scratchy_target_metal::tape::ids::SampledRowCount::new(rows),
         unrotated_blocks: false,
         gdn_plain: true,
         // A decode step's sequences are one row each.
@@ -567,8 +578,8 @@ pub fn lower_canonical(
         colours: &colours,
         folds: &folds,
         facts,
-        hidden: HiddenSize(consts.hidden().get() as u32),
-        intermediate: (consts.intermediate()).map(|i| IntermediateSize(i.get() as u32)),
+        hidden: HiddenSize::new(consts.hidden().get() as u32),
+        intermediate: (consts.intermediate()).map(|i| IntermediateSize::new(i.get() as u32)),
         bucket_m: m as u32,
         named: Default::default(),
         read: Default::default(),

@@ -17,7 +17,14 @@
 /// to match the existing `RuntimeBindingKind::KvCacheK { layer: u32 }`
 /// arithmetic (`*layer + layer_offset` during loop unrolling).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-pub struct LayerId(pub u32);
+pub struct LayerId(u32);
+
+impl LayerId {
+    /// The `LayerId` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+}
 
 impl From<u32> for LayerId {
     fn from(v: u32) -> Self {
@@ -26,7 +33,7 @@ impl From<u32> for LayerId {
 }
 
 impl LayerId {
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -37,7 +44,14 @@ impl LayerId {
 /// post-coloring linear-scan reg allocator (`colored_slot_map()` in
 /// `scratchy-forward-compiler-macro/src/interpreter_codegen.rs`) emits these.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-pub struct ArenaSlotIdx(pub u32);
+pub struct ArenaSlotIdx(u32);
+
+impl ArenaSlotIdx {
+    /// The `ArenaSlotIdx` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+}
 
 impl From<u32> for ArenaSlotIdx {
     fn from(v: u32) -> Self {
@@ -46,7 +60,7 @@ impl From<u32> for ArenaSlotIdx {
 }
 
 impl ArenaSlotIdx {
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -57,7 +71,19 @@ impl ArenaSlotIdx {
 /// `block_table[seq][logical] → physical`. Confusing the two silently
 /// reads or writes the wrong sequence's cache memory.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct PhysicalBlockIdx(pub u32);
+pub struct PhysicalBlockIdx(u32);
+
+impl PhysicalBlockIdx {
+    /// The `PhysicalBlockIdx` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl From<u32> for PhysicalBlockIdx {
     fn from(v: u32) -> Self {
@@ -67,7 +93,19 @@ impl From<u32> for PhysicalBlockIdx {
 
 /// Per-sequence logical block index (0..max_blocks_per_seq).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct LogicalBlockIdx(pub u32);
+pub struct LogicalBlockIdx(u32);
+
+impl LogicalBlockIdx {
+    /// The `LogicalBlockIdx` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl From<u32> for LogicalBlockIdx {
     fn from(v: u32) -> Self {
@@ -79,7 +117,19 @@ impl From<u32> for LogicalBlockIdx {
 ///
 /// `u16` is plenty — block sizes are 16/32/64 in practice.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct SlotInBlock(pub u16);
+pub struct SlotInBlock(u16);
+
+impl SlotInBlock {
+    /// The `SlotInBlock` `v`.
+    pub const fn new(v: u16) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
 
 impl From<u16> for SlotInBlock {
     fn from(v: u16) -> Self {
@@ -89,7 +139,19 @@ impl From<u16> for SlotInBlock {
 
 /// Per-batch sequence id (0..num_seqs in the forward batch).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct SeqIdx(pub u32);
+pub struct SeqIdx(u32);
+
+impl SeqIdx {
+    /// The `SeqIdx` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl From<u32> for SeqIdx {
     fn from(v: u32) -> Self {
@@ -99,7 +161,19 @@ impl From<u32> for SeqIdx {
 
 /// Q-token index inside a forward call (`[0, total_q)`).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct QTokenIdx(pub u32);
+pub struct QTokenIdx(u32);
+
+impl QTokenIdx {
+    /// The `QTokenIdx` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 impl From<u32> for QTokenIdx {
     fn from(v: u32) -> Self {
@@ -113,7 +187,14 @@ impl From<u32> for QTokenIdx {
 /// axis-scaling math (see
 /// `worker::scale_tg_for_num_tokens`) can't reverse its arguments.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-pub struct BucketM(pub u32);
+pub struct BucketM(u32);
+
+impl BucketM {
+    /// The `BucketM` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+}
 
 impl From<u32> for BucketM {
     fn from(v: u32) -> Self {
@@ -122,7 +203,7 @@ impl From<u32> for BucketM {
 }
 
 impl BucketM {
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -132,7 +213,14 @@ impl BucketM {
 /// Always `<= bucket_m` of the active bucket (the bucket picker
 /// guarantees this).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct NumTokens(pub u32);
+pub struct NumTokens(u32);
+
+impl NumTokens {
+    /// The `NumTokens` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+}
 
 impl From<u32> for NumTokens {
     fn from(v: u32) -> Self {
@@ -141,7 +229,7 @@ impl From<u32> for NumTokens {
 }
 
 impl NumTokens {
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0
     }
 }
@@ -152,7 +240,14 @@ impl NumTokens {
 /// Metal-level concept). Distinct from `ArenaSlotIdx` (worker-arena
 /// slot id used to resolve the buffer pointer).
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-pub struct BindingIdx(pub u8);
+pub struct BindingIdx(u8);
+
+impl BindingIdx {
+    /// The `BindingIdx` `v`.
+    pub const fn new(v: u8) -> Self {
+        Self(v)
+    }
+}
 
 impl From<u8> for BindingIdx {
     fn from(v: u8) -> Self {
@@ -161,7 +256,7 @@ impl From<u8> for BindingIdx {
 }
 
 impl BindingIdx {
-    pub fn get(self) -> u8 {
+    pub const fn get(self) -> u8 {
         self.0
     }
 }
@@ -193,9 +288,14 @@ macro_rules! u32_newtype {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
         $(#[$m])*
         #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-        pub struct $name(pub u32);
+        pub struct $name(u32);
         impl From<u32> for $name { fn from(v: u32) -> Self { Self(v) } }
-        impl $name { pub fn get(self) -> u32 { self.0 } }
+        impl $name {
+            #[doc = concat!("The [`", stringify!($name), "`] `v`.")]
+            pub const fn new(v: u32) -> Self { Self(v) }
+            #[doc = "The value it holds."]
+            pub const fn get(self) -> u32 { self.0 }
+        }
     )*}
 }
 
@@ -203,9 +303,14 @@ macro_rules! u32_newtype {
 /// two bytes per command a tape runs, where a reference would be eight plus a load-time fixup. A
 /// table too large for it is refused ([`Self::of`]), never truncated.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-pub struct CommandIx(pub u16);
+pub struct CommandIx(u16);
 
 impl CommandIx {
+    /// The command at `position`, as a baked table's literal names it.
+    pub const fn new(position: u16) -> Self {
+        Self(position)
+    }
+
     /// The index of the command at `position` of its table; `None` past the last index.
     pub fn of(position: usize) -> Option<Self> {
         u16::try_from(position).ok().map(Self)
@@ -228,7 +333,7 @@ impl CommandIx {
 /// static SYMBOLS: [(&str, &str); 1] = [("lib", "fn")];
 /// static GATES: [Option<u8>; 1] = [None];
 /// let gate: PartIx<Option<u8>> = PartIx::at(0);
-/// let _ = PartArray::of(&SYMBOLS).get(gate);
+/// let _ = PartArray::new(&SYMBOLS).get(gate);
 /// ```
 pub struct PartIx<T>(u16, std::marker::PhantomData<fn() -> T>);
 
@@ -288,10 +393,11 @@ impl<T> serde::Serialize for PartIx<T> {
 }
 
 /// A command table's array of `T`s, read only at a [`PartIx<T>`].
-pub struct PartArray<T: 'static>(pub &'static [T]);
+pub struct PartArray<T: 'static>(&'static [T]);
 
 impl<T> PartArray<T> {
-    pub const fn of(parts: &'static [T]) -> Self {
+    /// The table array `parts`.
+    pub const fn new(parts: &'static [T]) -> Self {
         Self(parts)
     }
 
@@ -324,9 +430,14 @@ macro_rules! i32_newtype {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
         $(#[$m])*
         #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, serde::Serialize)]
-        pub struct $name(pub i32);
+        pub struct $name(i32);
         impl From<i32> for $name { fn from(v: i32) -> Self { Self(v) } }
-        impl $name { pub fn get(self) -> i32 { self.0 } }
+        impl $name {
+            #[doc = concat!("The [`", stringify!($name), "`] `v`.")]
+            pub const fn new(v: i32) -> Self { Self(v) }
+            #[doc = "The value it holds."]
+            pub const fn get(self) -> i32 { self.0 }
+        }
     )*}
 }
 
@@ -334,9 +445,14 @@ macro_rules! f32_newtype {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {$(
         $(#[$m])*
         #[derive(Copy, Clone, PartialEq, Debug, serde::Serialize)]
-        pub struct $name(pub f32);
+        pub struct $name(f32);
         impl From<f32> for $name { fn from(v: f32) -> Self { Self(v) } }
-        impl $name { pub fn get(self) -> f32 { self.0 } }
+        impl $name {
+            #[doc = concat!("The [`", stringify!($name), "`] `v`.")]
+            pub const fn new(v: f32) -> Self { Self(v) }
+            #[doc = "The value it holds."]
+            pub const fn get(self) -> f32 { self.0 }
+        }
     )*}
 }
 

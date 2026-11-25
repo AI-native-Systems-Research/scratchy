@@ -644,7 +644,7 @@ fn decode_rows(
         VerifySeqs::Head(budget) => max_num_seqs + budget.draft_rows(max_num_seqs),
         VerifySeqs::Every { drafts } => max_num_seqs.saturating_mul(1 + drafts),
     };
-    scratchy_target_metal::tape::ids::DecodeRows(u32::try_from(rows).unwrap_or(u32::MAX))
+    scratchy_target_metal::tape::ids::DecodeRows::new(u32::try_from(rows).unwrap_or(u32::MAX))
 }
 
 // A block drafter's step drafts the lanes the device's verify budget prices: the engine's lane cap
@@ -3627,7 +3627,7 @@ fn metal_chain_dispatch(
 
             for iter in 0..k_usize {
                 // A K-step decode samples each sequence's one row.
-                let sampled = ::scratchy_target_metal::model::SampledRowCount(num_reqs_u32);
+                let sampled = ::scratchy_target_metal::model::SampledRowCount::new(num_reqs_u32);
                 handle.run_forward_step(enc, num_reqs_u32, sampled)?;
 
                 let table = &argmax_arg_tables_for_closure[iter];
@@ -4552,7 +4552,7 @@ impl MetalWorker {
                 Some(followup),
             )
         }
-        .map_err(|e| BackendError::Backend(e.0))?;
+        .map_err(|e| BackendError::Backend(e.get().clone()))?;
         let _ = logits; // argmax_out is what we read
         // A blocking forward's time (its encoding and the GPU's run), and the host's since the last
         // one returned, which the GPU spent waiting.
@@ -4568,7 +4568,7 @@ impl MetalWorker {
                 "forward of {} rows: {:.2} ms, gpu {:.3} ms, host {:.2} ms since the last",
                 req.num_tokens,
                 ms(end - forward_start),
-                ms(gpu.0),
+                ms(gpu.get()),
                 host.unwrap_or(f64::NAN),
             );
         }
@@ -6762,7 +6762,7 @@ impl Worker for MetalWorker {
         let sampler_arena = scratchy_target_metal::sampling::SamplerArena::new(
             &gpu_device.device,
             gpu_device.allocator.residency(),
-            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).0,
+            decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).get(),
             &sampler,
             max_model_len.max(1) as u32,
         );
@@ -8971,7 +8971,7 @@ impl Worker for MetalWorker {
                                 None,
                             )
                         }
-                        .map_err(|e| e.0)?;
+                        .map_err(|e| e.get().clone())?;
 
                         // Phase-9: argmax of the last verify position
                         // per req IS draft's prediction of what target

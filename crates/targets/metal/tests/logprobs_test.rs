@@ -140,7 +140,7 @@ fn logprobs_match_the_log_softmax_rank_and_top_of_each_row() {
         "logprobs",
         "logprobs_topk_bf16",
         LogprobsConstants {
-            vocab: LogitsWidth(VOCAB as u32),
+            vocab: LogitsWidth::new(VOCAB as u32),
         }
         .into(),
     );
@@ -224,7 +224,7 @@ fn a_masked_row_scores_its_raw_logits() {
         "logprobs",
         "logprobs_topk_bf16",
         LogprobsConstants {
-            vocab: LogitsWidth(VOCAB as u32),
+            vocab: LogitsWidth::new(VOCAB as u32),
         }
         .into(),
     );

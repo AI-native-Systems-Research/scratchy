@@ -41,13 +41,13 @@ fn push_rope_on_read_consts(
     rope_on_read: Option<u32>,
 ) {
     if let Some(rd) = rot_dim {
-        v.push(ConstantValue::uint(ConstSlot(8), rd.get()));
+        v.push(ConstantValue::uint(ConstSlot::new(8), rd.get()));
     }
     if let Some(po) = pair_off {
-        v.push(ConstantValue::uint(ConstSlot(9), po.get()));
+        v.push(ConstantValue::uint(ConstSlot::new(9), po.get()));
     }
     if let Some(ror) = rope_on_read {
-        v.push(ConstantValue::uint(ConstSlot(10), ror));
+        v.push(ConstantValue::uint(ConstSlot::new(10), ror));
     }
 }
 
@@ -62,8 +62,8 @@ pub struct EmbedConstants {
 impl From<EmbedConstants> for Vec<ConstantValue> {
     fn from(c: EmbedConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.bucket_m.get()),
-            ConstantValue::uint(ConstSlot(1), c.q_size.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.bucket_m.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.q_size.get()),
         ]
     }
 }
@@ -100,11 +100,11 @@ pub fn norm_threads(width: QSize) -> u32 {
 impl From<RmsNormConstants> for Vec<ConstantValue> {
     fn from(c: RmsNormConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.bucket_m.get()),
-            ConstantValue::uint(ConstSlot(1), c.q_size.get()),
-            ConstantValue::float(ConstSlot(2), c.rms_norm_eps.get()),
-            ConstantValue::float(ConstSlot(3), c.weight_offset),
-            ConstantValue::uint(ConstSlot(4), norm_threads(c.q_size)),
+            ConstantValue::uint(ConstSlot::new(0), c.bucket_m.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.q_size.get()),
+            ConstantValue::float(ConstSlot::new(2), c.rms_norm_eps.get()),
+            ConstantValue::float(ConstSlot::new(3), c.weight_offset),
+            ConstantValue::uint(ConstSlot::new(4), norm_threads(c.q_size)),
         ]
     }
 }
@@ -123,8 +123,8 @@ pub struct ScalarMulConstants {
 impl From<ScalarMulConstants> for Vec<ConstantValue> {
     fn from(c: ScalarMulConstants) -> Self {
         vec![
-            ConstantValue::float(ConstSlot(2), c.scale),
-            ConstantValue::uint(ConstSlot(3), c.elements.get()),
+            ConstantValue::float(ConstSlot::new(2), c.scale),
+            ConstantValue::uint(ConstSlot::new(3), c.elements.get()),
         ]
     }
 }
@@ -137,7 +137,7 @@ pub struct CopyRowsConstants {
 
 impl From<CopyRowsConstants> for Vec<ConstantValue> {
     fn from(c: CopyRowsConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(4), c.elements.get())]
+        vec![ConstantValue::uint(ConstSlot::new(4), c.elements.get())]
     }
 }
 
@@ -151,8 +151,8 @@ pub struct ConcatRowsConstants {
 impl From<ConcatRowsConstants> for Vec<ConstantValue> {
     fn from(c: ConcatRowsConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(6), c.elements.get()),
-            ConstantValue::uint(ConstSlot(7), c.width.get()),
+            ConstantValue::uint(ConstSlot::new(6), c.elements.get()),
+            ConstantValue::uint(ConstSlot::new(7), c.width.get()),
         ]
     }
 }
@@ -165,7 +165,7 @@ pub struct MmEmbedSpliceConstants {
 
 impl From<MmEmbedSpliceConstants> for Vec<ConstantValue> {
     fn from(c: MmEmbedSpliceConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(5), c.hidden.get())]
+        vec![ConstantValue::uint(ConstSlot::new(5), c.hidden.get())]
     }
 }
 
@@ -177,7 +177,7 @@ pub struct GeluConstants {
 
 impl From<GeluConstants> for Vec<ConstantValue> {
     fn from(c: GeluConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.elements.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.elements.get())]
     }
 }
 
@@ -191,8 +191,8 @@ pub struct EmbeddingGatherConstants {
 impl From<EmbeddingGatherConstants> for Vec<ConstantValue> {
     fn from(c: EmbeddingGatherConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.elements.get()),
-            ConstantValue::uint(ConstSlot(1), c.width.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.elements.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.width.get()),
         ]
     }
 }
@@ -228,25 +228,25 @@ pub struct KvInt8Constants;
 
 impl KvInt8Constants {
     fn push(int8: Option<Self>, v: &mut Vec<ConstantValue>) {
-        v.extend(int8.map(|_| ConstantValue::uint(ConstSlot(10), 1)));
+        v.extend(int8.map(|_| ConstantValue::uint(ConstSlot::new(10), 1)));
     }
 }
 
 impl From<RopeAppendNormedConstants> for Vec<ConstantValue> {
     fn from(c: RopeAppendNormedConstants) -> Self {
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
-            ConstantValue::uint(ConstSlot(1), c.num_q_heads.get()),
-            ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-            ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
-            ConstantValue::uint(ConstSlot(4), c.block_size.get()),
-            ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-            ConstantValue::uint(ConstSlot(6), c.pair_off.get()),
-            ConstantValue::float(ConstSlot(7), c.rms_norm_eps.get()),
-            ConstantValue::float(ConstSlot(8), c.weight_offset),
+            ConstantValue::uint(ConstSlot::new(0), c.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.num_q_heads.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.num_kv_heads.get()),
+            ConstantValue::uint(ConstSlot::new(3), c.rot_dim.get()),
+            ConstantValue::uint(ConstSlot::new(4), c.block_size.get()),
+            ConstantValue::uint(ConstSlot::new(5), c.blocks_per_chunk.get()),
+            ConstantValue::uint(ConstSlot::new(6), c.pair_off.get()),
+            ConstantValue::float(ConstSlot::new(7), c.rms_norm_eps.get()),
+            ConstantValue::float(ConstSlot::new(8), c.weight_offset),
         ];
         if let Some(ror) = c.rope_on_read {
-            v.push(ConstantValue::uint(ConstSlot(9), ror));
+            v.push(ConstantValue::uint(ConstSlot::new(9), ror));
         }
         KvInt8Constants::push(c.int8, &mut v);
         v
@@ -277,20 +277,20 @@ pub struct RopeAppendConstants {
 impl From<RopeAppendConstants> for Vec<ConstantValue> {
     fn from(c: RopeAppendConstants) -> Self {
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
-            ConstantValue::uint(ConstSlot(1), c.num_q_heads.get()),
-            ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-            ConstantValue::uint(ConstSlot(3), c.rot_dim.get()),
-            ConstantValue::uint(ConstSlot(4), c.block_size.get()),
-            ConstantValue::uint(ConstSlot(5), c.blocks_per_chunk.get()),
-            ConstantValue::uint(ConstSlot(6), c.pair_off.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.num_q_heads.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.num_kv_heads.get()),
+            ConstantValue::uint(ConstSlot::new(3), c.rot_dim.get()),
+            ConstantValue::uint(ConstSlot::new(4), c.block_size.get()),
+            ConstantValue::uint(ConstSlot::new(5), c.blocks_per_chunk.get()),
+            ConstantValue::uint(ConstSlot::new(6), c.pair_off.get()),
         ];
         if let Some(ror) = c.rope_on_read {
-            v.push(ConstantValue::uint(ConstSlot(9), ror));
+            v.push(ConstantValue::uint(ConstSlot::new(9), ror));
         }
         KvInt8Constants::push(c.int8, &mut v);
         if c.query_only {
-            v.push(ConstantValue::uint(ConstSlot(15), 1));
+            v.push(ConstantValue::uint(ConstSlot::new(15), 1));
         }
         v
     }
@@ -309,10 +309,10 @@ pub struct KvAppendConstants {
 impl From<KvAppendConstants> for Vec<ConstantValue> {
     fn from(c: KvAppendConstants) -> Self {
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
-            ConstantValue::uint(ConstSlot(1), c.num_kv_heads.get()),
-            ConstantValue::uint(ConstSlot(2), c.block_size.get()),
-            ConstantValue::uint(ConstSlot(3), c.blocks_per_chunk.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.num_kv_heads.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.block_size.get()),
+            ConstantValue::uint(ConstSlot::new(3), c.blocks_per_chunk.get()),
         ];
         KvInt8Constants::push(c.int8, &mut v);
         v
@@ -338,11 +338,11 @@ pub struct AttentionViaCacheConstants {
 
 impl AttentionViaCacheConstants {
     /// `ATTN_SINKS` (slot 21): the sink column's switch ([`Self::sinks`]).
-    pub const SINKS: ConstSlot = ConstSlot(21);
+    pub const SINKS: ConstSlot = ConstSlot::new(21);
     /// `ATTN_DECODE_HEADS` (slot 16): the query heads one threadgroup serves ([`Self::heads`]).
-    pub const HEADS: ConstSlot = ConstSlot(16);
+    pub const HEADS: ConstSlot = ConstSlot::new(16);
     /// `ATTN_KV_INT8` (slot 13): the command reads the layer's int8 store.
-    pub const INT8: ConstSlot = ConstSlot(13);
+    pub const INT8: ConstSlot = ConstSlot::new(13);
 }
 
 /// What the decode attention's threadgroup rows query.
@@ -418,19 +418,19 @@ pub struct DecodeCache {
 impl DecodeCache {
     fn push(self, v: &mut Vec<ConstantValue>) {
         v.extend([
-            ConstantValue::uint(ConstSlot(0), self.head_dim.get()),
-            ConstantValue::uint(ConstSlot(1), self.num_q_heads.get()),
-            ConstantValue::uint(ConstSlot(2), self.num_kv_heads.get()),
-            ConstantValue::float(ConstSlot(3), self.attn_scale.get()),
-            ConstantValue::uint(ConstSlot(4), self.block_size.get()),
-            ConstantValue::kv_cap(ConstSlot(5)),
-            ConstantValue::uint(ConstSlot(6), self.blocks_per_chunk.get()),
-            ConstantValue::int(ConstSlot(7), self.window.get()),
+            ConstantValue::uint(ConstSlot::new(0), self.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(1), self.num_q_heads.get()),
+            ConstantValue::uint(ConstSlot::new(2), self.num_kv_heads.get()),
+            ConstantValue::float(ConstSlot::new(3), self.attn_scale.get()),
+            ConstantValue::uint(ConstSlot::new(4), self.block_size.get()),
+            ConstantValue::kv_cap(ConstSlot::new(5)),
+            ConstantValue::uint(ConstSlot::new(6), self.blocks_per_chunk.get()),
+            ConstantValue::int(ConstSlot::new(7), self.window.get()),
         ]);
         if let Some(r) = self.rope_on_read {
             push_rope_on_read_consts(v, Some(r.rot_dim), Some(r.pair_off), Some(1));
             if r.lanes == PairLanes::Coresident {
-                v.push(ConstantValue::uint(ConstSlot(12), 1));
+                v.push(ConstantValue::uint(ConstSlot::new(12), 1));
             }
         }
     }
@@ -439,7 +439,7 @@ impl DecodeCache {
 /// `ATTN_ROW_QUERIES` (slot 22), set for a bucket whose rows are tokens.
 fn push_query_rows(v: &mut Vec<ConstantValue>, rows: QueryRows) {
     if rows == QueryRows::PerToken {
-        v.push(ConstantValue::uint(ConstSlot(22), 1));
+        v.push(ConstantValue::uint(ConstSlot::new(22), 1));
     }
 }
 
@@ -448,8 +448,8 @@ fn push_query_rows(v: &mut Vec<ConstantValue>, rows: QueryRows) {
 fn push_int8_split(v: &mut Vec<ConstantValue>, shape: crate::kv_int8::Int8DecodeShape) {
     v.extend([
         ConstantValue::uint(AttentionViaCacheConstants::INT8, 1),
-        ConstantValue::uint(ConstSlot(18), shape.splits()),
-        ConstantValue::uint(ConstSlot(25), shape.combine_groups()),
+        ConstantValue::uint(ConstSlot::new(18), shape.splits()),
+        ConstantValue::uint(ConstSlot::new(25), shape.combine_groups()),
     ]);
 }
 
@@ -469,7 +469,7 @@ impl From<AttentionDecodeInt8Constants> for Vec<ConstantValue> {
         push_int8_split(&mut v, c.shape);
         v.extend([
             ConstantValue::uint(AttentionViaCacheConstants::HEADS, c.shape.heads()),
-            ConstantValue::uint(ConstSlot(24), c.shape.key_group()),
+            ConstantValue::uint(ConstSlot::new(24), c.shape.key_group()),
         ]);
         v
     }
@@ -517,12 +517,12 @@ pub struct KvStageConstants {
 impl From<KvStageConstants> for Vec<ConstantValue> {
     fn from(c: KvStageConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
-            ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-            ConstantValue::uint(ConstSlot(4), c.block_size.get()),
-            ConstantValue::kv_cap(ConstSlot(5)),
-            ConstantValue::uint(ConstSlot(6), c.blocks_per_chunk.get()),
-            ConstantValue::int(ConstSlot(7), c.window.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.num_kv_heads.get()),
+            ConstantValue::uint(ConstSlot::new(4), c.block_size.get()),
+            ConstantValue::kv_cap(ConstSlot::new(5)),
+            ConstantValue::uint(ConstSlot::new(6), c.blocks_per_chunk.get()),
+            ConstantValue::int(ConstSlot::new(7), c.window.get()),
             ConstantValue::uint(AttentionViaCacheConstants::INT8, 1),
         ]
     }
@@ -596,32 +596,35 @@ pub struct AttentionPrefillPagedConstants {
 impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
     fn from(c: AttentionPrefillPagedConstants) -> Self {
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), c.head_dim.get()),
-            ConstantValue::uint(ConstSlot(1), c.num_q_heads.get()),
-            ConstantValue::uint(ConstSlot(2), c.num_kv_heads.get()),
-            ConstantValue::float(ConstSlot(3), c.attn_scale.get()),
-            ConstantValue::uint(ConstSlot(4), c.block_size.get()),
-            ConstantValue::kv_cap(ConstSlot(5)),
-            ConstantValue::uint(ConstSlot(6), c.blocks_per_chunk.get()),
-            ConstantValue::int(ConstSlot(7), c.window.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.head_dim.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.num_q_heads.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.num_kv_heads.get()),
+            ConstantValue::float(ConstSlot::new(3), c.attn_scale.get()),
+            ConstantValue::uint(ConstSlot::new(4), c.block_size.get()),
+            ConstantValue::kv_cap(ConstSlot::new(5)),
+            ConstantValue::uint(ConstSlot::new(6), c.blocks_per_chunk.get()),
+            ConstantValue::int(ConstSlot::new(7), c.window.get()),
         ];
         push_rope_on_read_consts(&mut v, c.rot_dim, c.pair_off, c.rope_on_read);
         if let Some(ks) = c.k_scratch {
-            v.push(ConstantValue::uint(ConstSlot(11), ks));
+            v.push(ConstantValue::uint(ConstSlot::new(11), ks));
         }
         if let Some(so) = c.self_only {
-            v.push(ConstantValue::uint(ConstSlot(14), so));
+            v.push(ConstantValue::uint(ConstSlot::new(14), so));
         }
         if let Some(sinks) = c.sinks {
-            v.push(ConstantValue::uint(ConstSlot(21), sinks));
+            v.push(ConstantValue::uint(ConstSlot::new(21), sinks));
         }
         // Per-token `span_ids` index divisor from the KV-geometry witness
         // (slot 13). `== 1` = the per-token contract. Emitted for every
         // paged-attention dispatch; kernels that don't declare slot 13 tolerate
         // the extra constant.
-        v.push(ConstantValue::uint(ConstSlot(13), c.geom.span_index_unit()));
+        v.push(ConstantValue::uint(
+            ConstSlot::new(13),
+            c.geom.span_index_unit(),
+        ));
         if let Some(dm) = c.debug_mode {
-            v.push(ConstantValue::uint(ConstSlot(99), dm.get()));
+            v.push(ConstantValue::uint(ConstSlot::new(99), dm.get()));
         }
         v
     }
@@ -648,7 +651,7 @@ pub enum AffineCodes {
 pub const AFFINE_PLANE_ROW_BYTES: usize = 32;
 
 /// `AFFINE_CODES_PLANES`' constant slot (`affine_codes.h`).
-pub const AFFINE_CODES_PLANES_SLOT: ConstSlot = ConstSlot(24);
+pub const AFFINE_CODES_PLANES_SLOT: ConstSlot = ConstSlot::new(24);
 
 impl AffineCodes {
     pub fn of(profile: Option<&crate::targets::MetalTargetProfile>, bits: u32) -> Self {
@@ -659,7 +662,7 @@ impl AffineCodes {
     pub fn constant(self) -> Option<ConstantValue> {
         match self {
             AffineCodes::Offset8 | AffineCodes::Planes { .. } => {
-                Some(ConstantValue::boolean(ConstSlot(5), true))
+                Some(ConstantValue::boolean(ConstSlot::new(5), true))
             }
             AffineCodes::AsWritten => None,
         }
@@ -736,9 +739,9 @@ impl AffineCodesTarget {
 use crate::tape::lowered::KernelId;
 
 /// Where every MLX-affine matmul kernel ([`AFFINE_MATMUL_KERNELS`]) takes its weight's K.
-pub const AFFINE_K: ConstSlot = ConstSlot(0);
+pub const AFFINE_K: ConstSlot = ConstSlot::new(0);
 /// Where every MLX-affine matmul kernel takes its weight's N.
-pub const AFFINE_N: ConstSlot = ConstSlot(1);
+pub const AFFINE_N: ConstSlot = ConstSlot::new(1);
 
 /// The kernels an MLX-affine matmul (`AffineMatmul`) lowers to that read its weight: each takes
 /// the weight's K and N at [`AFFINE_K`] and [`AFFINE_N`], signed.
@@ -792,11 +795,11 @@ impl From<&crate::tape::step::RowProgram> for Vec<ConstantValue> {
             op | u32::from(dst) << 4 | u32::from(a) << 8 | u32::from(b) << 12 | u32::from(w) << 16
         };
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), r.width.get()),
-            ConstantValue::uint(ConstSlot(1), NORM_THREADS),
+            ConstantValue::uint(ConstSlot::new(0), r.width.get()),
+            ConstantValue::uint(ConstSlot::new(1), NORM_THREADS),
         ];
         let instrs: Vec<R> = r.instrs.iter().flatten().copied().collect();
-        v.push(ConstantValue::uint(ConstSlot(2), instrs.len() as u32));
+        v.push(ConstantValue::uint(ConstSlot::new(2), instrs.len() as u32));
         for (k, instr) in instrs.iter().enumerate() {
             let (w, f, g) = match *instr {
                 R::Load { dst, input } => (word(0, dst, input, 0, 0), 0.0, 0.0),
@@ -807,16 +810,16 @@ impl From<&crate::tape::step::RowProgram> for Vec<ConstantValue> {
                     gain,
                     eps,
                     offset,
-                } => (word(2, dst, a, 0, gain), eps.0, offset.0),
+                } => (word(2, dst, a, 0, gain), eps.get(), offset.get()),
                 R::ScaleWeight { dst, a, scalar } => (word(3, dst, a, 0, scalar), 0.0, 0.0),
-                R::Scale { dst, a, scale } => (word(4, dst, a, 0, 0), scale.0, 0.0),
+                R::Scale { dst, a, scale } => (word(4, dst, a, 0, 0), scale.get(), 0.0),
                 R::Store { output, a } => (word(5, output, a, 0, 0), 0.0, 0.0),
             };
             let slot = 3 + 3 * k as u16;
             v.extend([
-                ConstantValue::uint(ConstSlot(slot), w),
-                ConstantValue::float(ConstSlot(slot + 1), f),
-                ConstantValue::float(ConstSlot(slot + 2), g),
+                ConstantValue::uint(ConstSlot::new(slot), w),
+                ConstantValue::float(ConstSlot::new(slot + 1), f),
+                ConstantValue::float(ConstSlot::new(slot + 2), g),
             ]);
         }
         v
@@ -828,8 +831,8 @@ impl From<&crate::tape::step::RowProgram> for Vec<ConstantValue> {
 impl From<crate::tape::step::RowNorm> for Vec<ConstantValue> {
     fn from(n: crate::tape::step::RowNorm) -> Self {
         vec![
-            ConstantValue::float(ConstSlot(8), n.eps.0),
-            ConstantValue::float(ConstSlot(9), n.offset.0),
+            ConstantValue::float(ConstSlot::new(8), n.eps.get()),
+            ConstantValue::float(ConstSlot::new(9), n.offset.get()),
         ]
     }
 }
@@ -842,9 +845,13 @@ impl From<crate::tape::step::QmvEnds> for Vec<ConstantValue> {
         let norm = e.norm.into_iter().flat_map(Vec::from);
         let residual = e
             .residual
-            .then(|| ConstantValue::boolean(ConstSlot(10), true));
-        let bias = e.bias.map(|_| ConstantValue::boolean(ConstSlot(11), true));
-        let scale = e.scale.map(|s| ConstantValue::float(ConstSlot(12), s.0));
+            .then(|| ConstantValue::boolean(ConstSlot::new(10), true));
+        let bias = e
+            .bias
+            .map(|_| ConstantValue::boolean(ConstSlot::new(11), true));
+        let scale = e
+            .scale
+            .map(|s| ConstantValue::float(ConstSlot::new(12), s.get()));
         norm.chain(residual).chain(bias).chain(scale).collect()
     }
 }
@@ -861,11 +868,11 @@ pub struct NormedGemvConstants {
 impl From<NormedGemvConstants> for Vec<ConstantValue> {
     fn from(c: NormedGemvConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), 1),
-            ConstantValue::uint(ConstSlot(1), c.n.get()),
-            ConstantValue::uint(ConstSlot(2), c.k.get()),
-            ConstantValue::float(ConstSlot(5), c.eps.0),
-            ConstantValue::float(ConstSlot(6), c.offset.0),
+            ConstantValue::uint(ConstSlot::new(0), 1),
+            ConstantValue::uint(ConstSlot::new(1), c.n.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.k.get()),
+            ConstantValue::float(ConstSlot::new(5), c.eps.get()),
+            ConstantValue::float(ConstSlot::new(6), c.offset.get()),
         ]
     }
 }
@@ -894,7 +901,7 @@ impl From<AffineGatherQmvConstants> for Vec<ConstantValue> {
             GatherRows::Pairs => 1,
         };
         let mut v: Vec<ConstantValue> = c.qmv.into();
-        v.push(ConstantValue::int(ConstSlot(2), per_row as i32));
+        v.push(ConstantValue::int(ConstSlot::new(2), per_row as i32));
         v
     }
 }
@@ -927,7 +934,7 @@ impl<Q: Into<Vec<ConstantValue>>> From<AffineGatedQmvConstants<Q>> for Vec<Const
             ExpertBody::Ungated(UngatedAct::Relu2) => 3,
         };
         let mut v: Vec<ConstantValue> = c.qmv.into();
-        v.push(ConstantValue::int(ConstSlot(3), act));
+        v.push(ConstantValue::int(ConstSlot::new(3), act));
         v
     }
 }
@@ -979,7 +986,7 @@ impl SharedExperts {
 
     /// Slot 21: 0 apart, 1 in the first pair.
     pub fn constant(self) -> ConstantValue {
-        ConstantValue::int(ConstSlot(21), i32::from(self == Self::InFirstPair))
+        ConstantValue::int(ConstSlot::new(21), i32::from(self == Self::InFirstPair))
     }
 }
 
@@ -1002,18 +1009,18 @@ pub struct AffineCombineQmvConstants {
 impl From<AffineCombineQmvConstants> for Vec<ConstantValue> {
     fn from(c: AffineCombineQmvConstants) -> Self {
         let mut v: Vec<ConstantValue> = c.qmv.into();
-        v.push(ConstantValue::int(ConstSlot(2), c.top_k.get() as i32));
+        v.push(ConstantValue::int(ConstSlot::new(2), c.top_k.get() as i32));
         v.extend(
             c.gate_scale
-                .then(|| ConstantValue::boolean(ConstSlot(18), true)),
+                .then(|| ConstantValue::boolean(ConstSlot::new(18), true)),
         );
         v.extend(
             c.residual
-                .then(|| ConstantValue::boolean(ConstSlot(19), true)),
+                .then(|| ConstantValue::boolean(ConstSlot::new(19), true)),
         );
         v.extend(
             c.sorted_rows
-                .then(|| ConstantValue::boolean(ConstSlot(22), true)),
+                .then(|| ConstantValue::boolean(ConstSlot::new(22), true)),
         );
         v
     }
@@ -1034,7 +1041,7 @@ impl From<AffineQmvWideConstants> for Vec<ConstantValue> {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
-            ConstantValue::int(ConstSlot(7), c.m.get()),
+            ConstantValue::int(ConstSlot::new(7), c.m.get()),
         ];
         v.extend(c.codes.constants());
         v
@@ -1062,7 +1069,7 @@ impl From<SoftmaxConstants> for Vec<ConstantValue> {
             ScoresRow::Experts(e) => e.get(),
             ScoresRow::TopK(k) => k.get(),
         };
-        vec![ConstantValue::int(ConstSlot(0), width as i32)]
+        vec![ConstantValue::int(ConstSlot::new(0), width as i32)]
     }
 }
 
@@ -1079,7 +1086,7 @@ impl From<ArgsortConstants> for Vec<ConstantValue> {
         [e, 1, 1, e, e]
             .into_iter()
             .zip(0..)
-            .map(|(v, slot)| ConstantValue::int(ConstSlot(slot), v))
+            .map(|(v, slot)| ConstantValue::int(ConstSlot::new(slot), v))
             .collect()
     }
 }
@@ -1095,8 +1102,8 @@ pub struct MoeTopKConstants {
 impl From<MoeTopKConstants> for Vec<ConstantValue> {
     fn from(c: MoeTopKConstants) -> Self {
         vec![
-            ConstantValue::int(ConstSlot(0), c.experts.get() as i32),
-            ConstantValue::int(ConstSlot(1), c.top_k.get() as i32),
+            ConstantValue::int(ConstSlot::new(0), c.experts.get() as i32),
+            ConstantValue::int(ConstSlot::new(1), c.top_k.get() as i32),
         ]
     }
 }
@@ -1137,19 +1144,22 @@ impl From<MoeRouteConstants> for Vec<ConstantValue> {
         let p = c.program;
         let (pre, post) = route_codes(&p);
         let mut v = vec![
-            ConstantValue::int(ConstSlot(0), c.experts.get() as i32),
-            ConstantValue::int(ConstSlot(1), c.top_k.get() as i32),
-            ConstantValue::int(ConstSlot(2), pre),
+            ConstantValue::int(ConstSlot::new(0), c.experts.get() as i32),
+            ConstantValue::int(ConstSlot::new(1), c.top_k.get() as i32),
+            ConstantValue::int(ConstSlot::new(2), pre),
         ];
-        v.extend(p.scale.map(|s| ConstantValue::float(ConstSlot(3), s.0)));
-        v.push(ConstantValue::int(ConstSlot(4), post));
+        v.extend(
+            p.scale
+                .map(|s| ConstantValue::float(ConstSlot::new(3), s.get())),
+        );
+        v.push(ConstantValue::int(ConstSlot::new(4), post));
         v.push(ConstantValue::int(
-            ConstSlot(5),
+            ConstSlot::new(5),
             i32::from(p.expert_scale.is_some()),
         ));
         v.extend(
             p.post_scale
-                .map(|s| ConstantValue::float(ConstSlot(6), s.0)),
+                .map(|s| ConstantValue::float(ConstSlot::new(6), s.get())),
         );
         v
     }
@@ -1169,18 +1179,21 @@ impl From<RoutedConstants> for Vec<ConstantValue> {
         let p = c.program;
         let (pre, post) = route_codes(&p);
         let mut v = vec![
-            ConstantValue::int(ConstSlot(13), c.experts.get() as i32),
-            ConstantValue::int(ConstSlot(14), pre),
+            ConstantValue::int(ConstSlot::new(13), c.experts.get() as i32),
+            ConstantValue::int(ConstSlot::new(14), pre),
         ];
-        v.extend(p.scale.map(|s| ConstantValue::float(ConstSlot(15), s.0)));
-        v.push(ConstantValue::int(ConstSlot(16), post));
+        v.extend(
+            p.scale
+                .map(|s| ConstantValue::float(ConstSlot::new(15), s.get())),
+        );
+        v.push(ConstantValue::int(ConstSlot::new(16), post));
         v.push(ConstantValue::boolean(
-            ConstSlot(17),
+            ConstSlot::new(17),
             p.expert_scale.is_some(),
         ));
         v.extend(
             p.post_scale
-                .map(|s| ConstantValue::float(ConstSlot(20), s.0)),
+                .map(|s| ConstantValue::float(ConstSlot::new(20), s.get())),
         );
         v
     }
@@ -1203,7 +1216,7 @@ impl From<AffineQmmTConstants> for Vec<ConstantValue> {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
-            ConstantValue::int(ConstSlot(2), c.m.get()),
+            ConstantValue::int(ConstSlot::new(2), c.m.get()),
         ];
         v.extend(c.codes.constants());
         v
@@ -1229,8 +1242,8 @@ impl From<AffineQmmTSplitKConstants> for Vec<ConstantValue> {
         let mut v = vec![
             ConstantValue::int(AFFINE_K, c.k.get()),
             ConstantValue::int(AFFINE_N, c.n.get()),
-            ConstantValue::int(ConstSlot(2), c.m.get()),
-            ConstantValue::int(ConstSlot(3), c.k_partition_size.get()),
+            ConstantValue::int(ConstSlot::new(2), c.m.get()),
+            ConstantValue::int(ConstSlot::new(3), c.k_partition_size.get()),
         ];
         v.extend(c.codes.constants());
         v
@@ -1250,9 +1263,9 @@ pub struct SplitKReduceSumConstants {
 impl From<SplitKReduceSumConstants> for Vec<ConstantValue> {
     fn from(c: SplitKReduceSumConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.bucket_m.get()),
-            ConstantValue::uint(ConstSlot(1), c.n.get()),
-            ConstantValue::uint(ConstSlot(2), c.split_k.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.bucket_m.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.n.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.split_k.get()),
         ]
     }
 }
@@ -1267,7 +1280,7 @@ pub struct SiluMulConstants {
 
 impl From<SiluMulConstants> for Vec<ConstantValue> {
     fn from(c: SiluMulConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.n.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.n.get())]
     }
 }
 
@@ -1290,9 +1303,9 @@ pub struct GateSplitConstants {
 impl From<GateSplitConstants> for Vec<ConstantValue> {
     fn from(c: GateSplitConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.n.get()),
-            ConstantValue::uint(ConstSlot(1), c.head_dim),
-            ConstantValue::uint(ConstSlot(2), c.num_heads),
+            ConstantValue::uint(ConstSlot::new(0), c.n.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.head_dim),
+            ConstantValue::uint(ConstSlot::new(2), c.num_heads),
         ]
     }
 }
@@ -1309,8 +1322,8 @@ pub struct GateScaleConstants {
 impl From<GateScaleConstants> for Vec<ConstantValue> {
     fn from(c: GateScaleConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.n.get()),
-            ConstantValue::uint(ConstSlot(1), c.cols),
+            ConstantValue::uint(ConstSlot::new(0), c.n.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.cols),
         ]
     }
 }
@@ -1326,7 +1339,7 @@ pub struct AffineEmbedConstants {
 
 impl From<AffineEmbedConstants> for Vec<ConstantValue> {
     fn from(c: AffineEmbedConstants) -> Self {
-        let mut v = vec![ConstantValue::uint(ConstSlot(0), c.hidden_size.get())];
+        let mut v = vec![ConstantValue::uint(ConstSlot::new(0), c.hidden_size.get())];
         v.extend(c.codes.constants());
         v
     }
@@ -1344,7 +1357,7 @@ pub struct SampleRowsConstants {
 
 impl From<SampleRowsConstants> for Vec<ConstantValue> {
     fn from(c: SampleRowsConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.row_stride.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.row_stride.get())]
     }
 }
 
@@ -1366,10 +1379,10 @@ pub struct FusedGateUpSiluMulDecodeConstants {
 impl From<FusedGateUpSiluMulDecodeConstants> for Vec<ConstantValue> {
     fn from(c: FusedGateUpSiluMulDecodeConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(3), c.bucket_m.get()),
-            ConstantValue::uint(ConstSlot(4), c.intermediate_size.get()),
-            ConstantValue::uint(ConstSlot(5), c.q_size.get()),
-            ConstantValue::boolean(ConstSlot(9), c.is_gelu),
+            ConstantValue::uint(ConstSlot::new(3), c.bucket_m.get()),
+            ConstantValue::uint(ConstSlot::new(4), c.intermediate_size.get()),
+            ConstantValue::uint(ConstSlot::new(5), c.q_size.get()),
+            ConstantValue::boolean(ConstSlot::new(9), c.is_gelu),
         ]
     }
 }
@@ -1387,10 +1400,10 @@ pub struct FusedGateUpSiluMulPrefillConstants {
 impl From<FusedGateUpSiluMulPrefillConstants> for Vec<ConstantValue> {
     fn from(c: FusedGateUpSiluMulPrefillConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(6), c.bucket_m.get()),
-            ConstantValue::uint(ConstSlot(7), c.intermediate_size.get()),
-            ConstantValue::uint(ConstSlot(8), c.q_size.get()),
-            ConstantValue::boolean(ConstSlot(10), c.is_gelu),
+            ConstantValue::uint(ConstSlot::new(6), c.bucket_m.get()),
+            ConstantValue::uint(ConstSlot::new(7), c.intermediate_size.get()),
+            ConstantValue::uint(ConstSlot::new(8), c.q_size.get()),
+            ConstantValue::boolean(ConstSlot::new(10), c.is_gelu),
         ]
     }
 }
@@ -1404,7 +1417,7 @@ pub struct ArgmaxConstants {
 
 impl From<ArgmaxConstants> for Vec<ConstantValue> {
     fn from(c: ArgmaxConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.vocab.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.vocab.get())]
     }
 }
 
@@ -1415,7 +1428,7 @@ pub struct LogprobsConstants {
 
 impl From<LogprobsConstants> for Vec<ConstantValue> {
     fn from(c: LogprobsConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.vocab.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.vocab.get())]
     }
 }
 
@@ -1428,8 +1441,8 @@ pub struct GrammarMaskConstants {
 impl From<GrammarMaskConstants> for Vec<ConstantValue> {
     fn from(c: GrammarMaskConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.vocab.get()),
-            ConstantValue::uint(ConstSlot(1), c.words_per_row.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.vocab.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.words_per_row.get()),
         ]
     }
 }
@@ -1443,8 +1456,10 @@ pub struct SamplerConstants {
 
 impl From<SamplerConstants> for Vec<ConstantValue> {
     fn from(c: SamplerConstants) -> Self {
-        let vocab = ConstantValue::uint(ConstSlot(0), c.vocab.get());
-        let telemetry = c.telemetry.map(|t| ConstantValue::boolean(ConstSlot(1), t));
+        let vocab = ConstantValue::uint(ConstSlot::new(0), c.vocab.get());
+        let telemetry = c
+            .telemetry
+            .map(|t| ConstantValue::boolean(ConstSlot::new(1), t));
         std::iter::once(vocab).chain(telemetry).collect()
     }
 }
@@ -1461,9 +1476,9 @@ pub struct MtpChainConstants {
 impl From<MtpChainConstants> for Vec<ConstantValue> {
     fn from(c: MtpChainConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.hidden.get()),
-            ConstantValue::uint(ConstSlot(1), c.drafts.get()),
-            ConstantValue::uint(ConstSlot(2), c.rope.get()),
+            ConstantValue::uint(ConstSlot::new(0), c.hidden.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.drafts.get()),
+            ConstantValue::uint(ConstSlot::new(2), c.rope.get()),
         ]
     }
 }
@@ -1475,7 +1490,7 @@ pub struct ChainAdvanceConstants {
 
 impl From<ChainAdvanceConstants> for Vec<ConstantValue> {
     fn from(c: ChainAdvanceConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.block_size.get())]
+        vec![ConstantValue::uint(ConstSlot::new(0), c.block_size.get())]
     }
 }
 
@@ -1491,8 +1506,8 @@ pub struct TargetSamplingConstants {
 impl From<TargetSamplingConstants> for Vec<ConstantValue> {
     fn from(c: TargetSamplingConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.vocab.get()),
-            ConstantValue::uint(ConstSlot(1), c.rows),
+            ConstantValue::uint(ConstSlot::new(0), c.vocab.get()),
+            ConstantValue::uint(ConstSlot::new(1), c.rows),
         ]
     }
 }
@@ -1508,8 +1523,8 @@ pub struct DraftAcceptConstants {
 impl From<DraftAcceptConstants> for Vec<ConstantValue> {
     fn from(c: DraftAcceptConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.rows),
-            ConstantValue::uint(ConstSlot(1), c.mask),
+            ConstantValue::uint(ConstSlot::new(0), c.rows),
+            ConstantValue::uint(ConstSlot::new(1), c.mask),
         ]
     }
 }
@@ -1527,10 +1542,10 @@ pub struct CaptureConstants {
 impl From<CaptureConstants> for Vec<ConstantValue> {
     fn from(c: CaptureConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.hidden),
-            ConstantValue::uint(ConstSlot(1), c.slot),
-            ConstantValue::uint(ConstSlot(2), c.slots),
-            ConstantValue::uint(ConstSlot(3), c.elements),
+            ConstantValue::uint(ConstSlot::new(0), c.hidden),
+            ConstantValue::uint(ConstSlot::new(1), c.slot),
+            ConstantValue::uint(ConstSlot::new(2), c.slots),
+            ConstantValue::uint(ConstSlot::new(3), c.elements),
         ]
     }
 }
@@ -1555,17 +1570,17 @@ pub struct DraftConstants {
 impl From<DraftConstants> for Vec<ConstantValue> {
     fn from(c: DraftConstants) -> Self {
         vec![
-            ConstantValue::uint(ConstSlot(0), c.rows),
-            ConstantValue::uint(ConstSlot(1), c.query_heads),
-            ConstantValue::uint(ConstSlot(2), c.kv_heads),
-            ConstantValue::uint(ConstSlot(3), c.head_dim),
-            ConstantValue::uint(ConstSlot(4), c.window),
-            ConstantValue::uint(ConstSlot(5), c.splits),
-            ConstantValue::uint(ConstSlot(6), c.hidden),
-            ConstantValue::uint(ConstSlot(7), c.conv_group),
-            ConstantValue::uint(ConstSlot(8), c.conv_finish),
-            ConstantValue::float(ConstSlot(9), c.rms_eps),
-            ConstantValue::float(ConstSlot(10), c.scale),
+            ConstantValue::uint(ConstSlot::new(0), c.rows),
+            ConstantValue::uint(ConstSlot::new(1), c.query_heads),
+            ConstantValue::uint(ConstSlot::new(2), c.kv_heads),
+            ConstantValue::uint(ConstSlot::new(3), c.head_dim),
+            ConstantValue::uint(ConstSlot::new(4), c.window),
+            ConstantValue::uint(ConstSlot::new(5), c.splits),
+            ConstantValue::uint(ConstSlot::new(6), c.hidden),
+            ConstantValue::uint(ConstSlot::new(7), c.conv_group),
+            ConstantValue::uint(ConstSlot::new(8), c.conv_finish),
+            ConstantValue::float(ConstSlot::new(9), c.rms_eps),
+            ConstantValue::float(ConstSlot::new(10), c.scale),
         ]
     }
 }
@@ -1595,25 +1610,25 @@ impl From<DraftSelectConstants> for Vec<ConstantValue> {
             } => (false, slope, intercepts, cost),
         };
         let mut v = vec![
-            ConstantValue::uint(ConstSlot(0), c.vocab),
-            ConstantValue::uint(ConstSlot(1), c.rows),
-            ConstantValue::uint(ConstSlot(2), c.positions),
-            ConstantValue::uint(ConstSlot(3), c.candidates),
-            ConstantValue::uint(ConstSlot(4), c.rank),
-            ConstantValue::uint(ConstSlot(5), c.shards),
-            ConstantValue::float(ConstSlot(6), slope),
+            ConstantValue::uint(ConstSlot::new(0), c.vocab),
+            ConstantValue::uint(ConstSlot::new(1), c.rows),
+            ConstantValue::uint(ConstSlot::new(2), c.positions),
+            ConstantValue::uint(ConstSlot::new(3), c.candidates),
+            ConstantValue::uint(ConstSlot::new(4), c.rank),
+            ConstantValue::uint(ConstSlot::new(5), c.shards),
+            ConstantValue::float(ConstSlot::new(6), slope),
         ];
         v.extend(
             (7u16..)
                 .zip(intercepts)
-                .map(|(s, x)| ConstantValue::float(ConstSlot(s), x)),
+                .map(|(s, x)| ConstantValue::float(ConstSlot::new(s), x)),
         );
-        v.push(ConstantValue::uint(ConstSlot(14), c.lanes));
-        v.push(ConstantValue::boolean(ConstSlot(15), every_row));
+        v.push(ConstantValue::uint(ConstSlot::new(14), c.lanes));
+        v.push(ConstantValue::boolean(ConstSlot::new(15), every_row));
         v.extend(
             (16u16..)
-                .zip(cost.0.into_iter().flatten())
-                .map(|(s, x)| ConstantValue::float(ConstSlot(s), x)),
+                .zip(cost.get().into_iter().flatten())
+                .map(|(s, x)| ConstantValue::float(ConstSlot::new(s), x)),
         );
         v
     }

@@ -31,8 +31,8 @@ fn run_take_along_axis_mtl4(
         .expect("Metal 4 GPU present (caller pre-guards)")
         .device;
     let constants = MoeTopKConstants {
-        experts: NumExperts(src_axis_size),
-        top_k: TopK(idx_axis_size),
+        experts: NumExperts::new(src_axis_size),
+        top_k: TopK::new(idx_axis_size),
     };
     let pipeline = baked_pipeline(&device, "take_along_axis", symbol, constants.into())
         .expect("take_along_axis pipeline");

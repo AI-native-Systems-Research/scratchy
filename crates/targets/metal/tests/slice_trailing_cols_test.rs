@@ -27,8 +27,8 @@ fn run_slice_trailing_cols_mtl4(
         .expect("Metal 4 GPU present (caller pre-guards)")
         .device;
     let constants = MoeTopKConstants {
-        experts: NumExperts(axis),
-        top_k: TopK(top_k),
+        experts: NumExperts::new(axis),
+        top_k: TopK::new(top_k),
     };
     let pipeline = baked_pipeline(
         &device,

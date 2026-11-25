@@ -26,10 +26,9 @@ use crate::tape::kernel_bindings::{CosSinTable, source};
 use crate::tape::kernel_constants::{QueryRows, norm_threads};
 use crate::tape::step::{
     AffineBits, AffineGroupSize, AffineMatmul, AttnMask, BiasStorage, CuSeqlens, ExpertBundle,
-    ExpertMatmul, ExpertProj, GainOffset, GatedAct, GatherIndices, HiddenSize, IntermediateSize,
-    KDim, KvOperand, KvWrite, LayerId, LogitOp, MetalStep, MetalStepTape, MoeBlock, MoeRegion,
-    MoeRows, MoeScores, MoeStep, NDim, QmvBatchLimit, QmvEnds, RopeFormTag, RotaryTables,
-    RouterInput, RowSource, RowsDivisor, RowsPerToken, SampleRowsStep, SampledMatmul, Scale,
+    ExpertMatmul, ExpertProj, GainOffset, GatedAct, GatherIndices, HiddenSize, KvOperand, KvWrite,
+    LayerId, LogitOp, MetalStep, MetalStepTape, MoeBlock, MoeRegion, MoeRows, MoeScores, MoeStep,
+    QmvEnds, RopeFormTag, RotaryTables, RouterInput, RowSource, SampleRowsStep, SampledMatmul,
     StepRow, UnaryAct, UngatedAct,
 };
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
@@ -357,11 +356,15 @@ fn sample_rows(
         (None, R::Matmul) => (plain, Some(LogitsRows::Bucket)),
         (None, R::Gather | R::AllRows) => (Vec::new(), None),
         (None, R::Scatter) => {
-            let compact = gather_sampled_rows_command(p, output, RowStride(n.get()));
+            let compact = gather_sampled_rows_command(p, output, RowStride::new(n.get()));
             (sliced(compact), Some(LogitsRows::Bucket))
         }
         (Some(_), R::Gather) => (
-            sliced(gather_sampled_rows_command(p, input, RowStride(k.get()))),
+            sliced(gather_sampled_rows_command(
+                p,
+                input,
+                RowStride::new(k.get()),
+            )),
             None,
         ),
         (Some(a), R::Matmul) => {
@@ -392,7 +395,7 @@ fn sample_rows(
             (sliced(qmv), Some(one))
         }
         (Some(_), R::Scatter) => {
-            let back = put_sampled_rows_back_command(p, input, RowStride(k.get()));
+            let back = put_sampled_rows_back_command(p, input, RowStride::new(k.get()));
             (sliced(back), None)
         }
         (Some(_), R::AllRows) => {
@@ -542,8 +545,8 @@ fn affine_qmv_command(
         QmvKernel::Quad { .. } => (
             KernelId::AffineQmvQuad,
             super::kernel_constants::AffineQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
                 codes,
             }
             .into_baked(),
@@ -551,8 +554,8 @@ fn affine_qmv_command(
         QmvKernel::Fast | QmvKernel::FastFold => (
             KernelId::AffineQmvFast,
             super::kernel_constants::AffineQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
                 codes,
             }
             .into_baked(),
@@ -560,8 +563,8 @@ fn affine_qmv_command(
         QmvKernel::Generic => (
             KernelId::AffineQmv,
             super::kernel_constants::AffineQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
                 codes,
             }
             .into_baked(),
@@ -569,8 +572,8 @@ fn affine_qmv_command(
         QmvKernel::Tiny => (
             KernelId::AffineQmvTiny,
             super::kernel_constants::AffineQmvConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
                 codes,
             }
             .into_baked(),
@@ -578,9 +581,9 @@ fn affine_qmv_command(
         QmvKernel::Wide { .. } => (
             KernelId::AffineQmvWide,
             super::kernel_constants::AffineQmvWideConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                m: super::ids::MDimI32(rows as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
+                m: super::ids::MDimI32::new(rows as i32),
                 codes,
             }
             .into_baked(),
@@ -606,7 +609,7 @@ fn affine_qmv_command(
         QmvKernel::Wide { .. } => None,
         _ => Some(crate::tape::lowered::MScaling {
             axis: crate::tape::lowered::MScaleAxis::X,
-            bucket_m: super::ids::BucketM(rows),
+            bucket_m: super::ids::BucketM::new(rows),
             set_axis,
         }),
     };
@@ -633,7 +636,7 @@ fn qmv_end_weights(
 ) -> Result<Vec<Binding>, LoweringError> {
     let mut v = Vec::new();
     if let Some(norm) = g.ends.norm {
-        let layer = super::ids::LayerId(norm.layer.get() + layer_offset);
+        let layer = super::ids::LayerId::new(norm.layer.get() + layer_offset);
         let ix = w.of(WeightKind::RmsNorm, 0)?;
         v.push(source(ix, WeightTensor::Weight, layer, 15));
     }
@@ -642,7 +645,7 @@ fn qmv_end_weights(
             BiasStorage::Affine => WeightTensor::AffineLinearBias,
             BiasStorage::Dense => WeightTensor::Bias,
         };
-        let layer = super::ids::LayerId(g.layer.get() + layer_offset);
+        let layer = super::ids::LayerId::new(g.layer.get() + layer_offset);
         v.push(source(w.of(WeightKind::Linear, 0)?, which, layer, 16));
     }
     Ok(v)
@@ -736,11 +739,11 @@ fn kv_stage_command(
         library: "attention",
         function: pick_specialized_symbol("kv_stage_f16", "kv_stage_bf16", p.act_dtype()),
         constants: super::kernel_constants::KvStageConstants {
-            head_dim: super::ids::HeadDim(global.head_dim().get()),
-            num_kv_heads: super::ids::NumKvHeads(global.kv_heads().get()),
-            block_size: super::ids::BlockSize(global.page().get()),
-            blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-            window: super::ids::AttnWindow(match mask {
+            head_dim: super::ids::HeadDim::new(global.head_dim().get()),
+            num_kv_heads: super::ids::NumKvHeads::new(global.kv_heads().get()),
+            block_size: super::ids::BlockSize::new(global.page().get()),
+            blocks_per_chunk: super::ids::BlocksPerChunk::new(crate::BLOCKS_PER_CHUNK),
+            window: super::ids::AttnWindow::new(match mask {
                 AttnMask::Causal => 0,
                 AttnMask::SlidingWindow { window } => window.get() as i32,
             }),
@@ -753,7 +756,7 @@ fn kv_stage_command(
             m_scaling: None,
         },
         bindings: super::kernel_bindings::KvStageBindingSet {
-            kv_layer: super::ids::LayerId(layer),
+            kv_layer: super::ids::LayerId::new(layer),
             operand,
         }
         .into_baked(),
@@ -783,7 +786,7 @@ fn kv_writer_codec(
     if matches!(write, KvWrite::Pool | KvWrite::None) {
         return None;
     }
-    let li = super::ids::LayerId(layer.get() + layer_offset);
+    let li = super::ids::LayerId::new(layer.get() + layer_offset);
     let bindings = runtime_at(
         16,
         [
@@ -870,7 +873,7 @@ fn roped_k_bytes(dims: [u32; 5], block_cap: u32) -> Result<u32, LoweringError> {
     let bytes = bytes.and_then(|b| u32::try_from(b).ok());
     bytes.ok_or(LoweringError::ScratchTooLarge {
         scratch: super::lowered::RungScratch::RopedK,
-        block_cap: super::ids::MaxBlocksPerSeq(block_cap),
+        block_cap: super::ids::MaxBlocksPerSeq::new(block_cap),
     })
 }
 
@@ -975,11 +978,11 @@ fn route_small_m(
         return Ok(cmds);
     };
     let AffineMatmul {
-        input: Slot(in_slot),
-        output: Slot(out_slot),
+        input: in_slot,
+        output: out_slot,
         layer,
-        n: NDim(n),
-        k: KDim(k),
+        n,
+        k,
         group_size: group,
         bits: AffineBits::B4,
         ends:
@@ -994,6 +997,7 @@ fn route_small_m(
     else {
         return Ok(cmds);
     };
+    let (in_slot, out_slot, n, k) = (in_slot.get(), out_slot.get(), n.get(), k.get());
     let group_size = group.get();
     // The weight this row's matmul binds — its vote is every reader's (`codes_for`).
     let ix = w.of(WeightKind::Linear, 0)?;
@@ -1088,7 +1092,7 @@ fn route_small_m(
         let scaling = Some(crate::interpreter::metal::lowered::MScaling {
             set_axis: None,
             axis: crate::tape::lowered::MScaleAxis::Y,
-            bucket_m: super::ids::BucketM(bucket_m),
+            bucket_m: super::ids::BucketM::new(bucket_m),
         });
         let quant = LoweredCommand {
             kernel: KernelId::AffineW4a8Quant,
@@ -1135,9 +1139,9 @@ fn route_small_m(
             library: "quantized_qmm_nax",
             function: kernel.static_name(dtype, scale_dtype_for(p), group_size),
             constants: super::kernel_constants::AffineQmmTConstants {
-                k: super::ids::KDimI32(k as i32),
-                n: super::ids::NDimI32(n as i32),
-                m: super::ids::MDimI32(bucket_m as i32),
+                k: super::ids::KDimI32::new(k as i32),
+                n: super::ids::NDimI32::new(n as i32),
+                m: super::ids::MDimI32::new(bucket_m as i32),
                 codes,
             }
             .into_baked(),
@@ -1173,9 +1177,9 @@ fn route_small_m(
             tile,
         ),
         constants: super::kernel_constants::AffineQmmTConstants {
-            k: super::ids::KDimI32(k as i32),
-            n: super::ids::NDimI32(n as i32),
-            m: super::ids::MDimI32(bucket_m as i32),
+            k: super::ids::KDimI32::new(k as i32),
+            n: super::ids::NDimI32::new(n as i32),
+            m: super::ids::MDimI32::new(bucket_m as i32),
             codes,
         }
         .into_baked(),
@@ -1185,7 +1189,7 @@ fn route_small_m(
             m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                 set_axis: None,
                 axis: crate::tape::lowered::MScaleAxis::Y,
-                bucket_m: super::ids::BucketM(bucket_m),
+                bucket_m: super::ids::BucketM::new(bucket_m),
             }),
         },
         bindings: baked(affine_qmm_bindings(
@@ -1325,7 +1329,7 @@ fn route_gdn(
             threads_per_threadgroup: (128, 1, 1),
             m_scaling: Some(MScaling {
                 axis: MScaleAxis::Z,
-                bucket_m: BucketM(1),
+                bucket_m: BucketM::new(1),
                 set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::Z)),
             }),
         },
@@ -1451,13 +1455,13 @@ fn decode_cache(
         lanes,
     });
     let cache = DecodeCache {
-        head_dim: super::ids::HeadDim(hd),
-        num_q_heads: super::ids::NumQHeads(q_heads(p)?),
-        num_kv_heads: super::ids::NumKvHeads(class.kv_heads().get()),
-        attn_scale: super::ids::AttnScale(attention(p)?.scale().get()),
-        block_size: super::ids::BlockSize(class.page().get()),
-        blocks_per_chunk: super::ids::BlocksPerChunk(attention_blocks_per_chunk(chunked)),
-        window: super::ids::AttnWindow(window),
+        head_dim: super::ids::HeadDim::new(hd),
+        num_q_heads: super::ids::NumQHeads::new(q_heads(p)?),
+        num_kv_heads: super::ids::NumKvHeads::new(class.kv_heads().get()),
+        attn_scale: super::ids::AttnScale::new(attention(p)?.scale().get()),
+        block_size: super::ids::BlockSize::new(class.page().get()),
+        blocks_per_chunk: super::ids::BlocksPerChunk::new(attention_blocks_per_chunk(chunked)),
+        window: super::ids::AttnWindow::new(window),
         rope_on_read,
     };
     Ok((cache, w.rotary(table)?))
@@ -1513,12 +1517,12 @@ fn int8_decode_commands(
     let hd = class.head_dim().get();
     let (cache, rope_on_read) = decode_cache(p, mask.class(), chunked, w)?;
     let query_rows = QueryRows::for_bucket(bucket_m);
-    let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId(layer));
+    let (sinks, kv_layer) = (w.sinks(), super::ids::LayerId::new(layer));
     let symbol = |f16, bf16| pick_specialized_symbol(f16, bf16, p.act_dtype());
     let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
         set_axis: None,
         axis: crate::tape::lowered::MScaleAxis::X,
-        bucket_m: super::ids::BucketM(bucket_m),
+        bucket_m: super::ids::BucketM::new(bucket_m),
     });
     let q_heads = q_heads(p)?;
     let attention = LoweredCommand {
@@ -1540,8 +1544,8 @@ fn int8_decode_commands(
             m_scaling,
         },
         bindings: AttentionDecodeInt8BindingSet {
-            output: super::ids::ArenaSlotIdx(out),
-            q: super::ids::ArenaSlotIdx(q),
+            output: super::ids::ArenaSlotIdx::new(out),
+            q: super::ids::ArenaSlotIdx::new(q),
             kv_layer,
             rope_on_read,
             query_rows,
@@ -1571,7 +1575,7 @@ fn int8_decode_commands(
             m_scaling,
         },
         bindings: AttentionDecodeCombineBindingSet {
-            output: super::ids::ArenaSlotIdx(out),
+            output: super::ids::ArenaSlotIdx::new(out),
             kv_layer,
             sinks,
         }
@@ -1965,7 +1969,7 @@ fn lower(
                         let binds = |c: &GatedCommand| {
                             (c.command.bindings()).any(|b| {
                                 matches!(b, Binding::ArenaSlot { slot, .. }
-                                    if Some(Slot(slot)) == logits_slot)
+                                    if Some(Slot::new(slot)) == logits_slot)
                             })
                         };
                         if cmds.iter().any(binds) {
@@ -2280,7 +2284,8 @@ fn pair_w4a8_gemms(
 /// a sticky divisor would shrink every downstream op's `eff_m` by S². Text
 /// reshapes carry `rows_div = 1`, so this never fires outside vision towers.
 fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
-    if let MetalStep::Reshape(_, _, _, RowsDivisor(rows_div)) = step {
+    if let MetalStep::Reshape(_, _, _, rows_div) = step {
+        let rows_div = &rows_div.get();
         *m_divisor = (*rows_div).max(1);
     }
 }
@@ -2321,8 +2326,8 @@ fn rope_on_read_params(
             rd / 2
         };
     (
-        Some(super::ids::RotDim(rd)),
-        Some(super::ids::RopePairOff(pair_off)),
+        Some(super::ids::RotDim::new(rd)),
+        Some(super::ids::RopePairOff::new(pair_off)),
         Some(1),
         Some(is_global),
     )
@@ -2346,7 +2351,7 @@ fn sdpa_paged_command(
         m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
             set_axis: None,
             axis: crate::tape::lowered::MScaleAxis::Y,
-            bucket_m: super::ids::BucketM(bucket_m),
+            bucket_m: super::ids::BucketM::new(bucket_m),
         }),
     };
     match p.act_dtype() {
@@ -2405,7 +2410,7 @@ fn verify_lane_attention(
     let packed = scratch_at(1, 0);
     let by_seqs = Some(MScaling {
         axis: MScaleAxis::Z,
-        bucket_m: super::ids::BucketM(m),
+        bucket_m: super::ids::BucketM::new(m),
         set_axis: Some(SetAxis::Seqs(MScaleAxis::Z)),
     });
     let arena = |b: &Binding, index| matches!(b, Binding::ArenaSlot { binding_index, .. } if *binding_index == index);
@@ -2478,7 +2483,7 @@ fn verify_lane_attention(
             threads_per_threadgroup: (32 * crate::kv_int8::combine_groups(hd), 1, 1),
             m_scaling: Some(MScaling {
                 axis: MScaleAxis::X,
-                bucket_m: super::ids::BucketM(m),
+                bucket_m: super::ids::BucketM::new(m),
                 set_axis: None,
             }),
         },
@@ -2502,7 +2507,7 @@ fn steel_paged_dispatch(q_heads: u32, bucket_m: u32, bq: u32, threads: u32) -> D
                 crate::interpreter::metal::lowered::MScaleAxis::Z,
             )),
             axis: crate::tape::lowered::MScaleAxis::X,
-            bucket_m: super::ids::BucketM(bucket_m),
+            bucket_m: super::ids::BucketM::new(bucket_m),
         }),
     }
 }
@@ -2692,8 +2697,8 @@ fn lower_one(
         I::RowProgram(r) => {
             use crate::tape::step::RowInstr as R;
             let arena = |slot: Option<Slot>, binding_index| {
-                slot.map(|Slot(slot)| Binding::ArenaSlot {
-                    slot,
+                slot.map(|slot| Binding::ArenaSlot {
+                    slot: slot.get(),
                     binding_index,
                 })
             };
@@ -2712,7 +2717,7 @@ fn lower_one(
                     _ => continue,
                 };
                 let layer = layer.ok_or(LoweringError::RowProgramWeight)?;
-                let layer = super::ids::LayerId(layer.get() + layer_offset);
+                let layer = super::ids::LayerId::new(layer.get() + layer_offset);
                 let ix = w.of(WeightKind::RmsNorm, site)?;
                 bindings.push(source(ix, WeightTensor::Weight, layer, binding_index));
                 site += 1;
@@ -2728,7 +2733,7 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(bindings),
@@ -2736,123 +2741,129 @@ fn lower_one(
         }
 
         // ── Token embedding ────────────────────────────────────────
-        I::Embed(Slot(out_slot), width) => LoweredCommand {
-            kernel: KernelId::Embed,
-            library: "embed",
-            function: pick_specialized_symbol(
-                "embed_f16_specialized",
-                "embed_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: super::kernel_constants::EmbedConstants {
-                bucket_m: super::ids::BucketM(bucket_m),
-                // Embedding-table row stride = the rows the step writes: the residual-stream
-                // width (NOT Q_SIZE — they differ when head_dim != hidden/num_heads, e.g.
-                // Qwen3.5 head_dim=256), or a drafter's target's through its target's table.
-                q_size: super::ids::QSize(width.get()),
-            }
-            .into_baked(),
-            // 1D dispatch over the `bucket_m` tokens; one thread per
-            // token gathers a row from `embed_tokens.weight`. Scales
-            // proportionally with actual M at dispatch time.
-            dispatch: {
-                let mut d = DispatchShape::dispatch_1d(bucket_m, THREADS_PER_GROUP);
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                });
-                d
-            },
-            bindings: baked(vec![
-                // out: arena[out_slot]
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                // weight: embed_tokens.weight (layer 0; Embed is not layered)
-                source(
-                    w.of(WeightKind::Embedding, 0)?,
-                    WeightTensor::Weight,
-                    super::ids::LayerId(0),
-                    1,
+        I::Embed(out_slot, width) => {
+            let out_slot = &out_slot.get();
+            LoweredCommand {
+                kernel: KernelId::Embed,
+                library: "embed",
+                function: pick_specialized_symbol(
+                    "embed_f16_specialized",
+                    "embed_bf16_specialized",
+                    p.act_dtype(),
                 ),
-                // input_ids
-                Binding::Runtime {
-                    kind: RuntimeBindingKind::InputIds,
-                    binding_index: 2,
+                constants: super::kernel_constants::EmbedConstants {
+                    bucket_m: super::ids::BucketM::new(bucket_m),
+                    // Embedding-table row stride = the rows the step writes: the residual-stream
+                    // width (NOT Q_SIZE — they differ when head_dim != hidden/num_heads, e.g.
+                    // Qwen3.5 head_dim=256), or a drafter's target's through its target's table.
+                    q_size: super::ids::QSize::new(width.get()),
+                }
+                .into_baked(),
+                // 1D dispatch over the `bucket_m` tokens; one thread per
+                // token gathers a row from `embed_tokens.weight`. Scales
+                // proportionally with actual M at dispatch time.
+                dispatch: {
+                    let mut d = DispatchShape::dispatch_1d(bucket_m, THREADS_PER_GROUP);
+                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    });
+                    d
                 },
-            ]),
-        },
+                bindings: baked(vec![
+                    // out: arena[out_slot]
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    // weight: embed_tokens.weight (layer 0; Embed is not layered)
+                    source(
+                        w.of(WeightKind::Embedding, 0)?,
+                        WeightTensor::Weight,
+                        super::ids::LayerId::new(0),
+                        1,
+                    ),
+                    // input_ids
+                    Binding::Runtime {
+                        kind: RuntimeBindingKind::InputIds,
+                        binding_index: 2,
+                    },
+                ]),
+            }
+        }
 
         // ── Standalone RMSNorm ─────────────────────────────────────
         // The step is `RmsNorm(in_slot, out_slot, ...)`. An earlier
         // `(out_slot, in_slot, ...)`
         // pattern here silently swapped the names — the kernel read
         // from a fresh slot and overwrote the upstream tile.
-        I::RmsNorm(
-            Slot(in_slot),
-            Slot(out_slot),
-            LayerId(layer),
-            HiddenSize(hidden_size),
-            RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNorm,
-            library: "rmsnorm",
-            // Symbol names are `rmsnorm_<T_act>_s_<T_scale>_specialized`.
-            // `scale_dtype_for(p)` flips between `_s_f16_` (Llama
-            // family) and `_s_bf16_` (Qwen3 family) based on the
-            // canonical's on-disk scale-storage convention.
-            function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
-                // Total row count = bucket_m * m_multiplier. For
-                // standard residual-stream norms m_multiplier=1
-                // (rows-per-token). For per-head q_norm/k_norm
-                // (Qwen3) m_multiplier=num_q_heads/num_kv_heads —
-                // the input is treated as `[T*heads, head_dim]` and
-                // the kernel needs T*heads RMSNORM_M rows.
-                bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
-                // Per-instruction `hidden_size` — for the standard
-                // residual-stream norm this is the hidden size; for
-                // per-head q_norm/k_norm (Qwen3) it's the head dim.
-                q_size: super::ids::QSize(*hidden_size),
-                rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
-                weight_offset: p.norm_offset().get(),
+        I::RmsNorm(in_slot, out_slot, layer, hidden_size, m_multiplier) => {
+            let m_multiplier = &m_multiplier.get();
+            let (in_slot, out_slot, layer, hidden_size) = (
+                &in_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+                &hidden_size.get(),
+            );
+            LoweredCommand {
+                kernel: KernelId::RmsNorm,
+                library: "rmsnorm",
+                // Symbol names are `rmsnorm_<T_act>_s_<T_scale>_specialized`.
+                // `scale_dtype_for(p)` flips between `_s_f16_` (Llama
+                // family) and `_s_bf16_` (Qwen3 family) based on the
+                // canonical's on-disk scale-storage convention.
+                function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
+                constants: super::kernel_constants::RmsNormConstants {
+                    // Total row count = bucket_m * m_multiplier. For
+                    // standard residual-stream norms m_multiplier=1
+                    // (rows-per-token). For per-head q_norm/k_norm
+                    // (Qwen3) m_multiplier=num_q_heads/num_kv_heads —
+                    // the input is treated as `[T*heads, head_dim]` and
+                    // the kernel needs T*heads RMSNORM_M rows.
+                    bucket_m: super::ids::BucketM::new(bucket_m * *m_multiplier),
+                    // Per-instruction `hidden_size` — for the standard
+                    // residual-stream norm this is the hidden size; for
+                    // per-head q_norm/k_norm (Qwen3) it's the head dim.
+                    q_size: super::ids::QSize::new(*hidden_size),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
+                    weight_offset: p.norm_offset().get(),
+                }
+                .into_baked(),
+                // Dispatch: `bucket_m * m_multiplier` threadgroups at
+                // bake time; runtime scaling rule
+                // (`worker::scale_tg_for_num_tokens`) computes
+                // `scaled = baseline * n / s.bucket_m` where
+                // `n = num_tokens`. Setting `baseline = bucket_m * m_mult`
+                // and `s.bucket_m = bucket_m` makes `scaled = num_tokens *
+                // m_mult` — exactly the per-head row count we need.
+                dispatch: DispatchShape {
+                    threadgroups: (bucket_m * *m_multiplier, 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden_size)), 1, 1),
+                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    }),
+                },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *in_slot,
+                        binding_index: 1,
+                    },
+                    source(
+                        w.of(WeightKind::RmsNorm, 0)?,
+                        WeightTensor::Weight,
+                        super::ids::LayerId::new(*layer + layer_offset),
+                        2,
+                    ),
+                ]),
             }
-            .into_baked(),
-            // Dispatch: `bucket_m * m_multiplier` threadgroups at
-            // bake time; runtime scaling rule
-            // (`worker::scale_tg_for_num_tokens`) computes
-            // `scaled = baseline * n / s.bucket_m` where
-            // `n = num_tokens`. Setting `baseline = bucket_m * m_mult`
-            // and `s.bucket_m = bucket_m` makes `scaled = num_tokens *
-            // m_mult` — exactly the per-head row count we need.
-            dispatch: DispatchShape {
-                threadgroups: (bucket_m * *m_multiplier, 1, 1),
-                threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                }),
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *in_slot,
-                    binding_index: 1,
-                },
-                source(
-                    w.of(WeightKind::RmsNorm, 0)?,
-                    WeightTensor::Weight,
-                    super::ids::LayerId(*layer + layer_offset),
-                    2,
-                ),
-            ]),
-        },
+        }
 
         // ── Scalar-offset RMSNorm (Gemma `rmsnorm(x, weight + 1.0)`) ─
         // Identical to `RmsNorm` except the `(1 + w)` offset rides the
@@ -2860,173 +2871,179 @@ fn lower_one(
         // not the model's norm offset. `hidden_size` /
         // `m_multiplier` are baked by `ScalarOffsetRmsNormImpl::fan_out`
         // (residual = HIDDEN_SIZE/1; per-head q/k = head_dim/num_heads).
-        I::ScalarOffsetRmsNorm(
-            Slot(in_slot),
-            Slot(out_slot),
-            LayerId(layer),
-            GainOffset(offset),
-            HiddenSize(hidden_size),
-            RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNorm,
-            library: "rmsnorm",
-            function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
-                bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
-                q_size: super::ids::QSize(*hidden_size),
-                rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
-                weight_offset: *offset,
+        I::ScalarOffsetRmsNorm(in_slot, out_slot, layer, offset, hidden_size, m_multiplier) => {
+            let m_multiplier = &m_multiplier.get();
+            let (in_slot, out_slot, layer, offset, hidden_size) = (
+                &in_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+                &offset.get(),
+                &hidden_size.get(),
+            );
+            LoweredCommand {
+                kernel: KernelId::RmsNorm,
+                library: "rmsnorm",
+                function: rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
+                constants: super::kernel_constants::RmsNormConstants {
+                    bucket_m: super::ids::BucketM::new(bucket_m * *m_multiplier),
+                    q_size: super::ids::QSize::new(*hidden_size),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
+                    weight_offset: *offset,
+                }
+                .into_baked(),
+                dispatch: DispatchShape {
+                    threadgroups: (bucket_m * *m_multiplier, 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden_size)), 1, 1),
+                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    }),
+                },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *in_slot,
+                        binding_index: 1,
+                    },
+                    source(
+                        w.of(WeightKind::RmsNorm, 0)?,
+                        WeightTensor::Weight,
+                        super::ids::LayerId::new(*layer + layer_offset),
+                        2,
+                    ),
+                ]),
             }
-            .into_baked(),
-            dispatch: DispatchShape {
-                threadgroups: (bucket_m * *m_multiplier, 1, 1),
-                threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                }),
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *in_slot,
-                    binding_index: 1,
-                },
-                source(
-                    w.of(WeightKind::RmsNorm, 0)?,
-                    WeightTensor::Weight,
-                    super::ids::LayerId(*layer + layer_offset),
-                    2,
-                ),
-            ]),
-        },
+        }
 
         // ── Unit-gain RMSNorm (mlx RMSNormNoScale — Gemma4 v_norm) ─
         // Same row math as `RmsNorm` with gain ≡ 1 and NO weight
         // binding. (hidden_size, m_multiplier) are per-instruction —
         // baked per attention class by `RmsNormUnitImpl::fan_out`
         // (Gemma4: sliding 256×8, global 512×1).
-        I::RmsNormUnit(
-            Slot(in_slot),
-            Slot(out_slot),
-            HiddenSize(hidden_size),
-            RowsPerToken(m_multiplier),
-        ) => LoweredCommand {
-            kernel: KernelId::RmsNormUnit,
-            library: "rmsnorm",
-            function: pick_specialized_symbol(
-                "rmsnorm_unit_f16_specialized",
-                "rmsnorm_unit_bf16_specialized",
-                p.act_dtype(),
-            ),
-            // The unit kernel declares fn-consts 0..2 only (no
-            // WEIGHT_OFFSET slot 3); RmsNormConstants sets 0..3 and the
-            // extra constant is tolerated.
-            constants: super::kernel_constants::RmsNormConstants {
-                bucket_m: super::ids::BucketM(bucket_m * *m_multiplier),
-                q_size: super::ids::QSize(*hidden_size),
-                rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
-                weight_offset: 0.0,
+        I::RmsNormUnit(in_slot, out_slot, hidden_size, m_multiplier) => {
+            let m_multiplier = &m_multiplier.get();
+            let (in_slot, out_slot, hidden_size) =
+                (&in_slot.get(), &out_slot.get(), &hidden_size.get());
+            LoweredCommand {
+                kernel: KernelId::RmsNormUnit,
+                library: "rmsnorm",
+                function: pick_specialized_symbol(
+                    "rmsnorm_unit_f16_specialized",
+                    "rmsnorm_unit_bf16_specialized",
+                    p.act_dtype(),
+                ),
+                // The unit kernel declares fn-consts 0..2 only (no
+                // WEIGHT_OFFSET slot 3); RmsNormConstants sets 0..3 and the
+                // extra constant is tolerated.
+                constants: super::kernel_constants::RmsNormConstants {
+                    bucket_m: super::ids::BucketM::new(bucket_m * *m_multiplier),
+                    q_size: super::ids::QSize::new(*hidden_size),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
+                    weight_offset: 0.0,
+                }
+                .into_baked(),
+                dispatch: DispatchShape {
+                    threadgroups: (bucket_m * *m_multiplier, 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden_size)), 1, 1),
+                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    }),
+                },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *in_slot,
+                        binding_index: 1,
+                    },
+                ]),
             }
-            .into_baked(),
-            dispatch: DispatchShape {
-                threadgroups: (bucket_m * *m_multiplier, 1, 1),
-                threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                }),
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *in_slot,
-                    binding_index: 1,
-                },
-            ]),
-        },
+        }
 
         // ── Multiply by a loaded [1]-shaped weight (Gemma4 layer_scalar) ─
         // out = in * w[0] over the [M, HIDDEN_SIZE] hidden state.
         // Exact-thread elementwise dispatch like `Add`; the weight
         // loads through the RmsNorm-kind accessor (a 1-element gain).
-        I::ScalarWeightMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => LoweredCommand {
-            kernel: KernelId::ScalarWeightMul,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "scalar_weight_mul_f16_specialized",
-                "scalar_weight_mul_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: &[],
-            dispatch: {
-                let mut d = DispatchShape::dispatch_1d(
-                    eff_m * (p.hidden().get() as u32),
-                    THREADS_PER_GROUP,
-                );
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                });
-                d
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *in_slot,
-                    binding_index: 1,
-                },
-                source(
-                    w.of(WeightKind::RmsNorm, 0)?,
-                    WeightTensor::Weight,
-                    super::ids::LayerId(*layer + layer_offset),
-                    2,
+        I::ScalarWeightMul(in_slot, out_slot, layer) => {
+            let (in_slot, out_slot, layer) = (&in_slot.get(), &out_slot.get(), &layer.get());
+            LoweredCommand {
+                kernel: KernelId::ScalarWeightMul,
+                library: "elementwise",
+                function: pick_specialized_symbol(
+                    "scalar_weight_mul_f16_specialized",
+                    "scalar_weight_mul_bf16_specialized",
+                    p.act_dtype(),
                 ),
-            ]),
-        },
+                constants: &[],
+                dispatch: {
+                    let mut d = DispatchShape::dispatch_1d(
+                        eff_m * (p.hidden().get() as u32),
+                        THREADS_PER_GROUP,
+                    );
+                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    });
+                    d
+                },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *in_slot,
+                        binding_index: 1,
+                    },
+                    source(
+                        w.of(WeightKind::RmsNorm, 0)?,
+                        WeightTensor::Weight,
+                        super::ids::LayerId::new(*layer + layer_offset),
+                        2,
+                    ),
+                ]),
+            }
+        }
 
         // ── Fused residual-add + RMSNorm ───────────────────────────
-        I::FusedAddRmsNorm(
-            Slot(delta_slot),
-            Slot(residual_slot),
-            LayerId(layer),
-            HiddenSize(hidden_size),
-            _m_multiplier,
-        ) => {
+        I::FusedAddRmsNorm(delta_slot, residual_slot, layer, hidden_size, _m_multiplier) => {
+            let (delta_slot, residual_slot, layer, hidden_size) = (
+                &delta_slot.get(),
+                &residual_slot.get(),
+                &layer.get(),
+                &hidden_size.get(),
+            );
             LoweredCommand {
                 kernel: KernelId::FusedAddRmsNorm,
                 library: "fused_add_rmsnorm",
                 function: fused_add_rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
                 constants: super::kernel_constants::RmsNormConstants {
-                    bucket_m: super::ids::BucketM(bucket_m),
+                    bucket_m: super::ids::BucketM::new(bucket_m),
                     // Per-instruction hidden_size — see I::RmsNorm
                     // arm. FusedAddRmsNorm is always on the residual
                     // stream so it's always the hidden size, but
                     // we plumb it through the field for uniformity.
-                    q_size: super::ids::QSize(*hidden_size),
-                    rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
+                    q_size: super::ids::QSize::new(*hidden_size),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
-                    threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden_size)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -3043,7 +3060,7 @@ fn lower_one(
                     source(
                         w.of(WeightKind::RmsNorm, 0)?,
                         WeightTensor::Weight,
-                        super::ids::LayerId(*layer + layer_offset),
+                        super::ids::LayerId::new(*layer + layer_offset),
                         2,
                     ),
                 ]),
@@ -3056,60 +3073,72 @@ fn lower_one(
         // offset rides the instruction field instead of the global
         // the model's norm offset. Always on the residual stream
         // (HIDDEN_SIZE; m=1) — residual adds are never per-head.
-        I::FusedAddRmsNormWithOffset(
-            Slot(delta_slot),
-            Slot(residual_slot),
-            LayerId(layer),
-            GainOffset(offset),
-        ) => LoweredCommand {
-            kernel: KernelId::FusedAddRmsNorm,
-            library: "fused_add_rmsnorm",
-            function: fused_add_rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
-            constants: super::kernel_constants::RmsNormConstants {
-                bucket_m: super::ids::BucketM(bucket_m),
-                q_size: super::ids::QSize(p.hidden().get() as u32),
-                rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
-                weight_offset: *offset,
+        I::FusedAddRmsNormWithOffset(delta_slot, residual_slot, layer, offset) => {
+            let (delta_slot, residual_slot, layer, offset) = (
+                &delta_slot.get(),
+                &residual_slot.get(),
+                &layer.get(),
+                &offset.get(),
+            );
+            LoweredCommand {
+                kernel: KernelId::FusedAddRmsNorm,
+                library: "fused_add_rmsnorm",
+                function: fused_add_rmsnorm_kernel_static_name(p, scale_dtype_for(p)),
+                constants: super::kernel_constants::RmsNormConstants {
+                    bucket_m: super::ids::BucketM::new(bucket_m),
+                    q_size: super::ids::QSize::new(p.hidden().get() as u32),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
+                    weight_offset: *offset,
+                }
+                .into_baked(),
+                dispatch: DispatchShape {
+                    threadgroups: (bucket_m, 1, 1),
+                    threads_per_threadgroup: (
+                        norm_threads(QSize::new(p.hidden().get() as u32)),
+                        1,
+                        1,
+                    ),
+                    m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    }),
+                },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *residual_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *delta_slot,
+                        binding_index: 1,
+                    },
+                    source(
+                        w.of(WeightKind::RmsNorm, 0)?,
+                        WeightTensor::Weight,
+                        super::ids::LayerId::new(*layer + layer_offset),
+                        2,
+                    ),
+                ]),
             }
-            .into_baked(),
-            dispatch: DispatchShape {
-                threadgroups: (bucket_m, 1, 1),
-                threads_per_threadgroup: (norm_threads(QSize(p.hidden().get() as u32)), 1, 1),
-                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                }),
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *residual_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *delta_slot,
-                    binding_index: 1,
-                },
-                source(
-                    w.of(WeightKind::RmsNorm, 0)?,
-                    WeightTensor::Weight,
-                    super::ids::LayerId(*layer + layer_offset),
-                    2,
-                ),
-            ]),
-        },
+        }
 
         // ── Gemma4 post-FFN tail: rmsnorm → add → scalar_weight_mul ─
-        I::NormAdd(Slot(delta), Slot(residual), Slot(out), norm, HiddenSize(hidden)) => {
+        I::NormAdd(delta, residual, out, norm, hidden) => {
+            let (delta, residual, out, hidden) =
+                (&delta.get(), &residual.get(), &out.get(), &hidden.get());
             let rows = super::kernel_constants::RmsNormConstants {
-                bucket_m: super::ids::BucketM(bucket_m),
-                q_size: super::ids::QSize(*hidden),
-                rms_norm_eps: super::ids::RmsNormEps(norm.eps.0),
-                weight_offset: norm.offset.0,
+                bucket_m: super::ids::BucketM::new(bucket_m),
+                q_size: super::ids::QSize::new(*hidden),
+                rms_norm_eps: super::ids::RmsNormEps::new(norm.eps.get()),
+                weight_offset: norm.offset.get(),
             };
             let mut constants: Vec<ConstantValue> = rows.into();
-            constants.push(ConstantValue::boolean(super::constants::ConstSlot(5), true));
-            let layer = super::ids::LayerId(norm.layer.get() + layer_offset);
+            constants.push(ConstantValue::boolean(
+                super::constants::ConstSlot::new(5),
+                true,
+            ));
+            let layer = super::ids::LayerId::new(norm.layer.get() + layer_offset);
             let arena = |slot: &u32, binding_index| Binding::ArenaSlot {
                 slot: *slot,
                 binding_index,
@@ -3121,11 +3150,11 @@ fn lower_one(
                 constants: constants.into_baked(),
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
-                    threads_per_threadgroup: (norm_threads(QSize(*hidden)), 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -3141,13 +3170,14 @@ fn lower_one(
                 ]),
             }
         }
-        I::NormAddScalarMul(
-            Slot(delta_slot),
-            Slot(residual_slot),
-            Slot(out_slot),
-            LayerId(layer),
-            HiddenSize(hidden_size),
-        ) => {
+        I::NormAddScalarMul(delta_slot, residual_slot, out_slot, layer, hidden_size) => {
+            let (delta_slot, residual_slot, out_slot, layer, hidden_size) = (
+                &delta_slot.get(),
+                &residual_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+                &hidden_size.get(),
+            );
             LoweredCommand {
                 kernel: KernelId::NormAddScalarMul,
                 library: "fused_add_rmsnorm",
@@ -3155,19 +3185,19 @@ fn lower_one(
                 // Same fn-const quartet as FusedAddRmsNorm (M, hidden,
                 // eps, weight_offset) — the kernel reuses FUSED_ARN_*.
                 constants: super::kernel_constants::RmsNormConstants {
-                    bucket_m: super::ids::BucketM(bucket_m),
-                    q_size: super::ids::QSize(*hidden_size),
-                    rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
+                    bucket_m: super::ids::BucketM::new(bucket_m),
+                    q_size: super::ids::QSize::new(*hidden_size),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
                     threadgroups: (bucket_m, 1, 1),
-                    threads_per_threadgroup: (norm_threads(QSize(*hidden_size)), 1, 1),
+                    threads_per_threadgroup: (norm_threads(QSize::new(*hidden_size)), 1, 1),
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -3190,14 +3220,14 @@ fn lower_one(
                     source(
                         w.of(WeightKind::RmsNorm, 0)?,
                         WeightTensor::Weight,
-                        super::ids::LayerId(*layer + layer_offset),
+                        super::ids::LayerId::new(*layer + layer_offset),
                         3,
                     ),
                     // 4: layer_scalar [1] (RmsNorm sub-slot 1)
                     source(
                         w.of(WeightKind::RmsNorm, 1)?,
                         WeightTensor::Weight,
-                        super::ids::LayerId(*layer + layer_offset),
+                        super::ids::LayerId::new(*layer + layer_offset),
                         4,
                     ),
                 ]),
@@ -3205,11 +3235,15 @@ fn lower_one(
         }
 
         // ── Generic dense GEMM ─────────────────────────────────────
-        I::Gemm(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n), KDim(k))
-        | I::SampleRows(
-            SampledMatmul::Dense(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n), KDim(k)),
-            _,
-        ) => {
+        I::Gemm(in_slot, out_slot, layer, n, k)
+        | I::SampleRows(SampledMatmul::Dense(in_slot, out_slot, layer, n, k), _) => {
+            let (in_slot, out_slot, layer, n, k) = (
+                &in_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+                &n.get(),
+                &k.get(),
+            );
             // The worker dispatches the kernel `pipeline_for_gemm` picks for `dims`, its grid
             // too. `eff_m` shrinks by the merge factor for the merger's post-reshape GEMMs
             // (`[num_tokens / vision_merge_factor, vision_merge_hidden]`); == bucket_m everywhere
@@ -3223,7 +3257,7 @@ fn lower_one(
                 weight: GemmWeight {
                     ix: w.of(WeightKind::Linear, 0)?,
                     which: WeightTensor::Weight,
-                    layer: super::ids::LayerId(*layer + layer_offset),
+                    layer: super::ids::LayerId::new(*layer + layer_offset),
                 },
                 out: Activation::Arena { slot: *out_slot },
                 input: Activation::Arena { slot: *in_slot },
@@ -3256,16 +3290,24 @@ fn lower_one(
         // Every sample-rows step lowers its matmul over every row; `sample_rows` realizes it.
         I::AffineQmm(g) | I::SampleRows(SampledMatmul::Affine(g), _) => {
             let AffineMatmul {
-                input: Slot(in_slot),
-                output: Slot(out_slot),
-                layer: LayerId(layer),
-                n: NDim(n),
-                k: KDim(k),
+                input: in_slot,
+                output: out_slot,
+                layer,
+                n,
+                k,
                 group_size: group,
                 bits: width_bits,
-                vector_limit: QmvBatchLimit(vector_limit),
+                vector_limit,
                 ends: _,
             } = g;
+            let (in_slot, out_slot, layer, n, k, vector_limit) = (
+                &in_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+                &n.get(),
+                &k.get(),
+                &vector_limit.get(),
+            );
             let dtype = dequant_dtype_for(p);
             let scale_dtype = scale_dtype_for(p);
             let n_v = *n;
@@ -3283,7 +3325,7 @@ fn lower_one(
             // ~10 ms a cycle).
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             if is_nax && narrow_matvec(n_v, k_v, bits_v, bucket_m) {
-                let layer = super::ids::LayerId(*layer + layer_offset);
+                let layer = super::ids::LayerId::new(*layer + layer_offset);
                 let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
                 affine_qmv_command(
                     p,
@@ -3303,7 +3345,7 @@ fn lower_one(
                 // 3% TPOT faster than the old cost-CSV pick on
                 // single-stream M1 Max (the sweep's per-CB overhead
                 // biased it toward generic).
-                let layer = super::ids::LayerId(*layer + layer_offset);
+                let layer = super::ids::LayerId::new(*layer + layer_offset);
                 let codes = codes_for(
                     p,
                     profile,
@@ -3423,9 +3465,9 @@ fn lower_one(
                         (*splitk_scratch_bytes).max(w4a8_scratch_bytes(bucket_m, k_v));
                     let constants = || {
                         super::kernel_constants::AffineQmmTConstants {
-                            k: super::ids::KDimI32(k_v as i32),
-                            n: super::ids::NDimI32(n_v as i32),
-                            m: super::ids::MDimI32(bucket_m as i32),
+                            k: super::ids::KDimI32::new(k_v as i32),
+                            n: super::ids::NDimI32::new(n_v as i32),
+                            m: super::ids::MDimI32::new(bucket_m as i32),
                             codes,
                         }
                         .into_baked()
@@ -3434,7 +3476,7 @@ fn lower_one(
                         Some(crate::interpreter::metal::lowered::MScaling {
                             set_axis: None,
                             axis: crate::tape::lowered::MScaleAxis::Y,
-                            bucket_m: super::ids::BucketM(bucket_m),
+                            bucket_m: super::ids::BucketM::new(bucket_m),
                         })
                     };
                     let quant = LoweredCommand {
@@ -3467,7 +3509,7 @@ fn lower_one(
                     let mut bindings = affine_qmm_bindings(
                         *in_slot,
                         *out_slot,
-                        super::ids::LayerId(*layer + layer_offset),
+                        super::ids::LayerId::new(*layer + layer_offset),
                         w.of(WeightKind::Linear, 0)?,
                     );
                     for b in bindings.iter_mut() {
@@ -3512,9 +3554,9 @@ fn lower_one(
                                 aligned_n,
                             ),
                             constants: super::kernel_constants::AffineQmmTConstants {
-                                k: super::ids::KDimI32(k_v as i32),
-                                n: super::ids::NDimI32(n_v as i32),
-                                m: super::ids::MDimI32(bucket_m as i32),
+                                k: super::ids::KDimI32::new(k_v as i32),
+                                n: super::ids::NDimI32::new(n_v as i32),
+                                m: super::ids::MDimI32::new(bucket_m as i32),
                                 codes: codes_for(
                                     p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
                                 ),
@@ -3527,13 +3569,13 @@ fn lower_one(
                                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
-                                    bucket_m: super::ids::BucketM(bucket_m),
+                                    bucket_m: super::ids::BucketM::new(bucket_m),
                                 }),
                             },
                             bindings: baked(affine_qmm_bindings(
                                 *in_slot,
                                 *out_slot,
-                                super::ids::LayerId(*layer + layer_offset),
+                                super::ids::LayerId::new(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
                         }
@@ -3553,9 +3595,9 @@ fn lower_one(
                                 aligned_n,
                             ),
                             constants: super::kernel_constants::AffineQmmTConstants {
-                                k: super::ids::KDimI32(k_v as i32),
-                                n: super::ids::NDimI32(n_v as i32),
-                                m: super::ids::MDimI32(bucket_m as i32),
+                                k: super::ids::KDimI32::new(k_v as i32),
+                                n: super::ids::NDimI32::new(n_v as i32),
+                                m: super::ids::MDimI32::new(bucket_m as i32),
                                 codes: codes_for(
                                     p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
                                 ),
@@ -3568,13 +3610,13 @@ fn lower_one(
                                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
-                                    bucket_m: super::ids::BucketM(bucket_m),
+                                    bucket_m: super::ids::BucketM::new(bucket_m),
                                 }),
                             },
                             bindings: baked(affine_qmm_bindings(
                                 *in_slot,
                                 *out_slot,
-                                super::ids::LayerId(*layer + layer_offset),
+                                super::ids::LayerId::new(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
                         }
@@ -3619,10 +3661,10 @@ fn lower_one(
                             // leaves the partition stride undefined and
                             // every layer's prefill output is garbage.
                             constants: super::kernel_constants::AffineQmmTSplitKConstants {
-                                k: super::ids::KDimI32(k_v as i32),
-                                n: super::ids::NDimI32(n_v as i32),
-                                m: super::ids::MDimI32(bucket_m as i32),
-                                k_partition_size: super::ids::KPartitionSizeI32(
+                                k: super::ids::KDimI32::new(k_v as i32),
+                                n: super::ids::NDimI32::new(n_v as i32),
+                                m: super::ids::MDimI32::new(bucket_m as i32),
+                                k_partition_size: super::ids::KPartitionSizeI32::new(
                                     k_partition_size as i32,
                                 ),
                                 codes: codes_for(
@@ -3637,12 +3679,12 @@ fn lower_one(
                                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
-                                    bucket_m: super::ids::BucketM(bucket_m),
+                                    bucket_m: super::ids::BucketM::new(bucket_m),
                                 }),
                             },
                             bindings: baked(affine_qmm_splitk_bindings(
                                 *in_slot,
-                                super::ids::LayerId(*layer + layer_offset),
+                                super::ids::LayerId::new(*layer + layer_offset),
                                 w.of(WeightKind::Linear, 0)?,
                             )),
                         };
@@ -3657,9 +3699,9 @@ fn lower_one(
                             library: "quantized_splitk_reduce",
                             function: splitk_reduce_kernel_static_name(dtype),
                             constants: super::kernel_constants::SplitKReduceSumConstants {
-                                bucket_m: super::ids::BucketM(bucket_m),
-                                n: super::ids::NDim(n_v),
-                                split_k: super::ids::SplitK(split_k),
+                                bucket_m: super::ids::BucketM::new(bucket_m),
+                                n: super::ids::NDim::new(n_v),
+                                split_k: super::ids::SplitK::new(split_k),
                             }
                             .into_baked(),
                             dispatch: {
@@ -3670,7 +3712,7 @@ fn lower_one(
                                 d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::X,
-                                    bucket_m: super::ids::BucketM(bucket_m),
+                                    bucket_m: super::ids::BucketM::new(bucket_m),
                                 });
                                 d
                             },
@@ -3703,7 +3745,13 @@ fn lower_one(
         // of different widths (Qwen3.5-MoE's 512-wide shared expert
         // vs a dense MLP), and a zero/mismatched global bound made
         // this dispatch a silent no-op.
-        I::SiluMul(Slot(gate_slot), Slot(up_slot), Slot(out_slot), IntermediateSize(width)) => {
+        I::SiluMul(gate_slot, up_slot, out_slot, width) => {
+            let (gate_slot, up_slot, out_slot, width) = (
+                &gate_slot.get(),
+                &up_slot.get(),
+                &out_slot.get(),
+                &width.get(),
+            );
             let dtype = dequant_dtype_for(p);
             assert!(
                 *width > 0,
@@ -3716,7 +3764,7 @@ fn lower_one(
                 library: "silu_mul",
                 function: silu_mul_static_name(dtype),
                 constants: super::kernel_constants::SiluMulConstants {
-                    n: super::ids::HiddenSize(n),
+                    n: super::ids::HiddenSize::new(n),
                 }
                 .into_baked(),
                 // 1D dispatch over M * intermediate_size output elements,
@@ -3730,7 +3778,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -3757,7 +3805,9 @@ fn lower_one(
         // GeGLU MLP emits `(AffineQmm gate, AffineQmm up, GeluMul)`
         // when gate/up are MLX-affine quantized (Gemma2/3/4). Same
         // shapes, same dispatch, gelu_tanh activation.
-        I::GeluMul(Slot(gate_slot), Slot(up_slot), Slot(out_slot)) => {
+        I::GeluMul(gate_slot, up_slot, out_slot) => {
+            let (gate_slot, up_slot, out_slot) =
+                (&gate_slot.get(), &up_slot.get(), &out_slot.get());
             let dtype = dequant_dtype_for(p);
             let n = bucket_m * (intermediate(p)?.get() as u32);
             LoweredCommand {
@@ -3765,7 +3815,7 @@ fn lower_one(
                 library: "silu_mul",
                 function: gelu_mul_static_name(dtype),
                 constants: super::kernel_constants::SiluMulConstants {
-                    n: super::ids::HiddenSize(n),
+                    n: super::ids::HiddenSize::new(n),
                 }
                 .into_baked(),
                 dispatch: {
@@ -3773,7 +3823,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -3795,7 +3845,9 @@ fn lower_one(
         }
 
         // ── Qwen3.5 attention output gate: out = attn * sigmoid(gate) ──
-        I::GateApply(Slot(attn_slot), Slot(gate_slot), Slot(out_slot)) => {
+        I::GateApply(attn_slot, gate_slot, out_slot) => {
+            let (attn_slot, gate_slot, out_slot) =
+                (&attn_slot.get(), &gate_slot.get(), &out_slot.get());
             let dtype = dequant_dtype_for(p);
             // out is [M, num_heads * head_dim]; one thread per element,
             // m_scaling rescales the X axis to the runtime token count.
@@ -3805,7 +3857,7 @@ fn lower_one(
                 library: "gate_apply",
                 function: gate_apply_static_name(dtype),
                 constants: super::kernel_constants::SiluMulConstants {
-                    n: super::ids::HiddenSize(n),
+                    n: super::ids::HiddenSize::new(n),
                 }
                 .into_baked(),
                 dispatch: {
@@ -3813,7 +3865,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -3837,7 +3889,8 @@ fn lower_one(
         // ── Splash's DFlash2 drafter: each kernel dispatched as its host op dispatches it
         //    (~/git/splash runtime/ops/DraftAttention.cpp, runtime/ops/DraftSelector.cpp,
         //    runtime/model/QwenTarget.cpp `addCapture`) ──
-        I::CaptureHidden(Slot(input), capture) => {
+        I::CaptureHidden(input, capture) => {
+            let input = &input.get();
             let dtype = dequant_dtype_for(p);
             let hidden = p.hidden().get() as u32;
             let n = eff_m * hidden;
@@ -3868,10 +3921,10 @@ fn lower_one(
         I::DraftConv(c) => {
             let dtype = dequant_dtype_for(p);
             let g = draft_geometry(p)?;
-            let layer = LayerId(c.layer.0 + layer_offset);
+            let layer = LayerId::new(c.layer.get() + layer_offset);
             let groups = (g.rows * p.hidden().get() as u32).div_ceil(THREADS_PER_GROUP);
             let arena = |slot: Slot, binding_index| Binding::ArenaSlot {
-                slot: slot.0,
+                slot: slot.get(),
                 binding_index,
             };
             LoweredCommand {
@@ -3890,12 +3943,14 @@ fn lower_one(
                 ]),
             }
         }
-        I::DraftAttention(Slot(qkv), Slot(out), LayerId(layer)) => {
+        I::DraftAttention(qkv, out, layer) => {
+            let (qkv, out, layer) = (&qkv.get(), &out.get(), &layer.get());
             let dtype = dequant_dtype_for(p);
             let g = draft_geometry(p)?;
-            let layer = LayerId(*layer + layer_offset);
+            let layer = LayerId::new(*layer + layer_offset);
             let act = draft_act_bytes(p);
-            let s = crate::dflash2::AttentionScratch::at(g, super::ids::BucketM(bucket_m), act);
+            let s =
+                crate::dflash2::AttentionScratch::at(g, super::ids::BucketM::new(bucket_m), act);
             *moe_scratch_bytes = (*moe_scratch_bytes).max(s.total as u32);
             let scratch = |at: u64, binding_index| Binding::MoeScratch {
                 binding_index,
@@ -4002,10 +4057,11 @@ fn lower_one(
                 },
             ]);
         }
-        I::DraftContextKv(Slot(kv), LayerId(layer)) => {
+        I::DraftContextKv(kv, layer) => {
+            let (kv, layer) = (&kv.get(), &layer.get());
             let dtype = dequant_dtype_for(p);
             let g = draft_geometry(p)?;
-            let layer = LayerId(*layer + layer_offset);
+            let layer = LayerId::new(*layer + layer_offset);
             let constants = draft_constants(p, true)?;
             let runtime = |kind, binding_index| Binding::Runtime {
                 kind,
@@ -4072,7 +4128,8 @@ fn lower_one(
                 },
             ]);
         }
-        I::DraftWindowStore(Slot(context)) | I::DraftWindowLoad(Slot(context)) => {
+        I::DraftWindowStore(context) | I::DraftWindowLoad(context) => {
+            let context = &context.get();
             let dtype = dequant_dtype_for(p);
             let constants = draft_constants(p, true)?;
             let runtime = |kind, binding_index| Binding::Runtime {
@@ -4133,12 +4190,13 @@ fn lower_one(
                 )],
             });
         }
-        I::DraftSelect(Slot(logits), Slot(selector)) => {
+        I::DraftSelect(logits, selector) => {
+            let (logits, selector) = (&logits.get(), &selector.get());
             let dtype = dequant_dtype_for(p);
             let g = draft_geometry(p)?;
-            let s = crate::dflash2::SelectScratch::at(g, super::ids::BucketM(bucket_m));
+            let s = crate::dflash2::SelectScratch::at(g, super::ids::BucketM::new(bucket_m));
             *moe_scratch_bytes = (*moe_scratch_bytes).max(s.total as u32);
-            let lanes = g.lanes(super::ids::BucketM(bucket_m)).max(1) as u32;
+            let lanes = g.lanes(super::ids::BucketM::new(bucket_m)).max(1) as u32;
             let constants = draft_select_constants(p, lanes)?;
             let scratch = |at: u64, binding_index| Binding::MoeScratch {
                 binding_index,
@@ -4152,7 +4210,7 @@ fn lower_one(
                 runtime(RuntimeBindingKind::DraftOutputs(region), binding_index)
             };
             use crate::dflash2::{DraftOutput as O, PROPOSALS, SAMPLING_SHARDS};
-            let unindexed = LayerId(0);
+            let unindexed = LayerId::new(0);
             let rows = lanes * PROPOSALS;
             let one = |groups: u32, threads: u32| DispatchShape {
                 threadgroups: (groups, 1, 1),
@@ -4160,7 +4218,7 @@ fn lower_one(
                 m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
+                    bucket_m: super::ids::BucketM::new(bucket_m),
                 }),
             };
             return dispatched(vec![
@@ -4256,7 +4314,13 @@ fn lower_one(
         }
 
         // ── Qwen3.5-MoE shared-expert combine: out = routed + shared_y * sigmoid(g) ──
-        I::GateScale(Slot(routed_slot), Slot(shared_slot), Slot(gate_slot), Slot(out_slot)) => {
+        I::GateScale(routed_slot, shared_slot, gate_slot, out_slot) => {
+            let (routed_slot, shared_slot, gate_slot, out_slot) = (
+                &routed_slot.get(),
+                &shared_slot.get(),
+                &gate_slot.get(),
+                &out_slot.get(),
+            );
             let dtype = dequant_dtype_for(p);
             // routed/shared_y/out are [M, hidden] residual-stream tiles
             // (the op sits post-MoE); g is [M, 1], row-broadcast via
@@ -4270,7 +4334,7 @@ fn lower_one(
                 library: "gate_scale",
                 function: gate_scale_static_name(dtype),
                 constants: super::kernel_constants::GateScaleConstants {
-                    n: super::ids::HiddenSize(n),
+                    n: super::ids::HiddenSize::new(n),
                     cols,
                 }
                 .into_baked(),
@@ -4279,7 +4343,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -4305,7 +4369,8 @@ fn lower_one(
         }
 
         // ── Qwen3.5 attention output-gate split (per-head deinterleave) ──
-        I::GateSplit(Slot(qg_slot), Slot(q_slot), Slot(gate_slot)) => {
+        I::GateSplit(qg_slot, q_slot, gate_slot) => {
+            let (qg_slot, q_slot, gate_slot) = (&qg_slot.get(), &q_slot.get(), &gate_slot.get());
             let dtype = dequant_dtype_for(p);
             // Each output is [M, num_heads * head_dim]; one thread per
             // output element writes both the query and gate halves.
@@ -4315,7 +4380,7 @@ fn lower_one(
                 library: "gate_split",
                 function: gate_split_static_name(dtype),
                 constants: super::kernel_constants::GateSplitConstants {
-                    n: super::ids::HiddenSize(n),
+                    n: super::ids::HiddenSize::new(n),
                     head_dim: base(p)?.head_dim().get(),
                     num_heads: q_heads(p)?,
                 }
@@ -4325,7 +4390,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -4373,7 +4438,8 @@ fn lower_one(
         //   buffer(0) packed weight   buffer(1) scales   buffer(2) biases
         //   buffer(3) input_ids       buffer(4) out (arena[out_slot])
         // hidden_size rides as `[[function_constant(0)]]`.
-        I::AffineEmbed(Slot(out_slot), group_size, bits, width) => {
+        I::AffineEmbed(out_slot, group_size, bits, width) => {
+            let out_slot = &out_slot.get();
             let dtype = dequant_dtype_for(p);
             let scale_dtype = scale_dtype_for(p);
             let (group, width_bits) = (*group_size, *bits);
@@ -4403,7 +4469,7 @@ fn lower_one(
                 library: "quantized_dequantize",
                 function: affine_embed_kernel_static_name(dtype, scale_dtype, group, width_bits),
                 constants: super::kernel_constants::AffineEmbedConstants {
-                    hidden_size: super::ids::HiddenSize(hidden_size),
+                    hidden_size: super::ids::HiddenSize::new(hidden_size),
                     // A row gather reads each row's codes whole: as the device stores them,
                     // never planes (its table is its own tensor; a tied lm_head is not 4-bit
                     // W4A8 here).
@@ -4416,26 +4482,26 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
                     source(
                         w.of(WeightKind::AffineQuantEmbedding, 0)?,
                         WeightTensor::Weight,
-                        super::ids::LayerId(0),
+                        super::ids::LayerId::new(0),
                         0,
                     ),
                     source(
                         w.of(WeightKind::AffineQuantEmbedding, 0)?,
                         WeightTensor::AffineScales,
-                        super::ids::LayerId(0),
+                        super::ids::LayerId::new(0),
                         1,
                     ),
                     source(
                         w.of(WeightKind::AffineQuantEmbedding, 0)?,
                         WeightTensor::AffineBiases,
-                        super::ids::LayerId(0),
+                        super::ids::LayerId::new(0),
                         2,
                     ),
                     Binding::Runtime {
@@ -4473,7 +4539,8 @@ fn lower_one(
         // weight `[2*N, K]` internally — gate rows [0, N), up rows
         // [N, 2N). The decode-vs-steel symbol pick happens inline
         // below against `bucket_m`.
-        I::FusedGateUpSiluMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => {
+        I::FusedGateUpSiluMul(in_slot, out_slot, layer) => {
+            let (in_slot, out_slot, layer) = (&in_slot.get(), &out_slot.get(), &layer.get());
             fused_gate_up_mul_cmd(
                 p,
                 *in_slot,
@@ -4502,8 +4569,8 @@ fn lower_one(
             );
             let constants = super::kernel_constants::AffineGatedQmvConstants {
                 qmv: super::kernel_constants::AffineQmvConstants {
-                    k: super::ids::KDimI32(k as i32),
-                    n: super::ids::NDimI32(n as i32),
+                    k: super::ids::KDimI32::new(k as i32),
+                    n: super::ids::NDimI32::new(n as i32),
                     codes,
                 },
                 act: ExpertBody::Gated(*act),
@@ -4517,7 +4584,7 @@ fn lower_one(
                 scale_infix(scale_dtype_for(p)),
             );
             let symbol = format!("affine_qmv_gated{suffix}_{d}_s_{s}_gs_{gs}_b_{bits}");
-            let layer = super::ids::LayerId(g.layer.get() + layer_offset);
+            let layer = super::ids::LayerId::new(g.layer.get() + layer_offset);
             let mut bindings = affine_qmm_bindings(
                 g.input.get(),
                 g.output.get(),
@@ -4560,7 +4627,8 @@ fn lower_one(
         // activation-mul kernel as SiLU; the `IS_GELU` fn-const flips
         // the epilogue to gelu_approx (tanh). The quant GeGLU path
         // decomposes to AffineQmm + GeluMul instead.
-        I::FusedGateUpGeluMul(Slot(in_slot), Slot(out_slot), LayerId(layer)) => {
+        I::FusedGateUpGeluMul(in_slot, out_slot, layer) => {
+            let (in_slot, out_slot, layer) = (&in_slot.get(), &out_slot.get(), &layer.get());
             fused_gate_up_mul_cmd(
                 p,
                 *in_slot,
@@ -4578,16 +4646,22 @@ fn lower_one(
             _q_slot,
             _k_slot,
             _v_slot,
-            Slot(q_out_slot),
-            Slot(k_out_slot),
-            Slot(v_out_slot),
-            LayerId(layer),
+            q_out_slot,
+            k_out_slot,
+            v_out_slot,
+            layer,
             _pairing,
             class,
             _kv_offsets,
             write,
         ) => {
-            let codec = kv_writer_codec(*write, LayerId(*layer), layer_offset);
+            let (q_out_slot, k_out_slot, v_out_slot, layer) = (
+                &q_out_slot.get(),
+                &k_out_slot.get(),
+                &v_out_slot.get(),
+                &layer.get(),
+            );
+            let codec = kv_writer_codec(*write, LayerId::new(*layer), layer_offset);
             // 2D dispatch: (M, num_heads) — one threadgroup per
             // (token, head) pair rotates the head's `head_dim` slice
             // and writes K/V to the layer's paged cache page.
@@ -4630,13 +4704,13 @@ fn lower_one(
                     p.act_dtype(),
                 ),
                 constants: super::kernel_constants::RopeAppendConstants {
-                    head_dim: super::ids::HeadDim(hd),
-                    num_q_heads: super::ids::NumQHeads(q_heads(p)?),
-                    num_kv_heads: super::ids::NumKvHeads(n_kv),
-                    rot_dim: super::ids::RotDim(rd),
-                    block_size: super::ids::BlockSize(bs),
-                    blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                    pair_off: super::ids::RopePairOff(pair_off),
+                    head_dim: super::ids::HeadDim::new(hd),
+                    num_q_heads: super::ids::NumQHeads::new(q_heads(p)?),
+                    num_kv_heads: super::ids::NumKvHeads::new(n_kv),
+                    rot_dim: super::ids::RotDim::new(rd),
+                    block_size: super::ids::BlockSize::new(bs),
+                    blocks_per_chunk: super::ids::BlocksPerChunk::new(crate::BLOCKS_PER_CHUNK),
+                    pair_off: super::ids::RopePairOff::new(pair_off),
                     // Spans: store relocatable K unrotated (skip K-rotation
                     // for flagged blocks). None → byte-identical when off.
                     rope_on_read: if rope_on_read(p)? { Some(1) } else { None },
@@ -4650,16 +4724,16 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(
                     Vec::from(super::kernel_bindings::RopeAppendBindingSet {
-                        q_out: super::ids::ArenaSlotIdx(*q_out_slot),
-                        k_out: super::ids::ArenaSlotIdx(*k_out_slot),
-                        v_out: super::ids::ArenaSlotIdx(*v_out_slot),
+                        q_out: super::ids::ArenaSlotIdx::new(*q_out_slot),
+                        k_out: super::ids::ArenaSlotIdx::new(*k_out_slot),
+                        v_out: super::ids::ArenaSlotIdx::new(*v_out_slot),
                         cos_sin: w.cos_sin(p)?,
-                        layer: super::ids::LayerId(*layer + layer_offset),
+                        layer: super::ids::LayerId::new(*layer + layer_offset),
                     })
                     .into_iter()
                     .filter(bound)
@@ -4674,8 +4748,9 @@ fn lower_one(
         // One threadgroup per (token, kv head), one thread per head
         // element: K and V copied as projected into the layer's paged
         // cache page. Same geometry-class selection as `RopeAppend`.
-        I::KvAppend(Slot(k_slot), Slot(v_slot), LayerId(layer), class, _offsets, write) => {
-            let codec = kv_writer_codec(*write, LayerId(*layer), layer_offset);
+        I::KvAppend(k_slot, v_slot, layer, class, _offsets, write) => {
+            let (k_slot, v_slot, layer) = (&k_slot.get(), &v_slot.get(), &layer.get());
+            let codec = kv_writer_codec(*write, LayerId::new(*layer), layer_offset);
             let geometry = self::class(p, class.class())?;
             let (hd, n_kv, bs) = (
                 geometry.head_dim().get(),
@@ -4687,10 +4762,10 @@ fn lower_one(
                 library: "kv_append",
                 function: pick_specialized_symbol("kv_append_f16", "kv_append_bf16", p.act_dtype()),
                 constants: super::kernel_constants::KvAppendConstants {
-                    head_dim: super::ids::HeadDim(hd),
-                    num_kv_heads: super::ids::NumKvHeads(n_kv),
-                    block_size: super::ids::BlockSize(bs),
-                    blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
+                    head_dim: super::ids::HeadDim::new(hd),
+                    num_kv_heads: super::ids::NumKvHeads::new(n_kv),
+                    block_size: super::ids::BlockSize::new(bs),
+                    blocks_per_chunk: super::ids::BlocksPerChunk::new(crate::BLOCKS_PER_CHUNK),
                     int8: codec.as_ref().map(|(c, _)| *c),
                 }
                 .into_baked(),
@@ -4700,14 +4775,14 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(
                     Vec::from(super::kernel_bindings::KvAppendBindingSet {
-                        k: super::ids::ArenaSlotIdx(*k_slot),
-                        v: super::ids::ArenaSlotIdx(*v_slot),
-                        layer: super::ids::LayerId(*layer + layer_offset),
+                        k: super::ids::ArenaSlotIdx::new(*k_slot),
+                        v: super::ids::ArenaSlotIdx::new(*v_slot),
+                        layer: super::ids::LayerId::new(*layer + layer_offset),
                     })
                     .into_iter()
                     .chain(codec.into_iter().flat_map(|(_, b)| b))
@@ -4720,17 +4795,23 @@ fn lower_one(
         // norm folded into the rope dispatch ────────────────────────
         I::RopeAppendNormed(
             _q_slot,
-            Slot(k_slot),
-            Slot(v_slot),
-            Slot(q_out_slot),
+            k_slot,
+            v_slot,
+            q_out_slot,
             _k_out_slot,
             _v_out_slot,
-            LayerId(layer),
+            layer,
             pairing,
             class,
             write,
         ) => {
-            let codec = kv_writer_codec(*write, LayerId(*layer), layer_offset);
+            let (k_slot, v_slot, q_out_slot, layer) = (
+                &k_slot.get(),
+                &v_slot.get(),
+                &q_out_slot.get(),
+                &layer.get(),
+            );
+            let codec = kv_writer_codec(*write, LayerId::new(*layer), layer_offset);
             assert!(
                 *pairing == RopeFormTag::NeoX,
                 "metal lowering: RopeAppendNormed is NeoX-only (the matcher \
@@ -4759,13 +4840,13 @@ fn lower_one(
                 function: rope_append_normed_kernel_static_name(p, scale_dtype_for(p)),
                 constants: super::kernel_constants::RopeAppendNormedConstants {
                     head_dim: staged,
-                    num_q_heads: super::ids::NumQHeads(n_q_heads),
-                    num_kv_heads: super::ids::NumKvHeads(n_kv),
-                    rot_dim: super::ids::RotDim(rd),
-                    block_size: super::ids::BlockSize(bs),
-                    blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-                    pair_off: super::ids::RopePairOff(pair_off),
-                    rms_norm_eps: super::ids::RmsNormEps(p.eps().get()),
+                    num_q_heads: super::ids::NumQHeads::new(n_q_heads),
+                    num_kv_heads: super::ids::NumKvHeads::new(n_kv),
+                    rot_dim: super::ids::RotDim::new(rd),
+                    block_size: super::ids::BlockSize::new(bs),
+                    blocks_per_chunk: super::ids::BlocksPerChunk::new(crate::BLOCKS_PER_CHUNK),
+                    pair_off: super::ids::RopePairOff::new(pair_off),
+                    rms_norm_eps: super::ids::RmsNormEps::new(p.eps().get()),
                     weight_offset: p.norm_offset().get(),
                     // Spans: store relocatable K NORMED-but-unrotated.
                     rope_on_read: if rope_on_read(p)? { Some(1) } else { None },
@@ -4778,7 +4859,7 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 // q_out aliases the raw q storage (in-place norm+rotate,
@@ -4786,13 +4867,13 @@ fn lower_one(
                 // read-only — the kernel writes K/V to the cache only.
                 bindings: baked(
                     Vec::from(super::kernel_bindings::RopeAppendNormedBindingSet {
-                        q_out: super::ids::ArenaSlotIdx(*q_out_slot),
-                        k_in: super::ids::ArenaSlotIdx(*k_slot),
-                        v_in: super::ids::ArenaSlotIdx(*v_slot),
+                        q_out: super::ids::ArenaSlotIdx::new(*q_out_slot),
+                        k_in: super::ids::ArenaSlotIdx::new(*k_slot),
+                        v_in: super::ids::ArenaSlotIdx::new(*v_slot),
                         cos_sin: w.cos_sin(p)?,
                         q_gains: w.of(WeightKind::RmsNorm, 0)?,
                         k_gains: w.of(WeightKind::RmsNorm, 1)?,
-                        layer: super::ids::LayerId(*layer + layer_offset),
+                        layer: super::ids::LayerId::new(*layer + layer_offset),
                     })
                     .into_iter()
                     .chain(codec.into_iter().flat_map(|(_, b)| b))
@@ -4802,7 +4883,8 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
-        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
+        I::AttentionViaCache(q_slot, out_slot, layer, _pairing) => {
+            let (q_slot, out_slot, layer) = (&q_slot.get(), &out_slot.get(), &layer.get());
             // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
             let (cache, rope_table) =
                 decode_cache(p, scratchy_ir::model_facts::AttnClass::Full, chunked, w)?;
@@ -4824,9 +4906,9 @@ fn lower_one(
             // once for the whole group instead of once per query head; the
             // threadgroups count drops to the KV heads' head groups.
             let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(global(p)?.head_dim().get()),
-                super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(global(p)?.kv_heads().get()),
+                super::ids::HeadDim::new(global(p)?.head_dim().get()),
+                super::ids::NumQHeads::new(n_q_heads),
+                super::ids::NumKvHeads::new(global(p)?.kv_heads().get()),
             );
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
@@ -4855,13 +4937,13 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
-                    output: super::ids::ArenaSlotIdx(*out_slot),
-                    q: super::ids::ArenaSlotIdx(*q_slot),
-                    kv_layer: super::ids::LayerId(*layer + layer_offset),
+                    output: super::ids::ArenaSlotIdx::new(*out_slot),
+                    q: super::ids::ArenaSlotIdx::new(*q_slot),
+                    kv_layer: super::ids::LayerId::new(*layer + layer_offset),
                     rope_on_read: rope_table,
                     sinks: w.sinks(),
                     query_rows: QueryRows::for_bucket(bucket_m),
@@ -4885,9 +4967,9 @@ fn lower_one(
         // 4 block_table, 5 K cache (per-layer), 6 V cache (per-layer).
         // Dispatch matches `AttentionPrefillSdpa` (1 Q per
         // threadgroup, head on grid X, Q on grid Y, 1024 threads).
-        I::AttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing)
-        | I::SlidingAttentionPrefillPaged(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) =>
-        {
+        I::AttentionPrefillPaged(q_slot, out_slot, layer, _pairing)
+        | I::SlidingAttentionPrefillPaged(q_slot, out_slot, layer, _pairing) => {
+            let (q_slot, out_slot, layer) = (&q_slot.get(), &out_slot.get(), &layer.get());
             // One paged prefill for both attention classes: the GLOBAL class's geometry (on
             // uniform arches the only one), or the SLIDING class's (Gemma's local layers) with its
             // window. A windowed tile kernel skips K-tiles wholly older than the window, making
@@ -5048,26 +5130,26 @@ fn lower_one(
                 ),
                 // The class's: GLOBAL or SLIDING on hybrid arches; identity on uniform
                 // models (see the decode arm note).
-                head_dim: super::ids::HeadDim(head_dim),
-                num_q_heads: super::ids::NumQHeads(q_heads(p)?),
-                num_kv_heads: super::ids::NumKvHeads(num_kv_heads),
-                attn_scale: super::ids::AttnScale(attention(p)?.scale().get()),
+                head_dim: super::ids::HeadDim::new(head_dim),
+                num_q_heads: super::ids::NumQHeads::new(q_heads(p)?),
+                num_kv_heads: super::ids::NumKvHeads::new(num_kv_heads),
+                attn_scale: super::ids::AttnScale::new(attention(p)?.scale().get()),
                 // The class's block size (page-unified; Gemma4 global: 32).
-                block_size: super::ids::BlockSize(block_size),
+                block_size: super::ids::BlockSize::new(block_size),
                 // Prefill kernels (steel + sdpa paged) stay at the standard
                 // BPC; the steel loader (paged_loader.h) has its own chunk
                 // arithmetic that hasn't been adapted to the BPC=0 fast
                 // path. Decode reader (AttentionViaCache) is the only kernel
                 // currently consulting `attention_blocks_per_chunk(chunked)`.
-                blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
+                blocks_per_chunk: super::ids::BlocksPerChunk::new(crate::BLOCKS_PER_CHUNK),
                 // The sliding class's window; 0 (full attention) folds every window branch
                 // away. Every kernel here reads slot 7.
-                window: super::ids::AttnWindow(window),
+                window: super::ids::AttnWindow::new(window),
                 // Steel kernel reads slot 99; omitting it leaves Metal
                 // undefined and the kernel can hit a diagnostic path
                 // (the b3ddb3b46 regression). sdpa_vector ignores it.
                 debug_mode: if use_steel {
-                    Some(super::ids::AttnDebugMode(0))
+                    Some(super::ids::AttnDebugMode::new(0))
                 } else {
                     None
                 },
@@ -5112,9 +5194,9 @@ fn lower_one(
             let sinks = w.sinks();
             let bindings_for = |scratch: bool, reropes: bool| {
                 super::kernel_bindings::AttentionPrefillPagedBindingSet {
-                    output: super::ids::ArenaSlotIdx(*out_slot),
-                    q: super::ids::ArenaSlotIdx(*q_slot),
-                    kv_layer: super::ids::LayerId(*layer + layer_offset),
+                    output: super::ids::ArenaSlotIdx::new(*out_slot),
+                    q: super::ids::ArenaSlotIdx::new(*q_slot),
+                    kv_layer: super::ids::LayerId::new(*layer + layer_offset),
                     rope_on_read: if reropes { rotary } else { None },
                     nax_roped_k_scratch: scratch,
                     sinks,
@@ -5270,7 +5352,7 @@ fn lower_one(
                             m_scaling: None,
                         },
                         bindings: super::kernel_bindings::RopeOnceNaxBindingSet {
-                            kv_layer: super::ids::LayerId(*layer + layer_offset),
+                            kv_layer: super::ids::LayerId::new(*layer + layer_offset),
                             table: w.table(!sliding)?,
                         }
                         .into_baked(),
@@ -5324,7 +5406,7 @@ fn lower_one(
                             m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                                 set_axis: None,
                                 axis: crate::tape::lowered::MScaleAxis::Y,
-                                bucket_m: super::ids::BucketM(bucket_m),
+                                bucket_m: super::ids::BucketM::new(bucket_m),
                             }),
                         },
                         bindings: bindings.into_baked(),
@@ -5375,7 +5457,7 @@ fn lower_one(
                         // Same 5 bindings as RopeOnceNax (scratch out, block
                         // table, k_cache, seq_used_k, class-resolved cos_sin).
                         bindings: super::kernel_bindings::RopeOnceNaxBindingSet {
-                            kv_layer: super::ids::LayerId(*layer + layer_offset),
+                            kv_layer: super::ids::LayerId::new(*layer + layer_offset),
                             table: w.table(!sliding)?,
                         }
                         .into_baked(),
@@ -5394,7 +5476,8 @@ fn lower_one(
         // Identical to `AttentionViaCache` except the kernel's
         // `ATTN_WINDOW` function constant carries `p.sliding_window`
         // (the decode kernel skips keys with `kv_len-1 - k >= window`).
-        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
+        I::SlidingAttentionViaCache(q_slot, out_slot, layer, _pairing) => {
+            let (q_slot, out_slot, layer) = (&q_slot.get(), &out_slot.get(), &layer.get());
             // Spans rope-on-read (SLIDING class). All-None when !ROPE_ON_READ.
             let (cache, rope_table) =
                 decode_cache(p, scratchy_ir::model_facts::AttnClass::Sliding, chunked, w)?;
@@ -5402,9 +5485,9 @@ fn lower_one(
             // The sliding class serves its own GQA group per threadgroup
             // (the global arm's note), on the sliding geometry.
             let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(base(p)?.head_dim().get()),
-                super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(base(p)?.kv_heads().get()),
+                super::ids::HeadDim::new(base(p)?.head_dim().get()),
+                super::ids::NumQHeads::new(n_q_heads),
+                super::ids::NumKvHeads::new(base(p)?.kv_heads().get()),
             );
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
@@ -5430,13 +5513,13 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
-                    output: super::ids::ArenaSlotIdx(*out_slot),
-                    q: super::ids::ArenaSlotIdx(*q_slot),
-                    kv_layer: super::ids::LayerId(*layer + layer_offset),
+                    output: super::ids::ArenaSlotIdx::new(*out_slot),
+                    q: super::ids::ArenaSlotIdx::new(*q_slot),
+                    kv_layer: super::ids::LayerId::new(*layer + layer_offset),
                     rope_on_read: rope_table,
                     sinks: w.sinks(),
                     query_rows: QueryRows::for_bucket(bucket_m),
@@ -5446,99 +5529,106 @@ fn lower_one(
         }
 
         // ── Plain residual add ─────────────────────────────────────
-        I::Add(Slot(delta_slot), Slot(residual_slot), width) => LoweredCommand {
-            kernel: KernelId::Add,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "residual_add_f16_specialized",
-                "residual_add_bf16_specialized",
-                p.act_dtype(),
-            ),
-            // Token-parallel kernel reads element count from dispatch
-            // shape; no function constants.
-            constants: &[],
-            // Token-parallel; reduction is per-element so the dispatch
-            // covers `M * width` elements, `width` the step's own (the
-            // residual stream's). `eff_m` is bucket_m for these
-            // block-residual adds (they precede the merger reshape).
-            dispatch: {
-                let mut d = DispatchShape::dispatch_1d(eff_m * width.get(), THREADS_PER_GROUP);
-                d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
-                    set_axis: None,
-                    axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
-                });
-                d
-            },
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *residual_slot,
-                    binding_index: 0,
+        I::Add(delta_slot, residual_slot, width) => {
+            let (delta_slot, residual_slot) = (&delta_slot.get(), &residual_slot.get());
+            LoweredCommand {
+                kernel: KernelId::Add,
+                library: "elementwise",
+                function: pick_specialized_symbol(
+                    "residual_add_f16_specialized",
+                    "residual_add_bf16_specialized",
+                    p.act_dtype(),
+                ),
+                // Token-parallel kernel reads element count from dispatch
+                // shape; no function constants.
+                constants: &[],
+                // Token-parallel; reduction is per-element so the dispatch
+                // covers `M * width` elements, `width` the step's own (the
+                // residual stream's). `eff_m` is bucket_m for these
+                // block-residual adds (they precede the merger reshape).
+                dispatch: {
+                    let mut d = DispatchShape::dispatch_1d(eff_m * width.get(), THREADS_PER_GROUP);
+                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+                        set_axis: None,
+                        axis: crate::tape::lowered::MScaleAxis::X,
+                        bucket_m: super::ids::BucketM::new(bucket_m),
+                    });
+                    d
                 },
-                Binding::ArenaSlot {
-                    slot: *delta_slot,
-                    binding_index: 1,
-                },
-            ]),
-        },
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *residual_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *delta_slot,
+                        binding_index: 1,
+                    },
+                ]),
+            }
+        }
 
         // ── Scalar-multiply broadcast ──────────────────────────────
-        I::ScalarMul(Slot(in_slot), Slot(out_slot), Scale(scale), width) => LoweredCommand {
-            kernel: KernelId::ScalarMul,
-            library: "elementwise",
-            function: pick_specialized_symbol(
-                "scalar_mul_f16_specialized",
-                "scalar_mul_bf16_specialized",
-                p.act_dtype(),
-            ),
-            constants: super::kernel_constants::ScalarMulConstants {
-                scale: *scale,
-                elements: super::ids::ElementCount(eff_m * width.get()),
+        I::ScalarMul(in_slot, out_slot, scale, width) => {
+            let (in_slot, out_slot, scale) = (&in_slot.get(), &out_slot.get(), &scale.get());
+            LoweredCommand {
+                kernel: KernelId::ScalarMul,
+                library: "elementwise",
+                function: pick_specialized_symbol(
+                    "scalar_mul_f16_specialized",
+                    "scalar_mul_bf16_specialized",
+                    p.act_dtype(),
+                ),
+                constants: super::kernel_constants::ScalarMulConstants {
+                    scale: *scale,
+                    elements: super::ids::ElementCount::new(eff_m * width.get()),
+                }
+                .into_baked(),
+                // A scalar-multiply must cover the FULL activation row.
+                // `width` is the step's own: vocab for granite's
+                // `logits * 1/logits_scaling`; HIDDEN on the residual-stream
+                // `embed * embedding_multiplier` and `branch *
+                // residual_multiplier` muls.
+                //
+                // The previous `bucket_m * query width` scaled only the first
+                // `Q_SIZE` columns of each row. For granite that is 4096 of
+                // vocab=49159 — ~89% of every logits row kept its raw
+                // `logits_scaling`× magnitude, so argmax was dominated by the
+                // unscaled tail: degenerate repetition on short prompts, and
+                // on longer prompts argmax→token 0 (the shared bos=eos=pad id)
+                // → an immediate EOS stop → empty output. A PARTIAL scalar-
+                // multiply is NOT argmax-invariant. `activation_broadcast`
+                // takes a typed `ActivationWidth`, so passing the query width here
+                // is now a COMPILE error — the bug is unrepresentable, not
+                // guarded at runtime.
+                dispatch: DispatchShape::activation_broadcast(
+                    eff_m,
+                    *width,
+                    super::ids::BucketM::new(bucket_m),
+                ),
+                bindings: baked(vec![
+                    Binding::ArenaSlot {
+                        slot: *out_slot,
+                        binding_index: 0,
+                    },
+                    Binding::ArenaSlot {
+                        slot: *in_slot,
+                        binding_index: 1,
+                    },
+                    // The scalar `scale` is baked into a function
+                    // constant on the specialized pipeline (Phase 5.B);
+                    // no runtime binding needed.
+                ]),
             }
-            .into_baked(),
-            // A scalar-multiply must cover the FULL activation row.
-            // `width` is the step's own: vocab for granite's
-            // `logits * 1/logits_scaling`; HIDDEN on the residual-stream
-            // `embed * embedding_multiplier` and `branch *
-            // residual_multiplier` muls.
-            //
-            // The previous `bucket_m * query width` scaled only the first
-            // `Q_SIZE` columns of each row. For granite that is 4096 of
-            // vocab=49159 — ~89% of every logits row kept its raw
-            // `logits_scaling`× magnitude, so argmax was dominated by the
-            // unscaled tail: degenerate repetition on short prompts, and
-            // on longer prompts argmax→token 0 (the shared bos=eos=pad id)
-            // → an immediate EOS stop → empty output. A PARTIAL scalar-
-            // multiply is NOT argmax-invariant. `activation_broadcast`
-            // takes a typed `ActivationWidth`, so passing the query width here
-            // is now a COMPILE error — the bug is unrepresentable, not
-            // guarded at runtime.
-            dispatch: DispatchShape::activation_broadcast(
-                eff_m,
-                *width,
-                super::ids::BucketM(bucket_m),
-            ),
-            bindings: baked(vec![
-                Binding::ArenaSlot {
-                    slot: *out_slot,
-                    binding_index: 0,
-                },
-                Binding::ArenaSlot {
-                    slot: *in_slot,
-                    binding_index: 1,
-                },
-                // The scalar `scale` is baked into a function
-                // constant on the specialized pipeline (Phase 5.B);
-                // no runtime binding needed.
-            ]),
-        },
+        }
 
         // ── The logit tail over the sampled rows (Gemma's soft cap, Granite's scale) ──
         //
         // The sampled rows' logits sit at the buffer's front: one row of the
         // grid a row, Y SET to the live sampled rows, so the tail writes them
         // alone — the rows the logits buffer holds.
-        I::SampledLogits(Slot(in_slot), Slot(out_slot), op, width) => {
+        I::SampledLogits(in_slot, out_slot, op, width) => {
+            let (in_slot, out_slot) = (&in_slot.get(), &out_slot.get());
             let width = width.get();
             let (kernel, symbols, constants, [input, output]) = match op {
                 LogitOp::SoftCap => (
@@ -5547,10 +5637,10 @@ fn lower_one(
                     ConstantValue::float(1, final_softcap(p)?.get()),
                     [0, 1],
                 ),
-                LogitOp::Scale(Scale(scale)) => (
+                LogitOp::Scale(scale) => (
                     KernelId::ScalarMul,
                     ["scalar_mul_sampled_f16", "scalar_mul_sampled_bf16"],
-                    ConstantValue::float(2, *scale),
+                    ConstantValue::float(2, scale.get()),
                     [1, 0],
                 ),
             };
@@ -5565,7 +5655,7 @@ fn lower_one(
                     threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
                     m_scaling: Some(MScaling {
                         axis: MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                         set_axis: Some(SetAxis::SampledRows(MScaleAxis::Y)),
                     }),
                 },
@@ -5589,7 +5679,8 @@ fn lower_one(
         // Runs on the logits (`width` = vocab); token-parallel
         // exact-thread dispatch like `Add` — a one-row bucket's, whose
         // row is the one it samples.
-        I::TanhSoftCap(Slot(in_slot), Slot(out_slot), width) => {
+        I::TanhSoftCap(in_slot, out_slot, width) => {
+            let (in_slot, out_slot) = (&in_slot.get(), &out_slot.get());
             LoweredCommand {
                 kernel: KernelId::TanhSoftCap,
                 library: "elementwise",
@@ -5607,7 +5698,7 @@ fn lower_one(
                 dispatch: DispatchShape::activation_broadcast(
                     eff_m,
                     *width,
-                    super::ids::BucketM(bucket_m),
+                    super::ids::BucketM::new(bucket_m),
                 ),
                 bindings: baked(vec![
                     Binding::ArenaSlot {
@@ -5641,7 +5732,9 @@ fn lower_one(
         // `linear_bias` (Qwen2 4bit ships this). The `BiasStorage` on
         // the step picks which arm — the macro knows the
         // weight's StorageFormat at FUF construction time.
-        I::MetalBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), NDim(n), storage) => {
+        I::MetalBiasAdd(in_slot, out_slot, layer, n, storage) => {
+            let (in_slot, out_slot, layer, n) =
+                (&in_slot.get(), &out_slot.get(), &layer.get(), &n.get());
             LoweredCommand {
                 kernel: KernelId::BiasAdd,
                 library: "elementwise",
@@ -5660,7 +5753,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -5675,7 +5768,7 @@ fn lower_one(
                             BiasStorage::Affine => WeightTensor::AffineLinearBias,
                             BiasStorage::Dense => WeightTensor::Bias,
                         },
-                        super::ids::LayerId(*layer + layer_offset),
+                        super::ids::LayerId::new(*layer + layer_offset),
                         1,
                     ),
                     Binding::ArenaSlot {
@@ -5698,7 +5791,8 @@ fn lower_one(
         }
         // The decode attention of its class, reading the int8 store, and the combine of its
         // splits' partials.
-        I::AttnPackedKv(Slot(q), Slot(out), layer, _pairing, mask) => {
+        I::AttnPackedKv(q, out, layer, _pairing, mask) => {
+            let (q, out) = (&q.get(), &out.get());
             let layer = layer.get() + layer_offset;
             return dispatched(int8_decode_commands(
                 p,
@@ -5735,18 +5829,19 @@ fn lower_one(
         // commands 1.. (intra-instruction RAW on conv_out/g/beta/o +
         // the in-place state rings), so each stage sees the prior one's
         // writes. Math is the golden-tested cpu_golden recurrence.
-        I::GatedDeltaNet(
-            Slot(qkv_slot),
-            Slot(z_slot),
-            Slot(a_slot),
-            Slot(b_slot),
-            Slot(out_slot),
-            LayerId(layer),
-        ) => {
+        I::GatedDeltaNet(qkv_slot, z_slot, a_slot, b_slot, out_slot, layer) => {
+            let (qkv_slot, z_slot, a_slot, b_slot, out_slot, layer) = (
+                &qkv_slot.get(),
+                &z_slot.get(),
+                &a_slot.get(),
+                &b_slot.get(),
+                &out_slot.get(),
+                &layer.get(),
+            );
             use crate::tape::ids::{BucketM, LayerId};
             use crate::tape::lowered::{MScaleAxis, MScaling};
             let global_layer = *layer + layer_offset;
-            let layer_id = LayerId(global_layer);
+            let layer_id = LayerId::new(global_layer);
             let dtype = dequant_dtype_for(p);
             let g = gdn(p)?;
             let (nk, nv) = (g.k_heads().get(), g.v_heads().get());
@@ -5824,7 +5919,7 @@ fn lower_one(
                         threads_per_threadgroup: (1024, 1, 1),
                         m_scaling: Some(MScaling {
                             axis: MScaleAxis::Z,
-                            bucket_m: BucketM(1),
+                            bucket_m: BucketM::new(1),
                             set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::Z)),
                         }),
                     },
@@ -5968,8 +6063,9 @@ fn lower_one(
         // the whole in-projection row `z | xBC | dt`: the conv reads its `xBC` columns, the
         // scan (or the gating ahead of the per-thread scan) its `dt` columns, the norm its `z`
         // columns. A decode step is the same commands over one row a sequence.
-        I::Mamba2(Slot(zx_slot), Slot(out_slot), LayerId(layer)) => {
-            let layer_id = super::ids::LayerId(*layer + layer_offset);
+        I::Mamba2(zx_slot, out_slot, layer) => {
+            let (zx_slot, out_slot, layer) = (&zx_slot.get(), &out_slot.get(), &layer.get());
+            let layer_id = super::ids::LayerId::new(*layer + layer_offset);
             let g = gdn(p)?;
             let (groups, heads) = (g.k_heads().get(), g.v_heads().get());
             let conv_dim = g.conv_dim().get() as u32;
@@ -6042,8 +6138,9 @@ fn lower_one(
         // and binding index 3 points at the WEIGHT buffer so the
         // argument is a valid allocation the kernel never dereferences
         // (Metal requires the binding to exist even when unread).
-        I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
-            let layer_id = super::ids::LayerId(*layer + layer_offset);
+        I::MeanSubRmsNorm(in_slot, out_slot, layer, width) => {
+            let (in_slot, out_slot, layer) = (&in_slot.get(), &out_slot.get(), &layer.get());
+            let layer_id = super::ids::LayerId::new(*layer + layer_offset);
             let ix = w.of(WeightKind::RmsNorm, 0)?;
             LoweredCommand {
                 kernel: KernelId::VisionLayerNorm,
@@ -6064,7 +6161,7 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -6090,8 +6187,9 @@ fn lower_one(
         // `LN_M` / the grid are `eff_m` (= bucket_m here — all three
         // norms precede the merger reshape). Weight + bias resolve from
         // one `LayerNorm` source, mirroring the multi-tensor `GatedDeltaNet` binding pattern.
-        I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
-            let layer_id = super::ids::LayerId(*layer + layer_offset);
+        I::MeanSubRmsNormBiasAdd(in_slot, out_slot, layer, width) => {
+            let (in_slot, out_slot, layer) = (&in_slot.get(), &out_slot.get(), &layer.get());
+            let layer_id = super::ids::LayerId::new(*layer + layer_offset);
             let ix = w.of(WeightKind::LayerNorm, 0)?;
             LoweredCommand {
                 kernel: KernelId::VisionLayerNorm,
@@ -6112,7 +6210,7 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -6140,7 +6238,8 @@ fn lower_one(
         // and any padding rows are no-ops. `n` is baked
         // (`GeluConstants`). The flavors coexist in one tape (MoonViT:
         // tanh GELU in the blocks, erf GELU in the projector).
-        I::Activation(Slot(in_slot), Slot(out_slot), width, act) => {
+        I::Activation(in_slot, out_slot, width, act) => {
+            let (in_slot, out_slot) = (&in_slot.get(), &out_slot.get());
             let n_elems = eff_m * width.get();
             let (f16, bf16) = match act {
                 UnaryAct::GeluTanh => ("gelu_tanh_f16", "gelu_tanh_bf16"),
@@ -6158,7 +6257,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6180,14 +6279,15 @@ fn lower_one(
         // An MTP head's input fusion. One thread per output element over `eff_m * 2 * width`;
         // m_scaling shrinks the grid to live num_tokens and the kernel's `gid >= n` guard caps
         // the tail.
-        I::Concat(Slot(a_slot), Slot(b_slot), Slot(out_slot), width) => {
+        I::Concat(a_slot, b_slot, out_slot, width) => {
+            let (a_slot, b_slot, out_slot) = (&a_slot.get(), &b_slot.get(), &out_slot.get());
             let n_elems = eff_m * 2 * width.get();
             LoweredCommand {
                 kernel: KernelId::ConcatRows,
                 library: "elementwise",
                 function: concat_rows_static_name(p.act_dtype()),
                 constants: super::kernel_constants::ConcatRowsConstants {
-                    elements: super::ids::ElementCount(n_elems),
+                    elements: super::ids::ElementCount::new(n_elems),
                     width: *width,
                 }
                 .into_baked(),
@@ -6196,7 +6296,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6225,7 +6325,8 @@ fn lower_one(
         // the first consumer reads. `n` = `eff_m * width` (LoadRows is a prelude op, so
         // eff_m == bucket_m); m_scaling shrinks the grid to live num_tokens and the kernel's
         // `gid >= n` guard caps the tail.
-        I::LoadRows(Slot(out_slot), source) => {
+        I::LoadRows(out_slot, source) => {
+            let out_slot = &out_slot.get();
             use scratchy_ir::RowsExtern;
             let (width, kind) = match source {
                 RowsExtern::Pixels => (vision(p)?.in_features().get(), RuntimeBindingKind::Pixels),
@@ -6244,7 +6345,7 @@ fn lower_one(
                 library: "elementwise",
                 function: copy_rows_static_name(p.act_dtype()),
                 constants: super::kernel_constants::CopyRowsConstants {
-                    elements: super::ids::ElementCount(n_elems),
+                    elements: super::ids::ElementCount::new(n_elems),
                 }
                 .into_baked(),
                 dispatch: {
@@ -6252,7 +6353,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6280,7 +6381,13 @@ fn lower_one(
         // reads a rotate_half `partner` element, so in-place would race
         // across threadgroups). Faithful to the cuda
         // `Instruction::VisionRope` eval (rotate_half on `[L, H, D]`).
-        I::VisionRope(Slot(q_slot), Slot(k_slot), Slot(q_out_slot), Slot(k_out_slot)) => {
+        I::VisionRope(q_slot, k_slot, q_out_slot, k_out_slot) => {
+            let (q_slot, k_slot, q_out_slot, k_out_slot) = (
+                &q_slot.get(),
+                &k_slot.get(),
+                &q_out_slot.get(),
+                &k_out_slot.get(),
+            );
             let hd = vision(p)?.head_dim().get();
             let nh = vision(p)?.heads().get();
             // N_ELEMS guard = L * H * D = eff_m * VISION_Q_SIZE (rope is
@@ -6300,7 +6407,7 @@ fn lower_one(
                 d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::X,
-                    bucket_m: super::ids::BucketM(bucket_m),
+                    bucket_m: super::ids::BucketM::new(bucket_m),
                 });
                 d
             };
@@ -6358,7 +6465,9 @@ fn lower_one(
         // without a new runtime binding. Geometry comes from the TEXT
         // consts (`head_dim`/`num_attention_heads`/`attn_scale`), not
         // the vision ones.
-        I::EncoderAttention(Slot(q_slot), Slot(k_slot), Slot(v_slot), Slot(out_slot)) => {
+        I::EncoderAttention(q_slot, k_slot, v_slot, out_slot) => {
+            let (q_slot, k_slot, v_slot, out_slot) =
+                (&q_slot.get(), &k_slot.get(), &v_slot.get(), &out_slot.get());
             let hd = base(p)?.head_dim().get();
             let nh = q_heads(p)?;
             LoweredCommand {
@@ -6377,7 +6486,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6406,7 +6515,9 @@ fn lower_one(
             }
         }
 
-        I::VarlenAttention(Slot(q_slot), Slot(k_slot), Slot(v_slot), Slot(out_slot), segments) => {
+        I::VarlenAttention(q_slot, k_slot, v_slot, out_slot, segments) => {
+            let (q_slot, k_slot, v_slot, out_slot) =
+                (&q_slot.get(), &k_slot.get(), &v_slot.get(), &out_slot.get());
             // `Batch`: single per-image segmentation in `cu_seqlens_q`
             // (Qwen3.5-VL / LocateAnything / Qwen2-VL). `VisionFull` /
             // `VisionWindow`: Qwen2.5-VL windowed attention — the full-attention layers
@@ -6444,7 +6555,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6482,7 +6593,8 @@ fn lower_one(
         // output. Mirrors the cuda `kernels::embedding_gather` row
         // semantics; indices come from the `vision_window_index` /
         // `vision_reverse_indices` runtime externs.
-        I::EmbeddingGather(Slot(in_slot), Slot(out_slot), indices, width) => {
+        I::EmbeddingGather(in_slot, out_slot, indices, width) => {
+            let (in_slot, out_slot) = (&in_slot.get(), &out_slot.get());
             let idx_binding = match indices {
                 GatherIndices::WindowIndex => RuntimeBindingKind::VisionWindowIndex,
                 GatherIndices::ReverseIndices => RuntimeBindingKind::VisionReverseIndices,
@@ -6493,7 +6605,7 @@ fn lower_one(
                 library: "embedding_gather",
                 function: embedding_gather_static_name(p.act_dtype()),
                 constants: super::kernel_constants::EmbeddingGatherConstants {
-                    elements: super::ids::ElementCount(n_elems),
+                    elements: super::ids::ElementCount::new(n_elems),
                     width: *width,
                 }
                 .into_baked(),
@@ -6502,7 +6614,7 @@ fn lower_one(
                     d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     });
                     d
                 },
@@ -6545,14 +6657,15 @@ fn lower_one(
         // bucket_m), m_scaled to the live rows — no thread reads a padding
         // row's destination. HIDDEN_SIZE is the residual width (the `Embed`
         // arm's; mm_embeds rows are HIDDEN_SIZE wide).
-        I::SpliceMmEmbeds(Slot(slot)) => {
+        I::SpliceMmEmbeds(slot) => {
+            let slot = &slot.get();
             let hidden = p.hidden().get() as u32;
             LoweredCommand {
                 kernel: KernelId::MmEmbedSplice,
                 library: "elementwise",
                 function: mm_embed_splice_static_name(p.act_dtype()),
                 constants: super::kernel_constants::MmEmbedSpliceConstants {
-                    hidden: HiddenSize(hidden),
+                    hidden: HiddenSize::new(hidden),
                 }
                 .into_baked(),
                 dispatch: DispatchShape {
@@ -6561,7 +6674,7 @@ fn lower_one(
                     m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
                         set_axis: None,
                         axis: crate::tape::lowered::MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(bucket_m),
+                        bucket_m: super::ids::BucketM::new(bucket_m),
                     }),
                 },
                 bindings: baked(vec![
@@ -6691,11 +6804,15 @@ fn draft_lanes_grid(
 ) -> DispatchShape {
     use crate::tape::lowered::{MScaleAxis, MScaling, SetAxis};
     DispatchShape {
-        threadgroups: (x, g.lanes(super::ids::BucketM(bucket_m)).max(1) as u32, z),
+        threadgroups: (
+            x,
+            g.lanes(super::ids::BucketM::new(bucket_m)).max(1) as u32,
+            z,
+        ),
         threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
         m_scaling: Some(MScaling {
             axis: MScaleAxis::Y,
-            bucket_m: super::ids::BucketM(bucket_m),
+            bucket_m: super::ids::BucketM::new(bucket_m),
             set_axis: Some(SetAxis::Seqs(MScaleAxis::Y)),
         }),
     }
@@ -6709,7 +6826,7 @@ fn draft_tasks(tasks: u32, bucket_m: u32) -> DispatchShape {
         threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
         m_scaling: Some(MScaling {
             axis: MScaleAxis::X,
-            bucket_m: super::ids::BucketM(bucket_m),
+            bucket_m: super::ids::BucketM::new(bucket_m),
             set_axis: None,
         }),
     }
@@ -6722,7 +6839,7 @@ fn draft_rows_1d(n: u32, bucket_m: u32) -> DispatchShape {
     d.m_scaling = Some(MScaling {
         set_axis: None,
         axis: MScaleAxis::X,
-        bucket_m: super::ids::BucketM(bucket_m),
+        bucket_m: super::ids::BucketM::new(bucket_m),
     });
     d
 }
@@ -6952,7 +7069,7 @@ fn vision_layernorm_static_name(dtype: MetalDtype, scale: ScaleDtype) -> &'stati
 
 /// `activation.metal`'s constants for `n` elements.
 fn gelu_constants(n: u32) -> &'static [ConstantValue] {
-    let elements = super::ids::ElementCount(n);
+    let elements = super::ids::ElementCount::new(n);
     super::kernel_constants::GeluConstants { elements }.into_baked()
 }
 
@@ -7005,19 +7122,19 @@ fn fused_gate_up_mul_cmd(
     };
     let constants: Vec<ConstantValue> = if bucket_m == 1 {
         super::kernel_constants::FusedGateUpSiluMulDecodeConstants {
-            bucket_m: super::ids::BucketM(bucket_m),
-            intermediate_size: super::ids::IntermediateSize(inter),
+            bucket_m: super::ids::BucketM::new(bucket_m),
+            intermediate_size: super::ids::IntermediateSize::new(inter),
             // gate/up gemm K-dim = MLP input width = HIDDEN_SIZE, not
             // Q_SIZE (differ when head_dim != hidden/heads, e.g. Qwen3.5).
-            q_size: super::ids::QSize(p.hidden().get() as u32),
+            q_size: super::ids::QSize::new(p.hidden().get() as u32),
             is_gelu,
         }
         .into()
     } else {
         super::kernel_constants::FusedGateUpSiluMulPrefillConstants {
-            bucket_m: super::ids::BucketM(bucket_m),
-            intermediate_size: super::ids::IntermediateSize(inter),
-            q_size: super::ids::QSize(p.hidden().get() as u32),
+            bucket_m: super::ids::BucketM::new(bucket_m),
+            intermediate_size: super::ids::IntermediateSize::new(inter),
+            q_size: super::ids::QSize::new(p.hidden().get() as u32),
             is_gelu,
         }
         .into()
@@ -7036,7 +7153,7 @@ fn fused_gate_up_mul_cmd(
                 Some(crate::interpreter::metal::lowered::MScaling {
                     set_axis: None,
                     axis: crate::tape::lowered::MScaleAxis::Y,
-                    bucket_m: super::ids::BucketM(bucket_m),
+                    bucket_m: super::ids::BucketM::new(bucket_m),
                 })
             },
         },
@@ -7052,7 +7169,7 @@ fn fused_gate_up_mul_cmd(
             source(
                 ix,
                 WeightTensor::Weight,
-                super::ids::LayerId(layer + layer_offset),
+                super::ids::LayerId::new(layer + layer_offset),
                 2,
             ),
         ]),
@@ -7262,7 +7379,7 @@ fn normed_gemv_kernel_static_name(
     bucket_m: super::ids::BucketM,
 ) -> &'static str {
     use ScaleDtype as S;
-    match (p.act_dtype(), scale_dtype, bucket_m.0 == 1) {
+    match (p.act_dtype(), scale_dtype, bucket_m.get() == 1) {
         (MetalDtype::F16, S::F16, true) => "gemv_normed_f16_s_f16",
         (MetalDtype::Bf16, S::F16, true) => "gemv_normed_bf16_s_f16",
         (MetalDtype::F16, S::Bf16, true) => "gemv_normed_f16_s_bf16",
@@ -7465,7 +7582,7 @@ fn recurrent_conv(
             // SETS X = num_seqs.
             m_scaling: Some(MScaling {
                 axis: MScaleAxis::Z,
-                bucket_m: BucketM(bucket_m),
+                bucket_m: BucketM::new(bucket_m),
                 set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::X)),
             }),
         },
@@ -7553,7 +7670,7 @@ fn recurrent_scan(
     ];
     let seqs = Some(MScaling {
         axis: MScaleAxis::Z,
-        bucket_m: BucketM(1),
+        bucket_m: BucketM::new(1),
         set_axis: Some(crate::tape::lowered::SetAxis::Seqs(MScaleAxis::Z)),
     });
     // `inputs` at 2 and 3, the ssm state at 4..=7, then `tail`, then (selective) `D` at `skip`,
@@ -7618,7 +7735,7 @@ fn recurrent_scan(
             let mut d = DispatchShape::dispatch_1d(bucket_m * nv, THREADS_PER_GROUP);
             d.m_scaling = Some(MScaling {
                 axis: MScaleAxis::X,
-                bucket_m: BucketM(bucket_m),
+                bucket_m: BucketM::new(bucket_m),
                 set_axis: None,
             });
             d
@@ -7724,7 +7841,7 @@ fn recurrent_norm(
             threads_per_threadgroup: (threads_x, 1, 1),
             m_scaling: Some(MScaling {
                 axis: MScaleAxis::X,
-                bucket_m: BucketM(bucket_m),
+                bucket_m: BucketM::new(bucket_m),
                 set_axis: None,
             }),
         },
@@ -8083,7 +8200,7 @@ struct MoeBake {
 /// boundary, so each 32-row tile is one expert's. A function of the block and the bake only, so
 /// every step of the block agrees.
 fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
-    let (hidden, inter) = (b.hidden.0, b.inter.0);
+    let (hidden, inter) = (b.hidden.get(), b.inter.get());
     s.grouping == MoeGrouping::Grouped
         && at.is_nax
         && b.quant.widths.uniform().is_some_and(|w| {
@@ -8157,8 +8274,8 @@ impl MoeScratch {
             METAL_DECODE_GROUPED_ROWS, METAL_GROUPED_PAIRS_PER_EXPERT, METAL_LANE_VERIFY_ROWS,
             METAL_SORTED_PAIRS, METAL_SORTED_PAIRS_PER_EXPERT,
         };
-        let pairs = bucket_m * b.top_k.0;
-        let per_expert = pairs as f32 / b.experts.0 as f32;
+        let pairs = bucket_m * b.top_k.get();
+        let per_expert = pairs as f32 / b.experts.get() as f32;
         // A lane's verify sorts on every bank (Splash's decode plan); the 2-4-lane verifies wider
         // buckets carry are only a block drafter's target's (`draft_capture_slots`), so only its
         // bake sorts there: another model keeps its own ladder at those buckets.
@@ -8174,11 +8291,18 @@ impl MoeScratch {
             true if METAL_SORTED_PAIRS_PER_EXPERT.contains(&per_expert) => MoeGrouping::Sorted,
             _ => MoeGrouping::Gathered,
         };
-        let (e, k, i, h) = (b.experts.0, b.top_k.0, b.inter.0, b.hidden.0);
+        let (e, k, i, h) = (
+            b.experts.get(),
+            b.top_k.get(),
+            b.inter.get(),
+            b.hidden.get(),
+        );
         let l = MoeScratchLayout::compute(bucket_m, e, k, i, h, elem, grouping.pad());
         let router_normed = align_256(l.total);
         let total = match b.input {
-            RouterInput::PreNormed => align_256(router_normed + bucket_m * b.router_in.0 * elem),
+            RouterInput::PreNormed => {
+                align_256(router_normed + bucket_m * b.router_in.get() * elem)
+            }
             RouterInput::Raw => l.total,
         };
         *moe_scratch_bytes = (*moe_scratch_bytes).max(total);
@@ -8253,9 +8377,9 @@ fn lower_moe_step(
     use MoeStep as S;
     let MoeBake { bucket_m, .. } = at;
     let (dtype, scale_dtype) = (dequant_dtype_for(p), scale_dtype_for(p));
-    let layer = |l: &LayerId| LayerId(l.0 + at.layer_offset);
+    let layer = |l: &LayerId| LayerId::new(l.get() + at.layer_offset);
     let ms = |axis| {
-        let bucket_m = super::ids::BucketM(bucket_m);
+        let bucket_m = super::ids::BucketM::new(bucket_m);
         Some(MScaling {
             set_axis: None,
             axis,
@@ -8283,7 +8407,7 @@ fn lower_moe_step(
     // Rows where the step that wrote them left them: the router's input, read before any sort.
     // The rows of a norm the step absorbed bind only where its command normalizes them.
     let rows_act = |s: &MoeScratch, rows: MoeRows| match rows {
-        MoeRows::Tokens(Slot(slot)) => Ok(Activation::Arena { slot }),
+        MoeRows::Tokens(slot) => Ok(Activation::Arena { slot: slot.get() }),
         MoeRows::Scratch(r) => Ok(s.region(r)),
         MoeRows::Normed(..) => Err(LoweringError::NormedRowsUnread),
     };
@@ -8297,7 +8421,8 @@ fn lower_moe_step(
     // A gathered expert matvec's rows, and the norm it applies as it loads them: its constants,
     // and its gain at 15 — the row's `RmsNorm` weight at the norm's own layer.
     let normed_rows = |s: &MoeScratch, i: u8, rows: MoeRows| match rows {
-        MoeRows::Normed(Slot(slot), norm) if s.grouping == MoeGrouping::Gathered => {
+        MoeRows::Normed(slot, norm) if s.grouping == MoeGrouping::Gathered => {
+            let slot = slot.get();
             let ix = w.of(WeightKind::RmsNorm, 0)?;
             let gain = source(ix, WeightTensor::Weight, layer(&norm.layer), 15);
             Ok((arena_at(i, slot), Vec::from(norm), Some(gain)))
@@ -8312,8 +8437,13 @@ fn lower_moe_step(
     };
     let cmd = make_moe_command;
     let s = MoeScratch::of(b, bucket_m, p, moe_scratch_bytes);
-    let (e, k, inter, hidden) = (b.experts.0, b.top_k.0, b.inter.0, b.hidden.0);
-    let router_in = b.router_in.0;
+    let (e, k, inter, hidden) = (
+        b.experts.get(),
+        b.top_k.get(),
+        b.inter.get(),
+        b.hidden.get(),
+    );
+    let router_in = b.router_in.get();
     let pairs = bucket_m * k;
     let top_k_constants = || MoeTopKConstants {
         experts: b.experts,
@@ -8467,8 +8597,8 @@ fn lower_moe_step(
         Ok([at(tw, 0), at(ts, 1), at(tb, 2)])
     };
     let qmv = |n_out: u32, k_in: u32, codes| AffineQmvConstants {
-        k: super::ids::KDimI32(k_in as i32),
-        n: super::ids::NDimI32(n_out as i32),
+        k: super::ids::KDimI32::new(k_in as i32),
+        n: super::ids::NDimI32::new(n_out as i32),
         codes,
     };
     // Token rows are read once per chosen expert; pair rows once. A sorted bake reads the
@@ -8577,25 +8707,25 @@ fn lower_moe_step(
     };
     dispatched(match step {
         // Plain RMSNorm by the router gain: Gemma's `(1 + w)` offset does not apply to it.
-        S::RouterNorm(Slot(x), l, eps) => vec![LoweredCommand {
+        S::RouterNorm(x, l, eps) => vec![LoweredCommand {
             kernel: KernelId::RmsNorm,
             library: "rmsnorm",
             function: rmsnorm_kernel_static_name(p, scale_dtype),
             constants: super::kernel_constants::RmsNormConstants {
-                bucket_m: super::ids::BucketM(bucket_m),
-                q_size: super::ids::QSize(router_in),
-                rms_norm_eps: super::ids::RmsNormEps(eps.0),
+                bucket_m: super::ids::BucketM::new(bucket_m),
+                q_size: super::ids::QSize::new(router_in),
+                rms_norm_eps: super::ids::RmsNormEps::new(eps.get()),
                 weight_offset: 0.0,
             }
             .into_baked(),
             dispatch: grid(
                 (bucket_m, 1, 1),
-                (norm_threads(QSize(router_in)), 1, 1),
+                (norm_threads(QSize::new(router_in)), 1, 1),
                 ms(A::X),
             ),
             bindings: baked(vec![
                 s.at(0, R::RouterNormed),
-                arena_at(1, x),
+                arena_at(1, x.get()),
                 source(router()?, WeightTensor::GemmaRouterScale, layer(&l), 2),
             ]),
         }],
@@ -8606,13 +8736,14 @@ fn lower_moe_step(
         // is the one-row kernel's own.
         S::RouterLogits(rows, l, norm) if norm.is_some() || matches!(rows, MoeRows::Normed(..)) => {
             let (x, eps, offset, gain) = match (rows, norm) {
-                (MoeRows::Normed(Slot(slot), n), None) => {
+                (MoeRows::Normed(slot, n), None) => {
+                    let slot = slot.get();
                     let gain = (w.of(WeightKind::RmsNorm, 0)?, WeightTensor::Weight, n.layer);
                     (arena_at(1, slot), n.eps, n.offset, gain)
                 }
                 (rows, Some(eps)) => {
                     let gain = (router()?, WeightTensor::GemmaRouterScale, l);
-                    (rows_at(&s, 1, rows)?, eps, GainOffset(0.0), gain)
+                    (rows_at(&s, 1, rows)?, eps, GainOffset::new(0.0), gain)
                 }
                 (_, None) => return Err(LoweringError::NormedRowsUnread),
             };
@@ -8623,11 +8754,11 @@ fn lower_moe_step(
                 function: normed_gemv_kernel_static_name(
                     p,
                     scale_dtype,
-                    super::ids::BucketM(bucket_m),
+                    super::ids::BucketM::new(bucket_m),
                 ),
                 constants: super::kernel_constants::NormedGemvConstants {
-                    n: super::ids::NDim(e),
-                    k: super::ids::KDim(router_in),
+                    n: super::ids::NDim::new(e),
+                    k: super::ids::KDim::new(router_in),
                     eps,
                     offset,
                 }
@@ -8729,8 +8860,8 @@ fn lower_moe_step(
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = rows_1d(pairs, THREADS_PER_GROUP, A::X);
             let constants = super::kernel_constants::ScalarMulConstants {
-                scale: scale.0,
-                elements: super::ids::ElementCount(pairs),
+                scale: scale.get(),
+                elements: super::ids::ElementCount::new(pairs),
             }
             .into();
             vec![cmd(
@@ -8815,7 +8946,8 @@ fn lower_moe_step(
         // Sorted or grouped: histogram + padded-offset scan, sentinel fill, scatter each
         // (token, expert) row to its padded slot — at padding 1 (sorted) or 64 (grouped).
         // Gathered: nothing — the projections read the token rows.
-        S::Sort(Slot(x)) if s.grouping != MoeGrouping::Gathered => {
+        S::Sort(x) if s.grouping != MoeGrouping::Gathered => {
+            let x = x.get();
             let mpad = s.l.mpad_max as i32;
             let pad = s.grouping.pad().expect("a sorted bake pads");
             let sentinel = s.grouping.sentinel(e) as i32;
@@ -8974,7 +9106,7 @@ fn lower_moe_step(
                 let nax = gs.nax().filter(|_| at.is_nax && n_out.is_multiple_of(64));
                 let (kernel, library, symbol, tile, threads) = if let Some(gs) = nax {
                     // Rows the experts multiply: the bucket's token × expert pairs.
-                    let pairs = at.bucket_m * b.top_k.0;
+                    let pairs = at.bucket_m * b.top_k.get();
                     let dequant = NaxDequant::for_shape(pairs, n_out, k_in);
                     let symbol =
                         affine_gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, gs, bits);
@@ -9103,9 +9235,10 @@ fn lower_moe_step(
         // time, and combines those rows — a sorted bake's reading each pair's row where its sort
         // put it (`pos`). A grouped bake runs each step's own commands: its batched GEMMs write
         // the down rows of a 64-row expert tile.
-        S::DownCombine(down, Slot(out), ends)
+        S::DownCombine(down, out, ends)
             if s.grouping == MoeGrouping::Grouped || matches!(down.rows, MoeRows::Tokens(_)) =>
         {
+            let out = out.get();
             // Only the gathered command computes the combine's ends.
             if ends != crate::tape::step::CombineEnds::default() {
                 return Err(LoweringError::CombineEndsUngathered);
@@ -9117,14 +9250,16 @@ fn lower_moe_step(
             commands.extend(dispatched(combine_command(out, bias_layer)?)?);
             return Ok(commands);
         }
-        S::DownCombine(down, Slot(out), ends) => {
+        S::DownCombine(down, out, ends) => {
+            let out = out.get();
             let (gs, bits) = (down.group_size, down.width.bits());
             let (kernel, symbol) = gather_kernel(GatherQmv::DownCombine, hidden, inter, gs, bits);
             let mut bindings = expert_weights(ExpertProj::Down, down.layer, 0)?.to_vec();
             let (x, indices) = (rows_of(&s, 3, down.rows)?, s.at(4, R::TopKIndices));
             bindings.extend([x, indices, s.at(5, R::ExpertDown)]);
             bindings.extend([s.at(6, R::TopKScores), arena_at(7, out)]);
-            if let Some((Slot(shared), Slot(gate))) = ends.gate_scale {
+            if let Some((shared, gate)) = ends.gate_scale {
+                let (shared, gate) = (shared.get(), gate.get());
                 bindings.extend([arena_at(8, shared), arena_at(9, gate)]);
             }
             let sorted_rows = s.grouping == MoeGrouping::Sorted;
@@ -9199,7 +9334,8 @@ fn lower_moe_step(
         S::Unsort => vec![],
         // `out[n, d] = Σ_k rows[n, k, d] · scores[n, k]`; a sorted bake's pair rows read where
         // the sort put them, through `pos`.
-        S::Combine(Slot(out)) => {
+        S::Combine(out) => {
+            let out = out.get();
             // gpt-oss's experts carry a down LINEAR bias only the fused commands bind — a
             // standalone combine holds no layer to bind it with. Reroll always fuses its
             // down/unsort/combine, so refuse the bake rather than drop it silently.
@@ -9224,6 +9360,7 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
 mod tests {
     use super::*;
     use crate::tape::ids::DecodeRows;
+    use crate::tape::step::{IntermediateSize, KDim, NDim, QmvBatchLimit, RowsPerToken, Scale};
     use scratchy_ir::CanonicalParams;
     use scratchy_ir::KvCodec;
 
@@ -9397,11 +9534,11 @@ mod tests {
     }
 
     /// The source [`sinks_tape`] names as the attention rows' sink weight.
-    const SINKS_IX: SourceIx = SourceIx(500);
+    const SINKS_IX: SourceIx = SourceIx::new(500);
 
     /// A layer's KV writer whose K and V carry `offsets`.
     fn kv_writer(layer: u32, class: AttnMask, offsets: scratchy_ir::KvOffsets) -> MetalStep {
-        let [q, k, v, q_out, k_out, v_out] = [0, 1, 2, 3, 4, 5].map(Slot);
+        let [q, k, v, q_out, k_out, v_out] = [0, 1, 2, 3, 4, 5].map(Slot::new);
         MetalStep::RopeAppend(
             q,
             k,
@@ -9409,7 +9546,7 @@ mod tests {
             q_out,
             k_out,
             v_out,
-            LayerId(layer),
+            LayerId::new(layer),
             NeoX,
             class,
             offsets,
@@ -9423,7 +9560,7 @@ mod tests {
         layer: u32,
         pairing: RopeFormTag,
     ) -> MetalStep {
-        kind(Slot(3), Slot(6), LayerId(layer), pairing)
+        kind(Slot::new(3), Slot::new(6), LayerId::new(layer), pairing)
     }
 
     /// The weight kinds a metal step binds. `GptOssMoe` last: `src()` numbers a kind's sources
@@ -9447,7 +9584,7 @@ mod tests {
     /// bound `SourceIx` says which `(kind, slot)` the lowering asked for.
     fn src(kind: WeightKind, slot: u32) -> SourceIx {
         let k = KINDS.iter().position(|x| *x == kind).expect("a metal kind");
-        SourceIx(10 * k as u32 + slot)
+        SourceIx::new(10 * k as u32 + slot)
     }
 
     /// Every test row's site: two sources of each kind.
@@ -9464,8 +9601,8 @@ mod tests {
 
     /// The tests' class rotary tables.
     const TEST_ROTARY: RotaryTables = RotaryTables {
-        global: SourceIx(1000),
-        sliding: SourceIx(1001),
+        global: SourceIx::new(1000),
+        sliding: SourceIx::new(1001),
     };
 
     /// A test row's sources.
@@ -9664,7 +9801,8 @@ mod tests {
     #[test]
     fn roped_attention_lowers_to_one_command_in_the_one_row_bucket() {
         use crate::tape::step::RopedAttention;
-        let packed = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal);
+        let packed =
+            MetalStep::AttnPackedKv(Slot::new(3), Slot::new(6), LayerId::new(0), NeoX, Causal);
         let fold_tape = |writer: &MetalStep, attention: &MetalStep| MetalStepTape {
             backbone: plain(&[MetalStep::RopedAttention(Box::new(RopedAttention {
                 writer: writer.clone(),
@@ -9765,8 +9903,14 @@ mod tests {
                 x.gdn = Some(gdn_at(nk, nv, hk, hv));
                 x.spec_drafts = (spec_drafts > 0).then(|| NumDrafts::new(spec_drafts));
             });
-            let step =
-                MetalStep::GatedDeltaNet(Slot(0), Slot(1), Slot(2), Slot(3), Slot(4), LayerId(0));
+            let step = MetalStep::GatedDeltaNet(
+                Slot::new(0),
+                Slot::new(1),
+                Slot::new(2),
+                Slot::new(3),
+                Slot::new(4),
+                LayerId::new(0),
+            );
             lower_int8(&p, plain(&[step]), bucket_m)
                 .commands
                 .iter()
@@ -9892,7 +10036,7 @@ mod tests {
         assert_eq!(q27[4].lowered().bindings, q27[3].lowered().bindings);
         let lanes = |i: usize, kind: fn(LayerId) -> RuntimeBindingKind, index: u8| {
             let lane = Binding::Runtime {
-                kind: kind(LayerId(0)),
+                kind: kind(LayerId::new(0)),
                 binding_index: index,
             };
             q27[i].lowered().bindings.contains(&lane)
@@ -9950,7 +10094,14 @@ mod tests {
     #[test]
     fn a_coded_kv_append_encodes_as_it_writes() {
         let writer = |offsets, write| {
-            MetalStep::KvAppend(Slot(1), Slot(2), LayerId(0), Causal, offsets, write)
+            MetalStep::KvAppend(
+                Slot::new(1),
+                Slot::new(2),
+                LayerId::new(0),
+                Causal,
+                offsets,
+                write,
+            )
         };
         let lower = |step: MetalStep| try_lower_int8(&int8_consts(), plain(&[step]), 1);
         let coded = lower(writer(LLAMA_KV, KvWrite::PoolAndPacked)).expect("lowers");
@@ -9976,7 +10127,8 @@ mod tests {
         assert!(c.constants.iter().all(|k| k.index < 10));
         assert!(c.bindings.iter().all(|b| b.index() < 16));
         // The layer's int8 decode, after its coded writer: the split pair.
-        let twin = MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal);
+        let twin =
+            MetalStep::AttnPackedKv(Slot::new(3), Slot::new(6), LayerId::new(0), NeoX, Causal);
         let rows = plain(&[writer(LLAMA_KV, KvWrite::PoolAndPacked), twin]);
         let layer = try_lower_int8(&int8_consts(), rows, 1).expect("the coded layer lowers");
         let kernels: Vec<KernelId> = layer.commands.iter().map(|c| c.lowered().kernel).collect();
@@ -10012,7 +10164,7 @@ mod tests {
                     ConvDim::new((heads * head_dim + 2 * groups * state) as usize),
                 ))
             });
-            let step = MetalStep::Mamba2(Slot(0), Slot(1), LayerId(0));
+            let step = MetalStep::Mamba2(Slot::new(0), Slot::new(1), LayerId::new(0));
             lower_int8(&p, plain(&[step]), bucket_m)
                 .commands
                 .iter()
@@ -10386,7 +10538,7 @@ mod tests {
         // The split binds the plain set, then the int8 store and the slot mapping, then the
         // partials at the op scratch's front; the combine the output and the partials.
         assert_eq!(split.bindings[..fp16.bindings.len()], *fp16.bindings);
-        let layer = crate::tape::ids::LayerId(0);
+        let layer = crate::tape::ids::LayerId::new(0);
         let n = fp16.bindings.len();
         let int8_kinds: Vec<(u8, RuntimeBindingKind)> = split.bindings[n..n + 5]
             .iter()
@@ -10447,7 +10599,7 @@ mod tests {
         let sinks = |binding_index| Binding::Source {
             ix: SINKS_IX,
             which: WeightTensor::Weight,
-            layer: LayerId(0),
+            layer: LayerId::new(0),
             binding_index,
         };
         assert!(fp16.constants.contains(&sink_const) && combine.constants.contains(&sink_const));
@@ -10493,7 +10645,7 @@ mod tests {
         let sinks = |binding_index| Binding::Source {
             ix: SINKS_IX,
             which: WeightTensor::Weight,
-            layer: LayerId(0),
+            layer: LayerId::new(0),
             binding_index,
         };
         // The plain command keeps its column: the const and the sinks at slot 16.
@@ -10683,7 +10835,7 @@ mod tests {
             .concat()
         );
         let partials = scratch_at(16, 0);
-        let layer = crate::tape::ids::LayerId(0);
+        let layer = crate::tape::ids::LayerId::new(0);
         let int8: Vec<Binding> = [
             (RuntimeBindingKind::KvCodesK { layer }, 7),
             (RuntimeBindingKind::KvCodesV { layer }, 8),
@@ -10771,7 +10923,7 @@ mod tests {
                 steps
             }
         );
-        for decode_rows in [None, Some(DecodeRows(1)), Some(DecodeRows(128))] {
+        for decode_rows in [None, Some(DecodeRows::new(1)), Some(DecodeRows::new(128))] {
             assert_eq!(
                 verify.scratch_bytes(decode_rows)[crate::tape::lowered::ScratchKind::Moe],
                 4 * row,
@@ -10790,7 +10942,13 @@ mod tests {
             MetalStep::RopeAppend(q, k, v, qo, ko, vo, l, pr, c, o, KvWrite::PoolAndPacked);
         let fused = MetalStep::RopedAttention(Box::new(RopedAttention {
             writer,
-            attention: MetalStep::AttnPackedKv(Slot(3), Slot(6), LayerId(0), NeoX, Causal),
+            attention: MetalStep::AttnPackedKv(
+                Slot::new(3),
+                Slot::new(6),
+                LayerId::new(0),
+                NeoX,
+                Causal,
+            ),
             writer_sources: TEST_SITE.len(),
         }));
         let folded = MetalStepTape {
@@ -10952,11 +11110,12 @@ mod tests {
             4 * row
         );
         assert_eq!(
-            batched.scratch_bytes(Some(DecodeRows(2)))[crate::tape::lowered::ScratchKind::Moe],
+            batched.scratch_bytes(Some(DecodeRows::new(2)))[crate::tape::lowered::ScratchKind::Moe],
             2 * row
         );
         assert_eq!(
-            batched.scratch_bytes(Some(DecodeRows(128)))[crate::tape::lowered::ScratchKind::Moe],
+            batched.scratch_bytes(Some(DecodeRows::new(128)))
+                [crate::tape::lowered::ScratchKind::Moe],
             4 * row
         );
     }
@@ -11224,13 +11383,13 @@ mod tests {
         use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
         let gemm = |bits| {
             MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(3072),
-                k: KDim(8192),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(3072),
+                k: KDim::new(8192),
                 bits: AffineBits::new(bits).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ..q_proj()
             })
         };
@@ -11294,7 +11453,7 @@ mod tests {
                         == affine_qmm_bindings(
                             0,
                             1,
-                            crate::tape::ids::LayerId(0),
+                            crate::tape::ids::LayerId::new(0),
                             src(WeightKind::Linear, 0),
                         )[..],
                 "same weights and slots"
@@ -11320,9 +11479,9 @@ mod tests {
         // step, ends and all.
         let ends = QmvEnds {
             norm: Some(crate::tape::step::RowNorm {
-                layer: LayerId(0),
-                eps: crate::tape::step::Eps(1e-6),
-                offset: crate::tape::step::GainOffset(0.0),
+                layer: LayerId::new(0),
+                eps: crate::tape::step::Eps::new(1e-6),
+                offset: crate::tape::step::GainOffset::new(0.0),
             }),
             residual: true,
             ..QmvEnds::default()
@@ -11359,13 +11518,13 @@ mod tests {
     fn a_narrow_projection_runs_the_fast_matvec_at_verify_buckets() {
         let gemm = |n: u32, bits: u32| {
             MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(5120),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(5120),
                 bits: AffineBits::new(bits).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ..q_proj()
             })
         };
@@ -11427,14 +11586,14 @@ mod tests {
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k| {
             row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(k),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(k),
                 group_size: AffineGroupSize::new(64).unwrap(),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ends: QmvEnds::default(),
             })]))
         };
@@ -11521,14 +11680,14 @@ mod tests {
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k, group_size| {
             row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(k),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(k),
                 group_size: AffineGroupSize::new(group_size).unwrap(),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ends: QmvEnds::default(),
             })]))
         };
@@ -11571,7 +11730,7 @@ mod tests {
             );
             assert_eq!(quant.dispatch.threadgroups, ((k / 64).div_ceil(16), 8, 1));
             let scaling = quant.dispatch.m_scaling.expect("scaled by the step's rows");
-            assert_eq!(scaling.bucket_m.0, 8, "{case}");
+            assert_eq!(scaling.bucket_m.get(), 8, "{case}");
             assert_eq!(scaling.axis, crate::tape::lowered::MScaleAxis::Y, "{case}");
             assert!(
                 tape.splitk_scratch_bytes >= w4a8_scratch_bytes(rows, k),
@@ -11646,13 +11805,13 @@ mod tests {
         use crate::tape::lowered::RuntimeGate::{OnlyIfSmallMTokens, UnlessSmallMTokens};
         let gemm = |n: u32| {
             MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(2048),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(2048),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ..q_proj()
             })
         };
@@ -11692,20 +11851,20 @@ mod tests {
     fn the_head_family_never_lowers_as_planes_in_the_backbone() {
         let gemm = |n, k| {
             MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(k),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(k),
                 group_size: AffineGroupSize::new(64).unwrap(),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ends: QmvEnds::default(),
             })
         };
         let embed = |width| {
             MetalStep::AffineEmbed(
-                Slot(0),
+                Slot::new(0),
                 AffineGroupSize::new(64).unwrap(),
                 AffineBits::new(4).unwrap(),
                 crate::interpreter::metal::lowered::ActivationWidth::of_cols(width),
@@ -11723,7 +11882,9 @@ mod tests {
             tape.commands
                 .iter()
                 .flat_map(|c| c.lowered().constants.iter().copied())
-                .filter(|v| v.index == crate::tape::kernel_constants::AFFINE_CODES_PLANES_SLOT.0)
+                .filter(|v| {
+                    v.index == crate::tape::kernel_constants::AFFINE_CODES_PLANES_SLOT.get()
+                })
                 .count()
         };
         let rows = plain(&[embed(k), gemm(n, k)]);
@@ -11800,14 +11961,14 @@ mod tests {
     /// at layer 3.
     fn q_proj() -> AffineMatmul {
         AffineMatmul {
-            input: Slot(7),
-            output: Slot(11),
-            layer: LayerId(3),
-            n: NDim(2048),
-            k: KDim(2048),
+            input: Slot::new(7),
+            output: Slot::new(11),
+            layer: LayerId::new(3),
+            n: NDim::new(2048),
+            k: KDim::new(2048),
             group_size: AffineGroupSize::new(64).unwrap(),
             bits: AffineBits::new(4).unwrap(),
-            vector_limit: QmvBatchLimit(18),
+            vector_limit: QmvBatchLimit::new(18),
             ends: QmvEnds::default(),
         }
     }
@@ -11907,7 +12068,7 @@ mod tests {
             .m_scaling
             .expect("scales with the sampled rows");
         assert_eq!(ms.set_axis, Some(SetAxis::SampledRows(MScaleAxis::X)));
-        let bindings = affine_qmm_bindings(7, 11, LayerId(3), src(WeightKind::Linear, 0));
+        let bindings = affine_qmm_bindings(7, 11, LayerId::new(3), src(WeightKind::Linear, 0));
         assert_eq!(qmv.bindings, bindings);
         assert_eq!(tape.splitk_scratch_bytes, 0);
         // qmm_t's tile is 32 rows: a step of 33 sampled rows writes 64 of them.
@@ -11917,8 +12078,8 @@ mod tests {
                 tile: RowTile::Rows32
             }
         );
-        assert_eq!(tape.logits_slot_rows(Some(DecodeRows(33))), 64);
-        assert_eq!(tape.logits_slot_rows(Some(DecodeRows(4096))), 512);
+        assert_eq!(tape.logits_slot_rows(Some(DecodeRows::new(33))), 64);
+        assert_eq!(tape.logits_slot_rows(Some(DecodeRows::new(4096))), 512);
         assert_eq!(tape.logits_slot_rows(None), 512);
     }
 
@@ -12022,14 +12183,14 @@ mod tests {
         use crate::tape::kernel_constants::AffineCodes;
         use crate::tape::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
         let gemm = |gs, bits| AffineMatmul {
-            input: Slot(0),
-            output: Slot(1),
-            layer: LayerId(0),
-            n: NDim(3072),
-            k: KDim(8192),
+            input: Slot::new(0),
+            output: Slot::new(1),
+            layer: LayerId::new(0),
+            n: NDim::new(3072),
+            k: KDim::new(8192),
             group_size: AffineGroupSize::new(gs).unwrap(),
             bits: AffineBits::new(bits).unwrap(),
-            vector_limit: QmvBatchLimit(10),
+            vector_limit: QmvBatchLimit::new(10),
             ends: QmvEnds::default(),
         };
         let lower_at = |rows: MetalStepTape, profile| {
@@ -12149,14 +12310,14 @@ mod tests {
         let (dtype, scale) = (dequant_dtype_for(&p), scale_dtype_for(&p));
         let gemm = |n, k| {
             row_tape(plain(&[MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(0),
-                output: Slot(1),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(k),
+                input: Slot::new(0),
+                output: Slot::new(1),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(k),
                 group_size: AffineGroupSize::new(64).unwrap(),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ends: QmvEnds::default(),
             })]))
         };
@@ -12210,30 +12371,47 @@ mod tests {
         use KernelId::{AffineW4a8Quant as Quant, FusedAddRmsNorm, RmsNorm};
         let gemm = |input, output, n, k| {
             MetalStep::AffineQmm(AffineMatmul {
-                input: Slot(input),
-                output: Slot(output),
-                layer: LayerId(0),
-                n: NDim(n),
-                k: KDim(k),
+                input: Slot::new(input),
+                output: Slot::new(output),
+                layer: LayerId::new(0),
+                n: NDim::new(n),
+                k: KDim::new(k),
                 group_size: AffineGroupSize::new(64).unwrap(),
                 bits: AffineBits::new(4).unwrap(),
-                vector_limit: QmvBatchLimit(10),
+                vector_limit: QmvBatchLimit::new(10),
                 ends: QmvEnds::default(),
             })
         };
-        let hidden = HiddenSize(5120);
+        let hidden = crate::tape::ids::HiddenSize::new(5120);
         let steps = [
             // The input norm, then qkv and z of its rows.
-            MetalStep::RmsNorm(Slot(1), Slot(0), LayerId(0), hidden, RowsPerToken(1)),
+            MetalStep::RmsNorm(
+                Slot::new(1),
+                Slot::new(0),
+                LayerId::new(0),
+                hidden,
+                RowsPerToken::new(1),
+            ),
             gemm(0, 2, 10240, 5120),
             gemm(0, 3, 6144, 5120),
             // The out projection of another activation.
             gemm(4, 5, 5120, 6144),
             // The post-attention norm, then gate and up of its rows.
-            MetalStep::FusedAddRmsNorm(Slot(5), Slot(1), LayerId(0), hidden, RowsPerToken(1)),
+            MetalStep::FusedAddRmsNorm(
+                Slot::new(5),
+                Slot::new(1),
+                LayerId::new(0),
+                hidden,
+                RowsPerToken::new(1),
+            ),
             gemm(5, 6, 17408, 5120),
             gemm(5, 7, 17408, 5120),
-            MetalStep::SiluMul(Slot(6), Slot(7), Slot(4), IntermediateSize(17408)),
+            MetalStep::SiluMul(
+                Slot::new(6),
+                Slot::new(7),
+                Slot::new(4),
+                IntermediateSize::new(17408),
+            ),
             gemm(4, 3, 5120, 17408),
         ];
         // One weight per projection, as a real layer states them: qkv (k=5120) and the out
@@ -12246,7 +12424,7 @@ mod tests {
                 let mut site = TEST_SITE.clone();
                 for s in &mut site {
                     if s.kind == WeightKind::Linear {
-                        s.ix = SourceIx(10_000 + 10 * row as u32 + s.ix.0 % 10);
+                        s.ix = SourceIx::new(10_000 + 10 * row as u32 + s.ix.get() % 10);
                     }
                 }
                 site
@@ -12361,23 +12539,23 @@ mod tests {
         let gemm = |input, output, n| {
             StepRow::Step(
                 MetalStep::AffineQmm(AffineMatmul {
-                    input: Slot(input),
-                    output: Slot(output),
-                    layer: LayerId(0),
-                    n: NDim(n),
-                    k: KDim(2048),
+                    input: Slot::new(input),
+                    output: Slot::new(output),
+                    layer: LayerId::new(0),
+                    n: NDim::new(n),
+                    k: KDim::new(2048),
                     group_size: AffineGroupSize::new(64).unwrap(),
                     bits: AffineBits::new(4).unwrap(),
-                    vector_limit: QmvBatchLimit(10),
+                    vector_limit: QmvBatchLimit::new(10),
                     ends: QmvEnds::default(),
                 }),
                 None,
             )
         };
         let looped = StepRow::Loop {
-            iters: LoopIters(2),
-            body: BodyLen(1),
-            stride: LayerStride(1),
+            iters: LoopIters::new(2),
+            body: BodyLen::new(1),
+            stride: LayerStride::new(1),
         };
         // q, k and v of slot 0, the output projection of slot 4, then a loop over slot 0's.
         let rows = vec![
@@ -12427,13 +12605,13 @@ mod tests {
             let tape = row_tape(plain(std::slice::from_ref(step)));
             lower_subtile_tape_to_metal(&tape, &p, bake_point(512, None)).expect("lowers")
         };
-        let every = at(&MetalStep::TanhSoftCap(Slot(2), Slot(2), width));
+        let every = at(&MetalStep::TanhSoftCap(Slot::new(2), Slot::new(2), width));
         assert_eq!(gated_steps(&every), [(KernelId::TanhSoftCap, None)]);
         assert_eq!(
             every.commands.get(0).lowered().function,
             "tanh_soft_cap_bf16_specialized"
         );
-        let scale = LogitOp::Scale(Scale(0.25));
+        let scale = LogitOp::Scale(Scale::new(0.25));
         for (op, kernel, function, constant, [input, output]) in [
             (
                 LogitOp::SoftCap,
@@ -12450,7 +12628,12 @@ mod tests {
                 [1, 0],
             ),
         ] {
-            let tape = at(&MetalStep::SampledLogits(Slot(2), Slot(2), op, width));
+            let tape = at(&MetalStep::SampledLogits(
+                Slot::new(2),
+                Slot::new(2),
+                op,
+                width,
+            ));
             assert_eq!(gated_steps(&tape), [(kernel, None)]);
             let c = tape.commands.get(0).lowered();
             assert_eq!(c.function, function);
@@ -12500,7 +12683,7 @@ mod tests {
         assert_eq!(gated_steps(&tape), want);
         // K, then V: each binds its own codes and scales, and no rotary table.
         use RuntimeBindingKind as RB;
-        let layer = crate::tape::ids::LayerId(0);
+        let layer = crate::tape::ids::LayerId::new(0);
         let staged: Vec<(RB, RB)> = (tape.commands.iter())
             .filter(|c| c.lowered().kernel == KernelId::KvStage)
             .map(|c| {
@@ -12831,7 +13014,7 @@ mod tests {
     #[test]
     fn int8_writer_encode_binds_the_kernel_abi() {
         use RuntimeBindingKind as RB;
-        let layer = crate::tape::ids::LayerId(0);
+        let layer = crate::tape::ids::LayerId::new(0);
         let rt = |binding_index, kind| Binding::Runtime {
             kind,
             binding_index,
@@ -12875,7 +13058,8 @@ mod tests {
         );
 
         let width = ActivationWidth::of_cols(VOCAB);
-        let scalar_mul = MetalStep::ScalarMul(Slot(2), Slot(3), Scale(0.0625), width);
+        let scalar_mul =
+            MetalStep::ScalarMul(Slot::new(2), Slot::new(3), Scale::new(0.0625), width);
         let mut scratch = 0u32;
         let mut moe_scratch = 0u32;
         let mut roped_k = 0u32;
@@ -12949,7 +13133,7 @@ mod tests {
     #[test]
     fn the_embed_splice_dispatches_whole_rows() {
         let p = with(tp(), |x| x.hidden = HiddenSize::new(2688));
-        let cmds = lower_alone(&p, &MetalStep::SpliceMmEmbeds(Slot(0)), 8);
+        let cmds = lower_alone(&p, &MetalStep::SpliceMmEmbeds(Slot::new(0)), 8);
         let d = cmds[0].lowered().dispatch;
         assert_eq!(d.threadgroups, (2688u32.div_ceil(256), 8, 1));
         assert_eq!(d.threads_per_threadgroup, (256, 1, 1));
@@ -13005,7 +13189,7 @@ mod tests {
         assert_eq!(cmd.lowered().bindings.len(), 5);
         // The `layer` baked into the bindings = inst.layer + layer_offset.
         // The site's first Linear source, at inst.layer + layer_offset.
-        let affine = affine_weight_bindings(src(WeightKind::Linear, 0), LayerId(8));
+        let affine = affine_weight_bindings(src(WeightKind::Linear, 0), LayerId::new(8));
         assert_eq!(cmd.lowered().bindings[..3], affine);
         match &cmd.lowered().bindings[0] {
             Binding::Source {
@@ -13015,7 +13199,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*which, WeightTensor::Weight);
-                assert_eq!(layer.0, 8);
+                assert_eq!(layer.get(), 8);
                 assert_eq!(*binding_index, 0);
             }
             _ => panic!("bindings[0]: expected Source"),
@@ -13196,10 +13380,10 @@ mod tests {
     #[test]
     fn silu_mul_lowers_with_three_arena_bindings_and_n_constant() {
         let inst = MetalStep::SiluMul(
-            /*gate=*/ Slot(5),
-            /*up=*/ Slot(6),
-            /*out=*/ Slot(7),
-            /*width=*/ IntermediateSize(11008),
+            /*gate=*/ Slot::new(5),
+            /*up=*/ Slot::new(6),
+            /*out=*/ Slot::new(7),
+            /*width=*/ IntermediateSize::new(11008),
         );
         let mut scratch = 0u32;
         let mut moe_scratch = 0u32;
@@ -13275,8 +13459,8 @@ mod tests {
     #[test]
     fn affine_qmm_qmm_t_unaligned_n_picks_unaligned_kernel() {
         let inst = MetalStep::AffineQmm(AffineMatmul {
-            layer: LayerId(0),
-            n: NDim(2050),
+            layer: LayerId::new(0),
+            n: NDim::new(2050),
             ..q_proj()
         });
         let mut scratch = 0u32;
@@ -13316,7 +13500,7 @@ mod tests {
     #[test]
     fn affine_embed_lowers_to_single_command_with_2d_dispatch() {
         let inst = MetalStep::AffineEmbed(
-            /*out_slot=*/ Slot(0),
+            /*out_slot=*/ Slot::new(0),
             AffineGroupSize::new(64).unwrap(),
             AffineBits::new(4).unwrap(),
             crate::tape::lowered::ActivationWidth::of_cols(2048),
@@ -13376,7 +13560,7 @@ mod tests {
                 assert_eq!(*ix, embedding);
                 assert_eq!(*which, WeightTensor::Weight);
                 // Embed is unlayered — `layer = 0` regardless of layer_offset.
-                assert_eq!(layer.0, 0);
+                assert_eq!(layer.get(), 0);
                 assert_eq!(*binding_index, 0);
             }
             _ => panic!("bindings[0]: expected the AffineQuantEmbedding source"),
@@ -13429,11 +13613,11 @@ mod tests {
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         let four = AffineBits::new(4).unwrap();
         MoeBlock {
-            experts: NumExperts(experts),
-            top_k: TopK(8),
-            inter: IntermediateSize(512),
-            hidden: HiddenSize(2048),
-            router_in: HiddenSize(2048),
+            experts: NumExperts::new(experts),
+            top_k: TopK::new(8),
+            inter: IntermediateSize::new(512),
+            hidden: HiddenSize::new(2048),
+            router_in: HiddenSize::new(2048),
             router: RouterBundle::SharedFused,
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
@@ -13486,11 +13670,11 @@ mod tests {
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         let three = AffineBits::new(3).unwrap();
         MoeBlock {
-            experts: NumExperts(128),
-            top_k: TopK(4),
-            inter: IntermediateSize(2880),
-            hidden: HiddenSize(2880),
-            router_in: HiddenSize(2880),
+            experts: NumExperts::new(128),
+            top_k: TopK::new(4),
+            inter: IntermediateSize::new(2880),
+            hidden: HiddenSize::new(2880),
+            router_in: HiddenSize::new(2880),
             router: RouterBundle::GptOss,
             bundle: ExpertBundle::GptOss,
             input: RouterInput::Raw,
@@ -13547,8 +13731,8 @@ mod tests {
         };
         let three = AffineBits::new(3).unwrap();
         let gate = ExpertMatmul {
-            rows: MoeRows::Tokens(Slot(1)),
-            layer: LayerId(0),
+            rows: MoeRows::Tokens(Slot::new(1)),
+            layer: LayerId::new(0),
             proj: ExpertProj::Gate,
             group_size: AffineGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(three),
@@ -13588,7 +13772,7 @@ mod tests {
                 Binding::Source {
                     ix: bias,
                     which: WeightTensor::MoeExpertGateUpLinearBias,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 4,
                 },
             ]
@@ -13598,12 +13782,16 @@ mod tests {
         // top-k index naming the expert whose down bias it adds.
         let down = ExpertMatmul {
             rows: MoeRows::Scratch(MoeRegion::ExpertGate),
-            layer: LayerId(0),
+            layer: LayerId::new(0),
             proj: ExpertProj::Down,
             group_size: AffineGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(three),
         };
-        let commands = lower(MoeStep::DownCombine(down, Slot(2), CombineEnds::default()));
+        let commands = lower(MoeStep::DownCombine(
+            down,
+            Slot::new(2),
+            CombineEnds::default(),
+        ));
         assert_eq!(commands.len(), 2, "down GEMM, combine");
         let combine = &commands[1];
         assert_eq!(combine.lowered().kernel, KernelId::MoeWeightedSum);
@@ -13633,7 +13821,7 @@ mod tests {
                 Binding::Source {
                     ix: bias,
                     which: WeightTensor::MoeExpertDownLinearBias,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 5,
                 },
             ]
@@ -13664,8 +13852,8 @@ mod tests {
             |step| lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a W4A8 step lowers");
         let four = AffineBits::new(4).unwrap();
         let gate = ExpertMatmul {
-            rows: MoeRows::Tokens(Slot(1)),
-            layer: LayerId(0),
+            rows: MoeRows::Tokens(Slot::new(1)),
+            layer: LayerId::new(0),
             proj: ExpertProj::Gate,
             group_size: AffineGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(four),
@@ -13724,12 +13912,16 @@ mod tests {
 
         let down = ExpertMatmul {
             rows: MoeRows::Scratch(MoeRegion::ExpertGate),
-            layer: LayerId(0),
+            layer: LayerId::new(0),
             proj: ExpertProj::Down,
             group_size: AffineGroupSize::new(64).unwrap(),
             width: ExpertWidth::OpUniform(four),
         };
-        let commands = lower(MoeStep::DownCombine(down, Slot(2), CombineEnds::default()));
+        let commands = lower(MoeStep::DownCombine(
+            down,
+            Slot::new(2),
+            CombineEnds::default(),
+        ));
         let kernels: Vec<KernelId> = commands.iter().map(|c| c.lowered().kernel).collect();
         assert_eq!(
             kernels,
@@ -13774,7 +13966,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::ExpertProj;
         let four = AffineBits::new(4).unwrap();
         let block = qwen_moe_block(128);
-        let tokens = MoeRows::Tokens(Slot(1));
+        let tokens = MoeRows::Tokens(Slot::new(1));
         let p = tp();
         let sorted_rows = |bucket_m| {
             let mut bytes = 0;
@@ -13792,7 +13984,7 @@ mod tests {
             let lower = |step| {
                 lower_moe_step(&p, &block, step, row(), at, &mut 0).expect("a MoE step lowers")
             };
-            let router = lower(MoeStep::RouterLogits(tokens, LayerId(0), None));
+            let router = lower(MoeStep::RouterLogits(tokens, LayerId::new(0), None));
             assert_eq!(
                 router[0].bindings().nth(1),
                 Some(Binding::ArenaSlot {
@@ -13803,7 +13995,7 @@ mod tests {
             );
             let gate = ExpertMatmul {
                 rows: tokens,
-                layer: LayerId(0),
+                layer: LayerId::new(0),
                 proj: ExpertProj::Gate,
                 group_size: AffineGroupSize::new(64).unwrap(),
                 width: ExpertWidth::OpUniform(four),
@@ -13833,11 +14025,11 @@ mod tests {
         use crate::tape::step::{ExpertQuant, ExpertWidths, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         MoeBlock {
-            experts: NumExperts(512),
-            top_k: TopK(22),
-            inter: IntermediateSize(2688),
-            hidden: HiddenSize(1024),
-            router_in: HiddenSize(4096),
+            experts: NumExperts::new(512),
+            top_k: TopK::new(22),
+            inter: IntermediateSize::new(2688),
+            hidden: HiddenSize::new(1024),
+            router_in: HiddenSize::new(4096),
             router: RouterBundle::SharedFused,
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
@@ -13863,8 +14055,8 @@ mod tests {
         use scratchy_subtile::subtile_ir::ExpertProj;
         let (block, p) = (latent_relu2_block(), tp());
         let up = ExpertMatmul {
-            rows: MoeRows::Tokens(Slot(1)),
-            layer: LayerId(0),
+            rows: MoeRows::Tokens(Slot::new(1)),
+            layer: LayerId::new(0),
             proj: ExpertProj::Up,
             group_size: AffineGroupSize::new(64).unwrap(),
             width: ExpertWidth::Declared(AffineBits::new(4).unwrap()),
@@ -13916,7 +14108,7 @@ mod tests {
         );
         // The router: `[m, 512]` logits contracting the 4096-wide block input.
         let router = lower(
-            MoeStep::RouterLogits(MoeRows::Tokens(Slot(2)), LayerId(0), None),
+            MoeStep::RouterLogits(MoeRows::Tokens(Slot::new(2)), LayerId::new(0), None),
             8,
         );
         let TapeCommand::Gemm(g) = router[0] else {
@@ -13942,11 +14134,12 @@ mod tests {
         let block = qwen_moe_block(256);
         let p = tp();
         let norm = RowNorm {
-            layer: LayerId(0),
-            eps: Eps(1e-6),
-            offset: GainOffset(0.0),
+            layer: LayerId::new(0),
+            eps: Eps::new(1e-6),
+            offset: GainOffset::new(0.0),
         };
-        let step = MoeStep::RouterLogits(MoeRows::Normed(Slot(1), norm), LayerId(0), None);
+        let step =
+            MoeStep::RouterLogits(MoeRows::Normed(Slot::new(1), norm), LayerId::new(0), None);
         for bucket_m in [1, 2, 8, 64] {
             let at = MoeBake {
                 bucket_m,

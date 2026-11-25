@@ -1568,15 +1568,25 @@ pub struct GemmOperands {
 /// A GEMM weight's layer, as a command table holds it: two bytes, which every model's layer
 /// count fits (a model of more refuses its table).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize)]
-pub struct PackedLayer(pub u16);
+pub struct PackedLayer(u16);
 
 impl PackedLayer {
+    /// The packed layer `v`, as a baked table's literal names it.
+    pub const fn new(v: u16) -> Self {
+        Self(v)
+    }
+
+    /// The packed layer.
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+
     pub fn of(layer: LayerId) -> Option<Self> {
-        u16::try_from(layer.0).ok().map(Self)
+        u16::try_from(layer.get()).ok().map(Self)
     }
 
     pub fn layer(self) -> LayerId {
-        LayerId(u32::from(self.0))
+        LayerId::new(u32::from(self.0))
     }
 }
 
@@ -1599,14 +1609,14 @@ impl CommandTable {
     /// No commands.
     pub const EMPTY: Self = Self {
         commands: &[],
-        symbols: PartArray::of(&[]),
-        constants: PartArray::of(&[]),
-        dispatches: PartArray::of(&[]),
-        bindings: PartArray::of(&[]),
-        gemms: PartArray::of(&[]),
-        gemm_entries: PartArray::of(&[]),
-        gemm_operands: PartArray::of(&[]),
-        gates: PartArray::of(&[]),
+        symbols: PartArray::new(&[]),
+        constants: PartArray::new(&[]),
+        dispatches: PartArray::new(&[]),
+        bindings: PartArray::new(&[]),
+        gemms: PartArray::new(&[]),
+        gemm_entries: PartArray::new(&[]),
+        gemm_operands: PartArray::new(&[]),
+        gates: PartArray::new(&[]),
     };
 
     /// The command at `ix`, its fields read out of the part arrays.
@@ -1764,14 +1774,14 @@ impl CommandTableParts {
     pub fn leak(self) -> &'static CommandTable {
         Box::leak(Box::new(CommandTable {
             commands: baked(self.commands),
-            symbols: PartArray::of(baked(self.symbols)),
-            constants: PartArray::of(baked(self.constants)),
-            dispatches: PartArray::of(baked(self.dispatches)),
-            bindings: PartArray::of(baked(self.bindings)),
-            gemms: PartArray::of(baked(self.gemms)),
-            gemm_entries: PartArray::of(baked(self.gemm_entries)),
-            gemm_operands: PartArray::of(baked(self.gemm_operands)),
-            gates: PartArray::of(baked(self.gates)),
+            symbols: PartArray::new(baked(self.symbols)),
+            constants: PartArray::new(baked(self.constants)),
+            dispatches: PartArray::new(baked(self.dispatches)),
+            bindings: PartArray::new(baked(self.bindings)),
+            gemms: PartArray::new(baked(self.gemms)),
+            gemm_entries: PartArray::new(baked(self.gemm_entries)),
+            gemm_operands: PartArray::new(baked(self.gemm_operands)),
+            gates: PartArray::new(baked(self.gates)),
         }))
     }
 }
@@ -1837,7 +1847,19 @@ impl std::hash::Hash for TapeCommands {
 /// A tape's command list, more than a [`CommandIx`] can index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooManyCommands {
-    pub distinct: usize,
+    distinct: usize,
+}
+
+impl TooManyCommands {
+    /// The refusal of a list of `distinct` commands.
+    pub const fn new(distinct: usize) -> Self {
+        Self { distinct }
+    }
+
+    /// The distinct commands the list holds.
+    pub const fn get(self) -> usize {
+        self.distinct
+    }
 }
 
 /// `v` as a tape holds it: each distinct command once in the table, the list as positions in it.
@@ -2212,7 +2234,7 @@ pub struct GemmDims {
 impl LayerId {
     /// This layer, `by` iterations further into a re-rolled layer loop.
     pub const fn advance(self, by: u32) -> Self {
-        Self(self.0 + by)
+        Self::new(self.get() + by)
     }
 }
 
@@ -2529,7 +2551,7 @@ impl LoweredMetalTape {
         sampled: crate::tape::ids::SampledRowCount,
     ) -> Option<LogitsOverflow> {
         let holds = self.logits_slot_rows(decode_rows);
-        let writes = self.logits_slot_rows(Some(DecodeRows(sampled.get())));
+        let writes = self.logits_slot_rows(Some(DecodeRows::new(sampled.get())));
         (writes > holds).then_some(LogitsOverflow { writes, holds })
     }
 

@@ -176,7 +176,7 @@ impl UnrolledSteps {
         let (mut args, mut op_of) = (vec![Vec::new(); n], HashMap::new());
         for item in unrolled {
             let TapeItem::Step(s) = item else { continue };
-            let j = s.source_op.0;
+            let j = s.source_op.get();
             let no = |why| no(j, why);
             let mut a = Vec::with_capacity(s.inputs.len());
             for (k, input) in s.inputs.iter().enumerate() {
@@ -281,7 +281,7 @@ impl OpColours {
 
     fn at(&self, tile: u32, slot: u8) -> Result<Slot, Refused> {
         let c = self.by_tile.get(&(tile, slot));
-        c.map(|c| Slot(*c))
+        c.map(|c| Slot::new(*c))
             .ok_or(Refused::Uncoloured { tile, slot })
     }
 
@@ -320,7 +320,7 @@ impl OpColours {
                 };
                 self.of(l, j).map_err(why)
             }
-            None => Ok(Slot(self.result.index())),
+            None => Ok(Slot::new(self.result.index())),
         }
     }
 }
@@ -626,10 +626,10 @@ impl Recording<'_> {
     fn embedded_hidden(&self, e: usize) -> Slot {
         let value = ArenaValue::Source(e as u32);
         self.named.borrow_mut().push(RowOperand {
-            slot: Slot(0),
+            slot: Slot::new(0),
             value,
         });
-        Slot(0)
+        Slot::new(0)
     }
 
     /// The operand a fold names, read as an activation.
@@ -675,15 +675,15 @@ impl Recording<'_> {
             SourceBinding::Weight { index, .. }
             | SourceBinding::WeightScale { index, .. }
             | SourceBinding::BundleTensor { index, .. } => {
-                LayerId(index.map_or(0, |u| u.get() as u32))
+                LayerId::new(index.map_or(0, |u| u.get() as u32))
             }
-            _ => LayerId(0),
+            _ => LayerId::new(0),
         }
     }
 
     /// The layer of `i`'s weight, or 0 when it has none.
     fn weight_layer(&self, i: usize) -> LayerId {
-        self.weight(i).map_or(LayerId(0), |e| self.layer(e))
+        self.weight(i).map_or(LayerId::new(0), |e| self.layer(e))
     }
 
     /// A weight's accessor base: its path joined with `_`. Its layer is its unroll index's alone
@@ -816,10 +816,10 @@ impl Recording<'_> {
                     experts: e,
                     router: r,
                 } => {
-                    (experts, router) = (Some(st::NumExperts(e.get())), Some(r));
+                    (experts, router) = (Some(st::NumExperts::new(e.get())), Some(r));
                     router_in = Some(self.operand_width(j, 0)?);
                 }
-                SubOp::RouteTopK { k: t } => k = Some(st::TopK(t.get())),
+                SubOp::RouteTopK { k: t } => k = Some(st::TopK::new(t.get())),
                 SubOp::ExpertMatmul {
                     proj,
                     n,
@@ -831,14 +831,14 @@ impl Recording<'_> {
                     match proj {
                         ExpertProj::Gate => gate = width,
                         ExpertProj::Up => {
-                            (inter, bundle) = (Some(Inter(n)), Some(b));
+                            (inter, bundle) = (Some(Inter::new(n)), Some(b));
                             let (group, _) = self.affine(j, q.group().get(), q.bits().get())?;
                             (group_size, up) = (Some(group), width);
                         }
                         ExpertProj::Down => down = width,
                     }
                 }
-                SubOp::ExpertCombine { hidden: h, .. } => hidden = Some(W(h)),
+                SubOp::ExpertCombine { hidden: h, .. } => hidden = Some(W::new(h)),
                 _ => {}
             }
         }
@@ -866,8 +866,8 @@ impl Recording<'_> {
     /// The width of op `i`'s operand `k` rows: a step's output, or a source's columns.
     fn operand_width(&self, i: usize, k: u8) -> Result<W, StepRefusal> {
         match self.arg(i, k)? {
-            InputRef::Op(a) => Ok(W(self.graph.shape(self.graph.op_output[a]).cols)),
-            InputRef::Ext(e) => Ok(W(self.l.input.sources[e].cols)),
+            InputRef::Op(a) => Ok(W::new(self.graph.shape(self.graph.op_output[a]).cols)),
+            InputRef::Ext(e) => Ok(W::new(self.l.input.sources[e].cols)),
         }
     }
 
@@ -907,7 +907,7 @@ impl Recording<'_> {
                 _ => None,
             })
             .ok_or_else(no)?;
-        let layer = LayerId(layer as u32);
+        let layer = LayerId::new(layer as u32);
         Ok((layer, RopeFormTag::NeoX, class, vec![self.rotary(i)]))
     }
 
@@ -968,7 +968,7 @@ impl Recording<'_> {
         }
         let rows = st::RowNorm {
             layer: self.weight_layer(a),
-            eps: st::Eps(eps),
+            eps: st::Eps::new(eps),
             offset: offset(gain),
         };
         let site = self.site(a, WeightKind::RmsNorm, self.weight_of(a)?)?;
@@ -1183,7 +1183,7 @@ impl Recording<'_> {
             // An identity multiply emits nothing.
             if scale != 1.0 {
                 let (zero, out) = (self.embedded_hidden(e), self.colour(i0)?);
-                let step = MetalStep::ScalarMul(zero, out, st::Scale(scale), self.width(i0));
+                let step = MetalStep::ScalarMul(zero, out, st::Scale::new(scale), self.width(i0));
                 rows.push(row(em(step, &[zero], &[out], Vec::new())));
             }
         }
@@ -1326,7 +1326,7 @@ impl Recording<'_> {
                         gain: g @ GainConvention::OnePlusScale,
                         ..
                     } => MetalStep::FusedAddRmsNormWithOffset(x, res, layer, offset(g)),
-                    _ => MetalStep::FusedAddRmsNorm(x, res, layer, self.hidden, Rows(1)),
+                    _ => MetalStep::FusedAddRmsNorm(x, res, layer, self.hidden, Rows::new(1)),
                 };
                 let site = self.site(i, WeightKind::RmsNorm, self.weight_of(i)?)?;
                 let writes: Vec<Slot> = [res, out].into_iter().chain(self.gain_add(i)?).collect();
@@ -1382,7 +1382,7 @@ impl Recording<'_> {
                 let e = self.source_operand(i, gain)?;
                 let rows = st::RowNorm {
                     layer: self.layer(e),
-                    eps: st::Eps(eps),
+                    eps: st::Eps::new(eps),
                     offset: offset(g),
                 };
                 let step = MetalStep::NormAdd(x, res, out, rows, self.hidden);
@@ -1581,7 +1581,7 @@ impl Recording<'_> {
         };
         let scale_of = |s: Option<SlotId>| match s.map(op).transpose()? {
             None => Ok(None),
-            Some((_, &SubOp::RouteScale { scale })) => Ok(Some(st::Scale(scale))),
+            Some((_, &SubOp::RouteScale { scale })) => Ok(Some(st::Scale::new(scale))),
             Some(_) => Err(self.no(i, Refused::FusionShape)),
         };
         let (scale, post_scale) = (scale_of(scale)?, scale_of(post_scale)?);
@@ -1652,7 +1652,7 @@ impl Recording<'_> {
         let members = steps.iter().flatten().map(|s| self.op_at(i, *s));
         let members = members.collect::<Result<Vec<usize>, _>>()?;
         let no = || self.no(i, Refused::FusionShape);
-        let width = W(self.graph.shape(self.graph.op_output[i]).cols);
+        let width = W::new(self.graph.shape(self.graph.op_output[i]).cols);
         let mut prog = st::RowProgram {
             instrs: [None; st::ROW_PROGRAM_INSTRS],
             inputs: [None; 4],
@@ -1705,7 +1705,7 @@ impl Recording<'_> {
                         dst,
                         a,
                         gain: (gains - 1) as u8,
-                        eps: st::Eps(eps),
+                        eps: st::Eps::new(eps),
                         offset: offset(gain),
                     }
                 }
@@ -1723,7 +1723,7 @@ impl Recording<'_> {
                 SubOp::ScalarMul { scale } => R::Scale {
                     dst,
                     a,
-                    scale: st::Scale(scale),
+                    scale: st::Scale::new(scale),
                 },
                 _ => return Err(no()),
             };
@@ -1769,7 +1769,7 @@ impl Recording<'_> {
     fn prefix_layer(&self, i: usize) -> Option<LayerId> {
         match self.arg(i, 1).ok()? {
             InputRef::Ext(e) => match self.l.bindings()[e] {
-                SourceBinding::PrefixK { layer } => Some(LayerId(layer as u32)),
+                SourceBinding::PrefixK { layer } => Some(LayerId::new(layer as u32)),
                 _ => None,
             },
             InputRef::Op(_) => None,
@@ -1797,7 +1797,7 @@ impl Recording<'_> {
                 attn,
                 pairing,
                 ..
-            } => Ok((LayerId(layer), pairing, attn)),
+            } => Ok((LayerId::new(layer), pairing, attn)),
             _ => Err(self.no(i, Refused::FusionShape)),
         }
     }
@@ -1904,8 +1904,8 @@ impl Recording<'_> {
                     SubOp::Reshape {
                         rows: RowScale::Times(k),
                         cols,
-                    } => (W(cols), k.get()),
-                    _ => (W(self.graph.shape(self.graph.op_output[i]).cols), 1),
+                    } => (W::new(cols), k.get()),
+                    _ => (W::new(self.graph.shape(self.graph.op_output[i]).cols), 1),
                 };
                 // The (w + offset) gain add rides the norm's writes, ahead of its output.
                 let writes = self.gain_add(i)?.into_iter().chain([out]).collect();
@@ -1913,10 +1913,15 @@ impl Recording<'_> {
             }
         };
         let step = match gain {
-            GainConvention::OnePlusScale => {
-                MetalStep::ScalarOffsetRmsNorm(input, out, layer, offset(gain), width, Rows(rows))
-            }
-            GainConvention::Scale => MetalStep::RmsNorm(input, out, layer, width, Rows(rows)),
+            GainConvention::OnePlusScale => MetalStep::ScalarOffsetRmsNorm(
+                input,
+                out,
+                layer,
+                offset(gain),
+                width,
+                Rows::new(rows),
+            ),
+            GainConvention::Scale => MetalStep::RmsNorm(input, out, layer, width, Rows::new(rows)),
         };
         Ok(em(step, &[input], &writes, site))
     }
@@ -1938,7 +1943,7 @@ impl Recording<'_> {
         let (mut out, mut input, e) = (self.colour(mm)?, self.read(mm, 0)?, self.weight_of(mm)?);
         let layer = self.layer(e);
         let k = self.graph.tensors[e].rows;
-        let (nd, kd) = (st::NDim(n), st::KDim(k));
+        let (nd, kd) = (st::NDim::new(n), st::KDim::new(k));
         let mut site = self.site(mm, WeightKind::Linear, e)?;
         // What the matmul's folds put around its dot: the norm its input passes through (it reads
         // the norm's input and gain), and the residual add its rows feed (it writes the add's
@@ -1953,7 +1958,7 @@ impl Recording<'_> {
                     };
                     input = self.read(nrm, 0)?;
                     let layer = self.weight_layer(nrm);
-                    let (eps, offset) = (st::Eps(eps), offset(gain));
+                    let (eps, offset) = (st::Eps::new(eps), offset(gain));
                     ends.norm = Some(st::RowNorm { layer, eps, offset });
                     site.extend(self.site(nrm, WeightKind::RmsNorm, self.weight_of(nrm)?)?);
                 }
@@ -1975,7 +1980,7 @@ impl Recording<'_> {
                         let SubOp::ScalarMul { scale } = *self.op(self.op_at(mm, sc)?) else {
                             return Err(self.no(mm, Refused::FusionShape));
                         };
-                        ends.scale = Some(st::Scale(scale));
+                        ends.scale = Some(st::Scale::new(scale));
                     }
                     // The command writes the chain's last buffer: the add's, over the residual.
                     let last = add.map(|(a, _)| a).or(scale).or(bias);
@@ -2007,7 +2012,7 @@ impl Recording<'_> {
                     k: kd,
                     group_size,
                     bits,
-                    vector_limit: st::QmvBatchLimit(affine_qmm_vector_limit(k, n)),
+                    vector_limit: st::QmvBatchLimit::new(affine_qmm_vector_limit(k, n)),
                     ends,
                 })
             }
@@ -2065,7 +2070,7 @@ impl Recording<'_> {
                     RowScale::Times(k) => (k.get(), 1),
                     RowScale::Over(k) => (1, k.get()),
                 };
-                let step = S::Reshape(input, out, Rows(mult), st::RowsDivisor(div));
+                let step = S::Reshape(input, out, Rows::new(mult), st::RowsDivisor::new(div));
                 let mut e = em(step, &[input], &[out], Vec::new());
                 e.sig.metadata = true;
                 e
@@ -2129,7 +2134,7 @@ impl Recording<'_> {
             L::KvAppend { layer, attn, .. } => {
                 let (k, v) = (self.read(i, 0)?, self.read(i, 1)?);
                 let (k_op, v_op) = (self.step_arg(i, 0)?, self.step_arg(i, 1)?);
-                let layer = LayerId(layer);
+                let layer = LayerId::new(layer);
                 // Each operand's offset, for a codec to remove (`kv_writer_codec` refuses one).
                 let offsets = st::KvOffsets {
                     k: self.kv_offset(i, k_op, layer)?.0,
@@ -2173,10 +2178,14 @@ impl Recording<'_> {
                 // appending nothing reads its cache's layer off its prefix K source.
                 let writer = self.step_arg(i, 3).ok();
                 let (layer, pairing, rotated) = match writer.map(|w| *self.op(w)) {
-                    Some(L::RopeAppend { layer, pairing, .. }) => (LayerId(layer), pairing, true),
-                    Some(L::KvAppend { layer, .. }) => (LayerId(layer), RopeFormTag::NeoX, false),
+                    Some(L::RopeAppend { layer, pairing, .. }) => {
+                        (LayerId::new(layer), pairing, true)
+                    }
+                    Some(L::KvAppend { layer, .. }) => {
+                        (LayerId::new(layer), RopeFormTag::NeoX, false)
+                    }
                     _ => (
-                        self.prefix_layer(i).unwrap_or(LayerId(0)),
+                        self.prefix_layer(i).unwrap_or(LayerId::new(0)),
                         RopeFormTag::NeoX,
                         true,
                     ),
@@ -2283,10 +2292,12 @@ impl Recording<'_> {
             // Identity — the op's buffer IS its operand's (in place by contract).
             L::ScalarMul { scale: 1.0 } => return Ok(None),
             L::ScalarMul { scale } if self.in_logit_tail(i) => {
-                let op = st::LogitOp::Scale(st::Scale(scale));
+                let op = st::LogitOp::Scale(st::Scale::new(scale));
                 unary(&|a, b, w| S::SampledLogits(a, b, op, w))?
             }
-            L::ScalarMul { scale } => unary(&|a, b, w| S::ScalarMul(a, b, st::Scale(scale), w))?,
+            L::ScalarMul { scale } => {
+                unary(&|a, b, w| S::ScalarMul(a, b, st::Scale::new(scale), w))?
+            }
             // The accessor is the UPSTREAM gemm's LinearLayer (the bias rides on it): base name,
             // layer and storage all come from that gemm.
             L::Elementwise(E::BiasAdd) => {
@@ -2303,7 +2314,7 @@ impl Recording<'_> {
                     _ => st::BiasStorage::Dense,
                 };
                 let layer = self.layer(e);
-                let step = S::MetalBiasAdd(input, out, layer, st::NDim(n), storage);
+                let step = S::MetalBiasAdd(input, out, layer, st::NDim::new(n), storage);
                 em(
                     step,
                     &[input],
@@ -2446,7 +2457,7 @@ impl Recording<'_> {
                 )
             }
             L::DraftAttention { layer, .. } => {
-                let (qkv, out, layer) = (self.read(i, 0)?, out()?, LayerId(layer));
+                let (qkv, out, layer) = (self.read(i, 0)?, out()?, LayerId::new(layer));
                 let mut sites = self.site(i, WeightKind::RmsNorm, self.source_arg(i, 1)?)?;
                 sites.extend(self.site(i, WeightKind::RmsNorm, self.source_arg(i, 2)?)?);
                 sites.push(self.rotary(i));
@@ -2457,7 +2468,7 @@ impl Recording<'_> {
                 e
             }
             L::DraftContextKv { layer, .. } => {
-                let (kv, layer) = (self.read(i, 0)?, LayerId(layer));
+                let (kv, layer) = (self.read(i, 0)?, LayerId::new(layer));
                 let mut sites = self.site(i, WeightKind::RmsNorm, self.source_arg(i, 1)?)?;
                 sites.push(self.rotary(i));
                 let mut e = em(S::DraftContextKv(kv, layer), &[kv], &[], sites);
@@ -2502,7 +2513,7 @@ impl Recording<'_> {
             }
             L::RouterNorm { eps, router } => {
                 let (x, e) = (self.read(i, 0)?, self.source_arg(i, 1)?);
-                let step = MoeStep::RouterNorm(x, self.layer(e), st::Eps(eps));
+                let step = MoeStep::RouterNorm(x, self.layer(e), st::Eps::new(eps));
                 self.moe(i, step, &[x], &[], Some((router.weight_kind(), e)))?
             }
             L::RouterLogits { router, .. } => {
@@ -2518,7 +2529,7 @@ impl Recording<'_> {
                     match *self.op(self.op_at(i, n)?) {
                         SubOp::RouterNorm { eps, .. } => {
                             (rows, reads, _) = self.moe_rows(self.op_at(i, n)?, 0)?;
-                            norm = Some(st::Eps(eps));
+                            norm = Some(st::Eps::new(eps));
                         }
                         SubOp::RmsNorm { .. } => {}
                         _ => return Err(self.no(i, Refused::FusionShape)),
@@ -2550,7 +2561,7 @@ impl Recording<'_> {
             L::RouteTopK { .. } => self.moe(i, MoeStep::TopK, &[], &[], None)?,
             L::RouteGatherScores => self.moe(i, MoeStep::GatherScores, &[], &[], None)?,
             L::RouteScale { scale } => {
-                self.moe(i, MoeStep::Scale(st::Scale(scale)), &[], &[], None)?
+                self.moe(i, MoeStep::Scale(st::Scale::new(scale)), &[], &[], None)?
             }
             L::RouteRenorm => self.moe(i, MoeStep::Renorm, &[], &[], None)?,
             L::RouteExpertScale { router } => {
@@ -2592,12 +2603,12 @@ impl Recording<'_> {
                     L::Reshape {
                         rows: RowScale::Times(k),
                         cols,
-                    } => (W(cols), k.get()),
+                    } => (W::new(cols), k.get()),
                     _ => (self.hidden, 1),
                 };
                 let input = self.colour(a)?;
                 em(
-                    S::RmsNormUnit(input, out, width, Rows(rows)),
+                    S::RmsNormUnit(input, out, width, Rows::new(rows)),
                     &[input],
                     &[out],
                     Vec::new(),
@@ -2636,7 +2647,7 @@ impl Recording<'_> {
 
 /// The constant a `(1 + w)` gain adds to the stored weight.
 fn offset(gain: GainConvention) -> st::GainOffset {
-    st::GainOffset(gain.offset())
+    st::GainOffset::new(gain.offset())
 }
 
 /// The MLX qmv batch limit for an affine-quantized matmul, from the target's table — fixed at M4
@@ -2741,9 +2752,9 @@ pub fn assemble(
                 let body = out.rows.len() - at;
                 if body > 0 {
                     let marker = StepRow::Loop {
-                        iters: st::LoopIters(iters),
-                        body: st::BodyLen(body as u32),
-                        stride: st::LayerStride(stride),
+                        iters: st::LoopIters::new(iters),
+                        body: st::BodyLen::new(body as u32),
+                        stride: st::LayerStride::new(stride),
                     };
                     out.rows.insert(at, marker);
                     let metadata = HazardSig {
@@ -2757,7 +2768,7 @@ pub fn assemble(
                 }
             }
             TapeItem::Step(s) => {
-                let Some(e) = &records.per_op[s.source_op.0] else {
+                let Some(e) = &records.per_op[s.source_op.get()] else {
                     continue;
                 };
                 let (rows, sigs, sites, operands, weights) = match e.lm_head {
@@ -2850,7 +2861,7 @@ pub fn live_from(
     let mut outermost: Vec<Option<usize>> = vec![None; rows.len()];
     for (at, row) in rows.iter().enumerate() {
         if let StepRow::Loop { body, .. } = row {
-            let end = (at + 1 + body.0 as usize).min(rows.len());
+            let end = (at + 1 + body.get() as usize).min(rows.len());
             (outermost[at + 1..end].iter_mut())
                 .filter(|o| o.is_none())
                 .for_each(|o| *o = Some(at));
@@ -3028,9 +3039,14 @@ pub fn proves(
                     body,
                     stride,
                 } => {
-                    let b = k + 1..k + 1 + body.0 as usize;
-                    for it in 0..iters.0 {
-                        expand(&rows[b.clone()], at + b.start, base + it * stride.0, out);
+                    let b = k + 1..k + 1 + body.get() as usize;
+                    for it in 0..iters.get() {
+                        expand(
+                            &rows[b.clone()],
+                            at + b.start,
+                            base + it * stride.get(),
+                            out,
+                        );
                     }
                     k = b.end;
                 }
@@ -3078,8 +3094,8 @@ mod tests {
 
     fn sig(reads: &[u32], writes: &[u32], group: Option<u32>) -> HazardSig {
         HazardSig {
-            reads: reads.iter().map(|s| Slot(*s)).collect(),
-            writes: writes.iter().map(|s| Slot(*s)).collect(),
+            reads: reads.iter().map(|s| Slot::new(*s)).collect(),
+            writes: writes.iter().map(|s| Slot::new(*s)).collect(),
             group: group.map(ExpansionId::new),
             ..HazardSig::default()
         }
@@ -3135,7 +3151,7 @@ mod tests {
     }
 
     fn steps(n: usize) -> Vec<StepRow> {
-        vec![StepRow::Step(MetalStep::SpliceMmEmbeds(Slot(0)), None); n]
+        vec![StepRow::Step(MetalStep::SpliceMmEmbeds(Slot::new(0)), None); n]
     }
 
     fn marker() -> HazardSig {
@@ -3147,9 +3163,9 @@ mod tests {
 
     fn looped(iters: u32, body: u32) -> StepRow {
         StepRow::Loop {
-            iters: st::LoopIters(iters),
-            body: st::BodyLen(body),
-            stride: st::LayerStride(1),
+            iters: st::LoopIters::new(iters),
+            body: st::BodyLen::new(body),
+            stride: st::LayerStride::new(1),
         }
     }
 
@@ -3160,8 +3176,8 @@ mod tests {
     #[test]
     fn a_cache_only_forward_runs_what_its_cache_writes_need() {
         let rope = |q, k, v| HazardSig {
-            kv_w: Some(LayerId(0)),
-            kv_w_reads: Some(vec![Slot(k), Slot(v)]),
+            kv_w: Some(LayerId::new(0)),
+            kv_w_reads: Some(vec![Slot::new(k), Slot::new(v)]),
             ..sig(&[q, k, v], &[q, k, v], None)
         };
         // fc (0 -> 1); norm (1 -> 2); q, k, v projections (2 -> 3, 4, 5); q split (3 -> 6, 7);
@@ -3207,8 +3223,8 @@ mod tests {
     #[test]
     fn a_loop_runs_whole_or_not_at_all() {
         let kv = HazardSig {
-            kv_w: Some(LayerId(0)),
-            kv_w_reads: Some(vec![Slot(3)]),
+            kv_w: Some(LayerId::new(0)),
+            kv_w_reads: Some(vec![Slot::new(3)]),
             ..sig(&[2, 3], &[], None)
         };
         // 0 -> 1 -> 2; a loop writing KV from 2 (2 -> 3, then its writer); 4 -> 5; a loop over 5
@@ -3243,11 +3259,11 @@ mod tests {
     #[test]
     fn a_result_only_forward_runs_what_its_result_needs() {
         let commit = HazardSig {
-            kv_w: Some(LayerId(0)),
+            kv_w: Some(LayerId::new(0)),
             ..sig(&[2], &[], None)
         };
         let attention = HazardSig {
-            kv_r: Some(LayerId(0)),
+            kv_r: Some(LayerId::new(0)),
             ..sig(&[4], &[4], None)
         };
         let select = HazardSig {

@@ -28,11 +28,6 @@ impl Flow {
     pub(crate) const fn new(v: u64) -> Self {
         Self(v)
     }
-
-    /// Its file number.
-    pub(crate) const fn get(self) -> u64 {
-        self.0
-    }
 }
 
 pub(crate) struct Semaphore {

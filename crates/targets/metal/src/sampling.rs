@@ -896,7 +896,7 @@ mod tests {
     /// The sampler's kernels baked for logits `vocab` wide of `dtype`, as a
     /// model's are.
     fn baked(device: &Device, vocab: usize, dtype: CastDtype) -> SamplerKernels {
-        let vocab = LogitsWidth(vocab as u32);
+        let vocab = LogitsWidth::new(vocab as u32);
         let telemetry = cfg!(feature = "sampler-telemetry");
         let keys = SamplerStage::ALL.map(|s| s.key(vocab, dtype, telemetry));
         let stages: [BakedKernel; SamplerStage::COUNT] = crate::aot::baked_kernels(&keys)

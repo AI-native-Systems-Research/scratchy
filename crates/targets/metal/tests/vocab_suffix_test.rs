@@ -73,12 +73,12 @@ fn qmv_key(n: u32, m: u32, codes: AffineCodes) -> (PipelineKey, QmvKernel) {
         AffineBits::new(BITS).unwrap(),
         AffineGroupSize::new(GROUP).unwrap(),
     );
-    let (k, n_dim) = (KDimI32(H as i32), NDimI32(n as i32));
+    let (k, n_dim) = (KDimI32::new(H as i32), NDimI32::new(n as i32));
     let constants: Vec<ConstantValue> = match kernel {
         QmvKernel::Wide { .. } => AffineQmvWideConstants {
             k,
             n: n_dim,
-            m: MDimI32(m as i32),
+            m: MDimI32::new(m as i32),
             codes,
         }
         .into(),

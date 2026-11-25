@@ -37,7 +37,7 @@ use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
     ArenaLayout, ArenaRanks, ArenaRole, ArenaShare, GuestArena, HostArena, Hosting, MetalWorker,
-    ResolvedSources, Slot, SparsePlan, TerminalReads, WorkerError,
+    ResolvedSources, SparsePlan, TerminalReads, WorkerError,
 };
 use crate::MetalAllocator;
 use crate::tape::constants::TapeVariant;
@@ -606,7 +606,7 @@ impl PickedRung<'_> {
         let layout = self.arena_layout(decode_rows);
         let slots = self.ranks.guest_slots(layout.len());
         GuestArena {
-            arena: slots.iter().map(|(_, &Slot(slot))| layout[slot]).collect(),
+            arena: slots.iter().map(|(_, slot)| layout[slot.get()]).collect(),
             scratch: self.scratch_sizes(decode_rows),
         }
     }
@@ -680,7 +680,7 @@ pub fn pick_rung(
     if buckets.is_empty() {
         buckets.push(smallest);
     }
-    let need = MaxBlocksPerSeq(u32::try_from(block_cap).unwrap_or(u32::MAX));
+    let need = MaxBlocksPerSeq::new(u32::try_from(block_cap).unwrap_or(u32::MAX));
     let serves = |t: &&ClassedTape| t.gen_class == gen_class && t.addressing == addressing;
     let no_rung = |s: &MetalBucketSpec| PoolBuildError::NoRung {
         bucket_m: s.bucket_m,
@@ -1938,7 +1938,7 @@ fn commit_options(
                 err_slot.deliver(Delivered::Err(msg));
             } else {
                 let seconds = (fb.GPUEndTime() - fb.GPUStartTime()).max(0.0);
-                err_slot.deliver(Delivered::Ok(super::forward::GpuSpan(
+                err_slot.deliver(Delivered::Ok(super::forward::GpuSpan::new(
                     std::time::Duration::from_secs_f64(seconds),
                 )));
             }
@@ -2443,7 +2443,7 @@ mod tests {
 
     /// The test tapes' variant: `TestWeights`' block capacity.
     const TEST_VARIANT: TapeVariant = TapeVariant {
-        cap: MaxBlocksPerSeq(TestWeights::MAX_BLOCKS_PER_SEQ),
+        cap: MaxBlocksPerSeq::new(TestWeights::MAX_BLOCKS_PER_SEQ),
     };
 
     /// Test fixture: holds `CanonicalParams` constants AND the layer
@@ -2477,7 +2477,7 @@ mod tests {
     impl ModelSources for TestWeights {
         const SOURCES: &'static [&'static str] = &["rmsnorm"];
         fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
-            (ix == SourceIx(0)).then_some(SourceRef::RmsNorm(&self.rmsnorm_layer))
+            (ix == SourceIx::new(0)).then_some(SourceRef::RmsNorm(&self.rmsnorm_layer))
         }
     }
 
@@ -2560,11 +2560,11 @@ mod tests {
             library: "rmsnorm",
             function: "rmsnorm_f16_s_f16_specialized",
             constants: crate::tape::kernel_constants::RmsNormConstants {
-                bucket_m: crate::tape::ids::BucketM(bucket_m),
-                q_size: crate::tape::ids::QSize(
+                bucket_m: crate::tape::ids::BucketM::new(bucket_m),
+                q_size: crate::tape::ids::QSize::new(
                     <TestWeights as scratchy_ir::CanonicalParams>::Q_SIZE as u32,
                 ),
-                rms_norm_eps: crate::tape::ids::RmsNormEps(
+                rms_norm_eps: crate::tape::ids::RmsNormEps::new(
                     <TestWeights as scratchy_ir::CanonicalParams>::RMS_NORM_EPS,
                 ),
                 weight_offset: 0.0,
@@ -2585,9 +2585,9 @@ mod tests {
                     binding_index: 1,
                 },
                 Binding::Source {
-                    ix: SourceIx(0),
+                    ix: SourceIx::new(0),
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -2627,15 +2627,15 @@ mod tests {
                 ..synthetic_tape(bucket_m)
             };
             (
-                spec.logits_held(Some(DecodeRows(1))),
-                spec.slot_bytes(&tape, Some(DecodeRows(1))),
+                spec.logits_held(Some(DecodeRows::new(1))),
+                spec.slot_bytes(&tape, Some(DecodeRows::new(1))),
             )
         };
         let (held, slots) = sized(PROMPT_SCORING_ROWS);
         assert_eq!(held, None, "the tile holds every row");
         assert_eq!(slots[0], u64::from(PROMPT_SCORING_ROWS) * row_bytes);
         let (held, slots) = sized(512);
-        assert_eq!(held, Some(DecodeRows(1)));
+        assert_eq!(held, Some(DecodeRows::new(1)));
         assert_eq!(slots[0], TEST_ARENA_BYTES[0].max(row_bytes));
     }
 
@@ -2653,14 +2653,14 @@ mod tests {
             },
             ..synthetic_tape(96)
         };
-        let decode_rows = Some(DecodeRows(40));
+        let decode_rows = Some(DecodeRows::new(40));
         assert_eq!(tape.logits_slot_rows(decode_rows), 64);
-        let overflow = |n| tape.logits_overflow(decode_rows, SampledRowCount(n));
+        let overflow = |n| tape.logits_overflow(decode_rows, SampledRowCount::new(n));
         assert_eq!(overflow(40), None);
         let (writes, holds) = (96, 64);
         assert_eq!(overflow(64), Some(LogitsOverflow { writes, holds }));
         // A buffer of the bucket's rows holds every row the bucket runs.
-        assert_eq!(tape.logits_overflow(None, SampledRowCount(96)), None);
+        assert_eq!(tape.logits_overflow(None, SampledRowCount::new(96)), None);
     }
 
     /// Build a pool with `max_workers = max` for a one-bucket
@@ -2687,7 +2687,7 @@ mod tests {
             allocator,
             pipelines,
             &test_buckets(&tapes, |_| true),
-            MaxBlocksPerSeq(128),
+            MaxBlocksPerSeq::new(128),
             arena_layout,
             runtime_factory,
             max,
@@ -2945,7 +2945,7 @@ mod tests {
             allocator,
             pipelines,
             &test_buckets(&tapes, plays_result),
-            MaxBlocksPerSeq(128),
+            MaxBlocksPerSeq::new(128),
             arena_layout,
             runtime_factory,
             max_workers,
@@ -3082,7 +3082,7 @@ mod tests {
         use crate::tape::ids::GpuCores;
         use crate::tape::lowered::GenClass;
         use crate::tape::targets::AppleSiliconGen as G;
-        let class = |generation, cores| GenClass::for_device(generation, GpuCores(cores));
+        let class = |generation, cores| GenClass::for_device(generation, GpuCores::new(cores));
         assert_eq!(class(G::M5, 10), GenClass::M5);
         // The unmeasured 20-core M5 Pro stays narrow until benched.
         assert_eq!(class(G::M5, 20), GenClass::M5);
@@ -3793,7 +3793,7 @@ mod tests {
                 v.push(ClassedTape {
                     gen_class,
                     addressing,
-                    cap: MaxBlocksPerSeq(128),
+                    cap: MaxBlocksPerSeq::new(128),
                     tape,
                 });
             }

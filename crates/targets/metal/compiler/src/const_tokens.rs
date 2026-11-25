@@ -70,7 +70,7 @@ fn module_of(ty: &str) -> Result<TokenStream, Error> {
             quote!(__ti)
         }
         "DraftOutput" => quote!(__td),
-        other => return Err(Error(format!("const_tokens: unmapped type `{other}`"))),
+        other => return Err(Error::new(format!("const_tokens: unmapped type `{other}`"))),
     };
     Ok(m)
 }
@@ -87,7 +87,19 @@ pub fn const_tokens<T: Serialize>(value: &T) -> Result<TokenStream, Error> {
 }
 
 #[derive(Debug)]
-pub struct Error(pub String);
+pub struct Error(String);
+
+impl Error {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &String {
+        &self.0
+    }
+}
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -97,7 +109,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 impl ser::Error for Error {
     fn custom<T: fmt::Display>(msg: T) -> Self {
-        Error(msg.to_string())
+        Error::new(msg.to_string())
     }
 }
 
@@ -151,7 +163,7 @@ impl ser::Serializer for Emitter {
         Ok(quote!(#v))
     }
     fn serialize_bytes(self, _: &[u8]) -> Result<TokenStream, Error> {
-        Err(Error("const_tokens: bytes unsupported".into()))
+        Err(Error::new("const_tokens: bytes unsupported".into()))
     }
     fn serialize_none(self) -> Result<TokenStream, Error> {
         Ok(quote!(None))
@@ -187,7 +199,8 @@ impl ser::Serializer for Emitter {
         let m = module_of(name)?;
         let ty = format_ident!("{name}");
         let inner = v.serialize(Emitter)?;
-        Ok(quote!(#m::#ty(#inner)))
+        // A newtype's field is private: its const constructor is the way in.
+        Ok(quote!(#m::#ty::new(#inner)))
     }
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
@@ -233,7 +246,7 @@ impl ser::Serializer for Emitter {
         self,
         _len: Option<usize>,
     ) -> Result<ser::Impossible<TokenStream, Error>, Error> {
-        Err(Error("const_tokens: maps unsupported".into()))
+        Err(Error::new("const_tokens: maps unsupported".into()))
     }
     fn serialize_struct(self, name: &'static str, _len: usize) -> Result<StructEmit, Error> {
         let m = module_of(name)?;
@@ -389,9 +402,9 @@ mod tests {
                         binding_index: 0,
                     },
                     Binding::Source {
-                        ix: SourceIx(7),
+                        ix: SourceIx::new(7),
                         which: WeightTensor::AffineScales,
-                        layer: LayerId(3),
+                        layer: LayerId::new(3),
                         binding_index: 1,
                     },
                 ]),

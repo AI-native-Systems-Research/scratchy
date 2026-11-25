@@ -46,10 +46,10 @@ fn offsets_count_every_expert() {
         let pairs = bucket * top_k;
         let inds = routes(bucket, top_k, experts);
         let constants = vec![
-            ConstantValue::int(ConstSlot(0), pairs as i32),
-            ConstantValue::int(ConstSlot(1), experts as i32),
-            ConstantValue::int(ConstSlot(3), top_k as i32),
-            ConstantValue::int(ConstSlot(6), BM as i32),
+            ConstantValue::int(ConstSlot::new(0), pairs as i32),
+            ConstantValue::int(ConstSlot::new(1), experts as i32),
+            ConstantValue::int(ConstSlot::new(3), top_k as i32),
+            ConstantValue::int(ConstSlot::new(6), BM as i32),
         ];
         let pso = baked_pipeline(&device, "moe_group", "moe_group_offsets", constants)
             .expect("moe_group_offsets");

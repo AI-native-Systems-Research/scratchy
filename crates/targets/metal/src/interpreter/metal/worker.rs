@@ -91,12 +91,36 @@ pub enum TerminalReads {
 
 /// An arena slot: the buffer a tape's colour lives in, an index into a worker's `arena`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Slot(pub usize);
+pub struct Slot(usize);
+
+impl Slot {
+    /// The arena slot at index `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 
 /// A slot's place in its model's [`ArenaRanks`]: a guest's slot of rank `r` is its host's slot
 /// of rank `r`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Rank(pub usize);
+pub struct Rank(usize);
+
+impl Rank {
+    /// The rank `v`.
+    pub const fn new(v: usize) -> Self {
+        Self(v)
+    }
+
+    /// Its value.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
 
 /// One `T` per rank, rank 0 first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +147,7 @@ impl<T> ByRank<T> {
 
     /// Each rank with its value.
     pub fn iter(&self) -> impl Iterator<Item = (Rank, &T)> {
-        self.0.iter().enumerate().map(|(r, v)| (Rank(r), v))
+        self.0.iter().enumerate().map(|(r, v)| (Rank::new(r), v))
     }
 }
 
@@ -282,7 +306,7 @@ impl<const N: usize> RankedSlots<N> {
 impl ArenaRanks {
     /// The slots of an arena of `len` slots, in the order of `ranks`.
     fn within(ranks: &[u32], len: usize) -> impl Iterator<Item = Slot> + '_ {
-        (ranks.iter().map(|&s| Slot(s as usize))).filter(move |s| s.0 < len)
+        (ranks.iter().map(|&s| Slot::new(s as usize))).filter(move |s| s.0 < len)
     }
 
     /// As a guest with an arena of `len` slots: its slots, rank by rank — every one of them, its
@@ -845,7 +869,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             // Every slot is its host's: one its ranks miss would be allocated beside the host's
             // arena, unpriced.
             if let Some(slot) = hosted.iter().position(Option::is_none) {
-                return Err(WorkerError::GuestSlotUnranked { slot: Slot(slot) });
+                return Err(WorkerError::GuestSlotUnranked { slot: Slot::new(slot) });
             }
         }
         // Shared storage so test code can seed/inspect arena contents without staging copies, and
@@ -1667,7 +1691,7 @@ fn bake_bucket<W: CanonicalParams>(
                 let gemv_scaling = (shape.threadgroups.1 > 1 && pipeline_is_gemv(&shape, dims))
                     .then_some(super::lowered::MScaling {
                         axis: super::lowered::MScaleAxis::Y,
-                        bucket_m: super::ids::BucketM(dims.m),
+                        bucket_m: super::ids::BucketM::new(dims.m),
                         set_axis: None,
                     });
                 (pipeline, bindings_for_cmd, dispatch_for_cmd, gemv_scaling)
@@ -1805,7 +1829,7 @@ impl ResolvedSources {
                             tracing::error!(
                                 "binding {} {which:?} of layer {}: {} reads it {codes:?}: {e}",
                                 W::SOURCES.get(ix.get() as usize).copied().unwrap_or("?"),
-                                layer.0,
+                                layer.get(),
                                 reader
                             )
                         })
@@ -2099,7 +2123,7 @@ mod tests {
 
     /// The test tapes' variant: `TestWeights`' block capacity.
     const TEST_VARIANT: TapeVariant = TapeVariant {
-        cap: crate::tape::ids::MaxBlocksPerSeq(TestWeights::MAX_BLOCKS_PER_SEQ),
+        cap: crate::tape::ids::MaxBlocksPerSeq::new(TestWeights::MAX_BLOCKS_PER_SEQ),
     };
 
     /// The decode-step gates follow whether every sequence contributes one
@@ -2118,7 +2142,7 @@ mod tests {
         let step = |num_tokens, num_seqs, unrotated_blocks| StepFacts {
             num_tokens,
             num_seqs,
-            sampled_rows: crate::tape::ids::SampledRowCount(num_seqs),
+            sampled_rows: crate::tape::ids::SampledRowCount::new(num_seqs),
             unrotated_blocks,
             gdn_plain: true,
             gdn_plain_rows: true,
@@ -2204,7 +2228,7 @@ mod tests {
         use super::super::lowered::RuntimeGate::{OnlyIfEveryRowSampled, UnlessEveryRowSampled};
         let lm_head = |tokens, seqs, sampled| {
             let s = StepFacts {
-                sampled_rows: crate::tape::ids::SampledRowCount(sampled),
+                sampled_rows: crate::tape::ids::SampledRowCount::new(sampled),
                 ..step(tokens, seqs, false)
             };
             let slice = gate_matches(Some(UnlessEveryRowSampled), s);
@@ -2280,10 +2304,10 @@ mod tests {
             })
             .collect();
         let num_sampled = sampled.len();
-        let row_stride = crate::tape::ids::RowStride(1024);
+        let row_stride = crate::tape::ids::RowStride::new(1024);
         let width = row_stride.get();
         let bucket_m = 512;
-        let slot = crate::tape::ids::ArenaSlotIdx(0);
+        let slot = crate::tape::ids::ArenaSlotIdx::new(0);
         let gather = crate::tape::lowering::gather_sampled_rows_command(&p, slot, row_stride);
         let scatter = crate::tape::lowering::put_sampled_rows_back_command(&p, slot, row_stride);
         // `(row, the row it holds)`. Gather: row i holds sampled row i.
@@ -2310,7 +2334,7 @@ mod tests {
             let step = StepFacts {
                 num_tokens: num_tokens as u32,
                 num_seqs: q_lens.len() as u32,
-                sampled_rows: crate::tape::ids::SampledRowCount(num_sampled as u32),
+                sampled_rows: crate::tape::ids::SampledRowCount::new(num_sampled as u32),
                 unrotated_blocks: false,
                 gdn_plain: true,
                 gdn_plain_rows: true,
@@ -2381,8 +2405,8 @@ mod tests {
     // `WeightAccessors` is a supertrait of `CanonicalParams` (every method defaults). The
     // synthetic tapes below bind two model sources: the RmsNorm (0) and the LinearLayer (1).
     impl scratchy_ir::WeightAccessors for TestWeights {}
-    const RMSNORM: SourceIx = SourceIx(0);
-    const LINEAR: SourceIx = SourceIx(1);
+    const RMSNORM: SourceIx = SourceIx::new(0);
+    const LINEAR: SourceIx = SourceIx::new(1);
     impl ModelSources for TestWeights {
         const SOURCES: &'static [&'static str] = &["rmsnorm", "linear"];
         fn source(&self, ix: SourceIx, _layer: LayerId) -> Option<SourceRef<'_>> {
@@ -2501,9 +2525,9 @@ mod tests {
     fn rmsnorm_constants(bucket_m: u32) -> &'static [ConstantValue] {
         use crate::tape::ids::{BucketM, QSize, RmsNormEps};
         crate::tape::kernel_constants::RmsNormConstants {
-            bucket_m: BucketM(bucket_m),
-            q_size: QSize(<TestWeights as CanonicalParams>::Q_SIZE as u32),
-            rms_norm_eps: RmsNormEps(<TestWeights as CanonicalParams>::RMS_NORM_EPS),
+            bucket_m: BucketM::new(bucket_m),
+            q_size: QSize::new(<TestWeights as CanonicalParams>::Q_SIZE as u32),
+            rms_norm_eps: RmsNormEps::new(<TestWeights as CanonicalParams>::RMS_NORM_EPS),
             weight_offset: 0.0,
         }
         .into_baked()
@@ -2536,7 +2560,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -2563,7 +2587,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
@@ -2967,19 +2991,19 @@ mod tests {
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::BlockTable {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::interpreter::metal::ids::LayerId::new(0),
                     },
                     binding_index: 3,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheK {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::interpreter::metal::ids::LayerId::new(0),
                     },
                     binding_index: 4,
                 },
                 Binding::Runtime {
                     kind: RuntimeBindingKind::KvCacheV {
-                        layer: crate::interpreter::metal::ids::LayerId(0),
+                        layer: crate::interpreter::metal::ids::LayerId::new(0),
                     },
                     binding_index: 5,
                 },
@@ -3038,7 +3062,7 @@ mod tests {
             weight: GemmWeight {
                 ix: LINEAR,
                 which: WeightTensor::Weight,
-                layer: LayerId(0),
+                layer: LayerId::new(0),
             },
             out: Activation::Arena { slot: 0 },
             input: Activation::Arena { slot: 1 },
@@ -3182,7 +3206,7 @@ mod tests {
                 Binding::Source {
                     ix: RMSNORM,
                     which: WeightTensor::Weight,
-                    layer: LayerId(0),
+                    layer: LayerId::new(0),
                     binding_index: 2,
                 },
             ]),
