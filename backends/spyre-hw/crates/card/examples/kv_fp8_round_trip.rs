@@ -183,7 +183,7 @@ fn lowered(node: &KtirNode) -> Result<(BundleLayout, Vec<EmittedOp<W1>>)> {
         &mut sym,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| anyhow!("{}", e.message))?;
+    .map_err(|e| anyhow!("{}", e.get()))?;
     Ok((layout, ops))
 }
 

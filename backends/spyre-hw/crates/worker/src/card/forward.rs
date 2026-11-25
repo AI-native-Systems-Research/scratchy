@@ -470,7 +470,7 @@ pub(crate) fn run_card_launch(
         };
         acts_i32.extend(sample_binds(seat, seat_width, &laws)?);
     }
-    if flags().phase_time {
+    if flags().get() {
         let elems: usize = acts.iter().map(|(_, v)| v.len()).sum();
         eprintln!(
             "[sdsc-host] card_stage={:.2} ms  ({} acts, {} f32 built, {} int32 binds)",
