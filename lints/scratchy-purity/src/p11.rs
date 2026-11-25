@@ -1,6 +1,6 @@
 //! P11, lock and comment hygiene.
 
-use crate::comments;
+use crate::{comments, owner};
 use clippy_utils::diagnostics::span_lint_and_help;
 use rustc_lint::{EarlyContext, EarlyLintPass, LintContext};
 use rustc_session::{declare_lint, declare_lint_pass};
@@ -150,9 +150,9 @@ fn file_tokens(file: &rustc_span::SourceFile, found: &mut Found) {
 declare_lint_pass!(P11Track => []);
 
 /// Before expansion, while rustc still collects its dep-info: records every file the owner target
-/// reads (the package's files and manifests), so cargo re-runs these lints when one of them
-/// changes, as it does for the files the crate compiles. The early pass runs after dep-info is
-/// written, too late to record them itself.
+/// reads (the package's files and manifests, for P11's checks and P5's newtype walk), so cargo
+/// re-runs these lints when one of them changes, as it does for the files the crate compiles. The
+/// early pass runs after dep-info is written, too late to record them itself.
 impl EarlyLintPass for P11Track {
     fn check_crate(&mut self, cx: &EarlyContext<'_>, _: &rustc_ast::Crate) {
         let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") else {
@@ -162,7 +162,9 @@ impl EarlyLintPass for P11Track {
         let sess = cx.sess();
         let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
         let owner = comments::owner_target(&manifest, |p| manifest_dir.join(p).exists());
-        if !crate_root(sess, manifest_dir).is_some_and(|root| owns_package(sess, &owner, &root)) {
+        if !owner::crate_root(sess, manifest_dir)
+            .is_some_and(|root| owner::owns_package(sess, &owner, &root))
+        {
             return;
         }
         let mut depinfo = sess.file_depinfo.borrow_mut();
@@ -175,61 +177,6 @@ impl EarlyLintPass for P11Track {
     }
 }
 
-/// Whether this crate is its package's owner target, the one that checks the whole package.
-fn owns_package(
-    sess: &rustc_session::Session,
-    owner: &Option<std::path::PathBuf>,
-    root: &Path,
-) -> bool {
-    !sess.opts.test && owner.as_deref() == Some(root)
-}
-
-/// The crate root, relative to its package's manifest directory where it is under it.
-fn crate_root(sess: &rustc_session::Session, manifest_dir: &Path) -> Option<std::path::PathBuf> {
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let root = cwd.join(sess.local_crate_source_file()?.local_path()?);
-    Some(
-        root.strip_prefix(manifest_dir)
-            .map(Path::to_path_buf)
-            .unwrap_or(root),
-    )
-}
-
-/// The tokens this crate checks. The package's owner target (`comments::owner_target`) reads
-/// every file of the package, compiled or not; a loose single-file crate reads the files it
-/// compiles; every other target of a package reads none, since its owner already did.
-fn checked_tokens(cx: &EarlyContext<'_>, manifest_dir: &Path) -> Found {
-    let sess = cx.sess();
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let Some(root) = crate_root(sess, manifest_dir) else {
-        return Found::default();
-    };
-    let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
-    let owner = comments::owner_target(&manifest, |p| manifest_dir.join(p).exists());
-    let mut found = Found::default();
-    if owns_package(sess, &owner, &root) {
-        for path in comments::package_files(manifest_dir) {
-            if let Ok(file) = sess.source_map().load_file(&path) {
-                file_tokens(&file, &mut found);
-            }
-        }
-    } else if comments::loose(&root) {
-        for file in sess.source_map().files().iter() {
-            let rustc_span::FileName::Real(real) = &file.name else {
-                continue;
-            };
-            let local = !file.is_imported()
-                && real
-                    .local_path()
-                    .is_some_and(|p| comments::scanned(&cwd.join(p), manifest_dir));
-            if local {
-                file_tokens(file, &mut found);
-            }
-        }
-    }
-    found
-}
-
 fn escape_hatch(name: &str) -> bool {
     name == "from_untyped" || name.starts_with("conflated_with_")
 }
@@ -240,7 +187,10 @@ impl EarlyLintPass for P11 {
             return;
         };
         let manifest_dir = Path::new(&manifest_dir);
-        let found = checked_tokens(cx, manifest_dir);
+        let mut found = Found::default();
+        for file in owner::checked_files(cx, manifest_dir) {
+            file_tokens(&file, &mut found);
+        }
         for (span, body) in &found.comments {
             check_comment(cx, *span, body, "");
         }
@@ -258,8 +208,8 @@ impl EarlyLintPass for P11 {
         }
         let manifest = std::fs::read_to_string(manifest_dir.join("Cargo.toml")).unwrap_or_default();
         let owner = comments::owner_target(&manifest, |p| manifest_dir.join(p).exists());
-        let owns = crate_root(cx.sess(), manifest_dir)
-            .is_some_and(|root| owns_package(cx.sess(), &owner, &root));
+        let owns = owner::crate_root(cx.sess(), manifest_dir)
+            .is_some_and(|root| owner::owns_package(cx.sess(), &owner, &root));
         if owns {
             let at = krate.spans.inner_span.shrink_to_lo();
             for (line, body) in comments::toml_comments(&manifest) {
