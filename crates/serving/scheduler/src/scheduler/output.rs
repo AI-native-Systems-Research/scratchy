@@ -325,14 +325,38 @@ impl RecurrentStateOps {
 ///
 /// [`SnapshotBudget::kv_granule_blocks`]: crate::scheduler::SnapshotBudget::kv_granule_blocks
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct KvGranule(pub u32);
+pub struct KvGranule(u32);
+
+impl KvGranule {
+    /// The granule at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// A run of [`SnapshotBudget::unit_slots`] snapshot slots from slot `index × that`: what the
 /// snapshots map and release at a time.
 ///
 /// [`SnapshotBudget::unit_slots`]: crate::scheduler::SnapshotBudget::unit_slots
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SnapshotUnit(pub u32);
+pub struct SnapshotUnit(u32);
+
+impl SnapshotUnit {
+    /// The unit at index `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// ⭐ THE MEMORY ONE STEP MOVES BETWEEN KV AND THE RECURRENT-STATE SNAPSHOTS, which share one
 /// budget: the scheduler decides, the worker maps and releases. The worker releases before it

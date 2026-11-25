@@ -21,7 +21,19 @@ pub struct SampledRows {
 /// A step's sequence of no rows: it has no last row to sample, so no step holds one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmptySequence {
-    pub seq: usize,
+    seq: usize,
+}
+
+impl EmptySequence {
+    /// The sequence at index `seq` of the step, which has no rows.
+    pub const fn new(seq: usize) -> Self {
+        Self { seq }
+    }
+
+    /// The index of the sequence with no rows.
+    pub const fn get(self) -> usize {
+        self.seq
+    }
 }
 
 impl std::fmt::Display for EmptySequence {
@@ -48,7 +60,7 @@ impl SampledRows {
         for (i, seq) in cu_seqlens_q.windows(2).enumerate() {
             let (start, end) = (seq[0], seq[1]);
             if end <= start {
-                return Err(EmptySequence { seq: i });
+                return Err(EmptySequence::new(i));
             }
             let first = match every_row(i) {
                 true => start,
@@ -120,7 +132,7 @@ mod tests {
     fn a_sequence_of_no_rows_is_refused() {
         for every_row in [false, true] {
             let refused = SampledRows::of(&[0, 1, 1, 4], |_| every_row);
-            assert_eq!(refused, Err(EmptySequence { seq: 1 }));
+            assert_eq!(refused, Err(EmptySequence::new(1)));
         }
     }
 }

@@ -48,9 +48,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     #[cfg(feature = "otel")]
     let _otel_guard = {
         if let Some(ref endpoint) = args.otlp_traces_endpoint {
-            let otel_config = telemetry::OtelConfig {
-                endpoint: endpoint.clone(),
-            };
+            let otel_config = telemetry::OtelConfig::new(endpoint.clone());
             let guard = telemetry::init_tracing_with_otel(&args.log_level, &otel_config);
             if guard.is_some() {
                 tracing::info!("OpenTelemetry tracing enabled → {}", endpoint);

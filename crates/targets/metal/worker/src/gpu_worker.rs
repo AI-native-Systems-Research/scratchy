@@ -423,6 +423,13 @@ pub struct MetalWorker {
     kv_idle_since: Option<std::time::Instant>,
 }
 
+/// The handle this backend gives its draft model, the one model it loads past the target.
+const DRAFT_MODEL: ::scratchy_serving_engine::spec_decode::ModelHandle =
+    ::scratchy_serving_engine::spec_decode::ModelHandle::new(1);
+/// The handle this backend gives its draft model's KV pool.
+const DRAFT_KV_POOL: ::scratchy_serving_engine::spec_decode::KvPoolHandle =
+    ::scratchy_serving_engine::spec_decode::KvPoolHandle::new(1);
+
 /// How long the target KV batch must stay idle before the reactive shrink
 /// releases grown chunks back to the OS. Long enough that interactive,
 /// back-to-back requests never pay the re-fault cost.
@@ -861,14 +868,14 @@ struct SharedKv {
 impl SharedKv {
     fn blocks(&self, g: KvGranule) -> std::ops::Range<usize> {
         let n = self.budget.kv_granule_blocks.get();
-        let g = g.0 as usize;
+        let g = g.get() as usize;
         g * n..((g + 1) * n).min(self.num_blocks)
     }
 
     /// Unit `u`'s snapshot slots, counted from the first.
     fn slots(&self, u: SnapshotUnit) -> std::ops::Range<usize> {
         let n = self.budget.unit_slots.get();
-        u.0 as usize * n..(u.0 as usize + 1) * n
+        u.get() as usize * n..(u.get() as usize + 1) * n
     }
 
     fn block_mapped(&self, block: usize) -> bool {
@@ -2911,20 +2918,20 @@ impl MetalWorker {
         }
         let shared = self.shared_kv.as_mut().expect("checked above");
         for (g, _) in &release_kv {
-            shared.granules[g.0 as usize] = false;
+            shared.granules[g.get() as usize] = false;
         }
         for (g, _) in &map_kv {
-            shared.granules[g.0 as usize] = true;
+            shared.granules[g.get() as usize] = true;
         }
         for (u, _) in &release_units {
-            shared.units[u.0 as usize] = false;
+            shared.units[u.get() as usize] = false;
             // A released slot holds no prefix's state: a restore naming it is refused.
             for slot in shared.slots(*u) {
                 self.gdn_snapshot_keys[slot] = None;
             }
         }
         for (u, _) in &map_units {
-            shared.units[u.0 as usize] = true;
+            shared.units[u.get() as usize] = true;
         }
         info!(
             "ScratchyWorker(metal): shared KV budget — {} KV granules and {} snapshot units \
@@ -3727,7 +3734,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
                 .model
                 .as_deref()
                 .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
+            DRAFT_MODEL => self
                 .draft_model
                 .as_deref()
                 .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
@@ -3738,7 +3745,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
                 KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
                     BackendError::Backend("target kv_cache not initialized".into())
                 })?,
-                KvPoolHandle(1) => self.draft_kv_cache.as_ref().ok_or_else(|| {
+                DRAFT_KV_POOL => self.draft_kv_cache.as_ref().ok_or_else(|| {
                     BackendError::Backend("draft kv_cache not initialized".into())
                 })?,
                 _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
@@ -3761,7 +3768,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         // device (`draft_device`), so target verify and draft chain stay
         // disjoint when there is a draft queue.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         let device_mut: &mut GpuDevice = if let Some(ref mut shadow) = shadow_draft_device {
@@ -3815,7 +3822,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         let store = (self.draft_store(arch, target_config, (*gpu_device.allocator).clone()))
             .map_err(backend)?;
         self.load_draft_model_metal(store).map_err(backend)?;
-        Ok(::scratchy_serving_engine::spec_decode::ModelHandle(1))
+        Ok(DRAFT_MODEL)
     }
 
     fn allocate_kv_pool(
@@ -3826,7 +3833,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         ::scratchy_serving_engine::spec_decode::KvPoolHandle,
         ::scratchy_serving_engine::spec_decode::BackendError,
     > {
-        if model != ::scratchy_serving_engine::spec_decode::ModelHandle(1) {
+        if model != DRAFT_MODEL {
             return Err(
                 ::scratchy_serving_engine::spec_decode::BackendError::UnknownHandle(
                     "ModelHandle (only the draft handle 1 supports allocate_kv_pool today)",
@@ -3836,7 +3843,7 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
         self.initialize_draft_cache_metal(num_blocks).map_err(|e| {
             ::scratchy_serving_engine::spec_decode::BackendError::Backend(e.to_string())
         })?;
-        Ok(::scratchy_serving_engine::spec_decode::KvPoolHandle(1))
+        Ok(DRAFT_KV_POOL)
     }
 
     fn kv_per_block_bytes(
@@ -3851,13 +3858,11 @@ impl ::scratchy_serving_engine::spec_decode::SpecDecodeBackend for MetalWorker {
                     )
                 })?
             }
-            ::scratchy_serving_engine::spec_decode::ModelHandle(1) => {
-                self.draft_model.as_deref().ok_or_else(|| {
-                    ::scratchy_serving_engine::spec_decode::BackendError::Backend(
-                        "draft model not loaded".into(),
-                    )
-                })?
-            }
+            DRAFT_MODEL => self.draft_model.as_deref().ok_or_else(|| {
+                ::scratchy_serving_engine::spec_decode::BackendError::Backend(
+                    "draft model not loaded".into(),
+                )
+            })?,
             _ => {
                 return Err(
                     ::scratchy_serving_engine::spec_decode::BackendError::UnknownHandle(
@@ -3892,7 +3897,7 @@ impl MetalWorker {
                 .model
                 .as_deref()
                 .ok_or_else(|| BackendError::Backend("target model not loaded".into()))?,
-            ModelHandle(1) => self
+            DRAFT_MODEL => self
                 .draft_model
                 .as_deref()
                 .ok_or_else(|| BackendError::Backend("draft model not loaded".into()))?,
@@ -3903,7 +3908,7 @@ impl MetalWorker {
                 KvPoolHandle::TARGET => self.kv_cache.as_ref().ok_or_else(|| {
                     BackendError::Backend("target kv_cache not initialized".into())
                 })?,
-                KvPoolHandle(1) => self.draft_kv_cache.as_ref().ok_or_else(|| {
+                DRAFT_KV_POOL => self.draft_kv_cache.as_ref().ok_or_else(|| {
                     BackendError::Backend("draft kv_cache not initialized".into())
                 })?,
                 _ => return Err(BackendError::UnknownHandle("KvPoolHandle")),
@@ -4034,7 +4039,7 @@ impl MetalWorker {
         // are immutable references into `self`; `device_mut` is a
         // mutable borrow of `self.gpu_device`. NLL accepts the split.
         //
-        // Phase 8 routing: a draft forward (ModelHandle(1)) runs on a
+        // Phase 8 routing: a draft forward (DRAFT_MODEL) runs on a
         // shadow `GpuDevice` (`draft_device`): the same `MTLDevice` +
         // allocator, on the draft queue when one exists — so a draft
         // model's pool attaches its residency set to that queue and its
@@ -4043,7 +4048,7 @@ impl MetalWorker {
         // device is local to this call; the worker's `gpu_device` is
         // untouched.
         let mut shadow_draft_device: Option<GpuDevice> = match model {
-            ModelHandle(1) => Some(self.draft_device()?),
+            DRAFT_MODEL => Some(self.draft_device()?),
             _ => None,
         };
         // An MTP head's passes, on a device of their own like any head forward — taken while the

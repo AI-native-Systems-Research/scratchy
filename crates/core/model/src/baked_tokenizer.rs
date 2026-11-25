@@ -39,7 +39,21 @@ pub type Baked = TokenizerImpl<
 
 /// Bytes aligned for the tables' `u32` reads (`include_bytes!` promises alignment 1).
 #[repr(C, align(8))]
-pub struct Aligned<B: ?Sized>(pub B);
+pub struct Aligned<B: ?Sized>(B);
+
+impl<B> Aligned<B> {
+    /// `v`, aligned for the tables' reads.
+    pub const fn new(v: B) -> Self {
+        Self(v)
+    }
+}
+
+impl<B: ?Sized> Aligned<B> {
+    /// The aligned bytes.
+    pub const fn get(&self) -> &B {
+        &self.0
+    }
+}
 
 /// One tokenizer the build compiled in.
 pub struct BakedTokenizer {
@@ -64,7 +78,7 @@ impl BakedTokenizer {
     }
 
     pub fn load(&'static self) -> Result<Baked, String> {
-        load(self.digest, &self.tables.0, self.pipeline)
+        load(self.digest, self.tables.get(), self.pipeline)
     }
 }
 

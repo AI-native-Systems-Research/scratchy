@@ -135,7 +135,19 @@ pub struct ResponsesRequest {
 /// A request's `tool_choice` in the Responses API's forms ([`protocol::ToolChoice::from_responses`]),
 /// echoed back in them: one it does not know fails the request as it is parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResponsesToolChoice(pub protocol::ToolChoice);
+pub struct ResponsesToolChoice(protocol::ToolChoice);
+
+impl ResponsesToolChoice {
+    /// The tool choice `v`, in the Responses API forms.
+    pub fn new(v: protocol::ToolChoice) -> Self {
+        Self(v)
+    }
+
+    /// The tool choice.
+    pub fn get(&self) -> &protocol::ToolChoice {
+        &self.0
+    }
+}
 
 impl Serialize for ResponsesToolChoice {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -348,7 +360,7 @@ fn convert_request(req: &ResponsesRequest) -> protocol::ChatCompletionRequest {
         )
     };
 
-    let tool_choice = (req.tool_choice.clone()).map(|ResponsesToolChoice(choice)| choice);
+    let tool_choice = (req.tool_choice.as_ref()).map(|choice| choice.get().clone());
 
     // Convert stop
     let stop = req.stop.as_ref().map(|s| match s {
@@ -518,8 +530,9 @@ fn convert_response(
 /// POST /v1/responses — OpenAI Responses API.
 pub async fn responses(
     State(state): State<Arc<AppState>>,
-    ApiJson(request): ApiJson<ResponsesRequest>,
+    body: ApiJson<ResponsesRequest>,
 ) -> Response {
+    let request = body.get();
     info!(
         "POST /v1/responses: model={:?}, stream={}",
         request.model, request.stream
@@ -992,7 +1005,7 @@ mod tests {
                 Some(choice.clone()),
                 "{form}"
             );
-            let echoed = serde_json::to_value(ResponsesToolChoice(choice)).unwrap();
+            let echoed = serde_json::to_value(ResponsesToolChoice::new(choice)).unwrap();
             let canonical = match &form {
                 Value::Object(_) => json!({"type": "function", "name": "get_weather"}),
                 keyword => keyword.clone(),
@@ -1541,7 +1554,7 @@ mod tests {
                 tool_call_deltas: None,
                 reasoning: None,
                 usage: crate::engine::StreamUsage {
-                    prompt: crate::engine::PromptIndex(0),
+                    prompt: crate::engine::PromptIndex::new(0),
                     prompt_tokens: 42,
                     cached_tokens: 0,
                     completion_tokens: generated,

@@ -766,7 +766,19 @@ pub struct ConvertArgs {
 #[command(override_usage = "scr model rm <MODEL>")]
 pub struct RmArgs {
     /// Model to remove (e.g. "google/gemma-2-2b"). Must match the model ID shown by `scr model ls`.
-    pub model: String,
+    model: String,
+}
+
+impl RmArgs {
+    /// The arguments that remove `model`.
+    pub fn new(model: String) -> Self {
+        Self { model }
+    }
+
+    /// The model to remove.
+    pub fn get(&self) -> &str {
+        &self.model
+    }
 }
 
 /// Arguments for `scr model ls` / `scr model list`.

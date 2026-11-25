@@ -1155,13 +1155,37 @@ impl ModelList {
 /// Health check response.
 #[derive(Debug, Clone, Serialize)]
 pub struct HealthResponse {
-    pub status: &'static str,
+    status: &'static str,
+}
+
+impl HealthResponse {
+    /// The health response reporting `status`.
+    pub const fn new(status: &'static str) -> Self {
+        Self { status }
+    }
+
+    /// The status it reports.
+    pub const fn get(&self) -> &'static str {
+        self.status
+    }
 }
 
 /// Version information response.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionResponse {
-    pub version: String,
+    version: String,
+}
+
+impl VersionResponse {
+    /// The version response reporting `version`.
+    pub fn new(version: String) -> Self {
+        Self { version }
+    }
+
+    /// The version it reports.
+    pub fn get(&self) -> &str {
+        &self.version
+    }
 }
 
 /// A single engine prompt returned by `/v1/chat/completions/render`.
@@ -1382,7 +1406,19 @@ pub struct DetokenizeRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetokenizeResponse {
     /// The decoded text.
-    pub prompt: String,
+    prompt: String,
+}
+
+impl DetokenizeResponse {
+    /// The detokenize response holding the decoded `prompt`.
+    pub fn new(prompt: String) -> Self {
+        Self { prompt }
+    }
+
+    /// The decoded text.
+    pub fn get(&self) -> &str {
+        &self.prompt
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -119,7 +119,19 @@ enum StepState {
 /// produced, so it cannot run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailedPredecessor {
-    pub req_id: String,
+    req_id: String,
+}
+
+impl FailedPredecessor {
+    /// The refusal of the step behind the failed request `req_id`.
+    pub fn new(req_id: String) -> Self {
+        Self { req_id }
+    }
+
+    /// The request whose step failed.
+    pub fn get(&self) -> &str {
+        &self.req_id
+    }
 }
 
 impl std::fmt::Display for FailedPredecessor {
@@ -320,7 +332,7 @@ impl InputBatch {
                     self.step[s] = StepState::Refused;
                 }
             }
-            return Err(FailedPredecessor { req_id });
+            return Err(FailedPredecessor::new(req_id));
         }
         for slot in slots {
             if self.step[slot] != StepState::Refused {
@@ -1410,9 +1422,7 @@ mod tests {
 
         // The decode the engine queued behind it, on the token it never sampled.
         let decode = step(&[("r1", 3, 1), ("r2", 0, 1)]);
-        let refused = FailedPredecessor {
-            req_id: "r1".into(),
-        };
+        let refused = FailedPredecessor::new("r1".into());
         assert_eq!(batch.open_step(&decode), Err(refused));
         assert_eq!(batch.tokens_in_pool_for("r1"), 2);
         // The engine aborts every request of a failed step: r2, refused beside r1, is one.

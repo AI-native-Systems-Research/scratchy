@@ -30,9 +30,9 @@ async fn start_otel_server() -> (u16, String, OtelTestServer) {
     let bind_address = format!("127.0.0.1:{port}");
 
     // Init tracing with OTel pointing to a fake endpoint.
-    let otel_config = scratchy_core_common::telemetry::OtelConfig {
-        endpoint: "http://127.0.0.1:4317".to_string(), // nothing listening — that's OK
-    };
+    // Nothing listens there, and that's OK.
+    let otel_config =
+        scratchy_core_common::telemetry::OtelConfig::new("http://127.0.0.1:4317".to_string());
     let _otel_guard = scratchy_core_common::telemetry::init_tracing_with_otel("info", &otel_config);
 
     let model = scratchy_e2e::TestModels::SMOLLM;

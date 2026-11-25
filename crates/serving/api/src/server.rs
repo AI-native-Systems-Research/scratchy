@@ -412,8 +412,9 @@ fn build_tls_config(
 async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<protocol::ChatCompletionRequest>,
+    body: ApiJson<protocol::ChatCompletionRequest>,
 ) -> Response {
+    let request = body.get();
     info!(
         "POST /v1/chat/completions: model={:?}, max_tokens={:?}, max_completion_tokens={:?}, stream={}",
         request.model, request.max_tokens, request.max_completion_tokens, request.stream
@@ -438,8 +439,9 @@ async fn chat_completions(
 /// POST /v1/chat/completions/render
 async fn render_chat_completion(
     State(state): State<Arc<AppState>>,
-    ApiJson(request): ApiJson<protocol::ChatCompletionRequest>,
+    body: ApiJson<protocol::ChatCompletionRequest>,
 ) -> Response {
+    let request = body.get();
     info!(
         "POST /v1/chat/completions/render: model={:?}",
         request.model
@@ -454,8 +456,9 @@ async fn render_chat_completion(
 async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    ApiJson(request): ApiJson<protocol::CompletionRequest>,
+    body: ApiJson<protocol::CompletionRequest>,
 ) -> Response {
+    let request = body.get();
     if request.stream {
         let include_usage = wants_usage(request.stream_options.as_ref());
         match state.engine.completion_stream(request).await {
@@ -475,8 +478,9 @@ async fn completions(
 /// POST /v1/embeddings
 async fn embeddings(
     State(state): State<Arc<AppState>>,
-    ApiJson(request): ApiJson<protocol::EmbeddingRequest>,
+    body: ApiJson<protocol::EmbeddingRequest>,
 ) -> Response {
+    let request = body.get();
     match state.engine.embeddings(request).await {
         Ok(response) => Json(response).into_response(),
         Err(e) => e.into_response(),
@@ -492,7 +496,7 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Json<protocol::Model
 
 /// GET /health
 async fn health() -> Json<protocol::HealthResponse> {
-    Json(protocol::HealthResponse { status: "ok" })
+    Json(protocol::HealthResponse::new("ok"))
 }
 
 /// POST /reset_prefix_cache
@@ -589,9 +593,7 @@ async fn gpu_memory_endpoint() -> Result<Json<serde_json::Value>, (StatusCode, S
 
 /// GET /version
 async fn version(State(state): State<Arc<AppState>>) -> Json<protocol::VersionResponse> {
-    Json(protocol::VersionResponse {
-        version: state.config.version.clone(),
-    })
+    Json(protocol::VersionResponse::new(state.config.version.clone()))
 }
 
 /// GET /server_info — return server configuration, environment variables, and system info.
@@ -656,8 +658,9 @@ async fn server_info(
 /// POST /tokenize
 async fn tokenize(
     State(state): State<Arc<AppState>>,
-    ApiJson(request): ApiJson<protocol::TokenizeRequest>,
+    body: ApiJson<protocol::TokenizeRequest>,
 ) -> Response {
+    let request = body.get();
     let tokenizer = match state.engine.tokenizer() {
         Some(t) => t,
         None => {
@@ -746,8 +749,9 @@ async fn tokenize(
 /// POST /detokenize
 async fn detokenize(
     State(state): State<Arc<AppState>>,
-    ApiJson(request): ApiJson<protocol::DetokenizeRequest>,
+    body: ApiJson<protocol::DetokenizeRequest>,
 ) -> Response {
+    let request = body.get();
     let tokenizer = match state.engine.tokenizer() {
         Some(t) => t,
         None => {
@@ -761,7 +765,7 @@ async fn detokenize(
     };
 
     match tokenizer.decode(&request.tokens, false) {
-        Ok(text) => Json(protocol::DetokenizeResponse { prompt: text }).into_response(),
+        Ok(text) => Json(protocol::DetokenizeResponse::new(text)).into_response(),
         Err(e) => Json(protocol::ErrorResponse::new(
             format!("Detokenization failed: {e}"),
             "InternalError",
@@ -1196,7 +1200,7 @@ mod tests {
 
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let parsed: protocol::VersionResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(parsed.version, "0.1.0-rust");
+        assert_eq!(parsed.get(), "0.1.0-rust");
     }
 
     #[tokio::test]
@@ -2474,8 +2478,8 @@ mod tests {
         let (mut rx, generated) = buffered_tool_call_rx(4);
         let (tx, prompts_rx) = tokio::sync::mpsc::unbounded_channel();
         while let Ok(mut delta) = rx.try_recv() {
-            delta.usage.prompt = crate::engine::PromptIndex(delta.index / 2);
-            delta.usage.prompt_tokens = [5, 9][delta.usage.prompt.0 as usize];
+            delta.usage.prompt = crate::engine::PromptIndex::new(delta.index / 2);
+            delta.usage.prompt_tokens = [5, 9][delta.usage.prompt.get() as usize];
             tx.send(delta).unwrap();
         }
         drop(tx);

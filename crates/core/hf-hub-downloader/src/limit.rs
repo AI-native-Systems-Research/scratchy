@@ -21,7 +21,19 @@ use std::sync::{Condvar, Mutex};
 
 /// The requests of one file, which share that file's turn at the permits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Flow(pub(crate) u64);
+pub(crate) struct Flow(u64);
+
+impl Flow {
+    /// The requests of file number `v`.
+    pub(crate) const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// Its file number.
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 pub(crate) struct Semaphore {
     queue: Mutex<Queue>,
@@ -124,7 +136,7 @@ mod tests {
             for t in 0..THREADS {
                 let (sem, live, peak) = (sem.clone(), live.clone(), peak.clone());
                 s.spawn(move || {
-                    let _permit = sem.acquire(Flow(t as u64 % 4));
+                    let _permit = sem.acquire(Flow::new(t as u64 % 4));
                     let now = live.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
                     std::thread::yield_now();
@@ -144,11 +156,11 @@ mod tests {
     fn a_permit_is_returned_when_its_holder_panics() {
         let sem = Semaphore::new(1);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _permit = sem.acquire(Flow(0));
+            let _permit = sem.acquire(Flow::new(0));
             panic!("holder blew up mid-download");
         }));
         // Would block forever if the permit had leaked.
-        let _permit = sem.acquire(Flow(0));
+        let _permit = sem.acquire(Flow::new(0));
     }
 
     /// The property the progress bars show: a flow that queued all its
@@ -159,7 +171,7 @@ mod tests {
         let sem = Semaphore::new(1);
         let order = Mutex::new(Vec::new());
 
-        let held = sem.acquire(Flow(99));
+        let held = sem.acquire(Flow::new(99));
         std::thread::scope(|s| {
             // Every request of flow 0 queues before any request of flow 1,
             // which is exactly how one file's ranges arrive: as a block.
@@ -167,10 +179,10 @@ mod tests {
                 for queued in 1..=EACH {
                     let (sem, order) = (&sem, &order);
                     s.spawn(move || {
-                        let _permit = sem.acquire(Flow(flow));
+                        let _permit = sem.acquire(Flow::new(flow));
                         order.lock().unwrap().push(flow);
                     });
-                    wait_until_queued(sem, Flow(flow), queued);
+                    wait_until_queued(sem, Flow::new(flow), queued);
                 }
             }
             drop(held);

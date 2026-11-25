@@ -910,7 +910,7 @@ impl SimpleBlockTracker {
             let first_token = k.first_token() as usize;
             let is_span_first_block =
                 first_token >= block_start && first_token < block_start + block_tokens.len();
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Relocatable block (span_first_block={is_span_first_block}): \
                      parent {}",
@@ -935,7 +935,7 @@ impl SimpleBlockTracker {
         block_tokens.hash(&mut hasher);
 
         if matches!(kind, Some(BlockKind::Prefixed { .. })) {
-            if self.spans_config.debug {
+            if self.spans_config.get() {
                 tracing::debug!(
                     "[SPANS] Prefixed: including {} previous tokens in block hash",
                     all_tokens_before_block.len()
@@ -2371,7 +2371,7 @@ impl KVCacheManagerOps for SimpleBlockTracker {
                 };
                 journaled.push((Origin::Wrote, block));
 
-                if self.spans_config.debug {
+                if self.spans_config.get() {
                     tracing::debug!(
                         "[SPANS] Sealed block {} (bid={}) for request {}",
                         i,
@@ -6945,7 +6945,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     fn spans_config_enabled() -> SpansConfig {
-        SpansConfig { debug: false }
+        SpansConfig::new(false)
     }
 
     #[test]
@@ -8186,7 +8186,7 @@ mod tests {
         );
         assert!(t.take_shared_memory_ops().is_empty(), "nothing mapped yet");
         assert_eq!(alloc(&mut t, &prompt_blocks("a", 1, 1)), Some(vec![0]));
-        assert_eq!(t.take_shared_memory_ops().map_kv, vec![KvGranule(0)]);
+        assert_eq!(t.take_shared_memory_ops().map_kv, vec![KvGranule::new(0)]);
         assert_eq!(KVCacheManagerOps::num_free_blocks(&t), 7);
     }
 
@@ -8202,7 +8202,7 @@ mod tests {
         let ops = t.take_shared_memory_ops();
         assert_eq!(
             (ops.release_kv, ops.map_snapshots),
-            (vec![KvGranule(0)], vec![SnapshotUnit(0)])
+            (vec![KvGranule::new(0)], vec![SnapshotUnit::new(0)])
         );
         assert_eq!(
             KVCacheManagerOps::num_cached_blocks(&t),
@@ -8218,7 +8218,7 @@ mod tests {
         assert_eq!(t.reserve_snapshot(2, 32, "w"), Some(1));
         assert_eq!(
             t.take_shared_memory_ops().map_snapshots,
-            vec![SnapshotUnit(1)]
+            vec![SnapshotUnit::new(1)]
         );
     }
 
@@ -8260,7 +8260,10 @@ mod tests {
         let ops = t.take_shared_memory_ops();
         assert_eq!(
             (ops.release_snapshots, ops.map_kv),
-            (vec![SnapshotUnit(1), SnapshotUnit(2)], vec![KvGranule(0)])
+            (
+                vec![SnapshotUnit::new(1), SnapshotUnit::new(2)],
+                vec![KvGranule::new(0)]
+            )
         );
         assert!(holds_snapshot(&t, 0) && holds_snapshot(&t, 3));
     }
@@ -8311,7 +8314,7 @@ mod tests {
         let ops = t.take_shared_memory_ops();
         assert_eq!(
             (ops.release_snapshots, ops.map_kv),
-            (vec![SnapshotUnit(0)], vec![KvGranule(1)])
+            (vec![SnapshotUnit::new(0)], vec![KvGranule::new(1)])
         );
         assert_eq!(
             KVCacheManagerOps::num_cached_blocks(&t),
@@ -8825,7 +8828,7 @@ mod tests {
         );
         assert_eq!(
             out.recurrent_state.memory.release_snapshots,
-            vec![SnapshotUnit(other.slot as u32)],
+            vec![SnapshotUnit::new(other.slot as u32)],
             "the other snapshot's memory, not the restored one's"
         );
     }

@@ -135,7 +135,7 @@ impl SharedMemory {
             ..Granule::default()
         };
         self.used += bytes;
-        self.ops.map_kv.push(KvGranule(g as u32));
+        self.ops.map_kv.push(KvGranule::new(g as u32));
     }
 
     pub(crate) fn release_granule(&mut self, g: usize) {
@@ -145,7 +145,7 @@ impl SharedMemory {
         self.granules[g].mapped = false;
         self.used -= self.granule_bytes(g);
         // Mapped this step, so not mapped on the worker yet: the map is dropped, not undone.
-        let id = KvGranule(g as u32);
+        let id = KvGranule::new(g as u32);
         match self.ops.map_kv.iter().position(|&m| m == id) {
             Some(i) => {
                 self.ops.map_kv.remove(i);
@@ -162,14 +162,14 @@ impl SharedMemory {
         );
         self.units[u] = true;
         self.used += self.unit_bytes();
-        self.ops.map_snapshots.push(SnapshotUnit(u as u32));
+        self.ops.map_snapshots.push(SnapshotUnit::new(u as u32));
     }
 
     pub(crate) fn release_unit(&mut self, u: usize) {
         assert!(self.units[u], "snapshot unit {u} released unmapped");
         self.units[u] = false;
         self.used -= self.unit_bytes();
-        let id = SnapshotUnit(u as u32);
+        let id = SnapshotUnit::new(u as u32);
         match self.ops.map_snapshots.iter().position(|&m| m == id) {
             Some(i) => {
                 self.ops.map_snapshots.remove(i);
@@ -242,7 +242,7 @@ mod tests {
         let ops = m.take_ops();
         assert_eq!(
             (ops.release_kv, ops.map_kv),
-            (vec![KvGranule(0)], vec![KvGranule(0)]),
+            (vec![KvGranule::new(0)], vec![KvGranule::new(0)]),
             "released then mapped again: the worker releases first, then maps fresh pages"
         );
     }
