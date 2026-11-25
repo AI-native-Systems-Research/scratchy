@@ -232,7 +232,7 @@ pub fn convert(m: &ttir::Module) -> Result<Module> {
     out.next_ssa = m.values.len() as u32;
     for (i, v) in m.values.iter().enumerate() {
         if let Some(name) = v.loc.name() {
-            out.hints.insert(Ssa(i as u32), name.to_string());
+            out.hints.insert(Ssa::new(i as u32), name.to_string());
         }
     }
 
@@ -305,7 +305,7 @@ fn func(m: &ttir::Module, f: &ttir::Func) -> Result<Op> {
     for (a, t) in block.args.iter().zip(f.arg_types.iter()) {
         region
             .args
-            .push((Ssa(a.0), ty(m, t, "a function argument")?));
+            .push((Ssa::new(a.get()), ty(m, t, "a function argument")?));
     }
     for o in &block.ops {
         region.ops.push(operation(m, o)?);
@@ -391,7 +391,7 @@ fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
     }
     let kind = fp_to_fp_as_arith(m, o)?.unwrap_or_else(|| OpKind::from_spelling(&o.name));
     let mut out = Op::new(kind);
-    out.operands = o.operands.iter().map(|v| Ssa(v.0)).collect();
+    out.operands = o.operands.iter().map(|v| Ssa::new(v.get())).collect();
     for r in &o.results {
         let t = m.ty(*r);
         // A result of type `()` is how the front end spells "no result"; it never appears
@@ -403,7 +403,7 @@ fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
                 format!("`{}` has a result of type `()`", o.name),
             ));
         }
-        out.results.push(Ssa(r.0));
+        out.results.push(Ssa::new(r.get()));
         out.result_types.push(ty(m, t, &o.name)?);
     }
     // BTreeMap iterates in key order, which is the order the text reader sees them in a
@@ -445,7 +445,7 @@ fn operation(m: &ttir::Module, o: &ttir::Op) -> Result<Op> {
         let b = &r.blocks[0];
         let mut nr = Region::default();
         for a in &b.args {
-            nr.args.push((Ssa(a.0), ty(m, m.ty(*a), &o.name)?));
+            nr.args.push((Ssa::new(a.get()), ty(m, m.ty(*a), &o.name)?));
         }
         for inner in &b.ops {
             nr.ops.push(operation(m, inner)?);
@@ -744,7 +744,7 @@ pub fn census_ktir(m: &Module) -> (usize, usize) {
 
 /// Every value the module defines, so a test can check the arena crossed intact.
 pub fn value_ids(m: &ttir::Module) -> Vec<ValueId> {
-    (0..m.values.len() as u32).map(ValueId).collect()
+    (0..m.values.len() as u32).map(ValueId::new).collect()
 }
 
 const _: Option<fn(&ir::Module)> = None;

@@ -3079,7 +3079,7 @@ impl BlockTable {
                         return None;
                     }
                     next_host += 1;
-                    pages.push(PhysPage(p));
+                    pages.push(PhysPage::new(p));
                 }
                 // ⛔⛔⛔ THE HOST'S BLOCKS RAN OUT: REFUSE. THIS IS WHERE THE BATCHED HOLE WOULD BE.
                 //
@@ -3379,7 +3379,7 @@ impl PoolPartition {
     /// mask and never written, which is why one page can serve every row. The write page is WRITTEN, so it
     /// needs storage of its own — and that storage now comes from the host's own allocation, never from here.
     pub fn scratch(&self) -> PhysPage {
-        PhysPage(self.host)
+        PhysPage::new(self.host)
     }
 }
 
@@ -4821,7 +4821,19 @@ pub(crate) fn gqa_kv_head(qh: usize, gqa: usize) -> usize {
 
 /// A PHYSICAL page in the resident KV pool. A request's block table maps its logical pages to these.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct PhysPage(pub u32);
+pub struct PhysPage(u32);
+
+impl PhysPage {
+    /// The physical page `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its index.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// THE PAGED K/V POOL — the one authority for every resident K/V address.
 ///

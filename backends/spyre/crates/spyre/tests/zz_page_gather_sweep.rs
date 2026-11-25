@@ -342,7 +342,7 @@ fn dump_cell(frame: Frame, entries: u64, slab: u64, root: &std::path::Path, sha:
             Ok(tid) => (ops, tid, None),
             Err(message) => (Vec::new(), 0, Some(message)),
         },
-        Ok(Err(e)) => (Vec::new(), 0, Some(e.message)),
+        Ok(Err(e)) => (Vec::new(), 0, Some(e.get().to_owned())),
         Err(payload) => (
             Vec::new(),
             0,
@@ -406,16 +406,23 @@ fn paged_program(frame: Frame, entries: u64, slab: u64, pages: u64) -> KtirNode 
             elem: DType::F16,
         })
     };
-    let (p_pool, p_idx, p_a, p_b) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-    let (zero, v_pool, v_idx, ind, src, res) = (Ssa(4), Ssa(5), Ssa(6), Ssa(7), Ssa(8), Ssa(9));
+    let (p_pool, p_idx, p_a, p_b) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+    let (zero, v_pool, v_idx, ind, src, res) = (
+        Ssa::new(4),
+        Ssa::new(5),
+        Ssa::new(6),
+        Ssa::new(7),
+        Ssa::new(8),
+        Ssa::new(9),
+    );
     let (v_a, t_a, val_a, v_b, t_b, val_b, sum) = (
-        Ssa(10),
-        Ssa(11),
-        Ssa(12),
-        Ssa(13),
-        Ssa(14),
-        Ssa(15),
-        Ssa(16),
+        Ssa::new(10),
+        Ssa::new(11),
+        Ssa::new(12),
+        Ssa::new(13),
+        Ssa::new(14),
+        Ssa::new(15),
+        Ssa::new(16),
     );
     // The indirect dim's subscript — `Sym(0) + Dim(0)`, the one form `gather_subscripts` builds
     // and the one `gathers_of` folds into an entry base.

@@ -136,7 +136,7 @@ fn canonical_constant_order(m: &mut ttir::Module) {
                 let t = o
                     .results
                     .first()
-                    .map(|r| tys[r.0 as usize].clone())
+                    .map(|r| tys[r.get() as usize].clone())
                     .unwrap_or_default();
                 format!("{t}|{v}")
             });
@@ -359,8 +359,8 @@ fn planted_operand_rewire_is_caught() {
         !gate.is_empty(),
         "swapping an arith.mulf's operands (%{} <-> %{}) was not caught -- the gate is not \
          comparing operand linkage",
-        a.0,
-        b.0
+        a.get(),
+        b.get()
     );
 }
 
@@ -373,7 +373,7 @@ fn planted_result_type_change_is_caught() {
         .find(|o| o.name == "math.rsqrt")
         .and_then(|o| o.results.first().copied())
         .expect("rmsnorm's math.rsqrt has a result");
-    ours.values[victim.0 as usize].ty = Type::tensor(&[64], Type::f16());
+    ours.values[victim.get() as usize].ty = Type::tensor(&[64], Type::f16());
     let (gate, _) = split(&compare_normalized(&golden, &ours).findings);
     assert!(
         !gate.is_empty(),
@@ -393,10 +393,10 @@ fn a_planted_location_only_difference_lands_in_the_counted_bucket() {
         if op.name == "tt.descriptor_load" {
             op.loc = op.loc.named("a_name_the_golden_does_not_have");
             for r in &op.results {
-                let l = ours.values[r.0 as usize]
+                let l = ours.values[r.get() as usize]
                     .loc
                     .named("also_not_in_the_golden");
-                ours.values[r.0 as usize].loc = l;
+                ours.values[r.get() as usize].loc = l;
             }
             hit = true;
             break;

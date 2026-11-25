@@ -154,7 +154,7 @@ fn emit_weight_bindings(
             scratchy_forward_compiler_macro::codegen::AccessorGroupKind::LayeredContiguous => {
                 for (idx, acc) in &g.entries {
                     let l = proc_macro2::Literal::usize_unsuffixed(
-                        idx.map(|u| u.0 as usize).unwrap_or(0),
+                        idx.map(|u| u.get() as usize).unwrap_or(0),
                     );
                     access.insert(acc.name.to_string(), quote! { w.#base[#l] });
                 }

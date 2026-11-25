@@ -61,16 +61,23 @@ fn two_trip_program(swapped: Swapped) -> KtirNode {
     };
 
     // Parameters: %0 = P, %1 = V table, %2 = ids, %3 = out.
-    let (p_p, p_v, p_ids, p_out) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3));
-    let zero = Ssa(4);
+    let (p_p, p_v, p_ids, p_out) = (Ssa::new(0), Ssa::new(1), Ssa::new(2), Ssa::new(3));
+    let zero = Ssa::new(4);
     // The A chain (P's plain load), the V table's plain view (each trip's data operand), the
     // ids view (each trip's index operand).
-    let (v_a, t_a, val_a) = (Ssa(5), Ssa(6), Ssa(7));
-    let (v_v, v_i) = (Ssa(8), Ssa(9));
+    let (v_a, t_a, val_a) = (Ssa::new(5), Ssa::new(6), Ssa::new(7));
+    let (v_v, v_i) = (Ssa::new(8), Ssa::new(9));
     // Trip b's indirect tile and its load.
-    let (ind0, load0, ind1, load1) = (Ssa(10), Ssa(11), Ssa(12), Ssa(13));
+    let (ind0, load0, ind1, load1) = (Ssa::new(10), Ssa::new(11), Ssa::new(12), Ssa::new(13));
     // The output view/tile, the zero outs, the two matmuls and their addf, the store.
-    let (v_o, t_o, outs, mm0, mm1, addf) = (Ssa(14), Ssa(15), Ssa(16), Ssa(17), Ssa(18), Ssa(19));
+    let (v_o, t_o, outs, mm0, mm1, addf) = (
+        Ssa::new(14),
+        Ssa::new(15),
+        Ssa::new(16),
+        Ssa::new(17),
+        Ssa::new(18),
+        Ssa::new(19),
+    );
 
     // The ids buffer covers the FARTHEST window: anchor 128 + 64 entries = 192 words.
     let (anchor0, anchor1) = match swapped {
@@ -108,7 +115,7 @@ fn two_trip_program(swapped: Swapped) -> KtirNode {
             a,
             AttrKey::IntermediateVars,
             // The anchor constant, stated per trip: trip b's tile names ITS OWN anchor.
-            Attr::Ssas(a.ssa(vec![zero, Ssa((30 + anchor).try_into().unwrap())])),
+            Attr::Ssas(a.ssa(vec![zero, Ssa::new((30 + anchor).try_into().unwrap())])),
         )
         .with_attr(
             a,
@@ -131,7 +138,7 @@ fn two_trip_program(swapped: Swapped) -> KtirNode {
     let anchor_const = |anchor: i64| {
         Operation::new(
             a,
-            Some(Ssa((30 + anchor).try_into().unwrap())),
+            Some(Ssa::new((30 + anchor).try_into().unwrap())),
             OpKind::ArithConstant,
             &[],
         )
@@ -317,7 +324,7 @@ fn emitted(
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| e.message)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The `index_tensor` alloc's run-base word (`startAddressCoreCorelet_.data_["[0, 0, 0]"]`,

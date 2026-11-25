@@ -759,12 +759,24 @@ impl ProgImage {
 /// list of "which fields hold a fingerprint" to keep in step with this one — [`RerollMeta::siblings`]
 /// walks the fields themselves.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SiblingFp<'a>(pub Cow<'a, str>);
+pub struct SiblingFp<'a>(Cow<'a, str>);
+
+impl<'a> SiblingFp<'a> {
+    /// The sibling fingerprint `v`.
+    pub const fn new(v: Cow<'a, str>) -> Self {
+        Self(v)
+    }
+
+    /// The fingerprint.
+    pub const fn get(&self) -> &Cow<'a, str> {
+        &self.0
+    }
+}
 
 impl<'a> SiblingFp<'a> {
     /// No sibling of this kind.
     pub const fn none() -> SiblingFp<'a> {
-        SiblingFp(Cow::Borrowed(""))
+        SiblingFp::new(Cow::Borrowed(""))
     }
 
     pub fn as_str(&self) -> &str {
@@ -778,7 +790,7 @@ impl<'a> SiblingFp<'a> {
 
 impl From<String> for SiblingFp<'static> {
     fn from(s: String) -> SiblingFp<'static> {
-        SiblingFp(Cow::Owned(s))
+        SiblingFp::new(Cow::Owned(s))
     }
 }
 

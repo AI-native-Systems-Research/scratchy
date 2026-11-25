@@ -19,7 +19,19 @@ pub struct Spyre {
     /// The float8 (e4m3) KV cache (`kv/fp8`, the spyre CLI's card default (`spyre-hw`)): every
     /// model the build bakes whose KV heads are whole float8 sticks ([`FP8_HEADS`]) stores it as
     /// float8, the reference's `kv_cache_dtype=fp8`; every other model keeps its 16-bit cache.
-    pub kv_fp8: bool,
+    kv_fp8: bool,
+}
+
+impl Spyre {
+    /// The spyre emitter, with the float8 KV cache when `kv_fp8`.
+    pub const fn new(kv_fp8: bool) -> Self {
+        Self { kv_fp8 }
+    }
+
+    /// Whether it bakes the float8 KV cache.
+    pub const fn get(self) -> bool {
+        self.kv_fp8
+    }
 }
 
 /// ⭐ THE HEADS SPYRE'S FLOAT8 KV STORE HOLDS — whole sticks of the card's float8 format, its
@@ -233,7 +245,7 @@ impl TargetEmitter for Spyre {
 
             #(
                 ::scratchy_forward_compiler::inventory::submit! {
-                    ::scratchy_target_spyre::SpyreArchRegistration(#rows)
+                    ::scratchy_target_spyre::SpyreArchRegistration::new(#rows)
                 }
             )*
         }

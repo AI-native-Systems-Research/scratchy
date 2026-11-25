@@ -220,7 +220,7 @@ pub fn stage_weight_rows(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
+            let conv = |x: u16| ieee_to_sen(IeeeF16::new(x)).get();
             let mut lin = 0;
             while lin < total {
                 let hoff = walk.host_off(&coord, 1);
@@ -256,7 +256,7 @@ pub fn stage_weight_per_element(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_
                 .iter()
                 .map(|c| u16::from_le_bytes(*c))
                 .collect();
-            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
+            let conv = |x: u16| ieee_to_sen(IeeeF16::new(x)).get();
             for lin in 0..total {
                 let hoff = walk.host_off(&coord, 0);
                 let v = conv(h[hoff]).to_le_bytes();
@@ -305,7 +305,7 @@ pub fn stage_weight_permuted(
                 Element::F16 => {
                     for j in 0..run {
                         let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
-                        let v = ieee_to_sen(IeeeF16(x)).0;
+                        let v = ieee_to_sen(IeeeF16::new(x)).get();
                         dev[(d + j) * 2..(d + j) * 2 + 2].copy_from_slice(&v.to_le_bytes());
                     }
                 }
@@ -320,7 +320,7 @@ pub fn stage_weight_permuted(
                 Element::F16 => {
                     for j in 0..run {
                         let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
-                        let v = ieee_to_sen(IeeeF16(x)).0;
+                        let v = ieee_to_sen(IeeeF16::new(x)).get();
                         let at = (d + j * dstep) * 2;
                         dev[at..at + 2].copy_from_slice(&v.to_le_bytes());
                     }
@@ -457,7 +457,7 @@ mod tests {
                 Element::Fp8 => dev[lin] = host[hoff],
                 Element::F16 => {
                     let x = u16::from_le_bytes([host[hoff * 2], host[hoff * 2 + 1]]);
-                    let v = ieee_to_sen(IeeeF16(x)).0;
+                    let v = ieee_to_sen(IeeeF16::new(x)).get();
                     dev[lin * 2..lin * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 }
             }
@@ -491,7 +491,7 @@ mod tests {
         // spot-check the permutation itself: device(t=1, i=2, s=3) = host(i=2, o=1·4+3=7)
         let lin = ((inn + 2) * stick + 3) as usize;
         let hoff = (2 * out + 7) as usize;
-        let want = ieee_to_sen(IeeeF16(0x3C00 + hoff as u16)).0;
+        let want = ieee_to_sen(IeeeF16::new(0x3C00 + hoff as u16)).get();
         assert_eq!(u16::from_le_bytes([dev[lin * 2], dev[lin * 2 + 1]]), want);
     }
 
@@ -971,7 +971,7 @@ mod tests {
                 let dev_base = (g * e as usize + exp) * 64;
                 let host_base = exp * n as usize + g * 64;
                 for lane in 0..64usize {
-                    let want = ieee_to_sen(IeeeF16(0x3C00 + (host_base + lane) as u16)).0;
+                    let want = ieee_to_sen(IeeeF16::new(0x3C00 + (host_base + lane) as u16)).get();
                     let got = u16::from_le_bytes([
                         dev[(dev_base + lane) * 2],
                         dev[(dev_base + lane) * 2 + 1],

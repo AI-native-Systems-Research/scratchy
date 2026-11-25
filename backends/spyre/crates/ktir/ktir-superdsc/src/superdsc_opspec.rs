@@ -510,7 +510,7 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
         host_size: &[u64],
     ) -> Result<Self, SuperDscError> {
         if layout.len() != host_size.len() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "DeviceTileLayout: layout {layout:?} (rank {}) and host_size {host_size:?} \
                  (rank {}) differ",
                 layout.len(),
@@ -518,11 +518,11 @@ impl<DF: DataFormat> DeviceTileLayout<DF> {
             )));
         }
         let stick_idx = layout.iter().position(|&d| d == stick).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "DeviceTileLayout: stick '{stick}' not in layout {layout:?}"
             ))
         })?;
-        StickExtent::<DF>::new(host_size[stick_idx] as u32).map_err(SuperDscError)?;
+        StickExtent::<DF>::new(host_size[stick_idx] as u32).map_err(SuperDscError::new)?;
         Ok(Self {
             layout: layout.to_vec(),
             stick,
@@ -654,7 +654,7 @@ impl PackedInt8Scale {
     pub fn new(k_elems: u32, group_size: NonZeroU32) -> Result<Self, SuperDscError> {
         let g = group_size.get();
         if !Self::group_divides(k_elems, group_size) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "PackedInt8Scale: group_size {g} does not divide k_elems {k_elems} exactly \
                  — a partial final group would leave int8 codes with no scale (or a scale with \
                  no codes). Refusing to construct (GroupDivides witness)."
@@ -731,7 +731,7 @@ impl Fp8W8A8Dequant {
         a_scale_len: u32,
     ) -> Result<Self, SuperDscError> {
         if !Self::scales_well_shaped(m_rows, n_channels, w_scale_len, a_scale_len) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "Fp8W8A8Dequant: w_scale_len {w_scale_len} must == n_channels {n_channels} (PER-CHANNEL \
                  weight scale) AND a_scale_len {a_scale_len} must == m_rows {m_rows} (PER-TOKEN activation \
                  scale) — a mis-axised scale dequantizes the wrong axis. Refusing to construct."
@@ -1213,7 +1213,7 @@ impl WorkPlan {
         // ever search divisors of the STICK COUNT (TiledStickExtent).
         let stick_count = per_core_out / stk;
         if !per_core_out.is_multiple_of(stk) || stick_count == 0 {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "time_tile_for_lx('{tiled_dim}'): per-core extent {per_core_out} is not a whole \
                  multiple of the {stk}-elem {} stick — a time-tile cannot be derived from a \
                  sub-stick per-core slab (the spatial split should have rejected this; \
@@ -1232,7 +1232,7 @@ impl WorkPlan {
             let out_per_time = (stick_count / time) * stk;
             // Re-assert the DF-stick invariant via the SAME typed constructor the spatial split
             // uses (witness (a) / TiledStickExtent) — a sub-DF-stick slab is a propagated `Err`.
-            assert_df_stick_multiple(out_per_time, df).map_err(SuperDscError)?;
+            assert_df_stick_multiple(out_per_time, df).map_err(SuperDscError::new)?;
             if resident_bytes_fn(self, out_per_time) <= USABLE_LX_BYTES {
                 return Ok(Some(TimeTile {
                     count: time,
@@ -1247,7 +1247,7 @@ impl WorkPlan {
         // fit. That needs K-time PSUM accumulation (Stage 2) — refuse to bake; this Err is the
         // build-time guard for DtException 1535.
         let single_stick_resident = resident_bytes_fn(self, stk);
-        Err(SuperDscError(format!(
+        Err(SuperDscError::new(format!(
             "time_tile_for_lx('{tiled_dim}'): per-core tile does NOT fit the {USABLE_LX_BYTES}-B \
              usable LX scratchpad even after tiling '{tiled_dim}' to single {stk}-elem {} sticks \
              (resident at out_per_time={stk} is {single_stick_resident} B > {USABLE_LX_BYTES} B). \
@@ -1317,7 +1317,7 @@ impl WorkPlan {
     ) -> Result<(WorkPlan, Option<TimeTile>), crate::superdsc_error::SuperDscError> {
         use crate::superdsc_error::SuperDscError;
 
-        let plan = WorkPlan::divide(dims, budget, &splitter).map_err(SuperDscError)?;
+        let plan = WorkPlan::divide(dims, budget, &splitter).map_err(SuperDscError::new)?;
         let refusal = match plan.time_tile_for_lx(&resident_bytes_fn, tiled_dim) {
             Ok(tt) => return Ok((plan, tt)),
             Err(e) => e,
@@ -1349,11 +1349,11 @@ impl WorkPlan {
                 return Ok((cand, tt));
             }
         }
-        Err(SuperDscError(format!(
+        Err(SuperDscError::new(format!(
             "{} A reduction-core split was also tried at every divisor of '{}'s {red_sticks}-stick \
              reduction (2..={}) and none of them fit either — this shape needs K-TIME accumulation, \
              not more K cores.",
-            refusal.0,
+            refusal.get(),
             red.name,
             red_sticks.min(cap)
         )))
@@ -2421,12 +2421,12 @@ impl<const D: usize> TensorArg<D> {
         allocation: Allocation,
     ) -> Result<TensorArg<D>, SuperDscError> {
         let stick_idx = layout.iter().position(|&d| d == stick).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{name}': stick dim '{stick}' is not in layout {layout:?}"
             ))
         })?;
         if matches!(scale[stick_idx], Scale::RedNonStick) {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "TensorArg '{name}': stick dim '{stick}' carries scale RedNonStick (-1), which \
                  collapses it to dimSize=1 — the per-core LX chunk would NOT be a multiple of \
                  bytesPerStick (128) → on-card DtException 1535. A stick dim must materialize \
@@ -2460,7 +2460,7 @@ impl<const D: usize> TensorArg<D> {
         order: [&'static str; D],
     ) -> Result<TensorArg<D>, SuperDscError> {
         let not_a_permutation = || {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{}': device order {order:?} is not a permutation of layout {:?}",
                 self.name, self.layout
             ))
@@ -2526,7 +2526,7 @@ impl<const D: usize> TensorArg<D> {
         phys_extent: u32,
     ) -> Result<TensorArg<D>, SuperDscError> {
         let idx = self.layout.iter().position(|&d| d == dim).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "TensorArg '{}': device_extent dim '{dim}' is not in layout {:?}",
                 self.name, self.layout
             ))
@@ -4323,7 +4323,7 @@ impl OpSpec {
         if let Some(want) = arity
             && bound != want
         {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{}: its DDL template binds exactly {want} input tensor(s), but this op is built \
                  with {bound} ({} operand(s){}). `DdlConversion::matchDdl2Dsc` \
                  (ddl_conversion.cpp:2161) SKIPS a computeOp whose input count differs from the \
@@ -5285,14 +5285,14 @@ mod tests {
         )
         .expect_err("no reduction split can shrink the OUTPUT tile");
         assert!(
-            e.0.contains("reduction-core split was also tried"),
+            e.get().contains("reduction-core split was also tried"),
             "the refusal must say the reduction ladder was walked, got: {}",
-            e.0
+            e.get()
         );
         assert!(
-            e.0.contains("K-TIME accumulation"),
+            e.get().contains("K-TIME accumulation"),
             "and must name what the shape actually needs, got: {}",
-            e.0
+            e.get()
         );
     }
 }

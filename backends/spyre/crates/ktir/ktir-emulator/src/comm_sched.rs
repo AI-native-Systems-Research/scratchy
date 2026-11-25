@@ -362,7 +362,7 @@ impl CommOp for RingReduce {
                     next_core,
                     prev_core,
                 };
-                Ok(CommStep::Recv(RecvRequest { src: prev_core }))
+                Ok(CommStep::Recv(RecvRequest::new(prev_core)))
             }
             RingState::Running {
                 result,
@@ -379,7 +379,7 @@ impl CommOp for RingReduce {
                     return Ok(CommStep::Done(Box::new(Some(Value::Tile(result.clone())))));
                 }
                 ctx.send_to(*next_core, to_forward.clone());
-                Ok(CommStep::Recv(RecvRequest { src: *prev_core }))
+                Ok(CommStep::Recv(RecvRequest::new(*prev_core)))
             }
         }
     }
@@ -636,7 +636,7 @@ impl CommOp for InterTileReduce {
                 next_core,
                 prev_core,
             };
-            return Ok(CommStep::Recv(RecvRequest { src: prev_core }));
+            return Ok(CommStep::Recv(RecvRequest::new(prev_core)));
         }
 
         // Running: pull out the scalars (ends the `&mut self.state` borrow before
@@ -683,7 +683,7 @@ impl CommOp for InterTileReduce {
             prev_core,
         };
         ctx.send_to(next_core, received);
-        Ok(CommStep::Recv(RecvRequest { src: prev_core }))
+        Ok(CommStep::Recv(RecvRequest::new(prev_core)))
     }
 }
 
@@ -1274,7 +1274,7 @@ impl CoreRunner {
         // Resume a suspended comm op first.
         if let Some((comm, result_name)) = &mut self.active {
             match comm.step(&mut self.ctx, env, incoming.take())? {
-                CommStep::Recv(req) => return Ok(Poll::Block(req.src)),
+                CommStep::Recv(req) => return Ok(Poll::Block(req.get())),
                 CommStep::Done(val) => {
                     let name = *result_name;
                     self.active = None;
@@ -1290,7 +1290,7 @@ impl CoreRunner {
             match driver.drive(ops, &mut self.ctx, env, incoming.take())? {
                 CommStep::Recv(req) => {
                     self.active_region = Some(driver);
-                    return Ok(Poll::Block(req.src));
+                    return Ok(Poll::Block(req.get()));
                 }
                 CommStep::Done(_) => {
                     if let Some(dead) = self.dies_at.get(self.active_region_idx) {
@@ -1430,7 +1430,7 @@ impl CoreRunner {
                             "  [gemm-diag] DIVERGENT loop {} -> GPU vs interp max diff {d:.4}  \
                              recognized m={} k={} n={} a_root={:?} b_root={:?}  \
                              interp_len={} gpu_len={}",
-                            info.out_ssa.0,
+                            info.out_ssa.get(),
                             info.m,
                             info.k,
                             info.n,
@@ -1490,7 +1490,8 @@ impl CoreRunner {
                         return Err(format!(
                             "full-M GEMM offload failed for m={} (%{}): {e}; \
                              refusing the row-0-only interpreter fallback",
-                            info.m, info.out_ssa.0
+                            info.m,
+                            info.out_ssa.get()
                         ));
                     }
                     // m == 1: the interpreter scf.for below computes the single row
@@ -1575,7 +1576,7 @@ impl CoreRunner {
                 match comm.step(&mut self.ctx, env, None)? {
                     CommStep::Recv(req) => {
                         self.active = Some((comm, op.result));
-                        return Ok(Poll::Block(req.src));
+                        return Ok(Poll::Block(req.get()));
                     }
                     CommStep::Done(val) => bind_result(&mut self.ctx, op.result, *val)?,
                 }
@@ -1590,7 +1591,7 @@ impl CoreRunner {
                     CommStep::Recv(req) => {
                         self.active_region = Some(driver);
                         self.active_region_idx = this_idx;
-                        return Ok(Poll::Block(req.src));
+                        return Ok(Poll::Block(req.get()));
                     }
                     CommStep::Done(_) => { /* fall through to dies_at reclaim */ }
                 }

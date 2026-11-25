@@ -104,7 +104,19 @@ pub trait SpyreWeights: ScratchyWeights {
 
 /// The row every spyre-compiled arch registers its loaders under: the shared
 /// [`ArchRegistration`], over [`SpyreWeights`].
-pub struct SpyreArchRegistration(pub ArchRegistration<dyn SpyreWeights>);
+pub struct SpyreArchRegistration(ArchRegistration<dyn SpyreWeights>);
+
+impl SpyreArchRegistration {
+    /// The spyre row of the registration `v`.
+    pub const fn new(v: ArchRegistration<dyn SpyreWeights>) -> Self {
+        Self(v)
+    }
+
+    /// The shared registration.
+    pub const fn get(&self) -> &ArchRegistration<dyn SpyreWeights> {
+        &self.0
+    }
+}
 
 inventory::collect!(SpyreArchRegistration);
 

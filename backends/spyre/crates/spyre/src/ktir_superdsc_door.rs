@@ -76,7 +76,19 @@ pub struct BundleAttnParams {
     /// `mq` and the swept extent all took: facts the program states are read from the program, and a
     /// fact only the caller knows stays a caller's argument. The row KIND is the one that stays: no
     /// program states it, for the reason its own comment gives.
-    pub rows_are_requests: bool,
+    rows_are_requests: bool,
+}
+
+impl BundleAttnParams {
+    /// The params, with rows as requests when `rows_are_requests`.
+    pub const fn new(rows_are_requests: bool) -> Self {
+        Self { rows_are_requests }
+    }
+
+    /// Whether the rows are requests.
+    pub const fn get(self) -> bool {
+        self.rows_are_requests
+    }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
@@ -261,9 +273,10 @@ pub fn lower_op<T: ktir_superdsc::collective::Tp>(
     attn_params: Option<BundleAttnParams>,
     quantized: &mut QuantizedActivations,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let k = e.ktir.as_ref().ok_or_else(|| Error {
-        message: format!("{}: no KTIR program to lower", e.op_name),
-    })?;
+    let k = e
+        .ktir
+        .as_ref()
+        .ok_or_else(|| Error::new(format!("{}: no KTIR program to lower", e.op_name)))?;
     let mut ops = lower(k, sym_id_base, layout, attn_params, quantized)?;
     for o in &mut ops {
         o.tp_consume = e.tp_consume;
@@ -450,13 +463,13 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
     let p_tid = layout
         .and_then(|l| l.rope_class_hds.iter().position(|&h| h == hd))
         .map(ktir_superdsc::reserved_tids::rope_p_class_tid)
-        .ok_or_else(|| Error {
-            message: format!(
+        .ok_or_else(|| {
+            Error::new(format!(
                 "{name}: rope head_dim {hd} absent from BundleLayout.rope_class_hds {:?} (registry \
                  desync — the placement pass and this lowering disagree about the tape's rope \
                  classes, so which P table this rope reads is not a fact either of them states)",
                 layout.map(|l| l.rope_class_hds.clone()).unwrap_or_default(),
-            ),
+            ))
         })?;
     scratchy_subtile::model_geometry::with_config_head_dim(
         scratchy_ir::model_facts::HeadDim::new(hd),
@@ -478,13 +491,11 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
             core::marker::PhantomData::<T>,
         ),
     )
-    .ok_or_else(|| Error {
-        message: format!(
+    .ok_or_else(|| Error::new(format!(
             "{name}: head_dim {hd} has no const-generic instantiation. The head dim parameterises \
              the device layout (slabs = head_dim/lanes, and the head-major collapse is valid only at \
              head_dim == lanes), so it must be a const, not a value. The instantiations are read \
              from the model configs in scope ({}); this head dim belongs to none of them.",
             scratchy_subtile::model_geometry::geometry_sources(),
-        ),
-    })?
+        )))?
 }

@@ -69,7 +69,19 @@ use ktir_core::opkind::OpKind;
 
 #[derive(Debug)]
 pub struct Error {
-    pub message: String,
+    message: String,
+}
+
+impl Error {
+    /// The error that says `message`.
+    pub fn new(message: String) -> Self {
+        Self { message }
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.message
+    }
 }
 
 pub fn err<T>(message: String) -> Result<T, Error> {
@@ -78,7 +90,9 @@ pub fn err<T>(message: String) -> Result<T, Error> {
 
 impl From<crate::superdsc_error::SuperDscError> for Error {
     fn from(e: crate::superdsc_error::SuperDscError) -> Self {
-        Error { message: e.0 }
+        Error {
+            message: e.get().to_owned(),
+        }
     }
 }
 
@@ -6223,7 +6237,19 @@ pub enum OperandOrigin {
 #[derive(Clone, Copy)]
 pub struct HeadmajorOproj {
     /// The o matmul's weight tid, as the bundle's canonical (layer-0) o_proj.
-    pub oproj_wtid: u32,
+    oproj_wtid: u32,
+}
+
+impl HeadmajorOproj {
+    /// The handoff of the o matmul with weight tid `oproj_wtid`.
+    pub const fn new(oproj_wtid: u32) -> Self {
+        Self { oproj_wtid }
+    }
+
+    /// The o matmul weight tid.
+    pub const fn get(self) -> u32 {
+        self.oproj_wtid
+    }
 }
 
 /// THE CALLER-PROVEN FACTS a matmul emission keys on — everything the door knows that the
@@ -6924,7 +6950,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?,
         );
     }
@@ -10397,8 +10423,8 @@ mod elementwise_tests {
             first_entry: crate::superdsc_opspec::EntryBase::ZERO,
             // This body never reads the gather's SSA identities (they are the walk's join keys);
             // the fixture states the door's own contract — index, table, entry count.
-            tile: ktir_core::ir::Ssa(0),
-            load: ktir_core::ir::Ssa(1),
+            tile: ktir_core::ir::Ssa::new(0),
+            load: ktir_core::ir::Ssa::new(1),
             via: None,
         };
         let mut sym = 0i64;
@@ -11844,7 +11870,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -11911,7 +11937,7 @@ pub fn reduce<T: crate::collective::Tp>(
                 layout,
             )
             .map_err(|e| Error {
-                message: format!("{name}: {}", e.0),
+                message: format!("{name}: {}", e.get()),
             })?;
             if let Some(ops) = split {
                 return Ok(ops);
@@ -12024,7 +12050,7 @@ pub fn reduce_df<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| Error {
-        message: format!("{name}: {}", e.0),
+        message: format!("{name}: {}", e.get()),
     })?;
     if let Some(ops) = split {
         return Ok(ops);

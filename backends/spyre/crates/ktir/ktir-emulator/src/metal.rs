@@ -1377,7 +1377,7 @@ fn resolve_gemm_operand_unified_off(
             if !t.write_f32_into(elem_off, buf.as_mut_slice()) {
                 return Err(format!(
                     "metal: GEMM operand %{} resident tile has {} elems, need {} at row_off {row_off}",
-                    root.0,
+                    root.get(),
                     t.len(),
                     elem_off + n
                 ));
@@ -1439,7 +1439,7 @@ fn resolve_gemm_operand_unified_off(
         }
         other => Err(format!(
             "metal: GEMM operand %{} is {other:?}, want tile/ptr",
-            root.0
+            root.get()
         )),
     }
 }
@@ -1477,7 +1477,7 @@ fn resolve_gemm_weight_slice(
         other => {
             return Err(format!(
                 "metal: N-tiled GEMM weight %{} is {other:?}, want an HBM pointer",
-                root.0
+                root.get()
             ));
         }
     };
@@ -1565,7 +1565,7 @@ fn resolve_gemm_bt_operand(
         other => {
             return Err(format!(
                 "metal: transpose-B weight %{} is {other:?}, want an HBM pointer",
-                root.0
+                root.get()
             ));
         }
     };
@@ -2229,7 +2229,7 @@ fn expect_resident_tile(
         crate::ir::Value::Tile(t) => Ok(t.clone()),
         other => Err(format!(
             "metal: {what} %{} is {other:?}, want a resident tile",
-            v.0
+            v.get()
         )),
     }
 }
@@ -2257,7 +2257,7 @@ fn def_map_all<'o>(ops: &'o [Operation]) -> HashMap<Ssa, &'o Operation<'o>> {
 /// with its `%` stripped: a value has no spelling, so the buffer is named by
 /// its identity.
 fn buf_ident(v: Ssa) -> String {
-    format!("v{}", v.0)
+    format!("v{}", v.get())
 }
 
 /// Recognize an `scf.for` as a single GEMM: body accumulates
@@ -2905,7 +2905,7 @@ impl MapLowering<'_, '_> {
                 "metal: widen operand {} has no static element type, and under the card \
                  model it staggers iff its tile is f16, which a planned kernel cannot \
                  know — window stays on interpreter",
-                operand.map_or_else(|| "(none)".to_string(), |v| format!("%{}", v.0))
+                operand.map_or_else(|| "(none)".to_string(), |v| format!("%{}", v.get()))
             ));
         }
         if !self.model.widen_staggers(from, to) {
@@ -3010,7 +3010,7 @@ impl MapLowering<'_, '_> {
                         Err(format!(
                             "metal: rank-reducing broadcast of in-window value %{} \
                              (not scalar) — window stays on interpreter",
-                            input.0
+                            input.get()
                         ))
                     }
                 } else {
@@ -3038,7 +3038,8 @@ impl MapLowering<'_, '_> {
             Some(d) if !is_tensor_valued(d) => Err(format!(
                 "metal: map window needs scalar value %{} (def {:?}) — not a resident tile; \
                  window stays on interpreter",
-                name.0, d.op_type
+                name.get(),
+                d.op_type
             )),
             // Any other value (a load result, a value produced outside the window —
             // e.g. a prior region's output or the reduce sum) is an external input.
@@ -3082,7 +3083,8 @@ impl MapLowering<'_, '_> {
             format!(
                 "metal: live-in %{} shape {in_shape:?} not broadcastable to its read site \
                  {:?} — window stays on interpreter",
-                name.0, site.shape
+                name.get(),
+                site.shape
             )
         })?;
         Ok(format!("{buf}[{idx}]"))
@@ -3217,7 +3219,7 @@ pub fn run_map_region_gpu(
             other => {
                 return Err(format!(
                     "metal: map-region live-in %{} is {other:?}, expected a resident tile or scalar",
-                    name.0
+                    name.get()
                 ));
             }
         }
@@ -3563,10 +3565,10 @@ fn lower_value(name: Ssa, defs: &HashMap<Ssa, &Operation>, depth: usize) -> Resu
         return Err("metal: fused expression exceeds max depth".into());
     }
     match defs.get(&name) {
-        None => Err(format!("metal: operand %{} has no defining op", name.0)),
+        None => Err(format!("metal: operand %{} has no defining op", name.get())),
         Some(d) if d.op_type == OpKind::KtdpLoad => {
             let buf = trace_buffer(name, defs)
-                .ok_or_else(|| format!("metal: operand %{} is not a loaded buffer", name.0))?;
+                .ok_or_else(|| format!("metal: operand %{} is not a loaded buffer", name.get()))?;
             Ok(format!("{}[gid]", buf_ident(buf)))
         }
         // A broadcast reads its (buffer) input at a gid-derived index that

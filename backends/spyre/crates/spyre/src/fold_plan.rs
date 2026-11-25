@@ -27,12 +27,24 @@ pub const SEG_MASK: usize = 3;
 
 /// A byte quantity — an offset, a stride, or a base.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
-pub struct Bytes(pub u64);
+pub struct Bytes(u64);
+
+impl Bytes {
+    /// `v` bytes.
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// The byte count.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 impl std::ops::Add for Bytes {
     type Output = Bytes;
     fn add(self, o: Bytes) -> Bytes {
-        Bytes(self.0.wrapping_add(o.0))
+        Bytes::new(self.0.wrapping_add(o.0))
     }
 }
 
@@ -258,17 +270,17 @@ pub fn seg_deltas(op: &OpKv, request: u32, rep: i64, pitch: u64) -> SegDeltas {
     if !op.per_request {
         return SegDeltas::default();
     }
-    let tables = Bytes(u64::from(request).wrapping_mul(pitch));
+    let tables = Bytes::new(u64::from(request).wrapping_mul(pitch));
     match op.walk {
         Some(w) => SegDeltas {
-            kv: Bytes(0),
-            mask: tables + Bytes((rep as u64).wrapping_mul(u64::from(w.step_bytes))),
-            intermediate: Bytes(0),
+            kv: Bytes::new(0),
+            mask: tables + Bytes::new((rep as u64).wrapping_mul(u64::from(w.step_bytes))),
+            intermediate: Bytes::new(0),
         },
         None => SegDeltas {
-            kv: Bytes(0),
+            kv: Bytes::new(0),
             mask: tables,
-            intermediate: Bytes(0),
+            intermediate: Bytes::new(0),
         },
     }
 }
@@ -365,9 +377,9 @@ mod tests {
             assert_eq!(
                 seg_deltas(&walk, 0, rep, u64::MAX),
                 SegDeltas {
-                    kv: Bytes(0),
-                    mask: Bytes(rep as u64 * 4096),
-                    intermediate: Bytes(0),
+                    kv: Bytes::new(0),
+                    mask: Bytes::new(rep as u64 * 4096),
+                    intermediate: Bytes::new(0),
                 }
             );
         }
@@ -376,9 +388,9 @@ mod tests {
         assert_eq!(
             seg_deltas(&walk, 2, 3, 8192),
             SegDeltas {
-                kv: Bytes(0),
-                mask: Bytes(2 * 8192 + 3 * 4096),
-                intermediate: Bytes(0),
+                kv: Bytes::new(0),
+                mask: Bytes::new(2 * 8192 + 3 * 4096),
+                intermediate: Bytes::new(0),
             }
         );
         // The span's pre and post groups (no walk of their own) take the request's tables and
@@ -390,9 +402,9 @@ mod tests {
         assert_eq!(
             seg_deltas(&epilogue, 4, 0, 4096),
             SegDeltas {
-                kv: Bytes(0),
-                mask: Bytes(4 * 4096),
-                intermediate: Bytes(0),
+                kv: Bytes::new(0),
+                mask: Bytes::new(4 * 4096),
+                intermediate: Bytes::new(0),
             }
         );
         // Default is one request at no pitch — every launch today.

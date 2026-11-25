@@ -297,13 +297,13 @@ fn per_core_addr(
                     .iter()
                     .position(|&d| d == view.stick)
                     .ok_or_else(|| {
-                        SuperDscError(format!(
+                        SuperDscError::new(format!(
                             "packed fp8 kernel '{}': stick dim '{}' absent from layout {:?}",
                             view.name, view.stick, layout
                         ))
                     })?];
             if !stick_out.is_multiple_of(crate::work::FP8_PACKED_KERNEL_OUT_GRAN as u64) {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "packed fp8 kernel '{}': OUT extent {stick_out} is not a whole multiple of \
                      the {}-col packed-kernel stick (the RetileDescriptor's [N/64, K/2, 64, 2] \
                      tile — see work::FP8_PACKED_KERNEL_OUT_GRAN)",
@@ -318,7 +318,7 @@ fn per_core_addr(
                 .map(|(_, &e)| e)
                 && !in_extent.is_multiple_of(crate::work::FP8_PACKED_KERNEL_IN_GRAN as u64)
             {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "packed fp8 kernel '{}': IN (K) extent {in_extent} is not a whole \
                      multiple of the 2-packed fp8 K pair (the RetileDescriptor's \
                      [N/64, K/2, 64, 2] tile)",
@@ -435,7 +435,7 @@ fn landing_off(
     landing: crate::superdsc_opspec::PageLanding,
 ) -> Result<usize, SuperDscError> {
     let ([mb, y, x, out], [_, y_ext, _, _]) = (corner, extents.dims()) else {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "'{}': a page landing view is `[mb, y, x, out]`, and this one states {:?}",
             view.name, view.layout
         )));
@@ -491,7 +491,7 @@ fn index_stick_starts(
         return Ok(starts);
     }
     let &[(d, page)] = pins else {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "op '{op_name}': an index of {total} entries over {} paged dims — past one stick, a \
              core's entries are found only along one entry dim",
             pins.len()
@@ -499,7 +499,7 @@ fn index_stick_starts(
     };
     let per_core = entries(plan.per_core_extent(d), page);
     if per_core == 0 || per_core > stick || !stick.is_multiple_of(per_core) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "op '{op_name}': {total} index entries, {per_core} a core — a core reads its entries \
              from ONE {stick}-entry stick, so its run must divide the stick"
         )));
@@ -1203,7 +1203,7 @@ fn sfp_rank1_opspec(
             "out",
             Allocation::Hbm,
         )
-        .map_err(|e| e.0)
+        .map_err(|e| e.get().to_owned())
     };
     let (input, output) = (mk(true, in_name)?, mk(false, out_name)?);
     OpSpec::new(
@@ -1212,7 +1212,7 @@ fn sfp_rank1_opspec(
         vec![AnyTensorArg::R1(input)],
         AnyTensorArg::R1(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// [`sfp_rank1_opspec`] → [`EmittedOp`].
@@ -1226,11 +1226,11 @@ pub fn assemble_sfp_rank1<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let op = sfp_rank1_opspec(op_func_from_str(op_func), stick_elems, in_name, out_name).map_err(
-        |e| crate::superdsc_error::SuperDscError(format!("assemble_sfp_rank1 {op_name}: {e}")),
+        |e| crate::superdsc_error::SuperDscError::new(format!("assemble_sfp_rank1 {op_name}: {e}")),
     )?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_sfp_rank1 {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_sfp_rank1 {op_name}: {e}"))
     })
 }
 
@@ -1401,13 +1401,13 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
     // choose between them from what it is given. A program that gathers an earlier input is refused
     // rather than emitted at whichever position happens to be reachable.
     let last_input = inputs.len().checked_sub(1).ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "{op_name}: a gathered pointwise op has no inputs — there is no tensor for the index to \
              select rows of"
         ))
     })?;
     if gathered_input != last_input {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "{op_name}: input {gathered_input} of {} is named as the gathered operand, but the index \
              is inserted immediately before the OUTPUT (`attach_gather_index`, the vendor's \
              `[input, index, output]` order) and dbo requires it to sit next to the tensor it indexes \
@@ -1423,14 +1423,14 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
     // here, against the output handle's declared shape and placement. The legs' INPUTS are
     // minted per-leg in `pointwise_broadcast_opspec_from_tile` (the leg's own tile carries
     // `leg_rows`, so each broadcast form is checked at the rows that actually sweep it).
-    mint_ew_output(op_name, o, 0, rows, cols, tile_op.df, layout).map_err(SuperDscError)?;
+    mint_ew_output(op_name, o, 0, rows, cols, tile_op.df, layout).map_err(SuperDscError::new)?;
     // ⭐ THE ENTRY COUNT, DERIVED BEFORE ANY OP IS BUILT — because it decides how many ops there are.
     // The page is [`PageExtent::single_position`] for a table lookup (one entry IS one row, see the
     // header); it is named ONCE here and handed to every leg, so the number this function counts
     // entries with and the number `attach_gather_index` declares cannot differ.
     let page = crate::superdsc_opspec::PageExtent::single_position();
     let entries = page.entries_in(rows).ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "{op_name}: the gather pages `mb` by {} position(s) and this op's extent along it is \
              {rows}, which does not divide into whole entries — a partial entry is an address.",
             page.get(),
@@ -1445,7 +1445,7 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
     // Refused here, by name, where both numbers are in hand.
     let legs = entries.div_ceil(cap);
     if legs != run.sticks() {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "{op_name}: this node consumes {entries} index entries, which spans {legs} stick(s), but \
              its gather run declares a span of {} stick(s) starting at stick {}. The cut emits one \
              op per stick of the RUN, so the two must agree — a run shorter than the node reads \
@@ -1550,7 +1550,7 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
     // crate's own `StickLayout` for the view — is left describing the leg, which is what makes the
     // change one number rather than a second layout.
     let rows_per_op = cap.checked_mul(page.get()).ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "{op_name}: a {cap}-entry index stick at {} position(s) per entry overflows a row count",
             page.get()
         ))
@@ -1588,7 +1588,7 @@ pub fn assemble_pointwise_broadcast_gather<T: crate::collective::Tp, O: KindTag>
                 // `k-1`'s, for all eight — and the leg stride being one stick BY CONSTRUCTION is
                 // what `of_sticks` states, where `plus_entries` used to check it (a `cap` change
                 // that broke the stride would now fail to compile against `leg`, not bake).
-                run: run.leg(k).map_err(SuperDscError)?,
+                run: run.leg(k).map_err(SuperDscError::new)?,
                 o_name: o.name(),
                 head_major,
             },
@@ -1693,7 +1693,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
         crate::device_gen::BUILD_CORES,
         page.get(),
     )
-    .map_err(|e| SuperDscError(format!("{op_name}: leg `{leg_name}`: {e}")))?;
+    .map_err(|e| SuperDscError::new(format!("{op_name}: leg `{leg_name}`: {e}")))?;
     let mut op = pointwise_broadcast_opspec_from_tile(
         &leg_tile,
         leg_rows,
@@ -1710,7 +1710,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
         layout,
         crate::work::CoreDivision::Gathered(split),
     )
-    .map_err(SuperDscError)?;
+    .map_err(SuperDscError::new)?;
     // ⭐⭐⭐ THE ROW WINDOW: THE ONLY BYTE OF THE OUTPUT OPERAND THE CUT MOVES.
     //
     // Row `r` of a stick-major `[R, C]` tensor begins at element `r · lanes` (its column-0 lane of
@@ -1728,7 +1728,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     if first_row > 0 {
         let lanes = tile_op.df.elems_per_stick();
         let off = first_row.checked_mul(lanes).ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "{op_name}: leg `{leg_name}`'s row base {first_row} x {lanes} lanes overflows an \
                  element offset"
             ))
@@ -1753,7 +1753,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
             gathered_input,
         )
         .ok_or_else(|| {
-            SuperDscError(format!(
+            SuperDscError::new(format!(
                 "{op_name}: the gather declaration was refused for input {gathered_input}. Either the \
                  op's work plan has no `mb` dim for the entries to enumerate, or `mb` does not divide \
                  into whole entries. Both are properties of the tile the program states."
@@ -1766,7 +1766,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     // a longer run. It is unreachable from the cut by construction
     // (`leg_rows <= ENTRIES_PER_OP * page`), which is what makes it a proof and not a path.
     let entries = ia.page.entries_in(leg_rows).ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "{op_name}: the gather pages `{}` by {} position(s) and leg `{leg_name}`'s extent along it \
              is {leg_rows}, which does not divide into whole entries — a partial entry is an address.",
             ia.entry_dim.dim(),
@@ -1775,7 +1775,7 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     })?;
     let cap = crate::sdsc_abstract::CopyDims::ENTRIES_PER_OP;
     if entries > cap || run.sticks() > 1 {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "{op_name}: leg `{leg_name}` declares {entries} index entries ({leg_rows} `{}` \
              position(s) / a {}-position page) over a run spanning {} stick(s), and ONE gather op's \
              index is ONE {cap}-entry stick. dxp fills the L3LU IBR with a single stick transfer and \
@@ -1922,14 +1922,14 @@ fn core_local_reads_agree(
     for v in views.iter().filter(|v| l.lx_core_local(v.name)) {
         let name = v.name;
         if !v.allocation.is_core_local() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "op '{op_name}' addresses core-local LX tensor '{name}' without declaring it core-local \
                  — it did not pass the residency consult (`apply_lx_residency`), so it would read LX \
                  bytes as an HBM address"
             )));
         }
         if op.time_tile().is_some() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "op '{op_name}' is time-tiled over core-local LX tensor '{name}' — a trip-sliced op \
                  walks a different slice per trip, and the pin holds one"
             )));
@@ -1940,14 +1940,14 @@ fn core_local_reads_agree(
             (0, _) => 0,
             (_, Some(elems)) => u64::from(elems) * u64::from(v.df.word_length()),
             (off, None) => {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "op '{op_name}' reads core-local LX tensor '{name}' at offset {off} elements, \
                      which is no stick plane of it — each core holds whole planes of its own rows"
                 )));
             }
         };
         if plane_bytes + slice_bytes > pin_bytes {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "op '{op_name}': one core's slice of core-local LX tensor '{name}' is {slice_bytes} B \
                  at {plane_bytes} B in, past its {pin_bytes}-byte pin"
             )));
@@ -1956,7 +1956,7 @@ fn core_local_reads_agree(
         // reads ([`stick_plane`]); each one's size is bounded by the pin above.
         let signature = format!("each core's slice at {corners:?}");
         l.record_lx_division(name, op_name, signature)
-            .map_err(SuperDscError)?;
+            .map_err(SuperDscError::new)?;
     }
     Ok(())
 }
@@ -2234,7 +2234,9 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
     // write-side twin of the input mint in `pointwise_broadcast_opspec_from_tile`, which runs
     // inside the funnel call below).
     mint_ew_output(op_name, o, out_offset.elems(), rows, cols, Df::Fp16, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })?;
     // The OUTPUT type drives the layout: a `Stk<FlatTag>` output IS a head-major (per-head attention)
     // op — rank-3 flat; a `Stk<RowBlockedTag>` output is the residual token stream (rank-2 stick-major).
@@ -2258,7 +2260,7 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
         && cols > Fp16::ELEMS_PER_STICK
         && inputs.iter().any(|i| i.out_broadcast)
     {
-        return Err(crate::superdsc_error::SuperDscError(format!(
+        return Err(crate::superdsc_error::SuperDscError::new(format!(
             "[superdsc sfp-transcendental-guard] {op_name}: SFP `{op_func}` emitted at \
              multi-stick width (cols={cols} > {}) with an OUT-BROADCAST (reduction) input — \
              the full-width-transcendental geometry that CRASHES the dxp compile (map::at in \
@@ -2281,7 +2283,9 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
         division,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })?;
     if let Some(info) = info {
         op = op.with_op_info(info);
@@ -2289,7 +2293,9 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
     apply_lx_residency(&mut op, layout);
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_pointwise_broadcast {op_name}: {e}"
+        ))
     })
 }
 
@@ -2323,13 +2329,13 @@ pub fn assemble_pointwise_broadcast_df<T: crate::collective::Tp>(
         crate::work::EwDivision::Law,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!(
+        crate::superdsc_error::SuperDscError::new(format!(
             "assemble_pointwise_broadcast_df {op_name}: {e}"
         ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!(
+        crate::superdsc_error::SuperDscError::new(format!(
             "assemble_pointwise_broadcast_df {op_name}: {e}"
         ))
     })
@@ -2388,12 +2394,12 @@ pub fn assemble_slice_add_gate<T: crate::collective::Tp>(
     o_name: &str,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let op = slice_add_gate_opspec(rows, half, x_name, o_name).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_slice_add_gate {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_slice_add_gate {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let mut sym = 0i64;
     emit_sdsc_tiled(op_name, &op, &folds, &mut sym, None).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_slice_add_gate {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_slice_add_gate {op_name}: {e}"))
     })
 }
 
@@ -2435,7 +2441,7 @@ fn slice_add_gate_opspec(rows: u32, half: u32, x: &str, o: &str) -> Result<OpSpe
             "out",
             Allocation::Hbm,
         )
-        .map_err(|e| e.0)
+        .map_err(|e| e.get().to_owned())
     };
     let x_lo = mk(true, x)?; // offset 0
     let x_hi = mk(true, x)?.with_offset(half); // reads x[:, half:]
@@ -2446,7 +2452,7 @@ fn slice_add_gate_opspec(rows: u32, half: u32, x: &str, o: &str) -> Result<OpSpe
         vec![AnyTensorArg::R3(x_lo), AnyTensorArg::R3(x_hi)],
         AnyTensorArg::R3(out),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The emitted SuperDSC op + the per-trip stride the CONCRETE-UNROLL needs. For a
@@ -3075,7 +3081,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         // stick dim we CANNOT derive the stick-major stride with confidence —
         // FAIL LOUD (a build Err) rather than emit a wrong advance.
         if v.stick != tiled_dim {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{op_name}: tiled dim '{tiled_dim}' is NOT the stick (contiguous innermost) dim \
                  of tensor {ti} ('{}', stick='{}') — the stick-major device stride for a \
                  non-contiguous tiled dim is not derivable here without the SpyreTensorLayout \
@@ -3192,7 +3198,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         let trip_span_bytes = stride_bytes.saturating_mul(time as i64);
         if trip_span_bytes > own_frame_bytes {
             let first_bad_trip = (own_frame_bytes / stride_bytes.max(1)).min(i64::from(time) - 1);
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{op_name}: tensor {ti} ('{}') time-tiles {time} trips at {stride_bytes} B/trip \
                  (a {trip_span_bytes}-B span) but its OWN device frame is {own_frame_bytes} B — \
                  the segment slice the placement hosts. Trip {first_bad_trip} reads past the \
@@ -3248,7 +3254,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
             .map(|p| p as i64)
             .unwrap_or_else(|| op.iter.extent(tiled_dim) as i64);
         if phys > out_per_time && affine_strides[ti].get(tiled_dim).copied().unwrap_or(0) == 0 {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "{op_name}: operand {ti} ('{}') RANGES the tiled dim '{tiled_dim}' ({phys} \
                  elems > the {out_per_time}-elem per-trip window) but carries NO per-trip \
                  advance — every trip after the first would re-read trip 0's window, \
@@ -3357,7 +3363,7 @@ fn resolve_seg_base(
                     return Ok((0, pin + slice));
                 }
                 if slice != 0 {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "core-local LX tensor '{name}' addressed at offset {slice}B — each core's slice \
                          sits at the pin, so a view into it has no offset to take"
                     )));
@@ -3365,7 +3371,7 @@ fn resolve_seg_base(
                 return Ok((0, pin));
             }
             if window_end > fp {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "lx-resident '{name}': access window end {window_end}B (offset {slice}B, \
                      operand {arg_bytes}B) exceeds its pinned-LX footprint {fp}B — shape \
                      mismatch (the access would run past the pin into the next pinned \
@@ -3387,7 +3393,7 @@ fn resolve_seg_base(
             // 128-B GRANULE the device reads in, so a sub-granule broadcast const (the `[1,1]`
             // scale) is not a false positive.
             if window_end > align128(p.size).max(128) {
-                return Err(SuperDscError(format!(
+                return Err(SuperDscError::new(format!(
                     "t{tid}: access window end {window_end}B (offset {slice}B, operand \
                          {arg_bytes}B) exceeds its placement footprint {}B (seg{}) — the op \
                          addresses PAST its own tensor and would alias whatever is placed next. \
@@ -3440,7 +3446,7 @@ fn resolve_seg_base(
         // an out-of-footprint write is a SHAPE MISMATCH that would alias the next tensor, a
         // `cargo build` Err (the typed-shape contract that cured the sp/spprod/mxp aliasing).
         if window_end > fp {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "synth '{name}': access window end {window_end}B (offset {slice}B, operand \
                  {arg_bytes}B) exceeds its declared footprint {fp}B — shape mismatch (would \
                  alias the next intermediate). Fix the declared shape (BundleLayout::synth) \
@@ -3479,7 +3485,7 @@ pub fn emit_sdsc(
         let replicated = op.iter.cores_used().get() == crate::device_gen::BUILD_CORES
             && op.iter.splits().values().all(|&s| s == 1);
         if !replicated || op.time_tile().is_some() {
-            return Err(SuperDscError(format!(
+            return Err(SuperDscError::new(format!(
                 "op '{op_name}': its LX-resident output '{}' is produced by a non-replicated \
                  op — an LX-resident tensor must be produced by a REPLICATED op (all \
                  {cores} cores, no work-division splits, no time tiling), because each \
@@ -3714,7 +3720,7 @@ pub fn emit_sdsc(
     };
     let kernel_bearing = primary.len() > 1 && primary.contains_key("KERNEL");
     if op.indirect().is_some() && kernel_bearing && !token_plane {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "op '{op_name}': a GATHER is declared on an op whose primaryDsInfo_ carries a KERNEL \
              ({:?}) in a shape that was never probe-validated. The card refused the paged-KV form \
              twice (hasDimensionReuse L3DlOpsScheduler.cpp:303 turns on the arithmetic-intensity \
@@ -3773,7 +3779,7 @@ pub fn emit_sdsc(
                 .iter()
                 .map(|&(d, page)| {
                     let at = v.layout.iter().position(|&x| x == d).ok_or_else(|| {
-                        SuperDscError(format!(
+                        SuperDscError::new(format!(
                             "op {op_name}: operand {i} ('{}') is the gathered VALUE tensor, but the \
                              declared paged axis '{d}' is not in its layout {:?}. An unresolvable \
                              axis would emit a value_tensor with a MISSING page, which gathers wrong \
@@ -3801,7 +3807,7 @@ pub fn emit_sdsc(
         let iter = match &indirect_role {
             Some(IndirectRole::Index { pins, .. }) => {
                 std::borrow::Cow::Owned(op.iter.of_index_entries(pins).ok_or_else(|| {
-                    SuperDscError(format!(
+                    SuperDscError::new(format!(
                         "op {op_name}: operand {i} ('{}') is the gather's INDEX, but its paged dims \
                          {pins:?} do not divide this op's iteration extents into whole entries. dxp \
                          converts exactly `extent / page` entries and no declaration changes that, so \
@@ -3833,7 +3839,7 @@ pub fn emit_sdsc(
                 }
                 let split = iter.split_of(d);
                 if split > 1 {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "op {op_name}: operand {i} ('{}') is the gathered VALUE tensor, and the \
                          work division splits its unpinned axis '{d}' ({split} ways) — skip_addr is \
                          the pin × the per-core extents of the unpinned dims, so each index entry \
@@ -3965,7 +3971,7 @@ pub fn emit_sdsc(
                     }
                     crate::superdsc_opspec::ViewFrame::StickColumns => {
                         own.of_stick_columns().ok_or_else(|| {
-                            SuperDscError(format!(
+                            SuperDscError::new(format!(
                                 "op '{op_name}': tensor '{}' is iterated by its stick columns, but \
                                  the view arranges it {own:?}, not as row-major whole sticks",
                                 v.name
@@ -4019,7 +4025,7 @@ pub fn emit_sdsc(
         {
             for &a in &per_core {
                 if !out_addr_seen.insert(a) {
-                    return Err(SuperDscError(format!(
+                    return Err(SuperDscError::new(format!(
                         "op {op_name}: OUTPUT tensor {i} ('{}') emits a COLLIDING per-core HBM \
                          address {a:#x} — two cores would write the same byte (silently-wrong). \
                          The work-division split must partition the output disjointly (#50).",
@@ -4154,7 +4160,7 @@ pub fn emit_sdsc(
                 match device_from {
                     None => walk,
                     Some(from) => walk.reordered(from).ok_or_else(|| {
-                        SuperDscError(format!(
+                        SuperDscError::new(format!(
                             "op {op_name}: tensor {i} ('{}'): its walk's rank is not its layout's",
                             v.name
                         ))
@@ -4908,7 +4914,7 @@ pub fn lx_op_local_pair<T: crate::collective::Tp, O: KindTag>(
         reader,
     } = pair;
     let name =
-        BundleLayout::claim_op_local(layout, scope, of, role, shape).map_err(SuperDscError)?;
+        BundleLayout::claim_op_local(layout, scope, of, role, shape).map_err(SuperDscError::new)?;
     let pin = rb(&name, shape.rows(), shape.cols());
     let rows = crate::sdsc_abstract::RowCount::of_token_rows(shape.rows());
     let written = assemble_pointwise_broadcast_off(
@@ -5085,7 +5091,7 @@ fn convert_opspec(
     let stickmajor = (rows > 1 || band_multistick) && !is_narrowing_convert;
     let time_tile = plan
         .time_tile_for_lx(|p, opt| pointwise_lx_resident(p, 2, opt, Df::Fp16), "out")
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     // The fp32 convert (rank-3) must ADDRESS RowBlocked so it reads/writes the RowBlocked residual byte-for-
     // byte (a rank-3 flat read row-mixes). Force the per-tensor ElementArrangement on BOTH operands (the fp16
     // side reads RowBlocked x; the fp32 side writes RowBlocked x32). Only for multi-row fp32 converts.
@@ -5107,7 +5113,7 @@ fn convert_opspec(
                     stick,
                     Allocation::Hbm,
                 )
-                .map_err(|e| e.0)?
+                .map_err(|e| e.get().to_owned())?
                 .with_df(df)
                 .with_row_blocked(rb_arg),
             ))
@@ -5123,7 +5129,7 @@ fn convert_opspec(
                     stick,
                     Allocation::Hbm,
                 )
-                .map_err(|e| e.0)?
+                .map_err(|e| e.get().to_owned())?
                 .with_df(df)
                 .with_row_blocked(rb_arg),
             ))
@@ -5132,7 +5138,7 @@ fn convert_opspec(
     let input = mk(true, in_name, Role::Input, in_df)?;
     let output = mk(false, o_name, Role::Output, out_df)?;
     Ok(OpSpec::new(op, plan, vec![input], output)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_time_tile(time_tile))
 }
 
@@ -5165,7 +5171,7 @@ pub fn assemble_convert<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert {op_name}: {e}"))
     })?;
     mint_full_window(
         &format!("{op_name}: output '{}'", o.name()),
@@ -5176,7 +5182,7 @@ pub fn assemble_convert<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert {op_name}: {e}"))
     })?;
     let op = convert_opspec(
         op_func_from_str(op_func),
@@ -5187,11 +5193,11 @@ pub fn assemble_convert<T: crate::collective::Tp>(
         false,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert {op_name}: {e}"))
     })
 }
 
@@ -5234,7 +5240,7 @@ pub fn assemble_convert_col<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_col {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_col {op_name}: {e}"))
     })?;
     mint_full_window(
         &format!("{op_name}: output '{}'", o.name()),
@@ -5245,7 +5251,7 @@ pub fn assemble_convert_col<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_col {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_col {op_name}: {e}"))
     })?;
     let mut op = convert_opspec(
         op_func_from_str(op_func),
@@ -5256,14 +5262,14 @@ pub fn assemble_convert_col<T: crate::collective::Tp>(
         false,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_col {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_col {op_name}: {e}"))
     })?;
     for (arg, off) in op.args_mut().iter_mut().zip([in_off, o_off]) {
         arg.set_offset_elems(off.into_raw_elems());
     }
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_col {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_col {op_name}: {e}"))
     })
 }
 
@@ -5338,7 +5344,9 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
             layout,
         )
         .map_err(|e| {
-            crate::superdsc_error::SuperDscError(format!("assemble_convert_band {op_name}: {e}"))
+            crate::superdsc_error::SuperDscError::new(format!(
+                "assemble_convert_band {op_name}: {e}"
+            ))
         })?;
     }
     // The band's bytes stride at the PARENT's row count when the window crosses a column plane
@@ -5358,7 +5366,7 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
         band_multistick,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_band {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_band {op_name}: {e}"))
     })?;
     for (arg, w) in op.args_mut().iter_mut().zip([in_w, o_w]) {
         if let Some(w) = w {
@@ -5370,7 +5378,7 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
     }
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_convert_band {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_convert_band {op_name}: {e}"))
     })
 }
 
@@ -5423,11 +5431,11 @@ pub fn assemble_pointwise_seeded<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_pointwise {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_pointwise {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_pointwise {op_name}: {e}"))
     })
 }
 
@@ -5590,7 +5598,7 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
     );
     let tiled = tile_op
         .tile(crate::device_gen::whole(), transpose_core_split, "out")
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     // ⛔⛔⛔ THE PER-CORE SLICE MUST BE WHOLE 8×8 OUTPUT BLOCKS. `transpose_core_split` GUARANTEES
     // THAT BY CONSTRUCTION — THIS GUARD IS THE NET THAT KEEPS IT TRUE, NOT THE REFUSING AUTHORITY.
@@ -5634,7 +5642,7 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
         "out",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let output = TensorArg::<3>::new(
         false,
         o_name.to_string(),
@@ -5645,14 +5653,14 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
         "out",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     Ok(OpSpec::new(
         OpFunc::Transpose,
         plan,
         vec![AnyTensorArg::R3(input)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_time_tile(time_tile))
 }
 
@@ -5668,7 +5676,7 @@ pub fn assemble_transpose<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     try_assemble_transpose(op_name, mb, out, in_name, o_name, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_transpose {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_transpose {op_name}: {e}"))
     })
 }
 
@@ -5695,7 +5703,7 @@ pub fn try_assemble_transpose<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, String> {
     let op = transpose_opspec(mb, out, in_name, o_name)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
-    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.get().to_owned())
 }
 
 /// ⭐⭐⭐ THE FIRST TESTS `OpFunc::Transpose` HAS EVER HAD, because until the [`Program::Transpose`]
@@ -5983,8 +5991,14 @@ mod transpose_tests {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![s.0, s.1])))
         };
         // %0 = input address, %1 = output address; %2 = the index constant 0 both corners use.
-        let (p_in, p_out, zero) = (Ssa(0), Ssa(1), Ssa(2));
-        let (v_in, t_in, v_out, t_out, val) = (Ssa(3), Ssa(4), Ssa(5), Ssa(6), Ssa(7));
+        let (p_in, p_out, zero) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
+        let (v_in, t_in, v_out, t_out, val) = (
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+            Ssa::new(7),
+        );
         let ops = vec![
             Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
                 a,
@@ -6056,7 +6070,7 @@ mod transpose_tests {
                 ops.len(),
                 ops.iter().map(|o| o.op_name.clone()).collect::<Vec<_>>()
             ),
-            Err(e) => e.message,
+            Err(e) => e.get().to_owned(),
         }
     }
 
@@ -6512,7 +6526,7 @@ fn topk_opspec(
     );
     let tiled = tile_op
         .tile(crate::device_gen::whole(), topk_core_split, "y")
-        .map_err(|e| e.0)?;
+        .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     // ⛔ THE MIN-DATASTAGE FOOTPRINT GUARD — a runtime allocation refusal is a
     // build error (the user's law). The emitter pins the pair's datastage
@@ -6551,7 +6565,7 @@ fn topk_opspec(
         "y",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let output = TensorArg::<2>::new(
         false,
         o_name.to_string(),
@@ -6562,14 +6576,14 @@ fn topk_opspec(
         "y",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     Ok(OpSpec::new(
         member,
         plan,
         vec![AnyTensorArg::R2(input)],
         AnyTensorArg::R2(output),
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_time_tile(time_tile))
 }
 
@@ -6584,8 +6598,9 @@ pub fn assemble_topk<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    try_assemble_topk(op_name, member, geom, in_name, o_name, sym_id_base, layout)
-        .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_topk {op_name}: {e}")))
+    try_assemble_topk(op_name, member, geom, in_name, o_name, sym_id_base, layout).map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_topk {op_name}: {e}"))
+    })
 }
 
 /// [`assemble_topk`] AS A `Result` — the form a door arm needs, so a refusal names the producer's
@@ -6601,7 +6616,7 @@ pub fn try_assemble_topk<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, String> {
     let op = topk_opspec(member, geom, in_name, o_name)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
-    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.get().to_owned())
 }
 
 /// PATH B (host_kv_write nuke): a genuine RANK-2 per-head restickify that TRANSPOSES the natural
@@ -6675,7 +6690,7 @@ fn restickify_kt_opspec_2d(
         "out",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(in_off);
     // OUTPUT: Kᵀ kernel view `[out=hd, y=cap]` sticked on `y` (=cap, dim 1 = LAST) ⇒ device_size
     // `[cap/64,hd,64]` = the exact cap-sticked layout the score matmul reads (`PagedKvPool::kt_write_off`).
@@ -6689,7 +6704,7 @@ fn restickify_kt_opspec_2d(
         "y",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_offset(out_off);
     OpSpec::new(
         OpFunc::Restickify,
@@ -6697,7 +6712,7 @@ fn restickify_kt_opspec_2d(
         vec![AnyTensorArg::R2(input)],
         AnyTensorArg::R2(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// Assemble ONE per-head Kᵀ restickify (natural `[slots,feats]` → slot-sticked `[feats,slots]`).
@@ -6744,7 +6759,9 @@ pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_restickify_kt_2d {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_restickify_kt_2d {op_name}: {e}"
+        ))
     })?;
     mint_full_window(
         &format!("{op_name}: output '{}'", o.name()),
@@ -6755,7 +6772,9 @@ pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
         layout,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_restickify_kt_2d {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_restickify_kt_2d {op_name}: {e}"
+        ))
     })?;
 
     let op = restickify_kt_opspec_2d(
@@ -6767,11 +6786,15 @@ pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
         out_off,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_restickify_kt_2d {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_restickify_kt_2d {op_name}: {e}"
+        ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_restickify_kt_2d {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_restickify_kt_2d {op_name}: {e}"
+        ))
     })
 }
 
@@ -6908,9 +6931,9 @@ pub(crate) fn restickify_transpose_opspec_batched(
         "out",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_device_order(["y", "out", "mb"])
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let output = TensorArg::<3>::new(
         false,
         o_name.to_string(),
@@ -6921,16 +6944,16 @@ pub(crate) fn restickify_transpose_opspec_batched(
         "y",
         Allocation::Hbm,
     )
-    .map_err(|e| e.0)?
+    .map_err(|e| e.get().to_owned())?
     .with_device_order(["out", "y", "mb"])
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     OpSpec::new(
         OpFunc::Restickify,
         plan,
         vec![AnyTensorArg::R3(input)],
         AnyTensorArg::R3(output),
     )
-    .map_err(|e| e.0)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// [`restickify_transpose_opspec_batched`] assembled over whole buffers, each side minted at its
@@ -6962,7 +6985,7 @@ pub fn try_assemble_restickify_transpose_batched<T: crate::collective::Tp>(
     )?;
     let op = restickify_transpose_opspec_batched(batch, (rows, cols), (in_.name(), o.name()))?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
-    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.get().to_owned())
 }
 
 /// [`restickify_transpose_opspec_2d`] assembled — the fallible form, because this is reached by a
@@ -7057,7 +7080,7 @@ pub fn try_assemble_restickify_transpose_2d_at<T: crate::collective::Tp>(
     )?;
     let op = restickify_transpose_opspec_2d(rows, cols, in_.h.name(), o.h.name(), in_.off, o.off)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
-    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.get().to_owned())
 }
 
 // ⛔ THE FLAT RESTICKIFY IS GONE — `restickify_flat_opspec_2d` /
@@ -7423,7 +7446,7 @@ pub(crate) fn check_pointwise_cols_df(
 ) -> Result<(), SuperDscError> {
     let stick = df.elems_per_stick();
     if !cols.is_multiple_of(stick) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "{what} t{out_id}: cols={cols} not a multiple of the {stick}-element {df:?} stick \
              (assemble_pointwise emits no coordinateMasking_) — pad cols"
         )));
@@ -7943,9 +7966,10 @@ mod gather_cut {
             Ok(_) => panic!("two index sticks in one leg must be refused"),
         };
         assert!(
-            e.0.contains(&format!("{} index entries", cap() * 2)) && e.0.contains("ONE gather op"),
+            e.get().contains(&format!("{} index entries", cap() * 2))
+                && e.get().contains("ONE gather op"),
             "the refusal names the entry count and the one-stick law: {}",
-            e.0
+            e.get()
         );
         // THE DISCRIMINATING CONTROL, one variable away: the SAME leg at one stick emits.
         let one = tile(cap());
@@ -8483,7 +8507,7 @@ mod time_tiled_segment_law {
         let dd = plan.iter_syms(["mb", "out", "y"]);
         let time_tile = plan
             .time_tile_for_lx(|p, opt| pointwise_lx_resident(p, 3, opt, Df::Fp16), "out")
-            .map_err(|e| e.0)
+            .map_err(|e| e.get().to_owned())
             .expect("the tiler consults")
             .expect(
                 "vocab-wide x*gamma at three operands time-tiles — the two sibling modules' \
@@ -8536,7 +8560,7 @@ mod time_tiled_segment_law {
     fn an_over_advanced_operand_refuses_at_the_bake() {
         let err = match emit(&opspec(Some(OFF))) {
             Ok(_) => panic!("the segment law must refuse the over-advanced operand"),
-            Err(e) => e.0,
+            Err(e) => e.get().to_owned(),
         };
         assert!(
             err.contains("tensor 1 ('sl_gamma')"),
@@ -8604,9 +8628,22 @@ mod embed_row_gather_tests {
         let shape = |op: Operation<'static>, s: (i64, i64)| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![s.0, s.1])))
         };
-        let (p_s, p_l, p_w, p_out, zero, corner) = (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5));
-        let (v_s, v_l, v_w, v_out) = (Ssa(6), Ssa(7), Ssa(8), Ssa(9));
-        let (t_s, t_l, t_w, t_out, val) = (Ssa(10), Ssa(11), Ssa(12), Ssa(13), Ssa(14));
+        let (p_s, p_l, p_w, p_out, zero, corner) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+        );
+        let (v_s, v_l, v_w, v_out) = (Ssa::new(6), Ssa::new(7), Ssa::new(8), Ssa::new(9));
+        let (t_s, t_l, t_w, t_out, val) = (
+            Ssa::new(10),
+            Ssa::new(11),
+            Ssa::new(12),
+            Ssa::new(13),
+            Ssa::new(14),
+        );
         let w_corner = if weight_col_corner == 0 { zero } else { corner };
         let ops = vec![
             Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
@@ -8725,7 +8762,7 @@ mod embed_row_gather_tests {
                 ops.len(),
                 ops.iter().map(|o| o.op_name.clone()).collect::<Vec<_>>()
             ),
-            Err(e) => e.message,
+            Err(e) => e.get().to_owned(),
         }
     }
 
@@ -9362,18 +9399,31 @@ mod chain_stage_tests {
         let shape = |op: Operation<'static>, s: (i64, i64)| {
             op.with_attr(a, AttrKey::Shape, Attr::IntList(a.ints(vec![s.0, s.1])))
         };
-        let (p_pick, p_s, p_l, p_stab, p_ltab, p_out, zero) =
-            (Ssa(0), Ssa(1), Ssa(2), Ssa(3), Ssa(4), Ssa(5), Ssa(6));
-        let (v_pick, v_s, v_l, v_stab, v_ltab, v_out) =
-            (Ssa(7), Ssa(8), Ssa(9), Ssa(10), Ssa(11), Ssa(12));
+        let (p_pick, p_s, p_l, p_stab, p_ltab, p_out, zero) = (
+            Ssa::new(0),
+            Ssa::new(1),
+            Ssa::new(2),
+            Ssa::new(3),
+            Ssa::new(4),
+            Ssa::new(5),
+            Ssa::new(6),
+        );
+        let (v_pick, v_s, v_l, v_stab, v_ltab, v_out) = (
+            Ssa::new(7),
+            Ssa::new(8),
+            Ssa::new(9),
+            Ssa::new(10),
+            Ssa::new(11),
+            Ssa::new(12),
+        );
         let (t_pick, t_s, t_l, t_stab, t_ltab, t_out, val) = (
-            Ssa(13),
-            Ssa(14),
-            Ssa(15),
-            Ssa(16),
-            Ssa(17),
-            Ssa(18),
-            Ssa(19),
+            Ssa::new(13),
+            Ssa::new(14),
+            Ssa::new(15),
+            Ssa::new(16),
+            Ssa::new(17),
+            Ssa::new(18),
+            Ssa::new(19),
         );
         let ops = vec![
             Operation::new(a, Some(zero), OpKind::ArithConstant, &[]).with_attr(
@@ -9521,7 +9571,7 @@ mod chain_stage_tests {
                 ops.len(),
                 ops.iter().map(|o| o.op_name.clone()).collect::<Vec<_>>()
             ),
-            Err(e) => e.message,
+            Err(e) => e.get().to_owned(),
         }
     }
 

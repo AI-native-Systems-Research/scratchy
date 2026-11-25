@@ -570,7 +570,7 @@ fn arrangement_authority_rejects_producer_consumer_disagreement() {
         "reading 'resid' Flat after it was written RowBlocked (rows>1) MUST be a build Err"
     );
     assert!(
-        bad.unwrap_err().0.contains("resid"),
+        bad.unwrap_err().get().contains("resid"),
         "the arrangement-conflict error must name the tensor"
     );
     // rows==1 decode: RowBlocked then Flat is NOT a conflict (they address identically) — working path safe.

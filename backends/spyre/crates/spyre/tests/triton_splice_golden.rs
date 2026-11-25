@@ -110,7 +110,7 @@ fn spliced_rmsnorm_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.get()));
     }
 }
 
@@ -174,7 +174,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("oneplus program lowered (m={m} c={c}): {}", e.message));
+        .unwrap_or_else(|e| panic!("oneplus program lowered (m={m} c={c}): {}", e.get()));
 
         // THE OP CENSUS — the fixture's output is t2, so the chain's prefixes are
         // `o2`: the `rmga_o2` add must be present AND ahead of the `rmg_o2` gain
@@ -307,7 +307,7 @@ fn spliced_silumul_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.get()));
     }
 }
 
@@ -399,7 +399,7 @@ fn a_column_chunked_silumul_splices_through_the_door() {
         Some(&layout),
         None,
     )
-    .unwrap_or_else(|e| panic!("spliced program lowered: {}", e.message));
+    .unwrap_or_else(|e| panic!("spliced program lowered: {}", e.get()));
 
     // THE CONTROL: the whole-tensor node at the same total width still splices — the
     // discrimination is by REGION, never by width.
@@ -511,7 +511,7 @@ fn spliced_elementwise_lowers_through_the_door() {
             .unwrap_or_else(|e| {
                 panic!(
                     "spliced program lowered ({kind:?} m={m} c={c}): {}",
-                    e.message
+                    e.get()
                 )
             });
         }
@@ -615,7 +615,7 @@ fn spliced_dense_matmul_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.get()));
     }
 }
 
@@ -1173,7 +1173,7 @@ fn spliced_scalarmul_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.get()));
     }
 }
 
@@ -1241,7 +1241,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (chunk {chunk_idx}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (chunk {chunk_idx}): {}", e.get()));
 
         chunk_idx += 1;
         c_start += len;
@@ -1512,7 +1512,7 @@ fn batched_decode_odd_vocab_lm_head_splices() {
         Some(&layout),
         None,
     )
-    .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
+    .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.get()));
 }
 
 /// The PREFILL lm-head FOLD's gate: `scratchy_triton_splice::lower_all` —
@@ -1574,10 +1574,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
                 &mut s_fp8,
             )
             .unwrap_or_else(|e| {
-                panic!(
-                    "spliced program lowered (mq={mq} k={k} n={n}): {}",
-                    e.message
-                )
+                panic!("spliced program lowered (mq={mq} k={k} n={n}): {}", e.get())
             });
         }
     }
@@ -1651,7 +1648,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
             Some(&layout),
             None,
         )
-        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
+        .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.get()));
     }
 }
 
@@ -1946,7 +1943,7 @@ fn spliced_rope_lowers_through_the_door() {
             // hybrid-model law; gemma-4 carries two attention classes, so no
             // per-bundle geometry exists to state here).
             let attn_params =
-                scratchy_target_spyre::ktir_superdsc_door::BundleAttnParams { rows_are_requests };
+                scratchy_target_spyre::ktir_superdsc_door::BundleAttnParams::new(rows_are_requests);
             let mut sym = 0i64;
             let _emitted = door_lower(
                 spliced.ktir.as_ref().expect("spliced op carries its program"),
@@ -1957,7 +1954,7 @@ fn spliced_rope_lowers_through_the_door() {
             .unwrap_or_else(|e| {
                 panic!(
                     "spliced program lowered (mq={mq} heads={heads} hd={hd} r_ar={rows_are_requests}): {}",
-                    e.message
+                    e.get()
                 )
             });
         }
@@ -2819,7 +2816,7 @@ fn the_paged_attention_splices_with_its_contract() {
             .unwrap_or_else(|e| panic!("{at}: {e}"));
         let mut sym = 0i64;
         let ops = door_lower(k, &mut sym, Some(&layout), None)
-            .unwrap_or_else(|e| panic!("{at}: the walk lowers: {}", e.message));
+            .unwrap_or_else(|e| panic!("{at}: the walk lowers: {}", e.get()));
         assert!(!ops.is_empty(), "{at}: the walk emitted nothing");
         let walking = ktir_superdsc::emit::loop_fold::flatten(k)
             .expect("the program flattens")
@@ -4016,7 +4013,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
         Some(&layout),
         None,
     )
-    .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
+    .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.get()));
     assert!(
         emitted.iter().any(|e| e.op_name.contains("_p1_op")),
         "the tall rung's mean(x²) splits: no `_p1_op` slice among {} emitted ops",

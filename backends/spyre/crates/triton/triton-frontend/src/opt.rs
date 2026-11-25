@@ -169,7 +169,7 @@ fn fold_int_ops(
                 _ => None,
             };
             if let Some(v) = v {
-                let ty = tys[op.results[0].0 as usize].clone();
+                let ty = tys[op.results[0].get() as usize].clone();
                 if ty.is_int() && !ty.is_tensor() {
                     op.name = "arith.constant".to_string();
                     op.operands.clear();
@@ -258,7 +258,7 @@ pub fn rank_reduce_descriptor_loads(m: &mut Module) -> bool {
         return false;
     }
     for (v, ty) in retype {
-        m.values[v.0 as usize].ty = ty;
+        m.values[v.get() as usize].ty = ty;
     }
     // The reshapes are now unused; `dce` in the same fixed point removes them.
     substitute(m, &subst);
@@ -323,7 +323,7 @@ fn add_ptr_offsets_combine(
     ints: &HashMap<ValueId, i128>,
     tys: &[Type],
 ) -> bool {
-    let (ta, tb) = (&tys[a.0 as usize], &tys[b.0 as usize]);
+    let (ta, tb) = (&tys[a.get() as usize], &tys[b.get() as usize]);
     if ta != tb {
         return false;
     }
@@ -368,9 +368,9 @@ fn combine_add_ptrs_in(
             .flatten()
             .filter(|&(_, a, b)| add_ptr_offsets_combine(a, b, ints, tys));
         if let Some((p, a, b)) = chained {
-            let sum = ValueId(base + fresh.len() as u32);
+            let sum = ValueId::new(base + fresh.len() as u32);
             fresh.push(ValueInfo {
-                ty: tys[a.0 as usize].clone(),
+                ty: tys[a.get() as usize].clone(),
                 loc: op.loc.clone(),
             });
             let mut add = Op::new("arith.addi", op.loc.clone());
@@ -409,7 +409,10 @@ fn collect_load_defs(
             let r = op.results[0];
             defs.insert(
                 r,
-                (op.name.clone(), values[r.0 as usize].ty.shape().to_vec()),
+                (
+                    op.name.clone(),
+                    values[r.get() as usize].ty.shape().to_vec(),
+                ),
             );
         }
         for r in &op.regions {
@@ -448,7 +451,7 @@ fn find_rank_reductions(
         if uses.get(&src).copied() != Some(1) {
             continue;
         }
-        let out_ty = &values[op.results[0].0 as usize].ty;
+        let out_ty = &values[op.results[0].get() as usize].ty;
         let out_shape = out_ty.shape();
         if out_shape.len() >= load_shape.len() {
             continue;
@@ -525,7 +528,7 @@ pub fn fold_constant_int_casts(m: &mut Module) -> bool {
             let Some(v) = ints.get(&src).copied() else {
                 continue;
             };
-            let ty = tys[op.results[0].0 as usize].clone();
+            let ty = tys[op.results[0].get() as usize].clone();
             if !ty.is_int() || ty.is_tensor() {
                 continue;
             }
@@ -579,7 +582,7 @@ pub fn fold_constant_int_to_float(m: &mut Module) -> bool {
             let Some(v) = ints.get(&op.operands[0]).copied() else {
                 continue;
             };
-            let ty = tys[op.results[0].0 as usize].clone();
+            let ty = tys[op.results[0].get() as usize].clone();
             if !ty.is_floating() || ty.is_tensor() {
                 continue;
             }
@@ -608,7 +611,7 @@ fn collect_identity_casts(ops: &[Op], tys: &[Type], subst: &mut HashMap<ValueId,
             "arith.bitcast" | "arith.extsi" | "arith.extui" | "arith.trunci"
         ) && op.operands.len() == 1
             && op.results.len() == 1
-            && tys[op.operands[0].0 as usize] == tys[op.results[0].0 as usize];
+            && tys[op.operands[0].get() as usize] == tys[op.results[0].get() as usize];
         if identity {
             subst.insert(op.results[0], op.operands[0]);
         }
@@ -728,7 +731,7 @@ fn fold_arith_ops(ops: &mut [Op], consts: &HashMap<ValueId, (f64, bool)>, tys: &
             _ => None,
         };
         let Some(v) = folded else { continue };
-        let res_ty = tys[op.results[0].0 as usize].clone();
+        let res_ty = tys[op.results[0].get() as usize].clone();
         if !res_ty.is_floating() {
             continue;
         }
@@ -935,7 +938,7 @@ fn transfer(
         ("arith.truncf", 1) => {
             const F16_MAX: f64 = 65504.0;
             let a = arg(0);
-            if *tys[op.results[0].0 as usize].scalar() != Type::f16() {
+            if *tys[op.results[0].get() as usize].scalar() != Type::f16() {
                 return FloatFacts::UNKNOWN;
             }
             let widen = |v: f64| {
@@ -1035,7 +1038,7 @@ fn float_facts(
             let [res] = op.results.as_slice() else {
                 continue;
             };
-            if !tys[res.0 as usize].is_floating() {
+            if !tys[res.get() as usize].is_floating() {
                 continue;
             }
             let f = transfer(op, out, consts, tys);
@@ -1149,7 +1152,7 @@ fn fold_float_ops(
             continue;
         };
         let (a, b, res) = (*a, *b, *res);
-        let res_ty = &tys[res.0 as usize];
+        let res_ty = &tys[res.get() as usize];
         if !res_ty.is_floating() {
             continue;
         }
@@ -1174,7 +1177,7 @@ fn fold_float_ops(
                 .and_then(|(c, _)| float_identity(&op.name, b, facts_of(b), *c, false));
         }
         match fold {
-            Some(FloatFold::Operand(x)) if tys[x.0 as usize] == *res_ty => {
+            Some(FloatFold::Operand(x)) if tys[x.get() as usize] == *res_ty => {
                 subst.insert(res, x);
             }
             Some(FloatFold::Zero(negative)) => {
@@ -1234,7 +1237,7 @@ fn fold_splats(
         if op.name != "tt.splat" || op.operands.len() != 1 || op.results.len() != 1 {
             continue;
         }
-        let res_ty = tys[op.results[0].0 as usize].clone();
+        let res_ty = tys[op.results[0].get() as usize].clone();
         if !res_ty.is_tensor() {
             continue;
         }
@@ -1911,8 +1914,8 @@ fn clone_op(
         })
         .collect();
     for r in &op.results {
-        let info = m.values[r.0 as usize].clone();
-        let fresh = ValueId(m.values.len() as u32);
+        let info = m.values[r.get() as usize].clone();
+        let fresh = ValueId::new(m.values.len() as u32);
         m.values.push(info);
         map.insert(*r, fresh);
         out.results.push(fresh);
@@ -1922,8 +1925,8 @@ fn clone_op(
         for b in &r.blocks {
             let mut nb = Block::default();
             for a in &b.args {
-                let info = m.values[a.0 as usize].clone();
-                let fresh = ValueId(m.values.len() as u32);
+                let info = m.values[a.get() as usize].clone();
+                let fresh = ValueId::new(m.values.len() as u32);
                 m.values.push(info);
                 map.insert(*a, fresh);
                 nb.args.push(fresh);
@@ -2210,7 +2213,7 @@ fn cse_key(op: &Op, values: &[crate::ttir::ValueInfo]) -> String {
     s.push_str(&op.name);
     s.push('(');
     for o in &op.operands {
-        s.push_str(&format!("%{},", o.0));
+        s.push_str(&format!("%{},", o.get()));
     }
     s.push_str(") {");
     for (k, v) in &op.attrs {
@@ -2218,7 +2221,7 @@ fn cse_key(op: &Op, values: &[crate::ttir::ValueInfo]) -> String {
     }
     s.push_str("} -> ");
     for r in &op.results {
-        s.push_str(&format!("{},", values[r.0 as usize].ty));
+        s.push_str(&format!("{},", values[r.get() as usize].ty));
     }
     s
 }
@@ -2226,7 +2229,7 @@ fn cse_key(op: &Op, values: &[crate::ttir::ValueInfo]) -> String {
 fn attr_key(a: &Attr) -> String {
     match a {
         Attr::Int(v, t) => format!("i{v}:{t}"),
-        Attr::Float(b, t) => format!("f{:#x}:{t}", b.0),
+        Attr::Float(b, t) => format!("f{:#x}:{t}", b.bits()),
         Attr::DenseSplat(inner, t) => format!("dense<{}>:{t}", attr_key(inner)),
         Attr::Bool(b) => format!("b{b}"),
         Attr::Str(s) => format!("s{s:?}"),

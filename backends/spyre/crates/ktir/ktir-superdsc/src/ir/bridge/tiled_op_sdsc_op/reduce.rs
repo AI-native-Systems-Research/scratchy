@@ -341,7 +341,7 @@ pub fn reduce_opspec_df_divided(
             ));
         }
     }
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── flip ONLY the DATA input to rank-2
@@ -369,7 +369,7 @@ pub fn reduce_opspec_df_divided(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
@@ -385,7 +385,7 @@ pub fn reduce_opspec_df_divided(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
@@ -408,7 +408,7 @@ pub fn reduce_opspec_df_divided(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
@@ -424,7 +424,7 @@ pub fn reduce_opspec_df_divided(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32)),
         )
@@ -449,7 +449,7 @@ pub fn reduce_opspec_df_divided(
     }
     let op_info = reduce_op_info(op, cols, df, accum_name)?;
     Ok(OpSpec::new(op, plan, vec![data], accum)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(op_info)
         .with_time_tile(time_tile)
         .with_coordinate_mask(coordinate_mask))
@@ -480,11 +480,11 @@ pub fn assemble_reduce_df<T: crate::collective::Tp>(
         df,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_df {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_df {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_df {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_df {op_name}: {e}"))
     })
 }
 
@@ -552,10 +552,12 @@ pub fn assemble_reduce_seeded<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         Df::Fp16,
         division,
     )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_reduce {op_name}: {e}")))?;
+    .map_err(|e| {
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce {op_name}: {e}"))
+    })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce {op_name}: {e}"))
     })
 }
 
@@ -771,7 +773,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
             )
         }
     }
-    .map_err(|e| e.0)?;
+    .map_err(|e| e.get().to_owned())?;
     let (plan, time_tile) = (tiled.plan, tiled.time_tile);
     let device_dims = plan.iter_syms(["mb", "out", "y"]);
     // ── STICK-MAJOR RESIDUAL ── flip ONLY the DATA input to rank-2
@@ -811,7 +813,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(data_off),
@@ -828,7 +830,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(data_off),
@@ -854,7 +856,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(accum_off),
@@ -871,7 +873,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
                 "out",
                 Allocation::Hbm,
             )
-            .map_err(|e| e.0)?
+            .map_err(|e| e.get().to_owned())?
             .with_df(df)
             .with_row_blocked(matches!(df, Df::Fp32))
             .with_offset(accum_off),
@@ -893,7 +895,7 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
     // this emission's slice geometry — see `ReduceOffSpec::scaling`.
     let op_info = reduce_op_info(op, scaling.get(), df, accum_name)?;
     Ok(OpSpec::new(op, plan, vec![data], accum)
-        .map_err(|e| e.0)?
+        .map_err(|e| e.get().to_owned())?
         .with_op_info(op_info)
         .with_time_tile(time_tile)
         .with_coordinate_mask(coordinate_mask))
@@ -926,11 +928,11 @@ pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         df,
     )
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_off {op_name}: {e}"))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!("assemble_reduce_off {op_name}: {e}"))
     })
 }
 
@@ -976,11 +978,15 @@ pub fn assemble_reduce_off_divided<T: crate::collective::Tp, D: KindTag, A: Kind
         scaling: ScalingExtent::whole(cols.get()),
     })
     .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_reduce_off_divided {op_name}: {e}"
+        ))
     })?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
+        crate::superdsc_error::SuperDscError::new(format!(
+            "assemble_reduce_off_divided {op_name}: {e}"
+        ))
     })
 }
 
@@ -1257,7 +1263,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         s.df,
         &format!("{}: the long-reduce probe's data window", s.op_name),
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     let probe_accum = win_reduce_accum(
         layout,
         s.accum,
@@ -1266,7 +1272,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         s.df,
         &format!("{}: the long-reduce probe's accum window", s.op_name),
     )
-    .map_err(crate::superdsc_error::SuperDscError)?;
+    .map_err(crate::superdsc_error::SuperDscError::new)?;
     let probe = reduce_opspec_off_divided(ReduceOffSpec {
         op: s.op,
         rows,
@@ -1277,7 +1283,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         division: s.division,
         scaling: ScalingExtent::whole(s.cols),
     })
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("{}: {e}", s.op_name)))?;
+    .map_err(|e| crate::superdsc_error::SuperDscError::new(format!("{}: {e}", s.op_name)))?;
     if probe.iter.split_of("out") > 1 {
         return Ok(None);
     }
@@ -1308,7 +1314,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         .iter()
         .map(|n| partial_accum_handle(n, rows, stick, s.df))
         .collect::<Result<_, _>>()
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
     for j in 0..time {
         let slice_cols = slices.cols_of(j);
@@ -1328,7 +1334,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
             s.df,
             &format!("{op_name}: the slice's data window"),
         )
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
         let accum_win = if j == 0 {
             win_reduce_accum(
                 layout,
@@ -1338,7 +1344,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
                 s.df,
                 &format!("{op_name}: the slice's accum window (the caller's own)"),
             )
-            .map_err(crate::superdsc_error::SuperDscError)?
+            .map_err(crate::superdsc_error::SuperDscError::new)?
         } else {
             let p = &partials[(j - 1) as usize];
             win_reduce_accum(
@@ -1349,7 +1355,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
                 s.df,
                 &format!("{op_name}: the slice's accum window (its own partial)"),
             )
-            .map_err(crate::superdsc_error::SuperDscError)?
+            .map_err(crate::superdsc_error::SuperDscError::new)?
         };
         // The slice's own geometry (`cols` = the slice's width, its pad lanes masked) with the
         // WHOLE reduce's scaling extent — the partials must add to the single-shot result.
@@ -1363,7 +1369,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
             division: ReduceDivision::Rows,
             scaling: slices.scaling_of(j),
         })
-        .map_err(crate::superdsc_error::SuperDscError)?;
+        .map_err(crate::superdsc_error::SuperDscError::new)?;
         let folds = SdscFoldSet::new(spec.iter.cores_used());
         ops.push(crate::emit::emit_sdsc_tiled(
             &op_name,
@@ -1417,7 +1423,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
                 layout,
                 crate::work::EwDivision::Law,
             )
-            .map_err(|e| crate::superdsc_error::SuperDscError(format!("{op_name}: {e}")))?;
+            .map_err(|e| crate::superdsc_error::SuperDscError::new(format!("{op_name}: {e}")))?;
             crate::emit::apply_lx_residency(&mut op, layout);
             let folds = SdscFoldSet::new(op.iter.cores_used());
             ops.push(crate::emit::emit_sdsc_tiled(
@@ -1812,14 +1818,22 @@ mod the_arity_is_checked_where_the_op_is_built {
     fn one_operand_too_many_refuses_at_construction() {
         let e =
             build(OpFunc::QuantScalePerTokenFp8, 2).expect_err("two operands, a one-input bind");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 
     /// Near-miss: the same table row refuses an operand list with no input at all.
     #[test]
     fn no_operand_refuses_at_construction() {
         let e = build(OpFunc::QuantScalePerTokenFp8, 0).expect_err("no input, a one-input bind");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 
     /// Near-miss: a seeded `sum` with a SECOND data operand — the count rule this replaced decided
@@ -1829,11 +1843,15 @@ mod the_arity_is_checked_where_the_op_is_built {
     #[test]
     fn a_seeded_reduce_with_two_data_operands_refuses_at_construction() {
         let e = build(OpFunc::Sum, 2).expect_err("two data operands, a two-input bind");
-        assert!(e.0.contains("binds exactly 2"), "names the bind: {}", e.0);
         assert!(
-            e.0.contains("+ the accumulator"),
+            e.get().contains("binds exactly 2"),
+            "names the bind: {}",
+            e.get()
+        );
+        assert!(
+            e.get().contains("+ the accumulator"),
             "counts the accumulator: {}",
-            e.0
+            e.get()
         );
     }
 
@@ -1912,6 +1930,10 @@ mod the_arity_is_checked_where_the_op_is_built {
         ];
         let out = arg(&p, false, "o", Scale::Active);
         let e = OpSpec::new(OpFunc::Clip, p, ins, out).expect_err("clip binds one");
-        assert!(e.0.contains("binds exactly 1"), "names the bind: {}", e.0);
+        assert!(
+            e.get().contains("binds exactly 1"),
+            "names the bind: {}",
+            e.get()
+        );
     }
 }

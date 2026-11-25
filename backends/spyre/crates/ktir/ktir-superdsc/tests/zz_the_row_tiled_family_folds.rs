@@ -54,10 +54,10 @@ fn add_family(view: (i64, i64), blocks: &[(i64, i64, i64, i64)]) -> KtirNode {
     };
 
     // Parameters: %0 = a, %1 = b, %2 = out. Every Ssa below is minted in order after them.
-    let (p_a, p_b, p_out) = (Ssa(0), Ssa(1), Ssa(2));
+    let (p_a, p_b, p_out) = (Ssa::new(0), Ssa::new(1), Ssa::new(2));
     let mut next = 3u32;
     let mut ssa = || {
-        let s = Ssa(next);
+        let s = Ssa::new(next);
         next += 1;
         s
     };
@@ -185,10 +185,10 @@ fn silu_family(view: (i64, i64), blocks: &[(i64, i64, i64, i64)]) -> KtirNode {
     };
 
     // Parameters: %0 = x, %1 = out.
-    let (p_x, p_out) = (Ssa(0), Ssa(1));
+    let (p_x, p_out) = (Ssa::new(0), Ssa::new(1));
     let mut next = 2u32;
     let mut ssa = || {
-        let s = Ssa(next);
+        let s = Ssa::new(next);
         next += 1;
         s
     };
@@ -346,7 +346,7 @@ fn lowered(
         None,
         &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
     )
-    .map_err(|e| e.message)
+    .map_err(|e| e.get().to_owned())
 }
 
 /// The `dscs_[0]` entry of an emitted op — the descriptor the assertions read.

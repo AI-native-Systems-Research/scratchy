@@ -355,7 +355,7 @@ fn emit_regions<T: ktir_superdsc::collective::Tp>(
                     Err(e) => {
                         return Err(Error {
                             stage: "b-orientation",
-                            message: e.message,
+                            message: e.get().to_owned(),
                         });
                     }
                     Ok(b) => match orient {
@@ -726,8 +726,11 @@ pub fn dump(node: &KtirNode) -> String {
         use std::fmt::Write as _;
         for o in ops {
             let pad = "  ".repeat(depth + 1);
-            let res = o.result.map(|r| format!("%{} = ", r.0)).unwrap_or_default();
-            let ins: Vec<String> = o.operands.iter().map(|v| format!("%{}", v.0)).collect();
+            let res = o
+                .result
+                .map(|r| format!("%{} = ", r.get()))
+                .unwrap_or_default();
+            let ins: Vec<String> = o.operands.iter().map(|v| format!("%{}", v.get())).collect();
             let attrs: Vec<String> = o
                 .attributes
                 .iter()

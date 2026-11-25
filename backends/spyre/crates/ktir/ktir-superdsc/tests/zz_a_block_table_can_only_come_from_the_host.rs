@@ -142,7 +142,7 @@ fn the_map_is_a_function_of_the_hosts_list_so_it_cannot_drift() {
     // A resume: entirely different blocks, and none of the old ones may survive.
     let resumed = BlockTable::map_row(&hist, &[12, 13], want, p).expect("mappable");
     assert_eq!(
-        resumed.pages()[0].0,
+        resumed.pages()[0].get(),
         12,
         "a resume replaces — same operation, no separate API"
     );

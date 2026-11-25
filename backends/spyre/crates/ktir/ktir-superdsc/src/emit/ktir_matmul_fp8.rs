@@ -87,7 +87,7 @@ impl QuantizedActivations {
                 Ok(true)
             }
             Some(&held) if held == g => Ok(false),
-            Some(held) => Err(SuperDscError(format!(
+            Some(held) => Err(SuperDscError::new(format!(
                 "fp8 quantize t{a_tid}: quantized at m={} k={} over {} pair(s) earlier in this \
                  bundle and read again at m={} k={} over {} pair(s) — the chain's tensors are sized \
                  by the first, so a reuse would read a quantize of other bytes",
@@ -138,7 +138,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // prefill), matching torch-spyre exactly — mirrors rmsnorm's unification (no scratchy-only approx,
     // no diagnostic-sweep scaffolding left in the live path).
     if pairs == 0 || !k.is_multiple_of(pairs) {
-        return Err(SuperDscError(format!(
+        return Err(SuperDscError::new(format!(
             "fp8 quantize t{}: the K axis is {k} lanes over {pairs} pairs — the per-pair tail law \
              needs a whole lane count per pair",
             facts.a_tid
@@ -303,7 +303,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 &ascale,
                 false,
             )
-            .map_err(|e| SuperDscError(format!("fq_qspt_op: {e}")))?;
+            .map_err(|e| SuperDscError::new(format!("fq_qspt_op: {e}")))?;
             let qspt_time = single.time();
             if qspt_time == 1 || single.iter.split_of("out") > 1 {
                 // Non-tiled (every existing geometry: decode m=1, granite fp8 prefill, the 12b's
@@ -379,7 +379,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                             Df::Fp16,
                             &format!("{op_name}: activation"),
                         )
-                        .map_err(SuperDscError)?,
+                        .map_err(SuperDscError::new)?,
                         win_reduce_accum(
                             layout,
                             &accum_h,
@@ -388,7 +388,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                             Df::Fp16,
                             &format!("{op_name}: scale"),
                         )
-                        .map_err(SuperDscError)?,
+                        .map_err(SuperDscError::new)?,
                         Df::Fp16,
                         sym_id_base,
                         layout,
@@ -671,7 +671,7 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
             0,
             Df::Fp8,
         )
-        .map_err(SuperDscError)?;
+        .map_err(SuperDscError::new)?;
         for arg in spec.args_mut() {
             if !matches!(arg.view().role, Role::Output) {
                 arg.set_df(Df::Fp8);
@@ -818,9 +818,9 @@ mod tests {
         .err()
         .expect("t7 held at m=1 and read at m=2 is refused");
         assert!(
-            refused.0.contains("m=1") && refused.0.contains("m=2"),
+            refused.get().contains("m=1") && refused.get().contains("m=2"),
             "{}",
-            refused.0
+            refused.get()
         );
     }
 

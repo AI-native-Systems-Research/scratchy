@@ -2728,7 +2728,19 @@ pub struct ActsLauncher<'a> {
 
 /// A tape step named a kernel and an operand that disagree.
 #[derive(Debug)]
-pub struct LaunchError(pub String);
+pub struct LaunchError(String);
+
+impl LaunchError {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
 
 impl<'a> ActsLauncher<'a> {
     pub fn new(consts: &'a [(u32, ConstValues)]) -> Self {
@@ -2747,7 +2759,7 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
         let c = self
             .consts
             .get(k.get() as usize)
-            .ok_or_else(|| LaunchError(format!("no constant kernel {}", k.get())))?;
+            .ok_or_else(|| LaunchError::new(format!("no constant kernel {}", k.get())))?;
         self.staged = Some((c.0, &c.1));
         Ok(())
     }
@@ -2756,13 +2768,13 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
         let (tid, vals) = self
             .staged
             .take()
-            .ok_or_else(|| LaunchError(format!("h2d t{} with nothing staged", t.get())))?;
+            .ok_or_else(|| LaunchError::new(format!("h2d t{} with nothing staged", t.get())))?;
         // The step's OPERAND and its KERNEL must name the same tensor. They are
         // built from one list so they agree by construction — which is exactly
         // why checking is cheap and why a future generated tape, where they
         // come from different emission sites, gets the check for free.
         if tid != t.get() {
-            return Err(LaunchError(format!(
+            return Err(LaunchError::new(format!(
                 "step uploads t{} but its kernel produced t{tid}",
                 t.get()
             )));
@@ -2772,14 +2784,14 @@ impl scratchy_subtile::host_tape::Launcher for ActsLauncher<'_> {
     }
 
     fn d2h(&mut self, t: scratchy_subtile::host_tape::TensorId) -> Result<(), Self::Error> {
-        Err(LaunchError(format!(
+        Err(LaunchError::new(format!(
             "d2h t{} — the constant tape reads nothing back",
             t.get()
         )))
     }
 
     fn launch(&mut self, k: scratchy_subtile::host_tape::KernelId) -> Result<(), Self::Error> {
-        Err(LaunchError(format!(
+        Err(LaunchError::new(format!(
             "launch {} — the constant tape has no device step",
             k.get()
         )))

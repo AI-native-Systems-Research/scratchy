@@ -269,7 +269,7 @@ impl Semantic {
         op.loc = next.clone();
         let results = op.results.clone();
         for r in results {
-            self.module.values[r.0 as usize].loc = next.clone();
+            self.module.values[r.get() as usize].loc = next.clone();
         }
     }
 
@@ -298,7 +298,7 @@ impl Semantic {
     // -- value creation ------------------------------------------------------
 
     fn new_value(&mut self, ty: Type, loc: Loc) -> ValueId {
-        let id = ValueId(self.module.values.len() as u32);
+        let id = ValueId::new(self.module.values.len() as u32);
         self.module.values.push(ValueInfo { ty, loc });
         id
     }

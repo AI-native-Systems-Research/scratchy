@@ -24,21 +24,67 @@ use serde::Deserialize;
 
 /// Fold ID in the SuperDSC bundle (identifies which SDSC fold this symbol belongs to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-pub struct FoldId(pub i32);
+pub struct FoldId(i32);
+
+impl FoldId {
+    /// The `FoldId` `v`.
+    pub const fn new(v: i32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i32 {
+        self.0
+    }
+}
 
 /// Flit ID — index of a 128-byte flit in the correction stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-pub struct FlitId(pub u32);
+pub struct FlitId(u32);
+
+impl FlitId {
+    /// The `FlitId` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Slice ID — index of a 16-byte slice within a flit (0-7, since 128/16 = 8 slices per flit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-pub struct SliceId(pub u32);
+pub struct SliceId(u32);
+
+impl SliceId {
+    /// The `SliceId` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 /// Bit position within a u64 word (0-63).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-pub struct BitPos(pub u32);
+pub struct BitPos(u32);
 
 impl BitPos {
+    /// The `BitPos` `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
     /// Bit position modulo 64 (position within a u64 word).
     pub fn in_word(self) -> u64 {
         (self.0 % 64) as u64
@@ -74,7 +120,19 @@ impl BitRange {
 
 /// Offset in flits (128-byte units) from the start of the correction region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Deserialize)]
-pub struct FlitOffset(pub i32);
+pub struct FlitOffset(i32);
+
+impl FlitOffset {
+    /// The `FlitOffset` `v`.
+    pub const fn new(v: i32) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> i32 {
+        self.0
+    }
+}
 
 /// Symbol location in the correction flit stream — where to patch a runtime value.
 /// Ported from deeptools `SymLoc` struct.
@@ -103,12 +161,12 @@ struct SymLocRaw {
 impl From<SymLocRaw> for SymLoc {
     fn from(raw: SymLocRaw) -> Self {
         Self {
-            fold_id: FoldId(raw.foldid),
-            flit_id: FlitId(raw.flit_id),
-            slice_id: SliceId(raw.slice_id),
+            fold_id: FoldId::new(raw.foldid),
+            flit_id: FlitId::new(raw.flit_id),
+            slice_id: SliceId::new(raw.slice_id),
             bit_range: BitRange {
-                start: BitPos(raw.st_posn),
-                end: BitPos(raw.end_posn),
+                start: BitPos::new(raw.st_posn),
+                end: BitPos::new(raw.end_posn),
             },
         }
     }
@@ -796,7 +854,19 @@ pub struct ComputeOnDeviceCommand {
 /// and a reader that accepts only one is indistinguishable from a correct one until it meets the other
 /// spelling. Locked by `job_plan_accepts_both_spellings_of_a_dxp_integer`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DxpU64(pub u64);
+pub struct DxpU64(u64);
+
+impl DxpU64 {
+    /// The `DxpU64` `v`.
+    pub const fn new(v: u64) -> Self {
+        Self(v)
+    }
+
+    /// The value it holds.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
 
 impl<'de> Deserialize<'de> for DxpU64 {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<DxpU64, D::Error> {
@@ -1136,12 +1206,12 @@ mod tests {
         let mut flit_data = vec![0u64; 16]; // One 128-byte flit
 
         let sym_locs = vec![SymLoc {
-            fold_id: FoldId(0),
-            flit_id: FlitId(0),
-            slice_id: SliceId(0),
+            fold_id: FoldId::new(0),
+            flit_id: FlitId::new(0),
+            slice_id: SliceId::new(0),
             bit_range: BitRange {
-                start: BitPos(0),
-                end: BitPos(15), // 16-bit value
+                start: BitPos::new(0),
+                end: BitPos::new(15), // 16-bit value
             },
         }];
 
@@ -1155,12 +1225,12 @@ mod tests {
         let mut flit_data = vec![0xFFFFFFFFFFFFFFFFu64; 16];
 
         let sym_locs = vec![SymLoc {
-            fold_id: FoldId(0),
-            flit_id: FlitId(0),
-            slice_id: SliceId(0),
+            fold_id: FoldId::new(0),
+            flit_id: FlitId::new(0),
+            slice_id: SliceId::new(0),
             bit_range: BitRange {
-                start: BitPos(8),
-                end: BitPos(15), // 8-bit value at bit offset 8
+                start: BitPos::new(8),
+                end: BitPos::new(15), // 8-bit value at bit offset 8
             },
         }];
 
@@ -1176,21 +1246,21 @@ mod tests {
 
         let sym_locs = vec![
             SymLoc {
-                fold_id: FoldId(0),
-                flit_id: FlitId(0),
-                slice_id: SliceId(0),
+                fold_id: FoldId::new(0),
+                flit_id: FlitId::new(0),
+                slice_id: SliceId::new(0),
                 bit_range: BitRange {
-                    start: BitPos(0),
-                    end: BitPos(31), // 32-bit value in first flit
+                    start: BitPos::new(0),
+                    end: BitPos::new(31), // 32-bit value in first flit
                 },
             },
             SymLoc {
-                fold_id: FoldId(0),
-                flit_id: FlitId(1),
-                slice_id: SliceId(0),
+                fold_id: FoldId::new(0),
+                flit_id: FlitId::new(1),
+                slice_id: SliceId::new(0),
                 bit_range: BitRange {
-                    start: BitPos(0),
-                    end: BitPos(31), // 32-bit value in second flit
+                    start: BitPos::new(0),
+                    end: BitPos::new(31), // 32-bit value in second flit
                 },
             },
         ];
@@ -1210,29 +1280,29 @@ mod tests {
                 (
                     0x1000,
                     vec![SymLoc {
-                        fold_id: FoldId(0),
-                        flit_id: FlitId(0),
-                        slice_id: SliceId(0),
+                        fold_id: FoldId::new(0),
+                        flit_id: FlitId::new(0),
+                        slice_id: SliceId::new(0),
                         bit_range: BitRange {
-                            start: BitPos(0),
-                            end: BitPos(15),
+                            start: BitPos::new(0),
+                            end: BitPos::new(15),
                         },
                     }],
                 ),
                 (
                     0x2000,
                     vec![SymLoc {
-                        fold_id: FoldId(0),
-                        flit_id: FlitId(0),
-                        slice_id: SliceId(1),
+                        fold_id: FoldId::new(0),
+                        flit_id: FlitId::new(0),
+                        slice_id: SliceId::new(1),
                         bit_range: BitRange {
-                            start: BitPos(0),
-                            end: BitPos(15),
+                            start: BitPos::new(0),
+                            end: BitPos::new(15),
                         },
                     }],
                 ),
             ],
-            unsubstituted_flit_start_offset: FlitOffset(0),
+            unsubstituted_flit_start_offset: FlitOffset::new(0),
         };
 
         apply_symbol_substitution_inplace(&mut data, &ssi).unwrap();

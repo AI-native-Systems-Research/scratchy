@@ -218,7 +218,19 @@ pub enum FoldFunc {
 /// DtException 1535 source). Just the presence flag here.
 #[derive(Serialize, Clone, Debug)]
 pub struct MemPresence {
-    pub isPresent: u8,
+    isPresent: u8,
+}
+
+impl MemPresence {
+    /// The presence flag `isPresent`.
+    pub const fn new(isPresent: u8) -> Self {
+        Self { isPresent }
+    }
+
+    /// The presence flag.
+    pub const fn get(self) -> u8 {
+        self.isPresent
+    }
 }
 
 /// `memOrg_` = the components a tensor is resident in. SEALED to EXACTLY hbm/lx
@@ -234,14 +246,14 @@ impl MemOrg {
     /// Default residency: present in BOTH hbm and lx (the matmul/pointwise case).
     pub fn hbm_lx() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
-            lx: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
+            lx: Some(MemPresence::new(1)),
         }
     }
     /// HBM-only (index tensors must reside in HBM — no LX indirect addressing).
     pub fn hbm_only() -> Self {
         MemOrg {
-            hbm: Some(MemPresence { isPresent: 1 }),
+            hbm: Some(MemPresence::new(1)),
             lx: None,
         }
     }
@@ -249,7 +261,7 @@ impl MemOrg {
     pub fn lx_only() -> Self {
         MemOrg {
             hbm: None,
-            lx: Some(MemPresence { isPresent: 1 }),
+            lx: Some(MemPresence::new(1)),
         }
     }
 }
@@ -1049,7 +1061,7 @@ pub fn hbm_seg_off(addr: u64) -> (u64, u64) {
 /// must be a `cargo build` failure, never a silently-wrong on-card address.
 pub fn segment_base(arg_index: usize) -> Result<u64, SuperDscError> {
     SEGMENT_OFFSETS.get(arg_index).copied().ok_or_else(|| {
-        SuperDscError(format!(
+        SuperDscError::new(format!(
             "per-core HBM addressing: arg_index {arg_index} exceeds the {} available 16 GiB \
              HBM segments (SEGMENT_OFFSETS, torch-spyre constants.py:44). An op with >{} \
              distinct dataspaces cannot give each its own non-aliasing segment — refusing to \

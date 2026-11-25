@@ -296,7 +296,7 @@ fn a_token_plane_pin_above_one_position_stays_refused() {
     let op = probe_matmul(Some(gather));
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &op, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a pin of TWO positions on the entry axis EMITTED. The probe validated exactly one \
              position per entry (mds [1,-1,-1]); anything else is an unprobed shape and must be a \
@@ -335,7 +335,7 @@ fn a_split_unpinned_axis_of_the_kernel_is_refused() {
     .expect("a plan that splits the K axis builds");
     let folds = SdscFoldSet::new(op.iter.cores_used());
     let err = match superdsc::emit_sdsc("MatMul_0", &op, &folds, None) {
-        Err(e) => e.0,
+        Err(e) => e.get().to_owned(),
         Ok(_) => panic!(
             "a gathered kernel whose op splits the UNPINNED `in` axis EMITTED. skip_addr is the \
              pin × the per-core extents of the unpinned dims, so every index entry would step \

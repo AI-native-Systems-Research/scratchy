@@ -1295,10 +1295,10 @@ impl SpyreWorker {
                 Ok(v)
             };
             let prefill_rungs = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
-                (Some(_), Some(pb)) => rungs(pb.fp)?,
+                (Some(_), Some(pb)) => rungs(pb.get())?,
                 _ => Vec::new(),
             };
-            let decode_rungs = rungs(bundle.decode[0].fp)?;
+            let decode_rungs = rungs(bundle.decode[0].get())?;
             let mut programs: Vec<(
                 &[scratchy_target_spyre::bundle_code::LaunchGroup<
                     'static,

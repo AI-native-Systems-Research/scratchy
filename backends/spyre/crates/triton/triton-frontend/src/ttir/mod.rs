@@ -260,7 +260,7 @@ impl fmt::Display for Type {
 /// `1.000000e+00`) and the golden diff compares attributes, so the bit pattern is what is
 /// stored and the formatting is done once, in `print.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct F64Bits(pub u64);
+pub struct F64Bits(u64);
 
 impl F64Bits {
     pub fn new(v: f64) -> F64Bits {
@@ -268,6 +268,11 @@ impl F64Bits {
     }
     pub fn get(self) -> f64 {
         f64::from_bits(self.0)
+    }
+
+    /// Its bit pattern, as the golden prints it.
+    pub fn bits(self) -> u64 {
+        self.0
     }
 
     /// Round `v` to what the target float type can actually hold, then keep it as an f64.
@@ -428,7 +433,19 @@ impl Loc {
 /// An index into the module's value arena. Def-use is carried by these ids, not by
 /// printed names, so the diff can normalize names away without losing the graph.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
-pub struct ValueId(pub u32);
+pub struct ValueId(u32);
+
+impl ValueId {
+    /// The value numbered `v`.
+    pub const fn new(v: u32) -> Self {
+        Self(v)
+    }
+
+    /// Its number.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ValueInfo {

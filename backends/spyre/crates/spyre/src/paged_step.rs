@@ -152,7 +152,19 @@ impl StepRows {
 
 /// Why a step cannot be staged against a pool.
 #[derive(Debug)]
-pub struct PagedStepError(pub String);
+pub struct PagedStepError(String);
+
+impl PagedStepError {
+    /// The error that says `v`.
+    pub fn new(v: String) -> Self {
+        Self(v)
+    }
+
+    /// What it says.
+    pub fn get(&self) -> &str {
+        &self.0
+    }
+}
 
 impl std::fmt::Display for PagedStepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,20 +185,20 @@ fn check(
     let slots = step.page_slots as usize;
     let need = rows.end().div_ceil(slots);
     if rows.real.get() > bound {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "a step of {} real row(s) in a {bound}-row window",
             rows.real
         )));
     }
     if blocks.len() < need {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "positions up to {} need {need} block(s) of {slots} slots; the request holds {}",
             rows.end(),
             blocks.len()
         )));
     }
     if need > step.pages as usize {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "positions up to {} need {need} block(s); the pool holds {} page(s)",
             rows.end(),
             step.pages
@@ -195,7 +207,7 @@ fn check(
     // The attention reads only the blocks its walk covers, so a step that ends past the bundle's
     // reach would attend without its last keys.
     if rows.end() > step.reach() {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "positions up to {} are past this bundle's reach — its attention walks {} block(s), \
              {} positions",
             rows.end(),
@@ -204,7 +216,7 @@ fn check(
         )));
     }
     if let Some(&p) = blocks.iter().find(|&&p| p >= step.pages) {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "block page {p} is past the pool's {} page(s)",
             step.pages
         )));
@@ -415,7 +427,7 @@ pub fn batch_sources(
     seqs: &[BatchSeq<'_>],
 ) -> Result<StepSources, PagedStepError> {
     let chunking = step.batch().ok_or_else(|| {
-        PagedStepError("batch_sources: this bundle's rows are one sequence's, not a batch".into())
+        PagedStepError::new("batch_sources: this bundle's rows are one sequence's, not a batch".into())
     })?;
     // ⛔ THE LIVE SEQUENCES ARE ROWS `0..n`, THE PADDING `n..b`. The kernel stores its output as the
     // first `b` rows of `out`, row `s` sequence `s`'s (`out[:num_seqs].copy_(attn)`), and the
@@ -423,7 +435,7 @@ pub fn batch_sources(
     // the same rows — `rep` below names sequence `s` at row `s` and a pad row as row 0 (#1038).
     let (b, n) = (step.rows as usize, seqs.len());
     if n == 0 || n > b {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "a decode batch of {n} sequence(s) in a {b}-sequence bundle"
         )));
     }
@@ -436,7 +448,7 @@ pub fn batch_sources(
     for (s, q) in seqs.iter().enumerate() {
         let need = (q.pos + 1).div_ceil(slots);
         if need > step.walk as usize || q.blocks.len() < need {
-            return Err(PagedStepError(format!(
+            return Err(PagedStepError::new(format!(
                 "sequence {s} at position {} needs {need} block(s); it holds {} and the bundle \
                  walks {}",
                 q.pos,
@@ -445,7 +457,7 @@ pub fn batch_sources(
             )));
         }
         if let Some(&p) = q.blocks[..need].iter().find(|&&p| p >= step.pages) {
-            return Err(PagedStepError(format!(
+            return Err(PagedStepError::new(format!(
                 "sequence {s}: block page {p} is past the pool's {} page(s)",
                 step.pages
             )));
@@ -615,7 +627,7 @@ pub fn card_step_sources(
     reqs: &[RequestStep<'_>],
 ) -> Result<CardSources, PagedStepError> {
     if step.batch().is_some() {
-        return Err(PagedStepError(
+        return Err(PagedStepError::new(
             "card_step_sources: this bundle's rows are a decode batch's — `card_batch_sources`"
                 .into(),
         ));
@@ -625,14 +637,14 @@ pub fn card_step_sources(
         step.extent.requests().get() as usize,
     );
     if reqs.is_empty() || reqs.len() > cap {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "a step of {} live request(s) in a rung that packs {cap}",
             reqs.len()
         )));
     }
     for (r, req) in reqs.iter().enumerate() {
         check(step, w, req.blocks, &req.rows)
-            .map_err(|e| PagedStepError(format!("request {r}: {}", e.0)))?;
+            .map_err(|e| PagedStepError::new(format!("request {r}: {}", e.0)))?;
     }
     let (walk, slots, nkvh) = (
         step.walk as usize,
@@ -705,7 +717,7 @@ pub fn card_batch_sources(
     let logical = batch_sources(step, seqs)?;
     let rows = step
         .batch()
-        .ok_or_else(|| PagedStepError("card_batch_sources: not a decode batch".into()))?
+        .ok_or_else(|| PagedStepError::new("card_batch_sources: not a decode batch".into()))?
         .index_rows() as usize;
     let int32 = logical
         .int32
@@ -747,7 +759,7 @@ pub fn request_sources(
                 pos: rows.start,
             }],
         ),
-        PagedRows::Batch => Err(PagedStepError(format!(
+        PagedRows::Batch => Err(PagedStepError::new(format!(
             "a decode bundle runs one row of a request, and this step asks for {} rows from {}",
             rows.real, rows.start
         ))),
@@ -769,7 +781,7 @@ pub fn card_statics(step: &PagedStep) -> Result<Vec<(u32, Vec<u8>)>, PagedStepEr
     let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
     let nkvh = step.nkvh as usize;
     if nkvh > run {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "a page's {nkvh} kv-head rows do not fit its {run}-word index run"
         )));
     }
@@ -799,7 +811,7 @@ pub fn pool_of_rows(
     let (slots, nkvh) = (step.page_slots as usize, step.nkvh as usize);
     let width = nkvh * hd;
     if cache.len() < valid * width {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "{valid} cached row(s) of {width} need {} values; the cache holds {}",
             valid * width,
             cache.len()
@@ -807,14 +819,14 @@ pub fn pool_of_rows(
     }
     let need = valid.div_ceil(slots);
     if valid > step.capacity() || blocks.len() < need {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "{valid} cached row(s) need {need} block(s) of a {}-slot pool; {} given",
             step.capacity(),
             blocks.len()
         )));
     }
     if let Some(&p) = blocks[..need].iter().find(|&&p| p >= step.pages) {
-        return Err(PagedStepError(format!(
+        return Err(PagedStepError::new(format!(
             "block page {p} is past the pool's {} page(s)",
             step.pages
         )));

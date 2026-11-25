@@ -232,13 +232,13 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
         lp.operands
             .get(slot)
             .and_then(|v| consts.get(v).copied())
-            .ok_or_else(|| Error {
-                message: format!(
+            .ok_or_else(|| {
+                Error::new(format!(
                     "{}: the walk's {what} is not a constant — the card relaunches the body a \
                      fixed number of times, so the trip count has to be known when the bundle is \
                      baked",
                     f.name
-                ),
+                ))
             })
     };
     let (lb, ub, step) = (
@@ -252,8 +252,11 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
             f.name
         ));
     }
-    let trips = u32::try_from((ub - lb + step - 1) / step).map_err(|_| Error {
-        message: format!("{}: the walk's trip count does not fit a u32", f.name),
+    let trips = u32::try_from((ub - lb + step - 1) / step).map_err(|_| {
+        Error::new(format!(
+            "{}: the walk's trip count does not fit a u32",
+            f.name
+        ))
     })?;
     let iv = match lp.attr(AttrKey::IterVar) {
         Some(Attr::Ssas(v)) if !v.is_empty() => v[0],
@@ -298,8 +301,9 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
         ));
     }
     let def_of = |v: Ssa| f.operations.iter().find(|o| o.result == Some(v));
-    let seed_of = |init: Ssa| -> Result<f32, Error> {
-        def_of(init)
+    let seed_of =
+        |init: Ssa| -> Result<f32, Error> {
+            def_of(init)
             .filter(|o| o.op_type == OpKind::TensorSplat)
             .and_then(|o| o.operands.first().copied())
             .and_then(def_of)
@@ -310,14 +314,12 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
                     _ => None,
                 })
             })
-            .ok_or_else(|| Error {
-                message: format!(
+            .ok_or_else(|| Error::new(format!(
                     "{}: the walk's carried value %{} starts as something other than a splatted \
                      constant — the card seeds a carried buffer with ONE value",
-                    f.name, init.0
-                ),
-            })
-    };
+                    f.name, init.get()
+                )))
+        };
     let carried: Vec<Carried> = (0..args.len())
         .map(|i| {
             Ok(Carried {
@@ -383,11 +385,11 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
         .filter_map(|o| Some((o.result?, o)))
         .collect();
     let view_of = |v: Ssa| -> Result<(&Operation<'static>, Vec<i64>, usize), Error> {
-        let view = views.get(&v).copied().ok_or_else(|| Error {
-            message: format!(
+        let view = views.get(&v).copied().ok_or_else(|| {
+            Error::new(format!(
                 "{}: a tile the walk moves per trip is not over a `ktdp.construct_memory_view`",
                 f.name
-            ),
+            ))
         })?;
         let strides = match view.attr(AttrKey::Strides) {
             Some(Attr::IntList(s)) => s.to_vec(),
@@ -403,11 +405,11 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
             .result_type
             .and_then(|t| t.elem())
             .map(|d| d.bytes_per_elem())
-            .ok_or_else(|| Error {
-                message: format!(
+            .ok_or_else(|| {
+                Error::new(format!(
                     "{}: a view the walk moves per trip states no element type",
                     f.name
-                ),
+                ))
             })?;
         Ok((view, strides, bytes))
     };
@@ -508,8 +510,8 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
                         f.name
                     ));
                 }
-                let index_view = o.operands.get(1).copied().ok_or_else(|| Error {
-                    message: format!("{}: an indirect tile states no index view", f.name),
+                let index_view = o.operands.get(1).copied().ok_or_else(|| {
+                    Error::new(format!("{}: an indirect tile states no index view", f.name))
                 })?;
                 let (view, strides, bytes) = view_of(index_view)?;
                 if strides[..] != [1] {
@@ -571,14 +573,14 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
             pitched.push((param, s as u32));
         }
     }
-    let step_bytes = u32::try_from(step).map_err(|_| Error {
-        message: format!(
+    let step_bytes = u32::try_from(step).map_err(|_| {
+        Error::new(format!(
             "{}: the walk's per-trip step {step} is not a forward byte count",
             f.name
-        ),
+        ))
     })?;
     let mut stepped_params: Vec<Ssa> = steps.iter().map(|(p, _, _)| *p).collect();
-    stepped_params.sort_by_key(|s| s.0);
+    stepped_params.sort_by_key(|s| s.get());
     stepped_params.dedup();
 
     // THE FLATTENED PROGRAM: before, body at trip 0, after.

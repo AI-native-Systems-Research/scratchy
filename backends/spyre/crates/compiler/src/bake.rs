@@ -2120,7 +2120,7 @@ fn reroll_tokens(
     let fallback_rung = proc_macro2::Literal::u32_unsuffixed(*fallback_rung);
     let sib = |s: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::SiblingFp<'_>| {
         let inner = cow_str(s.as_str());
-        quote! { ::scratchy_target_spyre::bundle_code::SiblingFp(#inner) }
+        quote! { ::scratchy_target_spyre::bundle_code::SiblingFp::new(#inner) }
     };
     let (prefix, suffix) = (sib(prefix), sib(suffix));
     let bodies = bodies.iter().map(sib);
@@ -2393,14 +2393,14 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
     for n in &fuf.nodes {
         for inp in &n.inputs {
             if let FufInput::Tile { id, .. } = inp {
-                has_consumer[id.0 as usize] = true;
+                has_consumer[id.get() as usize] = true;
             }
         }
     }
     let result = fuf
         .nodes
         .iter()
-        .rposition(|n| !has_consumer[n.id.0 as usize])
+        .rposition(|n| !has_consumer[n.id.get() as usize])
         .expect("the FUF has a result tail");
     let result_width = fuf.nodes[result]
         .outputs
@@ -2427,7 +2427,9 @@ fn emu_prefill_lx_width(fuf: &Fuf, model: &ModelParams, prefix_len: u32) -> u32 
                 "[wavefront] {}: the emu prefill-width derivation needs every \
                  seq-scaled gemm's width closed under the model's bounds; gemm tile {} \
                  states N = {:?} — a symbolic output width cannot be LX-planned",
-                model.source_stem, node.id.0, out[1]
+                model.source_stem,
+                node.id.get(),
+                out[1]
             );
         };
         let is_lm_head_tail = result_width == Some(n)
@@ -3310,7 +3312,7 @@ pub(crate) fn dump_wavefront_mega(
                     query_rows,
                 ) {
                     Ok(w) => w,
-                    Err(e) => panic!("[spyre] {base}: wiring not lowerable — {}", e.0),
+                    Err(e) => panic!("[spyre] {base}: wiring not lowerable — {}", e.get()),
                 };
                 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
                 // RE-ROLL the layer loop (the 40-min-compile fix): instead of lowering
@@ -5434,7 +5436,7 @@ pub(crate) fn dump_wavefront_mega(
             let fp = fp.borrow().clone().unwrap_or_default();
             let l = proc_macro2::Literal::string(&fp);
             quote! {
-                ::scratchy_target_spyre::manifest::KtirBundleData { fp: #l }
+                ::scratchy_target_spyre::manifest::KtirBundleData::new(#l)
             }
         };
         let decode_lits: Vec<proc_macro2::TokenStream> = vec![fp_lit(&superdsc_fp)];
@@ -5682,24 +5684,22 @@ pub(crate) fn dump_wavefront_mega(
                     let fp = proc_macro2::Literal::string(&fp);
                     // The prefill bundle and its wiring ship together or not at all, as the
                     // one-rank world's do.
-                    let (prefill, prefill_wiring) = match (
-                        tp_prefill_fp.borrow().clone(),
-                        prefill_wiring,
-                    ) {
-                        (Some(pfp), Some(pw)) => {
-                            let pfp = proc_macro2::Literal::string(&pfp);
-                            (
-                                quote! { ::core::option::Option::Some(
-                                    ::scratchy_target_spyre::manifest::KtirBundleData { fp: #pfp }
-                                ) },
-                                quote! { ::core::option::Option::Some(#pw) },
-                            )
-                        }
-                        _ => (
-                            quote! { ::core::option::Option::None },
-                            quote! { ::core::option::Option::None },
-                        ),
-                    };
+                    let (prefill, prefill_wiring) =
+                        match (tp_prefill_fp.borrow().clone(), prefill_wiring) {
+                            (Some(pfp), Some(pw)) => {
+                                let pfp = proc_macro2::Literal::string(&pfp);
+                                (
+                                    quote! { ::core::option::Option::Some(
+                                        ::scratchy_target_spyre::manifest::KtirBundleData::new(#pfp)
+                                    ) },
+                                    quote! { ::core::option::Option::Some(#pw) },
+                                )
+                            }
+                            _ => (
+                                quote! { ::core::option::Option::None },
+                                quote! { ::core::option::Option::None },
+                            ),
+                        };
                     let (tp_prefill_rung_lits, tp_decode_rung_lits, tp_prefill_prefix_lits) =
                         ladder_lits(
                             &tp_prefill_rungs.borrow(),
@@ -5764,7 +5764,7 @@ pub(crate) fn dump_wavefront_mega(
                         ::scratchy_target_spyre::wiring::TpForward::<
                             ::scratchy_target_spyre::bundle_code::collective::Build,
                         > {
-                            decode: ::scratchy_target_spyre::manifest::KtirBundleData { fp: #fp },
+                            decode: ::scratchy_target_spyre::manifest::KtirBundleData::new(#fp),
                             prefill: #prefill,
                             prefill_rungs: &[#(#tp_prefill_rung_lits),*],
                             decode_rungs: &[#(#tp_decode_rung_lits),*],
