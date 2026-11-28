@@ -9,8 +9,8 @@ use crate::ir::island::tile_op::TileOp;
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{KindTag, StickKind, Stk};
 use crate::superdsc_opspec::{
-    Allocation, AnyTensorArg, DataFormat, Df, Fp16, OpFunc, OpInfo, OpSpec, Role, Scale,
-    SdscFoldSet, TensorArg,
+    Allocation, AnyTensorArg, DataFormat, Df, Fp16, MbAxis, OpFunc, OpInfo, OpSpec, OutAxis, Role,
+    Scale, SdscFoldSet, TensorArg,
 };
 use crate::work::{CoreDivision, EwDivision};
 
@@ -312,7 +312,7 @@ pub fn gather_copy_opspec(
     // gather's index may carry, whatever the value operands are. The gathered SOURCE takes the
     // chunk base AFTER the df is set (`set_offset_elems` scales by the word length itself).
     for a in op.args_mut().iter_mut() {
-        a.set_df(df);
+        a.set_df(df).map_err(|e| e.0)?;
     }
     if run.src_elems > 0 {
         op.args_mut()[0].set_offset_elems(run.src_elems);
@@ -492,7 +492,7 @@ pub fn assemble_gather_copy<T: crate::collective::Tp>(
     // ⭐ THE DESTINATION MAY BE CORE-LOCAL LX — the chunk's V, landing in the scratchpad of the core whose
     // PV contracts it (`ChunkScratch::lx_form`). The copy keeps its own one-entry-per-core division; the
     // read law holds the PV to it. No-op for an HBM scratch.
-    crate::emit::apply_lx_residency(&mut op, layout);
+    crate::emit::apply_lx_residency(&mut op, layout)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
         crate::superdsc_error::SuperDscError(format!("assemble_gather_copy {op_name}: {e}"))
@@ -594,7 +594,7 @@ pub fn scatter_copy_opspec(
         OutView::at(0),
     )?;
     for a in op.args_mut().iter_mut() {
-        a.set_df(df);
+        a.set_df(df).map_err(|e| e.0)?;
     }
     if src_elems > 0 {
         op.args_mut()[0].set_offset_elems(src_elems);
@@ -712,7 +712,7 @@ pub fn page_gather_copy_opspec(
         OutView::at(0),
     )?;
     for a in op.args_mut().iter_mut() {
-        a.set_df(df);
+        a.set_df(df).map_err(|e| e.0)?;
     }
     op.attach_gather_index(gather, ins.len() - 1).ok_or_else(|| {
         format!(
@@ -846,7 +846,8 @@ fn landing_arg<DF: DataFormat>(
         .with_device_order(["x", "out", "y", "mb"])
         .map_err(|e| e.0)?
         .with_frame(frame)
-        .with_df(DF::DF),
+        .with_df(DF::DF)
+        .map_err(|e| e.0)?,
     ))
 }
 
@@ -981,7 +982,8 @@ pub fn index_select_opspec<L: LandingOp>(
         .with_device_order(["out", "x", "y", "mb"])
         .map_err(|e| e.0)?
         .with_frame(crate::superdsc_opspec::ViewFrame::Own)
-        .with_df(<L::In as DataFormat>::DF),
+        .with_df(<L::In as DataFormat>::DF)
+        .map_err(|e| e.0)?,
     );
     let output = landing_arg::<L::Out>(
         false,
@@ -1022,101 +1024,163 @@ pub fn assemble_index_select<L: LandingOp, T: crate::collective::Tp>(
         .map_err(|e| format!("assemble_index_select {op_name}: {e}"))
 }
 
-/// What a [`expand_blocks_opspec`] copies: `batch` stick-major `[rows, cols]` blocks, each `group`
+/// What [`assemble_expand_blocks`] copies: `batch` stick-major `[rows, cols]` blocks, each `group`
 /// times.
+///
+/// ⭐ SEALED: fields are private and [`ExpandedBlocks::of`] is the SOLE constructor — the
+/// expansion's geometry is a TYPED FACT, verified against the source it reads, never divided
+/// out of row counts at a call site. A source whose own frame disagrees with the stated
+/// blocks (the W²-producing mis-statement measured at rung 29: a 4-D input stated over a
+/// 3-D-geometry source) is REFUSED AT BAKE, not mis-copied. The group repetition is the
+/// OUTPUT's addressing — the input side never carries an axis the source does not have.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpandedBlocks {
-    pub batch: u32,
-    pub group: u32,
-    pub rows: u32,
-    pub cols: u32,
+    batch: u32,
+    group: u32,
+    rows: u32,
+    cols: u32,
 }
 
-/// ⭐ torch-spyre's KERNEL EXPANSION — `batch` stick-major `[rows, cols]` blocks copied `group` times
-/// each, into `batch · group` blocks one after another: block `i·group + j` is block `i`. The
-/// reference's compiled prompt trip contracts each query head against a kernel block of its own, so
-/// it lays Kᵀ and V once per query head of a group (its `ReStickifyOpHBM` and its V relayout, the
-/// group dim broadcast on the read side), and every core of its row-split contraction then reads
-/// one kernel at one start.
-///
-/// An `identity` over `N_ {mb: batch, x: group, y: rows, out: cols}`, one block a core: the source
-/// read with `x` broadcast, both sides stated to dxp innermost-first as stick-major blocks
-/// (`['y','out','x','mb']`).
-pub fn expand_blocks_opspec(
-    src: &str,
-    dst: &str,
-    ExpandedBlocks {
-        batch,
-        group,
-        rows,
-        cols,
-    }: ExpandedBlocks,
-) -> Result<OpSpec, String> {
-    let df = Df::Fp16;
-    crate::superdsc_opspec::assert_df_stick_multiple(cols, df)?;
-    if batch == 0 || group < 2 || rows == 0 {
-        return Err(format!(
-            "expand_blocks_opspec('{src}' -> '{dst}'): {batch} block(s) of {rows} rows, {group} \
-             times each — an expansion copies whole blocks at least twice"
-        ));
+impl ExpandedBlocks {
+    /// The ONE constructor. `src_rows`/`src_cols` are the source region's own frame: the
+    /// source MUST be exactly `batch` stick-major `[rows, cols]` blocks (`src_rows ==
+    /// batch·rows`, `src_cols == cols`). Everything else — a stale frame, a rows/heads
+    /// units swap, a source one group short — is a bake-time refusal.
+    pub fn of(
+        batch: u32,
+        group: u32,
+        rows: u32,
+        cols: u32,
+        src_rows: u32,
+        src_cols: u32,
+    ) -> Result<Self, String> {
+        if batch == 0 || group < 2 || rows == 0 {
+            return Err(format!(
+                "{batch} block(s) of {rows} rows, {group} times each — an expansion copies \
+                 whole blocks at least twice"
+            ));
+        }
+        if src_rows != batch * rows || src_cols != cols {
+            return Err(format!(
+                "an expansion of {batch} block(s) of {rows} rows over a source \
+                 `[{src_rows}, {src_cols}]`: the source is not those blocks — the typed \
+                 geometry and the source's own frame disagree"
+            ));
+        }
+        Ok(Self {
+            batch,
+            group,
+            rows,
+            cols,
+        })
     }
-    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
-        name,
-        size,
-        is_reduction: false,
-        is_stick,
-        df,
-    };
-    let dims = [
-        dim("mb", batch, false),
-        dim("x", group, false),
-        dim("y", rows, false),
-        dim("out", cols, true),
-    ];
-    let (mb_cores, x_cores) = {
-        let mb = crate::work::core_split(batch, crate::device_gen::BUILD_CORES);
-        (
-            mb,
-            crate::work::core_split(group, crate::device_gen::BUILD_CORES / mb),
-        )
-    };
-    let plan =
-        crate::superdsc_opspec::WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
-            std::collections::BTreeMap::from([("mb", mb_cores), ("x", x_cores)])
-        })?;
-    let layout = ["mb", "x", "y", "out"];
-    let arg = |is_input: bool, name: &str, scale: [Scale; 4]| -> Result<_, String> {
-        Ok(AnyTensorArg::R4(
-            TensorArg::<4>::new(
-                is_input,
-                name.to_string(),
-                Role::Output,
-                scale,
-                plan.iter_syms(layout),
-                layout,
-                "out",
-                Allocation::Hbm,
-            )
-            .map_err(|e| e.0)?
-            .with_device_order(["y", "out", "x", "mb"])
-            .map_err(|e| e.0)?,
-        ))
-    };
-    let input = arg(
-        true,
-        src,
-        [
-            Scale::Active,
-            Scale::RedNonStick,
-            Scale::Active,
-            Scale::Active,
-        ],
-    )?;
-    let output = arg(false, dst, [Scale::Active; 4])?;
-    OpSpec::new(OpFunc::Identity, plan, vec![input], output).map_err(|e| e.0)
 }
 
-/// [`expand_blocks_opspec`] + `emit_sdsc_tiled`.
+/// The expansion copy's source-side form — THE TYPE'S OWN DISPATCH over the source's declared
+/// arrangement (the arrangement authority's record, [`BundleLayout::arrangement_of`]), never a
+/// second arrangement predicate stated at the copy. A flat-addressed record lays each block's
+/// bytes contiguously; a stick-blocked record of the blocks' own frame lays each block one stick
+/// column at a time, at the addresses [`StickLayout::dev_off`] itself computes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ExpandSrcForm {
+    /// Each block one contiguous run of `rows·cols/lanes` sticks — a flat-addressed
+    /// arrangement IS the whole-tensor element sequence, so block `b` is elements
+    /// `[b·block, (b+1)·block)` of it.
+    Contiguous,
+    /// Each block `cols/lanes` runs of one stick a row, per stick column — the bytes the
+    /// record's own `dev_off` places. The record travels WITH the dispatch: the copy reads
+    /// its addresses from it, never re-derives a stride.
+    PerStickColumn {
+        record: crate::sdsc_abstract::StickLayout,
+    },
+}
+
+impl ExpandedBlocks {
+    /// ⭐ THE COPY'S FORM, DISPATCHED BY THE ARRANGEMENT AUTHORITY'S OWN RECORD — one law, one
+    /// statement: the producer declared the source's layout to
+    /// [`BundleLayout::declare_arrangement`], and this READS that record
+    /// ([`BundleLayout::arrangement_of`]) to pick the copy's form. A flat-addressed record
+    /// takes the contiguous form (its element sequence IS the blocks, whatever frame the
+    /// record states them in); a stick-blocked record of the blocks' own `[batch·rows, cols]`
+    /// frame takes the per-stick-column form. Everything else — a record of the same total
+    /// whose frame the blocks do not occupy, a foreign stick width, a source no op ever
+    /// declared — REFUSES BY NAME: the copy serves the arrangements the device states,
+    /// never an assumption (the pre-restructure identity op served any declared
+    /// arrangement; a copy that serves only the flat one narrows the selector's candidate
+    /// set for no principle, and that narrowing is a defect, not a selection).
+    pub(crate) fn src_form(
+        &self,
+        layout: Option<&BundleLayout>,
+        src: &str,
+    ) -> Result<ExpandSrcForm, String> {
+        let ExpandedBlocks {
+            batch,
+            group: _,
+            rows,
+            cols,
+        } = *self;
+        let Some(l) = layout else {
+            // No authority exists (a unit-test world) — the caller states its own bytes.
+            return Ok(ExpandSrcForm::Contiguous);
+        };
+        let Some(record) = l.arrangement_of(src) else {
+            return Err(format!(
+                "expand_blocks('{src}'): no op has declared the source's arrangement — the \
+                 copy cannot know its bytes. The producer must state the layout it wrote \
+                 (declare_arrangement) before anything copies the tensor."
+            ));
+        };
+        if record.df != Df::Fp16 {
+            return Err(format!(
+                "expand_blocks('{src}'): the source's declared arrangement is {record:?} — a \
+                 stick width the fp16 expansion does not serve"
+            ));
+        }
+        let total = batch * rows * cols;
+        if record.rows as u64 * record.cols as u64 != total as u64 {
+            return Err(format!(
+                "expand_blocks('{src}'): the source's declared arrangement is \
+                 [{}, {}] over an expansion of {batch} block(s) of {rows} rows \
+                 [{total} elements] — a different total is a tensor the blocks are not",
+                record.rows, record.cols
+            ));
+        }
+        if record.flat_addressed() {
+            return Ok(ExpandSrcForm::Contiguous);
+        }
+        if record.rows == (batch * rows) as usize && record.cols == cols as usize {
+            return Ok(ExpandSrcForm::PerStickColumn { record });
+        }
+        Err(format!(
+            "expand_blocks('{src}'): the source's declared arrangement is [{}, {}] — a \
+             frame the expansion's {} block(s) of [{rows}, {cols}] do not occupy, and the \
+             copy serves the arrangements the device states, never an assumption",
+            record.rows, record.cols, batch
+        ))
+    }
+}
+
+/// ⭐ torch-spyre's KERNEL EXPANSION — `batch` stick-major `[rows, cols]` blocks copied `group`
+/// times each, into `batch · group` blocks one after another: block `i·group + j` is block `i`.
+/// The reference's compiled prompt trip contracts each query head against a kernel block of its
+/// own, so it lays Kᵀ and V once per query head of a group (its `ReStickifyOpHBM` and its V
+/// relayout, the group dim broadcast on the read side), and every core of its row-split
+/// contraction then reads one kernel at one start.
+///
+/// The copy's source-side form is [`ExpandedBlocks::src_form`]'s dispatch over the source's
+/// DECLARED arrangement: a flat-addressed record takes `group` contiguous-run copies (one a
+/// group slot, the form the rung-27 golden geometry pins); a stick-blocked record takes a
+/// transposing per-stick scatter — `cols/lanes` runs of one stick a row per stick column, every
+/// address folded through the record's own `dev_off`. The group repetition is the OUTPUT
+/// addressing alone in both forms (run `b` written to block `b·group + g`, so query head
+/// `b·group + g` reads kv head `b`'s kernel); the input side never carries an axis the source
+/// does not have — the broadcast is the output's pitch ([`TensorArg::with_device_extent`]),
+/// never a marker on a phantom source axis (the rung-29 corruption was exactly that marker).
+///
+/// The destination's block frame is the contraction's own kernel view, derived here through the
+/// SAME classifier the contraction's kernel arg goes through (`for_view_df` over
+/// `['x', in, out]`: `Flat [x, in·out]`, row-major blocks with the stick dim innermost) — one
+/// law with the reader, never a stride stated twice.
 pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     op_name: &str,
     src: &str,
@@ -1124,11 +1188,125 @@ pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     blocks: ExpandedBlocks,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, String> {
-    let op = expand_blocks_opspec(src, dst, blocks)?;
-    let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
-        .map_err(|e| format!("assemble_expand_blocks {op_name}: {e}"))
+) -> Result<Vec<EmittedOp<T>>, String> {
+    let ExpandedBlocks {
+        batch,
+        group,
+        rows,
+        cols,
+    } = blocks;
+    let df = Df::Fp16;
+    crate::superdsc_opspec::assert_df_stick_multiple(cols, df)?;
+    let stick = df.elems_per_stick() as usize;
+    let block_sticks = rows * cols / stick as u32;
+    // ⛔ NO VALIDITY CHECK HERE — the geometry's law lives ONCE, in [`ExpandedBlocks::of`], the
+    // sealed sole constructor. A value of this type has already passed it.
+    let form = blocks.src_form(layout, src)?;
+    // ⭐ THE CONTRACTION'S OWN KERNEL FRAME — `for_view_df` over `['x', in, out]`, the same
+    // classifier [`matmul_opspec_rows_split`]'s kernel arg goes through: `Flat [x, in·out]`,
+    // row-major blocks, the stick dim innermost. Every destination address below folds through
+    // THIS layout's `dev_off`, so the copy's writes and the contraction's reads are one law.
+    let dst_kernel = crate::sdsc_abstract::StickLayout::for_view_df(
+        &[(batch * group) as usize, rows as usize, cols as usize],
+        2,
+        df,
+    );
+    let mut ops = Vec::new();
+    match form {
+        ExpandSrcForm::Contiguous => {
+            let chunks = stick_runs_chunks(batch);
+            ops.reserve(chunks.len() * group as usize);
+            for g in 0..group {
+                for (k, (first, count)) in chunks.iter().copied().enumerate() {
+                    let name = match chunks.len() {
+                        1 => format!("{op_name}g{g}"),
+                        _ => format!("{op_name}g{g}r{k}"),
+                    };
+                    ops.push(
+                        assemble_stick_runs_copy(
+                            &name,
+                            src,
+                            dst,
+                            StickRuns {
+                                runs: count,
+                                run_sticks: block_sticks,
+                                src_pitch: block_sticks,
+                                dst_pitch: group * block_sticks,
+                                src_elems: first * block_sticks * stick as u32,
+                                dst_elems: dst_kernel.dev_off((first * group + g) as usize, 0)
+                                    as u32,
+                                df,
+                            },
+                            sym_id_base,
+                            layout,
+                        )
+                        .map_err(|e| format!("assemble_expand_blocks {op_name}: {e}"))?,
+                    );
+                }
+            }
+        }
+        ExpandSrcForm::PerStickColumn { record } => {
+            // ⛔ THE PER-STICK SCATTER LANDS EACH BLOCK IN THE BYTES THE CONTRACTION READS — the
+            // block's own stick-major `[rows, cols]` (`StickLayout::row_blocked(rows, cols)`), the
+            // layout of a KV pool page (`PagedKvPool::addr`: a head's block is sticked on `hd`) and
+            // therefore exactly the bytes the CONTIGUOUS form hands the contraction verbatim. That
+            // form is the one proven on the card (granite, gemma-4's sliding class, every decode),
+            // so the contraction's kernel read is stick-major blocks.
+            //
+            // MEASURED (gemma-4-12b on the card): this scatter used to write a ROW-MAJOR block
+            // (`for_view_df(['x', in, out])`'s flat frame). Only gemma-4's GLOBAL class reaches this
+            // form (ONE kv head, so its page landing is one stick-blocked block), and only in the
+            // continuation-chunk program. Every global layer's Kᵀ and V reached the contraction
+            // transposed: a prompt past one page answered wrong, worse with every chunk.
+            //
+            // Block `b`'s stick column `j` is `rows` consecutive source sticks at
+            // `record.dev_off(b·rows + r, j·lanes)`, and destination block `b·group + g` holds the
+            // same column as `rows` consecutive sticks at `dst_block.dev_off(r, j·lanes)` past the
+            // block's base. Both pitches are one stick. One run a stick, at most one run a core.
+            let dst_block =
+                crate::sdsc_abstract::StickLayout::row_blocked(rows as usize, cols as usize);
+            let block_elems = rows as usize * cols as usize;
+            let columns = cols as usize / stick;
+            let chunks = stick_runs_chunks(rows);
+            ops.reserve(columns * group as usize * batch as usize * chunks.len());
+            for g in 0..group {
+                for j in 0..columns {
+                    for b in 0..batch {
+                        for (k, (first, count)) in chunks.iter().copied().enumerate() {
+                            let name = match chunks.len() {
+                                1 => format!("{op_name}g{g}j{j}b{b}"),
+                                _ => format!("{op_name}g{g}j{j}b{b}r{k}"),
+                            };
+                            ops.push(
+                                assemble_stick_runs_copy(
+                                    &name,
+                                    src,
+                                    dst,
+                                    StickRuns {
+                                        runs: count,
+                                        run_sticks: 1,
+                                        src_pitch: 1,
+                                        dst_pitch: 1,
+                                        src_elems: record
+                                            .dev_off((b * rows + first) as usize, j * stick)
+                                            as u32,
+                                        dst_elems: ((b * group + g) as usize * block_elems
+                                            + dst_block.dev_off(first as usize, j * stick))
+                                            as u32,
+                                        df,
+                                    },
+                                    sym_id_base,
+                                    layout,
+                                )
+                                .map_err(|e| format!("assemble_expand_blocks {op_name}: {e}"))?,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(ops)
 }
 
 /// ⭐ A STICK PERMUTE'S DIRECTION — between the two card frames of `R` rows of `C` sticks:
@@ -1193,6 +1371,7 @@ pub fn stick_permute_opspec(
             )
             .map_err(|e| e.0)?
             .with_df(df)
+            .map_err(|e| e.0)?
             .with_row_blocked(matches!(df, Df::Fp32))
             // The stick-major side is iterated by its stick columns (`y` outermost).
             .with_frame(match order {
@@ -1308,6 +1487,7 @@ pub fn stick_runs_copy_opspec(src: &str, dst: &str, runs: StickRuns) -> Result<O
             )
             .map_err(|e| e.0)?
             .with_df(df)
+            .map_err(|e| e.0)?
             .with_offset(elems)
             // A run's sticks are its innermost dim, in dxp's innermost-first order.
             .with_device_order(crate::emit::SprayOrder::Inner.device_layout())
@@ -1339,6 +1519,166 @@ pub fn assemble_stick_runs_copy<T: crate::collective::Tp>(
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
         .map_err(|e| format!("assemble_stick_runs_copy {op_name}: {e}"))
+}
+
+/// ⭐ AT MOST ONE RUN A CORE — the ONE statement of the [`StickRuns`] chunking law: a copy of
+/// more runs than cores hands a core several, which the card steps by the run's device-extent
+/// pitch — a stride no copy has run with. Past the cores, the runs go out a core's worth an op,
+/// each op's runs one a core: `(first, count)` a chunk. Every emitter of multi-run copies
+/// consumes THIS — a second chunking stated at a call site is the law stated twice.
+pub fn stick_runs_chunks(total: u32) -> Vec<(u32, u32)> {
+    let per_op = crate::device_gen::BUILD_CORES;
+    let chunks = total.div_ceil(per_op);
+    (0..chunks)
+        .map(|k| (k * per_op, per_op.min(total - k * per_op)))
+        .collect()
+}
+
+/// ⭐ PITCHED STICK BANDS THROUGH ONE ELEMENTWISE OP — `bands` bands of `band_sticks` whole sticks of
+/// a stick-major `[rows, bands · pitch_sticks · lanes]` plane. Every operand ([`BandAt`]) reads or
+/// writes its own band `b` at stick `b · pitch_sticks + stick` of its plane, every row, every lane
+/// in place; the op is any elementwise op over them (a copy, a negation, a multiply). RoPE's stick
+/// factor is this op with a head a band ([`crate::sdsc_abstract::StickMove`]); the op knows nothing
+/// of heads.
+#[derive(Clone, Copy, Debug)]
+pub struct StickBands {
+    /// The plane's rows — the op sweeps them all.
+    pub rows: u32,
+    /// The bands, one every `pitch_sticks` sticks of the plane.
+    pub bands: u32,
+    /// Each band's width, in whole sticks.
+    pub band_sticks: u32,
+    /// The stick step from one band to the next — the plane is `bands · pitch_sticks` sticks wide.
+    pub pitch_sticks: u32,
+    pub df: Df,
+}
+
+/// One operand of a [`StickBands`] op: a tensor of the plane, and the stick its FIRST band starts
+/// at (the next band is one pitch on).
+#[derive(Clone, Copy, Debug)]
+pub struct BandAt<'a> {
+    pub name: &'a str,
+    pub stick: u32,
+}
+
+/// [`StickBands`] as `func` over `[mb = rows, out = band, y = bands]`. Every operand lays the plane
+/// out `["mb", "out", "y"]` — a stick's rows innermost, a stick column `rows` sticks long, the band's
+/// columns, then the bands — and states the band PITCH on `out` ([`TensorArg::with_pitch`]: the
+/// band's next step `pitch_sticks` sticks on, the gap past the band the walk's back gap, which the
+/// view's own type derives). Each starts at its first band's stick column through the plane's own
+/// coordinate law ([`crate::addr::rc_of`]).
+///
+/// ⭐ THE ELEMENTWISE LAW'S DIVISION, `y` INCLUDED: the cores the op's bytes pay for
+/// ([`EwDivision::budget`]), spread rows-first over EVERY axis by the law's own splitter, plus its
+/// time tile. A core may own any `(rows, sticks, bands)` slice, because the per-core start folds
+/// every coordinate of the view — the bands' through the declared pitch
+/// (`StickLayout::off_view`'s feature fold) — so there is no division of this op's own.
+///
+/// ⏳ THE BUDGET IS THE BYTE LAW, the general rule every elementwise op divides by — not a knob
+/// this op adds. Whether a band multiply's few bytes would run faster spread over every core
+/// (gemma-4's hd 512 K plane at one row takes one core under the law; its four sticks could take
+/// four) is PENDING THE CARD TIMING (`examples/rope_fast_cells.rs`); a measured win is a change to
+/// the law for every op that divides by it, never a branch here.
+pub fn stick_bands_opspec(
+    func: OpFunc,
+    inputs: &[BandAt<'_>],
+    output: BandAt<'_>,
+    bands: StickBands,
+) -> Result<OpSpec, String> {
+    let StickBands {
+        rows,
+        bands: n,
+        band_sticks,
+        pitch_sticks,
+        df,
+    } = bands;
+    if rows == 0 || n == 0 || band_sticks == 0 {
+        return Err(format!(
+            "stick_bands -> '{}': {n} band(s) of {band_sticks} stick(s) over {rows} row(s) — a band \
+             is at least one stick of at least one row",
+            output.name
+        ));
+    }
+    if let Some(b) = inputs
+        .iter()
+        .chain(std::iter::once(&output))
+        .find(|b| b.stick + band_sticks > pitch_sticks)
+    {
+        return Err(format!(
+            "stick_bands -> '{}': '{}' starts its {band_sticks}-stick band at stick {} of a \
+             {pitch_sticks}-stick pitch — a band lies inside its pitch, or it reads the next band's \
+             sticks",
+            output.name, b.name, b.stick
+        ));
+    }
+    let lanes = df.elems_per_stick();
+    let plane_cols = n * pitch_sticks * lanes;
+    let tile_op = crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(
+        rows,
+        band_sticks * lanes,
+        n,
+        inputs.len() as u32 + 1,
+        df,
+    );
+    let law = EwDivision::Law.resolve(false, false);
+    let tiled = tile_op
+        .tile(EwDivision::Law.budget(&tile_op), law.splitter(), "out")
+        .map_err(|e| e.0)?;
+    let (plan, time_tile) = (tiled.plan, tiled.time_tile);
+    let layout = ["mb", "out", "y"];
+    let arg = |is_input: bool, b: BandAt<'_>| -> Result<AnyTensorArg, String> {
+        Ok(AnyTensorArg::R3(
+            TensorArg::<3>::new(
+                is_input,
+                b.name.to_string(),
+                Role::Output,
+                [Scale::Active; 3],
+                plan.iter_syms(layout),
+                layout,
+                "out",
+                Allocation::Hbm,
+            )
+            .map_err(|e| e.0)?
+            // A1-API: `with_df` is fallible once a stick pitch can freeze the df (A1 addition A07);
+            // the df is stated BEFORE the pitch, as the freeze requires.
+            .with_df(df)
+            .map_err(|e| e.0)?
+            // The plane is stick-major at every rank — `[rows, bands · pitch]`, the arrangement
+            // every other view of it states — so the rank-3 view is addressed as one.
+            .with_row_blocked(true)
+            // A1-API: `TensorArg::with_pitch::<OutAxis>` — the pitch on the STICK axis, named by
+            // its marker type; the back gap (`pitch − band`, whole sticks) is A1's `Pitch::past`.
+            .with_pitch::<OutAxis>(&plan, pitch_sticks * lanes)
+            .map_err(|e| e.0)?
+            .with_offset(
+                crate::addr::rc_of(rows, plane_cols, 0, b.stick * lanes, df).into_raw_elems(),
+            ),
+        ))
+    };
+    let ins = inputs
+        .iter()
+        .map(|&b| arg(true, b))
+        .collect::<Result<Vec<_>, _>>()?;
+    let out = arg(false, output)?;
+    Ok(OpSpec::new(func, plan, ins, out)
+        .map_err(|e| e.0)?
+        .with_time_tile(time_tile))
+}
+
+/// [`stick_bands_opspec`] + `emit_sdsc_tiled`.
+pub fn assemble_stick_bands<T: crate::collective::Tp>(
+    op_name: &str,
+    func: OpFunc,
+    inputs: &[BandAt<'_>],
+    output: BandAt<'_>,
+    bands: StickBands,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<EmittedOp<T>, String> {
+    let op = stick_bands_opspec(func, inputs, output, bands)?;
+    let folds = SdscFoldSet::new(op.iter.cores_used());
+    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
+        .map_err(|e| format!("assemble_stick_bands {op_name}: {e}"))
 }
 
 /// One scattered copy's extents: `rows` one-stick sub-rows of `cols` (one stick) elements of `df`,
@@ -1400,7 +1740,7 @@ pub fn pointwise_opspec_from_tile(
         o_name,
         head_major,
         Division {
-            budget: division.budget(tile_op)?,
+            budget: division.budget(tile_op),
             splitter: division.splitter(),
         },
         // Whole-tensor output — every caller but the gather copy, whose runs land at a base.
@@ -1592,24 +1932,6 @@ pub fn pointwise_broadcast_opspec_from_tile(
         out_offset.is_stick_major_window_for(rows),
         out_offset.elems(),
     );
-    // ⭐⭐⭐ THE WINDOWED-STICK LAW, MINTED ONCE AT THIS DOOR. An operand whose declared `mb`
-    // device extent exceeds the op's swept rows — a multi-stick row band of a taller parent
-    // ([`crate::addr::RowWindow`], the parent's row count declared at
-    // [`TensorArg::with_device_extent`]) — is only safe because a core holding ONE stick never
-    // crosses a column plane; a multi-stick core would have to walk the parent's inter-plane
-    // stride, which nothing states without `backGapCore_`. So the door states the fact ONCE,
-    // from the operand presentation it already holds (the `mk` below is the presentation's other
-    // reader — it declares the same windows' parent rows as device extents), and
-    // [`crate::work::EwDivision::budget`] holds the op's cores to one stick a core. A ONE-STICK
-    // band declares no device extent (it never crosses a plane) and is not windowed; a band whose
-    // parent is exactly the op's rows (the batch-1 case, declared == swept) is not windowed
-    // either. No call site derives this — the callers' `TileOp`s state shape only.
-    let tile_op = tile_op.with_windowed(
-        out_row_window.is_some_and(|w| w.declares_past(rows))
-            || inputs
-                .iter()
-                .any(|i| i.row_window().is_some_and(|w| w.declares_past(rows))),
-    );
     let df = tile_op.df;
     // ⭐ THE FAMILY MINT — every operand's swept window (the per-form broadcast law,
     // `EwOperand::swept_extents`) checked against its handle's declared shape and, when a layout
@@ -1681,11 +2003,11 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // `EwOperand::row_window` / `out_row_window`) is a stick-major corner TOO, for the same
     // reason at the parent's own height: the band's `[rows, cols]` planes are whole planes of
     // the PARENT at the parent's plane stride, so the stick-major view from the band's corner
-    // reaches the parent's bytes — with the parent's row count declared as the `mb` device
-    // extent (see `mk` below) so the walk strides those planes at the parent's pitch, never at
-    // the band's own fewer rows'. And a multi-stick band must be rank-2 even at `rows == 1`:
-    // a rank-3 flat walk of a window wider than one stick mis-strides the parent's column
-    // planes, which is why `any_row_window` joins the `rows > 1` clause.
+    // reaches the parent's bytes — with the parent's row count stated as the `mb` PITCH (see
+    // `mk` below; the walk's back gap) so the walk strides those planes at the parent's pitch,
+    // never at the band's own fewer rows'. And a multi-stick band must be rank-2 even at
+    // `rows == 1`: a rank-3 flat walk of a window wider than one stick mis-strides the parent's
+    // column planes, which is why `any_row_window` joins the `rows > 1` clause.
     let any_row_window =
         out_row_window.is_some() || inputs.iter().any(|i| i.row_window().is_some());
     let stickmajor = !head_major
@@ -1735,7 +2057,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
                 (d, _) => d.resolve(stickmajor, core_local),
             };
             tile_op
-                .tile(d.budget(&tile_op)?, d.splitter(), "out")
+                .tile(d.budget(tile_op), d.splitter(), "out")
                 .map_err(|e| e.0)?
         }
         (stated, Some(_)) => {
@@ -1807,11 +2129,16 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // [`EwOperand::scale_sprayed`]). rank-2 drops the size-1 `y` dim +
     // its scale so `for_view_df` classifies it RowBlocked (stick-major), matching the matmul I/O.
     //
-    // `dev_rows` declares a ROW-WINDOW operand's PARENT row count as the `mb` device extent
-    // (the caller passes it only when the window spans more than one stick — a one-stick window
-    // never crosses a column plane and needs no declaration): the band's bytes are a
-    // stick-major tensor of the parent's, so the walk must stride the parent's column planes
-    // at the parent's `parent_rows·lanes` pitch, never at the band's own fewer rows'.
+    // `dev_rows` declares a ROW-WINDOW operand's PARENT row count as the `mb` PITCH
+    // ([`TensorArg::with_pitch`]; every row-window operand passes it, whatever its width — a
+    // one-stick band has no second column plane for the gap to move): the band's bytes are a
+    // stick-major tensor of the parent's, so the walk must stride the parent's column planes at
+    // the parent's `parent_rows·lanes` pitch, never at the band's own fewer rows'. ⛔ A PITCH,
+    // NOT A WINDOW: the pinned walk (`maxDimSizes_`) is a size cap dxp never
+    // reads as a stride — MEASURED on the card (microbenchmark, 2026-11-08), a multi-stick band
+    // placed stick `j` at `j·rows·64` through it, and `backGapCore_[mb] = parent − rows` (what a
+    // pitch emits: the gap past the band's WHOLE swept rows) read and wrote it bit-exact. A band
+    // whose parent IS the op's rows states no pitch at all (`Pitch::past` answers `None`).
     let mk = |is_input: bool,
               name: &str,
               scale: [Scale; 3],
@@ -1832,9 +2159,10 @@ pub fn pointwise_broadcast_opspec_from_tile(
             .map_err(|e| e.0)?
             .with_offset(off)
             .with_df(df)
+            .map_err(|e| e.0)?
             .with_row_blocked(matches!(df, Df::Fp32));
             let t = match dev_rows {
-                Some(p) => t.with_device_extent("mb", p).map_err(|e| e.0)?,
+                Some(p) => t.with_pitch::<MbAxis>(&plan, p).map_err(|e| e.0)?,
                 None => t,
             };
             Ok(AnyTensorArg::R2(t))
@@ -1856,9 +2184,10 @@ pub fn pointwise_broadcast_opspec_from_tile(
                 .map_err(|e| e.0)?
                 .with_offset(off)
                 .with_df(df)
+                .map_err(|e| e.0)?
                 .with_row_blocked(matches!(df, Df::Fp32));
                 let t = match dev_rows {
-                    Some(p) => t.with_device_extent("mb", p).map_err(|e| e.0)?,
+                    Some(p) => t.with_pitch::<MbAxis>(&plan, p).map_err(|e| e.0)?,
                     None => t,
                 };
                 // A spray's two row dims go to dxp innermost first.
@@ -1881,9 +2210,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
                 None => inp.scale(),
             },
             inp.col_offset(),
-            inp.row_window()
-                .filter(|w| !w.spans_one_stick())
-                .map(|w| w.parent_rows()),
+            inp.row_window().map(|w| w.parent_rows()),
         )?);
     }
     // The OUTPUT may write to a COLUMN SLICE of its tensor (`out_offset` cols in →
@@ -1896,9 +2223,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
         o_name,
         [Scale::Active, Scale::Active, Scale::Active],
         out_offset,
-        out_row_window
-            .filter(|w| !w.spans_one_stick())
-            .map(|w| w.parent_rows()),
+        out_row_window.map(|w| w.parent_rows()),
     )?;
     Ok(OpSpec::new(op, plan, ins, output)
         .map_err(|e| e.0)?
@@ -2209,14 +2534,16 @@ mod stick_runs_tests {
     fn each_side_states_its_own_pitch() {
         let op = stick_runs_copy_opspec("t1", "t2", runs(128, 64)).expect("the copy builds");
         let v: Vec<_> = op.args().iter().map(|a| a.view()).collect();
+        use crate::superdsc_opspec::DeviceAxis::{Swept, Window};
         assert_eq!(
             v[0].device_extent,
-            [None, Some(128), None],
-            "the source's pitch"
+            [Swept, Window(128), Swept],
+            "the source's pitch — a window of its allocation, exact at one run a core \
+             (`stick_runs_chunks`)"
         );
         assert_eq!(
             v[1].device_extent,
-            [None, None, None],
+            [Swept, Swept, Swept],
             "the destination is dense"
         );
         assert_eq!(
@@ -2230,6 +2557,178 @@ mod stick_runs_tests {
     #[test]
     fn a_pitch_under_a_run_is_refused() {
         assert!(stick_runs_copy_opspec("t1", "t2", runs(32, 64)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod stick_bands_tests {
+    use super::*;
+
+    /// A gemma sliding layer's 16 heads at 256 wide (4 sticks), the band each head's two-stick
+    /// half: `rows` rows of the plane.
+    fn bands(rows: u32) -> StickBands {
+        StickBands {
+            rows,
+            bands: 16,
+            band_sticks: 2,
+            pitch_sticks: 4,
+            df: Df::Fp16,
+        }
+    }
+
+    /// The rope's first half-multiply: `rs[lo] = x[hi] · sin'[lo]`.
+    fn half_multiply(rows: u32) -> Result<OpSpec, String> {
+        stick_bands_opspec(
+            OpFunc::Multiply,
+            &[
+                BandAt {
+                    name: "t1",
+                    stick: 2,
+                },
+                BandAt {
+                    name: "t2",
+                    stick: 0,
+                },
+            ],
+            BandAt {
+                name: "t3",
+                stick: 0,
+            },
+            bands(rows),
+        )
+    }
+
+    /// One view's per-core start addresses, in core order.
+    fn starts(node: &serde_json::Value) -> Vec<u64> {
+        let mut v: Vec<(u64, u64)> = node["startAddressCoreCorelet_"]["data_"]
+            .as_object()
+            .expect("a start-address map")
+            .iter()
+            .map(|(k, a)| {
+                let core = k
+                    .trim_start_matches('[')
+                    .split(',')
+                    .next()
+                    .and_then(|c| c.trim().parse().ok())
+                    .expect("a core key");
+                let addr = a.as_str().and_then(|s| s.parse().ok()).expect("an address");
+                (core, addr)
+            })
+            .collect();
+        v.sort_unstable();
+        v.into_iter().map(|(_, a)| a).collect()
+    }
+
+    /// Every operand states the band pitch on its stick axis and starts at its own band's stick
+    /// column.
+    #[test]
+    fn every_operand_states_the_band_pitch_on_its_stick_axis() {
+        // A1-API: `DeviceAxis` / `Pitch` / `PitchAxis` / `DimName` are the per-axis device
+        // mechanism and the one back-gap law A1 types (`Pitch::past` is its one constructor,
+        // keyed by the axis's marker).
+        use crate::superdsc_opspec::{DeviceAxis, DimName, Pitch, PitchAxis};
+        let op = half_multiply(23).expect("the band op builds");
+        let pitch = Pitch::past(
+            DimName::of::<OutAxis>(),
+            PitchAxis::Stick(Df::Fp16),
+            2 * 64,
+            4 * 64,
+        )
+        .expect("a band inside its pitch")
+        .expect("a pitch past the band");
+        let v: Vec<_> = op.args().iter().map(|a| a.view()).collect();
+        assert_eq!(v.len(), 3, "x, sin', rs");
+        for (i, side) in v.iter().enumerate() {
+            assert_eq!(side.layout, ["mb", "out", "y"], "operand {i}");
+            assert_eq!(
+                side.device_extent,
+                [
+                    DeviceAxis::Swept,
+                    DeviceAxis::Pitch(pitch),
+                    DeviceAxis::Swept
+                ],
+                "operand {i}: the band pitch"
+            );
+        }
+        // Stick 2 of the `[23, 16 · 256]` plane is two stick columns of 23 rows in.
+        assert_eq!(
+            (v[0].offset_elems, v[1].offset_elems, v[2].offset_elems),
+            (2 * 23 * 64, 0, 0)
+        );
+    }
+
+    /// The walk's back gap is the rest of the pitch past the band, on every view, in ELEMENTS,
+    /// HBM-keyed and a string.
+    #[test]
+    fn the_back_gap_is_the_pitch_past_the_band() {
+        let op = half_multiply(23).expect("the band op builds");
+        let folds = SdscFoldSet::new(op.iter.cores_used());
+        let sdsc = crate::emit::emit_sdsc("band_o1", &op, &folds, None).expect("it emits");
+        let v = serde_json::to_value(&sdsc).expect("the op serializes");
+        let alloc: Vec<&serde_json::Value> = v["dscs_"][0]["band_o1"]["scheduleTree_"]
+            .as_array()
+            .expect("a tree")
+            .iter()
+            .filter(|n| n["nodeType_"] == "allocate")
+            .collect();
+        assert_eq!(alloc.len(), 3, "x, sin' and rs");
+        for n in alloc {
+            // A1-API: `wire::BackGap`'s wire spelling, `{axis: {"-1": "<pitch − swept>"}}`.
+            assert_eq!(
+                n["backGapCore_"],
+                serde_json::json!({"out": {"-1": "128"}}),
+                "{}",
+                n["name_"]
+            );
+        }
+    }
+
+    /// ⭐ THE BANDS SPLIT ACROSS CORES, AND A CORE OWNING ANOTHER BAND STARTS AT IT. At one row
+    /// (decode) the op's bytes pay for 4 cores, and the elementwise law gives them to the band's two
+    /// sticks AND two groups of 8 bands: the second group's cores start 8 bands — 8 · 256 columns of
+    /// the one-row plane — in, through the view's declared pitch, not at band 0 (the start fold that
+    /// read only the `(row, column)` corner put every core at band 0 and refused the split by
+    /// collision).
+    #[test]
+    fn a_core_owning_another_band_starts_at_its_band() {
+        let op = half_multiply(1).expect("the band op builds");
+        assert_eq!(op.iter.split_of("out"), 2, "the band's two sticks");
+        assert_eq!(op.iter.split_of("y"), 2, "the bands split too");
+        let folds = SdscFoldSet::new(op.iter.cores_used());
+        let sdsc = crate::emit::emit_sdsc("band_o1", &op, &folds, None).expect("it emits");
+        let v = serde_json::to_value(&sdsc).expect("the op serializes");
+        let tree = v["dscs_"][0]["band_o1"]["scheduleTree_"]
+            .as_array()
+            .expect("a tree");
+        let out = tree
+            .iter()
+            .rev()
+            .find(|n| n["nodeType_"] == "allocate")
+            .expect("the output's allocate node");
+        let s = starts(out);
+        let base = *s.iter().min().expect("a start");
+        let mut rel: Vec<u64> = s.iter().map(|a| a - base).collect();
+        rel.sort_unstable();
+        // fp16 bytes: a stick column of one row is 64 elements; a group of 8 bands is 8 · 256.
+        assert_eq!(rel, vec![0, 64 * 2, 8 * 256 * 2, (8 * 256 + 64) * 2]);
+    }
+
+    /// A band past its pitch would read or write the next band's sticks.
+    #[test]
+    fn a_band_past_its_pitch_is_refused() {
+        let past = |stick| {
+            stick_bands_opspec(
+                OpFunc::Identity,
+                &[BandAt { name: "t1", stick }],
+                BandAt {
+                    name: "t2",
+                    stick: 0,
+                },
+                bands(23),
+            )
+        };
+        assert!(past(3).is_err());
+        assert!(past(2).is_ok());
     }
 }
 
@@ -2728,59 +3227,442 @@ mod index_select_tests {
 mod expand_blocks_tests {
     use super::*;
 
-    /// ⭐ granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks, each laid for its 4 query
-    /// heads. Core `kv·4 + g` reads kv head `kv`'s block and writes query head `kv·4 + g`'s.
+    /// ⭐ THE FIRED NEAR-MISS (rung 29, gemma-4 prefill): a stated geometry that disagrees with
+    /// the source's own frame — the W²-producing mis-statement (a source stated at 841 = W²
+    /// rows where `batch·rows` belongs) — REFUSES at the constructor, never reaches a copy.
     #[test]
-    fn each_query_head_gets_its_kv_heads_block() {
-        let op = expand_blocks_opspec(
+    fn a_source_that_is_not_the_stated_blocks_refuses() {
+        let err = ExpandedBlocks::of(8, 2, 29, 256, 841, 256)
+            .expect_err("841 rows is not 8 blocks of 29 rows");
+        assert!(
+            err.contains("disagree"),
+            "the refusal names the disagreement: {err}"
+        );
+        let err = ExpandedBlocks::of(8, 2, 29, 256, 232, 2048)
+            .expect_err("the cols disagree with the source frame");
+        assert!(
+            err.contains("disagree"),
+            "the refusal names the disagreement: {err}"
+        );
+    }
+
+    /// ⭐ THE RUNG-27 GOLDEN GEOMETRY (gemma-4-12b's good rung — the card verified the attention
+    /// clean there pre-fix, plan §S1: reconstruction rel 0.0017, the V read in span): the
+    /// expansion at EXACTLY that geometry — 4 kv heads of `[27, 128]` blocks laid for their 4
+    /// query heads each (16 query heads, W=27, head dim 128) — pins the byte law the correct
+    /// path served at 27: query head `H = b·4 + g` reads kv head `b = H/4`'s block — run `b` of
+    /// group `g` written at query head `b·4 + g`'s block. The cores sweep the four runs' sticks
+    /// over the source's own contiguous frame; every core's start stays inside it, every block
+    /// base is covered on both sides, and each core's output start is its input start's run at
+    /// the expanded pitch — the identical bytes the card walked at the rung where it was right.
+    #[test]
+    fn rung_27s_golden_geometry_lays_each_query_heads_block_byte_for_byte() {
+        let mut sym = 0i64;
+        let ops = assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_w27",
             "Tensor0",
             "Tensor1",
-            ExpandedBlocks {
-                batch: 8,
-                group: 4,
-                rows: 64,
-                cols: 128,
-            },
+            ExpandedBlocks::of(4, 4, 27, 128, 108, 128).expect("the expansion builds"),
+            &mut sym,
+            None,
         )
         .expect("the expansion builds");
-        assert_eq!(op.iter.cores_used().get(), 32, "one block a core");
-        let folds = SdscFoldSet::new(op.iter.cores_used());
-        let v = serde_json::to_value(
-            crate::emit::emit_sdsc("expand_o1", &op, &folds, None).expect("it emits"),
-        )
-        .expect("json");
-        let tree = v["dscs_"][0]["expand_o1"]["scheduleTree_"]
-            .as_array()
-            .expect("a tree")
-            .clone();
-        let starts = |i: usize| -> Vec<u64> {
-            let data = &tree[i]["startAddressCoreCorelet_"]["data_"];
-            let at = |c: u32| -> u64 {
-                data[format!("[{c}, 0, 0]")]
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .expect("a concrete start")
+        assert_eq!(ops.len(), 4, "one copy a group slot");
+        let (block, stick) = (27 * 128 * 2, 64 * 2); // bytes: one block / one stick of fp16
+        for (g, op) in ops.iter().enumerate() {
+            assert_eq!(op.op_name, format!("expand_w27g{g}"), "group {g}'s copy");
+            let v = serde_json::to_value(op.dsc()).expect("the copy serializes");
+            let dsc = &v["dscs_"][0][op.op_name.as_str()];
+            assert!(
+                dsc["N_"].get("x_").is_none(),
+                "the walk is the source's own — no phantom group axis"
+            );
+            let tree = dsc["scheduleTree_"].as_array().expect("a tree").clone();
+            for n in &tree[..2] {
+                assert_eq!(
+                    n["layoutDimOrder_"],
+                    serde_json::json!(["y", "mb", "out"]),
+                    "both sides over the source's own three dims"
+                );
+            }
+            let starts = |i: usize| -> Vec<u64> {
+                let mut starts: Vec<(u64, u64)> = tree[i]["startAddressCoreCorelet_"]["data_"]
+                    .as_object()
+                    .expect("per-core starts")
+                    .iter()
+                    .filter_map(|(k, val)| {
+                        let c = k
+                            .strip_prefix('[')?
+                            .split(',')
+                            .next()?
+                            .parse::<u64>()
+                            .ok()?;
+                        let s = val.as_str()?.parse::<u64>().ok()?;
+                        Some((c, s))
+                    })
+                    .collect();
+                assert!(!starts.is_empty(), "the copy has cores");
+                starts.sort();
+                let base = starts[0].1; // core 0: the first run's first stick
+                starts.into_iter().map(|(_, s)| s - base).collect()
             };
-            (0..32).map(|c| at(c) - at(0)).collect()
+            let (input, output) = (starts(0), starts(1));
+            let g = g as u64;
+            for b in 0..4u64 {
+                assert!(
+                    input.contains(&(b * block)),
+                    "kv head {b}'s block is read from its own first stick"
+                );
+                assert!(
+                    output.contains(&(b * 4 * block)),
+                    "run {b}'s block is written at query head {}'s first stick (group {g}'s \
+                     base is core 0's, the start the relative frame subtracts)",
+                    b * 4 + g
+                );
+            }
+            for (&in_rel, &out_rel) in input.iter().zip(&output) {
+                assert!(
+                    in_rel < 4 * block,
+                    "every core reads inside the source's own 4-block frame (108 rows), where \
+                     the rung-29 mis-statement read past it at W²"
+                );
+                assert_eq!(in_rel % stick, 0, "a core starts on a stick");
+                let (b, within) = (in_rel / block, in_rel % block);
+                assert_eq!(
+                    out_rel,
+                    b * 4 * block + within,
+                    "core holding run {b}'s stick writes it at query head {}'s block",
+                    b * 4 + g
+                );
+            }
+        }
+    }
+
+    /// ⭐ granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks, each laid for its 4
+    /// query heads — one [`StickRuns`] copy a group slot. Group `g`'s copy states the source over
+    /// its TRUE 2-D block frame (no phantom group axis in the walk, no permutation in either
+    /// side's order) and writes run `b` at query head `b·4 + g`'s block: whatever (run, stick) a
+    /// core holds, its output start is its input start's run at the expanded pitch — and every
+    /// input start stays inside the source's own 8-block frame, where the rung-29 mis-statement
+    /// read past it at `W²`.
+    #[test]
+    fn each_query_head_gets_its_kv_heads_block() {
+        let mut sym = 0i64;
+        let ops = assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o1",
+            "Tensor0",
+            "Tensor1",
+            ExpandedBlocks::of(8, 4, 64, 128, 512, 128).expect("the expansion builds"),
+            &mut sym,
+            None,
+        )
+        .expect("the expansion builds");
+        assert_eq!(ops.len(), 4, "one copy a group slot");
+        let (block, stick) = (64 * 128 * 2, 64 * 2); // bytes: one block / one stick of fp16
+        for (g, op) in ops.iter().enumerate() {
+            assert_eq!(op.op_name, format!("expand_o1g{g}"), "group {g}'s copy");
+            let v = serde_json::to_value(op.dsc()).expect("the copy serializes");
+            let dsc = &v["dscs_"][0][op.op_name.as_str()];
+            assert!(
+                dsc["N_"].get("x_").is_none(),
+                "the walk is the source's own — no phantom group axis"
+            );
+            let tree = dsc["scheduleTree_"].as_array().expect("a tree").clone();
+            for n in &tree[..2] {
+                assert_eq!(
+                    n["layoutDimOrder_"],
+                    serde_json::json!(["y", "mb", "out"]),
+                    "both sides over the source's own three dims — no phantom group axis, no \
+                     permutation into a frame the source does not have"
+                );
+            }
+            let starts = |i: usize| -> Vec<u64> {
+                let mut starts: Vec<(u64, u64)> = tree[i]["startAddressCoreCorelet_"]["data_"]
+                    .as_object()
+                    .expect("per-core starts")
+                    .iter()
+                    .filter_map(|(k, val)| {
+                        let c = k
+                            .strip_prefix('[')?
+                            .split(',')
+                            .next()?
+                            .parse::<u64>()
+                            .ok()?;
+                        let s = val.as_str()?.parse::<u64>().ok()?;
+                        Some((c, s))
+                    })
+                    .collect();
+                assert!(!starts.is_empty(), "the copy has cores");
+                starts.sort();
+                let base = starts[0].1; // core 0: the first run's first stick
+                starts.into_iter().map(|(_, s)| s - base).collect()
+            };
+            let (input, output) = (starts(0), starts(1));
+            assert_eq!(input.len(), output.len(), "one plan, both sides");
+            for (&in_rel, &out_rel) in input.iter().zip(&output) {
+                assert!(
+                    in_rel < 8 * block,
+                    "every core reads inside the source's own 8-block frame"
+                );
+                assert_eq!(in_rel % stick, 0, "a core starts on a stick");
+                let (b, within) = (in_rel / block, in_rel % block);
+                assert_eq!(
+                    out_rel,
+                    b * 4 * block + within,
+                    "core holding run {b}'s stick writes it at query head {}'s block",
+                    b * 4 + g as u64
+                );
+            }
+        }
+    }
+
+    /// A layout with the source and destination synth'd, and the source's arrangement DECLARED —
+    /// the world the arrangement authority holds.
+    fn declared(src_rows: u32, src_cols: u32, dst_rows: u32, dst_cols: u32) -> BundleLayout {
+        let l = BundleLayout::default();
+        l.synth(crate::place::SynthId::Act(1), &[src_rows, src_cols]);
+        l.synth(crate::place::SynthId::Act(2), &[dst_rows, dst_cols]);
+        l
+    }
+
+    /// Per-core starts (core order) of an emitted copy, RELATIVE to core 0, with core 0's
+    /// ABSOLUTE start — the segment bases cancel in every cross-op difference of the absolute
+    /// bases and in every within-op relative stride.
+    fn op_starts(
+        op: &super::EmittedOp<crate::collective::TpWorld<1>>,
+    ) -> ((Vec<u64>, u64), (Vec<u64>, u64)) {
+        let v = serde_json::to_value(op.dsc()).expect("the copy serializes");
+        let dsc = &v["dscs_"][0][op.op_name.as_str()];
+        let tree = dsc["scheduleTree_"].as_array().expect("a tree").clone();
+        let starts = |i: usize| -> (Vec<u64>, u64) {
+            let mut starts: Vec<(u64, u64)> = tree[i]["startAddressCoreCorelet_"]["data_"]
+                .as_object()
+                .expect("per-core starts")
+                .iter()
+                .filter_map(|(k, val)| {
+                    let c = k
+                        .strip_prefix('[')?
+                        .split(',')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()?;
+                    let s = val.as_str()?.parse::<u64>().ok()?;
+                    Some((c, s))
+                })
+                .collect();
+            assert!(!starts.is_empty(), "the copy has cores");
+            starts.sort();
+            let base = starts[0].1;
+            (starts.iter().map(|(_, s)| s - base).collect(), base)
         };
-        let block = 64 * 128 * 2;
+        (starts(0), starts(1))
+    }
+
+    /// ⭐ THE STICK-BLOCKED SOURCE — the s146 windowed attention's under the prompt-trip plan
+    /// (the 324 probe refusals the arrangement authority held while the copy served only flat
+    /// sources): the producer declared the source `RowBlocked [512, 128]` — 8 kv heads'
+    /// `[64, 128]` blocks, stick-column-major — and the expansion lays it for 2 query heads a
+    /// group BY THE RECORD'S OWN `dev_off`: block `b`'s stick column `j` is 64 consecutive
+    /// source sticks at `dev_off(b·64 + r, j·64)`, written to destination block `b·2 + g` as 64
+    /// consecutive sticks in the block's own stick-major `[64, 128]` — the bytes the contraction
+    /// reads (a KV page's layout, what the contiguous form copies verbatim).
+    ///
+    /// ⛔ THIS TEST USED TO PIN A ROW-MAJOR DESTINATION, and that was the gemma-4-12b card defect
+    /// (every global layer's Kᵀ/V transposed into the contraction): the expectation is corrected
+    /// to the bytes the card reads, not weakened.
+    #[test]
+    fn a_stick_blocked_source_copies_by_the_arrangements_own_dev_off() {
+        use crate::sdsc_abstract::StickLayout;
+        let l = declared(512, 128, 1024, 128);
+        let (src, dst) = (crate::place::act_name(1), crate::place::act_name(2));
+        let record = StickLayout::row_blocked(512, 128);
+        l.declare_arrangement(&src, record)
+            .expect("the producer's stick-major [512, 128]");
+        // Each destination block's own stick-major frame.
+        let dst_block = StickLayout::row_blocked(64, 128);
+        let mut sym = 0i64;
+        let ops = assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o2",
+            &src,
+            &dst,
+            ExpandedBlocks::of(8, 2, 64, 128, 512, 128).expect("the expansion builds"),
+            &mut sym,
+            Some(&l),
+        )
+        .expect("the stick-blocked source copies");
+        // 2 group slots × 2 stick columns × 8 blocks × 2 row-chunks (64 one-stick runs, 32 a core).
         assert_eq!(
-            starts(0),
-            (0..32u64).map(|c| c / 4 * block).collect::<Vec<_>>(),
-            "kv head c/4's block"
+            ops.len(),
+            64,
+            "the transposing scatter: group × stick column × block × row chunk"
         );
-        assert_eq!(
-            starts(1),
-            (0..32u64).map(|c| c * block).collect::<Vec<_>>(),
-            "query head c's block"
-        );
-        for n in &tree[..2] {
+        let ((_, in0), (_, out0)) = op_starts(&ops[0]);
+        for (idx, op) in ops.iter().enumerate() {
+            let (g, j, b, k) = (idx / 32, (idx % 32) / 16, (idx % 16) / 2, idx % 2);
+            let first = k * 32;
             assert_eq!(
-                n["layoutDimOrder_"],
-                serde_json::json!(["y", "out", "x", "mb"]),
-                "stick-major blocks"
+                op.op_name,
+                format!("expand_o2g{g}j{j}b{b}r{k}"),
+                "the scatter's op names its (group, column, block, chunk)"
+            );
+            let ((input, in_base), (output, out_base)) = op_starts(op);
+            assert_eq!(input.len(), 32, "one one-stick run a core");
+            for r in 0..input.len() {
+                assert_eq!(
+                    input[r],
+                    (r * 128) as u64,
+                    "core {r} reads run {r}'s own stick — one stick a run, consecutive rows \
+                     of the block's stick column"
+                );
+                assert_eq!(
+                    output[r],
+                    (r * 128) as u64,
+                    "core {r} writes run {r}'s stick — consecutive rows of the destination \
+                     block's stick column are consecutive sticks"
+                );
+            }
+            assert_eq!(
+                in_base - in0,
+                (record.dev_off(b * 64 + first, j * 64) * 2) as u64,
+                "block {b}'s stick column {j}, row chunk {k}: the source base IS the \
+                 record's own dev_off"
+            );
+            assert_eq!(
+                out_base - out0,
+                (((b * 2 + g) * 64 * 128 + dst_block.dev_off(first, j * 64)) * 2) as u64,
+                "query head {}'s block, row chunk {k}, column {j}: the destination base IS \
+                 the block's own stick-major dev_off",
+                b * 2 + g
             );
         }
+    }
+
+    /// ⭐⭐⭐ GEMMA-4-12B's GLOBAL CLASS — ONE kv head of hd 512, a 16-query group: the page landing
+    /// is one stick-blocked `[128, 512]` block, so the expansion takes the per-stick form, and every
+    /// query head's block must be the KV page's bytes VERBATIM (what the contiguous form hands the
+    /// contraction for every other geometry, the bytes the card's contraction reads). Each copy
+    /// moves a source stick to the SAME offset inside query head `g`'s block. A row-major
+    /// destination (the card defect: prompts past one page answering wrong) breaks it at every
+    /// stick column past the first.
+    #[test]
+    fn one_kv_heads_block_is_copied_verbatim_into_every_query_heads_block() {
+        use crate::sdsc_abstract::StickLayout;
+        let (rows, cols, group) = (128u32, 512u32, 16u32);
+        let l = declared(rows, cols, rows * group, cols);
+        let (src, dst) = (crate::place::act_name(1), crate::place::act_name(2));
+        l.declare_arrangement(&src, StickLayout::row_blocked(rows as usize, cols as usize))
+            .expect("the one-block page landing, stick-major [128, 512]");
+        let mut sym = 0i64;
+        let ops = assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o2",
+            &src,
+            &dst,
+            ExpandedBlocks::of(1, group, rows, cols, rows, cols).expect("the expansion builds"),
+            &mut sym,
+            Some(&l),
+        )
+        .expect("the one-block source copies");
+        let block_bytes = u64::from(rows * cols) * 2;
+        let ((_, in0), (_, out0)) = op_starts(&ops[0]);
+        for (idx, op) in ops.iter().enumerate() {
+            let g = idx as u64 / (ops.len() as u64 / u64::from(group));
+            let ((input, in_base), (output, out_base)) = op_starts(op);
+            assert_eq!(
+                input, output,
+                "{}: every core's run lands at its own offset — a one-stick-pitch copy",
+                op.op_name
+            );
+            assert_eq!(
+                out_base - out0 - g * block_bytes,
+                in_base - in0,
+                "{}: the source stick lands at the same offset inside query head {g}'s block — \
+                 the verbatim copy",
+                op.op_name
+            );
+        }
+    }
+
+    /// ⭐ THE NEAR-MISS THE DISPATCH MUST NOT STEAL: a flat-addressed record at the SAME
+    /// geometry takes the CONTIGUOUS form by the record's own law — a flat-addressed
+    /// arrangement IS the whole-tensor element sequence, whatever frame it states it in (here
+    /// the reshaped `[1, 65536]`) — never a shape test. The group-slot copies, byte-identical
+    /// to the layout-None golden form.
+    #[test]
+    fn a_flat_record_takes_the_contiguous_form_by_the_records_own_law() {
+        use crate::sdsc_abstract::StickLayout;
+        let l = declared(512, 128, 1024, 128);
+        let (src, dst) = (crate::place::act_name(1), crate::place::act_name(2));
+        l.declare_arrangement(&src, StickLayout::flat(1, 512 * 128))
+            .expect("a flat-addressed reshaped record of the same bytes");
+        let mut sym = 0i64;
+        let ops = assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o2",
+            &src,
+            &dst,
+            ExpandedBlocks::of(8, 2, 64, 128, 512, 128).expect("the expansion builds"),
+            &mut sym,
+            Some(&l),
+        )
+        .expect("the flat record takes the contiguous form");
+        assert_eq!(ops.len(), 2, "one copy a group slot — the contiguous form");
+        let block = 64 * 128 * 2; // bytes: one block of fp16
+        for (g, op) in ops.iter().enumerate() {
+            assert_eq!(op.op_name, format!("expand_o2g{g}"), "group {g}'s copy");
+            let ((input, _), (output, _)) = op_starts(op);
+            for (&in_rel, &out_rel) in input.iter().zip(&output) {
+                let (b, within) = (in_rel / block, in_rel % block);
+                assert_eq!(
+                    out_rel,
+                    b * 2 * block + within,
+                    "run {b}'s stick writes at query head {}'s block — the golden law",
+                    b * 2 + g as u64
+                );
+            }
+        }
+    }
+
+    /// A record the blocks do not occupy, and a source no op ever declared, REFUSE — the copy
+    /// serves the arrangements the device states, never an assumption.
+    #[test]
+    fn a_record_the_blocks_do_not_occupy_refuses() {
+        use crate::sdsc_abstract::StickLayout;
+        let l = declared(512, 128, 1024, 128);
+        let (src, dst) = (crate::place::act_name(1), crate::place::act_name(2));
+        l.declare_arrangement(&src, StickLayout::row_blocked(256, 256))
+            .expect("a same-total record in a frame the blocks do not occupy");
+        let mut sym = 0i64;
+        let err = match assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o2",
+            &src,
+            &dst,
+            ExpandedBlocks::of(8, 2, 64, 128, 512, 128).expect("the expansion builds"),
+            &mut sym,
+            Some(&l),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("a [256, 256] record does not carry [64, 128] blocks"),
+        };
+        assert!(
+            err.contains("do not occupy"),
+            "the refusal names the frame: {err}"
+        );
+        // A source no op ever declared: the copy cannot know its bytes.
+        let l = declared(512, 128, 1024, 128);
+        let err = match assemble_expand_blocks::<crate::collective::TpWorld<1>>(
+            "expand_o2",
+            &src,
+            &dst,
+            ExpandedBlocks::of(8, 2, 64, 128, 512, 128).expect("the expansion builds"),
+            &mut sym,
+            Some(&l),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("an undeclared source has no bytes to copy"),
+        };
+        assert!(
+            err.contains("cannot know its bytes"),
+            "the refusal names the missing declaration: {err}"
+        );
     }
 }
 

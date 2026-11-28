@@ -20,7 +20,6 @@ pub(crate) fn forward_chunk(
     sh: &Shared<'_>,
     session: &mut SpyreSession,
     b: &BundleMeta,
-    prefill_meta: Option<&BundleMeta>,
     Chunk {
         state: req,
         id,
@@ -29,17 +28,7 @@ pub(crate) fn forward_chunk(
         toks,
     }: Chunk<'_>,
 ) -> ExecutorResult<ChunkOut> {
-    let _ = prefill_meta; // the batched-prefill session pair is a sendnn-only shape
     let n = toks.len();
-    // KTIR caps a forward at the baked m_cap. The sendnn paged prefill runs the
-    // WHOLE prompt in one forward (s0 = padded bucket up to capacity), so its only
-    // cap is the prefix capacity, checked below.
-    {
-        let mcap = b.m_cap;
-        if n == 0 || n > mcap {
-            return Err(werr(format!("forward_chunk: n={n} not in 1..={mcap}")));
-        }
-    }
     if start + n > b.capacity {
         return Err(werr(format!(
             "positions {start}..{} exceed the bundle's KV capacity {} — the model's own context",
@@ -55,20 +44,24 @@ pub(crate) fn forward_chunk(
     // in. Its pages already hold the keys of positions `0..start` (this request's earlier steps, or
     // the request whose prefix a cache hit shares), and this forward's write scatters positions
     // `start..start + n` into them; the paged step below checks the grant reaches that far.
-    // Block `b` is pool page `b + 1`: page 0 is the null page a padded row writes
-    // (`paged_step::page_of_block`).
-    let blocks: Vec<u32> = tokens
+    // The block table as pool pages — the one mapping (`paged_step::request_pages`).
+    let blocks = tokens
         .block_table(id)
-        .map(|t| {
-            t.iter()
-                .map(|&b| scratchy_target_spyre::paged_step::page_of_block(b as u32))
-                .collect()
-        })
+        .map(scratchy_target_spyre::paged_step::request_pages)
         .unwrap_or_default();
     // The number of activation ROWS the bound buffers carry: the baked `m_cap`. Each forward fills
     // n <= m_cap real rows; the remaining pad rows REPLICATE the last real token (see the staging
     // loop below — the lm-head tail reads the last BAKED row, which must carry the last real token).
     let rows = b.m_cap;
+    // ⭐ THE STEP'S ROWS, MINTED ONCE — the law every staging below reads ([`StepRows::live`]
+    // for a pad row's token and rotary, [`StepRows::pos`] for its position, both delegating to
+    // `ChunkRows::row_logical_pos` — the ONE statement of the pad law). `real ≤ m_cap` is the
+    // type's fact, so the mint refuses what the old bound check refused at this door: a chunk
+    // of zero rows, or one wider than the rung the bundle baked. (The sendnn paged prefill
+    // runs the WHOLE prompt in one forward, so its only other cap is the prefix capacity,
+    // checked below.)
+    let law = scratchy_target_spyre::paged_step::StepRows::new(rows, start, n)
+        .ok_or_else(|| werr(format!("forward_chunk: n={n} not in 1..={rows}")))?;
 
     // Build this pass's DYNAMIC sources (the static weights stay resident in the
     // session — no per-forward weight marshal). Embedding gather + per-position
@@ -85,7 +78,7 @@ pub(crate) fn forward_chunk(
         .cos_srcs
         .iter()
         .map(|&(_, _, k)| k)
-        .chain(b.sin_srcs.iter().map(|&(_, _, k)| k))
+        .chain(b.sin_srcs.iter().map(|&(_, _, k, _)| k))
         .collect();
     // Per-class, per-position `[class_head_dim]` rows.
     //
@@ -102,16 +95,16 @@ pub(crate) fn forward_chunk(
     let mut cos_tab: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(rows); classes.len()];
     let mut sin_tab: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(rows); classes.len()];
     for i in 0..rows {
-        // A pad row's TOKEN and ROTARY POSITION are the last real token's —
-        // `min(i, n-1)` over tokens, `start + min(i, n-1)` over positions.
-        let r = i.min(n - 1);
+        // A pad row's TOKEN and ROTARY POSITION are the last real token's — the step's own law
+        // (`law.live` / `law.pos`, minted above), never re-derived here.
+        let r = law.live(i);
         let t = toks[r];
         if t >= sh.vocab {
             return Err(werr(format!("token {t} >= vocab {}", sh.vocab)));
         }
         emb[i * h..(i + 1) * h].copy_from_slice(&sh.embed_tokens[t * h..(t + 1) * h]);
         for (ci, &k) in classes.iter().enumerate() {
-            let (c, s) = scratchy_target_spyre::manifest::rope_cos_sin_kind((start + r) as u32, k);
+            let (c, s) = scratchy_target_spyre::manifest::rope_cos_sin_kind(law.pos(i) as u32, k);
             cos_tab[ci].push(c);
             sin_tab[ci].push(s);
         }
@@ -208,53 +201,58 @@ pub(crate) fn forward_chunk(
         for (ci, &(cid, w, kind)) in b.cos_srcs.iter().enumerate() {
             dynamic.push((cid as u64, tile(&cos_tab[ci], w, kind), vec![rows, w]));
         }
-        for (ci, &(sid, w, kind)) in b.sin_srcs.iter().enumerate() {
-            dynamic.push((
-                sid as u64,
-                tile(&sin_tab[n_cos + ci], w, kind),
-                vec![rows, w],
-            ));
+        for (ci, &(sid, w, kind, table)) in b.sin_srcs.iter().enumerate() {
+            // The table the rope reads: SIGNED for a rotate of stick moves — the baked form through
+            // its one law (`SinTable::sign_heads`), never derived here.
+            let mut sin = tile(&sin_tab[n_cos + ci], w, kind);
+            table.sign_heads(&mut sin);
+            dynamic.push((sid as u64, sin, vec![rows, w]));
         }
         dynamic
     };
-    let vocab = sh.vocab;
 
-    // ⭐ THE PAGED STEP — the page table, the mask stack and the write rows, staged from the
-    // request's blocks by `scratchy_target_spyre::paged_step` (the law the bake's numeric gate stages
-    // by too), then one fused forward through the resident session. The pools themselves are not
-    // staged: every layer's write scatters this step's K/V into them and its walk gathers from them,
-    // on the device, step after step.
+    // ⭐ THE PAGED STEPS — the page table, the mask stack and the write rows of EVERY attention
+    // class, staged from the request's blocks by `scratchy_target_spyre::paged_step` (the law the
+    // bake's numeric gate stages by too), then one fused forward through the resident session. The
+    // pools themselves are not staged: every layer's write scatters this step's K/V into them and
+    // its walk gathers from them, on the device, step after step. The SHARED tids (the query row
+    // index, the int32 zero stick) stage identical bytes for every class — one staging serves all,
+    // so a tid already staged is not staged again.
     {
-        let step = b
-            .paged
-            .ok_or_else(|| werr("this bundle states no paged step — its attention has no pools"))?;
-        let rows = scratchy_target_spyre::paged_step::StepRows::new(start, n).ok_or_else(|| {
-            werr(format!(
-                "request {id}: a decode step of zero rows — no token to run"
-            ))
-        })?;
-        let srcs = scratchy_target_spyre::paged_step::request_sources(&step, &blocks, &rows)
-            .map_err(|e| werr(format!("request {id}: paged step: {e}")))?;
+        if b.paged.is_empty() {
+            return Err(werr(
+                "this bundle states no paged step — its attention has no pools",
+            ));
+        }
+        let rows = law;
+        let mut int32: Vec<(usize, Vec<u8>, scratchy_tensors::DType, Vec<usize>)> = Vec::new();
+        for step in &b.paged {
+            let srcs = scratchy_target_spyre::paged_step::request_sources(step, &blocks, &rows)
+                .map_err(|e| werr(format!("request {id}: paged step: {e}")))?;
+            for (tid, bytes, shape) in srcs.int32 {
+                if !int32.iter().any(|(t, ..)| *t == tid as usize) {
+                    int32.push((tid as usize, bytes, scratchy_tensors::DType::I32, shape));
+                }
+            }
+            // Every mask the step stages — one per window on a packed rung (the request's own
+            // at window 0, the empty-slot laws past it), exactly one on every solo step.
+            for (mask_tid, mask, mask_shape) in srcs.masks {
+                if !dynamic.iter().any(|(t, ..)| *t == u64::from(mask_tid)) {
+                    dynamic.push((u64::from(mask_tid), mask, mask_shape));
+                }
+            }
+        }
         session
-            .set_typed_sources(
-                srcs.int32
-                    .into_iter()
-                    .map(|(tid, bytes, shape)| {
-                        (tid as usize, bytes, scratchy_tensors::DType::I32, shape)
-                    })
-                    .collect(),
-            )
+            .set_typed_sources(int32)
             .map_err(|e| werr(format!("paged step: {e}")))?;
-        let (mask_tid, mask, mask_shape) = srcs.mask;
-        dynamic.push((u64::from(mask_tid), mask, mask_shape));
         // ⭐ ASK FOR THE ROWS THIS FORWARD WROTE, NOT THE WHOLE RESIDENT TENSOR. Decode and prefill
         // share one session, so every tensor is resident at the WIDEST program's row count: a
         // one-row decode step had its outputs decoded at the prefill's `m`. The result is the one
         // readback — `vocab` of the logits row, or, for a rung that draws (its result re-pointed at
         // the idx stick, `[rows, W]` at the seat's minted width), the whole stick (`0`).
-        let result_elems = if b.sample_seat.is_some() { 0 } else { vocab };
+        // Every rung draws, so its result is the idx stick, read whole (`0`).
         let wanted: std::collections::HashMap<u64, usize> =
-            std::iter::once((b.result_id as u64, result_elems)).collect();
+            std::iter::once((b.result_id as u64, 0)).collect();
         let outputs: Vec<(u64, usize)> = b
             .output_ids
             .iter()
@@ -263,20 +261,21 @@ pub(crate) fn forward_chunk(
         // ⭐ THE MINTED DRAW'S SEAT, STAGED FRESH EVERY STEP. The bake mints the token draw into
         // this rung (`Wiring::sample_seat`), and its five operands go stale the moment a step
         // completes — the step word IS the step's freshness, a held one is a held token. One law
-        // per seat row, by the card's own prompt law: row `r` runs this request's draw at
-        // `start + min(r, n - 1)`, a pad row clamped to the last real position (at decode `n = 1`
-        // and the one row sits at `start`). The words are `seat_words`' — the one statement of the
+        // per seat row, by the card's own prompt law: row `r` runs this request's draw at the
+        // step's own law position (`law.pos(r)` — a pad row clamped to the last real position;
+        // at decode `n = 1` and the one row sits at `start`). The words are `seat_words`' — the one statement of the
         // law both tiers lay out — packed `[rows, 1]` at the views' own dtypes (i32 words, f32
         // inv_t), the memref-faithful layout the bake's numeric gate stages them in; the f16
         // channel `run_step` takes would encode them into half the bytes their views span.
-        if let Some(seat) = b.sample_seat {
+        let seat = b.sample_seat;
+        {
             let rows = seat.rows as usize;
             let draw = req.draw;
             let words: Vec<([i32; 4], f32)> = (0..rows)
                 .map(|r| {
                     seat_words(&RowLaw {
                         draw: draw.as_ref(),
-                        step: (start + r.min(n - 1)) as u32,
+                        step: law.pos(r) as u32,
                     })
                 })
                 .collect();
@@ -337,36 +336,31 @@ pub(crate) fn forward_chunk(
         // card's twin lives in `superdsc_forward_chunk`, each tier's forward inside that tier):
         // a chunk that does not finish its prompt PICKS NOTHING, whatever its bundle minted —
         // its answer is [`ChunkOut::Prompt`], and the step that ran it owes no token. The chunk
-        // that finishes the prompt answers its minted picks, and a finishing chunk whose bundle
-        // minted no draw is refused HERE — where both facts live — never silently answered.
+        // that finishes the prompt answers its minted picks — every bundle mints its draw (the
+        // seat is the wiring's own, never optional).
         let finishes = start + n >= tokens.prompt_len(id);
-        match (b.sample_seat, finishes) {
-            (Some(seat), true) => {
-                let idx = out.get(&(b.result_id as u64)).ok_or_else(|| {
-                    werr(format!(
-                        "the minted draw's idx stick t{} came back unread",
-                        b.result_id
-                    ))
-                })?;
-                let rows = seat.rows as usize;
-                let width = idx.len() / rows.max(1);
-                tracing::debug!(
-                    "EMU_PICK t{} rows={rows} width={width} words={:?} seat={:?}",
-                    b.result_id,
-                    &idx[..idx.len().min(8)],
-                    seat
-                );
-                let picks = (0..rows)
-                    .map(|r| token_of_idx_word(r, idx[r * width] as i32, seat.vocab as usize))
-                    .collect::<ExecutorResult<Vec<u32>>>()?;
-                Ok(ChunkOut::Tokens(picks))
-            }
-            (None, true) => Err(werr(
-                "the prompt-final chunk's bundle minted no draw — this build has no device sampler"
-                    .to_string(),
-            )),
-            (_, false) => Ok(ChunkOut::Prompt),
+        let seat = b.sample_seat;
+        if !finishes {
+            return Ok(ChunkOut::Prompt);
         }
+        let idx = out.get(&(b.result_id as u64)).ok_or_else(|| {
+            werr(format!(
+                "the minted draw's idx stick t{} came back unread",
+                b.result_id
+            ))
+        })?;
+        let rows = seat.rows as usize;
+        let width = idx.len() / rows.max(1);
+        tracing::debug!(
+            "EMU_PICK t{} rows={rows} width={width} words={:?} seat={:?}",
+            b.result_id,
+            &idx[..idx.len().min(8)],
+            seat
+        );
+        let picks = (0..rows)
+            .map(|r| token_of_idx_word(r, idx[r * width] as i32, seat.vocab as usize))
+            .collect::<ExecutorResult<Vec<u32>>>()?;
+        Ok(ChunkOut::Tokens(picks))
     }
 }
 

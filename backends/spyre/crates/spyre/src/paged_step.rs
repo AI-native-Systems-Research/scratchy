@@ -6,15 +6,19 @@
 //! spyre-inference 297fc48):
 //!
 //! * the PAGE INDEX TABLE `[walk, INT32_ELEMS_PER_STICK]` int32 — `page_index_tables_cpu`:
-//!   `table[:, 0] = block_table[s, :walk]`, the rest of each row zero. Blocks past the request's own
-//!   are the block table's own zero padding; their tiles are fully masked;
+//!   `table[:, 0] = block_table[s, anchor..anchor + walk]` (the walk's own blocks — see the anchor
+//!   law below), the rest of each row zero. Blocks past the request's own are the block table's own
+//!   zero padding; their tiles are fully masked;
 //! * the MASK STACK `[walk, rows, page_slots]` — `attention_mask_stacks`: 0 where a query row may
-//!   attend the key, `finfo(f16).min` where it may not — past the sequence (`kv_pos < seq_len`) and,
-//!   for a prompt chunk, past the row's causal limit `context_len + q_pos`, a padded row clamped to
-//!   the last real one;
+//!   attend the key, `finfo(f16).min` where it may not — past the sequence (`kv_pos < seq_len`),
+//!   past the row's causal limit `context_len + q_pos`, and, where the op's mask states one, before
+//!   the row's window opens (`kv_pos >= pos - window + 1`, `_build_single_tile`'s per-query
+//!   `window_start`), a padded row clamped to the last real one. A windowed walk ANCHORS at the
+//!   earliest query's reach ([`first_active`] — the reference's active-block staging,
+//!   `first_active = earliest_window_start // block_size`), so its trips read the window's blocks
+//!   however long the context;
 //! * the KV WRITE INDEX — `kv_write_index`: one `[rows]` index per kv head, one after another, head
-//!   `h` of the token at `block · page_slots + offset` at row
-//!   `(block · nkvh + h) · page_slots + offset`;
+//!   `h` of the token at [`PagedStep::cache_row`] — the folded-cache row law's one statement;
 //! * the QUERY ROW INDEX `[rows]` int32 — `_build_query_row_tables`: the sequence's rows of the
 //!   query. A forward here is one sequence whose padded rows already repeat its last real row (the
 //!   worker's pad law), so its rows are `0..rows` in order;
@@ -28,13 +32,14 @@
 //! ONE statement with two readers — the worker every step, and the bake's numeric gate once per
 //! gated bundle — so the gate checks exactly the bytes the worker stages.
 
-use crate::wiring::PagedStep;
+use crate::wiring::{BatchStep, PagedStep, SequenceStep, StepKind};
 
 /// The page walk's laws, where the bake and the worker that state a bundle's walk reach them: the
 /// page size, a rung's walk ([`walk_pages`]) and the rungs a pool is walked by ([`walk_buckets`],
 /// or [`chunk_walk_buckets`] for a solo prompt-chunk family).
 pub use scratchy_triton_splice::{
-    BatchChunking, PagedRows, SchedulerBlockTokens, chunk_walk_buckets, walk_buckets, walk_pages,
+    BatchChunking, PagedRows, SchedulerBlockTokens, WalkBlocks, chunk_walk_buckets, walk_buckets,
+    walk_pages, window_walk_blocks,
 };
 
 /// `finfo(float16).min` — spyre-inference's masked additive value: finite, so a fully-masked tile's
@@ -46,89 +51,93 @@ pub const MASKED: f32 = -65504.0;
 /// allocation; [`page_of_block`] keeps it out of the scheduler's here).
 pub const NULL_SLOT: usize = 0;
 
-/// The pool page a scheduler block id names: block `b` is page `b + 1`. Page 0 is the null page
-/// ([`NULL_SLOT`]) — vLLM's block pool reserves its block 0 and this scheduler's does not, so the
-/// worker offers it [`PagedStep::host_blocks`] blocks and keeps page 0 back.
-pub const fn page_of_block(b: u32) -> u32 {
-    b + 1
-}
+/// ⭐ A POOL PAGE — the page of the KV pool a request's block lives on. Minted only by
+/// [`Self::of_block`] (a scheduler block id `b` is page `b + 1`) and as [`Self::NULL`], so a raw
+/// block id can never stand where a page is read: page 0 is the null page ([`NULL_SLOT`]) — vLLM's
+/// block pool reserves its block 0 and this scheduler's does not, so the worker offers it
+/// [`PagedStep::host_blocks`] blocks and keeps page 0 back.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct PoolPage(u32);
 
-/// ⭐⭐ EVERY POSITION A PAGED BUNDLE ADMITS STAGES A WALK — the bake's proof, over the ladder the
-/// card executor reads and the selection it runs ([`RerollMeta::ladder`],
-/// [`Ladder::rung_for`](crate::bundle_code::Ladder::rung_for)): for every `valid_len` up to the
-/// ladder's widest sweep, the rung selected covers it, and its sweep is a walk of `step`'s pool that
-/// the worker stages ([`PagedStep::on_body`], at the step's own rows). Panicked on by the bake, so a
-/// ladder the executor would read as no walk — or a rung it would select that stages none — fails
-/// `cargo build` rather than a card's first forward.
-pub fn prove_ladder_walks(
-    meta: &crate::bundle_code::RerollMeta<'_>,
-    step: PagedStep,
-) -> Result<(), String> {
-    let ladder = meta.ladder()?;
-    let top = ladder
-        .rungs()
-        .iter()
-        .map(|r| r.active_cap.get())
-        .max()
-        .unwrap_or(0);
-    // ⭐ ONE POSITION PER INTERVAL, NOT EVERY POSITION (#1037). Which rung `rung_for` selects, and so
-    // both properties checked below, depends only on which rungs' sweeps reach `p`, and that changes
-    // only where `p` crosses a sweep. So the positions `1`, every sweep `c` and `c + 1` up to the top
-    // land in every interval the selection is constant on, and proving them proves `1..=top` — a few
-    // positions a rung instead of granite-3.1-8b's ~105k per bundle at expansion.
-    let top = u64::from(top);
-    let mut probes: Vec<u64> = std::iter::once(1)
-        .chain(ladder.rungs().iter().flat_map(|r| {
-            let c = u64::from(r.active_cap.get());
-            [c, c + 1]
-        }))
-        .filter(|&p| (1..=top).contains(&p))
-        .collect();
-    probes.sort_unstable();
-    probes.dedup();
-    for p in probes {
-        let (at, rung) = ladder.rung_for(p);
-        let swept = rung.active_cap.get();
-        if !rung.active_cap.covers(p) {
-            return Err(format!(
-                "a step reaching {p} position(s) selects rung {at}, whose {swept}-slot sweep does not \
-                 reach it"
-            ));
-        }
-        if step.on_body(step.rows, step.paged_rows, swept).is_none() {
-            return Err(format!(
-                "a step reaching {p} position(s) selects rung {at}, whose {swept}-slot sweep is no \
-                 walk of the {}-page pool ({} slots a page) — the worker has no walk to stage",
-                step.pages, step.page_slots
-            ));
-        }
+impl PoolPage {
+    /// The null page — where a padded row's KV write lands, held by no request.
+    pub const NULL: PoolPage = PoolPage(0);
+
+    /// The page scheduler block `b` lives on.
+    pub const fn of_block(b: u32) -> PoolPage {
+        PoolPage(b + 1)
     }
-    Ok(())
+
+    /// The page's index in the pool.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
 }
 
-/// The rows of one forward: `real` tokens at positions `start..start + real`, in a bundle
-/// [`PagedStep::rows`] wide. A row past the real ones repeats the last real token
-/// ([`ktir_superdsc::sdsc_abstract::ChunkRows::row_logical_pos`]'s law), so its forward, its
-/// mask and its KV write are the last real token's.
+/// ⭐ A REQUEST'S PAGES — its scheduler block table, every block as its [`PoolPage`], in order. THE
+/// ONE mapping of a block table onto the pool: every front that stages a request's step (the card's
+/// prompt chunks and decode steps, the emulator's) reads its pages through this.
+pub fn request_pages(block_table: &[usize]) -> Vec<PoolPage> {
+    block_table
+        .iter()
+        .map(|&b| PoolPage::of_block(b as u32))
+        .collect()
+}
+
+/// ⭐ THE POOL ONE DEVICE REGION HOLDS, in token slots. Every layer's K and V pools are one segment,
+/// one allocation of at most [`scratchy_spyre_bundle::MAX_SEGMENT_BYTES`], at `kv_slot_bytes` a slot
+/// (every layer's K and V row of one token). So the pool is the model's own context,
+/// `context_slots`, where that fits, and otherwise the most whole pages that do — vLLM's `num_blocks`
+/// bounded by memory, with `--max-model-len` checked against the pool it got
+/// ([`PagedStep::capacity`]). granite-3.1-8b's 131072 slots at 163840 B are 20 GiB; its pool is
+/// 104832 positions, 819 pages. `None` when not one page fits.
+pub fn pool_slots(context_slots: u32, kv_slot_bytes: u64) -> Option<std::num::NonZeroU32> {
+    let fit = scratchy_spyre_bundle::MAX_SEGMENT_BYTES / kv_slot_bytes.max(1);
+    let fit_pages =
+        u32::try_from(fit / u64::from(SchedulerBlockTokens::REFERENCE.get())).unwrap_or(u32::MAX);
+    let slots = context_slots.min(fit_pages.saturating_mul(SchedulerBlockTokens::REFERENCE.get()));
+    std::num::NonZeroU32::new(slots)
+}
+
+/// The rows of one forward: `real` tokens at positions `start..start + real`, in a chunk
+/// [`width`](Self::width) wide — the rung's own row count, which `real` never exceeds: the mint
+/// refuses it. A row past the real ones repeats the last real token ([`Self::live`]'s law), so
+/// its forward, its mask and its KV write are the last real token's.
 ///
-/// ⭐ `real` IS A COUNT, ONE OR MORE — a step of zero real rows is no step, and every reader that
-/// clamped it (`pos`'s own `.max(1)`, the worker's `live_of`) was defending against a value that
-/// names a broken staging, not tolerating a real one. The mint refuses it, so the count the type
-/// carries is the count the staging meant.
+/// ⭐ THE MINT REFUSES A BROKEN STAGING — a chunk of zero rows, a step of zero real rows, or
+/// `real` rows in a narrower chunk. Each names a staging the runtime could only mis-stage, which
+/// the caller names at its own door; the count the type carries is the count the staging meant,
+/// and the width it carries is the width it is staged against — a fact of the type, stated once
+/// at the mint.
+///
+/// ⭐ THE PAD LAW IS THE TYPE'S, ONCE. [`Self::live`] delegates to
+/// [`ktir_superdsc::sdsc_abstract::ChunkRows::row_logical_pos`] — the ONE statement of the
+/// chunk's pad-row map (Kani-pinned `prefill_pad_row_holds_last_real_token`) — and every front
+/// (the card worker, the emu forward, the bake's gate) reads it here. A front that hand-rolls
+/// `min(r, real − 1)` or a copy-from-last-row rewrite is re-deriving a law the type already
+/// carries: that is a defect, not a staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepRows {
-    pub start: usize,
-    pub real: std::num::NonZeroUsize,
+    start: usize,
+    chunk: ktir_superdsc::sdsc_abstract::ChunkRows,
+    real: std::num::NonZeroUsize,
 }
 
 impl StepRows {
-    /// Declare `real` rows from `start`. `None` for zero real rows — a staging that asks for a
-    /// step of nothing, which the caller names at its own door.
-    pub fn new(start: usize, real: usize) -> Option<StepRows> {
-        Some(StepRows {
-            start,
-            real: std::num::NonZeroUsize::new(real)?,
-        })
+    /// Declare `real` rows of a chunk `width` wide from `start`. `None` for a staging the type
+    /// refuses: a chunk of zero rows, a step of zero real rows, or `real` rows in a narrower
+    /// chunk — each a broken staging the caller names at its own door.
+    pub fn new(width: usize, start: usize, real: usize) -> Option<StepRows> {
+        let chunk = ktir_superdsc::sdsc_abstract::ChunkRows::chunk(
+            u32::try_from(width)
+                .ok()
+                .and_then(std::num::NonZeroU32::new)?,
+        );
+        let real = std::num::NonZeroUsize::new(real)?;
+        if real.get() > chunk.count().get() as usize {
+            return None;
+        }
+        Some(StepRows { start, chunk, real })
     }
 
     /// One row at `start` — the literal-row mint, `const` so no `expect` stands where the value
@@ -136,13 +145,42 @@ impl StepRows {
     pub const fn one_at(start: usize) -> StepRows {
         StepRows {
             start,
+            chunk: ktir_superdsc::sdsc_abstract::ChunkRows::chunk(std::num::NonZeroU32::MIN),
             real: std::num::NonZeroUsize::MIN,
         }
     }
 
+    /// ⭐ THE PAD LAW — the live row row `r` reads its token, its rope and its write from:
+    /// [`ChunkRows::row_logical_pos`]'s, the one statement, never re-derived. A row past the
+    /// real ones carries the last real row's values.
+    pub fn live(&self, r: usize) -> usize {
+        self.chunk.row_logical_pos(r, self.real.get())
+    }
+
+    /// The last real row — [`Self::live`]'s bound, the row every pad row reads.
+    pub fn last_live(&self) -> usize {
+        self.real.get() - 1
+    }
+
     /// The sequence position row `r` carries.
     pub fn pos(&self, r: usize) -> usize {
-        self.start + r.min(self.real.get() - 1)
+        self.start + self.live(r)
+    }
+
+    /// The chunk's width — the rung's row count the rows are staged against.
+    pub fn width(&self) -> usize {
+        self.chunk.count().get() as usize
+    }
+
+    /// The real-row count — a count for arithmetic only (totals, seed widths), never a law to
+    /// re-derive from: the law is [`Self::live`].
+    pub fn real(&self) -> usize {
+        self.real.get()
+    }
+
+    /// The step's first position.
+    pub fn start(&self) -> usize {
+        self.start
     }
 
     /// One past the last position this step reaches — the KV length after its write.
@@ -162,23 +200,11 @@ impl std::fmt::Display for PagedStepError {
 }
 
 /// The blocks a step reads and writes must exist: every position below `rows.end()` has a block,
-/// and every block is a page of the pool. `bound` is the row count the rows are checked against —
-/// the graph's rows for one sequence's whole forward, the extent's per-request width for one
-/// request of a packed rung's (the two are the same number at one request).
-fn check(
-    step: &PagedStep,
-    bound: usize,
-    blocks: &[u32],
-    rows: &StepRows,
-) -> Result<(), PagedStepError> {
+/// and every block is a page of the pool. The rows' own width — that they are no wider than the
+/// window they are staged against — is a fact of [`StepRows`]'s mint, not a check here.
+fn check(step: &PagedStep, blocks: &[PoolPage], rows: &StepRows) -> Result<(), PagedStepError> {
     let slots = step.page_slots as usize;
     let need = rows.end().div_ceil(slots);
-    if rows.real.get() > bound {
-        return Err(PagedStepError(format!(
-            "a step of {} real row(s) in a {bound}-row window",
-            rows.real
-        )));
-    }
     if blocks.len() < need {
         return Err(PagedStepError(format!(
             "positions up to {} need {need} block(s) of {slots} slots; the request holds {}",
@@ -186,28 +212,35 @@ fn check(
             blocks.len()
         )));
     }
-    if need > step.pages as usize {
+    if need > step.pages.get() as usize {
         return Err(PagedStepError(format!(
             "positions up to {} need {need} block(s); the pool holds {} page(s)",
             rows.end(),
-            step.pages
+            step.pages.get()
         )));
     }
-    // The attention reads only the blocks its walk covers, so a step that ends past the bundle's
-    // reach would attend without its last keys.
-    if rows.end() > step.reach() {
+    // The attention reads only the blocks its walk covers, so a step whose span exceeds the
+    // walk's reach would attend without its keys. A causal step's span is its whole end — the
+    // law it has always been; a windowed step's is its window's sweep, whatever its position.
+    let span = step.span(rows);
+    if span > step.reach() {
         return Err(PagedStepError(format!(
-            "positions up to {} are past this bundle's reach — its attention walks {} block(s), \
-             {} positions",
+            "positions up to {} sweep a {}-position span — past this bundle's {}-position reach \
+             (its attention walks {} block(s))",
             rows.end(),
-            step.walk,
-            step.reach()
+            span,
+            step.reach(),
+            step.walk.get()
         )));
     }
-    if let Some(&p) = blocks.iter().find(|&&p| p >= step.pages) {
+    if let Some(p) = blocks
+        .iter()
+        .map(|p| p.get())
+        .find(|&p| p >= step.pages.get())
+    {
         return Err(PagedStepError(format!(
             "block page {p} is past the pool's {} page(s)",
-            step.pages
+            step.pages.get()
         )));
     }
     Ok(())
@@ -218,49 +251,108 @@ pub const INT32_ELEMS_PER_STICK: usize =
     <ktir_superdsc::superdsc_opspec::SenUint32 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
         as usize;
 
-/// The page index table: `[walk, INT32_ELEMS_PER_STICK]` int32, row `i` holding block `i`'s page at
-/// column 0 — `table[:, 0] = block_table[s, :walk]`, the block table's own zeros past the request's
-/// blocks.
+/// ⭐ THE QUERY'S REACH — the earliest position the query at `pos` attends: every position for a
+/// causal op; the last `window` positions (its own included) for one whose mask states a window.
+/// The reference's per-query `window_start` (`(abs_q_pos - W + 1).clamp(min=0)`), the one law the
+/// mask stack's cutoffs and the walk's anchor both read — never re-derived.
+fn window_start(step: &PagedStep, pos: usize) -> usize {
+    reach_start(step.window, pos)
+}
+
+/// [`window_start`]'s law over the window alone — what a [`CausalStack`] carries of its step.
+fn reach_start(window: Option<std::num::NonZeroU32>, pos: usize) -> usize {
+    match window {
+        None => 0,
+        Some(w) => pos.saturating_sub(w.get() as usize - 1),
+    }
+}
+
+/// ⭐ THE BLOCK A QUERY AT `pos` ANCHORS ITS WALK AT — the block holding its reach
+/// ([`window_start`]): block 0 for a causal op, and for a window whose reach opens before the
+/// sequence does. THE ONE DERIVATION of an anchor: a sequence step's ([`first_active`], at its
+/// earliest query) and a decode batch's per-sequence ([`batch_sources`], at each sequence's one
+/// query) both read this, never a second copy of the arithmetic.
+fn anchor_of(step: &PagedStep, pos: usize) -> usize {
+    window_start(step, pos) / step.page_slots as usize
+}
+
+/// ⭐ THE WALK'S ANCHOR — the block the walk's trip 0 reads: [`anchor_of`] the step's EARLIEST
+/// query (`rows.start` — never the latest's, so a prompt chunk's early queries keep their
+/// in-window blocks; the reference's `first_active`). The mask stack's frame, the page table's
+/// rows and the walk check read this.
+pub fn first_active(step: &PagedStep, rows: &StepRows) -> usize {
+    anchor_of(step, rows.start)
+}
+
+/// ⭐ THE MASK CELL — the additive mask value of the query at `pos` against the key at absolute
+/// position `kv`: 0 inside the query's reach (at or before `pos`, at or after [`window_start`] at
+/// it), [`MASKED`] everywhere else. THE ONE statement of the mask's value law: the sequence stack
+/// ([`mask_stack_of`]) and the decode batch's chunk masks ([`batch_sources`]) both read it.
+fn mask_cell(step: &PagedStep, pos: usize, kv: usize) -> f32 {
+    if kv <= pos && kv >= window_start(step, pos) {
+        0.0
+    } else {
+        MASKED
+    }
+}
+
+/// The page index table: `[walk, INT32_ELEMS_PER_STICK]` int32, row `i` holding the walk's block
+/// `i`'s page at column 0 — `table[:, 0] = block_table[s, anchor..anchor + walk]`, the block
+/// table's own zeros past the request's blocks. A causal walk anchors at block 0, so its rows
+/// are the blocks from 0 as they always were.
 pub fn page_table(
     step: &PagedStep,
-    blocks: &[u32],
+    blocks: &[PoolPage],
     rows: &StepRows,
 ) -> Result<Vec<i32>, PagedStepError> {
-    check(step, step.rows as usize, blocks, rows)?;
-    let mut t = vec![0i32; step.walk as usize * INT32_ELEMS_PER_STICK];
-    for (i, &page) in blocks.iter().take(step.walk as usize).enumerate() {
-        t[i * INT32_ELEMS_PER_STICK] = page as i32;
+    check(step, blocks, rows)?;
+    let anchor = first_active(step, rows);
+    let mut t = vec![0i32; step.walk.get() as usize * INT32_ELEMS_PER_STICK];
+    for (i, &page) in blocks
+        .iter()
+        .skip(anchor)
+        .take(step.walk.get() as usize)
+        .enumerate()
+    {
+        t[i * INT32_ELEMS_PER_STICK] = page.get() as i32;
     }
     Ok(t)
 }
 
-/// The mask stack: `[walk, q, page_slots]`, tile `i` column `c` keyed by position
-/// `i · page_slots + c` — 0 at or before query row `m`'s position, [`MASKED`] after it. `q` is
-/// the row count one request's stack serves — the graph's rows for one sequence's whole forward
-/// ([`step_sources`]'s spelling), the extent's per-request width for one request of a packed
-/// rung's ([`card_step_sources`]'s); the two are the same number at one request.
+/// The mask stack: `[walk, q, page_slots]`, tile `i` column `c` keyed by the ABSOLUTE position
+/// `(anchor + i) · page_slots + c` of the block walk trip `i` reads — 0 where the query row's
+/// reach holds it (at or before the row's position, at or after [`window_start`] at it),
+/// [`MASKED`] everywhere else. `q` is the row count one request's stack serves — the graph's
+/// rows for one sequence's whole forward ([`step_sources`]'s spelling), the extent's per-request
+/// width for one request of a packed rung's ([`card_step_sources`]'s); the two are the same
+/// number at one request. A causal step anchors at block 0 and reaches from position 0, so its
+/// bytes are the law it has always staged.
 pub fn mask_stack(step: &PagedStep, rows: &StepRows) -> Vec<f32> {
-    mask_stack_of(step, step.rows as usize, rows)
+    mask_stack_of(step, step.rows() as usize, rows)
 }
 
 fn mask_stack_of(step: &PagedStep, q: usize, rows: &StepRows) -> Vec<f32> {
     CausalStack::of(step, q, Some(*rows)).values()
 }
 
-/// ⭐ ONE REQUEST'S CAUSAL MASK STACK, AS ITS LAW — `[walk, q, page_slots]` (`q` the rows one
-/// request's stack serves), line `i · q + r` row `r`'s tile `i`, column `c` keyed by position
-/// `i · page_slots + c`: 0 where row `r` may attend it (`i · page_slots + c ≤ pos(r)`), [`MASKED`]
-/// after; an EMPTY window (`rows: None`, a packed rung's slot no request rides) attends nothing.
+/// ⭐ ONE REQUEST'S MASK STACK, AS ITS LAW — `[walk, q, page_slots]` (`q` the rows one request's
+/// stack serves), line `i · q + r` row `r`'s tile `i`, column `c` keyed by the ABSOLUTE position
+/// `kv = (anchor + i) · page_slots + c` of the block trip `i` reads ([`first_active`]): 0 where
+/// row `r` may attend it ([`mask_cell`]'s reach, `window_start(pos(r)) ≤ kv ≤ pos(r)`),
+/// [`MASKED`] elsewhere; an EMPTY window (`rows: None`, a packed rung's slot no request rides)
+/// attends nothing.
 ///
-/// Stated as each line's ATTENDED PREFIX ([`Self::attended`]) — the one law the gate's f32 stack
+/// Stated as each line's ATTENDED RUN ([`Self::attended`]) — the one law the gate's f32 stack
 /// ([`mask_stack`], [`Self::values`]) and the card's SEN169 table
 /// ([`crate::forward_tape::CardTable`]) both read, so the card fills a prompt chunk's millions of
-/// mask values as two runs a line and no f32 stack is built for it.
+/// mask values as at most three runs a line and no f32 stack is built for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CausalStack {
     walk: usize,
     q: usize,
     slots: usize,
+    window: Option<std::num::NonZeroU32>,
+    anchor: usize,
     rows: Option<StepRows>,
 }
 
@@ -268,9 +360,11 @@ impl CausalStack {
     /// The stack `step` walks for `q` rows of one request (`None`: an empty window's).
     pub fn of(step: &PagedStep, q: usize, rows: Option<StepRows>) -> CausalStack {
         CausalStack {
-            walk: step.walk as usize,
+            walk: step.walk.get() as usize,
             q,
             slots: step.page_slots as usize,
+            window: step.window,
+            anchor: rows.as_ref().map_or(0, |rows| first_active(step, rows)),
             rows,
         }
     }
@@ -279,25 +373,29 @@ impl CausalStack {
         self.walk * self.q
     }
 
-    /// How many of line `line`'s leading columns its row attends — every column `c` with
-    /// `i · page_slots + c ≤ pos(r)`, which is a prefix of the line.
-    fn attended(&self, line: usize) -> usize {
+    /// The columns of line `line` its row attends — every column `c` whose absolute position
+    /// `kv = (anchor + i) · page_slots + c` lies in the row's reach `[reach_start, pos]`, which is
+    /// one run of the line.
+    fn attended(&self, line: usize) -> std::ops::Range<usize> {
         let Some(rows) = self.rows else {
-            return 0;
+            return 0..0;
         };
         let (i, r) = (line / self.q, line % self.q);
-        (rows.pos(r) + 1)
-            .saturating_sub(i * self.slots)
-            .min(self.slots)
+        let pos = rows.pos(r);
+        let base = (self.anchor + i) * self.slots;
+        let hi = (pos + 1).saturating_sub(base).min(self.slots);
+        let lo = reach_start(self.window, pos).saturating_sub(base).min(hi);
+        lo..hi
     }
 
     /// The stack's values, row-major `[walk · q, page_slots]` — the gate's and the host's form.
     pub fn values(&self) -> Vec<f32> {
         let mut m = Vec::with_capacity(self.lines() * self.slots);
         for line in 0..self.lines() {
-            let n = self.attended(line);
-            m.extend(std::iter::repeat_n(0.0, n));
-            m.extend(std::iter::repeat_n(MASKED, self.slots - n));
+            let run = self.attended(line);
+            m.extend(std::iter::repeat_n(MASKED, run.start));
+            m.extend(std::iter::repeat_n(0.0, run.len()));
+            m.extend(std::iter::repeat_n(MASKED, self.slots - run.end));
         }
         m
     }
@@ -309,31 +407,26 @@ impl crate::forward_tape::CardTable for CausalStack {
     }
     fn sen_row(&self, line: usize, row: &mut [crate::sen_convert::SenF16]) {
         use crate::sen_convert::f32_to_sen;
-        let n = self.attended(line);
-        row[..n].fill(f32_to_sen(0.0));
-        row[n..].fill(f32_to_sen(MASKED));
+        let run = self.attended(line);
+        row[..run.start].fill(f32_to_sen(MASKED));
+        row[run.clone()].fill(f32_to_sen(0.0));
+        row[run.end..].fill(f32_to_sen(MASKED));
     }
 }
 
 /// The KV write index: one `[rows]` index per kv head, one after another — head `h` of row `r`'s
-/// token at cache row `(page · nkvh + h) · page_slots + slot`, at the row's position.
+/// token at [`PagedStep::cache_row`], at the row's position.
 pub fn write_rows(
     step: &PagedStep,
-    blocks: &[u32],
+    blocks: &[PoolPage],
     rows: &StepRows,
 ) -> Result<Vec<i32>, PagedStepError> {
-    check(step, step.rows as usize, blocks, rows)?;
-    let (slots, nkvh, q) = (
-        step.page_slots as usize,
-        step.nkvh as usize,
-        step.rows as usize,
-    );
+    check(step, blocks, rows)?;
+    let (nkvh, q) = (step.nkvh().get() as usize, step.rows() as usize);
     let mut w = Vec::with_capacity(nkvh * q);
     for h in 0..nkvh {
         for r in 0..q {
-            let pos = rows.pos(r);
-            let page = blocks[pos / slots] as usize;
-            w.push(((page * nkvh + h) * slots + pos % slots) as i32);
+            w.push(step.cache_row(blocks, rows.pos(r), h) as i32);
         }
     }
     Ok(w)
@@ -357,7 +450,7 @@ impl QueryRowIndex {
     pub const fn of(step: &PagedStep) -> Self {
         Self {
             first: 0,
-            rows: step.rows,
+            rows: step.rows(),
         }
     }
 
@@ -390,59 +483,152 @@ pub fn query_rows(step: &PagedStep) -> Vec<i32> {
 
 /// `kv_row_pool`: `[pages, nkvh, 1]`, page `p`'s kv head `kv` at folded-cache row `p · nkvh + kv`.
 pub fn kv_row_pool(step: &PagedStep) -> Vec<i32> {
-    (0..(step.pages * step.nkvh) as i32).collect()
+    (0..(step.pages.get() * step.nkvh().get()) as i32).collect()
 }
 
-/// One step's sources, each at its tid and its shape — the ONE spelling both stagers bind: the mask
-/// stack as f16-channel values, and the int32 tables as little-endian words (their views are
-/// int32, so they ride the typed channel). `kv_row_pool` rides only where the decode kernel reads it
+/// One step's sources, each at its tid and its shape — the ONE spelling both stagers bind: the
+/// mask stacks as f16-channel values (one per window, see [`StepSources::masks`]), and the
+/// int32 tables as little-endian words (their views are int32, so they ride the typed channel).
+/// `kv_row_pool` rides only where the decode kernel reads it
 /// ([`PagedStep::reads_kv_row_pool`]).
 pub struct StepSources {
-    pub mask: (u32, Vec<f32>, Vec<usize>),
+    /// ⭐ EVERY MASK THE STEP STAGES, ONE PER WINDOW — a packed prefill stages one mask stack
+    /// per request at its own window tid; every other step stages exactly one. The list is the
+    /// one spelling (the card's [`CardSources::masks`] is its transform); a one-mask step is a
+    /// one-entry list.
+    pub masks: Vec<(u32, Vec<f32>, Vec<usize>)>,
     pub int32: Vec<(u32, Vec<u8>, Vec<usize>)>,
 }
 
+/// ⭐ A SEQUENCE STEP'S SOURCES, STAGED FOR ITS LAUNCH'S REQUESTS — the ONE logical law
+/// ([`card_step_sources`] is its card transform; the bake's numeric gate binds it as the
+/// emulator stages). Request `r`'s window stages AT ITS OWN WINDOW TIDS
+/// ([`scratchy_triton_splice::paged_window_of_class`], window 0's being the step's own
+/// sentinels): the page index table (`[walk, INT32_ELEMS_PER_STICK]`, request `r`'s page ids
+/// one block per trip from its own anchor), the mask stack (`[walk·w, page_slots]`, `w` the
+/// extent's per-request width — one request's rows, keyed by its own absolute positions), and
+/// the query row index (the consecutive window `r·w .. r·w+w`, [`QueryRowIndex::of_request`]).
+/// The KV write index is ONE table for the whole graph, head-major: row `r·w + j` (request
+/// `r`'s row `j`) names its OWN request's cache slot at its own position, a pad row clamped to
+/// its request's last real one — the KV writers run once per step over every row, they are not
+/// per-window.
+///
+/// ⭐ THE EMPTY-SLOT LAW — a launch seating fewer requests than the rung packs stages the
+/// windows past them as NO request's: page table rows name page 0 (the null page,
+/// [`page_of_block`]'s own reserve), the mask stack is fully [`MASKED`] (a finite all-masked
+/// tile whose weights vanish under the running maximum), and the KV write index lands on
+/// [`NULL_SLOT`] — the empty slot's forward runs, but nothing it writes reaches a request's
+/// cache and nothing it answers is read back. The requests are dense from slot 0; an empty or
+/// over-capacity launch does not exist to stage.
+///
+/// At one request nothing moves: window 0's tids ARE the step's own sentinels, `w` is the
+/// graph's rows, and every table is exactly the one-sequence law's bytes
+/// ([`request_sources`]'s spelling), byte for byte, at the tids they have always staged at.
 pub fn step_sources(
-    step: &PagedStep,
-    blocks: &[u32],
-    rows: &StepRows,
+    step: &SequenceStep,
+    reqs: &[RequestStep<'_>],
 ) -> Result<StepSources, PagedStepError> {
-    let words = |w: Vec<i32>| -> Vec<u8> { w.into_iter().flat_map(i32::to_le_bytes).collect() };
-    let (q, nkvh) = (step.rows as usize, step.nkvh as usize);
-    let mut int32 = vec![
-        (
-            step.page_table,
-            words(page_table(step, blocks, rows)?),
-            vec![step.walk as usize, INT32_ELEMS_PER_STICK],
-        ),
-        (
-            step.write_rows,
-            words(write_rows(step, blocks, rows)?),
-            vec![nkvh * q],
-        ),
-        (step.query_rows, words(query_rows(step)), vec![q]),
+    let (stacks, int32) = step_tables(step, reqs)?;
+    let shape = vec![
+        step.walk.get() as usize * step.extent.per_request().get() as usize,
+        step.page_slots as usize,
     ];
+    let masks = stacks
+        .into_iter()
+        .map(|(tid, stack)| (tid, stack.values(), shape.clone()))
+        .collect();
+    Ok(StepSources { masks, int32 })
+}
+
+/// The int32 tables a sequence step stages, a word table at its tid with its shape.
+type WordTables = Vec<(u32, Vec<u8>, Vec<usize>)>;
+
+/// [`step_sources`]'s tables with every window's mask stack as its LAW ([`CausalStack`]) — the
+/// one core the logical stager (which narrows the stacks to values) and the card stager (which
+/// hands the card the law, building no f32 stack) both read.
+fn step_tables(
+    step: &SequenceStep,
+    reqs: &[RequestStep<'_>],
+) -> Result<(Vec<(u32, CausalStack)>, WordTables), PagedStepError> {
+    let words = |w: Vec<i32>| -> Vec<u8> { w.into_iter().flat_map(i32::to_le_bytes).collect() };
+    let (w, cap) = (
+        step.extent.per_request().get() as usize,
+        step.extent.requests().get() as usize,
+    );
+    if reqs.is_empty() || reqs.len() > cap {
+        return Err(PagedStepError(format!(
+            "a step of {} live request(s) in a rung that packs {cap}",
+            reqs.len()
+        )));
+    }
+    for (r, req) in reqs.iter().enumerate() {
+        check(step, req.blocks, &req.rows)
+            .map_err(|e| PagedStepError(format!("request {r}: {}", e.0)))?;
+    }
+    let (walk, nkvh) = (step.walk.get() as usize, step.nkvh().get() as usize);
+    // ⭐ THE WINDOW FAMILY — one window per request the rung packs, window `r`'s three tables
+    // at its own tids, each exactly the one-request size.
+    let mut masks = Vec::with_capacity(cap);
+    let mut int32 = Vec::with_capacity(cap * 2 + 1);
+    for r in 0..cap {
+        let tid = |table: scratchy_triton_splice::WindowTable| {
+            scratchy_triton_splice::paged_window_of_class(step.class.index(), r as u32, table)
+        };
+        // THE PAGE INDEX TABLE — request `r`'s page ids one block per trip; an empty window's
+        // rows stay zero — page 0, the null page.
+        let table = match reqs.get(r) {
+            Some(req) => page_table(step, req.blocks, &req.rows)?,
+            None => vec![0i32; walk * INT32_ELEMS_PER_STICK],
+        };
+        // THE MASK STACK — request `r`'s stack over its own rows, or the fully-masked tile of
+        // an empty window.
+        let mask = CausalStack::of(step, w, reqs.get(r).map(|req| req.rows));
+        // THE QUERY ROW INDEX — window `r`'s consecutive rows, live or empty (the graph's rows
+        // are real however many requests ride the launch, and the seat clamps a pad row to its
+        // request's last real one).
+        let query = QueryRowIndex::of_request(step, r as u32).words();
+        use scratchy_triton_splice::WindowTable as W;
+        int32.push((
+            tid(W::PageTable),
+            words(table),
+            vec![walk, INT32_ELEMS_PER_STICK],
+        ));
+        int32.push((tid(W::QueryRows), words(query), vec![w]));
+        masks.push((tid(W::Mask), mask));
+    }
+    // ⭐ THE KV WRITE INDEX — packed over the graph's rows, head-major (see this fn's doc).
+    let mut write: Vec<i32> = Vec::with_capacity(nkvh * cap * w);
+    for h in 0..nkvh {
+        for r in 0..cap {
+            match reqs.get(r) {
+                Some(req) => {
+                    for j in 0..w {
+                        write.push(step.cache_row(req.blocks, req.rows.pos(j), h) as i32);
+                    }
+                }
+                None => write.extend(std::iter::repeat_n(step.null_cache_row(h) as i32, w)),
+            }
+        }
+    }
+    int32.push((step.write_rows(), words(write), vec![nkvh * cap * w]));
     if step.reads_kv_row_pool() {
         int32.push((
-            step.kv_row_pool,
+            step.kv_row_pool(),
             words(kv_row_pool(step)),
-            vec![step.pages as usize, nkvh],
+            vec![step.pages.get() as usize, nkvh],
         ));
         // The add identity the chained index's run copy reads on the card.
         let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
-        int32.push((step.int32_zero, words(vec![0; run]), vec![1, run]));
+        int32.push((step.int32_zero(), words(vec![0; run]), vec![1, run]));
     }
-    Ok(StepSources {
-        mask: (step.mask, mask_stack(step, rows), mask_shape(step)),
-        int32,
-    })
+    Ok((masks, int32))
 }
 
 /// One sequence of a decode batch: its KV blocks, and the position of the one token this step
 /// decodes (its context before the step).
 #[derive(Clone, Copy, Debug)]
 pub struct BatchSeq<'a> {
-    pub blocks: &'a [u32],
+    pub blocks: &'a [PoolPage],
     pub pos: usize,
 }
 
@@ -458,52 +644,66 @@ pub struct BatchSeq<'a> {
 ///   `x · P + a` — at `P = 1` theirs as they are; at `P = nkvh` (a chunk under Triton's gather
 ///   floor in pages) folded by kv head, the per-sequence decode kernel's `kv_row_pool` form, which
 ///   their batched builder never stages ([`BatchChunking`]);
-/// * the mask is 0 where a sequence's key is at or before its position and `finfo(f16).min` past
-///   it, `-inf` on the block slots past its blocks, and a padded sequence's block 0 `finfo.min` (so
-///   its softmax stays finite); one row per (block slot, sequence), which every kv head reads
-///   through the kernel's broadcast, as their builder's `expand` over the kv axis does.
+/// * the mask is 0 where a sequence's key is inside its one query's reach — at or before its
+///   position, at or after its window opens — and `finfo(f16).min` past it, on the block slots
+///   past its touched blocks, and a padded sequence's block 0 `finfo.min` (so its softmax stays
+///   finite); one row per (block slot, sequence), which every kv head reads through the kernel's
+///   broadcast, as their builder's `expand` over the kv axis does. A windowed sequence's chunk
+///   pages stage ITS OWN blocks from its own anchor, so a batch's sequences anchor independently.
 ///
 /// A padded row's KV write lands on [`NULL_SLOT`], as spyre-inference's padded tokens' do: its
 /// attention reads page 0 under the padded sequence's mask and answers nothing anyone reads, so what
 /// it writes must reach no request's page.
 pub fn batch_sources(
-    step: &PagedStep,
+    step: &BatchStep,
     seqs: &[BatchSeq<'_>],
 ) -> Result<StepSources, PagedStepError> {
-    let chunking = step.batch().ok_or_else(|| {
-        PagedStepError("batch_sources: this bundle's rows are one sequence's, not a batch".into())
-    })?;
+    let chunking = step.chunking();
     // ⛔ THE LIVE SEQUENCES ARE ROWS `0..n`, THE PADDING `n..b`. The kernel stores its output as the
     // first `b` rows of `out`, row `s` sequence `s`'s (`out[:num_seqs].copy_(attn)`), and the
     // worker reads sequence `s`'s token from launch slot `s`; this staging is what makes the two
     // the same rows — `rep` below names sequence `s` at row `s` and a pad row as row 0 (#1038).
-    let (b, n) = (step.rows as usize, seqs.len());
+    let (b, n) = (step.rows() as usize, seqs.len());
     if n == 0 || n > b {
         return Err(PagedStepError(format!(
             "a decode batch of {n} sequence(s) in a {b}-sequence bundle"
         )));
     }
-    let (slots, nkvh) = (step.page_slots as usize, step.nkvh as usize);
+    let (slots, nkvh) = (step.page_slots as usize, step.nkvh().get() as usize);
     let (j, c) = (
         chunking.blocks_per_chunk as usize,
         chunking.num_chunks as usize,
     );
     let padded = c * j;
-    for (s, q) in seqs.iter().enumerate() {
+    // ⭐ EACH SEQUENCE'S OWN SPAN, in blocks, stated ONCE — from [`anchor_of`] its one query to its
+    // position: every block it holds for a causal sequence, the window's sweep for a windowed one,
+    // whatever the position. The check below and the staging after it both read this list.
+    let spans: Vec<(usize, usize)> = seqs
+        .iter()
+        .map(|q| {
+            let anchor = anchor_of(step, q.pos);
+            (anchor, q.pos / slots - anchor + 1)
+        })
+        .collect();
+    for (s, (q, &(anchor, touched))) in seqs.iter().zip(&spans).enumerate() {
         let need = (q.pos + 1).div_ceil(slots);
-        if need > step.walk as usize || q.blocks.len() < need {
+        if touched > step.walk.get() as usize || q.blocks.len() < need {
             return Err(PagedStepError(format!(
-                "sequence {s} at position {} needs {need} block(s); it holds {} and the bundle \
-                 walks {}",
+                "sequence {s} at position {} touches {touched} block(s) from its anchor \
+                 {anchor}; it holds {} and the bundle walks {}",
                 q.pos,
                 q.blocks.len(),
-                step.walk
+                step.walk.get()
             )));
         }
-        if let Some(&p) = q.blocks[..need].iter().find(|&&p| p >= step.pages) {
+        if let Some(p) = q.blocks[..need]
+            .iter()
+            .map(|p| p.get())
+            .find(|&p| p >= step.pages.get())
+        {
             return Err(PagedStepError(format!(
                 "sequence {s}: block page {p} is past the pool's {} page(s)",
-                step.pages
+                step.pages.get()
             )));
         }
     }
@@ -521,21 +721,22 @@ pub fn batch_sources(
         .collect();
     // block_ids_padded `[C·J, B]`: row `i`, column `s` = sequence `s`'s block `i`.
     let mut pages = vec![0i32; padded * b];
-    // mask_bs_bb `[B, C·J, slots]`.
+    // mask_bs_bb `[B, C·J, slots]`, filled `-inf` as theirs is (`spyre_attn.py:1123`): a block slot
+    // past every touched one contributes zero; the touched tiles take [`mask_cell`]'s values.
     let mut mask_bs = vec![f32::NEG_INFINITY; b * padded * slots];
-    for (s, q) in seqs.iter().enumerate() {
-        let need = (q.pos + 1).div_ceil(slots);
-        for i in 0..need {
-            pages[i * b + s] = q.blocks[i] as i32;
+    for (s, (q, &(anchor, touched))) in seqs.iter().zip(&spans).enumerate() {
+        // The sequence's walk anchors at its own query's reach and stages the blocks it touches
+        // from there; the block slots past them stay the null page under fully-masked rows.
+        for i in 0..touched {
+            pages[i * b + s] = q.blocks[anchor + i].get() as i32;
             for col in 0..slots {
-                mask_bs[(s * padded + i) * slots + col] = if i * slots + col <= q.pos {
-                    0.0
-                } else {
-                    MASKED
-                };
+                mask_bs[(s * padded + i) * slots + col] =
+                    mask_cell(step, q.pos, (anchor + i) * slots + col);
             }
         }
     }
+    // A row past the batch is -inf in every block slot, so its softmax would be NaN: its block 0
+    // is [`MASKED`] (theirs, `mask_bs_bb[n:, 0] = finfo.min`, `spyre_attn.py:1138`).
     for s in n..b {
         for col in 0..slots {
             mask_bs[(s * padded) * slots + col] = MASKED;
@@ -555,24 +756,24 @@ pub fn batch_sources(
     let mut write = Vec::with_capacity(nkvh * b);
     for h in 0..nkvh {
         for r in 0..b {
-            let (page, slot) = match seqs.get(r) {
-                Some(q) => (q.blocks[q.pos / slots] as usize, q.pos % slots),
-                None => (NULL_SLOT / slots, NULL_SLOT % slots),
+            let row = match seqs.get(r) {
+                Some(q) => step.cache_row(q.blocks, q.pos, h),
+                None => step.null_cache_row(h),
             };
-            write.push(((page * nkvh + h) * slots + slot) as i32);
+            write.push(row as i32);
         }
     }
     let e = j * b;
     Ok(StepSources {
-        mask: (step.chunk_masks, chunk_masks, vec![c * e, slots]),
+        masks: vec![(step.chunk_masks(), chunk_masks, vec![c * e, slots])],
         int32: vec![
-            (step.rep_rows, words(fold(&rep)), vec![e * per as usize]),
+            (step.rep_rows(), words(fold(&rep)), vec![e * per as usize]),
             (
-                step.chunk_pages,
+                step.chunk_pages(),
                 words(fold(&pages)),
                 vec![c * e * per as usize],
             ),
-            (step.write_rows, words(write), vec![nkvh * b]),
+            (step.write_rows(), words(write), vec![nkvh * b]),
         ],
     })
 }
@@ -638,12 +839,6 @@ impl crate::forward_tape::CardTable for CardMask {
     }
 }
 
-/// The single-sequence mask stack's `[walk · rows, page_slots]` shape — the one statement the host
-/// stack ([`step_sources`]) and the card's ([`card_step_sources`]) are laid by.
-fn mask_shape(step: &PagedStep) -> Vec<usize> {
-    vec![(step.walk * step.rows) as usize, step.page_slots as usize]
-}
-
 pub struct CardSources {
     /// ⭐ EVERY MASK THE STEP STAGES, ONE PER TABLE — a packed prefill stages one mask stack per
     /// window at its own window tid; every other step stages exactly one. A single `(tid, values)`
@@ -685,124 +880,77 @@ fn le_words(w: Vec<i32>) -> Vec<u8> {
 /// an empty slot's writes reach no request's cache.
 #[derive(Clone, Copy, Debug)]
 pub struct RequestStep<'a> {
-    pub blocks: &'a [u32],
+    pub blocks: &'a [PoolPage],
     pub rows: StepRows,
 }
 
-/// [`step_sources`] on the card: the launch's requests' step, one window per request — window
-/// `r`'s three tables staged AT ITS OWN WINDOW TID
-/// ([`ktir_superdsc::reserved_tids::paged_window_tid`], window 0's being the step's own
-/// sentinels), each exactly the ONE-REQUEST laws' bytes.
-///
-/// ⭐ THE EMPTY-SLOT LAW — a launch with fewer live requests than the rung's capacity stages the
-/// windows past them as NO request's: page table rows name page 0 (the null page,
-/// [`page_of_block`]'s own reserve), the mask stack is fully [`MASKED`] (a finite all-masked tile
-/// whose weights vanish under the running maximum), and the KV write index lands on
-/// [`NULL_SLOT`] — the empty slot's forward runs, but nothing it writes reaches a request's cache
-/// and nothing it answers is read back. At one request nothing moves: the buffers are exactly
-/// one sequence's own ([`step_sources`]'s laws), byte for byte, at the tids they have always
-/// staged at.
+/// [`step_sources`] on the card: the logical tables' card transforms — every window's page
+/// index table PITCHED ONE WORD PER TRIP at the card's walk step (the bytes one trip moves the
+/// mask tile; the logical row's remaining zero words ride only the host view), every mask stack
+/// stick-major via [`card_mask`] and padded to the card window's elements, the word tables
+/// (the query rows, the write index) verbatim. The pool's STATICS — `kv_row_pool` and the
+/// int32 zero the logical stager binds where the decode kernel reads them — are DROPPED here:
+/// the card stages them once at load ([`card_statics`]), never per step.
 pub fn card_step_sources(
-    step: &PagedStep,
+    step: &SequenceStep,
     reqs: &[RequestStep<'_>],
 ) -> Result<CardSources, PagedStepError> {
-    if step.batch().is_some() {
-        return Err(PagedStepError(
-            "card_step_sources: this bundle's rows are a decode batch's — `card_batch_sources`"
-                .into(),
-        ));
-    }
-    let (w, cap) = (
-        step.extent.per_request().get() as usize,
+    let (stacks, logical_int32) = step_tables(step, reqs)?;
+    let (walk, cap) = (
+        step.walk.get() as usize,
         step.extent.requests().get() as usize,
     );
-    if reqs.is_empty() || reqs.len() > cap {
-        return Err(PagedStepError(format!(
-            "a step of {} live request(s) in a rung that packs {cap}",
-            reqs.len()
-        )));
-    }
-    for (r, req) in reqs.iter().enumerate() {
-        check(step, w, req.blocks, &req.rows)
-            .map_err(|e| PagedStepError(format!("request {r}: {}", e.0)))?;
-    }
-    let (walk, slots, nkvh) = (
-        step.walk as usize,
-        step.page_slots as usize,
-        step.nkvh as usize,
-    );
     let trip = step.card_walk_step() as usize;
-    // ⭐ THE WINDOW FAMILY — window `r`'s three tables at its own tids, each exactly the
-    // one-request size: the page index table (`[walk, INT32_ELEMS_PER_STICK]` rows, request `r`'s
-    // page ids one block per trip), the mask stack (`[walk·w, page_slots]`, stick-major via
-    // [`card_mask`]), and the query row index (the consecutive window `r·w .. r·w+w`). An empty
-    // window's page table rows stay zero — page 0, the null page — and its stack stays fully
-    // [`MASKED`]; its query rows are its window's own (the graph's rows are real however many
-    // requests ride the launch, and the seat clamps a pad row to its request's last real one).
-    let mut masks = Vec::with_capacity(cap);
-    let mut int32 = Vec::with_capacity(cap * 2 + 1);
-    for r in 0..cap {
-        let tid = |table: u32| ktir_superdsc::reserved_tids::paged_window_tid(r as u32, table);
-        // THE PAGE INDEX TABLE — request `r`'s page ids one block per trip; an empty window's
-        // rows stay zero.
-        let mut table = vec![0u8; walk * trip];
-        if let Some(req) = reqs.get(r) {
-            for (i, &page) in req.blocks.iter().take(walk).enumerate() {
-                let at = i * trip;
-                table[at..at + 4].copy_from_slice(&(page as i32).to_le_bytes());
+    // The window page-table tids — the one family the card pitches.
+    let page_tables: std::collections::HashSet<u32> = (0..cap as u32)
+        .map(|r| {
+            scratchy_triton_splice::paged_window_of_class(
+                step.class.index(),
+                r,
+                scratchy_triton_splice::WindowTable::PageTable,
+            )
+        })
+        .collect();
+    let int32 = logical_int32
+        .into_iter()
+        .filter(|(tid, ..)| *tid != step.kv_row_pool() && *tid != step.int32_zero())
+        .map(|(tid, bytes, _)| {
+            if !page_tables.contains(&tid) {
+                return (tid, bytes);
             }
-        }
-        // THE MASK STACK — request `r`'s stack, or the fully-masked tile of an empty window: its law,
-        // which each card writes in its own fp16 (`CardTable`).
-        let mask = CardMask::Causal(CausalStack::of(step, w, reqs.get(r).map(|req| req.rows)));
-        // THE QUERY ROW INDEX — window `r`'s consecutive rows, live or empty.
-        let query = QueryRowIndex::of_request(step, r as u32).words();
-        int32.push((tid(1), table));
-        int32.push((tid(0), le_words(query)));
-        masks.push((tid(2), mask));
-    }
-    // ⭐ THE KV WRITE INDEX — packed over the graph's rows, head-major: row `r·w + j` (request
-    // `r`'s row `j`) names its OWN request's cache slot at its own position, a pad row clamped to
-    // its request's last real one (the host law, an idempotent rewrite); an EMPTY slot's rows name
-    // [`NULL_SLOT`], the null page's own slot. One table for the whole graph: the KV writers run
-    // once per step over every row — they are not per-window.
-    let mut write: Vec<i32> = Vec::with_capacity(nkvh * cap * w);
-    for h in 0..nkvh {
-        for r in 0..cap {
-            match reqs.get(r) {
-                Some(req) => {
-                    for j in 0..w {
-                        let pos = req.rows.pos(j);
-                        let page = req.blocks[pos / slots] as usize;
-                        write.push(((page * nkvh + h) * slots + pos % slots) as i32);
-                    }
-                }
-                None => {
-                    let null = ((NULL_SLOT / slots) * nkvh + h) * slots + NULL_SLOT % slots;
-                    write.extend(std::iter::repeat_n(null as i32, w));
+            // ⭐ ONE WORD PER TRIP — the logical row's first word (its page id, little-endian)
+            // at trip `i`'s stride; the card holds the table one block per trip.
+            let mut card = vec![0u8; walk * trip];
+            for i in 0..walk {
+                let src = i * INT32_ELEMS_PER_STICK * 4;
+                if src + 4 <= bytes.len() {
+                    card[i * trip..i * trip + 4].copy_from_slice(&bytes[src..src + 4]);
                 }
             }
-        }
-    }
-    int32.push((step.write_rows, le_words(write)));
+            (tid, card)
+        })
+        .collect();
+    // THE MASK STACKS — each window's law, which each card writes in its own fp16 (`CardTable`):
+    // no f32 stack is built for the card.
+    let masks = stacks
+        .into_iter()
+        .map(|(tid, stack)| (tid, CardMask::Causal(stack)))
+        .collect();
     Ok(CardSources { masks, int32 })
 }
 
 /// [`batch_sources`] on the card: a decode batch's step, its chunk page ids one chunk per trip.
 pub fn card_batch_sources(
-    step: &PagedStep,
+    step: &BatchStep,
     seqs: &[BatchSeq<'_>],
 ) -> Result<CardSources, PagedStepError> {
     let logical = batch_sources(step, seqs)?;
-    let rows = step
-        .batch()
-        .ok_or_else(|| PagedStepError("card_batch_sources: not a decode batch".into()))?
-        .index_rows() as usize;
+    let rows = step.chunking().index_rows() as usize;
     let int32 = logical
         .int32
         .into_iter()
         .map(|(tid, bytes, _)| {
-            if tid == step.chunk_pages {
+            if tid == step.chunk_pages() {
                 (
                     tid,
                     pitched(&bytes, rows * 4, step.card_walk_step() as usize),
@@ -812,15 +960,18 @@ pub fn card_batch_sources(
             }
         })
         .collect();
-    let (mask_tid, values, shape) = logical.mask;
-    let (rows, cols) = match shape.split_last() {
-        Some((&w, lead)) => (lead.iter().product(), w),
-        None => (0, 0),
-    };
-    Ok(CardSources {
-        masks: vec![(mask_tid, CardMask::Values { rows, cols, values })],
-        int32,
-    })
+    let masks = logical
+        .masks
+        .into_iter()
+        .map(|(tid, values, shape)| {
+            let (rows, cols) = match shape.split_last() {
+                Some((&w, lead)) => (lead.iter().product(), w),
+                None => (0, 0),
+            };
+            (tid, CardMask::Values { rows, cols, values })
+        })
+        .collect();
+    Ok(CardSources { masks, int32 })
 }
 
 /// ⭐ ONE REQUEST'S STEP ON EITHER KIND OF BUNDLE — its prompt rows on a sequence bundle
@@ -830,19 +981,25 @@ pub fn card_batch_sources(
 /// one row of a request, its token at `rows.start`.
 pub fn request_sources(
     step: &PagedStep,
-    blocks: &[u32],
+    blocks: &[PoolPage],
     rows: &StepRows,
 ) -> Result<StepSources, PagedStepError> {
-    match step.paged_rows {
-        PagedRows::Sequence => step_sources(step, blocks, rows),
-        PagedRows::Batch if rows.real.get() == 1 => batch_sources(
-            step,
+    match step.kind() {
+        StepKind::Sequence(step) => step_sources(
+            &step,
+            &[RequestStep {
+                blocks,
+                rows: *rows,
+            }],
+        ),
+        StepKind::Batch(step) if rows.real.get() == 1 => batch_sources(
+            &step,
             &[BatchSeq {
                 blocks,
                 pos: rows.start,
             }],
         ),
-        PagedRows::Batch => Err(PagedStepError(format!(
+        StepKind::Batch(_) => Err(PagedStepError(format!(
             "a decode bundle runs one row of a request, and this step asks for {} rows from {}",
             rows.real, rows.start
         ))),
@@ -862,36 +1019,35 @@ pub fn card_statics(step: &PagedStep) -> Result<Vec<(u32, Vec<u8>)>, PagedStepEr
         return Ok(Vec::new());
     }
     let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
-    let nkvh = step.nkvh as usize;
+    let nkvh = step.nkvh().get() as usize;
     if nkvh > run {
         return Err(PagedStepError(format!(
             "a page's {nkvh} kv-head rows do not fit its {run}-word index run"
         )));
     }
-    let mut words = vec![0i32; step.pages as usize * run];
+    let mut words = vec![0i32; step.pages.get() as usize * run];
     for (p, page) in kv_row_pool(step).chunks(nkvh).enumerate() {
         words[p * run..p * run + nkvh].copy_from_slice(page);
     }
     Ok(vec![
-        (step.kv_row_pool, le_words(words)),
-        (step.int32_zero, vec![0u8; run * 4]),
+        (step.kv_row_pool(), le_words(words)),
+        (step.int32_zero(), vec![0u8; run * 4]),
     ])
 }
 
 /// A pool holding token-major cache rows: row `t` of `cache` (`[·, nkvh · hd]`) laid into its page —
-/// head `h` at pool row `(blocks[t / page_slots] · nkvh + h) · page_slots + t % page_slots` — for
-/// every `t < valid`; every other row zero. Returned as the pool's PREFIX through the last page a
+/// head `h` at pool row [`PagedStep::cache_row`] — for every `t < valid`; every other row zero. Returned as the pool's PREFIX through the last page a
 /// row lands on (empty when `valid` is 0): a pool is the model's whole context, and the rows past
 /// that page are the zeroed allocation the session already holds. The bake's numeric gate stages its
 /// reference's cached keys this way, so the paged walk reads the very rows the reference attends.
 pub fn pool_of_rows(
     step: &PagedStep,
     hd: usize,
-    blocks: &[u32],
+    blocks: &[PoolPage],
     cache: &[f32],
     valid: usize,
 ) -> Result<Vec<f32>, PagedStepError> {
-    let (slots, nkvh) = (step.page_slots as usize, step.nkvh as usize);
+    let (slots, nkvh) = (step.page_slots as usize, step.nkvh().get() as usize);
     let width = nkvh * hd;
     if cache.len() < valid * width {
         return Err(PagedStepError(format!(
@@ -908,22 +1064,25 @@ pub fn pool_of_rows(
             blocks.len()
         )));
     }
-    if let Some(&p) = blocks[..need].iter().find(|&&p| p >= step.pages) {
+    if let Some(p) = blocks[..need]
+        .iter()
+        .map(|p| p.get())
+        .find(|&p| p >= step.pages.get())
+    {
         return Err(PagedStepError(format!(
             "block page {p} is past the pool's {} page(s)",
-            step.pages
+            step.pages.get()
         )));
     }
     let pages = blocks[..need]
         .iter()
-        .map(|&p| p as usize + 1)
+        .map(|p| p.get() as usize + 1)
         .max()
         .unwrap_or(0);
     let mut pool = vec![0f32; pages * slots * width];
     for t in 0..valid {
-        let page = blocks[t / slots] as usize;
         for h in 0..nkvh {
-            let dst = ((page * nkvh + h) * slots + t % slots) * hd;
+            let dst = step.cache_row(blocks, t, h) * hd;
             let src = t * width + h * hd;
             pool[dst..dst + hd].copy_from_slice(&cache[src..src + hd]);
         }
@@ -935,9 +1094,53 @@ pub fn pool_of_rows(
 mod tests {
     use super::*;
     use crate::forward_tape::CardTable;
+    use scratchy_triton_splice::WindowTable as W;
 
-    fn nz(n: usize) -> std::num::NonZeroUsize {
-        std::num::NonZeroUsize::new(n).unwrap()
+    /// A fixture's walk of `n` blocks.
+    fn wb(n: u32) -> WalkBlocks {
+        WalkBlocks::new(nz32(n))
+    }
+
+    /// A fixture's pool of `n` pages.
+    fn pool(n: u32) -> crate::pool_pages::PoolPages {
+        crate::pool_pages::PoolPages::of_nonzero(nz32(n))
+    }
+
+    /// A sequence fixture's step, through the one mint ([`PagedStep::kind`]).
+    fn seq(s: PagedStep) -> SequenceStep {
+        match s.kind() {
+            StepKind::Sequence(q) => q,
+            StepKind::Batch(_) => panic!("the fixture is a sequence's step"),
+        }
+    }
+
+    /// A decode-batch fixture's step, through the one mint ([`PagedStep::kind`]).
+    fn bat(s: PagedStep) -> BatchStep {
+        match s.kind() {
+            StepKind::Batch(b) => b,
+            StepKind::Sequence(_) => panic!("the fixture is a decode batch's step"),
+        }
+    }
+
+    /// A fixture's pool pages, by page number — each minted through the type's own constructors:
+    /// page 0 is [`PoolPage::NULL`], page `p` is the page of scheduler block `p − 1`.
+    fn pages(numbers: &[u32]) -> Vec<PoolPage> {
+        numbers
+            .iter()
+            .map(|&p| match p.checked_sub(1) {
+                Some(b) => PoolPage::of_block(b),
+                None => PoolPage::NULL,
+            })
+            .collect()
+    }
+
+    fn nz32(n: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(n).unwrap()
+    }
+
+    /// One request of a fixture's launch — `blocks` shared, `rows` its own.
+    fn req(blocks: &[PoolPage], rows: StepRows) -> RequestStep<'_> {
+        RequestStep { blocks, rows }
     }
 
     /// The extent pair a fixture's rows state — the mint's own spelling, `fn` so `expect` reads.
@@ -954,31 +1157,29 @@ mod tests {
     }
 
     fn step() -> PagedStep {
-        // The reserved sentinels, as every real wiring's step carries them (`PagedStepTids::RESERVED`
-        // through `paged_step_of_ir`) — window 0's tids in the card stagers and the placements ARE
-        // these, which is what keeps a packed rung byte-identical at one request.
-        let tids = scratchy_triton_splice::PagedStepTids::RESERVED;
+        // Class 0, so the reserved sentinels (`PagedStep::tids`, `PagedStepTids::RESERVED`) — window
+        // 0's tids in the card stagers and the placements ARE these, which is what keeps a packed
+        // rung byte-identical at one request.
         PagedStep {
-            mask: tids.mask,
-            page_table: tids.page_table,
-            write_rows: tids.write_rows,
-            query_rows: tids.query_rows,
-            kv_row_pool: tids.kv_row_pool,
-            rep_rows: tids.rep_rows,
-            chunk_pages: tids.chunk_pages,
-            chunk_masks: tids.chunk_masks,
-            int32_zero: tids.int32_zero,
-            pages: 4,
+            view: crate::wiring::ContextPages::new(nz32(4)),
+            pages: pool(4),
             page_slots: 4,
-            rows: 3,
-            nkvh: 2,
             // Two kv heads of one query head each, one stick a head: the fold's own floor law
             // (`BatchChunking::of`) leaves these fixtures at their kv-head cut.
-            q_width: 128,
-            head_size: 64,
-            walk: 4,
+            heads: crate::wiring::HeadGeometry::new(
+                crate::wiring::QueryHeads::new(2),
+                crate::wiring::KvHeads::new(2),
+                crate::wiring::HeadDim::new(64),
+                crate::wiring::RotDim::new(64),
+                crate::wiring::BlockSize::new(16),
+            ),
+            walk: wb(4),
             paged_rows: PagedRows::Sequence,
             extent: pair(3, 1),
+            // The fixture's op is causal — its mask states no window — and it is the tape's
+            // only class, so its tids are the sentinels.
+            window: None,
+            class: crate::wiring::AttnClass::FIRST,
         }
     }
 
@@ -986,119 +1187,28 @@ mod tests {
     /// sequences (positions 5 and 2) and two padded rows, at the chunking `of(4, 2)` = J 2, C 1.
     fn batch() -> PagedStep {
         PagedStep {
-            pages: 16,
-            rows: 4,
-            walk: 2,
+            view: crate::wiring::ContextPages::new(nz32(16)),
+            pages: pool(16),
+            walk: wb(2),
             paged_rows: PagedRows::Batch,
             extent: pair(1, 4),
             ..step()
         }
     }
 
-    /// A ladder proves its walks: one rung (a prompt chunk's own pages) and several (a decode body's
-    /// walk buckets) stage a walk at every position they admit; a sweep that is no whole number of
-    /// pages, or reaches past the pool, does not.
+    /// ⭐ A RUNG'S SWEEP STAGES A WALK ONLY IN WHOLE PAGES OF THE VIEW — the law the bake mints
+    /// every rung's per-class walk by (`PagedStep::staged_walk`): one page, several, the whole view,
+    /// and each sweep's walk the pages it reaches; half a page, a zero sweep, or a sweep past the
+    /// view is no walk, and no rung carries one.
     #[test]
-    fn every_position_a_ladder_admits_stages_a_walk() {
-        use crate::bundle_code::{LadderRung, RerollMeta, SiblingFp, SweptCols};
-        use std::borrow::Cow;
-        let meta = |caps: &[u32]| RerollMeta {
-            prefix: SiblingFp::none(),
-            suffix: SiblingFp::none(),
-            bodies: Cow::Owned(vec![SiblingFp::none()]),
-            bodies_fused: Cow::Owned(vec![SiblingFp::none()]),
-            rungs: Cow::Owned(
-                caps.iter()
-                    .map(|&c| LadderRung {
-                        active_cap: SweptCols::new(c),
-                        bodies: Cow::Owned(vec![SiblingFp::none()]),
-                        bodies_fused: Cow::Owned(vec![SiblingFp::none()]),
-                    })
-                    .collect(),
-            ),
-            fallback_rung: caps.len().saturating_sub(1) as u32,
-            launches: Cow::Owned(Vec::new()),
-            prefix_weight_bank: 0,
-            suffix_weight_bank: 0,
-        };
-        // `step()`: a 4-page pool of 4-slot pages.
-        assert_eq!(prove_ladder_walks(&meta(&[8]), step()), Ok(()));
-        assert_eq!(prove_ladder_walks(&meta(&[4, 8, 16]), step()), Ok(()));
-        assert!(
-            prove_ladder_walks(&meta(&[6]), step()).is_err(),
-            "half a page"
-        );
-        assert!(
-            prove_ladder_walks(&meta(&[4, 32]), step()).is_err(),
-            "past the pool"
-        );
-        assert!(prove_ladder_walks(&meta(&[]), step()).is_err(), "no rung");
-    }
-
-    /// ⭐ THE INTERVAL PROOF IS THE EVERY-POSITION PROOF. `prove_ladder_walks` checks one position per
-    /// interval of constant rung selection; this checks it against walking every position, over
-    /// ladders that pass and ladders that fail each way, in any rung order.
-    #[test]
-    fn the_interval_proof_agrees_with_every_position() {
-        use crate::bundle_code::{LadderRung, RerollMeta, SiblingFp, SweptCols};
-        use std::borrow::Cow;
-        let meta = |caps: &[u32]| RerollMeta {
-            prefix: SiblingFp::none(),
-            suffix: SiblingFp::none(),
-            bodies: Cow::Owned(vec![SiblingFp::none()]),
-            bodies_fused: Cow::Owned(vec![SiblingFp::none()]),
-            rungs: Cow::Owned(
-                caps.iter()
-                    .map(|&c| LadderRung {
-                        active_cap: SweptCols::new(c),
-                        bodies: Cow::Owned(vec![SiblingFp::none()]),
-                        bodies_fused: Cow::Owned(vec![SiblingFp::none()]),
-                    })
-                    .collect(),
-            ),
-            fallback_rung: caps.len().saturating_sub(1) as u32,
-            launches: Cow::Owned(Vec::new()),
-            prefix_weight_bank: 0,
-            suffix_weight_bank: 0,
-        };
-        let every = |m: &RerollMeta<'_>, s: PagedStep| -> Result<(), String> {
-            let ladder = m.ladder()?;
-            let top = ladder
-                .rungs()
-                .iter()
-                .map(|r| r.active_cap.get())
-                .max()
-                .unwrap_or(0);
-            for p in 1..=u64::from(top) {
-                let (_, rung) = ladder.rung_for(p);
-                if !rung.active_cap.covers(p)
-                    || s.on_body(s.rows, s.paged_rows, rung.active_cap.get())
-                        .is_none()
-                {
-                    return Err(format!("{p}"));
-                }
-            }
-            Ok(())
-        };
-        // `step()`: a 4-page pool of 4-slot pages.
-        for caps in [
-            &[8][..],
-            &[4, 8, 16],
-            &[16, 4, 8],
-            &[6],
-            &[4, 6, 16],
-            &[4, 32],
-            &[16, 12],
-            &[1],
-            &[4, 4, 8],
-            &[],
-        ] {
-            let m = meta(caps);
-            assert_eq!(
-                prove_ladder_walks(&m, step()).is_ok(),
-                every(&m, step()).is_ok(),
-                "ladder {caps:?}"
-            );
+    fn a_rung_sweep_stages_a_walk_in_whole_pages_of_the_view() {
+        // `step()`: a 4-page view of 4-slot pages.
+        let s = step();
+        for (swept, walk) in [(4, 1), (8, 2), (12, 3), (16, 4)] {
+            assert_eq!(s.staged_walk(swept), Some(wb(walk)), "sweep {swept}");
+        }
+        for swept in [0, 1, 6, 20, 32] {
+            assert_eq!(s.staged_walk(swept), None, "sweep {swept}");
         }
     }
 
@@ -1117,9 +1227,9 @@ mod tests {
                 rows_per_page: 1
             })
         );
-        let (a, b) = ([7u32, 3], [9u32]);
+        let (a, b) = (pages(&[7, 3]), pages(&[9]));
         let src = batch_sources(
-            &s,
+            &bat(s),
             &[
                 BatchSeq { blocks: &a, pos: 5 },
                 BatchSeq { blocks: &b, pos: 2 },
@@ -1138,17 +1248,17 @@ mod tests {
                 .map(|x| i32::from_le_bytes(*x))
                 .collect()
         };
-        assert_eq!(words(s.rep_rows), vec![0, 1, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(words(s.rep_rows()), vec![0, 1, 0, 0, 0, 1, 0, 0]);
         // `[C·J, B]`: slot 0 = (7, 9, 0, 0), slot 1 = (3, 0, 0, 0).
-        assert_eq!(words(s.chunk_pages), vec![7, 9, 0, 0, 3, 0, 0, 0]);
+        assert_eq!(words(s.chunk_pages()), vec![7, 9, 0, 0, 3, 0, 0, 0]);
         // Row r's token, head h at ((page · 2 + h) · 4 + slot); the two padded rows at the null
         // slot, page 0.
-        let w = words(s.write_rows);
+        let w = words(s.write_rows());
         assert_eq!(&w[..4], &[3 * 8 + 1, 9 * 8 + 2, 0, 0]);
         assert_eq!(&w[4..], &[3 * 8 + 4 + 1, 9 * 8 + 4 + 2, 4, 4]);
-        let (tid, m, shape) = &src.mask;
+        let (tid, m, shape) = &src.masks[0];
         // One row per (slot, sequence): every kv head reads it through the kernel's broadcast.
-        assert_eq!((*tid, shape.clone()), (s.chunk_masks, vec![2 * 4, 4]));
+        assert_eq!((*tid, shape.clone()), (s.chunk_masks(), vec![2 * 4, 4]));
         // Element (slot i, sequence q, column c) at (i · 4 + q) · 4 + c.
         let at = |i: usize, q: usize| &m[(i * 4 + q) * 4..][..4];
         assert_eq!(at(0, 0), &[0.0; 4]);
@@ -1168,8 +1278,7 @@ mod tests {
     #[test]
     fn a_chunk_under_the_gather_floor_stages_its_tables_by_kv_head() {
         let s = PagedStep {
-            rows: 2,
-            walk: 1,
+            walk: wb(1),
             extent: pair(1, 2),
             ..batch()
         };
@@ -1178,12 +1287,12 @@ mod tests {
             (c.blocks_per_chunk, c.num_chunks, c.rows_per_page),
             (2, 1, 2)
         );
-        let (a, b) = ([5u32], [11u32]);
+        let (a, b) = (pages(&[5]), pages(&[11]));
         let seqs = [
             BatchSeq { blocks: &a, pos: 2 },
             BatchSeq { blocks: &b, pos: 0 },
         ];
-        let src = batch_sources(&s, &seqs).expect("stages");
+        let src = batch_sources(&bat(s), &seqs).expect("stages");
         let words = |t: u32| -> Vec<i32> {
             ints(
                 &src.int32
@@ -1194,18 +1303,18 @@ mod tests {
             )
         };
         // Entries (slot 0: rows 0, 1; slot 1: rows 0, 1), each at `row · 2 + a`.
-        assert_eq!(words(s.rep_rows), vec![0, 1, 2, 3, 0, 1, 2, 3]);
+        assert_eq!(words(s.rep_rows()), vec![0, 1, 2, 3, 0, 1, 2, 3]);
         // Slot 0 pages (5, 11), slot 1 the padding's page 0, each at `page · 2 + a`.
-        assert_eq!(words(s.chunk_pages), vec![10, 11, 22, 23, 0, 1, 0, 1]);
-        let card = card_batch_sources(&s, &seqs).unwrap();
-        let got = ints(card.words(s.chunk_pages).unwrap());
+        assert_eq!(words(s.chunk_pages()), vec![10, 11, 22, 23, 0, 1, 0, 1]);
+        let card = card_batch_sources(&bat(s), &seqs).unwrap();
+        let got = ints(card.words(s.chunk_pages()).unwrap());
         assert_eq!(got.len(), s.card_walk_step() as usize / 4);
         assert_eq!(&got[..8], &[10, 11, 22, 23, 0, 1, 0, 1]);
         assert!(got[8..].iter().all(|&v| v == 0));
         assert_eq!(
             s.card_placements()
                 .iter()
-                .find(|(t, ..)| *t == s.rep_rows)
+                .find(|(t, ..)| *t == s.rep_rows())
                 .map(|&(.., bytes)| bytes),
             Some(u64::from(scratchy_triton_splice::INT32_STICK) * 4),
             "the folded query rows fit their one stick"
@@ -1219,23 +1328,14 @@ mod tests {
     #[test]
     fn one_requests_decode_is_a_decode_batch_of_one() {
         let decode = PagedStep {
-            rows: 1,
             paged_rows: PagedRows::Batch,
             extent: pair(1, 1),
             ..step()
         };
-        let blocks = [2u32, 3];
-        let got = request_sources(
-            &decode,
-            &blocks,
-            &StepRows {
-                start: 5,
-                real: nz(1),
-            },
-        )
-        .unwrap();
+        let blocks = pages(&[2, 3]);
+        let got = request_sources(&decode, &blocks, &StepRows::new(1, 5, 1).unwrap()).unwrap();
         let want = batch_sources(
-            &decode,
+            &bat(decode),
             &[BatchSeq {
                 blocks: &blocks,
                 pos: 5,
@@ -1243,18 +1343,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(got.int32, want.int32);
-        assert_eq!(got.mask, want.mask);
+        assert_eq!(got.masks, want.masks);
         let tids: Vec<u32> = got.int32.iter().map(|(t, ..)| *t).collect();
-        assert!(tids.contains(&decode.rep_rows) && tids.contains(&decode.chunk_pages));
-        assert!(!tids.contains(&decode.page_table) && !tids.contains(&decode.kv_row_pool));
+        assert!(tids.contains(&decode.rep_rows()) && tids.contains(&decode.chunk_pages()));
+        assert!(!tids.contains(&decode.page_table()) && !tids.contains(&decode.kv_row_pool()));
         let prompt = step();
-        let rows = StepRows {
-            start: 5,
-            real: nz(2),
-        };
+        let rows = StepRows::new(3, 5, 2).unwrap();
         assert_eq!(
             request_sources(&prompt, &blocks, &rows).unwrap().int32,
-            step_sources(&prompt, &blocks, &rows).unwrap().int32
+            step_sources(
+                &seq(prompt),
+                &[RequestStep {
+                    blocks: &blocks,
+                    rows
+                }]
+            )
+            .unwrap()
+            .int32
         );
         assert!(request_sources(&decode, &blocks, &rows).is_err());
     }
@@ -1263,19 +1368,16 @@ mod tests {
     #[test]
     fn a_batch_sequence_past_the_walk_is_refused() {
         let s = batch();
-        let a = [1u32, 2, 3];
-        assert!(batch_sources(&s, &[BatchSeq { blocks: &a, pos: 8 }]).is_err());
+        let a = pages(&[1, 2, 3]);
+        assert!(batch_sources(&bat(s), &[BatchSeq { blocks: &a, pos: 8 }]).is_err());
     }
 
     /// A 3-row chunk at positions 5, 6 and a pad row repeating 6, over blocks `[2, 0]`.
     #[test]
     fn the_tables_follow_spyre_inference_s_laws() {
         let s = step();
-        let rows = StepRows {
-            start: 5,
-            real: nz(2),
-        };
-        let blocks = [2u32, 0];
+        let rows = StepRows::new(3, 5, 2).unwrap();
+        let blocks = pages(&[2, 0]);
         let pt = page_table(&s, &blocks, &rows).unwrap();
         assert_eq!(
             pt.len(),
@@ -1313,13 +1415,379 @@ mod tests {
         assert_eq!(kv_row_pool(&s), (0..8).collect::<Vec<i32>>());
     }
 
+    /// ⭐ A WINDOWED STEP STAGES THE REFERENCE'S ACTIVE WINDOW — the walk anchors at the block
+    /// the earliest query's reach opens at (the reference's `first_active`), the page table names
+    /// the anchored blocks, and the mask stack cuts every row at its own `pos − window + 1` —
+    /// `_build_single_tile`'s per-query `window_start` over `_build_active_tiles_with_skip`'s
+    /// active blocks. Here: W 6 over 4-slot pages, 3 rows at positions 9, 10, 11, so the earliest
+    /// query (position 9) reaches from 4 — block 1 — and every trip's tile is keyed by the
+    /// ABSOLUTE positions of the blocks the anchored table names.
+    #[test]
+    fn a_windowed_step_stages_the_reference_s_active_window() {
+        let s = PagedStep {
+            window: Some(nz32(6)),
+            ..step()
+        };
+        let rows = StepRows::new(3, 9, 3).unwrap();
+        let blocks = pages(&[0, 1, 2, 3]);
+        assert_eq!(
+            first_active(&s, &rows),
+            1,
+            "the earliest query reaches from 4"
+        );
+        assert_eq!(s.span(&rows), 8, "end 12 less the anchor's 4 positions");
+        // The table names the walk's own blocks — 1, 2, 3 — then the block table's zero past
+        // the request's four.
+        let pt = page_table(&s, &blocks, &rows).unwrap();
+        let col0: Vec<i32> = pt.iter().step_by(INT32_ELEMS_PER_STICK).copied().collect();
+        assert_eq!(col0, vec![1, 2, 3, 0]);
+        // The stack: trip i covers the absolute positions (1 + i)·4 + c. Row 0 (position 9)
+        // attends [4, 9], row 1 (position 10) [5, 10], row 2 (position 11) [6, 11].
+        let m = mask_stack(&s, &rows);
+        assert_eq!(&m[0..4], &[0.0; 4], "trip 0 row 0: positions 4..=7");
+        assert_eq!(&m[4..8], &[MASKED, 0.0, 0.0, 0.0], "trip 0 row 1: from 5");
+        assert_eq!(
+            &m[8..12],
+            &[MASKED, MASKED, 0.0, 0.0],
+            "trip 0 row 2: from 6"
+        );
+        assert_eq!(
+            &m[12..16],
+            &[0.0, 0.0, MASKED, MASKED],
+            "trip 1 row 0: to 9"
+        );
+        assert_eq!(&m[16..20], &[0.0, 0.0, 0.0, MASKED], "trip 1 row 1: to 10");
+        assert_eq!(&m[20..24], &[0.0; 4], "trip 1 row 2: to 11");
+        assert!(
+            m[24..].iter().all(|&v| v == MASKED),
+            "trips past the window are fully masked"
+        );
+    }
+
+    /// A WINDOW THAT COVERS THE SEQUENCE IS CAUSAL — the earliest query's reach opens at or
+    /// before position 0, so the anchor is block 0 and every row's reach is the whole sequence:
+    /// the anchored table and the windowed stack are the causal ones, byte for byte.
+    #[test]
+    fn a_window_past_the_sequence_s_start_is_the_causal_stack() {
+        let rows = StepRows::new(3, 3, 2).unwrap();
+        let blocks = pages(&[2, 0]);
+        let w = PagedStep {
+            window: Some(nz32(10)),
+            ..step()
+        };
+        assert_eq!(first_active(&w, &rows), 0);
+        assert_eq!(w.span(&rows), rows.end());
+        assert_eq!(
+            page_table(&w, &blocks, &rows).unwrap(),
+            page_table(&step(), &blocks, &rows).unwrap()
+        );
+        assert_eq!(mask_stack(&w, &rows), mask_stack(&step(), &rows));
+    }
+
+    /// ⭐ A PACKED RUNG STAGES ONE WINDOW PER REQUEST — window `r`'s page table, query rows
+    /// and mask stack at ITS OWN tids ([`scratchy_triton_splice::paged_window_of_class`]),
+    /// each request's own bytes (its blocks, its rows); the write index is packed head-major
+    /// over the graph's rows — row `r·w + j` at request `r`'s cache row — so request `r`'s
+    /// answer comes back from its own window's rows. Window 0's tids are the step's
+    /// sentinels, and its tables are the SOLO rung's own bytes, which is what keeps a packed
+    /// rung byte-identical at one request.
+    #[test]
+    fn a_packed_rung_stages_one_window_per_request() {
+        let s = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            extent: pair(3, 2),
+            ..step()
+        };
+        let (a, b) = (pages(&[2, 3]), pages(&[5, 6]));
+        let (ra, rb) = (
+            StepRows::new(3, 5, 2).unwrap(),
+            StepRows::new(3, 4, 3).unwrap(),
+        );
+        let src = step_sources(&seq(s), &[req(&a, ra), req(&b, rb)]).expect("stages");
+        let wt = |r: u32, table: W| {
+            scratchy_triton_splice::paged_window_of_class(
+                crate::wiring::AttnClass::FIRST.index(),
+                r,
+                table,
+            )
+        };
+        let tbl = |src: &StepSources, tid: u32| -> Vec<i32> {
+            ints(
+                &src.int32
+                    .iter()
+                    .find(|(t, ..)| *t == tid)
+                    .expect("staged")
+                    .1,
+            )
+        };
+        fn mask_at(src: &StepSources, tid: u32) -> (&[f32], &[usize]) {
+            let (.., m, shape) = src.masks.iter().find(|(t, ..)| *t == tid).expect("staged");
+            (m, shape)
+        }
+        // Each request's window stages ITS OWN page table, query rows and mask stack, at its
+        // own tids — request 1's query rows are its window's rows `3..6` of the graph.
+        assert_eq!(
+            tbl(&src, wt(0, W::PageTable)),
+            page_table(&s, &a, &ra).unwrap()
+        );
+        assert_eq!(
+            tbl(&src, wt(1, W::PageTable)),
+            page_table(&s, &b, &rb).unwrap()
+        );
+        assert_eq!(tbl(&src, wt(0, W::QueryRows)), (0..3).collect::<Vec<i32>>());
+        assert_eq!(tbl(&src, wt(1, W::QueryRows)), (3..6).collect::<Vec<i32>>());
+        let (ma, sa) = mask_at(&src, wt(0, W::Mask));
+        assert_eq!(sa, &[4 * 3, 4], "one window's rows, the walk's trips");
+        assert_eq!(ma, mask_stack_of(&s, 3, &ra).as_slice());
+        assert_eq!(
+            mask_at(&src, wt(1, W::Mask)).0,
+            mask_stack_of(&s, 3, &rb).as_slice()
+        );
+        // Window 0's three tables are the SOLO rung's own bytes — the identity at one
+        // request, on the same request's launch.
+        let alone = step_sources(&seq(step()), &[req(&a, ra)]).expect("stages");
+        assert_eq!(
+            tbl(&src, wt(0, W::PageTable)),
+            tbl(&alone, wt(0, W::PageTable))
+        );
+        assert_eq!(
+            tbl(&src, wt(0, W::QueryRows)),
+            tbl(&alone, wt(0, W::QueryRows))
+        );
+        assert_eq!(
+            mask_at(&src, wt(0, W::Mask)).0,
+            mask_at(&alone, wt(0, W::Mask)).0
+        );
+        // The write index: head-major, each head's rows the requests' in order —
+        // `nkvh · requests · width` entries, row `r·w + j` at request `r`'s cache row.
+        let w = tbl(&src, s.write_rows());
+        assert_eq!(w.len(), 2 * 2 * 3, "nkvh · requests · width");
+        let mut want: Vec<i32> = Vec::with_capacity(w.len());
+        for h in 0..2 {
+            for j in 0..3 {
+                want.push(s.cache_row(&a, ra.pos(j), h) as i32);
+            }
+            for j in 0..3 {
+                want.push(s.cache_row(&b, rb.pos(j), h) as i32);
+            }
+        }
+        assert_eq!(w, want);
+    }
+
+    /// ⭐ AN EMPTY SLOT STAGES THE EMPTY-WINDOW LAWS — window `r` past the live requests
+    /// stages a zero page table (page 0, the null page), a fully-[`MASKED`] stack and its
+    /// window's own query rows (the graph's rows are real however many requests ride the
+    /// launch), and the write index sends its rows to the null slot, so an empty window's
+    /// writes reach no request's cache. A launch of no requests, or more than the rung
+    /// packs, is refused by name.
+    #[test]
+    fn an_empty_slot_stages_the_empty_window_laws() {
+        let s = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            extent: pair(3, 2),
+            ..step()
+        };
+        let a = pages(&[2, 3]);
+        let ra = StepRows::new(3, 5, 2).unwrap();
+        let src = step_sources(&seq(s), &[req(&a, ra)]).expect("stages");
+        let wt = |r: u32, table: W| {
+            scratchy_triton_splice::paged_window_of_class(
+                crate::wiring::AttnClass::FIRST.index(),
+                r,
+                table,
+            )
+        };
+        let tbl = |tid: u32| -> Vec<i32> {
+            ints(
+                &src.int32
+                    .iter()
+                    .find(|(t, ..)| *t == tid)
+                    .expect("staged")
+                    .1,
+            )
+        };
+        assert_eq!(tbl(wt(1, W::PageTable)), vec![0; 4 * INT32_ELEMS_PER_STICK]);
+        assert_eq!(tbl(wt(1, W::QueryRows)), (3..6).collect::<Vec<i32>>());
+        let (.., m, shape) = src
+            .masks
+            .iter()
+            .find(|(t, ..)| *t == wt(1, W::Mask))
+            .expect("staged");
+        assert_eq!(shape, &[4 * 3, 4]);
+        assert!(
+            m.iter().all(|&v| v == MASKED),
+            "the empty window is fully masked"
+        );
+        // The write index: the live request's rows at its cache rows, the empty slot's at
+        // the null slot's own.
+        let w = tbl(s.write_rows());
+        for h in 0..2 {
+            for j in 0..3 {
+                assert_eq!(w[h * 6 + j], s.cache_row(&a, ra.pos(j), h) as i32);
+                assert_eq!(w[h * 6 + 3 + j], s.null_cache_row(h) as i32);
+            }
+        }
+        // A launch the rung cannot pack is refused by name.
+        assert!(step_sources(&seq(s), &[]).is_err());
+        let (b, c, d) = (pages(&[1]), pages(&[2]), pages(&[3]));
+        let rb = StepRows::new(3, 0, 1).unwrap();
+        assert!(
+            step_sources(
+                &seq(s),
+                &[req(&a, ra), req(&b, rb), req(&c, rb), req(&d, rb)]
+            )
+            .is_err()
+        );
+    }
+
+    /// ⭐ A WINDOWED STEP'S ADMISSION IS ITS SPAN, NOT ITS END — a step whose end is far past a
+    /// causal bundle's reach runs on it when its window's span fits, because the walk anchors at
+    /// the earliest query's reach however long the context is. The causal refusal (`end` past the
+    /// reach) is the same law at `window: None`.
+    #[test]
+    fn a_windowed_step_runs_on_a_rung_by_its_span_not_its_end() {
+        // An 8-page pool of 4-slot pages, a 4-block walk (16 positions of reach).
+        let base = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            window: Some(nz32(6)),
+            ..step()
+        };
+        let blocks = pages(&[1, 2, 3, 4, 5]);
+        // End 17 (3 rows from 14): the causal step is past the reach and refuses; the W-6 step's
+        // span is 17 − 8 = 9 and runs.
+        let rows = StepRows::new(3, 14, 3).unwrap();
+        let causal = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            ..step()
+        };
+        assert!(step_sources(&seq(causal), &[req(&blocks, rows)]).is_err());
+        assert!(step_sources(&seq(base), &[req(&blocks, rows)]).is_ok());
+        // The same windowed step on a 2-block walk (8 positions) refuses: its span does not fit.
+        let narrow = PagedStep {
+            walk: wb(2),
+            ..base
+        };
+        assert!(step_sources(&seq(narrow), &[req(&blocks, rows)]).is_err());
+    }
+
+    /// ⭐ A WINDOWED BODY WALKS ITS OWN BOUND, NOT THE RUNG'S SWEEP — `staged_walk` names the same walk
+    /// its body baked, however wide the ladder swept to reach the context: the whole pool's sweep
+    /// caps at the window's bound, a rung narrower than the bound keeps its own sweep, and a
+    /// causal body walks everything it sweeps. The bound reads the launch's own per-request
+    /// width — one row for a decode or batch launch, the chunk's width packed — and the step's
+    /// OWN page size, the units its walk is counted in.
+    #[test]
+    fn a_windowed_body_walks_its_bound_not_the_rung_s_sweep() {
+        // An 8-page pool of 4-slot pages, W 6: the bound is ceil(6/4) + 1 = 3 blocks at one
+        // query row, the same 3 at a batch (one row per request), and ceil((6 + 3 - 1)/4) + 1 = 3
+        // at a 3-row packed chunk.
+        let windowed = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            window: Some(nz32(6)),
+            ..step()
+        };
+        let causal = PagedStep {
+            view: crate::wiring::ContextPages::new(nz32(8)),
+            pages: pool(8),
+            ..step()
+        };
+        // One row of one request — the step at the pair a one-row launch is.
+        let one_row = |s: PagedStep| PagedStep {
+            extent: pair(1, 1),
+            ..s
+        };
+        // The whole pool swept (32 slots): the causal body walks all 8 blocks, the windowed
+        // body its 3.
+        assert_eq!(one_row(causal).staged_walk(32), Some(wb(8)));
+        assert_eq!(one_row(windowed).staged_walk(32), Some(wb(3)));
+        // A batch: one row per request, so the bound is the same 3 blocks.
+        let batch = PagedStep {
+            extent: pair(1, 4),
+            paged_rows: PagedRows::Batch,
+            ..windowed
+        };
+        assert_eq!(batch.staged_walk(32), Some(wb(3)));
+        // A rung narrower than the bound keeps its own sweep: one block swept, one walked.
+        assert_eq!(one_row(windowed).staged_walk(4), Some(wb(1)));
+        // A packed chunk of 3 rows: the wider query pushes the earliest window start back, so
+        // the bound is ceil((6 + 3 - 1)/4) + 1 = 3 blocks.
+        let packed = PagedStep {
+            extent: pair(3, 2),
+            ..windowed
+        };
+        assert_eq!(packed.staged_walk(32), Some(wb(3)));
+    }
+
+    /// ⭐ A WINDOWED DECODE BATCH ANCHORS EACH SEQUENCE AT ITS OWN REACH — every sequence's chunk
+    /// pages and mask rows are keyed by its own window's blocks, so one sequence's long context
+    /// never widens another's staging; a sequence whose span is past the walk refuses.
+    #[test]
+    fn a_windowed_decode_batch_anchors_each_sequence_at_its_own_reach() {
+        // `batch()`: a 16-page pool of 4-slot pages, a 2-block walk, J 2 · C 1 at B 4.
+        let s = PagedStep {
+            window: Some(nz32(6)),
+            ..batch()
+        };
+        let a = pages(&[1, 2, 3]);
+        let b = pages(&[4]);
+        // Position 9 touches 2 blocks from anchor 1 (it held 3 under the causal law, past this
+        // walk); position 2 touches its one block from anchor 0.
+        let seqs = [
+            BatchSeq { blocks: &a, pos: 9 },
+            BatchSeq { blocks: &b, pos: 2 },
+        ];
+        let src = batch_sources(&bat(s), &seqs).unwrap();
+        let words = |t: u32| -> Vec<i32> {
+            ints(
+                &src.int32
+                    .iter()
+                    .find(|(tid, ..)| *tid == t)
+                    .expect("staged")
+                    .1,
+            )
+        };
+        // Block slot i, sequence s: A's are its blocks 1 and 2 (anchored at 1), B's its block 0
+        // then the null page past its one touched block.
+        assert_eq!(
+            words(s.chunk_pages()),
+            vec![2, 4, 0, 0, 3, 0, 0, 0],
+            "each sequence's own anchored blocks down the block-slot axis"
+        );
+        let (mask, shape) = (&src.masks[0].1, &src.masks[0].2);
+        assert_eq!(shape, &vec![8usize, 4]);
+        let tile = |i: usize, s: usize| -> &[f32] { &mask[(i * 4 + s) * 4..(i * 4 + s + 1) * 4] };
+        // A (position 9, reach [4, 9]): slot 0 covers 4..=7 whole, slot 1 (8..=11) to 9.
+        assert_eq!(tile(0, 0), &[0.0; 4]);
+        assert_eq!(tile(1, 0), &[0.0, 0.0, MASKED, MASKED]);
+        // B (position 2, reach [0, 2]): slot 0 to position 2; slot 1 untouched — the stack's own
+        // initial -inf, the padding value a block slot past every touched one carries.
+        assert_eq!(tile(0, 1), &[0.0, 0.0, 0.0, MASKED]);
+        assert_eq!(tile(1, 1), &[f32::NEG_INFINITY; 4]);
+        // A sequence whose span is past the walk refuses: position 12 touches 3 blocks.
+        assert!(
+            batch_sources(
+                &bat(s),
+                &[BatchSeq {
+                    blocks: &a,
+                    pos: 12
+                }]
+            )
+            .is_err()
+        );
+    }
+
     /// spyre-inference's dispatch: the decode kernel, at one query row, is the one that reads
     /// `kv_row_pool`, so a decode step stages it and a prompt chunk does not.
     #[test]
     fn only_a_decode_step_stages_kv_row_pool() {
-        let blocks = [2u32, 0];
+        let blocks = pages(&[2, 0]);
         let tids = |s: &PagedStep, rows: StepRows| -> Vec<u32> {
-            step_sources(s, &blocks, &rows)
+            step_sources(&seq(*s), &[req(&blocks, rows)])
                 .unwrap()
                 .int32
                 .iter()
@@ -1327,33 +1795,22 @@ mod tests {
                 .collect()
         };
         let chunk = step();
-        let staged = tids(
-            &chunk,
-            StepRows {
-                start: 5,
-                real: nz(2),
-            },
-        );
-        assert!(!staged.contains(&chunk.kv_row_pool) && !staged.contains(&chunk.int32_zero));
+        let staged = tids(&chunk, StepRows::new(3, 5, 2).unwrap());
+        assert!(!staged.contains(&chunk.kv_row_pool()) && !staged.contains(&chunk.int32_zero()));
         let decode = PagedStep {
-            rows: 1,
             extent: pair(1, 1),
             ..step()
         };
         let srcs = step_sources(
-            &decode,
-            &blocks,
-            &StepRows {
-                start: 5,
-                real: nz(1),
-            },
+            &seq(decode),
+            &[req(&blocks, StepRows::new(1, 5, 1).unwrap())],
         )
         .unwrap();
-        assert!(srcs.int32.iter().any(|(t, ..)| *t == decode.kv_row_pool));
+        assert!(srcs.int32.iter().any(|(t, ..)| *t == decode.kv_row_pool()));
         let (_, zero, _) = srcs
             .int32
             .iter()
-            .find(|(t, ..)| *t == decode.int32_zero)
+            .find(|(t, ..)| *t == decode.int32_zero())
             .expect("a decode step stages the int32 zero beside kv_row_pool");
         assert!(zero.iter().all(|&b| b == 0) && !zero.is_empty());
     }
@@ -1371,13 +1828,10 @@ mod tests {
     #[test]
     fn the_card_holds_the_page_table_one_block_per_trip() {
         let s = step();
-        let rows = StepRows {
-            start: 5,
-            real: nz(2),
-        };
-        let blocks = [2u32, 3];
+        let rows = StepRows::new(3, 5, 2).unwrap();
+        let blocks = pages(&[2, 3]);
         let card = card_step_sources(
-            &s,
+            &seq(s),
             &[RequestStep {
                 blocks: &blocks,
                 rows,
@@ -1386,8 +1840,8 @@ mod tests {
         .unwrap();
         let pitch = s.card_walk_step() as usize;
         assert_eq!(pitch, 3 * 128, "one fp16 stick per score row, three rows");
-        let table = ints(card.words(s.page_table).unwrap());
-        assert_eq!(table.len(), s.walk as usize * pitch / 4);
+        let table = ints(card.words(s.page_table()).unwrap());
+        assert_eq!(table.len(), s.walk.get() as usize * pitch / 4);
         for (i, &v) in table.iter().enumerate() {
             let want = match i * 4 % pitch {
                 0 => [2, 3, 0, 0][i * 4 / pitch],
@@ -1396,15 +1850,15 @@ mod tests {
             assert_eq!(v, want, "word {i}");
         }
         assert_eq!(
-            ints(card.words(s.write_rows).unwrap()),
+            ints(card.words(s.write_rows()).unwrap()),
             write_rows(&s, &blocks, &rows).unwrap()
         );
-        assert_eq!(ints(card.words(s.query_rows).unwrap()), query_rows(&s));
+        assert_eq!(ints(card.words(s.query_rows()).unwrap()), query_rows(&s));
         assert_eq!(card.masks.len(), 1);
-        assert_eq!(card.masks[0].0, s.mask);
+        assert_eq!(card.masks[0].0, s.mask());
         assert_eq!(card.masks[0].1.card_values(), mask_stack(&s, &rows));
         assert!(
-            card.words(s.kv_row_pool).is_none() && card.words(s.int32_zero).is_none(),
+            card.words(s.kv_row_pool()).is_none() && card.words(s.int32_zero()).is_none(),
             "the pool's statics are staged at load, never per step"
         );
     }
@@ -1420,21 +1874,18 @@ mod tests {
             page_slots: 128,
             ..step()
         };
-        let rows = StepRows {
-            start: 5,
-            real: nz(2),
-        };
-        let blocks = [2u32, 3];
+        let rows = StepRows::new(3, 5, 2).unwrap();
+        let blocks = pages(&[2, 3]);
         let logical = mask_stack(&s, &rows);
         let card = card_step_sources(
-            &s,
+            &seq(s),
             &[RequestStep {
                 blocks: &blocks,
                 rows,
             }],
         )
         .unwrap();
-        let (n, w) = ((s.walk * s.rows) as usize, s.page_slots as usize);
+        let (n, w) = ((s.walk.get() * s.rows()) as usize, s.page_slots as usize);
         let mask = card.masks[0].1.card_values();
         assert_eq!(mask.len(), logical.len());
         for r in 0..n {
@@ -1452,11 +1903,11 @@ mod tests {
             ..batch()
         };
         let seqs = [BatchSeq {
-            blocks: &[2, 3],
+            blocks: &pages(&[2, 3]),
             pos: 133,
         }];
-        let (_, want, shape) = batch_sources(&b, &seqs).unwrap().mask;
-        let got = card_batch_sources(&b, &seqs).unwrap().masks[0]
+        let (_, want, shape) = &batch_sources(&bat(b), &seqs).unwrap().masks[0];
+        let got = card_batch_sources(&bat(b), &seqs).unwrap().masks[0]
             .1
             .card_values();
         let n = shape[0];
@@ -1476,25 +1927,25 @@ mod tests {
     #[test]
     fn a_decode_batch_holds_its_chunk_pages_one_chunk_per_trip() {
         let s = PagedStep {
-            walk: 16,
+            walk: wb(16),
             ..batch()
         };
         let c = s.batch().unwrap();
         assert_eq!((c.blocks_per_chunk, c.num_chunks), (8, 2));
-        let blocks: Vec<u32> = (0..16).rev().collect();
+        let blocks = pages(&(0..16).rev().collect::<Vec<u32>>());
         let seqs = [BatchSeq {
             blocks: &blocks,
             pos: 61,
         }];
-        let logical = batch_sources(&s, &seqs).unwrap();
-        let card = card_batch_sources(&s, &seqs).unwrap();
+        let logical = batch_sources(&bat(s), &seqs).unwrap();
+        let card = card_batch_sources(&bat(s), &seqs).unwrap();
         let (_, want, _) = logical
             .int32
             .iter()
-            .find(|(t, ..)| *t == s.chunk_pages)
+            .find(|(t, ..)| *t == s.chunk_pages())
             .unwrap();
         let (row, pitch) = (c.index_rows() as usize, s.card_walk_step() as usize / 4);
-        let got = ints(card.words(s.chunk_pages).unwrap());
+        let got = ints(card.words(s.chunk_pages()).unwrap());
         assert_eq!(got.len(), c.num_chunks as usize * pitch);
         for (k, chunk) in ints(want).chunks(row).enumerate() {
             assert_eq!(&got[k * pitch..k * pitch + row], chunk, "chunk {k}");
@@ -1504,56 +1955,11 @@ mod tests {
                     .all(|&v| v == 0)
             );
         }
-        for t in [s.rep_rows, s.write_rows] {
+        for t in [s.rep_rows(), s.write_rows()] {
             let (_, w, _) = logical.int32.iter().find(|(x, ..)| *x == t).unwrap();
             assert_eq!(card.words(t).unwrap(), w.as_slice());
         }
-        assert_eq!(card.masks[0].1.card_values(), logical.mask.1);
-    }
-
-    /// ⭐ THE CARD'S MASK BYTES ARE THE VALUES' NARROWING, BYTE FOR BYTE — each card fills its mask
-    /// from the table's law ([`crate::forward_tape::fill_card`]), and those SEN169 bytes are exactly
-    /// what narrowing the card-layout values would write (`f32_to_sen_bytes`, the bind's own
-    /// narrowing): a prompt window's causal stack at one and at two sticks a row, an empty window's,
-    /// and a decode batch's values.
-    #[test]
-    fn a_card_mask_fills_the_bytes_its_values_narrow_to() {
-        let bytes_of = |m: &CardMask| {
-            let mut got = vec![0u8; 2 * crate::forward_tape::card_elems(m.layout())];
-            crate::forward_tape::fill_card(m, &mut got);
-            let v = m.card_values();
-            let mut want = vec![0u8; 2 * v.len()];
-            crate::sen_convert::f32_to_sen_bytes(&v, &mut want);
-            (got, want)
-        };
-        for slots in [4u32, 128] {
-            let s = PagedStep {
-                page_slots: slots,
-                ..step()
-            };
-            let rows = StepRows {
-                start: 5,
-                real: nz(2),
-            };
-            for m in [
-                CardMask::Causal(CausalStack::of(&s, s.rows as usize, Some(rows))),
-                CardMask::Causal(CausalStack::of(&s, s.rows as usize, None)),
-            ] {
-                let (got, want) = bytes_of(&m);
-                assert_eq!(got, want, "{slots} slots: {m:?}");
-            }
-        }
-        let b = PagedStep {
-            page_slots: 128,
-            ..batch()
-        };
-        let seqs = [BatchSeq {
-            blocks: &[2, 3],
-            pos: 133,
-        }];
-        let m = &card_batch_sources(&b, &seqs).unwrap().masks[0].1;
-        let (got, want) = bytes_of(m);
-        assert_eq!(got, want, "a decode batch's chunk masks");
+        assert_eq!(card.masks[0].1.card_values(), logical.masks[0].1);
     }
 
     /// The pool's statics: page `p`'s `nkvh` folded-cache rows in the first words of its run, and
@@ -1562,7 +1968,6 @@ mod tests {
     fn the_pool_statics_hold_each_pages_rows_at_the_run_pitch() {
         let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
         let decode = PagedStep {
-            rows: 1,
             extent: pair(1, 1),
             ..step()
         };
@@ -1570,12 +1975,12 @@ mod tests {
         let pool = ints(
             &statics
                 .iter()
-                .find(|(t, _)| *t == decode.kv_row_pool)
+                .find(|(t, _)| *t == decode.kv_row_pool())
                 .unwrap()
                 .1,
         );
-        assert_eq!(pool.len(), decode.pages as usize * run);
-        for p in 0..decode.pages as usize {
+        assert_eq!(pool.len(), decode.pages.get() as usize * run);
+        for p in 0..decode.pages.get() as usize {
             assert_eq!(
                 &pool[p * run..p * run + 2],
                 &[2 * p as i32, 2 * p as i32 + 1]
@@ -1584,7 +1989,7 @@ mod tests {
         }
         let zero = &statics
             .iter()
-            .find(|(t, _)| *t == decode.int32_zero)
+            .find(|(t, _)| *t == decode.int32_zero())
             .unwrap()
             .1;
         assert_eq!(zero.len(), run * 4);
@@ -1634,21 +2039,15 @@ mod tests {
         };
         for (rows, real) in [(1u32, 1usize), (3, 2)] {
             let full = PagedStep {
-                rows,
                 extent: pair(rows, 1),
                 ..step()
             };
             for walk in [1, 2, 4] {
-                let body = full
-                    .on_body(rows, PagedRows::Sequence, walk * full.page_slots)
-                    .unwrap();
-                let st = StepRows {
-                    start: 0,
-                    real: nz(real),
-                };
-                let blocks = [3u32, 2, 1, 0];
+                let body = full.at_walk(full.staged_walk(walk * full.page_slots).unwrap());
+                let st = StepRows::new(rows as usize, 0, real).unwrap();
+                let blocks = pages(&[3, 2, 1, 0]);
                 let card = card_step_sources(
-                    &body,
+                    &seq(body),
                     &[RequestStep {
                         blocks: &blocks,
                         rows: st,
@@ -1659,19 +2058,17 @@ mod tests {
             }
         }
         let full = PagedStep {
-            walk: 16,
+            walk: wb(16),
             ..batch()
         };
         for walk in [1, 2, 3, 8, 16] {
-            let body = full
-                .on_body(4, PagedRows::Batch, walk * full.page_slots)
-                .unwrap();
-            let blocks: Vec<u32> = (0..walk).collect();
+            let body = full.at_walk(full.staged_walk(walk * full.page_slots).unwrap());
+            let blocks = pages(&(0..walk).collect::<Vec<u32>>());
             let seqs = [BatchSeq {
                 blocks: &blocks,
                 pos: walk as usize * 4 - 1,
             }];
-            fits(full, &card_batch_sources(&body, &seqs).unwrap(), &[]);
+            fits(full, &card_batch_sources(&bat(body), &seqs).unwrap(), &[]);
         }
     }
 
@@ -1682,20 +2079,15 @@ mod tests {
     #[test]
     fn the_walk_covers_the_context_not_the_pool() {
         let s = PagedStep {
-            pages: 16,
-            rows: 1,
-            walk: 4,
+            pages: pool(16),
+            walk: wb(4),
             extent: pair(1, 1),
             ..step()
         };
         // The walk's one law, stated by [`walk_pages`] at the scheduler's own page: the context's
         // 4 pages, whatever the pool holds.
         assert_eq!(
-            walk_pages(
-                4 * SchedulerBlockTokens::REFERENCE.get(),
-                1,
-                ktir_superdsc::ktir_node::ActiveCap::FULL
-            ),
+            walk_pages(4, 1, 1, ktir_superdsc::ktir_node::ActiveCap::FULL, None),
             4
         );
         let placed = |tid: u32| {
@@ -1706,20 +2098,20 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(
-            placed(s.page_table),
+            placed(s.page_table()),
             4 * s.card_walk_step(),
             "the page table is the walk's 4 pages, one trip each — not the pool's 16"
         );
         assert_eq!(
-            placed(s.mask),
-            u64::from(s.walk)
+            placed(s.mask()),
+            u64::from(s.walk.get())
                 * u64::from(s.extent.per_request().get())
                 * u64::from(s.page_slots)
                 * 2,
             "the mask stack is the walk's 4 pages of one request's row — not the pool's 16"
         );
         assert_eq!(
-            placed(s.kv_row_pool),
+            placed(s.kv_row_pool()),
             16 * ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as u64 * 4,
             "kv_row_pool is the pool's 16 pages, not the walk's 4"
         );
@@ -1735,25 +2127,18 @@ mod tests {
     fn a_packed_step_stages_each_request_at_its_own_window() {
         // Two requests of 3 rows over a 6-row graph, the pool and walk of `step()`.
         let s = PagedStep {
-            rows: 6,
             extent: pair(3, 2),
             ..step()
         };
         let (trip, slots, nkvh) = (s.card_walk_step() as usize, 4, 2);
         assert_eq!(trip, 3 * 128);
-        let wtid = |r: u32, table: u32| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
-        let a = [2u32, 3];
-        let b = [1u32, 0, 3];
-        let ra = StepRows {
-            start: 5,
-            real: nz(2),
-        };
-        let rb = StepRows {
-            start: 1,
-            real: nz(3),
-        };
+        let wtid = |r: u32, table: W| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
+        let a = pages(&[2, 3]);
+        let b = pages(&[1, 0, 3]);
+        let ra = StepRows::new(3, 5, 2).unwrap();
+        let rb = StepRows::new(3, 1, 3).unwrap();
         let card = card_step_sources(
-            &s,
+            &seq(s),
             &[
                 RequestStep {
                     blocks: &a,
@@ -1769,10 +2154,10 @@ mod tests {
         // THE PAGE TABLES — one per window, request `r`'s block `i` at `i·trip`, zero past its
         // own blocks.
         for (r, blocks) in [(0u32, &a[..]), (1, &b[..])] {
-            let table = ints(card.words(wtid(r, 1)).unwrap());
+            let table = ints(card.words(wtid(r, W::PageTable)).unwrap());
             assert_eq!(table.len(), 4 * trip / 4, "window {r}'s table");
             for i in 0..4 {
-                let want = blocks.get(i).copied().unwrap_or(0) as i32;
+                let want = blocks.get(i).copied().unwrap_or(PoolPage::NULL).get() as i32;
                 assert_eq!(table[i * trip / 4], want, "request {r} block {i}");
             }
         }
@@ -1783,7 +2168,7 @@ mod tests {
             let got = card
                 .masks
                 .iter()
-                .find(|(t, _)| *t == wtid(r, 2))
+                .find(|(t, _)| *t == wtid(r, W::Mask))
                 .map(|(_, m)| m.card_values())
                 .unwrap();
             assert_eq!(got.len(), 4 * 3 * slots, "window {r}'s stack");
@@ -1791,7 +2176,7 @@ mod tests {
         }
         // THE WRITE ROWS — packed `[nkvh · 6]`, head-major: request `r`'s row `j` from its own
         // blocks at its own position (a pad row repeats its request's last real one).
-        let write = ints(card.words(s.write_rows).unwrap());
+        let write = ints(card.words(s.write_rows()).unwrap());
         assert_eq!(write.len(), nkvh * 6);
         // Request A: positions 5, 6 and a pad row repeating 6, over blocks `[2, 3]`.
         // Request B: positions 1, 2, 3, over blocks `[1, 0, 3]`.
@@ -1813,8 +2198,8 @@ mod tests {
             );
         }
         // THE QUERY ROWS — one per window, request `r`'s consecutive window `r·w..r·w+w`.
-        assert_eq!(ints(card.words(wtid(0, 0)).unwrap()), &[0, 1, 2]);
-        assert_eq!(ints(card.words(wtid(1, 0)).unwrap()), &[3, 4, 5]);
+        assert_eq!(ints(card.words(wtid(0, W::QueryRows)).unwrap()), &[0, 1, 2]);
+        assert_eq!(ints(card.words(wtid(1, W::QueryRows)).unwrap()), &[3, 4, 5]);
         // ⭐ AND EVERY SOURCE FITS ITS PLACEMENT — one region per window, each the ONE-REQUEST
         // size (the pool's whole walk), the write rows the graph's own rows.
         let size = |tid: u32| {
@@ -1825,16 +2210,20 @@ mod tests {
                 .unwrap()
         };
         for r in 0..2u32 {
-            assert_eq!(size(wtid(r, 1)), 4 * 3 * 128, "window {r}'s page table");
             assert_eq!(
-                size(wtid(r, 2)),
+                size(wtid(r, W::PageTable)),
+                4 * 3 * 128,
+                "window {r}'s page table"
+            );
+            assert_eq!(
+                size(wtid(r, W::Mask)),
                 (4 * 3 * 4 * 2) as u64,
                 "window {r}'s mask"
             );
-            assert_eq!(size(wtid(r, 0)), 128, "window {r}'s query rows");
+            assert_eq!(size(wtid(r, W::QueryRows)), 128, "window {r}'s query rows");
         }
         assert_eq!(
-            size(s.write_rows),
+            size(s.write_rows()),
             128,
             "the write rows stay the graph's own rows, one region for the whole graph"
         );
@@ -1857,19 +2246,15 @@ mod tests {
     #[test]
     fn an_empty_slot_is_no_request_s() {
         let s = PagedStep {
-            rows: 6,
             extent: pair(3, 2),
             ..step()
         };
         let trip = s.card_walk_step() as usize;
-        let wtid = |r: u32, table: u32| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
-        let a = [2u32, 3];
-        let ra = StepRows {
-            start: 5,
-            real: nz(2),
-        };
+        let wtid = |r: u32, table: W| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
+        let a = pages(&[2, 3]);
+        let ra = StepRows::new(3, 5, 2).unwrap();
         let card = card_step_sources(
-            &s,
+            &seq(s),
             &[RequestStep {
                 blocks: &a,
                 rows: ra,
@@ -1877,7 +2262,7 @@ mod tests {
         )
         .unwrap();
         // The empty window's page table rows are zero — page 0, the null page.
-        let table = ints(card.words(wtid(1, 1)).unwrap());
+        let table = ints(card.words(wtid(1, W::PageTable)).unwrap());
         assert_eq!(table.len(), 4 * trip / 4);
         for i in 0..4 {
             assert_eq!(table[i * trip / 4], 0, "empty window block {i}");
@@ -1886,7 +2271,7 @@ mod tests {
         let empty_mask = &card
             .masks
             .iter()
-            .find(|(t, _)| *t == wtid(1, 2))
+            .find(|(t, _)| *t == wtid(1, W::Mask))
             .map(|(_, m)| m.card_values())
             .unwrap();
         assert_eq!(empty_mask.len(), 4 * 3 * 4);
@@ -1896,9 +2281,9 @@ mod tests {
         );
         // Its query rows are its window's own — the graph's rows are real however many requests
         // ride the launch.
-        assert_eq!(ints(card.words(wtid(1, 0)).unwrap()), &[3, 4, 5]);
+        assert_eq!(ints(card.words(wtid(1, W::QueryRows)).unwrap()), &[3, 4, 5]);
         // Its write rows name the null slot — page 0, slot 0, head-major.
-        let write = ints(card.words(s.write_rows).unwrap());
+        let write = ints(card.words(s.write_rows()).unwrap());
         for h in 0..2 {
             let at = h * 6 + 3;
             assert_eq!(&write[at..at + 3], &[h as i32 * 4; 3], "head {h}");
@@ -1906,12 +2291,11 @@ mod tests {
         // And the live window's tables are the one-request staging's own bytes, at the tids they
         // have always staged at (window 0's ARE the step's sentinels).
         let one = PagedStep {
-            rows: 3,
             extent: pair(3, 1),
             ..step()
         };
         let solo = card_step_sources(
-            &one,
+            &seq(one),
             &[RequestStep {
                 blocks: &a,
                 rows: ra,
@@ -1919,18 +2303,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            card.words(s.page_table).unwrap(),
-            solo.words(one.page_table).unwrap(),
+            card.words(s.page_table()).unwrap(),
+            solo.words(one.page_table()).unwrap(),
             "the live window's page table is the one-request law's"
         );
         assert_eq!(
-            card.masks[0].1.card_values(),
-            solo.masks[0].1.card_values(),
+            &card.masks[0].1, &solo.masks[0].1,
             "the live window's mask is the one-request law's"
         );
         assert_eq!(
-            card.words(s.query_rows).unwrap(),
-            solo.words(one.query_rows).unwrap(),
+            card.words(s.query_rows()).unwrap(),
+            solo.words(one.query_rows()).unwrap(),
             "the live window's query rows are the one-request law's"
         );
         // A launch wider than the capacity refuses; so does an empty one. (Two requests in a
@@ -1941,21 +2324,13 @@ mod tests {
                 rows: ra,
             })
             .collect();
-        assert!(card_step_sources(&s, &three).is_err());
-        assert!(card_step_sources(&s, &[]).is_err());
-        // A request wider than the per-request window refuses by name.
+        assert!(card_step_sources(&seq(s), &three).is_err());
+        assert!(card_step_sources(&seq(s), &[]).is_err());
+        // A request wider than the per-request window DOES NOT EXIST — the mint refuses it, so
+        // no staging can name one (the runtime check `check` used to make, now the type's fact).
         assert!(
-            card_step_sources(
-                &one,
-                &[RequestStep {
-                    blocks: &[0, 1, 2, 3],
-                    rows: StepRows {
-                        start: 0,
-                        real: nz(4),
-                    },
-                }]
-            )
-            .is_err()
+            StepRows::new(one.extent.per_request().get() as usize, 0, 4).is_none(),
+            "a step wider than its chunk does not exist"
         );
     }
 
@@ -1975,19 +2350,18 @@ mod tests {
         assert_eq!(
             seats,
             vec![
-                (one.write_rows, crate::wiring::CardSeat::Step),
-                (one.page_table, crate::wiring::CardSeat::Step),
-                (one.mask, crate::wiring::CardSeat::Step),
-                (one.query_rows, crate::wiring::CardSeat::Step),
+                (one.write_rows(), crate::wiring::CardSeat::Step),
+                (one.page_table(), crate::wiring::CardSeat::Step),
+                (one.mask(), crate::wiring::CardSeat::Step),
+                (one.query_rows(), crate::wiring::CardSeat::Step),
             ],
             "write rows first, then the three tables contiguous"
         );
         let packed = PagedStep {
-            rows: 6,
             extent: pair(3, 2),
             ..step()
         };
-        let wtid = |r: u32, table: u32| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
+        let wtid = |r: u32, table: W| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
         let own = |s: &PagedStep, tid: u32| {
             s.card_placements()
                 .iter()
@@ -2004,114 +2378,84 @@ mod tests {
                 .map(|&(t, _, _)| t)
                 .collect::<Vec<_>>(),
             vec![
-                packed.write_rows,
-                wtid(0, 1),
-                wtid(0, 2),
-                wtid(0, 0),
-                wtid(1, 1),
-                wtid(1, 2),
-                wtid(1, 0),
+                packed.write_rows(),
+                wtid(0, W::PageTable),
+                wtid(0, W::Mask),
+                wtid(0, W::QueryRows),
+                wtid(1, W::PageTable),
+                wtid(1, W::Mask),
+                wtid(1, W::QueryRows),
             ],
             "write rows first, then the windows in order"
         );
-        for (r, table) in [(0u32, 1u32), (0, 2), (0, 0), (1, 1), (1, 2), (1, 0)] {
-            assert_eq!(
-                own(&packed, wtid(r, table)),
-                own(&one, wtid(0, table)),
-                "window {r} table {table}'s region"
-            );
+        for r in 0..2u32 {
+            for table in [W::PageTable, W::Mask, W::QueryRows] {
+                assert_eq!(
+                    own(&packed, wtid(r, table)),
+                    own(&one, wtid(0, table)),
+                    "window {r} table {table:?}'s region"
+                );
+            }
         }
-        assert_eq!(own(&packed, packed.write_rows), own(&one, one.write_rows));
+        assert_eq!(
+            own(&packed, packed.write_rows()),
+            own(&one, one.write_rows())
+        );
     }
 
-    /// A body's step walks the whole pages its sweep covers, and a sweep that is no walk of the pool
-    /// names no step. ⭐ AND THE BODY'S EXTENT — a body's step states the LAUNCH's own extent
-    /// pair, by the launch's kind: a `Sequence`
-    /// launch is one request of `rows` rows — `(rows, 1)` — whatever width the wiring's own
-    /// pair names (the ladders bake one tape at several widths under one wiring, and `rows` is
-    /// the rung actually launching — the worker's chunk ladder stages a narrow chunk under the
-    /// shared wiring every prompt), and a `Batch` launch is one row per request — `(1, rows)`.
-    /// Both are the same law the bake's codegen minted each rung's own pair by, so a launch on
-    /// the wiring's own width re-derives the wiring's pair exactly.
+    /// ⭐ A LAUNCH'S STEP STATES THE LAUNCH'S OWN EXTENT, AT ITS BODY'S BAKED WALK — a `Sequence`
+    /// launch is one request of its rung's `width` rows — `(width, 1)` — whatever width the
+    /// wiring's own pair names (the ladders bake one tape at several widths under one wiring, and
+    /// the worker's chunk ladder stages a narrow chunk under the shared wiring every prompt), and
+    /// a `Batch` launch is one row per request — `(1, width)`. Total: the walk is the rung's
+    /// record (`RungBody::walk`) and the pair is the width's.
     #[test]
-    fn a_body_steps_at_its_own_walk() {
-        let s = step();
-        let body = s.on_body(3, PagedRows::Sequence, 8).unwrap();
-        assert_eq!((body.rows, body.walk, body.reach()), (3, 2, 8));
+    fn a_launch_steps_at_its_own_extent_and_its_bodys_walk() {
+        let w = |n: u32| crate::wiring::RungWidth::of_baked_rows(n).expect("a nonzero width");
+        let pair_of = |s: PagedStep| (s.extent.per_request().get(), s.extent.requests().get());
+        let body = step().on_sequence_body(w(3), wb(2));
+        assert_eq!((body.rows(), body.walk.get(), body.reach()), (3, 2, 8));
         assert_eq!(
-            (
-                body.extent.per_request().get(),
-                body.extent.requests().get()
-            ),
+            pair_of(*body),
             (3, 1),
-            "a sequence launch is one request of its own rows"
+            "a launch on the wiring's own width re-derives its pair"
         );
         // ⭐ THE WORKER'S REAL SHAPE: a chunk narrower than the wiring's representative width —
-        // the prefill ladder stages a 4-row chunk under a 3-per-request wiring (one tape, one
-        // wiring, several baked widths). The launch's own pair, never a refusal.
+        // the prefill ladder stages a 4-row chunk under a 3-per-request wiring.
         let wide = PagedStep {
-            rows: 6,
             extent: pair(3, 2),
             ..step()
         };
-        let body = wide.on_body(4, PagedRows::Sequence, 8).unwrap();
         assert_eq!(
-            (
-                body.extent.per_request().get(),
-                body.extent.requests().get()
-            ),
+            pair_of(*wide.on_sequence_body(w(4), wb(2))),
             (4, 1),
             "a chunk narrower than the wiring's width still states its own rows"
         );
         let decode = PagedStep {
-            rows: 1,
             extent: pair(1, 1),
             ..step()
         };
-        let body = decode.on_body(4, PagedRows::Batch, 8).unwrap();
+        let body = decode.on_batch_body(w(4), wb(2));
         assert_eq!(
-            (
-                body.extent.per_request().get(),
-                body.extent.requests().get()
-            ),
+            pair_of(*body),
             (1, 4),
             "a batch launch is one row per request"
         );
-        let body = s.on_body(3, PagedRows::Sequence, 8).unwrap();
-        assert_eq!(
-            (
-                body.extent.per_request().get(),
-                body.extent.requests().get()
-            ),
-            (3, 1),
-            "a launch on the wiring's own width re-derives its pair"
-        );
-        assert!(
-            s.on_body(3, PagedRows::Sequence, 6).is_none(),
-            "not whole pages"
-        );
-        assert!(s.on_body(3, PagedRows::Sequence, 0).is_none());
-        assert!(
-            s.on_body(3, PagedRows::Sequence, 20).is_none(),
-            "past the pool"
-        );
-        assert!(s.on_body(0, PagedRows::Sequence, 8).is_none());
+        assert_eq!(body.paged_rows, PagedRows::Batch);
     }
 
     /// ⭐ THE PACKED LAUNCH'S EXTENT — the wiring's OWN stated pair, kept verbatim: a packed
     /// rung's wiring is not a representative of a tape baked at several widths (the bake
-    /// minted `(w, s)` for that rung), and a wave launch IS that pair, so nothing is
-    /// re-derived but the walk — from the sweep of the body the session selected, the same
-    /// walk laws `on_body` holds. A SOLO pair is not a packed rung's and names no step.
+    /// minted `(w, s)` for that rung), and a wave launch IS that pair, so nothing but the walk —
+    /// the body's own record — is the launch's.
     #[test]
     fn a_packed_launch_keeps_the_wirings_own_pair() {
         let packed = PagedStep {
-            rows: 6,
             extent: pair(3, 2),
             ..step()
         };
-        let body = packed.on_body_packed(8).unwrap();
-        assert_eq!((body.rows, body.walk, body.reach()), (6, 2, 8));
+        let body = packed.on_body_packed(wb(2));
+        assert_eq!((body.rows(), body.walk.get(), body.reach()), (6, 2, 8));
         assert_eq!(
             (
                 body.extent.per_request().get(),
@@ -2120,69 +2464,27 @@ mod tests {
             (3, 2),
             "the wiring's own pair, verbatim — the launch IS the pair"
         );
-        let solo = PagedStep {
-            rows: 3,
-            extent: pair(3, 1),
-            ..step()
-        };
-        assert!(
-            solo.on_body_packed(8).is_none(),
-            "a solo rung's wiring is no packed rung's — a wave on it names no step"
-        );
-        assert!(packed.on_body_packed(6).is_none(), "not whole pages");
-        assert!(packed.on_body_packed(0).is_none());
-        assert!(packed.on_body_packed(20).is_none(), "past the pool");
     }
 
     #[test]
     fn a_step_past_the_request_s_blocks_is_refused() {
         let s = step();
-        assert!(
-            page_table(
-                &s,
-                &[2],
-                &StepRows {
-                    start: 3,
-                    real: nz(2)
-                }
-            )
-            .is_err()
-        );
-        assert!(
-            write_rows(
-                &s,
-                &[2, 9],
-                &StepRows {
-                    start: 0,
-                    real: nz(1)
-                }
-            )
-            .is_err()
-        );
+        assert!(page_table(&s, &pages(&[2]), &StepRows::new(3, 3, 2).unwrap()).is_err());
+        assert!(write_rows(&s, &pages(&[2, 9]), &StepRows::new(3, 0, 1).unwrap()).is_err());
     }
 
     /// A bundle whose attention walks two of the pool's four blocks serves a chunk over a cached
     /// prefix while both sit inside those blocks, and refuses the step that runs past them.
     #[test]
     fn a_step_past_the_bundle_s_walk_is_refused() {
-        let s = PagedStep { walk: 2, ..step() };
-        assert_eq!(s.reach(), 8);
-        let blocks = [3u32, 1, 0];
-        assert!(
-            page_table(
-                &s,
-                &blocks,
-                &StepRows {
-                    start: 5,
-                    real: nz(3)
-                }
-            )
-            .is_ok()
-        );
-        let past = StepRows {
-            start: 6,
-            real: nz(3),
+        let s = PagedStep {
+            walk: wb(2),
+            ..step()
         };
+        assert_eq!(s.reach(), 8);
+        let blocks = pages(&[3, 1, 0]);
+        assert!(page_table(&s, &blocks, &StepRows::new(3, 5, 3).unwrap()).is_ok());
+        let past = StepRows::new(3, 6, 3).unwrap();
         assert!(page_table(&s, &blocks, &past).is_err());
         assert!(write_rows(&s, &blocks, &past).is_err());
     }
@@ -2195,7 +2497,7 @@ mod tests {
         let cache: Vec<f32> = (0..5)
             .flat_map(|t| (0..4).map(move |j| (t * 10 + j) as f32))
             .collect();
-        let pool = pool_of_rows(&s, hd, &[3, 1], &cache, 5).unwrap();
+        let pool = pool_of_rows(&s, hd, &pages(&[3, 1]), &cache, 5).unwrap();
         // Token 4 is block 1 (page 1) slot 0: head 1 at pool row (1·2 + 1)·4 + 0 = 12.
         assert_eq!(&pool[12 * hd..13 * hd], &[42.0, 43.0]);
         // Token 0 is page 3 slot 0, head 0 at pool row 24.

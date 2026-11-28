@@ -130,6 +130,26 @@ fn pages_of(len: usize) -> usize {
     PageExtent::covering(len).bytes()
 }
 
+/// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole [`HOST_PAGE`]. THE
+/// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the host shadow
+/// ([`HostShadow::staging`]) and the device region (the segment and weight-bank allocs in
+/// `prepare`). [`send_prefix_and_fill`] rounds the staged prefix up to a whole page (the
+/// pre-mapped DMA's sub-address law) and covers it by walking the REGION's own windows, so
+/// a twin born at the raw byte count stops the coverage one page short of the rounded
+/// prefix whenever the staged extent is not page-aligned: gemma-4-12b's 17,035,401,216 B
+/// seg1 — 2 KiB into its last page, staged to the brim — refused first at the shadow
+/// ("cannot cover a … B prefix") and then, the shadow born rounded, at the walk's own
+/// cover-each-chunk-once law (`DevAddr::alloc` rounds to the ALLOCATOR's granularity, which
+/// is coarser than nothing and finer than this law needs). Born at this extent on BOTH
+/// twins the round-up is structural — `round_up(x) ≤ staging_extent(slot) = slot` for every
+/// `x ≤ slot`, where the slot's region is at least the bytes requested of it — and the
+/// bytes the rounding adds are zeros on both sides: the shadow's mapping reads as born
+/// zeros past its logical length, and the region's pad past the program-visible bytes is
+/// nobody's to read.
+fn staging_extent(bytes: u64) -> u64 {
+    pages_of(bytes.max(128) as usize) as u64
+}
+
 /// Why a host shadow buffer could not be made: the kernel's errno, by stage.
 #[derive(Debug)]
 pub(crate) enum HostBufError {
@@ -375,6 +395,20 @@ impl Default for HostShadow {
 }
 
 impl HostShadow {
+    /// ⭐ THE SHADOW A HOST-OWNED SLOT IS BORN WITH — the HOST TWIN of
+    /// [`staging_extent`]'s law: the page-rounded extent, whose bytes past the logical
+    /// length read as born zeros (anonymous `mmap` semantics), so the boot send's page
+    /// round-up lands inside it structurally and the pad it adds is byte-identical on the
+    /// device to the zero fill it replaces. Both birth sites of a staging shadow (the
+    /// segments, the extra weight banks) go through here; the read doors' on-demand
+    /// materializations ([`Executor::shadow_for_read`], `read_tensor_raw`) do not
+    /// boot-send and keep their exact window sizes.
+    fn staging(bytes: u64) -> Result<Self, HostBufError> {
+        Ok(HostShadow::Host(HostBuf::zeroed(
+            staging_extent(bytes) as usize
+        )?))
+    }
+
     /// The buffer, or `None` on a device-only slot — the answer every reader must give a
     /// reason for.
     fn host(&self) -> Option<&[u8]> {
@@ -917,7 +951,6 @@ impl<T: ktir_superdsc::collective::Tp> OpProg<T> {
             addr: None,
             collective,
             kv: OpKv {
-                page_fold: kv.page_fold,
                 // What sends the group's KV shift to zero — a bake fact, carried on the group.
                 gathered: kv.gathered,
                 walk: kv.walk,
@@ -943,6 +976,18 @@ impl<T: ktir_superdsc::collective::Tp> OpProg<T> {
 
 /// A launch sequence — a body rung, the prefix, the suffix, or a fold-fused twin.
 pub(crate) type Ops<T> = Vec<OpProg<T>>;
+
+/// ⭐ ONE RUNG OF A ROLLED BODY'S LADDER, AS THE EXECUTOR BINDS IT — the columns its body sweeps,
+/// one launch sequence per attention class, and the rung's per-class body records (each class's
+/// baked walk, `RungBody::walk`), so a rung's facts travel as one value.
+struct BoundRung<T: ktir_superdsc::collective::Tp> {
+    /// The columns one fold pass of this rung's body sweeps.
+    swept: SweptCols,
+    /// One launch sequence per attention class, in the meta's `bodies` order.
+    classes: Vec<Ops<T>>,
+    /// The rung's per-class body records, in the same order.
+    records: &'static [bundle::RungBody<'static>],
+}
 
 /// ⭐ THE H2D WINDOW AN ACTIVATION AT `[offset, offset + len)` GOES OUT IN — `offset` down to its
 /// page and the end up to its page cover, the host page law ([`PageExtent`], [`HOST_PAGE`]). Slicing
@@ -1299,9 +1344,10 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// (every model but the hybrid-attention ones) has exactly one.
     body_ops: Vec<Ops<T>>,
     suffix_ops: Ops<T>,
-    /// sk_bucket LADDER (decode): `(active_cap, one ops list per class)` ascending; the top rung
-    /// is the full cap.
-    body_rungs: Vec<(SweptCols, Vec<Ops<T>>)>,
+    /// sk_bucket LADDER (decode): one [`BoundRung`] per rung, ascending; the top rung is the full
+    /// cap. Each rung's records carry each class's baked walk (`RungBody::walk`), which
+    /// [`StepBody::walks`] hands the host to stage at.
+    body_rungs: Vec<BoundRung<T>>,
 
     // ── Device state ──
     // ⭐ NO STREAM OF ITS OWN. Every step this session runs rides its card's ONE launch stream
@@ -1862,50 +1908,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     }
 
     fn load_rolled(&mut self, m: &'static bundle::RerollMeta<'static>) -> Result<()> {
-        // A bank index the session has no region for would silently fall back to another bank's
-        // base, which is a whole program reading the wrong weights. Check every launch's bank and
-        // both seam groups at load.
-        let banks = self.weight_bank_bytes.len() + 1;
-        for (what, b) in [
-            ("prefix", m.prefix_weight_bank),
-            ("suffix", m.suffix_weight_bank),
-        ] {
-            if b as usize >= banks {
-                bail!(
-                    "load: reroll meta puts the {what}'s weights in bank {b}, but this bundle has \
-                     only {banks} weight bank(s)"
-                );
-            }
-        }
-        // ⛔ EVERY LAUNCH'S BANK AND BODY, CHECKED AT LOAD. A launch naming a body the meta does
-        // not carry, or a bank the bundle does not hold, is a bake/runtime disagreement that would
-        // otherwise surface as a wrong-base launch — fluent garbage or an unaddressable region.
-        // The launches' bodies also name the CLASS COUNT, which the rungs must agree with.
-        for l in m.launches.iter() {
-            if l.body as usize >= m.bodies.len() {
-                bail!(
-                    "load: reroll meta's launch table names body {} but the meta carries {} \
-                     body(ies)",
-                    l.body,
-                    m.bodies.len()
-                );
-            }
-            if l.w_bank as usize >= banks {
-                bail!(
-                    "load: reroll meta's launch table puts layer (body {}, iter {}) in bank {}, \
-                     but this bundle has only {banks} weight bank(s)",
-                    l.body,
-                    l.iter,
-                    l.w_bank
-                );
-            }
-        }
-        if m.launches.is_empty() {
-            bail!(
-                "load: reroll meta declares an EMPTY launch table — the layer sequence is the one \
-                 thing the executor cannot re-derive"
-            );
-        }
+        // ⛔ THE LAUNCH TABLE IS PLAYED AS BAKED. Every layer's body is one the meta carries and
+        // every bank (each layer's, the prefix's, the suffix's) one this bundle's layout holds — the
+        // bake's proof (`RerollMeta::launch_table_within`), run where the meta is minted beside this
+        // very layout, so nothing here re-checks it.
         self.rolled = Some(Rolled {
             n_bodies: m.bodies.len(),
             launches: m.launches.to_vec(),
@@ -1938,28 +1944,29 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// names — the same rule the prefix/suffix follow. A single-class model's `bodies` is exactly
     /// `[self.code]`.
     fn load_bodies(&mut self) -> Result<()> {
-        // ⭐ A ROLLED BODY'S RUNGS COME OFF ITS LADDER (`RerollMeta::ladder`), the one reading the
-        // bake proves — never empty. Only an unrolled bundle, which carries no ladder, is ladderless.
+        // ⭐ A ROLLED BODY'S RUNGS COME OFF ITS LADDER (`RerollMeta::ladder`) — never empty, by type
+        // (`BakedLadder`). Only an unrolled bundle, which carries no ladder, is ladderless.
         let rungs: &[bundle::LadderRung<'static>] = match &self.code.reroll {
-            Some(m) => m
-                .ladder()
-                .map_err(|e| anyhow!("bundle {}: {e}", self.code.fp))?
-                .rungs(),
+            Some(m) => m.ladder().rungs(),
             None => &[],
         };
         // An UNROLLED bundle is its one body; a rolled one is its ladder, and runs only its rungs.
         if rungs.is_empty() {
             self.body_ops = vec![bind_ops(self.code, self.session())?];
         }
-        // The ladder came ASCENDING by `active_cap` from the emit, so it stays so. Each rung's
+        // The ladder ascends by `active_cap` by type (`BakedLadder`), so it stays so. Each rung's
         // class 0 body IS this bundle's rung sibling — the registry resolves like any other.
         for r in rungs {
             let bodies = r
                 .bodies
                 .iter()
-                .map(|fp| self.sibling_ops("decode rung", fp))
+                .map(|b| self.sibling_ops("decode rung", &b.body))
                 .collect::<Result<Vec<_>>>()?;
-            self.body_rungs.push((r.active_cap, bodies));
+            self.body_rungs.push(BoundRung {
+                swept: r.active_cap,
+                classes: bodies,
+                records: &r.bodies[..],
+            });
         }
         // ⛔⛔⛔ THE PROGRAM COUNT IS NOT A DEBUG DETAIL — IT IS WHETHER THIS MODEL COMPUTES.
         //
@@ -1977,7 +1984,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             + self
                 .body_rungs
                 .iter()
-                .flat_map(|(_, classes)| classes.iter())
+                .flat_map(|r| r.classes.iter())
                 .map(|o| o.len())
                 .sum::<usize>();
         if n_body == 0 && self.prefix_ops.is_empty() && self.suffix_ops.is_empty() {
@@ -1994,7 +2001,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 self.code.fp,
             );
         }
-        let caps: Vec<u32> = self.body_rungs.iter().map(|(c, _)| c.get()).collect();
+        let caps: Vec<u32> = self.body_rungs.iter().map(|r| r.swept.get()).collect();
         info!(
             "[sdsc-superdsc] bundle {}: {n_body} body launch group(s) over {} rung(s) (active_cap \
              {caps:?}) + {} prefix + {} suffix",
@@ -2799,8 +2806,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             if self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i) {
                 self.seg_host[i] = HostShadow::DeviceOnly;
             } else {
-                self.seg_host[i] =
-                    HostShadow::Host(HostBuf::zeroed(self.segment_bytes[i].max(128) as usize)?);
+                self.seg_host[i] = HostShadow::staging(self.segment_bytes[i])?;
             }
         }
         // ⭐ AND ONE SHADOW PER EXTRA WEIGHT BANK: a bank holds only weights, so it follows the
@@ -2811,8 +2817,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             if !self.stages_weights() {
                 self.weight_bank_host[b] = HostShadow::DeviceOnly;
             } else {
-                self.weight_bank_host[b] =
-                    HostShadow::Host(HostBuf::zeroed(self.weight_bank_bytes[b].max(128) as usize)?);
+                self.weight_bank_host[b] = HostShadow::staging(self.weight_bank_bytes[b])?;
             }
         }
 
@@ -3110,7 +3115,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 self.alloc_ops_at(ListSel::Body(c), &load)?;
             }
             for i in 0..self.body_rungs.len() {
-                for c in 0..self.body_rungs[i].1.len() {
+                for c in 0..self.body_rungs[i].classes.len() {
                     self.alloc_ops_at(ListSel::Rung(i, c), &load)?;
                 }
             }
@@ -3145,9 +3150,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
             let bytes = hold.alloc_bytes(self.segment_bytes[i]);
+            // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
+            // at the same page-rounded extent its host shadow is, so the boot send's
+            // rounded prefix walks inside it (a raw-sized region stops the walk one page
+            // short; `DevAddr::alloc`'s own granularity is not this law).
             self.seg_addr[i] = Some(
-                DevAddr::alloc(self.card, ByteSize(bytes), MemoryType::Tensor)
-                    .map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
+                DevAddr::alloc(
+                    self.card,
+                    ByteSize(staging_extent(bytes)),
+                    MemoryType::Tensor,
+                )
+                .map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
             );
         }
         // ⭐ AND ONE REGION PER EXTRA WEIGHT BANK, immediately after the weight segment's own —
@@ -3166,8 +3179,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
             let bytes = hold.alloc_bytes(self.weight_bank_bytes[b]);
+            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above.
             self.weight_bank_addr[b] = Some(
-                DevAddr::alloc(self.card, ByteSize(bytes), MemoryType::Tensor).map_err(|e| {
+                DevAddr::alloc(
+                    self.card,
+                    ByteSize(staging_extent(bytes)),
+                    MemoryType::Tensor,
+                )
+                .map_err(|e| {
                     anyhow!(
                         "prepare: weight bank {} alloc of {bytes} B failed: {e}",
                         b + 1
@@ -3584,7 +3603,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             ListSel::Prefix => &mut self.prefix_ops,
             ListSel::Body(c) => &mut self.body_ops[c],
             ListSel::Suffix => &mut self.suffix_ops,
-            ListSel::Rung(i, c) => &mut self.body_rungs[i].1[c],
+            ListSel::Rung(i, c) => &mut self.body_rungs[i].classes[c],
         }
     }
 
@@ -3595,7 +3614,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             ListSel::Prefix => &self.prefix_ops,
             ListSel::Body(c) => &self.body_ops[c],
             ListSel::Suffix => &self.suffix_ops,
-            ListSel::Rung(i, c) => &self.body_rungs[i].1[c],
+            ListSel::Rung(i, c) => &self.body_rungs[i].classes[c],
         }
     }
 
@@ -3642,11 +3661,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 self.list(ls).iter().map(|o| o.kv.gathered),
             )
             .get();
-            folds_any |= self.list(ls).iter().any(|o| o.kv.page_fold);
+            folds_any |= self.list(ls).iter().any(|o| o.kv.page_fold());
         }
         Ok(StepBody {
             sel,
             swept: self.body_swept(sel),
+            walks: self.body_walks(sel),
             gathers: scratchy_target_spyre::wiring::GathersKv::of_launch_groups([gathers_any]),
             folds: folds_any,
             // The rung's op-local pin slots, the same layout's baked sum — every bundle of the
@@ -3670,7 +3690,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// no sweep — there is no walk to stage for it, and none is made up).
     fn body_swept(&self, sel: BodySel) -> Option<SweptCols> {
         match sel {
-            BodySel::Rung(i) => Some(self.body_rungs[i].0),
+            BodySel::Rung(i) => Some(self.body_rungs[i].swept),
+            BodySel::Body => None,
+        }
+    }
+
+    /// THIS selection's per-class body records — its own ladder rung's, each carrying the walk its
+    /// class's step is staged at (`RungBody::walk`, minted at the bake). `None` for the ladderless
+    /// arm, which bakes no rung.
+    fn body_walks(&self, sel: BodySel) -> Option<&'static [bundle::RungBody<'static>]> {
+        match sel {
+            BodySel::Rung(i) => Some(self.body_rungs[i].records),
             BodySel::Body => None,
         }
     }
@@ -3691,26 +3721,18 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// Select the decode body for a valid KV length of `valid_len` positions: the smallest rung whose
     /// `active_cap` ≥ it, which bounds the O(cap) attention sweep. Every body is allocated at prepare.
     fn select_body(&mut self, valid_len: i64) -> Result<BodySel> {
-        if self.body_rungs.is_empty() {
+        // The reroll alone says whether there is a ladder: the load binds `body_rungs` from exactly
+        // its ladder, which is never empty (`BakedLadder`), and an unrolled bundle carries none.
+        let Some(meta) = self.code.reroll.as_ref() else {
             // The ladderless single body — traced: an untraced return is indistinguishable from a
             // step that never reached the selector at all.
             self.trace_body("noladder", valid_len, 0);
             return Ok(BodySel::Body);
-        }
-        // ⭐ THE ONE SELECTION (`Ladder::rung_for`), which the bake ran over every position this bundle
-        // admits: the narrowest rung whose sweep covers `valid_len` (`SweptCols::covers`, never `>=` on
-        // bare integers — the sibling ladder is keyed by the batch WIDTH), else the baked fallback.
-        let Some(meta) = self.code.reroll.as_ref() else {
-            return Err(anyhow!(
-                "bundle {}: {} decode rung(s) and no ladder to select among them",
-                self.code.fp,
-                self.body_rungs.len()
-            ));
         };
-        let (at, rung) = meta
-            .ladder()
-            .map_err(|e| anyhow!("bundle {}: {e}", self.code.fp))?
-            .rung_for(valid_len.max(0) as u64);
+        // ⭐ THE ONE SELECTION (`Ladder::rung_for`): the narrowest rung whose sweep covers
+        // `valid_len` (`SweptCols::covers`, never `>=` on bare integers — the sibling ladder is keyed
+        // by the batch WIDTH), else the baked fallback.
+        let (at, rung) = meta.ladder().rung_for(valid_len.max(0) as u64);
         let variant = if rung.active_cap.covers(valid_len.max(0) as u64) {
             "rung"
         } else {
@@ -3861,7 +3883,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         off[SEG_KV.get()],
                         off[SEG_MASK.get()],
                         op.kv.gathered,
-                        op.kv.page_fold,
+                        op.kv.page_fold(),
                         op.label()
                     );
                     eprint!("{one}");
@@ -6417,6 +6439,7 @@ pub enum SuffixLaunch {
 pub struct StepBody {
     sel: BodySel,
     swept: Option<SweptCols>,
+    walks: Option<&'static [bundle::RungBody<'static>]>,
     gathers: scratchy_target_spyre::wiring::GathersKv,
     folds: bool,
     lx_op_local_bytes: u64,
@@ -6433,6 +6456,14 @@ impl StepBody {
     /// `None` for an unrolled bundle's body, which bakes no rung and so states no sweep.
     pub const fn swept(self) -> Option<SweptCols> {
         self.swept
+    }
+
+    /// ⭐ EACH CLASS'S WALK AT **THIS** BODY — its rung's baked records, one per class in the
+    /// wiring's class order (`RungBody::walk`, minted at the bake by `PagedStep::staged_walk`). The
+    /// host stages each class's step at its record and derives no walk. `None` for an unrolled
+    /// bundle's body, which bakes no rung and so states no walk.
+    pub const fn walks(self) -> Option<&'static [bundle::RungBody<'static>]> {
+        self.walks
     }
 
     /// ⭐ WHETHER **THIS** BODY READS ITS KV THROUGH A GATHERED SCRATCH — off the body's own launch
@@ -6785,6 +6816,66 @@ mod tests {
         assert_eq!(&e[..], &[0u8; 64]);
         e.resize(0).expect("resize to empty");
         assert!(e.is_empty());
+    }
+
+    /// ⭐ THE STAGING SLOT'S OWN LAW, ON BOTH TWINS — the boot send's page round-up is
+    /// structural against the shadow AND its walk covers it in the region. A bake may
+    /// declare a segment of any byte size (the gemma-4 12b bf16 build's seg1 held
+    /// 17,035,401,216 B — a whole 2 KiB page count, half a 4 KiB one), and its staged
+    /// extent may reach the brim; `send_prefix_and_fill` rounds that prefix UP to a whole
+    /// page, which must land inside the shadow (the first refusal: "cannot cover a … B
+    /// prefix") and inside the region the walk covers (the second: the walk's
+    /// cover-each-chunk-once law stopped at the raw extent). Pinned here without a card:
+    /// BOTH twins are born at `staging_extent` — the shadow's length and the region the
+    /// alloc requests are the same page-rounded extent — and for every staged extent up
+    /// to and including the slot, the rounded send never passes either twin.
+    #[test]
+    fn a_staging_shadow_admits_the_page_rounded_boot_send() {
+        // The bake's own number, half a page past the last whole one.
+        let seg = 17_035_401_216usize;
+        assert_eq!(
+            seg % (HOST_PAGE / 2),
+            0,
+            "the fixture's premise: 2 KiB-aligned"
+        );
+        assert_eq!(seg % HOST_PAGE, HOST_PAGE / 2, "…but not 4 KiB-aligned");
+        let shadow = HostShadow::staging(seg as u64).expect("mmap of the shadow");
+        let shadow = shadow.host().expect("a staging shadow is host-owned");
+        assert_eq!(shadow.len(), pages_of(seg));
+        // The region the alloc requests is the SAME page-rounded extent — the device
+        // twin. (The allocator may hand back more; `total_size` only grows past this,
+        // which only grows the walk's coverage.)
+        let region = staging_extent(seg as u64) as usize;
+        assert_eq!(region, shadow.len(), "the twins are one extent");
+        // The send's own arithmetic, restated as the property it must now always have:
+        // staged at the brim (and one byte either side of it), the rounded send — the
+        // slice `send_prefix_and_fill` takes — exists in the shadow, and the walk that
+        // covers the region reaches past it.
+        for staged in [seg - 1, seg, shadow.len()] {
+            let send = staged.min(shadow.len()).min(region).div_ceil(HOST_PAGE) * HOST_PAGE;
+            assert!(
+                shadow.get(..send).is_some(),
+                "a {staged} B staged prefix of a {} B shadow must cover its {send} B page-rounded send",
+                shadow.len()
+            );
+            assert!(
+                region >= send,
+                "the {} B region's window walk must cover the {send} B page-rounded send",
+                region
+            );
+        }
+        // And the pad the rounding adds is born zeros — byte-identical on the device to
+        // the fill it replaces.
+        assert!(shadow[seg..].iter().all(|&x| x == 0));
+        // A whole-page segment states the same shadow as before the law (no growth).
+        assert_eq!(
+            HostShadow::staging(4 * HOST_PAGE as u64)
+                .expect("mmap")
+                .host()
+                .expect("host")
+                .len(),
+            4 * HOST_PAGE
+        );
     }
 
     /// The seat law: a bundle runs in a process only when both agree on the world — no window and
