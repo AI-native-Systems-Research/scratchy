@@ -1387,13 +1387,16 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
     let arity = match &node.op {
         SubOp::RmsNorm { .. } => 2,
         SubOp::SiluMul => 2,
-        // ⭐ THE MATMUL'S ARITY IS THE WEIGHT SCHEME'S OWN LAYOUT
-        // (`scratchy_subtile::subtile_ir::MatmulLayout`): `[act, weight]`, plus the
-        // fp8 scheme's `weight_scale`. The Affine scheme states no scale operand (its
-        // scales/biases resolve from the SAME weight source under tensor roles).
-        SubOp::MatmulTile { weight, .. } => {
-            scratchy_subtile::subtile_ir::MatmulLayout::of(*weight).arity()
-        }
+        // ⭐ THE MATMUL'S ARITY IS THE WEIGHT SCHEME'S OWN: Dense is arity-2
+        // `[act, weight]`, Fp8Dynamic is arity-3 `[act, weight_fp8, weight_scale]`
+        // (the same routing `lower_matmul_node` does on `node.inputs.get(2)`). The
+        // Affine scheme stays arity-2 (its scales/biases resolve from the SAME weight
+        // source under tensor roles, not as separate IR operands).
+        SubOp::MatmulTile { weight, .. } => match weight {
+            GemmWeight::Dense => 2,
+            GemmWeight::Fp8Dynamic => 3,
+            GemmWeight::Affine { .. } => 2,
+        },
         SubOp::Elementwise(EwKind::Silu | EwKind::Gelu) => 1,
         SubOp::Elementwise(_) => 2,
         SubOp::ScalarMul { .. } => 1,
@@ -2494,7 +2497,6 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         softmax_state: _,
         mask,
         attention,
-        operands,
     } = &node.op
     else {
         return Err(
@@ -2503,12 +2505,13 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     };
     // The window rides the mask stack, never the kernels: a key is live for the query at `pos` iff
     // `pos − window + 1 ≤ kv ≤ pos`, staged over the walk the window bounds. The paged walk reads a
-    // resident prefix (the pools, the layout's first segment) and the step's new rows (its last).
-    if operands.step_segment().is_none() {
+    // resident prefix (the pools, inputs 1 and 2) and the step's new rows (inputs 3 and 4).
+    if node.inputs.len() < 5 {
         return Err(format!(
-            "triton splice: AttnDecode t{} reads a resident cache alone — no step segment for \
-             the paged walk to write",
+            "triton splice: AttnDecode t{} expects 5 inputs [q, k cache, v cache, new k, new v], \
+             found {}",
             node.output.tensor.index(),
+            node.inputs.len()
         ));
     }
     // The walk reads the step's own keys out of the pools, and the only thing that puts them there
@@ -2543,8 +2546,8 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // The pools are the resident prefix — the layout's first segment.
     let pools = KvPools::of(
         ir,
-        &node.inputs[operands.k(0)],
-        &node.inputs[operands.v(0)],
+        &node.inputs[1],
+        &node.inputs[2],
         kv_width,
         &format!("AttnDecode t{}", node.output.tensor.index()),
     )?;
@@ -2552,7 +2555,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // pool's own count stays what `pools` states, which the batch's eligibility below compares a
     // chunk's gather against.
     let view = ContextPages::of_slots(positive(*valid_len, "the attention's context")?);
-    whole(ir, &node.inputs[operands.q()], mq, nqh * hd.get(), "query")?;
+    whole(ir, &node.inputs[0], mq, nqh * hd.get(), "query")?;
     whole(ir, &node.output, mq, nqh * hd.get(), "attention output")?;
     // ⭐ THE WALK'S EXTENT IS PER-REQUEST FOR A PREFILL CHUNK, THE GRAPH'S ROWS FOR THE BATCHED
     // KERNELS. The prefill kernel walks ONE request's pages — at one request the two are the same
@@ -2620,10 +2623,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             positional,
             format!("attn_s{}", node.id.index()),
             vec![
-                t(&node.inputs[operands.q()]),
+                t(&node.inputs[0]),
                 BufferId::new(tids.rep_rows),
-                t(&node.inputs[operands.k(0)]),
-                t(&node.inputs[operands.v(0)]),
+                t(&node.inputs[1]),
+                t(&node.inputs[2]),
                 BufferId::new(tids.chunk_pages),
                 BufferId::new(tids.chunk_masks),
                 t(&node.output),
@@ -2689,10 +2692,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         // the one law the wiring's mask-family check also reads).
         let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
         let mut bindings = vec![
-            t(&node.inputs[operands.q()]),
+            t(&node.inputs[0]),
             window(WindowTable::QueryRows),
-            t(&node.inputs[operands.k(0)]),
-            t(&node.inputs[operands.v(0)]),
+            t(&node.inputs[1]),
+            t(&node.inputs[2]),
             window(WindowTable::PageTable),
         ];
         if decode {
@@ -2768,14 +2771,9 @@ pub fn kv_pool_format<F: scratchy_subtile::subtile_ir::RopeForm>(
             _ => None,
         })
     };
-    // The K and V a writer stores — its own layout's (`KvWriterLayout`).
-    let stored = |w: scratchy_subtile::subtile_ir::KvWriterLayout| {
-        (&writer.inputs[w.k()], &writer.inputs[w.v()])
-    };
-    match (&writer.op, writer.op.kv_writer()) {
+    match (&writer.op, &writer.inputs[..]) {
         (SubOp::RopeAppend { .. }, _) => Ok(KvPoolFormat::Fp16),
-        (SubOp::KvAppend { .. }, Some(w)) => match (quantized(stored(w).0), quantized(stored(w).1))
-        {
+        (SubOp::KvAppend { .. }, [k, v, _, _]) => match (quantized(k), quantized(v)) {
             (Some(ks), Some(vs)) if ks == vs => Ok(KvPoolFormat::Fp8(ks)),
             (None, None) => Ok(KvPoolFormat::Fp16),
             _ => Err(format!(
@@ -2953,43 +2951,42 @@ pub fn lower_kv_write<
     // The writer's key, value and pools, and the class's facts off the op's own attention value
     // (minted at the bridge): the head dim is the writer's own, the head count the mask class's —
     // never a division of the region's width, which is CHECKED against them below.
-    // The K it writes is a `RopeAppend`'s own rotated output, a `KvAppend`'s K operand; its V and
-    // pools are the writer's layout's (`KvWriterLayout`).
-    use scratchy_subtile::subtile_ir::KvWriterLayout;
-    let (attention, head_dim, attn, key, w) = match &node.op {
-        SubOp::RopeAppend {
-            attention,
-            rope,
-            attn,
-            ..
-        } => (
-            *attention,
-            rope.head_dim(*attention),
-            *attn,
-            &node.output,
-            KvWriterLayout::ROPE_APPEND,
-        ),
-        SubOp::KvAppend {
-            attention,
-            head_dim,
-            attn,
-            ..
-        } => (
-            *attention,
-            *head_dim,
-            *attn,
-            &node.inputs[KvWriterLayout::KV_APPEND.k()],
-            KvWriterLayout::KV_APPEND,
-        ),
-        op => {
-            return Err(format!(
-                "triton splice: lower_kv_write called on {} t{}, which is no KV writer",
-                op.name(),
-                node.output.tensor.index(),
-            ));
-        }
-    };
-    let [value, k_pool, v_pool] = [w.v(), w.k_cache(), w.v_cache()].map(|s| &node.inputs[s]);
+    let (attention, head_dim, attn, [key, value, k_pool, v_pool]) =
+        match (&node.op, &node.inputs[..]) {
+            (
+                SubOp::RopeAppend {
+                    attention,
+                    rope,
+                    attn,
+                    ..
+                },
+                [_, _, _, v, kc, vc],
+            ) => (
+                *attention,
+                rope.head_dim(*attention),
+                *attn,
+                [&node.output, v, kc, vc],
+            ),
+            (
+                SubOp::KvAppend {
+                    attention,
+                    head_dim,
+                    attn,
+                    ..
+                },
+                [k, v, kc, vc],
+            ) => (*attention, *head_dim, *attn, [k, v, kc, vc]),
+            (op, inputs) => {
+                return Err(format!(
+                    "triton splice: lower_kv_write called on {} t{} with {} inputs — a KV writer \
+                     is a RopeAppend `[k, cos, sin, v, k cache, v cache]` or a KvAppend `[k, v, \
+                     k cache, v cache]`",
+                    op.name(),
+                    node.output.tensor.index(),
+                    inputs.len()
+                ));
+            }
+        };
     let name = node.op.name();
     let g = attention.class(attn.class());
     let (hd, nkvh) = (

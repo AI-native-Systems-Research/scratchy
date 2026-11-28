@@ -2468,7 +2468,6 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
             attention,
             valid_len,
             scratchy_subtile::subtile_ir::AttnMask::Causal,
-            scratchy_subtile::subtile_ir::AttnLayout::of_arity(5).expect("a two-segment layout"),
         ),
         m: mq,
         inputs: vec![
@@ -2575,13 +2574,7 @@ fn attn_ir_fp8(s: AttnShape, scale: f32) -> SubtileIR {
                 inputs: vec![Op(0), Op(1), Ext(1), Ext(2)],
             },
             OpDesc {
-                op: SubOp::attn_decode(
-                    attention,
-                    s.cap,
-                    AttnMask::Causal,
-                    scratchy_subtile::subtile_ir::AttnLayout::of_arity(5)
-                        .expect("a two-segment layout"),
-                ),
+                op: SubOp::attn_decode(attention, s.cap, AttnMask::Causal),
                 m: mq,
                 inputs: vec![Ext(0), Ext(1), Ext(2), Op(2), Ext(4)],
             },

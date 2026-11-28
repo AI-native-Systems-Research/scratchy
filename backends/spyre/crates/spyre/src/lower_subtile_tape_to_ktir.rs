@@ -215,9 +215,8 @@ pub(crate) fn scalar_mul_weight_folds<F: RopeForm>(
 /// node's arm skipped.
 ///
 /// The producer walk, and ⛔ EVERY REFUSAL IS A CORRECTNESS FACT:
-///   * the query (`AttnLayout::q`) must be a rope's WHOLE output — its producer is the
-///     `RopeRotate` — and the step segment's K the `RopeAppend`'s; a pre-populated cache region
-///     or any other
+///   * `inputs[0]` (Q) must be a rope's WHOLE output — its producer is the `RopeRotate` — and
+///     `inputs[3]` (new K) the `RopeAppend`'s; a pre-populated cache region or any other
 ///     producer shape refuses (the walk is granite's chain, stated as a shape and not guessed
 ///     at: `matmul → rope → attention`);
 ///   * the rope's first input must be a MATMUL's whole output, whose LAST input is the fold
@@ -292,21 +291,13 @@ pub(crate) fn attn_scale_weight_folds<F: RopeForm>(
     };
     let mut folds = Vec::new();
     for node in &ir.nodes {
-        let SubOp::AttnDecode {
-            attention,
-            operands,
-            ..
-        } = &node.op
-        else {
+        let SubOp::AttnDecode { attention, .. } = &node.op else {
             continue;
         };
-        // The walk is the two live sides — the query and the step's new K, by the op's own
-        // layout. A sinks attention keeps its in-kernel scale (the fold's walk is stated for the
-        // sinks-free form only), and an attention over a resident cache alone has no new K.
-        let (Some(step), None) = (operands.step_segment(), operands.sinks()) else {
+        // inputs = [q, prefix_k, prefix_v, new_k, new_v] — the walk is the two live sides.
+        let [q, _prefix_k, _prefix_v, new_k, _new_v] = node.inputs.as_slice() else {
             continue;
         };
-        let (q, new_k) = (&node.inputs[operands.q()], &node.inputs[operands.k(step)]);
         // The model's scale at this node's class, off the facts.
         let scale = attention.scale().get();
         if scale == 1.0 {
@@ -1630,10 +1621,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
         let mut step_of_class: Option<crate::wiring::PagedStep> = None;
         for n in &ir.nodes {
             let SubOp::AttnDecode {
-                mask,
-                attention,
-                operands,
-                ..
+                mask, attention, ..
             } = &n.op
             else {
                 continue;
@@ -1642,8 +1630,13 @@ pub fn paged_step_of_ir<F: RopeForm>(
             if scratchy_triton_splice::AttnStepKey::of_attention(mask, attention) != *key {
                 continue;
             }
-            // The K cache is the resident prefix's K — the layout's first segment.
-            let cache = &n.inputs[operands.k(0)];
+            // The K cache is the resident prefix's K — input 1.
+            let cache = n.inputs.get(1).ok_or_else(|| {
+                SuperDscError(format!(
+                    "AttnDecode t{} states no K cache input",
+                    n.output.tensor.index()
+                ))
+            })?;
             let rows = ir.tensors[cache.tensor.index()].rows;
             let Some(cache_slots) =
                 std::num::NonZeroU32::new(rows).filter(|r| r.get().is_multiple_of(slots))
@@ -2839,11 +2832,13 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
                 // the KSPLIT branch (out > 16384) never fires for them.
                 match n.op.gemm_weight_input() {
-                    // kernel0-collected: every matmul, through its own layout.
-                    Some(_) if let Some(l) = n.op.matmul() => {
+                    Some(1)
+                        if matches!(n.op, SubOp::MatmulTile { .. })
+                            && (n.inputs.len() == 2 || n.inputs.len() == 3) =>
+                    {
                         kernel0.push((
-                            n.inputs[l.weight()].tensor.index() as u32,
-                            n.inputs[l.act()].region.cols.len,
+                            n.inputs[1].tensor.index() as u32,
+                            n.inputs[0].region.cols.len,
                             // DEVICE out extent via the TYPE-SAFE `DeviceWidth` — the SAME rule as the
                             // worker's weight zero-pad and the slot reservation, so the RetileDescriptor
                             // device_size, the per-core address, and the staged buffer agree by
@@ -3989,8 +3984,6 @@ mod attn_scale_weight_fold_tests {
                     attention,
                     33,
                     scratchy_subtile::subtile_ir::AttnMask::Causal,
-                    scratchy_subtile::subtile_ir::AttnLayout::of_arity(5)
-                        .expect("a two-segment layout"),
                 ),
                 m: 1,
                 inputs: vec![
@@ -4136,8 +4129,6 @@ mod attn_scale_weight_fold_tests {
                         attention,
                         33,
                         scratchy_subtile::subtile_ir::AttnMask::Causal,
-                        scratchy_subtile::subtile_ir::AttnLayout::of_arity(5)
-                            .expect("a two-segment layout"),
                     ),
                     m: 1,
                     inputs: vec![

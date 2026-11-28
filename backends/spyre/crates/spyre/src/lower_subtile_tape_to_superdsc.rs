@@ -1417,7 +1417,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     if ir
         .nodes
         .iter()
-        .any(|n| n.op.matmul().is_some_and(|l| l.scale().is_some()))
+        .any(|n| matches!(n.op, SubOp::MatmulTile { .. }) && n.inputs.len() == 3)
     {
         let a = SegRole::Activation.segment();
         let sz = Fp16::ELEMS_PER_STICK as u64 * 2; // [1, stick] fp16
@@ -2947,16 +2947,12 @@ fn stage_synth_weights<F: RopeForm>(
     let mut scale_rows: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for node in &ir.nodes {
         match &node.op {
-            SubOp::MatmulTile { .. } => {
-                // The scheme's layout names the payload and the scale — a scale-free scheme has
-                // neither.
-                let layout = node.op.matmul();
-                if let Some(l) = layout
-                    && let (Some(payload), Some(scale)) = (l.fp8_payload(), l.scale())
-                {
-                    fp8_payloads.insert(node.inputs[payload].tensor.index() as u32);
-                    scale_rows.insert(node.inputs[scale].tensor.index() as u32);
-                }
+            SubOp::MatmulTile { weight, .. }
+                if matches!(weight, scratchy_subtile::lower::GemmWeight::Fp8Dynamic)
+                    && node.inputs.len() == 3 =>
+            {
+                fp8_payloads.insert(node.inputs[1].tensor.index() as u32);
+                scale_rows.insert(node.inputs[2].tensor.index() as u32);
             }
             // `[rows, over, weight(, w_scale)]` — same law for the all-rows form.
             SubOp::AllRowsMatmul if node.inputs.len() == 4 => {
@@ -2997,9 +2993,8 @@ fn stage_synth_weights<F: RopeForm>(
     let mut gemm_weights: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for node in &ir.nodes {
         match &node.op {
-            SubOp::MatmulTile { weight, .. } => {
-                let w = scratchy_subtile::subtile_ir::MatmulLayout::of(*weight).weight();
-                gemm_weights.insert(node.inputs[w].tensor.index() as u32);
+            SubOp::MatmulTile { .. } => {
+                gemm_weights.insert(node.inputs[1].tensor.index() as u32);
             }
             SubOp::AllRowsMatmul => {
                 gemm_weights.insert(node.inputs[2].tensor.index() as u32);
@@ -3206,9 +3201,11 @@ fn eval_attn_packed<F: RopeForm>(
     packed: Option<(u32, u32)>,
 ) -> Vec<f32> {
     use scratchy_subtile::subtile_ir as sir;
-    let (Some((w, requests)), sir::SubOp::AttnDecode { operands, .. }) = (packed, &node.op) else {
+    let (Some((w, requests)), sir::SubOp::AttnDecode { .. }) = (packed, &node.op) else {
         return sir::eval_node(node, ir, scale_site, bufs);
     };
+    // `[q, (k, v)…, sinks?]`: an even input count carries the trailing sinks weight.
+    let segments_end = node.inputs.len() - usize::from(node.inputs.len().is_multiple_of(2));
     let g = w * requests;
     // A region on the graph's row frame: the whole rows of a tensor whose row count IS the
     // graph's. Anything else an attention's Q / new-KV / output might name has no staging law
@@ -3227,7 +3224,7 @@ fn eval_attn_packed<F: RopeForm>(
     for req in 0..requests {
         let mut viewed = node.clone();
         // Q — the graph's rows.
-        let q = operands.q();
+        let q = 0;
         assert!(
             graph_framed(&viewed.inputs[q]),
             "a packed attention's query region is not the graph's whole rows — no staging law \
@@ -3236,7 +3233,7 @@ fn eval_attn_packed<F: RopeForm>(
         viewed.inputs[q] = reslice(&viewed.inputs[q], req);
         // The (K,V) segments (the layout's — the sinks weight is none of them): an op-output is
         // the request's NEW rows; a source is the pool prefix every request reads, whole.
-        for inp in &mut viewed.inputs[operands.segment_inputs()] {
+        for inp in &mut viewed.inputs[1..segments_end] {
             if ir.is_source(inp.tensor) {
                 continue;
             }
@@ -3584,10 +3581,13 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
         // `e4m3_rt` on the raw synth) — re-tripping it would quantize the decoded
         // value a second time at the same scale, so only an UNstaged payload (one
         // the byte staging does not own) takes the round-trip re-eval.
-        if let Some(l) = node_ref.op.matmul()
-            && let (Some(payload), Some(scale)) = (l.fp8_payload(), l.scale())
+        if let SubOp::MatmulTile {
+            weight: scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
+            ..
+        } = &node_ref.op
+            && node_ref.inputs.len() == 3
         {
-            let w_tid = node_ref.inputs[payload].tensor.index();
+            let w_tid = node_ref.inputs[1].tensor.index();
             if !saved_weights.iter().any(|(t, _)| *t == w_tid) {
                 let saved = std::mem::take(&mut bufs[w_tid]);
                 bufs[w_tid] = saved.iter().map(|v| e4m3_rt(*v)).collect();
@@ -3595,7 +3595,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
                 bufs[w_tid] = saved;
             }
             let ws_eff = half::f16::from_f32(
-                ws_fold(node_ref.inputs[scale].tensor.index() as u32) / FP8_SYNTH_SCALE,
+                ws_fold(node_ref.inputs[2].tensor.index() as u32) / FP8_SYNTH_SCALE,
             )
             .to_f32();
             for v in out.iter_mut() {
@@ -3912,10 +3912,13 @@ fn teacher_forced_walk<F: RopeForm>(
             Some(p) if is_collective(&node_ref.op) => p.collective(node_ref, ir, &tf),
             _ => eval_attn_packed(node_ref, ir, scale_site, &tf, packed),
         };
-        if let Some(l) = node_ref.op.matmul()
-            && let (Some(payload), Some(scale)) = (l.fp8_payload(), l.scale())
+        if let SubOp::MatmulTile {
+            weight: scratchy_subtile::lower::GemmWeight::Fp8Dynamic,
+            ..
+        } = &node_ref.op
+            && node_ref.inputs.len() == 3
         {
-            let w_tid = node_ref.inputs[payload].tensor.index();
+            let w_tid = node_ref.inputs[1].tensor.index();
             // Same law as the golden's arm: a materialized payload IS the
             // round trip already; only an unstaged payload re-evaluates.
             if !saved_weights.iter().any(|(t, _)| *t == w_tid) {
@@ -3925,7 +3928,7 @@ fn teacher_forced_walk<F: RopeForm>(
                 tf[w_tid] = saved;
             }
             let ws_eff = half::f16::from_f32(
-                ws_fold(node_ref.inputs[scale].tensor.index() as u32) / FP8_SYNTH_SCALE,
+                ws_fold(node_ref.inputs[2].tensor.index() as u32) / FP8_SYNTH_SCALE,
             )
             .to_f32();
             for v in tf_out.iter_mut() {
@@ -4457,11 +4460,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .iter()
         .filter_map(|n| match &n.op {
             SubOp::AttnDecode {
-                mask,
-                attention,
-                operands,
-                ..
-            } => {
+                mask, attention, ..
+            } if n.inputs.len() >= 3 => {
                 let g = attention.class(mask.class());
                 // The node's class by the splice's one classifier; its step is that class's.
                 let class = scratchy_triton_splice::attn_step_class_of(
@@ -4471,10 +4471,10 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 .ok()?;
                 let step = paged.iter().find(|p| p.class.index() == class)?;
                 let hd = g.head_dim().get() as usize;
-                // The pools are the resident prefix — the layout's first segment.
+                // The pools are the resident prefix — inputs 1 and 2.
                 Some([
-                    (n.inputs[operands.k(0)].tensor.index() as u32, (*step, hd)),
-                    (n.inputs[operands.v(0)].tensor.index() as u32, (*step, hd)),
+                    (n.inputs[1].tensor.index() as u32, (*step, hd)),
+                    (n.inputs[2].tensor.index() as u32, (*step, hd)),
                 ])
             }
             _ => None,
@@ -4485,9 +4485,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .nodes
         .iter()
         .filter_map(|n| match &n.op {
-            SubOp::AttnDecode { operands, .. } => Some([
-                n.inputs[operands.k(0)].tensor.index() as u32,
-                n.inputs[operands.v(0)].tensor.index() as u32,
+            SubOp::AttnDecode { .. } if n.inputs.len() >= 3 => Some([
+                n.inputs[1].tensor.index() as u32,
+                n.inputs[2].tensor.index() as u32,
             ]),
             _ => None,
         })
@@ -4511,8 +4511,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 .iter()
                 .filter_map(|n| match &n.op {
                     // The cached rows: the resident prefix of an attention with a step segment.
-                    SubOp::AttnDecode { operands, .. } if operands.step_segment().is_some() => {
-                        Some(n.inputs[operands.k(0)].region.rows.len as usize)
+                    SubOp::AttnDecode { .. } if n.inputs.len() >= 5 => {
+                        Some(n.inputs[1].region.rows.len as usize)
                     }
                     _ => None,
                 })
@@ -4904,12 +4904,11 @@ fn reslice_attn_prefix<F: RopeForm>(ir: &mut SubtileIR<F>, bound: u32) {
     for n in &mut ir.nodes {
         if let SubOp::AttnDecode {
             producer: scratchy_subtile::subtile_ir::KvCacheProducer::SameForwardRopeAppend { .. },
-            operands,
             ..
         } = &n.op
         {
-            // The resident prefix — the layout's first segment.
-            for idx in [operands.k(0), operands.v(0)] {
+            // The resident prefix — inputs 1 and 2.
+            for idx in [1, 2] {
                 let r = &mut n.inputs[idx];
                 r.region.rows = scratchy_subtile::subtile_ir::Range::new(
                     r.region.rows.start,
