@@ -251,32 +251,8 @@ fn effective_block_size(configured: KvBlockTokens) -> KvBlockTokens {
 /// chunk. Keeps sliding KV a few hundred MiB at 32k vs ~1 GiB.
 const SWA_PREFILL_CHUNK_CAP: usize = 2048;
 
-/// The stop tokens the engine honors: the ones the checkpoint declares
-/// ([`declared_eos_token_ids`]), or, where it declares none, the tokenizer's own end of sequence
-/// ([`Tokenizer::eos_token_id`]). A request then still stops on an end of sequence, and a guided
-/// grammar, which ends only on the engine's stop tokens (`GrammarVocab::new`), ends where the
-/// request stops. With neither there are none: a request stops only at its `max_tokens`, and a
-/// grammar request decodes unconstrained.
-fn resolve_eos_token_ids(
-    hf_config: &HfModelConfig,
-    model_dir: Option<&std::path::Path>,
-    preloaded_tokenizer: Option<&Tokenizer>,
-) -> Vec<u32> {
-    let declared = declared_eos_token_ids(hf_config, model_dir, preloaded_tokenizer);
-    match (
-        declared.is_empty(),
-        preloaded_tokenizer.and_then(Tokenizer::eos_token_id),
-    ) {
-        (true, Some(eos)) => {
-            info!("The checkpoint declares no end of sequence: stopping on the tokenizer's, {eos}");
-            vec![eos]
-        }
-        _ => declared,
-    }
-}
-
-/// Resolve the full set of stop-on-generate token IDs the checkpoint
-/// declares, merging three HuggingFace conventions:
+/// Resolve the full set of stop-on-generate token IDs the engine
+/// should honor, merging three HuggingFace conventions:
 ///
 /// 1. `config.json::eos_token_id` — single int or array. Always read. A composite config with
 ///    none at its top level gives its text backbone's, `text_config.eos_token_id` (Qwen3.5), as
@@ -288,8 +264,10 @@ fn resolve_eos_token_ids(
 ///    `{content: ...}` object) naming the actual end-of-turn token
 ///    for the chat template (e.g. Llama-3-Instruct stores
 ///    `"<|eot_id|>"` here, distinct from `config.json::eos_token_id`
-///    = 128001 which is `<|end_of_text|>`). Resolved against the
-///    loaded tokenizer's vocab; missing tokenizer → skipped.
+///    = 128001 which is `<|end_of_text|>`) — and
+///    `special_tokens_map.json::eos_token`, the other file transformers'
+///    tokenizer reads it from. Resolved against the loaded tokenizer's
+///    vocab; missing tokenizer → skipped.
 ///
 /// Without #3 the chat loop never stops on `<|eot_id|>` (128009) for
 /// Llama-3-Instruct: `config.json::eos_token_id` is 128001, the base
@@ -297,7 +275,7 @@ fn resolve_eos_token_ids(
 /// emits only after a final `<|eot_id|>`. Replicates the merge
 /// `transformers.generation.utils.GenerationMixin._prepare_generation_config`
 /// performs on the Python side.
-fn declared_eos_token_ids(
+fn resolve_eos_token_ids(
     hf_config: &HfModelConfig,
     model_dir: Option<&std::path::Path>,
     preloaded_tokenizer: Option<&Tokenizer>,
@@ -348,21 +326,25 @@ fn declared_eos_token_ids(
         }
     }
 
-    // (3) tokenizer_config.json::eos_token (string) → resolved via tokenizer.
+    // (3) The `eos_token` (string, or `{content: ...}`) of tokenizer_config.json and of
+    // special_tokens_map.json → resolved via tokenizer: the two files transformers' tokenizer
+    // reads it from.
     let tok_cfg_path = dir.join("tokenizer_config.json");
-    if let (Ok(bytes), Some(tokenizer)) = (std::fs::read(&tok_cfg_path), preloaded_tokenizer)
-        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(eos) = json.get("eos_token")
-    {
-        let token_str: Option<&str> = if let Some(s) = eos.as_str() {
-            Some(s)
-        } else {
-            eos.get("content").and_then(|v| v.as_str())
-        };
-        if let Some(s) = token_str
-            && let Some(id) = tokenizer.token_to_id(s)
+    for path in [tok_cfg_path.clone(), dir.join("special_tokens_map.json")] {
+        if let (Ok(bytes), Some(tokenizer)) = (std::fs::read(&path), preloaded_tokenizer)
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(eos) = json.get("eos_token")
         {
-            push(id, &mut out);
+            let token_str: Option<&str> = if let Some(s) = eos.as_str() {
+                Some(s)
+            } else {
+                eos.get("content").and_then(|v| v.as_str())
+            };
+            if let Some(s) = token_str
+                && let Some(id) = tokenizer.token_to_id(s)
+            {
+                push(id, &mut out);
+            }
         }
     }
 
@@ -2365,11 +2347,11 @@ mod tests {
         );
     }
 
-    /// A checkpoint that declares no end of sequence stops on its tokenizer's own (`</s>`), so a
-    /// request, and a guided grammar ending on the engine's stop tokens, end there. One that
-    /// declares any keeps its own alone.
+    /// A checkpoint that declares its end of sequence only in `special_tokens_map.json` stops on
+    /// it, as transformers' tokenizer reads it there; the same token in `tokenizer_config.json`
+    /// adds nothing beside it. One that declares it nowhere has none.
     #[test]
-    fn a_checkpoint_declaring_no_eos_stops_on_the_tokenizers() {
+    fn a_checkpoint_declaring_its_eos_only_in_the_special_tokens_map_stops_on_it() {
         let tokenizer_json = r#"{
             "version": "1.0",
             "added_tokens": [
@@ -2380,20 +2362,24 @@ mod tests {
         }"#;
         let tokenizer = Tokenizer::from_hf_tokenizer(tokenizer_json.parse().unwrap());
         let config = HfModelConfig::default();
-        assert_eq!(
-            resolve_eos_token_ids(&config, None, Some(&tokenizer)),
-            vec![2]
-        );
-        assert!(resolve_eos_token_ids(&config, None, None).is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = || resolve_eos_token_ids(&config, Some(dir.path()), Some(&tokenizer));
+        assert!(resolved().is_empty(), "declared nowhere");
 
-        let mut declaring = HfModelConfig::default();
-        declaring
-            .extra
-            .insert("eos_token_id".to_string(), serde_json::json!(1));
-        assert_eq!(
-            resolve_eos_token_ids(&declaring, None, Some(&tokenizer)),
-            vec![1]
-        );
+        std::fs::write(
+            dir.path().join("special_tokens_map.json"),
+            r#"{"eos_token": {"content": "</s>", "lstrip": false, "normalized": false,
+                              "rstrip": false, "single_word": false}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(), vec![2]);
+
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"eos_token": "</s>"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(), vec![2]);
     }
 
     #[test]
