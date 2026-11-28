@@ -2103,17 +2103,14 @@ pub fn paged_window_of_class(class: usize, window: u32, table: WindowTable) -> u
 /// cannot mean one geometry at the kernel and another at the staged tables.
 pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
-) -> Vec<(u32, u32)> {
-    let mut out: Vec<(u32, u32)> = ir
+) -> Vec<AttnStepKey> {
+    let mut out: Vec<AttnStepKey> = ir
         .nodes
         .iter()
         .filter_map(|n| match &n.op {
             SubOp::AttnDecode {
                 mask, attention, ..
-            } => Some((
-                mask.window().map(|w| w.get()).unwrap_or(0),
-                attention.class(mask.class()).kv_heads().get(),
-            )),
+            } => Some(AttnStepKey::of_attention(mask, attention)),
             _ => None,
         })
         .collect();
@@ -2122,20 +2119,50 @@ pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
     out
 }
 
+/// ⭐ ONE ATTENTION STEP GEOMETRY — the op's own window (`None`: causal) and kv-head count, the
+/// pair a paged step's tables are specific to. Ordered window first, a causal op below every
+/// windowed one, so [`attn_step_classes`]'s descending sort puts the widest window at class 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AttnStepKey {
+    window: Option<std::num::NonZeroU32>,
+    kv_heads: u32,
+}
+
+impl AttnStepKey {
+    /// The key an `AttnDecode` states — its mask's window and its class's kv heads.
+    pub fn of_attention(
+        mask: &scratchy_subtile::subtile_ir::AttnMask,
+        attention: &scratchy_ir::model_facts::Attention,
+    ) -> AttnStepKey {
+        AttnStepKey {
+            window: mask.window(),
+            kv_heads: attention.class(mask.class()).kv_heads().get(),
+        }
+    }
+
+    /// The op's window, `None` for a causal one.
+    pub fn window(self) -> Option<std::num::NonZeroU32> {
+        self.window
+    }
+
+    /// The op's kv-head count.
+    pub fn kv_heads(self) -> u32 {
+        self.kv_heads
+    }
+}
+
 /// The class of one attention's step in [`attn_step_classes`]'s order.
 pub fn attn_step_class_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
-    window: Option<std::num::NonZeroU32>,
-    nkvh: u32,
+    key: AttnStepKey,
 ) -> Result<usize, String> {
-    let key = (window.map(|w| w.get()).unwrap_or(0), nkvh);
     attn_step_classes(ir)
         .iter()
         .position(|k| *k == key)
         .ok_or_else(|| {
             format!(
-                "triton splice: an AttnDecode of window {key:?} is not among the graph's \
-                 attention step classes"
+                "triton splice: an AttnDecode of {key:?} is not among the graph's attention \
+                 step classes"
             )
         })
 }
@@ -2625,7 +2652,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // geometries each read their own staged page table, mask stack and write rows. The class is
     // hoisted because the window family below is class-aware too: a window's page table and mask
     // stack are the class's own ([`paged_window_of_class`]).
-    let class = attn_step_class_of(ir, window, nkvh)?;
+    let class = attn_step_class_of(ir, AttnStepKey::of_attention(mask, attention))?;
     let tids = PagedStepTids::of_class(class);
     // ⭐ THE POOLS' FORMAT IS THE TAPE'S — the writer this attention's cache names
     // ([`attn_pool_format`]), never a build selection.
@@ -3092,7 +3119,7 @@ pub fn lower_kv_write<
                 node.id.index()
             )
         })? as u32;
-    let (window, reader_nkvh) = ir
+    let reader = ir
         .nodes
         .iter()
         .filter_map(|n| match &n.op {
@@ -3105,10 +3132,7 @@ pub fn lower_kv_write<
                         ..
                     },
                 ..
-            } if *producer_node_idx == idx => Some((
-                mask.window(),
-                attention.class(mask.class()).kv_heads().get(),
-            )),
+            } if *producer_node_idx == idx => Some(AttnStepKey::of_attention(mask, attention)),
             _ => None,
         })
         .next()
@@ -3119,16 +3143,16 @@ pub fn lower_kv_write<
                 node.output.tensor.index()
             )
         })?;
-    if reader_nkvh != nkvh {
+    if reader.kv_heads() != nkvh {
         return Err(format!(
             "triton splice: RopeAppend t{} writes {} kv head(s) for an attention of {} — the \
              writer and its reader disagree about the cache's geometry",
             node.output.tensor.index(),
             nkvh,
-            reader_nkvh
+            reader.kv_heads()
         ));
     }
-    let class = attn_step_class_of(ir, window, nkvh)?;
+    let class = attn_step_class_of(ir, reader)?;
     let bindings = vec![
         t(key),
         t(value),

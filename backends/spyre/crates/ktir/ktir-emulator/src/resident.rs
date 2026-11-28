@@ -644,17 +644,8 @@ impl ResidentExecutor {
     /// read answers them (the row door reads word 0 of each row's sticks
     /// only).
     fn write_door_stick(&self, prog: usize, tid: u64, vals: &[f32]) -> Result<(), String> {
-        let s = *self
-            .stick
-            .get(&tid)
-            .ok_or_else(|| format!("door: t{tid} has no resident stick"))?;
         let n = self.door_numel(prog, tid);
-        if n == 0 {
-            return Err(format!(
-                "door: t{tid} has no derived extent in program {prog}"
-            ));
-        }
-        if vals.len() != n {
+        if n != 0 && vals.len() != n {
             return Err(format!(
                 "door: t{tid} states {n} elements; the door wrote {} — a per-row window that \
                  disagrees with the stick's own extent is a mis-derived width, never a \
@@ -662,12 +653,7 @@ impl ResidentExecutor {
                 vals.len()
             ));
         }
-        let bytes = crate::codec::encode(vals, self.dtype);
-        self.mem
-            .hbm
-            .borrow_mut()
-            .write_bytes(s * STICK_BYTES, &bytes);
-        Ok(())
+        self.write_door_window(prog, tid, vals)
     }
 
     /// THE ROW OUT'S OWN WINDOW, WRITTEN — the mint's `[width, hidden]` words, encoded
@@ -771,13 +757,6 @@ impl ResidentExecutor {
             return Err(
                 "embed_row_gather: the payload states k = 0 — the slab entry count the mint \
                  derived is empty, so the lane pattern s = word0/k has no statement"
-                    .to_string(),
-            );
-        }
-        if hidden == 0 {
-            return Err(
-                "embed_row_gather: the payload states hidden = 0 — the gathered row's own \
-                 width is the walk's element count, and a zero hidden names no row"
                     .to_string(),
             );
         }

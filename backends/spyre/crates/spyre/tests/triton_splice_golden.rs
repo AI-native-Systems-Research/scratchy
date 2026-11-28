@@ -24,11 +24,13 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "spyre-emu")]
 use scratchy_target_spyre::paged_step::PoolPage;
 
 /// A golden's pool page by number, minted through the type's own constructors: page 0 is
 /// [`PoolPage::NULL`] (these goldens deal out every page of their pool, the null page included —
 /// a fixture holding the page no request may hold), page `p` the page of scheduler block `p − 1`.
+#[cfg(feature = "spyre-emu")]
 fn pool_page(p: u32) -> PoolPage {
     match p.checked_sub(1) {
         Some(b) => PoolPage::of_block(b),

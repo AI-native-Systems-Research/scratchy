@@ -4561,8 +4561,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // The node's class by the splice's one classifier; its step is that class's.
                 let class = scratchy_triton_splice::attn_step_class_of(
                     ir,
-                    mask.window(),
-                    g.kv_heads().get(),
+                    scratchy_triton_splice::AttnStepKey::of_attention(mask, attention),
                 )
                 .ok()?;
                 let step = paged.iter().find(|p| p.class.index() == class)?;

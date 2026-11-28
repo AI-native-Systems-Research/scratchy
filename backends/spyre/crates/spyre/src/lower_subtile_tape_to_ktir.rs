@@ -1637,7 +1637,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
     // sliding_window).
     let classes = scratchy_triton_splice::attn_step_classes(ir);
     let mut out: Vec<crate::wiring::PagedStep> = Vec::new();
-    for (class, (window, nkvh)) in classes.iter().enumerate() {
+    for (class, key) in classes.iter().enumerate() {
         let mut step_of_class: Option<crate::wiring::PagedStep> = None;
         for n in &ir.nodes {
             let SubOp::AttnDecode {
@@ -1650,11 +1650,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
                 continue;
             };
             let g = attention.class(mask.class());
-            if (
-                mask.window().map(|w| w.get()).unwrap_or(0),
-                g.kv_heads().get(),
-            ) != (*window, *nkvh)
-            {
+            if scratchy_triton_splice::AttnStepKey::of_attention(mask, attention) != *key {
                 continue;
             }
             // The K cache is the resident prefix's K — the layout's first segment.
