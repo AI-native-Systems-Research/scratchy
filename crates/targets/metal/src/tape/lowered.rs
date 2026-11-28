@@ -3222,10 +3222,11 @@ pub struct BakedMetallib {
 }
 
 /// The dictionary a build's [`BakedMetallib`]s are compressed against, digested for decompression
-/// once, on the first load of any of them.
+/// once, on the first load of any of them. Empty when the build had too few bytes to train one:
+/// its frames then stand alone.
 pub struct BakedDictionary {
     pub bytes: &'static [u8],
-    prepared: std::sync::OnceLock<zstd::dict::DecoderDictionary<'static>>,
+    prepared: std::sync::OnceLock<Result<Option<ruzstd::decoding::Dictionary>, String>>,
 }
 
 impl BakedDictionary {
@@ -3236,8 +3237,14 @@ impl BakedDictionary {
         }
     }
 
-    fn prepared(&self) -> &zstd::dict::DecoderDictionary<'static> {
-        (self.prepared).get_or_init(|| zstd::dict::DecoderDictionary::copy(self.bytes))
+    fn prepared(&self) -> Result<Option<&ruzstd::decoding::Dictionary>, String> {
+        let prepared = (self.prepared).get_or_init(|| {
+            (!self.bytes.is_empty())
+                .then(|| ruzstd::decoding::Dictionary::decode_dict(self.bytes))
+                .transpose()
+                .map_err(|e| format!("baked metallib dictionary: {e}"))
+        });
+        prepared.as_ref().map(Option::as_ref).map_err(Clone::clone)
     }
 }
 
@@ -3256,11 +3263,15 @@ impl serde::Serialize for BakedDictionary {
 impl BakedMetallib {
     /// The metallib's bytes.
     pub fn decompress(&self) -> Result<Box<[u8]>, String> {
-        let dictionary = self.dictionary.prepared();
-        let mut decompressor = zstd::bulk::Decompressor::with_prepared_dictionary(dictionary)
-            .map_err(|e| format!("baked metallib dictionary: {e}"))?;
-        let bytes = decompressor
-            .decompress(self.frame, self.len)
+        // A decoder of its own (metallibs load on several threads), with its copy of the dictionary
+        let mut decoder = ruzstd::decoding::FrameDecoder::new();
+        if let Some(dictionary) = self.dictionary.prepared()? {
+            (decoder.add_dict(dictionary.clone()))
+                .map_err(|e| format!("baked metallib dictionary: {e}"))?;
+        }
+        // Decoded into the capacity: a frame of more than the baked length fails
+        let mut bytes = Vec::with_capacity(self.len);
+        (decoder.decode_all_to_vec(self.frame, &mut bytes))
             .map_err(|e| format!("baked metallib frame: {e}"))?;
         if bytes.len() != self.len {
             return Err(format!(

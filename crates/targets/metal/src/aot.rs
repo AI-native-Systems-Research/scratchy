@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
+use ruzstd::encoding::{
+    CompressionLevel, EncoderDictionary, FrameCompressor, MatchGeneratorDriver,
+};
 
 use crate::interpreter::metal::SpecializedPipelines;
 use crate::interpreter::metal::pipelines::{GemmBody, gemm_pipeline};
@@ -341,24 +344,46 @@ const DICTIONARY: usize = 1 << 20;
 /// samples enough.
 const SAMPLE: usize = 4 << 10;
 
-/// The zstd level [`pack`] compresses at: the dictionary carries the shared bytes, and higher
-/// levels save under a fifth more for several times the build time.
-const LEVEL: i32 = 3;
+/// The level [`pack`] compresses at (zstd's level 3): the dictionary carries the shared bytes, and
+/// higher levels save under a fifth more for several times the build time.
+const LEVEL: CompressionLevel = CompressionLevel::Default;
 
 /// `metallibs`, packed ([`Packed`]). Training on too few bytes for a dictionary (a kernel test's
 /// one small kernel) leaves it empty: each frame then stands alone.
 pub fn pack(metallibs: &[&[u8]]) -> Packed {
     let all = metallibs.concat();
     let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
-    let dictionary = zstd::dict::from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
+    let dictionary =
+        ruzstd::dictionary::train_from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
     let frames = (metallibs.par_iter())
-        .map(|metallib| {
-            zstd::bulk::Compressor::with_dictionary(LEVEL, &dictionary)
-                .and_then(|mut c| c.compress(metallib))
-                .unwrap_or_else(|e| panic!("bake: compress a metallib: {e}"))
-        })
+        .map_init(
+            || compressor(&dictionary),
+            |compressor, metallib| compress(compressor, metallib),
+        )
         .collect();
     Packed { dictionary, frames }
+}
+
+/// A compressor at [`LEVEL`] against `dictionary` (an empty one is none), one per thread.
+pub(crate) fn compressor<'a>(
+    dictionary: &[u8],
+) -> FrameCompressor<&'a [u8], Vec<u8>, MatchGeneratorDriver> {
+    let mut compressor = FrameCompressor::new(LEVEL);
+    let dictionary = EncoderDictionary::new(dictionary)
+        .unwrap_or_else(|e| panic!("bake: the dictionary the bake trained: {e}"));
+    compressor.set_dictionary(dictionary);
+    compressor
+}
+
+/// `bytes` as one zstd frame.
+pub(crate) fn compress<'a>(
+    compressor: &mut FrameCompressor<&'a [u8], Vec<u8>, MatchGeneratorDriver>,
+    bytes: &'a [u8],
+) -> Vec<u8> {
+    compressor.set_source(bytes);
+    compressor.set_drain(Vec::with_capacity(bytes.len() / 2));
+    compressor.compress();
+    compressor.take_drain().expect("the drain set above")
 }
 
 /// `keys`' kernels, baked, as the statics a baked tape holds

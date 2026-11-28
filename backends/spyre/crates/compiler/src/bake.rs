@@ -2023,22 +2023,36 @@ impl ImageInterner {
         // The samples the dictionary is trained on are the images cut to this size, so one image
         // alone is samples enough.
         const SAMPLE: usize = 4 << 10;
-        // The level to compress at: the dictionary carries the shared bytes, and higher levels save
-        // under a fifth more for several times the build time.
-        const LEVEL: i32 = 3;
+        // The level to compress at (zstd's level 3): the dictionary carries the shared bytes, and
+        // higher levels save under a fifth more for several times the build time.
+        const LEVEL: ruzstd::encoding::CompressionLevel =
+            ruzstd::encoding::CompressionLevel::Default;
         let all: Vec<u8> = rows.iter().flat_map(|(b, _)| b.iter().copied()).collect();
         let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
         // Training on too few bytes for a dictionary leaves it empty: each frame then stands alone.
-        let dictionary =
-            zstd::dict::from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
+        let dictionary = ruzstd::dictionary::train_from_continuous(&all, &samples, DICTIONARY)
+            .unwrap_or_default();
         use rayon::prelude::*;
         let frames: Vec<(Vec<u8>, usize)> = rows
             .par_iter()
-            .map(|(image, _)| {
-                zstd::bulk::Compressor::with_dictionary(LEVEL, &dictionary)
-                    .and_then(|mut c| c.compress(image))
-                    .unwrap_or_else(|e| panic!("[spyre-superdsc] compress a device image: {e}"))
-            })
+            .map_init(
+                // A compressor per thread, against the dictionary (an empty one is none)
+                || {
+                    let mut compressor = ruzstd::encoding::FrameCompressor::new(LEVEL);
+                    let dictionary = ruzstd::encoding::EncoderDictionary::new(&dictionary)
+                        .unwrap_or_else(|e| {
+                            panic!("[spyre-superdsc] the dictionary the bake trained: {e}")
+                        });
+                    compressor.set_dictionary(dictionary);
+                    compressor
+                },
+                |compressor, (image, _)| {
+                    compressor.set_source(image.as_slice());
+                    compressor.set_drain(Vec::with_capacity(image.len() / 2));
+                    compressor.compress();
+                    compressor.take_drain().expect("the drain set above")
+                },
+            )
             .zip(rows.par_iter().map(|(image, _)| image.len()))
             .collect();
         let mut blob: Vec<u8> = Vec::with_capacity(frames.iter().map(|(f, _)| f.len()).sum());
