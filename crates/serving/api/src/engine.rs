@@ -4703,6 +4703,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
         }
@@ -6938,7 +6939,11 @@ mod tests {
 
     impl scratchy_serving_engine::executor::Executor for FailingExecutor {
         /// It samples no grammar.
-        fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+        fn set_grammar_vocab(
+            &mut self,
+            _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+        ) {
+        }
 
         fn execute_model(
             &mut self,
@@ -6982,7 +6987,11 @@ mod tests {
 
     impl scratchy_serving_engine::executor::Executor for PanickingExecutor {
         /// It samples no grammar.
-        fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+        fn set_grammar_vocab(
+            &mut self,
+            _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+        ) {
+        }
 
         fn execute_model(
             &mut self,
@@ -7563,7 +7572,11 @@ mod tests {
 
     impl scratchy_serving_engine::executor::Executor for DeviceStepExecutor {
         /// It samples no grammar.
-        fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+        fn set_grammar_vocab(
+            &mut self,
+            _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+        ) {
+        }
 
         fn execute_model(
             &mut self,
@@ -7643,7 +7656,11 @@ mod tests {
 
     impl scratchy_serving_engine::executor::Executor for KnockingExecutor {
         /// It samples no grammar.
-        fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+        fn set_grammar_vocab(
+            &mut self,
+            _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+        ) {
+        }
 
         /// The door is the fact under test: the server's step loop hands it over, so this
         /// executor defers — without it (the loop before the wiring) it never does.

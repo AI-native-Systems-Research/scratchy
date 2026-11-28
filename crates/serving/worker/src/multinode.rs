@@ -97,8 +97,11 @@ impl Executor for MultiNodeExecutor {
     }
 
     /// To the leader's own executor: the leader samples.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-        self.inner.set_stop_token_ids(stop_token_ids);
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
+        self.inner.set_grammar_vocab(vocab);
     }
 
     fn initialize_cache(

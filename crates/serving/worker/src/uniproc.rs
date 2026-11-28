@@ -138,8 +138,11 @@ impl Executor for UniProcExecutor {
     }
 
     /// Straight through to the worker, which samples.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-        self.worker.set_stop_token_ids(stop_token_ids);
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
+        self.worker.set_grammar_vocab(vocab);
     }
 
     fn initialize_cache(
@@ -264,7 +267,7 @@ mod tests {
         let worker = NoopWorker::with_defaults(16 * 1024 * 1024);
         let recording = crate::worker::StopRecordingWorker(worker, handed.clone());
         let mut exec = UniProcExecutor::new(Box::new(recording));
-        exec.set_stop_token_ids(&[2, 0]);
+        exec.set_grammar_vocab(crate::worker::test_grammar_vocab(&[2, 0]).as_ref());
         assert_eq!(*handed.lock().unwrap(), [2, 0]);
     }
 
@@ -418,6 +421,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
             hybrid_kv: None,

@@ -496,11 +496,11 @@ pub trait Executor: Send {
         None
     }
 
-    /// Hand the engine's stop tokens to the worker that samples
-    /// ([`crate::worker::Worker::set_stop_token_ids`]): the engine calls it once, as it is built.
+    /// Hand the serving tokenizer and the engine's stop tokens to the worker that samples
+    /// ([`crate::worker::Worker::set_grammar_vocab`]): the engine calls it once, as it is built.
     /// `EngineCore` stops a request on the same ids, so the two can't disagree. No default: an
-    /// executor that kept the ids from its workers would leave their grammars ending on a guess.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]);
+    /// executor that kept them from its workers would leave their grammars with no vocabulary.
+    fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>);
 
     /// Check whether the executor is healthy.
     ///
@@ -698,7 +698,7 @@ impl NoopExecutor {
 
 impl Executor for NoopExecutor {
     /// It samples no grammar.
-    fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+    fn set_grammar_vocab(&mut self, _vocab: Option<&crate::grammar_vocab::GrammarVocab>) {}
 
     fn pipelines_speculative_steps(&self) -> bool {
         self.pipelines

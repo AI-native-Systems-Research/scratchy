@@ -124,6 +124,9 @@ pub struct EngineCoreConfig {
     /// Supports models with multiple EOS tokens (e.g. LLaMA 3:
     /// `<|end_of_text|>`, `<|eom_id|>`, `<|eot_id|>`).
     pub eos_token_ids: Vec<u32>,
+    /// The tokenizer serving the model, as guided grammars read it: handed to the worker with
+    /// [`Self::eos_token_ids`] ([`crate::grammar_vocab::GrammarVocab`]). `None` without one.
+    pub grammar_tokens: Option<std::sync::Arc<dyn crate::grammar_vocab::GrammarTokens>>,
     /// Whether the engine is in pooling mode (embedding-only).
     /// In pooling mode, requests are finished after one forward pass.
     pub is_pooling: bool,
@@ -234,9 +237,13 @@ fn takes_drafts(scheduler: &Scheduler, req_id: &str) -> bool {
 impl EngineCore {
     /// Create a new EngineCore.
     pub fn new(config: EngineCoreConfig, mut executor: Box<dyn Executor>) -> Self {
-        // ⭐ A finished guided grammar ends on what stops a request here, not on a guess of
-        // the tokenizer's (`grammar::build_parser_factory`).
-        executor.set_stop_token_ids(&config.eos_token_ids);
+        // ⭐ A guided grammar is built over the tokenizer serving the model, and a finished one
+        // ends on what stops a request here, not on a guess of the tokenizer's
+        // (`grammar::build_parser_factory`).
+        let vocab = (config.grammar_tokens.clone()).and_then(|tokens| {
+            crate::grammar_vocab::GrammarVocab::new(tokens, &config.eos_token_ids)
+        });
+        executor.set_grammar_vocab(vocab.as_ref());
         use scratchy_serving_scheduler::scheduler::core::SimpleBlockTracker;
 
         let kv_cache: Box<dyn scratchy_serving_scheduler::scheduler::core::KVCacheManagerOps> = {
@@ -1380,6 +1387,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
             hybrid_kv: None,
@@ -1917,6 +1925,7 @@ mod tests {
                 },
             )),
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
             hybrid_kv: None,
@@ -2726,8 +2735,11 @@ mod tests {
         assert_eq!(engine.num_unfinished_requests(), 0);
     }
 
-    /// A [`NoopExecutor`] that keeps the stop tokens it is handed.
-    struct StopRecordingExecutor(NoopExecutor, std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+    /// A [`NoopExecutor`] that keeps the grammar vocabulary it is handed.
+    struct StopRecordingExecutor(
+        NoopExecutor,
+        std::sync::Arc<std::sync::Mutex<Option<crate::grammar_vocab::GrammarVocab>>>,
+    );
 
     impl Executor for StopRecordingExecutor {
         fn execute_model(
@@ -2745,29 +2757,50 @@ mod tests {
         fn shutdown(&mut self) {
             self.0.shutdown()
         }
-        fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-            *self.1.lock().unwrap() = stop_token_ids.to_vec();
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
+            *self.1.lock().unwrap() = vocab.cloned();
         }
     }
 
-    /// The engine hands the worker the tokens it stops a request on, as it is built, so a finished
-    /// guided grammar ends on those (`grammar::build_parser_factory`).
+    /// A three-token vocabulary, for handing over.
+    struct OneToken;
+
+    impl crate::grammar_vocab::GrammarTokens for OneToken {
+        fn vocab_size(&self) -> u32 {
+            3
+        }
+        fn token(&self, _id: u32) -> crate::grammar_vocab::GrammarToken<'_> {
+            crate::grammar_vocab::GrammarToken::Text(b"a")
+        }
+        fn encode(&self, text: &str) -> Vec<u32> {
+            vec![0; text.len()]
+        }
+    }
+
+    /// The engine hands the worker the serving tokenizer and the tokens it stops a request on, as
+    /// it is built, so a guided grammar is built over that tokenizer and a finished one ends on
+    /// those (`grammar::build_parser_factory`).
     #[test]
-    fn the_engine_hands_its_stop_tokens_to_the_worker() {
-        let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    fn the_engine_hands_its_tokenizer_and_stop_tokens_to_the_worker() {
+        let handed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let tokens: std::sync::Arc<dyn crate::grammar_vocab::GrammarTokens> =
+            std::sync::Arc::new(OneToken);
         let mut config = make_test_config();
         config.eos_token_ids = vec![2, 0];
+        config.grammar_tokens = Some(tokens.clone());
         let executor = StopRecordingExecutor(NoopExecutor::new(1024), handed.clone());
         let _engine = EngineCore::new(config, Box::new(executor));
-        assert_eq!(*handed.lock().unwrap(), [2, 0]);
+        let handed = handed.lock().unwrap().take().unwrap();
+        assert_eq!(handed.stops().all(), [2, 0]);
+        assert!(std::sync::Arc::ptr_eq(handed.tokens(), &tokens));
     }
 
     /// A [`NoopExecutor`] whose worker keeps recurrent-state snapshots (a GDN hybrid).
     struct SnapshottingExecutor(NoopExecutor);
 
     impl Executor for SnapshottingExecutor {
-        fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-            self.0.set_stop_token_ids(stop_token_ids)
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
+            self.0.set_grammar_vocab(vocab)
         }
         fn execute_model(
             &mut self,
@@ -2845,8 +2878,8 @@ mod tests {
     struct FailingFillsExecutor(NoopExecutor, std::sync::Arc<std::sync::Mutex<Seen>>);
 
     impl Executor for FailingFillsExecutor {
-        fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-            self.0.set_stop_token_ids(stop_token_ids)
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
+            self.0.set_grammar_vocab(vocab)
         }
         fn execute_model(
             &mut self,

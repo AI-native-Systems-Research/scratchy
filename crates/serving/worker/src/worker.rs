@@ -14,6 +14,27 @@ use scratchy_serving_engine::executor::ModelRunnerOutput;
 #[cfg(test)]
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
+/// A grammar vocabulary of three tokens, ending on `stop_token_ids`.
+#[cfg(test)]
+pub(crate) fn test_grammar_vocab(
+    stop_token_ids: &[u32],
+) -> Option<scratchy_serving_engine::grammar_vocab::GrammarVocab> {
+    use scratchy_serving_engine::grammar_vocab::{GrammarToken, GrammarTokens, GrammarVocab};
+    struct Three;
+    impl GrammarTokens for Three {
+        fn vocab_size(&self) -> u32 {
+            3
+        }
+        fn token(&self, _id: u32) -> GrammarToken<'_> {
+            GrammarToken::Text(b"a")
+        }
+        fn encode(&self, text: &str) -> Vec<u32> {
+            vec![0; text.len()]
+        }
+    }
+    GrammarVocab::new(std::sync::Arc::new(Three), stop_token_ids)
+}
+
 /// A [`NoopWorker`] that keeps the stop tokens it is handed.
 #[cfg(test)]
 pub(crate) struct StopRecordingWorker(
@@ -41,8 +62,11 @@ impl Worker for StopRecordingWorker {
     ) -> ExecutorResult<ModelRunnerOutput> {
         self.0.execute_model(scheduler_output)
     }
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-        *self.1.lock().unwrap() = stop_token_ids.to_vec();
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
+        *self.1.lock().unwrap() = vocab.map_or_else(Vec::new, |v| v.stops().all().to_vec());
     }
     fn shutdown(&mut self) {
         self.0.shutdown()

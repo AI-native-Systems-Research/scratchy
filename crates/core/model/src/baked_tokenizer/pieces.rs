@@ -7,17 +7,24 @@
 //! decoder (GPT-2's, Llama 3's, Qwen's, Granite's) and SentencePiece's byte fallback (Llama 2's,
 //! Mistral's, Gemma's) turn each token into a piece that depends on that token alone and then join
 //! the pieces, so [`bake`](super::bake) works the pieces out once, at build time, and a decode
-//! walks them into the caller's buffers. Any other decoder has no table.
+//! walks them into the caller's buffers.
+//!
+//! A piece is how its decoder spells the token ([`Spelling`]), which a guided grammar's trie reads
+//! token by token; a decode joins them only where the decoder is one of the two end-to-end joins
+//! ([`Join`]), proved decode-exact by the bake. A decoder that spells byte-level or byte-fallback
+//! tokens inside some other shape has a table of pieces and decodes through `tokenizers`. Any other
+//! decoder has no table.
 //!
 //! The layout, in little-endian `u32` words and then bytes: `MAGIC`; the join (0 byte-level,
-//! 1 byte fallback); the leading spaces a byte-fallback decode strips; the id count `n`; then for
-//! each id the end of its piece in the text, its flags (`SPECIAL`, `BYTE`, `ABSENT`) in the top
-//! bits; then the text.
+//! 1 byte fallback, 2 none: pieces only); the leading spaces a byte-fallback decode strips; the id
+//! count `n`; then for each id the end of its piece in the text, its flags (`SPECIAL`, `BYTE`,
+//! `ABSENT`) in the top bits; then the text.
 
 use std::collections::HashMap;
 
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::normalizers::Replace;
+use tokenizers::{Model, Normalizer, PostProcessor, PreTokenizer, TokenizerImpl};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TKP1");
 /// The header's words: magic, join, strip, id count.
@@ -74,16 +81,85 @@ impl Join {
     }
 }
 
-/// The piece table of the ids `0..ids`, in this module's layout, when `decoder` joins pieces end to
-/// end: `token` names each id's token as `tokenizers`' decode reads it, and `special` says whether
-/// that token is one `skip_special_tokens` drops.
+/// How a decoder spells one token as bytes, whatever it then does with the pieces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spelling {
+    /// GPT-2's byte map: each character of the token is one byte (a token with a character
+    /// outside the map is its own UTF-8, as `ByteLevel`'s decode leaves it).
+    ByteLevel,
+    /// SentencePiece byte fallback: a `<0xNN>` token is its byte, any other its text, `space` read
+    /// as a space.
+    ByteFallback { space: char },
+}
+
+impl Spelling {
+    /// The spelling of a decoder tree: byte fallback where a `ByteFallback` is anywhere in it, its
+    /// space the one character a `Replace` with a space puts back (none, `' '`); else byte level
+    /// where a `ByteLevel` is. toktrie's reading of a decoder (`toktrie_hf_tokenizers` 1.9.1
+    /// `check_decoder`), so a guided grammar spells every token of every decoder it spelled. Both
+    /// [`Join`]s are spelled as they join: `ByteLevel` byte level, the byte-fallback chain with its
+    /// `Replace("▁", " ")`.
+    fn of(decoder: &DecoderWrapper) -> Option<Self> {
+        #[derive(Default)]
+        struct Seen {
+            byte_fallback: bool,
+            byte_level: bool,
+            space: Option<char>,
+        }
+        fn walk(d: &DecoderWrapper, seen: &mut Seen) {
+            match d {
+                DecoderWrapper::ByteFallback(_) => seen.byte_fallback = true,
+                DecoderWrapper::ByteLevel(_) => seen.byte_level = true,
+                DecoderWrapper::Replace(r) if r.content == " " => {
+                    // `Replace`'s pattern is private; its serde form carries it.
+                    let pattern = serde_json::to_value(r).ok();
+                    let single = (pattern.as_ref())
+                        .and_then(|v| v["pattern"]["String"].as_str())
+                        .and_then(|s| {
+                            let mut chars = s.chars();
+                            chars.next().filter(|_| chars.next().is_none())
+                        });
+                    if let Some(c) = single {
+                        seen.space = Some(c);
+                    }
+                }
+                DecoderWrapper::Sequence(seq) => {
+                    seq.get_decoders().iter().for_each(|d| walk(d, seen))
+                }
+                _ => {}
+            }
+        }
+        let mut seen = Seen::default();
+        walk(decoder, &mut seen);
+        match seen {
+            Seen {
+                byte_fallback: true,
+                space,
+                ..
+            } => Some(Self::ByteFallback {
+                space: space.unwrap_or(' '),
+            }),
+            Seen {
+                byte_level: true, ..
+            } => Some(Self::ByteLevel),
+            _ => None,
+        }
+    }
+}
+
+/// The piece table of the ids `0..ids`, in this module's layout, when `decoder` spells its tokens
+/// ([`Spelling`]): `token` names each id's token as `tokenizers`' decode reads it, and `special`
+/// says whether that token is one `skip_special_tokens` drops. Its join is the decoder's [`Join`],
+/// none when it joins its pieces some other way.
 pub fn build(
     decoder: Option<&DecoderWrapper>,
     ids: u32,
     token: impl Fn(u32) -> Option<String>,
     special: impl Fn(&str) -> bool,
 ) -> Option<Vec<u8>> {
-    let join = Join::of(decoder?)?;
+    let decoder = decoder?;
+    let spelling = Spelling::of(decoder)?;
+    let join = Join::of(decoder);
     let byte_of = byte_level_bytes();
     let mut ends: Vec<u32> = Vec::with_capacity(ids as usize);
     let mut text: Vec<u8> = Vec::new();
@@ -93,8 +169,8 @@ pub fn build(
             continue;
         };
         let mut flags = if special(&token) { SPECIAL } else { 0 };
-        match join {
-            Join::ByteLevel => {
+        match spelling {
+            Spelling::ByteLevel => {
                 let start = text.len();
                 // A character outside the byte map leaves the token's own UTF-8, as `ByteLevel`'s
                 // decode does.
@@ -105,8 +181,8 @@ pub fn build(
                     text.extend_from_slice(token.as_bytes());
                 }
             }
-            Join::ByteFallback { .. } => {
-                let piece = token.replace('▁', " ");
+            Spelling::ByteFallback { space } => {
+                let piece = token.replace(space, " ");
                 match fallback_byte(&piece) {
                     Some(byte) => {
                         text.push(byte);
@@ -119,8 +195,9 @@ pub fn build(
         ends.push(end(&text)? | flags);
     }
     let (join, strip) = match join {
-        Join::ByteLevel => (0, 0),
-        Join::ByteFallback { strip_start } => (1, strip_start),
+        Some(Join::ByteLevel) => (0, 0),
+        Some(Join::ByteFallback { strip_start }) => (1, strip_start),
+        None => (2, 0),
     };
     let header = [MAGIC, join, strip, ids];
     let mut blob: Vec<u8> = (header.iter().chain(&ends))
@@ -128,6 +205,26 @@ pub fn build(
         .collect();
     blob.extend_from_slice(&text);
     Some(blob)
+}
+
+/// [`build`] over `tokenizer`, every id of its vocabulary, its added vocabulary's special tokens
+/// the ones `skip_special_tokens` drops: the piece table of a tokenizer as it stands, whether the
+/// build bakes it or a tokenizer the build did not bake is read at load.
+pub fn of<M, N, PT, PP>(tokenizer: &TokenizerImpl<M, N, PT, PP, DecoderWrapper>) -> Option<Vec<u8>>
+where
+    M: Model,
+    N: Normalizer,
+    PT: PreTokenizer,
+    PP: PostProcessor,
+{
+    // Every id that names a token is in the vocabulary, the added tokens with it.
+    let ids = (tokenizer.get_vocab(true).into_values().max()).map_or(0, |id| id + 1);
+    build(
+        tokenizer.get_decoder(),
+        ids,
+        |id| tokenizer.id_to_token(id),
+        |token| tokenizer.get_added_vocabulary().is_special_token(token),
+    )
 }
 
 /// The text's length as a piece's end, `None` past what an entry holds.
@@ -138,9 +235,17 @@ fn end(text: &[u8]) -> Option<u32> {
 /// A piece table ([`build`]'s layout), read in place.
 #[derive(Clone, Copy, Debug)]
 pub struct Pieces<'a> {
-    join: Join,
+    /// How a decode joins the pieces; `None` when it joins them no way this table follows.
+    join: Option<Join>,
     ends: &'a [u8],
     text: &'a [u8],
+}
+
+/// A piece table whose decoder joins its pieces end to end ([`Join`]): what a decode walks.
+#[derive(Clone, Copy, Debug)]
+pub struct Joined<'a> {
+    join: Join,
+    pieces: Pieces<'a>,
 }
 
 impl<'a> Pieces<'a> {
@@ -159,10 +264,11 @@ impl<'a> Pieces<'a> {
             return Err("not a piece table".into());
         }
         let join = match join {
-            0 => Join::ByteLevel,
-            1 => Join::ByteFallback {
+            0 => Some(Join::ByteLevel),
+            1 => Some(Join::ByteFallback {
                 strip_start: *strip,
-            },
+            }),
+            2 => None,
             _ => return Err(format!("a piece table of join {join}")),
         };
         let body = 4 * (HEADER + *ids as usize);
@@ -170,6 +276,17 @@ impl<'a> Pieces<'a> {
             return Err("a piece table shorter than its id count".into());
         };
         Ok(Self { join, ends, text })
+    }
+
+    /// Token `id`'s bytes, as its decoder spells it (a `<0xNN>` byte token's, its one byte);
+    /// `None` when the id names no token.
+    pub fn bytes(&self, id: u32) -> Option<&'a [u8]> {
+        self.piece(id).map(|(bytes, _)| bytes)
+    }
+
+    /// The table as a decode walks it, when its decoder joins the pieces end to end.
+    pub fn joined(self) -> Option<Joined<'a>> {
+        self.join.map(|join| Joined { join, pieces: self })
     }
 
     /// Token `id`'s piece and its entry's flags; `None` when the id names no token.
@@ -189,7 +306,9 @@ impl<'a> Pieces<'a> {
         };
         Some((self.text.get(start as usize..(e & END) as usize)?, e))
     }
+}
 
+impl Joined<'_> {
     /// `ids` decoded as `tokenizers`' decode would, into `out` (cleared first), `run` the scratch
     /// a byte run gathers in: allocates only to grow `run` or `out` past what they hold.
     pub fn decode_into(
@@ -202,7 +321,7 @@ impl<'a> Pieces<'a> {
         out.clear();
         run.clear();
         let kept = (ids.iter())
-            .filter_map(|&id| self.piece(id))
+            .filter_map(|&id| self.pieces.piece(id))
             .filter(|&(_, flags)| !(skip_special && flags & SPECIAL != 0));
         match self.join {
             Join::ByteLevel => {
@@ -227,6 +346,38 @@ impl<'a> Pieces<'a> {
                     .count();
                 out.drain(..lead);
             }
+        }
+    }
+}
+
+/// A piece table this process built ([`of`], for a tokenizer the build did not bake), owning its
+/// bytes.
+pub struct PieceBuf {
+    blob: Box<[u8]>,
+    join: Option<Join>,
+    /// Where the text starts: past the header and the id entries.
+    body: usize,
+}
+
+impl PieceBuf {
+    /// The table `blob` holds, checked as [`Pieces::parse`] checks it.
+    pub fn new(blob: Vec<u8>) -> Result<Self, String> {
+        let pieces = Pieces::parse(&blob)?;
+        let (join, body) = (pieces.join, 4 * HEADER + pieces.ends.len());
+        Ok(Self {
+            blob: blob.into_boxed_slice(),
+            join,
+            body,
+        })
+    }
+
+    /// The table, read in place.
+    pub fn pieces(&self) -> Pieces<'_> {
+        let (ends, text) = self.blob[4 * HEADER..].split_at(self.body - 4 * HEADER);
+        Pieces {
+            join: self.join,
+            ends,
+            text,
         }
     }
 }

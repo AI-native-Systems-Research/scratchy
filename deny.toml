@@ -15,11 +15,10 @@ targets = [
 
 [bans]
 # Warn (not deny yet) when a crate resolves to multiple versions. Flip to
-# "deny" in CI once the remaining upstream-pinned dups below are resolved.
+# "deny" in CI once the remaining upstream-pinned dups are resolved.
 multiple-versions = "warn"
 wildcards = "allow"
 
 # Crates we deliberately removed from the default/serving build.
 skip = [
-    # tokenizers 0.21: pulled only by toktrie_hf_tokenizers (upstream-pinned).
 ]

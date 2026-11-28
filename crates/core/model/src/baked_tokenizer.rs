@@ -671,20 +671,14 @@ pub fn bake(tokenizer_json: &str, digest: &str) -> Result<Bake, String> {
     file["model"] = serde_json::json!({ "digest": digest });
     let pipeline = serde_json::to_string(&file).map_err(|e| e.to_string())?;
 
-    // Every id that names a token is in the vocabulary, the added tokens with it.
-    let ids_end = (original.get_vocab(true).into_values().max()).map_or(0, |id| id + 1);
-    let pieces = pieces::build(
-        original.get_decoder(),
-        ids_end,
-        |id| original.id_to_token(id),
-        |token| original.get_added_vocabulary().is_special_token(token),
-    );
+    let pieces = pieces::of(&original);
 
     // Trust nothing: the baked tokenizer must encode and decode the corpus as the file's does, and
     // its piece table decode it as the file's does.
     let leaked: &'static [u8] = aligned_copy(&tables);
     let baked = load(digest, leaked, &pipeline)?;
-    let table = pieces.as_deref().map(pieces::Pieces::parse).transpose()?;
+    let table = (pieces.as_deref().map(pieces::Pieces::parse).transpose()?)
+        .and_then(pieces::Pieces::joined);
     let (mut run, mut decoded) = (Vec::new(), String::new());
     for text in CORPUS {
         for special in [false, true] {

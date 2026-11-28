@@ -8,11 +8,13 @@
 //!
 //! Port of: `vllm/tokenizers/` (subset)
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use scratchy_core_model::baked_tokenizer::pieces::Pieces;
+use scratchy_core_model::baked_tokenizer::pieces::{self, PieceBuf, Pieces};
 use scratchy_core_model::baked_tokenizer::{self, Baked, BakedTokenizer};
+use scratchy_serving_engine::grammar_vocab::{GrammarToken, GrammarTokens};
 use tokenizers::tokenizer::PostProcessor as _;
 use tokenizers::{AddedToken, Tokenizer as HfTokenizer};
 
@@ -214,8 +216,9 @@ impl Tokenizer {
     }
 
     /// [`Self::decode`] into `out`, with `run` its scratch. Through the tokens' pieces when the
-    /// build baked them beside a compiled-in tokenizer, so a caller that keeps both buffers decodes
-    /// without allocating; else through `tokenizers`, leaving `out` as it was when that fails.
+    /// build baked them beside a compiled-in tokenizer whose decoder joins them end to end, so a
+    /// caller that keeps both buffers decodes without allocating; else through `tokenizers`,
+    /// leaving `out` as it was when that fails.
     pub fn decode_into(
         &self,
         ids: &[u32],
@@ -223,9 +226,13 @@ impl Tokenizer {
         run: &mut Vec<u8>,
         out: &mut String,
     ) -> ServeResult<()> {
-        match &self.inner {
-            Inner::Baked(_, Some(pieces)) => pieces.decode_into(ids, skip_special_tokens, run, out),
-            _ => *out = self.decode(ids, skip_special_tokens)?,
+        let joined = match &self.inner {
+            Inner::Baked(_, Some(pieces)) => pieces.joined(),
+            _ => None,
+        };
+        match joined {
+            Some(joined) => joined.decode_into(ids, skip_special_tokens, run, out),
+            None => *out = self.decode(ids, skip_special_tokens)?,
         }
         Ok(())
     }
@@ -280,6 +287,146 @@ impl Tokenizer {
             }
         }
         ids
+    }
+}
+
+/// A [`Tokenizer`] as guided grammars read it ([`GrammarTokens`]): each token's bytes from its
+/// piece table, its added tokens by name, and the tokenizer encoding a fragment of text.
+pub struct TokenizerGrammar {
+    /// The tokenizer as it encodes a fragment of a reply ([`fragment_encoder`]).
+    encoder: Inner,
+    pieces: PieceTable,
+    added: HashMap<u32, AddedToken>,
+}
+
+/// Where a [`TokenizerGrammar`]'s pieces come from.
+enum PieceTable {
+    /// The table the build baked beside the compiled-in tokenizer.
+    Baked(Pieces<'static>),
+    /// The one `pieces::of` builds now, from the same rule: for a tokenizer the build did not
+    /// bake, or one whose baked table special tokens registered since have outdated.
+    Built(PieceBuf),
+}
+
+/// `inner` as it encodes a fragment of text rather than a whole prompt: without the space its
+/// normalizer (`Prepend`) or pre-tokenizer (`Metaspace`'s `prepend_scheme`) puts in front of a
+/// prompt. A grammar's trie encodes the text a reply goes on with, mid-reply, where no such
+/// space belongs. A baked tokenizer's copy shares its tables: only the pipeline around them is
+/// its own.
+fn fragment_encoder(inner: &Inner) -> Result<Inner, tokenizers::Error> {
+    use tokenizers::normalizers::{NormalizerWrapper, Sequence as Normalizers};
+    use tokenizers::pre_tokenizers::PreTokenizerWrapper;
+    use tokenizers::pre_tokenizers::metaspace::PrependScheme;
+    use tokenizers::pre_tokenizers::sequence::Sequence as PreTokenizers;
+
+    fn without_prepend(n: NormalizerWrapper) -> Option<NormalizerWrapper> {
+        match n {
+            NormalizerWrapper::Prepend(_) => None,
+            NormalizerWrapper::Sequence(seq) => {
+                let kept: Vec<_> = (seq.as_ref().iter().cloned())
+                    .filter_map(without_prepend)
+                    .collect();
+                (!kept.is_empty()).then(|| NormalizerWrapper::Sequence(Normalizers::new(kept)))
+            }
+            n => Some(n),
+        }
+    }
+    fn never_prepend(pt: PreTokenizerWrapper) -> PreTokenizerWrapper {
+        match pt {
+            PreTokenizerWrapper::Metaspace(mut ms) => {
+                ms.prepend_scheme = PrependScheme::Never;
+                PreTokenizerWrapper::Metaspace(ms)
+            }
+            PreTokenizerWrapper::Sequence(seq) => PreTokenizerWrapper::Sequence(
+                PreTokenizers::new(seq.as_ref().iter().cloned().map(never_prepend).collect()),
+            ),
+            pt => pt,
+        }
+    }
+
+    let mut encoder = match inner {
+        Inner::File(t) => Inner::File(t.clone()),
+        Inner::Baked(t, _) => Inner::Baked(t.clone(), None),
+    };
+    with_inner!(&mut encoder, t => {
+        if let Some(n) = t.get_normalizer().cloned() {
+            t.with_normalizer(without_prepend(n))?;
+        }
+        if let Some(pt) = t.get_pre_tokenizer().cloned() {
+            t.with_pre_tokenizer(Some(never_prepend(pt)));
+        }
+    });
+    Ok(encoder)
+}
+
+impl TokenizerGrammar {
+    /// `tokenizer`'s grammar tokens; `None` when its decoder joins no pieces end to end, so it
+    /// has no piece table to read its tokens' bytes from.
+    pub fn of(tokenizer: &Tokenizer) -> Option<Self> {
+        let built = |blob: Option<Vec<u8>>| match PieceBuf::new(blob?) {
+            Ok(buf) => Some(PieceTable::Built(buf)),
+            Err(e) => {
+                tracing::warn!("guided-decoding: the tokenizer's piece table: {e}");
+                None
+            }
+        };
+        let table = match &tokenizer.inner {
+            Inner::Baked(_, Some(pieces)) => Some(PieceTable::Baked(*pieces)),
+            Inner::Baked(t, None) => built(pieces::of(&**t)),
+            Inner::File(t) => built(pieces::of(&***t)),
+        };
+        let Some(pieces) = table else {
+            tracing::warn!(
+                "guided-decoding: the tokenizer has no piece table (its decoder joins no pieces \
+                 end to end), so grammar requests will be unconstrained"
+            );
+            return None;
+        };
+        let encoder = (fragment_encoder(&tokenizer.inner))
+            .inspect_err(|e| tracing::warn!("guided-decoding: the tokenizer's encoder: {e}"))
+            .ok()?;
+        let added = with_inner!(&tokenizer.inner, t => t.get_added_tokens_decoder());
+        Some(Self {
+            encoder,
+            pieces,
+            added: added.into_iter().collect(),
+        })
+    }
+
+    fn pieces(&self) -> Pieces<'_> {
+        match &self.pieces {
+            PieceTable::Baked(pieces) => *pieces,
+            PieceTable::Built(buf) => buf.pieces(),
+        }
+    }
+}
+
+impl GrammarTokens for TokenizerGrammar {
+    fn vocab_size(&self) -> u32 {
+        with_inner!(&self.encoder, t => t.get_vocab_size(true)) as u32
+    }
+
+    fn token(&self, id: u32) -> GrammarToken<'_> {
+        let text = self.pieces().bytes(id);
+        match (self.added.get(&id), text) {
+            (Some(added), text) => GrammarToken::Added {
+                name: Cow::Borrowed(&added.content),
+                special: added.special,
+                text: text.unwrap_or_default(),
+            },
+            (None, Some(text)) => GrammarToken::Text(text),
+            (None, None) => GrammarToken::Absent,
+        }
+    }
+
+    fn encode(&self, text: &str) -> Vec<u32> {
+        match with_inner!(&self.encoder, t => t.encode(text, false)) {
+            Ok(encoding) => encoding.get_ids().to_vec(),
+            Err(e) => {
+                tracing::warn!("guided-decoding: encoding a grammar's text: {e}");
+                Vec::new()
+            }
+        }
     }
 }
 
@@ -592,5 +739,112 @@ mod tests {
         assert!(matches!(baked.inner, Inner::Baked(_, Some(_))));
         baked.register_additional_special_tokens(&["<|image_pad|>".to_string()]);
         assert!(matches!(baked.inner, Inner::Baked(_, None)));
+    }
+
+    /// Every token of `tokenizer`, as its [`TokenizerGrammar`] reads it.
+    fn grammar_tokens(tokenizer: Tokenizer) -> Vec<String> {
+        let tokens = TokenizerGrammar::of(&tokenizer).expect("a piece table");
+        (0..tokens.vocab_size())
+            .map(|id| format!("{:?}", tokens.token(id)))
+            .collect()
+    }
+
+    /// A byte-fallback tokenizer's grammar tokens are the bytes each decodes to: a `<0xNN>`
+    /// token its byte, `▁` a space; its added tokens by name. A tokenizer the build baked reads
+    /// them from the baked table, one it did not from the table built at load, alike.
+    #[test]
+    fn a_byte_fallback_tokenizers_grammar_tokens_are_what_its_tokens_decode_to() {
+        let json = test_sentencepiece_json(false);
+        let baked = make_baked_tokenizer(&json);
+        assert!(matches!(baked.inner, Inner::Baked(_, Some(_))));
+        let tokens = TokenizerGrammar::of(&baked).unwrap();
+        assert!(matches!(tokens.pieces, PieceTable::Baked(_)));
+        assert_eq!(tokens.token(0x41), GrammarToken::Text(b"A"));
+        assert_eq!(tokens.token(257), GrammarToken::Text(b" the"));
+        assert_eq!(tokens.token(261), GrammarToken::Text(b"a b"));
+        let added = |name: &'static str, special| GrammarToken::Added {
+            name: name.into(),
+            special,
+            text: name.as_bytes(),
+        };
+        assert_eq!(tokens.token(265), added("<s>", true));
+        assert_eq!(tokens.token(266), added("<extra>", false));
+
+        let file = Tokenizer::from_hf_tokenizer(json.to_string().parse().unwrap());
+        assert_eq!(
+            grammar_tokens(file),
+            grammar_tokens(make_baked_tokenizer(&json))
+        );
+    }
+
+    /// A byte-level tokenizer's grammar tokens are the bytes its byte map spells (`Ġ` a space),
+    /// and a special token registered after the bake is one of them, by name: the table its
+    /// registration outdated is built again at load.
+    #[test]
+    fn a_byte_level_tokenizers_grammar_tokens_follow_registered_special_tokens() {
+        let mut baked = make_baked_tokenizer(&test_tokenizer_with_added_json());
+        let space = baked.token_to_id("Ġ").unwrap();
+        let e_acute = baked.token_to_id("é").unwrap();
+        baked.register_additional_special_tokens(&["<|image_pad|>".to_string()]);
+        let pad = baked.token_to_id("<|image_pad|>").unwrap();
+        let tokens = TokenizerGrammar::of(&baked).unwrap();
+        assert!(matches!(tokens.pieces, PieceTable::Built(_)));
+        assert_eq!(tokens.token(space), GrammarToken::Text(b" "));
+        // `é` is a character of the byte map: the byte 0xE9, as the decode reads it.
+        assert_eq!(
+            tokens.token(e_acute),
+            GrammarToken::Added {
+                name: "é".into(),
+                special: false,
+                text: &[0xE9],
+            }
+        );
+        assert!(matches!(
+            tokens.token(pad),
+            GrammarToken::Added { name, special: true, .. } if name == "<|image_pad|>"
+        ));
+    }
+
+    /// A decoder that spells byte-level or byte-fallback tokens but joins them some way no piece
+    /// table follows still spells every token for a grammar, and decodes through `tokenizers`:
+    /// `ByteLevel` inside a `Sequence`; a lone `ByteFallback`; `Replace` and `ByteFallback` with no
+    /// `Fuse` after them.
+    #[test]
+    fn a_grammar_spells_the_tokens_of_a_decoder_no_table_joins() {
+        let spelled = |json: &serde_json::Value| {
+            let baked = make_baked_tokenizer(json);
+            let Inner::Baked(_, Some(pieces)) = &baked.inner else {
+                panic!("a piece table for {}", json["decoder"]);
+            };
+            assert!(pieces.joined().is_none(), "{}", json["decoder"]);
+            let (mut run, mut out) = (Vec::new(), String::new());
+            let ids: Vec<u32> = (0..baked.vocab_size() as u32).collect();
+            baked.decode_into(&ids, false, &mut run, &mut out).unwrap();
+            assert_eq!(out, baked.decode(&ids, false).unwrap());
+            TokenizerGrammar::of(&baked).unwrap()
+        };
+
+        let mut byte_level = test_tokenizer_json();
+        byte_level["decoder"] = serde_json::json!({
+            "type": "Sequence",
+            "decoders": [{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}],
+        });
+        let space = make_test_tokenizer().token_to_id("Ġ").unwrap();
+        assert_eq!(spelled(&byte_level).token(space), GrammarToken::Text(b" "));
+
+        let mut lone = test_sentencepiece_json(false);
+        lone["decoder"] = serde_json::json!({"type": "ByteFallback"});
+        let tokens = spelled(&lone);
+        assert_eq!(tokens.token(0x41), GrammarToken::Text(b"A"));
+        assert_eq!(tokens.token(257), GrammarToken::Text("▁the".as_bytes()));
+
+        let mut other = test_sentencepiece_json(false);
+        other["decoder"] = serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"},
+        ]});
+        let tokens = spelled(&other);
+        assert_eq!(tokens.token(0x41), GrammarToken::Text(b"A"));
+        assert_eq!(tokens.token(257), GrammarToken::Text(b" the"));
     }
 }
