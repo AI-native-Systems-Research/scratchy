@@ -1660,15 +1660,11 @@ impl StickLayout {
             // whenever `dims[0] == self.rows` (every non-broadcast view) and whenever the stick-axis
             // corner is 0 (any unsplit stick dim).
             //
-            // ⭐ THE FEATURE COORDINATE IS EVERY AXIS AFTER THE ROWS, not `corner[1]` alone. A
-            // stick-blocked view is its row axis over the stick-major plane's columns, and every
-            // later axis is a column axis: the stick axis innermost, each axis outside it stepping by
-            // the DECLARED extent of everything inside it (`dims` is the view's `DeviceExtents` — a
-            // window's allocation or a pitch's declared extent where one is stated). A `[mb, out, y]`
-            // band view of `y` heads `hd` apart puts head `y`'s band at column `y·hd + out`. A fold
-            // of `corner[1]` alone would drop every outer column coordinate and start a core owning
-            // another head at head 0's band, its start colliding with that core's. At rank 2, and
-            // wherever every outer corner is 0, this is the `(corner[0], corner[1])` fold exactly.
+            // The feature coordinate is every axis after the rows, not `corner[1]` alone: the stick
+            // axis innermost, each outer axis stepping by the declared extent of everything inside
+            // it (`dims` is the view's `DeviceExtents`). A `[mb, out, y]` band view of heads `hd`
+            // apart puts head `y`'s band at column `y·hd + out`; at rank 2, or with outer corners
+            // 0, this is the `(corner[0], corner[1])` fold.
             Addressing::StickBlocked => {
                 let (mut col, mut inner) = (0usize, 1usize);
                 for (&c, &e) in corner.iter().zip(dims).skip(1) {
@@ -2354,29 +2350,19 @@ pub fn rope_p_entry(hd: usize, inn: usize, o: usize) -> i8 {
     }
 }
 
-/// ⭐⭐⭐⭐⭐ ROTATE-HALF, FACTORED OVER THE DEVICE'S STICKS — derived from [`rope_p_entry`], the one
-/// statement of its pairing and sign, by [`RotateHalf::of`]. Nothing else states either: the rope's
-/// lowering emits what these factors say, and the table the worker stages is `rope_p_entry` itself.
+/// Rotate-half factored over the device's sticks, derived from [`rope_p_entry`] by
+/// [`RotateHalf::of`]; the lowering emits what these factors say and the worker stages
+/// `rope_p_entry` itself.
 ///
-/// Rotate-half is a signed permutation of a head's columns. Over a head of whole sticks it factors
-/// into two device moves, each found by searching `rope_p_entry` where that move would put an output
-/// column's source:
+/// * the stick factor ([`Self::stick_moves`]): whole sticks move, lanes in place, each run under
+///   one sign, lowered as one band multiply by the signed sin table ([`Self::sin_table`]) over
+///   pitched stick bands. Empty when lanes do not stay in place.
+/// * the lane factor ([`Self::lane`]): lanes permute inside every stick the same way, lowered as
+///   one matmul against P's one-stick block. `None` when sticks do not stay in place.
 ///
-/// * the STICK factor ([`Self::stick_moves`]) — whole sticks move, every lane in place, each run of
-///   them under one sign. The rope lowers each [`StickMove`] as ONE whole-tensor band MULTIPLY of
-///   the moved sticks by the SIGNED sin table ([`Self::sin_table`]: the run's sign lives in the
-///   table, so the multiply carries none) over pitched stick bands of the token stream: no matmul,
-///   no P, no `rot` tensor. Empty when the permutation does not keep lanes in place.
-/// * the LANE factor ([`Self::lane`]) — lanes permute inside each stick, every stick in place, the
-///   same lanes and signs in every stick. The rope lowers it as ONE matmul of the stream's
-///   stick-column rows against the staged P's one-stick block (K = N = one stick, so it can never be
-///   multi-stick or corelet-split). `None` when the permutation does not keep sticks in place.
-///
-/// An identity factor emits nothing. `rope_p_entry` pairs `o` with `o ± hd/2`, so at fp16 the stick
-/// factor is the whole rotate when `hd/2` is whole sticks (128, 256, 512: two runs, one negated) and
-/// the lane factor is the whole rotate when the head is one stick (64). A head whose half straddles
-/// a stick (an odd stick count above one) keeps neither in place, and [`Self::of`] answers `None`:
-/// it has no factored device form, and the rope's bake refuses it by name.
+/// At fp16 the stick factor is the whole rotate when `hd/2` is whole sticks (128, 256, 512) and the
+/// lane factor when the head is one stick (64). A half that straddles a stick has neither, and the
+/// bake refuses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotateHalf {
     /// The head width the factors are of — the one statement of how many sticks the stick factor
@@ -2449,14 +2435,10 @@ impl LaneSwap {
 }
 
 impl RotateHalf {
-    /// ⭐ THE ONE DERIVATION — rotate-half over the sticks of a head `hd` wide at `lanes`, read off
-    /// [`rope_p_entry`]; `None` when the head has no factored form.
-    ///
-    /// The stick factor first: for every output column, its source at the SAME lane of some input
-    /// stick. If every output stick reads one input stick under one sign, those are the moves (runs
-    /// merged where both sides step one stick and the sign holds). Otherwise the lane factor: for
-    /// every output column, its source in its OWN stick, the same lane and sign in every stick. A
-    /// permutation that moves nothing rotates nothing, so it is `None` as well.
+    /// Rotate-half over the sticks of a head `hd` wide at `lanes`, read off [`rope_p_entry`]: stick
+    /// moves if every output stick reads one input stick under one sign (runs merged), else the
+    /// lane factor if every column's source is in its own stick with the same lane and sign
+    /// everywhere; `None` otherwise or for the identity.
     pub fn of(hd: HeadWidth, lanes: Lanes) -> Option<RotateHalf> {
         let (l, n) = (lanes.n(), hd.sticks());
         let entry = |inn: u32, o: u32| {
@@ -2544,12 +2526,10 @@ impl RotateHalf {
             .is_some_and(|r| r.lane.is_some())
     }
 
-    /// ⭐ THE SIN TABLE THIS ROTATE READS — [`SinTable::Signed`] with every output stick's sign when
-    /// it rotates by stick moves (each move's own sign, over the sticks it writes),
-    /// [`SinTable::Plain`] when its lane factor's P carries the sign. The ONE statement of `sin'`'s
-    /// law: the worker stages by it, the bake bakes it beside each sin source, the rope kernel's
-    /// `SIN_SIGNED` and the rope's lowering read it — so the table a rope multiplies by and the table
-    /// it was staged as are one fact.
+    /// The sin table this rotate reads: [`SinTable::Signed`] with each output stick's sign for
+    /// stick moves, [`SinTable::Plain`] when the lane factor's P carries the sign. The worker
+    /// stages by it, the bake bakes it beside each sin source, and the kernel's `SIN_SIGNED` and
+    /// the lowering read it.
     pub fn sin_table(&self) -> SinTable<Vec<RotSign>> {
         if self.moves.is_empty() {
             return SinTable::Plain;

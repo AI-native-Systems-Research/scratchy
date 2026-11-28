@@ -314,13 +314,11 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
     Ok(op)
 }
 
-/// ⭐ THE UNBATCHED FORM'S ROW FACTS — the row count of each row-carrying operand's tensor, when an
-/// unbatched op (`batch <= 1`) sweeps only PART of its rows: one value per operand, stated by the
-/// caller that placed them and read, both of them, by the ONE builder that states their `mb`
-/// pitches ([`matmul_opspec_split`]). The activation and the output differ where a row-sliced
-/// contraction reads a batch block standing alone beside a slice of the flat frame
-/// ([`super::assemble::RowsShape`]); the head-pitch doors place both at one depth
-/// ([`PhysRows::shared`]). The batched form has its own fact ([`MatmulRows`]).
+/// The unbatched form's row facts: each row-carrying operand's tensor row count when an unbatched
+/// op (`batch <= 1`) sweeps only part of its rows, read by [`matmul_opspec_split`] for the `mb`
+/// pitches. Activation and output differ where a row-sliced contraction reads a standalone batch
+/// block ([`super::assemble::RowsShape`]); head-pitch doors use [`PhysRows::shared`]. The batched
+/// form has [`MatmulRows`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PhysRows {
     /// The activation's row count.
@@ -351,11 +349,9 @@ impl ActivationRows {
     }
 }
 
-/// ⭐ A MATMUL'S BATCH WITH ITS FORM'S ROW FACTS — one value, so the form the builder takes and the
-/// row counts handed to it cannot disagree: the unbatched form (`batch <= 1`) carries
-/// [`PhysRows`], the batched form (`batch > 1`) the activation's row count alone, and neither
-/// carries a field the other leaves unread. The `batch <= 1` boundary is stated here, once
-/// ([`Self::at_depth`]); the builder reads the form off this value ([`Self::is_batched`]).
+/// A matmul's batch with its form's row facts: unbatched (`batch <= 1`) carries [`PhysRows`],
+/// batched the activation's row count. The boundary is [`Self::at_depth`]; the builder reads
+/// [`Self::is_batched`].
 #[derive(Clone, Copy, Debug)]
 pub struct MatmulRows(MatmulForm);
 
@@ -425,16 +421,10 @@ pub fn matmul_opspec_split<DF: DataFormat, S>(
     m: u32,
     n: u32,
     k: u32,
-    // The batch, with its FORM's row facts ([`MatmulRows`]): the unbatched form's per-operand row
-    // counts ([`PhysRows`]), or the batched form's activation row count — each when the op
-    // iterates only PART of its operands' rows, `None` when each tensor has exactly the rows this
-    // op sweeps.
-    //
-    // The y-batched walk under the request-batch form is HEAD-OUTERMOST, so advancing `y` by one
-    // moves one head PLANE and a plane is `mb·in` elements — the head stride comes from the mb
-    // DEVICE extent. A pass that computes one request's row per head therefore needs `mb = 1` for
-    // the work and the activation's row count naming the tensor's own plane depth, or every head
-    // but the first is addressed the wrong distance in.
+    // The batch with its form's row facts ([`MatmulRows`]), `None` when each tensor has exactly the
+    // rows the op sweeps. Under the request-batch form the y-walk is head-outermost: one `y` step
+    // is one head plane of `mb·in` elements, from the `mb` device extent, so a one-row-per-head
+    // pass needs `mb = 1` and the activation's own plane depth.
     batch_rows: MatmulRows,
     a_name: &str,
     w_name: &str,
@@ -523,17 +513,11 @@ where
     // ── WHO STAGES THE OPERANDS THROUGH LX ──
     // An UNBATCHED dense matmul is handed to dxp WHOLE — torch-spyre's form: ONE descriptor over
     // the cost model's split, HBM operands, no frontend LX-fit time trips; dxp stages the slab
-    // through the fifth of LX it keeps for itself — UP TO the measured EAR envelope
-    // ([`WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT`]). Past it dxp refuses the whole descriptor (the EAR
-    // overflow at the mutable-address split — measured at 176.2 MB/core on the gemma-4 31b, and
-    // again at 503 MB/core on the 12b's m=7 decode rung after #714 deleted this law), so the op
-    // takes the SAME frontend `out` time trips the batched arm takes: the known-good staging,
-    // card-proven on the 31b. The whole-dxp CANDIDATE division runs first, by reference, because
-    // the envelope is a fact about the division it would route: the per-core KERNEL slab
-    // ([`KernelSlab::of_plan`]), read off the plan before the staging is chosen. The trips arm
-    // re-derives the same division from the same splitter inside the tiler (`run_tiler` divides
-    // before it tiles), so this up-front divide emits no byte either arm would not have emitted
-    // on its own — no emitted byte changes inside the envelope.
+    // through the fifth of LX it keeps, up to the EAR envelope
+    // ([`WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT`]). Past it dxp refuses the whole descriptor, so the op
+    // takes the same `out` time trips as the batched arm (card-proven). The whole-dxp candidate
+    // division runs first, because the envelope is a fact of it ([`KernelSlab::of_plan`]); the
+    // trips arm re-derives the same division, so inside the envelope no byte changes.
     // A `y`-BATCHED matmul keeps the frontend's LX-fit time trips: its kernel is per batch and
     // its forms are the card-proven ones (the rope-rotate and attention score doors route here).
     let (plan, time_tile) = if batch_rows.is_batched() {
@@ -600,16 +584,10 @@ where
             )
             .map_err(|e| e.0)?
             .with_offset(a_off);
-            // ⭐ THE ACTIVATION'S OWN ROW COUNT, WHEN THIS OP SWEEPS A SLICE OF IT — the same law the
-            // output takes below: a slice of a taller activation (a batched contraction's batch rows,
-            // read out of the flat frame) is addressed with the TENSOR's rows, not the op's, and its
-            // walk strides the tensor's stick groups by them. ⛔ A PITCH, NOT A WINDOW
-            // (`TensorArg::with_pitch`): the address readers fold over the tensor's rows, and the walk
-            // carries the back gap `phys − swept` past the op's WHOLE `mb` sweep — the pinned walk is
-            // a size cap the card never strides by (the flat-frame P·V contraction, MEASURED by the
-            // 2026-11-08 microbenchmark: a pinned walk lost the rows past the first stick group, the
-            // gap read them; branch `tp-allreduce` `e55dd14dd8`). `Pitch::past` decides at, past and
-            // short of the sweep, so no hand guard restates it here.
+            // The activation's own row count when the op sweeps a slice of it: addressed with the
+            // tensor's rows as a pitch, not a window (`TensorArg::with_pitch`): the walk carries
+            // the back gap `phys − swept` past the whole `mb` sweep; a pinned walk is a size cap
+            // the card never strides by. `Pitch::past` decides at, past and short of the sweep.
             let input = match phys_mb {
                 Some(phys) => input
                     .with_pitch::<MbAxis>(&plan, phys.activation)
@@ -629,26 +607,12 @@ where
             )
             .map_err(|e| e.0)?
             .with_offset(o_off);
-            // ⭐⭐⭐⭐⭐ THE OUTPUT'S OWN ROW COUNT, WHEN IT IS A SLICE OF A TALLER BUFFER — and this is what
-            // lets ONE op write a head's WHOLE `[mq, hd]` block instead of one op per slab.
-            //
-            // A rank-2 stick-blocked view addresses `(j/stk)*(dims[0]*stk) + i*stk + (j%stk)`, so its
-            // stick-GROUP stride comes from `dims[0]` — the mb DEVICE extent. An op sweeping one head's
-            // `mq` rows out of a `[nqh*mq, hd]` accumulator therefore derives `mq*stk` where the tensor's
-            // group stride is `rows*stk`: correct for the FIRST stick group and `nqh`× too close for every
-            // one after it. That — not the write width — is what forced `for s in 0..nslab`.
-            //
-            // ⛔ AND IT IS INERT AT ONE SLAB, which is why the loop looked like the only option: with a
-            // single stick group `j/stk` is always 0 and the wrong factor multiplies nothing. Every hd=64
-            // bundle's ADDRESSES are unchanged by it; the wire carries the back gap below, which no
-            // landing crosses at one stick group.
-            //
-            // `phys_mb` already carried exactly this statement for the batched input ("this op ITERATES a
-            // window of a LARGER allocation"); it simply was never offered to the output.
-            //
-            // ⛔ THE SAME LAW AS THE INPUT'S (`TensorArg::with_pitch`), OVER THE OUTPUT'S OWN ROW COUNT:
-            // the output's batch rows sit `phys.output` rows apart, which is the walk's back gap, and
-            // `Pitch::past` refuses a row count shorter than the sweep by name.
+            // The output's own row count when it is a slice of a taller buffer, which lets one op
+            // write a head's whole `[mq, hd]` block: a stick-blocked view's stick-group stride
+            // comes from `dims[0]`, so sweeping one head's `mq` rows of a `[nqh*mq, hd]`
+            // accumulator would stride groups `nqh`× too close past the first (inert at one stick
+            // group). Same law as the input: the output's batch rows sit `phys.output` apart, the
+            // walk's back gap, and `Pitch::past` refuses a count shorter than the sweep.
             let output = match phys_mb {
                 Some(phys) => output
                     .with_pitch::<MbAxis>(&plan, phys.output)
@@ -665,50 +629,29 @@ where
             activation: a_phys_mb,
             ..
         } => {
-            // WHICH rank-3 walk pair — the REGIME's associated order, carried as the regime's own
-            // typed walks all the way into [`batched_walk_args`], so input and output orders arrive
-            // from one type (see `RungRegime`):
+            // Which rank-3 walk pair: the regime's own typed order, carried into
+            // [`batched_walk_args`] (see `RungRegime`):
             //
-            //   * BatchInnerMq1Proven — `[mb, y, in]` / `[mb, y, out]`. The order every shipped bundle
-            //     carries; on-hardware-proven for the mq==1 decode g-form, where the unit `mb` makes its
-            //     stride assignment coincide with the head-major layout. At `mb > 1` a PINNED
-            //     (`maxDimSizes_` = actual) walk of this order declares the strides SWAPPED — MEASURED
-            //     at mq=23: `numWkSlicesPerDim_ {mb:23, y:1}`, `maxDimSizes_ [23,4,64]` — mb-stride 256
-            //     / y-stride 64 against the tensor's real 64 / mq·hd.
-            //   * HeadOutermostRequests — `[y, mb, in]` / `[y, mb, out]` (batch OUTERMOST), the
-            //     rows-are-requests decode rungs. Row-major over this order gives `y` one head PLANE
-            //     (`mb·in` — a head-major operand's head stride at ANY `mb`, with `mb` the DEVICE extent
-            //     so a `phys_mb` override sets the true plane) and `mb` one row (`in`, the row pitch) —
-            //     the layout every head-major attention tensor really has: `qs` head h at `h·mb·in`,
-            //     `sc` head h at `h·mb·out`.
+            //   * BatchInnerMq1Proven: `[mb, y, in]` / `[mb, y, out]`, card-proven for the mq==1
+            //     decode g-form. At `mb > 1` a pinned walk of this order declares the strides
+            //     swapped (measured at mq=23).
+            //   * HeadOutermostRequests: `[y, mb, in]` / `[y, mb, out]`, the rows-are-requests
+            //     decode rungs: `y` steps one head plane (`mb·in`), `mb` one row, the layout every
+            //     head-major attention tensor has.
             //
-            // The stick dim stays LAST in both (contiguous), so `stickDimOrder_` is unchanged. The one
-            // order with NO constructor at all is `[mb, in, y]` — `y` innermost strides ONE ELEMENT
-            // inside each stick. MEASURED at batch=4: qs read heads 1 element apart while the proven
-            // per-head ops read them 64 apart (h4 @6797696, h5 @6797824) — a 64x mis-stride, and exactly
-            // the garbage it produced.
-            // ⛔⛔⛔ THE STRIDE THE WALK WILL USE MUST BE THE STRIDE THE OPERANDS HAVE — REFUSED AT BUILD.
+            // The stick dim stays last in both. `[mb, in, y]` has no constructor: `y` innermost
+            // strides one element inside each stick (a 64× mis-stride at batch 4).
             //
-            // A `y`-batched op writes ONE base offset and strides to the remaining heads. What it strides
-            // by is decided by the regime's declared order (`RungRegime::y_stride_elems`); where the heads
-            // ACTUALLY are is each operand's own placement law. Nothing related the two, so the arm sat
-            // behind a head-dim gate standing in for the relation, and it was WRONG the moment a head
-            // stopped being one stick: with `out = hd` a head-major output derives `mb*hd` against a real
-            // pitch of `mb*stick`, equal only at `hd == stick`. That is not a fault on-card — it reads and
-            // writes inside another head's features and produces fluent, wrong output.
-            //
-            // `MatY::of_gqa_group` cannot be built without both placements, so the required strides are
-            // always present here, and this compares them against what the walk derives. Returning `Err`
-            // inside the `#[forward]` proc macro IS a `cargo build` failure naming the op — the head-dim
-            // gate is replaced by the relation it was approximating.
+            // The stride the walk uses must be the stride the operands have, checked at build:
+            // `MatY::of_gqa_group` needs both placements, so the required strides are compared
+            // against the walk's (`RungRegime::y_stride_elems`); an `Err` here is a `cargo build`
+            // failure naming the op.
             let pitches =
                 batch_strides.map(|w| (w.activation_pitch().get(), w.output_pitch().get()));
             if let Some(want) = batch_strides {
-                // ⛔⛔⛔ EACH OPERAND'S OWN PITCH. This was ONE `phys_mb.unwrap_or(m)` shared by both
-                // checks, and that single value is why a one-stick contraction looked impossible: the score
-                // leg's token-stream `qs` needs `mq*nslab` when `in` is one stick, while its head-major
-                // `sc` needs `mq` — satisfying either broke the other. The pitches ride on the same
-                // placements as the strides, so neither can be paired with the wrong operand.
+                // Each operand's own pitch: the score leg's token-stream `qs` needs `mq*nslab` at a
+                // one-stick `in` while its head-major `sc` needs `mq`, so one shared `phys_mb`
+                // could not satisfy both.
                 let a_mb_dev = want
                     .activation_pitch()
                     .get()
@@ -863,18 +806,12 @@ fn batched_walk_args<R: RungRegime>(
     Ok((input, output))
 }
 
-/// ⛔ CENSUS ROW 4 OF THE ROPE PLAN (2026-11-19 § A1), TYPED AT ITS SITE — the one-head-a-core
-/// reliance of a rank-3 batched operand whose `mb` is a WINDOW of a taller allocation
-/// (`phys_mb`, `a_pitch`, `o_pitch` past the swept rows). Each core's start carries its slice of
-/// the allocation (the address readers fold over the window), but inside one core the walk steps
-/// every axis OUTSIDE `mb` by the SWEPT `mb` extent's plane: `maxDimSizes_` is a size cap
-/// (`dsc/dsc2.cpp:2806-2815`) and a window states no back gap. So a window is exact only while no
-/// core holds more than one step of an axis laid out outside it — in the head-outermost walk
-/// (`[y, mb, ·]`) that is one head (`y`) a core; in the batch-inner walk (`[mb, y, ·]`) nothing
-/// lies outside `mb` and nothing is relied on. A plan that hands a core two steps of such an axis
-/// is a build error naming the op, the operand and the axis — never a silently short head step.
-/// (The operand's `mb` as a PITCH, `backGapCore_[mb]`, would lift this; it changes main's
-/// decode-batch bytes and waits for its card A/B.)
+/// A rank-3 batched operand whose `mb` is a window of a taller allocation relies on one head a
+/// core: inside one core the walk steps every axis outside `mb` by the swept `mb` plane
+/// (`maxDimSizes_` is a size cap, `dsc/dsc2.cpp:2806-2815`; a window states no back gap). So in the
+/// head-outermost walk (`[y, mb, ·]`) a plan handing a core two `y` steps is a build error naming
+/// op, operand and axis; the batch-inner walk relies on nothing. (Stating `mb` as a pitch would
+/// lift this but changes main's decode-batch bytes; it waits for a card A/B.)
 fn windows_are_not_crossed_inside_a_core(
     o_name: &str,
     plan: &WorkPlan,

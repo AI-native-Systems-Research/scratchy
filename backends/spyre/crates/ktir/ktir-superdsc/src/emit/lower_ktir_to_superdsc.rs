@@ -2105,15 +2105,10 @@ pub(crate) fn pointwise_tile_op_df(
         Df::SenUint32 => StickExtent::<SenUint32>::new(cols)
             .expect("check_pointwise_cols_df already proved cols a whole SENUINT32 stick")
             .elems(),
-        // FP8 — the COPY forms' own basis (1-byte / 128-element stick). Only the bridge's
-        // relayouts reach here at fp8: the scatter's stick permute, the runs copy and the bands
-        // copy ([`stick_permute_opspec`]/[`stick_runs_copy_opspec`]/[`stick_bands_opspec`]), each
-        // of which states its cols in whole sticks of the `df` it was handed — the scatter proved
-        // the row width whole at `RunAt::at`'s own `StickExtent::<DF>::new`. An fp8 page's KV
-        // write scatters rows of 2 sticks (a 256-wide head), so the relayout path fires where a
-        // 128-wide head's single-stick rows short-circuit it. ARITHMETIC elementwise at fp8 is
-        // still refused BY NAME at [`elementwise_df`]'s non-fp16 gate — this arm admits the
-        // byte-moving forms only, and the identity they lower is a copy, never a compute.
+        // FP8, the copy forms' basis (128-element stick): only the byte-moving relayouts reach here
+        // at fp8 (stick permute, runs copy, bands copy), each stating whole sticks of its `df`. An
+        // fp8 KV write of a 256-wide head scatters 2-stick rows, so it takes the relayout path.
+        // Arithmetic at fp8 is still refused at [`elementwise_df`].
         Df::Fp8 => StickExtent::<Fp8>::new(cols)
             .expect("the copy forms state cols in whole fp8 sticks of their own df")
             .elems(),
@@ -2704,11 +2699,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // Any other operand is a BAND — a row band of a taller view, at row 0 of a taller parent
     // (a split piece's head block) or at a nonzero row corner (one core's band of a banded
     // program) — and is a [`crate::addr::RowWindow`] through [`band_corner`]: the same
-    // rectangle at `(r_start, c_start)` of the parent the flat corner addresses, CARRYING the
-    // parent's row count so the door states it as the operand's `mb` PITCH
-    // (`TensorArg::with_pitch`, the walk's back gap `parent − rows`) and strides the parent's
-    // column planes at the parent's pitch — one law at every width (card-measured bit-exact on
-    // multi-stick bands, 2026-11-08; a one-stick band has no second plane for the gap to move).
+    // rectangle at `(r_start, c_start)` of the parent, carrying the parent's row count so the door
+    // states it as the operand's `mb` pitch (`TensorArg::with_pitch`, back gap `parent − rows`) and
+    // strides the parent's column planes at the parent's pitch (card-proven bit-exact on
+    // multi-stick bands).
     let out_off: crate::addr::OutCorner = if is_whole_view(&out, rows) {
         chunk_window(name, rows, &out)?.into()
     } else {
@@ -5147,10 +5141,9 @@ pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
 /// main's `lower_rope_node` (main 8696-9528), waiting for its head dim to become a const — the
 /// consumer side of `with_config_head_dim`, exactly as main's `LowerRope` was.
 ///
-/// ⛔ NO ROW KIND AND NO TABLE TID. The rope is ONE form at every row count and row kind, so it
-/// takes no row kind; and the P table a lane-factor rotate reads is resolved here, off the layout's
-/// own class registry ([`BundleLayout::rope_p_tid`]), for exactly the ropes that read one — a door
-/// that resolved it for every rope would refuse every rope that reads none.
+/// No row kind and no table tid: the rope is one form at every row count, and a lane-factor
+/// rotate's P is resolved here from the layout's class registry ([`BundleLayout::rope_p_tid`]),
+/// only for the ropes that read one.
 pub struct RopeAt<'a> {
     pub name: &'a str,
     /// x, cos, sin, out — main's `inputs[0..3]` and `output`. `sin` is the table the rotate's own
@@ -5166,39 +5159,22 @@ pub struct RopeAt<'a> {
     pub layout: Option<&'a BundleLayout>,
 }
 
-/// RoPE, `out = x·cos + rotate_half(x)·sin`, at its const head dim — the reference's own form
-/// (torch-spyre runs Gemma-4's rope as Hugging Face writes it, `x*cos + cat(-x2, x1)*sin`), lowered
-/// op by op from the rotate's factors.
+/// RoPE, `out = x·cos + rotate_half(x)·sin`, at its const head dim: the reference's own form
+/// (Hugging Face's `x*cos + cat(-x2, x1)*sin`), lowered op by op from the rotate's factors
+/// ([`RotateHalf::of`](crate::sdsc_abstract::RotateHalf::of), read off `rope_p_entry`).
 ///
-/// ⭐⭐⭐ ONE BODY FOR EVERY ROW COUNT, EVERY ROW KIND AND EVERY HEAD DIM, FOUR OPS. The rotate is
-/// [`RotateHalf::of`](crate::sdsc_abstract::RotateHalf::of)'s factors — the one derivation of
-/// rotate-half's pairing and sign, read off `rope_p_entry` — and `rs = rotate_half(x)·sin` lowers
-/// by whichever factor the head has:
+/// `rs = rotate_half(x)·sin` lowers by the head's factor:
 ///
-/// * each STICK move is ONE whole-tensor band MULTIPLY — the move's sticks of every head of `x`
-///   times the SIGNED table's own sticks, written straight into `rs` — over the pitched stick bands
-///   of the token stream (`[mb = mq, out = the move's sticks, y = heads]`, a head the band and its
-///   step the head width, the back gap the view's own type derives;
-///   [`assemble_stick_bands`](crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands)). The
-///   move's sign lives in the TABLE (`sin' = sign·sin`, `RotateHalf::sin_table`, staged by the
-///   worker from the same law), so the multiply carries none, and there is no `rot` tensor at all;
-/// * a LANE factor is ONE matmul of the stream's stick-column rows `[sticks · mq, lanes]` against the
-///   staged P's one-stick block (P carries the sign, the table is plain) into `rot`, then
-///   `rs = rot · sin` — the row-expansion law (`StickLayout::addr_eq`, Kani
-///   `row_expansion_is_byte_identical`) makes that view the token stream's own bytes at every `mq`;
+/// * each stick move is one whole-tensor band multiply of the moved sticks by the signed table
+///   (`sin' = sign·sin`, `RotateHalf::sin_table`) over pitched stick bands
+///   ([`assemble_stick_bands`](crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_bands)); no
+///   `rot` tensor;
+/// * a lane factor is one matmul of the stream's stick-column rows against P's one-stick block (P
+///   carries the sign) into `rot`, then `rs = rot · sin`.
 ///
-/// around them `xc = x·cos` and `out = xc + rs`, whole-tensor over the `[mq, total]` plane. A head
-/// whose half is whole sticks is `xc` + its two half-multiplies + `out`; a one-stick head is `xc` +
-/// P + `rs` + `out` — from the same lines, at every `mq`.
-///
-/// ⛔ NO FORM IS CHOSEN BY A COUNT. No line here reads `mq`, a row kind or a head count to pick an
-/// arm, and no op contracts a `[hd, hd]` P: the half-swap's read — a stride across head-sized
-/// groups of sticks — is the device's back gap, which the bands' pitched views state, so the
-/// rotate is a whole-tensor elementwise op at every head dim whose half is whole sticks.
-///
-/// ⭐⭐ `HD` IS A CONST GENERIC — the head dim is a constant of the MODEL, and this emitter is one
-/// binary serving every model, so it becomes one only through the single value→const dispatch at
-/// the caller (`with_config_head_dim`). Inside, every head-dim fact is a function of the const.
+/// Around them `xc = x·cos` and `out = xc + rs` over the `[mq, total]` plane. No form is chosen by
+/// a count: no line reads `mq`, a row kind or a head count. `HD` is a const generic, reached
+/// through the caller's one value-to-const dispatch (`with_config_head_dim`).
 pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
     a: RopeAt<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
@@ -5303,11 +5279,9 @@ pub fn rope_at<T: crate::collective::Tp, const HD: u32>(
             .map_err(|e| Error { message: e })?,
         );
     }
-    // ── THE LANE FACTOR: one matmul against the staged P, then `rs = rot · sin` ─────────────────
-    // Every stick of the stream permutes its lanes the same way, so ONE `[lanes, lanes]` kernel —
-    // the staged P's stick-0 block, which IS the lane permutation every stick shares — serves every
-    // stick-column row of every head and every row. K = N = one stick: never multi-stick, never
-    // corelet-split. P carries the sign, so the table this rope reads is the plain one.
+    // The lane factor: every stick permutes its lanes the same way, so P's stick-0 block, one
+    // `[lanes, lanes]` kernel, serves every stick-column row; K = N = one stick. P carries the
+    // sign, so this rope reads the plain table.
     if let Some(lane) = rotate.lane() {
         let p_tid = layout.and_then(|l| l.rope_p_tid(hd)).ok_or_else(|| Error {
             message: format!(
@@ -6493,11 +6467,9 @@ pub fn batch_transpose<T: crate::collective::Tp>(
     );
     // ⭐ THE ALL-HEADS FORM, under the plan that divides the walk one batch a core: ONE relayout, core
     // `i` on batch `i` (torch-spyre's decode trip), so each core's block lands where the all-heads
-    // contraction on that core reads its kernel. The arm is gated on the form's OWN divisibility
-    // law ([`super::restickify_batched_serves`], the same fact the constructor refuses on) — a
-    // batch the form cannot serve (the batch-1 window transposes under the prompt trip's division,
-    // which `one_op_over` alone would claim) falls to the per-batch loop, which at one batch is
-    // the same ONE op the division promises.
+    // contraction on that core reads its kernel. The arm is gated on the form's own divisibility
+    // law ([`super::restickify_batched_serves`]); a batch it cannot serve (the batch-1 transpose
+    // under the prompt trip) takes the per-batch loop, one op at one batch.
     if super::restickify_batched_serves(batch)
         && layout.is_some_and(|l| l.lx_division.get().is_some_and(|d| d.one_op_over(batch)))
     {
@@ -8034,15 +8006,10 @@ mod elementwise_tests {
         );
     }
 
-    /// ⭐⭐ A FLAT-FRAME BATCHED CONTRACTION STATES ITS FRAME AS A PITCH — the prefill P·V form,
-    /// `[8, m, k] x [8, k, 128]` with batch `i` at rows `i·m` of the `[8·m, ·]` frames: each
-    /// batch's activation and output are row bands of the taller frame, so both state the frame's
-    /// rows as their `mb` PITCH — the walk's back gap `8·m − m` past the batch's WHOLE `m`-row
-    /// sweep — and no walk is pinned to the frame (`maxDimSizes_` is a size cap the card never
-    /// strides by: MEASURED by the 2026-11-08 microbenchmark on these two shapes, a pinned walk
-    /// lost the rows past the first stick group and the gap read them; branch `tp-allreduce`
-    /// `e55dd14dd8`). The kernel is a standalone block and states none. The pitch statement is
-    /// unconditional, so the one-stick `k = 64` activation carries it too.
+    /// A flat-frame batched contraction states its frame as a pitch: the prefill P·V form `[8, m,
+    /// k] x [8, k, 128]`, batch `i` at rows `i·m`. Activation and output state the frame's rows as
+    /// their `mb` pitch (back gap `8·m − m`); no walk is pinned to the frame (card-measured: a
+    /// pinned walk lost rows past the first stick group). The kernel states none.
     #[test]
     fn a_flat_frame_batch_states_its_frame_as_a_pitch() {
         for (m, k) in [(68u32, 64u32), (124, 128)] {
@@ -9109,11 +9076,9 @@ mod elementwise_tests {
         )
     }
 
-    /// ⭐ A BAND OF A `parent`-ROW TENSOR, SWEPT `rows` — the back-gap law on the wire: its walk
-    /// reconstructs (never pinned to the parent — `maxDimSizes_` is a size cap the card never
-    /// strides by), the op sweeps the band's whole `rows` (`N_.mb_`), and the operand carries
-    /// `backGapCore_ {mb: {"-1": "<parent − rows>"}}` — the gap past the WHOLE sweep, never one
-    /// core's, a JSON string at the HBM core key.
+    /// A band of a `parent`-row tensor swept `rows`: the walk reconstructs, the op sweeps the
+    /// band's whole `rows`, and the operand carries `backGapCore_ {mb: {"-1": "<parent − rows>"}}`,
+    /// the gap past the whole sweep.
     fn assert_band_pitch(
         op: &EmittedOp<crate::collective::TpWorld<1>>,
         lds: u32,
@@ -9143,13 +9108,10 @@ mod elementwise_tests {
     /// ⭐⭐⭐ THE LEAD'S OWN FIXTURE — the Mulf the moved refusal named: one operand the
     /// converted 42-row PIECE (a whole `[42, 2048]` value), the other the whole 64-row VALUE's
     /// load of the same window `[0, 42)`. One window, two frames, TWO VALUES — the door places
-    /// each: the piece whole (a reconstructing walk), the load a row band that states the
-    /// parent's 64-row PITCH as its back gap (`backGapCore_[mb] = 64 − 42`). And the tail
-    /// block's Mulf — the piece `[0, 22)` beside the load `[42, 64)` — places its load at the
-    /// band's own corner, 2688 elements in, its gap `64 − 22`. `cols = 2048` is the
-    /// one-stick-a-core geometry — the batch-2 decode band shape. At 4096 (64 sticks,
-    /// multi-stick cores) the same door states the same pitch and the band lowers through it
-    /// (`a_band_wider_than_one_stick_a_core_lowers_through_its_back_gap` below).
+    /// each: the piece whole, the load a row band stating the parent's 64-row pitch as its back gap
+    /// (`64 − 42`); the tail block's load sits at the band's corner (2688 elements in, gap `64 −
+    /// 22`). `cols = 2048` is one stick a core; at 4096 the same pitch carries
+    /// (`a_band_wider_than_one_stick_a_core_lowers_through_its_back_gap`).
     #[test]
     fn a_split_piece_beside_its_parent_load_states_one_window_two_frames() {
         let cols = 2048u32;
@@ -9163,11 +9125,8 @@ mod elementwise_tests {
         let ops = elementwise("mulf_s9", Elementwise::Mul, &head, &[], &mut sym, None)
             .expect("two values each state the sweep in their own frame");
         assert_eq!(ops.len(), 1, "one pointwise op, not a decomposition");
-        // The load (arg 1) states the parent's PITCH — the walk's back gap, the stride a
-        // multi-stick core walks the parent's column planes by (card-measured bit-exact,
-        // 2026-11-08); its walk reconstructs, never pinned to the parent (`maxDimSizes_` is a
-        // size cap only — init_binary is byte-identical with or without the pin). The piece
-        // (arg 0) and the output (arg 2) reconstruct and state no gap.
+        // The load (arg 1) states the parent's pitch as its back gap, its walk reconstructing
+        // (`maxDimSizes_` is a size cap only); the piece (arg 0) and output (arg 2) state no gap.
         assert_band_pitch(&ops[0], 1, 64, 42, "the head load");
         assert_eq!(
             gap_of(&ops[0], 0).0,
@@ -9240,11 +9199,8 @@ mod elementwise_tests {
         );
     }
 
-    /// ⭐ THE ONE-STICK BAND STATES THE SAME PITCH — the band law at every width, restated at the
-    /// convert: a window one stick wide has no second column plane for its gap to move, so it
-    /// keeps the flat corner the rotate-half form addresses, and its input states the parent's
-    /// 64-row pitch past the band's 22 swept rows (`backGapCore_[mb] = 64 − 22`), its walk
-    /// reconstructing, never pinned to the parent.
+    /// The one-stick band states the same pitch: it keeps the flat corner, and its input states the
+    /// parent's 64-row pitch past the 22 swept rows (`64 − 22`).
     #[test]
     fn a_one_stick_band_convert_states_the_parent_pitch_too() {
         let band = vec![split(5, 64, 42, 22, 64), reg(6, 22, 64, true)];
@@ -9819,13 +9775,9 @@ mod elementwise_tests {
     // whole row sweep is refused by name.
 
     /// ⭐ THE HEAD BAND — a split piece's head block, `[0,42)` of a `[64, ·]` value, under a
-    /// whole `[42, ·]` output: the input DECLARES the parent — its pitch the door states as the
-    /// back gap past the swept walk (the extents the door reconstructs and sizes against) — and
-    /// sits at corner 0. This is the frame the `v_rows == rows` clause exists for: a row-0
-    /// window of a TALLER parent must never take the column-window form, whose corner math
-    /// strides the planes at the OP's own rows — the head-block mis-stride, unreachable here.
-    /// `cols = 2048` is the one-stick-a-core geometry; the stride safety past the walk is the
-    /// back gap's, not the walk's.
+    /// whole `[42, ·]` output: the input declares the parent, its pitch the back gap past the swept
+    /// walk, at corner 0. A row-0 window of a taller parent must never take the column-window form,
+    /// whose corner math strides at the op's own rows.
     #[test]
     fn a_head_band_scalarmul_declares_the_parent() {
         let cols = 2048u32;
@@ -9879,14 +9831,9 @@ mod elementwise_tests {
         );
     }
 
-    /// ⭐ A BAND WIDER THAN ONE STICK A CORE LOWERS THROUGH ITS BACK GAP. A `[42, ·]` band of a
-    /// `[64, 4096]` parent sweeps 64 fp16 sticks and spends the cores its bytes pay for
-    /// (multi-stick cores), so its stride is the parent's PITCH, which the door states on the
-    /// banded operand: `backGapCore_[mb] = 64 − 42` strides every core's sticks past the first at
-    /// the parent's column planes (card-measured 2026-11-08, bit-exact), and the walk itself stays
-    /// the swept one — never pinned to the parent (`maxDimSizes_` is a size cap, inert as a
-    /// stride: `init_binary` is byte-identical with or without the pin). The whole output
-    /// reconstructs, as every whole value's does.
+    /// A band wider than one stick a core lowers through its back gap: a `[42, ·]` band of a `[64,
+    /// 4096]` parent (multi-stick cores) states `backGapCore_[mb] = 64 − 42`, its walk the swept
+    /// one; the output reconstructs.
     #[test]
     fn a_band_wider_than_one_stick_a_core_lowers_through_its_back_gap() {
         let cols = 4096u32;
@@ -10122,14 +10069,10 @@ mod batch_transpose_tests {
         }
     }
 
-    /// ⭐ THE FIRED NEAR-MISS (the rung reroute, gemma-4 11-18): a batch-1 rank-3 transpose under
-    /// the prompt trip's division — whose `one_op_over` is blanket `true` — was routed into the
-    /// all-heads restickify, whose own divisibility law refuses a batch of 1, and that refusal
-    /// killed the whole HeadsInner probe at every windowed attention (324 silently dropped
-    /// candidates, every rung rerouted to Flat for the wrong reason). The arm is gated on the
-    /// form's own law now ([`super::restickify_batched_serves`]), so the batch-1 transpose falls
-    /// to the per-batch loop — which at one batch is ONE 2-D restickify, the same one op the
-    /// division promises. Pinned: one op, the single batch's zero offsets, no refusal.
+    /// A batch-1 rank-3 transpose under the prompt trip's division must not reach the all-heads
+    /// restickify (its law refuses a batch of 1, which dropped every windowed attention's
+    /// HeadsInner candidates). Gated on [`super::restickify_batched_serves`], it takes the
+    /// per-batch loop: one op, zero offsets, no refusal.
     #[test]
     fn a_batch_of_one_under_the_prompt_plan_is_one_restickify_not_a_refusal() {
         let layout = BundleLayout::default();

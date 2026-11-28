@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! THE `float8_e4m3fn` LAW, for every crate this tree owns.
+//! The `float8_e4m3fn` conversions this tree states (metal's weight decode, the spyre numeric
+//! gate's golden, the subtile host reference of a float8 KV quantize), on the dtype's own crate.
 //!
-//! The conversions between `f32` and the e4m3fn grid that THIS tree states —
-//! the metal target's weight decode, the spyre numeric gate's golden, and the
-//! subtile host reference of a float8 KV cache's quantize — live here, on the
-//! dtype's own crate, once. Metal's `layers_quant` used to carry a second
-//! decode of its own; it consumes this one now.
-//!
-//! `ktir-core` (vendored from torch-spyre/ktir-cpu, dependency-free by its
-//! RFC 0682) keeps its own copy — upstream's, not ours to move — and the spyre
-//! crate's `fp8_e4m3_codec` fixture pins the two statements byte-for-byte
-//! equal, so the vendored copy cannot drift from this one silently.
+//! `ktir-core` is vendored and dependency-free, so it keeps its own copy; the spyre crate's
+//! `fp8_e4m3_codec` fixture pins the two byte-for-byte equal.
 
 /// The largest finite `float8_e4m3fn` value — `0x7E`, exponent `1111` mantissa `110`, `1.75·2⁸`.
 /// e4m3fn has no infinity and `0x7F` is its NaN, so this is `torch.finfo(torch.float8_e4m3fn).max`.
@@ -48,19 +41,14 @@ fn e4m3_to_f32_compute(byte: u8) -> f32 {
     sign * mag
 }
 
-/// Encode one `f32` to a `float8_e4m3fn` byte, round-to-nearest-even — THE CARD'S `qfp8ch`, byte
-/// for byte, including past the finite range.
+/// Encode one `f32` to a `float8_e4m3fn` byte, round-to-nearest-even: the card's `qfp8ch`, byte for
+/// byte, including past the finite range.
 ///
-/// ⛔⛔⛔ NO SATURATION, BECAUSE THE CARD DOES NOT SATURATE. MEASURED on the card (granite tp/8
-/// pod, one `qfp8ch` descriptor over every finite fp16 value in `[448, 65504]`, its negation and
-/// `±inf`): a value that ROUNDS to `±448` — everything below the midpoint `464` to the next grid
-/// step `480`, which e4m3fn does not have — is `0x7E`/`0xFE`; everything at or past `464`, `±inf`
-/// included, is the NaN encoding `0x7F`/`0xFF`. This encoder used to clamp every magnitude past 448
-/// to `0x7E`, which made the EMULATOR's numeric gate pass a program the card answers with NaN: the
-/// convert is lossy-but-finite on one executor and poisons the tile on the other. A program must
-/// state its own clamp to ±448 before an e4m3 convert (the W8A8 chain's `clip`, the MoE kernel's
-/// `tl.minimum`/`tl.maximum`), and with this encoder the emulator sees what the card sees when it
-/// does not. The fixture table is `fp8_e4m3_codec.rs::the_encoder_is_the_cards_qfp8ch`.
+/// No saturation, because the card does not saturate (measured over every finite fp16 in `[448,
+/// 65504]` and `±inf`): a value that rounds to `±448` (below the midpoint `464`) is `0x7E`/`0xFE`,
+/// everything at or past `464` is NaN `0x7F`/`0xFF`. A program states its own ±448 clamp before a
+/// convert; this encoder makes the emulator see what the card sees when it does not. Fixture:
+/// `fp8_e4m3_codec.rs::the_encoder_is_the_cards_qfp8ch`.
 pub fn f32_to_e4m3(v: f32) -> u8 {
     if v.is_nan() {
         return 0x7F;
@@ -80,19 +68,11 @@ pub fn f32_to_e4m3(v: f32) -> u8 {
     if a >= E4M3_FMAX {
         return sign | 0x7E; // exp 1111, mant 110 — the largest finite
     }
-    // Subnormal range: below 2^-6, the grid is a multiple of 2^-9.
-    //
-    // ⛔ THE TOP STEP CARRIES INTO THE EXPONENT, so the clamp is 8 and not 7. A value just under
-    // 2^-6 rounds to `q == 8`, and 8 IS the byte for the smallest NORMAL (exp 0001, mant 000 =
-    // 2^-6) — the subnormal and normal grids meet there, which is exactly what makes the encoding
-    // continuous. Clamping to 7 pushed such a value back DOWN a whole grid step to the largest
-    // subnormal, i.e. it rounded away from nearest: 0.01538086 sat 0.000244 from 2^-6 and
-    // 0.001709 from 7·2^-9, and came back as the FARTHER one.
-    // ⭐ NO TRANSCENDENTALS ON THE HOT PATH: the powers of two are constants and the exponent is
-    // the f32's own (every `a` past the subnormal branch is an f32 normal), so encoding is a few
-    // integer ops. MEASURED: `powi`/`log2` per element were the bake gate's synth-staging cost
-    // (`__powisf2` + `log2f` atop the profile). Bit-identical to the `log2().floor()` spelling —
-    // pinned by `the_fast_e4m3_encoder_matches_the_reference_spelling`.
+    // Subnormal range: below 2^-6 the grid is a multiple of 2^-9. The clamp is 8, not 7: a value
+    // just under 2^-6 rounds to `q == 8`, which is the byte of the smallest normal, so the grids
+    // meet there. Powers of two are constants and the exponent is the f32's own, so encoding is a
+    // few integer ops (bit-identical to the `log2().floor()` spelling, pinned by
+    // `the_fast_e4m3_encoder_matches_the_reference_spelling`).
     if a < 0.015_625 {
         // 2^-6; the subnormal grid is 2^-9 = 1/512.
         let q = (a * 512.0).round() as i32;

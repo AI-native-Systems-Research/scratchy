@@ -307,21 +307,16 @@ pub const KV_BLOCK_INDEX_TID: u32 = u32::MAX - 120;
 /// ⭐⭐⭐⭐⭐ THE ROPE-P **CLASS** REGION — one P placement per class of the rope-P class set.
 ///
 /// ## The one class the factored rotate leaves
-/// The rope lowers rotate-half by its device factors
-/// ([`RotateHalf`](crate::sdsc_abstract::RotateHalf)), and only a LANE factor reads a staged P. At
-/// fp16 the one head with a lane factor is the one-stick head (`hd` 64); a head whose half is whole
-/// sticks (128, 256, 512 — granite's 128, gemma-4's 256 sliding and 512 global) rotates by stick
-/// moves and names no table. So the class set ([`rope_p_table_class_hds`]) is empty or `[64]`, its
-/// one class is class 0, and class 0 is [`ROPE_P_TID`] itself: no bake names a slot of this region.
-/// The slots stay declared — and so inside the compile-time disjointness proof — because an id
-/// already baked into an artifact is never repointed; the region is reserved, not reused.
+/// Only a rotate's lane factor reads a staged P ([`RotateHalf`](crate::sdsc_abstract::RotateHalf)),
+/// and at fp16 only the one-stick head (`hd` 64) has one; a head whose half is whole sticks rotates
+/// by stick moves. So the class set ([`rope_p_table_class_hds`]) is empty or `[64]`, its one class
+/// is [`ROPE_P_TID`], and no bake names a slot of this region. The slots stay reserved: a baked id
+/// is never repointed.
 ///
-/// ## Class ordering, and why class 0 is the sentinel
-/// Classes are the set's head dims sorted DESCENDING, so class 0 is the widest, and class 0 answers
-/// [`ROPE_P_TID`], the family's sentinel: the one class's ops name it, and no slot of this region.
-/// Classes `1..N-1` would take this region's slots, each with its OWN `[hd_c, hd_c]` table and seg0
-/// placement — a composite single P is IMPOSSIBLE, since a wide class's contraction sweeps every input
-/// lane and would read a narrow class's nonzero block as spurious ±1 terms.
+/// ## Class ordering
+/// Classes are head dims sorted descending; class 0 is [`ROPE_P_TID`]. Later classes would take
+/// this region's slots, each its own `[hd_c, hd_c]` table (never a composite P: a wide class's
+/// contraction would read a narrow class's block).
 ///
 /// [`rope_p_class_hds`]: crate::reserved_tids::rope_p_class_hds
 pub const ROPE_P_CLASS_BASE: u32 = u32::MAX - 121;
@@ -398,11 +393,8 @@ impl KernelTableFamily {
         }
     }
 
-    /// Does `tid` name one of this family's class tables?
-    ///
-    /// The load-time placement cross-check walks every PLACED tid and asks this, because the
-    /// reverse direction of the check ("every placed class tid is in the wiring's set") cannot
-    /// enumerate the class ids from a placement — it can only test a tid it finds.
+    /// Does `tid` name one of this family's class tables? (The load-time placement check can only
+    /// test a tid it finds.)
     pub fn is_class_tid(self, tid: u32) -> bool {
         let r = self.region().tids();
         tid == self.sentinel() || (r.floor()..=r.base).contains(&tid)
@@ -437,14 +429,10 @@ pub fn rope_p_class_hds(hds: impl Iterator<Item = u32>) -> Vec<u32> {
     out
 }
 
-/// ⭐ THE ROPE-P CLASS SET — the DISTINCT head dims, in class order ([`rope_p_class_hds`]), of the
-/// ropes that READ a P table: those whose rotate-half has a LANE factor
-/// ([`RotateHalf::reads_lane_table`](crate::sdsc_abstract::RotateHalf::reads_lane_table)). At fp16
-/// that is exactly the one-stick head (64), so the set is empty or `[64]`: a rope whose half is whole
-/// sticks rotates by stick moves and names no table, so its head dim takes no class, no placement
-/// and no staged table. EVERY producer of the rope registry calls this — the placement pass, the
-/// wiring's registries and the Triton layout — so the class set and the lowering's reads are one
-/// law.
+/// The rope-P class set: the distinct head dims, in class order ([`rope_p_class_hds`]), of ropes
+/// whose rotate has a lane factor
+/// ([`RotateHalf::reads_lane_table`](crate::sdsc_abstract::RotateHalf::reads_lane_table)), at fp16
+/// empty or `[64]`. The placement pass, the wiring and the Triton layout all read this.
 pub fn rope_p_table_class_hds(hds: impl Iterator<Item = u32>) -> Vec<u32> {
     rope_p_class_hds(hds)
         .into_iter()
@@ -494,16 +482,9 @@ pub const PAGED_INT32_ZERO_TID: u32 = Region::PagedStep.tids().at(8);
 /// [`Region::COUNT`] cannot disagree.
 macro_rules! regions {
     ($($(#[$doc:meta])* $v:ident),* $(,)?) => {
-        /// ⛔⛔⛔ A REGION IS ADDRESSED BY THIS TYPED NAME, NEVER BY A STRING OR A RAW INDEX.
-        ///
-        /// `KCT_RESIDENT_BASE` and `kct_resident_tid` were spelled `RESERVED_REGIONS[2]`.
-        /// Inserting the `kv_block_index` region at position 2 (the table is ordered high tid →
-        /// low) slid `kct_resident` to 3 and silently repointed both: layer 0's resident Kᵗ
-        /// kernel and the gather's index tensor became ONE tid with ONE placement. A variant is
-        /// read through [`Region::tids`], and [`REGION_ROWS_ARE_IN_NAME_ORDER`] proves at compile
-        /// time that row `r as usize` IS region `r`. So inserting a row without inserting its
-        /// variant at the same position fails the build, and a name the table does not hold
-        /// cannot be written.
+        /// A region is addressed by this typed name, never by a string or a raw index (an inserted
+        /// row once silently repointed two regions onto one tid). [`REGION_ROWS_ARE_IN_NAME_ORDER`]
+        /// proves at compile time that row `r as usize` is region `r`.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Region { $($(#[$doc])* $v),* }
         impl Region {
@@ -567,11 +548,8 @@ pub const RESERVED_REGIONS: [TidRegion; Region::COUNT] = [
         base: KV_BLOCK_INDEX_TID,
         slots: 1,
     },
-    // ⭐ THE ROPE-P CLASS REGION — one slot per rope-P class past the first (class 0 keeps
-    // `ROPE_P_TID`; see [`rope_p_class_tid`] for why). The class set is at most the one-stick head
-    // (see [`ROPE_P_CLASS_BASE`]), so no bake names a slot; the 8 stay reserved because an id baked
-    // into an artifact is never repointed, and the region's own overflow assert refuses a class
-    // set past them at the bake.
+    // The rope-P class region: one slot per class past the first (class 0 is `ROPE_P_TID`). No bake
+    // names a slot today; the 8 stay reserved because a baked id is never repointed.
     TidRegion {
         name: Region::RopePClass,
         base: ROPE_P_CLASS_BASE,
@@ -630,11 +608,9 @@ pub const RESERVED_REGIONS: [TidRegion; Region::COUNT] = [
         base: PAGED_WINDOW_BASE,
         slots: PAGED_WINDOW_TABLES * (PAGED_MAX_WINDOWS - 1),
     },
-    // ⭐ THE PAGED STEP's CLASS REGION — the class-dependent tables of every attention class past
-    // the first (class 0 keeps the `paged_step` sentinels; see [`PAGED_STEP_CLASS_BASE`]): the
-    // seven step tables plus the per-window tables of every packed-prefill window past the first
-    // ([`paged_step_class_window_tid`]). The LOWEST region, so it holds every whole class stride
-    // down to [`RESERVED_ID_HALF`]: the model's own class count, with no cap.
+    // The paged step's class region: each attention class past the first takes one stride
+    // ([`PAGED_STEP_CLASS_BASE`]). The lowest region, holding every whole stride down to
+    // [`RESERVED_ID_HALF`]: no class cap.
     TidRegion {
         name: Region::PagedStepClass,
         base: PAGED_STEP_CLASS_BASE,
@@ -761,35 +737,18 @@ impl ClassWindowTable {
     }
 }
 
-/// ⭐⭐⭐⭐⭐ THE PAGED STEP's **CLASS** REGION — the step tables of every attention class past the
-/// first.
+/// The paged step's class region: the step tables of every attention class past the first.
 ///
-/// A hybrid-attention model (gemma-4: sliding `W=1024, nkvh=8` layers and global full-attention
-/// `nkvh=1` layers) carries TWO paged steps in one tape, and one set of tables cannot serve both:
-/// the window changes which blocks the page table names (the ACTIVE blocks, `spyre_attn.py`'s
-/// `_build_active_tiles_with_skip`) and the mask tiles' content, and the kv-head count changes the
-/// write-row index, `kv_row_pool` and a decode batch's chunking. The reference states the same
-/// fact its own way: ONE `SpyreAttentionMetadataBuilder` per kv-cache group (`spyre_attn.py`
-/// 316-345, built from the group's spec including its `sliding_window`), so each class gets its
-/// own metadata tables.
+/// A hybrid model (gemma-4: sliding `W=1024, nkvh=8` and global `nkvh=1`) has one paged step per
+/// geometry: the window changes which blocks the page table names and the mask's content, the
+/// kv-head count changes the write index, `kv_row_pool` and the batch chunking (spyre-inference
+/// builds one metadata builder per kv-cache group).
 ///
-/// ## Class ordering, and why class 0 keeps the sentinel tids
-/// Classes are the tape's DISTINCT attention step geometries — the `(window, nkvh)` pairs — sorted
-/// DESCENDING, so class 0 is the widest-windowed. Class 0 answers the `paged_step` region's own
-/// [`PAGED_MASK_TID`] .. [`PAGED_CHUNK_MASKS_TID`] sentinels: a UNIFORM model (every attention one
-/// geometry) has exactly one class, so its ops still name those tids and its bundle is
-/// byte-identical to the pre-class layout. Classes `1..N-1` take this region's slots,
-/// [`PAGED_STEP_CLASS_STRIDE`] a class: the seven class-dependent step tables (mask, page table,
-/// write rows, `kv_row_pool`, `rep_row_ids`, `chunk_page_ids`, `mask_by_chunk`; the query-row index
-/// and the int32 zero stick are shared), then the page table and mask stack of every packed-prefill
-/// window past the first ([`paged_step_class_window_tid`] — window 0 IS the class's own step
-/// tables, class 0's being the `paged_step` sentinels).
-///
-/// ## Why below `paged_window`, a NEW region rather than widening it
-/// The same law every region below `paged_step` follows: the regions above are numbers baked into
-/// existing bundles' bindings, and sliding a floor down to grow one would repoint ids already
-/// baked into artifacts. This region takes the untouched space below `paged_window`'s floor, and
-/// the compile-time disjointness proof covers it.
+/// Classes are the distinct geometries sorted descending; class 0 keeps the `paged_step` sentinels
+/// ([`PAGED_MASK_TID`] .. [`PAGED_CHUNK_MASKS_TID`]), so a uniform model is unchanged. Classes
+/// `1..` take [`PAGED_STEP_CLASS_STRIDE`] slots each: the seven class-dependent tables, then each
+/// packed window's page table and mask stack ([`paged_step_class_window_tid`]). It sits below
+/// `paged_window` because the regions above hold ids already baked into artifacts.
 pub const PAGED_STEP_CLASS_BASE: u32 =
     PAGED_WINDOW_BASE - PAGED_WINDOW_TABLES * (PAGED_MAX_WINDOWS - 1);
 
@@ -809,11 +768,8 @@ pub const PAGED_STEP_CLASS_WINDOW_TABLES: u32 = 2;
 pub const PAGED_STEP_CLASS_STRIDE: u32 =
     PAGED_STEP_CLASS_TABLES + PAGED_STEP_CLASS_WINDOW_TABLES * (PAGED_MAX_WINDOWS - 1);
 
-/// ⭐ THE RESERVED HALF OF THE TID SPACE — every reserved region lives at or above it, and a graph's
-/// own tensors index the space below it ([`real_tids_fit`]). This is a partition of the `u32` id
-/// space, not a count of any model's tensors or attention classes: the regions are proven inside
-/// the upper half at compile time ([`RESERVED_REGIONS_ARE_DISJOINT`]), and a bake proves its
-/// graph's tensor count below it, so a reserved tid and a real one can never coincide.
+/// The reserved half of the tid space: every reserved region lives at or above it (proven at
+/// compile time) and a graph's own tensors below it ([`real_tids_fit`], proven by each bake).
 pub const RESERVED_ID_HALF: u32 = 1 << 31;
 
 /// The class region's whole class strides — as many as fit from [`PAGED_STEP_CLASS_BASE`] down to
@@ -848,12 +804,9 @@ pub const fn paged_step_class_tid(idx: u32) -> u32 {
     Region::PagedStepClass.tids().at(idx)
 }
 
-/// ⭐ A CLASS's PACKED PREFILL WINDOW past the first — window `window`'s copy of `table` for the
-/// attention class `class` ≥ 1 (the page index table or the mask stack — a [`ClassWindowTable`];
-/// the query row index is shared and never passes through here). The class-aware half of
-/// `paged_window_tid`'s family law: window 0 IS the class's own step tables (class 0's being the
-/// `paged_step` sentinels), and the windows past the first take this region's slots — stated here
-/// so the splice and the wiring's mask-family check read ONE law.
+/// Window `window`'s copy of `table` for attention class `class` ≥ 1 (page table or mask stack; the
+/// query row index is shared). Window 0 is the class's step tables; later windows take this
+/// region's slots. The splice and the wiring both read this.
 pub const fn paged_step_class_window_tid(class: u32, window: u32, table: ClassWindowTable) -> u32 {
     assert!(class >= 1, "class 0's windows are the paged_window family");
     assert!(window >= 1, "window 0 is the class's own step tables");

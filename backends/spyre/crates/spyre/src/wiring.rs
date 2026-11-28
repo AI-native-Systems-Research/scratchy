@@ -577,11 +577,10 @@ impl RotaryKind {
     }
 }
 
-/// ⭐ THE SIN TABLE A ROPE SOURCE OF CLASS `kind` IS STAGED AS — read off the class head dim's
-/// rotate ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`], the one law over
-/// `rope_p_entry`) at EXPANSION, by the bake, which spells the answer into the wiring beside the
-/// source ([`Wiring::sin_srcs`]). A class head dim that is not whole sticks, or whose rotate has no
-/// factored form, has no rope that could read the table: a build error naming the model.
+/// The sin table a rope source of class `kind` is staged as, read off the class head dim's rotate
+/// ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`]) by the bake and baked beside the
+/// source ([`Wiring::sin_srcs`]). A head dim with no factored rotate is a build error naming the
+/// model.
 pub fn sin_table_of(kind: RotaryKind, model: &str) -> SinTable<Vec<RotSign>> {
     let hd = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
         u64::from(kind.head_dim()),
@@ -643,21 +642,14 @@ pub struct PagedStep {
     /// ([`QueryExtent`]'s own doc). Its held product is the step's query rows ([`Self::rows`]),
     /// so the step states its rows once.
     pub extent: QueryExtent,
-    /// ⭐ THE OP'S OWN SLIDING WINDOW — [`scratchy_subtile::subtile_ir::AttnMask::SlidingWindow`]'s
-    /// `window`, `None` for a causal op. The step's one statement of its queries' reach: a query
-    /// at absolute position `p` attends keys `[p − window + 1, p]`, so every reader that bounds
-    /// or masks the walk by "every position up to the query's own" reads this instead — the
-    /// walk's span ([`crate::paged_step`]'s laws), the mask stack's window cutoff, the page
-    /// table's first active block. Minted from the op's mask at the one mint
-    /// ([`crate::lower_subtile_tape_to_ktir::paged_step_of_ir`], inside its agreement check), a
-    /// model constant the op itself states — never a fact of which model is baking.
+    /// The op's own sliding window (`None`: causal): a query at `p` attends `[p − window + 1, p]`.
+    /// Every bound on the walk, the mask cutoff and the page table's first active block read this;
+    /// minted from the op's mask by [`crate::lower_subtile_tape_to_ktir::paged_step_of_ir`].
     pub window: Option<std::num::NonZeroU32>,
-    /// ⭐ THE STEP'S CLASS — its index among the graph's distinct attention step geometries (the
-    /// `(window, nkvh)` pairs, widest-windowed first;
-    /// `scratchy_triton_splice::attn_step_classes`). Class 0 is the only class a uniform model
-    /// has; the tids above are that class's. A hybrid model's classes each get their own step,
-    /// their own tables through `PagedStepTids::of_class`, and their own packed-prefill window
-    /// family through `scratchy_triton_splice::paged_window_of_class`.
+    /// The step's class: its index among the graph's attention geometries
+    /// (`scratchy_triton_splice::attn_step_classes`). A uniform model has only class 0 (the tids
+    /// above); a hybrid's classes each get their own tables (`PagedStepTids::of_class`,
+    /// `paged_window_of_class`).
     pub class: AttnClass,
 }
 
@@ -863,22 +855,17 @@ impl PagedStep {
         }
     }
 
-    /// ⭐ THE BUNDLE'S REACH — the positions its attention's walk covers, in the walk's own frame:
-    /// the walk's blocks from its anchor. A step runs on the bundle when its
-    /// [`span`](Self::span) fits this — the whole step for a causal op (so a step whose positions
-    /// end at or below this runs from ANY start: the mask stack decides which walked keys each row
-    /// attends), the window's span for a windowed one, whatever the step's absolute position. A
-    /// step whose span exceeds it would lose keys.
+    /// The positions the walk covers from its anchor. A step runs on the bundle when its
+    /// [`span`](Self::span) fits: a causal step from any start whose end fits, a windowed step by
+    /// its window's span.
     pub const fn reach(self) -> usize {
         self.walk.get() as usize * self.page_slots as usize
     }
 
-    /// ⭐ THE STEP'S SPAN — the positions its queries' windows sweep, in the walk's own frame:
-    /// from the earliest query's reach ([`crate::paged_step::first_active`]'s block) to the step's
-    /// last position. The whole step (`rows.end()`) for a causal op; the window's span for a
-    /// windowed one. The reach question's one answer — the number [`crate::paged_step`]'s check
-    /// admits against [`Self::reach`], never re-derived: a causal step's span is its end, so the
-    /// law it has always been is this law at `window: None`.
+    /// The positions the step's queries sweep, from the earliest query's anchor block
+    /// ([`crate::paged_step::first_active`]) to the step's last position: `rows.end()` for a causal
+    /// op, the window's span for a windowed one. What [`crate::paged_step`]'s check admits against
+    /// [`Self::reach`].
     pub fn span(self, rows: &crate::paged_step::StepRows) -> usize {
         rows.end() - crate::paged_step::first_active(&self, rows) * self.page_slots as usize
     }
@@ -925,16 +912,9 @@ impl PagedStep {
         self.rows() == 1 && self.batch().is_none()
     }
 
-    /// ⭐ THE FOLDED-CACHE ROW — the ONE statement of the paged KV cache's layout law: kv head `h`
-    /// of the token at position `pos`, paged by `blocks`, lives at pool row
-    /// `(page · nkvh + h) · page_slots + slot` with `page = blocks[pos / page_slots]` the
-    /// token's block's page and `slot = pos % page_slots` its offset in it — the head-major page
-    /// layout the head-major kernels address (`page_attn_head_major_*.py`,
-    /// `batched_decode_head_major.py`, spyre-inference's `kv_write_index`). Every stager — the
-    /// write index ([`crate::paged_step::write_rows`]), the decode batch
-    /// ([`crate::paged_step::batch_sources`]), the card's packed windows
-    /// ([`crate::paged_step::card_step_sources`]), the pool stimulus
-    /// ([`crate::paged_step::pool_of_rows`]) — CONSUMES this law; none re-derives it.
+    /// The folded-cache row: kv head `h` of the token at `pos` lives at pool row `(page · nkvh + h)
+    /// · page_slots + slot`, `page = blocks[pos / page_slots]`, `slot = pos % page_slots`, the
+    /// head-major page layout the kernels address. Every stager reads this.
     pub fn cache_row(self, blocks: &[crate::paged_step::PoolPage], pos: usize, h: usize) -> usize {
         let slots = self.page_slots as usize;
         (blocks[pos / slots].get() as usize * self.nkvh().get() as usize + h) * slots + pos % slots
@@ -1035,14 +1015,10 @@ impl PagedStep {
                 ]);
             }
             None => {
-                // ⭐ ONE ROW PER WINDOW, AT ITS OWN WINDOW TID OF THE STEP'S OWN CLASS — window
-                // `r`'s three tables (page table, mask stack, query rows) at
-                // `scratchy_triton_splice::paged_window_of_class` (class 0's family being the
-                // `paged_window_tid` sentinels' own), each its own region sized the ONE-REQUEST
-                // size (the pool's whole walk, as ever), the windows packed in window order
-                // after the write rows. Window 0's tids ARE the class's own step tables, so at
-                // one class and one request the rows are exactly today's — same tids, same
-                // sizes, same order, byte for byte.
+                // One row per window at its own window tid of the step's class
+                // (`paged_window_of_class`), each the one-request size, packed in window order
+                // after the write rows. Window 0's tids are the class's step tables, so one class
+                // at one request is unchanged.
                 let w = u64::from(self.extent.per_request().get());
                 let windows = u64::from(self.extent.requests().get());
                 use scratchy_triton_splice::WindowTable as W;
@@ -1090,17 +1066,13 @@ impl PagedStep {
         v
     }
 
-    /// ⭐ THE WALK OF A BODY SWEEPING `swept` SLOTS (its resolved sweep), at a per-request width of
-    /// `per_request` — the splice's own law ([`scratchy_triton_splice::walk_of_sweep`], the one the
-    /// kernel's `NUM_BLOCKS` was compiled by) over the kernel's own view ([`Self::view`]), this
-    /// step's window and its pages' slots. `None` when `swept` is no whole number of pages, or
-    /// reaches past the pages the kernel views — no body walks it.
+    /// The walk of a body sweeping `swept` slots at `per_request` width: the splice's
+    /// [`scratchy_triton_splice::walk_of_sweep`] over [`Self::view`], the step's window and page
+    /// size. `None` when `swept` is no whole number of pages or reaches past the view.
     ///
-    /// ⭐ A WINDOWED BODY WALKS ITS OWN BOUND, not the rung's sweep: whatever the ladder swept to
-    /// reach the context (the causal class's need), the windowed body baked
-    /// [`window_walk_blocks`][crate::paged_step::window_walk_blocks] at, and the step the worker
-    /// stages names the same walk its body walks. The cap never widens: a rung narrower than the
-    /// bound keeps its own sweep. Read through [`Self::staged_walk`], at the bake only.
+    /// A windowed body walks its own bound
+    /// ([`window_walk_blocks`][crate::paged_step::window_walk_blocks]), not the rung's sweep; never
+    /// widening. Read through [`Self::staged_walk`], at the bake only.
     fn walk_at(self, swept: u32, per_request: u32) -> Option<scratchy_triton_splice::WalkBlocks> {
         (swept > 0
             && swept.is_multiple_of(self.page_slots)
@@ -1119,13 +1091,10 @@ impl PagedStep {
         .map(scratchy_triton_splice::WalkBlocks::new)
     }
 
-    /// ⭐ THE WALK THIS STEP IS STAGED AT FOR A BODY SWEEPING `swept` SLOTS — the BAKE's one
-    /// evaluation of the walk law ([`Self::walk_at`]) at the step's own extent (one sequence's
-    /// rows, a decode batch's one row each, or a packed rung's `(w, s)`: the session's own pair,
-    /// minted with its graph). The bake records it on the rung
-    /// ([`crate::bundle_code::RungBody::walk`]) and the host stages the body at that record, so
-    /// nothing at run time re-derives a walk. `None` when `swept` is no walk of this step's view;
-    /// the bake refuses a rung that would be.
+    /// The walk this step is staged at for a body sweeping `swept` slots: the bake's one evaluation
+    /// of [`Self::walk_at`] at the step's own extent, recorded on the rung
+    /// ([`crate::bundle_code::RungBody::walk`]) so nothing at run time re-derives it. `None` when
+    /// `swept` is no walk of the view.
     pub fn staged_walk(self, swept: u32) -> Option<scratchy_triton_splice::WalkBlocks> {
         self.walk_at(swept, self.extent.per_request().get())
     }
@@ -1244,13 +1213,10 @@ pub struct Wiring {
     /// Per-layer AttnDecode wiring, in layer order.
     pub layers: &'static [LayerWiring],
     pub geometry: Geometry,
-    /// ⭐ THE KERNEL-TABLE CLASS SETS — the DISTINCT head dims of this program's ropes that read a
-    /// P table (`rope_p_table_class_hds`: empty, or the one-stick head `[64]` — a head whose half is
-    /// whole sticks rotates by stick moves and reads none) and its DISTINCT attention head dims,
-    /// each sorted descending. Index `i` of the rope set ↔ the tid `rope_p_class_tid(i)` holding
-    /// that class's `[hd,hd]` P table; index `i` of the attention set ↔ `identity_class_tid(i)`
-    /// holding that class's `[hd,hd]` identity. Class 0 of each is the widest and is the family's
-    /// sentinel (`ROPE_P_TID`/`IDENTITY_TID`).
+    /// The kernel-table class sets: the distinct head dims of ropes that read a P table (empty, or
+    /// `[64]`), and the distinct attention head dims, each descending. Rope class `i` is
+    /// `rope_p_class_tid(i)`, attention class `i` is `identity_class_tid(i)`; class 0 is the
+    /// sentinel.
     ///
     /// ⛔ THE TABLES ARE BUILT AT LOAD, NOT BAKED AS LITERALS — a hybrid model's widest attention
     /// class is `hd = 512` (gemma-4 production), and a 512² table is 262,144 f32 literals for one field,
@@ -2851,15 +2817,9 @@ pub fn synthetic_constants(env: &ConstantEnv) -> Vec<(u32, ConstValues)> {
     ));
 
     if hd >= 2 {
-        // ⭐ ONE ROPE-P PER ROPE CLASS, BUILT AT LOAD — the KERNEL of the rope's lane-factor matmul,
-        // filled from the SHARED Kani-proven `rope_p_entry` so the on-card fill and the proof cannot
-        // drift, and staged through the kernel layout for the same reason as the identity. The class
-        // set holds only the ropes whose rotate READS a table (`rope_p_table_class_hds`: a one-stick
-        // head, whose lane matmul reads this table's stick-0 block); a head whose half is whole
-        // sticks rotates by stick moves and has no class, so nothing is staged for it. One table per
-        // class, never a composite (a wide class's contraction would read a narrow class's nonzero
-        // block as spurious ±1 terms). `hd >= 2` is the runtime's own guard on emitting a rope-P at
-        // all — a model with no table-reading rope has an empty class set and binds nothing.
+        // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
+        // through the kernel layout. Only a one-stick head's rope reads a table; one table per
+        // class, never a composite.
         for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
             if hd_c < 2 {
                 continue;

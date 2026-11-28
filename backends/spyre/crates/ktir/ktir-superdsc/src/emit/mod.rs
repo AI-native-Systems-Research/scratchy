@@ -1846,10 +1846,8 @@ pub fn pointwise_chunk_out_offset(cols_start: u32) -> u32 {
 ///
 /// A no-op (and byte-identical emission) for every bundle that declares no LX intermediates.
 ///
-/// ⛔ An LX pin on an operand that states a pitch is a build error naming it — the residency half
-/// of the back-gap law, read at [`AnyTensorArg::set_allocation`]. A replicated plan keeps every
-/// extent of the plan it replaces, so every pitch the builder stated (its gap past the WHOLE
-/// sweep) is still the law's.
+/// An LX pin on an operand that states a pitch is a build error ([`AnyTensorArg::set_allocation`]);
+/// a replicated plan keeps every extent, so every stated pitch stands.
 ///
 /// [`AnyTensorArg::set_allocation`]: crate::superdsc_opspec::AnyTensorArg::set_allocation
 pub(crate) fn apply_lx_residency(
@@ -3216,12 +3214,9 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         // IS this operand's stick (refused above otherwise), so the entry rewritten is
         // the stick's, at the split it was built with.
         //
-        // ⭐ A PITCH ON THE TILED AXIS IS RE-BUILT PER TRIP, BY ITS ONE CONSTRUCTOR. A trip sweeps
-        // `per_time_full_out` of the tiled (stick) axis — the trip's whole `N_` along it — so the
-        // pitch's gap past the sweep is the trip's: `Pitch::per_trip` re-builds it through
-        // `Pitch::past` over the pitch's own axis and declared extent, never re-deriving the
-        // arithmetic here. Every other axis keeps the pitch it was stated with; a view with no
-        // pitch on the tiled axis keeps its node's back gap untouched.
+        // A pitch on the tiled axis is rebuilt per trip by its one constructor (`Pitch::per_trip`
+        // through `Pitch::past`): a trip sweeps `per_time_full_out` of the axis, so the gap is the
+        // trip's. Other axes keep their pitch.
         let trip_gap = match v.device_extent.get(oi).copied() {
             Some(crate::superdsc_opspec::DeviceAxis::Pitch(p)) => {
                 let trip = p.per_trip(per_time_full_out as u32).map_err(|e| {
@@ -4140,18 +4135,13 @@ pub fn emit_sdsc(
             // `Span::Swept` with NO declaration reproduces `op.iter.extent(d)` exactly, and no
             // operand in any shipped bundle declares one — so every existing bundle is byte-identical.
             //
-            // ⛔ A WINDOW'S EXTENT ONLY, NEVER A PITCH'S (`ArgView::window_extents`). `maxDimSizes_`
-            // is a size CAP, never a stride (`dsc/dsc2.cpp:2806-2815`: a cap at or past a dim's
-            // capacity caps nothing, and an HBM view's capacity is `N_`, `:3626-3632`). A landing
-            // PAST the swept extent is moved by `backGapCore_` alone (`:2900-2926`), which a
-            // pitched axis carries below (`crate::wire::BackGap`); a walk pinned to a parent's
-            // extents is inert — the card measured `init_binary` byte-identical with and without
-            // the pin (2026-11-08, pointwise bands and bmm alike), and the granite-3.1-8b
-            // `[84, 128]`-of-`[672, 128]` score leg reads its query as standalone blocks
-            // (`BatchFrame::Blocks`), pinned walk or not. So an operand that strides past its
-            // sweep states a PITCH (the row bands, the convert band, the flat-frame contraction)
-            // or carries the stride in `N_` (the windowed matmul's kernel `in`,
-            // `assemble_matmul_windowed`, whose gap form waits for its card proof).
+            // A window's extent only, never a pitch's (`ArgView::window_extents`): `maxDimSizes_`
+            // is a size cap, never a stride (`dsc/dsc2.cpp:2806-2815`); a landing past the swept
+            // extent is moved by `backGapCore_` alone (`:2900-2926`), which a pitched axis carries
+            // (`crate::wire::BackGap`). A pinned walk is inert (card-measured byte-identical
+            // `init_binary`). So an operand that strides past its sweep states a pitch, or carries
+            // the stride in `N_` (the windowed matmul's kernel `in`, `assemble_matmul_windowed`,
+            // whose gap form awaits a card proof).
             maxDimSizes_: {
                 let swept: Vec<usize> = v.layout.iter().map(|&d| iter.extent(d) as usize).collect();
                 let stick_pos = v
@@ -5030,14 +5020,10 @@ pub(crate) fn convert_stick_df(op: OpFunc) -> Df {
 /// A dtype-convert's opspec: both operands keep their stick on `out`, addressed RowBlocked
 /// at rows>1 — the rank-3 `[mb,out,1]` staging every residual-style consumer reads.
 ///
-/// `banded` states that at least one side is a row band of a taller parent — the
-/// [`assemble_convert_band`] form. A band's bytes are a stick-major tensor of the PARENT's, so the
-/// seam laws that key on `rows > 1` key on the band too: a non-narrowing convert presents rank-2
-/// stick-major even at `rows == 1` (a rank-3 flat walk of a multi-stick band mis-strides the
-/// parent's column planes; at one stick the two walks coincide), and a narrowing one — which
-/// keeps rank-3 — extends its RowBlocked arrangement to the band. Every banded side states its
-/// `mb` PITCH (the parent's row count, stated by [`assemble_convert_band`] — the walk's back gap),
-/// so the walk strides the parent's planes at the parent's pitch, whatever the band's width.
+/// `banded` says at least one side is a row band of a taller parent ([`assemble_convert_band`]): a
+/// non-narrowing convert presents rank-2 stick-major even at `rows == 1`, a narrowing one extends
+/// its RowBlocked arrangement to the band, and every banded side states its `mb` pitch (the
+/// parent's rows) so the walk strides at the parent's pitch.
 ///
 /// (The FLAT per-operand arrangement — BOTH operands stick `mb`, the DDL-equality form the
 /// deleted per-expert index-table chain needed — is gone with that chain; the probe record
@@ -6886,14 +6872,10 @@ fn restickify_transpose_opspec_2d(
 /// Both sides are blocks one after another (batch `i` at `i·rows·cols`), stated to dxp innermost-first
 /// (`['y','out','mb']` in, `['out','y','mb']` out): the 2-D door's own two views
 /// ([`restickify_kt_opspec_2d`]) with the batch outermost.
-/// ⭐ THE ALL-HEADS RESTICKIFY'S OWN DIVISIBILITY LAW — the sole statement of which batches the
-/// form serves: the form hands the cores an `mb` division of the batch, so a batch that does not
-/// split over cores (fewer than two) has no division to hand and the form does not exist for it.
-/// The constructor REFUSES on this law; the router ([`lower_ktir_to_superdsc::batch_transpose`]'s
-/// all-heads arm) CONSUMES it, so a batch the form cannot serve falls to the per-batch loop — at
-/// one batch that loop is ONE 2-D restickify, the same one-op-over-batches the walk's division
-/// promises — never a routing into a form whose own law excludes it (the batch-1 window
-/// transposes under the prompt trip's division, which the blanket `one_op_over` used to claim).
+/// The all-heads restickify's divisibility law: the form hands the cores an `mb` division of the
+/// batch, so it exists only for batches of two or more. The constructor refuses on it and the
+/// router ([`lower_ktir_to_superdsc::batch_transpose`]) consumes it, sending a batch of one to the
+/// per-batch loop (one 2-D restickify).
 pub(crate) fn restickify_batched_serves(batch: u32) -> bool {
     batch > 1 && crate::work::core_split(batch, crate::device_gen::BUILD_CORES) > 1
 }

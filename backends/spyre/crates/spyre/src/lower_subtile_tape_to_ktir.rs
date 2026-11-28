@@ -508,16 +508,10 @@ fn chain_skeleton<F: RopeForm>(
     })
 }
 
-/// The gathered row's program — `Program::EmbedRowGather { k, hidden }`, `[s_stick,
-/// l_stick, weight]` in and the `[1, hidden]` row out, hand-minted over the node's own
-/// regions. `k` is the ONE SPELLING'S spyre-side call: this node carries no k of its own
-/// (the ChainStage's payload does), so the emitter asks [`chain_slab_entries`] at THIS
-/// node's own `hidden` — the same pure fn the mint stated, called on the same hidden,
-/// the ruled third site. `hidden` is the node's OWN payload statement carried verbatim —
-/// the mint's one hidden, the same single source the paired `ChainStage`'s payload
-/// reads — so the door reads the LOGICAL hidden from the payload and never from the row
-/// out's stated shape, whose cols are the widest ALLOCATION view (a pointwise consumer's
-/// device-width restatement, legitimately past the logical hidden).
+/// The gathered row's program, `Program::EmbedRowGather { k, hidden }`: `[s_stick, l_stick,
+/// weight]` in, the `[1, hidden]` row out. `k` comes from [`chain_slab_entries`] at this node's
+/// `hidden`; `hidden` is the node's own payload, so the door reads the logical hidden, never the
+/// row out's (allocation-wide) shape.
 fn embed_row_gather_emitted<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
@@ -1626,15 +1620,10 @@ pub fn paged_step_of_ir<F: RopeForm>(
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> Result<Vec<crate::wiring::PagedStep>, SuperDscError> {
     let slots = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
-    // ⭐ ONE STEP PER ATTENTION CLASS — the graph's distinct step geometries, in
-    // `attn_step_classes`'s order (the one list the splice's tid binding also reads, so a class
-    // index means one geometry at the kernel and one at the staged tables). Within a class the
-    // step is ONE (the old agreement, scoped to the class); across classes the POOL facts are
-    // one — the scheduler grants one block table per request, shared by every layer — while the
-    // geometry (kv heads, head width, window, and the walk they bound) is each class's own.
-    // The reference states the same fact its own way: one SpyreAttentionMetadataBuilder per
-    // kv-cache group (spyre_attn.py 316-345, from the group's spec including its
-    // sliding_window).
+    // One step per attention class, in `attn_step_classes`'s order (the list the splice's tid
+    // binding reads). Within a class the step is one; across classes the pool facts are shared (one
+    // block table per request) while kv heads, head width, window and walk are each class's own, as
+    // spyre-inference builds one metadata builder per kv-cache group.
     let classes = scratchy_triton_splice::attn_step_classes(ir);
     let mut out: Vec<crate::wiring::PagedStep> = Vec::new();
     for (class, key) in classes.iter().enumerate() {
@@ -1914,13 +1903,9 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         (Some((_, cap)), [p, ..]) => {
             // The step's three sources are RESERVED tids (their shapes are the paged step's own
             // statement, not entries of this tid-indexed list).
-            // ⭐ EVERY EMITTED MASK IS ONE CLASS'S — the batched kernel reads its step's per-chunk
-            // masks (`chunk_masks`), one table for its one window; the sequence kernels read
-            // window r's own mask stack of THEIR class (`paged_window_of_class(class, r, mask)` —
-            // window 0 IS the class's own step tables), one per window of the rung's pair. The
-            // programs must have bound EXACTLY the union of the classes' families: a missing
-            // window's mask is staged by nothing, a tid outside them is a mask staged onto
-            // another table.
+            // Every emitted mask is one class's: the batched kernel reads its chunk masks, the
+            // sequence kernels window `r`'s mask stack of their class (`paged_window_of_class`).
+            // The programs must bind exactly the union of the classes' families.
             let batch = paged_rows == scratchy_triton_splice::PagedRows::Batch;
             let windows = if batch {
                 1
@@ -2848,14 +2833,11 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 // that hole: it refuses at BAKE, from the bake's own data, before any card or
                 // emulator runs.
                 //
-                // Collect matmul KERNEL weights for the device re-tile manifest: the weight (the
-                // matmul layout's `weight()` input) is [k,n]=[in,out] row-major; the PT array needs
-                // the device tile layout [out/64, in, 64]. in=A.cols (k), out=output.cols (n).
-                // fp8 W8A8 matmuls MUST be collected here too: their weight is the fp8 payload
-                // (the layout's `scale()` input is w_scale) and needs the 1-byte packed
-                // RetileDescriptor from the `fp8_weight_tids` branch below. in_k/out derive
-                // identically (the activation's cols = k, output.cols = n); the KSPLIT branch
-                // (out>16384) never fires for fp8 projs.
+                // Collect matmul kernel weights for the device re-tile manifest: the weight is `[k,
+                // n]` row-major, the PT array needs `[out/64, in, 64]` (`in` = activation cols,
+                // `out` = output cols). fp8 W8A8 weights are collected too (the fp8 payload, its
+                // scale the layout's `scale()` input) and take the 1-byte packed descriptor below;
+                // the KSPLIT branch (out > 16384) never fires for them.
                 match n.op.gemm_weight_input() {
                     // kernel0-collected: every matmul, through its own layout.
                     Some(_) if let Some(l) = n.op.matmul() => {

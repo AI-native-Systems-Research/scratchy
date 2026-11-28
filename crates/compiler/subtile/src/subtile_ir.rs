@@ -1824,14 +1824,10 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
 /// must be a power of two) AND the sentinel law's (a power-of-two vocab still
 /// needs pad lanes to land its all-NaN one-hot on, so a vocab that is already
 /// a power of two rounds to the NEXT one up: gemma-4's 262144 pads to
-/// 524288) — and NEVER NARROWER THAN ONE PICK GROUP
-/// (`SAMPLE_BLOCK · SAMPLE_GROUP_BLOCKS`), the chain's own law
-/// ([`mint_embed_chain`]: the sentinel is the last row only when the pad is a
-/// whole number of groups). A power of two at least one group wide is a whole
-/// number of groups, so every vocab — a parity fixture's 512 as much as a
-/// checkpoint's 262144 — gets a pad both laws hold for. ONE derivation, read
-/// by the host reference, the splice's constexpr flow, and the load-time table
-/// staging, so no two of them can disagree.
+/// 524288), and never narrower than one pick group (`SAMPLE_BLOCK · SAMPLE_GROUP_BLOCKS`):
+/// [`mint_embed_chain`]'s sentinel is the last row only for a whole number of groups, which a power
+/// of two at least one group wide is. Read by the host reference, the splice and the load-time
+/// staging.
 pub fn sample_pad_vocab(vocab: u32) -> u32 {
     let pad = vocab.max(1).next_power_of_two();
     let strictly_above = if pad == vocab { pad * 2 } else { pad };
@@ -1886,16 +1882,11 @@ pub const SAMPLE_SEED_WORDS: u32 = 4;
 /// input is the draw's seat and staged tables.
 pub const SAMPLE_LOGITS_INPUT: usize = 0;
 
-/// ⭐ AN ATTENTION'S OPERAND LAYOUT — the ONE statement of which input of a
-/// [`SubOp::AttnDecode`] is which: `[Q, (K, V)…, sinks?]` — the query, its
-/// `(K, V)` segments in sequence order (a resident prefix first, the step's
-/// own new rows last), and, for a gpt-oss attention, the per-head
-/// `[num_heads]` sinks weight as the one trailing input of the six-input form.
-/// Minted with the inputs themselves by [`Self::assemble`] (the one place an
-/// attention's inputs are laid out) and carried on the op
-/// ([`SubOp::AttnDecode::operands`]), so every reader asks this type for a slot
-/// and none indexes the inputs by a number of its own. [`Self::of_arity`] is
-/// the same law read from a count — the op registry's arity check (`ops.rs`).
+/// An attention's operand layout, `[Q, (K, V)…, sinks?]`: the query, its `(K, V)` segments in
+/// sequence order (resident prefix first, the step's new rows last), and gpt-oss's trailing
+/// `[num_heads]` sinks. Minted with the inputs by [`Self::assemble`] and carried on the op
+/// ([`SubOp::AttnDecode::operands`]); [`Self::of_arity`] is the same law for the registry's arity
+/// check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttnLayout {
     segments: usize,
@@ -1991,12 +1982,9 @@ impl AttnLayout {
     }
 }
 
-/// ⭐ A MATMUL'S OPERAND LAYOUT — the ONE statement of which input of a
-/// [`SubOp::MatmulTile`] is which, as a function of its weight scheme: every scheme reads
-/// `[act, weight]`, and the fp8 W8A8 scheme ([`crate::lower::GemmWeight::Fp8Dynamic`]) adds its
-/// per-channel `weight_scale` third (`[act, weight_fp8, weight_scale]`). Read off the op
-/// ([`SubOp::matmul`]) and stated as the registry's arity, so no reader tells an fp8 matmul by its
-/// operand count or names its payload or scale by a number of its own.
+/// A matmul's operand layout by weight scheme: `[act, weight]`, plus the fp8 W8A8 scheme's
+/// per-channel `weight_scale` third. Read off the op ([`SubOp::matmul`]) and stated as the
+/// registry's arity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MatmulLayout {
     /// Whether the weight carries a per-channel scale operand (fp8 W8A8).
@@ -2041,13 +2029,9 @@ impl MatmulLayout {
     }
 }
 
-/// ⭐ A KV WRITER'S OPERAND LAYOUT — the ONE statement of which input of a
-/// cache writer is which: a [`SubOp::RopeAppend`]'s
-/// `[K, cos, sin, V, K_cache, V_cache]` (it rotates K first) and a
-/// [`SubOp::KvAppend`]'s `[K, V, K_cache, V_cache]`. Read off the op
-/// ([`SubOp::kv_writer`]) and stated as the registry's arity, so no reader
-/// names a writer's V or caches by a number of its own — the V a writer stores
-/// is the V an attention's step segment must read (`kv_codec`'s float8 law).
+/// A KV writer's operand layout: [`SubOp::RopeAppend`]'s `[K, cos, sin, V, K_cache, V_cache]` and
+/// [`SubOp::KvAppend`]'s `[K, V, K_cache, V_cache]`. Read off the op ([`SubOp::kv_writer`]); the V
+/// a writer stores is the V an attention's step segment reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvWriterLayout {
     rotary: bool,
@@ -4381,15 +4365,10 @@ pub fn eval_node<F: RopeForm>(
                 dyn_width as usize,
             )
         }
-        // ⭐ THE FLOAT8 KV QUANTIZE IS ELEMENTWISE OVER ITS OPERAND (its own doc: ONE pass over
-        // the writer's whole value, BEFORE the writer), so it HAS a host reference — the value
-        // the pools hold and every reader of them sees: the operand's rows through the e4m3
-        // grid's SATURATING round trip (`scratchy_tensors::fp8` — the tree's one statement of
-        // that law; the kernel's own clamp ±448 rides inside it, `quantize_kv.py`). The scales
-        // are matched WITHOUT a wildcard: `Unscaled` alone exists today, and a checkpoint that
-        // states a `kv_cache_scheme` adds a variant — which must land HERE as its divide (the
-        // writer) and multiply (the reader) or this reference does not compile, never silently
-        // ignores the scale.
+        // The float8 KV quantize is elementwise over its operand, so it has a host reference: the
+        // rows through the e4m3 saturating round trip (`scratchy_tensors::fp8`). Scales match
+        // without a wildcard, so a future `kv_cache_scheme` variant must land here as its divide
+        // and multiply.
         SubOp::KvQuantize { scales, .. } => {
             let (x, _, _) = gather(&node.inputs[0], graph, bufs);
             match scales {

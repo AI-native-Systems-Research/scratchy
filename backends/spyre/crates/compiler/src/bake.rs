@@ -570,11 +570,9 @@ fn emit_superdsc_wiring(
     // source). Nothing else of the layer leaves the device — the step's K/V are scattered into the
     // pools by the layer's own write — so the pools are the whole per-layer wiring.
     //
-    // ⭐ EVERY CLASS'S MASK FAMILY — a hybrid model's classes each read their OWN mask
-    // (`attn_mask` is class 0's), so the scan admits a node binding ANY step's family: the
-    // step's mask at each of its windows (`paged_window_of_class`, the one family law), or
-    // the batch's chunk masks. The `layers` list is keyed by the layer the POOL names, so
-    // classes cannot collide there.
+    // Every class reads its own mask family (`attn_mask` is class 0's), so the scan admits any
+    // step's: its mask at each window (`paged_window_of_class`) or the batch's chunk masks.
+    // `layers` is keyed by the layer the pool names, so classes cannot collide.
     let mut layers: Vec<(u64, u32, u32)> = Vec::new();
     if gk.attn_mask.is_some() {
         let masks: std::collections::HashSet<u32> = gk
@@ -626,12 +624,9 @@ fn emit_superdsc_wiring(
                 .find(|a| pk.contains_key(a));
             let v_pool = node.args.iter().map(|a| *a as u32).find(|a| pv.contains(a));
             if let (Some(ks), Some(vs)) = (k_pool, v_pool) {
-                // ⭐ THE PACKED PREFILL'S WINDOW COPIES state the SAME wiring once per window
-                // (`attn_s{id}_w{r}`, one node a request window, each binding the layer's own
-                // pools beside its own window tables) — a copy RESTATES a layer's wiring, never
-                // binds it a second time, so the triple is collected once. A node claiming a
-                // layer a DIFFERENT pool names is the real "bound twice" defect the lock below
-                // exists to catch, and an exact-duplicate filter leaves it caught.
+                // A packed prefill's window copies (`attn_s{id}_w{r}`) restate a layer's wiring, so
+                // the triple is collected once; a node claiming a layer a different pool names is
+                // still caught below.
                 let entry = (pk[&ks], ks, vs);
                 if !layers.contains(&entry) {
                     layers.push(entry);
@@ -1215,11 +1210,9 @@ fn emit_superdsc_wiring(
     // token draw binds FRESH EVERY DECODE STEP (the seed quadruple's four
     // `[rows, 1]` word tables and inv_t), straight off the bake's one
     // derivation (`sample_seat_of_ir`, the mint's own facts), never
-    // recomputed here. It names the seed word and inv_t tids the worker must
-    // bind before EVERY launch — the class the source gate counts as filled
-    // only when bound THIS step. EVERY rung mints the draw (`mint_sample`), so a
-    // rung without a seat is a bake bug, failed HERE: the wiring carries the
-    // seat as a fact, never an `Option` a launch must ask about.
+    // recomputed here. It names the seed word and inv_t tids the worker binds before every launch.
+    // Every rung mints the draw (`mint_sample`), so a rung without a seat is a bake bug: the wiring
+    // carries the seat, never an `Option`.
     let sample_seat_tok = match &gk.sample_seat {
         Some(seat) => {
             let seed_words = seat.seed_words.iter().map(|&t| u32l(t)).collect::<Vec<_>>();
@@ -2733,16 +2726,11 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     walked: Walked<T>,
 }
 
-/// ⭐ WHERE EACH MODEL LAYER'S KV LIVES IN THE KV SEGMENT — one entry per model layer, in true
-/// layer order: the bank its launch hands the KV slot, and the `(offset, size)` of every pool that
-/// layer's own tables place in it, in its class's table order.
-///
-/// Every session of a world ALIASES its owner's KV segment, so a layer's keys are written by one
-/// session and read by another: the prompt's first chunk writes them, a continuation chunk and every
-/// decode step read them. That is sound only if every session states the SAME map. A session whose
-/// map differs reads another layer's cache for every position some other session wrote. With one
-/// attention class the class-major bank order makes every map the identity; with two it need not be.
-/// Minted only by [`kv_layer_map`]; [`prove_one_kv_map`] is its law.
+/// Where each model layer's KV lives in the KV segment: per layer, in layer order, its bank and the
+/// `(offset, size)` of every pool its tables place there. Every session of a world aliases its
+/// owner's KV segment, so every session must state the same map; with two attention classes the
+/// class-major bank order need not make it the identity. Minted only by [`kv_layer_map`];
+/// [`prove_one_kv_map`] is its law.
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct KvLayerMap(Vec<(u32, Vec<(u64, u64)>)>);
 
@@ -2818,14 +2806,10 @@ trait PooledSession {
     /// Every placed walk's [`KvLayerMap`], each named — the ceiling's and every sweep rung's.
     /// Empty when the walk did not lower (its real pass fails the build).
     fn kv_maps(&self) -> Vec<(String, KvLayerMap)>;
-    /// ⭐⭐ THE STAGED WALK IS THE EMITTED WALK — for every placed walk (the ceiling and every sweep
-    /// rung) and every attention class, the step the host stages for that body
-    /// (`PagedStep::staged_walk` at the walk's sweep, the walk every rung records for the class: the
-    /// page-table rows and mask tiles it lays out, and
-    /// the pitch it lays them at) states exactly the trips the class's emitted body relaunches and the
-    /// bytes each relaunch shifts its tables by (`WalkTrips`, the emitter's own `loop_fold`). The host
-    /// and the program state the walk from two derivations; this is where the two must be one.
-    /// Panicked on by the bake, naming the walk, the class and both numbers.
+    /// The staged walk is the emitted walk: for every placed walk and every attention class, the
+    /// step the host stages (`PagedStep::staged_walk`) states exactly the trips the emitted body
+    /// relaunches and the bytes each shifts its tables by (`WalkTrips`). Panics naming the walk,
+    /// the class and both numbers.
     fn prove_staged_walks(&self);
 }
 
@@ -2924,11 +2908,9 @@ impl<T: ktir_superdsc::collective::Tp> PooledSession for Declared<T> {
     }
 }
 
-/// ⭐ A RUNG'S BODIES, ONE RECORD PER CLASS — each class's program (`fps`), its fused twin
-/// (`fused`) and the walk the class's step is staged at for the rung's `swept` slots
-/// (`PagedStep::staged_walk`, the one walk law, at the session's own step of that class). The bake
-/// is where a walk is derived; the host stages the body at the record. A sweep that is no walk of
-/// a class's view is no rung the card can stage, so the bake panics, naming the rung and the class.
+/// A rung's bodies, one record per class: its program (`fps`), fused twin (`fused`) and staged walk
+/// (`PagedStep::staged_walk`). A sweep that is no walk of a class's view panics, naming rung and
+/// class.
 fn rung_bodies(
     base: &str,
     paged: &[scratchy_target_spyre::wiring::PagedStep],
@@ -3714,9 +3696,8 @@ pub(crate) fn dump_wavefront_mega(
                 // the derivation must exist before the push. `krg` is minted and validated above
                 // and only ever borrowed below, so computing the wiring here is the same value at
                 // an earlier point, nothing more.
-                // ⭐ THE PAIR MEETS ITS GRAPH HERE, ONCE — `krg` is final from this point, so the
-                // rung's extent pair is proven against it ([`GraphExtent::of`]) and every lowering
-                // below spends the witness, never re-proving the agreement.
+                // The rung's extent pair is proven against the final `krg` here, once
+                // ([`GraphExtent::of`]); every lowering below spends the witness.
                 //
                 // [`GraphExtent::of`]: scratchy_triton_splice::GraphExtent::of
                 let query_rows = scratchy_triton_splice::GraphExtent::of(
@@ -4481,14 +4462,11 @@ pub(crate) fn dump_wavefront_mega(
                                             },
                                         };
                                         // ⛔⛔ AND EVERY POSITION THE CARD SERVES ON IT STAGES A WALK
-                                        // — BY TYPE: the executor's selection (`Ladder::rung_for`)
-                                        // answers every position with a rung of a ladder that is
-                                        // never empty (`BakedLadder`), and every rung's every class
-                                        // carries its walk (`rung_bodies`).
-                                        // ⛔ AND THE LAUNCH TABLE ADDRESSES ONLY THE BODIES THE META
-                                        // CARRIES AND THE BANKS ITS BUNDLE'S LAYOUT HOLDS (the base
-                                        // region and `weight_bank_bytes`), proven here beside that
-                                        // layout so the executor plays it unchecked.
+                                        // by type: `Ladder::rung_for` answers every position from a
+                                        // never-empty `BakedLadder`, and every rung's class carries
+                                        // its walk (`rung_bodies`). The launch table addresses only
+                                        // bodies the meta carries and banks the layout holds,
+                                        // proven here so the executor plays it unchecked.
                                         if let Err(e) = meta.launch_table_within(
                                             rolled.layout.weight_bank_bytes.len() + 1,
                                         ) {
@@ -4585,21 +4563,16 @@ pub(crate) fn dump_wavefront_mega(
                                         }
                                         // ⭐⭐⭐ THE NUMERIC GATE — "if there is garbage, it
                                         //    cannot compile." Every DECODE bundle AND every
-                                        //    PREFILL RUNG this bake produced — prefix-free
-                                        //    (ActiveCap::NONE, the first-chunk programs) AND
-                                        //    prefix-capable (ActiveCap::FULL, the
-                                        //    continuation-chunk programs) — runs on the
-                                        //    emulator and is compared against the reference
-                                        //    semantics of the same dsl_math
+                                        //    prefill rung, prefix-free (ActiveCap::NONE) and
+                                        //    prefix-capable (ActiveCap::FULL), runs on the emulator
+                                        //    against the reference semantics of the same dsl_math
                                         //    (`eval_golden_buffers`), the prefill arm staging
                                         //    the runtime's OWN chunk laws (the [mq, mq]
                                         //    clamped triangle, per-position rope rows, the
-                                        //    dead-prefix view at a first chunk, the
-                                        //    RESIDENT-PREFIX view at the page boundary the
-                                        //    continuation probe mints); divergence beyond the
-                                        //    quant floor is a PANIC — the build refuses to
-                                        //    ship the bundle. No env var: under `-Fspyre-emu`
-                                        //    the gate IS the bake's contract.
+                                        //    dead prefix at a first chunk, resident prefix at the
+                                        //    continuation probe's page boundary); divergence beyond
+                                        //    the quant floor panics. Under `-Fspyre-emu` the gate
+                                        //    is the bake's contract.
                                         //    ⭐ THE CLASS-COVERING TWIN: the gate judges the
                                         //    smallest prefix of launches that covers every
                                         //    body class AND every class transition (floor 2)
@@ -4621,24 +4594,18 @@ pub(crate) fn dump_wavefront_mega(
                                                         mq,
                                                         rotary_cos,
                                                         rotary_sin,
-                                                        // The bake's own fixtures state a
-                                                        // FIRST chunk — position origin 0
-                                                        // (`PrefillGate::start`); the gate's
-                                                        // pad probe restates the same rung at
-                                                        // `mq − 1`, and its CONTINUATION
-                                                        // probe (ActiveCap::FULL rungs) mints
-                                                        // the page boundary itself
+                                                        // The fixture is a first chunk
+                                                        // (`PrefillGate::start` = 0); the pad and
+                                                        // continuation probes restate it
                                                         // (`numeric_gate`).
                                                         start: 0,
                                                         pad: None,
                                                     }
                                                 },
                                             );
-                                            // ⭐ ONE GATE, EVERY SHIPPED RUNG — the ceiling and
-                                            // each sweep rung (`sweep_gates`) are judged by this
-                                            // one closure, each at its OWN walk (`active_cap`),
-                                            // body fingerprint and roll. A rung the bake ships is
-                                            // a program the bake proves; none ships unjudged.
+                                            // One gate, every shipped rung: the ceiling and each
+                                            // sweep rung (`sweep_gates`), each at its own walk,
+                                            // fingerprint and roll.
                                             let run_gate = |rolled: &superdsc::RolledSuperDsc<$W>,
                                                             bfp: &str,
                                                             active_cap: superdsc::ActiveCap,
@@ -4652,12 +4619,10 @@ pub(crate) fn dump_wavefront_mega(
                                                         query_rows,
                                                         shards: shards.as_deref(),
                                                     };
-                                                    // ⭐ THE SHIPPED BUNDLE'S OWN PIN WINDOW — read
-                                                    // from its emitted layout, so the twin's minted
-                                                    // programs carry the SAME `lx_window_fits` budget
-                                                    // the bake proved (auditor ruling 2026-10-27). A
-                                                    // missing entry or an unstated window here is a
-                                                    // defect the gate names, not a zero it charges.
+                                                    // The shipped bundle's own pin window, read
+                                                    // from its layout, so the twin's programs carry
+                                                    // the budget the bake proved; a missing window
+                                                    // is refused.
                                                     let lx_pin_window = superdsc::emitted_lx_pin_window_bytes::<$W>(bfp).unwrap_or_else(|| {
                                                         panic!(
                                                             "[spyre-superdsc] {base}: bundle {bfp} has \
@@ -4730,17 +4695,10 @@ pub(crate) fn dump_wavefront_mega(
                                                         }
                                                     }
                                                 };
-                                            // ⭐ EVERY prefill bundle — prefix-free AND
-                                            // prefix-capable alike — carries its prefill probe
-                                            // (`prefill_gate` is the prefill rung's, `None` for a
-                                            // decode bundle). The gate's own probes carry the
-                                            // law: the bake's fixture row is the FIRST chunk
-                                            // (`PrefillGate::start = 0`), the pad probe restates
-                                            // the rung at `mq − 1`, and the continuation probe
-                                            // mints the page boundary for every ActiveCap::FULL
-                                            // rung — the resident-prefix law this arm used to skip
-                                            // loudly (the day-1 defect's family, UNCHECKED from
-                                            // the first bake).
+                                            // Every prefill bundle carries its probe (`None` for
+                                            // decode): the first chunk here, then the gate's pad
+                                            // probe at `mq − 1` and, for ActiveCap::FULL rungs, the
+                                            // continuation probe at the page boundary.
                                             let prefill = prefill_gate.as_ref();
                                             run_gate(&rolled, &bfp, active_cap, prefill);
                                             for (rung, rung_fp, rung_rolled) in &sweep_gates {

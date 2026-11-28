@@ -809,13 +809,9 @@ pub struct LadderRung<'a> {
     pub bodies: Cow<'a, [RungBody<'a>]>,
 }
 
-/// ⭐ ONE CLASS'S BODY AT A RUNG — the program, its fused twin, and the walk its step is staged at.
-///
-/// The walk is the BAKE's: the pages the class's step walks at this rung's sweep
-/// (`scratchy_target_spyre::wiring::PagedStep::staged_walk`, the one walk law, evaluated at
-/// the bake for the session's own step). The host stages the body at this walk and never
-/// re-derives it from the sweep, so the walk the host lays its tables out for is the one the
-/// bake proved against the emitted body's relaunches.
+/// One class's body at a rung: the program, its fused twin, and the walk its step is staged at. The
+/// walk is the bake's (`PagedStep::staged_walk`, evaluated for the session's own step); the host
+/// stages at it and never re-derives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RungBody<'a> {
     /// The class's body at this rung.
@@ -890,12 +886,9 @@ pub struct RerollMeta<'a> {
 
 /// ⭐ A ROLLED BODY'S LADDER — its rungs, never empty, and the rung a context past every sweep runs.
 ///
-/// The ONE reading of [`RerollMeta::ladder`] and the one selection over it ([`Ladder::rung_for`]): the
-/// card executor binds its bodies from it and asks it which body serves a step. The selection
-/// answers every position with a rung, and every rung's every class carries the walk its step is
-/// staged at ([`RungBody::walk`]), so every position a paged bundle admits stages a walk by type —
-/// MEASURED as the miss this closes: the executor read a ladder only past one rung, a prompt chunk's
-/// bundle bakes exactly one, and the card's first forward was refused.
+/// The one reading of [`RerollMeta::ladder`] and selection over it ([`Ladder::rung_for`]): every
+/// position gets a rung and every rung's class carries its walk ([`RungBody::walk`]), so a paged
+/// bundle stages a walk at every position it admits, a one-rung ladder included.
 #[derive(Clone, Copy, Debug)]
 pub struct Ladder<'m, 'a> {
     rungs: &'m [LadderRung<'a>],
@@ -919,18 +912,10 @@ impl<'m, 'a> Ladder<'m, 'a> {
     }
 }
 
-/// ⭐ A BAKED LADDER — at least one rung, its rungs strictly ascending by sweep, and a fallback
-/// that is one of them, BY TYPE. The order is what [`Ladder::rung_for`]'s "first covering rung is
-/// the narrowest" reads, so no reader sorts a ladder.
-///
-/// ⛔ THE FALLBACK IS AN INDEX INTO THE RUNGS — decided and PROVEN at bake
-/// (`fold_plan::the_fallback_serves_any_length`: never a split-KV chunk, which attends only its own
-/// pages). The runtime reads it rather than choosing, so it cannot run a rung the bake did not
-/// prove serves any length.
-///
-/// The fields are private: [`Self::of_static`] (the baked static's own const, a build failure on
-/// a ladder that is none) and [`Self::of_owned`] (the bake) are the only mints, both over the one
-/// law [`Self::admits`]. So nothing that holds a `BakedLadder` re-checks it.
+/// A baked ladder: at least one rung, strictly ascending by sweep, and a fallback that is one of
+/// them, by type (so [`Ladder::rung_for`]'s first covering rung is the narrowest and no reader
+/// sorts). The fallback is an index proven at bake (`fold_plan::the_fallback_serves_any_length`).
+/// Minted only by [`Self::of_static`] and [`Self::of_owned`], both over [`Self::admits`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BakedLadder<'a> {
     rungs: Cow<'a, [LadderRung<'a>]>,
@@ -993,12 +978,10 @@ impl<'a> RerollMeta<'a> {
         }
     }
 
-    /// ⭐ THE LAUNCH TABLE ADDRESSES ONLY WHAT THIS META AND ITS BUNDLE CARRY — at least one layer;
-    /// every layer's body one of [`Self::bodies`]; every weight bank (each layer's, the prefix's,
-    /// the suffix's) one of the bundle's `banks` regions (its base region and its layout's extra
-    /// banks, `BundleLayout::weight_bank_bytes`). A bank past them would read another bank's base —
-    /// a whole program on the wrong weights. The bake's proof, panicked on where the meta is minted
-    /// beside its bundle's layout, so the executor plays the table without re-checking it.
+    /// The launch table addresses only what this meta and its bundle carry: at least one layer,
+    /// every layer's body one of [`Self::bodies`], every weight bank one of the bundle's bank
+    /// regions (`BundleLayout::weight_bank_bytes`). Proven at the bake beside the layout, so the
+    /// executor plays the table unchecked.
     pub fn launch_table_within(&self, banks: usize) -> Result<(), String> {
         if self.launches.is_empty() {
             return Err(
