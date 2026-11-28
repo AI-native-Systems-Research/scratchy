@@ -2647,6 +2647,7 @@ dependencies = [
  "num-integer",
  "num-traits",
  "seq-macro",
+ "serde_json",
  "snap",
  "twox-hash",
 ]
