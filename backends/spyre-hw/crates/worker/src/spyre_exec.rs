@@ -417,10 +417,9 @@ impl Worker for SpyreWorker {
                 .copied()
                 .unwrap_or(0);
             let start = cr.num_computed_tokens.get(i).copied().unwrap_or(0) as usize;
-            // The request bound ONCE: the guard and the draw read the same lookup.
-            let Some(req) = requests.get(id).filter(|_| n > 1) else {
+            if n <= 1 || !requests.contains_key(id) {
                 continue;
-            };
+            }
             let prompt_len = input_batch.prompt_len(id);
             let toks: Vec<usize> = (start..start + n)
                 .map(|p| {
@@ -434,7 +433,7 @@ impl Worker for SpyreWorker {
                 .block_table(id)
                 .map(scratchy_target_spyre::paged_step::request_pages)
                 .unwrap_or_default();
-            let draw = req.draw;
+            let draw = requests.get(id).expect("checked contains_key").draw;
             wave.push(PackedTail {
                 id: id.clone(),
                 start,
@@ -470,7 +469,7 @@ impl Worker for SpyreWorker {
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
                 let (group, tail) = rest.split_at(seats);
-                let piece = superdsc_forward_packed(&sh, &mut sb.prefill_prefix, rung, group)?;
+                let piece = superdsc_forward_packed(&sh, &mut sb.packed, rung, group)?;
                 // ⭐ THE KV HISTORY AT SUBMIT (c4b) — one rule for every kind of step: each
                 // tail's forward reaches `start + toks.len()` positions, written here for
                 // the whole group whether the wave picks or only forwards (a readless wave
@@ -695,42 +694,35 @@ impl Worker for SpyreWorker {
                 // pick, uncollected, and reading it is exactly the fence the seed law deletes. On
                 // churn the drain above has already collected, so `token_at(id, start)` answers:
                 // a FRESH row's prompt-final token, or a continuing row's just-collected pick.
-                //
-                // ⭐ ONE RECORD PER LIVE ROW, in slot order — its pages and position, its request's
-                // draw and (churned) its seed — so no law or seed can describe another row.
-                let mut churned_rows: Vec<crate::card::forward::DecodeRow<'_, usize>> = Vec::new();
-                let mut stable_rows: Vec<crate::card::forward::DecodeRow<'_, ()>> = Vec::new();
-                for ((id, start), b) in decode_ids.iter().zip(&blocks) {
+                let mut toks: Vec<usize> = Vec::with_capacity(decode_ids.len());
+                // ⭐ THE LIVE ROWS' DRAWS, one per live slot, in slot order, so a law can never
+                // describe another request's row.
+                let mut draws: Vec<Option<&SampledDraw>> = Vec::with_capacity(decode_ids.len());
+                for (id, start) in &decode_ids {
                     let req = requests
                         .get(id)
                         .ok_or_else(|| werr(format!("unknown cached req {id}")))?;
-                    let (seq, draw) = (
-                        scratchy_target_spyre::paged_step::BatchSeq {
+                    draws.push(req.draw.as_ref());
+                    if churned {
+                        let tok = input_batch.token_at(id, *start).ok_or_else(|| {
+                            werr(format!("decode: req {id} has no token at {start}"))
+                        })? as usize;
+                        toks.push(tok);
+                    }
+                }
+                let seqs_in: Vec<scratchy_target_spyre::paged_step::BatchSeq<'_>> = decode_ids
+                    .iter()
+                    .zip(&blocks)
+                    .map(
+                        |((_, start), b)| scratchy_target_spyre::paged_step::BatchSeq {
                             blocks: b,
                             pos: *start,
                         },
-                        req.draw.as_ref(),
-                    );
-                    if churned {
-                        let seed = input_batch.token_at(id, *start).ok_or_else(|| {
-                            werr(format!("decode: req {id} has no token at {start}"))
-                        })? as usize;
-                        churned_rows.push(crate::card::forward::DecodeRow { seq, draw, seed });
-                    } else {
-                        stable_rows.push(crate::card::forward::DecodeRow {
-                            seq,
-                            draw,
-                            seed: (),
-                        });
-                    }
-                }
+                    )
+                    .collect();
                 // Every decode rung is a decode batch (`batched_decode_head_major`), the W=1 seat
                 // one sequence of it: spyre-inference's sequence buckets start at 1.
-                let rows_in = LaunchRows::Batch(if churned {
-                    crate::card::forward::DecodeRows::Churned(&churned_rows)
-                } else {
-                    crate::card::forward::DecodeRows::Stable(&stable_rows)
-                });
+                let rows_in = LaunchRows::Batch { seqs: &seqs_in };
                 // ⭐ THE ONE DECODE PATH, SUBMITTED: every row is a different request and every row
                 // is sampled ON THE CARD by the rung's minted sampler; the idx stick's raw D2H is
                 // enqueued and comes back through the SAME collect door whether this schedule

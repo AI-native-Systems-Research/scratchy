@@ -208,12 +208,11 @@ pub(crate) trait LaunchEnd {
     type Seat<'s>;
     /// What the launch hands back.
     type Out;
-    /// The end's seat, from the launch's own `(seat, width)` pair: [`Picks`] refuses a bundle
-    /// that mints no draw — before anything stages.
+    /// The end's seat, from the launch's own `(seat, width)` pair — every rung mints the draw, so
+    /// every launch has one.
     fn seat<'s>(
-        seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>>;
+        seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth),
+    ) -> Self::Seat<'s>;
     /// After the doorbell: defer what this end owes, and ARM THE STEP'S LANDING on the lead
     /// card's step queue — the read's own landing when this end picks (it fires behind the
     /// forward on the FIFO, so waiting it proves the forward retired), the forward latch when
@@ -241,12 +240,7 @@ impl LaunchEnd for Forwards {
     type Seat<'s> = ();
     type Out = ();
 
-    fn seat<'s>(
-        _seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        _b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>> {
-        Ok(())
-    }
+    fn seat(_seat: (&scratchy_target_spyre::wiring::SampleSeat, SeatWidth)) {}
 
     fn defer(
         pf: &mut SuperDscSession,
@@ -281,16 +275,9 @@ impl LaunchEnd for Picks {
     type Out = SubmittedDecode;
 
     fn seat<'s>(
-        seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>> {
-        seat.ok_or_else(|| {
-            werr(format!(
-                "bundle has no sampler seat (result t{}) — a launch cannot pick without the \
-                 minted draw",
-                b.result_id
-            ))
-        })
+        seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth),
+    ) -> Self::Seat<'s> {
+        seat
     }
 
     fn defer(
@@ -378,131 +365,23 @@ static PRIOR_LANDING: std::sync::Mutex<Option<scratchy_target_spyre_card::runtim
 /// step's tables are built from and which nothing here can recompute: which page holds a block is
 /// the scheduler's grant, and it churns.
 pub(crate) enum LaunchRows<'a> {
-    /// One sequence: its real tokens `tokens` from position `rows.start`, in the pages `blocks` —
-    /// a prompt's rows are host facts, so the tokens ride the rows (minted together by
-    /// [`LaunchRows::sequence`], `rows.real` IS `tokens.len()`).
+    /// One sequence: `rows.real` tokens from position `rows.start`, in the pages `blocks`.
     Sequence {
         blocks: &'a [scratchy_target_spyre::paged_step::PoolPage],
         rows: StepRows,
-        tokens: &'a [usize],
-        /// The request's draw: every baked row runs it — real row `i` at its own position, a pad
-        /// row at the last real position it clamps to (the pad row replicates the last real
-        /// token's forward, and the CONSUMED pick is the last baked row's, so the pad row carries
-        /// the draw the last real row would, or an unfilled rung would pick greedy for a sampled
-        /// request).
-        draw: Option<&'a SampledDraw>,
     },
-    /// A decode batch: one [`DecodeRow`] per live sequence, in slot order; the rung's rows past them
-    /// are padding, written at the null slot (`paged_step::batch_sources`), and a padding slot runs
-    /// live 0's draw ([`pad_law_of`], the pad clamp) — its pick is never read. Its seeds are the one
-    /// launch kind's that may be the card's own ([`DecodeRows::Stable`]).
-    Batch(DecodeRows<'a>),
-    /// ⭐ A WAVE OF CONTINUATION TAILS on a packed rung — one [`PackedRequest`] per request, dense
-    /// from window 0 (request `r` rides window `r`), each request's window `width` rows wide: the
-    /// rung's own per-request width, the fact every row law below divides by. The windows past
-    /// the live requests are the rung's EMPTY slots (`paged_step::card_step_sources`'s empty-slot
-    /// law: their writes reach no request's cache and their answers are read by nobody).
+    /// A decode batch: one token per live sequence, in slot order; the rung's rows past them are
+    /// padding, written at the null slot (`paged_step::batch_sources`).
+    Batch { seqs: &'a [BatchSeq<'a>] },
+    /// ⭐ A WAVE OF CONTINUATION TAILS on a packed rung — `steps` dense from window 0 (request
+    /// `r` rides window `r`), each request's window `width` rows wide: the rung's own
+    /// per-request width, the fact every row law below divides by. The windows past the live
+    /// requests are the rung's EMPTY slots (`paged_step::card_step_sources`'s empty-slot law:
+    /// their writes reach no request's cache and their answers are read by nobody).
     Packed {
-        reqs: &'a [PackedRequest<'a>],
+        steps: &'a [scratchy_target_spyre::paged_step::RequestStep<'a>],
         width: usize,
     },
-}
-
-/// ⭐ ONE REQUEST OF A WAVE — its step (pages and rows), its real tokens, and its draw, as one
-/// record: the rows are minted FROM the tokens ([`Self::new`]), so the two cannot disagree, and
-/// no list of draws or seeds can be another's length. Seat row `r` is request `r`'s folded answer
-/// row, so it runs request `r`'s draw at request `r`'s LAST position.
-pub(crate) struct PackedRequest<'a> {
-    step: scratchy_target_spyre::paged_step::RequestStep<'a>,
-    tokens: &'a [usize],
-    draw: Option<&'a SampledDraw>,
-}
-
-impl<'a> PackedRequest<'a> {
-    /// The request's `tokens` from `start`, in its `blocks`, in a `width`-row window. `None` for
-    /// no tokens or more than the window holds ([`StepRows::new`]'s own refusal).
-    pub(crate) fn new(
-        blocks: &'a [scratchy_target_spyre::paged_step::PoolPage],
-        width: usize,
-        start: usize,
-        tokens: &'a [usize],
-        draw: Option<&'a SampledDraw>,
-    ) -> Option<Self> {
-        Some(PackedRequest {
-            step: scratchy_target_spyre::paged_step::RequestStep {
-                blocks,
-                rows: StepRows::new(width, start, tokens.len())?,
-            },
-            tokens,
-            draw,
-        })
-    }
-}
-
-/// ⭐ ONE LIVE ROW OF A DECODE BATCH — its sequence's pages and the position of the one token it
-/// decodes, its request's draw at that position, and its seed `S`: the host's token on a churned
-/// seating (`usize`), nothing on a stable one (`()` — the card's own ChainStage writes are each
-/// seat's seed). One record per row, so the seeds, the draws and the sequences cannot be lists of
-/// different lengths.
-pub(crate) struct DecodeRow<'a, S> {
-    pub(crate) seq: BatchSeq<'a>,
-    pub(crate) draw: Option<&'a SampledDraw>,
-    pub(crate) seed: S,
-}
-
-/// ⭐ A DECODE BATCH'S LIVE ROWS, BY WHERE THEIR SEEDS COME FROM — every row's is the host's, or
-/// every row's is the card's own; never a mix, never a count to check.
-pub(crate) enum DecodeRows<'a> {
-    /// A churned seating: each row's seed is the host's token.
-    Churned(&'a [DecodeRow<'a, usize>]),
-    /// A stable seating: each seat's seed is the card's own write.
-    Stable(&'a [DecodeRow<'a, ()>]),
-}
-
-impl<'a> DecodeRows<'a> {
-    /// The live rows.
-    fn len(&self) -> usize {
-        match self {
-            DecodeRows::Churned(r) => r.len(),
-            DecodeRows::Stable(r) => r.len(),
-        }
-    }
-
-    /// Live row `i`'s sequence.
-    fn seq(&self, i: usize) -> BatchSeq<'a> {
-        match self {
-            DecodeRows::Churned(r) => r[i].seq,
-            DecodeRows::Stable(r) => r[i].seq,
-        }
-    }
-
-    /// Live row `i`'s draw.
-    fn draw(&self, i: usize) -> Option<&'a SampledDraw> {
-        match self {
-            DecodeRows::Churned(r) => r[i].draw,
-            DecodeRows::Stable(r) => r[i].draw,
-        }
-    }
-}
-
-impl<'a> LaunchRows<'a> {
-    /// ⭐ ONE SEQUENCE'S LAUNCH, its rows minted FROM its tokens — `tokens.len()` real rows from
-    /// `start` in a `width`-row chunk, so the rows and the seeds cannot disagree. `None` for a
-    /// chunk of no tokens or more tokens than the chunk holds ([`StepRows::new`]'s own refusal).
-    pub(crate) fn sequence(
-        blocks: &'a [scratchy_target_spyre::paged_step::PoolPage],
-        width: usize,
-        start: usize,
-        tokens: &'a [usize],
-        draw: Option<&'a SampledDraw>,
-    ) -> Option<Self> {
-        Some(LaunchRows::Sequence {
-            blocks,
-            rows: StepRows::new(width, start, tokens.len())?,
-            tokens,
-            draw,
-        })
-    }
 }
 
 impl LaunchRows<'_> {
@@ -511,77 +390,67 @@ impl LaunchRows<'_> {
     fn last_pos(&self) -> usize {
         match self {
             LaunchRows::Sequence { rows, .. } => rows.end() - 1,
-            LaunchRows::Batch(rows) => (0..rows.len()).map(|i| rows.seq(i).pos).max().unwrap_or(0),
+            LaunchRows::Batch { seqs } => seqs.iter().map(|q| q.pos).max().unwrap_or(0),
             // The deepest position ANY request reaches — the body the session selects must
             // walk to every request's keys, not one of them.
-            LaunchRows::Packed { reqs, .. } => {
-                reqs.iter().map(|q| q.step.rows.end()).max().unwrap_or(1) - 1
+            LaunchRows::Packed { steps, .. } => {
+                steps.iter().map(|s| s.rows.end()).max().unwrap_or(1) - 1
             }
         }
     }
 
     /// The live rows — a sequence's real tokens, a batch's sequences, or a wave's every
-    /// request's real rows.
+    /// request's real rows (the count its concatenated host seeds carry).
     fn live(&self) -> usize {
         match self {
             LaunchRows::Sequence { rows, .. } => rows.real(),
-            LaunchRows::Batch(rows) => rows.len(),
-            LaunchRows::Packed { reqs, .. } => reqs.iter().map(|q| q.step.rows.real()).sum(),
+            LaunchRows::Batch { seqs } => seqs.len(),
+            LaunchRows::Packed { steps, .. } => steps.iter().map(|s| s.rows.real()).sum(),
         }
     }
 
-    /// Bound row `r`'s position — the position of the live row it is (the same row
-    /// [`Self::seed_of`] reads, never a second statement of the pad law): a sequence's pad row
-    /// repeats its last real token (`StepRows::pos`), a batch's pad row is live 0 (its write lands
-    /// at the null slot, so what it computes is never read), and a wave's row is its window's
-    /// request's row.
+    /// Bound row `r`'s position. A pad row's is a live row's: a sequence's pad row repeats its last
+    /// real token (`StepRows::pos`), a batch's repeats live 0 (its write lands at the null slot, so
+    /// what it computes is never read). A wave's row `r` is window `r / width`'s row
+    /// `r % width` — its own request's position, a pad row clamped to its request's last real
+    /// one; an EMPTY window's rows take live 0's last real position, the same clamp the
+    /// decode's pad rows take.
     fn pos(&self, r: usize) -> usize {
         match self {
             LaunchRows::Sequence { rows, .. } => rows.pos(r),
-            LaunchRows::Batch(rows) => rows.seq(batch_live(rows.len(), r)).pos,
-            LaunchRows::Packed { reqs, width } => {
-                let (req, row) = packed_row(reqs.len(), *width, r);
-                reqs[req].step.rows.pos(row)
-            }
+            LaunchRows::Batch { seqs } => seqs.get(r).unwrap_or(&seqs[0]).pos,
+            LaunchRows::Packed { steps, width } => match steps.get(r / width) {
+                Some(req) => req.rows.pos(r % width),
+                None => steps[0].rows.pos(width - 1),
+            },
         }
     }
 
-    /// Bound row `r`'s host seed — the token of the live row it is: a sequence's by its pad law, a
-    /// batch's by [`batch_live`] off the row's own record, a wave's by [`packed_row`] off its
-    /// window's request's own tokens. `None` only for a stable decode seating, whose seeds are the
-    /// card's own.
-    fn seed_of(&self, r: usize) -> Option<usize> {
+    /// The live row a bound row `r` takes its token from. A wave's row takes its own
+    /// window's, clamped to its request's last real row; an empty window's rows take live
+    /// 0's last real row, so the seed law's `t[live_of(r)]` always names a real token.
+    fn live_of(&self, r: usize) -> usize {
         match self {
-            LaunchRows::Sequence { rows, tokens, .. } => Some(tokens[rows.live(r)]),
-            LaunchRows::Batch(DecodeRows::Churned(rows)) => {
-                Some(rows[batch_live(rows.len(), r)].seed)
+            LaunchRows::Sequence { rows, .. } => rows.live(r),
+            LaunchRows::Batch { seqs } => {
+                if r < seqs.len() {
+                    r
+                } else {
+                    0
+                }
             }
-            LaunchRows::Batch(DecodeRows::Stable(_)) => None,
-            LaunchRows::Packed { reqs, width } => {
-                let (req, row) = packed_row(reqs.len(), *width, r);
-                Some(reqs[req].tokens[reqs[req].step.rows.live(row)])
+            LaunchRows::Packed { steps, width } => {
+                let q = r / width;
+                let mut base = 0;
+                for (i, req) in steps.iter().enumerate() {
+                    if i == q {
+                        return base + req.rows.live(r % width);
+                    }
+                    base += req.rows.real();
+                }
+                steps[0].rows.last_live()
             }
         }
-    }
-}
-
-/// ⭐ A DECODE BATCH'S PAD LAW, ONCE — bound row `r` of a batch of `live` sequences is sequence `r`,
-/// and a row past them is live 0 (its write lands at the null slot, so what it computes is never
-/// read). [`LaunchRows::pos`] and [`LaunchRows::seed_of`] both read it.
-fn batch_live(live: usize, r: usize) -> usize {
-    if r < live { r } else { 0 }
-}
-
-/// ⭐ A WAVE'S ROW LAW, ONCE — bound row `r` of a wave of `live` requests in windows `width` rows
-/// wide is window `r / width`'s row `r % width`; a row of an EMPTY window (past the live requests)
-/// is request 0's last row, which its pad law clamps to its last real one — the same clamp a
-/// decode's pad rows take. `(request, row in its window)`; [`LaunchRows::pos`] and
-/// [`LaunchRows::seed_of`] both read it.
-fn packed_row(live: usize, width: usize, r: usize) -> (usize, usize) {
-    if r / width < live {
-        (r / width, r % width)
-    } else {
-        (0, width - 1)
     }
 }
 
@@ -656,9 +525,9 @@ pub(crate) struct SamplerLaws<'a> {
 /// tables for the body that runs, and the minted sampler's seat; then the launch.
 ///
 /// ⭐ THE BODY IS ASKED FIRST. The session selects the narrowest walk that reaches the launch's last
-/// position (`SuperDscSession::step_body`), and the step the host stages is THAT body's, at each
-/// class's walk its rung records (`StepBody::walks`): the page table one block per trip, the mask
-/// stack one tile per trip. The launch is handed the same position, so the body staged for and the body launched
+/// position (`SuperDscSession::step_body`), and the step the host stages is THAT body's
+/// (`PagedStep::on_body` at its sweep): the page table one block per trip, the mask stack one tile
+/// per trip. The launch is handed the same position, so the body staged for and the body launched
 /// are one body by construction.
 ///
 /// `b` is the wiring the rung runs under — its own for a prompt chunk and the one-request decode,
@@ -725,16 +594,6 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let staging = |e: scratchy_target_spyre::paged_step::PagedStepError| {
         werr(format!("card launch at {seq_pos}: paged step: {e}"))
     };
-    // A decode batch's sequences and a wave's requests' steps, in slot / window order — the
-    // records' own, read once for every class.
-    let batch_seqs: Vec<BatchSeq<'_>> = match &rows_in {
-        LaunchRows::Batch(rows) => (0..rows.len()).map(|i| rows.seq(i)).collect(),
-        LaunchRows::Sequence { .. } | LaunchRows::Packed { .. } => Vec::new(),
-    };
-    let wave_steps: Vec<scratchy_target_spyre::paged_step::RequestStep<'_>> = match &rows_in {
-        LaunchRows::Packed { reqs, .. } => reqs.iter().map(|q| q.step).collect(),
-        LaunchRows::Sequence { .. } | LaunchRows::Batch(_) => Vec::new(),
-    };
     let staged: Vec<(
         scratchy_target_spyre::wiring::PagedStep,
         scratchy_target_spyre::paged_step::CardSources,
@@ -747,7 +606,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
             Ok(match &rows_in {
                 // One request's list: a sequence launch is one request today — the packing that
                 // widens this list is the concurrent-prefill rung's own step, not this front's.
-                LaunchRows::Sequence { blocks, rows, .. } => {
+                LaunchRows::Sequence { blocks, rows } => {
                     let step = s.on_sequence_body(width, rung.walk);
                     let card = scratchy_target_spyre::paged_step::card_step_sources(
                         &step,
@@ -759,21 +618,19 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
                     .map_err(staging)?;
                     (*step, card)
                 }
-                LaunchRows::Batch(_) => {
+                LaunchRows::Batch { seqs } => {
                     let step = s.on_batch_body(width, rung.walk);
-                    let card =
-                        scratchy_target_spyre::paged_step::card_batch_sources(&step, &batch_seqs)
-                            .map_err(staging)?;
+                    let card = scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs)
+                        .map_err(staging)?;
                     (*step, card)
                 }
                 // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
                 // each request's three tables at its window's own tids and the empty slots past
                 // the live ones as no request's.
-                LaunchRows::Packed { .. } => {
+                LaunchRows::Packed { steps, .. } => {
                     let step = s.on_body_packed(rung.walk);
-                    let card =
-                        scratchy_target_spyre::paged_step::card_step_sources(&step, &wave_steps)
-                            .map_err(staging)?;
+                    let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
+                        .map_err(staging)?;
                     (*step, card)
                 }
             })
@@ -783,13 +640,32 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         Vec<scratchy_target_spyre::wiring::PagedStep>,
         Vec<scratchy_target_spyre::paged_step::CardSources>,
     ) = staged.into_iter().unzip();
-    // ⭐ THE ROWS' OWN SEEDS, ONE TOKEN PER BOUND ROW — a pad row takes its live row's
-    // (`LaunchRows::seed_of`). A prompt chunk's and a wave's rows carry their tokens (minted from
-    // them, so the count is the rows'); a decode batch's are each live row's own record on a
-    // churned seating, or the card's own on a stable one (its ChainStage writes, which bind
-    // nothing) — every row's seed or none, by the variant.
-    let host_seeded = !matches!(rows_in, LaunchRows::Batch(DecodeRows::Stable(_)));
-    let tokens: Vec<usize> = (0..mq).filter_map(|r| rows_in.seed_of(r)).collect();
+    // ⭐ ONE TOKEN PER BOUND ROW — a pad row takes its live row's (`LaunchRows::live_of`). An
+    // `OnCard` launch binds none: its seeds are the card's own ChainStage writes, which only a
+    // decode-phase bundle's tape reads.
+    let tokens: Vec<usize> = match seeds {
+        ktir_superdsc::sdsc_abstract::SeedSource::Host(t) => {
+            if t.len() != live {
+                return Err(werr(format!(
+                    "card launch: {} seed token(s) for {live} live row(s) — one per live row",
+                    t.len()
+                )));
+            }
+            (0..mq).map(|r| t[rows_in.live_of(r)]).collect()
+        }
+        ktir_superdsc::sdsc_abstract::SeedSource::OnCard => {
+            if matches!(
+                b.wiring.phase,
+                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill
+            ) {
+                return Err(werr(
+                    "card launch: a prompt chunk cannot seed from the card — every prompt row's \
+                     token is a host fact and the EmbedRow push reads it",
+                ));
+            }
+            Vec::new()
+        }
+    };
     for &tok in &tokens {
         if tok >= vocab {
             return Err(werr(format!("card launch: token {tok} >= vocab {vocab}")));
@@ -800,9 +676,14 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     // fp16 sticks, the pool's own `POOL_STICK` (the emitter's own pad law),
     // never a literal 64.
     let stick = ktir_superdsc::sdsc_abstract::POOL_STICK as usize;
-    // (`h` is whole sticks by the bake's own proof, `emit_superdsc_wiring`.)
     let mq_pad = mq.div_ceil(stick) * stick;
-    let launch_rows = scratchy_target_spyre::wiring::StagedRows::of_rung(width);
+    if h % stick != 0 {
+        return Err(werr(format!(
+            "card launch: hidden={h} is not a whole number of {stick}-element sticks"
+        )));
+    }
+    let launch_rows = scratchy_target_spyre::wiring::StagedRows::of_launch(mq)
+        .ok_or_else(|| werr("card launch with zero rows".to_string()))?;
     // ⭐ THE SESSION'S OWN FACTS: the constants this launch's bundle placed, index for index —
     // never the wiring's bundle's (a decode batch rung runs under the one-request decode's wiring).
     let consts = scratchy_target_spyre::wiring::synthetic_constants(&pf.bake_facts().constant_env(
@@ -823,7 +704,10 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         // ⭐ THE SEED LAW'S WIRE SPELLING: a decode launch seeds the sticks only in the `Host` arm;
         // an `OnCard` launch passes `None` and the launcher's ChainSeed steps stage nothing. A
         // prompt chunk's tape has no ChainSeed step, so `Some` there is inert.
-        chain_seeds: host_seeded.then_some(&tokens[..]),
+        chain_seeds: match seeds {
+            ktir_superdsc::sdsc_abstract::SeedSource::Host(_) => Some(&tokens[..]),
+            ktir_superdsc::sdsc_abstract::SeedSource::OnCard => None,
+        },
         positions: &positions,
         consts: &consts,
         stick_major: true,
@@ -871,48 +755,50 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     // ⭐ THE LAUNCH'S SEAT AND WIDTH, BOUND ONCE: the width is [`SeatWidth`]'s
     // ONE mint for the whole launch — the staging block and the end's read
     // below read this one value, never a second mint.
-    let seat_launch = match b.wiring.sample_seat.as_ref() {
-        Some(seat) => Some((seat, SeatWidth::of_launch(seat, &rows_in, width)?)),
-        None => None,
-    };
+    let seat = &b.wiring.sample_seat;
+    let seat_width = SeatWidth::of_launch(seat, &rows_in, width)?;
     // ⭐ THE END'S SEAT, TAKEN BEFORE ANYTHING STAGES: a launch that picks takes the launch's own
-    // (seat, width) pair as its binding — never a second Option walk and never an unwrap over a
-    // guard established lines earlier — and a picking launch whose bundle mints no draw is refused
-    // here, before a byte reaches the card.
-    // (the pair is `Copy` — a reference and a `Copy` width — so this binding
-    // copies it and the staging block below binds its own copy of the same one)
-    let end_seat = E::seat(seat_launch, b)?;
-    if let Some((seat, seat_width)) = seat_launch {
+    // (seat, width) pair as its binding (the pair is `Copy`, so the staging block below reads the
+    // same one).
+    let end_seat = E::seat((seat, seat_width));
+    {
         let laws: Vec<RowLaw<'_>> = match (seat_laws, &rows_in) {
             // A PROMPT CHUNK: one request, row `r` at its own position, a pad row clamped to the
             // last real one (the consumed pick is the last baked row's, so the pad row carries the
-            // draw the last real row would) — every seat row its own.
-            LaunchRows::Sequence { rows, draw, .. } => (0..seat_width.get())
+            // draw the last real row would).
+            (SeatLaws::Prompt { draw }, LaunchRows::Sequence { rows, .. }) => (0..seat_width.get())
                 .map(|r| RowLaw {
-                    draw: *draw,
+                    draw,
                     step: rows.pos(r) as u32,
                 })
                 .collect(),
-            // A DECODE: live row `s` runs its own request's draw at its own position.
-            LaunchRows::Batch(rows) => (0..live)
-                .map(|s| RowLaw {
-                    draw: rows.draw(s),
-                    step: rows.seq(s).pos as u32,
-                })
-                .collect(),
+            // A DECODE: live row `s` runs its own request's draw at its own position, and a pad row
+            // runs live 0's ([`pad_law_of`]).
+            (SeatLaws::Batch { draws }, LaunchRows::Batch { .. }) => {
+                let live_pos: Vec<u32> = (0..live).map(|s| rows_in.pos(s) as u32).collect();
+                batch_seat_laws(draws, &live_pos, seat_width.get())?
+            }
             // ⭐ A WAVE OF TAILS: seat row `r` is request `r`'s folded answer row — its law is
-            // request `r`'s draw at request `r`'s LAST position (an empty window's answer runs
-            // live 0's, the pad clamp).
-            LaunchRows::Packed { reqs, .. } => reqs
-                .iter()
-                .map(|q| RowLaw {
-                    draw: q.draw,
-                    step: (q.step.rows.end() - 1) as u32,
-                })
-                .collect(),
+            // request `r`'s draw at request `r`'s LAST position, and a pad seat row (an empty
+            // window's answer) runs live 0's, the pad clamp.
+            (SeatLaws::Packed { draws }, LaunchRows::Packed { steps, .. }) => {
+                let last: Vec<u32> = steps.iter().map(|s| (s.rows.end() - 1) as u32).collect();
+                batch_seat_laws(draws, &last, seat_width.get())?
+            }
+            // ⭐ THE LAWS AND THE LAUNCH'S ROWS ARE PAIRED — the enum's own law. A mismatch is
+            // refused where the seat is staged, never silently resolved: staging one
+            // request's Prompt laws over a wave's windows would draw every window with one
+            // request's seed, and a Batch's per-row laws over a wave would salt every seat
+            // row with request 0's positions.
+            _ => {
+                return Err(werr(
+                    "card launch: the seat laws do not match the launch's rows — Prompt laws on a \
+                     sequence, Batch laws on a decode, Packed laws on a wave"
+                        .to_string(),
+                ));
+            }
         };
-        let laws = BoundLaws::pad(seat_width, live_laws)?;
-        acts_i32.extend(sample_binds(seat, &laws)?);
+        acts_i32.extend(sample_binds(seat, seat_width, &laws)?);
     }
     if flags().phase_time {
         let elems: usize = acts.iter().map(|(_, v)| v.len()).sum();
@@ -1232,50 +1118,71 @@ fn pad_law_of<'a>(live0: &RowLaw<'a>) -> RowLaw<'a> {
     }
 }
 
-/// ⭐ ONE LAW PER BAKED ROW OF THE SEAT — the seat's width and its laws as one value, minted only by
-/// [`Self::pad`]: live slot `s` runs its own law (its request's draw at that request's own
-/// position), and a padding slot runs live 0's ([`pad_law_of`]). So [`sample_binds`] reads exactly
-/// one law per baked row by type. Its own value so the pad clamp is pinnable without a launch.
-pub(crate) struct BoundLaws<'a> {
-    width: SeatWidth,
-    laws: Vec<RowLaw<'a>>,
+/// ⭐ THE DECODE'S OWN LAW WALK — one law per baked row of the seat:
+/// live slot `s` runs its request's draw at that request's own position
+/// (`positions[s]`), and a padding slot runs live 0's ([`pad_law_of`]).
+/// Extracted from the staging arm so the pad clamp is pinnable without a
+/// launch.
+fn batch_seat_laws<'a>(
+    draws: &[Option<&'a SampledDraw>],
+    positions: &[u32],
+    seat_rows: usize,
+) -> ExecutorResult<Vec<RowLaw<'a>>> {
+    if draws.len() != positions.len() || draws.len() > seat_rows {
+        return Err(werr(format!(
+            "card launch: {} seat law(s) for {} live row(s) in a {seat_rows}-row seat — one law \
+             per live request, in slot order",
+            draws.len(),
+            positions.len()
+        )));
+    }
+    let mut laws: Vec<RowLaw<'_>> = Vec::with_capacity(seat_rows);
+    for s in 0..seat_rows {
+        match (draws.get(s), positions.get(s)) {
+            (Some(&draw), Some(&step)) => laws.push(RowLaw { draw, step }),
+            _ => laws.push(match laws.first() {
+                Some(live0) => pad_law_of(live0),
+                // A launch with no live row at all: nothing replicates, and
+                // the greedy law stands.
+                None => RowLaw {
+                    draw: None,
+                    step: 0,
+                },
+            }),
+        }
+    }
+    Ok(laws)
 }
 
-impl<'a> BoundLaws<'a> {
-    /// The seat's `width` rows' laws: the `live` laws in slot order, every row past them live 0's
-    /// ([`pad_law_of`]). `Err` for more live rows than the seat holds.
-    fn pad(width: SeatWidth, live: Vec<RowLaw<'a>>) -> ExecutorResult<Self> {
-        let seat_rows = width.get();
-        if live.len() > seat_rows {
-            return Err(werr(format!(
-                "card launch: {} live row(s) in a {seat_rows}-row seat — one law per live \
-                 request, in slot order",
-                live.len()
-            )));
-        }
-        let mut laws: Vec<RowLaw<'_>> = Vec::with_capacity(seat_rows);
-        let mut live = live.into_iter();
-        for _ in 0..seat_rows {
-            match live.next() {
-                Some(law) => laws.push(law),
-                None => laws.push(match laws.first() {
-                    Some(live0) => pad_law_of(live0),
-                    // A launch with no live row at all: nothing replicates, and
-                    // the greedy law stands.
-                    None => RowLaw {
-                        draw: None,
-                        step: 0,
-                    },
-                }),
-            }
-        }
-        Ok(BoundLaws { width, laws })
-    }
-
-    /// One law per baked row of the seat, in row order.
-    fn laws(&self) -> &[RowLaw<'a>] {
-        &self.laws
-    }
+/// ⭐ THE SEAT LAWS ONE LAUNCH RUNS ITS ROWS UNDER — the three shapes a caller
+/// can know them in, and ONLY those three: a prompt-final chunk serves ONE
+/// request whose rows are consecutive positions of one sequence, a decode
+/// batch serves one request PER LIVE ROW, and a wave of tails serves one
+/// request PER WINDOW. The variant must match the launch's own rows (the
+/// staging match refuses every other pairing); a mismatch is refused where
+/// the seat is staged, never silently resolved.
+pub(crate) enum SeatLaws<'a> {
+    /// A prompt-final chunk: every baked row runs `draw` — real row `i` at its
+    /// own position `start + i`, and a pad row at the last real position it
+    /// clamps to (the pad row replicates the last real token's entire forward,
+    /// and the CONSUMED pick is the last baked row's, so the pad row must carry
+    /// the same draw the last real row would, or an unfilled rung would pick
+    /// greedy for a sampled request).
+    Prompt { draw: Option<&'a SampledDraw> },
+    /// A decode: one law per LIVE row, in slot order — that row's request's
+    /// draw at that request's own position. A padding slot runs LIVE 0'S LAW
+    /// ([`pad_law_of`], the pad clamp); its pick is never read.
+    Batch {
+        draws: &'a [Option<&'a SampledDraw>],
+    },
+    /// ⭐ A WAVE OF TAILS: one law per REQUEST, in window order — seat row `r`
+    /// is request `r`'s folded answer row, so it runs request `r`'s draw at
+    /// request `r`'s LAST position (the row the lm-head fold takes). A pad seat
+    /// row — an empty window's answer — runs live 0's law ([`pad_law_of`]); its
+    /// pick is never read.
+    Packed {
+        draws: &'a [Option<&'a SampledDraw>],
+    },
 }
 
 /// ⭐ THE SEAT BINDS EVERY LAUNCH STAGES — the seat's per-step operands at
@@ -1307,10 +1214,17 @@ impl<'a> BoundLaws<'a> {
 /// to SEN169 and is NOT verbatim.
 fn sample_binds(
     seat: &scratchy_target_spyre::wiring::SampleSeat,
-    bound: &BoundLaws<'_>,
+    width: SeatWidth,
+    laws: &[RowLaw<'_>],
 ) -> ExecutorResult<Vec<(scratchy_target_spyre::bundle_code::PlaceId, Vec<u8>)>> {
-    // One law per baked row, by type (`BoundLaws::pad`).
-    let (rows, laws) = (bound.width.get(), bound.laws());
+    let rows = width.get();
+    if laws.len() != rows {
+        return Err(werr(format!(
+            "the sampler seat holds {rows} baked row(s) but {} law(s) were staged — one law per \
+             baked row, never fewer, never more",
+            laws.len()
+        )));
+    }
     // ⭐ THE SEAT'S OWN LINE — what this launch's rows draw, stated where the
     // words are built. The chat leg's order requires the server log to SHOW
     // the seat binding the seeds (a seeded request served greedy, or two
@@ -1642,13 +1556,12 @@ fn log_seat_tables(
 }
 
 /// ⭐ A PROMPT ON THE CARD — its tokens `start..start + toks.len()` as a sequence of chunks, each on
-/// the rung [`ChunkLadder::rung_for`] chooses by the chunk's reach and rows: a chunk at position 0 on
-/// a rung whose walk covers its own pages, a chunk past it on a prefix-capable rung whose walk covers
-/// the pool. Each chunk runs on its rung's OWN session under its rung's OWN wiring. Each chunk stages
-/// its paged step from the request's KV blocks, writes its keys at its own positions and attends
-/// every key at or before each row's position; a chunk's pad rows repeat its last real token, so
-/// their writes are the last real token's own. The chunk that finishes the prompt runs its suffix:
-/// the rung's minted sampler picks the first generated token on the card.
+/// the narrowest prefill rung that holds it and reaches its positions (`PagedStep::reach`): a chunk at
+/// position 0 on the ladder whose walk covers its own pages, a chunk past it on the ladder whose walk
+/// covers the pool. Each chunk stages its paged step from the request's KV blocks, writes its keys at
+/// its own positions and attends every key at or before each row's position; a chunk's pad rows
+/// repeat its last real token, so their writes are the last real token's own. The chunk that finishes
+/// the prompt runs its suffix: the rung's minted sampler picks the first generated token on the card.
 pub(crate) fn superdsc_forward_chunk(
     sh: &Shared<'_>,
     chunks: &mut ChunkLadder,
@@ -1680,27 +1593,19 @@ pub(crate) fn superdsc_forward_chunk(
     let mut owed: Option<crate::card::exec::InFlightStep> = None;
     while pos < end {
         let left = end - pos;
-        // ⭐ THE SEAT THE CHUNK RAN ON — carried beside the session it names, so the
-        // prompt-final chunk's piece can state which session owes its read (the drain
-        // resolves it back through `SuperDscBundle::step_session`).
-        let (width, sess, seat) = if pos == 0 {
-            let ri = prefill_rung_for(rungs, left.min(top_m))
-                .ok_or_else(|| werr("superdsc prefill: no prompt chunk rung baked".to_string()))?;
-            let (m, sess) = &mut rungs[ri];
-            (*m, sess, crate::card::types::StepSeat::Prefill(ri))
-        } else {
-            let r = prefix.rung_for(left).ok_or_else(|| {
-                werr(format!(
-                    "superdsc prefill: a chunk at position {pos} needs a rung whose walk reaches the \
-                     keys before it, and none is baked"
-                ))
-            })?;
-            (
-                r.width(),
-                prefix.session(r),
-                crate::card::types::StepSeat::Prefix(r),
-            )
-        };
+        // ⭐ THE ONE SELECTION — the chunk's rung by its reach and rows, its session and its wiring
+        // borrowed together off that one rung, and THE SEAT IT RAN ON carried beside them, so the
+        // prompt-final chunk's piece can state which session owes its read (the drain resolves it
+        // back through `SuperDscBundle::step_session`).
+        let seat = chunks.seat_for(pos, left);
+        let ChunkRung {
+            width: rung,
+            meta,
+            sess,
+        } = chunks.rung(seat);
+        let rung = *rung;
+        let seat = crate::card::types::StepSeat::Chunk(seat);
+        let width = rung.count();
         let real = left.min(width);
         let chunk_toks: Vec<usize> = (pos..pos + real)
             .map(|p| {
@@ -1714,8 +1619,6 @@ pub(crate) fn superdsc_forward_chunk(
             .collect::<ExecutorResult<Vec<usize>>>()?;
         let last = pos + real == end;
         let finishes = last && end >= tokens.prompt_len(id);
-        let rung = ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(width as u32)
-            .ok_or_else(|| werr("superdsc prefill: the selected rung has zero rows".to_string()))?;
         // ⭐ THE CHUNK'S END IS ITS OWN: a chunk that does not finish the prompt only
         // forwards ([`Forwards`] — its suffix never runs, nothing is read back, the host
         // returns while the card is still running it), and the chunk that finishes it picks
@@ -1731,9 +1634,10 @@ pub(crate) fn superdsc_forward_chunk(
         };
         let rows_in = LaunchRows::Sequence {
             blocks: &blocks,
-            rows: StepRows::new(pos, real).ok_or_else(|| {
+            rows: StepRows::new(width, pos, real).ok_or_else(|| {
                 werr(
-                    "superdsc prefill: a chunk of zero real rows — the chunker staged no chunk"
+                    "superdsc prefill: a chunk of zero real rows — or one wider than the rung — \
+                     the chunker staged no chunk"
                         .to_string(),
                 )
             })?,
@@ -1744,7 +1648,7 @@ pub(crate) fn superdsc_forward_chunk(
             // in submission order and the drain owns the pick's bookkeeping. The chunk's
             // debug readbacks — the `dbg_seat` logits line and the `dbg_tables` seat
             // readback — ride the piece's `sub` and print at the drain.
-            let sub = run_card_launch::<Picks>(rows_in, sh, sess, pmeta, rung, laws)?;
+            let sub = run_card_launch::<Picks>(rows_in, sh, sess, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
                 cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
                 sub,
@@ -1752,7 +1656,7 @@ pub(crate) fn superdsc_forward_chunk(
                 owed: crate::card::exec::Owed::Prompt { id: id.to_string() },
             });
         } else {
-            run_card_launch::<Forwards>(rows_in, sh, sess, pmeta, rung, laws)?;
+            run_card_launch::<Forwards>(rows_in, sh, sess, meta, rung, laws)?;
         }
         tracing::debug!(
             "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} reach={:?}",
@@ -1811,21 +1715,27 @@ pub(crate) fn superdsc_forward_packed(
 ) -> ExecutorResult<Option<crate::card::exec::InFlightStep>> {
     let (meta, sess) = prefix.packed_parts(rung);
     let (w, s) = (rung.width(), rung.seqs());
-    // ⭐ REQUEST `r`'S OWN RECORD — its tail's rows minted from its own tokens from its own
-    // start, at most the window's width (the selection held the widest tail), in its own pages,
-    // with its own draw.
-    let reqs: Vec<PackedRequest<'_>> = tails
+    // ⭐ REQUEST `r`'S OWN STEP — its tail's rows from its own start, at most the window's
+    // width (the selection held the widest tail), in its own pages.
+    let steps: Vec<scratchy_target_spyre::paged_step::RequestStep<'_>> = tails
         .iter()
         .map(|t| {
-            PackedRequest::new(&t.blocks, w, t.start, &t.toks, t.draw.as_ref()).ok_or_else(|| {
-                werr(
-                    "a wave tail of zero real rows — or one wider than its window — the \
-                     gatherer staged no tail"
-                        .to_string(),
-                )
+            Ok(scratchy_target_spyre::paged_step::RequestStep {
+                blocks: &t.blocks,
+                rows: StepRows::new(w, t.start, t.toks.len()).ok_or_else(|| {
+                    werr(
+                        "a wave tail of zero real rows — or one wider than its window — the \
+                         gatherer staged no tail"
+                            .to_string(),
+                    )
+                })?,
             })
         })
         .collect::<ExecutorResult<_>>()?;
+    // ⭐ THE SEEDS, CONCATENATED — one token per live row, window order: request `r`'s rows
+    // take request `r`'s tokens ([`LaunchRows::live_of`]'s window law).
+    let seeds: Vec<usize> = tails.iter().flat_map(|t| t.toks.iter().copied()).collect();
+    let draws: Vec<Option<&SampledDraw>> = tails.iter().map(|t| t.draw.as_ref()).collect();
     let width = ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows((w * s) as u32)
         .ok_or_else(|| werr("the packed rung bakes zero rows".to_string()))?;
     // ⭐ THE WAVE'S END IS WHETHER ANY TAIL FINISHES — the suffix runs for every window of
@@ -1887,7 +1797,7 @@ pub(crate) fn superdsc_forward_packed(
     tracing::debug!(
         "PREFILL_PATH=packed rung_w={w} rung_s={s} tails={} rows={}",
         tails.len(),
-        reqs.iter().map(|q| q.step.rows.real()).sum::<usize>()
+        seeds.len()
     );
     Ok(piece)
 }
@@ -1898,31 +1808,15 @@ pub(crate) fn forward_chunk(
     sh: &Shared<'_>,
     session: &mut SendnnSession,
     b: &BundleMeta,
-    Chunk {
-        state: req,
-        id,
-        tokens,
-        start,
-        toks,
-    }: Chunk<'_>,
+    chunk: Chunk<'_>,
 ) -> ExecutorResult<ChunkOut> {
     let SendnnSession::SuperDsc(sb) = session;
     // ⭐ ONLY THE LADDER: the prompt runs through the prompt-chunk rungs, and a generation step
     // decodes on the decode sessions through the shared decode path in `spyre_exec`. The cap-bucket
-    // meta `b` is not a fact this path reads: the ladder picks the rung, and the rung carries its
+    // meta `b` is not a fact this path reads: the ladder picks the rung, and each rung carries its
     // own wiring.
     let _ = b;
-    superdsc_forward_chunk(
-        sh,
-        &mut sb.chunks,
-        Chunk {
-            state: req,
-            id,
-            tokens,
-            start,
-            toks,
-        },
-    )
+    superdsc_forward_chunk(sh, &mut sb.chunks, chunk)
 }
 
 /// ⭐ THE PAD CLAMP'S OWN PIN (auditor ruling 2026-10-27): a pad row's staged
@@ -1967,20 +1861,6 @@ mod pad_clamp_tests {
     /// Two live rows in a 4-row rung — slots 2 and 3 are padding — at positions 10 and 11.
     const TWO_OF_FOUR: [u32; 2] = [10, 11];
 
-    /// A fixture's live laws — row `s` runs `draws[s]` at `steps[s]`, one value per row.
-    fn live_laws<'a>(draws: &[Option<&'a SampledDraw>], steps: &[u32]) -> Vec<RowLaw<'a>> {
-        assert_eq!(
-            draws.len(),
-            steps.len(),
-            "a fixture states one step per draw"
-        );
-        draws
-            .iter()
-            .zip(steps)
-            .map(|(&draw, &step)| RowLaw { draw, step })
-            .collect()
-    }
-
     /// Every staged bind's pad-row words equal row 0's — the four seed tables
     /// and inv_t alike. EVERY word sits at its row's STICK HEAD
     /// (the seat's own `seed_row_words` stride): the gate table's reservation is wider (the
@@ -1988,18 +1868,9 @@ mod pad_clamp_tests {
     /// second sticks are the reservation's own zero tail — the word the
     /// kernel reads is still the head, at the same stride as every other
     /// table.
-    /// The four-row seat's width through the REAL DOOR — `of_launch` over a real `LaunchRows` (a
-    /// sequence of four real rows at positions 10..13, the TWO_OF_FOUR rung's own shape), never a
-    /// spelled number: the width these pins pad to is the same mint every launch reads.
-    fn four_wide(seat: &scratchy_target_spyre::wiring::SampleSeat) -> SeatWidth {
-        let rows_in = LaunchRows::sequence(&[], 4, 10, &[1, 2, 3, 4], None)
-            .expect("the four-real-row rung the pad clamp pins stages");
-        SeatWidth::of_launch(seat, &rows_in, seat.rows as usize)
-    }
-
     fn assert_pads_stage_live_0(
         seat: &scratchy_target_spyre::wiring::SampleSeat,
-        laws: &BoundLaws<'_>,
+        laws: &[RowLaw<'_>],
         ctx: &str,
     ) {
         // The width comes through the REAL DOOR — `of_launch` over a real
@@ -2008,7 +1879,7 @@ mod pad_clamp_tests {
         // this pin checks is the same mint every launch reads.
         let rows_in = LaunchRows::Sequence {
             blocks: &[],
-            rows: scratchy_target_spyre::paged_step::StepRows::new(10, 4)
+            rows: scratchy_target_spyre::paged_step::StepRows::new(4, 10, 4)
                 .expect("the four-real-row rung the pad clamp pins stages"),
         };
         let binds = sample_binds(
@@ -2046,9 +1917,7 @@ mod pad_clamp_tests {
             })
             .collect();
         let draws: Vec<Option<&SampledDraw>> = owned.iter().map(Some).collect();
-        let bound = BoundLaws::pad(four_wide(&seat_of(4)), live_laws(&draws, &positions))
-            .expect("the full laws lay");
-        let laws = bound.laws();
+        let laws = batch_seat_laws(&draws, &positions, 4).expect("the full laws lay");
         assert_eq!(laws.len(), 4);
         for (s, row) in laws.iter().enumerate() {
             let law = row.draw.unwrap_or_else(|| {
@@ -2063,15 +1932,13 @@ mod pad_clamp_tests {
     fn a_greedy_live_0_clamps_its_pads_to_greedy() {
         let seat = seat_of(4);
         let draws: [Option<&SampledDraw>; 2] = [None, None];
-        let bound = BoundLaws::pad(four_wide(&seat), live_laws(&draws, &TWO_OF_FOUR))
-            .expect("the greedy laws lay");
-        let laws = bound.laws();
+        let laws = batch_seat_laws(&draws, &TWO_OF_FOUR, 4).expect("the greedy laws lay");
         // The law itself: pads 2 and 3 carry live 0's law — greedy, at live
         // 0's own step salt (the word the gate's 0 makes inert).
         assert!(laws[2].draw.is_none() && laws[3].draw.is_none());
         assert_eq!(laws[2].step, laws[0].step, "the pad clamps live 0's step");
         assert_eq!(laws[3].step, laws[0].step, "every pad clamps live 0's step");
-        assert_pads_stage_live_0(&seat, &bound, "greedy live 0");
+        assert_pads_stage_live_0(&seat, &laws, "greedy live 0");
     }
 
     #[test]
@@ -2084,9 +1951,7 @@ mod pad_clamp_tests {
         // Live 0 sampled, live 1 greedy: the pads clamp LIVE 0'S law, not the
         // last live row's and not the greedy one.
         let draws: [Option<&SampledDraw>; 2] = [Some(&draw), None];
-        let bound = BoundLaws::pad(four_wide(&seat), live_laws(&draws, &TWO_OF_FOUR))
-            .expect("the sampled laws lay");
-        let laws = bound.laws();
+        let laws = batch_seat_laws(&draws, &TWO_OF_FOUR, 4).expect("the sampled laws lay");
         for r in [2usize, 3] {
             let pad = laws[r]
                 .draw
@@ -2101,7 +1966,7 @@ mod pad_clamp_tests {
         }
         // Live 1 keeps its OWN greedy law — the clamp touches pads alone.
         assert!(laws[1].draw.is_none());
-        assert_pads_stage_live_0(&seat, &bound, "sampled live 0");
+        assert_pads_stage_live_0(&seat, &laws, "sampled live 0");
     }
 
     /// ⭐⭐⭐ THE ONCARD HAND-OFF'S OWN PIN (card-pinned 2026-10-27): an `OnCard` decode

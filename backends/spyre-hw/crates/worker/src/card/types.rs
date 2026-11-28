@@ -98,16 +98,16 @@ pub(crate) enum RungId {
 
 /// ⭐ WHICH SESSION A SUBMITTED STEP RAN ON — the identity its owed piece carries to the
 /// drain ([`SuperDscBundle::step_session`]). One of the bundle's own ladders named the
-/// session at the submit (the decode ladder, the position-0 prefill ladder, the prefix
-/// ladder), and the drain resolves the value back to the session — the one fact a
+/// session at the submit (the decode ladder, the prompt-chunk ladder, the packed ladder), and
+/// the drain resolves the value back to the session — the one fact a
 /// deferred read cannot hold itself, stated as a value instead of a probe.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum StepSeat {
     /// The decode ladder's rung — `Owner` is the W=1 decode session itself.
     Decode(RungId),
-    /// The position-0 prefill ladder's rung `i` (a fresh prompt's chunk).
-    Prefill(usize),
-    /// The prefix ladder's rung — a continuation chunk, or a packed wave.
+    /// The prompt-chunk ladder's rung — a prompt's first chunk, or a lone continuation.
+    Chunk(ChunkSeat),
+    /// The packed ladder's rung — a wave of continuation tails.
     Prefix(PrefixRung),
 }
 
@@ -230,10 +230,17 @@ impl ChunkFamily {
     /// ⭐ THE RUNG A CHUNK RUNS ON — the narrowest that holds the `left` rows the prompt still has,
     /// else the widest, which then takes as many rows as it holds and leaves the rest to the next
     /// chunk. The ONE statement of a chunk's width, for both families.
-    fn rung_for(&mut self, left: usize) -> &mut ChunkRung {
+    fn seat_for(&self, left: usize) -> FamilySeat {
         match self.narrower.iter().position(|r| r.width.count() >= left) {
-            Some(i) => &mut self.narrower[i],
-            None => &mut self.widest,
+            Some(i) => FamilySeat::Narrower(i),
+            None => FamilySeat::Widest,
+        }
+    }
+
+    fn rung(&mut self, seat: FamilySeat) -> &mut ChunkRung {
+        match seat {
+            FamilySeat::Narrower(i) => &mut self.narrower[i],
+            FamilySeat::Widest => &mut self.widest,
         }
     }
 
@@ -255,12 +262,38 @@ pub(crate) struct ChunkLadder {
     pub(crate) continuation: ChunkFamily,
 }
 
+/// Which rung of a [`ChunkFamily`] — a narrower one by its place, or the widest.
+#[derive(Clone, Copy, Debug)]
+enum FamilySeat {
+    Narrower(usize),
+    Widest,
+}
+
+/// ⭐ ONE CHOICE OF [`ChunkLadder`] RUNG — its family and its place in it, made once per chunk and
+/// carried, so the chunk's launch and the drain that finishes its read name the same session. No
+/// public constructor: only [`ChunkLadder::seat_for`] mints one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChunkSeat {
+    reach: ChunkReach,
+    seat: FamilySeat,
+}
+
 impl ChunkLadder {
     /// The rung a chunk starting at `start` with `left` rows still to run takes.
-    pub(crate) fn rung_for(&mut self, start: usize, left: usize) -> &mut ChunkRung {
-        match ChunkReach::of_start(start) {
-            ChunkReach::First => self.first.rung_for(left),
-            ChunkReach::Continuation => self.continuation.rung_for(left),
+    pub(crate) fn seat_for(&self, start: usize, left: usize) -> ChunkSeat {
+        let reach = ChunkReach::of_start(start);
+        let seat = match reach {
+            ChunkReach::First => self.first.seat_for(left),
+            ChunkReach::Continuation => self.continuation.seat_for(left),
+        };
+        ChunkSeat { reach, seat }
+    }
+
+    /// The rung `seat` names.
+    pub(crate) fn rung(&mut self, seat: ChunkSeat) -> &mut ChunkRung {
+        match seat.reach {
+            ChunkReach::First => self.first.rung(seat.seat),
+            ChunkReach::Continuation => self.continuation.rung(seat.seat),
         }
     }
 }
@@ -379,8 +412,8 @@ impl SuperDscBundle {
     pub(crate) fn step_session(&mut self, seat: StepSeat) -> &mut SuperDscSession {
         match seat {
             StepSeat::Decode(r) => self.decode_seat(r).sess,
-            StepSeat::Prefill(i) => &mut self.prefill_rungs[i].1,
-            StepSeat::Prefix(r) => self.prefill_prefix.session(r),
+            StepSeat::Chunk(c) => &mut self.chunks.rung(c).sess,
+            StepSeat::Prefix(r) => self.packed.packed_parts(r).1,
         }
     }
 
