@@ -251,8 +251,32 @@ fn effective_block_size(configured: KvBlockTokens) -> KvBlockTokens {
 /// chunk. Keeps sliding KV a few hundred MiB at 32k vs ~1 GiB.
 const SWA_PREFILL_CHUNK_CAP: usize = 2048;
 
-/// Resolve the full set of stop-on-generate token IDs the engine
-/// should honor, merging three HuggingFace conventions:
+/// The stop tokens the engine honors: the ones the checkpoint declares
+/// ([`declared_eos_token_ids`]), or, where it declares none, the tokenizer's own end of sequence
+/// ([`Tokenizer::eos_token_id`]). A request then still stops on an end of sequence, and a guided
+/// grammar, which ends only on the engine's stop tokens (`GrammarVocab::new`), ends where the
+/// request stops. With neither there are none: a request stops only at its `max_tokens`, and a
+/// grammar request decodes unconstrained.
+fn resolve_eos_token_ids(
+    hf_config: &HfModelConfig,
+    model_dir: Option<&std::path::Path>,
+    preloaded_tokenizer: Option<&Tokenizer>,
+) -> Vec<u32> {
+    let declared = declared_eos_token_ids(hf_config, model_dir, preloaded_tokenizer);
+    match (
+        declared.is_empty(),
+        preloaded_tokenizer.and_then(Tokenizer::eos_token_id),
+    ) {
+        (true, Some(eos)) => {
+            info!("The checkpoint declares no end of sequence: stopping on the tokenizer's, {eos}");
+            vec![eos]
+        }
+        _ => declared,
+    }
+}
+
+/// Resolve the full set of stop-on-generate token IDs the checkpoint
+/// declares, merging three HuggingFace conventions:
 ///
 /// 1. `config.json::eos_token_id` — single int or array. Always read. A composite config with
 ///    none at its top level gives its text backbone's, `text_config.eos_token_id` (Qwen3.5), as
@@ -273,7 +297,7 @@ const SWA_PREFILL_CHUNK_CAP: usize = 2048;
 /// emits only after a final `<|eot_id|>`. Replicates the merge
 /// `transformers.generation.utils.GenerationMixin._prepare_generation_config`
 /// performs on the Python side.
-fn resolve_eos_token_ids(
+fn declared_eos_token_ids(
     hf_config: &HfModelConfig,
     model_dir: Option<&std::path::Path>,
     preloaded_tokenizer: Option<&Tokenizer>,
@@ -2338,6 +2362,37 @@ mod tests {
         assert_eq!(
             resolve_eos_token_ids(&config, Some(dir.path()), Some(&tokenizer)),
             vec![248044, 248046]
+        );
+    }
+
+    /// A checkpoint that declares no end of sequence stops on its tokenizer's own (`</s>`), so a
+    /// request, and a guided grammar ending on the engine's stop tokens, end there. One that
+    /// declares any keeps its own alone.
+    #[test]
+    fn a_checkpoint_declaring_no_eos_stops_on_the_tokenizers() {
+        let tokenizer_json = r#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false,
+                 "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {"type": "BPE", "merges": [], "vocab": {"a": 0, "b": 1, "</s>": 2}}
+        }"#;
+        let tokenizer = Tokenizer::from_hf_tokenizer(tokenizer_json.parse().unwrap());
+        let config = HfModelConfig::default();
+        assert_eq!(
+            resolve_eos_token_ids(&config, None, Some(&tokenizer)),
+            vec![2]
+        );
+        assert!(resolve_eos_token_ids(&config, None, None).is_empty());
+
+        let mut declaring = HfModelConfig::default();
+        declaring
+            .extra
+            .insert("eos_token_id".to_string(), serde_json::json!(1));
+        assert_eq!(
+            resolve_eos_token_ids(&declaring, None, Some(&tokenizer)),
+            vec![1]
         );
     }
 
