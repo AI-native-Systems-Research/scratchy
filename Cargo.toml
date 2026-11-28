@@ -144,7 +144,6 @@ minijinja-contrib = { version = "3", features = ["pycompat"] }
 # Structured output / constrained decoding
 llguidance = { version = "1.6" }
 toktrie = { version = "1.6" }
-toktrie_hf_tokenizers = { version = "1.6" }
 
 # Binary format parsing
 byteorder = "1"

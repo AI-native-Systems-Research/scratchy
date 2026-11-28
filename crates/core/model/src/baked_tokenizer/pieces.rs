@@ -18,6 +18,7 @@ use std::collections::HashMap;
 
 use tokenizers::decoders::DecoderWrapper;
 use tokenizers::normalizers::Replace;
+use tokenizers::{Model, Normalizer, PostProcessor, PreTokenizer, TokenizerImpl};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"TKP1");
 /// The header's words: magic, join, strip, id count.
@@ -130,6 +131,26 @@ pub fn build(
     Some(blob)
 }
 
+/// [`build`] over `tokenizer`, every id of its vocabulary, its added vocabulary's special tokens
+/// the ones `skip_special_tokens` drops: the piece table of a tokenizer as it stands, whether the
+/// build bakes it or a tokenizer the build did not bake is read at load.
+pub fn of<M, N, PT, PP>(tokenizer: &TokenizerImpl<M, N, PT, PP, DecoderWrapper>) -> Option<Vec<u8>>
+where
+    M: Model,
+    N: Normalizer,
+    PT: PreTokenizer,
+    PP: PostProcessor,
+{
+    // Every id that names a token is in the vocabulary, the added tokens with it.
+    let ids = (tokenizer.get_vocab(true).into_values().max()).map_or(0, |id| id + 1);
+    build(
+        tokenizer.get_decoder(),
+        ids,
+        |id| tokenizer.id_to_token(id),
+        |token| tokenizer.get_added_vocabulary().is_special_token(token),
+    )
+}
+
 /// The text's length as a piece's end, `None` past what an entry holds.
 fn end(text: &[u8]) -> Option<u32> {
     u32::try_from(text.len()).ok().filter(|&e| e <= END)
@@ -170,6 +191,12 @@ impl<'a> Pieces<'a> {
             return Err("a piece table shorter than its id count".into());
         };
         Ok(Self { join, ends, text })
+    }
+
+    /// Token `id`'s bytes, as its decode reads them (a `<0xNN>` byte token's, its one byte);
+    /// `None` when the id names no token.
+    pub fn bytes(&self, id: u32) -> Option<&'a [u8]> {
+        self.piece(id).map(|(bytes, _)| bytes)
     }
 
     /// Token `id`'s piece and its entry's flags; `None` when the id names no token.
@@ -227,6 +254,38 @@ impl<'a> Pieces<'a> {
                     .count();
                 out.drain(..lead);
             }
+        }
+    }
+}
+
+/// A piece table this process built ([`of`], for a tokenizer the build did not bake), owning its
+/// bytes.
+pub struct PieceBuf {
+    blob: Box<[u8]>,
+    join: Join,
+    /// Where the text starts: past the header and the id entries.
+    body: usize,
+}
+
+impl PieceBuf {
+    /// The table `blob` holds, checked as [`Pieces::parse`] checks it.
+    pub fn new(blob: Vec<u8>) -> Result<Self, String> {
+        let pieces = Pieces::parse(&blob)?;
+        let (join, body) = (pieces.join, 4 * HEADER + pieces.ends.len());
+        Ok(Self {
+            blob: blob.into_boxed_slice(),
+            join,
+            body,
+        })
+    }
+
+    /// The table, read in place.
+    pub fn pieces(&self) -> Pieces<'_> {
+        let (ends, text) = self.blob[4 * HEADER..].split_at(self.body - 4 * HEADER);
+        Pieces {
+            join: self.join,
+            ends,
+            text,
         }
     }
 }

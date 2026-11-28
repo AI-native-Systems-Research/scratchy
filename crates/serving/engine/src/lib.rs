@@ -11,6 +11,7 @@
 //!   During the transition, Python workers implement this via PyO3.
 //! * [`error`] -- Engine-specific error types.
 //! * `grammar` -- Grammar-guided constrained decoding (`guided-decoding` feature).
+//! * [`grammar_vocab`] -- The serving tokenizer's tokens, as guided grammars read them.
 
 pub mod core_client;
 pub mod engine_core;
@@ -19,6 +20,7 @@ pub mod executor;
 pub mod gpu_budget;
 #[cfg(feature = "guided-decoding")]
 pub mod grammar;
+pub mod grammar_vocab;
 pub mod input_batch;
 pub mod spec_decode;
 pub mod worker;

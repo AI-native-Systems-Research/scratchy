@@ -3277,7 +3277,10 @@ mod tests {
             }
         });
         // The engine stops this model on `</s>` (0), so its grammars end there (#808).
-        let factory = build_parser_factory(tokenizer.to_string().as_bytes(), &[0]).unwrap();
+        let tokenizer =
+            crate::tokenizer::Tokenizer::from_hf_tokenizer(tokenizer.to_string().parse().unwrap());
+        let tokens = crate::tokenizer::TokenizerGrammar::of(&tokenizer).unwrap();
+        let factory = build_parser_factory(std::sync::Arc::new(tokens), &[0]).unwrap();
         let command = serde_json::json!({
             "type": "object",
             "properties": { "command": { "type": "string" } },

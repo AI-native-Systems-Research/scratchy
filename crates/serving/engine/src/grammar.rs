@@ -12,8 +12,9 @@ use std::sync::Arc;
 use llguidance::api::TopLevelGrammar;
 use llguidance::{Matcher, ParserFactory};
 use scratchy_core_common::sampling::{GuidedGrammar, ThinkFirst};
-use toktrie::TokenId;
-use toktrie_hf_tokenizers::ByteTokenizer;
+use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
+
+use crate::grammar_vocab::{GrammarToken, GrammarTokens};
 
 // Re-export for consumers (the GPU workers).
 pub use llguidance::ParserFactory as LlgParserFactory;
@@ -465,26 +466,107 @@ pub fn apply_grammar_mask(logits: &mut [f32], allowed: &[TokenId]) {
     }
 }
 
-/// Build a `TokEnv` and `ParserFactory` from raw tokenizer.json bytes, its grammars ending on
+/// Whether a grammar names added token `name` rather than matching it as text: the tokenizer marks
+/// it special, or it is named `<…>` (toktrie's reading of a tokenizer).
+fn names_added(name: &str, special: bool) -> bool {
+    special || (name.starts_with('<') && name.ends_with('>'))
+}
+
+/// The trie over `tokens`, its end of sequence `eos` when given. A token is its bytes; one a
+/// grammar names ([`names_added`]) is its name behind toktrie's marker, so a grammar can name it
+/// and never matches it as text. The end of sequence, end of turn, unknown and padding tokens are
+/// the named ones toktrie recognizes by name.
+fn token_trie(tokens: &dyn GrammarTokens, eos: Option<TokenId>) -> TokTrie {
+    let vocab_size = tokens.vocab_size();
+    let mut info = TokRxInfo::new(vocab_size, 0);
+    let mut words: Vec<Vec<u8>> = Vec::with_capacity(vocab_size as usize);
+    let mut absent = 0usize;
+    for id in 0..vocab_size {
+        words.push(match tokens.token(id) {
+            GrammarToken::Text(bytes) => bytes.to_vec(),
+            GrammarToken::Added {
+                name,
+                special,
+                text,
+            } => match names_added(&name, special) {
+                false => text.to_vec(),
+                true => {
+                    match &*name {
+                        "</s>"
+                        | "<|endoftext|>"
+                        | "<|end_of_text|>"
+                        | "<｜end▁of▁sentence｜>"
+                        | "<eos>" => info.tok_eos = id,
+                        "<|end|>" | "<|eot_id|>" | "<|im_end|>" => info.tok_end_of_turn = Some(id),
+                        "<unk>" | "<|unk|>" => info.tok_unk = Some(id),
+                        "<pad>" | "<|pad|>" => info.tok_pad = Some(id),
+                        _ => {}
+                    }
+                    let mut marked = Vec::with_capacity(1 + name.len());
+                    marked.push(TokTrie::SPECIAL_TOKEN_MARKER);
+                    marked.extend_from_slice(name.as_bytes());
+                    marked
+                }
+            },
+            GrammarToken::Absent => {
+                absent += 1;
+                Vec::new()
+            }
+        });
+    }
+    if absent > 0 {
+        tracing::warn!("guided-decoding: {absent} ids of the tokenizer's vocab name no token");
+    }
+    if let Some(eos) = eos {
+        info.tok_eos = eos;
+    }
+    TokTrie::from(&info, &words)
+}
+
+/// `tokens` as toktrie reads a tokenizer: its trie, and the tokenizer itself for the text the
+/// trie's greedy split cannot take.
+struct VocabEnv {
+    tokens: Arc<dyn GrammarTokens>,
+    trie: TokTrie,
+}
+
+impl TokenizerEnv for VocabEnv {
+    fn tok_trie(&self) -> &TokTrie {
+        &self.trie
+    }
+
+    fn tokenize_bytes(&self, s: &[u8]) -> Vec<TokenId> {
+        self.trie
+            .tokenize_with_greedy_fallback(s, |s| self.tokens.encode(s))
+    }
+
+    fn tokenize_bytes_special(&self, s: &[u8]) -> Vec<TokenId> {
+        self.trie.tokenize_with_greedy_fallback(s, |s| {
+            self.trie
+                .tokenize_with_special(s, |s| self.tokens.encode(s))
+        })
+    }
+}
+
+/// Build the `ParserFactory` over the serving tokenizer's `tokens`, its grammars ending on
 /// `stop_token_ids`: the tokens the engine stops a request on (`EngineCoreConfig::eos_token_ids`).
 ///
 /// ⛔ A FINISHED GRAMMAR ALLOWS ONLY ITS END OF SEQUENCE, SO THAT MUST BE WHAT STOPS THE REQUEST.
-/// toktrie reads its own from tokenizer.json, by name (`<|endoftext|>`, `</s>`, …), and on an
+/// toktrie reads its own from the tokenizer, by name (`<|endoftext|>`, `</s>`, …), and on an
 /// instruct model that is often not the token that ends a turn. SmolLM2 and Qwen end one on
 /// `<|im_end|>`, and Llama 3 Instruct on `<|eot_id|>`. With toktrie's own, a constrained reply's
 /// model emits it, unstopped, until `max_tokens`. So every stop token in the tokenizer's vocab is
 /// the end of sequence here. A stop token past the vocab is left out with a warning, and with none
 /// left, toktrie's own is the end, with a warning that names it.
 ///
-/// Workers call this once at model-load time and cache the result.
-/// The `ParserFactory` is expensive to create (builds sliced bias computer)
-/// but is reused across all requests.
+/// Workers call this once, on their first grammar request, and keep the result: the
+/// `ParserFactory` is expensive to create (builds sliced bias computer) but is reused across all
+/// requests.
 pub fn build_parser_factory(
-    tokenizer_json: &[u8],
+    tokens: Arc<dyn GrammarTokens>,
     stop_token_ids: &[u32],
 ) -> Result<Arc<ParserFactory>, String> {
-    let mut byte_tok = ByteTokenizer::from_json_bytes(tokenizer_json).map_err(|e| e.to_string())?;
-    let vocab_size = byte_tok.tokrx_info().vocab_size;
+    let vocab_size = tokens.vocab_size();
     let (stops, past): (Vec<u32>, Vec<u32>) =
         (stop_token_ids.iter()).partition(|&&id| id < vocab_size);
     if !past.is_empty() {
@@ -493,16 +575,20 @@ pub fn build_parser_factory(
              so no grammar ends on them"
         );
     }
-    match stops.is_empty() {
-        false => byte_tok.set_eos_tokens(&stops),
-        true => tracing::warn!(
+    let trie = token_trie(&*tokens, stops.first().copied());
+    if stops.is_empty() {
+        tracing::warn!(
             "guided-decoding: no stop token in the tokenizer's vocab (of {stop_token_ids:?}), so \
              a finished grammar allows only the tokenizer's own end of sequence, {}, which may \
              not stop the request",
-            byte_tok.tokrx_info().tok_eos
-        ),
+            trie.info().tok_eos
+        );
     }
-    let tok_env = byte_tok.into_tok_env(None).map_err(|e| e.to_string())?;
+    let trie = match stops.len() > 1 {
+        true => trie.with_eos_tokens(&stops),
+        false => trie,
+    };
+    let tok_env: TokEnv = Arc::new(VocabEnv { tokens, trie });
     let mut factory = ParserFactory::new_simple(&tok_env).map_err(|e| e.to_string())?;
     factory.set_stderr_log_level(0);
     Ok(Arc::new(factory))
@@ -520,78 +606,57 @@ mod tests {
         make_test_factory_ending_on(&[])
     }
 
-    /// The test tokenizer's factory, its grammars ending on `stop_token_ids`. The tokenizer's own
-    /// end of sequence, by toktrie's reading of its names, is `</s>` (31); `<|im_end|>` (32) is
-    /// the end of a turn, as an instruct model's chat template ends one. Ids are dense, as a real
-    /// tokenizer's are: toktrie sizes its vocab by the tokens it has, not by their largest id.
-    fn make_test_factory_ending_on(stop_token_ids: &[u32]) -> Arc<ParserFactory> {
-        // Use a minimal BPE tokenizer JSON for testing.
-        let tokenizer_json = r#"{
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                {"id": 0, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 31, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 32, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 33, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 34, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-            ],
-            "normalizer": null,
-            "pre_tokenizer": {
-                "type": "ByteLevel",
-                "add_prefix_space": false,
-                "trim_offsets": true
-            },
-            "post_processor": null,
-            "decoder": {
-                "type": "ByteLevel",
-                "add_prefix_space": false,
-                "trim_offsets": true
-            },
-            "model": {
-                "type": "BPE",
-                "dropout": null,
-                "unk_token": "<unk>",
-                "continuing_subword_prefix": "",
-                "end_of_word_suffix": "",
-                "fuse_unk": false,
-                "vocab": {
-                    "{": 1,
-                    "}": 2,
-                    "\"": 3,
-                    ":": 4,
-                    ",": 5,
-                    " ": 6,
-                    "0": 7,
-                    "1": 8,
-                    "2": 9,
-                    "3": 10,
-                    "a": 11,
-                    "b": 12,
-                    "n": 13,
-                    "u": 14,
-                    "l": 15,
-                    "t": 16,
-                    "r": 17,
-                    "e": 18,
-                    "f": 19,
-                    "s": 20,
-                    "[": 21,
-                    "]": 22,
-                    ".": 23,
-                    "-": 24,
-                    "4": 25,
-                    "5": 26,
-                    "6": 27,
-                    "7": 28,
-                    "8": 29,
-                    "9": 30
+    /// The test vocabulary's characters, one token each, ids `1..=30` in this order.
+    const CHARS: &[u8] = b"{}\":, 0123abnultrefs[].-456789";
+    /// Its added tokens, every one special.
+    const ADDED: [(u32, &str); 5] = [
+        (0, "<unk>"),
+        (31, "</s>"),
+        (32, "<|im_end|>"),
+        (33, "<think>"),
+        (34, "</think>"),
+    ];
+
+    /// A tokenizer of one token per character of [`CHARS`], with the specials [`ADDED`]: it
+    /// encodes text a character at a time, any other character as `<unk>` (0).
+    struct TestVocab;
+
+    impl GrammarTokens for TestVocab {
+        fn vocab_size(&self) -> u32 {
+            35
+        }
+
+        fn token(&self, id: u32) -> GrammarToken<'_> {
+            match ADDED.iter().find(|&&(added, _)| added == id) {
+                Some(&(_, name)) => GrammarToken::Added {
+                    name: name.into(),
+                    special: true,
+                    text: name.as_bytes(),
                 },
-                "merges": []
+                None => match CHARS.get((id as usize).wrapping_sub(1)..id as usize) {
+                    Some(text) => GrammarToken::Text(text),
+                    None => GrammarToken::Absent,
+                },
             }
-        }"#;
-        build_parser_factory(tokenizer_json.as_bytes(), stop_token_ids).unwrap()
+        }
+
+        fn encode(&self, text: &str) -> Vec<u32> {
+            (text.bytes())
+                .map(|b| {
+                    CHARS
+                        .iter()
+                        .position(|&c| c == b)
+                        .map_or(0, |i| i as u32 + 1)
+                })
+                .collect()
+        }
+    }
+
+    /// The test vocabulary's factory, its grammars ending on `stop_token_ids`. Its own end of
+    /// sequence, by toktrie's reading of its names, is `</s>` (31); `<|im_end|>` (32) is the end
+    /// of a turn, as an instruct model's chat template ends one.
+    fn make_test_factory_ending_on(stop_token_ids: &[u32]) -> Arc<ParserFactory> {
+        build_parser_factory(Arc::new(TestVocab), stop_token_ids).unwrap()
     }
 
     /// A verify's rows take the allow-sets along its drafts: row `j`'s after the first `j`, through

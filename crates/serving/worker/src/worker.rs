@@ -41,8 +41,8 @@ impl Worker for StopRecordingWorker {
     ) -> ExecutorResult<ModelRunnerOutput> {
         self.0.execute_model(scheduler_output)
     }
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-        *self.1.lock().unwrap() = stop_token_ids.to_vec();
+    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+        *self.1.lock().unwrap() = vocab.stop_token_ids.clone();
     }
     fn shutdown(&mut self) {
         self.0.shutdown()

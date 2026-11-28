@@ -325,14 +325,14 @@ pub struct MetalWorker {
     /// when the request finishes. Empty (zero overhead) otherwise.
     #[cfg(feature = "guided-decoding")]
     grammar_states: HashMap<String, scratchy_serving_engine::grammar::GrammarGuide>,
-    /// Shared llguidance parser factory, lazily built from the model's
-    /// `tokenizer.json` the first time a grammar request appears.
+    /// Shared llguidance parser factory, lazily built over [`Self::grammar_vocab`] the first time
+    /// a grammar request appears.
     #[cfg(feature = "guided-decoding")]
     grammar_factory: Option<std::sync::Arc<scratchy_serving_engine::grammar::LlgParserFactory>>,
-    /// The tokens the engine stops a request on, which every grammar ends on
-    /// (`Worker::set_stop_token_ids`).
+    /// The serving tokenizer and the tokens the engine stops a request on, which every grammar is
+    /// built over and ends on (`Worker::set_grammar_vocab`).
     #[cfg(feature = "guided-decoding")]
-    stop_token_ids: Vec<u32>,
+    grammar_vocab: scratchy_serving_engine::grammar_vocab::GrammarVocab,
     /// Compiled grammar-mask kernel (forces disallowed logits to -inf
     /// before argmax). Built alongside `argmax_kernels` at load_model.
     #[cfg(feature = "guided-decoding")]
@@ -979,7 +979,7 @@ impl MetalWorker {
             #[cfg(feature = "guided-decoding")]
             grammar_factory: None,
             #[cfg(feature = "guided-decoding")]
-            stop_token_ids: Vec::new(),
+            grammar_vocab: Default::default(),
             #[cfg(feature = "guided-decoding")]
             grammar_mask_kernels: None,
             #[cfg(feature = "guided-decoding")]
@@ -1019,37 +1019,29 @@ impl MetalWorker {
         self.model_dir.as_deref()
     }
 
-    /// Lazily build the shared llguidance parser factory from the model's
-    /// `tokenizer.json`. Called the first time a request with a grammar is
-    /// scheduled, so models that never use constrained decoding pay
-    /// nothing. Idempotent: a no-op once the factory exists. On failure
-    /// (missing/invalid tokenizer.json) the factory stays `None` and
-    /// grammar requests fall back to unconstrained decoding with a logged
-    /// warning rather than failing the whole batch.
+    /// Lazily build the shared llguidance parser factory over the serving tokenizer
+    /// ([`Self::grammar_vocab`]). Called the first time a request with a grammar is scheduled, so
+    /// models that never use constrained decoding pay nothing. Idempotent: a no-op once the
+    /// factory exists. Without a tokenizer, or on failure, the factory stays `None` and grammar
+    /// requests fall back to unconstrained decoding with a logged warning rather than failing the
+    /// whole batch.
     #[cfg(feature = "guided-decoding")]
     fn ensure_grammar_factory(&mut self) {
         if self.grammar_factory.is_some() {
             return;
         }
-        let Some(model_dir) = self.model_dir.as_ref() else {
-            tracing::warn!("guided-decoding: model_dir unset; cannot build grammar parser factory");
+        let vocab = &self.grammar_vocab;
+        let Some(tokens) = vocab.tokens.clone() else {
+            tracing::warn!(
+                "guided-decoding: no tokenizer to build grammars over; grammar requests will be \
+                 unconstrained"
+            );
             return;
         };
-        let tokenizer_path = model_dir.join("tokenizer.json");
-        let bytes = match std::fs::read(&tokenizer_path) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::warn!(
-                    "guided-decoding: read {} failed: {e}; grammar requests will be unconstrained",
-                    tokenizer_path.display()
-                );
-                return;
-            }
-        };
-        let stops = &self.stop_token_ids;
-        match scratchy_serving_engine::grammar::build_parser_factory(&bytes, stops) {
+        match scratchy_serving_engine::grammar::build_parser_factory(tokens, &vocab.stop_token_ids)
+        {
             Ok(factory) => {
-                info!("guided-decoding: built grammar parser factory from tokenizer.json");
+                info!("guided-decoding: built grammar parser factory over the serving tokenizer");
                 self.grammar_factory = Some(factory);
             }
             Err(e) => {
@@ -6298,16 +6290,16 @@ fn reserve_pinned(
 
 impl Worker for MetalWorker {
     /// Kept for the grammar factory, which is built the first time a grammar request appears; one
-    /// built before is dropped, to be built again ending on these. A build without
-    /// `guided-decoding` samples no grammar.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
+    /// built before is dropped, to be built again over this. A build without `guided-decoding`
+    /// samples no grammar.
+    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
         #[cfg(feature = "guided-decoding")]
         {
-            self.stop_token_ids = stop_token_ids.to_vec();
+            self.grammar_vocab = vocab.clone();
             self.grammar_factory = None;
         }
         #[cfg(not(feature = "guided-decoding"))]
-        let _ = stop_token_ids;
+        let _ = vocab;
     }
 
     fn init_device(&mut self) -> ExecutorResult<()> {
@@ -6727,7 +6719,7 @@ impl Worker for MetalWorker {
         // Grammar-mask pipeline for constrained / guided decoding. Built
         // once here (negligible cost, no llguidance dependency) so the
         // first masked decode step never pays pipeline-compile latency.
-        // The parser factory (llguidance, from tokenizer.json) is built
+        // The parser factory (llguidance, over the serving tokenizer) is built
         // lazily on the first grammar request — see `ensure_grammar_factory`.
         #[cfg(feature = "guided-decoding")]
         {

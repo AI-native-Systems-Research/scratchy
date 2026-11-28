@@ -718,6 +718,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
             hybrid_kv: None,
@@ -886,8 +887,8 @@ mod tests {
     }
 
     impl Executor for DraftingExecutor {
-        fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-            self.inner.set_stop_token_ids(stop_token_ids);
+        fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab) {
+            self.inner.set_grammar_vocab(vocab);
         }
 
         fn pipelines_speculative_steps(&self) -> bool {

@@ -313,11 +313,12 @@ pub trait Worker: Send {
         ))
     }
 
-    /// The tokens the engine stops a request on (`EngineCoreConfig::eos_token_ids`), handed over
-    /// once, as the engine is built, before its first step. A worker that applies guided grammars
-    /// ends them on these ([`crate::grammar::build_parser_factory`]), so a finished grammar allows
-    /// what stops the request. No default: a worker that applies grammars must keep them.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]);
+    /// What guided grammars are built from: the serving tokenizer and the tokens the engine stops a
+    /// request on (`EngineCoreConfig::eos_token_ids`), handed over once, as the engine is built,
+    /// before its first step. A worker that applies guided grammars builds them over these
+    /// ([`crate::grammar::build_parser_factory`]), so a finished grammar allows what stops the
+    /// request. No default: a worker that applies grammars must keep them.
+    fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab);
 
     /// Take the pre-loaded tokenizer, if one was loaded during `load_model()`.
     ///
@@ -462,7 +463,7 @@ impl NoopWorker {
 
 impl Worker for NoopWorker {
     /// It samples no grammar.
-    fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+    fn set_grammar_vocab(&mut self, _vocab: &crate::grammar_vocab::GrammarVocab) {}
 
     fn init_device(&mut self) -> ExecutorResult<()> {
         self.initialized = true;
@@ -544,7 +545,7 @@ mod tests {
 
     impl Worker for WidthWorker {
         /// It samples no grammar.
-        fn set_stop_token_ids(&mut self, _stop_token_ids: &[u32]) {}
+        fn set_grammar_vocab(&mut self, _vocab: &crate::grammar_vocab::GrammarVocab) {}
 
         fn init_device(&mut self) -> ExecutorResult<()> {
             Ok(())

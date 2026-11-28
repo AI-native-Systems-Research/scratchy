@@ -1557,6 +1557,37 @@ fn initialize_core(
     // configured concurrency. Past the ladder a backend still runs CORRECTLY (e.g. degrading to one
     // launch per request), so this is a throughput guard, never a correctness one — which is why it caps rather than refusing.
     let max_num_seqs = resolve_max_num_seqs(config.max_num_seqs, worker_max_num_seqs, is_offline);
+
+    let loaded_tokenizer = preloaded_tokenizer.or_else(|| {
+        model_dir
+            .as_ref()
+            .and_then(|dir| match try_load_tokenizer(dir) {
+                Ok(tok) => Some(tok),
+                Err(e) => {
+                    info!("No tokenizer found ({}), running without", e);
+                    None
+                }
+            })
+    });
+
+    let tokenizer = loaded_tokenizer.map(|mut tok| {
+        if let Some(dir) = model_dir.as_ref() {
+            patch_additional_special_tokens(&mut tok, dir);
+        }
+        info!("Tokenizer loaded");
+        Arc::new(tok)
+    });
+
+    // Guided grammars are built over this tokenizer, the one that serves the model.
+    #[cfg(feature = "guided-decoding")]
+    let grammar_tokens = (tokenizer.as_deref())
+        .and_then(crate::tokenizer::TokenizerGrammar::of)
+        .map(|tokens| {
+            Arc::new(tokens) as Arc<dyn scratchy_serving_engine::grammar_vocab::GrammarTokens>
+        });
+    #[cfg(not(feature = "guided-decoding"))]
+    let grammar_tokens = None;
+
     let engine_config = EngineCoreConfig {
         scheduler_config: SchedulerConfig {
             // Resolved above: the device-selected prefill bucket on pruning
@@ -1578,32 +1609,13 @@ fn initialize_core(
         use_spec_decode: speculation.is_on(),
         proposer_config: speculation.proposer_config(config, max_model_len),
         eos_token_ids,
+        grammar_tokens,
         is_pooling: config.runner == "pooling",
         enable_prefix_caching,
         hybrid_kv: swa_hybrid_kv,
     };
 
     let client = InprocClient::new(engine_config, Box::new(executor));
-
-    let loaded_tokenizer = preloaded_tokenizer.or_else(|| {
-        model_dir
-            .as_ref()
-            .and_then(|dir| match try_load_tokenizer(dir) {
-                Ok(tok) => Some(tok),
-                Err(e) => {
-                    info!("No tokenizer found ({}), running without", e);
-                    None
-                }
-            })
-    });
-
-    let tokenizer = loaded_tokenizer.map(|mut tok| {
-        if let Some(dir) = model_dir.as_ref() {
-            patch_additional_special_tokens(&mut tok, dir);
-        }
-        info!("Tokenizer loaded");
-        Arc::new(tok)
-    });
 
     Ok(InitializedCore {
         client,

@@ -8,7 +8,7 @@ description = "Engine core loop and request lifecycle for scratchy"
 
 [features]
 default = []
-guided-decoding = ["dep:llguidance", "dep:serde_json", "dep:toktrie", "dep:toktrie_hf_tokenizers"]
+guided-decoding = ["dep:llguidance", "dep:serde_json", "dep:toktrie"]
 
 [dependencies]
 scratchy-core-common = { workspace = true }
@@ -24,4 +24,3 @@ anyhow = { workspace = true }
 llguidance = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 toktrie = { workspace = true, optional = true }
-toktrie_hf_tokenizers = { workspace = true, optional = true }

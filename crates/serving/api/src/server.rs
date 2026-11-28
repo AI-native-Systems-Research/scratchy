@@ -1147,6 +1147,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
         };
@@ -1247,6 +1248,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
         };
@@ -1658,6 +1660,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
         };
@@ -1847,6 +1850,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: false,
             enable_prefix_caching: false,
         };
@@ -2031,6 +2035,7 @@ mod tests {
             use_spec_decode: false,
             proposer_config: None,
             eos_token_ids: vec![],
+            grammar_tokens: None,
             is_pooling: true,
             enable_prefix_caching: false,
         };

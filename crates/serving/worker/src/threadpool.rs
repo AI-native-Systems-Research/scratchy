@@ -39,8 +39,9 @@ enum Request {
         num_cpu_blocks: usize,
     },
     DetermineAvailableMemory,
-    /// The engine's stop tokens, for the worker's grammars (`Worker::set_stop_token_ids`).
-    SetStopTokenIds(Arc<[u32]>),
+    /// The serving tokenizer and the engine's stop tokens, for the worker's grammars
+    /// (`Worker::set_grammar_vocab`).
+    SetGrammarVocab(scratchy_serving_engine::grammar_vocab::GrammarVocab),
     CheckHealth,
     Shutdown,
 }
@@ -50,7 +51,7 @@ enum Response {
     ModelOutput(Box<ExecutorResult<ModelRunnerOutput>>),
     CacheInitialized(ExecutorResult<()>),
     AvailableMemory(ExecutorResult<usize>),
-    StopTokenIdsSet,
+    GrammarVocabSet,
     HealthOk(ExecutorResult<()>),
     ShutdownAck,
 }
@@ -83,9 +84,9 @@ fn worker_loop(
             Request::DetermineAvailableMemory => {
                 Response::AvailableMemory(worker.determine_available_memory())
             }
-            Request::SetStopTokenIds(stop_token_ids) => {
-                worker.set_stop_token_ids(&stop_token_ids);
-                Response::StopTokenIdsSet
+            Request::SetGrammarVocab(vocab) => {
+                worker.set_grammar_vocab(&vocab);
+                Response::GrammarVocabSet
             }
             Request::CheckHealth => Response::HealthOk(worker.check_health()),
             Request::Shutdown => {
@@ -199,9 +200,8 @@ impl Executor for ThreadPoolExecutor {
     }
 
     /// To every worker thread, each of which samples on its rank.
-    fn set_stop_token_ids(&mut self, stop_token_ids: &[u32]) {
-        let stop_token_ids: Arc<[u32]> = stop_token_ids.into();
-        self.broadcast(|| Request::SetStopTokenIds(Arc::clone(&stop_token_ids)));
+    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+        self.broadcast(|| Request::SetGrammarVocab(vocab.clone()));
     }
 
     fn initialize_cache(
@@ -317,7 +317,10 @@ mod tests {
             .collect();
         let mut exec =
             ThreadPoolExecutor::new(workers, ResolvedParallelConfig::tensor_parallel(2, 0));
-        exec.set_stop_token_ids(&[2, 0]);
+        exec.set_grammar_vocab(&scratchy_serving_engine::grammar_vocab::GrammarVocab {
+            tokens: None,
+            stop_token_ids: vec![2, 0],
+        });
         for h in &handed {
             assert_eq!(*h.lock().unwrap(), [2, 0]);
         }
