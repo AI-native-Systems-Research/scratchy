@@ -1027,12 +1027,9 @@ pub fn assemble_index_select<L: LandingOp, T: crate::collective::Tp>(
 /// What [`assemble_expand_blocks`] copies: `batch` stick-major `[rows, cols]` blocks, each `group`
 /// times.
 ///
-/// ⭐ SEALED: fields are private and [`ExpandedBlocks::of`] is the SOLE constructor — the
-/// expansion's geometry is a TYPED FACT, verified against the source it reads, never divided
-/// out of row counts at a call site. A source whose own frame disagrees with the stated
-/// blocks (the W²-producing mis-statement measured at rung 29: a 4-D input stated over a
-/// 3-D-geometry source) is REFUSED AT BAKE, not mis-copied. The group repetition is the
-/// OUTPUT's addressing — the input side never carries an axis the source does not have.
+/// Sealed: [`ExpandedBlocks::of`] is the only constructor and checks the stated blocks against the
+/// source's own frame, so a mis-stated source (the 841-row case at rung 29) refuses at bake. The
+/// group repetition is the output's addressing; the input never carries an axis the source lacks.
 #[derive(Clone, Copy, Debug)]
 pub struct ExpandedBlocks {
     batch: u32,
@@ -1076,11 +1073,9 @@ impl ExpandedBlocks {
     }
 }
 
-/// The expansion copy's source-side form — THE TYPE'S OWN DISPATCH over the source's declared
-/// arrangement (the arrangement authority's record, [`BundleLayout::arrangement_of`]), never a
-/// second arrangement predicate stated at the copy. A flat-addressed record lays each block's
-/// bytes contiguously; a stick-blocked record of the blocks' own frame lays each block one stick
-/// column at a time, at the addresses [`StickLayout::dev_off`] itself computes.
+/// The expansion's source-side form, dispatched on the source's declared arrangement
+/// ([`BundleLayout::arrangement_of`]): flat-addressed lays each block contiguously; stick-blocked
+/// in the blocks' own frame lays each block one stick column at a time at [`StickLayout::dev_off`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ExpandSrcForm {
     /// Each block one contiguous run of `rows·cols/lanes` sticks — a flat-addressed
@@ -1096,18 +1091,11 @@ pub(crate) enum ExpandSrcForm {
 }
 
 impl ExpandedBlocks {
-    /// ⭐ THE COPY'S FORM, DISPATCHED BY THE ARRANGEMENT AUTHORITY'S OWN RECORD — one law, one
-    /// statement: the producer declared the source's layout to
-    /// [`BundleLayout::declare_arrangement`], and this READS that record
-    /// ([`BundleLayout::arrangement_of`]) to pick the copy's form. A flat-addressed record
-    /// takes the contiguous form (its element sequence IS the blocks, whatever frame the
-    /// record states them in); a stick-blocked record of the blocks' own `[batch·rows, cols]`
-    /// frame takes the per-stick-column form. Everything else — a record of the same total
-    /// whose frame the blocks do not occupy, a foreign stick width, a source no op ever
-    /// declared — REFUSES BY NAME: the copy serves the arrangements the device states,
-    /// never an assumption (the pre-restructure identity op served any declared
-    /// arrangement; a copy that serves only the flat one narrows the selector's candidate
-    /// set for no principle, and that narrowing is a defect, not a selection).
+    /// The copy's form, read from the arrangement the producer declared
+    /// ([`BundleLayout::declare_arrangement`]): a flat-addressed record takes the contiguous form;
+    /// a stick-blocked record of the blocks' `[batch·rows, cols]` frame takes the per-stick-column
+    /// form. Anything else (a frame the blocks do not occupy, a foreign stick width, an undeclared
+    /// source) refuses by name.
     pub(crate) fn src_form(
         &self,
         layout: Option<&BundleLayout>,
@@ -1160,27 +1148,15 @@ impl ExpandedBlocks {
     }
 }
 
-/// ⭐ torch-spyre's KERNEL EXPANSION — `batch` stick-major `[rows, cols]` blocks copied `group`
-/// times each, into `batch · group` blocks one after another: block `i·group + j` is block `i`.
-/// The reference's compiled prompt trip contracts each query head against a kernel block of its
-/// own, so it lays Kᵀ and V once per query head of a group (its `ReStickifyOpHBM` and its V
-/// relayout, the group dim broadcast on the read side), and every core of its row-split
-/// contraction then reads one kernel at one start.
+/// torch-spyre's kernel expansion: `batch` stick-major `[rows, cols]` blocks copied `group` times
+/// each, block `i·group + j` being block `i`, so each query head of a group contracts against its
+/// own copy of its kv head's block.
 ///
-/// The copy's source-side form is [`ExpandedBlocks::src_form`]'s dispatch over the source's
-/// DECLARED arrangement: a flat-addressed record takes `group` contiguous-run copies (one a
-/// group slot, the form the rung-27 golden geometry pins); a stick-blocked record takes a
-/// transposing per-stick scatter — `cols/lanes` runs of one stick a row per stick column, every
-/// address folded through the record's own `dev_off`. The group repetition is the OUTPUT
-/// addressing alone in both forms (run `b` written to block `b·group + g`, so query head
-/// `b·group + g` reads kv head `b`'s kernel); the input side never carries an axis the source
-/// does not have — the broadcast is the output's pitch ([`TensorArg::with_device_extent`]),
-/// never a marker on a phantom source axis (the rung-29 corruption was exactly that marker).
-///
-/// The destination's block frame is the contraction's own kernel view, derived here through the
-/// SAME classifier the contraction's kernel arg goes through (`for_view_df` over
-/// `['x', in, out]`: `Flat [x, in·out]`, row-major blocks with the stick dim innermost) — one
-/// law with the reader, never a stride stated twice.
+/// A flat-addressed source takes `group` contiguous-run copies (one per group slot); a
+/// stick-blocked source takes a per-stick scatter, every address through the record's own
+/// `dev_off`. In both, the repetition is the output's addressing (run `b` to block `b·group + g`),
+/// never a marker on a phantom source axis (the rung-29 corruption). The destination frame is the
+/// contraction's own kernel view (`for_view_df` over `['x', in, out]`).
 pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     op_name: &str,
     src: &str,
@@ -1246,23 +1222,14 @@ pub fn assemble_expand_blocks<T: crate::collective::Tp>(
             }
         }
         ExpandSrcForm::PerStickColumn { record } => {
-            // ⛔ THE PER-STICK SCATTER LANDS EACH BLOCK IN THE BYTES THE CONTRACTION READS — the
-            // block's own stick-major `[rows, cols]` (`StickLayout::row_blocked(rows, cols)`), the
-            // layout of a KV pool page (`PagedKvPool::addr`: a head's block is sticked on `hd`) and
-            // therefore exactly the bytes the CONTIGUOUS form hands the contraction verbatim. That
-            // form is the one proven on the card (granite, gemma-4's sliding class, every decode),
-            // so the contraction's kernel read is stick-major blocks.
-            //
-            // MEASURED (gemma-4-12b on the card): this scatter used to write a ROW-MAJOR block
-            // (`for_view_df(['x', in, out])`'s flat frame). Only gemma-4's GLOBAL class reaches this
-            // form (ONE kv head, so its page landing is one stick-blocked block), and only in the
-            // continuation-chunk program. Every global layer's Kᵀ and V reached the contraction
-            // transposed: a prompt past one page answered wrong, worse with every chunk.
+            // The per-stick scatter lands each block in its own stick-major `[rows, cols]`
+            // (`StickLayout::row_blocked`), a KV page's layout, which is the bytes the contiguous
+            // form hands the contraction verbatim. (A row-major destination transposed every
+            // one-kv-head block: gemma-4's global class answered wrong past one page.)
             //
             // Block `b`'s stick column `j` is `rows` consecutive source sticks at
-            // `record.dev_off(b·rows + r, j·lanes)`, and destination block `b·group + g` holds the
-            // same column as `rows` consecutive sticks at `dst_block.dev_off(r, j·lanes)` past the
-            // block's base. Both pitches are one stick. One run a stick, at most one run a core.
+            // `record.dev_off(b·rows + r, j·lanes)`, written at `dst_block.dev_off(r, j·lanes)`
+            // past block `b·group + g`'s base; both pitches one stick, at most one run a core.
             let dst_block =
                 crate::sdsc_abstract::StickLayout::row_blocked(rows as usize, cols as usize);
             let block_elems = rows as usize * cols as usize;
@@ -1521,11 +1488,9 @@ pub fn assemble_stick_runs_copy<T: crate::collective::Tp>(
         .map_err(|e| format!("assemble_stick_runs_copy {op_name}: {e}"))
 }
 
-/// ⭐ AT MOST ONE RUN A CORE — the ONE statement of the [`StickRuns`] chunking law: a copy of
-/// more runs than cores hands a core several, which the card steps by the run's device-extent
-/// pitch — a stride no copy has run with. Past the cores, the runs go out a core's worth an op,
-/// each op's runs one a core: `(first, count)` a chunk. Every emitter of multi-run copies
-/// consumes THIS — a second chunking stated at a call site is the law stated twice.
+/// At most one run a core: a copy of more runs than cores would step a core by the run's
+/// device-extent pitch, which no copy has run with, so past the cores the runs go out one core's
+/// worth an op, `(first, count)` a chunk. Every multi-run copy emitter reads this.
 pub fn stick_runs_chunks(total: u32) -> Vec<(u32, u32)> {
     let per_op = crate::device_gen::BUILD_CORES;
     let chunks = total.div_ceil(per_op);
@@ -1534,12 +1499,9 @@ pub fn stick_runs_chunks(total: u32) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// ⭐ PITCHED STICK BANDS THROUGH ONE ELEMENTWISE OP — `bands` bands of `band_sticks` whole sticks of
-/// a stick-major `[rows, bands · pitch_sticks · lanes]` plane. Every operand ([`BandAt`]) reads or
-/// writes its own band `b` at stick `b · pitch_sticks + stick` of its plane, every row, every lane
-/// in place; the op is any elementwise op over them (a copy, a negation, a multiply). RoPE's stick
-/// factor is this op with a head a band ([`crate::sdsc_abstract::StickMove`]); the op knows nothing
-/// of heads.
+/// Pitched stick bands through one elementwise op: `bands` bands of `band_sticks` whole sticks of a
+/// stick-major `[rows, bands · pitch_sticks · lanes]` plane, each operand ([`BandAt`]) reading or
+/// writing band `b` at stick `b · pitch_sticks`. RoPE's stick factor is this op with a head a band.
 #[derive(Clone, Copy, Debug)]
 pub struct StickBands {
     /// The plane's rows — the op sweeps them all.
@@ -1561,24 +1523,14 @@ pub struct BandAt<'a> {
     pub stick: u32,
 }
 
-/// [`StickBands`] as `func` over `[mb = rows, out = band, y = bands]`. Every operand lays the plane
-/// out `["mb", "out", "y"]` — a stick's rows innermost, a stick column `rows` sticks long, the band's
-/// columns, then the bands — and states the band PITCH on `out` ([`TensorArg::with_pitch`]: the
-/// band's next step `pitch_sticks` sticks on, the gap past the band the walk's back gap, which the
-/// view's own type derives). Each starts at its first band's stick column through the plane's own
-/// coordinate law ([`crate::addr::rc_of`]).
+/// [`StickBands`] as `func` over `[mb = rows, out = band, y = bands]`: every operand lays the plane
+/// out `["mb", "out", "y"]` and states the band pitch on `out` ([`TensorArg::with_pitch`]; the gap
+/// past the band is the walk's back gap), starting at its first band through
+/// [`crate::addr::rc_of`].
 ///
-/// ⭐ THE ELEMENTWISE LAW'S DIVISION, `y` INCLUDED: the cores the op's bytes pay for
-/// ([`EwDivision::budget`]), spread rows-first over EVERY axis by the law's own splitter, plus its
-/// time tile. A core may own any `(rows, sticks, bands)` slice, because the per-core start folds
-/// every coordinate of the view — the bands' through the declared pitch
-/// (`StickLayout::off_view`'s feature fold) — so there is no division of this op's own.
-///
-/// ⏳ THE BUDGET IS THE BYTE LAW, the general rule every elementwise op divides by — not a knob
-/// this op adds. Whether a band multiply's few bytes would run faster spread over every core
-/// (gemma-4's hd 512 K plane at one row takes one core under the law; its four sticks could take
-/// four) is PENDING THE CARD TIMING (`examples/rope_fast_cells.rs`); a measured win is a change to
-/// the law for every op that divides by it, never a branch here.
+/// Division: the elementwise byte law's cores ([`EwDivision::budget`]), spread rows-first over
+/// every axis; a core may own any `(rows, sticks, bands)` slice because the per-core start folds
+/// every coordinate, bands through the declared pitch.
 pub fn stick_bands_opspec(
     func: OpFunc,
     inputs: &[BandAt<'_>],
@@ -2003,11 +1955,10 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // `EwOperand::row_window` / `out_row_window`) is a stick-major corner TOO, for the same
     // reason at the parent's own height: the band's `[rows, cols]` planes are whole planes of
     // the PARENT at the parent's plane stride, so the stick-major view from the band's corner
-    // reaches the parent's bytes — with the parent's row count stated as the `mb` PITCH (see
-    // `mk` below; the walk's back gap) so the walk strides those planes at the parent's pitch,
-    // never at the band's own fewer rows'. And a multi-stick band must be rank-2 even at
-    // `rows == 1`: a rank-3 flat walk of a window wider than one stick mis-strides the parent's
-    // column planes, which is why `any_row_window` joins the `rows > 1` clause.
+    // reaches the parent's bytes, with the parent's row count stated as the `mb` pitch (`mk` below)
+    // so the walk strides at the parent's pitch. A multi-stick band must be rank-2 even at `rows ==
+    // 1` (a rank-3 flat walk wider than one stick mis-strides the parent's column planes), hence
+    // `any_row_window`.
     let any_row_window =
         out_row_window.is_some() || inputs.iter().any(|i| i.row_window().is_some());
     let stickmajor = !head_major
@@ -2129,16 +2080,11 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // [`EwOperand::scale_sprayed`]). rank-2 drops the size-1 `y` dim +
     // its scale so `for_view_df` classifies it RowBlocked (stick-major), matching the matmul I/O.
     //
-    // `dev_rows` declares a ROW-WINDOW operand's PARENT row count as the `mb` PITCH
-    // ([`TensorArg::with_pitch`]; every row-window operand passes it, whatever its width — a
-    // one-stick band has no second column plane for the gap to move): the band's bytes are a
-    // stick-major tensor of the parent's, so the walk must stride the parent's column planes at
-    // the parent's `parent_rows·lanes` pitch, never at the band's own fewer rows'. ⛔ A PITCH,
-    // NOT A WINDOW: the pinned walk (`maxDimSizes_`) is a size cap dxp never
-    // reads as a stride — MEASURED on the card (microbenchmark, 2026-11-08), a multi-stick band
-    // placed stick `j` at `j·rows·64` through it, and `backGapCore_[mb] = parent − rows` (what a
-    // pitch emits: the gap past the band's WHOLE swept rows) read and wrote it bit-exact. A band
-    // whose parent IS the op's rows states no pitch at all (`Pitch::past` answers `None`).
+    // `dev_rows` states a row-window operand's parent row count as the `mb` pitch
+    // ([`TensorArg::with_pitch`]), so the walk strides the parent's column planes at
+    // `parent_rows·lanes`. A pitch, not a window: dxp reads `maxDimSizes_` as a size cap, never a
+    // stride, while `backGapCore_[mb] = parent − rows` is card-proven bit-exact. A band whose
+    // parent is the op's rows states no pitch.
     let mk = |is_input: bool,
               name: &str,
               scale: [Scale; 3],
@@ -2683,12 +2629,9 @@ mod stick_bands_tests {
         }
     }
 
-    /// ⭐ THE BANDS SPLIT ACROSS CORES, AND A CORE OWNING ANOTHER BAND STARTS AT IT. At one row
-    /// (decode) the op's bytes pay for 4 cores, and the elementwise law gives them to the band's two
-    /// sticks AND two groups of 8 bands: the second group's cores start 8 bands — 8 · 256 columns of
-    /// the one-row plane — in, through the view's declared pitch, not at band 0 (the start fold that
-    /// read only the `(row, column)` corner put every core at band 0 and refused the split by
-    /// collision).
+    /// The bands split across cores, and a core owning another band starts at it: at one row the op
+    /// pays for 4 cores, given to the band's two sticks and two groups of 8 bands, the second group
+    /// starting 8 · 256 columns in through the declared pitch.
     #[test]
     fn a_core_owning_another_band_starts_at_its_band() {
         let op = half_multiply(1).expect("the band op builds");
@@ -3246,15 +3189,9 @@ mod expand_blocks_tests {
         );
     }
 
-    /// ⭐ THE RUNG-27 GOLDEN GEOMETRY (gemma-4-12b's good rung — the card verified the attention
-    /// clean there pre-fix, plan §S1: reconstruction rel 0.0017, the V read in span): the
-    /// expansion at EXACTLY that geometry — 4 kv heads of `[27, 128]` blocks laid for their 4
-    /// query heads each (16 query heads, W=27, head dim 128) — pins the byte law the correct
-    /// path served at 27: query head `H = b·4 + g` reads kv head `b = H/4`'s block — run `b` of
-    /// group `g` written at query head `b·4 + g`'s block. The cores sweep the four runs' sticks
-    /// over the source's own contiguous frame; every core's start stays inside it, every block
-    /// base is covered on both sides, and each core's output start is its input start's run at
-    /// the expanded pitch — the identical bytes the card walked at the rung where it was right.
+    /// Rung 27's geometry (card-verified clean): 4 kv heads of `[27, 128]` blocks for 4 query heads
+    /// each. Query head `H = b·4 + g` reads kv head `b`'s block; every core's start stays inside
+    /// the source and its output start is its input run at the expanded pitch.
     #[test]
     fn rung_27s_golden_geometry_lays_each_query_heads_block_byte_for_byte() {
         let mut sym = 0i64;
@@ -3338,13 +3275,9 @@ mod expand_blocks_tests {
         }
     }
 
-    /// ⭐ granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks, each laid for its 4
-    /// query heads — one [`StickRuns`] copy a group slot. Group `g`'s copy states the source over
-    /// its TRUE 2-D block frame (no phantom group axis in the walk, no permutation in either
-    /// side's order) and writes run `b` at query head `b·4 + g`'s block: whatever (run, stick) a
-    /// core holds, its output start is its input start's run at the expanded pitch — and every
-    /// input start stays inside the source's own 8-block frame, where the rung-29 mis-statement
-    /// read past it at `W²`.
+    /// granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks for 4 query heads each, one
+    /// [`StickRuns`] copy per group slot over the source's true 2-D frame (no phantom axis), run
+    /// `b` written at query head `b·4 + g`'s block, every input start inside the source.
     #[test]
     fn each_query_head_gets_its_kv_heads_block() {
         let mut sym = 0i64;
@@ -3458,18 +3391,10 @@ mod expand_blocks_tests {
         (starts(0), starts(1))
     }
 
-    /// ⭐ THE STICK-BLOCKED SOURCE — the s146 windowed attention's under the prompt-trip plan
-    /// (the 324 probe refusals the arrangement authority held while the copy served only flat
-    /// sources): the producer declared the source `RowBlocked [512, 128]` — 8 kv heads'
-    /// `[64, 128]` blocks, stick-column-major — and the expansion lays it for 2 query heads a
-    /// group BY THE RECORD'S OWN `dev_off`: block `b`'s stick column `j` is 64 consecutive
-    /// source sticks at `dev_off(b·64 + r, j·64)`, written to destination block `b·2 + g` as 64
-    /// consecutive sticks in the block's own stick-major `[64, 128]` — the bytes the contraction
-    /// reads (a KV page's layout, what the contiguous form copies verbatim).
-    ///
-    /// ⛔ THIS TEST USED TO PIN A ROW-MAJOR DESTINATION, and that was the gemma-4-12b card defect
-    /// (every global layer's Kᵀ/V transposed into the contraction): the expectation is corrected
-    /// to the bytes the card reads, not weakened.
+    /// A stick-blocked source (declared `RowBlocked [512, 128]`: 8 kv heads of `[64, 128]`)
+    /// expanded for 2 query heads each by the record's own `dev_off`: block `b`'s stick column `j`
+    /// lands as 64 consecutive sticks in destination block `b·2 + g`'s own stick-major frame, the
+    /// bytes the contraction reads.
     #[test]
     fn a_stick_blocked_source_copies_by_the_arrangements_own_dev_off() {
         use crate::sdsc_abstract::StickLayout;
@@ -3537,13 +3462,10 @@ mod expand_blocks_tests {
         }
     }
 
-    /// ⭐⭐⭐ GEMMA-4-12B's GLOBAL CLASS — ONE kv head of hd 512, a 16-query group: the page landing
-    /// is one stick-blocked `[128, 512]` block, so the expansion takes the per-stick form, and every
-    /// query head's block must be the KV page's bytes VERBATIM (what the contiguous form hands the
-    /// contraction for every other geometry, the bytes the card's contraction reads). Each copy
-    /// moves a source stick to the SAME offset inside query head `g`'s block. A row-major
-    /// destination (the card defect: prompts past one page answering wrong) breaks it at every
-    /// stick column past the first.
+    /// Gemma-4-12b's global class: one kv head of hd 512, a 16-query group. The page landing is one
+    /// stick-blocked `[128, 512]` block, so the per-stick form applies, and every query head's
+    /// block must be the page's bytes verbatim; a row-major destination breaks every stick column
+    /// past the first.
     #[test]
     fn one_kv_heads_block_is_copied_verbatim_into_every_query_heads_block() {
         use crate::sdsc_abstract::StickLayout;
@@ -3582,11 +3504,9 @@ mod expand_blocks_tests {
         }
     }
 
-    /// ⭐ THE NEAR-MISS THE DISPATCH MUST NOT STEAL: a flat-addressed record at the SAME
-    /// geometry takes the CONTIGUOUS form by the record's own law — a flat-addressed
-    /// arrangement IS the whole-tensor element sequence, whatever frame it states it in (here
-    /// the reshaped `[1, 65536]`) — never a shape test. The group-slot copies, byte-identical
-    /// to the layout-None golden form.
+    /// A flat-addressed record at the same geometry (the reshaped `[1, 65536]`) takes the
+    /// contiguous form by the record's own law, never a shape test: the group-slot copies,
+    /// byte-identical to the layout-None form.
     #[test]
     fn a_flat_record_takes_the_contiguous_form_by_the_records_own_law() {
         use crate::sdsc_abstract::StickLayout;

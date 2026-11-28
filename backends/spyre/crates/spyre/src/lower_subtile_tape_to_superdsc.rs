@@ -755,18 +755,9 @@ pub fn kv_pools<F: RopeForm>(
         .collect())
 }
 
-/// ⭐ THE GRAPH'S KERNEL-TABLE CLASS SETS — the ONE derivation of which rope-P and identity
-/// tables a bundle stages, one class per distinct head dim, widest first.
-/// - `rope`: the ropes that read a P table ([`rope_p_table_class_hds`]).
-/// - `attn`: every attention's class head dim ([`rope_p_class_hds`]).
-///
-/// The placement pass ([`compute_bundle_layout`]) places each class's table from these sets, and
-/// the wiring ([`crate::lower_subtile_tape_to_ktir::graph_wiring`]) bakes the same sets for the
-/// worker's load-time bind. One value, two consumers, so the wiring's class set and the
-/// layout's placements cannot disagree, and no reader re-checks that they do.
-///
-/// [`rope_p_table_class_hds`]: ktir_superdsc::reserved_tids::rope_p_table_class_hds
-/// [`rope_p_class_hds`]: ktir_superdsc::reserved_tids::rope_p_class_hds
+/// The rope-P and identity table classes a bundle stages, one per distinct head dim, widest first:
+/// `rope` (the ropes that read a P table) and `attn` (every attention's head dim). The layout
+/// places them and the wiring bakes them from this one value.
 pub(crate) struct KernelTableClasses {
     pub(crate) rope: Vec<u32>,
     pub(crate) attn: Vec<u32>,
@@ -1197,32 +1188,14 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         seg_bytes[w] = window.end();
     }
-    // ── ROPE permutation matrix P [hd,hd] (task: in-bundle RoPE) ── A rope whose rotate has a
-    // LANE factor — the one-stick head, 64 at fp16 — emits `rot = x·P` as one matmul of the
-    // stream's stick-column rows against P's one-stick block (`rope_at`). P is a FIXED
-    // permutation-sign matrix the worker synthesizes + binds (it is NOT a model/safetensors
-    // weight, so it gets the reserved id ROPE_P_TID). Place it in seg0 (ACTIVATION, re-bound per
-    // step like RMS_SEED/ATTN_SCALE) — NOT seg1 (WEIGHT): a seg1 weight is only H2D'd at
-    // PrepareModel, where the worker binds ONLY the manifest's model weights, so a synthetic seg1
-    // P stays ZERO ⇒ rot=matmul(x,0)=0 ⇒ RoPE collapses to `x·cos` (rotate-half/sin term DROPPED)
-    // ⇒ wrong positional encoding ⇒ wrong content. Same P for every head/position/layer of one
-    // CLASS.
+    // The rope permutation matrix P: a one-stick head's rotate is one matmul against it. It is a
+    // synthetic table the worker binds, so it lives in seg0 (re-bound per step); in seg1 it would
+    // never be staged and RoPE would lose its sin term.
     //
-    // ⭐⭐ ONE P PER CLASS, AND THE CLASS SET IS AT MOST THE ONE-STICK HEAD. A head whose half is
-    // whole sticks (128, 256, 512) rotates by stick moves and reads no table, so it takes no class:
-    // the set is empty or `[64]`, its one class is class 0, and class 0 is `ROPE_P_TID`, the
-    // family's sentinel. The per-class machinery is general (each class its OWN table, placement
-    // and tid, `rope_p_class_tid`), because a composite single P is IMPOSSIBLE: a wide class's
-    // `[hd,hd]` contraction sweeps every input lane and would read a narrow class's nonzero block
-    // as spurious ±1 terms.
-    //
-    // ⛔ THE CLASS SET IS THE SHARED REGISTRY, NOT A LOCAL DERIVATION. The rope's lowering resolves
-    // its table off `BundleLayout::rope_class_hds` (`BundleLayout::rope_p_tid`) and the worker's
-    // load-time bind builds each class's table from the same list the macro bakes into the wiring —
-    // so THIS loop's set (via the shared `rope_p_table_class_hds` helper) is the one source of truth
-    // for all three. ⭐ ONLY THE ROPES THAT READ A TABLE TAKE A CLASS: a one-stick head's rotate is
-    // its lane factor, one matmul against P; a head whose half is whole sticks rotates by stick
-    // moves and names no table, so it is placed none and bound none.
+    // One P per class, and only the one-stick head has one: a head whose half is whole sticks
+    // rotates by stick moves and reads no table. A shared P across classes is impossible: a wide
+    // class's contraction would read a narrow class's block. The class set is
+    // `rope_p_table_class_hds`, the same list the wiring bakes and the worker binds from.
     let KernelTableClasses {
         rope: rope_class_hds,
         attn: attn_class_hds,
@@ -1644,14 +1617,10 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         seg_bytes[a] = align128(off + 2);
     }
 
-    // ── THE PAGED STEPS' SOURCES ── spyre-inference's operands the host stages each step
-    //    (`crate::paged_step`), ONE STEP PER ATTENTION CLASS: the page index table, the mask
-    //    stack, the KV write index and the query row index, at their reserved tids in the
-    //    ACTIVATION segment like every per-step binding (the reserved-tid law above), and the
-    //    decode kernel's `kv_row_pool` and int32 zero in the intermediate segment, which neither
-    //    a layer's launch nor a walk's relaunch shifts (the KV segment moves with every layer).
-    //    `PagedStep::card_placements` is the one statement of what they are and how big — the
-    //    card stagers stage within it, each class its own step.
+    // The paged steps' host-staged tables, one step per attention class: page table, mask stack, KV
+    // write index and query rows in the activation segment; `kv_row_pool` and the int32 zero in the
+    // intermediate segment, which no launch shifts. `PagedStep::card_placements` states their
+    // sizes.
     for step in crate::lower_subtile_tape_to_ktir::paged_step_of_ir(
         ir,
         ActiveCap::FULL,
@@ -2700,12 +2669,9 @@ pub fn rope_table_periods<F: RopeForm>(ir: &SubtileIR<F>) -> std::collections::H
         .collect()
 }
 
-/// ⭐ THE DEVICE FORM OF EACH ROPE SIN SOURCE — keyed by the sin source's tid (the rope node's
-/// third input): the table its rope's rotate reads, which carries its own head width
-/// ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`], the one law the worker stages by).
-/// The gate's DEVICE leg stages a sin source in this form — the signed table for a rotate of stick
-/// moves, as the worker does — while the golden reads the logical table the IR states; the
-/// transform between the two is `SinTable::sign_heads` and nothing else.
+/// Each rope sin source's device form, keyed by its tid: the table its rotate reads
+/// (`RotateHalf::sin_table`). The device leg stages this form; the golden reads the logical table;
+/// `SinTable::sign_heads` is the only transform between them.
 pub fn rope_sin_tables<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<std::collections::HashMap<u32, RopeSinTable>, String> {
@@ -2756,12 +2722,8 @@ pub fn staged_rope_rows<F: RopeForm>(
     ir: &SubtileIR<F>,
     rotary_cos: &[(u32, crate::wiring::RotaryKind)],
     rotary_sin: &[(u32, crate::wiring::RotaryKind)],
-    // The chunk's POSITION ORIGIN — row `r` of the table rotates at sequence
-    // position `start + r` ([`crate::paged_step::StepRows::pos`]'s law, the one
-    // statement): `0` for a first chunk, a resident prefix's length for a
-    // continuation chunk. The pad clamp downstream indexes rows CHUNK-RELATIVELY
-    // (`StepRows::live`), so the clamp needs no start of its own — the two laws
-    // compose by construction.
+    // Row `r` rotates at position `start + r` (`StepRows::pos`); the pad clamp is chunk-relative
+    // (`StepRows::live`).
     start: u32,
 ) -> Result<std::collections::HashMap<u32, Vec<f32>>, String> {
     let rope_table_half = rope_table_periods(ir);
@@ -3166,11 +3128,8 @@ fn stage_synth_weights<F: RopeForm>(
 struct EmuReadback<'a> {
     own: &'a std::collections::HashMap<u64, Vec<f32>>,
     peer: Option<GatePeer<'a>>,
-    /// ⭐ THE REAL-ROW COUNT THIS RUN WAS STAGED AT — `None` for the rung's full rows. The
-    /// walk's local verdicts compare only the rows the runtime reads of a padded run (the
-    /// first `real` rows of a per-token region, the fold's answer row at `real − 1`): the
-    /// pad rows past `real` are the golden's unclamped view of states the runtime never
-    /// reads, and grading them would refuse a correct run.
+    /// The real rows this run was staged at (`None`: all). A padded run is graded only on the rows
+    /// the runtime reads.
     real: Option<u32>,
     /// ⭐ THE PACKED WINDOW FRAME THIS RUN WAS STAGED AT — `(per-request width, requests)`,
     /// `None` for a rung with no frame (a decode bundle, rows-are-requests). The walk's
@@ -3235,20 +3194,10 @@ impl GatePeer<'_> {
 /// One rank of a sharded forward evaluates its collectives against its `peer`
 /// ([`GatePeer`]): the reference walks the rank's own graph, and only a collective
 /// reads across ranks.
-/// ⭐ THE PACKED WINDOW VIEW — request `r` owns graph rows `r·w .. r·w+w` (the splice's own
-/// law, [`crate::paged_step::QueryRowIndex::of_request`]; the card stager's windows; the
-/// packed write index's rows). The golden states it as a PER-REQUEST VIEW of the attention
-/// node: the query and the NEW K/V segments re-sliced to the request's rows — an op-output
-/// segment spans the graph's rows; a SOURCE segment is a pool prefix and stays whole (every
-/// request of the probe reads the same staged prefix values) — and the per-request products
-/// CONCATENATED in request order, which IS the graph's rows, so the caller's own scatter
-/// lands each request's rows at its window. `eval_node`'s law then reads one request exactly
-/// as it reads a solo sequence: `own_pos = seq_len − mq + qi` over the request's pool prefix
-/// and its own new rows — the continuation positions and the ISOLATION the card's per-request
-/// masks stage. The card never lets a request attend another's keys; a golden that evaluated
-/// the packed graph as ONE sequence leaked requests into each other and would have convicted a
-/// correct staging. At one request the view is the identity — `packed` is `None` for a graph
-/// that is not a packed prefill's, and every such golden keeps the bytes it has always had.
+/// The packed window view: request `r` owns graph rows `r·w .. r·w+w`. The golden evaluates each
+/// request on its own rows (query and new K/V re-sliced; the pool prefix stays whole) and
+/// concatenates the results, so requests never attend each other's keys, as on the card. `None` for
+/// a graph that is not a packed prefill.
 fn eval_attn_packed<F: RopeForm>(
     node: &scratchy_subtile::subtile_ir::SubtileNode<F>,
     ir: &SubtileIR<F>,
@@ -3465,13 +3414,9 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
         .into_iter()
         .map(|t| t.index())
         .collect();
-    // ⭐⭐ THE FLOAT8 POOLS' ROWS — the same exemption the fp8 payloads take, at the OTHER grid:
-    // a float8 KV pool's stick is e4m3 (`Df::Fp8`, the splice's `kv_pool_formats` law), and the
-    // value its readers see is the stimulus through the SATURATING round trip — the staged
-    // bytes' own encode (`stage_gate_probe`'s typed channel), never an f16 hop first: pre-rounding
-    // here would round-trip the wrong value. The law is the splice's, consumed (a pool's format
-    // is its writer's codec); the graph is validated and the lowering already read it, so its
-    // refusal here is a bug, stated loudly.
+    // A float8 KV pool's rows are e4m3: the value its readers see is the stimulus through the
+    // saturating round trip, never an f16 hop first. The format is the writer's codec
+    // (`kv_pool_formats`).
     let fp8_pools: std::collections::HashSet<u32> = scratchy_triton_splice::kv_pool_formats(ir)
         .unwrap_or_else(|e| panic!("the golden's pool format law: {e} — the graph is validated"))
         .into_iter()
@@ -4053,43 +3998,17 @@ fn teacher_forced_walk<F: RopeForm>(
                     && tf_out.len() % rcols == 0
                     && e_region.len() >= rcols
                 {
-                    // ⭐ THE FOLD'S PRODUCT IS S ROWS, ONE ANSWER ROW PER REQUEST of the
-                    // packed frame (`S = 1` at one request — row 0 alone, the law as it has
-                    // always read): request `r`'s answer row is ITS window's last real row —
-                    // the ONE `folded_answer_rows` law — stated per request, with each row
-                    // clamped to its own product's last row (a walk product shorter than
-                    // the graph's rows still grades the rows it holds; at a full
-                    // one-request probe the clamp is the last row, the law unchanged). The
-                    // compare grades the
-                    // emulator's S rows against the walk's per-request answer rows, and the
-                    // pin scatters the emulator's answer rows at rows `0..S` — the rows the
-                    // fold's consumers read (the Sample's `SampleRows::Folded` region is
-                    // rows `0..S`) — so the emulator's rows are pinned there and the rows
-                    // past them stay as the walk computed them (the program never wrote
-                    // them). Without this pin the walk's Sample re-drew from the WALK's
-                    // row 0 — the FIRST prompt position's logits, not the fold's product —
-                    // and the draw's local read golden-draw-vs-emu-draw (measured: granite
-                    // 1771-vs-12660 = 6.1485, llama 113360-vs-67129 = 0.4078, both exactly
-                    // |g−e|/g).
-                    //
-                    // A folded tail rides a prefill rung, which always states the packed
-                    // frame (a decode bundle never folds — the judge's own `folded` set is
-                    // empty there).
+                    // The fold produces one answer row per request (S = 1 for one request): request
+                    // `r`'s is its window's last real row (`folded_answer_rows`), clamped to the
+                    // product's rows. The emulator's answer rows are pinned at rows `0..S`, the
+                    // rows the fold's consumers read; without the pin the walk's Sample would
+                    // re-draw from row 0. A decode bundle never folds.
                     let (w, requests) =
                         packed.expect("a folded tail tid outside a prefill rung's packed frame");
                     let answers = folded_answer_rows(w, requests, real);
-                    // ⭐ THE PRODUCT'S OWN FRAME — a folded tid's product is
-                    // framed by the rows its OWN tensor declares: a
-                    // GRAPH-ROW-FRAMED one (the logits sticks the fold
-                    // re-lowers — rows = the graph's `w·R`) has request `r`'s
-                    // answer row at `answers[r]`; an S-FRAMED one (the mint's
-                    // idx stick, rows = the requests — the fold's OWN
-                    // product, `SampleRows::Folded`'s declared rows) holds
-                    // one row per request at row `r` itself. A folded tid
-                    // framed as neither is a defect this states, not papers
-                    // over (measured, gate15 t570: the idx stick's answer
-                    // rows clamped onto the walk's last row for every
-                    // request — local 0.2774 = 15872/57216, exactly).
+                    // A folded tid's product is framed by its own tensor's rows: graph-row framed
+                    // (the logits) holds request `r`'s answer at `answers[r]`; S-framed (the idx
+                    // stick) at row `r`. Anything else is refused.
                     let out_rows_declared = ir.tensors[node.output.tensor.index()].rows as usize;
                     let s_framed = out_rows_declared == requests as usize;
                     assert!(
@@ -4137,15 +4056,9 @@ fn teacher_forced_walk<F: RopeForm>(
                         shape,
                     );
                 } else {
-                    // ⭐ THE PAD LAW'S LOCAL ROWS — a padded run grades only the rows the
-                    // runtime reads: a GRAPH-ROW-FRAMED region's live rows are each
-                    // request's first `real` (its window's rows `r·w .. r·w+real` — the
-                    // per-request pad law, the golden's own), any other region's the first
-                    // `real` of it (the prefix law as it has always read; at one request
-                    // the framed law is that same prefix). The pad rows past them are the
-                    // golden's unclamped view of states the runtime never reads. The
-                    // teacher's pin below still scatters the WHOLE region — the walk's
-                    // downstream rows keep the emulator's own values, pads included.
+                    // A padded run grades only live rows: each request's first `real` rows of a
+                    // graph-row-framed region, the first `real` of any other. The teacher pin still
+                    // scatters the whole region.
                     let region = node.output.region;
                     let (local, inherited) = match real {
                         // A full-rows probe grades the WHOLE region (the law as
@@ -4368,12 +4281,9 @@ struct GateProbe {
     load_consts: Vec<BuiltConst>,
     staged_rope: std::collections::HashMap<u32, Vec<f32>>,
     sources: Vec<(u64, Vec<f32>, Vec<usize>)>,
-    /// ⭐ THE FLOAT8 POOLS' STIMULUS — page-laid e4m3 bytes, staged through the TYPED channel
-    /// (`set_typed_sources`), never `run_step`'s f16 one: a float8 pool's view is `Df::Fp8`
-    /// (the splice's `kv_pool_formats` law) and the f16 channel would write f16-encoded bytes
-    /// into it. The golden's pool rows are the SAME stimulus through the e4m3 grid's saturating
-    /// round trip (`eval_golden_buffers`) — the two legs meet at the grid like the fp8 weight
-    /// payloads, never at a guessed f16 floor.
+    /// Float8 pool stimulus: page-laid e4m3 bytes, staged through the typed channel
+    /// (`set_typed_sources`), since the f16 channel would write f16 bytes into an fp8 view. The
+    /// golden reads the same stimulus through the saturating round trip.
     fp8_pool_bytes: Vec<(usize, Vec<u8>, Vec<usize>)>,
     /// The pool's token slots per page — the step's own `PagedStep::page_slots`, `None` when
     /// the bundle stages no paged step. The continuation probe's position origin: the card's
@@ -4382,11 +4292,8 @@ struct GateProbe {
     page_slots: Option<u32>,
 }
 
-/// Stage a probe's float8 pool stimulus into a fresh session — the TYPED channel
-/// (`set_typed_sources`), the same one the paged step's int32 tables ride: a float8 pool's
-/// view is `Df::Fp8` and widens each byte on read (`weight_arg`'s fp8 law), so the e4m3 bytes
-/// must land verbatim, never through `run_step`'s f16 source channel. No-op for a probe that
-/// staged no float8 pool (every dense-KV bundle).
+/// Stage a probe's float8 pool stimulus verbatim through the typed channel (a float8 pool's view
+/// widens each byte on read). No-op when the probe staged no float8 pool.
 #[cfg(feature = "spyre-emu")]
 fn stage_fp8_pools(
     session: &mut crate::runner::SpyreSession,
@@ -4542,11 +4449,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         rung.query_rows,
     )
     .map_err(|e| e.0)?;
-    // ⭐ EACH POOL'S OWN CLASS — a hybrid model's classes carry different head dims (gemma-4: 256
-    // at the sliding layers, 512 at the global ones), so a pool's stimulus lays into its pages by
-    // ITS class's step and head dim, matched by the pool tid to the AttnDecode that reads it —
-    // never one class's facts for every pool. The classes share one pool extent (refused at the
-    // mint), so `blocks` and `step_rows` below are any step's.
+    // Each pool lays its stimulus by its own class's step and head dim (gemma-4: 256 sliding, 512
+    // global), matched by pool tid to the attention that reads it. The classes share one pool
+    // extent, so `blocks` and `step_rows` are any step's.
     let pool_class: std::collections::HashMap<u32, (crate::wiring::PagedStep, usize)> = ir
         .nodes
         .iter()
@@ -4613,13 +4518,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 })
                 .max()
                 .unwrap_or(0);
-            // ⭐ THE RUNG'S OWN ROWS, NOT ONE — a decode rung's step carries every row the rung
-            // bakes ([`GateRung::query_rows`], the pair `paged_step_of_ir` already checked
-            // against this graph): the solo rung's one row — the old `one_at`, byte-identical
-            // at `graph_rows == 1` — and a batch rung's one token of EACH of its requests. The
-            // positions the type states, row `r` at `start + r`, are the golden's own
-            // `own_pos = seq_len − mq + qi` over the same region, so the batched kernel's
-            // per-request windows and the reference's chunk windows read one set of keys.
+            // The rung's own rows: one for a solo rung, one token of each request for a batch rung.
+            // Row `r` sits at `start + r`, the golden's `own_pos = seq_len − mq + qi`, so each
+            // request's window reads the reference's keys.
             let rows = rung.query_rows.graph_rows().get() as usize;
             crate::paged_step::StepRows::new(rows, cached.min(p.capacity().saturating_sub(1)), rows)
                 .expect("the rung's query rows are its step's — a zero-row rung cannot bake")
@@ -4648,18 +4549,10 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
         })
         .unwrap_or_default();
-    // ⭐ THE LAUNCH'S REQUESTS — the rung's extent states how many requests the graph's rows pack
-    // ([`QueryExtent::requests`]: one for every solo rung, the packed count for a packed one),
-    // and the probe stages EACH REQUEST ITS OWN BLOCKS — request `r`'s block `i` is page
-    // `r·need + i + 1`, the pages DISJOINT across requests so every request's cache rows are its
-    // own ([`PagedStep::cache_row`] is page-keyed: distinct page ids name distinct folded-cache
-    // rows). At one request the law is the solo `blocks` above, byte for byte (its flagged
-    // null-page fallback included). A pool that cannot seat the rung's requests on distinct
-    // pages REFUSES — two requests on one page would stage a cross-request leak, which the gate
-    // refuses, never stages.
-    // The packed count is a SEQUENCE rung's law alone — a decode batch's extent counts its
-    // ROWS as requests (`(1 row, decode_rows)`), a different fact entirely; a batch rung's
-    // staging is the Batch arm's own below and stages no windows.
+    // Each request of a packed sequence rung gets its own pages (request `r`'s block `i` is page
+    // `r·need + i + 1`), disjoint so no request reads another's cache. A pool too small for that
+    // refuses. One request is the solo `blocks` above; a decode batch stages no windows (its arm
+    // below).
     let requests: u32 = paged
         .first()
         .and_then(|p| match p.kind() {
@@ -4693,18 +4586,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     } else {
         vec![blocks.clone()]
     };
-    // ⭐ THE PAD LAW'S ROPE ROWS — a row past the real ones rotates at the LAST REAL ROW's
-    // position ([`crate::paged_step::StepRows::live`], the one law every front reads — the
-    // worker's `positions` staging and the emu's alike — never re-derived here), never at the
-    // phantom position its graph row names. The full-rows table already holds position
-    // `real − 1`'s row at row `real − 1`, so the clamp is a rewrite of rows `real..` from the
-    // row the law names. A PACKED rung's pad rows are the last row of EACH request's window
-    // (the worker stages every request its own `StepRows`; the probe's one `step_rows` serves
-    // them all), so global row `q` reads the live row of ITS request —
-    // `(q / w)·w + live(q % w)`, `w` the chunk's own width ([`StepRows::width`], the graph's
-    // whole rows at one request, where the law is the one the gate has always staged). The
-    // source row is always a real row (its `j` sits under `real`), so no clamp reads a row an
-    // earlier clamp rewrote.
+    // A pad row rotates at its request's last real position (`StepRows::live`): row `q` of a packed
+    // rung reads `(q / w)·w + live(q % w)`. The source row is always real, so no clamp reads an
+    // already-clamped row.
     if pad.is_some() {
         let w = step_rows.width();
         for (tid, buf) in staged_rope.iter_mut() {
@@ -4770,14 +4654,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         match pool_class.get(&tid) {
             Some((p, hd)) => {
-                // ⭐ EACH REQUEST'S OWN PAGES — the pool stimulus lays the SAME cached rows into
-                // every request's pages (the probe's own choice of stimulus: the golden's pool
-                // buffer is one token-major prefix every request reads, so both legs read one
-                // set of values per request). The requests' pages are DISJOINT (distinct page
-                // ids ⇒ distinct folded-cache rows, [`PagedStep::cache_row`]'s page keying), so
-                // each request's laid prefix lands where no other request's does — the additive
-                // merge is an overlay of disjoint writes, exact in f32 (0 + v = v). At one
-                // request the merge is the one law's own bytes.
+                // Every request's pages hold the same cached rows (the golden's pool is one prefix
+                // all requests read). The pages are disjoint, so merging the per-request layouts is
+                // an exact overlay.
                 let mut pool: Vec<f32> = Vec::new();
                 for b in &req_blocks {
                     let laid = crate::paged_step::pool_of_rows(p, *hd, b, &vals, step_rows.start())
@@ -4809,12 +4688,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 }
             }
             None => {
-                // ⭐ THE PAD LAW'S INPUT ROWS — a row past the real ones carries the LAST REAL
-                // ROW's values (the worker's own pad law, [`crate::paged_step::StepRows::live`]
-                // — the ONE statement, never re-derived: a pad row repeats the live token, so
-                // its projections, rotation and KV write are the last real row's). The rope
-                // tables are clamped above at their own statement; every other source repeats
-                // here, so a pad row's product is the last real row's on BOTH legs.
+                // A pad row carries the last real row's values (`StepRows::live`) on both legs; the
+                // rope tables are clamped above.
                 let mut vals = vals;
                 // The pad law's rows are the REQUEST's own (see the rope clamp above): global
                 // row `q` repeats ITS request's live row.
@@ -4855,20 +4730,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // source channel would encode them into half the bytes their views span). The classes
     // share one pool — the launch's request blocks below serve every class.
     for p in &paged {
-        // ⭐ THE RUNG'S WHOLE STEP, EVERY REQUEST — a sequence rung's rows are its requests'
-        // windows (one request's for a solo rung, the rung's whole count for a packed one),
-        // staged by the ONE logical law ([`step_sources`], the same core the card stager
-        // transforms): request `r`'s window tables at their own tids, its blocks its own, its
-        // rows the probe's own `step_rows` — every request of a packed rung rides the SAME
-        // chunk geometry, the state the card's packed launch stages. A packed rung staged by
-        // the ONE-REQUEST law left every window past the first reading zero-seeded tables —
-        // their programs scattered their answers onto row 0 and read a page map no request
-        // named: the gemma-4 concurrent leg's gate refusal. A decode BATCH rung's rows are one
-        // token of each of the rung's requests, staged by the batch law
-        // ([`batch_sources`], the same core the card stager calls) over the probe's shared
-        // blocks at the positions the step's own type states ([`StepRows::pos`]): request `r`
-        // at `start + r`, the golden's `own_pos` law, so every request's window reads the very
-        // rows the reference's chunk window does.
+        // Stage the rung's whole step, every request: a sequence rung by `step_sources` (each
+        // request's window tables at its own tids), a decode batch by `batch_sources` (request `r`
+        // at `start + r`), the same cores the card stagers call.
         let staged = match p.kind() {
             crate::wiring::StepKind::Sequence(sequence) => {
                 let reqs: Vec<crate::paged_step::RequestStep<'_>> = req_blocks
@@ -4977,24 +4841,13 @@ pub const GATE_DECODE_CONTEXT: u32 = 10
 pub struct PrefillGate {
     /// The bundle's query-row count — the rung it was baked at.
     pub mq: u32,
-    /// ⭐ THE RESIDENT PREFIX THIS PROBE STAGES — the chunk runs at sequence positions
-    /// `start..start+real`, its rope rows rotate at those positions, its write rows land
-    /// there, and the pool holds `start` stimulus rows the walk reads back. `0` is a
-    /// FIRST chunk (the dead-prefix law: nothing resident, the plain `[mq, mq]`
-    /// triangle); a positive `start` is a CONTINUATION chunk, the state a prefix-capable
-    /// rung (ActiveCap::FULL) exists to serve. The bake's own fixtures state `0`; the
-    /// gate's continuation probe ([`numeric_gate`]) mints the page boundary — the
-    /// earliest position a second chunk runs at on the card — restating this same gate
-    /// at it, exactly as the pad probe restates the rung at `mq − 1`.
+    /// The resident prefix this probe stages: the chunk runs at positions `start..start+real` and
+    /// the pool holds `start` stimulus rows. `0` is a first chunk; a positive `start` is a
+    /// continuation chunk (the continuation probe uses one page boundary).
     pub start: u32,
-    /// ⭐ THE REAL-ROW COUNT THIS PROBE STAGES — `None` for the rung's full rows. The runtime
-    /// stages a prompt chunk at `real ≤ mq` rows and every table the step reads follows the pad
-    /// law ([`crate::paged_step::StepRows::live`]: a row past the real ones repeats the last real
-    /// token's position, mask and KV write); a probe at `None` alone gates only the `real == mq`
-    /// corner that law degenerates at. The bake's own probe states `None`; the gate's pad probe
-    /// ([`numeric_gate`]) restates the same rung at `Some(mq − 1)` — the widest pad the rung
-    /// admits — so the duplicate-index KV write and the clamped mask the card actually runs are
-    /// states under test.
+    /// The real rows this probe stages (`None`: the rung's full rows). The pad probe states
+    /// `Some(mq − 1)`, the widest pad, so the pad law's duplicate KV write and clamped mask are
+    /// under test.
     pub pad: Option<u32>,
     /// `(tid, kind)` for every cos source the tape declares, then every sin
     /// source — the wiring's own rotary-class law (a hybrid arch's sliding and
@@ -5032,11 +4885,8 @@ pub struct GateRung<'a> {
 
 #[cfg(feature = "spyre-emu")]
 impl GateRung<'_> {
-    /// ⭐ THE CONTEXT THE GATE'S DECODE STEP ATTENDS ON THIS RUNG — [`GATE_DECODE_CONTEXT`],
-    /// bounded by the rung's own walk. A sweep rung whose walk ends short of it attends its walk's
-    /// last page, mid-page, instead, so the step reads only keys the rung's program walks and still
-    /// exercises a partly valid page. The ceiling (`ActiveCap::FULL`, the whole pool) resolves to
-    /// its pool, so its context is `GATE_DECODE_CONTEXT` itself.
+    /// The context the gate's decode step attends on this rung: `GATE_DECODE_CONTEXT`, or the rung
+    /// walk's last page mid-page when the walk ends short of it.
     pub fn decode_context(&self) -> u32 {
         let page = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
         let walk = self
@@ -5046,15 +4896,9 @@ impl GateRung<'_> {
     }
 }
 
-/// ⭐ THE GATE'S PREFIX VIEW — ONE statement of the AttnDecode rope-append prefix's region law:
-/// the resident prefix segment (`AttnLayout`'s first) re-sliced to `min(len, bound)` rows, `bound`
-/// naming the view the probe stages.
-/// `0` is the DEAD prefix a prefix-free rung (ActiveCap::NONE) lowers — the splice's own law
-/// (`lower_attn` keeps the prefix's VIEW and drops its compute), restated for eval; a positive
-/// bound is a LIVE resident prefix — the state a continuation chunk reads, `own_pos = seq_len −
-/// mq + qi` deriving its positions from the concatenated rows; `GATE_DECODE_CONTEXT` is the
-/// decode gate's bounded cache view. A gate-local VIEW over a clone, never a law change: every
-/// other consumer keeps the original IR.
+/// The gate's prefix view: the attention's resident prefix segment re-sliced to `min(len, bound)`
+/// rows. `0` is the dead prefix of a prefix-free rung; a positive bound is a live prefix (a
+/// continuation chunk). A view over a clone: other consumers keep the original IR.
 #[cfg(feature = "spyre-emu")]
 fn reslice_attn_prefix<F: RopeForm>(ir: &mut SubtileIR<F>, bound: u32) {
     for n in &mut ir.nodes {
@@ -5122,11 +4966,8 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // The rung's identity, named for the body: the messages say `{fp}`, the
     // decode mask stages `cap` — both off the ONE param that carried them in.
     let (fp, cap) = (rung.fp, rung.cap);
-    // ⭐ THE PACKED WINDOW FRAME — the rung's own `QueryExtent` pair
-    // (`prefill_mq`'s law: the width is ONE request's query rows, never the
-    // graph's), stated for every prefill rung — `R = 1` at a solo chunk, where
-    // the frame is the identity — and `None` for decode, whose rows-are-
-    // requests law stands as it has always read.
+    // The packed window frame, the rung's `QueryExtent` pair, for every prefill rung (`R = 1`
+    // solo); `None` for decode.
     let packed: Option<(u32, u32)> = prefill.map(|_| {
         (
             rung.query_rows.per_request().get(),
@@ -5192,12 +5033,8 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // `valid_len - 1` rows (>= 1) — the DECODE contract, where the runtime length
     // mask bounds the sweep to that same extent. The rung consumes no length mask
     // for the prefix (the one-pass arm reads only the `[mq, mq]` triangle), so the
-    // golden must see the prefix as the splice does: DEAD. The view re-slices those
-    // input regions to `min(len, bound)` rows — [`reslice_attn_prefix`]'s ONE law, a
-    // gate-local VIEW of the same IR, never a law change: every other consumer keeps
-    // the original, and the bake's own prefill fixtures state `bound = 0` (the
-    // prefix-capable rung's continuation law is minted by the continuation probe
-    // below, at a LIVE bound).
+    // The golden sees the prefix as the splice does: dead. `reslice_attn_prefix` re-slices those
+    // inputs to `min(len, bound)` rows; the continuation probe below states a live bound.
     // ── The decode golden: a step at a REAL position, not the cache's last ──
     // `lower_region` pins a SameForwardRopeAppend prefix at `valid_len - 1` rows, and a paged
     // bundle's `valid_len` is its pool: the model's whole context. A step there attends every
@@ -5511,19 +5348,10 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             f64::NAN
         }
     );
-    // ⭐⭐ THE PAD PROBE — the rung's OTHER runtime corner. The full-rows probe above stages
-    // `real == mq`, the one geometry the pad law degenerates at; the runtime stages a first
-    // prompt chunk at `real < mq` whenever the prompt is shorter than its rung, and there the
-    // duplicate-index KV write (a pad row's cache row IS the last real row's), the clamped
-    // mask stack and the clamped rope rows are the states the card runs. This probe stages
-    // the rung at `real = mq − 1` — the WIDEST pad the rung admits, the geometry that
-    // exercises every pad law at once — in a FRESH session (the pools must start empty, as
-    // the runtime's do), judged on the first `real` rows and the fold's answer row at
-    // `real − 1` ([`GateRun::real`]). One golden serves both probes: the golden's rows
-    // below `real` are clamp-invariant, and the pad rows past it are exactly the rows this
-    // compare refuses to read. Measured need: the card's first gemma-4 decode ran every
-    // full-rows probe green while a padded chunk's first token came back garbage — the pad
-    // law was the one runtime state no rung of the gate had ever staged.
+    // The pad probe: a prompt chunk shorter than its rung runs at `real < mq`, where the pad law's
+    // duplicate KV write, clamped mask and clamped rope rows are live. Stage the rung at `real = mq
+    // − 1` in a fresh session and judge the first `real` rows and the fold's answer row at `real −
+    // 1`. The full-rows golden serves both: rows below `real` are clamp-invariant.
     if let Some(pg) = prefill
         && pg.mq > 1
     {
@@ -5602,19 +5430,10 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
         );
     }
-    // ⭐⭐⭐ THE CONTINUATION PROBE — the resident-prefix law, the family this gate SKIPPED
-    // from its first day (measured: the bake printed "NUMERIC GATE SKIP prefill bundle …
-    // prefix-capable … UNCHECKED" for every ActiveCap::FULL bundle while the card's SECOND
-    // chunk souped — the day-1 defect). A prefix-capable rung exists to serve a chunk that
-    // runs at positions past a resident prefix; this probe mints the earliest continuation
-    // the card runs — ONE PAGE BOUNDARY (`start = page_slots`, the pool's own slots per
-    // page: a first chunk fills exactly one page before a second begins) — and restates the
-    // SAME gate there: the prefix regions LIVE at `min(len, start)` rows (the golden's
-    // `own_pos = seq_len − mq + qi` deriving the continuation positions from the
-    // concatenated rows), the rope rows rotating at positions `start..start+real`, the pool
-    // holding `start` stimulus rows the TWO-PAGE walk reads back, the KV writes landing at
-    // positions `start..start+real`. The pad probe's own bisection, restated at the
-    // boundary: the full-rows chunk (`real = mq`), then the widest pad (`real = mq − 1`).
+    // The continuation probe: a prefix-capable rung serves chunks past a resident prefix. Restate
+    // the gate at one page boundary (`start = page_slots`): prefix regions live at `min(len,
+    // start)` rows, rope rows and KV writes at `start..start+real`, the walk reading two pages.
+    // Full rows first, then the widest pad.
     if let Some(pg) = prefill
         && rung.active_cap == ActiveCap::FULL
     {
@@ -5748,18 +5567,11 @@ struct GateRun<'a, F: RopeForm> {
     fp: &'a str,
     cap: u32,
     peer: Option<GatePeer<'a>>,
-    /// ⭐ THE REAL-ROW COUNT THIS RUN WAS STAGED AT — `None` for the rung's full rows. A run
-    /// staged at `Some(real)` (the pad law, [`stage_gate_probe`]'s `pad`) compares only what the
-    /// runtime reads at that staging: the first `real` rows of every per-token tensor, and the
-    /// lm-head tail fold's answer row at `real − 1` (the last REAL row — the row the worker
-    /// reads the answer from), never the pad rows past it, whose golden has no clamp and whose
-    /// values the runtime never reads.
+    /// The real rows this run was staged at (`None`: all). A padded run is judged on the first
+    /// `real` rows of every per-token tensor and the fold's answer row at `real − 1`.
     real: Option<u32>,
-    /// ⭐ THE PACKED WINDOW FRAME — `(per-request width, requests)` for a packed prefill's
-    /// graph (each attention viewed per request, [`eval_attn_packed`]; the rung's own
-    /// `QueryExtent` pair, `prefill_mq`'s law); `None` for every graph whose rows are one
-    /// sequence's (decode) — and EVERY prefill rung states one (`R = 1` at a solo chunk,
-    /// where the frame is the identity).
+    /// The packed window frame `(per-request width, requests)` for a prefill graph (`R = 1` solo);
+    /// `None` for decode.
     packed: Option<(u32, u32)>,
 }
 
@@ -5777,12 +5589,8 @@ struct GateWorst {
 /// op's own execution (the teacher-forced walk), the refusal carrying its evidence. The one-rank
 /// gate judges its one run here; the sharded gate each rank's.
 #[cfg(feature = "spyre-emu")]
-/// ⭐ THE FOLD'S ANSWER ROWS — request `r`'s answer row in the graph's rows:
-/// its window's LAST REAL row (`r·w + real − 1` at a padded staging,
-/// `r·w + w − 1` at a full one), the `selector_lastrow_col` extraction the
-/// lowering pins. ONE statement of the law — the judge's tail-fold compare,
-/// the walk's fold rows and the draw's per-probe relocation all consume it;
-/// a second derivation of this arithmetic anywhere is the defect.
+/// The fold's answer rows: request `r`'s is its window's last real row (`r·w + real − 1` padded,
+/// `r·w + w − 1` full). The one statement every compare and the draw relocation read.
 fn folded_answer_rows(w: u32, requests: u32, real: Option<u32>) -> Vec<u32> {
     let offset = real
         .map(|rz| rz.saturating_sub(1))
@@ -5934,11 +5742,8 @@ fn judge_gate_run<F: RopeForm>(
         crate::lower_subtile_tape_to_ktir::result_dtype_of_ir(ir),
         Ok(scratchy_tensors::DType::I32) | Ok(scratchy_tensors::DType::U32)
     );
-    // The fold's frame laws, derived ONCE for every compare and the draw's
-    // relocation below: the rung's graph rows are one window per request
-    // (`w·R`), the frame the golden and the staging both state; a rung with
-    // no frame (a decode bundle, rows-are-requests) keeps its own one-row
-    // law as it has always read.
+    // The fold's frame, derived once: a prefill rung's rows are one window per request (`w·R`); a
+    // decode bundle has none.
     let mq_rows = prefill.map(|p| p.mq as usize).unwrap_or(1);
     let (w, requests, graph_rows) = match packed {
         Some((w, r)) => {
@@ -5949,20 +5754,10 @@ fn judge_gate_run<F: RopeForm>(
     };
     let answers = folded_answer_rows(w as u32, requests as u32, real);
     let real_rows = real.map(|rz| rz as usize);
-    // ⭐ THE DRAW'S GOLDEN IS PER-PROBE — the fold's write law lands each
-    // request's answer row at the stick's rows `0..S` for the Sample to read
-    // (`SampleRows::Folded`'s declared window), and the answer row is the
-    // ONE golden product that is not clamp-invariant (`r·w + real − 1` at a
-    // pad, `r·w + w − 1` at full), so the shared golden's own draw — taken
-    // over the stick's rows `0..S`, which the UNFOLDED product holds the
-    // FIRST positions in — is no probe's law. The judge re-states the
-    // Sample's own eval at THIS run's window: the folded root's answer rows
-    // relocated to rows `0..S` (the same write law the walk's pin states for
-    // the emulator side), the Sample evaluated over them by its own node and
-    // the mint's own regions — no law restated — and the root's window
-    // restored (every compare below and the walk read the root's own rows,
-    // never the window). Prefill only: a decode bundle never folds, and at
-    // one request the relocation is the law as it has always read.
+    // The draw's golden is per probe: the answer row is the one golden product that is not
+    // clamp-invariant. Relocate the folded root's answer rows to rows `0..S` (the write law the
+    // walk's pin states), evaluate the Sample over them, then restore the root's window. Prefill
+    // only.
     if let Some(sample) = ir
         .nodes
         .iter()
@@ -6037,31 +5832,14 @@ fn judge_gate_run<F: RopeForm>(
             && !e.is_empty()
             && g_full.len().is_multiple_of(graph_rows)
             && g_full.len() / graph_rows <= e.len()
-            // ⭐ GRAPH-ROW-FRAMED ONLY — a folded tid's product is framed by
-            // the rows its own tensor declares, and only a graph-row-framed
-            // one (rows = `w·R`, the logits sticks the fold re-lowers) takes
-            // this per-request last-row law. The fold's S-FRAMED products
-            // (the mint's idx stick, rows = the requests) hold one row per
-            // request in request order already: they fall to the plain exact
-            // compare below, against the per-probe draw re-evalued above.
-            // Without this conjunct the idx stick's lanes divided "evenly"
-            // into nonsense cols (measured, gate15 t570: 192 lanes over 96
-            // graph rows compared as 2-col rows).
+            // Only a graph-row-framed folded tid (rows `w·R`, the logits) takes the per-request
+            // last-row compare; an S-framed one (the idx stick) is compared exactly below.
             && ir.tensors[tid as usize].rows as usize == graph_rows;
-        // ⭐ THE PAD LAW'S COMPARE SET — a run staged at `real` rows is judged on what the
-        // runtime reads of it: each request's first `real` rows of a graph-row-framed
-        // per-token tensor (`[w·R, cols]` — rows `q` with `q % w < real`; at one request
-        // the first `real` rows, the law as it has always read; the pad rows past them are
-        // the golden's unclamped view, values the runtime never reads), and the tail
-        // fold's answer rows at `real − 1` — each request's LAST REAL row, the one the
-        // worker reads the answer from — never the golden's last row, which at a padded
-        // staging is a pad row.
+        // A run staged at `real` rows is judged on each request's first `real` rows of a
+        // graph-row-framed tensor, and the fold's answer rows at `real − 1`, never on pad rows.
         let owned: Option<(Vec<f32>, Vec<f32>)> = if tail_fold {
-            // The fold's product is S rows — ONE ANSWER ROW PER REQUEST (`S = 1`
-            // at one request, the law as it has always read): request `r`'s
-            // answer row is its window's last real row — the ONE
-            // `folded_answer_rows` law — and the emulator's S rows (rows
-            // `0..S` of the readback) compare against them in request order.
+            // The fold's S answer rows (`folded_answer_rows`) compare against the emulator's rows
+            // `0..S` in request order.
             let cols = g_full.len() / graph_rows;
             let mut gs = Vec::with_capacity(requests * cols);
             let mut es = Vec::with_capacity(requests * cols);
@@ -6807,12 +6585,8 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         w(|g| g.total_clean),
         w(|g| g.total_fp8),
     );
-    // ⛔ THE SHARDED GATE'S CONTINUATION ARM IS NOT BUILT YET — stated LOUDLY, never skipped
-    // silently: a sharded prefix-capable rung's resident-prefix law (the one-rank gate's
-    // continuation probe, `numeric_gate`'s) has no sharded restatement here, so its
-    // continuation chunk runs UNCHECKED by this gate. The main probe above honors
-    // `PrefillGate::start` through `stage_gate_probe` — first chunks are covered; the
-    // continuation is the open rung.
+    // Not yet built: the sharded gate has no continuation probe, so a sharded prefix-capable rung's
+    // continuation chunk is unchecked here. First chunks are covered.
     if active_cap == ActiveCap::FULL && prefill.is_some() {
         eprintln!(
             "[spyre-superdsc] NUMERIC GATE SKIP {fp}: the SHARDED gate holds no continuation \
@@ -8852,18 +8626,10 @@ fn tiled_trips_alias<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> bool
     if e.time <= 1 {
         return false;
     }
-    // ldsIdx of every WRITE tensor — the operands the device writes, which is the BINDING's own
-    // `is_input` fact, never the LabeledDs `dsType_`. The pointwise family labels EVERY operand
-    // `Role::Output` (the bmm-bias DDL convention: a READ operand shares the OUTPUT dsType
-    // bucket, `is_input=true` marking it read-only — `AnyTensorArg::set_is_input`'s own law, the
-    // same rule `emit_sdsc`'s collision guard states as "non-input OUTPUT-role args"), so
-    // `dsType_ == "OUTPUT"` counts a broadcast READ operand as a per-trip write: the seat hash's
-    // `[rows, 1]` Col words sit at ONE constant stick address across every trip BY DESIGN
-    // (`rewrite_op_for_time_tile`'s collapsed-along-the-tiled-dim exemption, pinned by
-    // `time_tiled_broadcast_operand_is_address_stable`), and a dsType-keyed write set false-fired
-    // GUARD #14 on exactly that designed case (gemma-4 12b fp8 decode, `muli32toi32_o2435`).
-    // `!is_input` names exactly the tensors written; a missing binding stays in the write set
-    // (fail-closed).
+    // The write tensors are the bindings with `!is_input`, never `dsType_ == "OUTPUT"`: the
+    // pointwise family labels every operand OUTPUT, so a broadcast read operand (address-stable
+    // across trips by design) would count as a per-trip write. A missing binding stays in the write
+    // set.
     //
     // A K-SPLIT (reduction/`in`-dim) matmul legitimately has MULTIPLE cores accumulate a partial
     // product into the SAME shared output address WITHIN one trip (dxp PSUM-accumulates them) —
@@ -9471,11 +9237,9 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
                     continue;
                 };
                 let in_act = l.placements.get(&tid).is_some_and(|p| p.segment == act);
-                // The sources a trip walks: one class's page table and mask stack — or a
-                // PACKED rung's, one per window of the class's family — or a decode batch's chunk
-                // page ids and chunk masks (`PagedStepTids::walked_sources`). The class is the
-                // tid's own, decoded from it, so the guard is a fact of the reserved families at
-                // every class a model can state, never of a class count.
+                // The sources a trip walks: a class's page table and mask stack (one per window on
+                // a packed rung) or a decode batch's chunk tables
+                // (`PagedStepTids::walked_sources`), the class decoded from the tid.
                 if in_act && !scratchy_triton_splice::PagedStepTids::is_walked_source(tid) {
                     return Err(SuperDscError(format!(
                         "[spyre-superdsc] walk body op '{}' reads t{tid} from the activation \

@@ -10,13 +10,11 @@
 //!   law below), the rest of each row zero. Blocks past the request's own are the block table's own
 //!   zero padding; their tiles are fully masked;
 //! * the MASK STACK `[walk, rows, page_slots]` — `attention_mask_stacks`: 0 where a query row may
-//!   attend the key, `finfo(f16).min` where it may not — past the sequence (`kv_pos < seq_len`),
-//!   past the row's causal limit `context_len + q_pos`, and, where the op's mask states one, before
-//!   the row's window opens (`kv_pos >= pos - window + 1`, `_build_single_tile`'s per-query
-//!   `window_start`), a padded row clamped to the last real one. A windowed walk ANCHORS at the
-//!   earliest query's reach ([`first_active`] — the reference's active-block staging,
-//!   `first_active = earliest_window_start // block_size`), so its trips read the window's blocks
-//!   however long the context;
+//!   attend the key, `finfo(f16).min` where it may not: past the sequence (`kv_pos < seq_len`),
+//!   past the row's causal limit `context_len + q_pos`, and before a windowed row's window opens
+//!   (`kv_pos >= pos - window + 1`), a padded row clamped to the last real one. A windowed walk
+//!   anchors at the earliest query's reach ([`first_active`], the reference's `first_active`), so its
+//!   trips read the window's blocks however long the context;
 //! * the KV WRITE INDEX — `kv_write_index`: one `[rows]` index per kv head, one after another, head
 //!   `h` of the token at [`PagedStep::cache_row`] — the folded-cache row law's one statement;
 //! * the QUERY ROW INDEX `[rows]` int32 — `_build_query_row_tables`: the sequence's rows of the
@@ -51,11 +49,9 @@ pub const MASKED: f32 = -65504.0;
 /// allocation; [`page_of_block`] keeps it out of the scheduler's here).
 pub const NULL_SLOT: usize = 0;
 
-/// ⭐ A POOL PAGE — the page of the KV pool a request's block lives on. Minted only by
-/// [`Self::of_block`] (a scheduler block id `b` is page `b + 1`) and as [`Self::NULL`], so a raw
-/// block id can never stand where a page is read: page 0 is the null page ([`NULL_SLOT`]) — vLLM's
-/// block pool reserves its block 0 and this scheduler's does not, so the worker offers it
-/// [`PagedStep::host_blocks`] blocks and keeps page 0 back.
+/// A page of the KV pool. Minted only by [`Self::of_block`] (scheduler block `b` is page `b + 1`)
+/// and [`Self::NULL`]: page 0 is the null page ([`NULL_SLOT`]), held back from the scheduler
+/// ([`PagedStep::host_blocks`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PoolPage(u32);
 
@@ -84,13 +80,9 @@ pub fn request_pages(block_table: &[usize]) -> Vec<PoolPage> {
         .collect()
 }
 
-/// ⭐ THE POOL ONE DEVICE REGION HOLDS, in token slots. Every layer's K and V pools are one segment,
-/// one allocation of at most [`scratchy_spyre_bundle::MAX_SEGMENT_BYTES`], at `kv_slot_bytes` a slot
-/// (every layer's K and V row of one token). So the pool is the model's own context,
-/// `context_slots`, where that fits, and otherwise the most whole pages that do — vLLM's `num_blocks`
-/// bounded by memory, with `--max-model-len` checked against the pool it got
-/// ([`PagedStep::capacity`]). granite-3.1-8b's 131072 slots at 163840 B are 20 GiB; its pool is
-/// 104832 positions, 819 pages. `None` when not one page fits.
+/// The pool one device region holds, in token slots: the model's context where it fits in one
+/// segment ([`scratchy_spyre_bundle::MAX_SEGMENT_BYTES`] at `kv_slot_bytes` a slot), otherwise the
+/// most whole pages that do. `None` when not one page fits.
 pub fn pool_slots(context_slots: u32, kv_slot_bytes: u64) -> Option<std::num::NonZeroU32> {
     let fit = scratchy_spyre_bundle::MAX_SEGMENT_BYTES / kv_slot_bytes.max(1);
     let fit_pages =
@@ -104,18 +96,10 @@ pub fn pool_slots(context_slots: u32, kv_slot_bytes: u64) -> Option<std::num::No
 /// refuses it. A row past the real ones repeats the last real token ([`Self::live`]'s law), so
 /// its forward, its mask and its KV write are the last real token's.
 ///
-/// ⭐ THE MINT REFUSES A BROKEN STAGING — a chunk of zero rows, a step of zero real rows, or
-/// `real` rows in a narrower chunk. Each names a staging the runtime could only mis-stage, which
-/// the caller names at its own door; the count the type carries is the count the staging meant,
-/// and the width it carries is the width it is staged against — a fact of the type, stated once
-/// at the mint.
-///
-/// ⭐ THE PAD LAW IS THE TYPE'S, ONCE. [`Self::live`] delegates to
-/// [`ktir_superdsc::sdsc_abstract::ChunkRows::row_logical_pos`] — the ONE statement of the
-/// chunk's pad-row map (Kani-pinned `prefill_pad_row_holds_last_real_token`) — and every front
-/// (the card worker, the emu forward, the bake's gate) reads it here. A front that hand-rolls
-/// `min(r, real − 1)` or a copy-from-last-row rewrite is re-deriving a law the type already
-/// carries: that is a defect, not a staging.
+/// One step's rows: `real` rows from `start` in a chunk `width` rows wide. The mint refuses zero
+/// rows and `real > width`. The pad law is the type's: [`Self::live`] delegates to
+/// [`ktir_superdsc::sdsc_abstract::ChunkRows::row_logical_pos`] (Kani-pinned), and every front
+/// reads it here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepRows {
     start: usize,
@@ -267,11 +251,8 @@ fn reach_start(window: Option<std::num::NonZeroU32>, pos: usize) -> usize {
     }
 }
 
-/// ⭐ THE BLOCK A QUERY AT `pos` ANCHORS ITS WALK AT — the block holding its reach
-/// ([`window_start`]): block 0 for a causal op, and for a window whose reach opens before the
-/// sequence does. THE ONE DERIVATION of an anchor: a sequence step's ([`first_active`], at its
-/// earliest query) and a decode batch's per-sequence ([`batch_sources`], at each sequence's one
-/// query) both read this, never a second copy of the arithmetic.
+/// The block a query at `pos` anchors its walk at: the block holding [`window_start`] (block 0 for
+/// a causal op). Read by [`first_active`] and by [`batch_sources`] per sequence.
 fn anchor_of(step: &PagedStep, pos: usize) -> usize {
     window_start(step, pos) / step.page_slots as usize
 }
@@ -319,14 +300,9 @@ pub fn page_table(
     Ok(t)
 }
 
-/// The mask stack: `[walk, q, page_slots]`, tile `i` column `c` keyed by the ABSOLUTE position
-/// `(anchor + i) · page_slots + c` of the block walk trip `i` reads — 0 where the query row's
-/// reach holds it (at or before the row's position, at or after [`window_start`] at it),
-/// [`MASKED`] everywhere else. `q` is the row count one request's stack serves — the graph's
-/// rows for one sequence's whole forward ([`step_sources`]'s spelling), the extent's per-request
-/// width for one request of a packed rung's ([`card_step_sources`]'s); the two are the same
-/// number at one request. A causal step anchors at block 0 and reaches from position 0, so its
-/// bytes are the law it has always staged.
+/// The mask stack `[walk, q, page_slots]`: tile `i` column `c` keyed by the absolute position
+/// `(anchor + i) · page_slots + c`, 0 inside the row's reach, [`MASKED`] elsewhere. `q` is one
+/// request's rows.
 pub fn mask_stack(step: &PagedStep, rows: &StepRows) -> Vec<f32> {
     mask_stack_of(step, step.rows() as usize, rows)
 }
@@ -335,12 +311,9 @@ fn mask_stack_of(step: &PagedStep, q: usize, rows: &StepRows) -> Vec<f32> {
     CausalStack::of(step, q, Some(*rows)).values()
 }
 
-/// ⭐ ONE REQUEST'S MASK STACK, AS ITS LAW — `[walk, q, page_slots]` (`q` the rows one request's
-/// stack serves), line `i · q + r` row `r`'s tile `i`, column `c` keyed by the ABSOLUTE position
-/// `kv = (anchor + i) · page_slots + c` of the block trip `i` reads ([`first_active`]): 0 where
-/// row `r` may attend it ([`mask_cell`]'s reach, `window_start(pos(r)) ≤ kv ≤ pos(r)`),
-/// [`MASKED`] elsewhere; an EMPTY window (`rows: None`, a packed rung's slot no request rides)
-/// attends nothing.
+/// One request's mask stack as its law: line `i · q + r` is row `r`'s tile `i`, column `c` at `kv =
+/// (anchor + i) · page_slots + c`: 0 where `window_start(pos(r)) ≤ kv ≤ pos(r)`, [`MASKED`]
+/// elsewhere; `rows: None` (an empty packed slot) attends nothing.
 ///
 /// Stated as each line's ATTENDED RUN ([`Self::attended`]) — the one law the gate's f32 stack
 /// ([`mask_stack`], [`Self::values`]) and the card's SEN169 table
@@ -500,30 +473,16 @@ pub struct StepSources {
     pub int32: Vec<(u32, Vec<u8>, Vec<usize>)>,
 }
 
-/// ⭐ A SEQUENCE STEP'S SOURCES, STAGED FOR ITS LAUNCH'S REQUESTS — the ONE logical law
-/// ([`card_step_sources`] is its card transform; the bake's numeric gate binds it as the
-/// emulator stages). Request `r`'s window stages AT ITS OWN WINDOW TIDS
-/// ([`scratchy_triton_splice::paged_window_of_class`], window 0's being the step's own
-/// sentinels): the page index table (`[walk, INT32_ELEMS_PER_STICK]`, request `r`'s page ids
-/// one block per trip from its own anchor), the mask stack (`[walk·w, page_slots]`, `w` the
-/// extent's per-request width — one request's rows, keyed by its own absolute positions), and
-/// the query row index (the consecutive window `r·w .. r·w+w`, [`QueryRowIndex::of_request`]).
-/// The KV write index is ONE table for the whole graph, head-major: row `r·w + j` (request
-/// `r`'s row `j`) names its OWN request's cache slot at its own position, a pad row clamped to
-/// its request's last real one — the KV writers run once per step over every row, they are not
-/// per-window.
+/// A sequence step's sources for its launch's requests, the one logical law ([`card_step_sources`]
+/// is its card transform). Request `r` stages at its own window tids
+/// ([`scratchy_triton_splice::paged_window_of_class`]; window 0's are the step's sentinels): its
+/// page table from its anchor, its mask stack, and its query rows `r·w .. r·w+w`. The KV write
+/// index is one head-major table over the graph's rows, row `r·w + j` at request `r`'s own cache
+/// slot.
 ///
-/// ⭐ THE EMPTY-SLOT LAW — a launch seating fewer requests than the rung packs stages the
-/// windows past them as NO request's: page table rows name page 0 (the null page,
-/// [`page_of_block`]'s own reserve), the mask stack is fully [`MASKED`] (a finite all-masked
-/// tile whose weights vanish under the running maximum), and the KV write index lands on
-/// [`NULL_SLOT`] — the empty slot's forward runs, but nothing it writes reaches a request's
-/// cache and nothing it answers is read back. The requests are dense from slot 0; an empty or
-/// over-capacity launch does not exist to stage.
-///
-/// At one request nothing moves: window 0's tids ARE the step's own sentinels, `w` is the
-/// graph's rows, and every table is exactly the one-sequence law's bytes
-/// ([`request_sources`]'s spelling), byte for byte, at the tids they have always staged at.
+/// Empty slots (fewer requests than the rung packs) stage as no request's: page table at the null
+/// page, fully [`MASKED`] stack, writes to [`NULL_SLOT`]. At one request every table is the
+/// one-sequence bytes.
 pub fn step_sources(
     step: &SequenceStep,
     reqs: &[RequestStep<'_>],
@@ -644,12 +603,10 @@ pub struct BatchSeq<'a> {
 ///   `x · P + a` — at `P = 1` theirs as they are; at `P = nkvh` (a chunk under Triton's gather
 ///   floor in pages) folded by kv head, the per-sequence decode kernel's `kv_row_pool` form, which
 ///   their batched builder never stages ([`BatchChunking`]);
-/// * the mask is 0 where a sequence's key is inside its one query's reach — at or before its
-///   position, at or after its window opens — and `finfo(f16).min` past it, on the block slots
-///   past its touched blocks, and a padded sequence's block 0 `finfo.min` (so its softmax stays
-///   finite); one row per (block slot, sequence), which every kv head reads through the kernel's
-///   broadcast, as their builder's `expand` over the kv axis does. A windowed sequence's chunk
-///   pages stage ITS OWN blocks from its own anchor, so a batch's sequences anchor independently.
+/// * the mask is 0 inside each sequence's one-query reach (at or before its position, at or after
+///   its window opens) and `finfo(f16).min` elsewhere, a padded sequence's block 0 `finfo.min` so
+///   its softmax stays finite; one row per (block slot, sequence), read by every kv head through
+///   the kernel's broadcast. Each sequence anchors at its own reach.
 ///
 /// A padded row's KV write lands on [`NULL_SLOT`], as spyre-inference's padded tokens' do: its
 /// attention reads page 0 under the padded sequence's mask and answers nothing anyone reads, so what
@@ -884,13 +841,10 @@ pub struct RequestStep<'a> {
     pub rows: StepRows,
 }
 
-/// [`step_sources`] on the card: the logical tables' card transforms — every window's page
-/// index table PITCHED ONE WORD PER TRIP at the card's walk step (the bytes one trip moves the
-/// mask tile; the logical row's remaining zero words ride only the host view), every mask stack
-/// stick-major via [`card_mask`] and padded to the card window's elements, the word tables
-/// (the query rows, the write index) verbatim. The pool's STATICS — `kv_row_pool` and the
-/// int32 zero the logical stager binds where the decode kernel reads them — are DROPPED here:
-/// the card stages them once at load ([`card_statics`]), never per step.
+/// [`step_sources`] on the card: page tables pitched one word per trip at the card's walk step,
+/// each mask stack as its law ([`CardMask::Causal`], written by the card in its own fp16), word
+/// tables verbatim. The pool statics (`kv_row_pool`, the int32 zero) are staged once at load
+/// ([`card_statics`]), never per step.
 pub fn card_step_sources(
     step: &SequenceStep,
     reqs: &[RequestStep<'_>],
@@ -1415,13 +1369,9 @@ mod tests {
         assert_eq!(kv_row_pool(&s), (0..8).collect::<Vec<i32>>());
     }
 
-    /// ⭐ A WINDOWED STEP STAGES THE REFERENCE'S ACTIVE WINDOW — the walk anchors at the block
-    /// the earliest query's reach opens at (the reference's `first_active`), the page table names
-    /// the anchored blocks, and the mask stack cuts every row at its own `pos − window + 1` —
-    /// `_build_single_tile`'s per-query `window_start` over `_build_active_tiles_with_skip`'s
-    /// active blocks. Here: W 6 over 4-slot pages, 3 rows at positions 9, 10, 11, so the earliest
-    /// query (position 9) reaches from 4 — block 1 — and every trip's tile is keyed by the
-    /// ABSOLUTE positions of the blocks the anchored table names.
+    /// A windowed step stages the reference's active window: W 6 over 4-slot pages, rows at 9, 10,
+    /// 11. The earliest query reaches from 4 (block 1); the page table names the anchored blocks
+    /// and each tile is keyed by absolute positions.
     #[test]
     fn a_windowed_step_stages_the_reference_s_active_window() {
         let s = PagedStep {
@@ -1484,13 +1434,9 @@ mod tests {
         assert_eq!(mask_stack(&w, &rows), mask_stack(&step(), &rows));
     }
 
-    /// ⭐ A PACKED RUNG STAGES ONE WINDOW PER REQUEST — window `r`'s page table, query rows
-    /// and mask stack at ITS OWN tids ([`scratchy_triton_splice::paged_window_of_class`]),
-    /// each request's own bytes (its blocks, its rows); the write index is packed head-major
-    /// over the graph's rows — row `r·w + j` at request `r`'s cache row — so request `r`'s
-    /// answer comes back from its own window's rows. Window 0's tids are the step's
-    /// sentinels, and its tables are the SOLO rung's own bytes, which is what keeps a packed
-    /// rung byte-identical at one request.
+    /// A packed rung stages one window per request at its own tids, with each request's own blocks
+    /// and rows; the write index is head-major over the graph's rows. Window 0 is the solo rung's
+    /// bytes.
     #[test]
     fn a_packed_rung_stages_one_window_per_request() {
         let s = PagedStep {
@@ -1575,12 +1521,9 @@ mod tests {
         assert_eq!(w, want);
     }
 
-    /// ⭐ AN EMPTY SLOT STAGES THE EMPTY-WINDOW LAWS — window `r` past the live requests
-    /// stages a zero page table (page 0, the null page), a fully-[`MASKED`] stack and its
-    /// window's own query rows (the graph's rows are real however many requests ride the
-    /// launch), and the write index sends its rows to the null slot, so an empty window's
-    /// writes reach no request's cache. A launch of no requests, or more than the rung
-    /// packs, is refused by name.
+    /// An empty slot stages the empty-window laws (zero page table, fully masked stack, its own
+    /// query rows, writes to the null slot); zero requests, or more than the rung packs, are
+    /// refused.
     #[test]
     fn an_empty_slot_stages_the_empty_window_laws() {
         let s = PagedStep {
@@ -1674,12 +1617,9 @@ mod tests {
         assert!(step_sources(&seq(narrow), &[req(&blocks, rows)]).is_err());
     }
 
-    /// ⭐ A WINDOWED BODY WALKS ITS OWN BOUND, NOT THE RUNG'S SWEEP — `staged_walk` names the same walk
-    /// its body baked, however wide the ladder swept to reach the context: the whole pool's sweep
-    /// caps at the window's bound, a rung narrower than the bound keeps its own sweep, and a
-    /// causal body walks everything it sweeps. The bound reads the launch's own per-request
-    /// width — one row for a decode or batch launch, the chunk's width packed — and the step's
-    /// OWN page size, the units its walk is counted in.
+    /// A windowed body walks its own bound, not the rung's sweep: the whole pool's sweep caps at
+    /// the window bound, a narrower rung keeps its sweep, a causal body walks all it sweeps, at the
+    /// step's own page size.
     #[test]
     fn a_windowed_body_walks_its_bound_not_the_rung_s_sweep() {
         // An 8-page pool of 4-slot pages, W 6: the bound is ceil(6/4) + 1 = 3 blocks at one
@@ -2403,12 +2343,9 @@ mod tests {
         );
     }
 
-    /// ⭐ A LAUNCH'S STEP STATES THE LAUNCH'S OWN EXTENT, AT ITS BODY'S BAKED WALK — a `Sequence`
-    /// launch is one request of its rung's `width` rows — `(width, 1)` — whatever width the
-    /// wiring's own pair names (the ladders bake one tape at several widths under one wiring, and
-    /// the worker's chunk ladder stages a narrow chunk under the shared wiring every prompt), and
-    /// a `Batch` launch is one row per request — `(1, width)`. Total: the walk is the rung's
-    /// record (`RungBody::walk`) and the pair is the width's.
+    /// A launch's step states the launch's own extent at its body's baked walk: `Sequence` is
+    /// `(width, 1)`, `Batch` is `(1, width)`, whatever the wiring's own pair; the walk is the
+    /// rung's record (`RungBody::walk`).
     #[test]
     fn a_launch_steps_at_its_own_extent_and_its_bodys_walk() {
         let w = |n: u32| crate::wiring::RungWidth::of_baked_rows(n).expect("a nonzero width");
