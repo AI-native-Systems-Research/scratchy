@@ -216,8 +216,9 @@ impl Tokenizer {
     }
 
     /// [`Self::decode`] into `out`, with `run` its scratch. Through the tokens' pieces when the
-    /// build baked them beside a compiled-in tokenizer, so a caller that keeps both buffers decodes
-    /// without allocating; else through `tokenizers`, leaving `out` as it was when that fails.
+    /// build baked them beside a compiled-in tokenizer whose decoder joins them end to end, so a
+    /// caller that keeps both buffers decodes without allocating; else through `tokenizers`,
+    /// leaving `out` as it was when that fails.
     pub fn decode_into(
         &self,
         ids: &[u32],
@@ -225,9 +226,13 @@ impl Tokenizer {
         run: &mut Vec<u8>,
         out: &mut String,
     ) -> ServeResult<()> {
-        match &self.inner {
-            Inner::Baked(_, Some(pieces)) => pieces.decode_into(ids, skip_special_tokens, run, out),
-            _ => *out = self.decode(ids, skip_special_tokens)?,
+        let joined = match &self.inner {
+            Inner::Baked(_, Some(pieces)) => pieces.joined(),
+            _ => None,
+        };
+        match joined {
+            Some(joined) => joined.decode_into(ids, skip_special_tokens, run, out),
+            None => *out = self.decode(ids, skip_special_tokens)?,
         }
         Ok(())
     }
@@ -798,5 +803,48 @@ mod tests {
             tokens.token(pad),
             GrammarToken::Added { name, special: true, .. } if name == "<|image_pad|>"
         ));
+    }
+
+    /// A decoder that spells byte-level or byte-fallback tokens but joins them some way no piece
+    /// table follows still spells every token for a grammar, and decodes through `tokenizers`:
+    /// `ByteLevel` inside a `Sequence`; a lone `ByteFallback`; `Replace` and `ByteFallback` with no
+    /// `Fuse` after them.
+    #[test]
+    fn a_grammar_spells_the_tokens_of_a_decoder_no_table_joins() {
+        let spelled = |json: &serde_json::Value| {
+            let baked = make_baked_tokenizer(json);
+            let Inner::Baked(_, Some(pieces)) = &baked.inner else {
+                panic!("a piece table for {}", json["decoder"]);
+            };
+            assert!(pieces.joined().is_none(), "{}", json["decoder"]);
+            let (mut run, mut out) = (Vec::new(), String::new());
+            let ids: Vec<u32> = (0..baked.vocab_size() as u32).collect();
+            baked.decode_into(&ids, false, &mut run, &mut out).unwrap();
+            assert_eq!(out, baked.decode(&ids, false).unwrap());
+            TokenizerGrammar::of(&baked).unwrap()
+        };
+
+        let mut byte_level = test_tokenizer_json();
+        byte_level["decoder"] = serde_json::json!({
+            "type": "Sequence",
+            "decoders": [{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}],
+        });
+        let space = make_test_tokenizer().token_to_id("Ġ").unwrap();
+        assert_eq!(spelled(&byte_level).token(space), GrammarToken::Text(b" "));
+
+        let mut lone = test_sentencepiece_json(false);
+        lone["decoder"] = serde_json::json!({"type": "ByteFallback"});
+        let tokens = spelled(&lone);
+        assert_eq!(tokens.token(0x41), GrammarToken::Text(b"A"));
+        assert_eq!(tokens.token(257), GrammarToken::Text("▁the".as_bytes()));
+
+        let mut other = test_sentencepiece_json(false);
+        other["decoder"] = serde_json::json!({"type": "Sequence", "decoders": [
+            {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            {"type": "ByteFallback"},
+        ]});
+        let tokens = spelled(&other);
+        assert_eq!(tokens.token(0x41), GrammarToken::Text(b"A"));
+        assert_eq!(tokens.token(257), GrammarToken::Text(b" the"));
     }
 }

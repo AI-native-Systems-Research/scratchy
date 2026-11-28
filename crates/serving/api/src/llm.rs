@@ -1540,7 +1540,7 @@ mod tests {
         /// Its script samples no grammar.
         fn set_grammar_vocab(
             &mut self,
-            _vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab,
+            _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
         ) {
         }
 

@@ -14,7 +14,7 @@ use llguidance::{Matcher, ParserFactory};
 use scratchy_core_common::sampling::{GuidedGrammar, ThinkFirst};
 use toktrie::{TokEnv, TokRxInfo, TokTrie, TokenId, TokenizerEnv};
 
-use crate::grammar_vocab::{GrammarToken, GrammarTokens};
+use crate::grammar_vocab::{GrammarToken, GrammarTokens, GrammarVocab};
 
 // Re-export for consumers (the GPU workers).
 pub use llguidance::ParserFactory as LlgParserFactory;
@@ -472,13 +472,11 @@ fn names_added(name: &str, special: bool) -> bool {
     special || (name.starts_with('<') && name.ends_with('>'))
 }
 
-/// The trie over `tokens`, its end of sequence `eos` when given. A token is its bytes; one a
-/// grammar names ([`names_added`]) is its name behind toktrie's marker, so a grammar can name it
-/// and never matches it as text. The end of sequence, end of turn, unknown and padding tokens are
-/// the named ones toktrie recognizes by name.
-fn token_trie(tokens: &dyn GrammarTokens, eos: Option<TokenId>) -> TokTrie {
+/// The trie over `tokens`, ending on `eos`. A token is its bytes; one a grammar names
+/// ([`names_added`]) is its name behind toktrie's marker, so a grammar can name it and never
+/// matches it as text.
+fn token_trie(tokens: &dyn GrammarTokens, eos: TokenId) -> TokTrie {
     let vocab_size = tokens.vocab_size();
-    let mut info = TokRxInfo::new(vocab_size, 0);
     let mut words: Vec<Vec<u8>> = Vec::with_capacity(vocab_size as usize);
     let mut absent = 0usize;
     for id in 0..vocab_size {
@@ -491,17 +489,6 @@ fn token_trie(tokens: &dyn GrammarTokens, eos: Option<TokenId>) -> TokTrie {
             } => match names_added(&name, special) {
                 false => text.to_vec(),
                 true => {
-                    match &*name {
-                        "</s>"
-                        | "<|endoftext|>"
-                        | "<|end_of_text|>"
-                        | "<｜end▁of▁sentence｜>"
-                        | "<eos>" => info.tok_eos = id,
-                        "<|end|>" | "<|eot_id|>" | "<|im_end|>" => info.tok_end_of_turn = Some(id),
-                        "<unk>" | "<|unk|>" => info.tok_unk = Some(id),
-                        "<pad>" | "<|pad|>" => info.tok_pad = Some(id),
-                        _ => {}
-                    }
                     let mut marked = Vec::with_capacity(1 + name.len());
                     marked.push(TokTrie::SPECIAL_TOKEN_MARKER);
                     marked.extend_from_slice(name.as_bytes());
@@ -517,10 +504,7 @@ fn token_trie(tokens: &dyn GrammarTokens, eos: Option<TokenId>) -> TokTrie {
     if absent > 0 {
         tracing::warn!("guided-decoding: {absent} ids of the tokenizer's vocab name no token");
     }
-    if let Some(eos) = eos {
-        info.tok_eos = eos;
-    }
-    TokTrie::from(&info, &words)
+    TokTrie::from(&TokRxInfo::new(vocab_size, eos), &words)
 }
 
 /// `tokens` as toktrie reads a tokenizer: its trie, and the tokenizer itself for the text the
@@ -548,47 +532,24 @@ impl TokenizerEnv for VocabEnv {
     }
 }
 
-/// Build the `ParserFactory` over the serving tokenizer's `tokens`, its grammars ending on
-/// `stop_token_ids`: the tokens the engine stops a request on (`EngineCoreConfig::eos_token_ids`).
-///
-/// ⛔ A FINISHED GRAMMAR ALLOWS ONLY ITS END OF SEQUENCE, SO THAT MUST BE WHAT STOPS THE REQUEST.
-/// toktrie reads its own from the tokenizer, by name (`<|endoftext|>`, `</s>`, …), and on an
-/// instruct model that is often not the token that ends a turn. SmolLM2 and Qwen end one on
-/// `<|im_end|>`, and Llama 3 Instruct on `<|eot_id|>`. With toktrie's own, a constrained reply's
-/// model emits it, unstopped, until `max_tokens`. So every stop token in the tokenizer's vocab is
-/// the end of sequence here. A stop token past the vocab is left out with a warning, and with none
-/// left, toktrie's own is the end, with a warning that names it.
+/// Build the `ParserFactory` over `vocab`: the serving tokenizer, its grammars ending on the
+/// engine's stop tokens ([`GrammarVocab::stops`]). A finished grammar allows every one of them, and
+/// each ends it.
 ///
 /// Workers call this once, on their first grammar request, and keep the result: the
 /// `ParserFactory` is expensive to create (builds sliced bias computer) but is reused across all
 /// requests.
-pub fn build_parser_factory(
-    tokens: Arc<dyn GrammarTokens>,
-    stop_token_ids: &[u32],
-) -> Result<Arc<ParserFactory>, String> {
-    let vocab_size = tokens.vocab_size();
-    let (stops, past): (Vec<u32>, Vec<u32>) =
-        (stop_token_ids.iter()).partition(|&&id| id < vocab_size);
-    if !past.is_empty() {
-        tracing::warn!(
-            "guided-decoding: stop tokens {past:?} are past the tokenizer's vocab of {vocab_size}, \
-             so no grammar ends on them"
-        );
-    }
-    let trie = token_trie(&*tokens, stops.first().copied());
-    if stops.is_empty() {
-        tracing::warn!(
-            "guided-decoding: no stop token in the tokenizer's vocab (of {stop_token_ids:?}), so \
-             a finished grammar allows only the tokenizer's own end of sequence, {}, which may \
-             not stop the request",
-            trie.info().tok_eos
-        );
-    }
-    let trie = match stops.len() > 1 {
-        true => trie.with_eos_tokens(&stops),
+pub fn build_parser_factory(vocab: &GrammarVocab) -> Result<Arc<ParserFactory>, String> {
+    let stops = vocab.stops();
+    let trie = token_trie(&**vocab.tokens(), stops.first());
+    let trie = match stops.all().len() > 1 {
+        true => trie.with_eos_tokens(stops.all()),
         false => trie,
     };
-    let tok_env: TokEnv = Arc::new(VocabEnv { tokens, trie });
+    let tok_env: TokEnv = Arc::new(VocabEnv {
+        tokens: Arc::clone(vocab.tokens()),
+        trie,
+    });
     let mut factory = ParserFactory::new_simple(&tok_env).map_err(|e| e.to_string())?;
     factory.set_stderr_log_level(0);
     Ok(Arc::new(factory))
@@ -602,8 +563,9 @@ pub fn build_parser_factory(
 mod tests {
     use super::*;
 
+    /// The test vocabulary's factory, ending on its `</s>` (31).
     fn make_test_factory() -> Arc<ParserFactory> {
-        make_test_factory_ending_on(&[])
+        make_test_factory_ending_on(&[31])
     }
 
     /// The test vocabulary's characters, one token each, ids `1..=30` in this order.
@@ -652,11 +614,12 @@ mod tests {
         }
     }
 
-    /// The test vocabulary's factory, its grammars ending on `stop_token_ids`. Its own end of
-    /// sequence, by toktrie's reading of its names, is `</s>` (31); `<|im_end|>` (32) is the end
-    /// of a turn, as an instruct model's chat template ends one.
+    /// The test vocabulary's factory, its grammars ending on `stop_token_ids`: `</s>` (31) the end
+    /// of its sequence, `<|im_end|>` (32) the end of a turn, as an instruct model's chat template
+    /// ends one.
     fn make_test_factory_ending_on(stop_token_ids: &[u32]) -> Arc<ParserFactory> {
-        build_parser_factory(Arc::new(TestVocab), stop_token_ids).unwrap()
+        let vocab = GrammarVocab::new(Arc::new(TestVocab), stop_token_ids).unwrap();
+        build_parser_factory(&vocab).unwrap()
     }
 
     /// A verify's rows take the allow-sets along its drafts: row `j`'s after the first `j`, through
@@ -799,7 +762,7 @@ mod tests {
     /// there. The tokenizer's own end of sequence (`</s>`, 31) is not one of them on an instruct
     /// model whose turns end on `<|im_end|>` (32, as SmolLM2's and Qwen's do): allowing it alone,
     /// the model emits it until `max_tokens`. Every stop token is allowed, and each ends the
-    /// grammar. With none given, the tokenizer's own is the end, as before.
+    /// grammar. With none in the vocabulary there is no grammar to end anywhere else.
     #[test]
     fn a_finished_grammar_allows_the_tokens_that_stop_the_request() {
         let finished = |stop_token_ids: &[u32]| {
@@ -822,7 +785,8 @@ mod tests {
             assert!(guide.is_terminated(), "{stop} ends it");
         }
 
-        assert_eq!(finished(&[]).allowed_tokens().unwrap(), [31], "</s>");
+        assert!(GrammarVocab::new(Arc::new(TestVocab), &[]).is_none());
+        assert!(GrammarVocab::new(Arc::new(TestVocab), &[35]).is_none());
     }
 
     /// ⭐ A reasoning model thinks before its grammar applies (#793). Left thinking by its prompt,

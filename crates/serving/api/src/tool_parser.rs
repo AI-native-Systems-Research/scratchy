@@ -3280,7 +3280,12 @@ mod tests {
         let tokenizer =
             crate::tokenizer::Tokenizer::from_hf_tokenizer(tokenizer.to_string().parse().unwrap());
         let tokens = crate::tokenizer::TokenizerGrammar::of(&tokenizer).unwrap();
-        let factory = build_parser_factory(std::sync::Arc::new(tokens), &[0]).unwrap();
+        let vocab = scratchy_serving_engine::grammar_vocab::GrammarVocab::new(
+            std::sync::Arc::new(tokens),
+            &[0],
+        )
+        .unwrap();
+        let factory = build_parser_factory(&vocab).unwrap();
         let command = serde_json::json!({
             "type": "object",
             "properties": { "command": { "type": "string" } },

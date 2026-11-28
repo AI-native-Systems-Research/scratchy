@@ -887,7 +887,7 @@ mod tests {
     }
 
     impl Executor for DraftingExecutor {
-        fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab) {
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
             self.inner.set_grammar_vocab(vocab);
         }
 

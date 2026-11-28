@@ -317,8 +317,10 @@ pub trait Worker: Send {
     /// request on (`EngineCoreConfig::eos_token_ids`), handed over once, as the engine is built,
     /// before its first step. A worker that applies guided grammars builds them over these
     /// ([`crate::grammar::build_parser_factory`]), so a finished grammar allows what stops the
-    /// request. No default: a worker that applies grammars must keep them.
-    fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab);
+    /// request. `None` when there is none to build them from (no tokenizer, or no stop token in its
+    /// vocab): grammar requests then decode unconstrained. No default: a worker that applies
+    /// grammars must keep it.
+    fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>);
 
     /// Take the pre-loaded tokenizer, if one was loaded during `load_model()`.
     ///
@@ -463,7 +465,7 @@ impl NoopWorker {
 
 impl Worker for NoopWorker {
     /// It samples no grammar.
-    fn set_grammar_vocab(&mut self, _vocab: &crate::grammar_vocab::GrammarVocab) {}
+    fn set_grammar_vocab(&mut self, _vocab: Option<&crate::grammar_vocab::GrammarVocab>) {}
 
     fn init_device(&mut self) -> ExecutorResult<()> {
         self.initialized = true;
@@ -545,7 +547,7 @@ mod tests {
 
     impl Worker for WidthWorker {
         /// It samples no grammar.
-        fn set_grammar_vocab(&mut self, _vocab: &crate::grammar_vocab::GrammarVocab) {}
+        fn set_grammar_vocab(&mut self, _vocab: Option<&crate::grammar_vocab::GrammarVocab>) {}
 
         fn init_device(&mut self) -> ExecutorResult<()> {
             Ok(())

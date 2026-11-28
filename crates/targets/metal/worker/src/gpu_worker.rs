@@ -332,7 +332,7 @@ pub struct MetalWorker {
     /// The serving tokenizer and the tokens the engine stops a request on, which every grammar is
     /// built over and ends on (`Worker::set_grammar_vocab`).
     #[cfg(feature = "guided-decoding")]
-    grammar_vocab: scratchy_serving_engine::grammar_vocab::GrammarVocab,
+    grammar_vocab: Option<scratchy_serving_engine::grammar_vocab::GrammarVocab>,
     /// Compiled grammar-mask kernel (forces disallowed logits to -inf
     /// before argmax). Built alongside `argmax_kernels` at load_model.
     #[cfg(feature = "guided-decoding")]
@@ -979,7 +979,7 @@ impl MetalWorker {
             #[cfg(feature = "guided-decoding")]
             grammar_factory: None,
             #[cfg(feature = "guided-decoding")]
-            grammar_vocab: Default::default(),
+            grammar_vocab: None,
             #[cfg(feature = "guided-decoding")]
             grammar_mask_kernels: None,
             #[cfg(feature = "guided-decoding")]
@@ -1022,24 +1022,22 @@ impl MetalWorker {
     /// Lazily build the shared llguidance parser factory over the serving tokenizer
     /// ([`Self::grammar_vocab`]). Called the first time a request with a grammar is scheduled, so
     /// models that never use constrained decoding pay nothing. Idempotent: a no-op once the
-    /// factory exists. Without a tokenizer, or on failure, the factory stays `None` and grammar
-    /// requests fall back to unconstrained decoding with a logged warning rather than failing the
-    /// whole batch.
+    /// factory exists. Without a grammar vocabulary, or on failure, the factory stays `None` and
+    /// grammar requests fall back to unconstrained decoding with a logged warning rather than
+    /// failing the whole batch.
     #[cfg(feature = "guided-decoding")]
     fn ensure_grammar_factory(&mut self) {
         if self.grammar_factory.is_some() {
             return;
         }
-        let vocab = &self.grammar_vocab;
-        let Some(tokens) = vocab.tokens.clone() else {
+        let Some(vocab) = &self.grammar_vocab else {
             tracing::warn!(
-                "guided-decoding: no tokenizer to build grammars over; grammar requests will be \
-                 unconstrained"
+                "guided-decoding: no grammar vocabulary (no tokenizer, or no stop token in its \
+                 vocab); grammar requests will be unconstrained"
             );
             return;
         };
-        match scratchy_serving_engine::grammar::build_parser_factory(tokens, &vocab.stop_token_ids)
-        {
+        match scratchy_serving_engine::grammar::build_parser_factory(vocab) {
             Ok(factory) => {
                 info!("guided-decoding: built grammar parser factory over the serving tokenizer");
                 self.grammar_factory = Some(factory);
@@ -6292,10 +6290,13 @@ impl Worker for MetalWorker {
     /// Kept for the grammar factory, which is built the first time a grammar request appears; one
     /// built before is dropped, to be built again over this. A build without `guided-decoding`
     /// samples no grammar.
-    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
         #[cfg(feature = "guided-decoding")]
         {
-            self.grammar_vocab = vocab.clone();
+            self.grammar_vocab = vocab.cloned();
             self.grammar_factory = None;
         }
         #[cfg(not(feature = "guided-decoding"))]

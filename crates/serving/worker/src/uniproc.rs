@@ -138,7 +138,10 @@ impl Executor for UniProcExecutor {
     }
 
     /// Straight through to the worker, which samples.
-    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
         self.worker.set_grammar_vocab(vocab);
     }
 
@@ -264,10 +267,7 @@ mod tests {
         let worker = NoopWorker::with_defaults(16 * 1024 * 1024);
         let recording = crate::worker::StopRecordingWorker(worker, handed.clone());
         let mut exec = UniProcExecutor::new(Box::new(recording));
-        exec.set_grammar_vocab(&scratchy_serving_engine::grammar_vocab::GrammarVocab {
-            tokens: None,
-            stop_token_ids: vec![2, 0],
-        });
+        exec.set_grammar_vocab(crate::worker::test_grammar_vocab(&[2, 0]).as_ref());
         assert_eq!(*handed.lock().unwrap(), [2, 0]);
     }
 

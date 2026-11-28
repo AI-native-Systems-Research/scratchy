@@ -97,7 +97,10 @@ impl Executor for MultiNodeExecutor {
     }
 
     /// To the leader's own executor: the leader samples.
-    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
         self.inner.set_grammar_vocab(vocab);
     }
 

@@ -500,7 +500,7 @@ pub trait Executor: Send {
     /// ([`crate::worker::Worker::set_grammar_vocab`]): the engine calls it once, as it is built.
     /// `EngineCore` stops a request on the same ids, so the two can't disagree. No default: an
     /// executor that kept them from its workers would leave their grammars with no vocabulary.
-    fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab);
+    fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>);
 
     /// Check whether the executor is healthy.
     ///
@@ -698,7 +698,7 @@ impl NoopExecutor {
 
 impl Executor for NoopExecutor {
     /// It samples no grammar.
-    fn set_grammar_vocab(&mut self, _vocab: &crate::grammar_vocab::GrammarVocab) {}
+    fn set_grammar_vocab(&mut self, _vocab: Option<&crate::grammar_vocab::GrammarVocab>) {}
 
     fn pipelines_speculative_steps(&self) -> bool {
         self.pipelines

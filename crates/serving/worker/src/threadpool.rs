@@ -41,7 +41,7 @@ enum Request {
     DetermineAvailableMemory,
     /// The serving tokenizer and the engine's stop tokens, for the worker's grammars
     /// (`Worker::set_grammar_vocab`).
-    SetGrammarVocab(scratchy_serving_engine::grammar_vocab::GrammarVocab),
+    SetGrammarVocab(Option<scratchy_serving_engine::grammar_vocab::GrammarVocab>),
     CheckHealth,
     Shutdown,
 }
@@ -85,7 +85,7 @@ fn worker_loop(
                 Response::AvailableMemory(worker.determine_available_memory())
             }
             Request::SetGrammarVocab(vocab) => {
-                worker.set_grammar_vocab(&vocab);
+                worker.set_grammar_vocab(vocab.as_ref());
                 Response::GrammarVocabSet
             }
             Request::CheckHealth => Response::HealthOk(worker.check_health()),
@@ -200,8 +200,11 @@ impl Executor for ThreadPoolExecutor {
     }
 
     /// To every worker thread, each of which samples on its rank.
-    fn set_grammar_vocab(&mut self, vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
-        self.broadcast(|| Request::SetGrammarVocab(vocab.clone()));
+    fn set_grammar_vocab(
+        &mut self,
+        vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
+        self.broadcast(|| Request::SetGrammarVocab(vocab.cloned()));
     }
 
     fn initialize_cache(
@@ -317,10 +320,7 @@ mod tests {
             .collect();
         let mut exec =
             ThreadPoolExecutor::new(workers, ResolvedParallelConfig::tensor_parallel(2, 0));
-        exec.set_grammar_vocab(&scratchy_serving_engine::grammar_vocab::GrammarVocab {
-            tokens: None,
-            stop_token_ids: vec![2, 0],
-        });
+        exec.set_grammar_vocab(crate::worker::test_grammar_vocab(&[2, 0]).as_ref());
         for h in &handed {
             assert_eq!(*h.lock().unwrap(), [2, 0]);
         }

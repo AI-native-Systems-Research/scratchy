@@ -40,7 +40,10 @@ pub(crate) fn solo_step_is_decode(
 
 impl Worker for SpyreWorker {
     /// The Spyre worker applies no grammar.
-    fn set_grammar_vocab(&mut self, _vocab: &scratchy_serving_engine::grammar_vocab::GrammarVocab) {
+    fn set_grammar_vocab(
+        &mut self,
+        _vocab: Option<&scratchy_serving_engine::grammar_vocab::GrammarVocab>,
+    ) {
     }
 
     /// THE CONTEXT THE POOL CAN ADDRESS, so the ENGINE rejects an over-long prompt at admission

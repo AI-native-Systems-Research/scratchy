@@ -240,10 +240,10 @@ impl EngineCore {
         // ⭐ A guided grammar is built over the tokenizer serving the model, and a finished one
         // ends on what stops a request here, not on a guess of the tokenizer's
         // (`grammar::build_parser_factory`).
-        executor.set_grammar_vocab(&crate::grammar_vocab::GrammarVocab {
-            tokens: config.grammar_tokens.clone(),
-            stop_token_ids: config.eos_token_ids.clone(),
+        let vocab = (config.grammar_tokens.clone()).and_then(|tokens| {
+            crate::grammar_vocab::GrammarVocab::new(tokens, &config.eos_token_ids)
         });
+        executor.set_grammar_vocab(vocab.as_ref());
         use scratchy_serving_scheduler::scheduler::core::SimpleBlockTracker;
 
         let kv_cache: Box<dyn scratchy_serving_scheduler::scheduler::core::KVCacheManagerOps> = {
@@ -2757,17 +2757,17 @@ mod tests {
         fn shutdown(&mut self) {
             self.0.shutdown()
         }
-        fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab) {
-            *self.1.lock().unwrap() = Some(vocab.clone());
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
+            *self.1.lock().unwrap() = vocab.cloned();
         }
     }
 
-    /// A one-token vocabulary, for handing over.
+    /// A three-token vocabulary, for handing over.
     struct OneToken;
 
     impl crate::grammar_vocab::GrammarTokens for OneToken {
         fn vocab_size(&self) -> u32 {
-            1
+            3
         }
         fn token(&self, _id: u32) -> crate::grammar_vocab::GrammarToken<'_> {
             crate::grammar_vocab::GrammarToken::Text(b"a")
@@ -2791,15 +2791,15 @@ mod tests {
         let executor = StopRecordingExecutor(NoopExecutor::new(1024), handed.clone());
         let _engine = EngineCore::new(config, Box::new(executor));
         let handed = handed.lock().unwrap().take().unwrap();
-        assert_eq!(handed.stop_token_ids, [2, 0]);
-        assert!(std::sync::Arc::ptr_eq(&handed.tokens.unwrap(), &tokens));
+        assert_eq!(handed.stops().all(), [2, 0]);
+        assert!(std::sync::Arc::ptr_eq(handed.tokens(), &tokens));
     }
 
     /// A [`NoopExecutor`] whose worker keeps recurrent-state snapshots (a GDN hybrid).
     struct SnapshottingExecutor(NoopExecutor);
 
     impl Executor for SnapshottingExecutor {
-        fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab) {
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
             self.0.set_grammar_vocab(vocab)
         }
         fn execute_model(
@@ -2878,7 +2878,7 @@ mod tests {
     struct FailingFillsExecutor(NoopExecutor, std::sync::Arc<std::sync::Mutex<Seen>>);
 
     impl Executor for FailingFillsExecutor {
-        fn set_grammar_vocab(&mut self, vocab: &crate::grammar_vocab::GrammarVocab) {
+        fn set_grammar_vocab(&mut self, vocab: Option<&crate::grammar_vocab::GrammarVocab>) {
             self.0.set_grammar_vocab(vocab)
         }
         fn execute_model(

@@ -677,7 +677,8 @@ pub fn bake(tokenizer_json: &str, digest: &str) -> Result<Bake, String> {
     // its piece table decode it as the file's does.
     let leaked: &'static [u8] = aligned_copy(&tables);
     let baked = load(digest, leaked, &pipeline)?;
-    let table = pieces.as_deref().map(pieces::Pieces::parse).transpose()?;
+    let table = (pieces.as_deref().map(pieces::Pieces::parse).transpose()?)
+        .and_then(pieces::Pieces::joined);
     let (mut run, mut decoded) = (Vec::new(), String::new());
     for text in CORPUS {
         for special in [false, true] {
