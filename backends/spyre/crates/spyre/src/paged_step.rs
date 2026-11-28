@@ -268,13 +268,19 @@ pub fn first_active(step: &PagedStep, rows: &StepRows) -> usize {
 /// ⭐ THE MASK CELL — the additive mask value of the query at `pos` against the key at absolute
 /// position `kv`: 0 inside the query's reach (at or before `pos`, at or after [`window_start`] at
 /// it), [`MASKED`] everywhere else. THE ONE statement of the mask's value law: the sequence stack
-/// ([`mask_stack_of`]) and the decode batch's chunk masks ([`batch_sources`]) both read it.
+/// ([`mask_stack`]) and the decode batch's chunk masks ([`batch_sources`]) both read it.
 fn mask_cell(step: &PagedStep, pos: usize, kv: usize) -> f32 {
-    if kv <= pos && kv >= window_start(step, pos) {
+    if reach(step.window, pos).contains(&kv) {
         0.0
     } else {
         MASKED
     }
+}
+
+/// The keys the query at `pos` attends: `[window_start, pos]` — the one statement of the mask's
+/// reach, read by [`mask_cell`] and, as a run of each line, by [`CausalStack`].
+fn reach(window: Option<std::num::NonZeroU32>, pos: usize) -> std::ops::RangeInclusive<usize> {
+    reach_start(window, pos)..=pos
 }
 
 /// The page index table: `[walk, INT32_ELEMS_PER_STICK]` int32, row `i` holding the walk's block
@@ -354,10 +360,10 @@ impl CausalStack {
             return 0..0;
         };
         let (i, r) = (line / self.q, line % self.q);
-        let pos = rows.pos(r);
+        let keys = reach(self.window, rows.pos(r));
         let base = (self.anchor + i) * self.slots;
-        let hi = (pos + 1).saturating_sub(base).min(self.slots);
-        let lo = reach_start(self.window, pos).saturating_sub(base).min(hi);
+        let hi = (keys.end() + 1).saturating_sub(base).min(self.slots);
+        let lo = keys.start().saturating_sub(base).min(hi);
         lo..hi
     }
 
@@ -509,7 +515,6 @@ fn step_tables(
     step: &SequenceStep,
     reqs: &[RequestStep<'_>],
 ) -> Result<(Vec<(u32, CausalStack)>, WordTables), PagedStepError> {
-    let words = |w: Vec<i32>| -> Vec<u8> { w.into_iter().flat_map(i32::to_le_bytes).collect() };
     let (w, cap) = (
         step.extent.per_request().get() as usize,
         step.extent.requests().get() as usize,
@@ -549,10 +554,10 @@ fn step_tables(
         use scratchy_triton_splice::WindowTable as W;
         int32.push((
             tid(W::PageTable),
-            words(table),
+            le_words(table),
             vec![walk, INT32_ELEMS_PER_STICK],
         ));
-        int32.push((tid(W::QueryRows), words(query), vec![w]));
+        int32.push((tid(W::QueryRows), le_words(query), vec![w]));
         masks.push((tid(W::Mask), mask));
     }
     // ⭐ THE KV WRITE INDEX — packed over the graph's rows, head-major (see this fn's doc).
@@ -569,16 +574,16 @@ fn step_tables(
             }
         }
     }
-    int32.push((step.write_rows(), words(write), vec![nkvh * cap * w]));
+    int32.push((step.write_rows(), le_words(write), vec![nkvh * cap * w]));
     if step.reads_kv_row_pool() {
         int32.push((
             step.kv_row_pool(),
-            words(kv_row_pool(step)),
+            le_words(kv_row_pool(step)),
             vec![step.pages.get() as usize, nkvh],
         ));
         // The add identity the chained index's run copy reads on the card.
         let run = ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as usize;
-        int32.push((step.int32_zero(), words(vec![0; run]), vec![1, run]));
+        int32.push((step.int32_zero(), le_words(vec![0; run]), vec![1, run]));
     }
     Ok((masks, int32))
 }
@@ -664,7 +669,6 @@ pub fn batch_sources(
             )));
         }
     }
-    let words = |w: Vec<i32>| -> Vec<u8> { w.into_iter().flat_map(i32::to_le_bytes).collect() };
     // Each entry as the `rows_per_page` rows `x · rows_per_page + a` the kernel gathers by.
     let per = chunking.rows_per_page as i32;
     let fold = |x: &[i32]| -> Vec<i32> {
@@ -724,13 +728,13 @@ pub fn batch_sources(
     Ok(StepSources {
         masks: vec![(step.chunk_masks(), chunk_masks, vec![c * e, slots])],
         int32: vec![
-            (step.rep_rows(), words(fold(&rep)), vec![e * per as usize]),
+            (step.rep_rows(), le_words(fold(&rep)), vec![e * per as usize]),
             (
                 step.chunk_pages(),
-                words(fold(&pages)),
+                le_words(fold(&pages)),
                 vec![c * e * per as usize],
             ),
-            (step.write_rows(), words(write), vec![nkvh * b]),
+            (step.write_rows(), le_words(write), vec![nkvh * b]),
         ],
     })
 }
