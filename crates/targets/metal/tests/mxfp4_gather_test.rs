@@ -29,7 +29,11 @@ fn e2m1(code: u8) -> f32 {
 
 /// MLX's E8M0 scale (`fp8.h`): `2^(e - 127)`, `e == 0` reading 2^-127.
 fn e8m0(e: u8) -> f32 {
-    f32::from_bits(if e == 0 { 0x40_0000 } else { u32::from(e) << 23 })
+    f32::from_bits(if e == 0 {
+        0x40_0000
+    } else {
+        u32::from(e) << 23
+    })
 }
 
 /// An expert bank stored MXFP4: `experts` matrices of `n` rows by `k` inputs.
@@ -49,15 +53,30 @@ impl Bank {
             .map(|i| code(2 * i) | code(2 * i + 1) << 4)
             .collect();
         let scales = (0..experts * n * k / GROUP)
-            .map(|g| if g % 97 == 13 { 0 } else { 118 + (g * 5 % 8) as u8 })
+            .map(|g| {
+                if g % 97 == 13 {
+                    0
+                } else {
+                    118 + (g * 5 % 8) as u8
+                }
+            })
             .collect();
-        Self { n, k, codes, scales }
+        Self {
+            n,
+            k,
+            codes,
+            scales,
+        }
     }
 
     fn weight(&self, e: usize, r: usize, kk: usize) -> f32 {
         let i = (e * self.n + r) * self.k + kk;
         let byte = self.codes[i / 2];
-        let q = if i.is_multiple_of(2) { byte & 0xf } else { byte >> 4 };
+        let q = if i.is_multiple_of(2) {
+            byte & 0xf
+        } else {
+            byte >> 4
+        };
         e8m0(self.scales[i / GROUP]) * e2m1(q)
     }
 
@@ -136,9 +155,16 @@ fn the_gather_matvec_dequantizes_as_mlx() {
             },
             rows: GatherRows::Tokens(TopK(top_k as u32)),
         };
-        let stem = if fast { "gather_qmv_fast" } else { "gather_qmv" };
+        let stem = if fast {
+            "gather_qmv_fast"
+        } else {
+            "gather_qmv"
+        };
         let symbol = format!("mxfp4_{stem}_bf16_s_bf16_gs_{GROUP}_b_4");
-        let (w, s) = (shared_slice(&device, &bank.codes), shared_slice(&device, &bank.scales));
+        let (w, s) = (
+            shared_slice(&device, &bank.codes),
+            shared_slice(&device, &bank.scales),
+        );
         let xb = shared_slice(&device, &bf16_bits(&x));
         let ix = shared_slice(&device, &picks);
         let y = shared_slice(&device, &vec![0x7fc0u16; tokens * top_k * n]);
@@ -175,8 +201,18 @@ fn the_grouped_gemm_dequantizes_as_mlx() {
     let w = shared_slice(&device, &bank.codes);
     let s = shared_slice(&device, &bank.scales);
     let kernels = [
-        ("quantized_qmm", "mxfp4_gather_qmm_t", 32usize, (32usize, 2usize, 2usize)),
-        ("quantized_qmm_nax", "mxfp4_gather_qmm_t_nax", 64, (128, 1, 1)),
+        (
+            "quantized_qmm",
+            "mxfp4_gather_qmm_t",
+            32usize,
+            (32usize, 2usize, 2usize),
+        ),
+        (
+            "quantized_qmm_nax",
+            "mxfp4_gather_qmm_t_nax",
+            64,
+            (128, 1, 1),
+        ),
     ];
     for (library, stem, tile, threads) in kernels.into_iter().filter(|k| nax || k.2 == 32) {
         // Expert 2's run, then expert 0's — each a tile and a part, padded — then a sentinel tile.

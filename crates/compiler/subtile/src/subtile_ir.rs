@@ -989,7 +989,16 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
                 k,
                 quant,
                 bundle,
-            } => (proj, n, k, quant.format(), quant.group().get(), quant.bits().get(), bundle).hash(h),
+            } => (
+                proj,
+                n,
+                k,
+                quant.format(),
+                quant.group().get(),
+                quant.bits().get(),
+                bundle,
+            )
+                .hash(h),
             SubOp::ExpertGatedAct { act } => act.hash(h),
             SubOp::ExpertAct { act } => act.hash(h),
             SubOp::ExpertCombine { hidden, shared } => (hidden, shared).hash(h),

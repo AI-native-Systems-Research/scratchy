@@ -808,7 +808,8 @@ impl Recording<'_> {
     fn block(&self, i: usize) -> Result<st::MoeBlock, StepRefusal> {
         let (mut experts, mut k, mut inter, mut hidden) = (None, None, None, None);
         let (mut router, mut bundle, mut input) = (None, None, st::RouterInput::Raw);
-        let (mut format, mut group_size, mut gate, mut up, mut down) = (None, None, None, None, None);
+        let (mut format, mut group_size, mut gate, mut up, mut down) =
+            (None, None, None, None, None);
         let mut router_in = None;
         for j in self.group(i) {
             match *self.op(j) {

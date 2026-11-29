@@ -152,7 +152,9 @@ impl StorageFormat {
     pub fn codes(&self) -> Option<scratchy_tensors::Codes> {
         match *self {
             Self::Affine { bits, group_size } => scratchy_tensors::Codes::affine(bits, group_size),
-            Self::Mxfp4 => scratchy_tensors::Codes::new(scratchy_tensors::CodesFormat::Mxfp4, 4, 32),
+            Self::Mxfp4 => {
+                scratchy_tensors::Codes::new(scratchy_tensors::CodesFormat::Mxfp4, 4, 32)
+            }
             _ => None,
         }
     }

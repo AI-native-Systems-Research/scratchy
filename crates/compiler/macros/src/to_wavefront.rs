@@ -1972,18 +1972,17 @@ pub fn lower_decode_to_wavefront(
                     })? as u32;
                 // The bank's storage, as the bundle weight's FUF storage states it
                 // (`storage_format_for_weight`: a gpt-oss bundle's is its expert bank's).
-                let quant = match (crate::weight_vocab::weight_storage_of(node))
-                    .and_then(|s| s.codes())
-                {
-                    Some(codes) => ExpertQuant::of(codes),
-                    None => {
-                        return Err(BridgeError::NoKernel {
-                            tile,
-                            detail: "gptoss_moe without MLX expert storage has no kernel \
+                let quant =
+                    match (crate::weight_vocab::weight_storage_of(node)).and_then(|s| s.codes()) {
+                        Some(codes) => ExpertQuant::of(codes),
+                        None => {
+                            return Err(BridgeError::NoKernel {
+                                tile,
+                                detail: "gptoss_moe without MLX expert storage has no kernel \
                                      (no expert kernel takes dense expert storage)",
-                        });
-                    }
-                };
+                            });
+                        }
+                    };
                 // The SwiGLU-OAI limit is BAKED as 7.0 into the kernels
                 // (`swiglu_oai_mul_f`, the GATED_ACT==2 epilogue); gpt-oss is
                 // the only consumer, so a config carrying any other limit is
