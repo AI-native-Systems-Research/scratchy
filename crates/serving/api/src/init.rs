@@ -264,8 +264,10 @@ const SWA_PREFILL_CHUNK_CAP: usize = 2048;
 ///    `{content: ...}` object) naming the actual end-of-turn token
 ///    for the chat template (e.g. Llama-3-Instruct stores
 ///    `"<|eot_id|>"` here, distinct from `config.json::eos_token_id`
-///    = 128001 which is `<|end_of_text|>`). Resolved against the
-///    loaded tokenizer's vocab; missing tokenizer → skipped.
+///    = 128001 which is `<|end_of_text|>`) — and
+///    `special_tokens_map.json::eos_token`, the other file transformers'
+///    tokenizer reads it from. Resolved against the loaded tokenizer's
+///    vocab; missing tokenizer → skipped.
 ///
 /// Without #3 the chat loop never stops on `<|eot_id|>` (128009) for
 /// Llama-3-Instruct: `config.json::eos_token_id` is 128001, the base
@@ -324,21 +326,25 @@ fn resolve_eos_token_ids(
         }
     }
 
-    // (3) tokenizer_config.json::eos_token (string) → resolved via tokenizer.
+    // (3) The `eos_token` (string, or `{content: ...}`) of tokenizer_config.json and of
+    // special_tokens_map.json → resolved via tokenizer: the two files transformers' tokenizer
+    // reads it from.
     let tok_cfg_path = dir.join("tokenizer_config.json");
-    if let (Ok(bytes), Some(tokenizer)) = (std::fs::read(&tok_cfg_path), preloaded_tokenizer)
-        && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(eos) = json.get("eos_token")
-    {
-        let token_str: Option<&str> = if let Some(s) = eos.as_str() {
-            Some(s)
-        } else {
-            eos.get("content").and_then(|v| v.as_str())
-        };
-        if let Some(s) = token_str
-            && let Some(id) = tokenizer.token_to_id(s)
+    for path in [tok_cfg_path.clone(), dir.join("special_tokens_map.json")] {
+        if let (Ok(bytes), Some(tokenizer)) = (std::fs::read(&path), preloaded_tokenizer)
+            && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(eos) = json.get("eos_token")
         {
-            push(id, &mut out);
+            let token_str: Option<&str> = if let Some(s) = eos.as_str() {
+                Some(s)
+            } else {
+                eos.get("content").and_then(|v| v.as_str())
+            };
+            if let Some(s) = token_str
+                && let Some(id) = tokenizer.token_to_id(s)
+            {
+                push(id, &mut out);
+            }
         }
     }
 
@@ -2339,6 +2345,41 @@ mod tests {
             resolve_eos_token_ids(&config, Some(dir.path()), Some(&tokenizer)),
             vec![248044, 248046]
         );
+    }
+
+    /// A checkpoint that declares its end of sequence only in `special_tokens_map.json` stops on
+    /// it, as transformers' tokenizer reads it there; the same token in `tokenizer_config.json`
+    /// adds nothing beside it. One that declares it nowhere has none.
+    #[test]
+    fn a_checkpoint_declaring_its_eos_only_in_the_special_tokens_map_stops_on_it() {
+        let tokenizer_json = r#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false,
+                 "rstrip": false, "normalized": false, "special": true}
+            ],
+            "model": {"type": "BPE", "merges": [], "vocab": {"a": 0, "b": 1, "</s>": 2}}
+        }"#;
+        let tokenizer = Tokenizer::from_hf_tokenizer(tokenizer_json.parse().unwrap());
+        let config = HfModelConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let resolved = || resolve_eos_token_ids(&config, Some(dir.path()), Some(&tokenizer));
+        assert!(resolved().is_empty(), "declared nowhere");
+
+        std::fs::write(
+            dir.path().join("special_tokens_map.json"),
+            r#"{"eos_token": {"content": "</s>", "lstrip": false, "normalized": false,
+                              "rstrip": false, "single_word": false}}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(), vec![2]);
+
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"eos_token": "</s>"}"#,
+        )
+        .unwrap();
+        assert_eq!(resolved(), vec![2]);
     }
 
     #[test]
