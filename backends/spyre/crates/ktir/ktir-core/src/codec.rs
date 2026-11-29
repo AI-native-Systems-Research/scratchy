@@ -887,4 +887,3 @@ mod tile_round_tests {
 /// past 464 it is NaN) and the finite max — stated once on the dtype's own crate
 /// ([`scratchy_tensors::fp8`]) and read here under the names every KTIR caller uses.
 pub use scratchy_tensors::fp8::{E4M3_FMAX, e4m3_to_f32, f32_to_e4m3, round_e4m3_in_place};
-

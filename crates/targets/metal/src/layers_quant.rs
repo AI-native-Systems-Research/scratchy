@@ -12,11 +12,11 @@
 
 use anyhow::Result;
 // The tree's one `float8_e4m3fn` decode: the NVFP4 fold turns its per-block scales to `f32` with it.
-use scratchy_tensors::fp8::e4m3_to_f32;
 use scratchy_layers::{Embedding, Linear, LinearLayer};
 use scratchy_quantizations::{
     AffineQuantEmbedding, AffineQuantLinear, Nvfp4Linear, affine_dequant_b4_to_dtype,
 };
+use scratchy_tensors::fp8::e4m3_to_f32;
 use scratchy_tensors::{DType, GpuTensor, WeightSource};
 
 use crate::weights::GpuWeights;
