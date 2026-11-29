@@ -9486,20 +9486,34 @@ fn lower_moe_step(
                 .collect();
                 let mut bindings = weights.clone();
                 bindings.extend([x_pad, s.at(4, out), scratch_at(5, s.l.grp_indices_pad)]);
+                // The format's GEMM (`MetalCodes::w4a8`): affine's offset-8 int4 tiles, or
+                // MXFP4's E2M1 codes decoded split over K.
+                let format = b.quant.codes.format();
+                let (symbol, cols, threads) = match MetalCodes::of(format).w4a8 {
+                    super::kernel_constants::W4a8Weights::Int4Offset8 => (
+                        qmm_w4a8_static_name(W4a8Rows::Grouped, dtype, scale_dtype, gs.get(), tile),
+                        tile.cols(),
+                        32 * tile.simdgroups(),
+                    ),
+                    super::kernel_constants::W4a8Weights::StagedE2m1 => {
+                        let split = crate::quantized::MXFP4_GROUPED_SPLIT;
+                        (
+                            crate::quantized::mxfp4_gather_qmm_w4a8_splitk_static_name(
+                                dtype, split,
+                            ),
+                            crate::quantized::MXFP4_SPLITK_COLS,
+                            32 * split.ways(),
+                        )
+                    }
+                };
                 let gemm = cmd(
                     KernelId::AffineGatherQmmW4a8,
                     "quantized_qmm_nax",
-                    qmm_w4a8_static_name(
-                        W4a8Rows::Grouped,
-                        dtype,
-                        scale_dtype,
-                        (b.quant.codes.format(), gs.get()),
-                        tile,
-                    ),
+                    symbol,
                     constants,
                     grid(
-                        (n_out / tile.cols(), mpad / W4A8_TILE_ROWS, 1),
-                        (32 * tile.simdgroups(), 1, 1),
+                        (n_out / cols, mpad / W4A8_TILE_ROWS, 1),
+                        (threads, 1, 1),
                         None,
                     ),
                     bindings,
@@ -12612,7 +12626,7 @@ mod tests {
                 W4a8Rows::Dense,
                 dequant_dtype_for(&p),
                 scale_dtype_for(&p),
-                (CodesFormat::Affine, 64),
+                64,
                 W4a8Tile::Cols128
             )
         );

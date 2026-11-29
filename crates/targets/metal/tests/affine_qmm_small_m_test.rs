@@ -16,10 +16,10 @@ use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::Mtl4DispatchBatch;
 use scratchy_target_metal::quantized::{
-    DequantDtype, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4A8_GROUPED_TILE, W4A8_TILE_ROWS,
-    W4a8Act, W4a8Gemm, W4a8Rows, W4a8SplitK, W4a8Tile, qmm_w4a8_static_name,
-    small_m_kernel_static_name, w4a8_act_quant_static_name, w4a8_quant_static_name,
-    w4a8_scratch_bytes,
+    DequantDtype, MXFP4_SPLITK_COLS, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile, W4A8_GROUPED_TILE,
+    W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8SplitK, W4a8Tile,
+    mxfp4_gather_qmm_w4a8_splitk_static_name, qmm_w4a8_static_name, small_m_kernel_static_name,
+    w4a8_act_quant_static_name, w4a8_quant_static_name, w4a8_scratch_bytes,
 };
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
@@ -599,7 +599,10 @@ fn w4a8_grouped_mxfp4_expert_runs() {
     with_nax(|device, cache| {
         for act in [Dtype::Bf16, Dtype::F16] {
             let mxfp4 = (CodesFormat::Mxfp4, 32);
-            run_grouped(device, cache, act, Dtype::Bf16, mxfp4, &[5, 16, 17, 40, 0]);
+            for split in [W4a8SplitK::Ways4, W4a8SplitK::Ways8] {
+                let runs = &[5, 16, 17, 40, 0];
+                run_grouped_at(device, cache, act, Dtype::Bf16, mxfp4, runs, Some(split));
+            }
         }
     });
 }
@@ -792,8 +795,22 @@ fn run_grouped(
     cache: &SpecializedPipelineCache,
     act: Dtype,
     scale: Dtype,
+    codes: (CodesFormat, usize),
+    counts: &[usize],
+) {
+    run_grouped_at(device, cache, act, scale, codes, counts, None)
+}
+
+/// [`run_grouped`] through the affine tiled GEMM (`split: None`), or MXFP4's split-K one at
+/// `split`'s simdgroups.
+fn run_grouped_at(
+    device: &Device,
+    cache: &SpecializedPipelineCache,
+    act: Dtype,
+    scale: Dtype,
     (format, gs): (CodesFormat, usize),
     counts: &[usize],
+    split: Option<W4a8SplitK>,
 ) {
     let (n, k, experts, run) = (192, 512, counts.len(), 64);
     let m = experts * run;
@@ -866,8 +883,18 @@ fn run_grouped(
     let scratch = shared(device, &vec![0xffu8; scratch_bytes]);
     let y_buf = shared(device, &vec![0u16; m * n]);
     let tile = W4A8_GROUPED_TILE;
-    let codes_at = (format, gs as u32);
-    let name = qmm_w4a8_static_name(W4a8Rows::Grouped, act.act(), scale.scale(), codes_at, tile);
+    let (name, cols, threads) = match split {
+        None => (
+            qmm_w4a8_static_name(W4a8Rows::Grouped, act.act(), scale.scale(), gs as u32, tile),
+            tile.cols(),
+            32 * tile.simdgroups(),
+        ),
+        Some(split) => (
+            mxfp4_gather_qmm_w4a8_splitk_static_name(act.act(), split),
+            MXFP4_SPLITK_COLS,
+            32 * split.ways(),
+        ),
+    };
     let mut batch = Mtl4DispatchBatch::begin(device).expect("mtl4");
     batch.encode(
         &pipeline(w4a8_quant_static_name(W4a8Rows::Grouped, act.act())),
@@ -892,8 +919,8 @@ fn run_grouped(
         &[],
         &[],
         &[],
-        size(n / tile.cols() as usize, m / W4A8_TILE_ROWS as usize),
-        size(32 * tile.simdgroups() as usize, 1),
+        size(n / cols as usize, m / W4A8_TILE_ROWS as usize),
+        size(threads as usize, 1),
     );
     batch.commit(true);
     let got: Vec<u16> =

@@ -1073,8 +1073,7 @@ impl W4a8Gemm {
     ) -> &'static str {
         match self {
             Self::Tiled(tile) => {
-                let affine = (scratchy_tensors::CodesFormat::Affine, group_size);
-                qmm_w4a8_static_name(W4a8Rows::Dense, dtype, scale_dtype, affine, tile)
+                qmm_w4a8_static_name(W4a8Rows::Dense, dtype, scale_dtype, group_size, tile)
             }
             Self::SplitK(split) => qmm_w4a8_splitk_static_name(
                 dtype,
@@ -1144,11 +1143,10 @@ pub enum W4a8Rows {
 }
 
 impl W4a8Rows {
-    /// Its kernels' infix after the format's stem: `_` or `_gather_`.
-    fn infix(self) -> &'static str {
+    fn prefix(self) -> &'static str {
         match self {
-            Self::Dense => "_",
-            Self::Grouped => "_gather_",
+            Self::Dense => "affine_",
+            Self::Grouped => "affine_gather_",
         }
     }
 }
@@ -1203,47 +1201,73 @@ pub fn w4a8_act_quant_static_name(act: W4a8Act, dtype: DequantDtype) -> &'static
     }
 }
 
-/// `<mode>[_gather]_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>` for weights
-/// stored `format` (its MLX mode the stem, [`codes_scale_infix`] the scale's):
-/// `affine_gather_qmm_w4a8…`, `mxfp4_gather_qmm_w4a8…`.
+/// `affine_[gather_]qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>`.
 pub fn qmm_w4a8_static_name(
     rows: W4a8Rows,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    (format, group_size): (scratchy_tensors::CodesFormat, u32),
+    group_size: u32,
     tile: W4a8Tile,
 ) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = (
-        W4a8Rows,
-        DequantDtype,
-        ScaleDtype,
-        scratchy_tensors::CodesFormat,
-        u32,
-        W4a8Tile,
-    );
+    type Key = (W4a8Rows, DequantDtype, ScaleDtype, u32, W4a8Tile);
     static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
     let mut guard = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("qmm_w4a8_static_name cache poisoned");
     guard
-        .entry((rows, dtype, scale_dtype, format, group_size, tile))
+        .entry((rows, dtype, scale_dtype, group_size, tile))
         .or_insert_with(|| {
             Box::leak(
                 format!(
-                    "{}{}qmm_w4a8_{}_s_{}_gs_{group_size}_tn_{}_nsg_{}",
-                    format.mode(),
-                    rows.infix(),
+                    "{}qmm_w4a8_{}_s_{}_gs_{group_size}_tn_{}_nsg_{}",
+                    rows.prefix(),
                     dtype.symbol_infix(),
-                    codes_scale_infix(format, scale_dtype),
+                    scale_dtype.symbol_infix(),
                     tile.cols(),
                     tile.simdgroups(),
                 )
                 .into_boxed_str(),
             )
         })
+}
+
+/// The output columns a split-K MXFP4 W4A8 threadgroup covers (`mxfp4_gather_qmm_w4a8_splitk`):
+/// each simdgroup stages its own 64-chunk of them as int8s.
+pub const MXFP4_SPLITK_COLS: u32 = 32;
+
+/// The ways the MXFP4 grouped W4A8 GEMM splits K. Base M5, gpt-oss-20b OptiQ's 64-token prefill
+/// (its 72 expert GEMMs): 4 ways 114-122 ms, 8 ways 127-144 ms, the threadgroup-tiled kernel 118-128
+/// ms; 64 columns at 4 ways 221-239 ms.
+pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
+
+/// The MXFP4 grouped W4A8 GEMM split over K (`mxfp4_gather_qmm_w4a8_splitk`):
+/// [`MXFP4_SPLITK_COLS`] output columns a threadgroup, `split`'s simdgroups each decoding and
+/// multiplying every `ways()`-th 64-chunk.
+pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
+    dtype: DequantDtype,
+    split: W4a8SplitK,
+) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<(DequantDtype, W4a8SplitK), &'static str>>> =
+        OnceLock::new();
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("mxfp4_gather_qmm_w4a8_splitk_static_name cache poisoned");
+    guard.entry((dtype, split)).or_insert_with(|| {
+        Box::leak(
+            format!(
+                "mxfp4_gather_qmm_w4a8_splitk_{}_s_e8m0_gs_32_tn_{MXFP4_SPLITK_COLS}_ks_{}",
+                dtype.symbol_infix(),
+                split.ways(),
+            )
+            .into_boxed_str(),
+        )
+    })
 }
 
 /// `affine_qmm_w4a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>` at the bucket's rows,

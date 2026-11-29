@@ -1529,7 +1529,7 @@ template <typename T, typename S, int G, int TN, int NSG>
 // matmuls a chunk, one an E8M0 group, each scaled by half its group's exponent; no bias:
 //   y[m,n] = Σ_c a[m,c] · Σ_{h∈0,1} (2^(e[n,2c+h]-127) / 2) · (xq_{c,h} · 2·e2m1_{c,h}[n])
 // Buffers as `affine_gather_qmm_w4a8` (biases[2] unbound): w[0] scales[1] scratch[3] y[4]
-// indices[5]; grid (N/TN, M/32), 32·NSG threads.
+// indices[5].
 // ─────────────────────────────────────────────────────────────────
 
 // E2M1 code `c` (its low 4 bits) doubled, as an integer: magnitude 2·{0, .5, 1, 1.5, 2, 3, 4, 6}
@@ -1544,22 +1544,32 @@ inline char4 e2m1_x2_4(uint w) {
     return char4(e2m1_x2(w), e2m1_x2(w >> 4), e2m1_x2(w >> 8), e2m1_x2(w >> 12));
 }
 
-template <typename T, int TM, int TN, int NSG>
-METAL_FUNC void qmm_w4a8_mxfp4_impl(
+// Split over K (`affine_qmm_w4a8_splitk`'s shape): KS simdgroups a threadgroup, each over every
+// KS-th 64-chunk of the whole TM x TN tile, decoding its chunk into its OWN threadgroup tile (a
+// simdgroup barrier, never a threadgroup one, between the decode and the multiply), the partial
+// tiles summed pairwise through threadgroup memory at the end. A simdgroup's decode overlaps the
+// others' multiplies, so the decode the int4 kernel has no need of hides inside a threadgroup:
+// the grouped grid's few rows an expert leave a wide chip's cores a few dozen threadgroups each,
+// too few for other threadgroups to hide a decode two threadgroup barriers a chunk serialize.
+// Grid (N/TN, M/32), 32·KS threads.
+template <typename T, int TM, int TN, int KS>
+METAL_FUNC void qmm_w4a8_mxfp4_splitk_impl(
     const device uchar* w, const device uint8_t* scales, const device uchar* scratch,
-    device T* y, uint2 tgid, uint tid, threadgroup int8_t* stage) {
+    device T* y, uint2 tgid, uint sg, uint lane, threadgroup int8_t* stages,
+    threadgroup float* red) {
     using namespace mpp::tensor_ops;
     using Ext = dextents<int32_t, 2>;
     constexpr int G = 32;
     const int K = QMM_K, N = QMM_N, M = QMM_M, KG = K / G, KC = K / 64;
     using XA = tensor<device int8_t, Ext, tensor_inline>;
     using XS = tensor<threadgroup int8_t, Ext, tensor_inline>;
+    threadgroup int8_t* stage = stages + int(sg) * TN * 64;
     XA A((device int8_t*)scratch, Ext(K, M));
     XS B(stage, Ext(64, TN));
     const device float2* qa = (const device float2*)(scratch + int64_t(M) * K);
     constexpr auto desc =
         matmul2d_descriptor(TM, TN, G, false, true, false, matmul2d_descriptor::mode::multiply);
-    matmul2d<desc, execution_simdgroups<NSG>> op;
+    matmul2d<desc, execution_simdgroups<1>> op;
     const int row0 = int(tgid.y) * TM, col0 = int(tgid.x) * TN;
     auto sA0 = A.template slice<G, TM>(0, row0);
     auto sB0 = B.template slice<G, TN>(0, 0);
@@ -1568,18 +1578,17 @@ METAL_FUNC void qmm_w4a8_mxfp4_impl(
     _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
     }
-    for (int c = 0; c < KC; ++c) {
-        // The chunk's TN rows of 32 bytes, eight words a row, the threadgroup's lanes reading
-        // consecutive words: each word's eight codes doubled, as int8s, at the row's 8·word.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int wi = int(tid); wi < TN * 8; wi += NSG * 32) {
+    for (int c = int(sg); c < KC; c += KS) {
+        // The chunk's TN rows of 32 bytes, eight words a row, the lanes reading consecutive words.
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (int wi = int(lane); wi < TN * 8; wi += 32) {
             const int r = wi / 8, q = wi % 8;
             const uint word =
                 ((const device uint*)(w + int64_t(col0 + r) * (K / 2) + c * 32))[q];
             ((threadgroup uint2*)(stage + r * 64 + q * 8))[0] = uint2(
                 as_type<uint>(e2m1_x2_4(word)), as_type<uint>(e2m1_x2_4(word >> 16)));
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
         _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) {
             auto sA = A.template slice<G, TM>(c * 64 + h * G, row0);
             auto sB = B.template slice<G, TN>(h * G, 0);
@@ -1595,6 +1604,28 @@ METAL_FUNC void qmm_w4a8_mxfp4_impl(
             }
         }
     }
+    // Every simdgroup's tile has the one layout: element i of a lane is the same (n, m) in each.
+    for (int h = KS / 2; h >= 1; h /= 2) {
+        if (int(sg) >= h && int(sg) < 2 * h) {
+            _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const auto idx = acc.get_multidimensional_index(i);
+                    red[((int(sg) - h) * TM + idx[1]) * TN + idx[0]] = acc[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) < h) {
+            _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const auto idx = acc.get_multidimensional_index(i);
+                    acc[i] += red[(int(sg) * TM + idx[1]) * TN + idx[0]];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0) return;
     auto out = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), T>();
     _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) out[i] = T(acc[i]);
@@ -1604,32 +1635,36 @@ METAL_FUNC void qmm_w4a8_mxfp4_impl(
     out.store(mC);
 }
 
-template <typename T, int TN, int NSG>
-[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mxfp4_gather_qmm_w4a8(
+template <typename T, int TN, int KS>
+[[kernel, max_total_threads_per_threadgroup(KS * 32)]] void mxfp4_gather_qmm_w4a8_splitk(
     const device uchar* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
     const device uchar* scratch [[buffer(3)]], device T* y [[buffer(4)]],
     const device uint32_t* indices [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]) {
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    static_assert(KS >= 2 && (KS & (KS - 1)) == 0, "KS: a power of two, at least 2");
     const uint expert = indices[tgid.y * 32];
     if (expert >= uint(QMM_NUM_EXPERTS)) return;  // sentinel tile
     const size_t K = size_t(QMM_K), N = size_t(QMM_N);
     w += size_t(expert) * N * K / 2;
     scales += size_t(expert) * N * (K / 32);
-    threadgroup int8_t stage[TN * 64];
+    threadgroup int8_t stages[KS * TN * 64];
+    threadgroup float red[(KS / 2) * 32 * TN];
     if (indices[tgid.y * 32 + 16] >= uint(QMM_NUM_EXPERTS)) {  // the run ends in the first half
-        qmm_w4a8_mxfp4_impl<T, 16, TN, NSG>(w, scales, scratch, y, tgid * uint2(1, 2), tid, stage);
+        qmm_w4a8_mxfp4_splitk_impl<T, 16, TN, KS>(
+            w, scales, scratch, y, tgid * uint2(1, 2), sg, lane, stages, red);
     } else {
-        qmm_w4a8_mxfp4_impl<T, 32, TN, NSG>(w, scales, scratch, y, tgid, tid, stage);
+        qmm_w4a8_mxfp4_splitk_impl<T, 32, TN, KS>(w, scales, scratch, y, tgid, sg, lane, stages, red);
     }
 }
 
-#define INST_MXFP4_GATHER_QMM_W4A8(act_tag, act_type, tn, nsg)                                 \
-  SCRATCHY_KERNEL(mxfp4_gather_qmm_w4a8_##act_tag##_s_e8m0_gs_32_tn_##tn##_nsg_##nsg,           \
-                  mxfp4_gather_qmm_w4a8<act_type, tn, nsg>)
-INST_MXFP4_GATHER_QMM_W4A8(bf16, bfloat, 64, 2)
-INST_MXFP4_GATHER_QMM_W4A8(bf16, bfloat, 128, 4)
-INST_MXFP4_GATHER_QMM_W4A8(f16, half, 64, 2)
-INST_MXFP4_GATHER_QMM_W4A8(f16, half, 128, 4)
+#define INST_MXFP4_GATHER_QMM_W4A8_SPLITK(act_tag, act_type, tn, ks)                           \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_w4a8_splitk_##act_tag##_s_e8m0_gs_32_tn_##tn##_ks_##ks,      \
+                  mxfp4_gather_qmm_w4a8_splitk<act_type, tn, ks>)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(bf16, bfloat, 32, 4)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(bf16, bfloat, 32, 8)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(f16, half, 32, 4)
+INST_MXFP4_GATHER_QMM_W4A8_SPLITK(f16, half, 32, 8)
+
 
 SCRATCHY_KERNEL(affine_w4a8_quant_bf16, affine_w4a8_quant<bfloat>)
 SCRATCHY_KERNEL(affine_w4a8_quant_f16, affine_w4a8_quant<half>)

@@ -760,8 +760,9 @@ pub enum W4a8Weights {
     /// ([`AffineCodes::Offset8`]), in groups of a [`super::ids::NaxGroupSize`]
     /// (`affine_gather_qmm_w4a8`).
     Int4Offset8,
-    /// Decoded a chunk at a time into a threadgroup tile of int8s (MXFP4's E2M1 codes doubled,
-    /// exact but past int4's range), in its format's own groups (`mxfp4_gather_qmm_w4a8`).
+    /// Decoded a chunk at a time into a simdgroup's own threadgroup tile of int8s (MXFP4's E2M1
+    /// codes doubled, exact but past int4's range), in its format's own groups, split over K
+    /// (`mxfp4_gather_qmm_w4a8_splitk`).
     StagedE2m1,
 }
 
