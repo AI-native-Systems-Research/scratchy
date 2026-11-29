@@ -442,10 +442,9 @@ METAL_FUNC void qmm_t_impl_inline(
         if (fp4) {
           // E2M1 LUT decode, no per-group bias. Low nibble = even K
           // element, high nibble = odd (same byte layout as affine).
-          Ws_dst_inline[i * pack_factor + 0] =
-              scale * static_cast<T_compute>(nvfp4_decode(b & 0x0fu));
-          Ws_dst_inline[i * pack_factor + 1] =
-              scale * static_cast<T_compute>(nvfp4_decode((uint(b) >> 4) & 0x0fu));
+          const vec<T_compute, 2> e = e2m1_pair<T_compute>(b);
+          Ws_dst_inline[i * pack_factor + 0] = scale * e.x;
+          Ws_dst_inline[i * pack_factor + 1] = scale * e.y;
         } else {
           const uint8_t bq = (offset8 && bits == 4) ? uint8_t(b ^ 0x88) : b;
           Ws_dst_inline[i * pack_factor + 0] =

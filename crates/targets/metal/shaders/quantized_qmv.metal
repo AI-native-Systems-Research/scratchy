@@ -132,18 +132,22 @@ inline constexpr short get_bytes_per_pack() {
 // the E2M1 and E8M0 decodes are `fp4_codes.h`'s.
 // ─────────────────────────────────────────────────────────────────
 
+// The E2M1 codes' dot with `x_thread` over a lane's `N` values (4 codes a uint16, low nibble =
+// even element), times the group's `scale` — MLX `qdot`'s fp4 branch, for MXFP4 and NVFP4 alike.
 template <typename U, int values_per_thread>
-inline U mxfp4_qdot(const device uint8_t* w, const thread U* x_thread, U scale, int N) {
+inline U e2m1_qdot(const device uint8_t* w, const thread U* x_thread, U scale, int N) {
   const device uint16_t* ws = (const device uint16_t*)w;
   U accum = 0;
   for (int i = 0; i < (N / 4); i++) {
-    uint16_t word = ws[i];
-    accum += x_thread[4 * i] * nvfp4_decode(word & 0x000fu);
-    accum += x_thread[4 * i + 1] * nvfp4_decode((uint(word) >> 4) & 0x000fu);
-    accum += x_thread[4 * i + 2] * nvfp4_decode((uint(word) >> 8) & 0x000fu);
-    accum += x_thread[4 * i + 3] * nvfp4_decode((uint(word) >> 12) & 0x000fu);
+    // Four codes as two half2s, 2^-14 of their E2M1 values (`e2m1_halves`); the scale carries
+    // the 2^14 back.
+    const uint word = ws[i];
+    const float2 a = float2(e2m1_halves(word | (word << 12)));
+    const float2 b = float2(e2m1_halves((word >> 8) | (word << 4)));
+    accum += x_thread[4 * i] * a.x + x_thread[4 * i + 1] * a.y;
+    accum += x_thread[4 * i + 2] * b.x + x_thread[4 * i + 3] * b.y;
   }
-  return scale * accum;
+  return scale * U(E2M1_HALF_SCALE) * accum;
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -643,7 +647,7 @@ inline U codes_dot(
     const device T_scale* bl,
     U sum) {
   if constexpr (MX) {
-    return mxfp4_qdot<U, values_per_thread>(
+    return e2m1_qdot<U, values_per_thread>(
         w, x_thread, group_scale<U>(sl[0]), values_per_thread);
   } else {
     return qdot<U, values_per_thread, bits>(w, x_thread, U(sl[0]), U(bl[0]), sum);
@@ -659,7 +663,7 @@ inline U codes_dot_safe(
     U sum,
     int N) {
   if constexpr (MX) {
-    return mxfp4_qdot<U, values_per_thread>(w, x_thread, group_scale<U>(sl[0]), N);
+    return e2m1_qdot<U, values_per_thread>(w, x_thread, group_scale<U>(sl[0]), N);
   } else {
     return qdot_safe<U, values_per_thread, bits>(w, x_thread, U(sl[0]), U(bl[0]), sum, N);
   }
@@ -1814,37 +1818,6 @@ INST_QMV_WIDE_ALL_B2(f16, half, f16, half, 64)
 // MLX's in-kernel `dequantize_scale<U,16>` fp8 path. group_size=16.
 // ─────────────────────────────────────────────────────────────────
 
-// nvfp4 dot — MLX `qdot` (fp4 branch): x·E2M1[code] over a group, ×scale,
-// no bias. `w` holds 4 codes per uint16 (low→high nibble = elems 4i..4i+3).
-template <typename U, int values_per_thread>
-inline U nvfp4_qdot(const device uint8_t* w, const thread U* x_thread, U scale) {
-  const device uint16_t* ws = (const device uint16_t*)w;
-  U accum = 0;
-  for (int i = 0; i < (values_per_thread / 4); i++) {
-    uint16_t word = ws[i];
-    accum += x_thread[4 * i] * nvfp4_decode(word & 0x000fu);
-    accum += x_thread[4 * i + 1] * nvfp4_decode((uint(word) >> 4) & 0x000fu);
-    accum += x_thread[4 * i + 2] * nvfp4_decode((uint(word) >> 8) & 0x000fu);
-    accum += x_thread[4 * i + 3] * nvfp4_decode((uint(word) >> 12) & 0x000fu);
-  }
-  return scale * accum;
-}
-
-template <typename U, int values_per_thread>
-inline U nvfp4_qdot_safe(
-    const device uint8_t* w, const thread U* x_thread, U scale, int N) {
-  const device uint16_t* ws = (const device uint16_t*)w;
-  U accum = 0;
-  for (int i = 0; i < (N / 4); i++) {
-    uint16_t word = ws[i];
-    accum += x_thread[4 * i] * nvfp4_decode(word & 0x000fu);
-    accum += x_thread[4 * i + 1] * nvfp4_decode((uint(word) >> 4) & 0x000fu);
-    accum += x_thread[4 * i + 2] * nvfp4_decode((uint(word) >> 8) & 0x000fu);
-    accum += x_thread[4 * i + 3] * nvfp4_decode((uint(word) >> 12) & 0x000fu);
-  }
-  return scale * accum;
-}
-
 // Clean nvfp4 matvec — mirrors MLX `fp_qmv_impl` line-for-line.
 template <typename T_act, typename T_scale, int group_size, int bits>
 inline void fp_qmv_impl(
@@ -1899,7 +1872,7 @@ inline void fp_qmv_impl(
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
-        result[row] += nvfp4_qdot<U, values_per_thread>(wl, x_thread, s);
+        result[row] += e2m1_qdot<U, values_per_thread>(wl, x_thread, s, values_per_thread);
       }
       ws += block_size * bytes_per_pack / pack_factor;
       scales += block_size / group_size;
@@ -1923,7 +1896,7 @@ inline void fp_qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
         result[row] +=
-            nvfp4_qdot_safe<U, values_per_thread>(wl, x_thread, s, remaining);
+            e2m1_qdot<U, values_per_thread>(wl, x_thread, s, remaining);
       }
     }
     for (int row = 0;
@@ -1950,7 +1923,7 @@ inline void fp_qmv_impl(
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
-        result[row] += nvfp4_qdot<U, values_per_thread>(wl, x_thread, s);
+        result[row] += e2m1_qdot<U, values_per_thread>(wl, x_thread, s, values_per_thread);
       }
       ws += block_size * bytes_per_pack / pack_factor;
       scales += block_size / group_size;
@@ -1972,7 +1945,7 @@ inline void fp_qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
         result[row] +=
-            nvfp4_qdot_safe<U, values_per_thread>(wl, x_thread, s, remaining);
+            e2m1_qdot<U, values_per_thread>(wl, x_thread, s, remaining);
       }
     }
     for (int row = 0; row < results_per_simdgroup; row++) {

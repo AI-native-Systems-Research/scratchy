@@ -435,10 +435,9 @@ METAL_FUNC void qmm_t_nax_impl(
                         uint8_t b = W_src[i * bytes_per_pack];
                         int g = (k + (int(bj_w) + i) * pack_factor) / group_size;
                         T_act scale = group_scale<T_act>(s_block[int(bi_w) * K_g + g]);
-                        Ws_dst[i * pack_factor + 0] =
-                            scale * T_act(nvfp4_decode(b & 0x0fu));
-                        Ws_dst[i * pack_factor + 1] =
-                            scale * T_act(nvfp4_decode((uint(b) >> 4) & 0x0fu));
+                        const vec<T_act, 2> e = e2m1_pair<T_act>(b);
+                        Ws_dst[i * pack_factor + 0] = scale * e.x;
+                        Ws_dst[i * pack_factor + 1] = scale * e.y;
                     }
                 } else {
                     if (bi_w < uint(tgp_bn)) {
@@ -446,10 +445,9 @@ METAL_FUNC void qmm_t_nax_impl(
                             uint8_t b = W_src[i * bytes_per_pack];
                             int g = (k + (int(bj_w) + i) * pack_factor) / group_size;
                             T_act scale = group_scale<T_act>(s_block[int(bi_w) * K_g + g]);
-                            Ws_dst[i * pack_factor + 0] =
-                                scale * T_act(nvfp4_decode(b & 0x0fu));
-                            Ws_dst[i * pack_factor + 1] =
-                                scale * T_act(nvfp4_decode((uint(b) >> 4) & 0x0fu));
+                            const vec<T_act, 2> e = e2m1_pair<T_act>(b);
+                            Ws_dst[i * pack_factor + 0] = scale * e.x;
+                            Ws_dst[i * pack_factor + 1] = scale * e.y;
                         }
                     } else {
                         for (int i = 0; i < N_READS * pack_factor; ++i) {
