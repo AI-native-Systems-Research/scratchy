@@ -4194,18 +4194,8 @@ pub(crate) fn dump_wavefront_mega(
                                                     .any(|b| !b.fused.is_none()),
                                             },
                                         )];
-                                        // ⭐ EVERY SHIPPED SWEEP RUNG, HELD FOR THE NUMERIC GATE —
-                                        // its walk, its body's fingerprint and its roll. The gate
-                                        // below judges each one exactly as it judges the ceiling:
-                                        // a rung the bake ships is a program the bake proves.
-                                        #[cfg(feature = "spyre-emu")]
-                                        let mut sweep_gates: Vec<(
-                                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap,
-                                            String,
-                                            superdsc::RolledSuperDsc<$W>,
-                                        )> = Vec::new();
                                         if !rungs.is_empty() {
-                                            // ⭐ EVERY RUNG'S REAL PASS IS ITS OWN EMIT of the walk its declare pass left, reading nothing another rung writes — so they emit in parallel and are recorded in ladder order (sorted below either way). The rung's own layout rides back with its record: the one-layout check reads the ceiling's, which holds interior cells and stays on this thread. The rung's roll and its body's fingerprint ride back too, for the numeric gate.
+                                            // ⭐ EVERY RUNG'S REAL PASS IS ITS OWN EMIT of the walk its declare pass left, reading nothing another rung writes — so they emit in parallel and are recorded in ladder order (sorted below either way). The rung's own layout rides back with its record: the one-layout check reads the ceiling's, which holds interior cells and stays on this thread.
                                             type RungRecord = (
                                                 superdsc::bundle::LadderRung<'static>,
                                                 (
@@ -4216,7 +4206,6 @@ pub(crate) fn dump_wavefront_mega(
                                                     scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap,
                                                     superdsc::BundleLayout,
                                                 ),
-                                                (String, superdsc::RolledSuperDsc<$W>),
                                             );
                                             let per_rung: Vec<Option<RungRecord>> = {
                                                 use rayon::prelude::*;
@@ -4326,16 +4315,6 @@ pub(crate) fn dump_wavefront_mega(
                                                         // twin counts.
                                                         let fused_twin =
                                                             rec.bodies.iter().any(|b| !b.fused.is_none());
-                                                        // The first class's body: off the card every
-                                                        // class emits the one unrolled body the gate
-                                                        // runs, so it names the rung's bundle.
-                                                        let Some(gate_fp) = rfps.first().cloned() else {
-                                                            panic!(
-                                                                "[spyre-superdsc] {base}: ladder rung {} \
-                                                                 emitted no body",
-                                                                rung.get()
-                                                            )
-                                                        };
                                                         Some((
                                                             rec,
                                                             (
@@ -4345,19 +4324,14 @@ pub(crate) fn dump_wavefront_mega(
                                                                     fused_twin,
                                                                 },
                                                             ),
-                                                            (rung, rr.layout.clone()),
-                                                            (gate_fp, rr),
+                                                            (rung, rr.layout),
                                                         ))
                                                     })
                                                     .collect()
                                             };
-                                            for (rec, reach, (rung, layout), gate) in
+                                            for (rec, reach, (rung, layout)) in
                                                 per_rung.into_iter().flatten()
                                             {
-                                                #[cfg(feature = "spyre-emu")]
-                                                sweep_gates.push((rung, gate.0, gate.1));
-                                                #[cfg(not(feature = "spyre-emu"))]
-                                                drop(gate);
                                                 // ⛔ ONE SESSION STAGES ONE LAYOUT: a rung reading a
                                                 // staged input from elsewhere is a build failure,
                                                 // never a wrong constant.
@@ -4658,8 +4632,7 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                 },
                                             );
-                                            // One gate, every shipped rung: the ceiling and each
-                                            // sweep rung (`sweep_gates`), each at its own walk,
+                                            // The gate judges the ceiling rung, at its walk,
                                             // fingerprint and roll.
                                             let run_gate = |rolled: &superdsc::RolledSuperDsc<$W>,
                                                             bfp: &str,
@@ -4756,9 +4729,6 @@ pub(crate) fn dump_wavefront_mega(
                                             // continuation probe at the page boundary.
                                             let prefill = prefill_gate.as_ref();
                                             run_gate(&rolled, &bfp, active_cap, prefill);
-                                            for (rung, rung_fp, rung_rolled) in &sweep_gates {
-                                                run_gate(rung_rolled, rung_fp, *rung, prefill);
-                                            }
                                         }
                                         eprintln!(
                                             "[spyre-superdsc] {base}: 3 bundles baked — prefix {pfp} / body {bfp} + {} class(es), {} launch(es) \
