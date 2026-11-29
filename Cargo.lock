@@ -3333,7 +3333,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 [[package]]
 name = "ruzstd"
 version = "0.9.2"
-source = "git+https://github.com/starpit/zstd-rs?rev=cb27c2adce452970443ed9a0d6ef773220c8ecfb#cb27c2adce452970443ed9a0d6ef773220c8ecfb"
+source = "git+https://github.com/starpit/zstd-rs?rev=b7a8eabb5807890648b377cf328659ab4a881c6e#b7a8eabb5807890648b377cf328659ab4a881c6e"
 dependencies = [
  "fastrand",
  "twox-hash",

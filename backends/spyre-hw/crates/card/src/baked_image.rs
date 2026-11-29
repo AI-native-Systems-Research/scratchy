@@ -11,7 +11,7 @@
 use ruzstd::decoding::{Dictionary, FrameDecoder};
 use scratchy_spyre_bundle::BakedImages;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One prepared dictionary per `BakedImages` static, keyed by the dictionary's address: a `static`
 /// outlives the process, so its address is its identity. Leaked once, shared by every frame of that
@@ -21,7 +21,7 @@ static DICTS: Mutex<Option<HashMap<usize, &'static Prepared>>> = Mutex::new(None
 
 /// A build's dictionary, parsed; `None` when the build had too few bytes to train one (its frames
 /// then stand alone).
-type Prepared = Result<Option<Dictionary>, String>;
+type Prepared = Result<Option<Arc<Dictionary>>, String>;
 
 /// The dictionary `bytes` name, prepared for decoding. First use digests it; every later frame of
 /// the same build shares it.
@@ -35,7 +35,7 @@ fn prepared(bytes: &'static [u8]) -> &'static Prepared {
         .or_insert_with(|| {
             Box::leak(Box::new(
                 (!bytes.is_empty())
-                    .then(|| Dictionary::decode_dict(bytes))
+                    .then(|| Dictionary::decode_dict(bytes).map(Arc::new))
                     .transpose()
                     .map_err(|e| format!("baked image dictionary: {e}")),
             ))
@@ -48,11 +48,10 @@ fn prepared(bytes: &'static [u8]) -> &'static Prepared {
 /// names both numbers and refuses.
 pub fn decompress(images: &BakedImages, row: u32) -> Result<Vec<u8>, String> {
     let frame = &images.frames[row as usize];
-    // A decoder of its own, with its copy of the build's dictionary
+    // A decoder of its own, sharing the build's dictionary
     let mut decoder = FrameDecoder::new();
     if let Some(dictionary) = prepared(images.dictionary).as_ref().map_err(Clone::clone)? {
-        (decoder.add_dict(dictionary.clone()))
-            .map_err(|e| format!("baked image dictionary: {e}"))?;
+        decoder.add_shared_dict(Arc::clone(dictionary));
     }
     // Decoded into the capacity: a frame of more than the baked length fails
     let mut bytes = Vec::with_capacity(frame.len as usize);

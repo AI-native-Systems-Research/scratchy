@@ -14,6 +14,8 @@
 //! pass (CUDA's runtime `Loop` interpreter has no analogue on Metal —
 //! the per-bucket dispatch is fully baked).
 
+use std::sync::Arc;
+
 use crate::tape::constants::ConstantValue;
 use crate::tape::ids::{
     BucketM, CommandIx, DecodeRows, LayerId, MaxBlocksPerSeq, PartArray, PartIx, SourceIx,
@@ -3222,11 +3224,11 @@ pub struct BakedMetallib {
 }
 
 /// The dictionary a build's [`BakedMetallib`]s are compressed against, digested for decompression
-/// once, on the first load of any of them. Empty when the build had too few bytes to train one:
-/// its frames then stand alone.
+/// once, on the first load of any of them, and shared by every decoder. Empty when the build had
+/// too few bytes to train one: its frames then stand alone.
 pub struct BakedDictionary {
     pub bytes: &'static [u8],
-    prepared: std::sync::OnceLock<Result<Option<ruzstd::decoding::Dictionary>, String>>,
+    prepared: std::sync::OnceLock<Result<Option<Arc<ruzstd::decoding::Dictionary>>, String>>,
 }
 
 impl BakedDictionary {
@@ -3237,15 +3239,44 @@ impl BakedDictionary {
         }
     }
 
-    fn prepared(&self) -> Result<Option<&ruzstd::decoding::Dictionary>, String> {
-        let prepared = (self.prepared).get_or_init(|| {
-            (!self.bytes.is_empty())
-                .then(|| ruzstd::decoding::Dictionary::decode_dict(self.bytes))
-                .transpose()
-                .map_err(|e| format!("baked metallib dictionary: {e}"))
-        });
+    fn prepared(&self) -> Result<Option<&Arc<ruzstd::decoding::Dictionary>>, String> {
+        let prepared = (self.prepared).get_or_init(|| parse_dictionary(self.bytes));
         prepared.as_ref().map(Option::as_ref).map_err(Clone::clone)
     }
+}
+
+/// A build's dictionary, digested for decoding: `None` for an empty one.
+pub fn parse_dictionary(bytes: &[u8]) -> Result<Option<Arc<ruzstd::decoding::Dictionary>>, String> {
+    (!bytes.is_empty())
+        .then(|| ruzstd::decoding::Dictionary::decode_dict(bytes).map(Arc::new))
+        .transpose()
+        .map_err(|e| format!("baked metallib dictionary: {e}"))
+}
+
+/// `frame` decompressed against `dictionary`, `len` bytes or an error naming both lengths: the
+/// load of a [`BakedMetallib`], and the bake's proof that each frame is its metallib
+/// ([`crate::aot::pack`]).
+pub fn decode_frame(
+    frame: &[u8],
+    len: usize,
+    dictionary: Option<&Arc<ruzstd::decoding::Dictionary>>,
+) -> Result<Vec<u8>, String> {
+    // A decoder of its own (metallibs load on several threads), sharing the dictionary
+    let mut decoder = ruzstd::decoding::FrameDecoder::new();
+    if let Some(dictionary) = dictionary {
+        decoder.add_shared_dict(Arc::clone(dictionary));
+    }
+    // Decoded into the capacity: a frame of more than the baked length fails
+    let mut bytes = Vec::with_capacity(len);
+    (decoder.decode_all_to_vec(frame, &mut bytes))
+        .map_err(|e| format!("baked metallib frame: {e}"))?;
+    if bytes.len() != len {
+        return Err(format!(
+            "baked metallib: {} bytes decompressed, {len} baked",
+            bytes.len()
+        ));
+    }
+    Ok(bytes)
 }
 
 impl PartialEq for BakedDictionary {
@@ -3263,23 +3294,7 @@ impl serde::Serialize for BakedDictionary {
 impl BakedMetallib {
     /// The metallib's bytes.
     pub fn decompress(&self) -> Result<Box<[u8]>, String> {
-        // A decoder of its own (metallibs load on several threads), with its copy of the dictionary
-        let mut decoder = ruzstd::decoding::FrameDecoder::new();
-        if let Some(dictionary) = self.dictionary.prepared()? {
-            (decoder.add_dict(dictionary.clone()))
-                .map_err(|e| format!("baked metallib dictionary: {e}"))?;
-        }
-        // Decoded into the capacity: a frame of more than the baked length fails
-        let mut bytes = Vec::with_capacity(self.len);
-        (decoder.decode_all_to_vec(self.frame, &mut bytes))
-            .map_err(|e| format!("baked metallib frame: {e}"))?;
-        if bytes.len() != self.len {
-            return Err(format!(
-                "baked metallib: {} bytes decompressed, {} baked",
-                bytes.len(),
-                self.len
-            ));
-        }
+        let bytes = decode_frame(self.frame, self.len, self.dictionary.prepared()?)?;
         Ok(bytes.into_boxed_slice())
     }
 }

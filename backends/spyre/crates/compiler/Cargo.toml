@@ -58,7 +58,7 @@ serde_json = { workspace = true }
 # at expansion; decoding runs in the card crate (`backends/spyre-hw/crates/card`). `dict_builder`
 # is the trainer: this crate trains the dictionary, the card crate only decodes against it. ruzstd,
 # in Rust: its dictionary trainer and its frames are the reference implementation's.
-ruzstd = { git = "https://github.com/starpit/zstd-rs", rev = "cb27c2adce452970443ed9a0d6ef773220c8ecfb", default-features = false, features = ["std", "dict_builder"] }
+ruzstd = { git = "https://github.com/starpit/zstd-rs", rev = "b7a8eabb5807890648b377cf328659ab4a881c6e", default-features = false, features = ["std", "dict_builder"] }
 
 # The pipeline's real-config fixtures, for the bake's tests on checked-in models.
 [dev-dependencies]

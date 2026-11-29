@@ -27,7 +27,7 @@ use crate::stream::MetalStreamError;
 use crate::tape::constants::TapeVariant;
 use crate::tape::lowered::{
     BakedDictionary, BakedKernel, BakedMetallib, Gemm, LoweredMetalTape, MetalDtype, TapeCommand,
-    baked,
+    baked, decode_frame, parse_dictionary,
 };
 
 /// A library whose kernels compile only in the bake ([`bake`]).
@@ -355,23 +355,37 @@ pub fn pack(metallibs: &[&[u8]]) -> Packed {
     let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
     let dictionary =
         ruzstd::dictionary::train_from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
+    // Digested once for compressing, once for the decoding that proves each frame
+    let compressing = EncoderDictionary::new(&dictionary)
+        .unwrap_or_else(|e| panic!("bake: the dictionary the bake trained: {e}"));
+    let decoding = parse_dictionary(&dictionary).unwrap_or_else(|e| panic!("bake: {e}"));
     let frames = (metallibs.par_iter())
         .map_init(
-            || compressor(&dictionary),
-            |compressor, metallib| compress(compressor, metallib),
+            || compressor(&compressing),
+            |compressor, metallib| {
+                let frame = compress(compressor, metallib);
+                // The load decodes the frame to exactly its metallib: a frame of the right length
+                // but other bytes would ship a corrupt kernel that only a GPU run could catch
+                let decoded = decode_frame(&frame, metallib.len(), decoding.as_ref())
+                    .unwrap_or_else(|e| panic!("bake: {e}"));
+                assert!(
+                    decoded == **metallib,
+                    "bake: a metallib's frame decodes to other bytes"
+                );
+                frame
+            },
         )
         .collect();
     Packed { dictionary, frames }
 }
 
-/// A compressor at [`LEVEL`] against `dictionary` (an empty one is none), one per thread.
+/// A compressor at [`LEVEL`] against `dictionary`, one per thread (the dictionary's copy is cheap:
+/// its content is shared).
 pub(crate) fn compressor<'a>(
-    dictionary: &[u8],
+    dictionary: &EncoderDictionary,
 ) -> FrameCompressor<&'a [u8], Vec<u8>, MatchGeneratorDriver> {
     let mut compressor = FrameCompressor::new(LEVEL);
-    let dictionary = EncoderDictionary::new(dictionary)
-        .unwrap_or_else(|e| panic!("bake: the dictionary the bake trained: {e}"));
-    compressor.set_dictionary(dictionary);
+    compressor.set_dictionary(dictionary.clone());
     compressor
 }
 

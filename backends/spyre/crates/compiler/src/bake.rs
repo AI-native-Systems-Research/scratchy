@@ -2032,25 +2032,47 @@ impl ImageInterner {
         // Training on too few bytes for a dictionary leaves it empty: each frame then stands alone.
         let dictionary = ruzstd::dictionary::train_from_continuous(&all, &samples, DICTIONARY)
             .unwrap_or_default();
+        // Digested once for compressing (an empty dictionary is none), once for the decoding that
+        // proves each frame: the card's decode (`baked_image.rs`), the same calls
+        let compressing = ruzstd::encoding::EncoderDictionary::new(&dictionary)
+            .unwrap_or_else(|e| panic!("[spyre-superdsc] the dictionary the bake trained: {e}"));
+        let decoding = (!dictionary.is_empty()).then(|| {
+            std::sync::Arc::new(
+                ruzstd::decoding::Dictionary::decode_dict(&dictionary).unwrap_or_else(|e| {
+                    panic!("[spyre-superdsc] the dictionary the bake trained: {e}")
+                }),
+            )
+        });
         use rayon::prelude::*;
         let frames: Vec<(Vec<u8>, usize)> = rows
             .par_iter()
             .map_init(
-                // A compressor per thread, against the dictionary (an empty one is none)
+                // A compressor per thread (the dictionary's copy is cheap: its content is shared)
                 || {
                     let mut compressor = ruzstd::encoding::FrameCompressor::new(LEVEL);
-                    let dictionary = ruzstd::encoding::EncoderDictionary::new(&dictionary)
-                        .unwrap_or_else(|e| {
-                            panic!("[spyre-superdsc] the dictionary the bake trained: {e}")
-                        });
-                    compressor.set_dictionary(dictionary);
+                    compressor.set_dictionary(compressing.clone());
                     compressor
                 },
                 |compressor, (image, _)| {
                     compressor.set_source(image.as_slice());
                     compressor.set_drain(Vec::with_capacity(image.len() / 2));
                     compressor.compress();
-                    compressor.take_drain().expect("the drain set above")
+                    let frame = compressor.take_drain().expect("the drain set above");
+                    // The card decodes the frame to exactly its image: a frame of the right length
+                    // but other bytes would ship a corrupt device image
+                    let mut decoder = ruzstd::decoding::FrameDecoder::new();
+                    if let Some(dictionary) = &decoding {
+                        decoder.add_shared_dict(std::sync::Arc::clone(dictionary));
+                    }
+                    let mut decoded = Vec::with_capacity(image.len());
+                    (decoder.decode_all_to_vec(&frame, &mut decoded)).unwrap_or_else(|e| {
+                        panic!("[spyre-superdsc] a device image's frame doesn't decode: {e}")
+                    });
+                    assert!(
+                        decoded == **image,
+                        "[spyre-superdsc] a device image's frame decodes to other bytes"
+                    );
+                    frame
                 },
             )
             .zip(rows.par_iter().map(|(image, _)| image.len()))
