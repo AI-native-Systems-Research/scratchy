@@ -1551,16 +1551,22 @@ inline char4 e2m1_x2_4(uint w) {
 // others' multiplies, so the decode the int4 kernel has no need of hides inside a threadgroup:
 // the grouped grid's few rows an expert leave a wide chip's cores a few dozen threadgroups each,
 // too few for other threadgroups to hide a decode two threadgroup barriers a chunk serialize.
-// Grid (N/TN, M/32), 32·KS threads.
+// A simdgroup loads its next chunk's codes and scales into registers while the chunk before
+// multiplies, and stages each chunk's row scales (the E8M0 pair, the activation's) beside its
+// codes, so neither the decode nor the epilogue waits on device memory. Grid (N/TN, M/32),
+// 32·KS threads.
 template <typename T, int TM, int TN, int KS>
 METAL_FUNC void qmm_w4a8_mxfp4_splitk_impl(
     const device uchar* w, const device uint8_t* scales, const device uchar* scratch,
     device T* y, uint2 tgid, uint sg, uint lane, threadgroup int8_t* stages,
-    threadgroup float* red) {
+    threadgroup float2* wscales, threadgroup float* xscales) {
     using namespace mpp::tensor_ops;
     using Ext = dextents<int32_t, 2>;
     constexpr int G = 32;
     const int K = QMM_K, N = QMM_N, M = QMM_M, KG = K / G, KC = K / 64;
+    static_assert(TN <= 32 && TM <= 32, "a lane a row's scales");
+    wscales += int(sg) * TN;
+    xscales += int(sg) * TM;
     using XA = tensor<device int8_t, Ext, tensor_inline>;
     using XS = tensor<threadgroup int8_t, Ext, tensor_inline>;
     threadgroup int8_t* stage = stages + int(sg) * TN * 64;
@@ -1578,33 +1584,54 @@ METAL_FUNC void qmm_w4a8_mxfp4_splitk_impl(
     _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
         if (acc.is_valid_element(i)) acc[i] = 0.0f;
     }
-    for (int c = int(sg); c < KC; c += KS) {
-        // The chunk's TN rows of 32 bytes, eight words a row, the lanes reading consecutive words.
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-        for (int wi = int(lane); wi < TN * 8; wi += 32) {
-            const int r = wi / 8, q = wi % 8;
-            const uint word =
-                ((const device uint*)(w + int64_t(col0 + r) * (K / 2) + c * 32))[q];
-            ((threadgroup uint2*)(stage + r * 64 + q * 8))[0] = uint2(
-                as_type<uint>(e2m1_x2_4(word)), as_type<uint>(e2m1_x2_4(word >> 16)));
+    // Chunk c's loads: a lane's words of the TN rows of 32 bytes (eight words a row, the lanes
+    // reading consecutive words), lane r's row's E8M0 pair (groups 2c, 2c+1) and its activation
+    // row's chunk scale.
+    constexpr int WPL = TN * 8 / 32;
+    uint words[WPL];
+    ushort exps = 0;
+    float xs = 0.0f;
+    auto fetch = [&](int c) {
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < WPL; ++j) {
+            const int wi = int(lane) + 32 * j, r = wi / 8, q = wi % 8;
+            words[j] = ((const device uint*)(w + int64_t(col0 + r) * (K / 2) + c * 32))[q];
         }
+        if (int(lane) < TN) {
+            exps = ((const device ushort*)(scales + (col0 + int(lane)) * KG))[c];
+        }
+        if (int(lane) < TM) xs = qa[int64_t(row0 + int(lane)) * KC + c].x;
+    };
+    if (int(sg) < KC) fetch(int(sg));
+    for (int c = int(sg); c < KC; c += KS) {
         simdgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < WPL; ++j) {
+            const int wi = int(lane) + 32 * j, r = wi / 8, q = wi % 8;
+            ((threadgroup uint2*)(stage + r * 64 + q * 8))[0] = uint2(
+                as_type<uint>(e2m1_x2_4(words[j])), as_type<uint>(e2m1_x2_4(words[j] >> 16)));
+        }
+        if (int(lane) < TN) {
+            wscales[lane] = 0.5f * float2(e8m0_scale(uint8_t(exps)), e8m0_scale(uint8_t(exps >> 8)));
+        }
+        if (int(lane) < TM) xscales[lane] = xs;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (c + KS < KC) fetch(c + KS);
         _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) {
             auto sA = A.template slice<G, TM>(c * 64 + h * G, row0);
             auto sB = B.template slice<G, TN>(h * G, 0);
             op.run(sA, sB, part);
-            const int g = 2 * c + h;
             _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < part.get_capacity(); ++i) {
                 if (part.is_valid_element(i)) {
                     const auto idx = part.get_multidimensional_index(i);
-                    const int n = col0 + idx[0], m = row0 + idx[1];
-                    const float s = 0.5f * e8m0_scale(scales[n * KG + g]);
-                    acc[i] = fma(float(part[i]) * qa[int64_t(m) * KC + c].x, s, acc[i]);
+                    const float2 ws = wscales[idx[0]];
+                    acc[i] = fma(float(part[i]) * xscales[idx[1]], h == 0 ? ws.x : ws.y, acc[i]);
                 }
             }
         }
     }
+    // The partial tiles sum through the stages, once every simdgroup is past its last chunk.
     // Every simdgroup's tile has the one layout: element i of a lane is the same (n, m) in each.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* red = (threadgroup float*)stages;
     for (int h = KS / 2; h >= 1; h /= 2) {
         if (int(sg) >= h && int(sg) < 2 * h) {
             _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
@@ -1647,13 +1674,17 @@ template <typename T, int TN, int KS>
     const size_t K = size_t(QMM_K), N = size_t(QMM_N);
     w += size_t(expert) * N * K / 2;
     scales += size_t(expert) * N * (K / 32);
+    // The stages hold the partial tiles' reduction after the K loop: (KS / 2) of 32 x TN floats.
+    static_assert(KS * TN * 64 == (KS / 2) * 32 * TN * 4, "the reduction fits the stages");
     threadgroup int8_t stages[KS * TN * 64];
-    threadgroup float red[(KS / 2) * 32 * TN];
+    threadgroup float2 wscales[KS * TN];
+    threadgroup float xscales[KS * 32];
     if (indices[tgid.y * 32 + 16] >= uint(QMM_NUM_EXPERTS)) {  // the run ends in the first half
         qmm_w4a8_mxfp4_splitk_impl<T, 16, TN, KS>(
-            w, scales, scratch, y, tgid * uint2(1, 2), sg, lane, stages, red);
+            w, scales, scratch, y, tgid * uint2(1, 2), sg, lane, stages, wscales, xscales);
     } else {
-        qmm_w4a8_mxfp4_splitk_impl<T, 32, TN, KS>(w, scales, scratch, y, tgid, sg, lane, stages, red);
+        qmm_w4a8_mxfp4_splitk_impl<T, 32, TN, KS>(
+            w, scales, scratch, y, tgid, sg, lane, stages, wscales, xscales);
     }
 }
 
