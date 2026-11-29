@@ -2726,37 +2726,28 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     walked: Walked<T>,
 }
 
-/// Where each model layer's KV lives in the KV segment: per layer, in layer order, its bank and the
-/// `(offset, size)` of every pool its tables place there. Every session of a world aliases its
-/// owner's KV segment, so every session must state the same map; with two attention classes the
-/// class-major bank order need not make it the identity. Minted only by [`kv_layer_map`];
-/// [`prove_one_kv_map`] is its law.
+/// Where each model layer's KV lives: every pool the tape's attentions read, in tape order (layer
+/// order, each layer's K pool then its V pool), as its placement's `(segment, bank, offset, size)` —
+/// `None` where the walk places no pool (the emulator, which runs the paged step as KTIR). Every
+/// session of a world aliases its owner's KV segment, so every session must state the same map.
+/// Keyed by the tape, never by the launch sequence: a session may peel a layer out of its roll into
+/// the prefix (a prompt chunk's first layer), and that layer's pools alias the owner's all the same.
+/// Minted only by [`kv_layer_map`]; [`prove_one_kv_map`] is its law.
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct KvLayerMap(Vec<(u32, Vec<(u64, u64)>)>);
+struct KvLayerMap(Vec<Option<(usize, u32, u64, u64)>>);
 
-/// The [`KvLayerMap`] one placed walk states: `launches`' layer order, `launch_kv`'s bank for each
-/// layer, and the placements of that layer's own pool tables (`per_layer_ext`, the tables the layout
-/// was banked by, filtered to the KV segment's tenants).
+/// The [`KvLayerMap`] one placed walk states: its tape's pools (`kv_pools`), each at its placement.
 fn kv_layer_map<T: ktir_superdsc::collective::Tp>(
     walk: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::RolledSuperDsc<T>,
 ) -> KvLayerMap {
-    let kv_seg = ktir_superdsc::placement::SegRole::Kv.segment();
     KvLayerMap(
-        walk.launches
+        walk.kv_pools
             .iter()
-            .zip(&walk.launch_kv)
-            .map(|(&(body, iter), bank)| {
-                let pools = walk
-                    .per_layer_ext
-                    .get(body as usize)
-                    .into_iter()
-                    .flat_map(|class| class.values())
-                    .filter_map(|tids| tids.get(iter as usize))
-                    .filter_map(|tid| walk.layout.placements.get(tid))
-                    .filter(|p| p.segment == kv_seg)
-                    .map(|p| (p.offset, p.size))
-                    .collect();
-                (bank.get(), pools)
+            .map(|pool| {
+                walk.layout
+                    .placements
+                    .get(&pool.tid)
+                    .map(|p| (p.segment, p.bank, p.offset, p.size))
             })
             .collect(),
     )
@@ -2774,13 +2765,13 @@ fn prove_one_kv_map(maps: impl IntoIterator<Item = (String, KvLayerMap)>) {
     for (at, map) in maps {
         if map.0.len() != first.0.len() {
             panic!(
-                "[spyre-superdsc] {at} launches {} layer(s) against the KV segment, {first_at} \
-                 launches {} — every session of a world aliases one KV segment, layer for layer",
+                "[spyre-superdsc] {at} reads {} KV pool(s), {first_at} reads {} — every session of \
+                 a world aliases one KV segment, pool for pool",
                 map.0.len(),
                 first.0.len()
             );
         }
-        if let Some((layer, (got, want))) = map
+        if let Some((pool, (got, want))) = map
             .0
             .iter()
             .zip(&first.0)
@@ -2788,10 +2779,9 @@ fn prove_one_kv_map(maps: impl IntoIterator<Item = (String, KvLayerMap)>) {
             .find(|(_, (got, want))| got != want)
         {
             panic!(
-                "[spyre-superdsc] {at} places layer {layer}'s KV at bank {} {:?}, {first_at} at bank \
-                 {} {:?} — every session of a world aliases one KV segment, so one of them reads \
-                 another layer's cache",
-                got.0, got.1, want.0, want.1
+                "[spyre-superdsc] {at} places KV pool {pool} at (segment, bank, offset, size) {got:?}, \
+                 {first_at} at {want:?} — every session of a world aliases one KV segment, so one \
+                 of them reads another layer's cache"
             );
         }
     }
