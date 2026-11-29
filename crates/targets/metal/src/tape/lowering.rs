@@ -505,8 +505,8 @@ impl<'a> AsStoredCodes<'a> {
 }
 
 /// Whether the sampled rows slice at this bake point: a multi-row bucket whose matmul lowers to
-/// one qmm_t command, or the W4A8 pre-pass + GEMM pair — not qmv (a small bucket), not SplitK's
-/// pair, not a small-M twin.
+/// one qmm_t command, or the int8 lane's pre-pass + GEMM pair (W4A8 or W8A8) — not qmv (a small
+/// bucket), not SplitK's pair, not a small-M twin.
 fn slices(plain: &[GatedCommand], bucket_m: u32) -> bool {
     let kernels: Option<Vec<KernelId>> = plain.iter().map(|c| c.command.kernel()).collect();
     bucket_m > 1
@@ -514,7 +514,10 @@ fn slices(plain: &[GatedCommand], bucket_m: u32) -> bool {
             kernels.as_deref(),
             Some(
                 [KernelId::AffineQmmT | KernelId::AffineQmmTNax]
-                    | [KernelId::AffineW4a8Quant, KernelId::AffineQmmW4a8]
+                    | [
+                        KernelId::AffineW4a8Quant,
+                        KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8
+                    ]
             )
         )
 }
