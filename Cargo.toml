@@ -280,6 +280,93 @@ opt-level = 3
 [profile.release.build-override]
 opt-level = 3
 
+# The proc-macro crates (and the crates only they use) at -O0, in both profiles: `build-override`
+# above would otherwise compile them at -O3 too, though they only ever expand derives — for
+# milliseconds a crate. Measured on a cold `scr` build (model/smollm2-135m): -O3 macros were 20% of
+# a release build's instructions (3,777 G -> 3,014 G), 22% of dev's and 24% of `check`'s, while our
+# crates' own instructions (where the derives expand) and the forward-compiler pipeline's build
+# script (+0.2%) are unchanged. The list is every such crate the lock holds, all features on; one
+# missing just stays at -O3.
+[profile.dev.package]
+asn1-rs-derive                   = { opt-level = 0 }
+asn1-rs-impl                     = { opt-level = 0 }
+async-trait                      = { opt-level = 0 }
+bytemuck_derive                  = { opt-level = 0 }
+clap_derive                      = { opt-level = 0 }
+const-random-macro               = { opt-level = 0 }
+crunchy                          = { opt-level = 0 }
+darling                          = { opt-level = 0 }
+darling_core                     = { opt-level = 0 }
+darling_macro                    = { opt-level = 0 }
+derive_builder_core              = { opt-level = 0 }
+derive_builder_macro             = { opt-level = 0 }
+displaydoc                       = { opt-level = 0 }
+futures-macro                    = { opt-level = 0 }
+heck                             = { opt-level = 0 }
+ident_case                       = { opt-level = 0 }
+macro_rules_attribute-proc_macro = { opt-level = 0 }
+monostate-impl                   = { opt-level = 0 }
+paste                            = { opt-level = 0 }
+pastey                           = { opt-level = 0 }
+pin-project-internal             = { opt-level = 0 }
+prost-derive                     = { opt-level = 0 }
+ref-cast-impl                    = { opt-level = 0 }
+rustversion                      = { opt-level = 0 }
+seq-macro                        = { opt-level = 0 }
+serde_derive                     = { opt-level = 0 }
+strum_macros                     = { opt-level = 0 }
+syn                              = { opt-level = 0 }
+synstructure                     = { opt-level = 0 }
+thiserror-impl                   = { opt-level = 0 }
+time-macros                      = { opt-level = 0 }
+tiny-keccak                      = { opt-level = 0 }
+tokio-macros                     = { opt-level = 0 }
+tracing-attributes               = { opt-level = 0 }
+yoke-derive                      = { opt-level = 0 }
+zerocopy-derive                  = { opt-level = 0 }
+zerofrom-derive                  = { opt-level = 0 }
+zerovec-derive                   = { opt-level = 0 }
+
+[profile.release.package]
+asn1-rs-derive                   = { opt-level = 0 }
+asn1-rs-impl                     = { opt-level = 0 }
+async-trait                      = { opt-level = 0 }
+bytemuck_derive                  = { opt-level = 0 }
+clap_derive                      = { opt-level = 0 }
+const-random-macro               = { opt-level = 0 }
+crunchy                          = { opt-level = 0 }
+darling                          = { opt-level = 0 }
+darling_core                     = { opt-level = 0 }
+darling_macro                    = { opt-level = 0 }
+derive_builder_core              = { opt-level = 0 }
+derive_builder_macro             = { opt-level = 0 }
+displaydoc                       = { opt-level = 0 }
+futures-macro                    = { opt-level = 0 }
+heck                             = { opt-level = 0 }
+ident_case                       = { opt-level = 0 }
+macro_rules_attribute-proc_macro = { opt-level = 0 }
+monostate-impl                   = { opt-level = 0 }
+paste                            = { opt-level = 0 }
+pastey                           = { opt-level = 0 }
+pin-project-internal             = { opt-level = 0 }
+prost-derive                     = { opt-level = 0 }
+ref-cast-impl                    = { opt-level = 0 }
+rustversion                      = { opt-level = 0 }
+seq-macro                        = { opt-level = 0 }
+serde_derive                     = { opt-level = 0 }
+strum_macros                     = { opt-level = 0 }
+syn                              = { opt-level = 0 }
+synstructure                     = { opt-level = 0 }
+thiserror-impl                   = { opt-level = 0 }
+time-macros                      = { opt-level = 0 }
+tiny-keccak                      = { opt-level = 0 }
+tokio-macros                     = { opt-level = 0 }
+tracing-attributes               = { opt-level = 0 }
+yoke-derive                      = { opt-level = 0 }
+zerocopy-derive                  = { opt-level = 0 }
+zerofrom-derive                  = { opt-level = 0 }
+zerovec-derive                   = { opt-level = 0 }
+
 [profile.release.package.scratchy-target-metal-models]
 debug = 0
 # The emitted forward code is dispatch glue — the real compute is in the
