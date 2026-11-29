@@ -198,6 +198,45 @@ impl ChunkReach {
     }
 }
 
+/// ⭐ A LIST WITH A FIRST ELEMENT BY TYPE — carried through the loader's parallel build waves, so a
+/// chunk family's narrowest rung survives every wave as itself and is never recovered from a `Vec`.
+pub(crate) struct NonEmpty<T> {
+    pub(crate) first: T,
+    pub(crate) rest: Vec<T>,
+}
+
+impl<T> NonEmpty<T> {
+    /// Each element through `f`, in order.
+    pub(crate) fn map<U>(self, mut f: impl FnMut(T) -> U) -> NonEmpty<U> {
+        let first = f(self.first);
+        NonEmpty {
+            first,
+            rest: self.rest.into_iter().map(f).collect(),
+        }
+    }
+
+    /// Each element by reference.
+    pub(crate) fn as_ref(&self) -> NonEmpty<&T> {
+        NonEmpty {
+            first: &self.first,
+            rest: self.rest.iter().collect(),
+        }
+    }
+
+    /// Element for element with `other`, a list minted from the same one.
+    pub(crate) fn zip<U>(self, other: NonEmpty<U>) -> NonEmpty<(T, U)> {
+        NonEmpty {
+            first: (self.first, other.first),
+            rest: self.rest.into_iter().zip(other.rest).collect(),
+        }
+    }
+
+    /// The element count — at least one.
+    pub(crate) fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+}
+
 /// ⭐ ONE PROMPT-CHUNK RUNG — its baked row count, its session, and the meta of the wiring cell the
 /// session was built from, held together, so a launch's session and its wiring cannot come from two
 /// rungs. Built only by the loader ([`ChunkFamily::of_built`]).
@@ -216,15 +255,21 @@ pub(crate) struct ChunkFamily {
 }
 
 impl ChunkFamily {
-    /// The family of the rungs the loader built, or `None` when it built none — the loader's to
-    /// answer for, at load.
-    pub(crate) fn of_built(mut rungs: Vec<ChunkRung>) -> Option<Self> {
-        rungs.sort_by_key(|r| r.width.count());
-        let widest = rungs.pop()?;
-        Some(Self {
-            narrower: rungs,
-            widest,
-        })
+    /// The family of the rungs the loader built — at least one, the manifest's family being never
+    /// empty by type. The widest is held apart (the last of a width tie, as a sort-and-pop takes),
+    /// the rest ascend.
+    pub(crate) fn of_built(rungs: NonEmpty<ChunkRung>) -> Self {
+        let mut widest = rungs.first;
+        let mut narrower = Vec::with_capacity(rungs.rest.len());
+        for rung in rungs.rest {
+            if rung.width.count() >= widest.width.count() {
+                narrower.push(std::mem::replace(&mut widest, rung));
+            } else {
+                narrower.push(rung);
+            }
+        }
+        narrower.sort_by_key(|r| r.width.count());
+        Self { narrower, widest }
     }
 
     /// ⭐ THE RUNG A CHUNK RUNS ON — the narrowest that holds the `left` rows the prompt still has,

@@ -240,11 +240,7 @@ fn ladder_lits(
     first_cells: &[(u32, proc_macro2::TokenStream)],
     continuation_cells: &[(u32, proc_macro2::TokenStream)],
     packed_cells: &[(u32, u32, proc_macro2::TokenStream)],
-) -> (
-    Vec<proc_macro2::TokenStream>,
-    Vec<proc_macro2::TokenStream>,
-    Vec<proc_macro2::TokenStream>,
-) {
+) -> (proc_macro2::TokenStream, Vec<proc_macro2::TokenStream>) {
     let sentinel = |fp: &str| proc_macro2::Literal::string(&format!("SUPERDSC_BUNDLE:{fp}"));
     let cell = |cells: &[(u32, proc_macro2::TokenStream)], width: u32, what: &str| {
         cells
@@ -255,8 +251,12 @@ fn ladder_lits(
                 panic!("[spyre] the {what} rung of {width} rows baked a bundle and no wiring")
             })
     };
-    let prefill = {
-        let mut rungs = prefill_rungs.to_vec();
+    let prefill: Vec<proc_macro2::TokenStream> = {
+        let mut rungs: Vec<_> = prefill_rungs
+            .iter()
+            .filter(|(mq, _)| *mq > 1)
+            .cloned()
+            .collect();
         rungs.sort_by_key(|(mq, _)| *mq);
         rungs
             .iter()
@@ -277,8 +277,12 @@ fn ladder_lits(
     // The prefix ladder's rungs are (width, seqs, fp) pairs — a solo rung carries seqs == 1 and
     // its continuation wiring, a packed one its own count and its own pair's wiring. Sorted by
     // (width, seqs) so the worker's first-fit walk over the list is deterministic bake to bake.
-    let prefix = {
-        let mut rungs = prefill_prefix_rungs.to_vec();
+    let prefix: Vec<(bool, proc_macro2::TokenStream)> = {
+        let mut rungs: Vec<_> = prefill_prefix_rungs
+            .iter()
+            .filter(|(w, _, _)| *w > 1)
+            .cloned()
+            .collect();
         rungs.sort_by_key(|(w, s, _)| (*w, *s));
         rungs
             .iter()
@@ -297,17 +301,21 @@ fn ladder_lits(
                             )
                         })
                 };
+                let solo = *s == 1;
                 let w = proc_macro2::Literal::u32_unsuffixed(*w);
                 let s = proc_macro2::Literal::u32_unsuffixed(*s);
                 let fp = sentinel(fp);
-                quote! {
-                    ::scratchy_target_spyre::manifest::PrefixChunkRung {
-                        width: ::scratchy_target_spyre::manifest::baked_width(#w),
-                        seqs: ::scratchy_target_spyre::manifest::RungSeqs::new(#s),
-                        bundle: ::scratchy_target_spyre::manifest::BundleSentinel::new(#fp),
-                        wiring: #wiring,
-                    }
-                }
+                (
+                    solo,
+                    quote! {
+                        ::scratchy_target_spyre::manifest::PrefixChunkRung {
+                            width: ::scratchy_target_spyre::manifest::baked_width(#w),
+                            seqs: ::scratchy_target_spyre::manifest::RungSeqs::new(#s),
+                            bundle: ::scratchy_target_spyre::manifest::BundleSentinel::new(#fp),
+                            wiring: #wiring,
+                        }
+                    },
+                )
             })
             .collect()
     };
@@ -350,7 +358,39 @@ fn ladder_lits(
             Vec::new()
         }
     };
-    (prefill, decode, prefix)
+    // ⭐ THE PROMPT LADDERS, A CARD LOWERING'S FIELD — emitted exactly where the ladders bake
+    // (`spyre-lower`, which turns on the target crate's field of the same name), each chunk family
+    // its narrowest rung and the wider ones, so the worker builds them without asking whether one
+    // exists. A card bake that shipped no rung of a family fails here, at the build.
+    let prompt = if cfg!(feature = "spyre-lower") {
+        let family = |rows: Vec<proc_macro2::TokenStream>, what: &str| {
+            let mut rows = rows.into_iter();
+            let narrowest = rows.next().unwrap_or_else(|| {
+                panic!("[spyre] a card bake ships its {what} ladder: none baked")
+            });
+            let wider: Vec<_> = rows.collect();
+            quote! {
+                ::scratchy_target_spyre::manifest::Rungs {
+                    narrowest: #narrowest,
+                    wider: &[#(#wider),*],
+                }
+            }
+        };
+        let (solo, packed): (Vec<_>, Vec<_>) = prefix.into_iter().partition(|(solo, _)| *solo);
+        let first = family(prefill, "first-chunk");
+        let continuation = family(solo.into_iter().map(|(_, t)| t).collect(), "continuation");
+        let packed: Vec<_> = packed.into_iter().map(|(_, t)| t).collect();
+        quote! {
+            prompt: &::scratchy_target_spyre::manifest::PromptLadders {
+                first: #first,
+                continuation: #continuation,
+                packed: &[#(#packed),*],
+            },
+        }
+    } else {
+        quote! {}
+    };
+    (prompt, decode)
 }
 
 /// One load-const entry `(tid, kind)` as a token stream — the ONE renderer,
@@ -6078,7 +6118,7 @@ pub(crate) fn dump_wavefront_mega(
                 };
             let pre_json_lit = proc_macro2::Literal::string(pre_graph);
             let dec_json_lit = proc_macro2::Literal::string(dec_graph);
-            let (prefill_rung_lits, decode_rung_lits, prefill_prefix_lits) = {
+            let (prompt_field, decode_rung_lits) = {
                 let cells = wiring_tokens.borrow();
                 ladder_lits(
                     &superdsc_prefill_rungs.borrow(),
@@ -6102,9 +6142,8 @@ pub(crate) fn dump_wavefront_mega(
                         graph_json: #dec_json_lit,
                         g2_fingerprint: #dec_fp_lit,
                     },
-                    prefill_rungs: &[#(#prefill_rung_lits),*],
                     decode_rungs: &[#(#decode_rung_lits),*],
-                    prefill_prefix: &[#(#prefill_prefix_lits),*],
+                    #prompt_field
                 }
             });
         }
@@ -6180,15 +6219,14 @@ pub(crate) fn dump_wavefront_mega(
                             quote! { ::core::option::Option::None },
                         ),
                     };
-                    let (tp_prefill_rung_lits, tp_decode_rung_lits, tp_prefill_prefix_lits) =
-                        ladder_lits(
-                            &tp_prefill_rungs.borrow(),
-                            &tp_decode_rungs.borrow(),
-                            &tp_prefill_prefix_rungs.borrow(),
-                            &tp_first_chunk,
-                            &tp_continuation_chunk,
-                            &tp_packed,
-                        );
+                    let (tp_prompt_field, tp_decode_rung_lits) = ladder_lits(
+                        &tp_prefill_rungs.borrow(),
+                        &tp_decode_rungs.borrow(),
+                        &tp_prefill_prefix_rungs.borrow(),
+                        &tp_first_chunk,
+                        &tp_continuation_chunk,
+                        &tp_packed,
+                    );
                     let sources = sources.iter().map(|s| match s {
                         S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
                         S::Rows => quote! { ::scratchy_target_spyre::wiring::SourceShard::Rows },
@@ -6237,9 +6275,8 @@ pub(crate) fn dump_wavefront_mega(
                         > {
                             decode: ::scratchy_target_spyre::manifest::KtirBundleData { fp: #fp },
                             prefill: #prefill,
-                            prefill_rungs: &[#(#tp_prefill_rung_lits),*],
                             decode_rungs: &[#(#tp_decode_rung_lits),*],
-                            prefill_prefix: &[#(#tp_prefill_prefix_lits),*],
+                            #tp_prompt_field
                             wirings: ::scratchy_target_spyre::wiring::Wirings {
                                 decode: #wiring,
                                 prefill: #prefill_wiring,

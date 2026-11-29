@@ -8,8 +8,10 @@ description = "The selected models, compiled for spyre: the model scope `scratch
 [features]
 default = []
 # THE CARD'S LOWERING, no device compile (see scratchy-target-spyre-compiler's `spyre-lower`): the
-# step CI runs to see a card-only lowering defect without a card.
-spyre-lower = ["scratchy-target-spyre-compiler/spyre-lower"]
+# step CI runs to see a card-only lowering defect without a card. The target crate's `spyre-lower`
+# rides with the bake's, so the card-only manifest fields the bake emits (`SengraphBundleGroup::prompt`)
+# exist exactly where they are emitted.
+spyre-lower = ["scratchy-target-spyre-compiler/spyre-lower", "scratchy-target-spyre/spyre-lower"]
 spyre-hw = ["spyre-lower", "scratchy-target-spyre-compiler/spyre-hw"]
 # THE EMULATOR + the bake-time numeric gate (see scratchy-target-spyre-compiler's `spyre-emu`): an
 # emu build refuses to compile a bundle whose emulator run diverges from the reference semantics
