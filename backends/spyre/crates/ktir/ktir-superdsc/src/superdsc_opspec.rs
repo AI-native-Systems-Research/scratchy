@@ -60,8 +60,8 @@ pub const ACTIVE_CORELETS: u32 = 1;
 // op it tiles inside `USABLE_LX_BYTES`, and the typed [`TimeTile`] witness makes a
 // shape that cannot fit a `cargo build` `Err` BEFORE the bundle is ever baked.
 // ⛔ It is not a law that every op's per-core slab must fit — but an unbatched
-// matmul's KERNEL slab has a MEASURED ceiling ([`WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT`]),
-// past which whole-dxp is refused by the toolchain and the op takes the trips.
+// matmul's KERNEL load has the chip's EAR ceiling ([`KernelSpan::fits_ear`]), past which
+// whole-dxp is refused by the toolchain and the op takes the trips.
 // ───────────────────────────────────────────────────────────────────────────
 
 /// LX scratchpad bytes PER CORE on dd2 = 2 MiB — READ from the baked
@@ -96,35 +96,37 @@ pub const DXP_LX_FRAC_AVAIL: f64 = 0.2;
 /// #3.)
 pub const USABLE_LX_BYTES: u64 = 1_677_721;
 
-/// The whole-dxp EAR envelope: the largest per-core KERNEL slab (bytes) a matmul may hand dxp
-/// whole. Past it the op takes the LX-fit time trips over `out`, because dxp refuses the descriptor
-/// (`EAR overflow detected, MutableAddrSplitting.cpp:814`).
-///
-/// Not derived yet: dxp's predicate is `max_mutable > 2^EAR_bits·bytesPerStick·8/elem_bits`
-/// (`initMASData`), which this crate cannot compute from its inputs, so the line sits inside the
-/// measured bracket of the gemma-4 lm-heads' two-row form: 12b's 125.8 MB/core accepted
-/// (card-proven), 31b's 176.2 MB/core refused. Past the line the trips are the known-good staging
-/// (31b bakes and runs coherent).
-pub const WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT: u64 = 150 * 1024 * 1024;
-
-/// The per-core KERNEL slab one whole-dxp matmul routes: `per_core(in) · per_core(out) · batch ·
-/// word`, the operand the `mb` split never divides. Minted only by [`KernelSlab::of_plan`].
+/// ⭐ THE KERNEL'S MUTABLE SPAN — the L3 address range one whole-dxp matmul's kernel load walks, in
+/// elements of its operand format: the core's `out` extent times the WHOLE `in`. The kernel is laid
+/// stick-major by `out`, so each `out` step strides the full `in` — dxp's own `initMASData` terms for
+/// the load (`MutableAddrSplitting.cpp`: `Σ (trips − 2) · coeff`, the `out` chunks at stride
+/// `in · chunk` plus the `in` chunks inside one) stay under this product, read on gemma-4-12b's
+/// lm-heads: 31,457,280 bounds dxp's 30,670,720 (one row, `out` split 32), and 125,829,120 bounds
+/// its 124,927,872 (two rows, `out` split 8). Minted only by [`KernelSpan::of_plan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct KernelSlab(u64);
+pub struct KernelSpan(u64);
 
-impl KernelSlab {
-    /// Read the slab off the division the whole-dxp form would run. `df` is the OPERAND
-    /// residency format (an fp8 W8A8 matmul hands 1 byte here), not the stick basis.
-    pub fn of_plan(plan: &WorkPlan, df: Df) -> KernelSlab {
-        let k = plan.per_core_extent("in") as u64;
-        let out = plan.per_core_extent("out") as u64;
-        let batch = plan.extent("x").max(plan.extent("y")).max(1) as u64;
-        KernelSlab(k * out * batch * df.word_length() as u64)
+impl KernelSpan {
+    /// The span of the division the whole-dxp form would run.
+    pub fn of_plan(plan: &WorkPlan) -> KernelSpan {
+        KernelSpan(plan.per_core_extent("out") as u64 * plan.extent("in") as u64)
     }
 
-    /// The slab, in bytes.
-    pub const fn bytes(self) -> u64 {
+    /// The span, in elements.
+    pub const fn elems(self) -> u64 {
         self.0
+    }
+
+    /// ⭐ dxp's EAR LAW — the span fits the L3 units' EAR register: `2^L3_EAR_BITS` sticks of the
+    /// operand's elements (`hasMutableAddrOverflow` against `getMaxMutableRange / elem_bits`, i.e.
+    /// `2^EAR · bytesPerStick · 8 / elem_bits`). `df` is the operand's residency format (an fp8 W8A8
+    /// kernel's stick holds twice the elements). A span that fits is one dxp accepts whole; past it
+    /// the op takes the LX-fit time trips over `out`.
+    pub fn fits_ear(self, df: Df) -> bool {
+        self.0
+            <= (1u64
+                << <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::L3_EAR_BITS)
+                * df.elems_per_stick() as u64
     }
 }
 

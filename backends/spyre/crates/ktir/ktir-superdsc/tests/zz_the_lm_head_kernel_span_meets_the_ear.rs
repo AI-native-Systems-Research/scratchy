@@ -1,27 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-//! ⭐⭐⭐⭐⭐ THE WHOLE-DXP EAR ENVELOPE, WIRED AT THE LM HEADS THAT MEASURED IT.
+//! ⭐⭐⭐⭐⭐ THE WHOLE-DXP EAR LAW, WIRED AT THE LM HEADS.
 //!
-//! dxp refuses a whole-dxp descriptor whose per-core KERNEL slab passes its
-//! mutable-address reach (`DtException: EAR overflow detected,
-//! MutableAddrSplitting.cpp:814`). The boundary is not computable from this crate's
-//! input schema, so it is pinned by MEASUREMENT as
-//! [`WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT`] = 150 MiB: the gemma-4 12b's two-row head
-//! (`1920 × 32768 × 2 B = 125.8 MB/core`, the same `{in:2, mb:2, out:8}` division)
-//! is accepted whole-dxp and card-proven coherent; the 31b's (`2688 × 32768 × 2 B
-//! = 176.2 MB/core`) is refused. Past the line the op takes the frontend's `out`
-//! time trips — the staging that baked the 31b RC=0 and ran it coherent on card.
+//! dxp refuses a whole-dxp descriptor whose kernel load's mutable span passes the L3 units' EAR
+//! register (`DtException: EAR overflow detected`, `MutableAddrSplitting.cpp`
+//! `hasMutableAddrOverflow`): `max_mutable > 2^EAR · bytesPerStick · 8 / elem_bits`, with EAR = 21
+//! bits. The span is the core's `out` extent times the whole `in`
+//! ([`KernelSpan`](ktir_superdsc::superdsc_opspec::KernelSpan)), so the line is the chip's, not a
+//! model's: at fp16, `2^21 · 64 = 134,217,728` elements. The gemma-4 12b's two-row head
+//! (`{in:2, mb:2, out:8}`: `32768 · 3840 = 125,829,120`) fits and stays whole-dxp, card-proven
+//! coherent; the 31b's (`32768 · 5376 = 176,160,768`) does not, and takes the frontend's `out` time
+//! trips — the staging that baked the 31b RC=0 and ran it coherent on card.
 //!
-//! ## The regression this file pins
-//! The envelope landed as #598 (2026-10-17) and was DELETED by #714 one day after
-//! the last gemma-4 fp8 bake, on the claim that "a dxp EAR-overflow refusal is the
-//! loud generic refusal" — gated granite-only, whose 49k vocab keeps the slab 6×
-//! under the line so the trips never fire there. The batch-decode rungs that
-//! followed minted head shapes the envelope existed for: the gemma-4 12b fp8 card
-//! build of 2026-11-17 died at `41_matmul_o2350` of `ktir_decode_cb_gemma_4_12b…`
-//! — m=7, `{mb:7, out:4}`, per-core slab `3840 × 65536 × 2 B = 503 MB/core`, 3.4×
-//! past the line. A refusal is not a fix; the law is restored, and this file is
-//! its wiring pin: the over-line heads take the trips, the under-line heads stay
-//! whole-dxp byte-identically, and every staging still covers the whole vocabulary.
+//! The batch-decode rungs mint the heads the law exists for: the m=7 rung (`{mb:7, out:4}`) spans
+//! `65536 · 3840 = 251,658,240` elements, 1.9× the EAR, and takes the trips; granite-3.1-8b's
+//! one-row head (`1536 · 4096 = 6,291,456`) is far inside it. This file pins the wiring: the heads
+//! past the EAR take the trips, the heads inside it stay whole-dxp byte-identically, and every
+//! staging still covers the whole vocabulary.
 //!
 //! Run locally:
 //!
@@ -40,8 +34,8 @@ use ktir_superdsc::superdsc_opspec::Df;
 
 /// The refused op's own geometry, read off the 2026-11-17 bake (`sdsc_41.json`):
 /// `N_ {in: 3840, out: 262144, mb: 7}`, `numWkSlicesPerDim {in: 1, mb: 7, out: 4}`,
-/// per-core `dataStageParam_.ss_ {in: 3840, out: 65536, mb: 1}` — a 503 MB/core
-/// KERNEL slab, 3.4× past the 150 MiB envelope.
+/// per-core `dataStageParam_.ss_ {in: 3840, out: 65536, mb: 1}` — a kernel span of
+/// `65536 · 3840 = 251,658,240` elements, 1.9× the EAR's 134,217,728.
 const M: u32 = 7;
 const K: u32 = 3840;
 const N: u32 = 262144;
@@ -49,15 +43,14 @@ const OUT_SPLIT: u32 = 4;
 const PER_CORE_OUT: u32 = N / OUT_SPLIT;
 
 /// granite-3.1-8b's lm_head — the under-line control: hidden 4096, vocab 49152,
-/// per-core slab at one row `4096 × 1536 × 2 B ≈ 12.6 MB/core`, 12× under the
-/// envelope. This is the shape that kept the envelope's deletion invisible.
+/// kernel span at one row `1536 · 4096 = 6,291,456` elements, 21× inside the EAR.
 const GRANITE_K: u32 = 4096;
 const GRANITE_N: u32 = 49152;
 
 type Op = EmittedOp<TpWorld<1>>;
 
 /// The op's wire name, derived from its typed geometry — every form names itself,
-/// so the dump's envelope keys cannot collide and no caller threads a string.
+/// so the dump's keys cannot collide and no caller threads a string.
 fn op_name(m: MatM, k: MatK, n: MatN) -> String {
     format!("matmul_o_m{}_k{}_n{}", m.get(), k.get(), n.get())
 }
@@ -121,10 +114,9 @@ fn the_whole_form_is_the_refused_op() {
     // whole vocabulary across the per-core extent.
     assert!(
         op.time > 1,
-        "the m={M} head (per-core slab {} B, over the {}-B envelope) must take the \
-         frontend trips, not a whole-dxp descriptor dxp refuses",
-        (K * PER_CORE_OUT * 2),
-        ktir_superdsc::superdsc_opspec::WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT
+        "the m={M} head (kernel span {} elements, past the EAR) must take the frontend \
+         trips, not a whole-dxp descriptor dxp refuses",
+        PER_CORE_OUT as u64 * K as u64
     );
     let sp = op.op.as_ref().expect("a descriptor");
     assert_eq!(sp.numWkSlicesPerDim_["mb"], M, "mb splits per the bake");
@@ -154,20 +146,20 @@ fn the_whole_form_is_the_refused_op() {
         PER_CORE_OUT as i64,
         "the trips divide the per-core out extent exactly"
     );
-    // The per-trip per-core KERNEL slab is under the envelope (and under LX).
-    let per_trip = dsc.dataStageParam_["0"].ss_.in_ * dsc.dataStageParam_["0"].ss_.out_ * 2;
+    // The per-trip kernel span — the trip's per-core `out` times the whole `in` — fits the EAR.
+    let per_trip = dsc.dataStageParam_["0"].ss_.out_ * K as i64;
     assert!(
-        per_trip as u64 <= ktir_superdsc::superdsc_opspec::WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT,
-        "per-trip per-core slab {per_trip} B must be inside the envelope"
+        per_trip as u64 <= (1u64 << 21) * 64,
+        "the per-trip kernel span {per_trip} elements must fit the EAR"
     );
     eprintln!(
-        "M7 HEAD: {} trips, N_.out_ {}, per-core ss_ {{in: {}, out: {}}} — per-trip slab \
-         {per_trip} B",
+        "M7 HEAD: {} trips, N_.out_ {}, per-core ss_ {{in: {}, out: {}}} — per-trip span \
+         {per_trip} elements",
         op.time, dsc.N_.out_, dsc.dataStageParam_["0"].ss_.in_, dsc.dataStageParam_["0"].ss_.out_,
     );
 }
 
-/// The one-row 12b head — `62.9 MB/core`, INSIDE the envelope — stays whole-dxp:
+/// The one-row 12b head — span `8192 · 3840 = 31,457,280`, inside the EAR — stays whole-dxp:
 /// ONE descriptor, no trips, byte-identical to the form that has always shipped.
 #[test]
 fn the_one_row_head_stays_whole_dxp() {
@@ -178,7 +170,7 @@ fn the_one_row_head_stays_whole_dxp() {
     );
     assert_eq!(
         op.time, 1,
-        "the one-row 12b head (62.9 MB/core) is inside the envelope — whole-dxp"
+        "the one-row 12b head (span 31,457,280) fits the EAR — whole-dxp"
     );
     let sp = op.op.as_ref().expect("a descriptor");
     assert_eq!(sp.numWkSlicesPerDim_["out"], 32, "the one-row fill split");
@@ -192,8 +184,7 @@ fn the_one_row_head_stays_whole_dxp() {
     assert_eq!(dsc.dataStageParam_["0"].ss_.out_, (N / 32) as i64);
 }
 
-/// granite's head — the control that kept the deletion invisible for 30 days:
-/// 12× under the envelope, whole-dxp, unchanged.
+/// granite's head — 21× inside the EAR, whole-dxp, unchanged.
 #[test]
 fn the_granite_head_stays_whole_dxp() {
     let op = whole_form(
@@ -201,11 +192,73 @@ fn the_granite_head_stays_whole_dxp() {
         MatK::of_in_features(GRANITE_K),
         MatN::of_out_features(GRANITE_N),
     );
-    assert_eq!(op.time, 1, "granite's head is far inside the envelope");
+    assert_eq!(op.time, 1, "granite's head is far inside the EAR");
 }
 
-/// The gemma-4 31b's two-row form — the shape that MEASURED the line's upper side
-/// (176.2 MB/core, refused) — takes the trips.
+/// The gemma-4 12b's two-row form — span `32768 · 3840 = 125,829,120`, the closest of the shipped
+/// heads to the EAR's 134,217,728 (dxp's own `max_mutable` for it is 124,927,872) — stays whole-dxp.
+#[test]
+fn the_12b_two_row_head_stays_whole_dxp() {
+    let op = whole_form(
+        MatM::of_token_rows(2),
+        MatK::of_in_features(K),
+        MatN::of_out_features(N),
+    );
+    assert_eq!(op.time, 1, "the 12b two-row head fits the EAR — whole-dxp");
+    // The span bounds dxp's own sum for this descriptor (read off its `initMASData` and the
+    // time term `hasMutableAddrOverflow` compares: 124,927,872), so a span that fits is one dxp
+    // accepts — the law is never looser than dxp's own.
+    let sp = op.op.as_ref().expect("a descriptor");
+    let span = (N / sp.numWkSlicesPerDim_["out"]) as u64 * K as u64;
+    assert_eq!(
+        span, 125_829_120,
+        "the division dxp was run on: {{in:2, mb:2, out:8}}"
+    );
+    assert!(span >= 124_927_872, "the span bounds dxp's max_mutable");
+}
+
+/// ⭐ THE LINE ITSELF — two two-row heads whose spans land just inside and just past the EAR's
+/// 134,217,728 elements (6% above the 12b's 125,829,120, so the near miss sits here, not at a
+/// fitted constant): each takes the form its own division's span says — whole-dxp inside, trips past.
+#[test]
+fn the_heads_at_the_ear_take_the_form_their_span_says() {
+    const LIMIT: u64 = (1 << 21) * 64;
+    let mut sides = (false, false);
+    for k in [4096u32, 4160] {
+        let op = whole_form(
+            MatM::of_token_rows(2),
+            MatK::of_in_features(k),
+            MatN::of_out_features(N),
+        );
+        let dsc = op
+            .op
+            .as_ref()
+            .and_then(|o| o.dscs_.first())
+            .and_then(|m| m.values().next())
+            .expect("a dsc");
+        // The whole-dxp division's per-core `out`: the trips divide it, so undo them.
+        let per_core_out = op.time as u64 * dsc.dataStageParam_["0"].ss_.out_ as u64;
+        let span = per_core_out * k as u64;
+        assert!(
+            span.abs_diff(LIMIT) * 20 < LIMIT,
+            "k={k}: the span {span} sits within 5% of the EAR, the line this test pins"
+        );
+        assert_eq!(
+            op.time == 1,
+            span <= LIMIT,
+            "k={k}: span {span} against the EAR's {LIMIT} — whole-dxp iff it fits"
+        );
+        if span <= LIMIT {
+            sides.0 = true;
+        } else {
+            sides.1 = true;
+        }
+    }
+    assert_eq!(sides, (true, true), "one head on each side of the line");
+}
+
+/// The gemma-4 31b's two-row form — span `32768 · 5376 = 176,160,768`, past the EAR (dxp refuses it
+/// whole) — takes the trips.
 #[test]
 fn the_31b_two_row_head_takes_the_trips() {
     let op = whole_form(
@@ -215,7 +268,7 @@ fn the_31b_two_row_head_takes_the_trips() {
     );
     assert!(
         op.time > 1,
-        "the 31b two-row head (176.2 MB/core) is past the envelope — trips"
+        "the 31b two-row head (span 176,160,768) is past the EAR — trips"
     );
     let dsc = op
         .op

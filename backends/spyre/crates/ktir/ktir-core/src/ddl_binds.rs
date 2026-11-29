@@ -414,6 +414,10 @@ pub trait DeviceGen {
     /// counts in, and (by the device's own stick law) the width of every
     /// format's stick: elems per stick = `FLIT_BYTES / element size`.
     const FLIT_BYTES: u64;
+    /// The width, in bits, of the L3 load/store units' EAR register — the mutable part of an L3
+    /// address. A data transfer's mutable span may reach `2^L3_EAR_BITS` sticks of its elements
+    /// before the descriptor overflows the register.
+    const L3_EAR_BITS: u32;
     /// The bytes one core's share of an elementwise op may carry before another core pays for
     /// itself. A descriptor's fixed cost grows with the cores it is spread over while its byte cost
     /// is flat for a few KiB a core, so a free elementwise division spends one core per this many of
@@ -860,6 +864,11 @@ impl DeviceGen for Gen1 {
     /// util/sendefs/sendefs.h:65-72 — holds exactly that quotient for all
     /// twelve of its rows, packed int2/int4 included).
     const FLIT_BYTES: u64 = 128;
+
+    /// L3 EAR = 21 bits: the vendor's `regInfoPerUnit[L3LU][EAR]` and `[L3SU][EAR]` bit size
+    /// (`sys-arch-spec/sysdef.cpp:314`, `:337`), the register `MutableAddrSplitting`'s
+    /// `getMaxMutableRange` reads: `2^21 · bytesPerStick · 8` bits of mutable range.
+    const L3_EAR_BITS: u32 = 21;
 
     /// BYTES_PER_CORE = 3 KiB: measured on the card (2026-11-08, the cycle counter over 200 launches
     /// of 32 chained descriptors, pinned). A `[1, 2048]` add costs 0.51 µs a descriptor on 4–8 cores

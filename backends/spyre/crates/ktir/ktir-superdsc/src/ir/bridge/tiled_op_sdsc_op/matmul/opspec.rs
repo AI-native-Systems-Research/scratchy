@@ -9,8 +9,8 @@ use super::walk::{
 use crate::ir::island::tile_op::TileOp;
 use crate::sdsc_abstract::{MatK, MatM, MatN, MatY, PhysM};
 use crate::superdsc_opspec::{
-    Allocation, AnyTensorArg, DataFormat, Df, Fp16, KernelSlab, OpFunc, OpSpec, Role, Scale,
-    StickExtent, TensorArg, WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT, WorkPlan,
+    Allocation, AnyTensorArg, DataFormat, Df, Fp16, KernelSpan, OpFunc, OpSpec, Role, Scale,
+    StickExtent, TensorArg, WorkPlan,
 };
 
 /// Build the typed [`OpSpec`] for ONE matmul `A[m,k]·W[k,n]→O[m,n]` (batch `b`).
@@ -514,9 +514,9 @@ where
     // An UNBATCHED dense matmul is handed to dxp WHOLE — torch-spyre's form: ONE descriptor over
     // the cost model's split, HBM operands, no frontend LX-fit time trips; dxp stages the slab
     // through the fifth of LX it keeps, up to the EAR envelope
-    // ([`WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT`]). Past it dxp refuses the whole descriptor, so the op
+    // ([`KernelSpan::fits_ear`]). Past it dxp refuses the whole descriptor, so the op
     // takes the same `out` time trips as the batched arm (card-proven). The whole-dxp candidate
-    // division runs first, because the envelope is a fact of it ([`KernelSlab::of_plan`]); the
+    // division runs first, because the envelope is a fact of it ([`KernelSpan::of_plan`]); the
     // trips arm re-derives the same division, so inside the envelope no byte changes.
     // A `y`-BATCHED matmul keeps the frontend's LX-fit time trips: its kernel is per batch and
     // its forms are the card-proven ones (the rope-rotate and attention score doors route here).
@@ -527,7 +527,7 @@ where
         (tiled.plan, tiled.time_tile)
     } else {
         let whole = WorkPlan::divide(&tile_op.dims, crate::device_gen::whole(), &splitter)?;
-        if KernelSlab::of_plan(&whole, operand_df).bytes() > WHOLE_DXP_EAR_KERNEL_SLAB_LIMIT {
+        if !KernelSpan::of_plan(&whole).fits_ear(operand_df) {
             let tiled = tile_op
                 .tile(crate::device_gen::whole(), splitter, OutAxis::NAME)
                 .map_err(|e| e.0)?;
