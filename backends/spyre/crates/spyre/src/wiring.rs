@@ -2213,23 +2213,6 @@ pub struct Wirings {
     pub decode: Wiring,
     /// `None` when the model bakes no batched-prefill program.
     pub prefill: Option<Wiring>,
-    /// ⭐ THE PACKED PREFIX RUNGS' OWN WIRINGS `[(width, seqs, Wiring)]` — one per
-    /// `(width, seqs)` pair the bake shipped (`PagedKvPool::packed_prefix_rungs`'s table), each
-    /// numbered by ITS OWN graph's tensor ids and carrying its own staged constants: a packed
-    /// rung's graph is lowered at `width · seqs` rows with its sampler folded to `seqs` rows, so
-    /// neither the solo prefill wiring nor the decode one can stage it. The worker picks the
-    /// entry whose pair matches the rung it loaded. EMPTY ⇒ no packed rungs baked (every model
-    /// whose ladder bakes none, and every build before the packed table existed).
-    pub packed_prefill: &'static [(u32, u32, Wiring)],
-    /// ⭐ EACH SOLO FIRST-CHUNK RUNG'S OWN WIRING `[(width, Wiring)]` — one per prefix-free prompt
-    /// chunk rung the bake shipped (`ActiveCap::NONE`, a prompt's first chunk), ascending by width,
-    /// each its own graph's bindings. A first-chunk session is built under its own cell and its
-    /// meta read off it, so no rung runs under another rung's wiring.
-    pub first_chunk: &'static [(u32, Wiring)],
-    /// ⭐ EACH SOLO CONTINUATION RUNG'S OWN WIRING `[(width, Wiring)]` — one per prefix-capable
-    /// solo rung (`ActiveCap::FULL`, every chunk past a prompt's first), ascending by width, each
-    /// its own graph's bindings, as [`Self::first_chunk`]'s are.
-    pub continuation_chunk: &'static [(u32, Wiring)],
     /// ⭐ THE KV POOL THE BAKE PLACED — its pages (every wiring's [`PagedStep::pages`]) and one
     /// page of this world's pools: the serving step's KV budget and block. Every forward the bake
     /// ships places one; a forward whose decode places none fails the BUILD (the bake's
@@ -2259,14 +2242,14 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
     /// rungs and the prefix-capable prefill rungs — every rung the one-rank world serves, baked for
     /// this world, so a sharded session serves every prompt length and live request count on its
     /// own world's bundles.
-    pub prefill_rungs: &'static [(u32, &'static str)],
+    pub prefill_rungs: &'static [crate::manifest::PromptChunkRung],
     pub decode_rungs: &'static [(
         crate::manifest::RungSeqs,
         crate::manifest::SweptCols,
         crate::manifest::BundleSentinel,
         crate::manifest::RungLoadConsts,
     )],
-    pub prefill_prefix: &'static [(u32, u32, &'static str)],
+    pub prefill_prefix: &'static [crate::manifest::PrefixChunkRung],
     /// Their launch wirings, numbered by the rank-local forwards' own tensor ids.
     pub wirings: Wirings,
     /// Per source of the one-rank forward (same indices): the slice each rank loads.

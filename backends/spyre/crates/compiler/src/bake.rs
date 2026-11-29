@@ -225,53 +225,91 @@ type DecodeRungEntry = (
 /// One renderer for every world, so a sharded world's ladders are spelled exactly as the one-rank
 /// world's.
 ///
-/// The prefix-FREE prefill ladder and the decode batch ladder are emitted ONLY when more than one
-/// rung baked: a single rung is exactly the world's own `prefill`/`decode` slot, so the empty slice
-/// keeps the one-bundle path byte-identical instead of making the worker special-case a one-rung
-/// ladder. The prefix-capable ladder (start>0 chunks) ships every width that baked, a single rung
-/// included: no other slot carries it.
+/// ⭐ A PROMPT-CHUNK RUNG SHIPS AS ONE STATIC — its width, its bundle and its own wiring
+/// ([`PromptChunkRung`](scratchy_target_spyre::manifest::PromptChunkRung) /
+/// [`PrefixChunkRung`](scratchy_target_spyre::manifest::PrefixChunkRung)): each row is joined to
+/// the wiring its bake lowered HERE, at the build, so the worker builds every session straight from
+/// its row and looks nothing up. A rung whose wiring did not bake fails this build. Every
+/// prefix-free rung ships, a single rung included (it is then the anchor and the top alike). The
+/// decode batch ladder is emitted ONLY when more than one rung baked: a single rung is exactly the
+/// world's own `decode` slot.
 fn ladder_lits(
     prefill_rungs: &[(u32, String)],
     decode_rungs: &[DecodeRungEntry],
     prefill_prefix_rungs: &[(u32, u32, String)],
+    first_cells: &[(u32, proc_macro2::TokenStream)],
+    continuation_cells: &[(u32, proc_macro2::TokenStream)],
+    packed_cells: &[(u32, u32, proc_macro2::TokenStream)],
 ) -> (
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
     Vec<proc_macro2::TokenStream>,
 ) {
     let sentinel = |fp: &str| proc_macro2::Literal::string(&format!("SUPERDSC_BUNDLE:{fp}"));
-    let mq_rungs = |rungs: &[(u32, String)]| -> Vec<proc_macro2::TokenStream> {
-        let mut rungs = rungs.to_vec();
+    let cell = |cells: &[(u32, proc_macro2::TokenStream)], width: u32, what: &str| {
+        cells
+            .iter()
+            .find(|(w, _)| *w == width)
+            .map(|(_, wt)| wt.clone())
+            .unwrap_or_else(|| {
+                panic!("[spyre] the {what} rung of {width} rows baked a bundle and no wiring")
+            })
+    };
+    let prefill = {
+        let mut rungs = prefill_rungs.to_vec();
         rungs.sort_by_key(|(mq, _)| *mq);
         rungs
             .iter()
             .map(|(mq, fp)| {
+                let wiring = cell(first_cells, *mq, "first-chunk");
                 let m = proc_macro2::Literal::u32_unsuffixed(*mq);
                 let s = sentinel(fp);
-                quote! { (#m, #s) }
+                quote! {
+                    ::scratchy_target_spyre::manifest::PromptChunkRung {
+                        width: ::scratchy_target_spyre::manifest::baked_width(#m),
+                        bundle: ::scratchy_target_spyre::manifest::BundleSentinel::new(#s),
+                        wiring: #wiring,
+                    }
+                }
             })
             .collect()
     };
-    // The prefix ladder's rungs are (width, seqs, fp) pairs — a solo rung carries
-    // seqs == 1, a packed one its own count. Sorted by (width, seqs) so the
-    // worker's first-fit walk over the list is deterministic bake to bake.
+    // The prefix ladder's rungs are (width, seqs, fp) pairs — a solo rung carries seqs == 1 and
+    // its continuation wiring, a packed one its own count and its own pair's wiring. Sorted by
+    // (width, seqs) so the worker's first-fit walk over the list is deterministic bake to bake.
     let prefix = {
         let mut rungs = prefill_prefix_rungs.to_vec();
         rungs.sort_by_key(|(w, s, _)| (*w, *s));
         rungs
             .iter()
             .map(|(w, s, fp)| {
+                let wiring = if *s == 1 {
+                    cell(continuation_cells, *w, "continuation")
+                } else {
+                    packed_cells
+                        .iter()
+                        .find(|(pw, ps, _)| (*pw, *ps) == (*w, *s))
+                        .map(|(_, _, wt)| wt.clone())
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "[spyre] the packed rung (w={w}, s={s}) baked a bundle and no \
+                                 wiring"
+                            )
+                        })
+                };
                 let w = proc_macro2::Literal::u32_unsuffixed(*w);
                 let s = proc_macro2::Literal::u32_unsuffixed(*s);
                 let fp = sentinel(fp);
-                quote! { (#w, #s, #fp) }
+                quote! {
+                    ::scratchy_target_spyre::manifest::PrefixChunkRung {
+                        width: ::scratchy_target_spyre::manifest::baked_width(#w),
+                        seqs: ::scratchy_target_spyre::manifest::RungSeqs::new(#s),
+                        bundle: ::scratchy_target_spyre::manifest::BundleSentinel::new(#fp),
+                        wiring: #wiring,
+                    }
+                }
             })
             .collect()
-    };
-    let prefill = if prefill_rungs.len() > 1 {
-        mq_rungs(prefill_rungs)
-    } else {
-        Vec::new()
     };
     let decode = {
         let mut rungs = decode_rungs.to_vec();
@@ -3003,19 +3041,6 @@ fn pool_world(
         s.prove_staged_walks();
     }
     pool
-}
-
-/// The tokens of one family of solo prompt-chunk cells (`Wirings::first_chunk` /
-/// `Wirings::continuation_chunk`): `(width, wiring)` entries ascending by width, so the static is
-/// deterministic bake to bake.
-fn chunk_cell_tokens(cells: &[(u32, proc_macro2::TokenStream)]) -> proc_macro2::TokenStream {
-    let mut cells = cells.to_vec();
-    cells.sort_by_key(|(w, _)| *w);
-    let lits = cells.iter().map(|(w, wt)| {
-        let w = proc_macro2::Literal::u32_unsuffixed(*w);
-        quote! { (#w, #wt) }
-    });
-    quote! { &[#(#lits),*] }
 }
 
 /// The tokens `Wirings::pool` is stamped with — each count one past its stated literal, so the static needs no fallible constructor.
@@ -6053,11 +6078,17 @@ pub(crate) fn dump_wavefront_mega(
                 };
             let pre_json_lit = proc_macro2::Literal::string(pre_graph);
             let dec_json_lit = proc_macro2::Literal::string(dec_graph);
-            let (prefill_rung_lits, decode_rung_lits, prefill_prefix_lits) = ladder_lits(
-                &superdsc_prefill_rungs.borrow(),
-                &superdsc_decode_rungs.borrow(),
-                &superdsc_prefill_prefix_rungs.borrow(),
-            );
+            let (prefill_rung_lits, decode_rung_lits, prefill_prefix_lits) = {
+                let cells = wiring_tokens.borrow();
+                ladder_lits(
+                    &superdsc_prefill_rungs.borrow(),
+                    &superdsc_decode_rungs.borrow(),
+                    &superdsc_prefill_prefix_rungs.borrow(),
+                    &cells.first_chunk,
+                    &cells.continuation_chunk,
+                    &cells.packed_prefill,
+                )
+            };
             group_tokens.push(quote! {
                 ::scratchy_target_spyre::manifest::SengraphBundleGroup {
                     group: #g_lit,
@@ -6093,22 +6124,6 @@ pub(crate) fn dump_wavefront_mega(
                     Some(p) => quote! { ::core::option::Option::Some(#p) },
                     None => quote! { ::core::option::Option::None },
                 };
-                // ⭐ THE PACKED CELLS — one wiring per (width, seqs) pair, sorted so the
-                // static is deterministic bake to bake. A pair whose bake failed stamps no
-                // cell (the wiring stamp is gated on `prefill_fp_stamped`), and the packed
-                // table guard above already refused that bake; nothing else may appear.
-                let mut packed = cells.packed_prefill.clone();
-                packed.sort_by_key(|(w, s, _)| (*w, *s));
-                let packed_lits: Vec<_> = packed
-                    .iter()
-                    .map(|(w, s, wt)| {
-                        let w = proc_macro2::Literal::u32_unsuffixed(*w);
-                        let s = proc_macro2::Literal::u32_unsuffixed(*s);
-                        quote! { (#w, #s, #wt) }
-                    })
-                    .collect();
-                let first_chunk = chunk_cell_tokens(&cells.first_chunk);
-                let continuation_chunk = chunk_cell_tokens(&cells.continuation_chunk);
                 ktir_bundle_out.extend(quote! {
                     /// The launch wiring for this model, emitted by `#[forward]`.
                     /// Replaces parsing `manifest.json` at model load.
@@ -6116,9 +6131,6 @@ pub(crate) fn dump_wavefront_mega(
                         ::scratchy_target_spyre::wiring::Wirings {
                             decode: #dec,
                             prefill: #pre,
-                            packed_prefill: &[#(#packed_lits),*],
-                            first_chunk: #first_chunk,
-                            continuation_chunk: #continuation_chunk,
                             pool: #pool,
                         };
                 });
@@ -6147,8 +6159,6 @@ pub(crate) fn dump_wavefront_mega(
                     Some(sources),
                     Some(tp_pool),
                 ) => {
-                    let tp_first_chunk = chunk_cell_tokens(&tp_first_chunk);
-                    let tp_continuation_chunk = chunk_cell_tokens(&tp_continuation_chunk);
                     let fp = proc_macro2::Literal::string(&fp);
                     // The prefill bundle and its wiring ship together or not at all, as the
                     // one-rank world's do.
@@ -6175,19 +6185,10 @@ pub(crate) fn dump_wavefront_mega(
                             &tp_prefill_rungs.borrow(),
                             &tp_decode_rungs.borrow(),
                             &tp_prefill_prefix_rungs.borrow(),
+                            &tp_first_chunk,
+                            &tp_continuation_chunk,
+                            &tp_packed,
                         );
-                    // The sharded world's OWN packed cells, sorted beside the one-rank
-                    // world's — a rank launches its own shard of the pair's graph.
-                    let mut tp_packed_sorted = tp_packed;
-                    tp_packed_sorted.sort_by_key(|(w, s, _)| (*w, *s));
-                    let tp_packed_lits: Vec<_> = tp_packed_sorted
-                        .iter()
-                        .map(|(w, s, wt)| {
-                            let w = proc_macro2::Literal::u32_unsuffixed(*w);
-                            let s = proc_macro2::Literal::u32_unsuffixed(*s);
-                            quote! { (#w, #s, #wt) }
-                        })
-                        .collect();
                     let sources = sources.iter().map(|s| match s {
                         S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
                         S::Rows => quote! { ::scratchy_target_spyre::wiring::SourceShard::Rows },
@@ -6242,9 +6243,6 @@ pub(crate) fn dump_wavefront_mega(
                             wirings: ::scratchy_target_spyre::wiring::Wirings {
                                 decode: #wiring,
                                 prefill: #prefill_wiring,
-                                packed_prefill: &[#(#tp_packed_lits),*],
-                                first_chunk: #tp_first_chunk,
-                                continuation_chunk: #tp_continuation_chunk,
                                 pool: #tp_pool_lit,
                             },
                             sources: &[#(#sources),*],

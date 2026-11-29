@@ -14,6 +14,37 @@ use std::path::Path;
 /// be a second way to spell the same count — which is exactly how the two axes became interchangeable.
 pub use crate::bundle_code::{RungSeqs, SweptCols};
 
+/// A baked rung's row count, typed ([`RungWidth`]).
+pub use ktir_superdsc::sdsc_abstract::RungWidth;
+
+/// A baked rung's width, minted where the bake states it: in the static the bake emits, so a zero
+/// width is a compile error of the build that emitted it, never a value the worker meets.
+pub const fn baked_width(rows: u32) -> RungWidth {
+    match RungWidth::of_baked_rows(rows) {
+        Some(w) => w,
+        None => panic!("a baked rung has at least one row"),
+    }
+}
+
+/// ⭐ ONE PREFIX-FREE PROMPT-CHUNK RUNG, AS THE BAKE SHIPPED IT — its width, its bundle and the
+/// wiring its session is built under, in one static, so a rung's session and its wiring cannot come
+/// from two tables (see [`SengraphBundleGroup::prefill_rungs`]).
+pub struct PromptChunkRung {
+    pub width: RungWidth,
+    pub bundle: BundleSentinel,
+    pub wiring: crate::wiring::Wiring,
+}
+
+/// ⭐ ONE PREFIX-CAPABLE RUNG, AS THE BAKE SHIPPED IT — its per-request width, its request count (1:
+/// a lone continuation chunk; more: a packed wave), its bundle and its own wiring, in one static
+/// (see [`SengraphBundleGroup::prefill_prefix`]).
+pub struct PrefixChunkRung {
+    pub width: RungWidth,
+    pub seqs: RungSeqs,
+    pub bundle: BundleSentinel,
+    pub wiring: crate::wiring::Wiring,
+}
+
 /// One decode batch rung's OWN staged constants — `(tid, kind)` at the rung's
 /// own `rows` (see [`SengraphBundleGroup::decode_rungs`]).
 pub type RungLoadConsts = &'static [(u32, crate::wiring::LoadConst)];
@@ -214,7 +245,8 @@ pub struct SengraphBundleGroup {
     pub prefill: SengraphBundleData,
     /// DECODE sub-graph (idx 1).
     pub decode: SengraphBundleData,
-    /// PREFILL WIDTH LADDER `[(mq, sentinel)]`, ascending, top == [`prefill`](Self::prefill).
+    /// PREFILL WIDTH LADDER, ascending, top == [`prefill`](Self::prefill) — each rung its width, its
+    /// bundle and its own wiring ([`PromptChunkRung`]).
     ///
     /// A prefill bundle is baked at a FIXED query-row count `mq`, and per-chunk cost is
     /// `fixed + slope·mq` (measured on granite-3.1-2b: ~42 ms + ~0.7 ms/row, so the fixed term
@@ -228,8 +260,8 @@ pub struct SengraphBundleGroup {
     /// ONE resident weights+KV: no term in the weight or KV placement depends on `mq` (the same
     /// property that licenses the prefill↔decode seg2 alias).
     ///
-    /// EMPTY ⇒ no ladder; the worker uses [`prefill`](Self::prefill) at its baked width.
-    pub prefill_rungs: &'static [(u32, &'static str)],
+    /// EMPTY ⇒ the model bakes no prompt-chunk program.
+    pub prefill_rungs: &'static [PromptChunkRung],
     /// DECODE BATCH LADDER `[(seqs, sentinel)]`, ascending — the request counts the decode bundle is
     /// baked at.
     ///
@@ -285,30 +317,30 @@ pub struct SengraphBundleGroup {
     /// one compiled module spliced once per window, every window binding its own step tables at its own
     /// reserved tids. A wave of k cache-hit tails rides the smallest product that holds both its widest
     /// tail and its live count instead of running k serialized chunks.
-    pub prefill_prefix: &'static [(u32, u32, &'static str)],
+    pub prefill_prefix: &'static [PrefixChunkRung],
 }
 
 impl SengraphBundleGroup {
     /// ⭐ THE PROMPT-CHUNK RUNGS — the [`Self::prefill_rungs`] rows that run a multi-token chunk
     /// (`m > 1`; a one-row row names a session the decode side already built), in the manifest's
     /// order. THE ONE filter every reader of the prompt-chunk ladder takes.
-    pub fn prompt_chunk_rungs(&self) -> impl Iterator<Item = &'static (u32, &'static str)> {
-        self.prefill_rungs.iter().filter(|(m, _)| *m > 1)
+    pub fn prompt_chunk_rungs(&self) -> impl Iterator<Item = &'static PromptChunkRung> {
+        self.prefill_rungs.iter().filter(|r| r.width.get() > 1)
     }
 
     /// ⭐ THE ANCHOR RUNG — the narrowest prompt-chunk rung: the session built first, beside the
     /// owner, whose allocation every other prompt-chunk rung borrows. `None` when the manifest
     /// states no prompt-chunk rung.
-    pub fn anchor_rung(&self) -> Option<&'static (u32, &'static str)> {
-        self.prompt_chunk_rungs().min_by_key(|(m, _)| *m)
+    pub fn anchor_rung(&self) -> Option<&'static PromptChunkRung> {
+        self.prompt_chunk_rungs().min_by_key(|r| r.width)
     }
 
     /// ⭐ THE LADDER RUNGS — every prompt-chunk rung but the anchor: the sessions built off the
     /// owner's thread once the anchor stands.
-    pub fn ladder_rungs(&self) -> impl Iterator<Item = &'static (u32, &'static str)> {
-        let anchor = self.anchor_rung().map(|(m, _)| *m);
+    pub fn ladder_rungs(&self) -> impl Iterator<Item = &'static PromptChunkRung> {
+        let anchor = self.anchor_rung().map(|r| r.width);
         self.prompt_chunk_rungs()
-            .filter(move |(m, _)| Some(*m) != anchor)
+            .filter(move |r| Some(r.width) != anchor)
     }
 }
 
