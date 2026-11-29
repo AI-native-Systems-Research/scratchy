@@ -561,6 +561,7 @@ mod tests {
                 | KernelId::AffineQmmSmallM
                 | KernelId::AffineW4a8Quant
                 | KernelId::AffineQmmW4a8
+                | KernelId::AffineQmmW8a8
                 | KernelId::AffineGatherW4a8Quant
                 | KernelId::AffineGatherW4a8ActQuant
                 | KernelId::AffineGatherQmmW4a8
@@ -763,6 +764,7 @@ mod tests {
             | KernelId::AffineQmmSmallM
             | KernelId::AffineW4a8Quant
             | KernelId::AffineQmmW4a8
+            | KernelId::AffineQmmW8a8
             | KernelId::AffineGatherW4a8Quant
             | KernelId::AffineGatherW4a8ActQuant
             | KernelId::AffineGatherQmmW4a8

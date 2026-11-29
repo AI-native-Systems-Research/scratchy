@@ -212,6 +212,11 @@ pub enum KernelId {
     /// activations x the offset-8 4-bit codes.
     /// `affine_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
     AffineQmmW4a8,
+    /// The 8-bit W8A8 GEMM split over K on the matrix unit: the pre-pass's int8 activations x
+    /// the 8-bit codes, recentred to int8 as staged.
+    /// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`; bindings as
+    /// [`KernelId::AffineQmmW4a8`]'s.
+    AffineQmmW8a8,
     /// The MoE grouped W4A8 pre-pass over the padded rows (sentinel rows
     /// skipped): the token rows quantized to the int8 scratch.
     /// `affine_gather_w4a8_quant_<dtype>`; bindings `x @ 0, scratch @ 1,
@@ -568,6 +573,7 @@ impl KernelId {
             | Self::AffineQmmSmallM
             | Self::AffineW4a8Quant
             | Self::AffineQmmW4a8
+            | Self::AffineQmmW8a8
             | Self::AffineGatherW4a8Quant
             | Self::AffineGatherW4a8ActQuant
             | Self::AffineGatherQmmW4a8
@@ -2717,7 +2723,9 @@ impl RowTile {
     pub const fn of(kernel: KernelId) -> Option<Self> {
         const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
         match kernel {
-            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 => Some(Self::Rows32),
+            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8 => {
+                Some(Self::Rows32)
+            }
             KernelId::AffineQmmTNax => Some(Self::Rows64),
             _ => None,
         }

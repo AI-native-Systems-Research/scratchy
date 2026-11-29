@@ -1270,6 +1270,46 @@ pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     })
 }
 
+/// The ways [`qmm_w8a8_splitk_static_name`]'s GEMM splits K. Base M5, µs at 2 / 4 / 8 ways
+/// against the bf16 NAX 8-bit GEMM it replaces, gpt-oss's 8-bit attention (q 4096 x 2880,
+/// k/v 512 x 2880, o 2880 x 4096; the pre-pass 11-14 at 64 rows, one an activation):
+/// 64 rows q 128 / 134 / 134 vs 170, k/v 46 / 59 / 62 vs 52, o 128 / 124 / 123 vs 147;
+/// 512 rows q 978 / 901 / 967 vs 925, o 971 / 883 / 956 vs 1004;
+/// 2048 rows q 3808 / 3706 / 5490 vs 3842, o 3827 / 3706 / 5565 vs 4654.
+pub const W8A8_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
+
+/// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`: the 8-bit W8A8 GEMM split
+/// over K on the matrix unit, the W4A8 pre-pass's int8 rows against its codes as written,
+/// recentred to int8 as each chunk stages.
+pub fn qmm_w8a8_splitk_static_name(
+    dtype: DequantDtype,
+    scale_dtype: ScaleDtype,
+    group_size: u32,
+    split: W4a8SplitK,
+) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (DequantDtype, ScaleDtype, u32, W4a8SplitK);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
+    let mut guard = CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("qmm_w8a8_splitk_static_name cache poisoned");
+    guard
+        .entry((dtype, scale_dtype, group_size, split))
+        .or_insert_with(|| {
+            Box::leak(
+                format!(
+                    "affine_qmm_w8a8_splitk_{}_s_{}_gs_{group_size}_tn_{W4A8_SPLIT_K_COLS}_ks_{}",
+                    dtype.symbol_infix(),
+                    scale_dtype.symbol_infix(),
+                    split.ways(),
+                )
+                .into_boxed_str(),
+            )
+        })
+}
+
 /// `affine_qmm_w4a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>` at the bucket's rows,
 /// `..._gs_<gs>_tm_16_tn_32_ks_<ways>` at the small-M step's — dense rows only.
 pub fn qmm_w4a8_splitk_static_name(

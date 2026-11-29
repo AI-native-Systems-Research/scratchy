@@ -1405,6 +1405,141 @@ template <typename T, typename S, int G, int TM, int TN, int KS>
     }
 }
 
+// The 8-bit MLX-affine GEMM on the matrix unit's int8 lane (W8A8), split over K: the W4A8
+// pre-pass's int8 rows and chunk scales (`affine_w4a8_quant`: xq, then (a, a·Σxq) per 64-chunk)
+// against the codes recentred to int8 as staged (q - 128: the top bit flipped), per chunk c of
+// group g = c·64/G:
+//   y[m,n] += a·s[n,g]·(xq_c · (q_c[n] - 128)) + (b[n,g] + 128·s[n,g])·a·Σ xq_c
+// KS simdgroups a threadgroup, each over every KS-th 64-chunk of the whole 32 x TN tile, staging
+// its chunk into its OWN threadgroup tile (a simdgroup barrier between the stage and the
+// multiply) and its rows' scales beside it, and loading its next chunk's codes and scales into
+// registers while the chunk multiplies (`qmm_w4a8_mxfp4_splitk_impl`'s walk); the partial tiles
+// summed pairwise through the stages at the end into simdgroup 0, which stores the tile. Buffers
+// as `affine_qmm_w4a8`: w[0] scales[1] biases[2] scratch[3] y[4]; K/N/M from baked constants
+// 0/1/2 (K a multiple of 64, M of 32, N of TN). Grid (N/TN, M/32), 32·KS threads.
+template <typename T, typename S, int G, int TN, int KS>
+[[kernel, max_total_threads_per_threadgroup(KS * 32)]] void affine_qmm_w8a8_splitk(
+    const device uint8_t* w [[buffer(0)]], const device S* scales [[buffer(1)]],
+    const device S* biases [[buffer(2)]], const device uchar* scratch [[buffer(3)]],
+    device T* y [[buffer(4)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    using namespace mpp::tensor_ops;
+    using Ext = dextents<int32_t, 2>;
+    constexpr int TM = 32;
+    static_assert(KS >= 2 && (KS & (KS - 1)) == 0, "KS: a power of two, at least 2");
+    static_assert(TN <= 32 && G % 64 == 0, "a lane a row's scales; whole chunks a group");
+    const int K = QMM_K, N = QMM_N, M = QMM_M, KG = K / G, KC = K / 64;
+    // The stages hold the partial tiles' reduction after the K loop: (KS / 2) of TM x TN floats.
+    static_assert(KS * TN * 64 == (KS / 2) * TM * TN * 4, "the reduction fits the stages");
+    threadgroup int8_t stages[KS * TN * 64];
+    threadgroup float2 wrows[KS * TN];
+    threadgroup float2 xrows[KS * TM];
+    threadgroup int8_t* stage = stages + int(sg) * TN * 64;
+    threadgroup float2* wrow = wrows + int(sg) * TN;
+    threadgroup float2* xrow = xrows + int(sg) * TM;
+    using XA = tensor<device int8_t, Ext, tensor_inline>;
+    using XS = tensor<threadgroup int8_t, Ext, tensor_inline>;
+    XA A((device int8_t*)scratch, Ext(K, M));
+    XS B(stage, Ext(64, TN));
+    const device float2* qa = (const device float2*)(scratch + int64_t(M) * K);
+    constexpr auto desc =
+        matmul2d_descriptor(TM, TN, 64, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    const int row0 = int(tgid.y) * TM, col0 = int(tgid.x) * TN;
+    auto sA0 = A.template slice<64, TM>(0, row0);
+    auto sB = B.template slice<64, TN>(0, 0);
+    auto part = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB), int>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB), float>();
+    _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    // Chunk c's loads: a lane's words of the TN rows of 64 bytes (sixteen words a row, the lanes
+    // reading consecutive words), lane r's row's (s, b + 128·s) and its activation row's (a, a·Σxq).
+    constexpr int WPL = TN * 16 / 32;
+    uint words[WPL];
+    float2 ws = float2(0.0f), xs = float2(0.0f);
+    auto fetch = [&](int c) {
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < WPL; ++j) {
+            const int wi = int(lane) + 32 * j, r = wi / 16, q = wi % 16;
+            words[j] = ((const device uint*)(w + int64_t(col0 + r) * K + c * 64))[q];
+        }
+        if (int(lane) < TN) {
+            const int at = (col0 + int(lane)) * KG + c * 64 / G;
+            const float sc = float(scales[at]);
+            ws = float2(sc, fma(128.0f, sc, float(biases[at])));
+        }
+        if (int(lane) < TM) xs = qa[int64_t(row0 + int(lane)) * KC + c];
+    };
+    if (int(sg) < KC) fetch(int(sg));
+    for (int c = int(sg); c < KC; c += KS) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)") for (int j = 0; j < WPL; ++j) {
+            const int wi = int(lane) + 32 * j, r = wi / 16, q = wi % 16;
+            ((threadgroup uint*)(stage + r * 64))[q] = words[j] ^ 0x80808080u;
+        }
+        if (int(lane) < TN) wrow[lane] = ws;
+        if (int(lane) < TM) xrow[lane] = xs;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (c + KS < KC) fetch(c + KS);
+        auto sA = A.template slice<64, TM>(c * 64, row0);
+        op.run(sA, sB, part);
+        _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < part.get_capacity(); ++i) {
+            if (part.is_valid_element(i)) {
+                const auto idx = part.get_multidimensional_index(i);
+                const float2 wr = wrow[idx[0]], xr = xrow[idx[1]];
+                acc[i] = fma(float(part[i]) * xr.x, wr.x, fma(wr.y, xr.y, acc[i]));
+            }
+        }
+    }
+    // The partial tiles sum through the stages, once every simdgroup is past its last chunk.
+    // Every simdgroup's tile has the one layout: element i of a lane is the same (n, m) in each.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* red = (threadgroup float*)stages;
+    for (int h = KS / 2; h >= 1; h /= 2) {
+        if (int(sg) >= h && int(sg) < 2 * h) {
+            _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const auto idx = acc.get_multidimensional_index(i);
+                    red[((int(sg) - h) * TM + idx[1]) * TN + idx[0]] = acc[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (int(sg) < h) {
+            _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+                if (acc.is_valid_element(i)) {
+                    const auto idx = acc.get_multidimensional_index(i);
+                    acc[i] += red[(int(sg) * TM + idx[1]) * TN + idx[0]];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (sg != 0) return;
+    auto out = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB), T>();
+    _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) out[i] = T(acc[i]);
+    }
+    tensor<device T, Ext, tensor_inline> C(y, Ext(N, M));
+    auto mC = C.template slice<TN, TM>(col0, row0);
+    out.store(mC);
+}
+
+#define INST_QMM_W8A8_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, ks)                  \
+  SCRATCHY_KERNEL(affine_qmm_w8a8_splitk_##act_tag##_s_##scale_tag##_gs_##gs##_tn_32_ks_##ks,  \
+                  affine_qmm_w8a8_splitk<act_type, scale_type, gs, 32, ks>)
+#define INST_QMM_W8A8_SPLITK_WAYS(act_tag, act_type, scale_tag, scale_type, gs)               \
+    INST_QMM_W8A8_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, 2)                    \
+    INST_QMM_W8A8_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, 4)                    \
+    INST_QMM_W8A8_SPLITK(act_tag, act_type, scale_tag, scale_type, gs, 8)
+#define INST_QMM_W8A8_SPLITK_GS(act_tag, act_type, scale_tag, scale_type)                     \
+    INST_QMM_W8A8_SPLITK_WAYS(act_tag, act_type, scale_tag, scale_type, 64)                  \
+    INST_QMM_W8A8_SPLITK_WAYS(act_tag, act_type, scale_tag, scale_type, 128)
+INST_QMM_W8A8_SPLITK_GS(bf16, bfloat, bf16, bfloat)
+INST_QMM_W8A8_SPLITK_GS(bf16, bfloat, f16, half)
+INST_QMM_W8A8_SPLITK_GS(f16, half, f16, half)
+INST_QMM_W8A8_SPLITK_GS(f16, half, bf16, bfloat)
+
 // Two split-K W4A8 GEMMs of one activation in one dispatch (Splash's `gguf_decode_fused_m*`): a
 // threadgroup per column tile of either tensor, the first QMM_N / TN tiles the first's, the rest the
 // second's (its N at QMM_N2, its own buffers 5-7 and output 8). Each tile is exactly the

@@ -831,6 +831,7 @@ pub const AFFINE_MATMUL_KERNELS: &[KernelId] = &[
     KernelId::AffineQmmTNax,
     KernelId::AffineQmmTSplitK,
     KernelId::AffineQmmW4a8,
+    KernelId::AffineQmmW8a8,
 ];
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those instantiated for int4 codes alone.
@@ -838,7 +839,11 @@ pub const INT4_MATMUL_KERNELS: &[KernelId] = &[KernelId::AffineQmmTSplitK, Kerne
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those on the matrix unit (`quantized_qmm_nax`), instantiated for
 /// its groups alone.
-pub const NAX_MATMUL_KERNELS: &[KernelId] = &[KernelId::AffineQmmTNax, KernelId::AffineQmmW4a8];
+pub const NAX_MATMUL_KERNELS: &[KernelId] = &[
+    KernelId::AffineQmmTNax,
+    KernelId::AffineQmmW4a8,
+    KernelId::AffineQmmW8a8,
+];
 
 // ── MLX-affine QMV (decode matvec) ────────────────────────────────
 

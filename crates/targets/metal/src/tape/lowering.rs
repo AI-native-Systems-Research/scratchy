@@ -1998,6 +1998,7 @@ fn lower(
                             c.command.kernel(),
                             Some(
                                 KernelId::AffineQmmW4a8
+                                    | KernelId::AffineQmmW8a8
                                     | KernelId::AffineQmmSmallM
                                     | KernelId::AffineQmvWide
                                     | KernelId::AffineQmmT
@@ -3373,34 +3374,50 @@ fn lower_one(
                 let kernel =
                     pick_qmm_t_kernel(bucket_m, n_v, k_v, /*B=*/ 1, group, width_bits, is_nax);
                 let (library, function) = qmm_t_symbol(p, profile, kernel, width_bits, group, n_v);
-                // W4A8 on the matrix unit's int8 lane: a pre-pass quantizes
-                // the activations per (row, 64-chunk) into the shared scratch,
-                // then the GEMM multiplies them against the offset-8 codes.
+                // The matrix unit's int8 lane: a pre-pass quantizes the activations per
+                // (row, 64-chunk) into the shared scratch, then the GEMM multiplies them against
+                // the codes — 4-bit offset-8 codes as stored (W4A8), or 8-bit codes as written,
+                // recentred to int8 as each chunk stages (W8A8, split over K).
                 let codes = codes_for(p, profile, gen_class, as_stored, ix, bits_v, k_v, group);
-                let w4a8_tile = W4a8Tile::for_n(n_v).filter(|_| {
-                    matches!(kernel, QmmTKernel::Nax(_))
-                        && codes.signed()
-                        // Offset8 already implies b4 (`for_bits`), but state
-                        // it: the W4A8 GEMM multiplies int4 codes on the
-                        // matrix unit's int8 lane — a 3-bit or 2-bit
-                        // bitstream would misalign there.
-                        && bits_v == 4
-                        && group.nax().is_some()
-                        && k_v.is_multiple_of(64)
-                        && bucket_m.is_multiple_of(W4A8_TILE_ROWS)
-                });
-                if let Some(tile) = w4a8_tile {
+                let int8_lane = matches!(kernel, QmmTKernel::Nax(_))
+                    && group.nax().is_some()
+                    && k_v.is_multiple_of(64)
+                    && bucket_m.is_multiple_of(W4A8_TILE_ROWS);
+                let int8_gemm = match bits_v {
+                    // Offset8 already implies b4 (`for_bits`), but state it: the W4A8 GEMM
+                    // multiplies int4 codes on the int8 lane — a 3-bit or 2-bit bitstream
+                    // would misalign there.
+                    4 if int8_lane && codes.signed() => W4a8Tile::for_n(n_v).map(|tile| {
+                        // A grid too sparse for the wide class's cores splits K instead.
+                        let kernel = W4a8Gemm::for_shape(tile, n_v, k_v, bucket_m, gen_class);
+                        (
+                            KernelId::AffineQmmW4a8,
+                            kernel.static_name(dtype, scale_dtype, gs),
+                            kernel.cols(),
+                            kernel.simdgroups(),
+                        )
+                    }),
+                    8 if int8_lane
+                        && codes == super::kernel_constants::AffineCodes::AsWritten
+                        && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
+                    {
+                        Some((
+                            KernelId::AffineQmmW8a8,
+                            crate::quantized::qmm_w8a8_splitk_static_name(
+                                dtype,
+                                scale_dtype,
+                                gs,
+                                crate::quantized::W8A8_SPLIT,
+                            ),
+                            crate::quantized::W4A8_SPLIT_K_COLS,
+                            crate::quantized::W8A8_SPLIT.ways(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((gemm_kernel, gemm_function, cols, simdgroups)) = int8_gemm {
                     *splitk_scratch_bytes =
                         (*splitk_scratch_bytes).max(w4a8_scratch_bytes(bucket_m, k_v));
-                    let constants = || {
-                        super::kernel_constants::AffineQmmTConstants {
-                            k: super::ids::KDimI32(k_v as i32),
-                            n: super::ids::NDimI32(n_v as i32),
-                            m: super::ids::MDimI32(bucket_m as i32),
-                            codes,
-                        }
-                        .into_baked()
-                    };
                     let rows = || {
                         Some(crate::interpreter::metal::lowered::MScaling {
                             set_axis: None,
@@ -3452,16 +3469,20 @@ fn lower_one(
                             *b = Binding::Scratch { binding_index: 3 };
                         }
                     }
-                    // A grid too sparse for the wide class's cores splits K instead.
-                    let kernel = W4a8Gemm::for_shape(tile, n_v, k_v, bucket_m, gen_class);
                     let gemm = LoweredCommand {
-                        kernel: KernelId::AffineQmmW4a8,
+                        kernel: gemm_kernel,
                         library: "quantized_qmm_nax",
-                        function: kernel.static_name(dtype, scale_dtype, gs),
-                        constants: constants(),
+                        function: gemm_function,
+                        constants: super::kernel_constants::AffineQmmTConstants {
+                            k: super::ids::KDimI32(k_v as i32),
+                            n: super::ids::NDimI32(n_v as i32),
+                            m: super::ids::MDimI32(bucket_m as i32),
+                            codes,
+                        }
+                        .into_baked(),
                         dispatch: DispatchShape {
-                            threadgroups: (n_v / kernel.cols(), bucket_m / W4A8_TILE_ROWS, 1),
-                            threads_per_threadgroup: (32 * kernel.simdgroups(), 1, 1),
+                            threadgroups: (n_v / cols, bucket_m / W4A8_TILE_ROWS, 1),
+                            threads_per_threadgroup: (32 * simdgroups, 1, 1),
                             m_scaling: rows(),
                         },
                         bindings: baked(bindings),
