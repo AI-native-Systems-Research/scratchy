@@ -464,6 +464,13 @@ pub enum ConfigError {
         stem: String,
         tensors: Vec<String>,
     },
+    /// A model config under `configs/<arch>/` carrying a quantization (`quantization` /
+    /// `quantization_config`): model and quant are orthogonal, so a model config states the
+    /// model alone and a quantized checkpoint is its model's config under a preset
+    /// (`quantizations.json`), its own per-module map or drift in `<stem>-<preset>.overrides.json`.
+    QuantizedModelConfig {
+        path: PathBuf,
+    },
     /// A config whose text geometry ([`TextGeometry`]) cannot be stated: no layer count, a zero
     /// head dim, no RoPE base where neither it nor its arch states one.
     Geometry {
@@ -500,6 +507,14 @@ impl std::fmt::Display for ConfigError {
                 f,
                 "{}: time_step_limit {limit} clips Mamba-2's dt, which no kernel realizes \
                  (only the unclipped default, absent or `[0.0, null]`, is supported)",
+                path.display()
+            ),
+            Self::QuantizedModelConfig { path } => write!(
+                f,
+                "{}: a model config carries a quantization — model and quant are orthogonal: \
+                 move it to a preset (`crates/models/quantization/presets/`, declared in the \
+                 arch's quantizations.json) and the checkpoint's own map or drift to \
+                 `<stem>-<preset>.overrides.json`",
                 path.display()
             ),
             Self::MixedBitAffine { stem, tensors } => write!(
@@ -1020,6 +1035,13 @@ fn load_dir_mode(
         }
         selected_configs().lock().unwrap().insert(p.clone());
         let (raw, mut json) = read_json_file(p)?;
+        if json
+            .get("quantization")
+            .or(json.get("quantization_config"))
+            .is_some()
+        {
+            return Err(ConfigError::QuantizedModelConfig { path: p.clone() });
+        }
         let facts = head_facts(&stem, &json)?;
         if let Some(obj) = json.as_object_mut() {
             if let Some(drafts) = facts.drafts {
@@ -1158,13 +1180,6 @@ fn load_dir_mode(
         }
     }
 
-    // Drop any explicitly-quantized base config (a checked-in
-    // `<size>-<preset>.json`, e.g. `qwen3-0.6b-bnb-4bit.json`) the target
-    // does not lower (`TargetEmitter::lowers_quantized_config`): its
-    // quantized tiles would reach a lowering with no kernel for them.
-    out.retain(|m| {
-        (m.quantization.as_ref()).is_none_or(|qc| target.lowers_quantized_config(&qc.method))
-    });
     for m in &out {
         refuse_unlowered_mixed_bits(m, target)?;
     }
@@ -4097,14 +4112,8 @@ mod tests {
             let path = dir.join(format!("{stem}.json"));
             let json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-            // Load-or-refuse: the parity-tiny ships a mixed-bit affine quantization,
-            // so under a backend that can't lower it the refusal is the outcome.
-            let Some(mp) = assert_load_or_refuse_by_name(
-                stem,
-                model_params_from_json(&json, stem, &path, Vec::new(), &spec),
-            ) else {
-                continue;
-            };
+            let mp = model_params_from_json(&json, stem, &path, Vec::new(), &spec)
+                .unwrap_or_else(|e| panic!("{stem}: {e}"));
             let b = |k: &str| mp.bounds[k];
             let set = |name: &str| mp.layer_sets[name].members().to_vec();
             for kind in ["mamba_layers", "attention_layers", "moe_layers"] {
@@ -4144,20 +4153,15 @@ mod tests {
     #[test]
     fn recurrent_state_dims_come_from_either_mixer() {
         use crate::codegen::RecurrentDims;
-        // Load-or-refuse: the parity-tiny ships a mixed-bit affine quantization,
-        // so under a backend that can't lower it the refusal is the outcome
-        // (`None`); a dense config loads on every backend.
-        let dims = |arch: &str, stem: &str| -> Option<RecurrentDims> {
+        let dims = |arch: &str, stem: &str| -> RecurrentDims {
             let dir = repo_model_archs(arch);
             let spec = load_arch_json(&dir).expect("arch.json");
             let path = dir.join(format!("{stem}.json"));
             let json: serde_json::Value =
                 serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
-            let mp = assert_load_or_refuse_by_name(
-                stem,
-                model_params_from_json(&json, stem, &path, Vec::new(), &spec),
-            )?;
-            Some(RecurrentDims::of(&mp).expect("a recurrent mixer"))
+            let mp = model_params_from_json(&json, stem, &path, Vec::new(), &spec)
+                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+            RecurrentDims::of(&mp).expect("a recurrent mixer")
         };
         let mamba = |groups, heads, head_dim| RecurrentDims {
             num_k_heads: groups,
@@ -4169,23 +4173,22 @@ mod tests {
         };
         assert_eq!(
             dims("nemotron-h", "nemotron-3-nano-30b-a3b"),
-            Some(mamba(8, 64, 64))
+            mamba(8, 64, 64)
         );
         let super_dims = dims("nemotron-h-latent", "nemotron-3-super-120b-a12b");
-        assert_eq!(super_dims, Some(mamba(8, 128, 64)));
-        assert_eq!(super_dims.expect("dense config loads").conv_dim, 10240);
-        if let Some(tiny) = dims("nemotron-h", "nemotron-3-nano-30b-a3b-parity-tiny") {
-            assert_eq!(
-                (
-                    tiny.num_k_heads,
-                    tiny.num_v_heads,
-                    tiny.head_k_dim,
-                    tiny.head_v_dim
-                ),
-                (2, 8, 16, 16)
-            );
-        }
-        let gdn = dims("qwen3-5", "qwen3.5-0.8b").expect("dense config loads");
+        assert_eq!(super_dims, mamba(8, 128, 64));
+        assert_eq!(super_dims.conv_dim, 10240);
+        let tiny = dims("nemotron-h", "nemotron-3-nano-30b-a3b-parity-tiny");
+        assert_eq!(
+            (
+                tiny.num_k_heads,
+                tiny.num_v_heads,
+                tiny.head_k_dim,
+                tiny.head_v_dim
+            ),
+            (2, 8, 16, 16)
+        );
+        let gdn = dims("qwen3-5", "qwen3.5-0.8b");
         assert_eq!(
             (
                 gdn.num_k_heads,

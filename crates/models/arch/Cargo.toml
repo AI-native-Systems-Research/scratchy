@@ -289,9 +289,8 @@ all-arches = [
 "qwen2-vl-72b-instruct" = ["arch-qwen2-vl"]
 "qwen2-vl-7b-instruct" = ["arch-qwen2-vl"]
 
-# qwen3 (5 configs)
+# qwen3 (4 configs)
 "qwen3-0.6b-parity-tiny" = ["arch-qwen3"]
-"qwen3-0.6b-bnb-4bit" = ["arch-qwen3"]
 "qwen3-0.6b" = ["arch-qwen3"]
 "qwen3-1.7b" = ["arch-qwen3"]
 "qwen3-4b" = ["arch-qwen3"]
@@ -496,7 +495,6 @@ all-arches = [
 ]
 "qwen3" = [
     "qwen3-0.6b-parity-tiny",
-    "qwen3-0.6b-bnb-4bit",
     "qwen3-0.6b",
     "qwen3-1.7b",
     "qwen3-4b",
@@ -654,7 +652,6 @@ all = [
     "qwen2-vl-72b-instruct",
     "qwen2-vl-7b-instruct",
     "qwen3-0.6b-parity-tiny",
-    "qwen3-0.6b-bnb-4bit",
     "qwen3-0.6b",
     "qwen3-1.7b",
     "qwen3-4b",

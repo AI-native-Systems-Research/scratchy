@@ -4,7 +4,6 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use scratchy_forward_compiler_macro::QuantMethod;
 use scratchy_forward_compiler_macro::target::{
     DispatchCx, KvStore, LoadCx, ModelCx, ModelEmission, TargetEmitter,
 };
@@ -35,11 +34,6 @@ impl TargetEmitter for Metal {
     /// (Marlin, Bnb4, Fp8, Ggml) have no metal realization.
     fn lowers_preset(&self, preset: &str) -> bool {
         preset.starts_with("mlx-") || preset == "nvfp4"
-    }
-
-    /// A checked-in quantized config lowers as its preset would: MLX affine or NVFP4.
-    fn lowers_quantized_config(&self, method: &QuantMethod) -> bool {
-        matches!(method, QuantMethod::Mlx { .. } | QuantMethod::Nvfp4 { .. })
     }
 
     /// Every affine kernel takes its own width and group, so a per-module override map lowers.

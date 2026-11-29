@@ -4,7 +4,11 @@
   ],
   "attention_bias": true,
   "attention_dropout": 0.0,
-  "eos_token_id": [151329, 151336, 151338],
+  "eos_token_id": [
+    151329,
+    151336,
+    151338
+  ],
   "first_k_dense_replace": 1,
   "head_dim": 32,
   "hidden_act": "silu",
@@ -24,14 +28,6 @@
   "num_key_value_heads": 4,
   "num_nextn_predict_layers": 1,
   "partial_rotary_factor": 0.5,
-  "quantization": {
-    "group_size": 64,
-    "bits": 3
-  },
-  "quantization_config": {
-    "group_size": 64,
-    "bits": 3
-  },
   "rms_norm_eps": 1e-05,
   "rope_scaling": null,
   "rope_theta": 1000000,

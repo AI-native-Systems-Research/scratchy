@@ -1,0 +1,19 @@
+{
+  "pad_token_id": 151654,
+  "transformers_version": "4.52.4",
+  "unsloth_fixed": true,
+  "bos_token_id": null,
+  "quantization_config": {
+    "_load_in_4bit": true,
+    "_load_in_8bit": false,
+    "llm_int8_enable_fp32_cpu_offload": false,
+    "llm_int8_has_fp16_weight": false,
+    "llm_int8_skip_modules": [
+      "lm_head",
+      "multi_modal_projector",
+      "merger",
+      "modality_projection"
+    ],
+    "llm_int8_threshold": 6.0
+  }
+}

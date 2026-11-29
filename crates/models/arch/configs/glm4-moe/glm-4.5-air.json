@@ -29,14 +29,6 @@
   "num_nextn_predict_layers": 1,
   "pad_token_id": 151329,
   "partial_rotary_factor": 0.5,
-  "quantization": {
-    "group_size": 64,
-    "bits": 3
-  },
-  "quantization_config": {
-    "group_size": 64,
-    "bits": 3
-  },
   "rms_norm_eps": 1e-05,
   "rope_scaling": null,
   "rope_theta": 1000000,
