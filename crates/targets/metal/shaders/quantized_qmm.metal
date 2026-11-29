@@ -69,6 +69,7 @@
 #include <metal_stdlib>
 #include "baked.h"
 #include "affine_codes.h"
+#include "fp4_codes.h"
 AFFINE_CODES_PLANES_DECL;
 
 // MLX steel/gemm vendor — pulls in `BlockMMA<T, U, BM, BN, BK, WM, WN, ...>`.
@@ -151,30 +152,6 @@ constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
 // vendored definitions on the same translation unit.
 
 // ─────────────────────────────────────────────────────────────────
-// NVFP4 E2M1 decode (sign-magnitude 4-bit; bit 3 = sign, bits 0-2 =
-// magnitude index). Same byte layout as affine int4, so the prefill
-// tile machinery is shared; only the per-code dequant differs (LUT,
-// no per-group bias). Duplicated from quantized_qmv.metal — each
-// .metal compiles to its own metallib. Matches Python vLLM's
-// `kE2M1ToFloat` (`nvfp4_emulation_utils.py`).
-// ─────────────────────────────────────────────────────────────────
-// E2M1 decode computed arithmetically — NO lookup table. A file-scope
-// `constant float[]` LUT compiles to a static initializer / global
-// constructor (`air.static_init`), which the MTL4 pipeline-compiler
-// path does NOT run → uninitialized table → garbage under MTL4 (MTL3 /
-// offline runs the ctor, so it only failed in production). E2M1 =
-// 1 sign · 2 exp · 1 mantissa: mag = (e==0) ? m·0.5 : (1+m·0.5)·2^(e-1)
-// → {0,.5,1,1.5,2,3,4,6} for codes 0..7, bit-identical to the old LUT.
-inline float nvfp4_decode(uint code) {
-  uint e = (code >> 1u) & 0x3u;
-  uint m = code & 0x1u;
-  float mant = (e == 0u) ? (float(m) * 0.5f) : (1.0f + float(m) * 0.5f);
-  float scale = (e == 0u) ? 1.0f : float(1u << (e - 1u));
-  float mag = mant * scale;
-  return (code & 0x8u) ? -mag : mag;
-}
-
-// ─────────────────────────────────────────────────────────────────
 // qmm_t_impl — quantized.h:1094-1212. Implemented for bits=4 by
 // inlining the 4-bit branch of `dequantize` (`:521-527`) directly
 // into the W-loader. Other bits land alongside their first model.
@@ -203,7 +180,7 @@ inline float nvfp4_decode(uint code) {
 // preserved (full-f16 streams break Llama-3.x exponent range — see
 // `instr.rs:199-202`).
 template <typename T_act, typename T_compute, typename T_scale,
-          int group_size, int bits, bool aligned_N, bool nvfp4 = false,
+          int group_size, int bits, bool aligned_N, bool fp4 = false,
           bool offset8 = false>
 METAL_FUNC void qmm_t_impl_inline(
     const device uint32_t*  w,
@@ -243,7 +220,8 @@ METAL_FUNC void qmm_t_impl_inline(
   static_assert(group_size == 16 || group_size == 32 || group_size == 64 ||
                     group_size == 128,
                 "qmm_t_impl_inline expects group_size in {16, 32, 64, 128}");
-  static_assert(!nvfp4 || group_size == 16, "NVFP4 group_size is 16");
+  // `fp4`: E2M1 codes (`fp4_codes.h`) — NVFP4 in groups of 16, MXFP4 in groups of 32.
+  static_assert(!fp4 || group_size == 16 || group_size == 32, "FP4 groups are 16 or 32");
 
   constexpr int BM = 32;
   constexpr int BN = 32;
@@ -329,10 +307,12 @@ METAL_FUNC void qmm_t_impl_inline(
   // violates `QuantizedBlockLoader`'s `BCOLS <= group_size` assert), so
   // the loader is constructed but never used. Instantiate its type with
   // a valid placeholder group_size (BK=32) to keep the static_assert
-  // happy; the construction stores pointers only and is harmless.
-  constexpr int loader_gs = nvfp4 ? BK : group_size;
+  // happy; the construction stores pointers only and is harmless. MXFP4 likewise — its byte
+  // scales instantiate the loader at T_compute, the pointers it stores never read.
+  constexpr int loader_gs = fp4 ? BK : group_size;
+  using loader_t = metal::conditional_t<fp4, T_compute, T_scale>;
   using loader_w_t = QuantizedBlockLoader<
-      /* T = */ T_scale,
+      /* T = */ loader_t,
       /* BROWS = */ BN,
       /* BCOLS = */ BK,
       /* dst_ld = */ BK_padded,
@@ -344,10 +324,10 @@ METAL_FUNC void qmm_t_impl_inline(
       /* planes = */ AFFINE_CODES_PLANES && bits == 4>;
   loader_w_t loader_w(
       (const device uint8_t*)w_block,
-      s_block,
-      b_block,
+      (const device loader_t*)s_block,
+      (const device loader_t*)b_block,
       /*src_ld=*/K,
-      reinterpret_cast<threadgroup T_scale*>(Ws),
+      reinterpret_cast<threadgroup loader_t*>(Ws),
       simd_group_id,
       simd_lane_id,
       wl_base,
@@ -444,21 +424,22 @@ METAL_FUNC void qmm_t_impl_inline(
     // thread's absolute K offset. The general formula reduces to the
     // affine `sb_step` when group_size >= BK (the `bj_w*pack_factor`
     // term is then < group_size, contributing 0 within a block).
-    const int sb_step = nvfp4
+    const int sb_step = fp4
         ? ((kk * BK + int(bj_w) * pack_factor) / group_size)
         : ((group_steps > 1) ? (kk / group_steps) : kk);
     Sc_row_inline += sb_step;
     Bs_row_inline += sb_step;
     bool in_bounds = n_unsafe ? true : (bi_w < n_tile);
     if (in_bounds) {
-      T_compute scale = static_cast<T_compute>(*Sc_row_inline);
-      T_compute bias  = static_cast<T_compute>(*Bs_row_inline);
+      T_compute scale = group_scale<T_compute>(*Sc_row_inline);
+      // FP4 stores no bias (an MXFP4 kernel binds none).
+      T_compute bias  = fp4 ? T_compute(0) : static_cast<T_compute>(*Bs_row_inline);
       T_compute s0 = scale;
       T_compute s1 = scale / static_cast<T_compute>(16.0f);
       MLX_MTL_PRAGMA_UNROLL
       for (int i = 0; i < N_READS; ++i) {
         uint8_t b = W_src_inline[i * bytes_per_pack];
-        if (nvfp4) {
+        if (fp4) {
           // E2M1 LUT decode, no per-group bias. Low nibble = even K
           // element, high nibble = odd (same byte layout as affine).
           Ws_dst_inline[i * pack_factor + 0] =
@@ -481,14 +462,14 @@ METAL_FUNC void qmm_t_impl_inline(
     }
   };
   auto load_w_unsafe = [&](int kk) {
-    if (metal::is_same_v<T_compute, T_scale> && !nvfp4) {
+    if (metal::is_same_v<T_compute, T_scale> && !fp4) {
       loader_w.load_unsafe();
     } else {
       load_w_inline(kk, /*n_unsafe=*/true);
     }
   };
   auto load_w_safe = [&](int kk) {
-    if (metal::is_same_v<T_compute, T_scale> && !nvfp4) {
+    if (metal::is_same_v<T_compute, T_scale> && !fp4) {
       loader_w.load_safe(short2(BK, n_tile));
     } else {
       load_w_inline(kk, /*n_unsafe=*/false);
@@ -496,7 +477,7 @@ METAL_FUNC void qmm_t_impl_inline(
   };
   auto next_loaders = [&]() {
     X_src += BK;
-    if (metal::is_same_v<T_compute, T_scale> && !nvfp4) {
+    if (metal::is_same_v<T_compute, T_scale> && !fp4) {
       loader_w.next();
     }
   };
@@ -625,7 +606,7 @@ template <typename T_act, typename T_compute, typename T_scale,
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
-  if (bits == 4 && AFFINE_CODES_OFFSET8) {
+  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
   qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
       w_h, s_h, b_h, x_h, y_h,
       Xs, Ws, out_scratch,
@@ -655,7 +636,7 @@ template <typename T_act, typename T_compute, typename T_scale,
 // ─────────────────────────────────────────────────────────────────
 
 template <typename T_act, typename T_compute, typename T_scale,
-          int group_size, int bits, bool aligned_N>
+          int group_size, int bits, bool aligned_N, bool fp4 = false>
 [[kernel]] void affine_gather_qmm_t_kernel(
     const device uint32_t*  w        [[buffer(0)]],
     const device T_scale*   scales   [[buffer(1)]],
@@ -692,14 +673,15 @@ template <typename T_act, typename T_compute, typename T_scale,
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
-  if (bits == 4 && AFFINE_CODES_OFFSET8) {
+  static_assert(!fp4 || !AFFINE_CODES_OFFSET8, "FP4 codes are read as written");
+  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
   qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
       w_e, s_e, b_e, x, y,
       Xs, Ws, out_scratch,
       QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
       simd_group_id, simd_lane_id, tgid);
   } else {
-  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N>(
+  qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, fp4>(
       w_e, s_e, b_e, x, y,
       Xs, Ws, out_scratch,
       QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
@@ -755,7 +737,7 @@ template <typename T_act, typename T_compute, typename T_scale,
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
-  if (bits == 4 && AFFINE_CODES_OFFSET8) {
+  if constexpr (bits == 4 && AFFINE_CODES_OFFSET8) {
   qmm_t_impl_inline<T_act, T_compute, T_scale, group_size, bits, aligned_N, false, true>(
       (const device uint32_t*)wl,
       scales_shift,
@@ -1384,6 +1366,19 @@ template <typename T_act, typename T_compute, typename T_scale,
       QMM_K, QMM_N, QMM_M, /*K_eff=*/QMM_K, QMM_K, QMM_N,
       simd_group_id, simd_lane_id, tgid);
 }
+
+// MXFP4 grouped expert GEMM (gpt-oss OptiQ's experts): the gather wrapper at `fp4`, its scales
+// E8M0 bytes as written (`s_e8m0`), group 32, b4 — same-compute and the M1 f16-compute twin.
+#define INST_MXFP4_GATHER_QMM_T(act_tag, act_type, aln_tag, aln_val) \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_##act_tag##_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, act_type, uint8_t, 32, 4, aln_val, true>)
+#define INST_MXFP4_GATHER_QMM_T_C(act_tag, act_type, ctag, ctype, aln_tag, aln_val) \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_##act_tag##_c_##ctag##_s_e8m0_gs_32_b_4_alN_##aln_tag##_batch_0, affine_gather_qmm_t_kernel<act_type, ctype, uint8_t, 32, 4, aln_val, true>)
+INST_MXFP4_GATHER_QMM_T(f16, half, true, true)
+INST_MXFP4_GATHER_QMM_T(f16, half, false, false)
+INST_MXFP4_GATHER_QMM_T(bf16, bfloat, true, true)
+INST_MXFP4_GATHER_QMM_T(bf16, bfloat, false, false)
+INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, true, true)
+INST_MXFP4_GATHER_QMM_T_C(bf16, bfloat, f16, half, false, false)
 
 #define INST_NVFP4_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, aln_tag, aln_val) \
   SCRATCHY_KERNEL(nvfp4_qmm_t_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_alN_##aln_tag##_batch_0, nvfp4_qmm_t_kernel<act_type, act_type, scale_type, gs, 4, aln_val>)

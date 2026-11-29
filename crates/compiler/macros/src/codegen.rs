@@ -511,15 +511,14 @@ enum FieldLoad {
         top_k: usize,
         intermediate_size: usize,
         hidden_size: usize,
-        /// `Some((group_size, bits))` when the experts are MLX-affine —
-        /// the only storage an expert kernel takes. `None` tolerated
-        /// for the dense/verbatim config (never runtime-selected).
-        affine: Option<(u32, u32)>,
-        /// Router `{prefix}.router` dequant bit-width, resolved through
-        /// `affine_role_bits` like every other affine role — see
-        /// [`FieldLoad::FusedMoe::gate_bits`]. The gpt-oss path names the
-        /// gate `router`, not `gate`.
-        gate_bits: Option<u32>,
+        /// The experts' storage (MLX-affine or MXFP4) — `None` tolerated for the dense/verbatim
+        /// config (never runtime-selected).
+        experts: Option<scratchy_tensors::Codes>,
+        /// Router `{prefix}.router`'s storage, resolved through `affine_role_widths` like every
+        /// other affine role — see [`FieldLoad::FusedMoe::gate_bits`] — else the experts' own.
+        /// The gpt-oss path names the gate `router`, not `gate`; a module map may store it apart
+        /// from the experts (an MLX-affine router at 64 over MXFP4 experts at 32).
+        router: Option<scratchy_tensors::Codes>,
     },
 }
 
@@ -640,17 +639,20 @@ fn affine_tensors_of(fl: &FieldLoad) -> Vec<(String, u32, u32)> {
         // loader's packed-width assert (#316).
         FieldLoad::GptOssMoe {
             prefix,
-            affine: Some((group_size, expert_bits)),
-            gate_bits: Some(gate_bits),
+            experts: Some(codes),
+            router: Some(router),
             ..
         } => {
-            let mut rows = one(&format!("{prefix}.router"), *gate_bits, *group_size);
-            for proj in ["gate_proj", "up_proj", "down_proj"] {
-                rows.push((
-                    format!("{prefix}.experts.{proj}.weight"),
-                    *expert_bits,
-                    *group_size,
-                ));
+            let mut rows = one(&format!("{prefix}.router"), router.bits(), router.group());
+            // The experts' rows are MLX-affine widths: an MXFP4 bank is no affine row.
+            if codes.is_affine() {
+                for proj in ["gate_proj", "up_proj", "down_proj"] {
+                    rows.push((
+                        format!("{prefix}.experts.{proj}.weight"),
+                        codes.bits(),
+                        codes.group(),
+                    ));
+                }
             }
             rows
         }
@@ -1554,33 +1556,29 @@ fn plan_field_load(
         // runtime-selected specialization.
         let only_src = accessor.source_weights[0].0;
         let only_idx = accessor.source_weights[0].1;
-        let affine = match crate::quantization::storage_format_for_weight(
-            program, fuf, only_src, only_idx, model,
-        ) {
-            crate::quantization::StorageFormat::Affine { group_size, bits } => {
-                Some((group_size, bits))
-            }
-            _ => None,
-        };
-        // Router gate bit-width at the gpt-oss path `{prefix}.router`
-        // (NOT `.gate`): `affine_role_bits` honors preset `bits_overrides`
-        // and MLX per-module maps alike; falls back to the expert bits
-        // (the jesusoctavioas 2-bit checkpoint quantizes the router at
-        // the preset's own width, so the fallback is the live path).
-        let gate_bits = affine.map(|(_, expert_bits)| {
+        let experts =
+            crate::quantization::storage_format_for_weight(program, fuf, only_src, only_idx, model)
+                .codes();
+        // Router gate widths at the gpt-oss path `{prefix}.router` (NOT `.gate`):
+        // `affine_role_widths` honors preset `bits_overrides` and MLX per-module maps alike;
+        // falls back to the experts' (the jesusoctavioas 2-bit checkpoint quantizes the router
+        // at the preset's own width, so the fallback is the live path).
+        let router = experts.map(|codes| {
             let router_path = format!("{prefix}.router");
-            model
-                .quantization
-                .as_ref()
+            (model.quantization.as_ref())
                 .and_then(|qc| {
-                    crate::quantization::affine_role_bits(
+                    crate::quantization::affine_role_widths(
                         program,
                         &qc.method,
                         &router_path,
                         only_idx,
                     )
                 })
-                .unwrap_or(expert_bits)
+                .map(|(group, bits)| {
+                    scratchy_tensors::Codes::affine(bits, group)
+                        .expect("an MLX-affine role's widths are ones MLX-affine takes")
+                })
+                .unwrap_or(codes)
         });
         return FieldLoad::GptOssMoe {
             prefix,
@@ -1588,8 +1586,8 @@ fn plan_field_load(
             top_k,
             intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            experts,
+            router,
         };
     }
 
@@ -2274,11 +2272,14 @@ fn emit_fingerprint_check(
     // the present-check (`last_tensor`) already requires, so its `.scales`
     // sibling is guaranteed present for the affine checkpoint.
     let last_scales_tensor = under_root(&dec_root, &format!("layers.{fp_layer}.{fp_leaf}.scales"));
-    // Whether this variant reads `fp_leaf` MLX-affine at all (a per-module map may leave it dense).
-    let fp_leaf_affine = affine_rows.iter().any(|(name, _, _)| {
+    // The group this variant reads `fp_leaf` MLX-affine at, if it does at all (a per-module map
+    // may leave it dense, or list it at a group of its own — gpt-oss OptiQ's attention is affine
+    // at 64 under an MXFP4 section default of 32).
+    let fp_leaf_group = affine_rows.iter().find_map(|(name, _, group)| {
         let at = |layer: &str| under_root(&dec_root, &format!("layers.{layer}.{fp_leaf}.weight"));
-        *name == at(&fp_layer.to_string()) || *name == at("*")
+        (*name == at(&fp_layer.to_string()) || *name == at("*")).then_some(*group)
     });
+    let fp_leaf_affine = fp_leaf_group.is_some();
     let one_past_tensor = under_root(
         &dec_root,
         &format!("layers.{num_hidden_layers}.{fp_leaf}.{suffix}"),
@@ -2590,38 +2591,41 @@ fn emit_fingerprint_check(
         // affine weight may be the embedding its target lends it). Each module the map DOES list
         // must then ship its `.scales` sibling, and the per-role bit-map gate below carries the
         // positive affine sniff.
-        Some(crate::quantization::QuantMethod::Affine { per_module, .. }) if !fp_leaf_affine => {
-            let scales = per_module.iter().map(|(k, _)| format!("{k}.scales"));
-            quote! { #(if !gw.contains(#scales) { return false; })* }
-        }
-        Some(crate::quantization::QuantMethod::Affine { group_size, .. }) => {
-            // Group-size discriminator. The packed `.weight` (U32) has
-            // the SAME shape for every group_size — 4-bit packs 8 values
-            // per word along `in`, independent of the grouping — so g64
-            // and g128 affine variants are otherwise fingerprint-
-            // identical, and a mismatched checkpoint would dequantize
-            // with the wrong group stride → silent garbage (not a
-            // rejection). The `.scales` sibling is `[out, in/group_size]`;
-            // for the q_proj fingerprint leaf `in == hidden_size`, so its
-            // last dim must equal `hidden_size / group_size`. Reject
-            // otherwise: a checkpoint whose group_size has no compiled
-            // variant then gets the `ArchNotSupported` error (pointing at
-            // quantizations.json) instead of corrupt output, and one that
-            // DOES have a matching variant is routed to it deterministically
-            // regardless of variant registration order. (bits are
-            // discriminated by the `affine_bit_map_gate` below, which
-            // reads the effective per-role bits rather than the section
-            // default.)
-            let scales_groups =
-                proc_macro2::Literal::usize_unsuffixed(hidden_size as usize / *group_size as usize);
-            quote! {
-                match gw.tensor_info(#last_scales_tensor) {
-                    Some((shape, _))
-                        if shape.len() == 2 && shape[1] == #scales_groups => {}
-                    _ => return false,
+        Some(crate::quantization::QuantMethod::Affine { per_module, .. }) => match fp_leaf_group {
+            None => {
+                let scales = per_module.iter().map(|(k, _)| format!("{k}.scales"));
+                quote! { #(if !gw.contains(#scales) { return false; })* }
+            }
+            Some(group_size) => {
+                // Group-size discriminator. The packed `.weight` (U32) has
+                // the SAME shape for every group_size — 4-bit packs 8 values
+                // per word along `in`, independent of the grouping — so g64
+                // and g128 affine variants are otherwise fingerprint-
+                // identical, and a mismatched checkpoint would dequantize
+                // with the wrong group stride → silent garbage (not a
+                // rejection). The `.scales` sibling is `[out, in/group_size]`;
+                // for the q_proj fingerprint leaf `in == hidden_size`, so its
+                // last dim must equal `hidden_size / group_size`. Reject
+                // otherwise: a checkpoint whose group_size has no compiled
+                // variant then gets the `ArchNotSupported` error (pointing at
+                // quantizations.json) instead of corrupt output, and one that
+                // DOES have a matching variant is routed to it deterministically
+                // regardless of variant registration order. (bits are
+                // discriminated by the `affine_bit_map_gate` below, which
+                // reads the effective per-role bits rather than the section
+                // default.) The group is the leaf's own row's.
+                let scales_groups = proc_macro2::Literal::usize_unsuffixed(
+                    hidden_size as usize / group_size as usize,
+                );
+                quote! {
+                    match gw.tensor_info(#last_scales_tensor) {
+                        Some((shape, _))
+                            if shape.len() == 2 && shape[1] == #scales_groups => {}
+                        _ => return false,
+                    }
                 }
             }
-        }
+        },
         Some(crate::quantization::QuantMethod::Nvfp4 { .. }) => {
             // NVFP4 fingerprint has no compile-time shape gate — the
             // `.weight_scale` (float8_e4m3) + `.weight_scale_2` (f32)
@@ -3221,6 +3225,13 @@ fn emit_weights_struct(
                         // `LinearLayer::Nvfp4(..)` at runtime — the accessor
                         // type stays `LinearLayer`, like Affine.
                         crate::quantization::StorageFormat::Nvfp4 { .. },
+                        false,
+                        false,
+                        false
+                    ) | (
+                        // MXFP4 pairs with the accessors that load it as written — the MoE
+                        // banks (`GptOssMoELayer` takes its `Codes`) — like Affine.
+                        crate::quantization::StorageFormat::Mxfp4,
                         false,
                         false,
                         false
@@ -5578,8 +5589,8 @@ fn emit_unindexed_let(
             top_k,
             intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            experts,
+            router,
         } => {
             let num_experts = *num_experts;
             let top_k = *top_k;
@@ -5589,8 +5600,8 @@ fn emit_unindexed_let(
             // must still codegen (it is never the runtime-selected
             // specialization), so default its storage params —
             // the GemmaSwitchGlu tolerance.
-            let (group_size, bits) = affine.unwrap_or((64, 4));
-            let gate_bits = gate_bits.unwrap_or(bits);
+            let codes = codes_tokens(experts.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
+            let router = router_codes_tokens(router.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
             quote! {
                 let #name = crate::__gpu::layers_moe::GptOssMoELayer::load(
                     gw,
@@ -5599,11 +5610,48 @@ fn emit_unindexed_let(
                     #top_k,
                     #intermediate_size,
                     #hidden_size,
-                    #group_size,
-                    #bits,
-                    #gate_bits,
+                    #codes,
+                    #router,
                 )?;
             }
+        }
+    }
+}
+
+/// The expert storage the Dense/verbatim config's op-keyed MoE arms load at (never the
+/// runtime-selected specialization): MLX-affine 4-bit in groups of 64.
+const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
+    match scratchy_tensors::Codes::affine(4, 64) {
+        Some(codes) => codes,
+        None => panic!("MLX-affine takes 4 bits in groups of 64"),
+    };
+
+/// A gpt-oss router's storage as an emitted constant: the router loads dequantized from
+/// MLX-affine codes, so a router stored otherwise fails the expansion, naming its storage.
+fn router_codes_tokens(router: scratchy_tensors::Codes) -> TokenStream {
+    assert!(
+        router.is_affine(),
+        "a gpt-oss router stored {router:?} has no loader: it dequantizes MLX-affine codes"
+    );
+    codes_tokens(router)
+}
+
+/// `codes` as an emitted constant: evaluated at compile time, so the emitted model names only
+/// storage a format takes.
+fn codes_tokens(codes: scratchy_tensors::Codes) -> TokenStream {
+    let format = format_ident!("{}", codes.format().name());
+    let (bits, group) = (codes.bits(), codes.group());
+    quote! {
+        {
+            const CODES: ::scratchy_tensors::Codes = match ::scratchy_tensors::Codes::new(
+                ::scratchy_tensors::CodesFormat::#format,
+                #bits,
+                #group,
+            ) {
+                ::core::option::Option::Some(codes) => codes,
+                ::core::option::Option::None => panic!("a storage format's own widths"),
+            };
+            CODES
         }
     }
 }
@@ -5656,7 +5704,7 @@ fn field_load_affine_bits(plan: &FieldLoad) -> Option<PlanBits> {
         FieldLoad::FusedMoe { affine, .. } | FieldLoad::SharedFusedMoe { affine, .. } => {
             affine.map(|(_, b)| PlanBits::Expert(b))
         }
-        FieldLoad::GptOssMoe { affine, .. } => affine.map(|(_, b)| PlanBits::Width(b)),
+        FieldLoad::GptOssMoe { experts, .. } => experts.map(|c| PlanBits::Width(c.bits())),
         _ => None,
     }
 }
@@ -6644,8 +6692,8 @@ fn emit_layered_load_body(
             top_k,
             intermediate_size,
             hidden_size,
-            affine,
-            gate_bits,
+            experts,
+            router,
         } => {
             let p = layer_templated_prefix_expr(
                 prefix,
@@ -6658,15 +6706,23 @@ fn emit_layered_load_body(
             let hidden_size = *hidden_size;
             // Op-keyed arm — the Dense/verbatim config's storage params
             // default rather than panic (the unindexed arm's tolerance).
-            let (group_size, bits) = affine.unwrap_or((64, 4));
-            let gate_bits = gate_bits.unwrap_or(bits);
-            // Per-layer expert bits (OptiQ) — same treatment as
-            // GemmaSwitchGlu: index the slice when heterogeneous, else
-            // the single width. `gate_bits` is uniform across layers
-            // (the collapsed layer-0 plan supplies it).
-            let bits_expr: TokenStream = match &per_layer_bits_lit {
-                Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
-                None => quote! { #bits },
+            let codes = experts.unwrap_or(DENSE_CONFIG_EXPERT_CODES);
+            let router = router_codes_tokens(router.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
+            // Per-layer expert widths (OptiQ) — same treatment as GemmaSwitchGlu: index the
+            // layers' codes when their widths differ, else the one bank's. The router's widths are
+            // uniform across layers (the collapsed layer-0 plan supplies them).
+            let codes_expr: TokenStream = match per_layer_bits {
+                Some(widths) => {
+                    let each = widths.iter().map(|w| match w {
+                        PlanBits::Width(b) => codes_tokens(
+                            scratchy_tensors::Codes::new(codes.format(), *b, codes.group())
+                                .expect("a layer's expert width is one its bank's format takes"),
+                        ),
+                        PlanBits::Expert(_) => panic!("a gpt-oss bank has one width a layer"),
+                    });
+                    quote! { [#(#each),*][layer as usize] }
+                }
+                None => codes_tokens(codes),
             };
             quote! {
                 (0u32..#n_lit)
@@ -6678,9 +6734,8 @@ fn emit_layered_load_body(
                             #top_k,
                             #intermediate_size,
                             #hidden_size,
-                            #group_size,
-                            #bits_expr,
-                            #gate_bits,
+                            #codes_expr,
+                            #router,
                         )
                     })
                     .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
@@ -10488,8 +10543,8 @@ mod fingerprint_tests {
             top_k: 4,
             intermediate_size: 2880,
             hidden_size: 2880,
-            affine: Some((64, 3)),
-            gate_bits: Some(8),
+            experts: scratchy_tensors::Codes::affine(3, 64),
+            router: scratchy_tensors::Codes::affine(8, 64),
         };
         assert_eq!(
             affine_tensors_of(&gptoss),

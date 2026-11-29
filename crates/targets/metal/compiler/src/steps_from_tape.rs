@@ -808,7 +808,7 @@ impl Recording<'_> {
     fn block(&self, i: usize) -> Result<st::MoeBlock, StepRefusal> {
         let (mut experts, mut k, mut inter, mut hidden) = (None, None, None, None);
         let (mut router, mut bundle, mut input) = (None, None, st::RouterInput::Raw);
-        let (mut group_size, mut gate, mut up, mut down) = (None, None, None, None);
+        let (mut format, mut group_size, mut gate, mut up, mut down) = (None, None, None, None, None);
         let mut router_in = None;
         for j in self.group(i) {
             match *self.op(j) {
@@ -834,7 +834,7 @@ impl Recording<'_> {
                         ExpertProj::Up => {
                             (inter, bundle) = (Some(Inter(n)), Some(b));
                             let (group, _) = self.affine(j, q.group().get(), q.bits().get())?;
-                            (group_size, up) = (Some(group), width);
+                            (format, group_size, up) = (Some(q.format()), Some(group), width);
                         }
                         ExpertProj::Down => down = width,
                     }
@@ -854,6 +854,7 @@ impl Recording<'_> {
             bundle: bundle.ok_or_else(no)?,
             input,
             quant: st::ExpertQuant {
+                format: format.ok_or_else(no)?,
                 group_size: group_size.ok_or_else(no)?,
                 widths: st::ExpertWidths {
                     gate,

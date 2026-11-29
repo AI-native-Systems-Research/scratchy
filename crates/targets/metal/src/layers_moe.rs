@@ -221,17 +221,7 @@ impl AffineFusedMoEOps for AffineFusedMoELayer {
     }
 }
 
-/// One routed-expert projection's MLX-affine `[weight, scales, biases]`, expert-major
-/// `[E, n_out, k_in / div]` with the weight packed `bits` wide (the ceil(k·bits/32) law, exact:
-/// `k_in` is a multiple of the group size).
-///
-/// The projection `role` of a bank named `naming` (the bundle table's
-/// [`scratchy_tensors::bundle_roles::Layout::ExpertProj`]): its pre-stacked
-/// `{prefix}[.{infix}].{proj}.*` tensors are taken zero-copy, their shapes verified by
-/// [`restack_expert_tensor`] (which also views gpt-oss's 2-D `[(E·N), K/div]` export as the 3-D
-/// stack); without them, each expert's own `{prefix}.experts.{e}.{proj}.*` is stacked into one
-/// buffer per tensor. Experts are WEIGHTS: they go to the weight pool, not the wired activation
-/// arena (`alloc_uninit` once pinned mixtral's 23.62 GiB of experts as "scratch").
+/// One routed-expert projection's MLX-affine `[weight, scales, biases]` ([`ExpertProjAt`]).
 #[allow(clippy::too_many_arguments)]
 fn load_expert_projection(
     gw: &mut crate::weights::GpuWeights,
@@ -244,49 +234,159 @@ fn load_expert_projection(
     group_size: u32,
     bits: u32,
 ) -> anyhow::Result<[crate::tensor::GpuTensor; 3]> {
-    use crate::dtype::DType;
-    let proj = naming.proj(role).ok_or_else(|| {
-        anyhow::anyhow!("affine MoE `{prefix}`: a {naming:?} bank holds no {role:?} projection")
+    let codes = scratchy_tensors::Codes::affine(bits, group_size).ok_or_else(|| {
+        anyhow::anyhow!(
+            "affine MoE `{prefix}`: no MLX-affine storage at {bits} bits in groups of \
+             {group_size}"
+        )
     })?;
-    let stacked_infix = naming.stacked_infix();
-    anyhow::ensure!(
-        matches!(bits, 2 | 3 | 4 | 8),
-        "affine MoE `{prefix}` {proj}: only bits ∈ {{2, 3, 4, 8}} supported (got {bits})"
-    );
-    anyhow::ensure!(
-        k_in.is_multiple_of(group_size as usize),
-        "affine MoE `{prefix}` {proj}: in-width {k_in} not divisible by group_size={group_size}"
-    );
-    let packed = crate::layers_quant::affine_packed_cols(k_in, bits);
-    let groups = k_in / group_size as usize;
-    let stacked = |kind: &str| match stacked_infix {
-        Some(infix) => format!("{prefix}.{infix}.{proj}.{kind}"),
-        None => format!("{prefix}.{proj}.{kind}"),
-    };
-    if gw.contains(&stacked("weight")) {
-        let at = |t, kind: &str, cols| {
-            restack_expert_tensor(t, &stacked(kind), num_experts, n_out, cols)
-        };
-        let w = at(gw.take(&stacked("weight"))?, "weight", packed)?;
-        let s = at(gw.take_keep_dtype(&stacked("scales"))?, "scales", groups)?;
-        let b = at(gw.take_keep_dtype(&stacked("biases"))?, "biases", groups)?;
-        return Ok([w, s, b]);
-    }
-    // Per-expert naming: mlx `SwitchMLP`'s own `fc1`/`fc2`, but a conversion that keeps nvidia's
-    // per-expert names spells them `up_proj`/`down_proj` (Nemotron-3 Super's OptiQ MTP sidecar —
-    // its main shards' pre-stacked `switch_mlp.*` tensors use fc1/fc2, and the two layouts never
-    // mix in one file). Probe expert 0 for whichever this store holds.
-    let proj = match naming.per_expert(role) {
-        Some(other) if !gw.contains(&format!("{prefix}.{PER_EXPERT_INFIX}.0.{proj}.scales")) => {
-            other
+    let dims = (num_experts, n_out, k_in);
+    let at = ExpertProjAt::new(gw, prefix, naming, role, dims, codes)?;
+    use ExpertTensor as T;
+    Ok([
+        at.take(gw, T::Weight)?,
+        at.take(gw, T::Scales)?,
+        at.take(gw, T::Biases)?,
+    ])
+}
+
+/// A tensor of a routed-expert projection, as its storage names it.
+#[derive(Clone, Copy)]
+enum ExpertTensor {
+    /// The packed codes.
+    Weight,
+    /// The per-group scales, as the checkpoint stores them (a float, or MXFP4's E8M0 bytes).
+    Scales,
+    /// The per-group biases, in a format that stores them ([`scratchy_tensors::CodesFormat`]).
+    Biases,
+}
+
+impl ExpertTensor {
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Weight => "weight",
+            Self::Scales => "scales",
+            Self::Biases => "biases",
         }
-        _ => proj,
-    };
-    let name = |e: usize, kind: &str| format!("{prefix}.{PER_EXPERT_INFIX}.{e}.{proj}.{kind}");
-    let (_, scales_dtype) = gw
-        .tensor_info(&name(0, "scales"))
-        .ok_or_else(|| anyhow::anyhow!("affine MoE: weight not found: {}", name(0, "scales")))?;
-    let mut stack = |kind: &str, cols: usize, dtype: DType| -> anyhow::Result<_> {
+    }
+}
+
+/// Where a routed-expert projection's tensors are, each taken expert-major `[E, n_out, k_in /
+/// div]` with the codes packed `bits` wide (the ceil(k·bits/32) law, exact: `k_in` is a multiple
+/// of the group size).
+///
+/// The projection `role` of a bank named `naming` (the bundle table's
+/// [`scratchy_tensors::bundle_roles::Layout::ExpertProj`]): its pre-stacked
+/// `{prefix}[.{infix}].{proj}.*` tensors are taken zero-copy, their shapes verified by
+/// [`restack_expert_tensor`] (which also views gpt-oss's 2-D `[(E·N), K/div]` export as the 3-D
+/// stack); without them, each expert's own `{prefix}.experts.{e}.{proj}.*` is stacked into one
+/// buffer per tensor. Experts are WEIGHTS: they go to the weight pool, not the wired activation
+/// arena (`alloc_uninit` once pinned mixtral's 23.62 GiB of experts as "scratch").
+struct ExpertProjAt {
+    layout: ExpertLayout,
+    num_experts: usize,
+    n_out: usize,
+    packed: usize,
+    groups: usize,
+}
+
+/// How a store holds a projection's tensors: pre-stacked, each at `{stem}.{kind}`, or per expert,
+/// expert `e`'s at `{stem}.{e}.{proj}.{kind}` — the scales' dtype read off expert 0's.
+enum ExpertLayout {
+    Stacked {
+        stem: String,
+    },
+    PerExpert {
+        stem: String,
+        proj: &'static str,
+        scales_dtype: crate::dtype::DType,
+    },
+}
+
+impl ExpertProjAt {
+    fn new(
+        gw: &crate::weights::GpuWeights,
+        prefix: &str,
+        naming: ExpertNaming,
+        role: R,
+        (num_experts, n_out, k_in): (usize, usize, usize),
+        codes: scratchy_tensors::Codes,
+    ) -> anyhow::Result<Self> {
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let proj = naming.proj(role).ok_or_else(|| {
+            anyhow::anyhow!("MoE `{prefix}`: a {naming:?} bank holds no {role:?} projection")
+        })?;
+        anyhow::ensure!(
+            k_in.is_multiple_of(group_size as usize),
+            "MoE `{prefix}` {proj}: in-width {k_in} not divisible by group_size={group_size}"
+        );
+        let stem = match naming.stacked_infix() {
+            Some(infix) => format!("{prefix}.{infix}.{proj}"),
+            None => format!("{prefix}.{proj}"),
+        };
+        let layout = if gw.contains(&format!("{stem}.weight")) {
+            ExpertLayout::Stacked { stem }
+        } else {
+            // Per-expert naming: mlx `SwitchMLP`'s own `fc1`/`fc2`, but a conversion that keeps
+            // nvidia's per-expert names spells them `up_proj`/`down_proj` (Nemotron-3 Super's
+            // OptiQ MTP sidecar — its main shards' pre-stacked `switch_mlp.*` tensors use
+            // fc1/fc2, and the two layouts never mix in one file). Probe expert 0 for whichever
+            // this store holds.
+            let stem = format!("{prefix}.{PER_EXPERT_INFIX}");
+            let proj = match naming.per_expert(role) {
+                Some(other) if !gw.contains(&format!("{stem}.0.{proj}.scales")) => other,
+                _ => proj,
+            };
+            let scales = format!("{stem}.0.{proj}.scales");
+            let (_, scales_dtype) = gw
+                .tensor_info(&scales)
+                .ok_or_else(|| anyhow::anyhow!("MoE: weight not found: {scales}"))?;
+            ExpertLayout::PerExpert {
+                stem,
+                proj,
+                scales_dtype,
+            }
+        };
+        Ok(Self {
+            layout,
+            num_experts,
+            n_out,
+            packed: crate::layers_quant::affine_packed_cols(k_in, bits),
+            groups: k_in / group_size as usize,
+        })
+    }
+
+    /// Its `tensor`, stacked `[E, n_out, cols]`.
+    fn take(
+        &self,
+        gw: &mut crate::weights::GpuWeights,
+        tensor: ExpertTensor,
+    ) -> anyhow::Result<crate::tensor::GpuTensor> {
+        use crate::dtype::DType;
+        let (num_experts, n_out, kind) = (self.num_experts, self.n_out, tensor.kind());
+        let cols = match tensor {
+            ExpertTensor::Weight => self.packed,
+            ExpertTensor::Scales | ExpertTensor::Biases => self.groups,
+        };
+        let (stem, proj, scales_dtype) = match &self.layout {
+            ExpertLayout::Stacked { stem } => {
+                let name = format!("{stem}.{kind}");
+                let t = match tensor {
+                    ExpertTensor::Weight => gw.take(&name)?,
+                    ExpertTensor::Scales | ExpertTensor::Biases => gw.take_keep_dtype(&name)?,
+                };
+                return restack_expert_tensor(t, &name, num_experts, n_out, cols);
+            }
+            ExpertLayout::PerExpert {
+                stem,
+                proj,
+                scales_dtype,
+            } => (stem, proj, *scales_dtype),
+        };
+        let dtype = match tensor {
+            ExpertTensor::Weight => DType::U32,
+            ExpertTensor::Scales | ExpertTensor::Biases => scales_dtype,
+        };
         let per_expert = n_out * cols * dtype.size_bytes();
         let bytes = num_experts * per_expert;
         let ptr = gw
@@ -296,16 +396,16 @@ fn load_expert_projection(
         for e in 0..num_experts {
             // SAFETY: `ptr` holds `num_experts` slabs of `per_expert` bytes, expert `e`'s
             // tensor exactly one of them.
-            unsafe { gw.take_into_metal(&name(e, kind), ptr.add(e * per_expert))? };
+            unsafe {
+                gw.take_into_metal(
+                    &format!("{stem}.{e}.{proj}.{kind}"),
+                    ptr.add(e * per_expert),
+                )?
+            };
         }
         // SAFETY: the buffer was sized for exactly this shape and filled above.
         Ok(unsafe { crate::tensor::GpuTensor::new(ptr, &[num_experts, n_out, cols], dtype) })
-    };
-    Ok([
-        stack("weight", packed, DType::U32)?,
-        stack("scales", groups, scales_dtype)?,
-        stack("biases", groups, scales_dtype)?,
-    ])
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -800,9 +900,10 @@ pub trait GptOssMoEOps {
         top_k: usize,
         intermediate_size: usize,
         hidden_size: usize,
-        group_size: u32,
-        bits: u32,
-        gate_bits: u32,
+        // The experts' storage.
+        codes: scratchy_tensors::Codes,
+        // The router's MLX-affine storage, when it is quantized.
+        router: scratchy_tensors::Codes,
     ) -> anyhow::Result<Self>
     where
         Self: Sized;
@@ -874,16 +975,12 @@ impl GptOssMoEOps for GptOssMoELayer {
         top_k: usize,
         intermediate_size: usize,
         hidden_size: usize,
-        group_size: u32,
-        bits: u32,
-        gate_bits: u32,
+        codes: scratchy_tensors::Codes,
+        router: scratchy_tensors::Codes,
     ) -> anyhow::Result<Self> {
         use crate::dtype::DType;
 
-        anyhow::ensure!(
-            bits == 2 || bits == 3 || bits == 4 || bits == 8,
-            "GptOssMoELayer: only bits ∈ {{2, 3, 4, 8}} supported (got {bits})"
-        );
+        let group_size = codes.group();
         anyhow::ensure!(
             hidden_size.is_multiple_of(group_size as usize),
             "GptOssMoELayer: hidden_size={hidden_size} not divisible by group_size={group_size}"
@@ -909,8 +1006,8 @@ impl GptOssMoEOps for GptOssMoELayer {
         } else {
             gw.take_affine_dequant_b4(
                 &format!("{prefix}.{GPT_OSS_ROUTER}"),
-                group_size,
-                gate_bits,
+                router.group(),
+                router.bits(),
                 router_dtype,
             )?
         };
@@ -937,13 +1034,22 @@ impl GptOssMoEOps for GptOssMoELayer {
         // Qwen proj names — exactly `mlp.experts.{gate,up,down}_proj.*`.
         let (n, inter, hidden) = (num_experts, intermediate_size, hidden_size);
         let naming = ExpertNaming::GptOss;
+        // Each projection's codes and scales, and its biases where the format stores them.
         let proj = |gw: &mut crate::weights::GpuWeights, role, n_out, k_in| {
-            load_expert_projection(gw, prefix, naming, role, n, n_out, k_in, group_size, bits)
+            let at = ExpertProjAt::new(gw, prefix, naming, role, (n, n_out, k_in), codes)?;
+            let biases = codes.format().has_biases();
+            anyhow::Ok((
+                at.take(gw, ExpertTensor::Weight)?,
+                at.take(gw, ExpertTensor::Scales)?,
+                biases
+                    .then(|| at.take(gw, ExpertTensor::Biases))
+                    .transpose()?,
+            ))
         };
-        let [expert_gate_w, expert_gate_scales, expert_gate_biases] =
+        let (expert_gate_w, expert_gate_scales, expert_gate_biases) =
             proj(gw, R::Gate, inter, hidden)?;
-        let [expert_up_w, expert_up_scales, expert_up_biases] = proj(gw, R::Up, inter, hidden)?;
-        let [expert_down_w, expert_down_scales, expert_down_biases] =
+        let (expert_up_w, expert_up_scales, expert_up_biases) = proj(gw, R::Up, inter, hidden)?;
+        let (expert_down_w, expert_down_scales, expert_down_biases) =
             proj(gw, R::Down, hidden, inter)?;
 
         // Per-expert gate/up LINEAR biases → one `[E, 2·inter]` buffer,
@@ -1013,8 +1119,7 @@ impl GptOssMoEOps for GptOssMoELayer {
             top_k,
             intermediate_size,
             hidden_size,
-            group_size,
-            bits,
+            codes,
         })
     }
 }

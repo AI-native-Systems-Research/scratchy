@@ -47,6 +47,7 @@
 #include <metal_stdlib>
 #include "baked.h"
 #include "affine_codes.h"
+#include "fp4_codes.h"
 AFFINE_CODES_PLANES_DECL;
 #include "gated_act.h"
 
@@ -97,31 +98,6 @@ constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
 SCRATCHY_CONSTANT_OPTIONAL(bool, W4A8GQ_LINEAR_BIAS, 7);
 
 // ─────────────────────────────────────────────────────────────────
-// NVFP4 E2M1 decode (sign-magnitude 4-bit). Same byte layout as affine
-// int4, so the NAX tile machinery is shared via a `bool nvfp4` flag;
-// the decode differs (LUT, no per-group bias) and — because NVFP4's
-// group_size (16) is smaller than BK (64) — the scale is indexed per
-// byte by absolute K position rather than once per thread. Duplicated
-// per-file (each .metal → its own metallib). Matches Python vLLM's
-// `kE2M1ToFloat`.
-// ─────────────────────────────────────────────────────────────────
-// E2M1 decode computed arithmetically — NO lookup table. A file-scope
-// `constant float[]` LUT compiles to a static initializer / global
-// constructor (`air.static_init`), which the MTL4 pipeline-compiler
-// path does NOT run → uninitialized table → garbage under MTL4. E2M1 =
-// 1 sign · 2 exp · 1 mantissa: mag = (e==0) ? m·0.5 : (1+m·0.5)·2^(e-1)
-// → {0,.5,1,1.5,2,3,4,6} for codes 0..7, bit-identical to the old LUT.
-// All three nvfp4 decoders share this one ctor-free definition.
-inline float nvfp4_decode(uint code) {
-  uint e = (code >> 1u) & 0x3u;
-  uint m = code & 0x1u;
-  float mant = (e == 0u) ? (float(m) * 0.5f) : (1.0f + float(m) * 0.5f);
-  float scale = (e == 0u) ? 1.0f : float(1u << (e - 1u));
-  float mag = mant * scale;
-  return (code & 0x8u) ? -mag : mag;
-}
-
-// ─────────────────────────────────────────────────────────────────
 // qmm_t_nax_impl — port of qmm_t_nax_tgp_impl (quantized_nax.h)
 //
 // Template params:
@@ -153,7 +129,7 @@ inline float nvfp4_decode(uint code) {
 // ─────────────────────────────────────────────────────────────────
 
 template <typename T_act, typename T_scale, int group_size, int bits, bool aligned_N,
-          bool nvfp4 = false, bool offset8 = false, bool producer = false>
+          bool fp4 = false, bool offset8 = false, bool producer = false>
 METAL_FUNC void qmm_t_nax_impl(
     const device uint32_t*  w,
     const device T_scale*   scales,
@@ -180,14 +156,15 @@ METAL_FUNC void qmm_t_nax_impl(
                   "K*bytes_per_pack/pack_factor is exact; 8-bit = "
                   "byte-per-element dequant; the NAX MMA runs on dequantized "
                   "T_act values either way)");
-    static_assert(!nvfp4 || bits == 4, "NVFP4 is 4-bit by definition");
-    static_assert(!(nvfp4 && producer), "NVFP4 keeps every simdgroup loading W");
+    // `fp4`: E2M1 codes (`fp4_codes.h`) — NVFP4 in groups of 16, MXFP4 in groups of 32.
+    static_assert(!fp4 || bits == 4, "FP4 is 4-bit by definition");
+    static_assert(!(fp4 && producer), "FP4 keeps every simdgroup loading W");
     // Affine NAX requires gs ∈ {64,128} (gs ≥ BK=64, one scale per
-    // thread). NVFP4 is always gs=16 (< BK), handled by the per-byte
+    // thread). FP4's groups (NVFP4 16, MXFP4 32) are smaller than BK, handled by the per-byte
     // general scale index in the W-loader below.
-    static_assert((!nvfp4 && (group_size == 64 || group_size == 128)) ||
-                      (nvfp4 && group_size == 16),
-                  "qmm_t_nax_impl: affine gs in {64,128}, NVFP4 gs=16");
+    static_assert((!fp4 && (group_size == 64 || group_size == 128)) ||
+                      (fp4 && (group_size == 16 || group_size == 32)),
+                  "qmm_t_nax_impl: affine gs in {64,128}, FP4 gs in {16,32}");
 
     constexpr int BM = 64;
     constexpr int BN = 64;
@@ -328,7 +305,7 @@ METAL_FUNC void qmm_t_nax_impl(
               x_ptr += BK;
           };
 
-          if constexpr (!nvfp4 && producer) {
+          if constexpr (!fp4 && producer) {
             // ── Affine, producer schedule: a fifth simdgroup feeds the four ──
             // Ws holds two W tiles. While the MMA simdgroups multiply step k's,
             // the producer dequantizes step k+1's into the other, and one
@@ -431,7 +408,7 @@ METAL_FUNC void qmm_t_nax_impl(
                 }
                 multiply(Ws + (k / BK % 2) * WS_TILE);
             }
-          } else if constexpr (!nvfp4) {
+          } else if constexpr (!fp4) {
             // ── Affine: MLX QuantizedBlockLoader-driven K loop ───────
             loader_w_t loader_w(
                 w_block, s_block, b_block, K, Ws, simd_gid, simd_lid, wl_base, N, y_col);
@@ -449,7 +426,7 @@ METAL_FUNC void qmm_t_nax_impl(
                 loader_w.next();
             }
           } else {
-            // ── NVFP4: gs=16 < BK, inlined per-byte scale index ──────
+            // ── FP4: gs (16 / 32) < BK, inlined per-byte scale index ──
             for (int k = 0; k < K; k += BK) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -457,7 +434,7 @@ METAL_FUNC void qmm_t_nax_impl(
                     for (int i = 0; i < N_READS; ++i) {
                         uint8_t b = W_src[i * bytes_per_pack];
                         int g = (k + (int(bj_w) + i) * pack_factor) / group_size;
-                        T_act scale = T_act(s_block[int(bi_w) * K_g + g]);
+                        T_act scale = group_scale<T_act>(s_block[int(bi_w) * K_g + g]);
                         Ws_dst[i * pack_factor + 0] =
                             scale * T_act(nvfp4_decode(b & 0x0fu));
                         Ws_dst[i * pack_factor + 1] =
@@ -468,7 +445,7 @@ METAL_FUNC void qmm_t_nax_impl(
                         for (int i = 0; i < N_READS; ++i) {
                             uint8_t b = W_src[i * bytes_per_pack];
                             int g = (k + (int(bj_w) + i) * pack_factor) / group_size;
-                            T_act scale = T_act(s_block[int(bi_w) * K_g + g]);
+                            T_act scale = group_scale<T_act>(s_block[int(bi_w) * K_g + g]);
                             Ws_dst[i * pack_factor + 0] =
                                 scale * T_act(nvfp4_decode(b & 0x0fu));
                             Ws_dst[i * pack_factor + 1] =
@@ -562,7 +539,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
 // ─────────────────────────────────────────────────────────────────
 
 template <typename T_act, typename T_scale, int group_size, int bits, bool aligned_N,
-          bool producer>
+          bool producer, bool fp4 = false>
 [[kernel]] void affine_gather_qmm_t_nax_kernel(
     const device uint32_t*  w        [[buffer(0)]],
     const device T_scale*   scales   [[buffer(1)]],
@@ -594,13 +571,28 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
     const device T_scale* b_e = biases + size_t(expert) * s_stride;
 
     threadgroup T_act Ws[(producer ? 2 : 1) * BN * BK_padded];
+    if constexpr (fp4) {
+    static_assert(!fp4 || !AFFINE_CODES_OFFSET8, "FP4 codes are read as written");
+    qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, true, false, producer>(
+        w_e, s_e, b_e, x, y, Ws,
+        QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
+        simd_gid, simd_lid, tgid);
+    } else {
     dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
     qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, false, kOffset8.value, producer>(
         w_e, s_e, b_e, x, y, Ws,
         QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
         simd_gid, simd_lid, tgid);
     });
+    }
 }
+
+// MXFP4 grouped expert GEMM on NAX (gpt-oss OptiQ's experts): the gather kernel at `fp4`, its
+// scales E8M0 bytes as written (`s_e8m0`), group 32, b4; every simdgroup loads W (no producer).
+#define INST_MXFP4_GATHER_QMM_T_NAX(act_tag, act_type) \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_nax_##act_tag##_s_e8m0_gs_32_b_4_alN_true_batch_0, affine_gather_qmm_t_nax_kernel<act_type, uint8_t, 32, 4, true, false, true>)
+INST_MXFP4_GATHER_QMM_T_NAX(f16, half)
+INST_MXFP4_GATHER_QMM_T_NAX(bf16, bfloat)
 
 #define INST_GATHER_QMM_T_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits, aln_tag, aln_val) \
   SCRATCHY_KERNEL(affine_gather_qmm_t_nax_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, affine_gather_qmm_t_nax_kernel<act_type, scale_type, gs, bits, aln_val, false>) \
@@ -797,7 +789,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
     constexpr int BK = 64;
     constexpr int BK_padded = BK + 16 / int(sizeof(T_act));
     threadgroup T_act Ws[BN * BK_padded];
-    qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, /*nvfp4=*/true>(
+    qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, /*fp4=*/true>(
         w, scales, biases, x, y, Ws,
         QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
         simd_gid, simd_lid, tgid);

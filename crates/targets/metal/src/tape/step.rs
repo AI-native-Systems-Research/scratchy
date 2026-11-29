@@ -124,9 +124,11 @@ pub struct MoeBlock {
     pub quant: ExpertQuant,
 }
 
-/// An expert bank's MLX-affine group size and each projection's code width.
+/// An expert bank's storage format (which dequant its kernels run), its group size and each
+/// projection's code width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertQuant {
+    pub format: scratchy_tensors::CodesFormat,
     pub group_size: AffineGroupSize,
     pub widths: ExpertWidths,
 }

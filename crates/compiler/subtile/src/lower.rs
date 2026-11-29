@@ -133,23 +133,40 @@ impl AffineInt4 {
     }
 }
 
-/// An MoE expert bundle's MLX-affine storage, AS THE CHECKPOINT DECLARES IT.
+/// An MoE expert bundle's storage, AS THE CHECKPOINT DECLARES IT: its format
+/// ([`scratchy_tensors::CodesFormat`]) and the group and code width it is written at.
 ///
 /// ⚠️ NOT an [`AffineInt4`]: nothing checks the group against the projection's `k` or the width
 /// against a kernel family. The expert kernels take the declared pair verbatim, as they always
 /// have; minting would refuse configs that bake today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertQuant {
+    format: scratchy_tensors::CodesFormat,
     group: GroupSize,
     bits: QuantBits,
 }
 
 impl ExpertQuant {
+    /// MLX-affine at the declared group and width.
     pub const fn declared(group_size: u32, bits: u32) -> Self {
         Self {
+            format: scratchy_tensors::CodesFormat::Affine,
             group: GroupSize(group_size),
             bits: QuantBits(bits),
         }
+    }
+
+    /// A bank stored as `codes`.
+    pub const fn of(codes: scratchy_tensors::Codes) -> Self {
+        Self {
+            format: codes.format(),
+            group: GroupSize(codes.group()),
+            bits: QuantBits(codes.bits()),
+        }
+    }
+
+    pub const fn format(self) -> scratchy_tensors::CodesFormat {
+        self.format
     }
 
     pub const fn group(self) -> GroupSize {

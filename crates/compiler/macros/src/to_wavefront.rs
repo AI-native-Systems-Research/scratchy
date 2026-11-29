@@ -1970,14 +1970,16 @@ pub fn lower_decode_to_wavefront(
                     .ok_or(BridgeError::MissingBound {
                         key: "moe_intermediate_size",
                     })? as u32;
-                let (group_size, bits) = match crate::weight_vocab::weight_storage_of(node) {
-                    Some(crate::quantization::StorageFormat::Affine { group_size, bits }) => {
-                        (*group_size, *bits)
-                    }
-                    _ => {
+                // The bank's storage, as the bundle weight's FUF storage states it
+                // (`storage_format_for_weight`: a gpt-oss bundle's is its expert bank's).
+                let quant = match (crate::weight_vocab::weight_storage_of(node))
+                    .and_then(|s| s.codes())
+                {
+                    Some(codes) => ExpertQuant::of(codes),
+                    None => {
                         return Err(BridgeError::NoKernel {
                             tile,
-                            detail: "gptoss_moe without affine expert storage has no kernel \
+                            detail: "gptoss_moe without MLX expert storage has no kernel \
                                      (no expert kernel takes dense expert storage)",
                         });
                     }
@@ -2021,7 +2023,7 @@ pub fn lower_decode_to_wavefront(
                     k,
                     inter: moe_inter,
                     hidden,
-                    quant: ExpertQuant::declared(group_size, bits),
+                    quant,
                     bundle: ExpertBundle::GptOss,
                     body: ExpertBody::Gated(GatedAct::SwigluOai),
                     shared: SharedExpertBound(None),

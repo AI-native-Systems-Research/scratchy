@@ -23,7 +23,7 @@ use crate::tape::facts::{
 use crate::tape::ids::ArenaSlotIdx as Slot;
 use crate::tape::ids::{QSize, RowStride, SourceIx};
 use crate::tape::kernel_bindings::{CosSinTable, source};
-use crate::tape::kernel_constants::{QueryRows, norm_threads};
+use crate::tape::kernel_constants::{MetalCodes, QueryRows, norm_threads};
 use crate::tape::step::{
     AffineBits, AffineGroupSize, AffineMatmul, AttnMask, BiasStorage, CuSeqlens, ExpertBundle,
     ExpertMatmul, ExpertProj, GainOffset, GatedAct, GatherIndices, HiddenSize, IntermediateSize,
@@ -35,6 +35,7 @@ use crate::tape::step::{
 use scratchy_ir::model_facts::{AttnClass, ModelFacts};
 use scratchy_subtile::handoff::WeightKind;
 use scratchy_subtile::subtile_ir::ExpertBody;
+use scratchy_tensors::CodesFormat;
 
 /// Value passed as `ATTN_BLOCKS_PER_CHUNK` to the attention reader's
 /// pipeline. `0` selects the direct-addressing fast path: the kernel
@@ -8452,14 +8453,17 @@ enum GatherQmv {
     DownCombine,
 }
 
-fn affine_gather_qmv_kernel(
+/// The gather-matvec kernel over experts stored `format` at `bits` in groups of `group_size`:
+/// its MLX mode (`CodesFormat::mode`) is the symbol's stem — `affine_gather_qmv…`,
+/// `mxfp4_gather_qmv…` — and `scale_dtype` the model's (an MXFP4 kernel's folded norm gain; its
+/// own scales are E8M0 bytes).
+fn gather_qmv_kernel(
     kernel: GatherQmv,
     n_out: u32,
     k_in: u32,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: AffineGroupSize,
-    bits: AffineBits,
+    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
 ) -> (KernelId, &'static str) {
     let (group_size, bits) = (group_size.get(), bits.get());
     // MLX-native mixed/dynamic quant (OptiQ) ships 8-bit experts on the
@@ -8467,14 +8471,15 @@ fn affine_gather_qmv_kernel(
     // gather-qmv monomorphization.
     let fast = crate::tape::quantized::qmv_fast_covers(n_out, k_in);
     let (id, name) = match kernel {
-        GatherQmv::Plain if fast => (KernelId::AffineGatherQmvFast, "affine_gather_qmv"),
-        GatherQmv::Plain => (KernelId::AffineGatherQmv, "affine_gather_qmv"),
-        GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, "affine_gather_qmv_gated"),
-        GatherQmv::DownCombine => (KernelId::MoeDownCombine, "affine_gather_qmv_combine"),
+        GatherQmv::Plain if fast => (KernelId::AffineGatherQmvFast, "gather_qmv"),
+        GatherQmv::Plain => (KernelId::AffineGatherQmv, "gather_qmv"),
+        GatherQmv::GateUpAct => (KernelId::MoeGateUpAct, "gather_qmv_gated"),
+        GatherQmv::DownCombine => (KernelId::MoeDownCombine, "gather_qmv_combine"),
     };
     let fast = if fast { "_fast" } else { "" };
     let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
-    let symbol = format!("{name}{fast}_{d}_s_{s}_gs_{group_size}_b_{bits}");
+    let mode = format.mode();
+    let symbol = format!("{mode}_{name}{fast}_{d}_s_{s}_gs_{group_size}_b_{bits}");
     (id, leak_symbol(symbol))
 }
 
@@ -8489,16 +8494,20 @@ fn affine_gather_qmv_kernel(
 /// emulated bf16 MMA). Mixed-compute is instantiated for bits=4 only (the
 /// W loader is nibble-specialized); any other width or combo falls back to
 /// the same-compute symbol, so a mis-dispatch is structurally impossible.
-fn affine_gather_qmm_t_symbol(
+///
+/// The experts' storage `format` names the family — its MLX mode the stem
+/// (`affine_gather_qmm_t…`, `mxfp4_gather_qmm_t…`), its scale the `_s_` infix
+/// ([`codes_scale_infix`]).
+fn gather_qmm_t_symbol(
     dtype: DequantDtype,
     compute_dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: AffineGroupSize,
+    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
     aligned_n: bool,
-    bits: AffineBits,
 ) -> &'static str {
     let (group_size, bits) = (group_size.get(), bits.get());
-    let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
+    let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
+    let mode = format.mode();
     let aln = if aligned_n { "true" } else { "false" };
     if bits == 4
         && matches!(
@@ -8507,30 +8516,43 @@ fn affine_gather_qmm_t_symbol(
         )
     {
         return leak_symbol(format!(
-            "affine_gather_qmm_t_{d}_c_f16_s_{s}_gs_{group_size}_b_4_alN_{aln}_batch_0"
+            "{mode}_gather_qmm_t_{d}_c_f16_s_{s}_gs_{group_size}_b_4_alN_{aln}_batch_0"
         ));
     }
     leak_symbol(format!(
-        "affine_gather_qmm_t_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_{aln}_batch_0"
+        "{mode}_gather_qmm_t_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_{aln}_batch_0"
     ))
 }
 
-/// Symbol for the MoE grouped expert GEMM on NAX (quantized_qmm_nax).
-/// Only the aligned_N=true variants — NAX is dispatched only when
-/// N % 64 == 0, at a [`NaxGroupSize`] (NAX has no gs=32).
-fn affine_gather_qmm_t_nax_symbol(
+/// A kernel's `_s_` infix for weights stored `format`: their scales' own dtype — the model's
+/// float scale dtype, or `e8m0` for MXFP4's exponent bytes.
+fn codes_scale_infix(format: CodesFormat, scale_dtype: ScaleDtype) -> &'static str {
+    match format.scale() {
+        scratchy_tensors::CodesScale::Float => scale_infix(scale_dtype),
+        scratchy_tensors::CodesScale::E8m0 => "e8m0",
+    }
+}
+
+/// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, when one is
+/// instantiated at their group ([`MetalCodes::nax_groups`]) — the aligned-N variant only: NAX is
+/// dispatched only when N % 64 == 0.
+fn gather_qmm_t_nax_symbol(
     dequant: NaxDequant,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: super::ids::NaxGroupSize,
-    bits: AffineBits,
-) -> &'static str {
+    (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
+) -> Option<&'static str> {
     let (group_size, bits) = (group_size.get(), bits.get());
-    let (d, s) = (dequant_infix(dtype), scale_infix(scale_dtype));
-    let stem = dequant.symbol_stem();
-    leak_symbol(format!(
-        "affine_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
-    ))
+    MetalCodes::of(format)
+        .nax_groups
+        .contains(&group_size)
+        .then(|| {
+            let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
+            let (mode, stem) = (format.mode(), dequant.symbol_stem());
+            leak_symbol(format!(
+                "{mode}_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
+            ))
+        })
 }
 
 /// Symbol for `moe_group_scatter_<dtype>` (moe_group.metallib).
@@ -8590,7 +8612,8 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
     s.grouping == MoeGrouping::Grouped
         && at.is_nax
         && b.quant.widths.uniform().is_some_and(|w| {
-            at.codes.for_bits(w.get()) == super::kernel_constants::AffineCodes::Offset8
+            at.codes.for_codes(b.quant.format, w.get())
+                == super::kernel_constants::AffineCodes::Offset8
         })
         && b.quant.group_size.nax().is_some()
         && hidden.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
@@ -8962,12 +8985,14 @@ fn lower_moe_step(
                 bindings,
             )])
         };
-    // An expert projection's `[weight, scales, biases]`, bound at `first..first + 3`.
-    let expert_weights = |proj, l: LayerId, first: u8| -> Result<[Binding; 3], LoweringError> {
+    // An expert projection's weight, scales and — when its format stores them — biases, bound at
+    // `first..first + 3`.
+    let expert_weights = |proj, l: LayerId, first: u8| -> Result<Vec<Binding>, LoweringError> {
         let (ix, lw) = (w.of(b.bundle.weight_kind(), 0)?, layer(&l));
         let [tw, ts, tb] = crate::op_abi::expert_tensors(proj);
         let at = |t, i| source(ix, t, lw, first + i);
-        Ok([at(tw, 0), at(ts, 1), at(tb, 2)])
+        let biases = b.quant.format.has_biases().then(|| at(tb, 2));
+        Ok([at(tw, 0), at(ts, 1)].into_iter().chain(biases).collect())
     };
     let qmv = |n_out: u32, k_in: u32, codes| AffineQmvConstants {
         k: super::ids::KDimI32(k_in as i32),
@@ -8982,8 +9007,12 @@ fn lower_moe_step(
         (_, MoeRows::Scratch(_)) => GatherRows::Pairs,
     };
     let gather_kernel = |kernel, n_out, k_in, gs, bits| {
-        affine_gather_qmv_kernel(kernel, n_out, k_in, dtype, scale_dtype, gs, bits)
+        let codes = (b.quant.format, gs, bits);
+        gather_qmv_kernel(kernel, n_out, k_in, dtype, scale_dtype, codes)
     };
+    // How the experts' codes are stored for their kernels: rewritten (offset-8, planes) only
+    // where the format is MLX-affine.
+    let codes_for = |bits: AffineBits| at.codes.for_codes(b.quant.format, bits.get());
     // The commands of each of `steps`, in order.
     let each_step = |steps: &[MoeStep], bytes: &mut u32| {
         let mut commands = Vec::new();
@@ -9004,7 +9033,7 @@ fn lower_moe_step(
         let mut commands = each_step(route.as_slice(), bytes)?;
         let (gs, bits) = (first.group_size, first.width.bits());
         let (kernel, symbol) = gather_kernel(GatherQmv::GateUpAct, inter, hidden, gs, bits);
-        let mut bindings = expert_weights(first.proj, first.layer, 0)?.to_vec();
+        let mut bindings = expert_weights(first.proj, first.layer, 0)?;
         let (x, norm, gain) = normed_rows(&s, 3, first.rows)?;
         let region = match first.proj {
             ExpertProj::Up => R::ExpertUp,
@@ -9025,7 +9054,7 @@ fn lower_moe_step(
         };
         let shape = grid((pairs, inter.div_ceil(8), 1), (32, 4, 1), scaling);
         let gather = AffineGatherQmvConstants {
-            qmv: qmv(inter, hidden, at.codes.for_bits(bits.get())),
+            qmv: qmv(inter, hidden, codes_for(bits)),
             rows: rows_read(&s, first.rows),
         };
         // A sorted bake's same-expert pairs are adjacent already, their repeat reads cache hits.
@@ -9430,7 +9459,7 @@ fn lower_moe_step(
             };
             let weights = expert_weights(proj, l, 0)?;
             let bits = width.bits();
-            let codes = at.codes.for_bits(bits.get());
+            let codes = codes_for(bits);
             let dims: Vec<ConstantValue> = [C::int(0, k_in as i32), C::int(1, n_out as i32)]
                 .into_iter()
                 .chain(codes.constant())
@@ -9453,7 +9482,7 @@ fn lower_moe_step(
                 .into_iter()
                 .chain(codes.constant())
                 .collect();
-                let mut bindings = weights.to_vec();
+                let mut bindings = weights.clone();
                 bindings.extend([x_pad, s.at(4, out), scratch_at(5, s.l.grp_indices_pad)]);
                 let gemm = cmd(
                     KernelId::AffineGatherQmmW4a8,
@@ -9474,13 +9503,17 @@ fn lower_moe_step(
                 // bits=3 rides NAX like 4/8: the loader's index math is
                 // bits=3-exact and metal_nax.h carries the dequantize
                 // branch; bits=2 likewise (4 codes per byte).
-                let nax = gs.nax().filter(|_| at.is_nax && n_out.is_multiple_of(64));
-                let (kernel, library, symbol, tile, threads) = if let Some(gs) = nax {
-                    // Rows the experts multiply: the bucket's token × expert pairs.
-                    let pairs = at.bucket_m * b.top_k.0;
-                    let dequant = NaxDequant::for_shape(pairs, n_out, k_in);
-                    let symbol =
-                        affine_gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, gs, bits);
+                // Rows the experts multiply: the bucket's token × expert pairs.
+                let pairs = at.bucket_m * b.top_k.0;
+                let codes = (b.quant.format, gs, bits);
+                let dequant = match MetalCodes::of(b.quant.format).nax_producer {
+                    true => NaxDequant::for_shape(pairs, n_out, k_in),
+                    false => NaxDequant::Loader,
+                };
+                let nax = (at.is_nax && n_out.is_multiple_of(64))
+                    .then(|| gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, codes))
+                    .flatten();
+                let (kernel, library, symbol, tile, threads) = if let Some(symbol) = nax {
                     (
                         KernelId::AffineGatherQmmTNax,
                         "quantized_qmm_nax",
@@ -9506,14 +9539,8 @@ fn lower_moe_step(
                     } else {
                         dtype
                     };
-                    let symbol = affine_gather_qmm_t_symbol(
-                        dtype,
-                        compute_dtype,
-                        scale_dtype,
-                        gs,
-                        aligned,
-                        bits,
-                    );
+                    let symbol =
+                        gather_qmm_t_symbol(dtype, compute_dtype, scale_dtype, codes, aligned);
                     (
                         KernelId::AffineGatherQmmT,
                         "quantized_qmm",
@@ -9530,7 +9557,7 @@ fn lower_moe_step(
                     MoeRows::Scratch(r) => s.at(3, r),
                     MoeRows::Normed(..) => return Err(LoweringError::NormedRowsUnread),
                 };
-                let mut bindings = weights.to_vec();
+                let mut bindings = weights.clone();
                 let indices = scratch_at(5, s.l.grp_indices_pad);
                 bindings.extend([x, s.at(4, out), indices]);
                 let tiles = (n_out.div_ceil(tile), mpad.div_ceil(tile), 1);
@@ -9544,7 +9571,7 @@ fn lower_moe_step(
                 )]
             } else {
                 let (kernel, symbol) = gather_kernel(GatherQmv::Plain, n_out, k_in, gs, bits);
-                let mut bindings = weights.to_vec();
+                let mut bindings = weights.clone();
                 let ((x, norm, gain), indices) = (normed_rows(&s, 3, rows)?, gather_indices(&s, 4));
                 bindings.extend([x, indices, s.at(5, out)]);
                 bindings.extend(gain);
@@ -9623,7 +9650,7 @@ fn lower_moe_step(
         S::DownCombine(down, Slot(out), ends) => {
             let (gs, bits) = (down.group_size, down.width.bits());
             let (kernel, symbol) = gather_kernel(GatherQmv::DownCombine, hidden, inter, gs, bits);
-            let mut bindings = expert_weights(ExpertProj::Down, down.layer, 0)?.to_vec();
+            let mut bindings = expert_weights(ExpertProj::Down, down.layer, 0)?;
             let (x, indices) = (rows_of(&s, 3, down.rows)?, s.at(4, R::TopKIndices));
             bindings.extend([x, indices, s.at(5, R::ExpertDown)]);
             bindings.extend([s.at(6, R::TopKScores), arena_at(7, out)]);
@@ -9637,7 +9664,7 @@ fn lower_moe_step(
             // Tokens fastest, as the gate/up's pairs.
             let shape = grid((bucket_m, hidden.div_ceil(4), 1), (32, k, 1), ms(A::X));
             let mut constants: Vec<ConstantValue> = AffineCombineQmvConstants {
-                qmv: qmv(hidden, inter, at.codes.for_bits(bits.get())),
+                qmv: qmv(hidden, inter, codes_for(bits)),
                 top_k: b.top_k,
                 gate_scale: ends.gate_scale.is_some(),
                 residual: ends.residual,
@@ -13941,6 +13968,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
+                format: CodesFormat::Affine,
                 group_size: AffineGroupSize::new(64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(four),
@@ -13998,6 +14026,7 @@ mod tests {
             bundle: ExpertBundle::GptOss,
             input: RouterInput::Raw,
             quant: ExpertQuant {
+                format: CodesFormat::Affine,
                 group_size: AffineGroupSize::new(64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(three),
@@ -14345,6 +14374,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
+                format: CodesFormat::Affine,
                 group_size: AffineGroupSize::new(64).unwrap(),
                 widths: ExpertWidths {
                     gate: None,

@@ -729,6 +729,46 @@ impl AffineCodesTarget {
             AffineCodes::AsWritten
         }
     }
+
+    /// [`Self::for_bits`] for codes stored `format`: as written unless the format's kernels read
+    /// them rewritten ([`MetalCodes::rewritable`]).
+    pub fn for_codes(self, format: scratchy_tensors::CodesFormat, bits: u32) -> AffineCodes {
+        match MetalCodes::of(format).rewritable {
+            true => self.for_bits(bits),
+            false => AffineCodes::AsWritten,
+        }
+    }
+}
+
+/// What metal's kernels make of a storage format ([`scratchy_tensors::CodesFormat`]'s rows): the
+/// one table the lowering reads a format's kernel facts from.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalCodes {
+    /// Whether its kernels may read its codes stored otherwise than written (offset-8, planes:
+    /// MLX-affine's 4-bit codes, [`AffineCodesTarget::for_bits`]).
+    pub rewritable: bool,
+    /// Whether its NAX expert GEMM has the producer schedule ([`super::quantized::NaxDequant`]):
+    /// the FP4 E2M1 loader keeps every simdgroup loading W.
+    pub nax_producer: bool,
+    /// The groups its NAX expert GEMM is instantiated at.
+    pub nax_groups: &'static [u32],
+}
+
+impl MetalCodes {
+    pub const fn of(format: scratchy_tensors::CodesFormat) -> Self {
+        match format {
+            scratchy_tensors::CodesFormat::Affine => Self {
+                rewritable: true,
+                nax_producer: true,
+                nax_groups: super::ids::NAX_GROUP_SIZES,
+            },
+            scratchy_tensors::CodesFormat::Mxfp4 => Self {
+                rewritable: false,
+                nax_producer: false,
+                nax_groups: &[32],
+            },
+        }
+    }
 }
 
 // ── MLX-affine matmul ABI ─────────────────────────────────────────
