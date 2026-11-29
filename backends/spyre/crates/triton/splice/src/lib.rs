@@ -2100,6 +2100,51 @@ pub fn walk_buckets(pages: u32) -> Vec<u32> {
     buckets
 }
 
+/// ⭐ THE CHUNK LADDER — the fine rungs ONE family walks by: a solo (one-request) prompt chunk of
+/// `PagedKvPool::PREFILL_CHUNK_SLOTS` rows. A 512-row prompt chunk's walk advances
+/// `PREFILL_CHUNK_SLOTS / SchedulerBlockTokens::REFERENCE` = 4 pages per chunk, so this ladder
+/// gives every chunk its exact walk: 1, 2, then every multiple of that step up to 128, then every
+/// power of two, then `pages`. MEASURED on the granite-8b card chat run (rbattrib 2026-11-28):
+/// a 10k-token prefill's chunk `j` holds `4j` pages, and on the geometric ladder alone it walks
+/// the smallest power-of-two rung over them — its CB count exactly `681 + 40·(B−1)` with `B`
+/// that rounded-up bucket, 89 chunk-units of masked-page walk ≈ 458 ms of a 4.49 s prefill.
+/// Every other family (decode, batch, packed prefill, the other prefill widths) keeps
+/// [`walk_buckets`]: the fine rungs are a bake-side cost (one bundle per rung), paid only where
+/// the masked walk is the measured cost.
+pub fn chunk_walk_buckets(pages: u32) -> Vec<u32> {
+    const FINE_STEP: u32 = (ktir_superdsc::sdsc_abstract::PagedKvPool::PREFILL_CHUNK_SLOTS as u32)
+        / SchedulerBlockTokens::REFERENCE.get();
+    const FINE_CAP: u32 = 128;
+    let mut buckets = Vec::new();
+    // The sub-step rungs a one-page context needs: the fold-fused twin's selection reads the
+    // narrowest rung, so a one-page walk must still be one.
+    for b in [1u32, 2] {
+        if b < pages {
+            buckets.push(b);
+        }
+    }
+    // The fine rungs: every multiple of the chunk's page advance up to the fine cap, or to a
+    // smaller pool's own end.
+    let fine_end = pages.min(FINE_CAP);
+    let mut b = FINE_STEP;
+    while b <= fine_end {
+        buckets.push(b);
+        b += FINE_STEP;
+    }
+    // The geometric rungs past the cap, then the pool itself.
+    let mut b = FINE_CAP;
+    while b < pages {
+        b *= 2;
+        if b < pages {
+            buckets.push(b);
+        }
+    }
+    if buckets.last() != Some(&pages) {
+        buckets.push(pages);
+    }
+    buckets
+}
+
 /// The KV cache's allocation in a one-kernel bundle — see
 /// [`triton_ktir_superdsc::layout::allocate_paged_cache`], where the one-kernel layout lives.
 pub use triton_ktir_superdsc::layout::allocate_paged_cache;
