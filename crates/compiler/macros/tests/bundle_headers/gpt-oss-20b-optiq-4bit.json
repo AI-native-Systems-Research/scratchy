@@ -1,0 +1,79 @@
+{
+ "repo": "mlx-community/gpt-oss-20b-OptiQ-4bit",
+ "configs": [
+  "gpt-oss/gpt-oss-20b-optiq-4bit"
+ ],
+ "head": false,
+ "bundles": {
+  "mlp": "model.layers.0.mlp"
+ },
+ "quantization": {
+  "group_size": 32,
+  "bits": 4,
+  "mode": "mxfp4",
+  "model.layers.0.mlp.router": {
+   "bits": 8,
+   "group_size": 64,
+   "mode": "affine"
+  }
+ },
+ "tensors": {
+  "model.layers.0.mlp.experts.down_proj.bias": [
+   32,
+   2880
+  ],
+  "model.layers.0.mlp.experts.down_proj.scales": [
+   32,
+   2880,
+   90
+  ],
+  "model.layers.0.mlp.experts.down_proj.weight": [
+   32,
+   2880,
+   360
+  ],
+  "model.layers.0.mlp.experts.gate_proj.bias": [
+   32,
+   2880
+  ],
+  "model.layers.0.mlp.experts.gate_proj.scales": [
+   32,
+   2880,
+   90
+  ],
+  "model.layers.0.mlp.experts.gate_proj.weight": [
+   32,
+   2880,
+   360
+  ],
+  "model.layers.0.mlp.experts.up_proj.bias": [
+   32,
+   2880
+  ],
+  "model.layers.0.mlp.experts.up_proj.scales": [
+   32,
+   2880,
+   90
+  ],
+  "model.layers.0.mlp.experts.up_proj.weight": [
+   32,
+   2880,
+   360
+  ],
+  "model.layers.0.mlp.router.bias": [
+   32
+  ],
+  "model.layers.0.mlp.router.biases": [
+   32,
+   45
+  ],
+  "model.layers.0.mlp.router.scales": [
+   32,
+   45
+  ],
+  "model.layers.0.mlp.router.weight": [
+   32,
+   720
+  ]
+ }
+}

@@ -131,7 +131,7 @@ MODELS_ALL=(
   # One model per class, small for a 36 GB Mac and large for a 64 GB one:
   # sliding-window attention, Mamba-2 hybrid, Gated DeltaNet hybrid, dense, multi-head latent
   # attention.
-  "gpt-oss-20b=scratchery/gpt-oss-20b-4bit:mlx-affine-b4-g64-qembed"                  # 11.8 GB, MoE, alternating sliding window
+  "gpt-oss-20b=mlx-community/gpt-oss-20b-OptiQ-4bit:"                                  # 11.7 GB, MoE, alternating sliding window, MXFP4 experts
   "gpt-oss-120b-3bit=scratchery/gpt-oss-120b-3bit:"                                    # 51.4 GB, MoE, alternating sliding window, 3-bit
   "nemotron-3-nano-30b-a3b=mlx-community/NVIDIA-Nemotron-3-Nano-30B-A3B-4bit:mlx-affine-b4-g64-qembed"             # 17.8 GB, MoE, Mamba-2 hybrid
   "nemotron-3-super-120b-a12b=mlx-community/NVIDIA-Nemotron-3-Super-120B-A12B-OptiQ-2bit:mlx-affine-b4-g64-qembed" # 47.5 GB, latent MoE, Mamba-2 hybrid, OptiQ 2-bit
@@ -210,9 +210,12 @@ orig_ref() {
 # qwen3.6-27b's own preset is the vision-language arch, which `scr chat` and
 # `scr serve` cannot load ("Unsupported arch Qwen3_5ForConditionalGeneration");
 # the text-only preset reads the same checkpoint and passes the parity gate.
+# gpt-oss-20b's checkpoint (OptiQ: MXFP4 experts, OpenAI's own, under affine
+# attention at OptiQ's per-layer widths) is its own stem, its recipe in its config.
 model_preset() {
     case "$1" in
         qwen3.6-27b) echo "qwen3.6-27b-text-only" ;;
+        gpt-oss-20b) echo "gpt-oss-20b-optiq-4bit" ;;
         *)           echo "$1" ;;
     esac
 }
