@@ -80,7 +80,9 @@ rustls-pemfile = "2"
 tower = "0.5"
 
 # Logging/tracing
-tracing = "0.1"
+# No default features: they add only `attributes`, the `#[instrument]` macro (tracing-attributes,
+# a proc-macro crate), which nothing in the tree uses.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "registry"] }
 
 # OpenTelemetry (optional, behind "otel" feature)
