@@ -971,7 +971,12 @@ fn run_grouped_at(
             32 * tile.simdgroups(),
         ),
         Some(split) => (
-            mxfp4_gather_qmm_w4a8_splitk_static_name(act.act(), split),
+            mxfp4_gather_qmm_w4a8_splitk_static_name(
+                act.act(),
+                scale.scale(),
+                scratchy_tensors::Codes::new(format, 4, gs as u32).expect("the format takes it"),
+                split,
+            ),
             MXFP4_SPLITK_COLS,
             32 * split.ways(),
         ),

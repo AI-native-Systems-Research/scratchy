@@ -1245,29 +1245,42 @@ pub const MXFP4_GROUPED_SPLIT: W4a8SplitK = W4a8SplitK::Ways4;
 
 /// The MXFP4 grouped W4A8 GEMM split over K (`mxfp4_gather_qmm_w4a8_splitk`):
 /// [`MXFP4_SPLITK_COLS`] output columns a threadgroup, `split`'s simdgroups each decoding and
-/// multiplying every `ways()`-th 64-chunk.
+/// multiplying every `ways()`-th 64-chunk. The symbol is `codes`' own: its mode, its scale's
+/// infix ([`codes_scale_infix`]) and its group.
 pub fn mxfp4_gather_qmm_w4a8_splitk_static_name(
     dtype: DequantDtype,
+    scale_dtype: ScaleDtype,
+    codes: scratchy_tensors::Codes,
     split: W4a8SplitK,
 ) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(DequantDtype, W4a8SplitK), &'static str>>> =
-        OnceLock::new();
+    type Key = (
+        DequantDtype,
+        ScaleDtype,
+        scratchy_tensors::Codes,
+        W4a8SplitK,
+    );
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
     let mut guard = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("mxfp4_gather_qmm_w4a8_splitk_static_name cache poisoned");
-    guard.entry((dtype, split)).or_insert_with(|| {
-        Box::leak(
-            format!(
-                "mxfp4_gather_qmm_w4a8_splitk_{}_s_e8m0_gs_32_tn_{MXFP4_SPLITK_COLS}_ks_{}",
-                dtype.symbol_infix(),
-                split.ways(),
+    guard
+        .entry((dtype, scale_dtype, codes, split))
+        .or_insert_with(|| {
+            Box::leak(
+                format!(
+                    "{}_gather_qmm_w4a8_splitk_{}_s_{}_gs_{}_tn_{MXFP4_SPLITK_COLS}_ks_{}",
+                    codes.format().mode(),
+                    dtype.symbol_infix(),
+                    codes_scale_infix(codes.format(), scale_dtype),
+                    codes.group(),
+                    split.ways(),
+                )
+                .into_boxed_str(),
             )
-            .into_boxed_str(),
-        )
-    })
+        })
 }
 
 /// The ways [`qmm_w8a8_splitk_static_name`]'s GEMM splits K. Base M5, µs at 2 / 4 / 8 ways

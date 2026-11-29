@@ -9523,7 +9523,10 @@ fn lower_moe_step(
                         let split = crate::quantized::MXFP4_GROUPED_SPLIT;
                         (
                             crate::quantized::mxfp4_gather_qmm_w4a8_splitk_static_name(
-                                dtype, split,
+                                dtype,
+                                scale_dtype,
+                                b.quant.codes,
+                                split,
                             ),
                             crate::quantized::MXFP4_SPLITK_COLS,
                             32 * split.ways(),
