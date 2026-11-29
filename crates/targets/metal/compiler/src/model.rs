@@ -784,12 +784,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 }
             )
         });
-        let weight_paths: Vec<Vec<String>> = (program.weights.ids())
-            .map(|id| program.weights.path(id).to_vec())
-            .collect();
-        let embed_base = weight_paths
-            .iter()
-            .map(|p| p.join("_"))
+        // The fields the weights' layers are held in: one value, which the step records' sites
+        // and the weights struct below both read.
+        let families = scratchy_forward_compiler_macro::weight_bindings::Families::of(&l, program);
+        let embed_base = (program.weights.ids())
+            .map(|id| families.base(id.0, None))
             .find(|p| p.contains("embed"));
         let embed_base = embed_base.unwrap_or_else(|| "embed_tokens".into());
         // Each DSL weight whose own subtree declares a `shared_expert`, by id: the bank a MoE op
@@ -816,7 +815,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             bits.map_or([None; 3], |b| b.projections().map(|w| w.map(affine_bits)))
         };
         let facts = mc3::MetalStepFacts {
-            weight_paths: &weight_paths,
+            families: &families,
             shared_expert_banks: &shared_expert_banks,
             embed_base: &embed_base,
             embed_quant,
@@ -870,8 +869,10 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 None => EmbedStorage::Dense,
             },
         };
-        let synth = scratchy_forward_compiler_macro::weight_bindings::from_tape(&l, program, abi)
-            .unwrap_or_else(|e| panic!("[weight-bindings] {stem}: {e}"));
+        let synth = scratchy_forward_compiler_macro::weight_bindings::from_tape(
+            &l, program, &families, abi,
+        )
+        .unwrap_or_else(|e| panic!("[weight-bindings] {stem}: {e}"));
         tape_accessors_for_struct = Some(synth.accessors);
     }
     // The `(bucket, op_idx, slot)` accessor table. No stream records a slot, so it is the

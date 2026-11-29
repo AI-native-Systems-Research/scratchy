@@ -82,6 +82,10 @@ pub mod glm4_moe;
 #[path = "arch/glm4_moe_lite.rs"]
 pub mod glm4_moe_lite;
 
+#[cfg(compiled_arch = "glm4_moe_lite_mtp")]
+#[path = "arch/glm4_moe_lite_mtp.rs"]
+pub mod glm4_moe_lite_mtp;
+
 #[cfg(compiled_arch = "gpt_oss")]
 #[path = "arch/gpt_oss.rs"]
 pub mod gpt_oss;

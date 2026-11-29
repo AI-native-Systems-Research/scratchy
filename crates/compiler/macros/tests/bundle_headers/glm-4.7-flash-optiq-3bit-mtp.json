@@ -1,0 +1,105 @@
+{
+ "repo": "scratchery/GLM-4.7-Flash-OptiQ-3bit",
+ "configs": [
+  "glm4-moe-lite-mtp/glm4-moe-lite/glm-4.7-flash-optiq-3bit"
+ ],
+ "head": true,
+ "bundles": {
+  "mlp": "mtp.layers.0.mlp"
+ },
+ "quantization": {
+  "group_size": 64,
+  "bits": 4,
+  "mode": "affine"
+ },
+ "tensors": {
+  "mtp.layers.0.mlp.gate.e_score_correction_bias": [
+   64
+  ],
+  "mtp.layers.0.mlp.gate.weight": [
+   64,
+   2048
+  ],
+  "mtp.layers.0.mlp.shared_experts.down_proj.biases": [
+   2048,
+   24
+  ],
+  "mtp.layers.0.mlp.shared_experts.down_proj.scales": [
+   2048,
+   24
+  ],
+  "mtp.layers.0.mlp.shared_experts.down_proj.weight": [
+   2048,
+   192
+  ],
+  "mtp.layers.0.mlp.shared_experts.gate_proj.biases": [
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.shared_experts.gate_proj.scales": [
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.shared_experts.gate_proj.weight": [
+   1536,
+   256
+  ],
+  "mtp.layers.0.mlp.shared_experts.up_proj.biases": [
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.shared_experts.up_proj.scales": [
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.shared_experts.up_proj.weight": [
+   1536,
+   256
+  ],
+  "mtp.layers.0.mlp.switch_mlp.down_proj.biases": [
+   64,
+   2048,
+   24
+  ],
+  "mtp.layers.0.mlp.switch_mlp.down_proj.scales": [
+   64,
+   2048,
+   24
+  ],
+  "mtp.layers.0.mlp.switch_mlp.down_proj.weight": [
+   64,
+   2048,
+   192
+  ],
+  "mtp.layers.0.mlp.switch_mlp.gate_proj.biases": [
+   64,
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.switch_mlp.gate_proj.scales": [
+   64,
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.switch_mlp.gate_proj.weight": [
+   64,
+   1536,
+   256
+  ],
+  "mtp.layers.0.mlp.switch_mlp.up_proj.biases": [
+   64,
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.switch_mlp.up_proj.scales": [
+   64,
+   1536,
+   32
+  ],
+  "mtp.layers.0.mlp.switch_mlp.up_proj.weight": [
+   64,
+   1536,
+   256
+  ]
+ }
+}

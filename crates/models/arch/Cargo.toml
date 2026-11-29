@@ -34,6 +34,7 @@ arch-gemma4 = []
 arch-gemma4-moe = []
 arch-glm4-moe = []
 arch-glm4-moe-lite = []
+arch-glm4-moe-lite-mtp = []
 arch-gpt-oss = []
 arch-granite = []
 arch-llama = []
@@ -158,8 +159,10 @@ all-arches = [
 "glm-4.5-air" = ["arch-glm4-moe"]
 "glm-4.5-air-parity-tiny" = ["arch-glm4-moe"]
 
-# glm4-moe-lite (2 configs)
+# glm4-moe-lite (4 configs)
 "glm-4.7-flash" = ["arch-glm4-moe-lite"]
+"glm-4.7-flash-optiq-2.5bit" = ["arch-glm4-moe-lite"]
+"glm-4.7-flash-optiq-3bit" = ["arch-glm4-moe-lite"]
 "glm-4.7-flash-parity-tiny" = ["arch-glm4-moe-lite"]
 
 # gpt-oss (4 configs)
@@ -366,6 +369,8 @@ all-arches = [
 ]
 "glm4-moe-lite" = [
     "glm-4.7-flash",
+    "glm-4.7-flash-optiq-2.5bit",
+    "glm-4.7-flash-optiq-3bit",
     "glm-4.7-flash-parity-tiny",
 ]
 "gpt-oss" = [
@@ -708,7 +713,7 @@ all = [
 # only when `--speculative-model` names them. Reached as `spec/mtp` from
 # scratchy-cli through scratchy-spec (crates/models/spec), which forwards here:
 # like quant scope, it needs its own crate for its own CLI alias.
-mtp-heads = ["arch-qwen3-5-mtp", "arch-qwen3-5-dense-mtp", "arch-nemotron-h-mtp", "arch-gemma4-assistant", "arch-dflash2"]
+mtp-heads = ["arch-qwen3-5-mtp", "arch-qwen3-5-dense-mtp", "arch-nemotron-h-mtp", "arch-glm4-moe-lite-mtp", "arch-gemma4-assistant", "arch-dflash2"]
 mtp = ["mtp-heads"]
 
 # Shell tab-completion over REAL HuggingFace model ids. Off by default, and

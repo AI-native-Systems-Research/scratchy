@@ -146,46 +146,44 @@ pub fn lent_weight_prefix(
     model: &crate::config::ModelParams,
     w: scratchy_forward_compiler::LentWeight,
 ) -> Option<String> {
+    let id = lent_weight_id(program, fuf, model, w)?;
+    Some(safetensors_prefix(
+        program.weight_naming(),
+        &model.arch,
+        id,
+        None,
+    ))
+}
+
+/// The DSL weight `model` holds the lent weight `w` in: what a multi-token-prediction head borrows
+/// from its target, which every arch reports of its own so a target's can be read off the loaded
+/// model. A tied lm_head is the embedding table. `None` when the program has no such weight.
+pub fn lent_weight_id(
+    program: &Program,
+    fuf: &crate::fuf::Fuf,
+    model: &crate::config::ModelParams,
+    w: scratchy_forward_compiler::LentWeight,
+) -> Option<WeightId> {
     use scratchy_forward_compiler::LentWeight;
     // A head borrowing a subset (`borrows`, arch.json) reports none of the rest.
     let borrowed =
         |name: &str| (model.arch.borrows.as_ref()).is_none_or(|b| b.iter().any(|n| n == name));
-    // The embedding table's prefix, wherever this arch keeps it: the table its Embed op reads,
-    // named as the arch names it (Llama `embed_tokens`, Nemotron `embeddings`) — not a hardcoded
-    // name, or a target naming it apart could not lend it. A tied lm_head shares that buffer.
-    let embed_prefix = || {
+    // The embedding table, wherever this arch keeps it: the table its Embed op reads, named as
+    // the arch names it (Llama `embed_tokens`, Nemotron `embeddings`) — not a hardcoded name, or
+    // a target naming it apart could not lend it. A tied lm_head shares that buffer.
+    let embed = || {
         let role = crate::quantization::embed_table_role(program, fuf);
         let segs: Vec<&str> = role.split('.').collect();
-        let id = program.weights.find(&segs)?;
-        Some(safetensors_prefix(
-            program.weight_naming(),
-            &model.arch,
-            id,
-            None,
-        ))
+        program.weights.find(&segs)
     };
     match w {
         LentWeight::LmHead if !borrowed("lm_head") => None,
-        LentWeight::LmHead if !model.tie_word_embeddings => {
-            let id = program.weights.find(&["lm_head"])?;
-            Some(safetensors_prefix(
-                program.weight_naming(),
-                &model.arch,
-                id,
-                None,
-            ))
-        }
+        LentWeight::LmHead if !model.tie_word_embeddings => program.weights.find(&["lm_head"]),
         // A head with an embedding of its own names its target's apart.
         LentWeight::EmbedTokens if program.weights.find(&["target_embed_tokens"]).is_some() => {
-            let id = program.weights.find(&["target_embed_tokens"])?;
-            Some(safetensors_prefix(
-                program.weight_naming(),
-                &model.arch,
-                id,
-                None,
-            ))
+            program.weights.find(&["target_embed_tokens"])
         }
-        LentWeight::EmbedTokens | LentWeight::LmHead => embed_prefix(),
+        LentWeight::EmbedTokens | LentWeight::LmHead => embed(),
     }
 }
 
@@ -2934,7 +2932,7 @@ fn emit_fingerprint_check(
     // q_proj (mlx_marker_tensor below) disambiguates affine-vs-dense;
     // here we just need a precise embed-shape gate so a checkpoint
     // doesn't false-positive against the wrong affine sub-variant.
-    let embed_expects_packed: bool = match model.quantization.as_ref().map(|qc| &qc.method) {
+    let embed_expects_packed: bool = match model.lent_quantization().map(|qc| &qc.method) {
         Some(crate::quantization::QuantMethod::Affine {
             quantize_embed,
             bits_overrides,
@@ -2968,7 +2966,7 @@ fn emit_fingerprint_check(
         }
         _ => false,
     };
-    let embed_hidden_lit: TokenStream = match model.quantization.as_ref().map(|qc| &qc.method) {
+    let embed_hidden_lit: TokenStream = match model.lent_quantization().map(|qc| &qc.method) {
         Some(method @ crate::quantization::QuantMethod::Affine { .. }) if embed_expects_packed => {
             // Use the embed's OWN bits, not the section default: MLX
             // mixed/dynamic checkpoints (OptiQ) pack `embed_tokens` at
@@ -4179,10 +4177,10 @@ fn emit_weights_struct(
 }
 
 /// A Weights field's `(base, layer)`: an accessor unrolled at layer `n` is named `{base}_{n}`
-/// (`weight_field_stem`), its base that name less the suffix; an accessor of no unrolled layer is
-/// its whole name. Layer-ness is the unroll index's, never a name's digits: a weight whose own path
-/// ends in a numeral (Qwen2-VL's `merger.mlp.0` and `merger.mlp.2`) is two fields, not one
-/// field's two layers.
+/// (`weight_bindings::Families::field_stem`), its base that name less the suffix; an accessor of
+/// no unrolled layer is its whole name. Layer-ness is the unroll index's, never a name's digits:
+/// a weight whose own path ends in a numeral (Qwen2-VL's `merger.mlp.0` and `merger.mlp.2`) is two
+/// fields, not one field's two layers.
 pub(crate) fn base_layer(
     field_name: &str,
     layer: Option<UnrollIndex>,
@@ -8876,11 +8874,13 @@ mod tests {
             scalars,
             layer_sets: Default::default(),
             quantization: None,
+            lender_quantization: None,
             tie_word_embeddings: false,
             architectures: Vec::new(),
             drafts_for: Vec::new(),
             drafter_repo_infix: None,
             checkpoint_prefix: None,
+            head_layers_path: None,
             published: None,
             extra_tracked_paths: Vec::new(),
             rope_scaling: None,

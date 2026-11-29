@@ -688,17 +688,16 @@ impl Recording<'_> {
         self.weight(i).map_or(LayerId(0), |e| self.layer(e))
     }
 
-    /// A weight's accessor base: its path joined with `_`. Its layer is its unroll index's alone
-    /// ([`Self::layer`]): a path ending in a numeral (Qwen2-VL's `merger.mlp.0` and `merger.mlp.2`)
-    /// is two weights, two bases, not one base's two layers. A `BundleTensor` binding names the
-    /// BUNDLE's path — the tensor inside it resolves by `WeightTensor` at command lowering, so the
-    /// base is the bundle's own.
+    /// A weight's accessor base: its family's at its layer ([`MetalStepFacts::families`], the base
+    /// the weights struct names its field by). A `BundleTensor` binding names the BUNDLE — the
+    /// tensor inside it resolves by `WeightTensor` at command lowering, so the base is the
+    /// bundle's own.
     fn base(&self, i: usize, e: usize) -> Result<String, StepRefusal> {
         match &self.l.bindings()[e] {
-            SourceBinding::Weight { id, .. }
-            | SourceBinding::WeightScale { id, .. }
-            | SourceBinding::BundleTensor { id, .. } => {
-                Ok(self.facts.weight_paths[*id as usize].join("_"))
+            SourceBinding::Weight { id, index }
+            | SourceBinding::WeightScale { id, index }
+            | SourceBinding::BundleTensor { id, index, .. } => {
+                Ok(self.facts.families.base(*id, *index))
             }
             _ => Err(self.no(i, Refused::NotAWeight(e))),
         }

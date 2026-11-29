@@ -4648,6 +4648,8 @@ pub(crate) fn dump_wavefront_mega(
             // ⭐ THE COLLECTIVE LEDGER — every site the analysis wove, with the op whose output it
             // reads and the weights that op contracts, by their generated field names: what an
             // independent placement of the same model diffs against, site by site.
+            let families =
+                scratchy_forward_compiler_macro::weight_bindings::Families::of(&tp_lwd, program);
             let weights_of = |op: usize| -> Vec<String> {
                 tp_lwd.input.ops[op]
                     .inputs
@@ -4657,10 +4659,9 @@ pub(crate) fn dump_wavefront_mega(
                         scratchy_subtile::lower::InputRef::Op(_) => None,
                     })
                     .filter_map(|b| match b {
-                        scratchy_subtile::handoff::SourceBinding::Weight { id, index } => Some(
-                            scratchy_forward_compiler_macro::emit::weight_field_name(program, WeightId(*id), *index)
-                                .to_string(),
-                        ),
+                        scratchy_subtile::handoff::SourceBinding::Weight { id, index } => {
+                            Some(families.field_stem(WeightId(*id), *index))
+                        }
                         _ => None,
                     })
                     .collect()

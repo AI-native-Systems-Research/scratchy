@@ -412,22 +412,31 @@ pub fn parse_params(json: &serde_json::Value) -> Result<Vec<ParamField>, String>
     Ok(out)
 }
 
+/// The config path an in-checkpoint head (an arch with `checkpoint_of`) reads its layer count from:
+/// the source its `num_hidden_layers` replaces its target's from (`mtp_num_hidden_layers` for
+/// Qwen3.5's head, `num_nextn_predict_layers` for DeepSeek-style ones).
+pub fn head_layers_path(params: &[ParamField]) -> Option<&str> {
+    params.iter().find_map(|f| match &f.source {
+        ParamSource::From { path, .. } if f.name == "num_hidden_layers" && f.replaces => {
+            Some(path.as_str())
+        }
+        _ => None,
+    })
+}
+
 /// Whether a checkpoint config carries an in-checkpoint head (an arch with `checkpoint_of`): the
-/// head replaces `num_hidden_layers` from a config path, and the config, normalized under the
-/// head's `aliases`, states a positive count there.
+/// config, normalized under the head's `aliases`, states a positive count at its
+/// [`head_layers_path`].
 pub fn carries_head(
     params: &[ParamField],
     aliases: &[(String, String)],
     json: &serde_json::Value,
 ) -> bool {
     let json = normalize_hf_config(json, aliases);
-    params.iter().any(|f| {
-        let ParamSource::From { path, .. } = &f.source else {
-            return false;
-        };
-        let layers = json_path(&json, path).and_then(|v| v.as_u64());
-        f.name == "num_hidden_layers" && f.replaces && layers.is_some_and(|n| n > 0)
-    })
+    head_layers_path(params)
+        .and_then(|path| json_path(&json, path))
+        .and_then(|v| v.as_u64())
+        .is_some_and(|n| n > 0)
 }
 
 /// The arch.json facts the bounds read: its key aliases, its declared bound defaults, the archs

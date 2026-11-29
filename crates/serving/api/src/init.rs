@@ -817,23 +817,20 @@ fn target_head(
     }
     // A head that ships with its target: in its checkpoint, beside it, or under a name made from
     // its repo's.
-    let head = scratchy_forward_compiler::heads_of(arch).find(|head| head.published.is_empty());
-    // A multimodal checkpoint nests its language model's fields under `text_config`.
+    let Some(head) =
+        scratchy_forward_compiler::heads_of(arch).find(|head| head.published.is_empty())
+    else {
+        return Ok(None);
+    };
+    // The head's layers, where its arch declares the target's config states them (a multimodal
+    // checkpoint nests its language model's fields under `text_config`).
     let text = target.extra.get("text_config");
-    let mtp_layers = (target.extra.get("mtp_num_hidden_layers"))
-        .or_else(|| text?.get("mtp_num_hidden_layers"))
+    let layers = (head.layers_path)
+        .and_then(|key| target.extra.get(key).or_else(|| text?.get(key)))
         .and_then(|v| v.as_u64());
-    let Some(layers) = mtp_layers.filter(|&n| n > 0) else {
+    if !layers.is_some_and(|n| n > 0) {
         return Ok(None);
-    };
-    let Some(head) = head else {
-        info!(
-            "spec-decode: {}'s checkpoint declares {layers} multi-token-prediction layer(s), but \
-             this build compiled no head for {arch}; serving without drafting.",
-            config.model
-        );
-        return Ok(None);
-    };
+    }
     let in_checkpoint = (head.checkpoint_prefix)
         .map(|prefix| scratchy_core_model::weight::checkpoint_holds(&target_dir, prefix))
         .transpose()

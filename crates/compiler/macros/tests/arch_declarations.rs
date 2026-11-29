@@ -203,5 +203,5 @@ fn no_dsl_file_declares_anything_but_math() {
         }
         seen += 1;
     }
-    assert_eq!(seen, 31, "expected 31 DSL files, found {seen}");
+    assert_eq!(seen, 32, "expected 32 DSL files, found {seen}");
 }
