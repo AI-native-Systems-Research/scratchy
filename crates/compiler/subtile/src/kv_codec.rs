@@ -19,6 +19,18 @@ use crate::lower::{ArchOp, InputRef, LoweringInput, OpDesc, kv_operand_bias};
 use crate::subtile_ir::{KvOperand, RopeFormTag, SubOp};
 
 /// When a codec step runs: a runtime condition the target's worker evaluates.
+/// An attention's STEP SEGMENT, by role — the new tokens' `(K, V)` it reads beside its resident
+/// prefix: `[q, prefix_k, prefix_v, new_k, new_v, ..]`, the op's own law (`SubOp::AttnDecode`: after
+/// Q, alternating K/V segments, the prefix first). The positions are stated here once.
+struct StepSegment;
+
+impl StepSegment {
+    /// The new tokens' K operand.
+    const K: usize = 3;
+    /// The new tokens' V operand.
+    const V: usize = 4;
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CodecGuard {
     /// The cache is coded.
@@ -560,15 +572,15 @@ pub fn expand_kv_quantize<E: EmbedState>(
             }
             _ => {
                 // The new-token V reads the writer's stored rows (see the doc above): an
-                // attention with a step segment (`[q, prefix_k, prefix_v, new_k, new_v, ..]`)
-                // whose new K reads a writer reads, as its new V, that writer's V quantize.
+                // attention with a step segment whose new K reads a writer reads, as its new V,
+                // that writer's V quantize.
                 if let SubOp::AttnDecode { .. } = od.op
-                    && od.inputs.len() >= 5
-                    && let InputRef::Op(w) = od.inputs[3]
+                    && let Some(&InputRef::Op(w)) = od.inputs.get(StepSegment::K)
                     && let Some(&(stored, vq)) = stored_v.get(&w)
+                    && let Some(new_v) = inputs.get_mut(StepSegment::V)
                 {
-                    if inputs[4] == stored {
-                        inputs[4] = vq;
+                    if *new_v == stored {
+                        *new_v = vq;
                     } else {
                         return Err(KvCodecError::AttentionValueMismatch { op: i, name });
                     }

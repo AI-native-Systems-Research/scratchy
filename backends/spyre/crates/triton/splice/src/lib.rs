@@ -2058,48 +2058,67 @@ pub fn paged_window_of_class(class: usize, window: u32, table: WindowTable) -> u
     }
 }
 
-/// The tape's distinct paged-step geometries ([`AttnStepKey`]), sorted descending so class 0 is the
-/// widest window. A uniform model has one class, whose tids are [`PagedStepTids::RESERVED`]; a
-/// hybrid model (gemma-4: sliding and global) has one per geometry, as spyre-inference builds one
-/// metadata builder per kv-cache group. The splice's binding and the wiring's mint both read this
-/// list.
+/// The graph's paged-step classes ([`AttnStepKey`]), in class order — its model's
+/// ([`AttnStepKey::classes`], read off any attention's own facts). A uniform model has one class,
+/// whose tids are [`PagedStepTids::RESERVED`]; a hybrid model (gemma-4: sliding and global) has one
+/// per geometry, as spyre-inference builds one metadata builder per kv-cache group. The splice's
+/// binding and the wiring's mint both read this list. Empty for a graph with no attention.
 pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Vec<AttnStepKey> {
-    let mut out: Vec<AttnStepKey> = ir
-        .nodes
+    ir.nodes
         .iter()
-        .filter_map(|n| match &n.op {
-            SubOp::AttnDecode {
-                mask, attention, ..
-            } => Some(AttnStepKey::of_attention(mask, attention)),
+        .find_map(|n| match &n.op {
+            SubOp::AttnDecode { attention, .. } => Some(AttnStepKey::classes(attention)),
             _ => None,
         })
-        .collect();
-    out.sort_unstable_by(|a, b| b.cmp(a));
-    out.dedup();
-    out
+        .unwrap_or_default()
 }
 
-/// ⭐ ONE ATTENTION STEP GEOMETRY — the op's own window (`None`: causal) and kv-head count, the
-/// pair a paged step's tables are specific to. Ordered window first, a causal op below every
-/// windowed one, so [`attn_step_classes`]'s descending sort puts the widest window at class 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// ⭐ ONE ATTENTION STEP GEOMETRY — the op's own window (`None`: causal), its kv heads, and its class
+/// index, the triple a paged step's tables are specific to. All three are read off the op's own
+/// facts (its mask's class and its model's attention), so a writer and its reader state the same
+/// key without either looking at the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttnStepKey {
     window: Option<std::num::NonZeroU32>,
-    kv_heads: u32,
+    kv_heads: scratchy_ir::model_facts::KvHeads,
+    class: usize,
 }
 
 impl AttnStepKey {
-    /// The key an `AttnDecode` states — its mask's window and its class's kv heads.
+    /// The key an op of `mask`'s class states in a model of `attention`. ⭐ THE CLASS ORDER is the
+    /// widest window first: a sliding layer is class 0, and a full layer is class 1 in a model that
+    /// has sliding layers (class 0 otherwise) — the order the reserved tids were laid in.
     pub fn of_attention(
         mask: &scratchy_subtile::subtile_ir::AttnMask,
         attention: &scratchy_ir::model_facts::Attention,
     ) -> AttnStepKey {
+        let class = match mask.class() {
+            scratchy_ir::model_facts::AttnClass::Sliding => 0,
+            scratchy_ir::model_facts::AttnClass::Full => usize::from(attention.window().is_some()),
+        };
         AttnStepKey {
             window: mask.window(),
-            kv_heads: attention.class(mask.class()).kv_heads().get(),
+            kv_heads: attention.class(mask.class()).kv_heads(),
+            class,
         }
+    }
+
+    /// Every class of a model of `attention`, in class order: its sliding class when it has one,
+    /// then its full class.
+    pub fn classes(attention: &scratchy_ir::model_facts::Attention) -> Vec<AttnStepKey> {
+        let sliding = attention
+            .window()
+            .and_then(|w| std::num::NonZeroU32::new(w.get()))
+            .map(|window| scratchy_subtile::subtile_ir::AttnMask::SlidingWindow { window });
+        sliding
+            .into_iter()
+            .chain(std::iter::once(
+                scratchy_subtile::subtile_ir::AttnMask::Causal,
+            ))
+            .map(|mask| AttnStepKey::of_attention(&mask, attention))
+            .collect()
     }
 
     /// The op's window, `None` for a causal one.
@@ -2108,25 +2127,15 @@ impl AttnStepKey {
     }
 
     /// The op's kv-head count.
-    pub fn kv_heads(self) -> u32 {
+    pub fn kv_heads(self) -> scratchy_ir::model_facts::KvHeads {
         self.kv_heads
     }
-}
 
-/// The class of one attention's step in [`attn_step_classes`]'s order.
-pub fn attn_step_class_of<F: scratchy_subtile::subtile_ir::RopeForm>(
-    ir: &SubtileIR<F>,
-    key: AttnStepKey,
-) -> Result<usize, String> {
-    attn_step_classes(ir)
-        .iter()
-        .position(|k| *k == key)
-        .ok_or_else(|| {
-            format!(
-                "triton splice: an AttnDecode of {key:?} is not among the graph's attention \
-                 step classes"
-            )
-        })
+    /// The class index — the one its tables' tids ([`PagedStepTids::of_class`]) and its wiring
+    /// step are numbered by.
+    pub fn class(self) -> usize {
+        self.class
+    }
 }
 
 /// THE ATTENTION FAMILY's prefill kernel — `page_attn_head_major_prefill.py`, spyre-inference's
@@ -2580,7 +2589,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // The node's class (its [`AttnStepKey`] in the mint's list) picks its tids, so each attention
     // geometry reads its own page table, mask stack and write rows; the window family below is
     // class-aware too ([`paged_window_of_class`]).
-    let class = attn_step_class_of(ir, AttnStepKey::of_attention(mask, attention))?;
+    let class = AttnStepKey::of_attention(mask, attention).class();
     let tids = PagedStepTids::of_class(class);
     // ⭐ THE POOLS' FORMAT IS THE TAPE'S — the writer this attention's cache names
     // ([`attn_pool_format`]), never a build selection.
@@ -3026,52 +3035,9 @@ pub fn lower_kv_write<
     )?;
     let t =
         |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
-    // The write rows' class is its reader's: the attention whose `SameForwardRopeAppend {
-    // producer_node_idx }` names this node. A writer no attention names is refused.
-    let idx = ir
-        .nodes
-        .iter()
-        .position(|n| n.id == node.id)
-        .ok_or_else(|| {
-            format!(
-                "triton splice: RopeAppend {} is not among the graph's nodes",
-                node.id.index()
-            )
-        })? as u32;
-    let reader = ir
-        .nodes
-        .iter()
-        .filter_map(|n| match &n.op {
-            SubOp::AttnDecode {
-                mask,
-                attention,
-                producer:
-                    scratchy_subtile::subtile_ir::KvCacheProducer::SameForwardRopeAppend {
-                        producer_node_idx,
-                        ..
-                    },
-                ..
-            } if *producer_node_idx == idx => Some(AttnStepKey::of_attention(mask, attention)),
-            _ => None,
-        })
-        .next()
-        .ok_or_else(|| {
-            format!(
-                "triton splice: RopeAppend t{} writes a cache no attention in this graph reads — \
-                 its write rows belong to no paged step",
-                node.output.tensor.index()
-            )
-        })?;
-    if reader.kv_heads() != nkvh {
-        return Err(format!(
-            "triton splice: RopeAppend t{} writes {} kv head(s) for an attention of {} — the \
-             writer and its reader disagree about the cache's geometry",
-            node.output.tensor.index(),
-            nkvh,
-            reader.kv_heads()
-        ));
-    }
-    let class = attn_step_class_of(ir, reader)?;
+    // The write rows' class is its reader's, read off the writer's own facts: it carries its
+    // reader's mask class (`attn`) and the model's attention, the pair its reader's key is made of.
+    let class = AttnStepKey::of_attention(&attn, &attention).class();
     let bindings = vec![
         t(key),
         t(value),

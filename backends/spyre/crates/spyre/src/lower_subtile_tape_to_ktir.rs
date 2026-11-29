@@ -1611,13 +1611,14 @@ pub fn paged_step_of_ir<F: RopeForm>(
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> Result<Vec<crate::wiring::PagedStep>, SuperDscError> {
     let slots = scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get();
-    // One step per attention class, in `attn_step_classes`'s order (the list the splice's tid
+    // One step per attention class, at its key's own class index (the one the splice's tid
     // binding reads). Within a class the step is one; across classes the pool facts are shared (one
     // block table per request) while kv heads, head width, window and walk are each class's own, as
     // spyre-inference builds one metadata builder per kv-cache group.
     let classes = scratchy_triton_splice::attn_step_classes(ir);
     let mut out: Vec<crate::wiring::PagedStep> = Vec::new();
-    for (class, key) in classes.iter().enumerate() {
+    for key in &classes {
+        let class = key.class();
         let mut step_of_class: Option<crate::wiring::PagedStep> = None;
         for n in &ir.nodes {
             let SubOp::AttnDecode {

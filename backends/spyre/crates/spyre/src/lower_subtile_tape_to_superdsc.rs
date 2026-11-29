@@ -4464,11 +4464,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             } if n.inputs.len() >= 3 => {
                 let g = attention.class(mask.class());
                 // The node's class by the splice's one classifier; its step is that class's.
-                let class = scratchy_triton_splice::attn_step_class_of(
-                    ir,
-                    scratchy_triton_splice::AttnStepKey::of_attention(mask, attention),
-                )
-                .ok()?;
+                let class =
+                    scratchy_triton_splice::AttnStepKey::of_attention(mask, attention).class();
                 let step = paged.iter().find(|p| p.class.index() == class)?;
                 let hd = g.head_dim().get() as usize;
                 // The pools are the resident prefix — inputs 1 and 2.

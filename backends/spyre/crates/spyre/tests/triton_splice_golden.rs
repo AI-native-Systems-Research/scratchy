@@ -2600,10 +2600,23 @@ fn a_sliding_window_attention_lowers_on_the_mask_stack() {
     let causal = attn_ir(s, 0.015625);
     let mut windowed = attn_ir(s, 0.015625);
     let node = windowed.nodes.last_mut().expect("the attention");
-    let scratchy_subtile::subtile_ir::SubOp::AttnDecode { mask, .. } = &mut node.op else {
+    let scratchy_subtile::subtile_ir::SubOp::AttnDecode {
+        mask, attention, ..
+    } = &mut node.op
+    else {
         panic!("the last node is the attention");
     };
+    // A sliding layer belongs to a model with a window: its mask and its attention facts state the
+    // same one.
     *mask = scratchy_subtile::subtile_ir::AttnMask::SlidingWindow { window };
+    *attention = scratchy_ir::model_facts::Attention::new(
+        attention.base(),
+        attention.global(),
+        attention.scale(),
+        attention.softcap(),
+        Some(scratchy_ir::model_facts::AttnWindow::new(window.get())),
+        attention.rope(),
+    );
     let lower = |ir: &scratchy_subtile::subtile_ir::SubtileIR| {
         scratchy_triton_splice::lower_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
             ir.nodes.last().expect("the attention"),
