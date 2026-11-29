@@ -14,7 +14,7 @@ fn the_typed_llama_shapes_every_local_and_unrolls_on_every_config() {
 /// on every config.
 #[test]
 fn the_typed_gemma4_unrolls_on_every_config() {
-    typed_carrier_unrolls("gemma4", 4);
+    typed_carrier_unrolls("gemma4", 5);
 }
 
 /// The typed carrier `stem` (`configs` of them) as the bake lowers it: its trace shapes every local

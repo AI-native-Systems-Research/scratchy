@@ -210,9 +210,8 @@ pub(crate) trait LaunchEnd {
     type Out;
     /// The end's seat, from the launch's own `(seat, width)` pair — every rung mints the draw, so
     /// every launch has one.
-    fn seat<'s>(
-        seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth),
-    ) -> Self::Seat<'s>;
+    fn seat<'s>(seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth))
+    -> Self::Seat<'s>;
     /// After the doorbell: defer what this end owes, and ARM THE STEP'S LANDING on the lead
     /// card's step queue — the read's own landing when this end picks (it fires behind the
     /// forward on the FIFO, so waiting it proves the forward retired), the forward latch when
