@@ -950,29 +950,31 @@ pub fn load_data(
             let outer_strides = &tile_ref.strides[..nd - 1];
             let outer_n = n / inner.max(1);
             let mut idx = vec![0usize; outer_shape.len()];
-            for run in 0..outer_n {
-                let elem_off: i64 = idx
-                    .iter()
-                    .zip(outer_strides)
-                    .map(|(&c, &s)| c as i64 * s)
-                    .sum();
-                let addr = tile_ref.base_ptr + elem_off * bpe as i64;
-                read_decoded_into(
-                    ctx,
-                    space,
-                    addr,
-                    &mut data[run * inner..run * inner + inner],
-                    dtype,
-                );
-                // Advance the outer multi-index (rightmost = innermost outer axis).
-                for d in (0..outer_shape.len()).rev() {
-                    idx[d] += 1;
-                    if idx[d] < outer_shape[d] {
-                        break;
+            // One cursor for every run: the runs of one tile sit in one allocation, which it
+            // resolves once.
+            with_read_cursor(ctx, space, |cursor| {
+                for run in 0..outer_n {
+                    let elem_off: i64 = idx
+                        .iter()
+                        .zip(outer_strides)
+                        .map(|(&c, &s)| c as i64 * s)
+                        .sum();
+                    let addr = tile_ref.base_ptr + elem_off * bpe as i64;
+                    cursor.read_decoded_into(
+                        addr,
+                        &mut data[run * inner..run * inner + inner],
+                        dtype,
+                    );
+                    // Advance the outer multi-index (rightmost = innermost outer axis).
+                    for d in (0..outer_shape.len()).rev() {
+                        idx[d] += 1;
+                        if idx[d] < outer_shape[d] {
+                            break;
+                        }
+                        idx[d] = 0;
                     }
-                    idx[d] = 0;
                 }
-            }
+            });
         }
         write_to_lx(ctx, &data, dtype);
         let out_shape = result_shape.unwrap_or_else(|| tile_ref.shape.clone());
@@ -1337,20 +1339,19 @@ fn read_decoded(
     }
 }
 
-/// Decode `out.len()` elements at `byte_addr` directly INTO `out` (no Vec) — the
-/// row-contiguous load decodes each strided run into its slice of the result.
-fn read_decoded_into(
+/// Run `f` over a [`ReadCursor`](crate::machine_state::memory::ReadCursor) on the right backing
+/// store — the row-contiguous load decodes each strided run through it into its slice of the
+/// result.
+fn with_read_cursor<R>(
     ctx: &CoreContext,
     space: MemorySpace,
-    byte_addr: i64,
-    out: &mut [f32],
-    dtype: DType,
-) {
+    f: impl FnOnce(&mut crate::machine_state::memory::ReadCursor<'_>) -> R,
+) -> R {
     match space {
-        MemorySpace::Hbm => ctx.hbm.borrow().read_decoded_into(byte_addr, out, dtype),
+        MemorySpace::Hbm => f(&mut ctx.hbm.borrow().read_cursor()),
         MemorySpace::Lx { core_id } => {
             let lx = ctx.get_lx(core_id.map(|c| c as usize));
-            lx.borrow().read_decoded_into(byte_addr, out, dtype);
+            f(&mut lx.borrow().read_cursor())
         }
     }
 }

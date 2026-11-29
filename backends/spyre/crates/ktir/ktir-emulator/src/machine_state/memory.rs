@@ -114,8 +114,7 @@ impl HBMSimulator {
     /// fingerprint) resolves the allocation ONCE and then indexes — instead of a
     /// per-byte [`find_allocation`]. `None` if `byte_addr` is in no allocation.
     pub fn allocation_at(&self, byte_addr: i64) -> Option<(&[u8], usize)> {
-        let (base, _) = find_allocation(&self.allocations, byte_addr)?;
-        let buf = &self.allocations[&base];
+        let (base, buf) = find_allocation(&self.allocations, byte_addr)?;
         Some((buf, (byte_addr - base) as usize))
     }
 
@@ -143,6 +142,11 @@ impl HBMSimulator {
     /// [`read_decoded`](Self::read_decoded) for the row-contiguous load.
     pub fn read_decoded_into(&self, byte_addr: i64, out: &mut [f32], dtype: DType) {
         read_decoded_into(&self.allocations, byte_addr, out, dtype);
+    }
+
+    /// A [`ReadCursor`] over this memory, for a load that reads many runs.
+    pub fn read_cursor(&self) -> ReadCursor<'_> {
+        ReadCursor::new(&self.allocations)
     }
 
     /// Write raw bytes at absolute `byte_addr`, growing/creating the allocation.
@@ -286,6 +290,11 @@ impl LXScratchpad {
         read_decoded_into(&self.allocations, ptr, out, dtype);
     }
 
+    /// A [`ReadCursor`] over this scratchpad. See [`HBMSimulator::read_cursor`].
+    pub fn read_cursor(&self) -> ReadCursor<'_> {
+        ReadCursor::new(&self.allocations)
+    }
+
     pub fn write_bytes(&mut self, ptr: i64, data: &[u8]) {
         write_bytes(&mut self.allocations, ptr, data);
     }
@@ -327,22 +336,58 @@ impl SpyreMemoryHierarchy {
 
 // --- shared byte-buffer helpers (port of _find_allocation/_read_flat/_write_flat) ---
 
-/// Find the allocation containing `ptr`, returning `(base, len)`.
 /// The allocation containing `ptr`: the one based exactly there, else the NEAREST allocation below
-/// it that reaches it. Allocations are ordered by base, so the lookup walks down from the greatest
-/// base at or below `ptr` — one step when allocations do not overlap; a grown allocation
+/// it that reaches it. Allocations are ordered by base, so ONE range lookup lands on the greatest
+/// base at or below `ptr` — the answer when allocations do not overlap; a grown allocation
 /// ([`write_bytes`]'s `resize`) that swallowed a later base is still found, a step further down.
-/// It was a linear scan of every allocation for every interior address, which an indirect access
-/// pays once per element.
-fn find_allocation(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64) -> Option<(i64, usize)> {
-    if let Some(buf) = allocs.get(&ptr) {
-        return Some((ptr, buf.len()));
+/// The allocation's buffer rides back with its base, so no caller looks it up a second time.
+fn find_allocation(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64) -> Option<(i64, &Vec<u8>)> {
+    let mut below = allocs.range(..=ptr).rev();
+    let (&base, buf) = below.next()?;
+    if base == ptr || ptr < base + buf.len() as i64 {
+        return Some((base, buf));
     }
-    allocs
-        .range(..ptr)
-        .rev()
+    below
         .find(|(base, buf)| ptr < **base + buf.len() as i64)
-        .map(|(&base, buf)| (base, buf.len()))
+        .map(|(&base, buf)| (base, buf))
+}
+
+/// A run of reads that resolves each allocation ONCE: the last allocation found, with the span of
+/// addresses [`find_allocation`] provably resolves to it — from its base up to the nearer of its
+/// own end and the next allocation's base (past which a later base may be the greatest one at or
+/// below the address). A read inside the span decodes from the held buffer; any other read looks
+/// its allocation up and holds that one instead. Each read resolves to the allocation
+/// [`find_allocation`] names for it, so the bytes decoded are the same.
+pub struct ReadCursor<'a> {
+    allocs: &'a BTreeMap<i64, Vec<u8>>,
+    held: Option<(i64, i64, &'a Vec<u8>)>,
+}
+
+impl<'a> ReadCursor<'a> {
+    fn new(allocs: &'a BTreeMap<i64, Vec<u8>>) -> Self {
+        ReadCursor { allocs, held: None }
+    }
+
+    /// Decode `out.len()` elements of `dtype` at `ptr` INTO `out`, zero-padding past the end of
+    /// the allocation — [`read_decoded_into`]'s contract.
+    pub fn read_decoded_into(&mut self, ptr: i64, out: &mut [f32], dtype: DType) {
+        let held = match self.held {
+            Some((base, end, buf)) if base <= ptr && ptr < end => Some((base, buf)),
+            _ => {
+                let found = find_allocation(self.allocs, ptr);
+                self.held = found.map(|(base, buf)| {
+                    let next = self
+                        .allocs
+                        .range(base + 1..)
+                        .next()
+                        .map_or(i64::MAX, |(&next, _)| next);
+                    (base, next.min(base + buf.len() as i64), buf)
+                });
+                found
+            }
+        };
+        decode_from(held, ptr, out, dtype);
+    }
 }
 
 fn read_bytes(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, len: usize) -> Vec<u8> {
@@ -353,8 +398,7 @@ fn read_bytes(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, len: usize) -> Vec<u8> 
 
 fn read_bytes_into(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, buf: &mut [u8]) {
     buf.fill(0);
-    if let Some((base, _)) = find_allocation(allocs, ptr) {
-        let src = &allocs[&base];
+    if let Some((base, src)) = find_allocation(allocs, ptr) {
         let off = (ptr - base) as usize;
         let avail = src.len().saturating_sub(off);
         let n = avail.min(buf.len());
@@ -375,9 +419,14 @@ fn read_decoded(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, n: usize, dtype: DTyp
 /// [`read_decoded`], for the row-contiguous load decoding each strided run into
 /// its slice of the result buffer.
 fn read_decoded_into(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, out: &mut [f32], dtype: DType) {
-    match find_allocation(allocs, ptr) {
-        Some((base, _)) => {
-            let buf = &allocs[&base];
+    decode_from(find_allocation(allocs, ptr), ptr, out, dtype);
+}
+
+/// Decode `out.len()` elements at `ptr` from the allocation it resolved to (`None`: no
+/// allocation holds it, so every element decodes from zero bytes), zero-padding past its end.
+fn decode_from(found: Option<(i64, &Vec<u8>)>, ptr: i64, out: &mut [f32], dtype: DType) {
+    match found {
+        Some((base, buf)) => {
             let off = (ptr - base) as usize;
             let end = (off + out.len() * dtype.bytes_per_elem()).min(buf.len());
             crate::codec::decode_into(&buf[off..end], out, dtype);
@@ -387,7 +436,8 @@ fn read_decoded_into(allocs: &BTreeMap<i64, Vec<u8>>, ptr: i64, out: &mut [f32],
 }
 
 fn write_bytes(allocs: &mut BTreeMap<i64, Vec<u8>>, ptr: i64, data: &[u8]) {
-    if let Some((base, buflen)) = find_allocation(allocs, ptr) {
+    if let Some((base, buflen)) = find_allocation(allocs, ptr).map(|(base, buf)| (base, buf.len()))
+    {
         let off = (ptr - base) as usize;
         let needed = off + data.len();
         let buf = allocs.get_mut(&base).unwrap();
