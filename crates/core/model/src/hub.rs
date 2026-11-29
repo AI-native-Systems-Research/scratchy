@@ -45,6 +45,11 @@ const SHARD_INDEX: &str = "model.safetensors.index.json";
 /// sibling file rather than inside `tokenizer_config.json`; most repos have
 /// none.
 const CHAT_TEMPLATE: &str = "chat_template.jinja";
+/// The `config.json` key naming a weight file beside the main shards: an MLX conversion that
+/// strips a multi-token-prediction head out of them publishes it there (Nemotron-3 Super OptiQ's
+/// `optiq/mtp.safetensors`, GLM-4.7-Flash OptiQ's `mtp.safetensors`). The shard index does not
+/// list it, so a model's weights are its shards and this file.
+const SIDECAR_KEY: &str = "mtp_file";
 
 /// Quantisations picked, in this order, when a GGUF repo is fetched without
 /// saying which of its files to take.
@@ -169,7 +174,11 @@ pub fn download(
     // error, a full disk or a bad digest from being reported as "no
     // safetensors weights found" — the one cause they are not.
     match repo.download(SINGLE_FILE, &mut display.sink(SINGLE_FILE)) {
-        Ok(_) => return Ok(dir),
+        Ok(_) => {
+            let files: Vec<String> = sidecar(&dir).into_iter().collect();
+            download_shards(&repo, repo_id, &files, &dir, &display)?;
+            return Ok(dir);
+        }
         Err(e) if e.is_not_found() => {}
         Err(e) => return Err(failed(repo_id, SINGLE_FILE)(e)),
     }
@@ -208,8 +217,18 @@ pub fn download(
         }
         Err(e) => return Err(failed(repo_id, SHARD_INDEX)(e)),
     };
-    download_shards(&repo, repo_id, &shards, &dir, &display)?;
+    let files: Vec<String> = shards.into_iter().chain(sidecar(&dir)).collect();
+    download_shards(&repo, repo_id, &files, &dir, &display)?;
     Ok(dir)
+}
+
+/// The weight file the snapshot's `config.json` names beside its shards ([`SIDECAR_KEY`]), if any.
+fn sidecar(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join(CONFIG)).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&text).ok()?;
+    (config.get(SIDECAR_KEY)?.as_str())
+        .filter(|file| !file.is_empty())
+        .map(str::to_string)
 }
 
 fn failed<'a>(repo: &'a str, file: &'a str) -> impl FnOnce(hfdl::Error) -> DownloadError + 'a {
@@ -260,16 +279,15 @@ fn fully_cached(repo: &hfdl::Repo<'_>) -> Option<PathBuf> {
 ///     would be a false *positive* (claiming complete when it is not), which
 ///     this never does for any format.
 fn weights_present(dir: &Path) -> bool {
-    if dir.join(SINGLE_FILE).exists() {
-        return true;
-    }
-    match SafeTensorsIndex::from_file(dir.join(SHARD_INDEX)) {
-        Ok(index) => index
-            .shard_files()
-            .iter()
-            .all(|shard| dir.join(shard).exists()),
-        Err(_) => !unindexed_shards_in(dir).is_empty(),
-    }
+    let shards = dir.join(SINGLE_FILE).exists()
+        || match SafeTensorsIndex::from_file(dir.join(SHARD_INDEX)) {
+            Ok(index) => index
+                .shard_files()
+                .iter()
+                .all(|shard| dir.join(shard).exists()),
+            Err(_) => !unindexed_shards_in(dir).is_empty(),
+        };
+    shards && sidecar(dir).is_none_or(|file| dir.join(file).exists())
 }
 
 fn gguf_to_fetch(repo: &hfdl::Repo<'_>, repo_id: &str, gguf: Gguf<'_>) -> Option<String> {
@@ -503,5 +521,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(SINGLE_FILE), b"").unwrap();
         assert!(weights_present(dir.path()));
+    }
+
+    /// A config naming a sidecar weight file (`mtp_file`) is complete only with it: its shards
+    /// alone leave the head the file holds out, and serving would run the target without it.
+    #[test]
+    fn a_named_sidecar_is_part_of_the_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(SINGLE_FILE), b"").unwrap();
+        std::fs::write(
+            dir.path().join(CONFIG),
+            br#"{"mtp_file": "mtp.safetensors"}"#,
+        )
+        .unwrap();
+        assert_eq!(sidecar(dir.path()).as_deref(), Some("mtp.safetensors"));
+        assert!(
+            !weights_present(dir.path()),
+            "the shards without the sidecar"
+        );
+        std::fs::write(dir.path().join("mtp.safetensors"), b"").unwrap();
+        assert!(weights_present(dir.path()), "the shards and the sidecar");
     }
 }
