@@ -987,6 +987,9 @@ dependencies = [
 [[package]]
 name = "ktir-core"
 version = "0.1.0"
+dependencies = [
+ "scratchy-tensors",
+]
 
 [[package]]
 name = "ktir-emulator"

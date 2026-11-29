@@ -2,7 +2,8 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License").
 //
-//! KTIR core — the dependency-free IR/parse/data layer of the KTIR CPU stack
+//! KTIR core — the IR/parse/data layer of the KTIR CPU stack (its one dependency is the tree's
+//! float8 codec, `scratchy_tensors::fp8`, which `codec` re-exports)
 //! (RFC 0682): IR types, the MLIR-text parser, affine expressions/maps/sets,
 //! dtypes, the tile/memref value types, and the f16 codec. The execution layer
 //! (`ktir-cpu`) and the optimizer (`ktir-optimizer`) build on these.

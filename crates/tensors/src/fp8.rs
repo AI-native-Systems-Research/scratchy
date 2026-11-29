@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The `float8_e4m3fn` conversions this tree states (metal's weight decode, the spyre numeric
-//! gate's golden, the subtile host reference of a float8 KV quantize), on the dtype's own crate.
-//!
-//! `ktir-core` is vendored and dependency-free, so it keeps its own copy; the spyre crate's
-//! `fp8_e4m3_codec` fixture pins the two byte-for-byte equal.
+//! THE TREE'S ONE `float8_e4m3fn` CODEC, on the dtype's own crate: metal's weight decode, ktir-core's
+//! `codec` (a re-export, under the names every KTIR caller uses), the spyre numeric gate's golden
+//! and the subtile host reference of a float8 KV quantize all read it.
 
 /// The largest finite `float8_e4m3fn` value — `0x7E`, exponent `1111` mantissa `110`, `1.75·2⁸`.
 /// e4m3fn has no infinity and `0x7F` is its NaN, so this is `torch.finfo(torch.float8_e4m3fn).max`.
