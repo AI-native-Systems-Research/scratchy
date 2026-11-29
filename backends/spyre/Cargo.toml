@@ -55,7 +55,9 @@ rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tracing = "0.1"
+# No default features: they add only `attributes`, the `#[instrument]` macro (tracing-attributes,
+# a proc-macro crate), which nothing in the tree uses.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 # The shared crates, from the root workspace.
 scratchy-core-model = { path = "../../crates/core/model" }

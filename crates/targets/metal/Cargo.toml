@@ -40,7 +40,7 @@ scratchy-forward-compiler = { workspace = true }
 # text-only build.
 scratchy-vision = { workspace = true, optional = true }
 anyhow = "1"
-tracing = "0.1"
+tracing = { workspace = true }
 memmap2 = "0.9"
 # The metal arch registry (`model::MetalArchRegistration`) every compiled arch submits to.
 inventory = { workspace = true }
