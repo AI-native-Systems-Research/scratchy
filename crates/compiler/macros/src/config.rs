@@ -64,6 +64,11 @@ pub struct ModelParams {
     /// per-weight storage format via
     /// [`crate::quantization::storage_format_for_weight`].
     pub quantization: Option<QuantizationConfig>,
+    /// The quantization of the model that lends this one its embedding and lm_head, where the two
+    /// store their weights apart: an in-checkpoint head shipped in a sidecar of its own codes
+    /// borrows tensors its target stores at the target's. `None` for every other model, whose lent
+    /// weights are its own `quantization`'s ([`Self::lent_quantization`]).
+    pub lender_quantization: Option<QuantizationConfig>,
     /// HF's `tie_word_embeddings` flag. When `true`, `lm_head`
     /// shares its weight buffer with `embed_tokens` and has no
     /// on-disk `lm_head.*` tensors — the codegen FieldLoad plan
@@ -87,6 +92,10 @@ pub struct ModelParams {
     pub drafter_repo_infix: Option<String>,
     /// Where a head's tensors sit inside its target's checkpoint (`checkpoint_prefix`, arch.json).
     pub checkpoint_prefix: Option<String>,
+    /// The target-config path that declares an in-checkpoint head's layers
+    /// (`hf_config::head_layers_path`): a target checkpoint stating a positive count there carries
+    /// the head. `None` for every model but such a head.
+    pub head_layers_path: Option<String>,
     /// The drafter its target drafts with by default: where it is published, and its target's
     /// shape (`published_as`, arch.json). `None` for every other model.
     pub published: Option<PublishedDrafter>,
@@ -144,6 +153,14 @@ pub struct ModelParams {
     /// that cannot state one is a load error every scope reaches; no reader re-reads the keys, and
     /// none defaults them.
     pub text: TextGeometry,
+}
+
+impl ModelParams {
+    /// The quantization the weights a target lends this model are stored at: its lender's where
+    /// the two store apart ([`Self::lender_quantization`]), else its own.
+    pub fn lent_quantization(&self) -> Option<&QuantizationConfig> {
+        (self.lender_quantization.as_ref()).or(self.quantization.as_ref())
+    }
 }
 
 /// The decoder layer count a config states (`num_hidden_layers`, or the length of its block
@@ -1194,12 +1211,36 @@ fn arch_dirs(configs_root: &Path) -> Result<Vec<PathBuf>, ConfigError> {
 
 /// Whether a checkpoint config carries the in-checkpoint head `head` (`checkpoint_of`): it declares
 /// the head's layers — the config field the head's `num_hidden_layers` replaces its target's from
-/// (`mtp_num_hidden_layers`) — above zero.
+/// (`mtp_num_hidden_layers`) — above zero, and states the codes the head's weights are stored at
+/// ([`head_codes_stated`]).
 pub(crate) fn carries_head(
     head: &crate::arch_spec::DeclaredArchSpec,
     json: &serde_json::Value,
 ) -> bool {
     crate::hf_config::carries_head(&head.params, &head.config_aliases, json)
+        && head_codes_stated(head, json)
+}
+
+/// Whether a target config states the codes the in-checkpoint head `head`'s weights are stored
+/// at: its quantization is no per-module map (every weight at the section's codes, or a
+/// preset's), or its per-module map names modules under the head's `checkpoint_prefix`, or it
+/// states the codes of the sidecar the head ships in ([`HEAD_QUANTIZATION`]). A per-module map
+/// names exactly the modules its conversion quantized, so a head it names none of has no codes.
+fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_json::Value) -> bool {
+    if json.get(HEAD_QUANTIZATION).is_some() {
+        return true;
+    }
+    let Ok(Some(q)) = crate::quantization::QuantizationConfig::parse(json) else {
+        return true;
+    };
+    let crate::quantization::QuantMethod::Affine { per_module, .. } = &q.method else {
+        return true;
+    };
+    per_module.is_empty()
+        || (head.checkpoint_prefix.as_deref()).is_some_and(|prefix| {
+            let under = crate::codegen::under_root(prefix, "");
+            (per_module.iter()).any(|(k, _)| k.starts_with(&under))
+        })
 }
 
 /// Load a single config.json as a dense-base ModelParams.
@@ -1742,6 +1783,43 @@ fn parse_quantization(
     })
 }
 
+/// Where a target checkpoint states the quantization of the multi-token-prediction head it ships
+/// in a sidecar file (`mtp_file`): OptiQ's convention, `{bits, group_size, mode}`, the sidecar's
+/// every quantized tensor at one width.
+const HEAD_QUANTIZATION: &str = "mtplx_mtp_quantization";
+
+/// A model's quantization and the quantization of the model lending it its embedding and lm_head
+/// ([`ModelParams::lender_quantization`]), read once from its config. An in-checkpoint head whose
+/// target ships it in a sidecar of stated codes ([`HEAD_QUANTIZATION`]) is stored at them, and
+/// its lent weights as its target stores them; every other model is its config's quantization,
+/// lent weights and all.
+fn parse_quantizations(
+    json: &serde_json::Value,
+    source_path: &Path,
+    spec: &crate::arch_spec::DeclaredArchSpec,
+) -> Result<
+    (
+        Option<crate::quantization::QuantizationConfig>,
+        Option<crate::quantization::QuantizationConfig>,
+    ),
+    ConfigError,
+> {
+    let own = parse_quantization(json, source_path)?;
+    match (spec.checkpoint_of.is_empty(), json.get(HEAD_QUANTIZATION)) {
+        (false, Some(sidecar)) => {
+            let sidecar =
+                crate::quantization::QuantizationConfig::parse_sidecar(sidecar).map_err(|e| {
+                    ConfigError::Quantization {
+                        path: source_path.to_path_buf(),
+                        source: e,
+                    }
+                })?;
+            Ok((Some(sidecar), own))
+        }
+        _ => Ok((own, None)),
+    }
+}
+
 /// A target that cannot lower a mixed-bit affine quantization refuses the model, by name, listing
 /// its tensors. Mixed-bit-ness is the quant spec's own fact (a per-module OptiQ/DWQ override map),
 /// read here off the parsed spec — no second re-derivation from the raw JSON.
@@ -1932,7 +2010,7 @@ fn model_params_from_json(
     for (k, v) in &spec.scalar_defaults {
         scalars.entry(k.clone()).or_insert(*v);
     }
-    let quantization = parse_quantization(json, source_path)?;
+    let (quantization, lender_quantization) = parse_quantizations(json, source_path, spec)?;
     // An in-checkpoint head reads its target's config, whose `tie_word_embeddings` says where the
     // TARGET keeps its lm_head (Qwen3.5-0.8B: in its embedding table). The head's lm_head is a
     // slot of its own the target lends either way (`target.lent_weight_prefix`), never its embedding.
@@ -1971,11 +2049,15 @@ fn model_params_from_json(
         scalars,
         layer_sets,
         quantization,
+        lender_quantization,
         tie_word_embeddings,
         architectures,
         drafts_for,
         drafter_repo_infix: spec.drafter_repo_infix.clone(),
         checkpoint_prefix: spec.checkpoint_prefix.clone(),
+        head_layers_path: (spec.checkpoint_prefix.as_ref())
+            .and_then(|_| crate::hf_config::head_layers_path(&spec.params))
+            .map(str::to_string),
         published,
         extra_tracked_paths,
         rope_scaling,
@@ -2124,11 +2206,13 @@ fn vision_params_from_json(
         scalars,
         layer_sets: BTreeMap::new(),
         quantization,
+        lender_quantization: None,
         tie_word_embeddings,
         architectures,
         drafts_for: Vec::new(),
         drafter_repo_infix: None,
         checkpoint_prefix: None,
+        head_layers_path: None,
         published: None,
         extra_tracked_paths,
         rope_scaling: None,
@@ -3741,6 +3825,99 @@ mod tests {
             model_configs(&repo_model_archs("qwen3-5-mtp"))
                 .expect("configs")
                 .is_empty()
+        );
+    }
+
+    /// GLM-4.7-Flash's head is declared under DeepSeek's key (`num_nextn_predict_layers`), not
+    /// Qwen's: it compiles on the config that states it, at one layer past its target's 47, and
+    /// tells the loader that key, which serving reads to find the head in the target's checkpoint.
+    #[test]
+    fn the_glm_head_is_declared_under_its_own_config_key() {
+        let head = load_arch_json(&repo_model_archs("glm4-moe-lite-mtp")).expect("arch.json");
+        assert_eq!(head.checkpoint_of, ["glm4-moe-lite"]);
+        let target_path = repo_model_archs("glm4-moe-lite").join("glm-4.7-flash.json");
+        let (_, json) = read_json_file(&target_path).expect("json");
+        assert!(carries_head(&head, &json));
+        let params =
+            model_params_from_json(&json, "glm-4.7-flash", &target_path, Vec::new(), &head)
+                .expect("parse");
+        assert_eq!(params.bounds["num_hidden_layers"], 1);
+        assert_eq!(params.bounds["target_num_hidden_layers"], 47);
+        assert_eq!(
+            params.head_layers_path.as_deref(),
+            Some("num_nextn_predict_layers")
+        );
+        let qwen = load_arch_json(&repo_model_archs("qwen3-5-mtp")).expect("arch.json");
+        assert!(!carries_head(&qwen, &json));
+    }
+
+    /// GLM-4.7-Flash OptiQ-2.5bit's per-module map names none of its head's tensors (they sit in
+    /// its `mtp.safetensors` sidecar); its `mtplx_mtp_quantization` states the sidecar's codes.
+    /// The head's own weights are stored at them (4 bits), the embedding and lm_head its target
+    /// lends it as the target stores them (8 bits), and the target keeps its per-module map.
+    #[test]
+    fn a_sidecar_head_compiles_at_its_stated_codes() {
+        use crate::quantization::{StorageFormat, storage_format_for_weight};
+        let stem = "glm-4.7-flash-optiq-2.5bit";
+        let target_path = repo_model_archs("glm4-moe-lite").join(format!("{stem}.json"));
+        let head = load_head_file(&target_path, &repo_model_archs("glm4-moe-lite-mtp"))
+            .expect("loads as a head");
+        let (program, fuf) = crate::fixtures::fuf_of("glm4-moe-lite-mtp", &head);
+        let stored = |path: &[&str], layer| {
+            let id = program.weights.find(path).expect("a weight of the head");
+            storage_format_for_weight(&program, &fuf, id, layer, &head)
+        };
+        let affine = |bits| StorageFormat::Affine {
+            bits,
+            group_size: 64,
+        };
+        let layer = Some(crate::classified::UnrollIndex(0));
+        assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
+        assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
+        assert_eq!(stored(&["eh_proj"], None), affine(4));
+        assert_eq!(stored(&["embed_tokens"], None), affine(8));
+        assert_eq!(stored(&["lm_head"], None), affine(8));
+        let target = load_file_declared(&target_path).expect("loads");
+        assert!(matches!(
+            target.quantization.map(|q| q.method),
+            Some(crate::quantization::QuantMethod::Affine { per_module, .. }) if !per_module.is_empty()
+        ));
+        assert!(target.lender_quantization.is_none());
+    }
+
+    /// A head compiles on a target config only where the config states its weights' codes: a
+    /// per-module map that names none of the head's modules (a conversion that dropped the head)
+    /// leaves them unstated; one naming modules under the head's `checkpoint_prefix`, or a stated
+    /// sidecar, states them. Both OptiQ GLM checkpoints state a sidecar.
+    #[test]
+    fn a_head_compiles_only_where_its_codes_are_stated() {
+        let head = load_arch_json(&repo_model_archs("glm4-moe-lite-mtp")).expect("arch.json");
+        let glm = |stem: &str| {
+            let path = repo_model_archs("glm4-moe-lite").join(format!("{stem}.json"));
+            read_json_file(&path).expect("json").1
+        };
+        for stem in ["glm-4.7-flash-optiq-3bit", "glm-4.7-flash-optiq-2.5bit"] {
+            assert!(carries_head(&head, &glm(stem)), "{stem} states its sidecar");
+        }
+        let mut stripped = glm("glm-4.7-flash-optiq-3bit");
+        let obj = stripped.as_object_mut().expect("an object");
+        obj.remove(HEAD_QUANTIZATION);
+        assert!(
+            !carries_head(&head, &stripped),
+            "a map naming no head module"
+        );
+        let entry = serde_json::json!({ "bits": 4, "group_size": 64 });
+        for section in ["quantization", "quantization_config"] {
+            let map = stripped[section].as_object_mut().expect("a map");
+            map.insert("mtp.layers.0.self_attn.q_a_proj".into(), entry.clone());
+        }
+        assert!(
+            carries_head(&head, &stripped),
+            "a map naming the head's own modules"
+        );
+        assert!(
+            carries_head(&head, &glm("glm-4.7-flash")),
+            "a config of no per-module map"
         );
     }
 

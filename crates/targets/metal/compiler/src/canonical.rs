@@ -303,8 +303,9 @@ pub enum MlpForm {
 /// The per-model facts the step records need beyond the tape — DATA, because the weight table,
 /// program and model params they come from are the macro crate's types.
 pub struct MetalStepFacts<'a> {
-    /// `WeightId` → accessor path.
-    pub weight_paths: &'a [Vec<String>],
+    /// The fields the weights' layers are held in: a site's base is its weight's family's, by
+    /// `WeightId` and layer.
+    pub families: &'a scratchy_forward_compiler_macro::weight_bindings::Families,
     /// The DSL weights (`WeightId`s) whose subtree declares its own `shared_expert`: that subtree
     /// owns the shared expert of the bank the weight is, so a fused MoE's internal shared tail is
     /// disabled. Looked up by the weight the bank's op reads, never by its accessor base.

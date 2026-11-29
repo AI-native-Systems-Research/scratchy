@@ -1,0 +1,556 @@
+{
+  "repo": "scratchery/GLM-4.7-Flash-OptiQ-3bit",
+  "configs": [
+    "glm4-moe-lite/glm-4.7-flash",
+    "glm4-moe-lite-mtp/glm4-moe-lite/glm-4.7-flash"
+  ],
+  "names": [
+    [
+      "embed_tokens",
+      "model.embed_tokens.weight"
+    ],
+    [
+      "lm_head",
+      "lm_head.weight"
+    ]
+  ],
+  "quantization": {
+    "group_size": 64,
+    "bits": 4,
+    "mode": "affine",
+    "model.embed_tokens": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.q_a_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.q_b_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.kv_a_proj_with_mqa": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.embed_q": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.unembed_out": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.mlp.gate_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.mlp.up_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.0.mlp.down_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.q_a_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.q_b_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.kv_a_proj_with_mqa": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.embed_q": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.unembed_out": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.switch_mlp.gate_proj": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.switch_mlp.up_proj": {
+      "bits": 2,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.switch_mlp.down_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.shared_experts.gate_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.shared_experts.up_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "model.layers.1.mlp.shared_experts.down_proj": {
+      "bits": 8,
+      "group_size": 64
+    },
+    "lm_head": {
+      "bits": 8,
+      "group_size": 64
+    }
+  },
+  "tensors": {
+    "lm_head.biases": [
+      154880,
+      32
+    ],
+    "lm_head.scales": [
+      154880,
+      32
+    ],
+    "lm_head.weight": [
+      154880,
+      512
+    ],
+    "model.embed_tokens.biases": [
+      154880,
+      32
+    ],
+    "model.embed_tokens.scales": [
+      154880,
+      32
+    ],
+    "model.embed_tokens.weight": [
+      154880,
+      512
+    ],
+    "model.layers.0.input_layernorm.weight": [
+      2048
+    ],
+    "model.layers.0.mlp.down_proj.biases": [
+      2048,
+      160
+    ],
+    "model.layers.0.mlp.down_proj.scales": [
+      2048,
+      160
+    ],
+    "model.layers.0.mlp.down_proj.weight": [
+      2048,
+      2560
+    ],
+    "model.layers.0.mlp.gate_proj.biases": [
+      10240,
+      32
+    ],
+    "model.layers.0.mlp.gate_proj.scales": [
+      10240,
+      32
+    ],
+    "model.layers.0.mlp.gate_proj.weight": [
+      10240,
+      512
+    ],
+    "model.layers.0.mlp.up_proj.biases": [
+      10240,
+      32
+    ],
+    "model.layers.0.mlp.up_proj.scales": [
+      10240,
+      32
+    ],
+    "model.layers.0.mlp.up_proj.weight": [
+      10240,
+      512
+    ],
+    "model.layers.0.post_attention_layernorm.weight": [
+      2048
+    ],
+    "model.layers.0.self_attn.embed_q.biases": [
+      20,
+      512,
+      3
+    ],
+    "model.layers.0.self_attn.embed_q.scales": [
+      20,
+      512,
+      3
+    ],
+    "model.layers.0.self_attn.embed_q.weight": [
+      20,
+      512,
+      48
+    ],
+    "model.layers.0.self_attn.kv_a_layernorm.weight": [
+      512
+    ],
+    "model.layers.0.self_attn.kv_a_proj_with_mqa.biases": [
+      576,
+      32
+    ],
+    "model.layers.0.self_attn.kv_a_proj_with_mqa.scales": [
+      576,
+      32
+    ],
+    "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": [
+      576,
+      512
+    ],
+    "model.layers.0.self_attn.o_proj.biases": [
+      2048,
+      80
+    ],
+    "model.layers.0.self_attn.o_proj.scales": [
+      2048,
+      80
+    ],
+    "model.layers.0.self_attn.o_proj.weight": [
+      2048,
+      1280
+    ],
+    "model.layers.0.self_attn.q_a_layernorm.weight": [
+      768
+    ],
+    "model.layers.0.self_attn.q_a_proj.biases": [
+      768,
+      32
+    ],
+    "model.layers.0.self_attn.q_a_proj.scales": [
+      768,
+      32
+    ],
+    "model.layers.0.self_attn.q_a_proj.weight": [
+      768,
+      512
+    ],
+    "model.layers.0.self_attn.q_b_proj.biases": [
+      5120,
+      12
+    ],
+    "model.layers.0.self_attn.q_b_proj.scales": [
+      5120,
+      12
+    ],
+    "model.layers.0.self_attn.q_b_proj.weight": [
+      5120,
+      192
+    ],
+    "model.layers.0.self_attn.unembed_out.biases": [
+      20,
+      256,
+      8
+    ],
+    "model.layers.0.self_attn.unembed_out.scales": [
+      20,
+      256,
+      8
+    ],
+    "model.layers.0.self_attn.unembed_out.weight": [
+      20,
+      256,
+      128
+    ],
+    "model.layers.1.input_layernorm.weight": [
+      2048
+    ],
+    "model.layers.1.mlp.gate.e_score_correction_bias": [
+      64
+    ],
+    "model.layers.1.mlp.gate.weight": [
+      64,
+      2048
+    ],
+    "model.layers.1.mlp.shared_experts.down_proj.biases": [
+      2048,
+      24
+    ],
+    "model.layers.1.mlp.shared_experts.down_proj.scales": [
+      2048,
+      24
+    ],
+    "model.layers.1.mlp.shared_experts.down_proj.weight": [
+      2048,
+      384
+    ],
+    "model.layers.1.mlp.shared_experts.gate_proj.biases": [
+      1536,
+      32
+    ],
+    "model.layers.1.mlp.shared_experts.gate_proj.scales": [
+      1536,
+      32
+    ],
+    "model.layers.1.mlp.shared_experts.gate_proj.weight": [
+      1536,
+      512
+    ],
+    "model.layers.1.mlp.shared_experts.up_proj.biases": [
+      1536,
+      32
+    ],
+    "model.layers.1.mlp.shared_experts.up_proj.scales": [
+      1536,
+      32
+    ],
+    "model.layers.1.mlp.shared_experts.up_proj.weight": [
+      1536,
+      512
+    ],
+    "model.layers.1.post_attention_layernorm.weight": [
+      2048
+    ],
+    "model.layers.1.self_attn.embed_q.biases": [
+      20,
+      512,
+      3
+    ],
+    "model.layers.1.self_attn.embed_q.scales": [
+      20,
+      512,
+      3
+    ],
+    "model.layers.1.self_attn.embed_q.weight": [
+      20,
+      512,
+      48
+    ],
+    "model.layers.1.self_attn.kv_a_layernorm.weight": [
+      512
+    ],
+    "model.layers.1.self_attn.kv_a_proj_with_mqa.biases": [
+      576,
+      32
+    ],
+    "model.layers.1.self_attn.kv_a_proj_with_mqa.scales": [
+      576,
+      32
+    ],
+    "model.layers.1.self_attn.kv_a_proj_with_mqa.weight": [
+      576,
+      512
+    ],
+    "model.layers.1.self_attn.o_proj.biases": [
+      2048,
+      80
+    ],
+    "model.layers.1.self_attn.o_proj.scales": [
+      2048,
+      80
+    ],
+    "model.layers.1.self_attn.o_proj.weight": [
+      2048,
+      1280
+    ],
+    "model.layers.1.self_attn.q_a_layernorm.weight": [
+      768
+    ],
+    "model.layers.1.self_attn.q_a_proj.biases": [
+      768,
+      32
+    ],
+    "model.layers.1.self_attn.q_a_proj.scales": [
+      768,
+      32
+    ],
+    "model.layers.1.self_attn.q_a_proj.weight": [
+      768,
+      512
+    ],
+    "model.layers.1.self_attn.q_b_proj.biases": [
+      5120,
+      12
+    ],
+    "model.layers.1.self_attn.q_b_proj.scales": [
+      5120,
+      12
+    ],
+    "model.layers.1.self_attn.q_b_proj.weight": [
+      5120,
+      192
+    ],
+    "model.layers.1.self_attn.unembed_out.biases": [
+      20,
+      256,
+      8
+    ],
+    "model.layers.1.self_attn.unembed_out.scales": [
+      20,
+      256,
+      8
+    ],
+    "model.layers.1.self_attn.unembed_out.weight": [
+      20,
+      256,
+      128
+    ],
+    "model.norm.weight": [
+      2048
+    ],
+    "mtp.layers.0.eh_proj.biases": [
+      2048,
+      64
+    ],
+    "mtp.layers.0.eh_proj.scales": [
+      2048,
+      64
+    ],
+    "mtp.layers.0.eh_proj.weight": [
+      2048,
+      512
+    ],
+    "mtp.layers.0.enorm.weight": [
+      2048
+    ],
+    "mtp.layers.0.hnorm.weight": [
+      2048
+    ],
+    "mtp.layers.0.input_layernorm.weight": [
+      2048
+    ],
+    "mtp.layers.0.mlp.gate.e_score_correction_bias": [
+      64
+    ],
+    "mtp.layers.0.mlp.gate.weight": [
+      64,
+      2048
+    ],
+    "mtp.layers.0.mlp.shared_experts.down_proj.biases": [
+      2048,
+      24
+    ],
+    "mtp.layers.0.mlp.shared_experts.down_proj.scales": [
+      2048,
+      24
+    ],
+    "mtp.layers.0.mlp.shared_experts.down_proj.weight": [
+      2048,
+      192
+    ],
+    "mtp.layers.0.mlp.shared_experts.gate_proj.biases": [
+      1536,
+      32
+    ],
+    "mtp.layers.0.mlp.shared_experts.gate_proj.scales": [
+      1536,
+      32
+    ],
+    "mtp.layers.0.mlp.shared_experts.gate_proj.weight": [
+      1536,
+      256
+    ],
+    "mtp.layers.0.mlp.shared_experts.up_proj.biases": [
+      1536,
+      32
+    ],
+    "mtp.layers.0.mlp.shared_experts.up_proj.scales": [
+      1536,
+      32
+    ],
+    "mtp.layers.0.mlp.shared_experts.up_proj.weight": [
+      1536,
+      256
+    ],
+    "mtp.layers.0.post_attention_layernorm.weight": [
+      2048
+    ],
+    "mtp.layers.0.self_attn.embed_q.biases": [
+      20,
+      512,
+      3
+    ],
+    "mtp.layers.0.self_attn.embed_q.scales": [
+      20,
+      512,
+      3
+    ],
+    "mtp.layers.0.self_attn.embed_q.weight": [
+      20,
+      512,
+      24
+    ],
+    "mtp.layers.0.self_attn.kv_a_layernorm.weight": [
+      512
+    ],
+    "mtp.layers.0.self_attn.kv_a_proj_with_mqa.biases": [
+      576,
+      32
+    ],
+    "mtp.layers.0.self_attn.kv_a_proj_with_mqa.scales": [
+      576,
+      32
+    ],
+    "mtp.layers.0.self_attn.kv_a_proj_with_mqa.weight": [
+      576,
+      256
+    ],
+    "mtp.layers.0.self_attn.o_proj.biases": [
+      2048,
+      80
+    ],
+    "mtp.layers.0.self_attn.o_proj.scales": [
+      2048,
+      80
+    ],
+    "mtp.layers.0.self_attn.o_proj.weight": [
+      2048,
+      640
+    ],
+    "mtp.layers.0.self_attn.q_a_layernorm.weight": [
+      768
+    ],
+    "mtp.layers.0.self_attn.q_a_proj.biases": [
+      768,
+      32
+    ],
+    "mtp.layers.0.self_attn.q_a_proj.scales": [
+      768,
+      32
+    ],
+    "mtp.layers.0.self_attn.q_a_proj.weight": [
+      768,
+      256
+    ],
+    "mtp.layers.0.self_attn.q_b_proj.biases": [
+      5120,
+      12
+    ],
+    "mtp.layers.0.self_attn.q_b_proj.scales": [
+      5120,
+      12
+    ],
+    "mtp.layers.0.self_attn.q_b_proj.weight": [
+      5120,
+      96
+    ],
+    "mtp.layers.0.self_attn.unembed_out.biases": [
+      20,
+      256,
+      8
+    ],
+    "mtp.layers.0.self_attn.unembed_out.scales": [
+      20,
+      256,
+      8
+    ],
+    "mtp.layers.0.self_attn.unembed_out.weight": [
+      20,
+      256,
+      64
+    ],
+    "mtp.layers.0.shared_head.norm.weight": [
+      2048
+    ]
+  }
+}

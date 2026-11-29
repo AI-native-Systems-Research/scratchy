@@ -30,7 +30,8 @@
 use crate::classified::{Program, UnrollIndex, WeightId};
 use crate::to_wavefront::{LoweredDecode, SourceBinding};
 use crate::weight_vocab::{WeightAccessor, WeightKind};
-use scratchy_subtile::lower::{GemmWeight, InputRef};
+use scratchy_subtile::handoff::EmbedState;
+use scratchy_subtile::lower::{AffineInt4, GemmWeight, InputRef};
 use scratchy_subtile::subtile_ir::{EwKind, SubOp};
 
 /// The weight-binding external of op `op_idx`, if it binds one.
@@ -80,26 +81,115 @@ pub struct WeightAbi {
     pub embed: EmbedStorage,
 }
 
-/// The accessor BASE of a weight: its path joined. Its layer is its unroll index's alone, appended
-/// downstream; a path ending in a numeral (Qwen2-VL's `merger.mlp.0`, `merger.mlp.2`) is its own
-/// base. This is a target bridge's `base` exactly — two spellings of one base is what this file
-/// exists to prevent.
-fn accessor_base(program: &Program, id: WeightId) -> String {
-    program.weights.path(id).join("_")
+/// The storage a matmul op reads its weight at — its MLX-affine codes, `None` for other storage;
+/// `None` altogether for an op that is no matmul over a weight of its own.
+fn matmul_codes<E: EmbedState>(
+    lowered: &LoweredDecode<E>,
+    op_idx: usize,
+) -> Option<Option<AffineInt4>> {
+    let weight = match &lowered.input.ops[op_idx].op {
+        SubOp::MatmulTile { weight, .. } | SubOp::HeadMatmul { weight, .. } => weight,
+        _ => return None,
+    };
+    Some(match weight {
+        GemmWeight::Affine { affine } => Some(*affine),
+        GemmWeight::Dense | GemmWeight::Fp8Dynamic => None,
+    })
+}
+
+/// The model's weight FAMILIES: what one typed field holds. A family is a weight's every layer —
+/// or, for a weight whose layers' matmuls read it at different MLX-affine codes (an OptiQ
+/// per-module map: GLM-4.7-Flash's `o_proj` at 8 bits on some layers, 4 on the rest), its layers
+/// at each one. A field's handle states its codes as types, so a field of two codes has no type;
+/// a family per codes gives each its own. A family's base is its weight's accessor base, suffixed
+/// `__b{bits}g{group}` (`__dense` for an unquantized layer) for a weight split this way: the one
+/// spelling of a field's base, which the accessor set and a target's source sites both read off
+/// the one value a model's tape is given.
+#[derive(Clone, Debug)]
+pub struct Families {
+    /// Each weight's accessor base, by `WeightId`: its path joined with `_`. Its layer is its
+    /// unroll index's alone, appended downstream; a path ending in a numeral (Qwen2-VL's
+    /// `merger.mlp.0`, `merger.mlp.2`) is its own base.
+    bases: Vec<String>,
+    /// Each split weight's codes, by its layer.
+    split: std::collections::BTreeMap<u32, LayerCodes>,
+}
+
+/// A weight's MLX-affine codes at each layer (`None`: an unquantized layer).
+type LayerCodes = std::collections::BTreeMap<Option<UnrollIndex>, Option<AffineInt4>>;
+
+impl Families {
+    /// The families of `program`'s weights as `lowered`'s matmuls read them.
+    pub fn of<E: EmbedState>(lowered: &LoweredDecode<E>, program: &Program) -> Self {
+        let bases = (program.weights.ids())
+            .map(|id| program.weights.path(id).join("_"))
+            .collect();
+        let mut split: std::collections::BTreeMap<u32, LayerCodes> = Default::default();
+        for op_idx in 0..lowered.input.ops.len() {
+            let Some(codes) = matmul_codes(lowered, op_idx) else {
+                continue;
+            };
+            for ext in weight_exts(lowered, op_idx) {
+                if let Some((id, index)) = weight_of(lowered, ext) {
+                    split.entry(id.0).or_default().insert(index, codes);
+                }
+            }
+        }
+        split.retain(|_, by_layer| {
+            let mut codes = by_layer.values();
+            let first = codes.next();
+            codes.any(|c| Some(c) != first)
+        });
+        Self { bases, split }
+    }
+
+    /// The base of weight `id`'s family at `index`.
+    pub fn base(&self, id: u32, index: Option<UnrollIndex>) -> String {
+        let base = &self.bases[id as usize];
+        match self
+            .split
+            .get(&id)
+            .and_then(|by_layer| by_layer.get(&index))
+        {
+            Some(Some(codes)) => {
+                format!("{base}__b{}g{}", codes.bits().get(), codes.group().get())
+            }
+            Some(None) => format!("{base}__dense"),
+            None => base.clone(),
+        }
+    }
+
+    /// The `Weights` field weight `id` is held in at `index`: its family's base, then the layer
+    /// (`self_attn.q_proj` at layer 3 → `self_attn_q_proj_3`; unindexed `embed_tokens` →
+    /// `embed_tokens`) — `codegen::base_layer` is the inverse. A plain `String`, for code that
+    /// must not hold a token (a bake's parallel rungs: a `proc_macro2::Ident` cannot cross
+    /// threads).
+    pub fn field_stem(&self, id: WeightId, index: Option<UnrollIndex>) -> String {
+        let base = self.base(id.0, index);
+        match index {
+            Some(i) => format!("{base}_{}", i.0),
+            None => base,
+        }
+    }
+
+    /// [`Self::field_stem`] as the field's ident.
+    pub fn field_name(&self, id: WeightId, index: Option<UnrollIndex>) -> syn::Ident {
+        quote::format_ident!("{}", self.field_stem(id, index))
+    }
 }
 
 /// The field name of a gate/up pair PACKED INTO ONE weight: `{gate}__fused__{up}` plus the
 /// layer, which is the spelling the load body inverts by splitting on `__fused__`.
 fn fused_field_name(
-    program: &Program,
+    families: &Families,
     gate: WeightId,
     up: WeightId,
     index: Option<UnrollIndex>,
 ) -> syn::Ident {
     let base = format!(
         "{}__fused__{}",
-        accessor_base(program, gate),
-        accessor_base(program, up)
+        families.base(gate.0, index),
+        families.base(up.0, index)
     );
     match index {
         Some(i) => quote::format_ident!("{}_{}", base, i.0),
@@ -165,7 +255,7 @@ fn reads_centered(lowered: &LoweredDecode, op_idx: usize) -> bool {
 /// ⛔ AN OP CAN BIND MORE THAN ONE (an fp8 matmul binds its weight and its scale), and taking
 /// only the first is a silent wrong answer. Ops that bind one weight are the common case, not the
 /// only one.
-fn weight_exts(lowered: &LoweredDecode, op_idx: usize) -> Vec<usize> {
+fn weight_exts<E: EmbedState>(lowered: &LoweredDecode<E>, op_idx: usize) -> Vec<usize> {
     lowered.input.ops[op_idx]
         .inputs
         .iter()
@@ -186,7 +276,10 @@ fn weight_exts(lowered: &LoweredDecode, op_idx: usize) -> Vec<usize> {
 }
 
 /// `(WeightId, layer)` of a weight-carrying binding.
-fn weight_of(lowered: &LoweredDecode, ext: usize) -> Option<(WeightId, Option<UnrollIndex>)> {
+fn weight_of<E: EmbedState>(
+    lowered: &LoweredDecode<E>,
+    ext: usize,
+) -> Option<(WeightId, Option<UnrollIndex>)> {
     match &lowered.bindings()[ext] {
         SourceBinding::Weight { id, index }
         | SourceBinding::WeightScale { id, index }
@@ -296,6 +389,9 @@ pub struct TapeWeights {
 pub fn from_tape(
     lowered: &LoweredDecode,
     program: &Program,
+    // The fields the weights' layers are held in: `Families::of(lowered, program)`, the one value
+    // a target's own source sites read too.
+    families: &Families,
     // ⭐ THE TARGET FACTS, TAKEN AS INPUT. Packing was the ONLY thing the two accessor sets
     // ever disagreed about (measured on llama-3.2-1b: 131 vs 147, differing in exactly the 16
     // fused entries against 32 separate ones, the other 115 identical). They arrive as data
@@ -357,7 +453,7 @@ pub fn from_tape(
                         "op {op_idx}: gate/up pair's up-projection at op {up_op} binds no weight"
                     ));
                 };
-                let name = fused_field_name(program, id, up_id, index);
+                let name = fused_field_name(families, id, up_id, index);
                 let owned = field_type(&kind)?;
                 kind_of_field.insert(name.to_string(), kind.clone());
                 by_field
@@ -370,7 +466,7 @@ pub fn from_tape(
                     });
                 continue;
             }
-            let name = crate::emit::weight_field_name(program, id, index);
+            let name = families.field_name(id, index);
             let owned = field_type(&kind)?;
             kind_of_field.insert(name.to_string(), kind.clone());
             by_field
@@ -402,7 +498,7 @@ pub fn from_tape(
             EmbedStorage::AffineQuant => WeightKind::AffineQuantEmbedding,
             EmbedStorage::Dense => WeightKind::Embedding,
         };
-        let name = crate::emit::weight_field_name(program, id, None);
+        let name = families.field_name(id, None);
         let owned = field_type(&kind)?;
         kind_of_field.insert(name.to_string(), kind.clone());
         by_field
@@ -427,6 +523,15 @@ mod tests {
     use crate::classified::Prelude;
     use scratchy_subtile::lower::{LoweringInput, OpDesc};
     use scratchy_subtile::subtile_ir::SourceShape;
+
+    /// `lowered`'s weight binding, its families its own.
+    fn tape_weights(
+        lowered: &LoweredDecode,
+        program: &Program,
+        abi: WeightAbi,
+    ) -> Result<TapeWeights, String> {
+        from_tape(lowered, program, &Families::of(lowered, program), abi)
+    }
 
     /// A `Program` whose weight table interns `paths`, in order, so
     /// `WeightId(i)` names `paths[i]`.
@@ -512,7 +617,7 @@ mod tests {
     fn packing_gate_up_is_one_field_named_for_both_and_unpacking_is_two() {
         let program = program_with(&[&["mlp", "gate_proj"], &["mlp", "up_proj"]]);
 
-        let packed = from_tape(
+        let packed = tape_weights(
             &gate_up_tape(),
             &program,
             WeightAbi {
@@ -548,7 +653,7 @@ mod tests {
 
         // ⛔ NON-VACUITY: without the fact, the SAME tape yields two separate fields. If this
         // half ever matched the packed one, the argument would be doing nothing.
-        let split = from_tape(
+        let split = tape_weights(
             &gate_up_tape(),
             &program,
             WeightAbi {
@@ -567,6 +672,70 @@ mod tests {
             !split_names.iter().any(|n| n.contains("__fused__")),
             "unpacked must name no packed buffer: {split_names:?}"
         );
+    }
+
+    /// A gemm over weight binding `w_ext` stored MLX-affine at `bits` in groups of 64.
+    fn affine_gemm(w_ext: usize, bits: u32) -> OpDesc {
+        let affine = scratchy_subtile::lower::AffineInt4::mint(bits, 64, 64).expect("mints");
+        OpDesc {
+            op: SubOp::MatmulTile {
+                n: 8,
+                weight: GemmWeight::Affine { affine },
+            },
+            m: 1,
+            inputs: vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
+        }
+    }
+
+    /// A weight whose layers' gemms read it at different MLX-affine codes (an OptiQ per-module
+    /// map) is one family per codes, each a field base of its own, so each holds one typed
+    /// handle; a weight read at one codes on every layer keeps its own base.
+    #[test]
+    fn a_weight_of_two_codes_is_two_families() {
+        let program = program_with(&[&["self_attn", "o_proj"], &["self_attn", "q_proj"]]);
+        let at = |id, layer| SourceBinding::Weight {
+            id,
+            index: Some(UnrollIndex(layer)),
+        };
+        let tape = decode(
+            vec![
+                SourceBinding::EmbeddedHidden,
+                at(0, 0),
+                at(0, 1),
+                at(1, 0),
+                at(1, 1),
+            ],
+            vec![
+                affine_gemm(1, 8),
+                affine_gemm(2, 4),
+                affine_gemm(3, 4),
+                affine_gemm(4, 4),
+            ],
+        );
+        let abi = WeightAbi {
+            mlp: MlpPacking::Split,
+            embed: EmbedStorage::Dense,
+        };
+        let names: Vec<String> = (tape_weights(&tape, &program, abi)
+            .expect("derives")
+            .accessors)
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect();
+        for name in [
+            "self_attn_o_proj__b8g64_0",
+            "self_attn_o_proj__b4g64_1",
+            "self_attn_q_proj_0",
+            "self_attn_q_proj_1",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
+        let families = Families::of(&tape, &program);
+        assert_eq!(
+            families.base(0, Some(UnrollIndex(1))),
+            "self_attn_o_proj__b4g64"
+        );
+        assert_eq!(families.base(1, Some(UnrollIndex(1))), "self_attn_q_proj");
     }
 
     fn decode(bindings: Vec<SourceBinding>, ops: Vec<OpDesc>) -> LoweredDecode {
@@ -597,7 +766,7 @@ mod tests {
         // q_proj at layers 0 and 1 (two fields), and ONE norm bound by two
         // separate ops (one field, not two).
         let program = program_with(&[&["self_attn", "q_proj"], &["input_layernorm"]]);
-        let tw = from_tape(
+        let tw = tape_weights(
             &decode(
                 vec![
                     SourceBinding::EmbeddedHidden,
@@ -644,7 +813,7 @@ mod tests {
     #[test]
     fn kind_comes_from_the_consuming_op() {
         let program = program_with(&[&["w"]]);
-        let tw = from_tape(
+        let tw = tape_weights(
             &decode(
                 vec![
                     SourceBinding::EmbeddedHidden,
@@ -666,7 +835,7 @@ mod tests {
             Some("crate::__gpu::layers::RmsNorm")
         );
 
-        let tw = from_tape(
+        let tw = tape_weights(
             &decode(
                 vec![
                     SourceBinding::EmbeddedHidden,
@@ -708,7 +877,7 @@ mod tests {
     #[test]
     fn unknown_weight_binding_op_refuses() {
         let program = program_with(&[&["w"]]);
-        let err = from_tape(
+        let err = tape_weights(
             &decode(
                 vec![
                     SourceBinding::EmbeddedHidden,

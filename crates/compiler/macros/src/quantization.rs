@@ -512,6 +512,38 @@ impl QuantizationConfig {
 fn parse_affine_no_method(
     obj: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<QuantMethod, ParseError> {
+    let (bits, group_size) = affine_section_codes(obj)?;
+    parse_affine_rest(obj, bits, group_size)
+}
+
+impl QuantizationConfig {
+    /// The quantization of the multi-token-prediction head a target ships in a sidecar file, as
+    /// the target's config states it (`mtplx_mtp_quantization`, OptiQ's convention: the sidecar's
+    /// every quantized weight at its `{bits, group_size}`, MLX-affine). The head's own weights are
+    /// stored at these codes; the weights its target lends it at the target's
+    /// (`ModelParams::lent_quantization`).
+    pub fn parse_sidecar(section: &serde_json::Value) -> Result<Self, ParseError> {
+        let obj = section.as_object().ok_or(ParseError::NotAnObject)?;
+        let (bits, group_size) = affine_section_codes(obj)?;
+        Ok(Self {
+            method: QuantMethod::Affine {
+                bits,
+                group_size,
+                quantize_embed: false,
+                bits_overrides: Vec::new(),
+                per_module: Vec::new(),
+            },
+            modules_to_not_convert: Vec::new(),
+            kv_cache_scheme: KvCacheScheme::Absent,
+        })
+    }
+}
+
+/// An MLX-affine section's own codes, `(bits, group_size)`, each a width and group an affine
+/// kernel takes, in `mode: "affine"`.
+fn affine_section_codes(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(u32, u32), ParseError> {
     let bits = obj
         .get("bits")
         .and_then(|v| v.as_u64())
@@ -549,6 +581,16 @@ fn parse_affine_no_method(
             reason: "MLX-affine scratchy path only handles `mode: \"affine\"`",
         });
     }
+    Ok((bits, group_size))
+}
+
+/// The rest of an MLX-affine section past its own codes: its suffix overrides, its per-module map
+/// and whether it quantizes the embedding.
+fn parse_affine_rest(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    bits: u32,
+    group_size: u32,
+) -> Result<QuantMethod, ParseError> {
     // Optional per-path-suffix bit-width overrides (preset-owned shape,
     // `bits_overrides: { "mlp.gate_proj": 8, ... }`). Gemma4-12B ships
     // 8-bit MLP projections alongside the 4-bit default; gpt-oss's
@@ -1405,7 +1447,15 @@ pub fn storage_format_for_weight(
     index: Option<UnrollIndex>,
     model: &ModelParams,
 ) -> StorageFormat {
-    let Some(ref qc) = model.quantization else {
+    // A weight its target lends the model is stored as the target stores it.
+    let lent = scratchy_forward_compiler::LentWeight::ALL
+        .into_iter()
+        .any(|w| crate::codegen::lent_weight_id(program, fuf, model, w) == Some(id));
+    let quantization = match lent {
+        true => model.lent_quantization(),
+        false => model.quantization.as_ref(),
+    };
+    let Some(qc) = quantization else {
         return StorageFormat::Dense;
     };
 

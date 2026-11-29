@@ -84,6 +84,31 @@ fn read_by(
     (read, groups)
 }
 
+/// An MLX-affine checkpoint's header as its weights' logical shapes: a packed `<m>.weight` (its
+/// last axis `in · bits / 32` words) holds `in` = its `<m>.scales`' last axis times the module's
+/// group size (`quantization`: the module's own entry, else the checkpoint's), the only stored fact
+/// a declaration's `in` is checked against. A header with no `.scales` reads as stored.
+fn affine_unpacked(mut header: Header, quantization: &serde_json::Value) -> Header {
+    let group_of = |module: &str| {
+        (quantization.get(module).or(Some(quantization)))
+            .and_then(|q| q.get("group_size"))
+            .and_then(|g| g.as_u64())
+    };
+    let unpacked: Vec<(String, u64)> = (header.iter())
+        .filter_map(|(name, scales)| {
+            let module = name.strip_suffix(".scales")?;
+            let group = group_of(module).expect("an affine fixture states its group size");
+            Some((format!("{module}.weight"), scales.last()? * group))
+        })
+        .collect();
+    for (weight, inp) in unpacked {
+        if let Some(last) = header.get_mut(&weight).and_then(|s| s.last_mut()) {
+            *last = inp;
+        }
+    }
+    header
+}
+
 /// Every fixture with every config it is checked under (`<carrier>/<stem>`, or a head's
 /// `<head carrier>/<target carrier>/<target stem>`: a head's config is its target's).
 fn fixtures() -> Vec<Checked> {
@@ -108,6 +133,7 @@ fn fixtures() -> Vec<Checked> {
                 (t.clone(), shape)
             })
             .collect();
+        let header = affine_unpacked(header, &fixture["quantization"]);
         let pairs = |key: &str| -> Vec<(String, String)> {
             (fixture[key].as_array().into_iter().flatten())
                 .map(|p| (p[0].as_str().unwrap().into(), p[1].as_str().unwrap().into()))

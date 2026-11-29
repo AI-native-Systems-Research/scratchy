@@ -31,7 +31,6 @@ mod cfg;
 pub mod codegen;
 pub mod config;
 pub use config::{Scope, selected_config_paths, total_models_emitted};
-pub mod emit;
 pub mod fuf;
 pub mod interpreter_codegen;
 // The DSL front end: a `dsl/<arch>.py` carrier → `Ast`.
@@ -1376,6 +1375,8 @@ pub fn compile_carrier(
             repo_infix: Option<String>,
             /// Where its tensors sit inside its target's checkpoint when it ships there.
             checkpoint_prefix: Option<String>,
+            /// The target-config path that declares its layers when it ships there.
+            layers_path: Option<String>,
             /// Its `spec_drafts` and `spec_verify_rows`.
             spec: [u64; 2],
             reads_target_kv: bool,
@@ -1397,6 +1398,7 @@ pub fn compile_carrier(
                     drafts_for: sm.model.drafts_for.clone(),
                     repo_infix: sm.model.drafter_repo_infix.clone(),
                     checkpoint_prefix: sm.model.checkpoint_prefix.clone(),
+                    layers_path: sm.model.head_layers_path.clone(),
                     spec: ["spec_drafts", "spec_verify_rows"]
                         .map(|b| sm.model.bounds.get(b).copied().unwrap_or(0)),
                     reads_target_kv: sm.model.arch.reads_target_kv,
@@ -1477,6 +1479,7 @@ pub fn compile_carrier(
                         lm_head_rows,
                         repo_infix,
                         checkpoint_prefix,
+                        layers_path,
                         spec,
                         reads_target_kv,
                         block,
@@ -1492,8 +1495,12 @@ pub fn compile_carrier(
                         Some(v) => quote! { ::core::option::Option::Some(#v) },
                         None => quote! { ::core::option::Option::None },
                     };
-                    let (lm_head, repo_infix, checkpoint_prefix) =
-                        (some(lm_head), some(repo_infix), some(checkpoint_prefix));
+                    let (lm_head, repo_infix, checkpoint_prefix, layers_path) = (
+                        some(lm_head),
+                        some(repo_infix),
+                        some(checkpoint_prefix),
+                        some(layers_path),
+                    );
                     let lm_head_rows = proc_macro2::Literal::u32_unsuffixed(*lm_head_rows as u32);
                     let drafting = match block {
                         true => quote! { ::scratchy_forward_compiler::HeadDrafting::Block },
@@ -1548,6 +1555,7 @@ pub fn compile_carrier(
                             drafts_for: &[#(#drafts_for),*],
                             repo_infix: #repo_infix,
                             checkpoint_prefix: #checkpoint_prefix,
+                            layers_path: #layers_path,
                             published: &[#(#published),*],
                             drafts: #drafts,
                             verify_rows: #verify_rows,

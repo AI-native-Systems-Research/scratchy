@@ -4,7 +4,7 @@
 //! the id → FIELD binding (`superdsc_weights`) the worker stages each launch source through.
 
 use quote::quote;
-use scratchy_forward_compiler_frontend::classified::{OpKind, Program, WeightId};
+use scratchy_forward_compiler_frontend::classified::{OpKind, WeightId};
 use scratchy_forward_compiler_macro::target::{StructCx, WeightsStruct};
 use scratchy_forward_compiler_macro::to_wavefront::{
     self, BridgeModel, KvPool, LoweredDecode, PrefixCapacity, SourceBinding,
@@ -48,33 +48,40 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
         )
         .ok()
     });
-    let tw = lowered.as_ref().map(|l| {
-        weight_bindings::from_tape(
-            l,
-            program,
-            WeightAbi {
-                // Two matmuls plus a SiluMul — no packed-buffer kernel to read one.
-                mlp: MlpPacking::Split,
-                // ⛔ DERIVED, NOT ASSUMED. Read from the FUF, exactly as the subtile bridge reads
-                // it, so the two cannot disagree about one model.
-                embed: match fuf.nodes.iter().find_map(|n| {
-                    (n.op == OpKind::Embed)
-                        .then(|| {
-                            scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n)
-                        })
-                        .flatten()
-                }) {
-                    Some(
-                        scratchy_forward_compiler_macro::quantization::StorageFormat::Affine {
-                            ..
-                        },
-                    ) => EmbedStorage::AffineQuant,
-                    _ => EmbedStorage::Dense,
+    // The fields the weights' layers are held in: one value, which the struct's accessor set and
+    // the id → field binding below both name fields by.
+    let families = (lowered.as_ref()).map(|l| weight_bindings::Families::of(l, program));
+    let tw = lowered
+        .as_ref()
+        .zip(families.as_ref())
+        .map(|(l, families)| {
+            weight_bindings::from_tape(
+                l,
+                program,
+                families,
+                WeightAbi {
+                    // Two matmuls plus a SiluMul — no packed-buffer kernel to read one.
+                    mlp: MlpPacking::Split,
+                    // ⛔ DERIVED, NOT ASSUMED. Read from the FUF, exactly as the subtile bridge reads
+                    // it, so the two cannot disagree about one model.
+                    embed: match fuf.nodes.iter().find_map(|n| {
+                        (n.op == OpKind::Embed)
+                            .then(|| {
+                                scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n)
+                            })
+                            .flatten()
+                    }) {
+                        Some(
+                            scratchy_forward_compiler_macro::quantization::StorageFormat::Affine {
+                                ..
+                            },
+                        ) => EmbedStorage::AffineQuant,
+                        _ => EmbedStorage::Dense,
+                    },
                 },
-            },
-        )
-        .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem))
-    });
+            )
+            .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem))
+        });
     eprintln!(
         "[weight-bindings] {}: {} weight accessors from the tape",
         model.source_stem,
@@ -85,8 +92,8 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
     // The id → FIELD binding, emitted INTO THE SAME MODULE as the struct so
     // its arms can name `w.self_attn_q_proj[3]` directly. Only generated code
     // can name a generated field.
-    let bindings = match (lowered.as_ref(), tw.as_ref()) {
-        (Some(l), Some(t)) => emit_weight_bindings(l, program, t)
+    let bindings = match (lowered.as_ref(), families.as_ref(), tw.as_ref()) {
+        (Some(l), Some(families), Some(t)) => emit_weight_bindings(l, families, t)
             .unwrap_or_else(|e| panic!("[weight-bindings] {}: {e}", model.source_stem)),
         // ⛔ THE FN IS ALWAYS EMITTED, AND IT REFUSES. The loaded model's
         // `superdsc_weights` names it per variant, so omitting it
@@ -129,7 +136,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
 /// COMPILE error in generated code, not a `weight not found` at model load.
 fn emit_weight_bindings(
     lowered: &LoweredDecode,
-    program: &Program,
+    families: &weight_bindings::Families,
     tw: &TapeWeights,
 ) -> Result<proc_macro2::TokenStream, String> {
     use quote::quote;
@@ -197,8 +204,7 @@ fn emit_weight_bindings(
             }
             _ => continue,
         };
-        let name = scratchy_forward_compiler_macro::emit::weight_field_name(program, id, index)
-            .to_string();
+        let name = families.field_stem(id, index);
         let Some(expr) = access.get(&name) else {
             return Err(format!(
                 "weight_bindings: source {i} binds `{name}`, which the Weights struct has no field \

@@ -1,0 +1,21 @@
+{
+  "_comment": "GLM-4.7-Flash's multi-token-prediction head (DeepSeek-V3-style `num_nextn_predict_layers: 1`). It ships with its target's checkpoint (`checkpoint_of`), so it has no configs of its own: under the MTP scope it compiles on every selected `glm4-moe-lite` config that declares its layers (`num_nextn_predict_layers` above zero, the source its `num_hidden_layers` replaces from), that config verbatim. The HF checkpoint keeps the head as the layer past the target's last (`model.layers.47.*`) and every MLX conversion drops it (mlx-lm's sanitize), so an MLX checkpoint carries it as a sidecar file its config names (`mtp_file`, the Nemotron OptiQ convention), converted as mlx-lm converts every other layer (experts stacked, `kv_b_proj` split per head into `embed_q` / `unembed_out` before quantizing) under this arch's `checkpoint_prefix`: `mtp.layers.0.*`, the layer's extras (`enorm`, `hnorm`, `eh_proj`, `shared_head.norm`) inside it as DeepSeek stores them, hence the renames and the empty decoder prefix. It has no embed_tokens / lm_head of its own: the loader lends it the target's (the HF checkpoint's head copies, `embed_tokens` and `shared_head.head`, are byte-identical to the target's) and it drafts over the FULL vocabulary. Its one decoder layer is the target's MoE kind (it sits past `first_k_dense_replace`): absorbed MLA over its own latent KV, a pool mirroring the target's blocks, and the target's sigmoid + correction-bias routed experts with a plain-add shared expert, with glm4-moe-lite's declarations verbatim (`mlp` / `shared_experts` renames, `scale_dtype: bf16`). It drafts each sequence of a step as many tokens as keep the step's verify rows within `spec_verify_rows`, at most `spec_drafts` (the qwen head's budget, unmeasured on this target).",
+  "hf_architectures": ["glm4_moe_lite_mtp"],
+  "checkpoint_of": ["glm4-moe-lite"],
+  "checkpoint_prefix": "mtp",
+  "scale_dtype": "bf16",
+  "decoder_safetensors_prefix": "",
+  "bound_defaults": { "spec_drafts": 2, "spec_verify_rows": 8 },
+  "weight_leaf_renames": {
+    "enorm": "layers.0.enorm",
+    "hnorm": "layers.0.hnorm",
+    "eh_proj": "layers.0.eh_proj",
+    "shared_head": "layers.0.shared_head",
+    "moe": "mlp",
+    "mlp.shared_expert": "mlp.shared_experts"
+  },
+  "params": [
+    { "name": "num_hidden_layers", "from": "num_nextn_predict_layers", "replaces": true },
+    { "name": "target_num_hidden_layers", "from": "num_hidden_layers" }
+  ]
+}

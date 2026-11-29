@@ -30,6 +30,11 @@ pub struct HeadRegistration {
     /// that ships there: a target checkpoint holding tensors under it carries the head, which
     /// loads from the target's own store. `None`: it never ships inside its target's checkpoint.
     pub checkpoint_prefix: Option<&'static str>,
+    /// The target-config path that declares its layers, for a head that ships with its target
+    /// (the source its `num_hidden_layers` replaces its target's from: `mtp_num_hidden_layers`,
+    /// `num_nextn_predict_layers`): a target config stating a positive count there carries it.
+    /// `None` for a head that never ships with its target.
+    pub layers_path: Option<&'static str>,
     /// The drafters of the arch published as checkpoints of their own that their targets draft
     /// with by default (Gemma 4's assistant: `published_as`, its arch.json), one a target shape.
     /// Empty for a head that ships inside its target's checkpoint.
@@ -188,6 +193,7 @@ mod tests {
             drafts_for: &["Gemma4ForConditionalGeneration"],
             repo_infix: None,
             checkpoint_prefix: None,
+            layers_path: None,
             published: &[PublishedDrafter {
                 repo: "guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit",
                 target: GEMMA_26B,
