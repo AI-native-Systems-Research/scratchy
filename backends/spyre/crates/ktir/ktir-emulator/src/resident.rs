@@ -288,6 +288,19 @@ impl Drop for ResidentExecutor {
     }
 }
 
+/// How much of a door stick's derived extent one write covers.
+#[derive(Clone, Copy, Debug)]
+enum DoorFill {
+    /// Every element — the persistent s and l sticks.
+    Whole,
+    /// A prefix — the row out's `[width, hidden]` window. The stick's derived extent is the
+    /// WIDEST view that addresses the tid (the allocation law), and a pointwise consumer of the
+    /// rows legitimately restates them at its DEVICE width (`DeviceWidth::for_pointwise`'s
+    /// util-floor bump: a 128-wide row allocates 512), so the words past the mint's own window
+    /// are that allocation's zero-fill — never the door's to write.
+    Window,
+}
+
 impl ResidentExecutor {
     /// Plan `spec` into segments, derive every tensor's shape from the IR, and
     /// allocate ONE persistent HBM stick per tensor (stable address across
@@ -632,40 +645,22 @@ impl ResidentExecutor {
         Ok(crate::codec::decode(&bytes, n, dt))
     }
 
-    /// A DOOR STICK'S FULL WORDS BACK — the whole stick encoded at the MODEL
-    /// dtype, the same staging class `read_door_stick` reads the persistent
-    /// sticks back through, so a later forward reads the door's own words
-    /// coherently. These sticks are placements the doors own across steps,
-    /// never gate results. The write refuses a count that disagrees with the
-    /// stick's own derived extent — a door that mis-sizes its per-row window
-    /// must fail loudly, not truncate. f16-exact at the classes the door
-    /// laws name: lane patterns (< 32), ramps (< 2048), the sentinel mark
-    /// (`hidden` itself); lanes past the mark ride the f16 grid, and no door
-    /// read answers them (the row door reads word 0 of each row's sticks
-    /// only).
-    fn write_door_stick(&self, prog: usize, tid: u64, vals: &[f32]) -> Result<(), String> {
-        let n = self.door_numel(prog, tid);
-        if n != 0 && vals.len() != n {
-            return Err(format!(
-                "door: t{tid} states {n} elements; the door wrote {} — a per-row window that \
-                 disagrees with the stick's own extent is a mis-derived width, never a \
-                 truncation",
-                vals.len()
-            ));
-        }
-        self.write_door_window(prog, tid, vals)
-    }
-
-    /// THE ROW OUT'S OWN WINDOW, WRITTEN — the mint's `[width, hidden]` words, encoded
-    /// at the MODEL dtype into the stick's first words. The stick's derived extent is
-    /// the WIDEST view that addresses the tid (the allocation law,
-    /// [`write_door_stick`]'s count contract), and a pointwise consumer of the rows
-    /// legitimately restates them at its DEVICE width (`DeviceWidth::for_pointwise`'s
-    /// util-floor bump: a 128-wide row allocates 512), so the words past the mint's own
-    /// window are that allocation's zero-fill — never the door's to write, never a
-    /// truncation to refuse. A window PAST the stick's extent is refused: an allocation
-    /// that cannot hold the mint's own window is a staging defect the door names.
-    fn write_door_window(&self, prog: usize, tid: u64, vals: &[f32]) -> Result<(), String> {
+    /// A DOOR STICK'S WORDS BACK — encoded at the MODEL dtype, the same staging
+    /// class `read_door_stick` reads the persistent sticks back through, so a later
+    /// forward reads the door's own words coherently. These sticks are placements the
+    /// doors own across steps, never gate results. How much of the stick's derived
+    /// extent the write covers is its [`DoorFill`]; a count outside it is refused —
+    /// a door that mis-sizes its window must fail loudly, never truncate. f16-exact
+    /// at the classes the door laws name: lane patterns (< 32), ramps (< 2048), the
+    /// sentinel mark (`hidden` itself); lanes past the mark ride the f16 grid, and no
+    /// door read answers them (the row door reads word 0 of each row's sticks only).
+    fn write_door(
+        &self,
+        prog: usize,
+        tid: u64,
+        vals: &[f32],
+        fill: DoorFill,
+    ) -> Result<(), String> {
         let s = *self
             .stick
             .get(&tid)
@@ -676,10 +671,15 @@ impl ResidentExecutor {
                 "door: t{tid} has no derived extent in program {prog}"
             ));
         }
-        if vals.len() > n {
+        let fits = match fill {
+            DoorFill::Whole => vals.len() == n,
+            DoorFill::Window => vals.len() <= n,
+        };
+        if !fits {
             return Err(format!(
-                "door: t{tid} states {n} elements; the door wrote {} — a window past the \
-                 stick's own extent is a staging defect, never a truncation",
+                "door: t{tid} states {n} elements; the door wrote {} as a {fill:?} write — a \
+                 window the stick's own extent does not hold is a staging defect, never a \
+                 truncation",
                 vals.len()
             ));
         }
@@ -869,7 +869,7 @@ impl ResidentExecutor {
         }
         // The rows out decode at the MODEL dtype on readback (the doors' views
         // are Shape-only, so `meta_for`'s per-tid lookup falls to `self.dtype`).
-        self.write_door_window(prog, o_tid, &out)?;
+        self.write_door(prog, o_tid, &out, DoorFill::Window)?;
         Ok(())
     }
 
@@ -1043,8 +1043,8 @@ impl ResidentExecutor {
             l_ramp[r * l_row_words..(r + 1) * l_row_words]
                 .copy_from_slice(&ltab[t * l_row_words..(t + 1) * l_row_words]);
         }
-        self.write_door_stick(prog, s_tid, &s_pat)?;
-        self.write_door_stick(prog, l_tid, &l_ramp)?;
+        self.write_door(prog, s_tid, &s_pat, DoorFill::Whole)?;
+        self.write_door(prog, l_tid, &l_ramp, DoorFill::Whole)?;
         // The fresh s-value stick is the node's ONE compared output; its
         // Shape-only view reads back at the MODEL dtype (`meta_for`'s law), so
         // it is encoded there. The gate's compare is RELATIVE
@@ -1053,7 +1053,7 @@ impl ResidentExecutor {
         // not ir.result (the exact-0 index law binds only
         // `tid == ir.result.index()`), so it takes the clean tolerance — the
         // emulator's modelling of the card's u32 stick, stated, not hidden.
-        self.write_door_stick(prog, o_tid, &out)?;
+        self.write_door(prog, o_tid, &out, DoorFill::Whole)?;
         Ok(())
     }
 
