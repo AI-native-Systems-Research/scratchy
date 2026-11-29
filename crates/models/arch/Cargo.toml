@@ -165,12 +165,10 @@ all-arches = [
 "glm-4.7-flash-optiq-3bit" = ["arch-glm4-moe-lite"]
 "glm-4.7-flash-parity-tiny" = ["arch-glm4-moe-lite"]
 
-# gpt-oss (5 configs)
+# gpt-oss (3 configs)
 "gpt-oss-120b" = ["arch-gpt-oss"]
-"gpt-oss-120b-3bit" = ["arch-gpt-oss"]
 "gpt-oss-120b-parity-tiny" = ["arch-gpt-oss"]
 "gpt-oss-20b" = ["arch-gpt-oss"]
-"gpt-oss-20b-optiq-4bit" = ["arch-gpt-oss"]
 
 # granite (24 configs)
 "granite-3.0-2b-base" = ["arch-granite"]
@@ -376,10 +374,8 @@ all-arches = [
 ]
 "gpt-oss" = [
     "gpt-oss-120b",
-    "gpt-oss-120b-3bit",
     "gpt-oss-120b-parity-tiny",
     "gpt-oss-20b",
-    "gpt-oss-20b-optiq-4bit",
 ]
 "granite" = [
     "granite-3.0-2b-base",
@@ -566,10 +562,8 @@ all = [
     "glm-4.5-air",
     "glm-4.5-air-parity-tiny",
     "gpt-oss-120b",
-    "gpt-oss-120b-3bit",
     "gpt-oss-120b-parity-tiny",
     "gpt-oss-20b",
-    "gpt-oss-20b-optiq-4bit",
     "granite-3.0-2b-base",
     "granite-3.0-2b-base-parity-tiny",
     "granite-3.0-2b-instruct",

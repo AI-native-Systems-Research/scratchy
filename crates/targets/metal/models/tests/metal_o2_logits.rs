@@ -116,7 +116,7 @@ const LONG_BUCKET_CAP: u32 = 512;
 /// even (sliding) layers — the one e2e check that the windowed KV layout and the full layers'
 /// paged cache agree on what the model attends to once the window actually clips. Compiled with
 /// the one case that reads it.
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_LONG_PROMPTS: &[&str] = &[
     "The old observatory on the hill above the fishing village has been staffed by three \
      generations of the same family, and each of them has kept the same leather-bound logbook \
@@ -131,7 +131,7 @@ const GPT_OSS_LONG_PROMPTS: &[&str] = &[
 ];
 
 /// The ladder cap of [`GPT_OSS_LONG_PROMPTS`] (keeps bucket 512, drops 1024+).
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_LONG_BUCKET_CAP: u32 = 512;
 
 /// gpt-oss's sliding-window boundary pair, bracketing the arch's 128-token window from both
@@ -141,7 +141,7 @@ const GPT_OSS_LONG_BUCKET_CAP: u32 = 512;
 /// same bucket (512), so the pair differs in window clipping alone; a first-token mlx agreement
 /// that holds under the window but breaks past it indicts the windowed KV layout rather than
 /// length-scaling accumulation noise.
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_WINDOW_PROMPTS: &[&str] = &[
     "The stone bridge at the edge of the market town has nine arches, and the middle one is \
      carved with the date the river last froze. Every morning the miller opens the sluice \
@@ -161,7 +161,7 @@ const GPT_OSS_WINDOW_PROMPTS: &[&str] = &[
 ];
 
 /// The ladder cap of [`GPT_OSS_WINDOW_PROMPTS`] (keeps bucket 512, drops 1024+).
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_WINDOW_BUCKET_CAP: u32 = 512;
 
 /// gpt-oss's harmony chat framing, pinned verbatim (the render `scr chat` builds
@@ -172,7 +172,7 @@ const GPT_OSS_WINDOW_BUCKET_CAP: u32 = 512;
 /// continues `<|channel|>analysis<|message|>User asks: "The capital of France is". Likely they
 /// want`;
 /// echoing the user turn instead would indict the special-token path, not the model.
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_HARMONY_PROMPTS: &[&str] = &[
     "<|start|>system<|message|>You are ChatGPT, a large language model trained by OpenAI.\n\
      Knowledge cutoff: 2024-06\nCurrent date: 2026-10-09\n\nReasoning: medium\n\n\
@@ -181,7 +181,7 @@ const GPT_OSS_HARMONY_PROMPTS: &[&str] = &[
 ];
 
 /// The ladder cap of [`GPT_OSS_HARMONY_PROMPTS`] (keeps bucket 512, drops 1024+).
-#[cfg(selected_model = "gpt-oss/gpt-oss-20b-optiq-4bit")]
+#[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_HARMONY_BUCKET_CAP: u32 = 512;
 
 /// Greedy decode steps after each prefill (decoders only).
@@ -787,23 +787,20 @@ o2_cases! {
     // per-head embed_q / unembed_out), glm4-moe's MoE half.
     "glm4-moe-lite/glm-4.7-flash" => o2_glm_4_7_flash_mlx("mlx-community/GLM-4.7-Flash-4bit", Sampled);
     // gpt-oss: 120b is the first 2-bit checkpoint (mlx-affine-b2-g64-qembed,
-    // uniform 2-bit INCLUDING the router); 20b rides b4-qembed as the quality
-    // sanity anchor for the same arch (YaRN rope, attention sinks, biased
-    // router, SwiGLU-OAI experts with per-expert linear biases).
+    // uniform 2-bit INCLUDING the router).
     "gpt-oss/gpt-oss-120b" => o2_gpt_oss_120b_mlx("jesusoctavioas/gpt-oss-120b-mlx-2Bit", Sampled);
-    // gpt-oss 120b "proper" 3-bit (scratchery/gpt-oss-120b-3bit): experts at
-    // b3/g64 with attention 4, router 8, embed/lm_head 4 — the mixed-width
-    // recipe the uniform-2-bit ablation convicted. The 2-bit-experts leg of
-    // this same recipe is coherent at 20b (32 experts) but token soup at 120b
-    // (128-expert pool), so 3 is the expert floor at this scale; the mlx-lm
-    // control generates clean harmony reasoning from this checkpoint. The
-    // stem's own config carries the recipe (the qwen2.5-vl-3b-mlx
-    // convention), so no quant feature is needed to build this case.
-    "gpt-oss/gpt-oss-120b-3bit" => o2_gpt_oss_120b_3bit_mlx("scratchery/gpt-oss-120b-3bit", Sampled);
-    // gpt-oss-20b OptiQ: MXFP4 experts (the section default, as OpenAI ships them) under affine
-    // attention, router, embedding and lm_head at OptiQ's per-layer 4/8 bits.
-    "gpt-oss/gpt-oss-20b-optiq-4bit" => o2_gpt_oss_20b_optiq_mlx("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled);
-    "gpt-oss/gpt-oss-20b-optiq-4bit" => o2_gpt_oss_20b_optiq_mlx_long("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_LONG_PROMPTS @ GPT_OSS_LONG_BUCKET_CAP);
-    "gpt-oss/gpt-oss-20b-optiq-4bit" => o2_gpt_oss_20b_optiq_mlx_window("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_WINDOW_PROMPTS @ GPT_OSS_WINDOW_BUCKET_CAP);
-    "gpt-oss/gpt-oss-20b-optiq-4bit" => o2_gpt_oss_20b_optiq_mlx_harmony("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_HARMONY_PROMPTS @ GPT_OSS_HARMONY_BUCKET_CAP);
+    // gpt-oss 120b "proper" 3-bit (scratchery/gpt-oss-120b-3bit,
+    // mlx-affine-b3-g64-attn4-router8-qembed): experts at b3/g64 with attention 4,
+    // router 8, embed/lm_head 4 — the mixed-width recipe the uniform-2-bit ablation
+    // convicted. The 2-bit-experts leg of this same recipe is coherent at 20b (32
+    // experts) but token soup at 120b (128-expert pool), so 3 is the expert floor at
+    // this scale; the mlx-lm control generates clean harmony reasoning from this
+    // checkpoint.
+    "gpt-oss/gpt-oss-120b" => o2_gpt_oss_120b_3bit_mlx("scratchery/gpt-oss-120b-3bit", Sampled);
+    // gpt-oss-20b OptiQ (mlx-optiq-4bit): MXFP4 experts (the section default, as OpenAI ships
+    // them) under affine attention, router, embedding and lm_head at OptiQ's per-layer 4/8 bits.
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_long("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_LONG_PROMPTS @ GPT_OSS_LONG_BUCKET_CAP);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_window("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_WINDOW_PROMPTS @ GPT_OSS_WINDOW_BUCKET_CAP);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_harmony("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_HARMONY_PROMPTS @ GPT_OSS_HARMONY_BUCKET_CAP);
 }

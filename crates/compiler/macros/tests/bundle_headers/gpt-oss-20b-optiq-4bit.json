@@ -1,7 +1,7 @@
 {
  "repo": "mlx-community/gpt-oss-20b-OptiQ-4bit",
  "configs": [
-  "gpt-oss/gpt-oss-20b-optiq-4bit"
+  "gpt-oss/gpt-oss-20b"
  ],
  "head": false,
  "bundles": {

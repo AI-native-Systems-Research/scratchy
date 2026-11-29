@@ -987,16 +987,15 @@ fn load_dir_mode(
     });
 
     // A quant preset means "compile this precision instead of dense", not
-    // "compile this precision too" — if this arch has at least one preset
-    // that's both selected (via `quant/<preset>`, forwarded through
-    // the scope's `quants`) and actually claimable on this backend, every
-    // selected base in this arch gets its quant variant(s) INSTEAD of the
-    // dense/bf16 one below, not alongside it. Deliberately arch-wide, not
-    // per-base: `quantizations.json` is arch-wide too, so there is no
-    // per-model "just this one dense" escape hatch today.
-    let arch_has_active_quant = declared_preset_names(&dir.join("quantizations.json"))?
-        .iter()
-        .any(|name| quant_preset_active(name));
+    // "compile this precision too" — a selected base that at least one preset
+    // applies to, both selected (via `quant/<preset>`, forwarded through the
+    // scope's `quants`) and actually claimable on this backend, gets its quant
+    // variant(s) INSTEAD of the dense/bf16 one below, not alongside it. The one
+    // law the overlay loop's fan-out takes too, so a base gets exactly the
+    // variants the presets applying to it make, or its dense one.
+    let declared = declared_presets(&dir.join("quantizations.json"))?;
+    let quantized =
+        |stem: &str| (declared.iter()).any(|p| p.applies_to(stem) && quant_preset_active(&p.name));
 
     let mut out: Vec<ModelParams> = Vec::new();
     // Remember each base's raw JSON so we can deep-merge overlays
@@ -1036,11 +1035,10 @@ fn load_dir_mode(
         // rebuilds on override edits.
         let mut tracked: Vec<PathBuf> = Vec::new();
         apply_overrides_file(dir, &stem, &mut json, &mut tracked)?;
-        // `arch_has_active_quant` gates the dense emission: a selected quant
-        // preset replaces dense, it doesn't add to it. The base still needs
-        // to stay in `base_raw` below so a quant variant can be synthesized
-        // from it.
-        if !arch_has_active_quant {
+        // `quantized` gates the dense emission: a selected quant preset
+        // replaces dense, it doesn't add to it. The base still needs to stay in
+        // `base_raw` below so a quant variant can be synthesized from it.
+        if !quantized(&stem) {
             tracing::info!("[COMPILING] base {}", stem);
             let model = model_params_from_json_mode(&json, &stem, p, tracked, mode, spec)?;
             out.push(model);
@@ -1050,10 +1048,10 @@ fn load_dir_mode(
         let _ = raw;
     }
 
-    // Overlay synthesis. Each arch's `quantizations.json` is a flat
-    // list of preset names; every listed preset fans out across
-    // every dense base in the arch to produce one compiled variant
-    // per `(size, preset)` pair. Per-HF-repo drift (e.g.
+    // Overlay synthesis. Each arch's `quantizations.json` lists its
+    // presets; every listed preset fans out across every dense base in
+    // the arch it applies to (all of them, or its `configs`) to produce
+    // one compiled variant per `(size, preset)` pair. Per-HF-repo drift (e.g.
     // TinyLlama-GPTQ's vocab_size=32003 vs the dense base's 32000)
     // lands as `<size>-<preset>.overrides.json` files that deep-
     // merge last.
@@ -1080,9 +1078,7 @@ fn load_dir_mode(
     // kernels already claim. The preset-filter inside the
     // overlay loop below keeps unclaimable presets out while still
     // synthesizing the affine variant.
-    let quantizations_path = dir.join("quantizations.json");
-    let presets = declared_preset_names(&quantizations_path)?;
-    if !presets.is_empty() {
+    if !declared.is_empty() {
         // Presets live in the shared `quantization` crate.
         // Walk up from `dir` (which is `<crate>/configs/`) to find
         // the workspace root (first ancestor with a `Cargo.toml`
@@ -1110,12 +1106,13 @@ fn load_dir_mode(
             found.ok_or_else(|| ConfigError::NotADirectory(dir.to_path_buf()))?
         };
 
-        for preset_name in &presets {
+        for preset in &declared {
             // Quant feature scoping (the scope's `quants`) + the target's lowering (`TargetEmitter::lowers_preset`
             // — see
             // `quant_preset_active`'s definition above for the full
             // reasoning, shared with the dense-suppression pre-check so the
             // two can't drift apart).
+            let preset_name = &preset.name;
             if !quant_preset_active(preset_name) {
                 continue;
             }
@@ -1123,6 +1120,9 @@ fn load_dir_mode(
             let (_, preset_json) = read_json_file(&preset_path)?;
 
             for (base_path, base_stem, base_json) in &base_raw {
+                if !preset.applies_to(base_stem) {
+                    continue;
+                }
                 let variant_stem = format!("{base_stem}-{preset_name}");
                 let mut extra_tracked = vec![preset_path.clone()];
                 let merged = merge_variant_config(
@@ -1435,38 +1435,73 @@ fn read_json_file(path: &Path) -> Result<(String, serde_json::Value), ConfigErro
     Ok((contents, json))
 }
 
-/// Preset names declared in an arch's `quantizations.json` (empty if the
-/// arch has none). Each entry is either a bare preset name (`"fp8-..."`,
-/// `"ggml"`) or a single-key object carrying registration data for that
-/// preset's runtime side (the object form's structured fields are picked up
-/// separately by `load_gguf_spec` — this only needs the names). Shared by
-/// the dense-suppression pre-check and the overlay-synthesis loop in
-/// `load_dir_mode` so they can never see a different preset list.
-fn declared_preset_names(quantizations_path: &Path) -> Result<Vec<String>, ConfigError> {
+/// A preset an arch's `quantizations.json` declares, and the arch's configs it applies to.
+struct DeclaredPreset {
+    name: String,
+    /// The object form's `"configs"` (`{"<preset>": {"configs": ["<stem>", ...]}}`): the configs
+    /// whose checkpoints the preset's recipe is, for a recipe one checkpoint's per-module map
+    /// completes (`<stem>-<preset>.overrides.json`). `None`: every config of the arch.
+    configs: Option<Vec<String>>,
+}
+
+impl DeclaredPreset {
+    /// Whether the `(stem, preset)` variant is one the arch declares.
+    fn applies_to(&self, stem: &str) -> bool {
+        (self.configs.as_ref()).is_none_or(|configs| configs.iter().any(|c| c == stem))
+    }
+}
+
+/// The presets declared in an arch's `quantizations.json` (empty if the arch has none). Each entry
+/// is either a bare preset name (`"fp8-..."`, `"ggml"`) or a single-key object: its preset's
+/// `"configs"`, and registration data for its runtime side (picked up separately by
+/// `load_gguf_spec`). Shared by the dense suppression and the overlay-synthesis loop in
+/// `load_dir_mode`, so the two can never see a different preset list.
+fn declared_presets(quantizations_path: &Path) -> Result<Vec<DeclaredPreset>, ConfigError> {
     if !quantizations_path.is_file() {
         return Ok(Vec::new());
     }
     let (_, qjson) = read_json_file(quantizations_path)?;
+    let bad = |reason| ConfigError::BadQuantizations {
+        path: quantizations_path.to_path_buf(),
+        reason,
+    };
     let entries = qjson
         .get("quantizations")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| ConfigError::BadQuantizations {
-            path: quantizations_path.to_path_buf(),
-            reason: "expected `{\"quantizations\": [<entry>, ...]}` array",
-        })?;
-    Ok(entries
-        .iter()
-        .filter_map(|v| {
-            if let Some(s) = v.as_str() {
-                Some(s.to_string())
-            } else if let Some(obj) = v.as_object()
-                && obj.len() == 1
-            {
-                obj.keys().next().cloned()
-            } else {
-                None
-            }
-        })
+        .ok_or_else(|| bad("expected `{\"quantizations\": [<entry>, ...]}` array"))?;
+    let mut out = Vec::new();
+    for v in entries {
+        if let Some(s) = v.as_str() {
+            out.push(DeclaredPreset {
+                name: s.to_string(),
+                configs: None,
+            });
+        } else if let Some(obj) = v.as_object()
+            && let Some((name, body)) = obj.iter().next()
+            && obj.len() == 1
+        {
+            let configs = match body.get("configs") {
+                None => None,
+                Some(list) => Some(
+                    (list.as_array())
+                        .and_then(|a| a.iter().map(|s| s.as_str().map(str::to_string)).collect())
+                        .ok_or_else(|| bad("a preset's `configs` must be an array of stems"))?,
+                ),
+            };
+            out.push(DeclaredPreset {
+                name: name.clone(),
+                configs,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The names of [`declared_presets`].
+fn declared_preset_names(quantizations_path: &Path) -> Result<Vec<String>, ConfigError> {
+    Ok(declared_presets(quantizations_path)?
+        .into_iter()
+        .map(|p| p.name)
         .collect())
 }
 

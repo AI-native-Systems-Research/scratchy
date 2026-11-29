@@ -47,6 +47,7 @@ mlx-affine-b4-g32 = []
 mlx-affine-b4-g64 = []
 mlx-affine-b4-g64-mlp8-router8 = []
 mlx-affine-b4-g64-qembed = []
+mlx-optiq-4bit = []
 nvfp4 = []
 
 # Shorthand for "every MLX affine (int4) preset" — the dominant (in

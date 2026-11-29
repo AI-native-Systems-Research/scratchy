@@ -47,14 +47,6 @@
   "num_local_experts": 32,
   "output_router_logits": false,
   "pad_token_id": 199999,
-  "quantization": {
-    "group_size": 64,
-    "bits": 4
-  },
-  "quantization_config": {
-    "group_size": 64,
-    "bits": 4
-  },
   "rms_norm_eps": 1e-05,
   "rope_scaling": {
     "beta_fast": 32.0,
