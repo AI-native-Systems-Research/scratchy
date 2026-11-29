@@ -2980,7 +2980,10 @@ impl ArgView<'_> {
     ///
     /// * No stated order (the marker over the source's own frame: rmsnorm gamma, reduced-dim row,
     ///   softcap cap, fused-epilogue operand): passes.
-    /// * The canonical rank-3 swap (`SprayOrder::device_layout`, card-proven): passes.
+    /// * The layout read innermost-first — its row dims reversed, the stick last — at any rank:
+    ///   passes. Rank 3 is the spray's swap (`SprayOrder::device_layout`); rank 4 is the one-op GQA
+    ///   expansion (`expand_runs_opspec`), card-proven on #1439 (granite-3.1-8b 142/142 and
+    ///   gemma-4-12b 131/131 byte-identical to the per-slot copies' answers).
     /// * An order that moves the stick dim: refuses (at gemma-4 rung 29 the expansion's phantom `x`
     ///   under `["y","out","x","mb"]` read V at `g·W² + b·W`).
     /// * Any other row permutation: unproven, refuses until it has a card proof.
@@ -2990,19 +2993,24 @@ impl ArgView<'_> {
     pub fn broadcast_order_law(&self) -> Result<(), SuperDscError> {
         if self.is_input && self.scale.contains(&Scale::RedNonStick) && self.device_order.is_some()
         {
-            // The canonical swap: rank 3, the stick last in the layout, the two row dims
-            // swapped under it — `SprayOrder::device_layout`, the one card-proven form.
-            let canonical_swap = self.layout.len() == 3
-                && self.stick_idx == 2
-                && self.device_dims_order()
-                    == [self.layout[1], self.layout[0], self.stick].as_slice();
-            if !canonical_swap {
+            // The layout read innermost-first: the stick last in the layout and in the order, the
+            // row dims reversed under it — the one card-proven form at every rank.
+            let rank = self.layout.len();
+            let innermost_first = self.stick_idx == rank - 1
+                && self
+                    .layout
+                    .iter()
+                    .take(rank - 1)
+                    .rev()
+                    .chain(std::iter::once(&self.stick))
+                    .eq(self.device_dims_order().iter());
+            if !innermost_first {
                 return Err(SuperDscError(format!(
                     "operand '{}': an input axis the source's own frame lacks (scale \
                      RedNonStick) stated under device order {:?} over layout {:?} — the ONE \
-                     proven stated order for a marked input is the canonical rank-3 swap (the \
-                     row dims swapped, the stick kept at its layout position, the card-proven \
-                     spray form). A stick-moving order re-derives the source's frame and walks \
+                     proven stated order for a marked input is the layout read innermost-first \
+                     (its row dims reversed, the stick last: the spray at rank 3, the one-op \
+                     expansion at rank 4). A stick-moving order re-derives the source's frame and walks \
                      the marked axis at its dense stride (MEASURED at gemma-4 rung 29: \
                      g·W² + b·W, every row, every head); any other row-dim permutation is \
                      unproven and refuses until it arrives with its own card proof. State the \
@@ -5388,9 +5396,36 @@ mod tests {
             "the refusal names the measured kill: {}",
             err.0
         );
+        // The RANK-4 ROW REVERSAL, stick last — the one-op GQA expansion's own input
+        // (`expand_runs_opspec`), admitted by its card proof (#1439: granite-3.1-8b 142/142 and
+        // gemma-4-12b 131/131, byte-identical to the per-slot copies).
+        let reversal = AnyTensorArg::R4(
+            TensorArg::<4>::new(
+                true,
+                "reversal".to_string(),
+                Role::Input,
+                [
+                    Scale::Active,
+                    Scale::RedNonStick,
+                    Scale::Active,
+                    Scale::Active,
+                ],
+                plan4.iter_syms(layout4),
+                layout4,
+                "out",
+                Allocation::Hbm,
+            )
+            .expect("the reversal row builds")
+            .with_device_order(["y", "x", "mb", "out"])
+            .expect("a permutation with the stick last"),
+        );
+        assert!(
+            reversal.view().broadcast_order_law().is_ok(),
+            "the layout read innermost-first is the card-proven form at rank 4"
+        );
         // The UNPROVEN MIDDLE — a row-dim permutation with the stick UNMOVED that is not the
-        // canonical swap (a rank-4 row reversal): the compiler's answer to an unmeasured form
-        // is refusal, not assumption. It refuses until it arrives with its own card proof.
+        // layout read innermost-first: the compiler's answer to an unmeasured form is refusal,
+        // not assumption. It refuses until it arrives with its own card proof.
         let middle_layout = ["mb", "x", "y", "out"];
         let middle = AnyTensorArg::R4(
             TensorArg::<4>::new(
@@ -5409,7 +5444,7 @@ mod tests {
                 Allocation::Hbm,
             )
             .expect("the middle row builds")
-            .with_device_order(["y", "x", "mb", "out"])
+            .with_device_order(["x", "y", "mb", "out"])
             .expect("a permutation with the stick unmoved"),
         );
         let err = middle

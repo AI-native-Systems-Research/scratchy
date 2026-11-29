@@ -7430,13 +7430,13 @@ mod walk_on_the_card {
     /// card corruption) — read by every core at one start, from HBM, the
     /// mask added a stick plane at a time sprayed over each query row's heads in place, and the
     /// scores, the softmax and the carried state all in each core's LX. The trip's ops do not grow
-    /// with the rows: 29 at either head dim, each page gathered in one op (the reference's trip is
-    /// 21). At 512 rows every value still fits, because a pin is held
+    /// with the rows: 23 at either head dim, each page gathered in one op and each kv expansion one
+    /// op (the reference's trip is 21). At 512 rows every value still fits, because a pin is held
     /// for its value's lifetime rather than the walk's (torch-spyre's placement), so values the trip
     /// is done with hand their bytes to the next.
     #[test]
     fn the_prompt_trip_splits_its_query_rows_across_the_cores_in_lx() {
-        for (mq, hd, trip) in [(128, 64, 29), (512, 64, 29), (128, 128, 29), (512, 128, 29)] {
+        for (mq, hd, trip) in [(128, 64, 23), (512, 64, 23), (128, 128, 23), (512, 128, 23)] {
             let blocks = 4;
             let node = walk_at(mq, blocks, hd);
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
@@ -7471,13 +7471,12 @@ mod walk_on_the_card {
                 })
                 .collect();
             let bmms = named("bmm");
-            // The walk's 32 query heads over its 8 kv heads: the group the expansion serves.
-            let group = 32 / 8;
+            // The walk's 32 query heads over its 8 kv heads: ONE expansion op serves the group.
             assert_eq!(
                 (expanded.len(), bmms.len()),
-                (2 * group, 2),
-                "mq={mq} hd={hd}: the expansion's group-slot copies — one per query head of the \
-                 group — and one contraction for the scores and for the value product"
+                (2, 2),
+                "mq={mq} hd={hd}: one expansion op and one contraction for the scores and for the \
+                 value product"
             );
             for e in bmms.iter() {
                 let [a, k, out] = e.arg_bindings.as_slice() else {
@@ -7488,9 +7487,9 @@ mod walk_on_the_card {
                     .filter(|kernel| k.buffer == **kernel)
                     .count();
                 assert_eq!(
-                    slots, group,
-                    "mq={mq} hd={hd} {}: its kernel scratch laid by one copy per query head of \
-                     its group",
+                    slots, 1,
+                    "mq={mq} hd={hd} {}: its kernel scratch laid by one expansion op for its \
+                     whole group",
                     e.op_name
                 );
                 assert!(
@@ -7637,13 +7636,12 @@ mod walk_on_the_card {
             })
             .collect();
         let bmms = named("bmm");
-        // The walk's 32 query heads over its 8 kv heads: the group the expansion serves.
-        let group = 32 / 8;
+        // The walk's 32 query heads over its 8 kv heads: each contraction's kernel is ONE
+        // expansion op serving the whole group.
         assert_eq!(
             (expanded.len(), bmms.len()),
-            (2 * group, 2),
-            "the scores and the value product: the expansion's group-slot copies — one per \
-             query head of the group — and one contraction each"
+            (2, 2),
+            "the scores and the value product: one expansion op and one contraction each"
         );
         for &i in &bmms {
             let e = &ops[i];
@@ -7653,8 +7651,8 @@ mod walk_on_the_card {
                 .filter(|kernel| e.arg_bindings[1].buffer == **kernel)
                 .count();
             assert_eq!(
-                slots, group,
-                "{}: its kernel scratch laid by one copy per query head of its group",
+                slots, 1,
+                "{}: its kernel scratch laid by one expansion op for its whole group",
                 e.op_name
             );
         }

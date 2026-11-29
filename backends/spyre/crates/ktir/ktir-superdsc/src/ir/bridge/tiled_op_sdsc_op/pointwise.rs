@@ -1148,15 +1148,85 @@ impl ExpandedBlocks {
     }
 }
 
+/// ⭐ A FLAT SOURCE'S WHOLE EXPANSION, ONE OP — an identity over `[mb = batch, x = group, y =
+/// block sticks, out = one stick]` read in dxp's innermost-first order `["y", "x", "mb", "out"]`
+/// (the layout's row dims reversed, the stick last — [`TensorArg::broadcast_order_law`]'s one
+/// admitted form). The output writes block `mb·group + x`; the input marks `x` RedNonStick, which
+/// dsc's capacity query forces to one iteration (`dsc2.cpp`
+/// `getBufferCapacityForNodePerDimCustomLocation`), so every group slot reads block `mb`. One op,
+/// where a copy per group slot paid each slot's launch again (card-measured on granite-3.1-8b:
+/// ~15 µs a copy, TTFT +10/+19/+27 ms at 1k/2k/4k, recovered whole by this form).
+pub fn expand_runs_opspec(src: &str, dst: &str, blocks: ExpandedBlocks) -> Result<OpSpec, String> {
+    let ExpandedBlocks {
+        batch,
+        group,
+        rows,
+        cols,
+    } = blocks;
+    let df = Df::Fp16;
+    crate::superdsc_opspec::assert_df_stick_multiple(cols, df)?;
+    let stick = df.elems_per_stick();
+    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
+        name,
+        size,
+        is_reduction: false,
+        is_stick,
+        df,
+    };
+    let block_sticks = rows * cols / stick;
+    let dims = [
+        dim("mb", batch, false),
+        dim("x", group, false),
+        dim("y", block_sticks, false),
+        dim("out", stick, true),
+    ];
+    let cores = crate::device_gen::BUILD_CORES;
+    let mb_cores = crate::work::core_split(batch, cores);
+    let x_cores = crate::work::core_split(group, cores / mb_cores);
+    let y_cores = crate::work::core_split(block_sticks, cores / (mb_cores * x_cores));
+    let plan =
+        crate::superdsc_opspec::WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
+            std::collections::BTreeMap::from([("mb", mb_cores), ("x", x_cores), ("y", y_cores)])
+        })?;
+    let layout = ["mb", "x", "y", "out"];
+    let arg = |is_input: bool, name: &str, scale: [Scale; 4]| -> Result<_, String> {
+        Ok(AnyTensorArg::R4(
+            TensorArg::<4>::new(
+                is_input,
+                name.to_string(),
+                Role::Output,
+                scale,
+                plan.iter_syms(layout),
+                layout,
+                "out",
+                Allocation::Hbm,
+            )
+            .map_err(|e| e.0)?
+            .with_device_order(["y", "x", "mb", "out"])
+            .map_err(|e| e.0)?,
+        ))
+    };
+    let input = arg(
+        true,
+        src,
+        [
+            Scale::Active,
+            Scale::RedNonStick,
+            Scale::Active,
+            Scale::Active,
+        ],
+    )?;
+    let output = arg(false, dst, [Scale::Active; 4])?;
+    OpSpec::new(OpFunc::Identity, plan, vec![input], output).map_err(|e| e.0)
+}
+
 /// torch-spyre's kernel expansion: `batch` stick-major `[rows, cols]` blocks copied `group` times
 /// each, block `i·group + j` being block `i`, so each query head of a group contracts against its
 /// own copy of its kv head's block.
 ///
-/// A flat-addressed source takes `group` contiguous-run copies (one per group slot); a
-/// stick-blocked source takes a per-stick scatter, every address through the record's own
-/// `dev_off`. In both, the repetition is the output's addressing (run `b` to block `b·group + g`),
-/// never a marker on a phantom source axis (the rung-29 corruption). The destination frame is the
-/// contraction's own kernel view (`for_view_df` over `['x', in, out]`).
+/// A flat-addressed source takes ONE op ([`expand_runs_opspec`]); a stick-blocked source takes a
+/// per-stick scatter, every address through the record's own `dev_off`. The destination frame is
+/// the contraction's own kernel view (`for_view_df` over `['x', in, out]`).
 pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     op_name: &str,
     src: &str,
@@ -1174,7 +1244,6 @@ pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     let df = Df::Fp16;
     crate::superdsc_opspec::assert_df_stick_multiple(cols, df)?;
     let stick = df.elems_per_stick() as usize;
-    let block_sticks = rows * cols / stick as u32;
     // ⛔ NO VALIDITY CHECK HERE — the geometry's law lives ONCE, in [`ExpandedBlocks::of`], the
     // sealed sole constructor. A value of this type has already passed it.
     let form = blocks.src_form(layout, src)?;
@@ -1189,37 +1258,26 @@ pub fn assemble_expand_blocks<T: crate::collective::Tp>(
     );
     let mut ops = Vec::new();
     match form {
+        // ⭐ ONE OP, AT THE COPIES' OWN ADDRESSES — which holds only where the kernel frame lays
+        // block `j` at `j` whole blocks, refused by name otherwise.
         ExpandSrcForm::Contiguous => {
-            let chunks = stick_runs_chunks(batch);
-            ops.reserve(chunks.len() * group as usize);
-            for g in 0..group {
-                for (k, (first, count)) in chunks.iter().copied().enumerate() {
-                    let name = match chunks.len() {
-                        1 => format!("{op_name}g{g}"),
-                        _ => format!("{op_name}g{g}r{k}"),
-                    };
-                    ops.push(
-                        assemble_stick_runs_copy(
-                            &name,
-                            src,
-                            dst,
-                            StickRuns {
-                                runs: count,
-                                run_sticks: block_sticks,
-                                src_pitch: block_sticks,
-                                dst_pitch: group * block_sticks,
-                                src_elems: first * block_sticks * stick as u32,
-                                dst_elems: dst_kernel.dev_off((first * group + g) as usize, 0)
-                                    as u32,
-                                df,
-                            },
-                            sym_id_base,
-                            layout,
-                        )
-                        .map_err(|e| format!("assemble_expand_blocks {op_name}: {e}"))?,
-                    );
-                }
+            let block_elems = (rows * cols) as usize;
+            if let Some(j) =
+                (0..(batch * group) as usize).find(|&j| dst_kernel.dev_off(j, 0) != j * block_elems)
+            {
+                return Err(format!(
+                    "assemble_expand_blocks {op_name}: the kernel frame lays block {j} at element \
+                     {}, not {} — the one-op expansion steps whole blocks",
+                    dst_kernel.dev_off(j, 0),
+                    j * block_elems
+                ));
             }
+            let op = expand_runs_opspec(src, dst, blocks)?;
+            let folds = SdscFoldSet::new(op.iter.cores_used());
+            ops.push(
+                crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
+                    .map_err(|e| format!("assemble_expand_blocks {op_name}: {e}"))?,
+            );
         }
         ExpandSrcForm::PerStickColumn { record } => {
             // The per-stick scatter lands each block in its own stick-major `[rows, cols]`
@@ -3190,8 +3248,8 @@ mod expand_blocks_tests {
     }
 
     /// Rung 27's geometry (card-verified clean): 4 kv heads of `[27, 128]` blocks for 4 query heads
-    /// each. Query head `H = b·4 + g` reads kv head `b`'s block; every core's start stays inside
-    /// the source and its output start is its input run at the expanded pitch.
+    /// each, in ONE op. Query head `H = b·4 + g` reads kv head `b`'s block; every core's start
+    /// stays inside the source.
     #[test]
     fn rung_27s_golden_geometry_lays_each_query_heads_block_byte_for_byte() {
         let mut sym = 0i64;
@@ -3204,80 +3262,15 @@ mod expand_blocks_tests {
             None,
         )
         .expect("the expansion builds");
-        assert_eq!(ops.len(), 4, "one copy a group slot");
-        let (block, stick) = (27 * 128 * 2, 64 * 2); // bytes: one block / one stick of fp16
-        for (g, op) in ops.iter().enumerate() {
-            assert_eq!(op.op_name, format!("expand_w27g{g}"), "group {g}'s copy");
-            let v = serde_json::to_value(op.dsc()).expect("the copy serializes");
-            let dsc = &v["dscs_"][0][op.op_name.as_str()];
-            assert!(
-                dsc["N_"].get("x_").is_none(),
-                "the walk is the source's own — no phantom group axis"
-            );
-            let tree = dsc["scheduleTree_"].as_array().expect("a tree").clone();
-            for n in &tree[..2] {
-                assert_eq!(
-                    n["layoutDimOrder_"],
-                    serde_json::json!(["y", "mb", "out"]),
-                    "both sides over the source's own three dims"
-                );
-            }
-            let starts = |i: usize| -> Vec<u64> {
-                let mut starts: Vec<(u64, u64)> = tree[i]["startAddressCoreCorelet_"]["data_"]
-                    .as_object()
-                    .expect("per-core starts")
-                    .iter()
-                    .filter_map(|(k, val)| {
-                        let c = k
-                            .strip_prefix('[')?
-                            .split(',')
-                            .next()?
-                            .parse::<u64>()
-                            .ok()?;
-                        let s = val.as_str()?.parse::<u64>().ok()?;
-                        Some((c, s))
-                    })
-                    .collect();
-                assert!(!starts.is_empty(), "the copy has cores");
-                starts.sort();
-                let base = starts[0].1; // core 0: the first run's first stick
-                starts.into_iter().map(|(_, s)| s - base).collect()
-            };
-            let (input, output) = (starts(0), starts(1));
-            let g = g as u64;
-            for b in 0..4u64 {
-                assert!(
-                    input.contains(&(b * block)),
-                    "kv head {b}'s block is read from its own first stick"
-                );
-                assert!(
-                    output.contains(&(b * 4 * block)),
-                    "run {b}'s block is written at query head {}'s first stick (group {g}'s \
-                     base is core 0's, the start the relative frame subtracts)",
-                    b * 4 + g
-                );
-            }
-            for (&in_rel, &out_rel) in input.iter().zip(&output) {
-                assert!(
-                    in_rel < 4 * block,
-                    "every core reads inside the source's own 4-block frame (108 rows), where \
-                     the rung-29 mis-statement read past it at W²"
-                );
-                assert_eq!(in_rel % stick, 0, "a core starts on a stick");
-                let (b, within) = (in_rel / block, in_rel % block);
-                assert_eq!(
-                    out_rel,
-                    b * 4 * block + within,
-                    "core holding run {b}'s stick writes it at query head {}'s block",
-                    b * 4 + g
-                );
-            }
-        }
+        assert_eq!(ops.len(), 1, "one op for the whole expansion");
+        assert_eq!(ops[0].op_name, "expand_w27");
+        one_op_expansion_lands(&ops[0], 4, 4, 27 * 128 * 2);
     }
 
-    /// granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks for 4 query heads each, one
-    /// [`StickRuns`] copy per group slot over the source's true 2-D frame (no phantom axis), run
-    /// `b` written at query head `b·4 + g`'s block, every input start inside the source.
+    /// granite's Kᵀ for the prompt trip: 8 kv heads' `[64, 128]` blocks for 4 query heads each, in
+    /// ONE op (card-measured: the per-slot copies cost ~15 µs each, TTFT +10/+19/+27 ms at
+    /// 1k/2k/4k), run `b` written at query head `b·4 + g`'s block, every input start inside the
+    /// source.
     #[test]
     fn each_query_head_gets_its_kv_heads_block() {
         let mut sym = 0i64;
@@ -3290,63 +3283,8 @@ mod expand_blocks_tests {
             None,
         )
         .expect("the expansion builds");
-        assert_eq!(ops.len(), 4, "one copy a group slot");
-        let (block, stick) = (64 * 128 * 2, 64 * 2); // bytes: one block / one stick of fp16
-        for (g, op) in ops.iter().enumerate() {
-            assert_eq!(op.op_name, format!("expand_o1g{g}"), "group {g}'s copy");
-            let v = serde_json::to_value(op.dsc()).expect("the copy serializes");
-            let dsc = &v["dscs_"][0][op.op_name.as_str()];
-            assert!(
-                dsc["N_"].get("x_").is_none(),
-                "the walk is the source's own — no phantom group axis"
-            );
-            let tree = dsc["scheduleTree_"].as_array().expect("a tree").clone();
-            for n in &tree[..2] {
-                assert_eq!(
-                    n["layoutDimOrder_"],
-                    serde_json::json!(["y", "mb", "out"]),
-                    "both sides over the source's own three dims — no phantom group axis, no \
-                     permutation into a frame the source does not have"
-                );
-            }
-            let starts = |i: usize| -> Vec<u64> {
-                let mut starts: Vec<(u64, u64)> = tree[i]["startAddressCoreCorelet_"]["data_"]
-                    .as_object()
-                    .expect("per-core starts")
-                    .iter()
-                    .filter_map(|(k, val)| {
-                        let c = k
-                            .strip_prefix('[')?
-                            .split(',')
-                            .next()?
-                            .parse::<u64>()
-                            .ok()?;
-                        let s = val.as_str()?.parse::<u64>().ok()?;
-                        Some((c, s))
-                    })
-                    .collect();
-                assert!(!starts.is_empty(), "the copy has cores");
-                starts.sort();
-                let base = starts[0].1; // core 0: the first run's first stick
-                starts.into_iter().map(|(_, s)| s - base).collect()
-            };
-            let (input, output) = (starts(0), starts(1));
-            assert_eq!(input.len(), output.len(), "one plan, both sides");
-            for (&in_rel, &out_rel) in input.iter().zip(&output) {
-                assert!(
-                    in_rel < 8 * block,
-                    "every core reads inside the source's own 8-block frame"
-                );
-                assert_eq!(in_rel % stick, 0, "a core starts on a stick");
-                let (b, within) = (in_rel / block, in_rel % block);
-                assert_eq!(
-                    out_rel,
-                    b * 4 * block + within,
-                    "core holding run {b}'s stick writes it at query head {}'s block",
-                    b * 4 + g as u64
-                );
-            }
-        }
+        assert_eq!(ops.len(), 1, "one op for the whole expansion");
+        one_op_expansion_lands(&ops[0], 8, 4, 64 * 128 * 2);
     }
 
     /// A layout with the source and destination synth'd, and the source's arrangement DECLARED —
@@ -3389,6 +3327,43 @@ mod expand_blocks_tests {
             (starts.iter().map(|(_, s)| s - base).collect(), base)
         };
         (starts(0), starts(1))
+    }
+
+    /// ⭐ THE ONE-OP EXPANSION LANDS EVERY BLOCK AT EVERY SLOT — read off the emitted op's own
+    /// per-core starts (relative to core 0): every core reads inside the source's `batch`-block
+    /// frame, writes its source run at one of its block's `group` slots (`b·group + g`), and the
+    /// writes cover every `(block, slot)` pair — query head `b·group + g` gets kv head `b`'s block.
+    fn one_op_expansion_lands(
+        op: &super::EmittedOp<crate::collective::TpWorld<1>>,
+        batch: u64,
+        group: u64,
+        block: u64,
+    ) {
+        let stick = 64 * 2; // bytes: one fp16 stick
+        let ((input, _), (output, _)) = op_starts(op);
+        assert_eq!(input.len(), output.len(), "one plan, both sides");
+        let mut landed = std::collections::BTreeSet::new();
+        for (&in_rel, &out_rel) in input.iter().zip(&output) {
+            assert!(
+                in_rel < batch * block,
+                "every core reads inside the source's own {batch}-block frame"
+            );
+            assert_eq!(in_rel % stick, 0, "a core starts on a stick");
+            let (b, within) = (in_rel / block, in_rel % block);
+            let slot = (0..group).find(|g| out_rel == (b * group + g) * block + within);
+            let g = slot.unwrap_or_else(|| {
+                panic!(
+                    "the core reading kv head {b}'s block at +{within} writes at {out_rel}, which \
+                     is none of its {group} query heads' blocks"
+                )
+            });
+            landed.insert((b, g));
+        }
+        assert_eq!(
+            landed.len() as u64,
+            batch * group,
+            "every query head's block is written: {landed:?}"
+        );
     }
 
     /// A stick-blocked source (declared `RowBlocked [512, 128]`: 8 kv heads of `[64, 128]`)
@@ -3505,8 +3480,8 @@ mod expand_blocks_tests {
     }
 
     /// A flat-addressed record at the same geometry (the reshaped `[1, 65536]`) takes the
-    /// contiguous form by the record's own law, never a shape test: the group-slot copies,
-    /// byte-identical to the layout-None form.
+    /// contiguous form by the record's own law, never a shape test: the one op, landing every
+    /// block at every slot.
     #[test]
     fn a_flat_record_takes_the_contiguous_form_by_the_records_own_law() {
         use crate::sdsc_abstract::StickLayout;
@@ -3524,21 +3499,8 @@ mod expand_blocks_tests {
             Some(&l),
         )
         .expect("the flat record takes the contiguous form");
-        assert_eq!(ops.len(), 2, "one copy a group slot — the contiguous form");
-        let block = 64 * 128 * 2; // bytes: one block of fp16
-        for (g, op) in ops.iter().enumerate() {
-            assert_eq!(op.op_name, format!("expand_o2g{g}"), "group {g}'s copy");
-            let ((input, _), (output, _)) = op_starts(op);
-            for (&in_rel, &out_rel) in input.iter().zip(&output) {
-                let (b, within) = (in_rel / block, in_rel % block);
-                assert_eq!(
-                    out_rel,
-                    b * 2 * block + within,
-                    "run {b}'s stick writes at query head {}'s block — the golden law",
-                    b * 2 + g as u64
-                );
-            }
-        }
+        assert_eq!(ops.len(), 1, "one op — the contiguous form");
+        one_op_expansion_lands(&ops[0], 8, 2, 64 * 128 * 2);
     }
 
     /// A record the blocks do not occupy, and a source no op ever declared, REFUSE — the copy
