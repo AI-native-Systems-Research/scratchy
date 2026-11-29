@@ -280,22 +280,8 @@ opt-level = 3
 [profile.release.build-override]
 opt-level = 3
 
-[profile.release.package.scratchy-target-metal-models]
-debug = 0
-# The emitted forward code is dispatch glue — the real compute is in the
-# target's kernels, compiled separately. At -O3 the sheer volume (models × quant
-# variants) makes LLVM the dominant `cargo build --release` cost. opt-level = 1
-# still inlines the hot dispatch but slashes LLVM time. `release-dist` (below)
-# overrides back to -O3 + fat LTO for the shipping build.
-opt-level = 1
-
 [profile.release-dist]
 inherits = "release"
 strip = true
 lto = "fat"
 codegen-units = 1
-
-# Keep the model code fully optimized in the shipping build (release inherits
-# opt-level = 1 above; undo it here).
-[profile.release-dist.package.scratchy-target-metal-models]
-opt-level = 3
