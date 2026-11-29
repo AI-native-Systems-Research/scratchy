@@ -1,5 +1,19 @@
 {
   "quantizations": [
-    "mlx-affine-b4-g64-qembed"
+    "mlx-affine-b4-g64-qembed",
+    {
+      "mlx-optiq-3bit": {
+        "configs": [
+          "glm-4.7-flash"
+        ]
+      }
+    },
+    {
+      "mlx-optiq-2.5bit": {
+        "configs": [
+          "glm-4.7-flash"
+        ]
+      }
+    }
   ]
 }

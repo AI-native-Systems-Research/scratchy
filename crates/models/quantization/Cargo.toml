@@ -47,10 +47,12 @@ mlx-affine-b4-g32 = []
 mlx-affine-b4-g64 = []
 mlx-affine-b4-g64-mlp8-router8 = []
 mlx-affine-b4-g64-qembed = []
+"mlx-optiq-2.5bit" = []
+mlx-optiq-3bit = []
 mlx-optiq-4bit = []
 nvfp4 = []
 
-# Shorthand for "every MLX affine (int4) preset" — the dominant (in
+# Shorthand for "every MLX preset" (affine and OptiQ) — the dominant (in
 # practice, only) quant use case on a Mac, but still opt-in (`quant/mlx`),
 # not a default: a selected quant preset REPLACES a model's dense/bf16
 # emission rather than adding to it (see `arch_has_active_quant` in
@@ -70,6 +72,9 @@ mlx = [
     "mlx-affine-b4-g64-mlp8-router8",
     "mlx-affine-b4-g128",
     "mlx-affine-b4-g128-qembed",
+    "mlx-optiq-2.5bit",
+    "mlx-optiq-3bit",
+    "mlx-optiq-4bit",
 ]
 
 [dependencies]

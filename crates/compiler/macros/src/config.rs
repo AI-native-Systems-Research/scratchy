@@ -1125,13 +1125,23 @@ fn load_dir_mode(
                 }
                 let variant_stem = format!("{base_stem}-{preset_name}");
                 let mut extra_tracked = vec![preset_path.clone()];
+                let base_dir = base_path
+                    .parent()
+                    .ok_or_else(|| ConfigError::NotADirectory(base_path.clone()))?;
                 let merged = merge_variant_config(
                     dir,
+                    base_dir,
                     base_json,
                     &variant_stem,
                     &preset_json,
                     &mut extra_tracked,
                 )?;
+                // An in-checkpoint head compiles on the variants of its target that carry it,
+                // as on its target's configs: a per-module map naming none of its modules states
+                // no codes for them.
+                if base_dir != dir && !carries_head(spec, &merged) {
+                    continue;
+                }
 
                 tracing::info!("[COMPILING] variant {}", variant_stem);
                 let variant = model_params_from_json_mode(
@@ -1281,7 +1291,11 @@ fn apply_overrides_file(
 /// Build the config a synthesized `(stem, preset)` variant compiles from, in
 /// precedence order: `base_json` (the verbatim checkpoint config with its own
 /// `<stem>.overrides.json` already applied) → the preset fragment → the
-/// per-`(stem, preset)` `<variant_stem>.overrides.json`.
+/// per-`(stem, preset)` `<variant_stem>.overrides.json` of the checkpoint's own
+/// arch (`base_dir`, the dir its config sits in) → that of `dir`, when the
+/// variant is an in-checkpoint head's (`dir` the head's, `base_dir` its
+/// target's): a head ships in its target's checkpoint, so that checkpoint's
+/// drift and per-module map are the head's config too, stated once.
 ///
 /// ⛔ ONE definition, called by both [`load_dir_mode`]'s overlay loop and
 /// [`load_file_with_preset`]. A test that rebuilt this sequence by hand could
@@ -1289,6 +1303,7 @@ fn apply_overrides_file(
 /// variant drift file while skipping the base's own `<stem>.overrides.json`.
 fn merge_variant_config(
     dir: &Path,
+    base_dir: &Path,
     base_json: &serde_json::Value,
     variant_stem: &str,
     preset_json: &serde_json::Value,
@@ -1296,6 +1311,9 @@ fn merge_variant_config(
 ) -> Result<serde_json::Value, ConfigError> {
     let mut merged = base_json.clone();
     deep_merge(&mut merged, preset_json);
+    if base_dir != dir {
+        apply_overrides_file(base_dir, variant_stem, &mut merged, tracked)?;
+    }
     apply_overrides_file(dir, variant_stem, &mut merged, tracked)?;
     Ok(merged)
 }
@@ -1332,7 +1350,14 @@ pub fn load_file_with_preset(
     let mut tracked: Vec<PathBuf> = Vec::new();
     apply_overrides_file(dir, &base_stem, &mut base_json, &mut tracked)?;
     let (_, preset_json) = read_json_file(preset_path)?;
-    let merged = merge_variant_config(dir, &base_json, &variant_stem, &preset_json, &mut tracked)?;
+    let merged = merge_variant_config(
+        dir,
+        dir,
+        &base_json,
+        &variant_stem,
+        &preset_json,
+        &mut tracked,
+    )?;
 
     let spec = load_arch_json(dir)?;
     model_params_from_json(&merged, &variant_stem, config_path, tracked, &spec)
@@ -1417,6 +1442,34 @@ pub fn load_head_file(
     apply_overrides_file(head_arch_dir, &stem, &mut json, &mut tracked)?;
     let spec = load_arch_json(head_arch_dir)?;
     model_params_from_json(&json, &stem, target_config_path, tracked, &spec)
+}
+
+/// The in-checkpoint head of `head_arch_dir` on its target config's `(stem, preset)` variant, as
+/// the build's overlay loop merges it ([`merge_variant_config`]: the target checkpoint's pair
+/// overrides, then the head's). Test-only, as [`load_file_with_preset`] is.
+#[cfg(test)]
+pub fn load_head_file_with_preset(
+    target_config_path: &Path,
+    preset_path: &Path,
+    head_arch_dir: &Path,
+) -> Result<ModelParams, ConfigError> {
+    let variant_stem = format!("{}-{}", stem_of(target_config_path)?, stem_of(preset_path)?);
+    let target_dir = target_config_path
+        .parent()
+        .ok_or_else(|| ConfigError::NotADirectory(target_config_path.to_path_buf()))?;
+    let (_, base_json) = read_json_file(target_config_path)?;
+    let (_, preset_json) = read_json_file(preset_path)?;
+    let mut tracked: Vec<PathBuf> = Vec::new();
+    let merged = merge_variant_config(
+        head_arch_dir,
+        target_dir,
+        &base_json,
+        &variant_stem,
+        &preset_json,
+        &mut tracked,
+    )?;
+    let spec = load_arch_json(head_arch_dir)?;
+    model_params_from_json(&merged, &variant_stem, target_config_path, tracked, &spec)
 }
 
 /// Read + parse a JSON file, returning the raw string (for
@@ -3886,17 +3939,30 @@ mod tests {
         assert!(!carries_head(&qwen, &json));
     }
 
-    /// GLM-4.7-Flash OptiQ-2.5bit's per-module map names none of its head's tensors (they sit in
-    /// its `mtp.safetensors` sidecar); its `mtplx_mtp_quantization` states the sidecar's codes.
-    /// The head's own weights are stored at them (4 bits), the embedding and lm_head its target
-    /// lends it as the target stores them (8 bits), and the target keeps its per-module map.
+    /// A quant preset's file, for tests that load a `(stem, preset)` variant.
+    fn repo_preset(preset: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/quantization/presets")
+            .join(format!("{preset}.json"))
+    }
+
+    /// GLM-4.7-Flash under OptiQ-2.5bit: its checkpoint's per-module map names none of its head's
+    /// tensors (they sit in its `mtp.safetensors` sidecar); its `mtplx_mtp_quantization` states
+    /// the sidecar's codes. Both are the checkpoint's (`glm-4.7-flash-mlx-optiq-2.5bit
+    /// .overrides.json`, the target arch's), stated once and the head's config too. The head's own
+    /// weights are stored at them (4 bits), the embedding and lm_head its target lends it as the
+    /// target stores them (8 bits), and the target keeps its per-module map.
     #[test]
     fn a_sidecar_head_compiles_at_its_stated_codes() {
         use crate::quantization::{StorageFormat, storage_format_for_weight};
-        let stem = "glm-4.7-flash-optiq-2.5bit";
-        let target_path = repo_model_archs("glm4-moe-lite").join(format!("{stem}.json"));
-        let head = load_head_file(&target_path, &repo_model_archs("glm4-moe-lite-mtp"))
-            .expect("loads as a head");
+        let target_path = repo_model_archs("glm4-moe-lite").join("glm-4.7-flash.json");
+        let preset = repo_preset("mlx-optiq-2.5bit");
+        let head = load_head_file_with_preset(
+            &target_path,
+            &preset,
+            &repo_model_archs("glm4-moe-lite-mtp"),
+        )
+        .expect("loads as a head");
         let (program, fuf) = crate::fixtures::fuf_of("glm4-moe-lite-mtp", &head);
         let stored = |path: &[&str], layer| {
             let id = program.weights.find(path).expect("a weight of the head");
@@ -3909,7 +3975,7 @@ mod tests {
         assert_eq!(stored(&["eh_proj"], None), affine(4));
         assert_eq!(stored(&["embed_tokens"], None), affine(8));
         assert_eq!(stored(&["lm_head"], None), affine(8));
-        let target = load_file_declared(&target_path).expect("loads");
+        let target = load_file_with_preset(&target_path, &preset).expect("loads");
         assert!(matches!(
             target.quantization.map(|q| q.method),
             Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) if !per_module.is_empty()
@@ -3924,14 +3990,21 @@ mod tests {
     #[test]
     fn a_head_compiles_only_where_its_codes_are_stated() {
         let head = load_arch_json(&repo_model_archs("glm4-moe-lite-mtp")).expect("arch.json");
-        let glm = |stem: &str| {
-            let path = repo_model_archs("glm4-moe-lite").join(format!("{stem}.json"));
-            read_json_file(&path).expect("json").1
+        let dir = repo_model_archs("glm4-moe-lite");
+        let (_, bare) = read_json_file(&dir.join("glm-4.7-flash.json")).expect("json");
+        let optiq = |preset: &str| {
+            let (_, preset_json) = read_json_file(&repo_preset(preset)).expect("json");
+            let stem = format!("glm-4.7-flash-{preset}");
+            merge_variant_config(&dir, &dir, &bare, &stem, &preset_json, &mut Vec::new())
+                .expect("merges")
         };
-        for stem in ["glm-4.7-flash-optiq-3bit", "glm-4.7-flash-optiq-2.5bit"] {
-            assert!(carries_head(&head, &glm(stem)), "{stem} states its sidecar");
+        for preset in ["mlx-optiq-3bit", "mlx-optiq-2.5bit"] {
+            assert!(
+                carries_head(&head, &optiq(preset)),
+                "{preset} states its sidecar"
+            );
         }
-        let mut stripped = glm("glm-4.7-flash-optiq-3bit");
+        let mut stripped = optiq("mlx-optiq-3bit");
         let obj = stripped.as_object_mut().expect("an object");
         obj.remove(HEAD_QUANTIZATION);
         assert!(
@@ -3947,10 +4020,7 @@ mod tests {
             carries_head(&head, &stripped),
             "a map naming the head's own modules"
         );
-        assert!(
-            carries_head(&head, &glm("glm-4.7-flash")),
-            "a config of no per-module map"
-        );
+        assert!(carries_head(&head, &bare), "a config of no per-module map");
     }
 
     /// Gemma 4 26B-A4B's assistants draft for their target's architecture in every variant — a

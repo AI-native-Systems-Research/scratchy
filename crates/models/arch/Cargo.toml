@@ -159,10 +159,8 @@ all-arches = [
 "glm-4.5-air" = ["arch-glm4-moe"]
 "glm-4.5-air-parity-tiny" = ["arch-glm4-moe"]
 
-# glm4-moe-lite (4 configs)
+# glm4-moe-lite (2 configs)
 "glm-4.7-flash" = ["arch-glm4-moe-lite"]
-"glm-4.7-flash-optiq-2.5bit" = ["arch-glm4-moe-lite"]
-"glm-4.7-flash-optiq-3bit" = ["arch-glm4-moe-lite"]
 "glm-4.7-flash-parity-tiny" = ["arch-glm4-moe-lite"]
 
 # gpt-oss (3 configs)
@@ -368,8 +366,6 @@ all-arches = [
 ]
 "glm4-moe-lite" = [
     "glm-4.7-flash",
-    "glm-4.7-flash-optiq-2.5bit",
-    "glm-4.7-flash-optiq-3bit",
     "glm-4.7-flash-parity-tiny",
 ]
 "gpt-oss" = [

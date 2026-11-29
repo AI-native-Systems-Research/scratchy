@@ -131,7 +131,7 @@ preset (plus, for its own per-module map or drift, a
 `<stem>-<preset>.overrides.json`), built as `model/<stem>,quant/<preset>`.
 
 - **`quant/<preset>`** — one specific preset, e.g. `quant/fp8-dynamic-per-channel`.
-- **`quant/mlx`** — shorthand for every MLX affine (int4) preset at once —
+- **`quant/mlx`** — shorthand for every MLX preset (affine and OptiQ) at once —
   the dominant use case on metal, but still opt-in (no backend
   defaults any preset on; a default-on preset would silently kill
   dense on every build using that backend).

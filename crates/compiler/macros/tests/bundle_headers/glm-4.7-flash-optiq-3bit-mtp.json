@@ -1,7 +1,7 @@
 {
  "repo": "scratchery/GLM-4.7-Flash-OptiQ-3bit",
  "configs": [
-  "glm4-moe-lite-mtp/glm4-moe-lite/glm-4.7-flash-optiq-3bit"
+  "glm4-moe-lite-mtp/glm4-moe-lite/glm-4.7-flash"
  ],
  "head": true,
  "bundles": {

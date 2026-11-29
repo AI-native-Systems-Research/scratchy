@@ -35,6 +35,8 @@ pub fn enabled_presets() -> Vec<&'static str> {
     preset!(v, "mlx-affine-b4-g64");
     preset!(v, "mlx-affine-b4-g64-mlp8-router8");
     preset!(v, "mlx-affine-b4-g64-qembed");
+    preset!(v, "mlx-optiq-2.5bit");
+    preset!(v, "mlx-optiq-3bit");
     preset!(v, "mlx-optiq-4bit");
     preset!(v, "nvfp4");
     v
