@@ -749,6 +749,20 @@ pub struct MetalCodes {
     pub rewritable: bool,
     /// How its NAX expert GEMM fills a W tile.
     pub nax: NaxLoader,
+    /// How its W4A8 expert GEMM (int8 activations, the matrix unit's int8 lane) reads its codes.
+    pub w4a8: W4a8Weights,
+}
+
+/// How a W4A8 expert GEMM (`quantized_qmm_nax.metal`) reads a format's codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum W4a8Weights {
+    /// As `int4b_format` operands, straight from memory: MLX-affine 4-bit codes stored offset-8
+    /// ([`AffineCodes::Offset8`]), in groups of a [`super::ids::NaxGroupSize`]
+    /// (`affine_gather_qmm_w4a8`).
+    Int4Offset8,
+    /// Decoded a chunk at a time into a threadgroup tile of int8s (MXFP4's E2M1 codes doubled,
+    /// exact but past int4's range), in its format's own groups (`mxfp4_gather_qmm_w4a8`).
+    StagedE2m1,
 }
 
 impl MetalCodes {
@@ -757,10 +771,12 @@ impl MetalCodes {
             scratchy_tensors::CodesFormat::Affine => Self {
                 rewritable: true,
                 nax: NaxLoader::Block,
+                w4a8: W4a8Weights::Int4Offset8,
             },
             scratchy_tensors::CodesFormat::Mxfp4 => Self {
                 rewritable: false,
                 nax: NaxLoader::Inline,
+                w4a8: W4a8Weights::StagedE2m1,
             },
         }
     }

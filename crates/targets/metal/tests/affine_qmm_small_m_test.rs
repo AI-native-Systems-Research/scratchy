@@ -25,6 +25,7 @@ use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
 use scratchy_target_metal::targets::is_nax_capable;
+use scratchy_tensors::CodesFormat;
 
 type Device = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLDevice>>;
 type Buffer = objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn MTLBuffer>>;
@@ -583,10 +584,40 @@ fn w4a8_grouped_expert_runs() {
     with_nax(|device, cache| {
         for (act, scale) in [(Dtype::Bf16, Dtype::Bf16), (Dtype::F16, Dtype::Bf16)] {
             for group_size in [64, 128] {
-                run_grouped(device, cache, act, scale, group_size, &[5, 16, 17, 40, 0]);
+                let affine = (CodesFormat::Affine, group_size);
+                run_grouped(device, cache, act, scale, affine, &[5, 16, 17, 40, 0]);
             }
         }
     });
+}
+
+/// The MXFP4 grouped W4A8 GEMM (`mxfp4_gather_qmm_w4a8_*`): the same pre-pass and expert runs,
+/// the experts' E2M1 codes (every code, both signs) under E8M0 byte scales in groups of 32 — the
+/// denormal `e == 0` among them — and no bias, against MLX's dequantization.
+#[test]
+fn w4a8_grouped_mxfp4_expert_runs() {
+    with_nax(|device, cache| {
+        for act in [Dtype::Bf16, Dtype::F16] {
+            let mxfp4 = (CodesFormat::Mxfp4, 32);
+            run_grouped(device, cache, act, Dtype::Bf16, mxfp4, &[5, 16, 17, 40, 0]);
+        }
+    });
+}
+
+/// MLX's E2M1 values (`fp4.h`), by code: bit 3 the sign.
+fn e2m1(code: u8) -> f32 {
+    const MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let m = MAG[usize::from(code & 7)];
+    if code & 8 != 0 { -m } else { m }
+}
+
+/// MLX's E8M0 scale (`fp8.h`): `2^(e - 127)`, `e == 0` reading 2^-127.
+fn e8m0(e: u8) -> f32 {
+    f32::from_bits(if e == 0 {
+        0x40_0000
+    } else {
+        u32::from(e) << 23
+    })
 }
 
 /// The fused act+quant (`affine_gather_w4a8_quant_<act>_<dtype>`) produces the SAME scratch the
@@ -753,12 +784,15 @@ fn w4a8_act_quant_matches_the_separated_pair() {
     });
 }
 
+/// The grouped W4A8 pair over experts stored `format` in groups of `gs`: MLX-affine's codes stored
+/// offset-8 (`q ^ 8`, as the matrix unit reads them) under float scales and biases, or MXFP4's
+/// E2M1 codes as written under E8M0 byte scales, no biases.
 fn run_grouped(
     device: &Device,
     cache: &SpecializedPipelineCache,
     act: Dtype,
     scale: Dtype,
-    gs: usize,
+    (format, gs): (CodesFormat, usize),
     counts: &[usize],
 ) {
     let (n, k, experts, run) = (192, 512, counts.len(), 64);
@@ -767,12 +801,16 @@ fn run_grouped(
     let codes: Vec<u8> = (0..experts * n * k)
         .map(|_| (rng.next() & 0xf) as u8)
         .collect();
+    let stored = |q: u8| match format {
+        CodesFormat::Affine => q ^ 8,
+        CodesFormat::Mxfp4 => q,
+    };
     let packed: Vec<u32> = codes
         .chunks(8)
         .map(|c| {
             c.iter()
                 .enumerate()
-                .fold(0u32, |w, (i, &q)| w | ((q ^ 8) as u32) << (4 * i))
+                .fold(0u32, |w, (i, &q)| w | (stored(q) as u32) << (4 * i))
         })
         .collect();
     let groups = experts * n * k / gs;
@@ -780,6 +818,20 @@ fn run_grouped(
         .map(|_| scale.bits(0.01 + 0.04 * rng.unit()))
         .collect();
     let biases: Vec<u16> = (0..groups).map(|_| scale.bits(rng.unit() - 0.5)).collect();
+    let exponents: Vec<u8> = (0..groups)
+        .map(|g| {
+            if g % 97 == 13 {
+                0
+            } else {
+                118 + (rng.next() % 8) as u8
+            }
+        })
+        .collect();
+    // A group-`g` weight's value, as MLX dequantizes it.
+    let weight = |g: usize, q: u8| match format {
+        CodesFormat::Affine => scale.value(scales[g]) * q as f32 + scale.value(biases[g]),
+        CodesFormat::Mxfp4 => e8m0(exponents[g]) * e2m1(q),
+    };
     let x: Vec<u16> = (0..m * k)
         .map(|_| act.bits(2.0 * rng.unit() - 1.0))
         .collect();
@@ -805,16 +857,17 @@ fn run_grouped(
         depth: 1,
     };
     let scratch_bytes = w4a8_scratch_bytes(m as u32, k as u32) as usize;
-    let (w_buf, s_buf, b_buf) = (
-        shared(device, &packed),
-        shared(device, &scales),
-        shared(device, &biases),
-    );
+    let (w_buf, b_buf) = (shared(device, &packed), shared(device, &biases));
+    let s_buf = match format {
+        CodesFormat::Affine => shared(device, &scales),
+        CodesFormat::Mxfp4 => shared(device, &exponents),
+    };
     let (x_buf, i_buf) = (shared(device, &x), shared(device, &indices));
     let scratch = shared(device, &vec![0xffu8; scratch_bytes]);
     let y_buf = shared(device, &vec![0u16; m * n]);
     let tile = W4A8_GROUPED_TILE;
-    let name = qmm_w4a8_static_name(W4a8Rows::Grouped, act.act(), scale.scale(), gs as u32, tile);
+    let codes_at = (format, gs as u32);
+    let name = qmm_w4a8_static_name(W4a8Rows::Grouped, act.act(), scale.scale(), codes_at, tile);
     let mut batch = Mtl4DispatchBatch::begin(device).expect("mtl4");
     batch.encode(
         &pipeline(w4a8_quant_static_name(W4a8Rows::Grouped, act.act())),
@@ -826,16 +879,16 @@ fn run_grouped(
         size(128, 1),
     );
     batch.barrier();
+    // A format without biases binds none, as the lowering binds it.
+    let biased = format.has_biases().then_some((&b_buf, 2));
+    let bindings: Vec<_> = [(&w_buf, 0), (&s_buf, 1)]
+        .into_iter()
+        .chain(biased)
+        .chain([(&scratch, 3), (&y_buf, 4), (&i_buf, 5)])
+        .collect();
     batch.encode(
         &pipeline(name),
-        &[
-            (&w_buf, 0),
-            (&s_buf, 1),
-            (&b_buf, 2),
-            (&scratch, 3),
-            (&y_buf, 4),
-            (&i_buf, 5),
-        ],
+        &bindings,
         &[],
         &[],
         &[],
@@ -857,9 +910,7 @@ fn run_grouped(
             .map(|c| {
                 let row = (e * n + c) * k;
                 let acc = (0..k).fold(0f64, |acc, kk| {
-                    let g = (row + kk) / gs;
-                    let w =
-                        scale.value(scales[g]) * codes[row + kk] as f32 + scale.value(biases[g]);
+                    let w = weight((row + kk) / gs, codes[row + kk]);
                     acc + (x_used[r * k + kk] * w) as f64
                 });
                 acc as f32

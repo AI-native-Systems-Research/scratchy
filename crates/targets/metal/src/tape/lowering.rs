@@ -8497,7 +8497,7 @@ fn gather_qmv_kernel(
 ///
 /// The experts' storage `format` names the family — its MLX mode the stem
 /// (`affine_gather_qmm_t…`, `mxfp4_gather_qmm_t…`), its scale the `_s_` infix
-/// ([`codes_scale_infix`]).
+/// ([`crate::quantized::codes_scale_infix`]).
 fn gather_qmm_t_symbol(
     dtype: DequantDtype,
     compute_dtype: DequantDtype,
@@ -8506,7 +8506,10 @@ fn gather_qmm_t_symbol(
     aligned_n: bool,
 ) -> &'static str {
     let (group_size, bits) = (group_size.get(), bits.get());
-    let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
+    let (d, s) = (
+        dequant_infix(dtype),
+        crate::quantized::codes_scale_infix(format, scale_dtype),
+    );
     let mode = format.mode();
     let aln = if aligned_n { "true" } else { "false" };
     if bits == 4
@@ -8524,15 +8527,6 @@ fn gather_qmm_t_symbol(
     ))
 }
 
-/// A kernel's `_s_` infix for weights stored `format`: their scales' own dtype — the model's
-/// float scale dtype, or `e8m0` for MXFP4's exponent bytes.
-fn codes_scale_infix(format: CodesFormat, scale_dtype: ScaleDtype) -> &'static str {
-    match format.scale() {
-        scratchy_tensors::CodesScale::Float => scale_infix(scale_dtype),
-        scratchy_tensors::CodesScale::E8m0 => "e8m0",
-    }
-}
-
 /// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, when one is
 /// instantiated at their group ([`super::kernel_constants::NaxLoader::takes`]) — the aligned-N
 /// variant only: NAX is
@@ -8545,7 +8539,10 @@ fn gather_qmm_t_nax_symbol(
 ) -> Option<&'static str> {
     let (group_size, bits) = (group_size.get(), bits.get());
     MetalCodes::of(format).nax.takes(group_size).then(|| {
-        let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
+        let (d, s) = (
+            dequant_infix(dtype),
+            crate::quantized::codes_scale_infix(format, scale_dtype),
+        );
         let (mode, stem) = (format.mode(), dequant.symbol_stem());
         leak_symbol(format!(
             "{mode}_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
@@ -8607,13 +8604,20 @@ struct MoeBake {
 /// every step of the block agrees.
 fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
     let (hidden, inter) = (b.hidden.0, b.inter.0);
+    // The codes as the format's W4A8 GEMM reads them (`MetalCodes::w4a8`).
+    let codes = b.quant.codes;
+    let reads = match MetalCodes::of(codes.format()).w4a8 {
+        super::kernel_constants::W4a8Weights::Int4Offset8 => {
+            b.quant.widths.uniform().is_some_and(|w| {
+                at.codes.for_codes(codes.format(), w.get())
+                    == super::kernel_constants::AffineCodes::Offset8
+            }) && super::ids::NaxGroupSize::new(codes.group()).is_some()
+        }
+        super::kernel_constants::W4a8Weights::StagedE2m1 => b.quant.widths.uniform().is_some(),
+    };
     s.grouping == MoeGrouping::Grouped
         && at.is_nax
-        && b.quant.widths.uniform().is_some_and(|w| {
-            at.codes.for_codes(b.quant.codes.format(), w.get())
-                == super::kernel_constants::AffineCodes::Offset8
-        })
-        && super::ids::NaxGroupSize::new(b.quant.codes.group()).is_some()
+        && reads
         && hidden.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
         && inter.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
         && s.l.mpad_max.is_multiple_of(W4A8_TILE_ROWS)
@@ -9485,7 +9489,13 @@ fn lower_moe_step(
                 let gemm = cmd(
                     KernelId::AffineGatherQmmW4a8,
                     "quantized_qmm_nax",
-                    qmm_w4a8_static_name(W4a8Rows::Grouped, dtype, scale_dtype, gs.get(), tile),
+                    qmm_w4a8_static_name(
+                        W4a8Rows::Grouped,
+                        dtype,
+                        scale_dtype,
+                        (b.quant.codes.format(), gs.get()),
+                        tile,
+                    ),
                     constants,
                     grid(
                         (n_out / tile.cols(), mpad / W4A8_TILE_ROWS, 1),
@@ -12602,7 +12612,7 @@ mod tests {
                 W4a8Rows::Dense,
                 dequant_dtype_for(&p),
                 scale_dtype_for(&p),
-                64,
+                (CodesFormat::Affine, 64),
                 W4a8Tile::Cols128
             )
         );

@@ -1520,6 +1520,117 @@ template <typename T, typename S, int G, int TN, int NSG>
     }
 }
 
+// ─────────────────────────────────────────────────────────────────
+// The MXFP4 grouped expert GEMM on the int8 lane (`scratchy_tensors::CodesFormat::Mxfp4`): the
+// W4A8 GEMM's int8 activation rows (`affine_gather_w4a8_quant*`, unchanged) × the experts' E2M1
+// codes doubled, which are exact int8 values ({0, ±1, ±2, ±3, ±4, ±6, ±8, ±12}, `e2m1_x2`) but
+// past int4's range, so each 64-input chunk's codes are decoded into a threadgroup tile first
+// (the affine kernel reads its offset-8 codes straight as `int4b_format`). Two 32-deep int8
+// matmuls a chunk, one an E8M0 group, each scaled by half its group's exponent; no bias:
+//   y[m,n] = Σ_c a[m,c] · Σ_{h∈0,1} (2^(e[n,2c+h]-127) / 2) · (xq_{c,h} · 2·e2m1_{c,h}[n])
+// Buffers as `affine_gather_qmm_w4a8` (biases[2] unbound): w[0] scales[1] scratch[3] y[4]
+// indices[5]; grid (N/TN, M/32), 32·NSG threads.
+// ─────────────────────────────────────────────────────────────────
+
+// E2M1 code `c` (its low 4 bits) doubled, as an integer: magnitude 2·{0, .5, 1, 1.5, 2, 3, 4, 6}
+// = {0, 1, 2, 3, 4, 6, 8, 12} (a byte each of one 64-bit constant), sign bit 3's.
+inline int e2m1_x2(uint c) {
+    const int v = int((0x0C08060403020100ul >> (8u * (c & 7u))) & 0xFFul);
+    return (c & 8u) ? -v : v;
+}
+
+// Four codes (bits 0-15 of `w`, low nibble first) doubled, as int8s.
+inline char4 e2m1_x2_4(uint w) {
+    return char4(e2m1_x2(w), e2m1_x2(w >> 4), e2m1_x2(w >> 8), e2m1_x2(w >> 12));
+}
+
+template <typename T, int TM, int TN, int NSG>
+METAL_FUNC void qmm_w4a8_mxfp4_impl(
+    const device uchar* w, const device uint8_t* scales, const device uchar* scratch,
+    device T* y, uint2 tgid, uint tid, threadgroup int8_t* stage) {
+    using namespace mpp::tensor_ops;
+    using Ext = dextents<int32_t, 2>;
+    constexpr int G = 32;
+    const int K = QMM_K, N = QMM_N, M = QMM_M, KG = K / G, KC = K / 64;
+    using XA = tensor<device int8_t, Ext, tensor_inline>;
+    using XS = tensor<threadgroup int8_t, Ext, tensor_inline>;
+    XA A((device int8_t*)scratch, Ext(K, M));
+    XS B(stage, Ext(64, TN));
+    const device float2* qa = (const device float2*)(scratch + int64_t(M) * K);
+    constexpr auto desc =
+        matmul2d_descriptor(TM, TN, G, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+    const int row0 = int(tgid.y) * TM, col0 = int(tgid.x) * TN;
+    auto sA0 = A.template slice<G, TM>(0, row0);
+    auto sB0 = B.template slice<G, TN>(0, 0);
+    auto part = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), int>();
+    auto acc = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), float>();
+    _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) acc[i] = 0.0f;
+    }
+    for (int c = 0; c < KC; ++c) {
+        // The chunk's TN rows of 32 bytes, eight words a row, the threadgroup's lanes reading
+        // consecutive words: each word's eight codes doubled, as int8s, at the row's 8·word.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int wi = int(tid); wi < TN * 8; wi += NSG * 32) {
+            const int r = wi / 8, q = wi % 8;
+            const uint word =
+                ((const device uint*)(w + int64_t(col0 + r) * (K / 2) + c * 32))[q];
+            ((threadgroup uint2*)(stage + r * 64 + q * 8))[0] = uint2(
+                as_type<uint>(e2m1_x2_4(word)), as_type<uint>(e2m1_x2_4(word >> 16)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; ++h) {
+            auto sA = A.template slice<G, TM>(c * 64 + h * G, row0);
+            auto sB = B.template slice<G, TN>(h * G, 0);
+            op.run(sA, sB, part);
+            const int g = 2 * c + h;
+            _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < part.get_capacity(); ++i) {
+                if (part.is_valid_element(i)) {
+                    const auto idx = part.get_multidimensional_index(i);
+                    const int n = col0 + idx[0], m = row0 + idx[1];
+                    const float s = 0.5f * e8m0_scale(scales[n * KG + g]);
+                    acc[i] = fma(float(part[i]) * qa[int64_t(m) * KC + c].x, s, acc[i]);
+                }
+            }
+        }
+    }
+    auto out = op.template get_destination_cooperative_tensor<decltype(sA0), decltype(sB0), T>();
+    _Pragma("clang loop unroll(full)") for (uint16_t i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) out[i] = T(acc[i]);
+    }
+    tensor<device T, Ext, tensor_inline> C(y, Ext(N, M));
+    auto mC = C.template slice<TN, TM>(col0, row0);
+    out.store(mC);
+}
+
+template <typename T, int TN, int NSG>
+[[kernel, max_total_threads_per_threadgroup(NSG * 32)]] void mxfp4_gather_qmm_w4a8(
+    const device uchar* w [[buffer(0)]], const device uint8_t* scales [[buffer(1)]],
+    const device uchar* scratch [[buffer(3)]], device T* y [[buffer(4)]],
+    const device uint32_t* indices [[buffer(5)]], uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    const uint expert = indices[tgid.y * 32];
+    if (expert >= uint(QMM_NUM_EXPERTS)) return;  // sentinel tile
+    const size_t K = size_t(QMM_K), N = size_t(QMM_N);
+    w += size_t(expert) * N * K / 2;
+    scales += size_t(expert) * N * (K / 32);
+    threadgroup int8_t stage[TN * 64];
+    if (indices[tgid.y * 32 + 16] >= uint(QMM_NUM_EXPERTS)) {  // the run ends in the first half
+        qmm_w4a8_mxfp4_impl<T, 16, TN, NSG>(w, scales, scratch, y, tgid * uint2(1, 2), tid, stage);
+    } else {
+        qmm_w4a8_mxfp4_impl<T, 32, TN, NSG>(w, scales, scratch, y, tgid, tid, stage);
+    }
+}
+
+#define INST_MXFP4_GATHER_QMM_W4A8(act_tag, act_type, tn, nsg)                                 \
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_w4a8_##act_tag##_s_e8m0_gs_32_tn_##tn##_nsg_##nsg,           \
+                  mxfp4_gather_qmm_w4a8<act_type, tn, nsg>)
+INST_MXFP4_GATHER_QMM_W4A8(bf16, bfloat, 64, 2)
+INST_MXFP4_GATHER_QMM_W4A8(bf16, bfloat, 128, 4)
+INST_MXFP4_GATHER_QMM_W4A8(f16, half, 64, 2)
+INST_MXFP4_GATHER_QMM_W4A8(f16, half, 128, 4)
+
 SCRATCHY_KERNEL(affine_w4a8_quant_bf16, affine_w4a8_quant<bfloat>)
 SCRATCHY_KERNEL(affine_w4a8_quant_f16, affine_w4a8_quant<half>)
 SCRATCHY_KERNEL(affine_gather_w4a8_quant_bf16, affine_gather_w4a8_quant<bfloat>)

@@ -1073,7 +1073,8 @@ impl W4a8Gemm {
     ) -> &'static str {
         match self {
             Self::Tiled(tile) => {
-                qmm_w4a8_static_name(W4a8Rows::Dense, dtype, scale_dtype, group_size, tile)
+                let affine = (scratchy_tensors::CodesFormat::Affine, group_size);
+                qmm_w4a8_static_name(W4a8Rows::Dense, dtype, scale_dtype, affine, tile)
             }
             Self::SplitK(split) => qmm_w4a8_splitk_static_name(
                 dtype,
@@ -1143,11 +1144,24 @@ pub enum W4a8Rows {
 }
 
 impl W4a8Rows {
-    fn prefix(self) -> &'static str {
+    /// Its kernels' infix after the format's stem: `_` or `_gather_`.
+    fn infix(self) -> &'static str {
         match self {
-            Self::Dense => "affine_",
-            Self::Grouped => "affine_gather_",
+            Self::Dense => "_",
+            Self::Grouped => "_gather_",
         }
+    }
+}
+
+/// A kernel's `_s_` infix for weights stored `format`: their scales' own dtype — the model's float
+/// scale dtype, or `e8m0` for MXFP4's exponent bytes.
+pub fn codes_scale_infix(
+    format: scratchy_tensors::CodesFormat,
+    scale_dtype: ScaleDtype,
+) -> &'static str {
+    match format.scale() {
+        scratchy_tensors::CodesScale::Float => scale_dtype.symbol_infix(),
+        scratchy_tensors::CodesScale::E8m0 => "e8m0",
     }
 }
 
@@ -1189,31 +1203,41 @@ pub fn w4a8_act_quant_static_name(act: W4a8Act, dtype: DequantDtype) -> &'static
     }
 }
 
-/// `affine_[gather_]qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>`.
+/// `<mode>[_gather]_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<cols>_nsg_<simdgroups>` for weights
+/// stored `format` (its MLX mode the stem, [`codes_scale_infix`] the scale's):
+/// `affine_gather_qmm_w4a8…`, `mxfp4_gather_qmm_w4a8…`.
 pub fn qmm_w4a8_static_name(
     rows: W4a8Rows,
     dtype: DequantDtype,
     scale_dtype: ScaleDtype,
-    group_size: u32,
+    (format, group_size): (scratchy_tensors::CodesFormat, u32),
     tile: W4a8Tile,
 ) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    type Key = (W4a8Rows, DequantDtype, ScaleDtype, u32, W4a8Tile);
+    type Key = (
+        W4a8Rows,
+        DequantDtype,
+        ScaleDtype,
+        scratchy_tensors::CodesFormat,
+        u32,
+        W4a8Tile,
+    );
     static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
     let mut guard = CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("qmm_w4a8_static_name cache poisoned");
     guard
-        .entry((rows, dtype, scale_dtype, group_size, tile))
+        .entry((rows, dtype, scale_dtype, format, group_size, tile))
         .or_insert_with(|| {
             Box::leak(
                 format!(
-                    "{}qmm_w4a8_{}_s_{}_gs_{group_size}_tn_{}_nsg_{}",
-                    rows.prefix(),
+                    "{}{}qmm_w4a8_{}_s_{}_gs_{group_size}_tn_{}_nsg_{}",
+                    format.mode(),
+                    rows.infix(),
                     dtype.symbol_infix(),
-                    scale_dtype.symbol_infix(),
+                    codes_scale_infix(format, scale_dtype),
                     tile.cols(),
                     tile.simdgroups(),
                 )
