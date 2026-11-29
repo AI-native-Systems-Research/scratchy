@@ -45,11 +45,6 @@ const SHARD_INDEX: &str = "model.safetensors.index.json";
 /// sibling file rather than inside `tokenizer_config.json`; most repos have
 /// none.
 const CHAT_TEMPLATE: &str = "chat_template.jinja";
-/// The `config.json` key naming a weight file beside the main shards: an MLX conversion that
-/// strips a multi-token-prediction head out of them publishes it there (Nemotron-3 Super OptiQ's
-/// `optiq/mtp.safetensors`, GLM-4.7-Flash OptiQ's `mtp.safetensors`). The shard index does not
-/// list it, so a model's weights are its shards and this file.
-const SIDECAR_KEY: &str = "mtp_file";
 
 /// Quantisations picked, in this order, when a GGUF repo is fetched without
 /// saying which of its files to take.
@@ -222,13 +217,12 @@ pub fn download(
     Ok(dir)
 }
 
-/// The weight file the snapshot's `config.json` names beside its shards ([`SIDECAR_KEY`]), if any.
+/// The weight file the snapshot's `config.json` names beside its shards
+/// ([`crate::weight::HfModelConfig::sidecar_file`]): the shard index does not list it, so a
+/// model's weights are its shards and this file.
 fn sidecar(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join(CONFIG)).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&text).ok()?;
-    (config.get(SIDECAR_KEY)?.as_str())
-        .filter(|file| !file.is_empty())
-        .map(str::to_string)
+    let config = crate::weight::HfModelConfig::from_dir(dir).ok()?;
+    config.sidecar_file().map(str::to_string)
 }
 
 fn failed<'a>(repo: &'a str, file: &'a str) -> impl FnOnce(hfdl::Error) -> DownloadError + 'a {

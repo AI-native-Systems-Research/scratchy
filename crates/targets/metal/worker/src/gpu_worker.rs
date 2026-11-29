@@ -1797,11 +1797,7 @@ impl MetalWorker {
         // OptiQ's `optiq/mtp.safetensors`): its tensors sit under the same `checkpoint_prefix`,
         // so they lend exactly as the in-shard ones do. Each ref carries its own mmap, so the
         // sidecar store can drop here without dangling anything.
-        if let Some(file) = target_config
-            .extra
-            .get("mtp_file")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+        if let Some(file) = target_config.sidecar_file()
             && let Some(prefix) = head.checkpoint_prefix
         {
             let dir = resolve_model_path(model, self.config.hf_token.as_deref(), None, None)?;
