@@ -76,7 +76,7 @@ libc = { workspace = true }
 # and `complete` are always built, and ureq is already in the tree via
 # hf-hub-downloader, so they cost no additional crates.
 ureq = { workspace = true }
-# The TLS config every agent below takes (pure-Rust provider, no C).
+# The TLS config every agent below takes (the tree's one client-TLS door).
 scratchy-tls = { workspace = true }
 
 [dev-dependencies]

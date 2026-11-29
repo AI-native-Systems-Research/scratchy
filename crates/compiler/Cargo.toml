@@ -50,9 +50,8 @@ inventory = { workspace = true }
 # multi-GB full-shard downloads a plain `get` would do).
 hf-hub-downloader = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
-# The workspace row (rustls-no-provider + the RustCrypto provider via
-# scratchy-tls below) — the same door every other ureq agent takes, so the
-# prober compiles no C.
+# The workspace row (rustls-no-provider, the provider installed by
+# scratchy-tls below) — the same door every other ureq agent takes.
 ureq = { workspace = true, optional = true }
 scratchy-tls = { workspace = true, optional = true }
 serde_json = { workspace = true }

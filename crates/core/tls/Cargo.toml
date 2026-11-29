@@ -7,10 +7,9 @@ license.workspace = true
 # (hf-hub-downloader names it unconditionally), so it must package — the CI
 # publish dry-run resolves every publishable member's deps from the
 # workspace-or-crates.io set.
-description = "The tree's one client-TLS door: ureq agents with the pure-Rust rustls-rustcrypto provider, so the client side compiles no C"
+description = "The tree's one client-TLS door: ureq agents with rustls's ring provider, the one the server takes too"
 
 [dependencies]
 ureq = { workspace = true }
-# Exact-pinned in the workspace row (pre-release; the `provider()` signature
-# is what `builder()` consumes — a bump is a review, not a semver hop).
-rustls-rustcrypto = { workspace = true }
+# The workspace row: rustls with its ring provider, the server's too.
+rustls = { workspace = true }

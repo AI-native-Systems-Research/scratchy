@@ -751,5 +751,5 @@ rayon = { workspace = true }
 # `hf-completions`, so a build without that feature links no HTTP client into
 # the build script at all and cannot reach the network even by accident.
 ureq = { workspace = true, optional = true }
-# The TLS config that query's agents take (pure-Rust provider, no C).
+# The TLS config that query's agents take (the tree's one client-TLS door).
 scratchy-tls = { workspace = true, optional = true }
