@@ -18,7 +18,6 @@ use crate::handoff::{EmbedState, Expansion, ExpansionId, LoweredDecode};
 use crate::lower::{ArchOp, InputRef, LoweringInput, OpDesc, kv_operand_bias};
 use crate::subtile_ir::{KvOperand, RopeFormTag, SubOp};
 
-/// When a codec step runs: a runtime condition the target's worker evaluates.
 /// An attention's STEP SEGMENT, by role — the new tokens' `(K, V)` it reads beside its resident
 /// prefix: `[q, prefix_k, prefix_v, new_k, new_v, ..]`, the op's own law (`SubOp::AttnDecode`: after
 /// Q, alternating K/V segments, the prefix first). The positions are stated here once.
@@ -31,6 +30,7 @@ impl StepSegment {
     const V: usize = 4;
 }
 
+/// When a codec step runs: a runtime condition the target's worker evaluates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CodecGuard {
     /// The cache is coded.
