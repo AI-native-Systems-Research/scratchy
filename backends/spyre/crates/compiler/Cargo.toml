@@ -55,9 +55,10 @@ rayon = { workspace = true }
 serde_json = { workspace = true }
 # The bake's device images are packed as zstd frames against one dictionary trained on the whole
 # build — the metal AOT precedent (`crates/targets/metal/src/aot.rs`, `pack`). Compression runs HERE,
-# at expansion; decoding runs in the card crate (`backends/spyre-hw/crates/card`). `zdict_builder`
-# is the trainer: this crate trains the dictionary, the card crate only decodes against it.
-zstd = { version = "0.14", default-features = false, features = ["zdict_builder"] }
+# at expansion; decoding runs in the card crate (`backends/spyre-hw/crates/card`). `dict_builder`
+# is the trainer: this crate trains the dictionary, the card crate only decodes against it. ruzstd,
+# in Rust: its dictionary trainer and its frames are the reference implementation's.
+ruzstd = { git = "https://github.com/starpit/zstd-rs", rev = "80807c0f1bbb24f21dfc26e0f0a8b87c32a222cb", default-features = false, features = ["std", "dict_builder"] }
 
 # The pipeline's real-config fixtures, for the bake's tests on checked-in models.
 [dev-dependencies]

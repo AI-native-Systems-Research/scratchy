@@ -8,27 +8,38 @@
 //! so it lives here — the bundle crate is a leaf both ends of the pipeline name, and neither end
 //! owns a decoder.
 
+use ruzstd::decoding::{Dictionary, FrameDecoder};
 use scratchy_spyre_bundle::BakedImages;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// One prepared dictionary per `BakedImages` static, keyed by the dictionary's address: a `static`
 /// outlives the process, so its address is its identity. Leaked once, shared by every frame of that
 /// build — metal's `BakedDictionary` holds the same one-digest-per-build behind its `OnceLock`,
 /// keyed the only way a leaf-of-bytes table can offer.
-static DICTS: Mutex<Option<HashMap<usize, &'static zstd::dict::DecoderDictionary<'static>>>> =
-    Mutex::new(None);
+static DICTS: Mutex<Option<HashMap<usize, &'static Prepared>>> = Mutex::new(None);
+
+/// A build's dictionary, parsed; `None` when the build had too few bytes to train one (its frames
+/// then stand alone).
+type Prepared = Result<Option<Arc<Dictionary>>, String>;
 
 /// The dictionary `bytes` name, prepared for decoding. First use digests it; every later frame of
 /// the same build shares it.
-fn prepared(bytes: &'static [u8]) -> &'static zstd::dict::DecoderDictionary<'static> {
+fn prepared(bytes: &'static [u8]) -> &'static Prepared {
     let mut dicts = DICTS
         .lock()
         .expect("the baked-image dictionary table is not poisoned");
     dicts
         .get_or_insert_with(HashMap::new)
         .entry(bytes.as_ptr() as usize)
-        .or_insert_with(|| Box::leak(Box::new(zstd::dict::DecoderDictionary::copy(bytes))))
+        .or_insert_with(|| {
+            Box::leak(Box::new(
+                (!bytes.is_empty())
+                    .then(|| Dictionary::decode_dict(bytes).map(Arc::new))
+                    .transpose()
+                    .map_err(|e| format!("baked image dictionary: {e}")),
+            ))
+        })
 }
 
 /// The image at `row`, decompressed. The row and its table are both generated facts — the emission's
@@ -37,15 +48,18 @@ fn prepared(bytes: &'static [u8]) -> &'static zstd::dict::DecoderDictionary<'sta
 /// names both numbers and refuses.
 pub fn decompress(images: &BakedImages, row: u32) -> Result<Vec<u8>, String> {
     let frame = &images.frames[row as usize];
-    let dictionary = prepared(images.dictionary);
-    let mut decompressor = zstd::bulk::Decompressor::with_prepared_dictionary(dictionary)
-        .map_err(|e| format!("baked image dictionary: {e}"))?;
-    let bytes = decompressor
-        .decompress(
-            &images.blob[frame.offset as usize..frame.offset as usize + frame.frame_len as usize],
-            frame.len as usize,
-        )
-        .map_err(|e| format!("baked image frame {row}: {e}"))?;
+    // A decoder of its own, sharing the build's dictionary
+    let mut decoder = FrameDecoder::new();
+    if let Some(dictionary) = prepared(images.dictionary).as_ref().map_err(Clone::clone)? {
+        decoder.add_shared_dict(Arc::clone(dictionary));
+    }
+    // Decoded into the capacity: a frame of more than the baked length fails
+    let mut bytes = Vec::with_capacity(frame.len as usize);
+    (decoder.decode_all_to_vec(
+        &images.blob[frame.offset as usize..frame.offset as usize + frame.frame_len as usize],
+        &mut bytes,
+    ))
+    .map_err(|e| format!("baked image frame {row}: {e}"))?;
     if bytes.len() != frame.len as usize {
         return Err(format!(
             "baked image {row}: {} bytes decompressed, {} baked",

@@ -2023,22 +2023,58 @@ impl ImageInterner {
         // The samples the dictionary is trained on are the images cut to this size, so one image
         // alone is samples enough.
         const SAMPLE: usize = 4 << 10;
-        // The level to compress at: the dictionary carries the shared bytes, and higher levels save
-        // under a fifth more for several times the build time.
-        const LEVEL: i32 = 3;
+        // The level to compress at (zstd's level 3): the dictionary carries the shared bytes, and
+        // higher levels save under a fifth more for several times the build time.
+        const LEVEL: ruzstd::encoding::CompressionLevel =
+            ruzstd::encoding::CompressionLevel::Default;
         let all: Vec<u8> = rows.iter().flat_map(|(b, _)| b.iter().copied()).collect();
         let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
         // Training on too few bytes for a dictionary leaves it empty: each frame then stands alone.
-        let dictionary =
-            zstd::dict::from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
+        let dictionary = ruzstd::dictionary::train_from_continuous(&all, &samples, DICTIONARY)
+            .unwrap_or_default();
+        // Digested once for compressing (an empty dictionary is none), once for the decoding that
+        // proves each frame: the card's decode (`baked_image.rs`), the same calls
+        let compressing = ruzstd::encoding::EncoderDictionary::new(&dictionary)
+            .unwrap_or_else(|e| panic!("[spyre-superdsc] the dictionary the bake trained: {e}"));
+        let decoding = (!dictionary.is_empty()).then(|| {
+            std::sync::Arc::new(
+                ruzstd::decoding::Dictionary::decode_dict(&dictionary).unwrap_or_else(|e| {
+                    panic!("[spyre-superdsc] the dictionary the bake trained: {e}")
+                }),
+            )
+        });
         use rayon::prelude::*;
         let frames: Vec<(Vec<u8>, usize)> = rows
             .par_iter()
-            .map(|(image, _)| {
-                zstd::bulk::Compressor::with_dictionary(LEVEL, &dictionary)
-                    .and_then(|mut c| c.compress(image))
-                    .unwrap_or_else(|e| panic!("[spyre-superdsc] compress a device image: {e}"))
-            })
+            .map_init(
+                // A compressor per thread (the dictionary's copy is cheap: its content is shared)
+                || {
+                    let mut compressor = ruzstd::encoding::FrameCompressor::new(LEVEL);
+                    compressor.set_dictionary(compressing.clone());
+                    compressor
+                },
+                |compressor, (image, _)| {
+                    compressor.set_source(image.as_slice());
+                    compressor.set_drain(Vec::with_capacity(image.len() / 2));
+                    compressor.compress();
+                    let frame = compressor.take_drain().expect("the drain set above");
+                    // The card decodes the frame to exactly its image: a frame of the right length
+                    // but other bytes would ship a corrupt device image
+                    let mut decoder = ruzstd::decoding::FrameDecoder::new();
+                    if let Some(dictionary) = &decoding {
+                        decoder.add_shared_dict(std::sync::Arc::clone(dictionary));
+                    }
+                    let mut decoded = Vec::with_capacity(image.len());
+                    (decoder.decode_all_to_vec(&frame, &mut decoded)).unwrap_or_else(|e| {
+                        panic!("[spyre-superdsc] a device image's frame doesn't decode: {e}")
+                    });
+                    assert!(
+                        decoded == **image,
+                        "[spyre-superdsc] a device image's frame decodes to other bytes"
+                    );
+                    frame
+                },
+            )
             .zip(rows.par_iter().map(|(image, _)| image.len()))
             .collect();
         let mut blob: Vec<u8> = Vec::with_capacity(frames.iter().map(|(f, _)| f.len()).sum());
