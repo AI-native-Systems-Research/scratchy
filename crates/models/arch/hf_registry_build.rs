@@ -458,8 +458,8 @@ enum Fetch {
     Failed,
 }
 
-/// The agents below take the tree's one client-TLS door (pure-Rust provider,
-/// no C): ureq is built rustls-no-provider, so a bare `ureq::get` one-shot
+/// The agents below take the tree's one client-TLS door (scratchy-tls): ureq
+/// is built rustls-no-provider, so a bare `ureq::get` one-shot
 /// would panic — it has no provider to fall back to.
 fn agent() -> ureq::Agent {
     scratchy_tls::agent_config().build().into()

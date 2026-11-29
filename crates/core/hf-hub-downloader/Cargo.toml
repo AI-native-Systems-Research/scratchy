@@ -21,7 +21,7 @@ name = "hf_hub_downloader"
 # we control the upgrade cadence of.
 [dependencies]
 # Features come from the workspace row: rustls-no-provider, with the
-# pure-Rust RustCrypto provider installed by scratchy-tls (no C toolchain).
+# provider installed by scratchy-tls (the tree's one client-TLS door).
 ureq = { workspace = true }
 # Both agents below are born here (agent_config owns their construction).
 scratchy-tls = { workspace = true }

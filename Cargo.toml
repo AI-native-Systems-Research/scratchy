@@ -72,9 +72,8 @@ tokio = "1"
 axum = "0.8"
 # tls-rustls-no-provider (not tls-rustls) so axum-server does NOT force
 # rustls/aws-lc-rs — server.rs supplies its own ServerConfig built with the
-# ring provider. The SERVER side stays on ring (production TLS termination);
-# the CLIENT side moved to the pure-Rust RustCrypto provider (scratchy-tls),
-# so this is now the only edge that compiles ring.
+# ring provider. The client side (scratchy-tls) runs on the same ring provider:
+# one TLS provider for the whole tree.
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
@@ -176,15 +175,11 @@ rcgen = "0.14"
 # HTTP client. rustls instead of the default native-tls so the whole tree shares
 # one TLS stack, with no native-tls/tokio-native-tls/hyper-tls.
 #
-# rustls-no-provider (not `rustls`, which resolves to `_ring,
-# rustls-no-provider`): the CLIENT side of the tree runs rustls on the
-# pure-Rust RustCrypto provider (see `scratchy-tls`), so no C toolchain is
-# compiled for it. scratchy-tls owns agent construction — every agent comes
-# from `scratchy_tls::agent_config()`, and root clippy.toml bans the ureq
-# construction doors, so skipping it is a CI failure, not a first-HTTPS
-# panic. The SERVER side (`scratchy-serving-api/tls`, server.rs) still runs
-# ring — production TLS termination is not covered by the RustCrypto
-# acceptance.
+# rustls-no-provider (not `rustls`): scratchy-tls installs the provider —
+# rustls's ring, the server's (`scratchy-serving-api/tls`, server.rs) — in the
+# one place agents are built. Every agent comes from
+# `scratchy_tls::agent_config()`, and root clippy.toml bans the ureq
+# construction doors, so skipping it is a CI failure, not a first-HTTPS panic.
 #
 # reqwest is TEST-ONLY: scratchy-e2e, and scratchy-serving-api's
 # dev-dependencies. Nothing shipped links it — the CLI, the benchmarks and the
@@ -200,14 +195,7 @@ rcgen = "0.14"
 # `main()`.
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
-# The RustCrypto provider scratchy-tls installs into every ureq agent. Exact
-# pin: it is a pre-release ("DO NOT USE IN PRODUCTION" upstream — accepted for
-# the non-critical client paths it guards, user order 2026-11-27), and its
-# `provider()` signature is what scratchy-tls consumes; a bump is a review,
-# not a semver hop.
-rustls-rustcrypto = "=0.1.0-pre.0"
-
-# The tree's one client-TLS door: ureq agents with the provider above.
+# The tree's one client-TLS door: ureq agents with rustls's ring provider.
 scratchy-tls = { version = "0.1.0", path = "crates/core/tls" }
 reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-no-provider"] }
 

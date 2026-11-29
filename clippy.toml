@@ -32,5 +32,5 @@ disallowed-methods = [
     { path = "ureq::put", reason = "the one client-TLS door: one-shots run on a default agent with no provider; build agents from scratchy_tls::agent_config()" },
     { path = "ureq::delete", reason = "the one client-TLS door: one-shots run on a default agent with no provider; build agents from scratchy_tls::agent_config()" },
     { path = "ureq::head", reason = "the one client-TLS door: one-shots run on a default agent with no provider; build agents from scratchy_tls::agent_config()" },
-    { path = "ureq::tls::TlsConfig::builder", reason = "the one client-TLS door: the RustCrypto provider is installed by scratchy-tls; take the whole config from scratchy_tls::agent_config()" },
+    { path = "ureq::tls::TlsConfig::builder", reason = "the one client-TLS door: the provider is installed by scratchy-tls; take the whole config from scratchy_tls::agent_config()" },
 ]

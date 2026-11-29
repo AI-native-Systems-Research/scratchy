@@ -89,7 +89,7 @@ leann-core = { workspace = true, optional = true }
 ndarray = { workspace = true, optional = true }
 # ureq, not reqwest: one blocking POST to an embedding endpoint.
 ureq = { workspace = true, optional = true }
-# The TLS config that agent takes (pure-Rust provider, no C).
+# The TLS config that agent takes (the tree's one client-TLS door).
 scratchy-tls = { workspace = true, optional = true }
 itertools = "0.14"
 
