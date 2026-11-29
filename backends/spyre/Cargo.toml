@@ -64,7 +64,7 @@ scratchy-core-model = { path = "../../crates/core/model" }
 scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
 
 # Profiles apply only from a workspace root, so these repeat the root workspace's (its comments
-# say why each is set), plus the two for spyre's own compiled models.
+# say why each is set).
 [profile.dev]
 debug = "line-tables-only"
 
@@ -80,23 +80,8 @@ opt-level = 3
 [profile.release.build-override]
 opt-level = 3
 
-[profile.release.package.scratchy-models]
-debug = 0
-opt-level = 1
-
-# Spyre's compiled models: the same emitted dispatch glue as scratchy-models, the same reasoning.
-[profile.release.package.scratchy-target-spyre-models]
-debug = 0
-opt-level = 1
-
 [profile.release-dist]
 inherits = "release"
 strip = true
 lto = "fat"
 codegen-units = 1
-
-[profile.release-dist.package.scratchy-models]
-opt-level = 3
-
-[profile.release-dist.package.scratchy-target-spyre-models]
-opt-level = 3
