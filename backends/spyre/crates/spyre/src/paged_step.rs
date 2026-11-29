@@ -728,7 +728,11 @@ pub fn batch_sources(
     Ok(StepSources {
         masks: vec![(step.chunk_masks(), chunk_masks, vec![c * e, slots])],
         int32: vec![
-            (step.rep_rows(), le_words(fold(&rep)), vec![e * per as usize]),
+            (
+                step.rep_rows(),
+                le_words(fold(&rep)),
+                vec![e * per as usize],
+            ),
             (
                 step.chunk_pages(),
                 le_words(fold(&pages)),
