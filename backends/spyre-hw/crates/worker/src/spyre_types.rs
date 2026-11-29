@@ -42,15 +42,20 @@ pub(crate) struct DecodeBuckets {
 }
 
 impl DecodeBuckets {
-    /// The buckets the loader minted, or `None` when it minted none — a binary with no decode
-    /// bundle, the loader's to name.
-    pub(crate) fn of(mut buckets: Vec<BundleMeta>) -> Option<Self> {
-        buckets.sort_by_key(BundleMeta::reach);
-        let widest = buckets.pop()?;
-        Some(Self {
-            narrower: buckets,
-            widest,
-        })
+    /// The buckets of a decode bundle's metas — `first` and the `rest`, so there is at least one:
+    /// every bake ships a decode bundle. The widest by reach is held apart, the rest ascend.
+    pub(crate) fn of(first: BundleMeta, rest: impl IntoIterator<Item = BundleMeta>) -> Self {
+        let mut widest = first;
+        let mut narrower = Vec::new();
+        for meta in rest {
+            if meta.reach() >= widest.reach() {
+                narrower.push(std::mem::replace(&mut widest, meta));
+            } else {
+                narrower.push(meta);
+            }
+        }
+        narrower.sort_by_key(BundleMeta::reach);
+        Self { narrower, widest }
     }
 
     /// ⭐ THE BUCKET A STEP REACHING `need` POSITIONS RUNS — the narrowest that reaches them, else

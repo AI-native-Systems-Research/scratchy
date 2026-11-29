@@ -1108,8 +1108,8 @@ impl SpyreWorker {
             Some(f) => sharded_bundle(bundle, f)?,
             None => bundle,
         };
-        let (dparsed_all, pparsed) = {
-            let d = vec![wiring_to_parsed(&wirings.decode)?];
+        let (dparsed_owned, pparsed) = {
+            let d = wiring_to_parsed(&wirings.decode)?;
             // A model with no batched-prefill program simply has none; the
             // chunked path below already handles `None`.
             let p = match wirings.prefill.as_ref() {
@@ -1119,7 +1119,7 @@ impl SpyreWorker {
             (d, p)
         };
         // Model-level dims are identical across cap buckets, so the first is the reference.
-        let dparsed = &dparsed_all[0];
+        let dparsed = &dparsed_owned;
 
         // NOT overlapped, and the measurement is why. Starting the decode bundle load before
         // `load_weights` gained nothing on startup (still 20s) and cost decode 11.6 -> 11.3 tok/s.
@@ -1281,7 +1281,7 @@ impl SpyreWorker {
         // Program order: the prefill rungs first, then the decode rungs, each ascending by reach —
         // so decode rung `j`'s program index is `prefill_rungs.len() + j`.
         #[cfg(not(feature = "spyre-hw"))]
-        let (session, decode_rungs, prefill_rungs) = {
+        let (session, (decode_first, decode_wider), prefill_rungs) = {
             // ⭐ THE PROGRAMS COME OUT OF THE REGISTRY, BY FINGERPRINT. `#[forward]` submitted them
             // as const data; the bundle names which set is this model's. That is the same resolver
             // the ladder rungs and the re-rolled siblings already use, so a program is found in one
@@ -1311,37 +1311,47 @@ impl SpyreWorker {
             // graph walked over fewer or more pages, so the rungs share the weights and the pools by
             // tensor id. Ascending by reach. A bundle with no ladder is its own one rung, at the walk
             // its wiring states (`None`).
-            let rungs = |fp: &'static str| -> ExecutorResult<Vec<EmuRung>> {
+            // A bundle's rungs, the narrowest and the wider ones in ladder order — at least one: a
+            // rolled bundle's ladder is never empty, and an unrolled bundle is its own one rung.
+            let rungs = |fp: &'static str| -> ExecutorResult<(EmuRung, Vec<EmuRung>)> {
                 let code = scratchy_target_spyre::bundle_code::bundle::<
                     scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
                 >(fp)
                 .ok_or_else(|| werr(format!("no KTIR bundle registered for fp={fp}")))?;
-                // Ascending by reach: the ladder's rungs strictly ascend by type (`BakedLadder`).
-                let v: Vec<EmuRung> = match &code.reroll {
-                    Some(meta) => meta
-                        .ladder()
-                        .rungs()
-                        .iter()
-                        .map(|r| match r.bodies.first() {
-                            Some(b) if !b.body.is_none() => Ok(EmuRung {
-                                fp: b.body.as_str(),
-                                bodies: Some(&r.bodies[..]),
-                            }),
-                            _ => Err(werr(format!(
-                                "bundle {fp}: a ladder rung of {} slots names no body",
-                                r.active_cap.get()
-                            ))),
-                        })
-                        .collect::<ExecutorResult<_>>()?,
-                    None => vec![EmuRung { fp, bodies: None }],
+                let emu_rung = |r: &'static scratchy_target_spyre::bundle_code::LadderRung<
+                    'static,
+                >| {
+                    match r.bodies.first() {
+                        Some(b) if !b.body.is_none() => Ok(EmuRung {
+                            fp: b.body.as_str(),
+                            bodies: Some(&r.bodies[..]),
+                        }),
+                        _ => Err(werr(format!(
+                            "bundle {fp}: a ladder rung of {} slots names no body",
+                            r.active_cap.get()
+                        ))),
+                    }
                 };
-                Ok(v)
+                // Ascending by reach: the ladder's rungs strictly ascend by type (`BakedLadder`).
+                match &code.reroll {
+                    Some(meta) => {
+                        let (first, wider) = meta.ladder().split_first();
+                        Ok((
+                            emu_rung(first)?,
+                            wider.iter().map(emu_rung).collect::<ExecutorResult<_>>()?,
+                        ))
+                    }
+                    None => Ok((EmuRung { fp, bodies: None }, Vec::new())),
+                }
             };
-            let prefill_rungs = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
-                (Some(_), Some(pb)) => rungs(pb.fp)?,
+            let prefill_rungs: Vec<EmuRung> = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
+                (Some(_), Some(pb)) => {
+                    let (first, wider) = rungs(pb.fp)?;
+                    std::iter::once(first).chain(wider).collect()
+                }
                 _ => Vec::new(),
             };
-            let decode_rungs = rungs(bundle.decode[0].fp)?;
+            let (decode_first, decode_wider) = rungs(bundle.decode[0].fp)?;
             let mut programs: Vec<(
                 &[scratchy_target_spyre::bundle_code::LaunchGroup<
                     'static,
@@ -1357,7 +1367,7 @@ impl SpyreWorker {
                     ));
                 }
             }
-            for r in &decode_rungs {
+            for r in std::iter::once(&decode_first).chain(&decode_wider) {
                 programs.push((
                     groups(r.fp)?,
                     dparsed.output_ids.iter().map(|i| *i as u64).collect(),
@@ -1378,7 +1388,7 @@ impl SpyreWorker {
                 "[timing] SpyreSession::new_multi took {:.2}s",
                 _t_sess.elapsed().as_secs_f64()
             );
-            (s, decode_rungs, prefill_rungs)
+            (s, (decode_first, decode_wider), prefill_rungs)
         };
         // The context the sized pool will actually serve (tokens) — the ONE context law's answer
         // (`resolve_served_context`) over the declaration and what the budget funds, decided in
@@ -3071,11 +3081,10 @@ impl SpyreWorker {
 
         #[cfg(feature = "spyre-hw")]
         let (decode, prefill) = {
-            let decode: Vec<BundleMeta> = dparsed_all
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| mk_meta(p, decode_prog_base + i, &wirings.decode))
-                .collect();
+            let decode = DecodeBuckets::of(
+                mk_meta(dparsed_owned, decode_prog_base, &wirings.decode),
+                [],
+            );
             // ⭐ ON A CARD EVERY PROMPT-CHUNK META LIVES ON ITS CHUNK RUNG, beside the session it
             // was built for ([`ChunkLadder`]); the per-forward prompt list is the emulator's.
             drop(pparsed);
@@ -3086,7 +3095,7 @@ impl SpyreWorker {
         // step's page table and mask stack and bounds the positions it may run).
         #[cfg(not(feature = "spyre-hw"))]
         let (decode, prefill) = {
-            drop(dparsed_all);
+            drop(dparsed_owned);
             drop(pparsed);
             let at_walk = |mut meta: BundleMeta, rung: &EmuRung| {
                 // ⭐ EACH CLASS AT ITS RUNG'S BAKED WALK — `RungBody::walk`, the walk the bake
@@ -3100,20 +3109,24 @@ impl SpyreWorker {
                 }
                 meta
             };
-            let decode = decode_rungs
-                .iter()
-                .enumerate()
-                .map(|(j, rung)| {
-                    Ok(at_walk(
-                        mk_meta(
-                            wiring_to_parsed(&wirings.decode)?,
-                            prefill_rungs.len() + j,
-                            &wirings.decode,
-                        ),
-                        rung,
-                    ))
-                })
-                .collect::<ExecutorResult<Vec<BundleMeta>>>()?;
+            let decode_meta = |j: usize, rung: &EmuRung| -> ExecutorResult<BundleMeta> {
+                Ok(at_walk(
+                    mk_meta(
+                        wiring_to_parsed(&wirings.decode)?,
+                        prefill_rungs.len() + j,
+                        &wirings.decode,
+                    ),
+                    rung,
+                ))
+            };
+            let decode = DecodeBuckets::of(
+                decode_meta(0, &decode_first)?,
+                decode_wider
+                    .iter()
+                    .enumerate()
+                    .map(|(j, rung)| decode_meta(j + 1, rung))
+                    .collect::<ExecutorResult<Vec<BundleMeta>>>()?,
+            );
             let prefill = match wirings.prefill.as_ref() {
                 Some(pw) => prefill_rungs
                     .iter()
@@ -3124,10 +3137,6 @@ impl SpyreWorker {
             };
             (decode, prefill)
         };
-        // ⭐ THE DECODE BUCKETS, NEVER EMPTY — every bake ships a decode bundle, so a binary with
-        // none does not match its bake, named here at load.
-        let decode = DecodeBuckets::of(decode)
-            .unwrap_or_else(|| panic!("{arch}: the bake shipped no decode bundle"));
         let reaches = |metas: &mut dyn Iterator<Item = &BundleMeta>| -> Vec<usize> {
             metas.map(|b| b.reach()).collect()
         };

@@ -901,6 +901,12 @@ impl<'m, 'a> Ladder<'m, 'a> {
         self.rungs
     }
 
+    /// The narrowest rung and the wider ones, in order — total, because a baked ladder has at least
+    /// one rung ([`BakedLadder`]'s law, which its fallback index proves).
+    pub fn split_first(self) -> (&'m LadderRung<'a>, &'m [LadderRung<'a>]) {
+        (&self.rungs[0], &self.rungs[1..])
+    }
+
     /// ⭐ THE RUNG A STEP REACHING `positions` RUNS — its index and the rung: the narrowest whose sweep
     /// covers them, else the baked fallback.
     pub fn rung_for(self, positions: u64) -> (usize, &'m LadderRung<'a>) {
