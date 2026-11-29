@@ -2134,7 +2134,7 @@ mod tests {
         let k = TopK::new(NonZeroU32::new(2).expect("top 2"));
         let (router, bundle) = (RouterBundle::SharedFused, ExpertBundle::SharedFused);
         let matmul = |proj, m, inputs| {
-            let quant = ExpertQuant::declared(64, 4);
+            let quant = ExpertQuant::of(scratchy_tensors::Codes::affine(4, 64).unwrap());
             let n = 32;
             op(
                 SubOp::ExpertMatmul {
@@ -2215,7 +2215,7 @@ mod tests {
         let ops = |scores_read_again: bool, rows: u32, experts: u32, top_k: u32| {
             let (experts, k) = (NumExperts::new(nz(experts)), TopK::new(nz(top_k)));
             let matmul = |proj, n, inputs| {
-                let quant = ExpertQuant::declared(64, 4);
+                let quant = ExpertQuant::of(scratchy_tensors::Codes::affine(4, 64).unwrap());
                 let m = SubOp::ExpertMatmul {
                     proj,
                     n,
@@ -2603,7 +2603,7 @@ mod tests {
         use crate::subtile_ir::{ExpertBundle, ExpertProj, GatedAct, SharedExpertBound, TopK};
         let matmul = |proj, n, inputs| {
             let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
-            let quant = ExpertQuant::declared(64, 4);
+            let quant = ExpertQuant::of(scratchy_tensors::Codes::affine(4, 64).unwrap());
             let bundle = ExpertBundle::SwitchGlu;
             op(
                 SubOp::ExpertMatmul {
@@ -2675,7 +2675,10 @@ mod tests {
         use crate::subtile_ir::{ExpertBundle, ExpertProj, SharedExpertBound, TopK, UngatedAct};
         let k = TopK::new(std::num::NonZeroU32::new(2).expect("two experts"));
         let matmul = |proj, n, inputs| {
-            let (quant, bundle) = (ExpertQuant::declared(64, 4), ExpertBundle::SharedFused);
+            let (quant, bundle) = (
+                ExpertQuant::of(scratchy_tensors::Codes::affine(4, 64).unwrap()),
+                ExpertBundle::SharedFused,
+            );
             op(
                 SubOp::ExpertMatmul {
                     proj,

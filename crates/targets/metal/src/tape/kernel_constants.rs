@@ -747,11 +747,8 @@ pub struct MetalCodes {
     /// Whether its kernels may read its codes stored otherwise than written (offset-8, planes:
     /// MLX-affine's 4-bit codes, [`AffineCodesTarget::for_bits`]).
     pub rewritable: bool,
-    /// Whether its NAX expert GEMM has the producer schedule ([`super::quantized::NaxDequant`]):
-    /// the FP4 E2M1 loader keeps every simdgroup loading W.
-    pub nax_producer: bool,
-    /// The groups its NAX expert GEMM is instantiated at.
-    pub nax_groups: &'static [u32],
+    /// How its NAX expert GEMM fills a W tile.
+    pub nax: NaxLoader,
 }
 
 impl MetalCodes {
@@ -759,15 +756,40 @@ impl MetalCodes {
         match format {
             scratchy_tensors::CodesFormat::Affine => Self {
                 rewritable: true,
-                nax_producer: true,
-                nax_groups: super::ids::NAX_GROUP_SIZES,
+                nax: NaxLoader::Block,
             },
             scratchy_tensors::CodesFormat::Mxfp4 => Self {
                 rewritable: false,
-                nax_producer: false,
-                nax_groups: &[32],
+                nax: NaxLoader::Inline,
             },
         }
+    }
+}
+
+/// How a NAX expert GEMM fills its W tile (`quantized_qmm_nax.metal`'s `qmm_t_nax_impl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NaxLoader {
+    /// MLX's `QuantizedBlockLoader`: one scale a thread a K step, so a group no smaller than the
+    /// tile's K (a [`super::ids::NaxGroupSize`]); with the producer schedule
+    /// ([`super::quantized::NaxDequant`]).
+    Block,
+    /// The inline FP4 loader: each byte's own group's scale, so any group its format is written
+    /// at; every simdgroup loads W (no producer schedule).
+    Inline,
+}
+
+impl NaxLoader {
+    /// Whether it reads codes written in groups of `group` (one of their format's own).
+    pub const fn takes(self, group: u32) -> bool {
+        match self {
+            Self::Block => super::ids::NaxGroupSize::new(group).is_some(),
+            Self::Inline => true,
+        }
+    }
+
+    /// Whether it has the producer schedule.
+    pub const fn producer(self) -> bool {
+        matches!(self, Self::Block)
     }
 }
 

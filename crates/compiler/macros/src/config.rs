@@ -1233,7 +1233,7 @@ fn head_codes_stated(head: &crate::arch_spec::DeclaredArchSpec, json: &serde_jso
     let Ok(Some(q)) = crate::quantization::QuantizationConfig::parse(json) else {
         return true;
     };
-    let crate::quantization::QuantMethod::Affine { per_module, .. } = &q.method else {
+    let crate::quantization::QuantMethod::Mlx { per_module, .. } = &q.method else {
         return true;
     };
     per_module.is_empty()
@@ -1828,7 +1828,7 @@ fn refuse_unlowered_mixed_bits(
     target: &dyn crate::target::TargetEmitter,
 ) -> Result<(), ConfigError> {
     if let Some(cfg) = &model.quantization
-        && let crate::quantization::QuantMethod::Affine { per_module, .. } = &cfg.method
+        && let crate::quantization::QuantMethod::Mlx { per_module, .. } = &cfg.method
         && !per_module.is_empty()
         && !target.lowers_mixed_bit_affine()
     {
@@ -3867,10 +3867,7 @@ mod tests {
             let id = program.weights.find(path).expect("a weight of the head");
             storage_format_for_weight(&program, &fuf, id, layer, &head)
         };
-        let affine = |bits| StorageFormat::Affine {
-            bits,
-            group_size: 64,
-        };
+        let affine = |bits| StorageFormat::Mlx(scratchy_tensors::Codes::affine(bits, 64).unwrap());
         let layer = Some(crate::classified::UnrollIndex(0));
         assert_eq!(stored(&["self_attn", "q_a_proj"], layer), affine(4));
         assert_eq!(stored(&["self_attn", "embed_q"], layer), affine(4));
@@ -3880,7 +3877,7 @@ mod tests {
         let target = load_file_declared(&target_path).expect("loads");
         assert!(matches!(
             target.quantization.map(|q| q.method),
-            Some(crate::quantization::QuantMethod::Affine { per_module, .. }) if !per_module.is_empty()
+            Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) if !per_module.is_empty()
         ));
         assert!(target.lender_quantization.is_none());
     }

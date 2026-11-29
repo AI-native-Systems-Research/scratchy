@@ -39,10 +39,7 @@ impl TargetEmitter for Metal {
 
     /// A checked-in quantized config lowers as its preset would: MLX affine or NVFP4.
     fn lowers_quantized_config(&self, method: &QuantMethod) -> bool {
-        matches!(
-            method,
-            QuantMethod::Affine { .. } | QuantMethod::Nvfp4 { .. }
-        )
+        matches!(method, QuantMethod::Mlx { .. } | QuantMethod::Nvfp4 { .. })
     }
 
     /// Every affine kernel takes its own width and group, so a per-module override map lowers.

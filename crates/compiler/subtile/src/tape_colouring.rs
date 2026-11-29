@@ -977,7 +977,7 @@ mod tests {
             TopK::new(nz(2)),
             ExpertBundle::Fused,
         );
-        let quant = ExpertQuant::declared(64, 4);
+        let quant = ExpertQuant::of(scratchy_tensors::Codes::affine(4, 64).unwrap());
         let proj = ExpertProj::Gate;
         let router = RouterBundle::Fused;
         let (sort, combine) = (

@@ -68,8 +68,20 @@ macro_rules! codes {
 
             /// Whether it is written at `bits`-wide codes in groups of `group`.
             pub const fn takes(self, bits: u32, group: u32) -> bool {
+                self.takes_bits(bits) && self.takes_group(group)
+            }
+
+            /// Whether it is written at `bits`-wide codes (in some group).
+            pub const fn takes_bits(self, bits: u32) -> bool {
                 match self {
-                    $(Self::$name => matches!(bits, $($bits)|+) && matches!(group, $($group)|+),)+
+                    $(Self::$name => matches!(bits, $($bits)|+),)+
+                }
+            }
+
+            /// Whether it is written in groups of `group` (at some width).
+            pub const fn takes_group(self, group: u32) -> bool {
+                match self {
+                    $(Self::$name => matches!(group, $($group)|+),)+
                 }
             }
         }

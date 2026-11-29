@@ -626,7 +626,7 @@ impl FusedMoEOps for FusedMoELayer {
     }
 
     /// Macro-emitted load entry for MLX-affine int4 MoE checkpoints
-    /// (metal). The macro detects `StorageFormat::Affine` on the MoE
+    /// (metal). The macro detects MLX-affine `StorageFormat::Mlx` on the MoE
     /// source weights and emits this call site with `group_size` and
     /// `bits` baked in from the model's `quantization_config`.
     #[allow(clippy::too_many_arguments)]

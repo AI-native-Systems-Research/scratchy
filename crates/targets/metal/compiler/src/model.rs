@@ -765,13 +765,8 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 n.op,
                 scratchy_forward_compiler_macro::weight_vocab::weight_storage_of(n),
             ) {
-                (
-                    OpKind::Embed,
-                    Some(scratchy_forward_compiler_macro::quantization::StorageFormat::Affine {
-                        group_size,
-                        bits,
-                    }),
-                ) => Some((affine_group(*group_size), affine_bits(*bits))),
+                (OpKind::Embed, Some(storage)) => (storage.affine())
+                    .map(|(group_size, bits)| (affine_group(group_size), affine_bits(bits))),
                 _ => None,
             }
         });

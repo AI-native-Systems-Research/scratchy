@@ -3498,7 +3498,7 @@ pub(crate) mod tests {
             let input = ops.len().checked_sub(1).map_or(Ext(0), Op);
             ops.push(op(SubOp::MatmulTile { n: 64, weight }, vec![input, Ext(1)]));
             let x = ops.len() - 1;
-            let quant = ExpertQuant::declared(64, bits);
+            let quant = ExpertQuant::of(scratchy_tensors::Codes::affine(bits, 64).unwrap());
             let proj = ExpertProj::Gate;
             let shared = SharedExpertBound(None);
             ops.extend([

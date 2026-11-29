@@ -436,7 +436,7 @@ enum FieldLoad {
         intermediate_size: usize,
         hidden_size: usize,
         /// `Some((group_size, bits))` when the macro detected
-        /// `StorageFormat::Affine` on the MoE source weight — emits
+        /// MLX-affine `StorageFormat::Mlx` on the MoE source weight — emits
         /// the `load_affine` call site, `bits` each routed-expert
         /// projection's own width. `None` → Dense BF16 path → cuda
         /// `load` call site.
@@ -757,10 +757,10 @@ fn moe_affine_plan(
     prefix: &str,
     accessor: &WeightAccessor,
 ) -> (Option<(u32, crate::quantization::ExpertBits)>, Option<u32>) {
-    use crate::quantization::{ExpertBits, StorageFormat};
+    use crate::quantization::ExpertBits;
     let (src, idx) = accessor.source_weights[0];
-    let StorageFormat::Affine { group_size, bits } =
-        crate::quantization::storage_format_for_weight(program, fuf, src, idx, model)
+    let Some((group_size, bits)) =
+        crate::quantization::storage_format_for_weight(program, fuf, src, idx, model).affine()
     else {
         return (None, None);
     };
@@ -1069,7 +1069,7 @@ fn plan_field_load(
     // affine offsets); the field_load arm always routes to
     // `EmbeddingAffine` since the storage is known-Affine by
     // construction (its weight-binding pass gates on
-    // `StorageFormat::Affine`).
+    // MLX-affine `StorageFormat::Mlx`).
     let is_affine_quant_embedding = ty.ends_with("::AffineQuantEmbedding")
         || ty == "AffineQuantEmbedding"
         || ty.ends_with("layers::AffineQuantEmbedding");
@@ -1516,7 +1516,9 @@ fn plan_field_load(
         let (group_size, bits) = match crate::quantization::storage_format_for_weight(
             program, fuf, only_src, only_idx, model,
         ) {
-            crate::quantization::StorageFormat::Affine { group_size, bits } => (group_size, bits),
+            crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
+                (codes.group(), codes.bits())
+            }
             // compressed-tensors INT4 experts (cyankiwi g32): pass the REAL
             // (group_size, bits) through. The marlin expert load uses
             // `cfg.group_size` to size `num_groups` and permute the scales,
@@ -1554,29 +1556,38 @@ fn plan_field_load(
         // it MUST tolerate the Dense/verbatim config and default its storage
         // params rather than panic — that config never becomes the
         // runtime-selected specialization.
-        let only_src = accessor.source_weights[0].0;
         let only_idx = accessor.source_weights[0].1;
-        let experts =
-            crate::quantization::storage_format_for_weight(program, fuf, only_src, only_idx, model)
-                .codes();
-        // Router gate widths at the gpt-oss path `{prefix}.router` (NOT `.gate`):
-        // `affine_role_widths` honors preset `bits_overrides` and MLX per-module maps alike;
-        // falls back to the experts' (the jesusoctavioas 2-bit checkpoint quantizes the router
-        // at the preset's own width, so the fallback is the live path).
+        let method = model.quantization.as_ref().map(|qc| &qc.method);
+        // The bank's storage, each projection resolved on its own path
+        // (`moe_expert_codes`); its kernels and loader read one storage for all three.
+        let gated = scratchy_subtile::subtile_ir::ExpertBody::Gated(
+            scratchy_subtile::subtile_ir::GatedAct::SwigluOai,
+        );
+        let experts = method
+            .and_then(|m| {
+                crate::quantization::moe_expert_codes(program, m, &prefix, only_idx, gated)
+            })
+            .map(|bank| match bank {
+                crate::quantization::ExpertCodes::Gated { gate, up, down }
+                    if gate == up && up == down =>
+                {
+                    up
+                }
+                other => panic!(
+                    "{}: gpt-oss bank `{prefix}` is stored {other:?}: its kernels read one storage \
+                     for gate, up and down",
+                    model.name
+                ),
+            });
+        // Router storage at the gpt-oss path `{prefix}.router` (NOT `.gate`): `mlx_role_codes`
+        // honors preset `bits_overrides` and MLX per-module maps alike; a map leaving it
+        // unlisted leaves it at the experts' (the jesusoctavioas 2-bit checkpoint quantizes the
+        // router at the preset's own width).
         let router = experts.map(|codes| {
             let router_path = format!("{prefix}.router");
-            (model.quantization.as_ref())
-                .and_then(|qc| {
-                    crate::quantization::affine_role_widths(
-                        program,
-                        &qc.method,
-                        &router_path,
-                        only_idx,
-                    )
-                })
-                .map(|(group, bits)| {
-                    scratchy_tensors::Codes::affine(bits, group)
-                        .expect("an MLX-affine role's widths are ones MLX-affine takes")
+            method
+                .and_then(|m| {
+                    crate::quantization::mlx_role_codes(program, m, &router_path, only_idx)
                 })
                 .unwrap_or(codes)
         });
@@ -1650,8 +1661,9 @@ fn plan_field_load(
         // `storage_format_for_weight` lookup the `is_linear` arm uses
         // below. Single source by construction (assertion above).
         let only_src = accessor.source_weights[0].0;
-        if let crate::quantization::StorageFormat::Affine { bits, group_size } =
+        if let Some((group_size, bits)) =
             crate::quantization::storage_format_for_weight(program, fuf, only_src, None, model)
+                .affine()
         {
             let prefix = prefixes.into_iter().next().unwrap();
             // The loader follows the ACCESSOR type the solver picked, so the
@@ -1746,10 +1758,11 @@ fn plan_field_load(
             let mut affine: Option<(u32, u32)> = None;
             if embed_is_affine_repr {
                 for (wid, _idx) in &accessor.source_weights {
-                    if let crate::quantization::StorageFormat::Affine { bits, group_size } =
+                    if let Some((group_size, bits)) =
                         crate::quantization::storage_format_for_weight(
                             program, fuf, *wid, None, model,
                         )
+                        .affine()
                     {
                         affine = Some((group_size, bits));
                         break;
@@ -1762,7 +1775,7 @@ fn plan_field_load(
             };
         }
         // MLX-affine int4 storage: every source weight resolves to
-        // `StorageFormat::Affine`. Single-source only — see the doc
+        // MLX-affine `StorageFormat::Mlx`. Single-source only — see the doc
         // comment on `FieldLoad::LinearAffine` for why concat is
         // excluded here. A mismatched fuse (e.g. one Affine, one
         // Dense) is an upstream weights-manifest authoring error and
@@ -1778,7 +1791,8 @@ fn plan_field_load(
             let fmt =
                 crate::quantization::storage_format_for_weight(program, fuf, *wid, *idx, model);
             match fmt {
-                crate::quantization::StorageFormat::Affine { bits, group_size } => {
+                crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
+                    let (group_size, bits) = (codes.group(), codes.bits());
                     if let Some((eg, eb)) = affine_params
                         && (eg, eb) != (group_size, bits)
                     {
@@ -2029,7 +2043,7 @@ pub(crate) fn norm_weight_runtime_offset(model: &ModelParams) -> f32 {
         // separate kernel with no offset and is unaffected either way.)
         let is_mlx_affine = matches!(
             model.quantization.as_ref().map(|qc| &qc.method),
-            Some(crate::quantization::QuantMethod::Affine { .. })
+            Some(crate::quantization::QuantMethod::Mlx { .. })
         );
         if is_mlx_affine { 0.0 } else { 1.0 }
     } else {
@@ -2082,7 +2096,8 @@ fn expert_input_probe(
     let prefix = safetensors_prefix(program.weight_naming(), &model.arch, id, index);
     let packed_cols = match storage {
         crate::quantization::StorageFormat::Dense => k,
-        crate::quantization::StorageFormat::Affine { bits, .. } => {
+        crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => {
+            let bits = &codes.bits();
             let fc1 = model
                 .quantization
                 .as_ref()
@@ -2202,7 +2217,7 @@ fn emit_fingerprint_check(
         // sibling triple. Dense's same `.weight` suffix is disjoint
         // because the affine `tensor_info` shape gate above keys on
         // `hidden_size / pack_factor` rather than `hidden_size`.
-        Some(crate::quantization::QuantMethod::Affine { .. }) => ("weight", "qweight"),
+        Some(crate::quantization::QuantMethod::Mlx { .. }) => ("weight", "qweight"),
         // NVFP4 ships `.weight` (U8 packed E2M1) + `.weight_scale`
         // (fp8 block scale) + `.weight_scale_2` (f32 global). The
         // `.weight_scale_2` global is unique to NVFP4 — FP8 has only
@@ -2355,7 +2370,7 @@ fn emit_fingerprint_check(
     // load-time gate).
     let mlx_affine_exclusion = matches!(
         model.quantization.as_ref().map(|qc| &qc.method),
-        Some(crate::quantization::QuantMethod::Affine { .. })
+        Some(crate::quantization::QuantMethod::Mlx { .. })
     );
     let mlx_marker_tensor = under_root(
         &dec_root,
@@ -2591,7 +2606,7 @@ fn emit_fingerprint_check(
         // affine weight may be the embedding its target lends it). Each module the map DOES list
         // must then ship its `.scales` sibling, and the per-role bit-map gate below carries the
         // positive affine sniff.
-        Some(crate::quantization::QuantMethod::Affine { per_module, .. }) => match fp_leaf_group {
+        Some(crate::quantization::QuantMethod::Mlx { per_module, .. }) => match fp_leaf_group {
             None => {
                 let scales = per_module.iter().map(|(k, _)| format!("{k}.scales"));
                 quote! { #(if !gw.contains(#scales) { return false; })* }
@@ -2937,7 +2952,7 @@ fn emit_fingerprint_check(
     // here we just need a precise embed-shape gate so a checkpoint
     // doesn't false-positive against the wrong affine sub-variant.
     let embed_expects_packed: bool = match model.lent_quantization().map(|qc| &qc.method) {
-        Some(crate::quantization::QuantMethod::Affine {
+        Some(crate::quantization::QuantMethod::Mlx {
             quantize_embed,
             bits_overrides,
             per_module,
@@ -2971,7 +2986,7 @@ fn emit_fingerprint_check(
         _ => false,
     };
     let embed_hidden_lit: TokenStream = match model.lent_quantization().map(|qc| &qc.method) {
-        Some(method @ crate::quantization::QuantMethod::Affine { .. }) if embed_expects_packed => {
+        Some(method @ crate::quantization::QuantMethod::Mlx { .. }) if embed_expects_packed => {
             // Use the embed's OWN bits, not the section default: MLX
             // mixed/dynamic checkpoints (OptiQ) pack `embed_tokens` at
             // 8-bit (hidden/4) while the default is 4-bit (hidden/8).
@@ -3214,7 +3229,9 @@ fn emit_weights_struct(
                         // type stays `Embedding` / `LinearLayer` — no
                         // separate AffineLinear runtime type is generated
                         // by the macro.
-                        crate::quantization::StorageFormat::Affine { .. },
+                        // MXFP4 likewise, through the accessors that load it as written — the
+                        // MoE banks (`GptOssMoELayer` takes its `Codes`).
+                        crate::quantization::StorageFormat::Mlx(_),
                         false,
                         false,
                         false
@@ -3225,13 +3242,6 @@ fn emit_weights_struct(
                         // `LinearLayer::Nvfp4(..)` at runtime — the accessor
                         // type stays `LinearLayer`, like Affine.
                         crate::quantization::StorageFormat::Nvfp4 { .. },
-                        false,
-                        false,
-                        false
-                    ) | (
-                        // MXFP4 pairs with the accessors that load it as written — the MoE
-                        // banks (`GptOssMoELayer` takes its `Codes`) — like Affine.
-                        crate::quantization::StorageFormat::Mxfp4,
                         false,
                         false,
                         false
@@ -5600,8 +5610,11 @@ fn emit_unindexed_let(
             // must still codegen (it is never the runtime-selected
             // specialization), so default its storage params —
             // the GemmaSwitchGlu tolerance.
-            let codes = codes_tokens(experts.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
-            let router = router_codes_tokens(router.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
+            let codes =
+                codes_tokens(experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES));
+            let router = router_codes_tokens(
+                router.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES),
+            );
             quote! {
                 let #name = crate::__gpu::layers_moe::GptOssMoELayer::load(
                     gw,
@@ -5617,14 +5630,6 @@ fn emit_unindexed_let(
         }
     }
 }
-
-/// The expert storage the Dense/verbatim config's op-keyed MoE arms load at (never the
-/// runtime-selected specialization): MLX-affine 4-bit in groups of 64.
-const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
-    match scratchy_tensors::Codes::affine(4, 64) {
-        Some(codes) => codes,
-        None => panic!("MLX-affine takes 4 bits in groups of 64"),
-    };
 
 /// A gpt-oss router's storage as an emitted constant: the router loads dequantized from
 /// MLX-affine codes, so a router stored otherwise fails the expansion, naming its storage.
@@ -6706,8 +6711,10 @@ fn emit_layered_load_body(
             let hidden_size = *hidden_size;
             // Op-keyed arm — the Dense/verbatim config's storage params
             // default rather than panic (the unindexed arm's tolerance).
-            let codes = experts.unwrap_or(DENSE_CONFIG_EXPERT_CODES);
-            let router = router_codes_tokens(router.unwrap_or(DENSE_CONFIG_EXPERT_CODES));
+            let codes = experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES);
+            let router = router_codes_tokens(
+                router.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES),
+            );
             // Per-layer expert widths (OptiQ) — same treatment as GemmaSwitchGlu: index the
             // layers' codes when their widths differ, else the one bank's. The router's widths are
             // uniform across layers (the collapsed layer-0 plan supplies them).
@@ -10729,15 +10736,13 @@ mod fingerprint_tests {
         let proper_m = proper.quantization.as_ref().map(|qc| qc.method.clone());
         let plain_m = plain.quantization.as_ref().map(|qc| qc.method.clone());
         let (
-            Some(crate::quantization::QuantMethod::Affine {
-                bits: proper_bits,
-                group_size: proper_gs,
+            Some(crate::quantization::QuantMethod::Mlx {
+                codes: proper_codes,
                 bits_overrides: proper_ov,
                 ..
             }),
-            Some(crate::quantization::QuantMethod::Affine {
-                bits: plain_bits,
-                group_size: plain_gs,
+            Some(crate::quantization::QuantMethod::Mlx {
+                codes: plain_codes,
                 bits_overrides: plain_ov,
                 ..
             }),
@@ -10745,7 +10750,7 @@ mod fingerprint_tests {
         else {
             panic!("both variants must parse as MLX-affine");
         };
-        assert_eq!((proper_bits, proper_gs), (plain_bits, plain_gs));
+        assert_eq!(proper_codes, plain_codes);
         assert!(
             plain_ov.is_empty() && !proper_ov.is_empty(),
             "premise broken: the presets differ in more than their bit map",

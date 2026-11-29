@@ -8534,7 +8534,8 @@ fn codes_scale_infix(format: CodesFormat, scale_dtype: ScaleDtype) -> &'static s
 }
 
 /// The grouped expert GEMM on NAX for experts stored `format` under `dequant`, when one is
-/// instantiated at their group ([`MetalCodes::nax_groups`]) — the aligned-N variant only: NAX is
+/// instantiated at their group ([`super::kernel_constants::NaxLoader::takes`]) — the aligned-N
+/// variant only: NAX is
 /// dispatched only when N % 64 == 0.
 fn gather_qmm_t_nax_symbol(
     dequant: NaxDequant,
@@ -8543,16 +8544,13 @@ fn gather_qmm_t_nax_symbol(
     (format, group_size, bits): (CodesFormat, AffineGroupSize, AffineBits),
 ) -> Option<&'static str> {
     let (group_size, bits) = (group_size.get(), bits.get());
-    MetalCodes::of(format)
-        .nax_groups
-        .contains(&group_size)
-        .then(|| {
-            let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
-            let (mode, stem) = (format.mode(), dequant.symbol_stem());
-            leak_symbol(format!(
-                "{mode}_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
-            ))
-        })
+    MetalCodes::of(format).nax.takes(group_size).then(|| {
+        let (d, s) = (dequant_infix(dtype), codes_scale_infix(format, scale_dtype));
+        let (mode, stem) = (format.mode(), dequant.symbol_stem());
+        leak_symbol(format!(
+            "{mode}_gather_{stem}_{d}_s_{s}_gs_{group_size}_b_{bits}_alN_true_batch_0"
+        ))
+    })
 }
 
 /// Symbol for `moe_group_scatter_<dtype>` (moe_group.metallib).
@@ -8612,10 +8610,10 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
     s.grouping == MoeGrouping::Grouped
         && at.is_nax
         && b.quant.widths.uniform().is_some_and(|w| {
-            at.codes.for_codes(b.quant.format, w.get())
+            at.codes.for_codes(b.quant.codes.format(), w.get())
                 == super::kernel_constants::AffineCodes::Offset8
         })
-        && b.quant.group_size.nax().is_some()
+        && super::ids::NaxGroupSize::new(b.quant.codes.group()).is_some()
         && hidden.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
         && inter.is_multiple_of(64.max(W4A8_GROUPED_TILE.cols()))
         && s.l.mpad_max.is_multiple_of(W4A8_TILE_ROWS)
@@ -8991,7 +8989,7 @@ fn lower_moe_step(
         let (ix, lw) = (w.of(b.bundle.weight_kind(), 0)?, layer(&l));
         let [tw, ts, tb] = crate::op_abi::expert_tensors(proj);
         let at = |t, i| source(ix, t, lw, first + i);
-        let biases = b.quant.format.has_biases().then(|| at(tb, 2));
+        let biases = b.quant.codes.format().has_biases().then(|| at(tb, 2));
         Ok([at(tw, 0), at(ts, 1)].into_iter().chain(biases).collect())
     };
     let qmv = |n_out: u32, k_in: u32, codes| AffineQmvConstants {
@@ -9007,12 +9005,12 @@ fn lower_moe_step(
         (_, MoeRows::Scratch(_)) => GatherRows::Pairs,
     };
     let gather_kernel = |kernel, n_out, k_in, gs, bits| {
-        let codes = (b.quant.format, gs, bits);
+        let codes = (b.quant.codes.format(), gs, bits);
         gather_qmv_kernel(kernel, n_out, k_in, dtype, scale_dtype, codes)
     };
     // How the experts' codes are stored for their kernels: rewritten (offset-8, planes) only
     // where the format is MLX-affine.
-    let codes_for = |bits: AffineBits| at.codes.for_codes(b.quant.format, bits.get());
+    let codes_for = |bits: AffineBits| at.codes.for_codes(b.quant.codes.format(), bits.get());
     // The commands of each of `steps`, in order.
     let each_step = |steps: &[MoeStep], bytes: &mut u32| {
         let mut commands = Vec::new();
@@ -9505,8 +9503,8 @@ fn lower_moe_step(
                 // branch; bits=2 likewise (4 codes per byte).
                 // Rows the experts multiply: the bucket's token × expert pairs.
                 let pairs = at.bucket_m * b.top_k.0;
-                let codes = (b.quant.format, gs, bits);
-                let dequant = match MetalCodes::of(b.quant.format).nax_producer {
+                let codes = (b.quant.codes.format(), gs, bits);
+                let dequant = match MetalCodes::of(b.quant.codes.format()).nax.producer() {
                     true => NaxDequant::for_shape(pairs, n_out, k_in),
                     false => NaxDequant::Loader,
                 };
@@ -13952,9 +13950,7 @@ mod tests {
     /// and 64: 8, 64 and 512 pairs — gathered, sorted and grouped.
     /// Qwen3.6-35B-A3B's MoE block (top 8, raw router input, 4-bit g64 experts) at `experts`.
     fn qwen_moe_block(experts: u32) -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{
-            AffineBits, AffineGroupSize, HiddenSize, IntermediateSize, NumExperts, TopK,
-        };
+        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, MoeBlock, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         let four = AffineBits::new(4).unwrap();
@@ -13968,8 +13964,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                format: CodesFormat::Affine,
-                group_size: AffineGroupSize::new(64).unwrap(),
+                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(four),
                     up: four,
@@ -14010,9 +14005,7 @@ mod tests {
     /// gpt-oss-120b's MoE block: 128 experts, top 4, SwiGLU-OAI over 3-bit g64 experts with
     /// per-expert LINEAR biases, raw (biased-linear) router input.
     fn gptoss_moe_block() -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{
-            AffineBits, AffineGroupSize, HiddenSize, IntermediateSize, NumExperts, TopK,
-        };
+        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, MoeBlock, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         let three = AffineBits::new(3).unwrap();
@@ -14026,8 +14019,7 @@ mod tests {
             bundle: ExpertBundle::GptOss,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                format: CodesFormat::Affine,
-                group_size: AffineGroupSize::new(64).unwrap(),
+                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: Some(three),
                     up: three,
@@ -14359,9 +14351,7 @@ mod tests {
     /// Nemotron-3-Super's LatentMoE block: an ungated relu² bank of 512 experts at top 22 over a
     /// 1024-wide latent, its router reading the 4096-wide block input, `fc1` 4-bit, `fc2` 2-bit.
     fn latent_relu2_block() -> crate::tape::step::MoeBlock {
-        use crate::tape::ids::{
-            AffineBits, AffineGroupSize, HiddenSize, IntermediateSize, NumExperts, TopK,
-        };
+        use crate::tape::ids::{AffineBits, HiddenSize, IntermediateSize, NumExperts, TopK};
         use crate::tape::step::{ExpertQuant, ExpertWidths, RouterInput};
         use scratchy_subtile::subtile_ir::{ExpertBundle, RouterBundle};
         MoeBlock {
@@ -14374,8 +14364,7 @@ mod tests {
             bundle: ExpertBundle::SharedFused,
             input: RouterInput::Raw,
             quant: ExpertQuant {
-                format: CodesFormat::Affine,
-                group_size: AffineGroupSize::new(64).unwrap(),
+                codes: scratchy_tensors::Codes::affine(4, 64).unwrap(),
                 widths: ExpertWidths {
                     gate: None,
                     up: AffineBits::new(4).unwrap(),

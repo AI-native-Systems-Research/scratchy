@@ -124,12 +124,11 @@ pub struct MoeBlock {
     pub quant: ExpertQuant,
 }
 
-/// An expert bank's storage format (which dequant its kernels run), its group size and each
-/// projection's code width.
+/// An expert bank's storage (its format — which dequant its kernels run — and group, as the
+/// bank's [`scratchy_tensors::Codes`] states them) and each projection's code width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertQuant {
-    pub format: scratchy_tensors::CodesFormat,
-    pub group_size: AffineGroupSize,
+    pub codes: scratchy_tensors::Codes,
     pub widths: ExpertWidths,
 }
 
@@ -968,17 +967,41 @@ pub struct WeightBytes {
 impl WeightBytes {
     /// An MLX-affine `n x k` weight's bytes: its codes, and a bf16 scale and bias a group.
     fn affine(n: u32, k: u32, group_size: AffineGroupSize, bits: AffineBits) -> u64 {
+        Self::stored(
+            n,
+            k,
+            scratchy_tensors::CodesFormat::Affine,
+            group_size.get(),
+            bits,
+        )
+    }
+
+    /// An `n x k` weight's bytes stored `format` in groups of `group`: its codes, and each
+    /// group's scale (a bf16, or MXFP4's E8M0 byte) and, where the format stores one, its bias.
+    fn stored(
+        n: u32,
+        k: u32,
+        format: scratchy_tensors::CodesFormat,
+        group: u32,
+        bits: AffineBits,
+    ) -> u64 {
         let (n, k) = (u64::from(n), u64::from(k));
-        n * k * u64::from(bits.get()) / 8 + n * (k / u64::from(group_size.get())) * 4
+        let scale = match format.scale() {
+            scratchy_tensors::CodesScale::Float => 2,
+            scratchy_tensors::CodesScale::E8m0 => 1,
+        };
+        let per_group = scale * (1 + u64::from(format.has_biases()));
+        n * k * u64::from(bits.get()) / 8 + n * (k / u64::from(group)) * per_group
     }
 
     /// One row's experts of `b`: its top-k experts' every projection.
     fn routed(b: &MoeBlock) -> u64 {
         let (inter, hidden) = (b.inter.get(), b.hidden.get());
-        let (w, gs) = (b.quant.widths, b.quant.group_size);
-        let expert = (w.gate.map_or(0, |g| Self::affine(inter, hidden, gs, g)))
-            + Self::affine(inter, hidden, gs, w.up)
-            + Self::affine(hidden, inter, gs, w.down);
+        let (w, codes) = (b.quant.widths, b.quant.codes);
+        let at = |n, k, bits| Self::stored(n, k, codes.format(), codes.group(), bits);
+        let expert = (w.gate.map_or(0, |g| at(inter, hidden, g)))
+            + at(inter, hidden, w.up)
+            + at(hidden, inter, w.down);
         u64::from(b.top_k.get()) * expert
     }
 }

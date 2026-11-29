@@ -105,17 +105,12 @@ pub enum StorageFormat {
     /// `take_quantized_linear`. The runtime `GgmlLinear` kernel
     /// dispatcher already handles dtype variation.
     Ggml,
-    /// MLX-native affine INT4 quantization. Carries `bits`
-    /// (currently always 4 for `mlx-community/*-4bit` checkpoints)
-    /// and `group_size` (32, 64, or 128 — uniformly 64 across the
-    /// canonical Llama/Qwen/Gemma/Mistral/Mixtral/Phi/DeepSeek 4bit
-    /// repos sampled in P0). Per-output-row scales + biases are
-    /// stored as `<prefix>.scales` / `<prefix>.biases` (`F16`
-    /// dtype) alongside the packed weight `<prefix>.weight`
-    /// (`U32` dtype, `[N, K/8]` shape for bits=4). The kernel
-    /// reads scales/biases as `T_scale = half` and casts to float
-    /// in registers.
-    Affine { bits: u32, group_size: u32 },
+    /// An MLX storage format ([`scratchy_tensors::codes`]'s rows), at the code width and group
+    /// the weight is written at. MLX-affine: the packed `<prefix>.weight` (`U32`, `[N, K·bits/32]`)
+    /// beside per-group `<prefix>.scales` / `<prefix>.biases` in the checkpoint's scale dtype.
+    /// MXFP4: `.weight` `U32` E2M1 codes (two a byte), `.scales` `U8` E8M0 exponents, no
+    /// `.biases`, read on device as written (the exponent is a scale in the kernel).
+    Mlx(scratchy_tensors::Codes),
     /// NVIDIA ModelOpt NVFP4 weights. `.weight` is `uint8` `[N, K/2]`
     /// (two packed E2M1 codes per byte: low nibble = even element,
     /// high nibble = odd; each nibble is bit3 = sign, bits0‑2 =
@@ -130,31 +125,22 @@ pub enum StorageFormat {
     /// 16 for every ModelOpt NVFP4 checkpoint. Matches Python vLLM's
     /// `dequantize_to_dtype` (`nvfp4_emulation_utils.py`).
     Nvfp4 { group_size: u32 },
-    /// MLX MXFP4 (`scratchy_tensors::CodesFormat::Mxfp4`): `.weight` `U32` E2M1 codes (two a
-    /// byte), `.scales` `U8` E8M0 exponents, one per 32 inputs, no `.biases`. Read on device as
-    /// written (the exponent is a scale in the kernel, never folded at load).
-    Mxfp4,
 }
 
 impl StorageFormat {
-    /// The storage of a weight written as `codes`.
-    pub const fn of(codes: scratchy_tensors::Codes) -> Self {
-        match codes.format() {
-            scratchy_tensors::CodesFormat::Affine => Self::Affine {
-                bits: codes.bits(),
-                group_size: codes.group(),
-            },
-            scratchy_tensors::CodesFormat::Mxfp4 => Self::Mxfp4,
+    /// The codes of an MLX storage; `None` for every other.
+    pub const fn mlx(&self) -> Option<scratchy_tensors::Codes> {
+        match *self {
+            Self::Mlx(codes) => Some(codes),
+            _ => None,
         }
     }
 
-    /// The codes of an MLX-format storage; `None` for every other.
-    pub fn codes(&self) -> Option<scratchy_tensors::Codes> {
+    /// The `(group_size, bits)` of MLX-affine storage; `None` for every other (another MLX
+    /// format included).
+    pub const fn affine(&self) -> Option<(u32, u32)> {
         match *self {
-            Self::Affine { bits, group_size } => scratchy_tensors::Codes::affine(bits, group_size),
-            Self::Mxfp4 => {
-                scratchy_tensors::Codes::new(scratchy_tensors::CodesFormat::Mxfp4, 4, 32)
-            }
+            Self::Mlx(codes) if codes.is_affine() => Some((codes.group(), codes.bits())),
             _ => None,
         }
     }
@@ -290,21 +276,20 @@ pub enum QuantMethod {
     /// When `tie_word_embeddings: true`, the embed always ships
     /// quantized (because it's the same tensor as the quantized
     /// lm_head) and this flag has no effect.
-    Affine {
-        /// The section default's format: MLX-affine, or MXFP4 (`mode: "mxfp4"`: gpt-oss
-        /// OptiQ's default, which its unlisted routed experts are stored at). `bits` and
-        /// `group_size` are the default's; per-module entries and overrides are MLX-affine.
-        format: scratchy_tensors::CodesFormat,
-        bits: u32,
-        group_size: u32,
+    Mlx {
+        /// The section default's storage: MLX-affine at its `bits` and `group_size`, or another
+        /// MLX format (`mode: "mxfp4"`, whose expert banks a map leaves unlisted are stored at
+        /// it).
+        codes: scratchy_tensors::Codes,
         quantize_embed: bool,
         /// Per-weight-path bit-width overrides keyed by dotted-path
         /// SUFFIX (e.g. `"mlp.gate_proj"` → 8). Sorted for determinism.
         /// Gemma4-12B ships its MLP projections at 8-bit g64 while the
         /// attention projections + embed stay 4-bit; encoded in the
         /// `mlx-affine-b4-g64-mlp8` preset's `bits_overrides` map.
-        /// Empty for every uniform-bits checkpoint.
-        bits_overrides: Vec<(String, u32)>,
+        /// Empty for every uniform-bits checkpoint. Each override is the section's storage at
+        /// its own width (an MLX-affine section's: another format's section has none).
+        bits_overrides: Vec<(String, scratchy_tensors::Codes)>,
         /// MLX-native *mixed / dynamic* quantization: the `quantization`
         /// dict carries a per-MODULE entry keyed by the exact on-disk
         /// path (`language_model.model.layers.22.self_attn.q_proj`) whose
@@ -318,8 +303,8 @@ pub enum QuantMethod {
         /// against `.scales` tensors on `gemma-4-26B-A4B-it-OptiQ-4bit`);
         /// absent weights (norms, unlisted towers) stay `Dense`. Empty
         /// for uniform / suffix-preset checkpoints, which keep the
-        /// `bits` + `bits_overrides` path.
-        per_module: Vec<(String, (u32, u32))>,
+        /// `bits` + `bits_overrides` path. Each entry is MLX-affine, at its own width and group.
+        per_module: Vec<(String, scratchy_tensors::Codes)>,
     },
     /// NVIDIA ModelOpt NVFP4. Detected via `quant_method: "modelopt"`
     /// (or no `quant_method` in a standalone `hf_quant_config.json`)
@@ -381,18 +366,7 @@ impl QuantMethod {
             (Bnb4 { quant_type: t1, .. }, Bnb4 { quant_type: t2, .. }) => t1 == t2,
             (Fp8 { scheme: s1, .. }, Fp8 { scheme: s2, .. }) => s1 == s2,
             (Ggml, Ggml) => true,
-            (
-                Affine {
-                    bits: b1,
-                    group_size: g1,
-                    ..
-                },
-                Affine {
-                    bits: b2,
-                    group_size: g2,
-                    ..
-                },
-            ) => b1 == b2 && g1 == g2,
+            (Mlx { codes: c1, .. }, Mlx { codes: c2, .. }) => c1 == c2,
             (Nvfp4 { group_size: g1 }, Nvfp4 { group_size: g2 }) => g1 == g2,
             _ => false,
         }
@@ -572,10 +546,8 @@ impl QuantizationConfig {
         let obj = section.as_object().ok_or(ParseError::NotAnObject)?;
         let codes = mlx_section_codes(obj)?;
         Ok(Self {
-            method: QuantMethod::Affine {
-                format: codes.format(),
-                bits: codes.bits(),
-                group_size: codes.group(),
+            method: QuantMethod::Mlx {
+                codes,
                 quantize_embed: false,
                 bits_overrides: Vec::new(),
                 per_module: Vec::new(),
@@ -616,7 +588,7 @@ fn parse_affine_rest(
     obj: &serde_json::Map<String, serde_json::Value>,
     codes: scratchy_tensors::Codes,
 ) -> Result<QuantMethod, ParseError> {
-    let (bits, group_size) = (codes.bits(), codes.group());
+    let group_size = codes.group();
     if !codes.is_affine() && obj.contains_key("bits_overrides") {
         return Err(ParseError::BadField {
             field: "bits_overrides",
@@ -630,7 +602,7 @@ fn parse_affine_rest(
     // router to 8 over a 2/3-bit expert default. Any affine width the
     // section default takes is a valid override (an entry equal to the
     // default is a pointless no-op, but harmless).
-    let mut bits_overrides: Vec<(String, u32)> = Vec::new();
+    let mut bits_overrides: Vec<(String, scratchy_tensors::Codes)> = Vec::new();
     if let Some(ov) = obj.get("bits_overrides") {
         let map = ov.as_object().ok_or(ParseError::BadField {
             field: "bits_overrides",
@@ -641,13 +613,12 @@ fn parse_affine_rest(
                 field: "bits_overrides",
                 reason: "override bits must be a u64",
             })? as u32;
-            if !matches!(b, 2 | 3 | 4 | 8) {
-                return Err(ParseError::BadField {
+            let at =
+                scratchy_tensors::Codes::affine(b, group_size).ok_or(ParseError::BadField {
                     field: "bits_overrides",
-                    reason: "MLX-affine override bits must be 2, 3, 4 or 8",
-                });
-            }
-            bits_overrides.push((k.clone(), b));
+                    reason: "an override is MLX-affine at bits 2, 3, 4 or 8",
+                })?;
+            bits_overrides.push((k.clone(), at));
         }
         bits_overrides.sort();
     }
@@ -659,7 +630,7 @@ fn parse_affine_rest(
     // value means "left dense" — but so does absence, so we drop it. The
     // scalar keys (`bits`, `group_size`, `mode`, `bits_overrides`,
     // `quant_embed`) are the section's own config, not modules.
-    let mut per_module: Vec<(String, (u32, u32))> = Vec::new();
+    let mut per_module: Vec<(String, scratchy_tensors::Codes)> = Vec::new();
     for (key, val) in obj {
         if matches!(
             key.as_str(),
@@ -684,23 +655,11 @@ fn parse_affine_rest(
         let mb = entry
             .get("bits")
             .and_then(|v| v.as_u64())
-            .unwrap_or(bits as u64) as u32;
+            .unwrap_or(codes.bits() as u64) as u32;
         let mg = entry
             .get("group_size")
             .and_then(|v| v.as_u64())
             .unwrap_or(group_size as u64) as u32;
-        if !matches!(mb, 2 | 3 | 4 | 8) {
-            return Err(ParseError::BadField {
-                field: "quantization.<module>.bits",
-                reason: "per-module MLX-affine bits must be 2, 3, 4 or 8",
-            });
-        }
-        if !matches!(mg, 32 | 64 | 128) {
-            return Err(ParseError::BadField {
-                field: "quantization.<module>.group_size",
-                reason: "per-module MLX-affine group_size must be ∈ {32, 64, 128}",
-            });
-        }
         // An entry is at the section's mode unless it names its own; only MLX-affine entries
         // are read per module.
         let mode = (entry.get("mode").and_then(|v| v.as_str())).unwrap_or(codes.format().mode());
@@ -710,7 +669,19 @@ fn parse_affine_rest(
                 reason: "a per-module entry is MLX-affine",
             });
         }
-        per_module.push((key.clone(), (mb, mg)));
+        let at = scratchy_tensors::Codes::affine(mb, mg).ok_or_else(|| {
+            match scratchy_tensors::CodesFormat::Affine.takes_bits(mb) {
+                false => ParseError::BadField {
+                    field: "quantization.<module>.bits",
+                    reason: "per-module MLX-affine bits must be 2, 3, 4 or 8",
+                },
+                true => ParseError::BadField {
+                    field: "quantization.<module>.group_size",
+                    reason: "per-module MLX-affine group_size must be ∈ {32, 64, 128}",
+                },
+            }
+        })?;
+        per_module.push((key.clone(), at));
     }
     per_module.sort();
 
@@ -722,10 +693,8 @@ fn parse_affine_rest(
         .get("quant_embed")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    Ok(QuantMethod::Affine {
-        format: codes.format(),
-        bits,
-        group_size,
+    Ok(QuantMethod::Mlx {
+        codes,
         quantize_embed,
         bits_overrides,
         per_module,
@@ -1212,10 +1181,10 @@ fn strip_templated_layer_prefix(role: &str) -> &str {
 
 fn per_module_lookup(
     program: &Program,
-    per_module: &[(String, (u32, u32))],
+    per_module: &[(String, scratchy_tensors::Codes)],
     dotted_role: &str,
     index: Option<UnrollIndex>,
-) -> Option<(u32, u32)> {
+) -> Option<scratchy_tensors::Codes> {
     let role_owned = disk_role_dotted(program, dotted_role);
     // A caller may pass a full layer-templated safetensors prefix rather than
     // a bare DSL role — the MoE router gate arrives as
@@ -1237,14 +1206,39 @@ fn per_module_lookup(
         .map(|&(_, v)| v)
 }
 
-/// Effective on-disk bits for an arbitrary affine weight-role — used by
-/// the MoE codegen to resolve the router `gate` bits (and any other
-/// bundle sub-weight not visible as its own `WeightId`). Honors the same
-/// precedence as `storage_format_for_weight`: MLX-native per-module map
-/// (OptiQ) first — whose membership is authoritative, so a role it does
-/// not list is DENSE (Nemotron-3-Super's router gate) — then the preset
-/// suffix `bits_overrides`, else the section default. `None` for a
-/// non-affine method or a role the per-module map leaves dense.
+/// An MLX weight-role's storage — the one law every MLX resolver below projects: the per-module
+/// map's entry when the map is authoritative (OptiQ — a role it does not list is DENSE, `None`:
+/// Nemotron-3-Super's router gate), else a suffix `bits_overrides` entry, else the section
+/// default. `None` for a non-MLX method. An expert bank's projections are resolved by
+/// [`moe_expert_codes`], which takes the section default for a bank the map leaves unlisted.
+pub fn mlx_role_codes(
+    program: &Program,
+    method: &QuantMethod,
+    dotted_role: &str,
+    index: Option<UnrollIndex>,
+) -> Option<scratchy_tensors::Codes> {
+    let QuantMethod::Mlx {
+        codes,
+        bits_overrides,
+        per_module,
+        ..
+    } = method
+    else {
+        return None;
+    };
+    if !per_module.is_empty() {
+        return per_module_lookup(program, per_module, dotted_role, index);
+    }
+    let overridden = bits_overrides
+        .iter()
+        .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()));
+    Some(overridden.map_or(*codes, |&(_, at)| at))
+}
+
+/// Effective on-disk bits for an arbitrary MLX-affine weight-role ([`mlx_role_codes`]) — used by
+/// the MoE codegen to resolve the router `gate` bits (and any other bundle sub-weight not visible
+/// as its own `WeightId`). `None` for a non-MLX method, a role the per-module map leaves dense,
+/// or a role stored in another MLX format.
 pub fn affine_role_bits(
     program: &Program,
     method: &QuantMethod,
@@ -1254,39 +1248,17 @@ pub fn affine_role_bits(
     affine_role_widths(program, method, dotted_role, index).map(|(_, b)| b)
 }
 
-/// The width AND group of an affine weight-role — the pair-valued twin of
-/// [`affine_role_bits`], for callers that need both (the Gemma4 router's
-/// `(group_size, bits)` load parameter) so the group is resolved by the
-/// same law instead of re-derived from a default. Identical precedence:
-/// the per-module map's own `(bits, group_size)` entry when the map is
-/// authoritative, else the suffix `bits_overrides` over the section bits
-/// with the section `group_size`. `None` for a non-affine method or a role
-/// the per-module map leaves dense.
+/// The `(group_size, bits)` of an MLX-affine weight-role ([`mlx_role_codes`]) — the pair-valued
+/// twin of [`affine_role_bits`], for callers that need both (the Gemma4 router's
+/// `(group_size, bits)` load parameter).
 pub fn affine_role_widths(
     program: &Program,
     method: &QuantMethod,
     dotted_role: &str,
     index: Option<UnrollIndex>,
 ) -> Option<(u32, u32)> {
-    if let QuantMethod::Affine {
-        bits,
-        group_size,
-        bits_overrides,
-        per_module,
-        ..
-    } = method
-    {
-        if !per_module.is_empty() {
-            return per_module_lookup(program, per_module, dotted_role, index).map(|(b, g)| (g, b));
-        }
-        let b = bits_overrides
-            .iter()
-            .find(|(suffix, _)| dotted_role.ends_with(suffix.as_str()))
-            .map(|&(_, b)| b)
-            .unwrap_or(*bits);
-        return Some((*group_size, b));
-    }
-    None
+    let codes = mlx_role_codes(program, method, dotted_role, index)?;
+    codes.is_affine().then(|| (codes.group(), codes.bits()))
 }
 
 /// Each routed-expert projection's on-disk affine width, in the bank's own form — the compile-time
@@ -1345,62 +1317,71 @@ impl ExpertBits {
     }
 }
 
-/// A routed-expert bank's storage under an MLX section: the per-module entry of its first listed
-/// projection (MLX-affine, at that entry's width and group), else the section default — an
-/// unlisted bank is stored at the section's own format (gpt-oss OptiQ: MXFP4 experts under a map
-/// listing only its affine attention, router and embedding). Its projections' widths are
-/// [`affine_moe_expert_bits`]'. `None` for non-MLX methods.
+/// Each routed-expert projection's storage, in the bank's own form ([`moe_expert_codes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertCodes {
+    /// A gated bank's `gate_proj` / `up_proj` / `down_proj`.
+    Gated {
+        gate: scratchy_tensors::Codes,
+        up: scratchy_tensors::Codes,
+        down: scratchy_tensors::Codes,
+    },
+    /// An ungated bank's `fc1` / `fc2` (Nemotron-H's `SwitchMLP`).
+    Ungated {
+        fc1: scratchy_tensors::Codes,
+        fc2: scratchy_tensors::Codes,
+    },
+}
+
+impl ExpertCodes {
+    /// The projection the activation reads (a gated bank's up, an ungated `fc1`): the bank's
+    /// storage as one value stands for it ([`storage_format_for_weight`] on the bank's bundle).
+    pub const fn up(self) -> scratchy_tensors::Codes {
+        match self {
+            Self::Gated { up, .. } => up,
+            Self::Ungated { fc1, .. } => fc1,
+        }
+    }
+
+    /// The widths alone, as the MLX-affine bank loaders take them.
+    pub const fn bits(self) -> ExpertBits {
+        match self {
+            Self::Gated { gate, up, down } => ExpertBits::Gated {
+                gate: gate.bits(),
+                up: up.bits(),
+                down: down.bits(),
+            },
+            Self::Ungated { fc1, fc2 } => ExpertBits::Ungated {
+                fc1: fc1.bits(),
+                fc2: fc2.bits(),
+            },
+        }
+    }
+}
+
+/// Each routed-expert projection's storage for a MoE bundle under an MLX method — the ONE
+/// resolver of an expert bank's storage, which the bundle's storage, its loaders, the dispatch
+/// constants and the fingerprint all read. Each projection is looked up on its own leaf under the
+/// bank's infix — `switch_mlp` (Qwen3-MoE, Nemotron-H), `experts` (Mixtral, gpt-oss) — through
+/// [`mlx_role_codes`]'s law, where the map names none falling back to the bank's own entry, and
+/// an unlisted bank to the section default: mlx-lm stores a module its map leaves unlisted at the
+/// section's own storage (gpt-oss OptiQ's MXFP4 experts, under a map listing only its affine
+/// attention, router and embedding). Mixed-bit checkpoints set one layer's projections apart
+/// (Qwen3.5 OptiQ: gate 4 / up 8 / down 8; Nemotron-3-Super layer 8: `fc1` 4 / `fc2` 2). The
+/// bundle root (`mlp`) subtree-matches its FIRST sub-weight — the router gate — in the
+/// per-module map, which is why the experts are resolved from their infix explicitly.
+/// `moe_prefix` may be a layer-templated safetensors path (`model.layers.0.mlp`). `body` says
+/// which projections the bank has. `None` for non-MLX methods.
 pub fn moe_expert_codes(
     program: &Program,
     method: &QuantMethod,
     moe_prefix: &str,
     index: Option<UnrollIndex>,
-) -> Option<scratchy_tensors::Codes> {
-    let QuantMethod::Affine {
-        format,
-        bits,
-        group_size,
-        per_module,
-        ..
-    } = method
-    else {
-        return None;
-    };
-    let listed = ["switch_mlp", "experts"].iter().find_map(|infix| {
-        ["gate_proj", "up_proj", "down_proj", "fc1", "fc2"]
-            .iter()
-            .find_map(|leaf| {
-                let role = format!("{moe_prefix}.{infix}.{leaf}");
-                per_module_lookup(program, per_module, &role, index)
-            })
-    });
-    match listed {
-        Some((b, g)) => scratchy_tensors::Codes::affine(b, g),
-        None => scratchy_tensors::Codes::new(*format, *bits, *group_size),
-    }
-}
-
-/// Each routed-expert projection's bit-width for a fused-MoE bundle under an affine method — the
-/// ONE resolver the loaders, the dispatch constants and the fingerprint all read. Mixed-bit
-/// checkpoints set one layer's projections apart (Qwen3.5 OptiQ: gate 4 / up 8 / down 8;
-/// Nemotron-3-Super layer 8: `fc1` 4 / `fc2` 2), so each projection is looked up on its own
-/// leaf under the bank's infix — `switch_mlp` (Qwen3-MoE, Nemotron-H), `experts` (Mixtral) —
-/// with the bank's own width (its first sub-leaf, or the section default) where the map names
-/// none (Mixtral's per-expert `experts.{e}.w1`). The bundle root (`mlp`) subtree-matches its
-/// FIRST sub-weight — the router gate — in the per-module map, which is why the experts are
-/// resolved from their infix explicitly. `moe_prefix` may be a layer-templated safetensors path
-/// (`model.layers.0.mlp`). `body` says which projections the bank has. `None` for non-affine
-/// methods, so the caller keeps the storage-format bits.
-pub fn affine_moe_expert_bits(
-    program: &Program,
-    method: &QuantMethod,
-    moe_prefix: &str,
-    index: Option<UnrollIndex>,
     body: scratchy_subtile::subtile_ir::ExpertBody,
-) -> Option<ExpertBits> {
+) -> Option<ExpertCodes> {
     use scratchy_subtile::subtile_ir::ExpertBody;
-    let QuantMethod::Affine {
-        bits,
+    let QuantMethod::Mlx {
+        codes,
         bits_overrides,
         per_module,
         ..
@@ -1408,38 +1389,45 @@ pub fn affine_moe_expert_bits(
     else {
         return None;
     };
-    let declared = |role: &str| {
-        if per_module.is_empty() {
-            bits_overrides
-                .iter()
-                .find(|(s, _)| role.ends_with(s.as_str()))
-                .map(|&(_, b)| b)
-        } else {
-            per_module_lookup(program, per_module, role, index).map(|(b, _)| b)
-        }
+    let declared = |role: &str| match per_module.is_empty() {
+        true => (bits_overrides.iter())
+            .find(|(s, _)| role.ends_with(s.as_str()))
+            .map(|&(_, at)| at),
+        false => per_module_lookup(program, per_module, role, index),
     };
     let infixes = ["switch_mlp", "experts"];
-    let bank = infixes
-        .iter()
+    let bank = (infixes.iter())
         .find_map(|infix| declared(&format!("{moe_prefix}.{infix}")))
-        .unwrap_or(*bits);
+        .unwrap_or(*codes);
     let proj = |leaf: &str| {
-        infixes
-            .iter()
+        (infixes.iter())
             .find_map(|infix| declared(&format!("{moe_prefix}.{infix}.{leaf}")))
             .unwrap_or(bank)
     };
     Some(match body {
-        ExpertBody::Gated(_) => ExpertBits::Gated {
+        ExpertBody::Gated(_) => ExpertCodes::Gated {
             gate: proj("gate_proj"),
             up: proj("up_proj"),
             down: proj("down_proj"),
         },
-        ExpertBody::Ungated(_) => ExpertBits::Ungated {
+        ExpertBody::Ungated(_) => ExpertCodes::Ungated {
             fc1: proj("fc1"),
             fc2: proj("fc2"),
         },
     })
+}
+
+/// Each routed-expert projection's bit-width for a MoE bundle under an MLX method: the widths of
+/// [`moe_expert_codes`], the one resolver. `None` for non-MLX methods, so the caller keeps the
+/// storage-format bits.
+pub fn affine_moe_expert_bits(
+    program: &Program,
+    method: &QuantMethod,
+    moe_prefix: &str,
+    index: Option<UnrollIndex>,
+    body: scratchy_subtile::subtile_ir::ExpertBody,
+) -> Option<ExpertBits> {
+    moe_expert_codes(program, method, moe_prefix, index, body).map(ExpertCodes::bits)
 }
 
 /// The DSL role of the embedding table: the weight an `embed(..)` op gathers from
@@ -1492,8 +1480,8 @@ pub fn names_embed(key: &str, role: &str) -> bool {
 /// embed is actually packed at `hidden / 4`. Must mirror the untied
 /// embedding-table arm of [`storage_format_for_weight`].
 pub fn affine_embed_bits(method: &QuantMethod, embed_role: &str) -> Option<u32> {
-    if let QuantMethod::Affine {
-        bits,
+    if let QuantMethod::Mlx {
+        codes,
         bits_overrides,
         per_module,
         ..
@@ -1502,20 +1490,27 @@ pub fn affine_embed_bits(method: &QuantMethod, embed_role: &str) -> Option<u32> 
         Some(
             per_module
                 .iter()
+                .chain(bits_overrides)
                 .find(|(k, _)| names_embed(k, embed_role))
-                .map(|&(_, (b, _))| b)
-                .or_else(|| {
-                    bits_overrides
-                        .iter()
-                        .find(|(s, _)| names_embed(s, embed_role))
-                        .map(|&(_, b)| b)
-                })
-                .unwrap_or(*bits),
+                .map_or(*codes, |&(_, at)| at)
+                .bits(),
         )
     } else {
         None
     }
 }
+
+/// The expert storage a Dense/verbatim config's op-keyed MoE plans and bridges take (that config
+/// is never the runtime-selected specialization): MLX-affine 4-bit in groups of 64.
+pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
+    match scratchy_tensors::Codes::affine(4, 64) {
+        Some(codes) => codes,
+        None => panic!("MLX-affine takes 4 bits in groups of 64"),
+    };
+
+/// The ops whose bundle weight is a routed-expert bank ([`moe_expert_codes`] resolves its
+/// storage).
+pub const EXPERT_BANK_OPS: [OpKind; 3] = [OpKind::Moe, OpKind::GemmaMoe, OpKind::GptOssMoe];
 
 pub fn storage_format_for_weight(
     program: &Program,
@@ -1567,9 +1562,8 @@ pub fn storage_format_for_weight(
     // packed buffers.
     if is_tied_head(model, &dotted) {
         let tied_role = tied_table_role(program, &embed_role);
-        if let QuantMethod::Affine {
-            bits,
-            group_size,
+        if let QuantMethod::Mlx {
+            codes,
             ref bits_overrides,
             ref per_module,
             ..
@@ -1580,10 +1574,7 @@ pub fn storage_format_for_weight(
             // `embed_tokens` at 8-bit while the default is 4-bit.
             if !per_module.is_empty() {
                 return match per_module_lookup(program, per_module, &tied_role, None) {
-                    Some((b, g)) => StorageFormat::Affine {
-                        bits: b,
-                        group_size: g,
-                    },
+                    Some(at) => StorageFormat::Mlx(at),
                     None => StorageFormat::Dense,
                 };
             }
@@ -1591,16 +1582,8 @@ pub fn storage_format_for_weight(
             // buffer's width the same way (gpt-oss's proper low-bit
             // recipes put embed/lm_head at 4 over a 2/3-bit default) —
             // and implies the buffer IS quantized.
-            if let Some(&(_, b)) = bits_overrides
-                .iter()
-                .find(|(s, _)| names_embed(s, &tied_role))
-            {
-                return StorageFormat::Affine {
-                    bits: b,
-                    group_size,
-                };
-            }
-            return StorageFormat::Affine { bits, group_size };
+            let named = (bits_overrides.iter()).find(|(s, _)| names_embed(s, &tied_role));
+            return StorageFormat::Mlx(named.map_or(codes, |&(_, at)| at));
         }
         return StorageFormat::Dense;
     }
@@ -1626,13 +1609,11 @@ pub fn storage_format_for_weight(
     // ignore `quantize_embed` entirely.
     if dotted == embed_role
         && !model.tie_word_embeddings
-        && let QuantMethod::Affine {
-            bits,
-            group_size,
+        && let QuantMethod::Mlx {
+            codes,
             quantize_embed,
             ref bits_overrides,
             ref per_module,
-            ..
         } = qc.method
     {
         // MLX mixed: the embed is quantized iff it's listed, at its own
@@ -1640,10 +1621,7 @@ pub fn storage_format_for_weight(
         // preset flag (older uniform converts).
         if !per_module.is_empty() {
             return match per_module_lookup(program, per_module, &embed_role, None) {
-                Some((b, g)) => StorageFormat::Affine {
-                    bits: b,
-                    group_size: g,
-                },
+                Some(at) => StorageFormat::Mlx(at),
                 None => StorageFormat::Dense,
             };
         }
@@ -1652,17 +1630,14 @@ pub fn storage_format_for_weight(
         // low-bit recipes: 4-bit embed over a 2/3-bit expert default).
         // Same precedence as every other affine weight: per-module map,
         // then the suffix override, then the default.
-        if let Some(&(_, b)) = bits_overrides
+        if let Some(&(_, at)) = bits_overrides
             .iter()
             .find(|(s, _)| names_embed(s, &embed_role))
         {
-            return StorageFormat::Affine {
-                bits: b,
-                group_size,
-            };
+            return StorageFormat::Mlx(at);
         }
         return if quantize_embed {
-            StorageFormat::Affine { bits, group_size }
+            StorageFormat::Mlx(codes)
         } else {
             StorageFormat::Dense
         };
@@ -1730,12 +1705,10 @@ pub fn storage_format_for_weight(
     // the Gemma-3-MM vision multimodal). For Affine, an Embedding
     // op consumer is also a quantized consumer.
     let mut reached_by_matmul = false;
-    let affine_method = matches!(qc.method, QuantMethod::Affine { .. });
+    let affine_method = matches!(qc.method, QuantMethod::Mlx { .. });
     for node in &fuf.nodes {
         let consumer = node.op == OpKind::Gemm
-            || node.op == OpKind::Moe
-            || node.op == OpKind::GemmaMoe
-            || node.op == OpKind::GptOssMoe
+            || EXPERT_BANK_OPS.contains(&node.op)
             || node.op == OpKind::HeadMatmul
             || (affine_method && node.op == OpKind::Embed);
         if !consumer {
@@ -1756,16 +1729,18 @@ pub fn storage_format_for_weight(
     if !reached_by_matmul {
         return StorageFormat::Dense;
     }
-    // A gpt-oss MoE bundle's storage is its routed-expert bank's, the tensors its expert kernels
-    // read quantized ([`moe_expert_codes`]); its router's width is resolved on its own
-    // (`affine_role_bits` at `{prefix}.router`).
-    let gptoss_bank = (fuf.nodes.iter()).any(|n| {
-        n.op == OpKind::GptOssMoe
+    // A MoE bundle's storage under an MLX method is its routed-expert bank's, the tensors its
+    // expert kernels read quantized: [`moe_expert_codes`], the one resolver, whose activation-side
+    // projection stands for the bank. Its router's storage is resolved on its own
+    // ([`mlx_role_codes`] at the router's path).
+    let bank = (fuf.nodes.iter()).any(|n| {
+        EXPERT_BANK_OPS.contains(&n.op)
             && (n.inputs.iter()).any(|i| matches!(i, FufInput::Weight { id: w, .. } if *w == id))
     });
-    if gptoss_bank && matches!(qc.method, QuantMethod::Affine { .. }) {
-        return match moe_expert_codes(program, &qc.method, &dotted, index) {
-            Some(codes) => StorageFormat::of(codes),
+    // An activation no expert body realizes fails the expansion in the bundle's loader plan.
+    if bank && let Ok(body) = crate::config::expert_body(&model.expert_activation) {
+        return match moe_expert_codes(program, &qc.method, &dotted, index, body) {
+            Some(codes) => StorageFormat::Mlx(codes.up()),
             None => StorageFormat::Dense,
         };
     }
@@ -1804,49 +1779,16 @@ pub fn storage_format_for_weight(
         },
         QuantMethod::Fp8 { scheme, block_size } => StorageFormat::Fp8 { scheme, block_size },
         QuantMethod::Ggml => StorageFormat::Ggml,
-        QuantMethod::Affine {
-            format,
-            bits,
-            group_size,
-            quantize_embed: _,
-            ref bits_overrides,
-            ref per_module,
-        } => {
-            // A uniform section of another format stores every quantized weight at it.
-            if per_module.is_empty() {
-                match format {
-                    scratchy_tensors::CodesFormat::Affine => {}
-                    scratchy_tensors::CodesFormat::Mxfp4 => return StorageFormat::Mxfp4,
-                }
-            }
-            // MLX-native mixed / dynamic quant (OptiQ): membership in the
-            // per-module map is authoritative and each weight carries its
-            // OWN (bits, group_size), varying per numbered layer. `index`
-            // is the unrolled layer, so the FUF annotation resolves each
-            // layer's q_proj / experts / … independently. Absent = Dense.
-            if !per_module.is_empty() {
-                return match per_module_lookup(program, per_module, &dotted, index) {
-                    Some((b, g)) => StorageFormat::Affine {
-                        bits: b,
-                        group_size: g,
-                    },
-                    None => StorageFormat::Dense,
-                };
-            }
-            // Uniform default + per-role bit-width override (Gemma4-12B:
-            // 8-bit MLP projections). Matched on dotted-path suffix;
-            // WeightIds are layer-agnostic so `mlp.gate_proj` covers
-            // every layer.
-            let eff_bits = bits_overrides
-                .iter()
-                .find(|(suffix, _)| dotted.ends_with(suffix.as_str()))
-                .map(|&(_, b)| b)
-                .unwrap_or(bits);
-            StorageFormat::Affine {
-                bits: eff_bits,
-                group_size,
-            }
-        }
+        // MLX-native: [`mlx_role_codes`]'s law — a per-module (OptiQ) map's membership is
+        // authoritative and each weight carries its OWN storage, varying per numbered layer
+        // (`index` is the unrolled layer, so the FUF annotation resolves each layer's q_proj / …
+        // independently; absent = Dense), else the uniform default with a per-role suffix
+        // override (Gemma4-12B: 8-bit MLP projections; WeightIds are layer-agnostic so
+        // `mlp.gate_proj` covers every layer).
+        QuantMethod::Mlx { .. } => match mlx_role_codes(program, &qc.method, &dotted, index) {
+            Some(codes) => StorageFormat::Mlx(codes),
+            None => StorageFormat::Dense,
+        },
         QuantMethod::Nvfp4 { group_size } => StorageFormat::Nvfp4 { group_size },
     }
 }
@@ -1854,6 +1796,36 @@ pub fn storage_format_for_weight(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An MLX-affine storage, as the tests state one.
+    fn affine(bits: u32, group: u32) -> scratchy_tensors::Codes {
+        scratchy_tensors::Codes::affine(bits, group).expect("an MLX-affine width and group")
+    }
+
+    /// A per-module map's entries as the `(bits, group_size)` pairs the tests state.
+    fn widths(map: &[(String, scratchy_tensors::Codes)]) -> Vec<(String, (u32, u32))> {
+        (map.iter())
+            .map(|(k, c)| (k.clone(), (c.bits(), c.group())))
+            .collect()
+    }
+
+    /// Suffix overrides as the widths the tests state.
+    fn override_bits(map: &[(String, scratchy_tensors::Codes)]) -> Vec<(String, u32)> {
+        (map.iter()).map(|(k, c)| (k.clone(), c.bits())).collect()
+    }
+
+    /// [`per_module_lookup`] over a map of `(bits, group_size)` pairs.
+    fn lookup_widths(
+        program: &Program,
+        per_module: &[(String, (u32, u32))],
+        role: &str,
+        index: Option<UnrollIndex>,
+    ) -> Option<(u32, u32)> {
+        let map: Vec<_> = (per_module.iter())
+            .map(|(k, (b, g))| (k.clone(), affine(*b, *g)))
+            .collect();
+        per_module_lookup(program, &map, role, index).map(|c| (c.bits(), c.group()))
+    }
 
     fn json(s: &str) -> serde_json::Value {
         serde_json::from_str(s).unwrap()
@@ -1883,15 +1855,16 @@ mod tests {
             }"#,
         );
         let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        let QuantMethod::Affine {
-            bits,
-            group_size,
+        let QuantMethod::Mlx {
+            codes,
             ref bits_overrides,
             ..
         } = qc.method
         else {
             panic!("expected Affine, got {:?}", qc.method);
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let bits_overrides = override_bits(bits_overrides);
         assert_eq!(bits, 4);
         assert_eq!(group_size, 64);
         assert_eq!(
@@ -1934,15 +1907,14 @@ mod tests {
         let qc = QuantizationConfig::parse(&json(OPTIQ_SLICE))
             .unwrap()
             .expect("some");
-        let QuantMethod::Affine {
-            bits,
-            group_size,
-            per_module,
-            ..
+        let QuantMethod::Mlx {
+            codes, per_module, ..
         } = qc.method
         else {
             panic!("expected Affine mixed, got {:?}", qc.method);
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let per_module = widths(&per_module);
         (bits, group_size, per_module)
     }
 
@@ -1983,7 +1955,7 @@ mod tests {
         let (_, _, per_module) = optiq_per_module();
         let program = Program::default();
         let look = |role: &str, idx: Option<u64>| {
-            per_module_lookup(&program, &per_module, role, idx.map(UnrollIndex))
+            lookup_widths(&program, &per_module, role, idx.map(UnrollIndex))
         };
         // Same weight-role, different numbered layers → different bits.
         assert_eq!(look("self_attn.q_proj", Some(0)), Some((8, 64)));
@@ -2030,7 +2002,7 @@ mod tests {
             ..Program::default()
         };
         assert_eq!(
-            per_module_lookup(
+            lookup_widths(
                 &program,
                 &per_module,
                 "self_attn.q_proj_global",
@@ -2187,7 +2159,7 @@ mod tests {
             ("pre_projection".to_string(), (4, 32)),
         ];
         let program = Program::default();
-        let lookup = |role, index| per_module_lookup(&program, &per_module, role, index);
+        let lookup = |role, index| lookup_widths(&program, &per_module, role, index);
         assert_eq!(lookup("pre_projection", None), Some((4, 32)));
         assert_eq!(lookup("pre_projection", Some(UnrollIndex(0))), None);
         assert_eq!(lookup("post_projection", None), None);
@@ -2211,15 +2183,14 @@ mod tests {
         let raw = std::fs::read_to_string(&path).expect("read OptiQ config");
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        let QuantMethod::Affine {
-            bits,
-            group_size,
-            per_module,
-            ..
+        let QuantMethod::Mlx {
+            codes, per_module, ..
         } = qc.method
         else {
             panic!("expected Affine mixed");
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let per_module = widths(&per_module);
         assert_eq!((bits, group_size), (4, 64));
         assert_eq!(per_module.len(), 326, "one entry per quantized module");
         let n8 = per_module.iter().filter(|(_, (b, _))| *b == 8).count();
@@ -2251,11 +2222,8 @@ mod tests {
             "../../models/arch/configs/nemotron-h-latent/\
              nemotron-3-super-120b-a12b-mlx-affine-b4-g64-qembed.overrides.json",
         );
-        let QuantMethod::Affine {
-            bits,
-            group_size,
-            per_module,
-            ..
+        let QuantMethod::Mlx {
+            codes, per_module, ..
         } = QuantizationConfig::parse(&checkpoint)
             .unwrap()
             .expect("some")
@@ -2263,6 +2231,8 @@ mod tests {
         else {
             panic!("OptiQ is MLX affine");
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let per_module = widths(&per_module);
         assert_eq!((bits, group_size), (4, 64));
         assert_eq!(per_module.len(), 354, "one entry per quantized module");
         let at = |b: u32| per_module.iter().filter(|(_, (w, _))| *w == b).count();
@@ -2278,7 +2248,7 @@ mod tests {
             .unwrap()
             .expect("some")
             .method;
-        let QuantMethod::Affine {
+        let QuantMethod::Mlx {
             per_module: compiled_map,
             ..
         } = &method
@@ -2286,7 +2256,8 @@ mod tests {
             panic!("the compiled variant is MLX affine");
         };
         assert_eq!(
-            compiled_map, &per_module,
+            &widths(compiled_map),
+            &per_module,
             "the drift file drifted from the checkpoint"
         );
 
@@ -2341,15 +2312,15 @@ mod tests {
         // dot-anchored layer candidate cannot match — resolving it dense loads the packed U32
         // as BF16 (the quantized parity-tiny's NaN logits).
         assert_eq!(
-            per_module_lookup(&program, &per_module, "lm_head", None),
+            lookup_widths(&program, &per_module, "lm_head", None),
             Some((4, 64))
         );
         assert_eq!(
-            per_module_lookup(&program, &per_module, "embeddings", None),
+            lookup_widths(&program, &per_module, "embeddings", None),
             Some((4, 64))
         );
         assert_eq!(
-            per_module_lookup(&program, &per_module, "head", None),
+            lookup_widths(&program, &per_module, "head", None),
             None,
             "a top-level match is the whole key, not a suffix"
         );
@@ -2375,11 +2346,8 @@ mod tests {
             "../../models/arch/configs/qwen3-5-moe/\
              qwen3.5-122b-a10b-mlx-affine-b4-g64-qembed.overrides.json",
         );
-        let QuantMethod::Affine {
-            bits,
-            group_size,
-            per_module,
-            ..
+        let QuantMethod::Mlx {
+            codes, per_module, ..
         } = QuantizationConfig::parse(&checkpoint)
             .unwrap()
             .expect("some")
@@ -2387,6 +2355,8 @@ mod tests {
         else {
             panic!("OptiQ is MLX affine");
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let per_module = widths(&per_module);
         assert_eq!((bits, group_size), (4, 64));
         assert_eq!(per_module.len(), 614, "one entry per quantized module");
         let at = |b: u32| per_module.iter().filter(|(_, (w, _))| *w == b).count();
@@ -2402,7 +2372,7 @@ mod tests {
             .unwrap()
             .expect("some")
             .method;
-        let QuantMethod::Affine {
+        let QuantMethod::Mlx {
             per_module: compiled_map,
             ..
         } = &method
@@ -2410,7 +2380,8 @@ mod tests {
             panic!("the compiled variant is MLX affine");
         };
         assert_eq!(
-            compiled_map, &per_module,
+            &widths(compiled_map),
+            &per_module,
             "the drift file drifted from the checkpoint"
         );
 
@@ -2502,7 +2473,7 @@ mod tests {
         // `lm_head` ships under the wrapper's root (`language_model.lm_head`), which
         // the dot-anchored suffix candidate still resolves.
         assert_eq!(
-            per_module_lookup(&program, &per_module, "lm_head", None),
+            lookup_widths(&program, &per_module, "lm_head", None),
             Some((4, 64))
         );
     }
@@ -2521,13 +2492,11 @@ mod tests {
         assert!(names_embed("embeddings", "model.embeddings"));
         assert!(!names_embed("backbone.embeddings", "embed_tokens"));
         assert!(!names_embed("model.tok_embeddings", "embeddings"));
-        let method = QuantMethod::Affine {
-            format: scratchy_tensors::CodesFormat::Affine,
-            bits: 2,
-            group_size: 64,
+        let method = QuantMethod::Mlx {
+            codes: affine(2, 64),
             quantize_embed: false,
             bits_overrides: Vec::new(),
-            per_module: vec![("backbone.embeddings".to_string(), (8, 64))],
+            per_module: vec![("backbone.embeddings".to_string(), affine(8, 64))],
         };
         assert_eq!(affine_embed_bits(&method, "embeddings"), Some(8));
         assert_eq!(affine_embed_bits(&method, "embed_tokens"), Some(2));
@@ -2602,9 +2571,8 @@ mod tests {
             }"#,
         );
         let qc = QuantizationConfig::parse(&v).unwrap().expect("some");
-        let QuantMethod::Affine {
-            bits,
-            group_size,
+        let QuantMethod::Mlx {
+            codes,
             quantize_embed,
             ref bits_overrides,
             ..
@@ -2612,6 +2580,8 @@ mod tests {
         else {
             panic!("expected Affine, got {:?}", qc.method);
         };
+        let (bits, group_size) = (codes.bits(), codes.group());
+        let bits_overrides = override_bits(bits_overrides);
         assert_eq!((bits, group_size), (2, 64));
         assert!(quantize_embed);
         assert_eq!(
@@ -2633,32 +2603,26 @@ mod tests {
     /// literal at a width the loader never reads.
     #[test]
     fn affine_embed_bits_honors_the_override_law() {
-        let method = QuantMethod::Affine {
-            format: scratchy_tensors::CodesFormat::Affine,
-            bits: 2,
-            group_size: 64,
+        let method = QuantMethod::Mlx {
+            codes: affine(2, 64),
             quantize_embed: true,
-            bits_overrides: vec![("embed_tokens".to_string(), 4)],
+            bits_overrides: vec![("embed_tokens".to_string(), affine(4, 64))],
             per_module: Vec::new(),
         };
         assert_eq!(affine_embed_bits(&method, "embed_tokens"), Some(4));
 
         // The per-module map outranks the override (OptiQ precedence).
-        let method = QuantMethod::Affine {
-            format: scratchy_tensors::CodesFormat::Affine,
-            bits: 2,
-            group_size: 64,
+        let method = QuantMethod::Mlx {
+            codes: affine(2, 64),
             quantize_embed: true,
-            bits_overrides: vec![("embed_tokens".to_string(), 4)],
-            per_module: vec![("model.embed_tokens".to_string(), (8, 64))],
+            bits_overrides: vec![("embed_tokens".to_string(), affine(4, 64))],
+            per_module: vec![("model.embed_tokens".to_string(), affine(8, 64))],
         };
         assert_eq!(affine_embed_bits(&method, "embed_tokens"), Some(8));
 
         // No override, no per-module entry: the section default.
-        let method = QuantMethod::Affine {
-            format: scratchy_tensors::CodesFormat::Affine,
-            bits: 2,
-            group_size: 64,
+        let method = QuantMethod::Mlx {
+            codes: affine(2, 64),
             quantize_embed: true,
             bits_overrides: Vec::new(),
             per_module: Vec::new(),
