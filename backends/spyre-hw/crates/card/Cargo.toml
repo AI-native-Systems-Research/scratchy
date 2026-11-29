@@ -44,7 +44,7 @@ serde_json = { workspace = true }
 # (`crates/targets/metal/src/tape/lowered.rs`, `BakedMetallib::decompress`). The bytes live as data
 # in `scratchy-spyre-bundle`; decoding is card-runtime behavior, so it lives here. Decode only: the
 # dictionary is TRAINED in the compiler crate, which carries the `dict_builder` feature.
-ruzstd = { git = "https://github.com/starpit/zstd-rs", rev = "b7a8eabb5807890648b377cf328659ab4a881c6e", default-features = false, features = ["std"] }
+ruzstd = { git = "https://github.com/starpit/zstd-rs", rev = "80807c0f1bbb24f21dfc26e0f0a8b87c32a222cb", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # EXAMPLES ONLY. `bundle_run_dev` installs a subscriber so flex's completion thread has somewhere to
