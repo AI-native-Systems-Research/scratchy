@@ -48,7 +48,7 @@ inventory = { workspace = true }
 # `probe` feature. `ureq` is a blocking HTTP client we use for
 # Range-request header-only reads of safetensors (avoiding the
 # multi-GB full-shard downloads a plain `get` would do).
-hf-hub-downloader = { workspace = true, optional = true }
+hf-hub-downloader = { workspace = true, optional = true, features = ["fetch"] }
 clap = { workspace = true, optional = true }
 # The workspace row (rustls-no-provider, the provider installed by
 # scratchy-tls below) — the same door every other ureq agent takes.

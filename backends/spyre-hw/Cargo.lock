@@ -2057,6 +2057,7 @@ dependencies = [
  "scratchy-bench",
  "scratchy-core-common",
  "scratchy-core-config",
+ "scratchy-core-hub",
  "scratchy-core-model",
  "scratchy-forward-compiler",
  "scratchy-models",
@@ -2093,18 +2094,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "scratchy-core-hub"
+version = "0.1.0"
+dependencies = [
+ "indicatif",
+ "scratchy-core-model",
+ "scratchy-hf-hub-downloader",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "scratchy-core-model"
 version = "0.1.0"
 dependencies = [
  "fs2",
- "indicatif",
  "inventory",
- "scratchy-hf-hub-downloader",
  "serde",
  "serde_json",
  "thiserror",
  "tokenizers",
- "tracing",
 ]
 
 [[package]]
@@ -2286,6 +2295,7 @@ dependencies = [
  "llguidance",
  "scratchy-core-common",
  "scratchy-core-config",
+ "scratchy-core-hub",
  "scratchy-core-model",
  "scratchy-serving-scheduler",
  "scratchy-serving-transport",

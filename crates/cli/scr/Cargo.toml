@@ -58,6 +58,8 @@ scratchy-core-common = { workspace = true }
 scratchy-core-config = { workspace = true }
 scratchy-serving-api = { workspace = true, optional = true }
 scratchy-core-model = { workspace = true }
+# Model downloads (`scr model pull`).
+scratchy-core-hub = { workspace = true }
 # The compiled variants' dumps (`BackboneDumpRegistration`), which `model info` and its stem
 # completion walk.
 scratchy-forward-compiler = { workspace = true }

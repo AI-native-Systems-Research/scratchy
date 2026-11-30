@@ -19,16 +19,28 @@ name = "hf_hub_downloader"
 # to `ureq 2` and `indicatif 0.17` forever with nobody to unstick them. We
 # need eight calls out of that library; owning them costs four dependencies
 # we control the upgrade cadence of.
+[features]
+# The network half: `Client`, `Repo`, ranged fetches into the cache. Off by default, so a crate
+# that only looks the cache up (`cache::default_root`, `cache::cached_path`), like a build script
+# finding the tokenizers it bakes, compiles no HTTP or TLS stack; every crate that downloads
+# names it.
+fetch = ["dep:ureq", "dep:scratchy-tls", "dep:sha2", "dep:sha1", "dep:hex", "dep:serde"]
+
 [dependencies]
 # Features come from the workspace row: rustls-no-provider, with the
 # provider installed by scratchy-tls (the tree's one client-TLS door).
-ureq = { workspace = true }
+ureq = { workspace = true, optional = true }
 # Both agents below are born here (agent_config owns their construction).
-scratchy-tls = { workspace = true }
-sha2 = "0.11"
-sha1 = "0.11"
-hex = "0.4"
+scratchy-tls = { workspace = true, optional = true }
+sha2 = { version = "0.11", optional = true }
+sha1 = { version = "0.11", optional = true }
+hex = { version = "0.4", optional = true }
 dirs = { workspace = true }
 thiserror = { workspace = true }
-serde = { workspace = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
+
+# Downloads from the live Hub, so it needs the network half.
+[[test]]
+name = "live_hub"
+required-features = ["fetch"]

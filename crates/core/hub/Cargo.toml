@@ -1,0 +1,20 @@
+[package]
+name = "scratchy-core-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Model downloads from the HuggingFace Hub for scratchy: weights, configs and GGUFs into the HF cache, with progress"
+
+# Its own crate, not a scratchy-core-model module: every build script links core-model (the
+# tokenizer bake, the weight helpers), and a module here would bring the downloader's HTTP and TLS
+# stack onto the host with it. Only the runtime downloads.
+[dependencies]
+scratchy-core-model = { workspace = true }
+hf-hub-downloader = { workspace = true, features = ["fetch"] }
+indicatif = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

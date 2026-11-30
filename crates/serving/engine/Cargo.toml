@@ -14,6 +14,7 @@ guided-decoding = ["dep:llguidance", "dep:serde_json", "dep:toktrie"]
 scratchy-core-common = { workspace = true }
 scratchy-core-config = { workspace = true }
 scratchy-core-model = { workspace = true }
+scratchy-core-hub = { workspace = true }
 scratchy-serving-scheduler = { workspace = true }
 scratchy-serving-transport = { workspace = true }
 tracing = { workspace = true }
