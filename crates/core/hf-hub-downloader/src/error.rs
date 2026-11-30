@@ -43,6 +43,7 @@ pub enum Error {
 
     /// Transport failure (DNS, TLS, connection reset, timeout), after every
     /// retry was spent.
+    #[cfg(feature = "fetch")]
     #[error("{url}: {source} (after {attempts} attempts)")]
     Transport {
         url: String,
@@ -102,8 +103,10 @@ impl Error {
     /// Whether retrying could plausibly succeed. Transport failures and the
     /// Hub's transient statuses qualify; a 404, a hash mismatch or a
     /// cancellation never will, and retrying them just multiplies the wait.
+    #[cfg(feature = "fetch")]
     pub(crate) fn is_transient(&self) -> bool {
         match self {
+            #[cfg(feature = "fetch")]
             Error::Transport { .. } => true,
             Error::UnexpectedStatus { status, .. } => *status == 429 || (500..600).contains(status),
             _ => false,

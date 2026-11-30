@@ -11,6 +11,7 @@ members = [
     "crates/serving/worker",
     "crates/core/model",
     "crates/core/hf-hub-downloader",
+    "crates/core/hub",
     "crates/core/tls",
     "crates/serving/transport",
     "crates/benches",
@@ -58,7 +59,12 @@ repository = "https://github.com/AI-native-Systems-Research/scratchy"
 [workspace.dependencies]
 # Type-level unsigned integers: a dim's number as a type, so a law between dims is a bound rustc
 # checks (`scratchy_tensors::typed`).
-typenum = "1.20"
+#
+# `const-generics` on, as `hybrid-array` (under the downloader's SHA digests) turns it on in the
+# binary: build scripts, which link scratchy-tensors but never download, then compile the same
+# typenum, and cargo shares scratchy-tensors and every crate above it between build scripts and the
+# binary instead of compiling them twice.
+typenum = { version = "1.20", features = ["const-generics"] }
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -212,6 +218,7 @@ scratchy-serving-api = { version = "0.1.0", path = "crates/serving/api" }
 scratchy-serving-worker = { version = "0.1.0", path = "crates/serving/worker" }
 scratchy-target-metal-worker = { path = "crates/targets/metal/worker" }
 scratchy-core-model = { version = "0.1.0", path = "crates/core/model" }
+scratchy-core-hub = { version = "0.1.0", path = "crates/core/hub" }
 # We own Hub downloads (that crate's manifest says why). Do not reach for the
 # `hf-hub` crate to avoid it: 1.0 depends on hf-xet non-optionally — no
 # feature, builder method or env var disables it — costing 111 crates and a C

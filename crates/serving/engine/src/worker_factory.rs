@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use scratchy_core_model::hub;
+use scratchy_core_hub as hub;
 use scratchy_core_model::weight::HfModelConfig;
 
 use crate::error::{ExecutorError, ExecutorResult};
@@ -210,7 +210,7 @@ pub fn linked_factory() -> anyhow::Result<&'static dyn WorkerFactory> {
     Ok(*factory)
 }
 
-pub use scratchy_core_model::hub::DownloadObserver;
+pub use scratchy_core_hub::DownloadObserver;
 
 /// Resolve a model identifier to a local path. Single canonical
 /// implementation shared by every Worker `load_model` body and by

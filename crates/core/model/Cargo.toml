@@ -15,12 +15,11 @@ thiserror = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 fs2 = { workspace = true }
-hf-hub-downloader = { workspace = true }
-indicatif = { workspace = true }
 inventory = { workspace = true }
 tokenizers = { workspace = true }
-tracing = { workspace = true }
 
 [dev-dependencies]
+# The baked-tokenizer tests find cached tokenizer.json files.
+hf-hub-downloader = { workspace = true }
 tempfile = { workspace = true }
 safetensors = { workspace = true }

@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use scratchy_core_model::hub::{self, Gguf};
+use scratchy_core_hub::{self as hub, Gguf};
 
 use crate::args::PullArgs;
 

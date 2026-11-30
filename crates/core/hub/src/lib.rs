@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use hf_hub_downloader::{self as hfdl, Progress};
 use tracing::{info, warn};
 
-use crate::error::ModelError;
-use crate::weight::{DiskSpaceError, SafeTensorsIndex, unindexed_shards, unindexed_shards_in};
+use scratchy_core_model::ModelError;
+use scratchy_core_model::weight::{DiskSpaceError, SafeTensorsIndex, unindexed_shards, unindexed_shards_in};
 
 use bar::{Bar, Bars};
 
@@ -218,10 +218,10 @@ pub fn download(
 }
 
 /// The weight file the snapshot's `config.json` names beside its shards
-/// ([`crate::weight::HfModelConfig::sidecar_file`]): the shard index does not list it, so a
+/// ([`scratchy_core_model::weight::HfModelConfig::sidecar_file`]): the shard index does not list it, so a
 /// model's weights are its shards and this file.
 fn sidecar(dir: &Path) -> Option<String> {
-    let config = crate::weight::HfModelConfig::from_dir(dir).ok()?;
+    let config = scratchy_core_model::weight::HfModelConfig::from_dir(dir).ok()?;
     config.sidecar_file().map(str::to_string)
 }
 
