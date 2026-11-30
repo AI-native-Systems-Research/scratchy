@@ -9,7 +9,7 @@ use crate::carbon::{
     TipHeading,
 };
 use crate::charts::{
-    RATIO_STEPS, STRIPED, ScaleFit, ratio_ink, ratio_labels, ratio_scale, ratio_step,
+    RATIO_STEPS, STRIPED, ScaleFit, log2_ratio, ratio_ink, ratio_labels, ratio_scale, ratio_step,
 };
 
 use super::buckets::{self, Buckets};
@@ -862,6 +862,12 @@ impl SummaryMap<'_> {
         // Each square with Carbon's tooltip: the square is its trigger, focusable so a keyboard
         // opens it too; the tooltip gives the ratio (or why there is none), then its lines.
         let square = |at: MapAt, sq: &MapSquare, row: usize, place: String| -> Element {
+            // The ratio as log2, for charts.js to re-colour the square when the scale's
+            // zoom moves the colour range; empty where there is no ratio.
+            let log2 = match &sq.ratio {
+                Ok((r, _)) => log2_ratio(*r).to_string(),
+                Err(_) => String::new(),
+            };
             let (fill, label, verdict) = match &sq.ratio {
                 Ok((r, vs)) => {
                     let step = ratio_step(*r);
@@ -883,7 +889,7 @@ impl SummaryMap<'_> {
                 cds-tooltip { "align": align(row, at.2, at.3), style: "{place}; display: flex",
                     // Its own width: Carbon wraps the trigger in an inline box, so an empty square would
                     // shrink to nothing.
-                    div { tabindex: "0", style: "width: {SQUARE}; height: {SQUARE}; {fill}; display: flex; align-items: center; justify-content: center; font-size: 0.625rem; font-weight: 600",
+                    div { tabindex: "0", "data-log2": "{log2}", style: "width: {SQUARE}; height: {SQUARE}; {fill}; display: flex; align-items: center; justify-content: center; font-size: 0.625rem; font-weight: 600",
                         if let Some(label) = label { "{label}" }
                     }
                     cds-tooltip-content { style: "text-align: left",

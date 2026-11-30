@@ -622,9 +622,19 @@ fn glance_scale_id() -> String {
     }
 }
 
+/// A zoom button of the ratio scales: small, square, the page's own ink and
+/// field, in either theme.
+const ZOOM_BUTTON: &str = "width: 1.4rem; height: 1.25rem; padding: 0; font: inherit; line-height: 1; \
+                           cursor: pointer; border: 1px solid light-dark(#8d8d8d, #6f6f6f); \
+                           border-radius: 2px; background: light-dark(#ffffff, #393939); \
+                           color: light-dark(#161616, #f4f4f4)";
+
 /// The ratio heatmaps' colour scale, upright: RATIO_STEPS fastest at the top,
 /// labelled at the ends and the middle. Carbon's heatmap only draws its legend
-/// as a bar underneath.
+/// as a bar underneath. Under it, the zoom: one octave either way a click,
+/// every scale and every ratio map on the page together (charts.js); the
+/// labels follow it, ×8 for ×16 at the ends. `data-span` is the build's own
+/// span either way, the floor the zoom narrows to and never past.
 pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
     let rows = RATIO_STEPS.len();
     let middle = rows / 2 + 1;
@@ -642,7 +652,7 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
         ScaleFit::Fill => ("flex: none; align-self: stretch; ".to_string(), "1fr"),
     };
     rsx! {
-        div { id: "{id}", style: "{place}display: grid; grid-template-columns: 0.75rem max-content; grid-template-rows: repeat({rows}, {track}); column-gap: 0.5rem; font-size: 0.75rem; line-height: 1",
+        div { id: "{id}", "data-span": "{RATIO_RANGE.max}", style: "{place}display: grid; grid-template-columns: 0.75rem max-content; grid-template-rows: repeat({rows}, {track}) max-content; column-gap: 0.5rem; font-size: 0.75rem; line-height: 1",
             // Fastest at the top; `data-step` counts from the slowest, the way
             // the heatmap's colours do, so charts.js can find a square's step.
             for (row, colour) in RATIO_STEPS.iter().rev().enumerate() {
@@ -654,7 +664,7 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
             // centred on its middle, or standing on its bottom: so the labels
             // never size the steps, and stretched over a single row the scale
             // is no taller than its rows (or its minimum height) makes it.
-            div { style: "grid-column: 2; grid-row: 1; align-self: start; height: 0; display: flex; align-items: flex-start",
+            div { "data-end": "fast", style: "grid-column: 2; grid-row: 1; align-self: start; height: 0; display: flex; align-items: flex-start",
                 Definition { alignment: Alignment::Left,
                     definition: "scratchy at least {RATIO_SPAN} times as fast as the engine the map compares it with; anything faster takes this colour too.",
                     strong { "×{RATIO_SPAN}" }
@@ -666,11 +676,20 @@ pub fn ratio_scale(fit: ScaleFit, id: &str) -> Element {
                     strong { "×1" }
                 }
             }
-            div { style: "grid-column: 2; grid-row: {rows}; align-self: end; height: 0; display: flex; align-items: flex-end",
+            div { "data-end": "slow", style: "grid-column: 2; grid-row: {rows}; align-self: end; height: 0; display: flex; align-items: flex-end",
                 Definition { alignment: Alignment::Left,
                     definition: "scratchy at most a quarter as fast as the engine the map compares it with, {RATIO_SPAN} times slower; anything slower takes this colour too.",
                     strong { "×{1.0 / RATIO_SPAN}" }
                 }
+            }
+            // The zoom, under the swatches. − starts spent: the build's span is
+            // the floor, narrower would colour run-to-run noise (the gray
+            // middle step) as signal. + stops at ×1024 (charts.js).
+            div { style: "grid-column: 1 / -1; grid-row: {rows + 1}; display: flex; gap: 0.25rem; padding-top: 0.5rem",
+                button { "data-zoom-out": "", "disabled": "true", aria_label: "Narrow the colour range",
+                    title: "Narrow the colour range", style: ZOOM_BUTTON, "−" }
+                button { "data-zoom-in": "", aria_label: "Widen the colour range",
+                    title: "Widen the colour range", style: ZOOM_BUTTON, "+" }
             }
         }
     }
@@ -1323,8 +1342,8 @@ pub fn highlight<'s>(steps: impl Iterator<Item = (Better, &'s mut Step)>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, Side, Step,
-        TableAxes, ratio_step, spark_points,
+        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, ScaleFit, Side, Step,
+        TableAxes, ratio_scale, ratio_step, spark_points,
     };
 
     const SCRATCHY: Side = Side {
@@ -1528,6 +1547,20 @@ mod tests {
                 "{step:?} on g100's tile"
             );
         }
+    }
+
+    #[test]
+    fn the_scale_carries_its_zoom() {
+        let html = dioxus_ssr::render_element(ratio_scale(ScaleFit::Fixed, "scale-test"));
+        // The build's span, the floor the zoom narrows to and never past, and
+        // the two ends charts.js relabels as it moves.
+        assert!(html.contains(r#"data-span="2""#));
+        assert!(html.contains(r#"data-end="fast""#));
+        assert!(html.contains(r#"data-end="slow""#));
+        // The zoom's two directions, − spent at the floor it starts on, + not.
+        assert!(html.contains(r#"data-zoom-out="" disabled="true""#));
+        assert!(html.contains(r#"data-zoom-in="""#));
+        assert!(!html.contains(r#"data-zoom-in="" disabled"#));
     }
 
     #[test]
