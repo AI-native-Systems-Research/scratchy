@@ -1342,8 +1342,8 @@ pub fn highlight<'s>(steps: impl Iterator<Item = (Better, &'s mut Step)>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, ScaleFit, Side,
-        Step, TableAxes, ratio_scale, ratio_step, spark_points,
+        Axis, AxisDomain, Better, RATIO_RANGE, RATIO_SPAN, RATIO_STEPS, Ramp, ScaleFit, Side, Step,
+        TableAxes, ratio_scale, ratio_step, spark_points,
     };
 
     const SCRATCHY: Side = Side {
