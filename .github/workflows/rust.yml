@@ -510,11 +510,13 @@ jobs:
           --tests --keep-going -- -D warnings
 
       # `scr`, the metal binary over the common CLI core, with every core command compiled in
-      # (`claude` pulls `serve`), linted with its test targets; then its manifest test
-      # (`arch_feature_passthrough`: no hand-forwarded model-scope feature creeps back).
+      # (`claude` pulls `serve`) and every network client (`fetch`: Hub downloads, the client for a
+      # running server, and the build-time Hub query behind tab completion), linted with its test
+      # targets; then its manifest test (`arch_feature_passthrough`: no hand-forwarded model-scope
+      # feature creeps back), which builds the default, network-free binary.
       - name: Lint and test scr
         run: |
-          cargo clippy -p scratchy-target-metal-cli --features claude,model/smollm2-135m --all-targets -- -D warnings
+          cargo clippy -p scratchy-target-metal-cli --features claude,fetch,model/smollm2-135m --all-targets -- -D warnings
           cargo test -p scratchy-target-metal-cli --features model/smollm2-135m --test arch_feature_passthrough
 
       # See the clippy job's stub step.
