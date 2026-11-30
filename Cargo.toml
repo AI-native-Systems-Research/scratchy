@@ -145,7 +145,19 @@ tokenizers = { version = "0.23", default-features = false, features = ["fancy-re
 # No `json`: the chat template registers HuggingFace's own `tojson`.
 # `loop_controls`: `{% break %}` / `{% continue %}`, which HuggingFace's
 # environment enables through `jinja2.ext.loopcontrols`.
-minijinja = { version = "3", features = ["builtins", "loop_controls", "preserve_order", "serde"] }
+# Defaults off, then back on what a HuggingFace template can use: `builtins` (filters and tests),
+# `macros` (`{% macro %}`), `adjacent_loop_items` (`loop.previtem`/`loop.nextitem`). Left off:
+# `multi_template` (`{% include %}`/`{% extends %}`; HuggingFace renders with no loader, so a
+# template can't reach another), `std_collections` (Rust-side conversions we don't use) and `debug`
+# (template source context in render errors).
+minijinja = { version = "3", default-features = false, features = [
+  "builtins",
+  "macros",
+  "adjacent_loop_items",
+  "loop_controls",
+  "preserve_order",
+  "serde",
+] }
 minijinja-contrib = { version = "3", features = ["pycompat"] }
 
 # Structured output / constrained decoding
