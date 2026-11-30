@@ -103,8 +103,8 @@ ktir-superdsc = { path = "../ktir/ktir-superdsc" }
 # No emulator GPU feature forced here: the emulator's build.rs enables its Apple GPU
 # backend automatically on macOS (its own cfg from `CARGO_CFG_TARGET_OS`), so the
 # feature would only ever force `objc2` (Apple-only) onto a Linux build — which
-# cannot compile it. macOS keeps the backend; Linux falls back to the naive
-# sgemm parity oracle in the emulator's `blas.rs`.
+# cannot compile it. macOS links Accelerate; Linux links the distro's OpenBLAS (the
+# target table below).
 ktir-emulator = { path = "../ktir/ktir-emulator", optional = true }
 # The sdsc session laws (`sdsc_abstract`): `PrefixMaskShape` / `FoldPages` /
 # `MaskBlocks` / `FoldRowRegime` — the only mints for the values the card's
@@ -129,6 +129,13 @@ tempfile = { workspace = true }
 ktir-superdsc = { path = "../ktir/ktir-superdsc", features = ["test-support"] }
 # The model facts (`scratchy_ir::model_facts`) the bake threads through the lowering.
 scratchy-ir = { path = "../../../../crates/compiler/ir" }
+
+# The emulator's matmuls on Linux: the distro's OpenBLAS (`libopenblas-dev`), as macOS links
+# Accelerate. Its naive sgemm is the parity oracle, not an execution path: the bake's numeric gate
+# runs every rung's programs through it, and on Linux the naive loops made that the bulk of CI's
+# emulator bake.
+[target.'cfg(target_os = "linux")'.dependencies]
+ktir-emulator = { path = "../ktir/ktir-emulator", optional = true, features = ["openblas-system"] }
 
 # The proof harnesses in this crate compile only under the model checker, so `cfg(kani)` is a real name a
 # normal build never defines. DECLARED rather than silenced: an undeclared cfg is how ~100 commits of "the
