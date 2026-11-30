@@ -45,12 +45,11 @@ async fn start_otel_server() -> (u16, String, OtelTestServer) {
         ..Default::default()
     };
 
-    let stack = tokio::task::spawn_blocking(move || {
-        scratchy_serving_api::init::initialize_stack(&config, None)
-    })
-    .await
-    .expect("panicked")
-    .expect("failed to init stack");
+    let stack =
+        tokio::task::spawn_blocking(move || scratchy_serving_api::init::initialize_stack(&config))
+            .await
+            .expect("panicked")
+            .expect("failed to init stack");
 
     let step_handle = stack.engine.spawn_step_loop();
 

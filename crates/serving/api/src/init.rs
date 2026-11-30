@@ -393,7 +393,7 @@ const TEMPLATE_TURN_TERMINATORS: &[&str] = &[
 // Worker creation result now lives in `scratchy-serving-worker` alongside
 // the `WorkerFactory` trait and `Box<dyn Worker>`/`HfModelConfig` it names.
 use scratchy_serving_worker::worker_factory::{
-    Draft, ProgressCallback, VerifySeqs, WorkerCreationResult, linked_factory,
+    Draft, VerifySeqs, WorkerCreationResult, linked_factory,
 };
 
 /// Create the appropriate worker via the `WorkerFactory` inventory registry.
@@ -408,7 +408,6 @@ fn create_worker(
     config: &VllmConfig,
     speculation: &Speculation,
     model_path: String,
-    progress: Option<&Arc<crate::progress::StartupProgress>>,
     block_size: KvBlockTokens,
 ) -> Result<WorkerCreationResult> {
     use scratchy_serving_worker::worker_factory::WorkerCreateConfig;
@@ -448,21 +447,7 @@ fn create_worker(
         draft_model_dtype: config.draft_model_dtype.clone(),
     };
 
-    // Progress closure. For now it just observes
-    // the message; layer-by-layer progress would require deeper integration
-    // into model loading. Backends that don't wire progress ignore it.
-    let progress_cb: Option<ProgressCallback> = progress.map(|pb| {
-        let _pb = pb.clone();
-        std::sync::Arc::new(move |msg: &str| {
-            // For now, just observe the message. Layer-by-layer progress
-            // would require deeper integration into model loading.
-            if msg.contains("layer") {
-                // Could parse layer number and update sub-progress here
-            }
-        }) as ProgressCallback
-    });
-
-    linked_factory()?.create(worker_config, progress_cb)
+    linked_factory()?.create(worker_config)
 }
 
 /// Initialize cache on the worker and compute block counts.
@@ -1320,17 +1305,12 @@ fn backend_device_total_bytes_and_name() -> Option<(u64, String)> {
 fn initialize_core(
     config: &VllmConfig,
     speculation: &Speculation,
-    progress: Option<&Arc<crate::progress::StartupProgress>>,
     is_offline: bool,
 ) -> Result<InitializedCore> {
     refuse_multi_device(config)?;
 
     let model_path = config.model.clone();
     let model_name = extract_model_name(&model_path).into_owned();
-
-    if let Some(pb) = progress {
-        pb.set_stage("Loading model");
-    }
 
     // Resolve the model dir up-front so we can load the tokenizer in
     // parallel with the worker's heavy weight upload. `try_load_tokenizer`
@@ -1371,7 +1351,7 @@ fn initialize_core(
     let block_size = effective_block_size(configured);
 
     let (mut worker, hf_config, model_dir, model_dtype) =
-        create_worker(config, speculation, model_path, progress, block_size)?;
+        create_worker(config, speculation, model_path, block_size)?;
 
     if let Some(arch) = worker.architecture() {
         info!("Resolved model architecture: {}", arch);
@@ -1393,9 +1373,6 @@ fn initialize_core(
         model_name, max_model_len, num_layers
     );
 
-    if let Some(pb) = progress {
-        pb.set_stage("Initializing KV cache");
-    }
     let (
         mut worker,
         available_memory,
@@ -1448,9 +1425,6 @@ fn initialize_core(
         m.gpu_cache_blocks_total.set(num_gpu_blocks as i64);
     }
 
-    if let Some(pb) = progress {
-        pb.set_stage("Warming up model");
-    }
     worker
         .compile_or_warm_up_model()
         .context("failed to compile or warm up model")?;
@@ -1648,15 +1622,8 @@ pub fn initialize_stack_sync(config: &VllmConfig) -> Result<InitializedSyncStack
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
-    // Create progress bar if logging is below INFO level
-    let progress = {
-        let show_progress = !tracing::enabled!(tracing::Level::INFO);
-        Arc::new(crate::progress::StartupProgress::new(show_progress))
-    };
-
     // Offline LLM/throughput context → device-aware offline batch defaults.
-    let core = initialize_core(config, &speculation, Some(&progress), true)?;
-    progress.finish();
+    let core = initialize_core(config, &speculation, true)?;
     info!(
         "init engine (load model, create kv cache) took {:.2} seconds",
         init_start.elapsed().as_secs_f64()
@@ -1748,25 +1715,12 @@ fn auto_install_reasoning_parser(engine: &mut AsyncEngine, arch: &str) {
     }
 }
 
-pub fn initialize_stack(
-    config: &VllmConfig,
-    progress: Option<Arc<crate::progress::StartupProgress>>,
-) -> Result<InitializedStack> {
+pub fn initialize_stack(config: &VllmConfig) -> Result<InitializedStack> {
     let speculation = resolve_speculative_decoding(config)?;
     let init_start = Instant::now();
 
-    // Create progress bar if not provided and logging is below INFO level
-    let progress = progress.unwrap_or_else(|| {
-        // Check if tracing is enabled at INFO level or higher
-        let show_progress = !tracing::enabled!(tracing::Level::INFO);
-        Arc::new(crate::progress::StartupProgress::new(show_progress))
-    });
-
-    progress.set_stage("Initializing backend");
     // Online-server context → keep the (smaller) server batch defaults.
-    let core = initialize_core(config, &speculation, Some(&progress), false)?;
-
-    progress.set_stage("Creating engine");
+    let core = initialize_core(config, &speculation, false)?;
 
     let client = Box::new(core.client);
 
@@ -1817,9 +1771,6 @@ pub fn initialize_stack(
         "init engine (load model, create kv cache) took {:.2} seconds",
         init_start.elapsed().as_secs_f64()
     );
-
-    // 11. Finish progress bar and return the stack.
-    progress.finish();
 
     auto_install_tool_parser(&mut engine, model_arch(&core.hf_config));
     auto_install_reasoning_parser(&mut engine, model_arch(&core.hf_config));

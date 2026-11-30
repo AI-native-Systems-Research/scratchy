@@ -856,21 +856,15 @@ impl LLM {
         let mut generated_tokens: Vec<Vec<u32>> = vec![Vec::new(); total];
         let mut finish_reasons: Vec<Option<String>> = vec![None; total];
 
-        // Progress bar — mirrors Python's tqdm in _run_engine().
-        let pbar = if use_tqdm {
-            let pb = indicatif::ProgressBar::new(total as u64);
-            pb.set_style(
-                indicatif::ProgressStyle::with_template(
-                    "Processed prompts: {wide_bar:.cyan/blue} {pos}/{len} \
-                     [{elapsed}<{eta}, {per_sec}, {msg}]",
-                )
-                .unwrap(),
-            );
-            pb.set_message("est. speed input: 0.00 toks/s, output: 0.00 toks/s");
-            Some(pb)
-        } else {
-            None
-        };
+        // Progress bar — mirrors Python's tqdm in _run_engine(). Drawn on stderr, and only when
+        // stderr is a terminal: piped, it would print a line per update.
+        let pbar = (use_tqdm && std::io::IsTerminal::is_terminal(&std::io::stderr())).then(|| {
+            nanoprogress::ProgressBar::new(total as u64)
+                .message("est. speed input: 0.00 toks/s, output: 0.00 toks/s")
+                .writer(Box::new(std::io::stderr()))
+                .tty(true)
+                .start()
+        });
         let start = std::time::Instant::now();
         let mut total_in_toks: usize = 0;
         let mut total_out_toks: usize = 0;
@@ -932,15 +926,20 @@ impl LLM {
                 let elapsed = start.elapsed().as_secs_f64().max(1e-9);
                 let in_spd = total_in_toks as f64 / elapsed;
                 let out_spd = total_out_toks as f64 / elapsed;
-                pb.set_message(format!(
+                pb.set_message(&format!(
                     "est. speed input: {in_spd:.2} toks/s, output: {out_spd:.2} toks/s"
                 ));
-                pb.inc(newly_finished as u64);
+                pb.tick(newly_finished as u64);
             }
         }
 
         if let Some(pb) = pbar {
-            pb.finish();
+            let elapsed = start.elapsed().as_secs_f64().max(1e-9);
+            pb.success(&format!(
+                "Processed {total} prompts in {elapsed:.1} s: input {:.2} toks/s, output {:.2} toks/s",
+                total_in_toks as f64 / elapsed,
+                total_out_toks as f64 / elapsed,
+            ));
         }
 
         // Build RequestOutputs, grouping n completions per prompt.

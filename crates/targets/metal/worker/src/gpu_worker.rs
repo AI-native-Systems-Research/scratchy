@@ -9670,7 +9670,6 @@ impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFacto
     fn create(
         &self,
         worker_config: WorkerCreateConfig,
-        _progress: Option<scratchy_serving_worker::worker_factory::ProgressCallback>,
     ) -> anyhow::Result<scratchy_serving_worker::worker_factory::WorkerCreationResult> {
         use anyhow::Context as _;
 

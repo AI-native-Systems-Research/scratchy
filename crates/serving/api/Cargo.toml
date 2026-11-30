@@ -85,7 +85,8 @@ rayon = { workspace = true }
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 prometheus = { workspace = true, optional = true }
-indicatif = { workspace = true }
+# `LLM::generate_with_tqdm`'s bar: a zero-dependency one.
+nanoprogress = { workspace = true }
 spnl-core = { workspace = true }
 leann-core = { workspace = true, optional = true }
 ndarray = { workspace = true, optional = true }
