@@ -19,6 +19,7 @@ use crate::dtypes::DType;
 /// the hot path of every `ktdp.load` / `read_back` / `round_to_dtype` (the
 /// dominant cost in a real-model run profile). The exact arithmetic lives in
 /// [`f16_bits_to_f32_compute`], which fills the table.
+#[inline]
 pub fn f16_bits_to_f32(h: u16) -> f32 {
     use std::sync::OnceLock;
     static TABLE: OnceLock<Vec<f32>> = OnceLock::new();

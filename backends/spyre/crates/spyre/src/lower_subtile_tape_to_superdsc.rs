@@ -2832,30 +2832,26 @@ impl StagedWeightView<'_> {
         let (_, bytes, dt, _) = self.bytes.iter().find(|(t, ..)| *t == tid)?;
         let gemm = self.gemm.contains(&(tid as u32));
         let n = rows * cols;
-        let mut out = Vec::with_capacity(n);
-        match dt {
-            scratchy_tensors::DType::Fp8E4m3 => {
-                if gemm {
-                    for l in 0..rows {
-                        for j in 0..cols {
-                            out.push(ktir_core::codec::e4m3_to_f32(bytes[j * rows + l]));
-                        }
-                    }
-                } else {
-                    out.extend(bytes.iter().map(|&c| ktir_core::codec::e4m3_to_f32(c)));
-                }
+        let fp8 = matches!(dt, scratchy_tensors::DType::Fp8E4m3);
+        let decode = |e: usize| {
+            if fp8 {
+                ktir_core::codec::e4m3_to_f32(bytes[e])
+            } else {
+                ktir_core::codec::f16_bits_to_f32(u16::from_le_bytes([bytes[e * 2], bytes[e * 2 + 1]]))
             }
-            _ => {
-                let decode = |pair: &[u8]| half::f16::from_le_bytes([pair[0], pair[1]]).to_f32();
-                if gemm {
-                    for l in 0..rows {
-                        for j in 0..cols {
-                            out.push(decode(&bytes[(j * rows + l) * 2..]));
-                        }
-                    }
-                } else {
-                    for e in 0..n {
-                        out.push(decode(&bytes[e * 2..]));
+        };
+        if !gemm {
+            return Some((0..n).map(decode).collect());
+        }
+        // The `[cols, rows]` → `[rows, cols]` transpose, in square blocks: a row-by-row walk
+        // reads the source at a stride of `rows` elements, a cache miss per element.
+        const BLOCK: usize = 64;
+        let mut out = vec![0f32; n];
+        for j0 in (0..cols).step_by(BLOCK) {
+            for l0 in (0..rows).step_by(BLOCK) {
+                for j in j0..(j0 + BLOCK).min(cols) {
+                    for l in l0..(l0 + BLOCK).min(rows) {
+                        out[l * cols + j] = decode(j * rows + l);
                     }
                 }
             }

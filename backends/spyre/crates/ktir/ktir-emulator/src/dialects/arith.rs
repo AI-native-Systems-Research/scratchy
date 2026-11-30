@@ -1157,21 +1157,46 @@ fn broadcast_pair(
         };
     }
     let expand = |data: &[f32], src: &[usize]| -> Vec<f32> {
-        let total: usize = out.iter().product();
-        let out_strides = row_major_strides(&out);
-        let src_strides = row_major_strides(src);
-        let mut res = vec![0.0f32; total];
-        for (lin, slot) in res.iter_mut().enumerate() {
-            let mut src_off = 0usize;
-            for d in 0..rank {
-                let coord = (lin / out_strides[d]) % out[d];
-                // Broadcast axis (src extent 1) contributes index 0.
-                let sc = if src[d] == 1 { 0 } else { coord };
-                src_off += sc * src_strides[d];
-            }
-            *slot = data[src_off];
+        if src == out.as_slice() {
+            return data.to_vec();
         }
-        res
+        let total: usize = out.iter().product();
+        let mut res = Vec::with_capacity(total);
+        if total == 0 {
+            return res;
+        }
+        // A broadcast axis (src extent 1) contributes index 0: stride 0.
+        let strides: Vec<usize> = row_major_strides(src)
+            .into_iter()
+            .zip(src)
+            .map(|(st, &e)| if e == 1 { 0 } else { st })
+            .collect();
+        // Walk the output one innermost run at a time: the run is a slice of the source
+        // (innermost stride 1) or its one element repeated (stride 0).
+        let inner = out[rank - 1];
+        let mut coord = vec![0usize; rank];
+        let mut off = 0usize;
+        loop {
+            if strides[rank - 1] == 0 {
+                res.extend(std::iter::repeat_n(data[off], inner));
+            } else {
+                res.extend_from_slice(&data[off..off + inner]);
+            }
+            let mut d = rank - 1;
+            loop {
+                if d == 0 {
+                    return res;
+                }
+                d -= 1;
+                coord[d] += 1;
+                off += strides[d];
+                if coord[d] < out[d] {
+                    break;
+                }
+                off -= strides[d] * out[d];
+                coord[d] = 0;
+            }
+        }
     };
     Some((expand(a, &as_), expand(b, &bs), out))
 }
