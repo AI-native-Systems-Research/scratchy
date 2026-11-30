@@ -5,7 +5,6 @@
 //! - **HfModelConfig** for parsing HuggingFace `config.json`
 //! - **SafeTensorsIndex** for sharded weight map lookups
 //! - **LoRA adapter config** parsing
-//! - **hub::download**, fetching a model from the HuggingFace Hub
 //!
 //! Quantization config parsing lives in the forward compiler
 //! (`scratchy-forward-compiler-macro`, `QuantMethod`) with runtime support in

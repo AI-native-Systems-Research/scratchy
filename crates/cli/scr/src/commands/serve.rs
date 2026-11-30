@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use scratchy_core_common::telemetry;
-use scratchy_serving_api::init::{VllmConfig, initialize_stack};
+use scratchy_serving_api::init::{Hub, VllmConfig, initialize_stack};
 use scratchy_serving_api::server::{AppState, ServerConfig};
 use tracing::info;
 
@@ -115,7 +115,12 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         max_num_seqs: args.max_num_seqs,
         block_size: args.block_size,
         gpu_memory_utilization: args.gpu_memory_utilization,
-        hf_token: args.hf_token.clone(),
+        // Server/CLI draw download progress as the default stderr bars; only the TUI wires a
+        // DownloadObserver in.
+        #[cfg(feature = "fetch")]
+        hub: Hub::with_token(args.hf_token.clone()),
+        #[cfg(not(feature = "fetch"))]
+        hub: Hub::default(),
         gguf_file: args.gguf_file.clone(),
         speculative_model: args.speculative_model.clone(),
         num_speculative_tokens: args.num_speculative_tokens,
@@ -133,9 +138,6 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         kv_cache_dtype: args.kv_cache_dtype.clone(),
         calculate_kv_scales: args.calculate_kv_scales,
         chat_template: args.chat_template.clone(),
-        // Server/CLI keep the default indicatif stderr bars; only the TUI
-        // wires a DownloadObserver here.
-        download_observer: None,
     };
 
     // Keep a clone for /server_info (before we move config into the blocking task).

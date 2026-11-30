@@ -15,7 +15,8 @@ datasets = ["dep:parquet"]
 
 [dependencies]
 scratchy-core-common = { workspace = true }
-scratchy-serving-api = { workspace = true }
+# `fetch`: a benchmarked model id the HF cache lacks downloads, with `--hf-token`.
+scratchy-serving-api = { workspace = true, features = ["fetch"] }
 scratchy-serving-engine = { workspace = true }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync"] }

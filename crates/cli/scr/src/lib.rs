@@ -8,6 +8,7 @@
 
 pub mod args;
 pub mod commands;
+#[cfg(feature = "fetch")]
 mod http;
 
 use args::Commands;
@@ -42,13 +43,16 @@ pub async fn run<C: clap::CommandFactory>(command: Commands) -> anyhow::Result<(
         Commands::Bench(cmd) => commands::bench::run_bench(*cmd).await,
         #[cfg(any(feature = "chat", feature = "serve"))]
         Commands::Batch(args) | Commands::RunBatch(args) => commands::batch::run_batch(args).await,
-        Commands::Chat(args) => commands::chat::run_chat(args).await,
+        #[cfg(any(feature = "chat", feature = "fetch"))]
+        Commands::Chat(args) => commands::chat::run_chat(*args).await,
         Commands::CollectEnv(args) => commands::collect_env::run_collect_env(args).await,
-        Commands::Complete(args) => commands::chat::run_complete(args).await,
+        #[cfg(feature = "fetch")]
+        Commands::Complete(args) => commands::remote::run_complete(args).await,
         Commands::Model(cmd) => {
             use crate::args::{CacheSubcommand, ModelSubcommand};
             match cmd.command {
                 ModelSubcommand::Convert(args) => commands::convert::run_convert(args).await,
+                #[cfg(feature = "fetch")]
                 ModelSubcommand::Pull(args) => commands::pull::run_pull(args).await,
                 ModelSubcommand::Ls(args) | ModelSubcommand::List(args) => {
                     commands::model::run_model_list(args).await

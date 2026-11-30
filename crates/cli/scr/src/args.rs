@@ -37,14 +37,16 @@ pub enum Commands {
     #[cfg(any(feature = "chat", feature = "serve"))]
     #[command(name = "run-batch")]
     RunBatch(BatchArgs),
-    /// Chat with a model (locally in-process, or `--url` against a server).
-    Chat(ChatArgs),
+    /// Chat with a model in-process, or (`fetch` builds) with a running server over `--url`.
+    #[cfg(any(feature = "chat", feature = "fetch"))]
+    Chat(Box<ChatArgs>),
     /// Collect and print environment information for bug reports.
     CollectEnv(CollectEnvArgs),
     /// Generate text completions via the running API server.
+    #[cfg(feature = "fetch")]
     Complete(CompleteArgs),
-    /// Manage models: list/pull/rm/convert/cache, inspect compiled-in
-    /// backbones.
+    /// Manage models: list/rm/convert/cache (and pull, in `fetch` builds), inspect
+    /// compiled-in backbones.
     Model(ModelCommand),
     /// Print (or install) a shell completion script for bash or zsh, so `chat <TAB>` /
     /// `serve <TAB>` complete the HuggingFace model ids this binary was compiled to run.
@@ -211,6 +213,7 @@ pub enum ModelSubcommand {
     /// List cached models.
     List(ListArgs),
     /// Download a model from HuggingFace Hub without starting the server.
+    #[cfg(feature = "fetch")]
     Pull(PullArgs),
     /// Remove a cached model.
     Rm(RmArgs),
@@ -344,6 +347,7 @@ pub struct ServeArgs {
     pub max_num_batched_tokens: Option<usize>,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
@@ -526,8 +530,9 @@ impl ServeArgs {
 /// Supports two modes:
 /// - **In-process** (default when `--model` is given): loads the model locally
 ///   and runs inference directly — no server needed.
-/// - **Remote** (when `--url` is given without `--model`): connects to a
-///   running vLLM server's OpenAI-compatible API.
+/// - **Remote** (when `--url` is given without `--model`, `fetch` builds only):
+///   connects to a running vLLM server's OpenAI-compatible API.
+#[cfg(any(feature = "chat", feature = "fetch"))]
 #[derive(Parser, Debug)]
 #[command(override_usage = "scr chat [MODEL] [OPTIONS]")]
 pub struct ChatArgs {
@@ -541,14 +546,17 @@ pub struct ChatArgs {
 
     /// URL of a running OpenAI-compatible API server (remote mode).
     /// Used only when no --model is specified.
+    #[cfg(feature = "fetch")]
     #[arg(long, default_value = "http://localhost:8000/v1")]
     pub url: String,
 
     /// Model name to request from the remote server.
+    #[cfg(feature = "fetch")]
     #[arg(long)]
     pub model_name: Option<String>,
 
     /// API key for remote server authentication.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "OPENAI_API_KEY")]
     pub api_key: Option<String>,
 
@@ -575,6 +583,7 @@ pub struct ChatArgs {
     pub dtype: String,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
@@ -610,6 +619,7 @@ pub struct ChatArgs {
     pub chat_template: Option<String>,
 }
 
+#[cfg(any(feature = "chat", feature = "fetch"))]
 impl ChatArgs {
     /// Resolve the effective model path/ID (if any).
     #[cfg_attr(not(feature = "chat"), allow(dead_code))]
@@ -619,6 +629,7 @@ impl ChatArgs {
 }
 
 /// Arguments for the `complete` subcommand.
+#[cfg(feature = "fetch")]
 #[derive(Parser, Debug)]
 #[command(override_usage = "scr complete [OPTIONS]")]
 pub struct CompleteArgs {
@@ -701,6 +712,7 @@ pub struct BatchArgs {
     pub no_prefix_caching: bool,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
@@ -827,6 +839,7 @@ pub struct CacheInspectArgs {
 }
 
 /// Arguments for the `pull` subcommand.
+#[cfg(feature = "fetch")]
 #[derive(Parser, Debug)]
 #[command(override_usage = "scr model pull <MODEL> [OPTIONS]")]
 pub struct PullArgs {
@@ -1114,6 +1127,7 @@ mod tests {
 
     // -- Chat command tests --
 
+    #[cfg(feature = "fetch")]
     #[test]
     fn test_chat_defaults_remote_mode() {
         let cli = Cli::parse_from(["scr", "chat"]);
@@ -1132,6 +1146,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_inproc_positional_model() {
         let cli = Cli::parse_from(["scr", "chat", "Qwen/Qwen2.5-0.5B"]);
@@ -1143,6 +1158,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_inproc_flag_model() {
         let cli = Cli::parse_from(["scr", "chat", "--model", "my-model"]);
@@ -1154,6 +1170,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_positional_takes_precedence() {
         let cli = Cli::parse_from(["scr", "chat", "positional", "--model", "flag"]);
@@ -1165,6 +1182,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_quick_short_flag() {
         let cli = Cli::parse_from(["scr", "chat", "-q", "hello"]);
@@ -1176,6 +1194,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_prompt_and_bench() {
         let cli = Cli::parse_from([
@@ -1196,6 +1215,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fetch")]
     #[test]
     fn test_chat_system_prompt() {
         let cli = Cli::parse_from([
@@ -1215,6 +1235,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "chat", feature = "fetch"))]
     #[test]
     fn test_chat_all_inproc_options() {
         let cli = Cli::parse_from([
@@ -1243,6 +1264,7 @@ mod tests {
 
     // -- Complete command tests --
 
+    #[cfg(feature = "fetch")]
     #[test]
     fn test_complete_defaults() {
         let cli = Cli::parse_from(["scr", "complete"]);
@@ -1257,6 +1279,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fetch")]
     #[test]
     fn test_complete_all_options() {
         let cli = Cli::parse_from([

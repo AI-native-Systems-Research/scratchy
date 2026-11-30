@@ -38,9 +38,9 @@ use crate::tokenizer::Tokenizer;
 // — NOT to wrap an external runtime.
 
 /// Re-export so callers that build a [`VllmConfig`] (e.g. the TUI) can name
-/// the observer trait for `download_observer` without depending on
-/// `scratchy-serving-engine` directly.
-pub use scratchy_serving_engine::worker_factory::DownloadObserver;
+/// its HF Hub access and the observer trait for its progress sink without
+/// depending on `scratchy-serving-engine` directly.
+pub use scratchy_serving_engine::worker_factory::{DownloadObserver, Hub};
 
 /// Configuration for initializing the vLLM inference stack.
 ///
@@ -61,9 +61,10 @@ pub struct VllmConfig {
     pub block_size: usize,
     /// Fraction of GPU memory to use for KV cache (0.0–1.0).
     pub gpu_memory_utilization: f64,
-    /// HuggingFace token for gated models (excluded from serialization).
-    #[serde(skip_serializing)]
-    pub hf_token: Option<String>,
+    /// The HF Hub access a fetch of the model takes (`fetch` builds: the token for gated models,
+    /// and where weight-download progress is drawn). Never serialized.
+    #[serde(skip)]
+    pub hub: scratchy_serving_engine::worker_factory::Hub,
     /// Specific GGUF filename to download from a HuggingFace repo.
     pub gguf_file: Option<String>,
     /// Speculative model: `"ngram"` selects the n-gram proposer; any other value names a draft
@@ -114,14 +115,6 @@ pub struct VllmConfig {
     /// Required for GGUFs (e.g. mmnga's Moonlight) whose converters
     /// dropped the template and whose source HF repo isn't co-located.
     pub chat_template: Option<String>,
-    /// Optional sink for model-download progress. When `Some`, the HF shard
-    /// download forwards byte-level progress here and suppresses the default
-    /// `indicatif` stderr bars — used by the ratatui TUI so it can render
-    /// progress itself instead of having bars scribble over its alt-screen.
-    /// `None` (the default) keeps the stderr bars (CLI / server).
-    #[serde(skip)]
-    pub download_observer:
-        Option<Arc<dyn scratchy_serving_engine::worker_factory::DownloadObserver>>,
 }
 
 impl Default for VllmConfig {
@@ -133,7 +126,7 @@ impl Default for VllmConfig {
             max_num_seqs: None,
             block_size: 16,
             gpu_memory_utilization: 0.9,
-            hf_token: None,
+            hub: Default::default(),
             gguf_file: None,
             speculative_model: None,
             // K=2 is the empirical sweet spot for draft-model spec
@@ -155,7 +148,6 @@ impl Default for VllmConfig {
             kv_cache_dtype: "auto".to_string(),
             calculate_kv_scales: false,
             chat_template: None,
-            download_observer: None,
         }
     }
 }
@@ -426,7 +418,7 @@ fn create_worker(
     let worker_config = WorkerCreateConfig {
         model_path: model_path.clone(),
         dtype: config.dtype.clone(),
-        hf_token: config.hf_token.clone(),
+        hub: config.hub.clone(),
         // The backend's own page size when it has one (see `effective_block_size`); a mismatch
         // between this and the scheduler's block size silently corrupts KV slots. The one
         // resolved value, minted once in `initialize_core` — the same one the scheduler gets,
@@ -714,13 +706,9 @@ fn draft_head(
     config: &VllmConfig,
     spec: &str,
 ) -> Result<Option<scratchy_forward_compiler::HeadRegistration>> {
-    let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
-        spec,
-        config.hf_token.as_deref(),
-        None,
-        None,
-    )
-    .with_context(|| format!("resolving draft model path {spec:?}"))?;
+    let draft_dir =
+        scratchy_serving_worker::worker_factory::resolve_model_path(spec, None, &config.hub)
+            .with_context(|| format!("resolving draft model path {spec:?}"))?;
     let draft_cfg = HfModelConfig::from_dir(&draft_dir)
         .with_context(|| format!("reading draft config.json at {draft_dir:?}"))?;
     Ok(draft_cfg
@@ -796,9 +784,8 @@ fn target_head(
 ) -> Result<Option<(scratchy_forward_compiler::HeadRegistration, Draft)>> {
     let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
         &config.model,
-        config.hf_token.as_deref(),
         None,
-        None,
+        &config.hub,
     )
     .with_context(|| format!("resolving model path {:?}", config.model))?;
     let target = HfModelConfig::from_dir(&target_dir)
@@ -862,12 +849,8 @@ fn published_head(
     head: scratchy_forward_compiler::HeadRegistration,
     repo: String,
 ) -> Option<(scratchy_forward_compiler::HeadRegistration, Draft)> {
-    let published = scratchy_serving_worker::worker_factory::resolve_model_path(
-        &repo,
-        config.hf_token.as_deref(),
-        None,
-        None,
-    );
+    let published =
+        scratchy_serving_worker::worker_factory::resolve_model_path(&repo, None, &config.hub);
     match published {
         Ok(_) => Some((head, Draft::Checkpoint(repo))),
         Err(e) => {
@@ -900,16 +883,14 @@ fn published_head(
 fn validate_target_draft_pair(config: &VllmConfig, draft_spec: &str) -> Result<()> {
     let target_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
         &config.model,
-        config.hf_token.as_deref(),
         config.gguf_file.as_deref(),
-        None,
+        &config.hub,
     )
     .with_context(|| format!("resolving target model path {:?}", config.model))?;
     let draft_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
         draft_spec,
-        config.hf_token.as_deref(),
         None, // draft never uses target's --gguf-file
-        None,
+        &config.hub,
     )
     .with_context(|| format!("resolving draft model path {draft_spec:?}"))?;
 
@@ -1362,9 +1343,8 @@ fn initialize_core(
     // worker's `take_preloaded_tokenizer`.
     let prefetched_model_dir = scratchy_serving_worker::worker_factory::resolve_model_path(
         &model_path,
-        config.hf_token.as_deref(),
         config.gguf_file.as_deref(),
-        config.download_observer.clone(),
+        &config.hub,
     )
     .ok();
     let parallel_tokenizer_handle = prefetched_model_dir.as_ref().and_then(|dir| {

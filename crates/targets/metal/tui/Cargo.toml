@@ -29,6 +29,8 @@ goose-provider-types = { git = "https://github.com/aaif-goose/goose.git", rev = 
 # workspace's lock. The telemetry features light up the
 # observability hooks throughout the engine.
 scratchy-serving-api = { path = "../../../serving/api", features = [
+    # A model the HF cache lacks downloads at startup, drawn in the TUI's own progress view.
+    "fetch",
     "forward-telemetry",
     "sampler-telemetry",
     "live-stats",

@@ -8,6 +8,8 @@ description = "scratchy's serving front end: OpenAI- and Anthropic-compatible HT
 
 [features]
 default = []
+# Models the HF cache lacks are downloaded at startup (see scratchy-serving-engine's `fetch`).
+fetch = ["scratchy-serving-engine/fetch"]
 # Live observability seams for the TUI — forwarded down the engine stack.
 # `live-stats` also gates this crate's own additions (the per-token ITL ring +
 # the live-stats/decode_token accessors). A plain engine build has none of it.

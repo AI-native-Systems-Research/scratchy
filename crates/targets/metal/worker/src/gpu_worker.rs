@@ -1729,7 +1729,7 @@ impl MetalWorker {
         allocator: MetalAllocator,
     ) -> ExecutorResult<(GpuWeights, String, HfModelConfig)> {
         let t_resolve = std::time::Instant::now();
-        let draft_dir = resolve_model_path(path, self.config.hf_token.as_deref(), None, None)?;
+        let draft_dir = resolve_model_path(path, None, &self.config.hub)?;
         info!(
             "ScratchyWorker(metal): resolved draft model dir in {:?} ({})",
             t_resolve.elapsed(),
@@ -1800,7 +1800,7 @@ impl MetalWorker {
         if let Some(file) = target_config.sidecar_file()
             && let Some(prefix) = head.checkpoint_prefix
         {
-            let dir = resolve_model_path(model, self.config.hf_token.as_deref(), None, None)?;
+            let dir = resolve_model_path(model, None, &self.config.hub)?;
             let path = dir.join(file);
             let sidecar = GpuWeights::from_single_file(&path, allocator.clone()).map_err(|e| {
                 ExecutorError::WorkerInit(format!("MTP head sidecar {}: {e}", path.display()))
@@ -6394,9 +6394,8 @@ impl Worker for MetalWorker {
         let t_resolve = std::time::Instant::now();
         let model_dir = resolve_model_path(
             &self.config.model_path,
-            self.config.hf_token.as_deref(),
             self.config.gguf_file.as_deref(),
-            None,
+            &self.config.hub,
         )?;
         info!(
             "ScratchyWorker(metal): resolved model dir in {:?} ({})",

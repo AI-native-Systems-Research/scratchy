@@ -234,6 +234,17 @@ jobs:
       - name: OpenTelemetry export tests
         run: cargo test -p scratchy-core-common --features otel
 
+      # Model resolution, both halves: the HF cache alone (every build without `fetch`, scr's
+      # default), and the cache plus Hub downloads (`fetch`). Workspace-wide feature
+      # unification turns `fetch` on for every other step that builds this crate, so the
+      # cache-only half is linted and tested only here.
+      - name: Clippy and test model resolution (with and without fetch)
+        run: |
+          cargo clippy -p scratchy-core-hub --all-targets -- -D warnings
+          cargo test -p scratchy-core-hub
+          cargo clippy -p scratchy-core-hub --all-targets --features fetch -- -D warnings
+          cargo test -p scratchy-core-hub --features fetch
+
       # The grammar guide behind structured output (JSON schema, regex, EBNF,
       # structural tags) is linted above, since scratchy-e2e turns
       # `guided-decoding` on by default, but that clippy has no
@@ -499,11 +510,13 @@ jobs:
           --tests --keep-going -- -D warnings
 
       # `scr`, the metal binary over the common CLI core, with every core command compiled in
-      # (`claude` pulls `serve`), linted with its test targets; then its manifest test
-      # (`arch_feature_passthrough`: no hand-forwarded model-scope feature creeps back).
+      # (`claude` pulls `serve`) and every network client (`fetch`: Hub downloads, the client for a
+      # running server, and the build-time Hub query behind tab completion), linted with its test
+      # targets; then its manifest test (`arch_feature_passthrough`: no hand-forwarded model-scope
+      # feature creeps back), which builds the default, network-free binary.
       - name: Lint and test scr
         run: |
-          cargo clippy -p scratchy-target-metal-cli --features claude,model/smollm2-135m --all-targets -- -D warnings
+          cargo clippy -p scratchy-target-metal-cli --features claude,fetch,model/smollm2-135m --all-targets -- -D warnings
           cargo test -p scratchy-target-metal-cli --features model/smollm2-135m --test arch_feature_passthrough
 
       # See the clippy job's stub step.

@@ -83,7 +83,7 @@ fn entries(array: &str) -> Vec<String> {
 /// scratchy-models. A feature that only forwards (`x = ["model?/x"]`) is
 /// never admitted, whatever it names — a model scope or a capability alike:
 /// name the dependency feature where it is used instead (`default` names
-/// `model/mtp-heads` and `model/hf-completions`), and
+/// `model/mtp-heads`), and
 /// [`no_feature_of_this_crate_only_forwards_to_scratchy_models`] fails on one.
 const SHARED_NON_SCOPE_FEATURES: &[&str] = &["default"];
 

@@ -88,6 +88,10 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 - Multimodal (vision arches + the `image`/`scratchy-vision` decode stack) is
   opt-in via the `multimodal` feature — a plain `chat`-only build never
   compiles image/png/zune-jpeg/etc., and a scope naming a vision arch needs it.
+- Every network client is opt-in via the `fetch` feature: Hub downloads
+  (`scr model pull`, an uncached model id at startup), `chat --url`/`complete`,
+  and the build-time HF query behind tab completion. A default build compiles
+  no HTTP/TLS stack and runs local paths and models already in the HF cache.
 - List cached models with `scr model ls`; run a model in-process with
   `scr chat -m <model> -q "..."` (no image arg — images need the
   HTTP server, i.e. the `serve` feature + `scr serve ... --kv-cache-dtype ...`).

@@ -17,9 +17,10 @@ guided-decoding = ["scratchy-cli/guided-decoding"]
 otel = ["scratchy-cli/otel"]
 tls = ["scratchy-cli/tls"]
 metrics = ["scratchy-cli/metrics"]
-# Shell tab completion over real HuggingFace model ids, resolved against huggingface.co at build
-# time (see scratchy-models' `hf-completions`). Off by default: a card host's build is air-gapped.
-hf-completions = ["model/hf-completions"]
+# Every network client: HuggingFace Hub downloads and the client for a running server
+# (scratchy-cli's `fetch`), and the build-time HF query behind tab completion over real model ids
+# (`model/hf-completions`). Off by default: a card host's build is air-gapped.
+fetch = ["scratchy-cli/fetch", "model/hf-completions"]
 # ANY CARD — the SDK and the builder. `main.rs`'s `libc::_exit` (senlib's atexit faults, so the
 # process must not run it) and `spyre bundle run` are this tier's.
 spyre-hw = [
