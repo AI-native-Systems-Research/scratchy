@@ -12,8 +12,9 @@
 //! literals — a quantity with no name and no type, and the recorded mq>1 defect class
 //! (attn.rs, "the two are SWAPPED"): `[mb, y, in]` assigns mb the batch BLOCK `y·in`
 //! while the physical head-major operand's row pitch is `in`, numerically equal exactly
-//! at `mb == 1`. This module gives every matmul walk axis a NAME ([`WalkAxis`]) and every
-//! walk a CONSTRUCTOR named for the stride assignment it encodes — and the batch-inner
+//! at `mb == 1`. Every matmul walk axis has a NAME ([`WalkAxis`], stated once in
+//! [`crate::superdsc_opspec`], where an operand's pitch reads it too), and this module gives
+//! every walk a CONSTRUCTOR named for the stride assignment it encodes — and the batch-inner
 //! pair (`[mb, y, ·]`, the assignment that swaps at `mb > 1`) has PRIVATE constructors
 //! whose only door is the proven regime's [`RungRegime`] impl, so a batch-decode rung
 //! cannot be handed the walk that is right only at one row: its own regime's associated
@@ -27,6 +28,7 @@
 use std::marker::PhantomData;
 
 use crate::sdsc_abstract::QueryRowCount;
+pub(crate) use crate::superdsc_opspec::{InAxis, MbAxis, OutAxis, WalkAxis, YAxis};
 
 /// ⭐ WHICH FORM a SHARED-KERNEL batched (`y > 1`, 2-D-kernel) matmul takes: the RUNG REGIME it is
 /// emitted under, carried as a VALUE of that regime's sealed type. Threaded from `assemble_attn`
@@ -91,22 +93,6 @@ impl SharedKernelBmmForm {
         }
     }
 
-    /// ⭐⭐⭐ A MATMUL THAT IS **NEWLY** `y`-BATCHED OVER HEADS — always the head-OUTERMOST order, at
-    /// EVERY head dim.
-    ///
-    /// ⛔ DO NOT REUSE [`Self::of_score_leg`] FOR THIS. That door degenerates to the proven batch-inner
-    /// form at one slab, which is correct for a leg that was ALREADY batched there (its emission must
-    /// not move). For an op whose `y` axis is NEW, the batch-inner order cannot express a head stride at
-    /// all: `[mb, y, in]` puts `mb` outside `y`, so `y` strides exactly `in`. At hd=64/mq=7 that is 64
-    /// against a real head stride of `mq*hd` = 448 — the build-time refusal RoPE's rotate matmul hit on
-    /// granite-3.1-2b fp8 the moment it stopped looping heads.
-    ///
-    /// Head-outermost derives `mb_dev * in`, which is `mq*hd` at every head dim once the operand
-    /// declares its own pitch (`mq` with a full-`hd` `in`, `mq*nslab` with a one-stick `in`).
-    pub(crate) fn of_head_batched(_: impl NonAttnBmmSite) -> Self {
-        SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
-    }
-
     /// ⭐⭐⭐⭐⭐ THE KV CACHE WRITE'S DOOR — the plane walk, head-OUTERMOST at EVERY head dim, and no
     /// witness to charge because there is nothing here for a caller to choose.
     ///
@@ -116,9 +102,7 @@ impl SharedKernelBmmForm {
     /// exactly `in` (64) whatever pitch an operand declares. So the batch-inner order is not an
     /// alternative for this site at any width — including `mq == 1`, where every OTHER site's proven
     /// form is the batch-inner one. That asymmetry is why this is its own door rather than a call to
-    /// [`Self::of_score_leg`] (which degenerates at one slab) or [`Self::of_head_batched`] (whose
-    /// witness exists to keep the attention emitter out of the proven form, a question this site does
-    /// not have).
+    /// [`Self::of_score_leg`] (which degenerates at one slab).
     pub fn of_kv_cache_write() -> Self {
         SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
     }
@@ -296,37 +280,6 @@ impl RungRegime for HeadOutermostRequests {
     fn y_stride_elems(self, mb_dev: u32, stick_extent: u32) -> u32 {
         mb_dev * stick_extent
     }
-}
-
-/// A named matmul walk axis. `NAME` is the ONE spelling of the axis's `ItDim`/layout/split
-/// key — `matmul_dims`, the split maps and every declared walk read it from here, so the
-/// axis vocabulary cannot fork into per-file string literals.
-pub(crate) trait WalkAxis {
-    const NAME: &'static str;
-}
-
-/// M — the row / token / request axis (`mb`). Carried across the PT array rows.
-pub(crate) struct MbAxis;
-impl WalkAxis for MbAxis {
-    const NAME: &'static str = "mb";
-}
-
-/// The batch axis (`y`) — a GQA group's query head, or the request in the request-axis form.
-pub(crate) struct YAxis;
-impl WalkAxis for YAxis {
-    const NAME: &'static str = "y";
-}
-
-/// K — the reduction stick axis (`in`).
-pub(crate) struct InAxis;
-impl WalkAxis for InAxis {
-    const NAME: &'static str = "in";
-}
-
-/// N — the output stick axis (`out`).
-pub(crate) struct OutAxis;
-impl WalkAxis for OutAxis {
-    const NAME: &'static str = "out";
 }
 
 /// A rank-2 declared walk `[A, S]`, sticked on `S` (the last axis, by construction).

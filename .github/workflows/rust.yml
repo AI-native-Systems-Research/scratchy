@@ -650,7 +650,11 @@ jobs:
       run:
         working-directory: backends/spyre
     steps:
+      # A PR checks out its merge commit, whose first parent is main: two commits of history are
+      # the PR's whole diff, which scopes the llama emulator step below.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
       # The card workspace resolves flex-rs by path into a sibling senlib-rs checkout
       # (IBM-internal git), so this job synthesizes the resolution stub (scripts/
       # ci-senlib-stub.sh) — before rust-cache's metadata probe of that workspace.
@@ -692,22 +696,43 @@ jobs:
       # are linted and their unit tests run here, on the emu stack this job
       # already builds — including the decode-routing predicate that keeps
       # 1-token slices of unfinished prompts out of batched decode. A model
-      # feature must be named (zero-model is a build-time panic); granite is
-      # the one the card builds use. The worker is in the card workspace, where
+      # feature must be named (zero-model is a build-time panic). The emulator
+      # bake numerically gates every rung of both ladders, so the model is the
+      # paged parity fixture: its 21 gates take seconds, where a full-size
+      # model's emulator run walks its whole KV reach per rung (granite-3.1-8b:
+      # 33 gates, ~10 min on a laptop). The worker is in the card workspace, where
       # the `spyre` CLI is the crate that names the model scope (`model/<stem>`),
       # so it is selected beside the worker.
       - name: Clippy (spyre worker, all targets)
         working-directory: backends/spyre-hw
         run: cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli --all-targets
-          --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings
+          --features spyre-emu,model/gemma-4-12b-it-parity-tiny-paged,snt1p0 -- -D warnings
       - name: Test (spyre worker unit tests)
         working-directory: backends/spyre-hw
         run: cargo test -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli
-          --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 --lib
+          --features spyre-emu,model/gemma-4-12b-it-parity-tiny-paged,snt1p0 --lib
       # The same modules at -D warnings, all targets: no other step lints them, so lint debt
       # piled up unseen (#616's 9 errors). llama-3.2-1b is the smallest model whose bundles bake
-      # clean here.
+      # clean here, and CI's one real-size, non-gemma emulator bake: every rung numerically gated,
+      # ~19 min. A PR runs it only when its diff can change a spyre bake: the spyre workspaces, the
+      # shared compiler, tensor, model, core, layer and state crates, or this workflow. A push to main always
+      # runs it, the net for anything the list misses.
+      - name: Scope (llama emulator bake)
+        id: llama-scope
+        working-directory: .
+        run: |
+          if [ "${{ github.event_name }}" = pull_request ]; then
+            files=$(git diff --name-only HEAD^1 HEAD)
+            if grep -qE '^(backends/spyre/|backends/spyre-hw/|crates/(compiler|tensors|models|core|layers|state)/|\.github/workflows/rust\.yml$)' <<<"$files"; then
+              echo run=true >> "$GITHUB_OUTPUT"
+            else
+              echo run=false >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo run=true >> "$GITHUB_OUTPUT"
+          fi
       - name: Clippy (spyre worker, emulator)
+        if: steps.llama-scope.outputs.run == 'true'
         working-directory: backends/spyre-hw
         run: cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli
           --features spyre-emu,model/llama-3.2-1b,snt1p0 --all-targets -- -D warnings

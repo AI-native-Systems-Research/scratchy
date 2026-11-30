@@ -143,18 +143,22 @@ impl Worker for SpyreWorker {
     }
 
     /// ⭐ THE POOL'S PAGE COUNT, so every block id the scheduler hands out is a page this pool has —
-    /// every page but the null page a padded row writes (`paged_step::page_of_block`). The pool is the
-    /// bake's: every bundle places it, at the decode wiring's `PagedStep::pages`.
+    /// every page but the null page a padded row writes (`paged_step::PoolPage::NULL`). The pool is the
+    /// bake's: every bundle places it, at the decode wiring's `PagedStep::pages` (the classes share
+    /// one pool, refused at the mint, so the first step's count is every class's).
     fn kv_cache_num_blocks_override(&self) -> Option<usize> {
         self.model
             .as_ref()
-            .and_then(|m| m.decode.first())
+            .map(|m| m.decode.narrowest())
             .and_then(|b| {
                 #[cfg(feature = "spyre-hw")]
-                let paged = b.wiring.paged;
+                {
+                    b.wiring.paged.first()
+                }
                 #[cfg(not(feature = "spyre-hw"))]
-                let paged = b.paged;
-                paged
+                {
+                    b.paged.first()
+                }
             })
             .map(|p| p.host_blocks() as usize)
     }
@@ -325,13 +329,9 @@ impl Worker for SpyreWorker {
                             })
                     })
                     .collect::<ExecutorResult<_>>()?;
-                let blocks: Vec<u32> = input_batch
+                let blocks = input_batch
                     .block_table(&nr.req_id)
-                    .map(|t| {
-                        t.iter()
-                            .map(|&b| scratchy_target_spyre::paged_step::page_of_block(b as u32))
-                            .collect()
-                    })
+                    .map(scratchy_target_spyre::paged_step::request_pages)
                     .unwrap_or_default();
                 wave.push(PackedTail {
                     id: nr.req_id.clone(),
@@ -429,13 +429,9 @@ impl Worker for SpyreWorker {
                         .ok_or_else(|| werr(format!("prefill wave: req {id} has no token at {p}")))
                 })
                 .collect::<ExecutorResult<_>>()?;
-            let blocks: Vec<u32> = input_batch
+            let blocks = input_batch
                 .block_table(id)
-                .map(|t| {
-                    t.iter()
-                        .map(|&b| scratchy_target_spyre::paged_step::page_of_block(b as u32))
-                        .collect()
-                })
+                .map(scratchy_target_spyre::paged_step::request_pages)
                 .unwrap_or_default();
             let draw = requests.get(id).expect("checked contains_key").draw;
             wave.push(PackedTail {
@@ -463,7 +459,7 @@ impl Worker for SpyreWorker {
             while rest.len() >= 2 {
                 let widest = rest[0].toks.len();
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
-                let Some((rung, seats)) = sb.prefill_prefix.packed_fill(widest, rest.len()) else {
+                let Some((rung, seats)) = sb.packed.packed_fill(widest, rest.len()) else {
                     break;
                 };
                 let sh = Shared {
@@ -473,7 +469,7 @@ impl Worker for SpyreWorker {
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
                 let (group, tail) = rest.split_at(seats);
-                let piece = superdsc_forward_packed(&sh, &mut sb.prefill_prefix, rung, group)?;
+                let piece = superdsc_forward_packed(&sh, &mut sb.packed, rung, group)?;
                 // ⭐ THE KV HISTORY AT SUBMIT (c4b) — one rule for every kind of step: each
                 // tail's forward reaches `start + toks.len()` positions, written here for
                 // the whole group whether the wave picks or only forwards (a readless wave
@@ -684,18 +680,12 @@ impl Worker for SpyreWorker {
                 // this step decodes — its token count before the step. The paged step's tables are
                 // built from exactly these; a padding slot writes the null slot and is read by
                 // nobody.
-                let blocks: Vec<Vec<u32>> = decode_ids
+                let blocks: Vec<Vec<scratchy_target_spyre::paged_step::PoolPage>> = decode_ids
                     .iter()
                     .map(|(id, _)| {
                         input_batch
                             .block_table(id)
-                            .map(|t| {
-                                t.iter()
-                                    .map(|&b| {
-                                        scratchy_target_spyre::paged_step::page_of_block(b as u32)
-                                    })
-                                    .collect()
-                            })
+                            .map(scratchy_target_spyre::paged_step::request_pages)
                             .unwrap_or_default()
                     })
                     .collect();
@@ -743,7 +733,7 @@ impl Worker for SpyreWorker {
                     sess,
                     // The one-request decode's wiring: every rung is the same tape at its own rows,
                     // binding the same tensor ids.
-                    model.decode.last().expect("at least one decode bucket"),
+                    model.decode.widest(),
                     seqs,
                     SamplerLaws {
                         seeds: if churned {

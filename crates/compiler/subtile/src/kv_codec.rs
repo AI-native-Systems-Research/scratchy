@@ -18,6 +18,18 @@ use crate::handoff::{EmbedState, Expansion, ExpansionId, LoweredDecode};
 use crate::lower::{ArchOp, InputRef, LoweringInput, OpDesc, kv_operand_bias};
 use crate::subtile_ir::{KvOperand, RopeFormTag, SubOp};
 
+/// An attention's STEP SEGMENT, by role — the new tokens' `(K, V)` it reads beside its resident
+/// prefix: `[q, prefix_k, prefix_v, new_k, new_v, ..]`, the op's own law (`SubOp::AttnDecode`: after
+/// Q, alternating K/V segments, the prefix first). The positions are stated here once.
+struct StepSegment;
+
+impl StepSegment {
+    /// The new tokens' K operand.
+    const K: usize = 3;
+    /// The new tokens' V operand.
+    const V: usize = 4;
+}
+
 /// When a codec step runs: a runtime condition the target's worker evaluates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CodecGuard {
@@ -129,6 +141,9 @@ pub enum KvCodecError {
     Offset { op: usize, why: String },
     /// A coded op that another construct already expanded to.
     AlreadyExpanded { op: usize, name: &'static str },
+    /// A float8 attention whose new-token V is not the value its writer stored: it reads a V
+    /// the cache never held.
+    AttentionValueMismatch { op: usize, name: &'static str },
     /// A float8 KV writer whose checkpoint declares a rotation pairing the graph's form does not
     /// state: `RopeRotate` would drop it.
     InterleavedRotation { op: usize, name: &'static str },
@@ -156,6 +171,10 @@ impl std::fmt::Display for KvCodecError {
                 f,
                 "op {op} ({name}): a float8 KV writer rotates through `RopeRotate`, in the graph's \
                  NeoX pairing, and this writer's checkpoint declares the interleaved one"
+            ),
+            Self::AttentionValueMismatch { op, name } => write!(
+                f,
+                "op {op} ({name}): its new-token V is not the value its KV writer stored"
             ),
         }
     }
@@ -470,6 +489,12 @@ impl Expander<'_> {
 ///
 /// `scales` is the codec fact's (`KvCodec::Fp8E4m3(scales)`); every quantize carries it.
 ///
+/// The attention's new-token V reads the V the writer stored. Its new K reaches the quantized rows
+/// by riding the writer (`read_as` carries every reader of the writer to the `KvAppend`); its new V
+/// is an alias of the V projection's output, so no reader rewiring reaches it. It is re-pointed
+/// here, the one place the float8 law lives: an `AttnDecode` whose new K reads this expansion's
+/// writer reads, as its new V, the V quantize that writer stored; any other new V is refused.
+///
 /// ⛔ NOT `KvEncode`. An encode runs AFTER its writer, under a runtime guard, packing the cache half
 /// the writer filled into a SEPARATE store the attention reads instead (int8). The float8
 /// cache IS the pool: its quantize runs BEFORE the writer, unguarded, over the writer's own value
@@ -489,9 +514,13 @@ pub fn expand_kv_quantize<E: EmbedState>(
     let (mut out, mut tiles, mut expansion) = (Vec::new(), Vec::new(), Vec::new());
     let mut at = vec![0; ops.len()];
     let mut read_as = vec![0; ops.len()];
+    // Per original writer op: the value operand it stores (remapped) and the V quantize that
+    // operand became.
+    let mut stored_v: std::collections::HashMap<usize, (InputRef, InputRef)> =
+        std::collections::HashMap::new();
     for (i, od) in ops.iter().enumerate() {
         let name = od.op.name();
-        let inputs: Vec<InputRef> = (od.inputs.iter())
+        let mut inputs: Vec<InputRef> = (od.inputs.iter())
             .map(|r| match *r {
                 InputRef::Op(j) => InputRef::Op(read_as[j]),
                 InputRef::Ext(e) => InputRef::Ext(e),
@@ -542,6 +571,20 @@ pub fn expand_kv_quantize<E: EmbedState>(
                 (od.op, values, None)
             }
             _ => {
+                // The new-token V reads the writer's stored rows (see the doc above): an
+                // attention with a step segment whose new K reads a writer reads, as its new V,
+                // that writer's V quantize.
+                if let SubOp::AttnDecode { .. } = od.op
+                    && let Some(&InputRef::Op(w)) = od.inputs.get(StepSegment::K)
+                    && let Some(&(stored, vq)) = stored_v.get(&w)
+                    && let Some(new_v) = inputs.get_mut(StepSegment::V)
+                {
+                    if *new_v == stored {
+                        *new_v = vq;
+                    } else {
+                        return Err(KvCodecError::AttentionValueMismatch { op: i, name });
+                    }
+                }
                 out.push(OpDesc {
                     op: od.op,
                     m: od.m,
@@ -576,6 +619,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
             InputRef::Op(out.len() - 1)
         };
         let (kq, vq) = (quantize(KvOperand::K, k), quantize(KvOperand::V, v));
+        stored_v.insert(i, (v, vq));
         out.push(OpDesc {
             op: writer,
             m: od.m,
@@ -948,6 +992,11 @@ mod tests {
         assert_eq!(ins(7), [writer.inputs[3]]);
         assert_eq!(ins(8), [Op(6), Op(7), writer.inputs[4], writer.inputs[5]]);
         assert_eq!(ins(9)[3], Op(8), "the attention reads the writer");
+        assert_eq!(
+            ins(9)[4],
+            Op(7),
+            "the attention's new V reads the V quantize the writer stored"
+        );
         assert!(
             (6..=7).all(|i| matches!(
                 x.input.ops[i].op,
@@ -1001,6 +1050,26 @@ mod tests {
         assert_eq!((ins(5), ins(6)), (vec![Op(2)], vec![Op(3)]));
         assert_eq!(ins(7), [Op(5), Op(6), Ext(7), Ext(8)]);
         assert_eq!(ins(8)[3], Op(7));
+        assert_eq!(
+            ins(8)[4],
+            Op(6),
+            "the attention's new V reads the V quantize the writer stored"
+        );
+    }
+
+    /// NEAR-MISS — a float8 attention whose new V is not its writer's value operand reads a V
+    /// the cache never held: the expansion refuses it by name rather than re-point it blindly.
+    #[test]
+    fn a_float8_cache_refuses_an_attention_reading_a_v_its_writer_never_stored() {
+        let mut l = layer(64, 1);
+        // The attention's new V is the writer's operand (op 3); point it at the Q rope instead.
+        l.input.ops[6].inputs[4] = InputRef::Op(4);
+        match expand_kv_quantize(&l, scratchy_ir::KvCacheScales::Unscaled) {
+            Err(KvCodecError::AttentionValueMismatch { op: 6, name }) => {
+                assert_eq!(name, "AttnDecode")
+            }
+            other => panic!("expected AttentionValueMismatch at op 6, got {other:?}"),
+        }
     }
 
     /// NEAR-MISS — a writer whose checkpoint declares the interleaved pairing: `RopeRotate` rotates

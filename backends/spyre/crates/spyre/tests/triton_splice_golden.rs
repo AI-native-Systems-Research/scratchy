@@ -24,12 +24,26 @@
 
 use std::collections::HashSet;
 
+#[cfg(feature = "spyre-emu")]
+use scratchy_target_spyre::paged_step::PoolPage;
+
+/// A golden's pool page by number, minted through the type's own constructors: page 0 is
+/// [`PoolPage::NULL`] (these goldens deal out every page of their pool, the null page included —
+/// a fixture holding the page no request may hold), page `p` the page of scheduler block `p − 1`.
+#[cfg(feature = "spyre-emu")]
+fn pool_page(p: u32) -> PoolPage {
+    match p.checked_sub(1) {
+        Some(b) => PoolPage::of_block(b),
+        None => PoolPage::NULL,
+    }
+}
+
 use ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations;
 use scratchy_subtile::subtile_ir::{
     EwKind, GainConvention, Range, Region, SubOp, SubtileIR, SubtileNode, TensorId, TensorRegion,
     TensorShape,
 };
-use scratchy_target_spyre::ktir_superdsc_door::{BundleAttnParams, lower as bundle_lower};
+use scratchy_target_spyre::ktir_superdsc_door::lower as bundle_lower;
 
 /// One program through the production door as a bundle of its own — the fp8 quantize set starts
 /// empty, which is what a one-program bundle's is.
@@ -37,12 +51,11 @@ fn door_lower(
     k: &ktir_superdsc::ktir_node::KtirNode,
     sym: &mut i64,
     layout: Option<&ktir_superdsc::placement::BundleLayout>,
-    attn: Option<BundleAttnParams>,
 ) -> Result<
     Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
     ktir_superdsc::emit::lower_ktir_to_superdsc::Error,
 > {
-    bundle_lower(k, sym, layout, attn, &mut QuantizedActivations::default())
+    bundle_lower(k, sym, layout, &mut QuantizedActivations::default())
 }
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc::compute_bundle_layout;
 use scratchy_triton_splice::PagedRows;
@@ -78,7 +91,7 @@ fn spliced_rmsnorm_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} c={c}: {e}"));
 
@@ -108,7 +121,6 @@ fn spliced_rmsnorm_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
     }
@@ -137,7 +149,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} c={c}: {e}"));
         assert!(
@@ -172,7 +184,6 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("oneplus program lowered (m={m} c={c}): {}", e.message));
 
@@ -211,7 +222,7 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("scale layout minted m={m} c={c}: {e}"));
         assert!(
@@ -275,7 +286,7 @@ fn spliced_silumul_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} c={c}: {e}"));
 
@@ -305,7 +316,6 @@ fn spliced_silumul_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
     }
@@ -370,7 +380,7 @@ fn a_column_chunked_silumul_splices_through_the_door() {
         PagedRows::Sequence,
         &[],
         &Default::default(),
-        pair_of_one_request(1),
+        pair_of_one_request(&ir, 1),
     )
     .unwrap_or_else(|e| panic!("layout minted for the chunked node: {e}"));
 
@@ -397,7 +407,6 @@ fn a_column_chunked_silumul_splices_through_the_door() {
             .expect("spliced op carries its program"),
         &mut sym,
         Some(&layout),
-        None,
     )
     .unwrap_or_else(|e| panic!("spliced program lowered: {}", e.message));
 
@@ -473,7 +482,7 @@ fn spliced_elementwise_lowers_through_the_door() {
                 PagedRows::Sequence,
                 &[],
                 &Default::default(),
-                pair_of_one_request(m),
+                pair_of_one_request(&ir, m),
             )
             .unwrap_or_else(|e| panic!("layout minted {kind:?} m={m} c={c}: {e}"));
 
@@ -506,7 +515,6 @@ fn spliced_elementwise_lowers_through_the_door() {
                     .expect("spliced op carries its program"),
                 &mut sym,
                 Some(&layout),
-                None,
             )
             .unwrap_or_else(|e| {
                 panic!(
@@ -586,7 +594,7 @@ fn spliced_dense_matmul_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} k={k} n={n}: {e}"));
 
@@ -613,7 +621,6 @@ fn spliced_dense_matmul_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
     }
@@ -1139,7 +1146,7 @@ fn spliced_scalarmul_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} c={c}: {e}"));
 
@@ -1171,7 +1178,6 @@ fn spliced_scalarmul_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
     }
@@ -1197,7 +1203,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
         PagedRows::Sequence,
         &[],
         &Default::default(),
-        pair_of_one_request(1),
+        pair_of_one_request(&ir, 1),
     )
     .unwrap_or_else(|e| panic!("layout minted for the chunked logits: {e}"));
 
@@ -1239,7 +1245,6 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
                 .expect("spliced op carries its program"),
             &mut splice_sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (chunk {chunk_idx}): {}", e.message));
 
@@ -1432,6 +1437,17 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
             want[r * hd as usize + i + half] = x2 * c + x1 * s;
         }
     }
+    // ⭐ THE DEVICE FORM OF THE SIN TABLE — the kernel reads `sin'` for a rotate of stick moves
+    // (`SIN_SIGNED`), so the session is staged the worker's way: the plain table through its
+    // rotate's own `SinTable` (the one law). The host reference above keeps the plain table.
+    let mut sin_device = sin;
+    ktir_superdsc::sdsc_abstract::RotateHalf::of(
+        ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks(hd),
+        ktir_superdsc::sdsc_abstract::Lanes::FP16,
+    )
+    .unwrap_or_else(|| panic!("hd {hd} has a factored rotate"))
+    .sin_table()
+    .sign_heads(&mut sin_device);
 
     let mut session =
         scratchy_target_spyre::runner::SpyreSession::new_multi(&[(&[group], &[2u64])], Vec::new())
@@ -1442,7 +1458,7 @@ fn execute_one_spliced_rope(mq: u32, heads: u32, hd: u32) {
             vec![
                 (0, x, vec![tall, hd as usize]),
                 (1, cos, vec![tall, hd as usize]),
-                (2, sin, vec![tall, hd as usize]),
+                (2, sin_device, vec![tall, hd as usize]),
             ],
             &[(3, 0)],
         )
@@ -1485,7 +1501,7 @@ fn batched_decode_odd_vocab_lm_head_splices() {
         PagedRows::Sequence,
         &[],
         &Default::default(),
-        pair_of_one_request(m),
+        pair_of_one_request(&ir, m),
     )
     .unwrap_or_else(|e| panic!("layout minted m={m} k={k} n={n}: {e}"));
 
@@ -1510,7 +1526,6 @@ fn batched_decode_odd_vocab_lm_head_splices() {
             .expect("spliced op carries its program"),
         &mut sym,
         Some(&layout),
-        None,
     )
     .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
 }
@@ -1542,7 +1557,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(mq),
+            pair_of_one_request(&ir, mq),
         )
         .unwrap_or_else(|e| panic!("layout minted mq={mq} k={k} n={n}: {e}"));
 
@@ -1551,7 +1566,7 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
         let spliced_ops = scratchy_triton_splice::lower_all::<
             ktir_superdsc::collective::TpWorld<1>,
             _,
-        >(node, &ir, false, pair_of_one_request(mq))
+        >(node, &ir, false, pair_of_one_request(&ir, mq))
         .unwrap_or_else(|e| panic!("splice folded mq={mq} k={k} n={n}: {e}"));
         assert_eq!(
             spliced_ops.len(),
@@ -1570,7 +1585,6 @@ fn spliced_prefill_lm_head_fold_lowers_through_the_door() {
                 s_ktir,
                 &mut s_sym,
                 Some(&layout),
-                None,
                 &mut s_fp8,
             )
             .unwrap_or_else(|e| {
@@ -1621,7 +1635,7 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
             PagedRows::Sequence,
             &[],
             &Default::default(),
-            pair_of_one_request(m),
+            pair_of_one_request(&ir, m),
         )
         .unwrap_or_else(|e| panic!("layout minted m={m} k={k} n={n}: {e}"));
 
@@ -1649,7 +1663,6 @@ fn spliced_fp8_matmul_lowers_through_the_door() {
                 .expect("spliced op carries its program"),
             &mut sym,
             Some(&layout),
-            None,
         )
         .unwrap_or_else(|e| panic!("spliced program lowered (m={m} k={k} n={n}): {}", e.message));
     }
@@ -1883,21 +1896,27 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
     }
 }
 
-/// The rope shapes that matter for the delivery scope: granite 2b (hd 64, the
-/// collapsed head-major form — 32 q-heads decode, 8 kv-heads decode) and 8b (hd 128,
-/// the slab form), at decode mq=1 and a prefill rung mq=31. (MQ, HEADS, HD).
+/// The rope shapes that matter for the delivery scope: granite 2b (hd 64, the lane factor
+/// — one matmul against P — 32 q-heads, 8 kv-heads) and 8b (hd 128, the stick factor — two
+/// half-moves), at decode mq=1 and prefill rungs; and gemma-4 12B's two classes (hd 256
+/// sliding Q16/K8, hd 512 global Q16/K1) at decode and the rungs 23/29/31. (MQ, HEADS, HD).
 const ROPE_SHAPES: &[(u32, u32, u32)] = &[
     (1, 32, 64),   // 2b decode, the q plane
     (1, 8, 64),    // 2b decode, the kv plane
     (31, 32, 64),  // 2b prefill rung
     (1, 32, 128),  // 8b decode, the q plane
     (1, 8, 128),   // 8b decode, the kv plane
-    (31, 32, 128), // 8b prefill rung (the slab form)
+    (31, 32, 128), // 8b prefill rung
     // The 8b's REAL prefill rung — mq=96 (the rung the card bakes) and the q
-    // plane's own head count at hd=128 (32 heads = the slab form at its widest
-    // head-major extent the 2b never reaches).
+    // plane's own head count at hd=128.
     (96, 8, 128),
     (96, 32, 128),
+    // gemma-4 12B: the bands' pitch is the head width, at every row count.
+    (1, 16, 256),
+    (23, 8, 256),
+    (29, 16, 256),
+    (1, 1, 512),
+    (31, 16, 512),
 ];
 
 #[test]
@@ -1914,7 +1933,7 @@ fn spliced_rope_lowers_through_the_door() {
                 PagedRows::Sequence,
                 &[],
                 &Default::default(),
-                pair_of_one_request(mq),
+                pair_of_one_request(&ir, mq),
             )
             .unwrap_or_else(|e| {
                 panic!("layout minted mq={mq} heads={heads} hd={hd} r_ar={rows_are_requests}: {e}")
@@ -1940,19 +1959,15 @@ fn spliced_rope_lowers_through_the_door() {
             );
 
             // The program lowers through the production door under the walk's own
-            // layout. Rope's door arm reads `rows_are_requests` off
-            // `BundleAttnParams` — the bundle states NO geometry: the door mints
-            // each program's geometry from the program's own views (the
-            // hybrid-model law; gemma-4 carries two attention classes, so no
-            // per-bundle geometry exists to state here).
-            let attn_params =
-                scratchy_target_spyre::ktir_superdsc_door::BundleAttnParams { rows_are_requests };
+            // layout — at BOTH row kinds, neither of which the rope's one form reads: the
+            // door takes no bundle fact, and mints each program's geometry from the
+            // program's own views (the hybrid-model law; gemma-4 carries two attention
+            // classes, so no per-bundle geometry exists to state here).
             let mut sym = 0i64;
             let _emitted = door_lower(
                 spliced.ktir.as_ref().expect("spliced op carries its program"),
                 &mut sym,
                 Some(&layout),
-                Some(attn_params),
             )
             .unwrap_or_else(|e| {
                 panic!(
@@ -2573,32 +2588,88 @@ fn attn_ir_fp8(s: AttnShape, scale: f32) -> SubtileIR {
     )
 }
 
-/// spyre-inference's paged kernels attend causally, so a sliding-window attention (gemma's local
-/// layers) is refused by name rather than run as causal.
+/// ⭐ A SLIDING-WINDOW ATTENTION LOWERS — the window rides the MASK STACK, never the kernels (the
+/// reference's own law: a window is host metadata), so the spliced op is the causal one's own
+/// shape — same op count, same operand family — and the WALK alone is bounded by the window
+/// (`window_walk_blocks`, the reference's `_max_active_blocks`), never widened past the causal
+/// sweep the rung states.
 #[test]
-fn a_sliding_window_attention_is_refused() {
+fn a_sliding_window_attention_lowers_on_the_mask_stack() {
     let s = ATTN_SHAPES[0];
-    let mut ir = attn_ir(s, 0.015625);
-    let node = ir.nodes.last_mut().expect("the attention");
-    let scratchy_subtile::subtile_ir::SubOp::AttnDecode { mask, .. } = &mut node.op else {
+    let window = std::num::NonZeroU32::new(4096).expect("a window");
+    let causal = attn_ir(s, 0.015625);
+    let mut windowed = attn_ir(s, 0.015625);
+    let node = windowed.nodes.last_mut().expect("the attention");
+    let scratchy_subtile::subtile_ir::SubOp::AttnDecode {
+        mask, attention, ..
+    } = &mut node.op
+    else {
         panic!("the last node is the attention");
     };
-    *mask = scratchy_subtile::subtile_ir::AttnMask::SlidingWindow {
-        window: std::num::NonZeroU32::new(4096).expect("a window"),
+    // A sliding layer belongs to a model with a window: its mask and its attention facts state the
+    // same one.
+    *mask = scratchy_subtile::subtile_ir::AttnMask::SlidingWindow { window };
+    *attention = scratchy_ir::model_facts::Attention::new(
+        attention.base(),
+        attention.global(),
+        attention.scale(),
+        attention.softcap(),
+        Some(scratchy_ir::model_facts::AttnWindow::new(window.get())),
+        attention.rope(),
+    );
+    let lower = |ir: &scratchy_subtile::subtile_ir::SubtileIR| {
+        scratchy_triton_splice::lower_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
+            ir.nodes.last().expect("the attention"),
+            ir,
+            scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
+            s.active_cap(),
+            // One request of the graph's `mq` rows.
+            pair_of_one_request(ir, s.mq),
+            PagedRows::Sequence,
+        )
     };
-    let node = ir.nodes.last().expect("the attention");
-    let Err(e) = scratchy_triton_splice::lower_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
-        node,
-        &ir,
-        scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
-        s.active_cap(),
-        // One request of the graph's `mq` rows — the walk this refusal gates.
-        pair_of_one_request(s.mq),
-        PagedRows::Sequence,
-    ) else {
-        panic!("a sliding window must be refused");
+    let c = lower(&causal).expect("the causal attention lowers");
+    let w = lower(&windowed)
+        .expect("a windowed attention lowers on the mask stack — the window is host metadata");
+    // One request: one op each, binding the SAME operands — the window changes which blocks the
+    // staged page table names and what the mask tiles hold, never the splice's own shape.
+    assert_eq!(c.len(), w.len(), "one window a request, windowed or causal");
+    assert_eq!(
+        c[0].ktir
+            .as_ref()
+            .expect("a spliced op carries its ktir node")
+            .bindings,
+        w[0].ktir
+            .as_ref()
+            .expect("a spliced op carries its ktir node")
+            .bindings
+    );
+    // And the step's walk is the window's own bound, capped by the causal sweep the rung states.
+    let step_of = |ir: &scratchy_subtile::subtile_ir::SubtileIR| {
+        scratchy_target_spyre::lower_subtile_tape_to_ktir::paged_step_of_ir(
+            ir,
+            s.active_cap(),
+            PagedRows::Sequence,
+            pair_of_one_request(ir, s.mq),
+        )
+        .expect("the step derives")
+        .pop()
+        .expect("the graph has attention")
     };
-    assert!(e.contains("sliding window"), "{e}");
+    let cw = step_of(&causal);
+    let ww = step_of(&windowed);
+    assert_eq!(ww.window.map(|x| x.get()), Some(window.get()));
+    let bound = scratchy_triton_splice::window_walk_blocks(
+        ww.view.get(),
+        window,
+        s.mq,
+        scratchy_triton_splice::SchedulerBlockTokens::REFERENCE.get(),
+    );
+    assert_eq!(
+        ww.walk.get(),
+        cw.walk.get().min(bound),
+        "the windowed walk is its own bound inside the causal sweep, never wider"
+    );
 }
 
 /// ⛔ A POOL NO BIGGER THAN A CHUNK IS REFUSED BY NAME — spyre-inference's own eligibility
@@ -2627,7 +2698,7 @@ fn a_pool_no_bigger_than_a_chunk_is_refused() {
         scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
         small.active_cap(),
         // The one-request decode's own pair: one row that is one request.
-        batch_pair_of_one_row_each(small.mq),
+        batch_pair_of_one_row_each(&ir, small.mq),
         PagedRows::Batch,
     ) else {
         panic!("a chunk gathering the whole pool must be refused");
@@ -2647,7 +2718,7 @@ fn a_pool_no_bigger_than_a_chunk_is_refused() {
         scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
         big.active_cap(),
         // The one-request decode's own pair: one row that is one request.
-        batch_pair_of_one_row_each(big.mq),
+        batch_pair_of_one_row_each(&ir, big.mq),
         PagedRows::Batch,
     )
     .expect("a pool wider than one chunk splices");
@@ -2693,7 +2764,7 @@ fn the_pools_page_count_moves_no_synthetic() {
                 PagedRows::Sequence,
                 &[],
                 &Default::default(),
-                pair_of_one_request(s.mq),
+                pair_of_one_request(&ir, s.mq),
             )
             .unwrap_or_else(|e| panic!("{format}: the layout at {pages} pages: {e}"))
         };
@@ -2755,7 +2826,7 @@ fn the_paged_attention_splices_with_its_contract() {
             scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
             s.active_cap(),
             // One request of the graph's `mq` rows — the S=1 extent pair.
-            pair_of_one_request(s.mq),
+            pair_of_one_request(&ir, s.mq),
             PagedRows::Sequence,
         );
         // ⛔ A PRE-POPULATED CACHE IS REFUSED: the walk reads the step's keys from the pools, and
@@ -2818,7 +2889,7 @@ fn the_paged_attention_splices_with_its_contract() {
         scratchy_triton_splice::allocate_paged_cache(k, &layout)
             .unwrap_or_else(|e| panic!("{at}: {e}"));
         let mut sym = 0i64;
-        let ops = door_lower(k, &mut sym, Some(&layout), None)
+        let ops = door_lower(k, &mut sym, Some(&layout))
             .unwrap_or_else(|e| panic!("{at}: the walk lowers: {}", e.message));
         assert!(!ops.is_empty(), "{at}: the walk emitted nothing");
         let walking = ktir_superdsc::emit::loop_fold::flatten(k)
@@ -2999,7 +3070,8 @@ fn spliced_paged_step_executes_the_real_programs() {
 /// graph minted `(64, 2)` SPLICES — `NUM_TOKENS` stays the graph's 128 rows while
 /// `PADDED_QUERY_LEN` and the walk become one request's 64 (the compile fixture in the splice's
 /// own roster states that exact constexpr pair) — and a mint whose held product is NOT the
-/// graph's rows is REFUSED BY NAME, the one place the two are proven to agree. The S=1 spelling
+/// graph's rows gets no witness: `GraphExtent::of`, the one place the two are proven to agree,
+/// refuses it by name. The S=1 spelling
 /// (`(128, ONE)`) splices the same graph too: at one request the two extents agree, which is why
 /// one `mq` served until now.
 #[test]
@@ -3015,12 +3087,14 @@ fn the_extent_pair_meets_the_graph_at_the_splice() {
     let ir = attn_ir(s, 0.125f32);
     let attn = &ir.nodes[1];
     let splice = |pair: ktir_superdsc::sdsc_abstract::QueryExtent| {
+        let graph = scratchy_triton_splice::GraphExtent::of(&ir, pair, false)
+            .unwrap_or_else(|e| panic!("the pair describes the 128-row graph: {e}"));
         scratchy_triton_splice::lower_attn::<ktir_superdsc::collective::TpWorld<1>, _>(
             attn,
             &ir,
             scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
             s.active_cap(),
-            pair,
+            graph,
             PagedRows::Sequence,
         )
     };
@@ -3050,10 +3124,12 @@ fn the_extent_pair_meets_the_graph_at_the_splice() {
         "every window of the packed mint is the prefill walk's own program"
     );
     // The S=1 mint of the SAME graph — one request of all 128 rows — still splices.
-    splice(pair_of_one_request(128))
+    splice(pair_of_one_request(&ir, 128).extent())
         .unwrap_or_else(|e| panic!("the S=1 mint splices the same graph: {e}"));
-    // ⛔ AND A MINT THAT DOES NOT DESCRIBE THE GRAPH IS REFUSED, BY NAME, with both extents
-    // stated — never a silently-wrong `PADDED_QUERY_LEN`.
+    // ⛔ AND A MINT THAT DOES NOT DESCRIBE THE GRAPH HAS NO WITNESS: `GraphExtent::of` — the one
+    // statement of the agreement, which the splice, the lm-head fold and the paged step's mint
+    // all spend — refuses it by name with both extents stated, so no lowering ever sees a
+    // silently-wrong `PADDED_QUERY_LEN` or per-request width.
     let mismatch = ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
         ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(64)
             .expect("the rung's width is nonzero"),
@@ -3061,53 +3137,46 @@ fn the_extent_pair_meets_the_graph_at_the_splice() {
             .expect("the rung's capacity is nonzero"),
     )
     .expect("192 rows fit a u32");
-    let err = splice(mismatch)
-        .err()
-        .expect("a 192-row mint does not describe a 128-row graph");
+    let err = scratchy_triton_splice::GraphExtent::of(&ir, mismatch, false)
+        .expect_err("a 192-row mint does not describe a 128-row graph");
     assert!(
-        err.contains("the graph's 128 row(s) are not the extent pair's 192"),
+        err.contains("64 × 3 request(s) = 192 row(s)") && err.contains("runs 128 row(s)"),
         "the refusal names both extents: {err}"
-    );
-    // ⛔ THE PAGED STEP'S OWN AGREEMENT — `paged_step_of_ir` mints the wiring's step (the
-    // layout sizes the tables by the pair), so the SAME mismatched pair is refused at the step
-    // mint too, naming the graph's rows and the pair's — never a silently-wrong per-request
-    // width the card would stage by.
-    let err = scratchy_target_spyre::lower_subtile_tape_to_ktir::paged_step_of_ir(
-        &ir,
-        s.active_cap(),
-        PagedRows::Sequence,
-        mismatch,
-    )
-    .expect_err("the step mint refuses a pair the graph disagrees with");
-    assert!(
-        err.0
-            .contains("the graph runs 128 query row(s) but the rung's minted extent states 192"),
-        "the refusal names the graph's rows and the pair's: {}",
-        err.0
     );
 }
 
-/// The S=1 extent pair a SEQUENCE walk states: one request of the graph's `mq` rows. Pure arithmetic,
-/// read by the door tests every build runs, so it is not behind the emulator.
-fn pair_of_one_request(mq: u32) -> ktir_superdsc::sdsc_abstract::QueryExtent {
-    ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
+/// The S=1 extent pair a SEQUENCE walk states: one request of the graph's `mq` rows, proven
+/// against `ir` by the bake's own mint ([`scratchy_triton_splice::GraphExtent::of`]). Read by the
+/// door tests every build runs, so it is not behind the emulator.
+fn pair_of_one_request<F: scratchy_subtile::subtile_ir::RopeForm>(
+    ir: &scratchy_subtile::subtile_ir::SubtileIR<F>,
+    mq: u32,
+) -> scratchy_triton_splice::GraphExtent {
+    let pair = ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
         ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(mq)
             .expect("the shape's row count is nonzero"),
         ktir_superdsc::sdsc_abstract::RungCap::ONE,
     )
-    .expect("one request's rows fit a u32")
+    .expect("one request's rows fit a u32");
+    scratchy_triton_splice::GraphExtent::of(ir, pair, false)
+        .unwrap_or_else(|e| panic!("the one-request pair describes its graph: {e}"))
 }
 
 /// The extent pair a BATCH walk states: `rows` rows that are `rows` requests, one row
 /// each — the pair's held product is the graph's row count, which the batched kernel
-/// arm reads.
-fn batch_pair_of_one_row_each(rows: u32) -> ktir_superdsc::sdsc_abstract::QueryExtent {
-    ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
+/// arm reads. Proven against `ir` as [`pair_of_one_request`]'s is.
+fn batch_pair_of_one_row_each<F: scratchy_subtile::subtile_ir::RopeForm>(
+    ir: &scratchy_subtile::subtile_ir::SubtileIR<F>,
+    rows: u32,
+) -> scratchy_triton_splice::GraphExtent {
+    let pair = ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung(
         ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(1).expect("one row is nonzero"),
         ktir_superdsc::sdsc_abstract::RungCap::of_baked_seqs(rows)
             .expect("the batch's sequence count is nonzero"),
     )
-    .expect("the batch's rows fit a u32")
+    .expect("the batch's rows fit a u32");
+    scratchy_triton_splice::GraphExtent::of(ir, pair, true)
+        .unwrap_or_else(|e| panic!("the batch pair describes its graph: {e}"))
 }
 
 /// `n` values uniform in `[-amp, amp)` from a fixed LCG — a stimulus both sides read as the same
@@ -3144,7 +3213,7 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
             rope,
             &ir,
             false,
-            pair_of_one_request(s.mq),
+            pair_of_one_request(&ir, s.mq),
         )
         .unwrap_or_else(|e| panic!("the RopeAppend spliced {at}: {e}"));
     programs.extend(
@@ -3155,7 +3224,7 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
             s.active_cap(),
             // One request of the graph's `mq` rows — the S=1 extent pair this walk's
             // constexprs state (`NUM_TOKENS` = mq, `PADDED_QUERY_LEN` = mq).
-            pair_of_one_request(s.mq),
+            pair_of_one_request(&ir, s.mq),
             PagedRows::Sequence,
         )
         .unwrap_or_else(|e| panic!("the walk spliced {at}: {e}")),
@@ -3219,13 +3288,14 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
         &ir,
         s.active_cap(),
         PagedRows::Sequence,
-        pair_of_one_request(s.mq),
+        pair_of_one_request(&ir, s.mq),
     )
     .expect("the paged step derives")
+    .pop()
     .expect("the graph has attention");
     let mq = s.mq as usize;
-    let rows = StepRows::new(cached, mq).expect("the golden step holds its query rows");
-    let blocks: Vec<u32> = (0..step.pages).rev().collect();
+    let rows = StepRows::new(mq, cached, mq).expect("the golden step holds its query rows");
+    let blocks: Vec<PoolPage> = (0..step.pages.get()).rev().map(pool_page).collect();
     let (q_width, kv_width, hd) = ((nqh * hd) as usize, (nkvh * hd) as usize, hd as usize);
     let kc = attn_stimulus(cached * kv_width, 2, 6.0);
     let vc = attn_stimulus(cached * kv_width, 3, 1.0);
@@ -3233,7 +3303,17 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
     let kd = attn_stimulus(mq * kv_width, 4, 6.0);
     let vd = attn_stimulus(mq * kv_width, 5, 1.0);
     let src = |i: usize| u64::from(rope.inputs[i].tensor.index() as u32);
-    let srcs = step_sources(&step, &blocks, &rows).unwrap_or_else(|e| panic!("{at}: {e}"));
+    let scratchy_target_spyre::wiring::StepKind::Sequence(sequence) = step.kind() else {
+        panic!("{at}: the golden's step is a sequence's");
+    };
+    let srcs = step_sources(
+        &sequence,
+        &[scratchy_target_spyre::paged_step::RequestStep {
+            blocks: &blocks,
+            rows,
+        }],
+    )
+    .unwrap_or_else(|e| panic!("{at}: {e}"));
     let typed: Vec<(
         usize,
         scratchy_target_spyre::HostBytes,
@@ -3251,7 +3331,7 @@ fn execute_one_paged_step(s: AttnShape, cached: usize) {
             )
         })
         .collect();
-    let (mask_tid, mask, mask_shape) = srcs.mask;
+    let (mask_tid, mask, mask_shape) = srcs.masks[0].clone();
     let mut sources = vec![
         (
             u64::from(attn.inputs[0].tensor.index() as u32),
@@ -3444,7 +3524,7 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
             rope,
             &ir,
             true,
-            batch_pair_of_one_row_each(s.mq),
+            batch_pair_of_one_row_each(&ir, s.mq),
         )
         .unwrap_or_else(|e| panic!("the RopeAppend spliced {at}: {e}"));
     programs.extend(
@@ -3456,7 +3536,7 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
             // The batch's own pair: `mq` rows that are `mq` requests — one row each
             // (the batched kernel arm reads the graph's rows, which the pair's held
             // product states).
-            batch_pair_of_one_row_each(s.mq),
+            batch_pair_of_one_row_each(&ir, s.mq),
             PagedRows::Batch,
         )
         .unwrap_or_else(|e| panic!("the batched walk spliced {at}: {e}")),
@@ -3527,18 +3607,24 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
         &ir,
         s.active_cap(),
         PagedRows::Batch,
-        batch_pair_of_one_row_each(s.mq),
+        batch_pair_of_one_row_each(&ir, s.mq),
     )
     .expect("the paged step derives")
+    .pop()
     .expect("the graph has attention");
     let (b, n) = (s.mq as usize, contexts.len());
     let slots = step.page_slots as usize;
     let (q_width, kv_width, hd) = ((nqh * hd) as usize, (nkvh * hd) as usize, hd as usize);
     // Each sequence's blocks: the pool's pages reversed, dealt out in turn.
-    let mut free = (0..step.pages).rev();
-    let blocks: Vec<Vec<u32>> = contexts
+    let mut free = (0..step.pages.get()).rev();
+    let blocks: Vec<Vec<PoolPage>> = contexts
         .iter()
-        .map(|&c| (&mut free).take((c + 1).div_ceil(slots)).collect())
+        .map(|&c| {
+            (&mut free)
+                .take((c + 1).div_ceil(slots))
+                .map(pool_page)
+                .collect()
+        })
         .collect();
     // Each sequence's cached keys and values, and its one new token; a pad row repeats the last
     // real sequence's token (the worker's pad law).
@@ -3566,7 +3652,10 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
         .zip(&blocks)
         .map(|(&c, bl)| BatchSeq { blocks: bl, pos: c })
         .collect();
-    let srcs = batch_sources(&step, &seqs).unwrap_or_else(|e| panic!("{at}: {e}"));
+    let scratchy_target_spyre::wiring::StepKind::Batch(batch) = step.kind() else {
+        panic!("{at}: the golden's step is a decode batch's");
+    };
+    let srcs = batch_sources(&batch, &seqs).unwrap_or_else(|e| panic!("{at}: {e}"));
     let typed: Vec<(
         usize,
         scratchy_target_spyre::HostBytes,
@@ -3584,7 +3673,7 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
             )
         })
         .collect();
-    let (mask_tid, mask, mask_shape) = srcs.mask;
+    let (mask_tid, mask, mask_shape) = srcs.masks[0].clone();
     let src = |i: usize| u64::from(rope.inputs[i].tensor.index() as u32);
     let mut sources = vec![
         (
@@ -3599,13 +3688,14 @@ fn execute_one_decode_batch(s: AttnShape, contexts: &[usize]) {
         (u64::from(mask_tid), mask, mask_shape),
     ];
     // The pools: every sequence's cached rows laid into ITS pages (`pool_of_rows`), page by page.
-    let page_elems = step.nkvh as usize * slots * hd;
+    let page_elems = step.nkvh().get() as usize * slots * hd;
     for (i, cache) in [(4usize, &kc), (5, &vc)] {
-        let mut pool = vec![0.0f32; step.pages as usize * page_elems];
+        let mut pool = vec![0.0f32; step.pages.get() as usize * page_elems];
         for (sq, (&c, bl)) in contexts.iter().zip(&blocks).enumerate() {
             let rows = pool_of_rows(&step, hd, bl, &cache[sq], c).unwrap();
             for &p in &bl[..c.div_ceil(slots)] {
-                let r = p as usize * page_elems..(p as usize + 1) * page_elems;
+                let p = p.get() as usize;
+                let r = p * page_elems..(p + 1) * page_elems;
                 pool[r.clone()].copy_from_slice(&rows[r]);
             }
         }
@@ -3880,7 +3970,7 @@ fn a_paged_walks_program_does_not_grow_with_its_rows() {
                 scratchy_subtile::subtile_ir::AttnScaleSite::InKernel,
                 s.active_cap(),
                 // One request of the graph's `mq` rows — the flat walk's own pair.
-                pair_of_one_request(mq),
+                pair_of_one_request(&ir, mq),
                 PagedRows::Sequence,
             )
             .unwrap_or_else(|e| panic!("splice compiled mq={mq}: {e}"));
@@ -3994,7 +4084,7 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
         PagedRows::Sequence,
         &[],
         &Default::default(),
-        pair_of_one_request(m),
+        pair_of_one_request(&ir, m),
     )
     .unwrap_or_else(|e| panic!("layout minted m={m} c={c}: {e}"));
     let node = &ir.nodes[0];
@@ -4014,7 +4104,6 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
             .expect("spliced op carries its program"),
         &mut sym,
         Some(&layout),
-        None,
     )
     .unwrap_or_else(|e| panic!("spliced program lowered (m={m} c={c}): {}", e.message));
     assert!(

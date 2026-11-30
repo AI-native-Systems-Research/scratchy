@@ -14,6 +14,105 @@ use std::path::Path;
 /// be a second way to spell the same count — which is exactly how the two axes became interchangeable.
 pub use crate::bundle_code::{RungSeqs, SweptCols};
 
+/// A baked rung's row count, typed ([`RungWidth`]).
+pub use ktir_superdsc::sdsc_abstract::RungWidth;
+
+/// A baked rung's width, minted where the bake states it: in the static the bake emits, so a zero
+/// width is a compile error of the build that emitted it, never a value the worker meets.
+pub const fn baked_width(rows: u32) -> RungWidth {
+    match RungWidth::of_baked_rows(rows) {
+        Some(w) => w,
+        None => panic!("a baked rung has at least one row"),
+    }
+}
+
+/// ⭐ ONE FAMILY OF RUNGS, NEVER EMPTY BY TYPE — its narrowest rung and the wider ones, ascending.
+pub struct Rungs<R: 'static> {
+    pub narrowest: R,
+    pub wider: &'static [R],
+}
+
+impl<R> Rungs<R> {
+    /// Every rung, ascending — the narrowest first.
+    pub fn iter(&'static self) -> impl Iterator<Item = &'static R> {
+        std::iter::once(&self.narrowest).chain(self.wider)
+    }
+
+    /// The rung count — at least one.
+    pub const fn count(&self) -> usize {
+        1 + self.wider.len()
+    }
+}
+
+/// ⭐ A CARD MODEL'S PROMPT LADDERS — the rungs a prompt's first chunk runs on, the prefix-capable
+/// solo rungs every later chunk runs on, and the packed rungs a wave of continuation tails rides.
+/// Both chunk families are never empty by type: a card bake ships both, so a binary that serves
+/// prompts has a rung for every chunk.
+pub struct PromptLadders {
+    /// THE FIRST-CHUNK LADDER (prefix-free), ascending — each rung its width, its bundle and its own
+    /// wiring ([`PromptChunkRung`]).
+    ///
+    /// A prefill bundle is baked at a FIXED query-row count `mq`, and per-chunk cost is
+    /// `fixed + slope·mq` (measured on granite-3.1-2b: ~42 ms + ~0.7 ms/row, so the fixed term
+    /// dominates). One width is therefore wrong in both directions: too narrow multiplies the fixed
+    /// term across extra chunks, too wide computes padding rows that carry no tokens. The worker
+    /// picks the SMALLEST rung ≥ the chunk's real token count, so neither happens.
+    ///
+    /// Unlike the decode `sk_bucket` ladder — which re-lowers ONE tape at a different attention
+    /// sweep extent and so swaps only the body — `mq` also sizes the prefix (embed of `mq` rows) and
+    /// the suffix, so every rung is a full 3-bundle set with its own sentinel. All rungs still share
+    /// ONE resident weights+KV: no term in the weight or KV placement depends on `mq` (the same
+    /// property that licenses the prefill↔decode seg2 alias).
+    pub first: Rungs<PromptChunkRung>,
+    /// THE CONTINUATION LADDER — the prefix-capable SOLO rungs (`seqs == 1`), ascending, every chunk
+    /// past a prompt's first running on the smallest that holds the rows it has left: the bundles
+    /// baked with a full resident-prefix sweep, for chunks with `start > 0`.
+    ///
+    /// Every [`first`](Self::first) rung is baked PREFIX-FREE: a chunk at `start == 0`
+    /// has no resident KV to attend, so its 4 prefix blocks would be masked out in full — 308 of the
+    /// 710 ops in a prefill layer (43%), about 12,320 launches per forward, launched to compute
+    /// nothing. Dropping them is what makes the ladder rungs 402 ops/layer instead of 710.
+    ///
+    /// A CONTINUATION chunk does have resident KV and must attend it, so it runs here instead, on the
+    /// SMALLEST entry that holds the rows it has left. The top entry is the prefix-free ladder's top, so
+    /// every mid-prompt chunk is a full window; only the last one can be narrower.
+    ///
+    /// ⛔ ONE WIDTH WAS NOT ENOUGH, MEASURED. This was a single bundle at the widest rung, so a 52-row tail
+    /// ran a full 512-row chunk: granite-3.1-2b's ~2k-token prompt took 460 ms against 384 ms at 256 rows
+    /// (a 512-row continuation group runs 2.08 ms/launch against 1.62 at 256), the whole tail paid as a
+    /// window. A ladder lets the tail run at the page it fits.
+    pub continuation: Rungs<PrefixChunkRung>,
+    /// THE PACKED RUNGS (`seqs > 1`), ascending by `(width, seqs)` — any number, a model whose
+    /// tails no product holds shipping none.
+    ///
+    /// ⭐ A PACKED rung (`seqs > 1`, the products of
+    /// [`PagedKvPool::packed_prefix_rungs`](crate::sdsc_abstract::PagedKvPool::packed_prefix_rungs))
+    /// batches `seqs` continuation tails of at most `width` rows each into ONE chunk — the attention's
+    /// one compiled module spliced once per window, every window binding its own step tables at its own
+    /// reserved tids. A wave of k cache-hit tails rides the smallest product that holds both its widest
+    /// tail and its live count instead of running k serialized chunks.
+    pub packed: &'static [PrefixChunkRung],
+}
+
+/// ⭐ ONE PREFIX-FREE PROMPT-CHUNK RUNG, AS THE BAKE SHIPPED IT — its width, its bundle and the
+/// wiring its session is built under, in one static, so a rung's session and its wiring cannot come
+/// from two tables (see [`PromptLadders::first`]).
+pub struct PromptChunkRung {
+    pub width: RungWidth,
+    pub bundle: BundleSentinel,
+    pub wiring: crate::wiring::Wiring,
+}
+
+/// ⭐ ONE PREFIX-CAPABLE RUNG, AS THE BAKE SHIPPED IT — its per-request width, its request count (1:
+/// a lone continuation chunk; more: a packed wave), its bundle and its own wiring, in one static
+/// (see [`PromptLadders::continuation`] and [`PromptLadders::packed`]).
+pub struct PrefixChunkRung {
+    pub width: RungWidth,
+    pub seqs: RungSeqs,
+    pub bundle: BundleSentinel,
+    pub wiring: crate::wiring::Wiring,
+}
+
 /// One decode batch rung's OWN staged constants — `(tid, kind)` at the rung's
 /// own `rows` (see [`SengraphBundleGroup::decode_rungs`]).
 pub type RungLoadConsts = &'static [(u32, crate::wiring::LoadConst)];
@@ -214,22 +313,6 @@ pub struct SengraphBundleGroup {
     pub prefill: SengraphBundleData,
     /// DECODE sub-graph (idx 1).
     pub decode: SengraphBundleData,
-    /// PREFILL WIDTH LADDER `[(mq, sentinel)]`, ascending, top == [`prefill`](Self::prefill).
-    ///
-    /// A prefill bundle is baked at a FIXED query-row count `mq`, and per-chunk cost is
-    /// `fixed + slope·mq` (measured on granite-3.1-2b: ~42 ms + ~0.7 ms/row, so the fixed term
-    /// dominates). One width is therefore wrong in both directions: too narrow multiplies the fixed
-    /// term across extra chunks, too wide computes padding rows that carry no tokens. The worker
-    /// picks the SMALLEST rung ≥ the chunk's real token count, so neither happens.
-    ///
-    /// Unlike the decode `sk_bucket` ladder — which re-lowers ONE tape at a different attention
-    /// sweep extent and so swaps only the body — `mq` also sizes the prefix (embed of `mq` rows) and
-    /// the suffix, so every rung is a full 3-bundle set with its own sentinel. All rungs still share
-    /// ONE resident weights+KV: no term in the weight or KV placement depends on `mq` (the same
-    /// property that licenses the prefill↔decode seg2 alias).
-    ///
-    /// EMPTY ⇒ no ladder; the worker uses [`prefill`](Self::prefill) at its baked width.
-    pub prefill_rungs: &'static [(u32, &'static str)],
     /// DECODE BATCH LADDER `[(seqs, sentinel)]`, ascending — the request counts the decode bundle is
     /// baked at.
     ///
@@ -261,31 +344,12 @@ pub struct SengraphBundleGroup {
     /// reading ZERO on a wider rung (Finding 1, 2026-10-27). The worker
     /// refuses at load if a rung's kind rows ≠ the rung's rows.
     pub decode_rungs: &'static [(RungSeqs, SweptCols, BundleSentinel, RungLoadConsts)],
-    /// PREFIX-CAPABLE PREFILL LADDER `[(width, seqs, sentinel)]`, ascending — the bundles baked with a
-    /// full resident-prefix sweep, for chunks with `start > 0`. EMPTY ⇒ none baked.
-    ///
-    /// Every [`prefill_rungs`](Self::prefill_rungs) entry is baked PREFIX-FREE: a chunk at `start == 0`
-    /// has no resident KV to attend, so its 4 prefix blocks would be masked out in full — 308 of the
-    /// 710 ops in a prefill layer (43%), about 12,320 launches per forward, launched to compute
-    /// nothing. Dropping them is what makes the ladder rungs 402 ops/layer instead of 710.
-    ///
-    /// A CONTINUATION chunk does have resident KV and must attend it, so it runs here instead, on the
-    /// SMALLEST entry that holds the rows it has left. The top entry is the prefix-free ladder's top, so
-    /// every mid-prompt chunk is a full window; only the last one can be narrower.
-    ///
-    /// ⛔ ONE WIDTH WAS NOT ENOUGH, MEASURED. This was a single bundle at the widest rung, so a 52-row tail
-    /// ran a full 512-row chunk: granite-3.1-2b's ~2k-token prompt took 460 ms against 384 ms at 256 rows
-    /// (a 512-row continuation group runs 2.08 ms/launch against 1.62 at 256), the whole tail paid as a
-    /// window. A ladder lets the tail run at the page it fits.
-    ///
-    /// ⭐ THE PAIR `(width, seqs)`: a SOLO rung carries `seqs == 1` and is exactly the ladder above; a
-    /// PACKED rung (`seqs > 1`, the products of
-    /// [`PagedKvPool::packed_prefix_rungs`](crate::sdsc_abstract::PagedKvPool::packed_prefix_rungs))
-    /// batches `seqs` continuation tails of at most `width` rows each into ONE chunk — the attention's
-    /// one compiled module spliced once per window, every window binding its own step tables at its own
-    /// reserved tids. A wave of k cache-hit tails rides the smallest product that holds both its widest
-    /// tail and its live count instead of running k serialized chunks.
-    pub prefill_prefix: &'static [(u32, u32, &'static str)],
+    /// ⭐ THE PROMPT LADDERS — the card's chunk rungs, each family never empty by type
+    /// ([`PromptLadders`]). A card-lowering field: the bake emits it exactly where it bakes the
+    /// ladders (`spyre-lower`, which the models crate turns on here and in the bake together); an
+    /// emulator build bakes one prompt width and reads none of this.
+    #[cfg(feature = "spyre-lower")]
+    pub prompt: &'static PromptLadders,
 }
 
 /// The per-model sendnn bundle. With the layer-group split it is a vector of

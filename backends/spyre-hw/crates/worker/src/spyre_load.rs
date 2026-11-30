@@ -24,9 +24,9 @@ use scratchy_target_spyre::manifest::SengraphBundle;
 use scratchy_target_spyre::runner::SpyreSession;
 use scratchy_tensors::DType as SDType;
 use tracing::info;
-// `debug`/`warn` are only reached from the card blocks below.
+// `debug` is only reached from the card blocks below.
 #[cfg(feature = "spyre-hw")]
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// A weight staged for binding: its tensor id, bytes, dtype and shape.
 ///
@@ -36,6 +36,15 @@ use tracing::{debug, warn};
 /// whose bytes are REWRITTEN before binding (a pad, a fold, a TP rank's cut) arrives
 /// `Owned`, the product of that rewrite.
 pub(crate) type StagedWeight = (usize, HostBytes, SDType, Vec<usize>);
+
+/// One rung of a bundle's walk ladder, as the emulator loads it: its body's program and each
+/// class's baked body record (`RungBody::walk` is the walk that class's step is staged at). A
+/// bundle with no ladder is its own one rung, at the walk its wiring states — no records.
+#[cfg(not(feature = "spyre-hw"))]
+struct EmuRung {
+    fp: &'static str,
+    bodies: Option<&'static [scratchy_target_spyre::bundle_code::RungBody<'static>]>,
+}
 
 /// ⭐⭐ THE KV POOL'S TABLES A **PREFILL** SESSION MUST STAGE FOR ITSELF — `kv_row_pool` and the int32
 /// zero beside it, from the PREFILL bundle's own paged step.
@@ -58,11 +67,21 @@ pub(crate) type StagedWeight = (usize, HostBytes, SDType, Vec<usize>);
 fn prefill_pool_statics(
     wirings: &'static scratchy_target_spyre::wiring::Wirings,
 ) -> ExecutorResult<Vec<(u32, Vec<u8>)>> {
-    let Some(step) = wirings.prefill.as_ref().unwrap_or(&wirings.decode).paged else {
-        return Ok(Vec::new());
-    };
-    scratchy_target_spyre::paged_step::card_statics(&step)
-        .map_err(|e| werr(format!("the prefill sessions' KV pool statics: {e}")))
+    // ⭐ EVERY CLASS'S OWN STATICS — a hybrid model's classes each read their own
+    // `kv_row_pool` (their kv-head counts differ), while the int32 zero stick is one
+    // shared tid: staged once, by the first class that names it.
+    let steps = wirings.prefill.as_ref().unwrap_or(&wirings.decode).paged;
+    let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
+    for step in steps {
+        for (tid, bytes) in scratchy_target_spyre::paged_step::card_statics(step)
+            .map_err(|e| werr(format!("the prefill sessions' KV pool statics: {e}")))?
+        {
+            if !out.iter().any(|(t, _)| *t == tid) {
+                out.push((tid, bytes));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// ⭐ EVERYTHING A BORROWING SESSION NEEDS FROM THE OWNER, AS ONE CALL: the resident segments it
@@ -156,17 +175,23 @@ pub(crate) struct Parsed {
     // the layers list whose length the load log prints).
     #[cfg(not(feature = "spyre-hw"))]
     pub(crate) embed_src: usize,
-    /// The paged step the wiring states — see `BundleMeta::paged`.
+    /// The paged steps the wiring states, one per attention class — see `BundleMeta::paged`.
     #[cfg(not(feature = "spyre-hw"))]
-    pub(crate) paged: Option<scratchy_target_spyre::wiring::PagedStep>,
+    pub(crate) paged: Vec<scratchy_target_spyre::wiring::PagedStep>,
     /// cos / sin runtime sources as `(source id, full column width, rotary class)`.
     /// GQA gives more than one width (Q vs K); a hybrid-attention arch (gemma-4)
     /// gives classes different tables. Each is filled by tiling the class's own
     /// per-position rotary row across heads.
     #[cfg(not(feature = "spyre-hw"))]
     pub(crate) cos_srcs: Vec<(usize, usize, scratchy_target_spyre::wiring::RotaryKind)>,
+    /// A sin source also carries the table its rope reads (baked, `BakedSinTable`).
     #[cfg(not(feature = "spyre-hw"))]
-    pub(crate) sin_srcs: Vec<(usize, usize, scratchy_target_spyre::wiring::RotaryKind)>,
+    pub(crate) sin_srcs: Vec<(
+        usize,
+        usize,
+        scratchy_target_spyre::wiring::RotaryKind,
+        scratchy_target_spyre::wiring::BakedSinTable,
+    )>,
     pub(crate) result_id: usize,
     pub(crate) capacity: usize,
     pub(crate) m_cap: usize,
@@ -195,10 +220,6 @@ pub(crate) struct Parsed {
 pub(crate) fn wiring_to_parsed(
     w: &'static scratchy_target_spyre::wiring::Wiring,
 ) -> ExecutorResult<Parsed> {
-    // (The kernel-table check moved to where the LAYOUT is in hand: `BakeFacts::of` is followed by
-    // `Wiring::verify_class_placements(&code.layout)` once per baked bundle, which cross-checks the
-    // class sets against the placements — the fact that actually failed on gemma-4, where a fresh
-    // re-staging at the same base head dim agreed with a wrong table.)
     let capacity = w
         .capacity()
         .ok_or_else(|| werr("wiring has no attn_mask (re-bake with the length mask)"))?;
@@ -227,6 +248,24 @@ pub(crate) fn wiring_to_parsed(
             .map(|&(i, w, k)| (i as usize, w as usize, k))
             .collect()
     };
+    // A sin source carries its table form beside its class, as the wiring bakes it.
+    #[cfg(not(feature = "spyre-hw"))]
+    let quads = |v: &'static [(
+        u32,
+        u32,
+        scratchy_target_spyre::wiring::RotaryKind,
+        scratchy_target_spyre::wiring::BakedSinTable,
+    )]|
+     -> Vec<(
+        usize,
+        usize,
+        scratchy_target_spyre::wiring::RotaryKind,
+        scratchy_target_spyre::wiring::BakedSinTable,
+    )> {
+        v.iter()
+            .map(|&(i, w, k, t)| (i as usize, w as usize, k, t))
+            .collect()
+    };
     let embed_src = w.embed_src as usize;
     Ok(Parsed {
         #[cfg(not(feature = "spyre-hw"))]
@@ -234,7 +273,7 @@ pub(crate) fn wiring_to_parsed(
         #[cfg(not(feature = "spyre-hw"))]
         cos_srcs: triples(w.cos_srcs),
         #[cfg(not(feature = "spyre-hw"))]
-        sin_srcs: triples(w.sin_srcs),
+        sin_srcs: quads(w.sin_srcs),
         result_id: w.result as usize,
         capacity,
         m_cap: (w.tensor_shapes[embed_src].0 as usize).max(1),
@@ -249,7 +288,7 @@ pub(crate) fn wiring_to_parsed(
         #[cfg(not(feature = "spyre-hw"))]
         output_ids: vec![w.result as usize],
         #[cfg(not(feature = "spyre-hw"))]
-        paged: w.paged,
+        paged: w.paged.to_vec(),
     })
 }
 
@@ -534,9 +573,8 @@ fn sharded_bundle(
         decode: named(f.decode.fp),
         // The world's own ladders: every prompt length and live request count the one-rank world
         // serves, on this world's bundles.
-        prefill_rungs: f.prefill_rungs,
         decode_rungs: f.decode_rungs,
-        prefill_prefix: f.prefill_prefix,
+        prompt: f.prompt,
     };
     Ok(Box::leak(Box::new(SengraphBundle {
         groups: Box::leak(Box::new([group])),
@@ -1068,8 +1106,8 @@ impl SpyreWorker {
             Some(f) => sharded_bundle(bundle, f)?,
             None => bundle,
         };
-        let (dparsed_all, pparsed) = {
-            let d = vec![wiring_to_parsed(&wirings.decode)?];
+        let (dparsed_owned, pparsed) = {
+            let d = wiring_to_parsed(&wirings.decode)?;
             // A model with no batched-prefill program simply has none; the
             // chunked path below already handles `None`.
             let p = match wirings.prefill.as_ref() {
@@ -1079,7 +1117,7 @@ impl SpyreWorker {
             (d, p)
         };
         // Model-level dims are identical across cap buckets, so the first is the reference.
-        let dparsed = &dparsed_all[0];
+        let dparsed = &dparsed_owned;
 
         // NOT overlapped, and the measurement is why. Starting the decode bundle load before
         // `load_weights` gained nothing on startup (still 20s) and cost decode 11.6 -> 11.3 tok/s.
@@ -1241,7 +1279,7 @@ impl SpyreWorker {
         // Program order: the prefill rungs first, then the decode rungs, each ascending by reach —
         // so decode rung `j`'s program index is `prefill_rungs.len() + j`.
         #[cfg(not(feature = "spyre-hw"))]
-        let (session, decode_rungs, prefill_rungs) = {
+        let (session, (decode_first, decode_wider), prefill_rungs) = {
             // ⭐ THE PROGRAMS COME OUT OF THE REGISTRY, BY FINGERPRINT. `#[forward]` submitted them
             // as const data; the bundle names which set is this model's. That is the same resolver
             // the ladder rungs and the re-rolled siblings already use, so a program is found in one
@@ -1267,38 +1305,51 @@ impl SpyreWorker {
                 Ok(&code.groups)
             };
             // ⭐ THE WALK RUNGS — every body a bundle's ladder names (`RerollMeta::rungs`), with the
-            // positions its page walk reaches: one graph walked over fewer or more pages, so the
-            // rungs share the weights and the pools by tensor id. Ascending by reach. A bundle with
-            // no ladder is its own one rung, at the walk its wiring states (`None`).
-            let rungs = |fp: &'static str| -> ExecutorResult<Vec<(Option<usize>, &'static str)>> {
+            // positions its page walk reaches and each class's baked walk (`RungBody::walk`): one
+            // graph walked over fewer or more pages, so the rungs share the weights and the pools by
+            // tensor id. Ascending by reach. A bundle with no ladder is its own one rung, at the walk
+            // its wiring states (`None`).
+            // A bundle's rungs, the narrowest and the wider ones in ladder order — at least one: a
+            // rolled bundle's ladder is never empty, and an unrolled bundle is its own one rung.
+            let rungs = |fp: &'static str| -> ExecutorResult<(EmuRung, Vec<EmuRung>)> {
                 let code = scratchy_target_spyre::bundle_code::bundle::<
                     scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
                 >(fp)
                 .ok_or_else(|| werr(format!("no KTIR bundle registered for fp={fp}")))?;
-                let mut v: Vec<(Option<usize>, &'static str)> = match &code.reroll {
-                    Some(meta) if !meta.rungs.is_empty() => meta
-                        .rungs
-                        .iter()
-                        .map(|r| match r.bodies.first() {
-                            Some(b) if !b.is_none() => {
-                                Ok((Some(r.active_cap.get() as usize), b.as_str()))
-                            }
-                            _ => Err(werr(format!(
-                                "bundle {fp}: a ladder rung of {} slots names no body",
-                                r.active_cap.get()
-                            ))),
-                        })
-                        .collect::<ExecutorResult<_>>()?,
-                    _ => vec![(None, fp)],
+                let emu_rung = |r: &'static scratchy_target_spyre::bundle_code::LadderRung<
+                    'static,
+                >| {
+                    match r.bodies.first() {
+                        Some(b) if !b.body.is_none() => Ok(EmuRung {
+                            fp: b.body.as_str(),
+                            bodies: Some(&r.bodies[..]),
+                        }),
+                        _ => Err(werr(format!(
+                            "bundle {fp}: a ladder rung of {} slots names no body",
+                            r.active_cap.get()
+                        ))),
+                    }
                 };
-                v.sort_by_key(|&(reach, _)| reach);
-                Ok(v)
+                // Ascending by reach: the ladder's rungs strictly ascend by type (`BakedLadder`).
+                match &code.reroll {
+                    Some(meta) => {
+                        let (first, wider) = meta.ladder().split_first();
+                        Ok((
+                            emu_rung(first)?,
+                            wider.iter().map(emu_rung).collect::<ExecutorResult<_>>()?,
+                        ))
+                    }
+                    None => Ok((EmuRung { fp, bodies: None }, Vec::new())),
+                }
             };
-            let prefill_rungs = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
-                (Some(_), Some(pb)) => rungs(pb.fp)?,
+            let prefill_rungs: Vec<EmuRung> = match (pparsed.as_ref(), bundle.prefill.as_ref()) {
+                (Some(_), Some(pb)) => {
+                    let (first, wider) = rungs(pb.fp)?;
+                    std::iter::once(first).chain(wider).collect()
+                }
                 _ => Vec::new(),
             };
-            let decode_rungs = rungs(bundle.decode[0].fp)?;
+            let (decode_first, decode_wider) = rungs(bundle.decode[0].fp)?;
             let mut programs: Vec<(
                 &[scratchy_target_spyre::bundle_code::LaunchGroup<
                     'static,
@@ -1307,16 +1358,16 @@ impl SpyreWorker {
                 Vec<u64>,
             )> = Vec::new();
             if let Some(pp) = pparsed.as_ref() {
-                for &(_, fp) in &prefill_rungs {
+                for r in &prefill_rungs {
                     programs.push((
-                        groups(fp)?,
+                        groups(r.fp)?,
                         pp.output_ids.iter().map(|i| *i as u64).collect(),
                     ));
                 }
             }
-            for &(_, fp) in &decode_rungs {
+            for r in std::iter::once(&decode_first).chain(&decode_wider) {
                 programs.push((
-                    groups(fp)?,
+                    groups(r.fp)?,
                     dparsed.output_ids.iter().map(|i| *i as u64).collect(),
                 ));
             }
@@ -1335,7 +1386,7 @@ impl SpyreWorker {
                 "[timing] SpyreSession::new_multi took {:.2}s",
                 _t_sess.elapsed().as_secs_f64()
             );
-            (s, decode_rungs, prefill_rungs)
+            (s, (decode_first, decode_wider), prefill_rungs)
         };
         // The context the sized pool will actually serve (tokens) — the ONE context law's answer
         // (`resolve_served_context`) over the declaration and what the budget funds, decided in
@@ -1448,14 +1499,17 @@ impl SpyreWorker {
                 // the prefix capacity (mask cols) — same block_size the paged path uses.
                 let vocab = dparsed.vocab;
                 let kv_dim = dparsed.kv_dim;
-                // ⭐ THE KV POOL IS THE BAKE'S — every layer's K and V pools, each layer its own region of
-                // the KV segment, at the decode wiring's own page count (the model's context). Nothing
-                // here sizes it: the OWNER session allocates the regions once, and every other session
-                // aliases them.
-                let step = wirings.decode.paged.ok_or_else(|| {
-                    werr("the decode bundle states no paged step — its attention reads no KV pool")
+                // ⭐ THE KV POOL IS THE BAKE'S — every layer's K and V pools, each layer its
+                // own region of the KV segment, placed at the decode wiring's own page count
+                // (the model's context, or as much of it as one device region holds:
+                // `paged_step::pool_slots`). Nothing here sizes it: the OWNER session
+                // allocates the regions once, and every other session aliases them.
+                // The classes share one pool (the mint refuses otherwise), so the FIRST
+                // step's pool facts — pages, page_slots, capacity — are every class's.
+                let step = wirings.decode.paged.first().ok_or_else(|| {
+                    werr("this bundle states no paged step — its attention has no pools")
                 })?;
-                let num_blocks = step.pages as usize;
+                let num_blocks = step.pages.get() as usize;
                 let pool_need_bytes = code.layout.kv_pool_bytes();
                 // ⭐ THE CONTEXT THIS RUN SERVES — the declared `--max-model-len`, which the pool must
                 // hold: a declaration past it is REFUSED, never clamped. An unset flag serves the
@@ -1466,7 +1520,8 @@ impl SpyreWorker {
                         return Err(werr(format!(
                             "--max-model-len {d} is past the {capacity} positions the bake's KV pool \
                              holds ({} page(s) of {} slots) — serve a shorter context",
-                            step.pages, step.page_slots
+                            step.pages.get(),
+                            step.page_slots
                         )));
                     }
                     Some(d) => d.max(1),
@@ -1477,12 +1532,6 @@ impl SpyreWorker {
                 // reads its layout — the anchor session's residency is a budget input now, and
                 // whether it RESERVES or BORROWS is a capacity decision the budget itself makes. ──
                 // Did the prefill reroll bake at all? (fp == the decode fp ⇒ C4 fell back.)
-                let top_prefill = g0
-                    .prefill
-                    .graph_json
-                    .strip_prefix(SUPERDSC_SENTINEL)
-                    .filter(|pfp| *pfp != fp)
-                    .and_then(scratchy_target_spyre::bundle_code::bundle::<World>);
                 // ── PLACEMENT ANCHOR = the NARROWEST rung, not the widest ────────────────────────
                 // This is the one session built BEFORE the decode session, so its footprint is what
                 // positions decode's weight region (see the ownership note below). It used to be the
@@ -1498,35 +1547,23 @@ impl SpyreWorker {
                 // NOT "build decode first": the measurement below says decode's weights landing
                 // EARLIER is the slow case (34.7 vs 36.5 tok/s), and decode-first is the earliest of
                 // all. The fix is to hold the reservation CONSTANT, not to remove it.
-                // ⛔ THE ANCHOR'S BUNDLE AND ITS WIDTH LABEL COME FROM THE SAME ENTRY, AS ONE PAIR —
-                // and a manifest rung whose sentinel names no compiled bundle is an INVENTORY DESYNC
-                // that REFUSES, never a fallback. The old `.or(top_prefill)` silently ran the TOP
-                // prefill bundle under the NARROWEST rung's width label when the narrowest entry
-                // failed to resolve (the mislabel class the anchor-width note below records), and
-                // the ladder then built the widest rung too — the same bundle as two real sessions.
-                // `top_prefill` remains exactly what it was gated to be: the anchor ONLY when the
-                // ladder has no multi-token rung at all, so its width is the prefill wiring's own
-                // `m_cap` in that case and never disagrees with the bundle it runs.
-                let narrowest_rung = g0
-                    .prefill_rungs
-                    .iter()
-                    .filter(|(rm, _)| *rm > 1)
-                    .min_by_key(|(rm, _)| *rm);
-                let prefill_code = match (top_prefill, narrowest_rung) {
-                    (Some(_tp), Some((rm, sent))) => Some(sent
-                        .strip_prefix(SUPERDSC_SENTINEL)
-                        .and_then(scratchy_target_spyre::bundle_code::bundle::<World>)
-                        .ok_or_else(|| {
-                            werr(format!(
-                                "the manifest's narrowest prefill rung (m={rm}) names no bundle \
-                                 compiled into this binary — an inventory desync between the bake \
-                                 and the manifest, refusing rather than running the top prefill \
-                                 bundle under the narrow rung's width"
-                            ))
-                        })?),
-                    (Some(tp), None) => Some(tp),
-                    (None, _) => None,
-                };
+                // ⭐ THE ANCHOR — the first-chunk ladder's narrowest rung (`PromptLadders::first`, never
+                // empty by type). Its bundle and its width label come from that one row, so they cannot
+                // disagree; a row whose sentinel names no compiled bundle is an INVENTORY DESYNC that
+                // refuses, never a fallback onto another bundle under this width.
+                let anchor = &g0.prompt.first.narrowest;
+                let prefill_code = anchor
+                    .bundle
+                    .as_str()
+                    .strip_prefix(SUPERDSC_SENTINEL)
+                    .and_then(scratchy_target_spyre::bundle_code::bundle::<World>)
+                    .ok_or_else(|| {
+                        werr(format!(
+                            "the manifest's anchor prefill rung (m={}) names no bundle compiled into \
+                             this binary — an inventory desync between the bake and the manifest",
+                            anchor.width.get()
+                        ))
+                    })?;
                 // ⭐ THE BRING-UP, JOINED — the runtimes arrive BUILT. The background thread
                 // spawned at the top of the load opened every card, leaked them, and built
                 // every runtime on the serve span while THIS thread loaded weights from disk:
@@ -1643,7 +1680,7 @@ impl SpyreWorker {
                 // ladder is constructed further down, after this budget). Over-charging shrinks the KV
                 // pool; under-charging hands out memory that does not exist.
                 let tail_bytes: u64 = spill_spans.iter().map(|(_, len)| *len as u64).sum();
-                let borrowers = (g0.prefill_rungs.len() + g0.decode_rungs.len() + 1) as u64;
+                let borrowers = (g0.prompt.first.count() + g0.decode_rungs.len() + 1) as u64;
                 let non_kv_bytes = non_kv_bytes + tail_bytes * borrowers;
                 // ⛔⛔⛔ AND THE BATCHED-PREFILL ANCHOR'S OWN RESIDENCY — the one session the decode
                 // bundle's `segment_bytes` cannot describe. The anchor is a DIFFERENT bundle (the
@@ -1659,8 +1696,9 @@ impl SpyreWorker {
                 // prefill) stay UNCHARGED on purpose — the charging policy predates the
                 // every-rung-must-load law and is unchanged here: their builds are FATAL now, so a
                 // config whose ladders do not fit dies at build rather than running degraded.
-                let (anchor_live_bytes, anchor_spare_bytes) = match prefill_code {
-                    Some(pc) => {
+                let (anchor_live_bytes, anchor_spare_bytes) = {
+                    let pc = prefill_code;
+                    {
                         let weight = scratchy_target_spyre_card::superdsc_exec::SEG_WEIGHT.get();
                         let kv = scratchy_target_spyre_card::superdsc_exec::SEG_KV.get();
                         let live: u64 = pc
@@ -1675,7 +1713,6 @@ impl SpyreWorker {
                             + pc.layout.weight_bank_bytes.iter().sum::<u64>();
                         (live, spare)
                     }
-                    None => (0, 0),
                 };
                 // ⛔⛔⛔ AND THE LADDER THE SPARE HAS TO SURVIVE. Every borrowing session still
                 // allocates its OWN regions for every segment EXCEPT the two it aliases (seg1/seg2
@@ -1715,17 +1752,12 @@ impl SpyreWorker {
                             .map(|(_, b)| *b)
                             .sum::<u64>()
                     };
-                let anchor_rung_m = g0
-                    .prefill_rungs
-                    .iter()
-                    .filter(|(rm, _)| *rm > 1)
-                    .min_by_key(|(rm, _)| *rm)
-                    .map(|(rm, _)| *rm);
                 let ladder_rung_bytes: u64 = g0
-                    .prefill_rungs
+                    .prompt
+                    .first
+                    .wider
                     .iter()
-                    .filter(|(rm, _)| *rm > 1 && Some(*rm) != anchor_rung_m)
-                    .filter_map(|(_, sent)| sent.strip_prefix(SUPERDSC_SENTINEL))
+                    .filter_map(|r| r.bundle.as_str().strip_prefix(SUPERDSC_SENTINEL))
                     .filter_map(scratchy_target_spyre::bundle_code::bundle::<World>)
                     .map(|rc| non_resident(&rc.layout))
                     .sum::<u64>()
@@ -1736,13 +1768,15 @@ impl SpyreWorker {
                         .filter_map(scratchy_target_spyre::bundle_code::bundle::<World>)
                         .map(|rc| non_resident(&rc.layout))
                         .sum::<u64>()
-                    + g0.prefill_prefix
+                    + g0.prompt
+                        .continuation
                         .iter()
+                        .chain(g0.prompt.packed)
                         // Every prefix rung builds — solo AND packed: a packed rung's
                         // activations are its product's (s windows of width rows), charged
                         // exactly as the solo rung's are.
-                        .filter(|rung| rung.0 > 1)
-                        .filter_map(|(_, _, psent)| psent.strip_prefix(SUPERDSC_SENTINEL))
+                        .filter(|rung| rung.width.get() > 1)
+                        .filter_map(|r| r.bundle.as_str().strip_prefix(SUPERDSC_SENTINEL))
                         .filter_map(scratchy_target_spyre::bundle_code::bundle::<World>)
                         .map(|rc| non_resident(&rc.layout))
                         .sum::<u64>();
@@ -1758,14 +1792,12 @@ impl SpyreWorker {
                 // like every ladder rung — 128 B placeholders now, `adopt_from_owner` onto decode's
                 // regions once the owner is built — costing the placement effect, not the run.
                 let anchor_mandatory_bytes = non_kv_bytes + anchor_live_bytes;
-                let anchor_reserves = prefill_code.is_some()
-                    && (anchor_mandatory_bytes
-                        + anchor_spare_bytes
-                        + 2 * pool_need_bytes
-                        + ladder_rung_bytes)
-                        <= (card_bytes.tensor_capacity() as f64 * self.gpu_memory_utilization)
-                            as u64;
-                if prefill_code.is_some() {
+                let anchor_reserves = (anchor_mandatory_bytes
+                    + anchor_spare_bytes
+                    + 2 * pool_need_bytes
+                    + ladder_rung_bytes)
+                    <= (card_bytes.tensor_capacity() as f64 * self.gpu_memory_utilization) as u64;
+                {
                     tracing::info!(
                         "superdsc paged: prefill anchor {} — its {} MB spare (a twin of the weight \
                          home + a second {} MB KV pool) {} inside the {} MB that \
@@ -1794,7 +1826,7 @@ impl SpyreWorker {
                     "superdsc paged: KV pool {} page(s) of {} slot(s) = {capacity} positions ({} MB), \
                      as the bake placed it; serving {served_context_v} — {} block(s) offered to the \
                      scheduler, page 0 kept for padded rows' writes",
-                    step.pages,
+                    step.pages.get(),
                     step.page_slots,
                     pool_need_bytes / (1024 * 1024),
                     step.host_blocks(),
@@ -1802,17 +1834,6 @@ impl SpyreWorker {
                 // What the DECODE bake placed — one call, and its own refusal.
                 let df = scratchy_target_spyre::wiring::BakeFacts::of(&code.layout);
                 df.require_identity(&code.fp).map_err(werr)?;
-                // ⭐ THE CLASS SETS vs THE PLACEMENTS — the load-time cross-check that closes the
-                // "emu green, card garbage" gap for the kernel-table class: the emulator executes
-                // the KTIR dialect ops and never reads these tids, so nothing on its path can see
-                // a wiring/layout desync. Here, every rope-P and identity class tid must be placed
-                // at exactly its `hd²·2` footprint, and every placed class tid must be in the
-                // wiring's set — the gemma-4 defect (a base-hd table in a max-hd placement) is
-                // unrepresentable once this runs.
-                wirings
-                    .decode
-                    .verify_class_placements(&code.layout)
-                    .map_err(werr)?;
                 // ⭐ AND THE TAPE IS CHECKED AGAINST THE ARTIFACT, ONCE, HERE. Every tensor the
                 // forward would bind must be one this bundle placed. They come from the same bake
                 // and so agree "by construction" — which is exactly what was also true of the
@@ -1856,8 +1877,9 @@ impl SpyreWorker {
                 // `prefill_code` (the anchor bundle), `anchor_reserves` (its capacity policy) and the
                 // KV pool's own demand were all derived UP AT THE CENSUS — the budget reads them, so
                 // they exist before this point. The session build below is their first consumer.
-                let (mut prefill_ss, prefill_m) = match prefill_code {
-                    Some(pcode) => {
+                let mut prefill_ss = {
+                    let pcode = prefill_code;
+                    {
                         // The baked prefill m (query rows). run_step MUST use exactly this m.
                         //
                         // ⭐⭐⭐⭐⭐ FROM THE MANIFEST'S OWN RUNG ENTRY, NOT from the embed
@@ -1884,40 +1906,13 @@ impl SpyreWorker {
                         // The mismeasured width went straight into the prefill LADDER as the
                         // anchor rung's label: on the tiny fixture the 7-row bundle registered as
                         // "28", sorted above the 11/15/… rungs, and an 8-token prompt — the
-                        // fixture's own request — selected it by `prefill_rung_for`'s
+                        // fixture's own request — selected it by the chunk ladder's
                         // smallest-m≥real rule, then ran its attention ops past placements sized
                         // for 7 rows. The manifest's `prefill_rungs` rows already state each
                         // bundle's width at the bake (the same list this anchor was selected
                         // FROM), so the label is read back off the entry the anchor came from —
                         // no second derivation to disagree with the first.
-                        let pl = &pcode.layout;
-                        // The anchor is `top_prefill`-gated: either the manifest's NARROWEST rung
-                        // (the normal path — its width is that entry's own `rm`, the same value
-                        // the selection just keyed on) or the top prefill bundle itself (no
-                        // ladder — its width is the prefill wiring's own `m_cap`, the shape the
-                        // embed activation was staged at, from the wiring and not from the
-                        // placement bytes).
-                        let prefill_m = g0
-                            .prefill_rungs
-                            .iter()
-                            .filter(|(rm, _)| *rm > 1)
-                            .min_by_key(|(rm, _)| *rm)
-                            .map_or_else(
-                                || {
-                                    wirings.prefill.as_ref().map_or(0, |p| {
-                                        p.tensor_shapes[p.embed_src as usize].0 as usize
-                                    })
-                                },
-                                |(rm, _)| *rm as usize,
-                            );
-                        // The prefill bake's class sets against ITS placements — the same
-                        // cross-check the decode bake just passed, for the same reason.
-                        wirings
-                            .prefill
-                            .as_ref()
-                            .unwrap_or(&wirings.decode)
-                            .verify_class_placements(pl)
-                            .map_err(werr)?;
+                        let prefill_m = anchor.width.get() as usize;
                         // OWNS ITS WEIGHTS ON PURPOSE — do NOT switch this to `new_borrowing`.
                         // This session is allocated BEFORE the decode session, so its 2.6 GB seg1
                         // reservation is what places decode's own weight region. Making it borrow (a
@@ -1956,12 +1951,9 @@ impl SpyreWorker {
                         // ⭐ THE PREFILL WIRING'S OWN STAGED CONSTANTS — the general mint puts
                         // the sampler's nine tables in every prefill rung, and they sit in each
                         // session's own seg3 (never aliased), so every prefill session stages
-                        // its own copy through the same load-time channel the decode rungs use.
-                        let prefill_consts = wirings
-                            .prefill
-                            .as_ref()
-                            .unwrap_or(&wirings.decode)
-                            .load_consts;
+                        // its own copy through the same load-time channel the decode rungs use —
+                        // the anchor's from ITS OWN cell.
+                        let prefill_consts = anchor.wiring.load_consts;
                         // The pool's own tables, staged per prefill session — see
                         // [`prefill_pool_statics`] for why they cannot be aliased.
                         let anchor_pool = prefill_pool_statics(wirings)?;
@@ -2001,15 +1993,7 @@ impl SpyreWorker {
                             pcode.fp,
                             _t.elapsed().as_secs_f64()
                         );
-                        ((prefill_m > 1).then_some(pss), prefill_m)
-                    }
-                    None => {
-                        info!(
-                            "[spyre-worker] sendnn: no batched SUPERDSC prefill bundle — multi-token \
-                             prompts use SEQUENTIAL prefill (token-by-token through the decode bundle's \
-                             resident KV)"
-                        );
-                        (None, 0)
+                        pss
                     }
                 };
                 // LADDER, OVERLAPPED. Building the 20 narrow rungs costs 6.05s (302 ms each,
@@ -2029,20 +2013,29 @@ impl SpyreWorker {
                 // proof plus the borrower's own descriptor rebuild and bank alias, never a
                 // pointer swap. See the ADOPTION wave below.
                 let ladder: Vec<(
-                    usize,
+                    &'static scratchy_target_spyre::manifest::PromptChunkRung,
                     &'static scratchy_target_spyre::bundle_code::BundleCode<'static, World>,
                 )> = g0
-                    .prefill_rungs
+                    .prompt
+                    .first
+                    .wider
                     .iter()
-                    .filter_map(|(rung_m, sentinel)| {
-                        let rm = *rung_m as usize;
-                        if rm == prefill_m || rm <= 1 {
-                            return None;
-                        }
-                        sentinel
+                    .map(|rung| {
+                        // A rung the bake shipped whose sentinel names no bundle in this binary
+                        // is a binary that does not match its bake — named here, never dropped.
+                        let rung_m = rung.width.get();
+                        let code = rung
+                            .bundle
+                            .as_str()
                             .strip_prefix(SUPERDSC_SENTINEL)
                             .and_then(scratchy_target_spyre::bundle_code::bundle::<World>)
-                            .map(|c| (rm, c))
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "prompt-chunk ladder rung m={rung_m}: sentinel did not \
+                                     resolve — every rung the bake shipped must load"
+                                )
+                            });
+                        (rung, code)
                     })
                     .collect();
                 // ⛔ THE LADDER'S HOST HALF SPAWNS HERE, BEFORE THE OWNER — ITS DEVICE HALF DOES
@@ -2070,13 +2063,6 @@ impl SpyreWorker {
                 // Capped at the smaller of the rung count and the core count, so a short ladder does
                 // not spawn threads it cannot use.
                 let ladder_join = {
-                    // The prefill wiring's staged constants, staged by every rung through its own
-                    // seg3 (the general mint's nine tables — see the anchor's own `prefill_consts`).
-                    let prefill_consts = wirings
-                        .prefill
-                        .as_ref()
-                        .unwrap_or(&wirings.decode)
-                        .load_consts;
                     let nthreads = std::thread::available_parallelism()
                         .map(|n| n.get())
                         .unwrap_or(4)
@@ -2084,7 +2070,7 @@ impl SpyreWorker {
                     let chunk = ladder.len().div_ceil(nthreads.max(1));
                     let chunks: Vec<
                         Vec<(
-                            usize,
+                            &'static scratchy_target_spyre::manifest::PromptChunkRung,
                             &'static scratchy_target_spyre::bundle_code::BundleCode<'static, World>,
                         )>,
                     > = if chunk == 0 {
@@ -2105,11 +2091,14 @@ impl SpyreWorker {
                             .into_iter()
                             .map(|part| {
                                 let rung_spill = ladder_spill.clone();
-                                let rung_consts = prefill_consts;
                                 let rung_pool = ladder_pool.clone();
                                 std::thread::spawn(move || {
                                     part.into_iter()
-                                        .map(|(rm, rcode)| {
+                                        .map(|(rung, rcode)| {
+                                            // ⭐ THE RUNG'S OWN STAGED CONSTANTS — the general
+                                            // mint's nine tables, staged through the rung's own
+                                            // seg3, from the wiring it was baked under.
+                                            let rung_consts = rung.wiring.load_consts;
                                             let r = SuperDscSession::build_borrowing_with_consts(
                                                 cards,
                                                 rcode,
@@ -2123,7 +2112,7 @@ impl SpyreWorker {
                                                 &rung_pool,
                                                 &rung_spill,
                                             );
-                                            (rm, r)
+                                            (rung, r)
                                         })
                                         .collect::<Vec<_>>()
                                 })
@@ -2164,21 +2153,23 @@ impl SpyreWorker {
                     pmq: u32,
                     seqs: u32,
                     rcode: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, World>,
-                    /// ⭐ THE RUNG'S OWN WIRING — a SOLO rung's the prefill graph's, a PACKED
-                    /// rung's its OWN pair's cell. The job's consts (the general mint's nine
-                    /// tables, each bundle's own seg3 copy — a packed rung's uniform
-                    /// `[rows, 1]` tables stage at the product's rows, the decode ladder's
-                    /// law) and the adopted rung's meta both read this one cell, so the
-                    /// lookup is stated once.
+                    /// ⭐ THE RUNG'S OWN ROW — its width and its wiring (a SOLO rung's
+                    /// continuation graph's, a PACKED rung's its OWN pair's). The job's consts
+                    /// (the general mint's nine tables, each bundle's own seg3 copy — a packed
+                    /// rung's uniform `[rows, 1]` tables stage at the product's rows, the decode
+                    /// ladder's law) and the adopted rung's meta both read this one row.
+                    rung: &'static scratchy_target_spyre::manifest::PrefixChunkRung,
                     wiring: &'static scratchy_target_spyre::wiring::Wiring,
                 }
                 let pool_for_prefix = prefill_pool_statics(wirings)?;
-                let mut prefix_jobs: Vec<PrefixRungJob> = Vec::new();
-                for &(pmq, seqs, psent) in g0.prefill_prefix {
-                    if pmq <= 1 || psent.is_empty() {
-                        continue;
-                    }
-                    let pcode2 = psent
+                // ⭐ EVERY PREFIX-CAPABLE RUNG'S JOB — the continuation family's narrowest FIRST (by
+                // type: it survives every wave below as the list's first element), then its wider
+                // rungs, then the packed ones.
+                let job_of = |rung: &'static scratchy_target_spyre::manifest::PrefixChunkRung| {
+                    let (pmq, seqs) = (rung.width.get(), rung.seqs.get());
+                    let rcode = rung
+                        .bundle
+                        .as_str()
                         .strip_prefix(SUPERDSC_SENTINEL)
                         .and_then(scratchy_target_spyre::bundle_code::bundle::<World>)
                         .unwrap_or_else(|| {
@@ -2187,28 +2178,27 @@ impl SpyreWorker {
                                  resolve — every rung the bake shipped must load"
                             )
                         });
-                    let wiring = if seqs == 1 {
-                        wirings.prefill.as_ref().unwrap_or(&wirings.decode)
-                    } else {
-                        wirings
-                            .packed_prefill
-                            .iter()
-                            .find(|&&(w, s, _)| w == pmq && s == seqs)
-                            .map(|cell| &cell.2)
-                            .unwrap_or_else(|| {
-                                panic!(
-                                    "the packed prefix rung (w={pmq}, s={seqs}) baked no wiring \
-                                     cell — every rung the bake shipped must load"
-                                )
-                            })
-                    };
-                    prefix_jobs.push(PrefixRungJob {
+                    // ⭐ THE RUNG'S OWN WIRING — the row carries it (a lone continuation's, or a
+                    // packed pair's), so the session and its bindings come from one static.
+                    PrefixRungJob {
                         pmq,
                         seqs,
-                        rcode: pcode2,
-                        wiring,
-                    });
-                }
+                        rcode,
+                        rung,
+                        wiring: &rung.wiring,
+                    }
+                };
+                let prefix_jobs = NonEmpty {
+                    first: job_of(&g0.prompt.continuation.narrowest),
+                    rest: g0
+                        .prompt
+                        .continuation
+                        .wider
+                        .iter()
+                        .chain(g0.prompt.packed)
+                        .map(job_of)
+                        .collect(),
+                };
                 // ── BUILD THE PREFIX RUNGS IN PARALLEL ── one thread per rung (a handful at
                 // most), inside a detached thread joined at the adoption site below. The jobs
                 // are independent host-half `build_borrowing_with_consts` builds over static bundles;
@@ -2223,54 +2213,47 @@ impl SpyreWorker {
                         // Spawn EVERY rung first, join in a second pass — a `map` that joins
                         // inside the closure is lazy, so it would run each build to completion
                         // before the next thread exists. The prefill ladder's own shape.
-                        let built: Vec<Result<SuperDscSession, (u32, String)>> = std::thread::scope(
-                            |scope| {
-                                let handles: Vec<_> = prefix_jobs
-                                    .iter()
-                                    .map(|job| {
-                                        let spill = spill.clone();
-                                        let pool = pool.clone();
-                                        scope.spawn(move || {
-                                            SuperDscSession::build_borrowing_with_consts(
-                                                cards,
-                                                job.rcode,
-                                                scratchy_target_spyre_card::sdsc_runner::SessionDims {
-                                                    vocab,
-                                                    kv_dim,
-                                                    num_blocks,
-                                                },
-                                                &[1, 2],
-                                                job.wiring.load_consts,
-                                                &pool,
-                                                &spill,
-                                            )
-                                            .map_err(|e| {
-                                                (
-                                                    job.pmq,
-                                                    format!(
-                                                        "prefix-capable prefill (w={}, s={}) session \
+                        let built: NonEmpty<Result<SuperDscSession, (u32, String)>> =
+                            std::thread::scope(|scope| {
+                                let handles = prefix_jobs.as_ref().map(|job| {
+                                    let spill = spill.clone();
+                                    let pool = pool.clone();
+                                    scope.spawn(move || {
+                                        SuperDscSession::build_borrowing_with_consts(
+                                            cards,
+                                            job.rcode,
+                                            scratchy_target_spyre_card::sdsc_runner::SessionDims {
+                                                vocab,
+                                                kv_dim,
+                                                num_blocks,
+                                            },
+                                            &[1, 2],
+                                            job.wiring.load_consts,
+                                            &pool,
+                                            &spill,
+                                        )
+                                        .map_err(|e| {
+                                            (
+                                                job.pmq,
+                                                format!(
+                                                    "prefix-capable prefill (w={}, s={}) session \
                                                          build failed: {e} — every rung the bake \
                                                          shipped must load",
-                                                        job.pmq, job.seqs
-                                                    ),
-                                                )
-                                            })
+                                                    job.pmq, job.seqs
+                                                ),
+                                            )
                                         })
                                     })
-                                    .collect();
-                                handles
-                                    .into_iter()
-                                    // A panicked rung thread re-panics with its own payload —
-                                    // the original message and location, not a replacement
-                                    // string. The join at the adoption site re-panics this
-                                    // thread's payload on the owning thread.
-                                    .map(|h| match h.join() {
-                                        Ok(r) => r,
-                                        Err(p) => std::panic::resume_unwind(p),
-                                    })
-                                    .collect()
-                            },
-                        );
+                                });
+                                // A panicked rung thread re-panics with its own payload — the
+                                // original message and location, not a replacement string. The
+                                // join at the adoption site re-panics this thread's payload on
+                                // the owning thread.
+                                handles.map(|h| match h.join() {
+                                    Ok(r) => r,
+                                    Err(p) => std::panic::resume_unwind(p),
+                                })
+                            });
                         info!(
                             "[spyre-worker] sendnn: prefix rung fan-out: {} rung(s) built in {:.0} ms",
                             prefix_jobs.len(),
@@ -2336,20 +2319,13 @@ impl SpyreWorker {
                     // this rung's `seqs`, so both differ per rung. A rung whose placement does not
                     // describe `rn` whole rows is a LOAD ERROR — a gathered-from guess would read
                     // rows nobody wrote.
-                    // ⭐ THE LOGITS TID IS THE SEAT'S `row` WHEN THE BAKE MINTED A DRAW. The
-                    // token-draw mint re-points the rung's RESULT to the idx stick, so
-                    // `dparsed.result_id` names the `[rows, BLOCK]` pick — the placement exists
-                    // but is not `seqs` rows of vocab, and reading it as logits refused every
-                    // rung at load. The wiring's `SampleSeat.row` is the Sample node's
-                    // inputs[0] — the logits row the mint deliberately keeps placed and
-                    // readable by tid — the same fact the solo launch reads the pick through.
-                    // A bake without a draw keeps the result AS the logits (the host-argmax
-                    // readback this front replaces), so `result_id` stays the fallback.
-                    let logits_tid = wirings
-                        .decode
-                        .sample_seat
-                        .map(|seat| seat.row)
-                        .unwrap_or(dparsed.result_id as u32);
+                    // ⭐ THE LOGITS TID IS THE SEAT'S `row`. The token-draw mint re-points every
+                    // rung's RESULT to the idx stick, so `dparsed.result_id` names the
+                    // `[rows, BLOCK]` pick — the placement exists but is not `seqs` rows of vocab.
+                    // The wiring's `SampleSeat.row` is the Sample node's inputs[0] — the logits
+                    // row the mint deliberately keeps placed and readable by tid — the same fact
+                    // the solo launch reads the pick through.
+                    let logits_tid = wirings.decode.sample_seat.row;
                     let logits = rcode
                         .layout
                         .place_of_tid(logits_tid)
@@ -2486,7 +2462,7 @@ impl SpyreWorker {
                 // device half (the prepare wave below) waits for.
                 // ⭐ AND THE POOL'S STATICS — `kv_row_pool` and the int32 zero, which the one-request
                 // decode kernel's walk reads; every other session's kernels read none.
-                let pool_statics = scratchy_target_spyre::paged_step::card_statics(&step)
+                let pool_statics = scratchy_target_spyre::paged_step::card_statics(step)
                     .map_err(|e| werr(format!("the KV pool's statics: {e}")))?;
                 let mut ss = SuperDscSession::new(
                     cards,
@@ -2594,8 +2570,8 @@ impl SpyreWorker {
                 // RESERVED, its own regions stay on the allocator's books as the dead placement the
                 // census charged; when it BORROWED it only ever held 128 B placeholders, and there was
                 // never a second live copy to avoid.
-                if let Some(pf) = prefill_ss.as_mut() {
-                    adopt_from_owner(pf, &ss, &spill_images).map_err(|e| {
+                {
+                    adopt_from_owner(&mut prefill_ss, &ss, &spill_images).map_err(|e| {
                         werr(format!(
                             "the PREFILL session could not take the DECODE session's resident \
                              state: {e}"
@@ -2612,7 +2588,10 @@ impl SpyreWorker {
                 // the ladder block they are out of scope by the time it runs.
                 // Every rung that ends up serving, ascending by width. The top rung is appended
                 // after the join; the narrow ones arrive from the background thread.
-                let mut prefill_ladder: Vec<(usize, SuperDscSession)> = Vec::new();
+                let mut prefill_ladder: Vec<(
+                    &'static scratchy_target_spyre::manifest::PromptChunkRung,
+                    SuperDscSession,
+                )> = Vec::new();
                 let mut _n_ladder = 0usize;
                 // ── JOIN THE HOST BUILDS, THEN RUN THE LADDER'S DEVICE HALF IN ONE WAVE ── the
                 // three fan-outs above built during the owner's window, and their sessions arrive
@@ -2697,24 +2676,24 @@ impl SpyreWorker {
                                 })
                             })
                             .collect();
-                        let hp: Vec<_> = prefix_jobs
-                            .iter()
-                            .zip(prefix_built_sessions)
-                            .map(|(job, built)| {
-                                scope.spawn(move || {
-                                    built.and_then(|mut ps| {
-                                        ps.prepare_in_rank_order().map_err(|e| {
+                        let hp =
+                            prefix_jobs
+                                .as_ref()
+                                .zip(prefix_built_sessions)
+                                .map(|(job, built)| {
+                                    scope.spawn(move || {
+                                        built.and_then(|mut ps| {
+                                            ps.prepare_in_rank_order().map_err(|e| {
                                         (job.pmq, format!(
                                             "prefix-capable prefill (w={}, s={}) session prepare \
                                              failed: {e} — every rung the bake shipped must load",
                                             job.pmq, job.seqs
                                         ))
                                     })?;
-                                        Ok(ps)
+                                            Ok(ps)
+                                        })
                                     })
-                                })
-                            })
-                            .collect();
+                                });
                         let hd: Vec<_> = decode_jobs
                             .iter()
                             .zip(decode_built_sessions)
@@ -2733,7 +2712,14 @@ impl SpyreWorker {
                                 })
                             })
                             .collect();
-                        (joined(hl), joined(hp), joined(hd))
+                        (
+                            joined(hl),
+                            hp.map(|h| match h.join() {
+                                Ok(r) => r,
+                                Err(p) => std::panic::resume_unwind(p),
+                            }),
+                            joined(hd),
+                        )
                     });
                 let _t_all = _t_wave.elapsed();
                 info!(
@@ -2755,60 +2741,60 @@ impl SpyreWorker {
                 // refusals are still reported in ladder order on this thread: every thread
                 // returns its failure as a value, and the walk below panics on the first
                 // one in rung order, byte-identical to the serial loop it replaces.
-                let ladder_adopted: Vec<(usize, Result<SuperDscSession, String>)> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = ladder_prepared
-                            .into_iter()
-                            .map(|(rm, built)| {
-                                let ss = &ss;
-                                let spill = &spill_images;
-                                scope.spawn(move || {
-                                    (
-                                        rm,
-                                        built
-                                            .map_err(|e| {
-                                                format!(
-                                                    "create failed: {e} — every rung the bake \
+                let ladder_adopted: Vec<(
+                    &'static scratchy_target_spyre::manifest::PromptChunkRung,
+                    Result<SuperDscSession, String>,
+                )> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = ladder_prepared
+                        .into_iter()
+                        .map(|(rm, built)| {
+                            let ss = &ss;
+                            let spill = &spill_images;
+                            scope.spawn(move || {
+                                (
+                                    rm,
+                                    built
+                                        .map_err(|e| {
+                                            format!(
+                                                "create failed: {e} — every rung the bake \
                                                      shipped must load"
-                                                )
-                                            })
-                                            .and_then(|mut rs| {
-                                                adopt_from_owner(&mut rs, ss, spill)
-                                                    .map_err(|e| {
-                                                        format!(
-                                                            "{e} — every rung the bake \
+                                            )
+                                        })
+                                        .and_then(|mut rs| {
+                                            adopt_from_owner(&mut rs, ss, spill)
+                                                .map_err(|e| {
+                                                    format!(
+                                                        "{e} — every rung the bake \
                                                              shipped must load"
-                                                        )
-                                                    })
-                                                    .map(|()| rs)
-                                            }),
-                                    )
-                                })
+                                                    )
+                                                })
+                                                .map(|()| rs)
+                                        }),
+                                )
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| match h.join() {
-                                Ok(r) => r,
-                                Err(p) => std::panic::resume_unwind(p),
-                            })
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(r) => r,
+                            Err(p) => std::panic::resume_unwind(p),
+                        })
+                        .collect()
+                });
                 for (rm, adopted) in ladder_adopted {
                     match adopted {
                         Ok(rs) => {
                             _n_ladder += 1;
                             prefill_ladder.push((rm, rs));
                         }
-                        Err(msg) => panic!("prefill ladder rung m={rm}: {msg}"),
+                        Err(msg) => panic!("prefill ladder rung m={}: {msg}", rm.width.get()),
                     }
                 }
-                // The TOP rung is `prefill_ss` itself — built and aliased above, never on the
-                // background thread, because its allocation is what places decode's weight region.
-                if let Some(top) = prefill_ss {
-                    prefill_ladder.push((prefill_m, top));
-                }
-                prefill_ladder.sort_by_key(|(m, _)| *m);
+                // The ANCHOR is `prefill_ss` itself — built and aliased above, never on the
+                // background thread, because its allocation is what places decode's weight region;
+                // it joins the first-chunk family beside these rungs below.
+                prefill_ladder.sort_by_key(|(r, _)| r.width);
                 debug!(
                     "[timing] prefill ladder: {} rung(s) ready in {:.2}s wall — host halves built on \
                      background threads while the owner session built, device halves in the wave \
@@ -2819,8 +2805,12 @@ impl SpyreWorker {
                 info!(
                     "[spyre-worker] sendnn: PREFILL ladder = {:?} (chunk runs on the smallest rung \
                      that holds it; ceiling {} rows/chunk)",
-                    prefill_ladder.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
-                    prefill_ladder.last().map(|(m, _)| *m).unwrap_or(0),
+                    std::iter::once(anchor.width.get())
+                        .chain(prefill_ladder.iter().map(|(r, _)| r.width.get()))
+                        .collect::<Vec<_>>(),
+                    prefill_ladder
+                        .last()
+                        .map_or(anchor.width.get(), |(r, _)| r.width.get()),
                 );
                 // ── PREFIX-CAPABLE PREFILL LADDER ── the adoption. The fan-out was spawned with
                 // the prefill ladder's, before the owner (host halves only); its prepare ran in
@@ -2829,10 +2819,9 @@ impl SpyreWorker {
                 // thread hands back the rung's OWN JOB beside its session — the job already
                 // states the rung's identity (width, sequence count, bundle, wiring cell), so
                 // the adoption never re-states those facts as a second tuple.
-                let prefix_adopted: Vec<(PrefixRungJob, Result<SuperDscSession, String>)> =
+                let prefix_adopted: NonEmpty<(PrefixRungJob, Result<SuperDscSession, String>)> =
                     std::thread::scope(|scope| {
-                        let handles: Vec<_> = prefix_jobs
-                            .into_iter()
+                        let handles = prefix_jobs
                             .zip(prefix_prepared)
                             .map(|(job, built)| {
                                 let ss = &ss;
@@ -2854,49 +2843,90 @@ impl SpyreWorker {
                                         }),
                                     )
                                 })
-                            })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| match h.join() {
-                                Ok(r) => r,
-                                Err(p) => std::panic::resume_unwind(p),
-                            })
-                            .collect()
+                            });
+                        handles.map(|h| match h.join() {
+                            Ok(r) => r,
+                            Err(p) => std::panic::resume_unwind(p),
+                        })
                     });
-                let mut prefix_built: Vec<PrefixRungBuilt> = Vec::new();
-                for (job, adopted) in prefix_adopted {
+                // ⭐ A PROMPT-CHUNK RUNG, minted once: its manifest width as the rung's own
+                // `RungWidth`, its session, and the meta of the wiring cell the session was built
+                // from. Every row reaching here is a prompt-chunk rung of `PromptLadders`.
+                let chunk_rung = |width: ktir_superdsc::sdsc_abstract::RungWidth,
+                                  wiring: &'static scratchy_target_spyre::wiring::Wiring,
+                                  sess: SuperDscSession|
+                 -> ExecutorResult<ChunkRung> {
+                    Ok(ChunkRung {
+                        width,
+                        meta: mk_meta(wiring_to_parsed(wiring)?, 0, wiring),
+                        sess,
+                    })
+                };
+                let ready = |job: &PrefixRungJob, adopted: Result<SuperDscSession, String>| {
                     let ps = adopted.unwrap_or_else(|m| panic!("{m}"));
-                    // ⭐ THE RUNG'S OWN META, minted from the same wiring cell its consts
-                    // staged — the wave front's launch reads it, never a representative's.
-                    let meta = mk_meta(wiring_to_parsed(job.wiring)?, 0, job.wiring);
                     info!(
                         "[spyre-worker] sendnn: prefix-capable prefill session ready (w={}, s={}, \
-                         bundle {}) — a start>0 chunk runs on the smallest solo rung that holds \
-                         it, a wave of tails on the smallest packed product that holds them",
+                         bundle {}) — a lone continuation chunk runs on the smallest solo rung \
+                         that holds it, a wave of tails on the smallest packed product that holds \
+                         them",
                         job.pmq, job.seqs, job.rcode.fp
                     );
-                    prefix_built.push(PrefixRungBuilt {
-                        width: job.pmq as usize,
-                        seqs: job.seqs as usize,
-                        meta,
-                        sess: ps,
-                    });
+                    ps
+                };
+                // ⭐ THE CONTINUATION FAMILY'S NARROWEST IS THE LIST'S FIRST, BY TYPE — the job built
+                // from `PromptLadders::continuation`'s own narrowest; the rest are its wider solo
+                // rungs and the packed ones.
+                let NonEmpty {
+                    first: (narrowest_job, narrowest_adopted),
+                    rest: prefix_rest,
+                } = prefix_adopted;
+                let narrowest_ps = ready(&narrowest_job, narrowest_adopted);
+                let mut continuation_wider: Vec<ChunkRung> = Vec::new();
+                let mut prefix_built: Vec<PrefixRungBuilt> = Vec::new();
+                for (job, adopted) in prefix_rest {
+                    let ps = ready(&job, adopted);
+                    if job.seqs == 1 {
+                        continuation_wider.push(chunk_rung(job.rung.width, job.wiring, ps)?);
+                    } else {
+                        // ⭐ THE RUNG'S OWN META, minted from the same wiring cell its consts
+                        // staged — the wave front's launch reads it, never a representative's.
+                        prefix_built.push(PrefixRungBuilt {
+                            width: job.pmq as usize,
+                            seqs: job.seqs as usize,
+                            meta: mk_meta(wiring_to_parsed(job.wiring)?, 0, job.wiring),
+                            sess: ps,
+                        });
+                    }
                 }
-                let prefill_prefix = PrefixLadder::of_built(prefix_built);
-                if prefill_prefix.is_empty() {
-                    warn!(
-                        "[spyre-worker] sendnn: no prefix-capable prefill session built — continuation \
-                         chunks will be REFUSED"
-                    );
-                } else {
-                    info!(
-                        "[spyre-worker] sendnn: PREFIX ladder = {:?} (a continuation chunk runs on the \
-                         smallest solo rung that holds the rows it has left; a wave of k tails on \
-                         the smallest packed product holding its widest tail and k)",
-                        prefill_prefix.pairs(),
-                    );
-                }
+                let packed = PrefixLadder::of_built(prefix_built);
+                // ⭐ BOTH FAMILIES, NEVER EMPTY BY TYPE — the first-chunk family is the anchor and the
+                // ladder's wider rungs, the continuation family its narrowest and its wider ones.
+                let chunks = ChunkLadder {
+                    first: ChunkFamily::of_built(NonEmpty {
+                        first: chunk_rung(anchor.width, &anchor.wiring, prefill_ss)?,
+                        rest: prefill_ladder
+                            .into_iter()
+                            .map(|(rung, sess)| chunk_rung(rung.width, &rung.wiring, sess))
+                            .collect::<ExecutorResult<Vec<ChunkRung>>>()?,
+                    }),
+                    continuation: ChunkFamily::of_built(NonEmpty {
+                        first: chunk_rung(
+                            narrowest_job.rung.width,
+                            narrowest_job.wiring,
+                            narrowest_ps,
+                        )?,
+                        rest: continuation_wider,
+                    }),
+                };
+                info!(
+                    "[spyre-worker] sendnn: CHUNK ladder — first {:?}, continuation {:?}, packed {:?} \
+                     (a chunk runs on the smallest rung of its reach that holds the rows it has \
+                     left; a wave of k tails on the smallest packed product holding its widest \
+                     tail and k)",
+                    chunks.first.widths(),
+                    chunks.continuation.widths(),
+                    packed.pairs(),
+                );
                 // ── DECODE BATCH LADDER: one session per baked request count ──
                 // Same construction as the prefill ladder: each rung aliases the decode session's
                 // weights and page pool, so a rung costs its programs and its activations, never
@@ -2982,8 +3012,8 @@ impl SpyreWorker {
                 let sb = SuperDscBundle {
                     decode: ss,
                     decode_rungs: decode_ladder,
-                    prefill_rungs: prefill_ladder,
-                    prefill_prefix,
+                    chunks,
+                    packed,
                 };
                 SendnnSession::SuperDsc(sb)
             } else {
@@ -3001,7 +3031,7 @@ impl SpyreWorker {
         // KTIR program routing (prefill=0, decode=1). sendnn routes per group inside
         // forward; keep these for the BundleMeta (decode/prefill phase index).
         #[cfg(feature = "spyre-hw")]
-        let (decode_prog_base, prefill_prog) = (1usize, Some(0usize));
+        let decode_prog_base = 1usize;
 
         // Model-level dims (identical across cap buckets) from the first decode parse.
         let hidden = dparsed.hidden;
@@ -3029,95 +3059,76 @@ impl SpyreWorker {
 
         #[cfg(feature = "spyre-hw")]
         let (decode, prefill) = {
-            let mut decode: Vec<BundleMeta> = dparsed_all
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| mk_meta(p, decode_prog_base + i, &wirings.decode))
-                .collect();
-            // Ascending by reach so `select_decode`'s first-fit picks the smallest.
-            decode.sort_by_key(|b| b.reach());
-            let prefill: Vec<BundleMeta> = pparsed
-                .map(|p| {
-                    mk_meta(
-                        p,
-                        prefill_prog.unwrap(),
-                        wirings.prefill.as_ref().unwrap_or(&wirings.decode),
-                    )
-                })
-                .into_iter()
-                .collect();
-            (decode, prefill)
+            let decode = DecodeBuckets::of(
+                mk_meta(dparsed_owned, decode_prog_base, &wirings.decode),
+                [],
+            );
+            // ⭐ ON A CARD EVERY PROMPT-CHUNK META LIVES ON ITS CHUNK RUNG, beside the session it
+            // was built for ([`ChunkLadder`]); the per-forward prompt list is the emulator's.
+            drop(pparsed);
+            (decode, Vec::<BundleMeta>::new())
         };
         // ⭐ ONE META PER RUNG, each at its rung's own walk: the wiring is the graph's (every rung
         // binds the same tensors), and the walk is the rung's (`PagedStep::walk`, which sizes the
         // step's page table and mask stack and bounds the positions it may run).
         #[cfg(not(feature = "spyre-hw"))]
         let (decode, prefill) = {
-            drop(dparsed_all);
+            drop(dparsed_owned);
             drop(pparsed);
-            let page_slots =
-                scratchy_target_spyre::paged_step::SchedulerBlockTokens::REFERENCE.as_usize();
-            let at_walk = |mut meta: BundleMeta, reach: Option<usize>| {
-                if let (Some(r), Some(p)) = (reach, meta.paged.as_mut()) {
-                    p.walk = (r / page_slots) as u32;
+            let at_walk = |mut meta: BundleMeta, rung: &EmuRung| {
+                // ⭐ EACH CLASS AT ITS RUNG'S BAKED WALK — `RungBody::walk`, the walk the bake
+                // minted for the class's step (`PagedStep::staged_walk`), one record per class in
+                // the wiring's class order (`rung_bodies` states the order and the count at the
+                // bake). Nothing here derives a walk.
+                if let Some(bodies) = rung.bodies {
+                    for (p, b) in meta.paged.iter_mut().zip(bodies) {
+                        *p = p.at_walk(b.walk);
+                    }
                 }
                 meta
             };
-            let decode = decode_rungs
-                .iter()
-                .enumerate()
-                .map(|(j, &(reach, _))| {
-                    Ok(at_walk(
-                        mk_meta(
-                            wiring_to_parsed(&wirings.decode)?,
-                            prefill_rungs.len() + j,
-                            &wirings.decode,
-                        ),
-                        reach,
-                    ))
-                })
-                .collect::<ExecutorResult<Vec<BundleMeta>>>()?;
+            let decode_meta = |j: usize, rung: &EmuRung| -> ExecutorResult<BundleMeta> {
+                Ok(at_walk(
+                    mk_meta(
+                        wiring_to_parsed(&wirings.decode)?,
+                        prefill_rungs.len() + j,
+                        &wirings.decode,
+                    ),
+                    rung,
+                ))
+            };
+            let decode = DecodeBuckets::of(
+                decode_meta(0, &decode_first)?,
+                decode_wider
+                    .iter()
+                    .enumerate()
+                    .map(|(j, rung)| decode_meta(j + 1, rung))
+                    .collect::<ExecutorResult<Vec<BundleMeta>>>()?,
+            );
             let prefill = match wirings.prefill.as_ref() {
                 Some(pw) => prefill_rungs
                     .iter()
                     .enumerate()
-                    .map(|(i, &(reach, _))| {
-                        Ok(at_walk(mk_meta(wiring_to_parsed(pw)?, i, pw), reach))
-                    })
+                    .map(|(i, rung)| Ok(at_walk(mk_meta(wiring_to_parsed(pw)?, i, pw), rung)))
                     .collect::<ExecutorResult<Vec<BundleMeta>>>()?,
                 None => Vec::new(),
             };
             (decode, prefill)
         };
-        // ⛔ DEFAULT-MODE: the single static-SDPA graph IS the decode graph (prefill slot holds the same
-        // graph). Its PrimaryInput ids (`t0`/`t5..t8`/prefix-KV) come from the DECODE manifest. The
-        // separately-emitted m=prefill prefill manifest has DIFFERENT tensor ids, so using its BundleMeta for
-        // the PER-FORWARD binding would bind the wrong names to the default graph (silent wrong output). So
-        // `model.prefill` is nulled for Default/Paged/SuperDsc (every forward drives the decode meta). BUT
-        // the batched-prefill path binds the prefill meta to the DISTINCT prefill SESSION (via
-        // run_card_launch), where the ids DO match — so preserve it in `batched_prefill` (SuperDsc only).
-        #[cfg(feature = "spyre-hw")]
-        let (prefill, batched_prefill) = if matches!(session, SendnnSession::SuperDsc(_)) {
-            (Vec::new(), prefill.into_iter().next())
-        } else {
-            (prefill, None)
+        let reaches = |metas: &mut dyn Iterator<Item = &BundleMeta>| -> Vec<usize> {
+            metas.map(|b| b.reach()).collect()
         };
-        #[cfg(not(feature = "spyre-hw"))]
-        let batched_prefill: Option<BundleMeta> = None;
-
-        let reaches =
-            |metas: &[BundleMeta]| -> Vec<usize> { metas.iter().map(|b| b.reach()).collect() };
         info!(
             "[spyre-worker] arch {arch} via try_load (decode m={}) prefill={} | {} layers, \
              hidden {hidden}, head_dim {head_dim}, kv_dim {kv_dim}, vocab {vocab}, \
              decode reaches {:?}, prefill reaches {:?}, theta {rope_theta}",
-            decode[0].m_cap,
+            decode.narrowest().m_cap,
             prefill
                 .first()
                 .map_or_else(|| "none".to_string(), |p| format!("m={}", p.m_cap)),
-            decode[0].layers.len(),
-            reaches(&decode),
-            reaches(&prefill),
+            decode.narrowest().layers.len(),
+            reaches(&mut decode.iter()),
+            reaches(&mut prefill.iter()),
         );
 
         Ok(Loaded {
@@ -3129,7 +3140,6 @@ impl SpyreWorker {
             session,
             decode,
             prefill,
-            batched_prefill,
             pool: wirings.pool,
             served_context: served_context_v,
             #[cfg(feature = "spyre-hw")]

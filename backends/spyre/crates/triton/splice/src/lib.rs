@@ -79,8 +79,8 @@
 //!
 //! ⭐ ROPE SPLICES — the module-header claim that it could not was OVERSTATED, audited
 //! against the door: `rope_at` derives every fact it needs (`mq`, `total`, `hd`) from the
-//! PROGRAM's own views and access tiles, and the one bundle fact (`rows_are_requests`)
-//! is re-read by the door off `BundleAttnParams` AFTER the splice returns. The kernel
+//! PROGRAM's own views and access tiles, and it reads no bundle fact at all (its one form
+//! serves every row count and row kind). The kernel
 //! states the builder's own view extents (`[mq·heads, hd]`) and takes one `[heads, half]`
 //! access tile per position, which is what the door's first-tile read needs.
 //!
@@ -526,15 +526,10 @@ pub fn lower<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
 /// The prefill lm-head tail predicate, stated ONCE — every consumer of the fold
 /// (the `lower_all` rewrite, the one-op `lower`'s routing echo below, and the
 /// bake-time numeric gate's tail compare, which states the fold's last-row law
-/// against the golden) reads
-/// the SAME five conjuncts, because the width test alone was falsified by the
-/// gemma-4 parity fixture (vocab 512), whose GLOBAL-layer q projection is ALSO
-/// 512 cols (4 heads × hd 128) — the fold fired on every global layer's Q, and
-/// the model's first sampled token was garbage while every width-128 tensor
-/// stayed fp16-clean. A width COLLISION is not an identity: only the tail's own
-/// rows are dead, and only the result's ancestors are the tail. The walk is
-/// [`tensor_feeds_result_through_row_local_ops`] (main's own law). The fifth
-/// conjunct names the fold's own product: a matmul whose activation is the
+/// against the golden) reads the same conjuncts. The tail is the lm-head's chain to the draw
+/// ([`lm_head_tail`], by data flow, never by width: a layer's q projection can be as wide as the
+/// vocabulary). Only the tail's own rows are dead ([`tensor_feeds_result_through_row_local_ops`]).
+/// The last conjunct names the fold's own product: a matmul whose activation is the
 /// beyond-the-graph `LAST_HIDDEN` staging is the fold's re-lowered half-2
 /// ALREADY — never a tail to fold (at m=1 the rows conjunct excluded it; at
 /// m=S the activation must).
@@ -543,42 +538,9 @@ pub fn is_prefill_lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
     rows_are_requests: bool,
 ) -> bool {
-    // ⭐ THE MINTED DRAW STATES THE TAIL'S PRODUCT. A graph the sampler minted
-    // re-points its result at the idx stick and pads the tail's storage width,
-    // so the original width conjunct (the node's output region width equals the
-    // result tensor's cols) can no longer see the tail. The draw restates it:
-    // the lm-head's OWN full output width N equals the vocab the draw serves,
-    // and an elementwise tail node's region width equals that vocab — the same
-    // "this node is vocab-wide like the result" statement, read off the ops'
-    // own fields, immune to the re-point and the padding. A graph without a
-    // draw keeps the original conjunct verbatim. One predicate, read by every
-    // caller — the `lower_all` rewrite, the one-op routing echo, and the
-    // bake-time numeric gate — so all three state the SAME fold. (The width
-    // alone was never sufficient — the gemma-4 q-projection collision is what
-    // the feeds-walk conjunct below kills — and that protection is unchanged.)
-    let draw = ir
-        .nodes
-        .iter()
-        .find(|n| matches!(n.op, SubOp::Sample { .. }));
-    // ⭐ A SPLIT HEAD IS THE TAIL'S PRODUCT TOO. A vocabulary projection split across ranks is one
-    // rank's block (`n` < vocab), and it reaches the draw through the all-gather that restores the
-    // whole vocabulary — the same product, gathered.
-    let feeds_the_tail_product = match (&draw, &node.op) {
-        (Some(sample), SubOp::MatmulTile { n, .. }) => match &sample.op {
-            SubOp::Sample { vocab, .. } => {
-                *n == *vocab || gathers_to_width(ir, node.output.tensor, *vocab)
-            }
-            _ => false,
-        },
-        (Some(sample), _) => match &sample.op {
-            SubOp::Sample { vocab, .. } => node.output.region.cols.len == *vocab,
-            _ => false,
-        },
-        (None, _) => {
-            let result_cols = ir.tensors[ir.result.index()].cols;
-            node.output.region.cols.len == result_cols
-        }
-    };
+    // The tail is the lm-head's chain to the draw, by data flow ([`lm_head_tail`]); every caller
+    // (the `lower_all` rewrite, the routing echo, the numeric gate) reads this one predicate.
+    let feeds_the_tail_product = lm_head_tail(ir).is_some_and(|tail| tail.contains(&node.id));
     // A projection's rows are its ACTIVATION's: a folded tail that gathers is declared one row from
     // the projection's output down (`subtile_ir::mint_sample`, so the gather's operand is a whole
     // one-row tensor), while the prompt rows it folds over are still `mq`. Every other tail op, and
@@ -602,23 +564,119 @@ pub fn is_prefill_lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
         && tensor_feeds_result_through_row_local_ops(ir, node.output.tensor)
 }
 
-/// Whether `t` reaches an all-gather restoring `width` columns through single-input logit
-/// epilogues — the path a split vocabulary projection takes to the draw.
-fn gathers_to_width<F: scratchy_subtile::subtile_ir::RopeForm>(
+/// The lm-head and its tail, by data flow: walked back from the draw's logits
+/// ([`SAMPLE_LOGITS_INPUT`]) through single-input epilogue ops (soft cap, scale, a split
+/// vocabulary's all-gather) to the first matmul, which is the lm-head. Every node writing that
+/// chain is the tail. `None` when the chain meets any other op.
+///
+/// [`SAMPLE_LOGITS_INPUT`]: scratchy_subtile::subtile_ir::SAMPLE_LOGITS_INPUT
+pub fn lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
-    t: scratchy_subtile::subtile_ir::TensorId,
-    width: u32,
-) -> bool {
-    ir.nodes
+) -> Option<Vec<scratchy_subtile::subtile_ir::SubtileId>> {
+    let mut t = match ir
+        .nodes
         .iter()
-        .filter(|n| n.inputs.iter().any(|i| i.tensor == t))
-        .any(|n| match &n.op {
-            SubOp::AllGather { cols } => *cols == width,
-            SubOp::ScalarMul { .. } | SubOp::TanhSoftCap { .. } if n.inputs.len() == 1 => {
-                gathers_to_width(ir, n.output.tensor, width)
+        .find(|n| matches!(n.op, SubOp::Sample { .. }))
+    {
+        Some(draw) => {
+            draw.inputs
+                .get(scratchy_subtile::subtile_ir::SAMPLE_LOGITS_INPUT)?
+                .tensor
+        }
+        None => ir.result,
+    };
+    let mut tail = Vec::new();
+    loop {
+        let writers: Vec<&SubtileNode<F>> =
+            ir.nodes.iter().filter(|n| n.output.tensor == t).collect();
+        let first = writers.first()?;
+        tail.extend(writers.iter().map(|n| n.id));
+        match &first.op {
+            // The projection — the chain's end.
+            SubOp::MatmulTile { .. } => return Some(tail),
+            // A single-input epilogue: the chain continues through its one input, which every
+            // tile of it reads.
+            SubOp::TanhSoftCap { .. } | SubOp::ScalarMul { .. } | SubOp::AllGather { .. }
+                if writers.iter().all(|n| {
+                    n.inputs.len() == 1 && n.inputs[0].tensor == first.inputs[0].tensor
+                }) =>
+            {
+                t = first.inputs[0].tensor;
             }
-            _ => false,
-        })
+            _ => return None,
+        }
+    }
+}
+
+/// The rung's extent pair, proven to describe its graph: minted from the rung
+/// ([`QueryExtent::of_baked_rung`]) and checked once by [`Self::of`] against every node that spends
+/// it (every `AttnDecode`'s query rows, every prefill lm-head tail matmul's activation rows).
+/// Holders take the agreement as given.
+///
+/// [`QueryExtent`]: ktir_superdsc::sdsc_abstract::QueryExtent
+/// [`QueryExtent::of_baked_rung`]: ktir_superdsc::sdsc_abstract::QueryExtent::of_baked_rung
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphExtent(ktir_superdsc::sdsc_abstract::QueryExtent);
+
+impl GraphExtent {
+    /// THE MINT — `extent` checked against `ir`, the graph it is the rung of. `rows_are_requests`
+    /// is the rung's row kind, which decides whether the lm-head tail folds (the fold's own
+    /// predicate reads it). A disagreement is a bake bug, named here by the node that disagrees.
+    pub fn of<F: scratchy_subtile::subtile_ir::RopeForm>(
+        ir: &SubtileIR<F>,
+        extent: ktir_superdsc::sdsc_abstract::QueryExtent,
+        rows_are_requests: bool,
+    ) -> Result<Self, String> {
+        let want = extent.graph_rows().get();
+        for node in &ir.nodes {
+            let spent = match &node.op {
+                SubOp::AttnDecode { .. } => {
+                    Some(("AttnDecode query rows", node.output.region.rows.len))
+                }
+                SubOp::MatmulTile { .. }
+                    if is_prefill_lm_head_tail(node, ir, rows_are_requests) =>
+                {
+                    node.inputs
+                        .first()
+                        .map(|a| ("prefill lm-head tail activation rows", a.region.rows.len))
+                }
+                _ => None,
+            };
+            if let Some((what, rows)) = spent
+                && rows != want
+            {
+                return Err(format!(
+                    "the rung's extent pair (per-request {} × {} request(s) = {want} row(s)) does \
+                     not describe its graph: node s{} ({what}) runs {rows} row(s) — the mint and \
+                     the graph come from different rungs",
+                    extent.per_request().get(),
+                    extent.requests().get(),
+                    node.id.index(),
+                ));
+            }
+        }
+        Ok(Self(extent))
+    }
+
+    /// The proven pair.
+    pub const fn extent(self) -> ktir_superdsc::sdsc_abstract::QueryExtent {
+        self.0
+    }
+
+    /// The pair's per-request width.
+    pub const fn per_request(self) -> ktir_superdsc::sdsc_abstract::RungWidth {
+        self.0.per_request()
+    }
+
+    /// The pair's request count.
+    pub const fn requests(self) -> ktir_superdsc::sdsc_abstract::RungCap {
+        self.0.requests()
+    }
+
+    /// The pair's held product — the graph's own row count, proven by [`Self::of`].
+    pub const fn graph_rows(self) -> ktir_superdsc::sdsc_abstract::RungWidth {
+        self.0.graph_rows()
+    }
 }
 
 /// EVERY OP THE SPLICE EMITS FOR ONE NODE. Every kind is one op except the prefill
@@ -630,12 +688,11 @@ pub fn lower_all<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     rows_are_requests: bool,
-    // ⭐ THE QUERY'S EXTENT PAIR — the rung's own `(width, capacity)`, the same mint
-    // `lower_attn` takes. The lm-head tail's fold is the reader here: it mints the tail's
-    // [`AnswerRows`] from the pair and refuses a mint that does not describe the graph
-    // being lowered. Every other interception ignores it, exactly as the decode and batch
-    // arms of `lower_attn` read the graph's rows and never the pair's split.
-    query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+    // ⭐ THE QUERY'S EXTENT PAIR, PROVEN AGAINST THIS GRAPH ([`GraphExtent`]) — the same
+    // witness `lower_attn` takes. The lm-head tail's fold is the reader here: it mints the
+    // tail's [`AnswerRows`] from the pair. Every other interception ignores it, exactly as the
+    // decode and batch arms of `lower_attn` read the graph's rows and never the pair's split.
+    query_rows: GraphExtent,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     // ── THE HEAD-NORM SANDWICH'S THREE SEATS — the split (head) is where the fused
     // program is emitted; the flatten-back (tail) and the middle (norm) self-identify
@@ -751,8 +808,8 @@ fn node_at_tail_rows<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// rung, including the empty windows a launch seated fewer requests leaves (their
 /// logits rows are pads, never read); the readback takes the live count off the
 /// launch's own slot list.
-fn tail_requests(query_rows: ktir_superdsc::sdsc_abstract::QueryExtent) -> u32 {
-    query_rows.requests().get()
+fn tail_requests(query_rows: GraphExtent) -> u32 {
+    query_rows.extent().requests().get()
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
@@ -1418,9 +1475,8 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
 /// the extraction addresses the buffer the tape takes to be exactly `[mq, hidden]`
 /// at row 0, which is the only shape that reaches the fold (a non-whole activation
 /// region is refused by the whole-region guard before this), and the pair's held
-/// product must BE that `mq` — the same agreement check `lower_attn` runs, so a mint
-/// that does not describe the graph being lowered is a refusal by name, never a
-/// silently-wrong row. At `S = 1` (`w = mq`) request 0's row is
+/// product IS that `mq` by its witness ([`GraphExtent::of`], the one agreement
+/// `lower_attn` spends too). At `S = 1` (`w = mq`) request 0's row is
 /// `selector_lastrow_col(mq)`, exactly the single-row law, and every tile, corner and
 /// constexpr the fold states is byte-identical to it.
 ///
@@ -1435,14 +1491,15 @@ fn lower_prefill_lm_head_fold<
 >(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
-    query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+    query_rows: GraphExtent,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     use scratchy_subtile::subtile_ir::Region as SubRegion;
 
     let a = &node.inputs[0];
-    let (mq, hidden) = (a.region.rows.len, a.region.cols.len);
-    let stk = 64u32; // Fp16::ELEMS_PER_STICK — the stick the door's lmlast arm checks
-    if hidden % stk != 0 {
+    let hidden = a.region.cols.len;
+    // The fp16 stick — the one the door's lmlast arm checks.
+    let stk = ktir_superdsc::sdsc_abstract::POOL_STICK;
+    if !hidden.is_multiple_of(stk) {
         return Err(format!(
             "triton splice: matmul_s{} (prefill lm-head tail): hidden={hidden} is not a whole \
              {stk}-fp16 stick, so the last prompt row is not a run of whole stick-groups — the \
@@ -1450,22 +1507,10 @@ fn lower_prefill_lm_head_fold<
             node.id.index()
         ));
     }
-    // ⭐ THE PAIR MEETS THE GRAPH HERE, ONCE — the same check `lower_attn` runs: the
-    // mint's held product must be this graph's own row count, or the mint describes a
-    // different rung than the one being lowered. A disagreement is a REFUSAL by name,
-    // never a silently-wrong answer row.
-    if query_rows.graph_rows().get() != mq {
-        return Err(format!(
-            "triton splice: matmul_s{} (prefill lm-head tail): the graph's {} row(s) are not the \
-             extent pair's {} (per-request {} × {} request(s)) — the mint does not describe the \
-             graph it lowers",
-            node.id.index(),
-            mq,
-            query_rows.graph_rows().get(),
-            query_rows.per_request().get(),
-            query_rows.requests().get(),
-        ));
-    }
+    // ⭐ THE PAIR DESCRIBES THIS GRAPH BY ITS WITNESS ([`GraphExtent::of`] checked this tail's
+    // activation rows against the pair's product), so the pair is spent as given.
+    let query_rows = query_rows.extent();
+    let mq = query_rows.graph_rows().get();
     let answers = ktir_superdsc::sdsc_abstract::AnswerRows::of_extent(query_rows);
     let (w, s) = (
         query_rows.per_request().get(),
@@ -1735,8 +1780,11 @@ pub use scratchy_ir::model_facts::{
     AttnScale, BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim,
 };
 
-/// An int32 stick (spyre-inference's `INT32_ELEMS_PER_STICK`).
-pub const INT32_STICK: u32 = 32;
+/// An int32 stick (spyre-inference's `INT32_ELEMS_PER_STICK`) — the baked generation's flit in
+/// 4-byte elements, the stick law every `DataFormat` states (`FLIT_BYTES / element size`).
+pub const INT32_STICK: u32 =
+    (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
+        / std::mem::size_of::<i32>() as u64) as u32;
 
 /// ⭐ WHAT A PAGED BUNDLE'S ROWS ARE — the fact spyre-inference's dispatch reads besides the query
 /// width: one sequence's query rows, or one decode row of each sequence of a batch
@@ -1792,8 +1840,8 @@ impl BatchChunking {
     pub const GATHER_FLOOR: u32 = 8;
 
     /// One stick of fp16 lanes — a gathered row of the folded cache or the folded query is whole
-    /// sticks of it, or the gather has no addressing for it.
-    pub const STICK: u32 = 64;
+    /// sticks of it, or the gather has no addressing for it. The pool's own stick.
+    pub const STICK: u32 = ktir_superdsc::sdsc_abstract::POOL_STICK;
 
     /// The fold's page-side law, stated rather than relied on: the cut is `kv_heads · 2^i` rows a
     /// page with `2^i < GATHER_FLOOR`, so a page's share is `page_slots · head_size / 2^i`, whole
@@ -1806,16 +1854,8 @@ impl BatchChunking {
         "a page's slots must divide by the gather floor, or a fold cut of a page is not whole rows"
     );
 
-    /// ⛔ `seqs` AND `nkvh` ARE COUNTS, ONE OR MORE. Both divide here, so a zero is a panic at BAKE
-    /// and not a wrong answer — `seqs` has divided since this function existed (`CORES / seqs`) and
-    /// `nkvh` since the fold was added (`GATHER_FLOOR.div_ceil(seqs · rows_per_page)`). Every
-    /// producer already has them non-zero (`nkvh` is the attention facts' class head count, minted
-    /// at the bridge off `ModelFacts` — a non-zero `kv_heads` is a law of the facts' own mint —
-    /// and a bundle's rows are its baked width), so the clamps below are not a tolerance for zero:
-    /// they keep this `const fn` TOTAL, so a malformed step is a wrong chunking a test can catch
-    /// rather than a build that dies inside a `const` evaluation. The honest end state is a
-    /// `NonZeroU32` pair in the signature; that waits on `PagedStep`'s fields, which the bake's
-    /// codegen quotes as `u32`.
+    /// `nkvh` and `head_size` are positive by type ([`KvHeads`], [`HeadDim`]); `seqs` is clamped to
+    /// one so this `const fn` is total.
     ///
     /// The fold also reads the query's own row width, `q_width = num_heads · head_size`, and the
     /// head's: a page and a query row split into `rows_per_page` rows each, and every one of those
@@ -1833,9 +1873,9 @@ impl BatchChunking {
     pub const fn of(
         seqs: u32,
         blocks: u32,
-        nkvh: u32,
+        nkvh: KvHeads,
         q_width: u32,
-        head_size: u32,
+        head_size: HeadDim,
     ) -> BatchChunking {
         let () = Self::PAGE_TAKES_THE_CUT;
         let seqs = if seqs < 1 { 1 } else { seqs };
@@ -1845,7 +1885,7 @@ impl BatchChunking {
             if j < 1 { 1 } else { j }
         };
         let rows_per_page = if theirs * seqs < Self::GATHER_FLOOR {
-            let mut rows = if nkvh < 1 { 1 } else { nkvh };
+            let mut rows = nkvh.get();
             // Double the cut while it is short of the floor at their block slots and the doubled
             // query share is still whole sticks — and only for a head one stick wide: a kv head's
             // page is then its slots' rows one after another, so a finer cut is whole rows of it,
@@ -1853,7 +1893,7 @@ impl BatchChunking {
             // frame law). Two sticks or wider, a page's sticks interleave its rows, and a sub-page
             // entry is no block of it.
             // `rows < GATHER_FLOOR` bounds it: every doubling stays below twice the floor.
-            while head_size == Self::STICK
+            while head_size.get() == Self::STICK
                 && rows < Self::GATHER_FLOOR
                 && theirs * seqs * rows < Self::GATHER_FLOOR
                 && q_width.is_multiple_of(rows * 2)
@@ -1935,6 +1975,167 @@ impl PagedStepTids {
         chunk_masks: ktir_superdsc::reserved_tids::PAGED_CHUNK_MASKS_TID,
         int32_zero: ktir_superdsc::reserved_tids::PAGED_INT32_ZERO_TID,
     };
+
+    /// The step's tables at attention class `class` ([`attn_step_classes`]'s order). Class 0 is
+    /// [`Self::RESERVED`], so a single-class model binds the tids it always has. Later classes take
+    /// [`PAGED_STEP_CLASS_STRIDE`] slots each: the seven class-dependent tables, then the
+    /// per-window tables [`paged_window_of_class`] reads (query rows and the int32 zero are
+    /// shared).
+    pub fn of_class(class: usize) -> PagedStepTids {
+        if class == 0 {
+            return Self::RESERVED;
+        }
+        // The seven class-dependent tables, in PagedStepTids field order; class 1 takes the
+        // region's BASE slot (class 0 lives on the sentinels, so no slot is wasted).
+        let slot = |table: usize| {
+            ktir_superdsc::reserved_tids::paged_step_class_tid(
+                (class as u32 - 1) * ktir_superdsc::reserved_tids::PAGED_STEP_CLASS_STRIDE
+                    + table as u32,
+            )
+        };
+        PagedStepTids {
+            mask: slot(0),
+            page_table: slot(1),
+            write_rows: slot(2),
+            kv_row_pool: slot(3),
+            rep_rows: slot(4),
+            chunk_pages: slot(5),
+            chunk_masks: slot(6),
+            query_rows: Self::RESERVED.query_rows,
+            int32_zero: Self::RESERVED.int32_zero,
+        }
+    }
+
+    /// Every table a walk's trip reads at attention class `class` — its decode batch's chunk page
+    /// ids and chunk masks, and every packed-prefill window's page table and mask stack
+    /// ([`paged_window_of_class`]; window 0 is the class's own step tables).
+    pub fn walked_sources(class: usize) -> Vec<u32> {
+        let tids = Self::of_class(class);
+        let mut walked = vec![tids.chunk_pages, tids.chunk_masks];
+        for r in 0..ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
+            for table in [WindowTable::PageTable, WindowTable::Mask] {
+                walked.push(paged_window_of_class(class, r, table));
+            }
+        }
+        walked
+    }
+
+    /// Is `tid` a table some class's walk reads ([`Self::walked_sources`])? The class is decoded from
+    /// the tid itself ([`ktir_superdsc::reserved_tids::paged_step_class_of`]; class 0's tables are the
+    /// sentinels and the window region), so this answers for every class a model can state without
+    /// enumerating, or bounding, the classes.
+    pub fn is_walked_source(tid: u32) -> bool {
+        let class =
+            ktir_superdsc::reserved_tids::paged_step_class_of(tid).map_or(0, |c| c as usize);
+        Self::walked_sources(class).contains(&tid)
+    }
+}
+
+/// A packed prefill window's table at an attention class: the query row index is shared by every
+/// class ([`reserved_tids::paged_window_tid`]); the page table and mask stack are the class's own,
+/// window 0 being the class's step tables ([`PagedStepTids::of_class`]) and later windows the class
+/// region's ([`reserved_tids::paged_step_class_window_tid`]). The splice's binding and the wiring's
+/// mask check both read this.
+pub fn paged_window_of_class(class: usize, window: u32, table: WindowTable) -> u32 {
+    use ktir_superdsc::reserved_tids::{
+        ClassWindowTable, paged_step_class_window_tid, paged_window_tid,
+    };
+    match (class, window, table) {
+        // Class 0 is the `paged_window` family, sentinels at window 0.
+        (0, _, t) => paged_window_tid(window, t),
+        // The query row index gathers the graph's own rows — class-independent.
+        (_, _, WindowTable::QueryRows) => paged_window_tid(window, WindowTable::QueryRows),
+        // Window 0 is the class's own step tables.
+        (c, 0, WindowTable::PageTable) => PagedStepTids::of_class(c).page_table,
+        (c, 0, WindowTable::Mask) => PagedStepTids::of_class(c).mask,
+        // The windows past the first take the class region's slots.
+        (c, w, WindowTable::PageTable) => {
+            paged_step_class_window_tid(c as u32, w, ClassWindowTable::PageTable)
+        }
+        (c, w, WindowTable::Mask) => {
+            paged_step_class_window_tid(c as u32, w, ClassWindowTable::Mask)
+        }
+    }
+}
+
+/// The graph's paged-step classes ([`AttnStepKey`]), in class order — its model's
+/// ([`AttnStepKey::classes`], read off any attention's own facts). A uniform model has one class,
+/// whose tids are [`PagedStepTids::RESERVED`]; a hybrid model (gemma-4: sliding and global) has one
+/// per geometry, as spyre-inference builds one metadata builder per kv-cache group. The splice's
+/// binding and the wiring's mint both read this list. Empty for a graph with no attention.
+pub fn attn_step_classes<F: scratchy_subtile::subtile_ir::RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Vec<AttnStepKey> {
+    ir.nodes
+        .iter()
+        .find_map(|n| match &n.op {
+            SubOp::AttnDecode { attention, .. } => Some(AttnStepKey::classes(attention)),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// ⭐ ONE ATTENTION STEP GEOMETRY — the op's own window (`None`: causal), its kv heads, and its class
+/// index, the triple a paged step's tables are specific to. All three are read off the op's own
+/// facts (its mask's class and its model's attention), so a writer and its reader state the same
+/// key without either looking at the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttnStepKey {
+    window: Option<std::num::NonZeroU32>,
+    kv_heads: scratchy_ir::model_facts::KvHeads,
+    class: usize,
+}
+
+impl AttnStepKey {
+    /// The key an op of `mask`'s class states in a model of `attention`. ⭐ THE CLASS ORDER is the
+    /// widest window first: a sliding layer is class 0, and a full layer is class 1 in a model that
+    /// has sliding layers (class 0 otherwise) — the order the reserved tids were laid in.
+    pub fn of_attention(
+        mask: &scratchy_subtile::subtile_ir::AttnMask,
+        attention: &scratchy_ir::model_facts::Attention,
+    ) -> AttnStepKey {
+        let class = match mask.class() {
+            scratchy_ir::model_facts::AttnClass::Sliding => 0,
+            scratchy_ir::model_facts::AttnClass::Full => usize::from(attention.window().is_some()),
+        };
+        AttnStepKey {
+            window: mask.window(),
+            kv_heads: attention.class(mask.class()).kv_heads(),
+            class,
+        }
+    }
+
+    /// Every class of a model of `attention`, in class order: its sliding class when it has one,
+    /// then its full class.
+    pub fn classes(attention: &scratchy_ir::model_facts::Attention) -> Vec<AttnStepKey> {
+        let sliding = attention
+            .window()
+            .and_then(|w| std::num::NonZeroU32::new(w.get()))
+            .map(|window| scratchy_subtile::subtile_ir::AttnMask::SlidingWindow { window });
+        sliding
+            .into_iter()
+            .chain(std::iter::once(
+                scratchy_subtile::subtile_ir::AttnMask::Causal,
+            ))
+            .map(|mask| AttnStepKey::of_attention(&mask, attention))
+            .collect()
+    }
+
+    /// The op's window, `None` for a causal one.
+    pub fn window(self) -> Option<std::num::NonZeroU32> {
+        self.window
+    }
+
+    /// The op's kv-head count.
+    pub fn kv_heads(self) -> scratchy_ir::model_facts::KvHeads {
+        self.kv_heads
+    }
+
+    /// The class index — the one its tables' tids ([`PagedStepTids::of_class`]) and its wiring
+    /// step are numbered by.
+    pub fn class(self) -> usize {
+        self.class
+    }
 }
 
 /// THE ATTENTION FAMILY's prefill kernel — `page_attn_head_major_prefill.py`, spyre-inference's
@@ -2023,6 +2224,39 @@ fn nz(v: u32) -> std::num::NonZeroU32 {
     std::num::NonZeroU32::new(v).expect("a test extent is positive")
 }
 
+/// An attention's K and V caches are one pool read in two planes: the constructor refuses unless
+/// both are the same whole number of pages at `kv_width`, and carries the one page count every
+/// reader uses.
+struct KvPools {
+    pages: std::num::NonZeroU32,
+}
+
+impl KvPools {
+    /// The sole constructor — both planes stated, both verified one pool.
+    fn of<F: scratchy_subtile::subtile_ir::RopeForm>(
+        ir: &SubtileIR<F>,
+        k: &scratchy_subtile::subtile_ir::TensorRegion,
+        v: &scratchy_subtile::subtile_ir::TensorRegion,
+        kv_width: u32,
+        at: &str,
+    ) -> Result<Self, String> {
+        let pages = pool_pages(ir, k, kv_width, "K")?;
+        let v_pages = pool_pages(ir, v, kv_width, "V")?;
+        if v_pages != pages {
+            return Err(format!(
+                "triton splice: {at}: the K pool is {pages} page(s) and the V pool {v_pages} — \
+                 they are one pool in two planes and must state the same page count"
+            ));
+        }
+        Ok(Self { pages })
+    }
+
+    /// The verified count — the only way a front reads either pool's pages.
+    fn pages(&self) -> u32 {
+        self.pages.get()
+    }
+}
+
 /// A region that is its whole tensor, `rows × cols` — what a kernel viewing the tensor from corner
 /// `[0, 0]` requires of its operand.
 fn whole<F: scratchy_subtile::subtile_ir::RopeForm>(
@@ -2056,6 +2290,18 @@ fn whole<F: scratchy_subtile::subtile_ir::RopeForm>(
     Ok(())
 }
 
+/// The window's walk bound, the reference's `_max_active_blocks`: one request's queries span
+/// `window + per_request − 1` positions, the block straddling the window start adds one, the pool
+/// caps it: `min(pages, ceil((window + per_request − 1) / block) + 1)`.
+pub fn window_walk_blocks(
+    pages: u32,
+    window: std::num::NonZeroU32,
+    per_request: u32,
+    block: u32,
+) -> u32 {
+    ((window.get() + per_request - 1).div_ceil(block) + 1).min(pages)
+}
+
 /// ⭐ A DECODE BATCH'S CHUNK FITS ITS POOL — it gathers fewer pages than the pool holds: a gather of
 /// the whole pool faults the card (torch-spyre#4033), and this port has no per-sequence loop to
 /// serve that step. The ONE statement the splice checks at the pool it lowers over and the bake's
@@ -2065,22 +2311,53 @@ pub fn chunk_fits_pool(chunking: &BatchChunking, pool_pages: u32) -> bool {
 }
 
 /// ⭐ THE WALK — how many blocks of the page table a rung's attention reads (`NUM_BLOCKS`): the rung's
-/// swept extent in pages. Every page of the context at `ActiveCap::FULL` (a decode step's keys can sit
-/// anywhere below it); the pool may hold more pages than the context, and the walk never reaches past
-/// the context. At `ActiveCap::NONE` (a prompt chunk baked with no resident
-/// prefix) the pages its own `mq` rows fill.
+/// swept extent in pages: every page of the context at `ActiveCap::FULL`, the pages `mq` rows fill
+/// at `ActiveCap::NONE` (`mq` the arm's own fill, `per_request` one request's width). A windowed op
+/// caps the walk at [`window_walk_blocks`] (`min`, never widening).
 ///
 /// Blocks past a sequence's length carry a fully-masked tile, so a walk wider than the context costs
 /// time, never correctness; a walk NARROWER than the context drops keys. So the walk is also the reach
-/// of the rung: a step whose positions end at or below `walk · SchedulerBlockTokens::REFERENCE` can run on it, whatever its
+/// of the rung: a step whose span fits `walk · SchedulerBlockTokens::REFERENCE` can run on it, whatever its
 /// start — the mask stack, not the rung, says which of the walked keys each row attends. The splice
 /// bakes it and the wiring states it (`PagedStep::walk`) from this one function.
-pub fn walk_pages(context: u32, mq: u32, active_cap: ktir_superdsc::ktir_node::ActiveCap) -> u32 {
-    let swept = active_cap.resolve(context, ktir_superdsc::sdsc_abstract::POOL_STICK);
+pub fn walk_pages(
+    context_pages: u32,
+    mq: u32,
+    per_request: u32,
+    active_cap: ktir_superdsc::ktir_node::ActiveCap,
+    window: Option<std::num::NonZeroU32>,
+) -> u32 {
+    let swept = active_cap.resolve(
+        context_pages * SchedulerBlockTokens::REFERENCE.get(),
+        ktir_superdsc::sdsc_abstract::POOL_STICK,
+    );
+    walk_of_sweep(
+        swept,
+        mq,
+        context_pages,
+        per_request,
+        window,
+        SchedulerBlockTokens::REFERENCE.get(),
+    )
+}
+
+/// The blocks of `block` slots a body sweeping `swept` slots reads (its own `mq` rows when it
+/// sweeps none), capped by the window and by `context_pages`. The one statement of a walk's block
+/// count: [`walk_pages`] and the host's staged step (`PagedStep::walk_at`) both read it.
+pub fn walk_of_sweep(
+    swept: u32,
+    mq: u32,
+    context_pages: u32,
+    per_request: u32,
+    window: Option<std::num::NonZeroU32>,
+    block: u32,
+) -> u32 {
     let walked = if swept == 0 { mq } else { swept };
-    walked
-        .div_ceil(SchedulerBlockTokens::REFERENCE.get())
-        .min(std::num::NonZeroU32::new(context).map_or(0, |c| ContextPages::of_slots(c).get()))
+    let mut blocks = walked.div_ceil(block);
+    if let Some(w) = window {
+        blocks = blocks.min(window_walk_blocks(context_pages, w, per_request, block));
+    }
+    blocks.min(context_pages)
 }
 
 /// ⭐ THE WALK RUNGS — spyre-inference's `SpyreAttnBucketer` (`spyre_attn_bucketer.py`, 297fc48): its
@@ -2145,6 +2422,42 @@ pub fn chunk_walk_buckets(pages: u32) -> Vec<u32> {
     buckets
 }
 
+#[cfg(test)]
+mod window_walk_law {
+    use super::*;
+    use ktir_superdsc::ktir_node::ActiveCap;
+
+    fn nz(n: u32) -> std::num::NonZeroU32 {
+        std::num::NonZeroU32::new(n).expect("nonzero")
+    }
+
+    /// The reference's `_max_active_blocks` at B = 64: a 1024-position window walks 17 blocks at
+    /// one query row, 18 for a 64-row chunk; the pool caps it.
+    #[test]
+    fn the_bound_is_the_reference_s_max_active_blocks() {
+        assert_eq!(window_walk_blocks(780, nz(1024), 1, 64), 17);
+        assert_eq!(window_walk_blocks(780, nz(1024), 64, 64), 18);
+        assert_eq!(window_walk_blocks(4, nz(1024), 1, 64), 4);
+    }
+
+    /// A windowed body never walks the rung's whole sweep: the pool's 780 blocks at FULL cap to
+    /// the 9-block bound (the reference's own 128-token block — a 1024-position window at one
+    /// query row: `ceil(1024/128) + 1`), and a windowless op keeps every block — the cap only
+    /// ever narrows.
+    #[test]
+    fn a_windowed_walk_caps_the_sweep_at_its_bound() {
+        assert_eq!(walk_pages(780, 1, 1, ActiveCap::FULL, Some(nz(1024))), 9);
+        assert_eq!(walk_pages(780, 1, 1, ActiveCap::FULL, None), 780);
+    }
+
+    /// The cap never widens a walk: a chunk narrower than its window keeps its own pages — a
+    /// prefix-free chunk's 64 rows fill one page, below the 17-block bound.
+    #[test]
+    fn a_chunk_narrower_than_its_window_keeps_its_own_pages() {
+        assert_eq!(walk_pages(780, 64, 64, ActiveCap::NONE, Some(nz(1024))), 1);
+    }
+}
+
 /// The KV cache's allocation in a one-kernel bundle — see
 /// [`triton_ktir_superdsc::layout::allocate_paged_cache`], where the one-kernel layout lives.
 pub use triton_ktir_superdsc::layout::allocate_paged_cache;
@@ -2172,12 +2485,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     scale_site: AttnScaleSite,
     active_cap: ktir_superdsc::ktir_node::ActiveCap,
     // ⭐ THE QUERY'S EXTENT PAIR — the rung's own `(width, capacity)`, minted once at the bake and
-    // never divided back out of the graph's rows. The PREFILL arm spends it as the kernel's two
-    // extents (`NUM_TOKENS` = the graph's rows, `PADDED_QUERY_LEN` = one request's width) and as
-    // the walk's extent; the DECODE and BATCH arms read the graph's rows exactly as they did
-    // before (one row per request, so the pair's product IS the row count by construction). The
-    // agreement check below refuses a mint that does not describe the graph being lowered.
-    query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+    // never divided back out of the graph's rows ([`GraphExtent::of`]). Prefill spends it as
+    // `NUM_TOKENS` (graph rows), `PADDED_QUERY_LEN` (one request's width) and the walk's extent;
+    // decode and batch read the graph's rows.
+    query_rows: GraphExtent,
     paged_rows: PagedRows,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     let batch = paged_rows == PagedRows::Batch;
@@ -2201,15 +2512,9 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             "triton splice: lower_attn called on a node that is not an AttnDecode".to_string(),
         );
     };
-    // Their paged kernels attend causally; a sliding window (gemma's local layers) is not theirs.
-    if let scratchy_subtile::subtile_ir::AttnMask::SlidingWindow { window } = mask {
-        return Err(format!(
-            "triton splice: AttnDecode t{}: a {window}-position sliding window — spyre-inference's \
-             paged attention kernels attend every position up to the query's own, and have no \
-             window",
-            node.output.tensor.index()
-        ));
-    }
+    // The window rides the mask stack, never the kernels: a key is live for the query at `pos` iff
+    // `pos − window + 1 ≤ kv ≤ pos`, staged over the walk the window bounds. The paged walk reads a
+    // resident prefix (the pools, inputs 1 and 2) and the step's new rows (inputs 3 and 4).
     if node.inputs.len() < 5 {
         return Err(format!(
             "triton splice: AttnDecode t{} expects 5 inputs [q, k cache, v cache, new k, new v], \
@@ -2239,33 +2544,25 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // proven quantity and the one-stick/multi-stick question is `sticks()`, never a division.
     let hd = HeadWidth::of_whole_sticks(g.head_dim().get());
     let scale = scale_site.scale(*attention);
-    let mq = node.output.region.rows.len;
-    // ⭐ THE PAIR MEETS THE GRAPH HERE, ONCE — the mint's held product must be this graph's own row
-    // count, or the mint describes a different rung than the one being lowered. A disagreement is a
-    // REFUSAL by name (a bake bug, caught at the splice), never a silently-wrong extent: nothing
-    // downstream may divide `mq` back to a per-request width, so this is the one place the two are
-    // proven to agree.
-    if query_rows.graph_rows().get() != mq {
-        return Err(format!(
-            "triton splice: AttnDecode t{}: the graph's {} row(s) are not the extent pair's \
-             {} (per-request {} × {} request(s)) — the mint does not describe the graph it lowers",
-            node.output.tensor.index(),
-            mq,
-            query_rows.graph_rows().get(),
-            query_rows.per_request().get(),
-            query_rows.requests().get(),
-        ));
-    }
+    // ⭐ THE PAIR DESCRIBES THIS GRAPH BY ITS WITNESS — [`GraphExtent::of`] proved every
+    // attention's query rows are the pair's product, so nothing here divides `mq` back to a
+    // per-request width and nothing re-proves the agreement.
+    let query_rows = query_rows.extent();
+    let mq = query_rows.graph_rows().get();
     let kv_width = nkvh * hd.get();
-    let pages = pool_pages(ir, &node.inputs[1], kv_width, "K")?;
-    if pool_pages(ir, &node.inputs[2], kv_width, "V")? != pages {
-        return Err(format!(
-            "triton splice: AttnDecode t{}: the K and V pools differ in pages",
-            node.output.tensor.index()
-        ));
-    }
-    // The kernel's view of the pools is the context's pages ([`ContextPages::of_slots`]); `pages`
-    // stays the pool's own, which the batch's eligibility below compares a chunk's gather against.
+    // The pools meet their law HERE, once: both planes one pool, the verified count threaded
+    // to every front below (the chunk bound's eligibility, the placement's pool).
+    // The pools are the resident prefix — the layout's first segment.
+    let pools = KvPools::of(
+        ir,
+        &node.inputs[1],
+        &node.inputs[2],
+        kv_width,
+        &format!("AttnDecode t{}", node.output.tensor.index()),
+    )?;
+    // The kernel's view of the pools is the context's pages ([`ContextPages::of_slots`]); the
+    // pool's own count stays what `pools` states, which the batch's eligibility below compares a
+    // chunk's gather against.
     let view = ContextPages::of_slots(positive(*valid_len, "the attention's context")?);
     whole(ir, &node.inputs[0], mq, nqh * hd.get(), "query")?;
     whole(ir, &node.output, mq, nqh * hd.get(), "attention output")?;
@@ -2274,13 +2571,26 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // number, which is why one `mq` served until S > 1; a packed rung's walk must cover one
     // request's `width` rows of its own record, not `width · S` rows of both records fused. The
     // decode kernel (one query row) and the batched kernel (the request axis carried inside one
-    // launch) keep the graph's row count, exactly as before.
+    // launch) keep the graph's row count, exactly as before. The window's span bound always reads
+    // ONE request's width — a batch's sequences sweep their own windows, never each other's.
+    let window = mask.window();
     let blocks = if batch || decode {
-        walk_pages(*valid_len, mq, active_cap)
+        walk_pages(
+            view.get(),
+            mq,
+            query_rows.per_request().get(),
+            active_cap,
+            window,
+        )
     } else {
-        walk_pages(*valid_len, query_rows.per_request().get(), active_cap)
+        let w = query_rows.per_request().get();
+        walk_pages(view.get(), w, w, active_cap, window)
     };
-    let tids = PagedStepTids::RESERVED;
+    // The node's class (its [`AttnStepKey`] in the mint's list) picks its tids, so each attention
+    // geometry reads its own page table, mask stack and write rows; the window family below is
+    // class-aware too ([`paged_window_of_class`]).
+    let class = AttnStepKey::of_attention(mask, attention).class();
+    let tids = PagedStepTids::of_class(class);
     // ⭐ THE POOLS' FORMAT IS THE TAPE'S — the writer this attention's cache names
     // ([`attn_pool_format`]), never a build selection.
     let format = attn_pool_format(ir, node)?;
@@ -2295,15 +2605,16 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         // of at most `CORES · SchedulerBlockTokens::REFERENCE` positions, and the one config in scope that small
         // (tinyllama-1.1b, 2048) bakes no spyre decode at all (its head is untied). PORTING their
         // loop is what admits such a pool.
-        let chunking = BatchChunking::of(mq, blocks, nkvh, g.q_width(), g.head_dim().get());
-        if !chunk_fits_pool(&chunking, pages.get()) {
+        let chunking = BatchChunking::of(mq, blocks, g.kv_heads(), g.q_width(), g.head_dim());
+        if !chunk_fits_pool(&chunking, pools.pages()) {
             return Err(format!(
                 "triton splice: AttnDecode t{}: a {mq}-sequence decode walking {blocks} block(s) \
-                 gathers {} page(s) a chunk, and the pool holds {pages} — a gather of the whole \
+                 gathers {} page(s) a chunk, and the pool holds {} — a gather of the whole \
                  pool faults the card, so spyre-inference serves this step with its per-sequence \
                  loop, one launch a sequence, which this port does not have",
                 node.output.tensor.index(),
-                chunking.entries()
+                chunking.entries(),
+                pools.pages()
             ));
         }
         let positional = batched_decode_at(
@@ -2385,19 +2696,21 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     let KtirNode { func, program, .. } = positional;
     let mut out = Vec::with_capacity(windows as usize);
     for r in 0..windows {
-        let window =
-            |table: u32| BufferId::new(ktir_superdsc::reserved_tids::paged_window_tid(r, table));
+        // ⭐ THE WINDOW FAMILY AT THE OP'S OWN CLASS — the query row index is the graph's own rows
+        // (shared), the page table and mask stack are the class's own ([`paged_window_of_class`],
+        // the one law the wiring's mask-family check also reads).
+        let window = |table: WindowTable| BufferId::new(paged_window_of_class(class, r, table));
         let mut bindings = vec![
             t(&node.inputs[0]),
-            window(0),
+            window(WindowTable::QueryRows),
             t(&node.inputs[1]),
             t(&node.inputs[2]),
-            window(1),
+            window(WindowTable::PageTable),
         ];
         if decode {
             bindings.push(BufferId::new(tids.kv_row_pool));
         }
-        bindings.extend([window(2), t(&node.output)]);
+        bindings.extend([window(WindowTable::Mask), t(&node.output)]);
         let name = if r == 0 {
             format!("attn_s{}", node.id.index())
         } else {
@@ -2418,7 +2731,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             },
             program,
             bindings,
-            mask: Some(window(2)),
+            mask: Some(window(WindowTable::Mask)),
             node_out_tid: None,
             answer_rows: None,
             minted: Default::default(),
@@ -2722,12 +3035,15 @@ pub fn lower_kv_write<
     )?;
     let t =
         |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
+    // The write rows' class is its reader's, read off the writer's own facts: it carries its
+    // reader's mask class (`attn`) and the model's attention, the pair its reader's key is made of.
+    let class = AttnStepKey::of_attention(&attn, &attention).class();
     let bindings = vec![
         t(key),
         t(value),
         t(k_pool),
         t(v_pool),
-        BufferId::new(PagedStepTids::RESERVED.write_rows),
+        BufferId::new(PagedStepTids::of_class(class).write_rows),
     ];
     let name = format!("kvwrite_s{}", node.id.index());
     let k = rebind(positional, name.clone(), bindings, None)?;
@@ -2798,9 +3114,14 @@ paged_count! {
     /// A paged kernel's token rows: the write's `T`, the attention's `NUM_TOKENS`, the prefill
     /// kernel's `PADDED_QUERY_LEN`.
     TokenRows,
-    /// The pages a per-sequence walk reads (`NUM_BLOCKS`, [`walk_pages`]).
-    WalkBlocks,
 }
+
+/// The pages a per-sequence walk reads (`NUM_BLOCKS`, [`walk_pages`]) — the KTIR crate's one type,
+/// which a baked ladder rung also carries.
+pub use ktir_superdsc::sdsc_abstract::WalkBlocks;
+
+/// One of a step window's three tables — the reserved tids' own type.
+pub use ktir_superdsc::reserved_tids::WindowTable;
 
 /// ⭐ A PAGED KERNEL'S COMPILE STATEMENT — its source, the spec it is compiled at, and the program
 /// it mints. The ONE statement each of the KV cache's five kernels has: production, the card leg
@@ -3194,6 +3515,25 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     ce("HALF", Val::Int(i128::from(hd.get() / 2)))?;
     ce("Y_TOTAL", Val::Int(i128::from(y_total)))?;
     ce("R_START", Val::Int(i128::from(r_start)))?;
+    // ⭐ WHICH SIN TABLE THE ROPE READS — where its rotate keeps the sign, the one derivation
+    // (`RotateHalf::sin_table`, over `rope_p_entry`) the worker stages by: a rotate of stick moves
+    // reads the SIGNED table, a lane factor's (its P carries the sign) the plain one.
+    let rotate = ktir_superdsc::sdsc_abstract::RotateHalf::of(
+        hd,
+        ktir_superdsc::sdsc_abstract::Lanes::FP16,
+    )
+    .ok_or_else(|| {
+        format!(
+            "triton splice: rope t{}: head_dim {} has no factored rotate-half form (its half \
+             straddles a stick)",
+            out.tensor.index(),
+            hd.get()
+        )
+    })?;
+    ce(
+        "SIN_SIGNED",
+        Val::Int(i128::from(rotate.sin_table().is_signed())),
+    )?;
     Ok(())
 }
 
@@ -3325,10 +3665,9 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 Ok(())
             };
             // ONE tile, the whole region — `KtirFunc::matmul`'s own whole-region law
-            // (one linalg.matmul, no K loop). `M_TOTAL` names the OUTPUT TENSOR's row
-            // extent (the storage the descriptor addresses) while the store takes the
-            // `[M, N]` tile at row 0 — the prefill lm-head fold's m=S tail, whose
-            // output is the `[S, vocab]` prefix of the `[mq, vocab]` logits storage.
+            // (one linalg.matmul, no K loop). `M_TOTAL`/`N_TOTAL`/`C_START` are
+            // `matmul_window_of`'s storage window: the out descriptor names the output tensor's
+            // extent, the store takes the `[M, N]` tile at `[0, C_START]`.
             // ⛔ `N` IS THE DEVICE WIDTH — the door's own padding law, stated here so
             // the view/tile name the storage every consumer addresses: the card writes
             // `n_dev` columns (`out_width_the_weight_holds`'s staged-weight contract),
@@ -3340,8 +3679,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // spelling and the builder's logical one reach the same emit. The fp8 arm
             // stays LOGICAL: its door arm returns early through
             // `matmul_fp8_descriptors(m, k, n)` and is not pad-idempotent.
-            let (m_total, _a_total) = matmul_window_of(node, ir)?;
             let n_dev = matmul_out_width(node, ir, m, *n, k);
+            let (m_total, _a_total, n_total, c_start) = matmul_window_of(node, ir, n_dev)?;
             ce("M", Val::Int(i128::from(m)))?;
             ce("K", Val::Int(i128::from(k)))?;
             ce("N", Val::Int(i128::from(n_dev)))?;
@@ -3349,6 +3688,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("BLOCK_K", Val::Int(i128::from(k)))?;
             ce("BLOCK_N", Val::Int(i128::from(n_dev)))?;
             ce("M_TOTAL", Val::Int(i128::from(m_total)))?;
+            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
+            ce("C_START", Val::Int(i128::from(c_start)))?;
         }
         (
             SubOp::MatmulTile {
@@ -3388,8 +3729,10 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // ONE tile, the whole region — and the fp8 contract REFUSES anything else
             // (`verify_canonical_fp8_matmul_kernel`: `BLOCK_K < K` and `BLOCK_N < N`
             // are refused by name; a K-looped fp8 form is a follow-on, not this row).
-            // `M_TOTAL` is the dense arm's window law (see there).
-            let (m_total, _) = matmul_window_of(node, ir)?;
+            // `M_TOTAL`/`N_TOTAL`/`C_START` are the dense arm's window law (see
+            // there), with the fp8 arm's own write width — the LOGICAL `n`, its
+            // door arm pads nothing.
+            let (m_total, _, n_total, c_start) = matmul_window_of(node, ir, *n)?;
             ce("M", Val::Int(i128::from(m)))?;
             ce("K", Val::Int(i128::from(k)))?;
             ce("N", Val::Int(i128::from(*n)))?;
@@ -3397,6 +3740,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("BLOCK_K", Val::Int(i128::from(k)))?;
             ce("BLOCK_N", Val::Int(i128::from(*n)))?;
             ce("M_TOTAL", Val::Int(i128::from(m_total)))?;
+            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
+            ce("C_START", Val::Int(i128::from(c_start)))?;
         }
         (SubOp::SiluMul, "silumul_fwd") => {
             // The kernel's own parameter spellings: desc_g, desc_u, desc_o, then the
@@ -3584,7 +3929,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
         }
         (SubOp::TanhSoftCap { cap }, "tanhsoftcap_fwd") => {
             // The kernel's own parameter spellings: desc_x, desc_o, then the constexprs
-            // M / N / BLOCK_M / BLOCK_N / CAP / N_BLOCKS / TAIL_H.
+            // M / N / BLOCK_M / BLOCK_N / CAP / N_BLOCKS / TAIL_H / N_TOTAL / C_START.
             for p in ["desc_x", "desc_o"] {
                 signature.insert(
                     p.to_string(),
@@ -3607,6 +3952,11 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     node.output.tensor.index()
                 ));
             }
+            // The storage window (`window_of`): descriptors name the output tensor's column extent,
+            // accesses the region's corner. The softcap reads a PAD_V logits tensor wider than the
+            // projection, so a descriptor pitched at the region's width would mis-stride every row
+            // past 0.
+            let (n_total, c_start) = window_of(node, ir)?;
             // ROW BLOCKING, the builder's own law: three live tiles (x, the tanh's
             // operand, the result) over the VOCAB-wide logits, wider than any
             // activation — prefill rungs exceed the LX budget while decode (m=1)
@@ -3619,6 +3969,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("CAP", Val::Float(f64::from(*cap)))?;
             ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
             ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
+            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
+            ce("C_START", Val::Int(i128::from(c_start)))?;
         }
         (SubOp::RmsNormUnit { eps }, "rmsnormunit_fwd") => {
             // The rmsnorm arm's constants minus the weight: desc_x, desc_o, then M /
@@ -3870,17 +4222,19 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     Ok((n_total, c_start))
 }
 
-/// THE MATMUL'S WINDOW FACTS — the row-0 window form the prefill lm-head fold's m=S
-/// tail states: the out descriptor names the OUTPUT TENSOR's row extent (`M_TOTAL`,
-/// the storage the layout reserved) while the store takes the `[M, N]` tile at row 0,
-/// and the activation names its own `[M, K]` window. A whole-region node answers
-/// `(out_rows, a_rows)` with `M_TOTAL = M`.
+/// The matmul's window facts in both axes, storage vs store: rows as the lm-head fold's m=S tail
+/// states them (out descriptor at the tensor's `M_TOTAL`, store at row 0); columns as `window_of`
+/// (descriptor pitched at `N_TOTAL`, the max of the write width and the tensor's columns; store at
+/// `C_START`). A whole-region node answers `(out_rows, a_rows, write_width, 0)`.
 ///
 /// ⛔ THE ROW CORNER MUST BE 0 — the door's `base_addressed` refuses a nonzero row
 /// corner on both the activation and the output, and no matmul kernel in this family
 /// spells one. The fold's m=S tail is the `[S, vocab]` prefix of the `[mq, vocab]` logits storage, so
 /// it passes; any other row-windowed matmul is a shape to spell with a kernel, not to
 /// silently mis-address.
+/// ⛔ THE COLUMN CORNER MUST BE WHOLE STICKS — the door's `rcol` law; stated here
+/// so the splice (the emulator's producer) refuses what the door (the card's)
+/// refuses, and the two paths cannot diverge.
 /// ⭐ THE WIDTH A DENSE MATMUL'S PROGRAM STATES FOR ITS OUTPUT — the width its READERS address.
 ///
 /// The door's device width (`DeviceWidth::for_matmul`) may pad the output's stick count to fill
@@ -3888,8 +4242,8 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// what its readers read, because the program's views are row-major (the emulator runs them as
 /// stated): a reader that states the LOGICAL width over a buffer written at the padded one reads
 /// every row past the first at the wrong stride. So:
-/// - when EVERY reader is a family whose kernel states the logical width — RoPE, the attention,
-///   the norms, the elementwise and gated-activation families, a collective — the output is the
+/// - when EVERY reader is a family whose kernel states the logical width — the census
+///   [`reader_states_logical_width`] names them, ONE list consumed here — the output is the
 ///   logical width, stick-rounded;
 /// - otherwise the padded width stands: a pad-aware reader (the ScalarMul family, whose window IS
 ///   `DeviceWidth::for_pointwise` — the logits scale over the padded lm head) or one this law does
@@ -3901,6 +4255,35 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// bytes. MEASURED (the emulator gates): smollm2's one-rank prefill k/v (`[31, 192]`, 3 sticks)
 /// and granite's two-rank prefill k/v (`[31, 256]`, 4 sticks) were written at 512 and read at
 /// their logical widths — row 0 right, every later row at the wrong stride.
+///
+/// A family missing from the census pads its producer: gemma-4's global kv projection (256 wide,
+/// read by `RmsNorm` and `RmsNormUnit`) was padded to the 512 util floor while its readers read
+/// 256, so every row past 0 read pad zeros.
+///
+/// The reader-width census: the consumer families that read a producer matmul's output at its
+/// logical width, so the producer must not take the occupancy pad ([`matmul_out_width`] reads this
+/// list). Each family named states its width from its own region in its own constexpr arm; families
+/// not named state a padded width themselves (`ScalarMul`) or read their own mint (the sampler's
+/// widened row).
+fn reader_states_logical_width<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> bool {
+    matches!(
+        op,
+        SubOp::RopeRotate { .. }
+            | SubOp::RopeAppend { .. }
+            | SubOp::AttnDecode { .. }
+            | SubOp::RmsNorm { .. }
+            | SubOp::RmsNormUnit { .. }
+            | SubOp::Elementwise(_)
+            | SubOp::SiluMul
+            | SubOp::ScalarWeightMul
+            | SubOp::Reshape { .. }
+            | SubOp::KvQuantize { .. }
+            | SubOp::TanhSoftCap { .. }
+            | SubOp::AllReduce
+            | SubOp::AllGather { .. }
+    )
+}
+
 fn matmul_out_width<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &scratchy_subtile::subtile_ir::SubtileIR<F>,
@@ -3914,20 +4297,8 @@ fn matmul_out_width<F: scratchy_subtile::subtile_ir::RopeForm>(
         .iter()
         .filter(|r| r.inputs.iter().any(|i| i.tensor == out))
         .peekable();
-    let logical_readers = readers.peek().is_some()
-        && readers.all(|r| {
-            matches!(
-                r.op,
-                SubOp::RopeRotate { .. }
-                    | SubOp::RopeAppend { .. }
-                    | SubOp::AttnDecode { .. }
-                    | SubOp::RmsNorm { .. }
-                    | SubOp::Elementwise(_)
-                    | SubOp::SiluMul
-                    | SubOp::AllReduce
-                    | SubOp::AllGather { .. }
-            )
-        });
+    let logical_readers =
+        readers.peek().is_some() && readers.all(|r| reader_states_logical_width(&r.op));
     if logical_readers {
         n.next_multiple_of(ktir_superdsc::work::FP16_ELEMS_PER_STICK)
     } else {
@@ -3938,7 +4309,8 @@ fn matmul_out_width<F: scratchy_subtile::subtile_ir::RopeForm>(
 fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
-) -> Result<(u32, u32), String> {
+    write_width: u32,
+) -> Result<(u32, u32, u32, u32), String> {
     let out = &node.output;
     let a = &node.inputs[0];
     let out_total = ir.tensors[out.tensor.index()].rows;
@@ -3967,7 +4339,28 @@ fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
             ir.tensors[a.tensor.index()].cols,
         ));
     }
-    Ok((out_total, a_total.unwrap_or(a.region.rows.len)))
+    // The column window: the kernel writes `write_width` columns (dense: `n_dev`, pad included;
+    // fp8: logical `n`), so the descriptor is pitched at the larger of that and the tensor's own
+    // columns, or every row past 0 lands on the wrong bytes (the lm-head's `[32, 512]` region of a
+    // `[32, 4096]` PAD_V tensor).
+    let out_cols = ir.tensors[out.tensor.index()].cols;
+    let n_total = write_width.max(out_cols);
+    let c_start = out.region.cols.start;
+    if !c_start.is_multiple_of(ktir_superdsc::work::FP16_ELEMS_PER_STICK) {
+        return Err(format!(
+            "triton splice: matmul t{} has a column corner {c_start} that is not whole \
+             sticks — the door's `rcol` law (a sub-stick column corner has no card address) \
+             refuses it there; the splice states the same law so the emulator and the card \
+             cannot diverge",
+            out.tensor.index(),
+        ));
+    }
+    Ok((
+        out_total,
+        a_total.unwrap_or(a.region.rows.len),
+        n_total,
+        c_start,
+    ))
 }
 
 /// THE ROW-BLOCK CONSTANTS the pointwise kernels take — the builder's own blocking
@@ -4356,10 +4749,9 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
         };
         match arg {
             ArgSpec::Ptr(t) => dfs.push(df_of_stated_type(&p.name, t)?),
-            // A scalar parameter is not an operand buffer; the zip with the
-            // binding law below refuses any kernel whose parameters are not
-            // exactly its operands.
-            ArgSpec::Scalar(_) => {}
+            // A runtime scalar is still an operand (`scalarwmul.py`'s `w`): a `[1]`-element staged
+            // buffer, carried at its stated dtype.
+            ArgSpec::Scalar(t) => dfs.push(df_of_stated_type(&p.name, t)?),
             ArgSpec::Constexpr => unreachable!("is_constexpr filtered the parameter above"),
         }
     }
@@ -4682,6 +5074,8 @@ mod production_ktir_dump {
                     ("BLOCK_K", Val::Int(2048)),
                     ("BLOCK_N", Val::Int(i128::from(n_dev))),
                     ("M_TOTAL", Val::Int(1)),
+                    ("N_TOTAL", Val::Int(i128::from(n_dev))),
+                    ("C_START", Val::Int(0)),
                 ],
             ),
             vec![1],
@@ -4708,6 +5102,8 @@ mod production_ktir_dump {
                     ("BLOCK_K", Val::Int(2048)),
                     ("BLOCK_N", Val::Int(2048)),
                     ("M_TOTAL", Val::Int(1)),
+                    ("N_TOTAL", Val::Int(2048)),
+                    ("C_START", Val::Int(0)),
                 ],
             ),
             vec![1],
@@ -4822,6 +5218,20 @@ mod production_ktir_dump {
                     ("HALF", Val::Int(64)),
                     ("Y_TOTAL", Val::Int(8)),
                     ("R_START", Val::Int(0)),
+                    // Which sin table this head width's rotate reads: the door's own derivation
+                    // (`RotateHalf::sin_table`, over `rope_p_entry`), at this entry's HEAD_DIM.
+                    (
+                        "SIN_SIGNED",
+                        Val::Int(i128::from(
+                            ktir_superdsc::sdsc_abstract::RotateHalf::of(
+                                HeadWidth::of_whole_sticks(128),
+                                ktir_superdsc::sdsc_abstract::Lanes::FP16,
+                            )
+                            .expect("a 128-wide head's rotate factors into whole-stick moves")
+                            .sin_table()
+                            .is_signed(),
+                        )),
+                    ),
                 ],
             ),
             vec![1],
@@ -4844,6 +5254,8 @@ mod production_ktir_dump {
                         ("CAP", Val::Float(30.0)),
                         ("N_BLOCKS", Val::Int(i128::from(n_blocks))),
                         ("TAIL_H", Val::Int(i128::from(tail_h))),
+                        ("N_TOTAL", Val::Int(8192)),
+                        ("C_START", Val::Int(0)),
                     ],
                 ),
                 vec![1],
@@ -5002,6 +5414,41 @@ mod production_ktir_dump {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             v.push((name, k.src, k.spec, vec![1]));
         }
+        // ── and the paged kernels at GEMMA-4-12B's two classes, the geometries a prompt chunk past
+        // its first page runs on the card: the SLIDING class (16 q heads over 8 kv heads at hd 256)
+        // and the GLOBAL class (16 q heads over ONE kv head at hd 512, a 16-query group), each a
+        // 128-row chunk walking two pages of its pool. (A decode row runs the batched kernel.) ──
+        let gemma = |nkvh: u32, hd: u32| {
+            HeadGeometry::new(
+                QueryHeads::new(16),
+                KvHeads::new(nkvh),
+                HeadDim::new(hd),
+                RotDim::new(hd),
+                BlockSize::new(SchedulerBlockTokens::REFERENCE.get()),
+            )
+        };
+        for (name, mq, nkvh, hd) in [
+            ("paged_attn_prefill_gemma4_sliding", 128u32, 8u32, 256u32),
+            ("paged_attn_prefill_gemma4_global", 128, 1, 512),
+        ] {
+            let k = paged_attn_kernel::<ktir_superdsc::superdsc_opspec::Fp16>(PagedAttnGeometry {
+                seq: if mq == 1 {
+                    PagedSequence::Decode
+                } else {
+                    PagedSequence::Prefill {
+                        padded_query_len: TokenRows::new(nz(mq)),
+                    }
+                },
+                rows: TokenRows::new(nz(mq)),
+                heads: gemma(nkvh, hd),
+                block: SchedulerBlockTokens::REFERENCE,
+                pages: ContextPages::new(nz(2048)),
+                blocks: WalkBlocks::new(nz(2)),
+                scale: AttnScale::new(1.0),
+            })
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            v.push((name, k.src, k.spec, vec![1]));
+        }
         // ── and the PREFILL kernel at a PACKED rung's split extents (M2's S=2 shape, stated at the
         // splice level): `NUM_TOKENS` is the graph's rows (two requests of 64) while
         // `PADDED_QUERY_LEN` and the walk are ONE request's 64 rows — the two extents
@@ -5019,7 +5466,9 @@ mod production_ktir_dump {
             blocks: WalkBlocks::new(nz(walk_pages(
                 4 * SchedulerBlockTokens::REFERENCE.get(),
                 64,
+                64,
                 ktir_superdsc::ktir_node::ActiveCap::NONE,
+                None,
             ))),
             scale,
         })
@@ -5046,7 +5495,13 @@ mod production_ktir_dump {
                     heads: heads(hd),
                     block: SchedulerBlockTokens::REFERENCE,
                     pages: ContextPages::new(nz(2048)),
-                    chunking: BatchChunking::of(seqs, walk, 8, 32 * hd, hd),
+                    chunking: BatchChunking::of(
+                        seqs,
+                        walk,
+                        KvHeads::new(8),
+                        32 * hd,
+                        HeadDim::new(hd),
+                    ),
                     scale,
                 },
             )
@@ -5237,6 +5692,8 @@ mod production_ktir_dump {
             | "paged_attn_prefill_walk"
             | "paged_attn_decode_hd128"
             | "paged_attn_prefill_hd128"
+            | "paged_attn_prefill_gemma4_sliding"
+            | "paged_attn_prefill_gemma4_global"
             | "batched_decode"
             | "batched_decode_chunks"
             | "batched_decode_pair"
@@ -5805,7 +6262,13 @@ mod walk_on_the_card {
         group: u32,
         pages: u32,
     ) -> (KtirNode, BatchChunking) {
-        let c = BatchChunking::of(seqs, walk, kv_heads, kv_heads * group * hd, hd);
+        let c = BatchChunking::of(
+            seqs,
+            walk,
+            KvHeads::new(kv_heads),
+            kv_heads * group * hd,
+            HeadDim::new(hd),
+        );
         let node = batched_decode_program::<DF>(BatchedDecodeGeometry {
             rows: TokenRows::new(nz(seqs)),
             heads: HeadGeometry::new(
@@ -5951,22 +6414,25 @@ mod walk_on_the_card {
         }
     }
 
-    /// ⛔ `BatchChunking::of` IS TOTAL — `seqs` and `nkvh` both divide in it, so a zero would be a
-    /// panic inside a `const` evaluation at BAKE rather than a wrong answer a test could catch. No
-    /// producer passes zero (`ModelAttnGeometry::mint` refuses a zero kv-head count, a rung's rows
-    /// are its baked width), which is exactly why this is pinned: the invariant lives in the
-    /// callers today, so nothing but this test stops the function from dying if one ever slips.
+    /// ⛔ `BatchChunking::of` IS TOTAL over its bare counts — `seqs` divides in it, so a zero would be
+    /// a panic inside a `const` evaluation at BAKE rather than a wrong answer a test could catch.
+    /// (Its kv heads and head width are the model facts' positive types, so a zero there is no
+    /// value at all.)
     #[test]
     fn the_chunking_is_total_at_zero_counts() {
         for (seqs, blocks, nkvh, q_width, head_size) in [
             (0u32, 4u32, 8u32, 2048u32, 64u32),
-            (2, 4, 0, 2048, 64),
-            (0, 0, 0, 0, 0),
+            (0, 0, 1, 0, 64),
             (1, 0, 8, 2048, 64),
             (1, 1, 1, 0, 64),
-            (1, 1, 1, 256, 0),
         ] {
-            let c = BatchChunking::of(seqs, blocks, nkvh, q_width, head_size);
+            let c = BatchChunking::of(
+                seqs,
+                blocks,
+                KvHeads::new(nkvh),
+                q_width,
+                HeadDim::new(head_size),
+            );
             assert!(
                 c.seqs >= 1 && c.blocks_per_chunk >= 1 && c.rows_per_page >= 1,
                 "of({seqs}, {blocks}, {nkvh}) = {c:?}"
@@ -5976,8 +6442,10 @@ mod walk_on_the_card {
             assert!(c.entries() >= 1 && c.index_rows() >= 1, "{c:?}");
         }
         // And the real geometries are untouched by the clamps.
+        let granite =
+            |seqs, blocks| BatchChunking::of(seqs, blocks, KvHeads::new(8), 2048, HeadDim::new(64));
         assert_eq!(
-            BatchChunking::of(1, 128, 8, 2048, 64),
+            granite(1, 128),
             BatchChunking {
                 seqs: 1,
                 blocks_per_chunk: 32,
@@ -5985,11 +6453,7 @@ mod walk_on_the_card {
                 rows_per_page: 1
             }
         );
-        assert_eq!(
-            BatchChunking::of(2, 1, 8, 2048, 64).rows_per_page,
-            8,
-            "under the floor"
-        );
+        assert_eq!(granite(2, 1).rows_per_page, 8, "under the floor");
     }
 
     /// ⭐ A BATCH CHUNK FITS ONLY A POOL LARGER THAN IT — a chunk gathers fewer pages than the pool
@@ -6005,7 +6469,13 @@ mod walk_on_the_card {
             (32, 1, 64, 8, 4),
             (4, 64, 128, 4, 8),
         ] {
-            let c = BatchChunking::of(seqs, walk, kv_heads, kv_heads * group * hd, hd);
+            let c = BatchChunking::of(
+                seqs,
+                walk,
+                KvHeads::new(kv_heads),
+                kv_heads * group * hd,
+                HeadDim::new(hd),
+            );
             assert!(!chunk_fits_pool(&c, c.entries()), "{c:?}");
             assert!(chunk_fits_pool(&c, c.entries() + 1), "{c:?}");
         }
@@ -6920,11 +7390,14 @@ mod walk_on_the_card {
     /// ⭐⭐ THE PROMPT TRIP IN torch-spyre's FORM — its compiled prefill's: the query rows split across
     /// the cores, each core holding whole query rows of every head (row `p·32 + h`), the scores and
     /// the value product each ONE contraction over every query head against the kv head's block
-    /// expanded once per query head of its group (read by every core at one start, from HBM), the
+    /// expanded once per query head of its group — laid by the expansion's own group-slot copies,
+    /// one copy op per query head of the group into the one kernel scratch (the phantom-axis
+    /// broadcast op that did it in one is deleted: its stick-moving device order was the rung-29
+    /// card corruption) — read by every core at one start, from HBM, the
     /// mask added a stick plane at a time sprayed over each query row's heads in place, and the
     /// scores, the softmax and the carried state all in each core's LX. The trip's ops do not grow
-    /// with the rows: 23 at either head dim, each page gathered in one op (the reference's trip is
-    /// 21). At 512 rows every value still fits, because a pin is held
+    /// with the rows: 23 at either head dim, each page gathered in one op and each kv expansion one
+    /// op (the reference's trip is 21). At 512 rows every value still fits, because a pin is held
     /// for its value's lifetime rather than the walk's (torch-spyre's placement), so values the trip
     /// is done with hand their bytes to the next.
     #[test]
@@ -6964,19 +7437,25 @@ mod walk_on_the_card {
                 })
                 .collect();
             let bmms = named("bmm");
+            // The walk's 32 query heads over its 8 kv heads: ONE expansion op serves the group.
             assert_eq!(
                 (expanded.len(), bmms.len()),
                 (2, 2),
-                "mq={mq} hd={hd}: one expansion and one contraction for the scores and for the \
+                "mq={mq} hd={hd}: one expansion op and one contraction for the scores and for the \
                  value product"
             );
-            for (e, kernel) in bmms.iter().zip(&expanded) {
+            for e in bmms.iter() {
                 let [a, k, out] = e.arg_bindings.as_slice() else {
                     panic!("{}: activation, kernel, output", e.op_name);
                 };
+                let slots = expanded
+                    .iter()
+                    .filter(|kernel| k.buffer == **kernel)
+                    .count();
                 assert_eq!(
-                    k.buffer, *kernel,
-                    "mq={mq} hd={hd} {}: the expanded block",
+                    slots, 1,
+                    "mq={mq} hd={hd} {}: its kernel scratch laid by one expansion op for its \
+                     whole group",
                     e.op_name
                 );
                 assert!(
@@ -7123,17 +7602,23 @@ mod walk_on_the_card {
             })
             .collect();
         let bmms = named("bmm");
+        // The walk's 32 query heads over its 8 kv heads: each contraction's kernel is ONE
+        // expansion op serving the whole group.
         assert_eq!(
             (expanded.len(), bmms.len()),
             (2, 2),
-            "the scores and the value product: one expansion and one contraction each"
+            "the scores and the value product: one expansion op and one contraction each"
         );
-        for (&i, kernel) in bmms.iter().zip(&expanded) {
+        for &i in &bmms {
             let e = &ops[i];
             assert!(e.walk.is_some(), "{}: on the trip", e.op_name);
+            let slots = expanded
+                .iter()
+                .filter(|kernel| e.arg_bindings[1].buffer == **kernel)
+                .count();
             assert_eq!(
-                e.arg_bindings[1].buffer, *kernel,
-                "{}: its kernel is the expanded block",
+                slots, 1,
+                "{}: its kernel scratch laid by one expansion op for its whole group",
                 e.op_name
             );
         }
@@ -7643,9 +8128,9 @@ mod kv_pool_formats {
                 chunking: BatchChunking::of(
                     seqs,
                     8,
-                    heads.kv_heads().get(),
+                    heads.kv_heads(),
                     heads.q_width(),
-                    heads.head_dim().get(),
+                    heads.head_dim(),
                 ),
                 scale: AttnScale::new(1.0 / 128f32.sqrt()),
             };

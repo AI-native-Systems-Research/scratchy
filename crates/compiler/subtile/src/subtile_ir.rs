@@ -1889,12 +1889,14 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
 /// must be a power of two) AND the sentinel law's (a power-of-two vocab still
 /// needs pad lanes to land its all-NaN one-hot on, so a vocab that is already
 /// a power of two rounds to the NEXT one up: gemma-4's 262144 pads to
-/// 524288). ONE derivation, read by the host reference, the splice's
-/// constexpr flow, and the load-time table staging, so no two of them can
-/// disagree.
+/// 524288), and never narrower than one pick group (`SAMPLE_BLOCK · SAMPLE_GROUP_BLOCKS`):
+/// [`mint_embed_chain`]'s sentinel is the last row only for a whole number of groups, which a power
+/// of two at least one group wide is. Read by the host reference, the splice and the load-time
+/// staging.
 pub fn sample_pad_vocab(vocab: u32) -> u32 {
     let pad = vocab.max(1).next_power_of_two();
-    if pad == vocab { pad * 2 } else { pad }
+    let strictly_above = if pad == vocab { pad * 2 } else { pad };
+    strictly_above.max(SAMPLE_BLOCK * SAMPLE_GROUP_BLOCKS)
 }
 
 /// The token draw's stick width — the idx stick's own lane count and the
@@ -1940,6 +1942,10 @@ pub fn sample_groups(pad_vocab: u32) -> u32 {
 /// never equal its own solo text. The key is request-owned alone — the
 /// seed and the request's own step count.)
 pub const SAMPLE_SEED_WORDS: u32 = 4;
+
+/// The [`SubOp::Sample`] input that is the logits block it draws from — the first; every other
+/// input is the draw's seat and staged tables.
+pub const SAMPLE_LOGITS_INPUT: usize = 0;
 
 // ── Nodes & graph ──────────────────────────────────────────────────
 
@@ -1997,6 +2003,26 @@ impl<F: RopeForm> SubtileIR<F> {
     /// construction (the const generic guarantees it).
     pub const fn rope_form(&self) -> RopeFormTag {
         F::TAG
+    }
+
+    /// Every fp8 weight payload the graph's matmuls read: input 1 of each fp8 W8A8
+    /// `MatmulTile` (`[act, weight_fp8, weight_scale]`). The one statement every reader (the
+    /// placement's 1-byte footprint, the re-tile descriptor, the folds that must not rescale a
+    /// quantized payload) takes.
+    pub fn fp8_weight_payloads(&self) -> std::collections::BTreeSet<TensorId> {
+        self.nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    SubOp::MatmulTile {
+                        weight: crate::lower::GemmWeight::Fp8Dynamic,
+                        ..
+                    }
+                )
+            })
+            .map(|n| n.inputs[1].tensor)
+            .collect()
     }
 }
 
@@ -4212,11 +4238,24 @@ pub fn eval_node<F: RopeForm>(
                 dyn_width as usize,
             )
         }
-        expansion_ops!() | SubOp::KvQuantize { .. } => panic!(
+        // The float8 KV quantize is elementwise over its operand, so it has a host reference: the
+        // rows through the e4m3 saturating round trip (`scratchy_tensors::fp8`). Scales match
+        // without a wildcard, so a future `kv_cache_scheme` variant must land here as its divide
+        // and multiply.
+        SubOp::KvQuantize { scales, .. } => {
+            let (x, _, _) = gather(&node.inputs[0], graph, bufs);
+            match scales {
+                scratchy_ir::KvCacheScales::Unscaled => x
+                    .iter()
+                    .map(|&v| scratchy_tensors::fp8::e4m3_saturating_round_trip(v))
+                    .collect(),
+            }
+        }
+        expansion_ops!() => panic!(
             "{} has no host reference: the router and expert weights arrive as opaque \
-             bundle sources, a KV codec's packed stores as runtime buffers, a float8 KV \
-             cache's rows as the device quantizer's bytes, and the sampled rows at the \
-             runtime's sequence boundaries, none of which `gather` can read as a tensor region",
+             bundle sources, a KV codec's packed stores as runtime buffers, and the sampled rows \
+             at the runtime's sequence boundaries, none of which `gather` can read as a tensor \
+             region",
             node.op.name()
         ),
 

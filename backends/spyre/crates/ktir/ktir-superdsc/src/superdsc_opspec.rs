@@ -59,8 +59,9 @@ pub const ACTIVE_CORELETS: u32 = 1;
 // pass. SINGLE SOURCE OF TRUTH, shared with the wire module. The pass fits every
 // op it tiles inside `USABLE_LX_BYTES`, and the typed [`TimeTile`] witness makes a
 // shape that cannot fit a `cargo build` `Err` BEFORE the bundle is ever baked.
-// ⛔ It is NOT a law that every op's per-core slab must fit: an unbatched fp16
-// matmul is handed to dxp whole and dxp stages it (measured).
+// ⛔ It is not a law that every op's per-core slab must fit — but an unbatched
+// matmul's KERNEL load has the chip's EAR ceiling ([`KernelSpan::fits_ear`]), past which
+// whole-dxp is refused by the toolchain and the op takes the trips.
 // ───────────────────────────────────────────────────────────────────────────
 
 /// LX scratchpad bytes PER CORE on dd2 = 2 MiB — READ from the baked
@@ -94,6 +95,40 @@ pub const DXP_LX_FRAC_AVAIL: f64 = 0.2;
 /// double-buffer overlap — a tunable, not a structural change. See design risk
 /// #3.)
 pub const USABLE_LX_BYTES: u64 = 1_677_721;
+
+/// ⭐ THE KERNEL'S MUTABLE SPAN — the L3 address range one whole-dxp matmul's kernel load walks, in
+/// elements of its operand format: the core's `out` extent times the WHOLE `in`. The kernel is laid
+/// stick-major by `out`, so each `out` step strides the full `in` — dxp's own `initMASData` terms for
+/// the load (`MutableAddrSplitting.cpp`: `Σ (trips − 2) · coeff`, the `out` chunks at stride
+/// `in · chunk` plus the `in` chunks inside one) stay under this product, read on gemma-4-12b's
+/// lm-heads: 31,457,280 bounds dxp's 30,670,720 (one row, `out` split 32), and 125,829,120 bounds
+/// its 124,927,872 (two rows, `out` split 8). Minted only by [`KernelSpan::of_plan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KernelSpan(u64);
+
+impl KernelSpan {
+    /// The span of the division the whole-dxp form would run.
+    pub fn of_plan(plan: &WorkPlan) -> KernelSpan {
+        KernelSpan(plan.per_core_extent("out") as u64 * plan.extent("in") as u64)
+    }
+
+    /// The span, in elements.
+    pub const fn elems(self) -> u64 {
+        self.0
+    }
+
+    /// ⭐ dxp's EAR LAW — the span fits the L3 units' EAR register: `2^L3_EAR_BITS` sticks of the
+    /// operand's elements (`hasMutableAddrOverflow` against `getMaxMutableRange / elem_bits`, i.e.
+    /// `2^EAR · bytesPerStick · 8 / elem_bits`). `df` is the operand's residency format (an fp8 W8A8
+    /// kernel's stick holds twice the elements). A span that fits is one dxp accepts whole; past it
+    /// the op takes the LX-fit time trips over `out`.
+    pub fn fits_ear(self, df: Df) -> bool {
+        self.0
+            <= (1u64
+                << <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::L3_EAR_BITS)
+                * df.elems_per_stick() as u64
+    }
+}
 
 /// LX bytes the VENDOR dxp SCHEDULER can actually allocate a single op into — a
 /// different, much smaller budget than [`USABLE_LX_BYTES`], and the binding one
@@ -373,6 +408,14 @@ mod private {
     impl SealedDf for super::SenInt8 {}
     impl SealedDf for super::Fp8 {}
     impl SealedDf for super::SenUint32 {}
+
+    /// Seals [`WalkAxis`](super::WalkAxis) so the axis vocabulary is the four markers defined in
+    /// this module (`MbAxis`, `YAxis`, `InAxis`, `OutAxis`).
+    pub trait SealedAxis {}
+    impl SealedAxis for super::MbAxis {}
+    impl SealedAxis for super::YAxis {}
+    impl SealedAxis for super::InAxis {}
+    impl SealedAxis for super::OutAxis {}
 }
 
 /// **Value-level** mirror of the [`DataFormat`] sealed marker trait — the ONE dtype a dataspace
@@ -840,9 +883,8 @@ impl serde::Serialize for SliceIndex {
 /// ([`Baked`](crate::device_gen::Baked)) cores one op may be divided over. SEALED: the field is
 /// private and the constructors are [`Self::whole`] (public — the budget of every division that
 /// is a correctness law of its own) and [`Self::for_bytes`] (crate-private;
-/// [`crate::work::EwDivision::budget`] is its only caller, where the byte law and the
-/// windowed-stick law are applied), so no caller can hand the splitter a count it computed
-/// itself.
+/// [`crate::work::EwDivision::budget`] is its only caller, where the byte law is applied), so no
+/// caller can hand the splitter a count it computed itself.
 ///
 ///   * [`Self::whole`] — every core the generation has. The budget of every division that is a
 ///     correctness law of its own (a gather's entries, a walk's row groups, a matmul's cost search,
@@ -886,7 +928,7 @@ impl CoreBudget {
 
     /// The cores `bytes` of operand traffic pay for: `ceil(bytes / BYTES_PER_CORE)`, clamped to
     /// `1..=CORES`. SEALED crate-private: [`crate::work::EwDivision::budget`] — where the byte
-    /// law and the windowed-stick law are stated — is its only caller.
+    /// law is stated — is its only caller.
     pub(crate) const fn for_bytes(bytes: u64) -> Self {
         let want = bytes
             .div_ceil(<crate::device_gen::Baked as crate::device_gen::DeviceGen>::BYTES_PER_CORE);
@@ -897,13 +939,6 @@ impl CoreBudget {
         } else {
             want as u32
         };
-        CoreBudget { cores }
-    }
-
-    /// A budget of exactly `cores` cores — the windowed-stick law's count ([`crate::work::
-    /// EwDivision::budget`]), which has already refused everything above the generation's cores
-    /// and floors at one. Crate-private for the same reason [`Self::for_bytes`] is.
-    pub(crate) const fn of_cores(cores: u32) -> Self {
         CoreBudget { cores }
     }
 
@@ -1593,6 +1628,21 @@ impl Allocation {
     pub fn component(self) -> &'static str {
         if self.is_lx() { "lx" } else { "hbm" }
     }
+
+    /// No LX view carries a pitch: dxp takes an LX gap only uniform across cores
+    /// (`dsc/dsc2.cpp:3938-3955`) and none is card-proven. Both writers of the two facts
+    /// ([`TensorArg::with_pitch`], [`AnyTensorArg::set_allocation`]) refuse the pair, so an LX view
+    /// with a pitch cannot be built in either order.
+    fn carries_pitch_on(self, view: &str, pitched: &[&'static str]) -> Result<(), SuperDscError> {
+        if self.is_lx() && !pitched.is_empty() {
+            return Err(SuperDscError(format!(
+                "tensor '{view}' is LX-resident and states a pitch on {pitched:?} — no LX back-gap \
+                 form is proven on the card (dxp takes an LX gap only uniform across cores, \
+                 dsc2.cpp:3946-3953), so a pitched view lives in HBM"
+            )));
+        }
+        Ok(())
+    }
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -2028,6 +2078,11 @@ impl OpFunc {
                 ("clipMax", 448.0),
                 ("mulConst", 1.0 / 448.0),
             ],
+            // ⭐ THE W8A8 ACTIVATION QUANTIZE'S SATURATION CLAMP — the fold's `min(max(x, -448), 448)`
+            // the min/max pair encoded, in the same order-independent clamp form. The bounds are the
+            // E4M3 finite range, so they are quant-format constants, not model constants: they belong
+            // to the op, which is why they live in this table.
+            OpFunc::Clip => &[("clipMin", -448.0), ("clipMax", 448.0)],
             // ⭐ THE TOP-K PAIR NEEDS NONE — the running `(max, idx)` state, the `-inf`/`-1`/`1`
             // SFP constants and the ring are ALL `ddl.internal_tensor`s or template-internal
             // constant units (`topk.ddl:87-115`), reached by no `ddl.get_external_constant` in
@@ -2345,6 +2400,189 @@ pub struct DeviceOrderView<'a> {
     pub positions: &'a [usize],
 }
 
+/// How one axis of a view sits in its allocation, one slot per axis:
+///
+/// * [`DeviceAxis::Swept`]: the allocation's extent is the swept one.
+/// * [`DeviceAxis::Window`]: a window of a larger allocation ([`TensorArg::with_device_extent`]);
+///   address readers see the allocation's extent and a row-major walk's `maxDimSizes_` caps at it
+///   (`dsc/dsc2.cpp:2806-2815`).
+/// * [`DeviceAxis::Pitch`]: iterated whole, the next outer step a [`Pitch`] on, past a gap the op
+///   never touches: the walk's back gap (`backGapCore_`, `dsc/dsc2.cpp:2900-2926`).
+///
+/// A window and a pitch state the same physical extent ([`DeviceAxis::declared`]); only the walk
+/// tells them apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceAxis {
+    /// The allocation's extent along the axis IS the swept extent.
+    Swept,
+    /// A window of an allocation this many elements long along the axis.
+    Window(u32),
+    /// Iterated whole, the next outer step a [`Pitch`] on — the walk's back gap.
+    Pitch(Pitch),
+}
+
+impl DeviceAxis {
+    /// The physical extent an ADDRESS reads — a window's allocation and a pitch's declared extent
+    /// alike; `None` where the axis is swept whole.
+    pub fn declared(self) -> Option<u32> {
+        match self {
+            DeviceAxis::Swept => None,
+            DeviceAxis::Window(p) => Some(p),
+            DeviceAxis::Pitch(p) => Some(p.declared()),
+        }
+    }
+}
+
+/// ⭐ A NAMED WALK AXIS. `NAME` is the ONE spelling of the axis's `ItDim`/layout/split key — the
+/// matmul dims, the split maps, every declared matmul walk and every pitch
+/// ([`TensorArg::with_pitch`]) read it from here, so the axis vocabulary cannot fork into
+/// per-file string literals. SEALED: the axes are the four markers below.
+pub trait WalkAxis: private::SealedAxis {
+    const NAME: &'static str;
+}
+
+/// M — the row / token / request axis (`mb`). Carried across the PT array rows.
+pub struct MbAxis;
+impl WalkAxis for MbAxis {
+    const NAME: &'static str = "mb";
+}
+
+/// The batch axis (`y`) — a GQA group's query head, or the request in the request-axis form.
+pub struct YAxis;
+impl WalkAxis for YAxis {
+    const NAME: &'static str = "y";
+}
+
+/// K — the reduction stick axis (`in`).
+pub struct InAxis;
+impl WalkAxis for InAxis {
+    const NAME: &'static str = "in";
+}
+
+/// The output stick axis (`out`) — of a matmul (its N, the output columns) and of a pointwise view
+/// (the swept stick axis every operand of the op shares, e.g. the stick bands' band width). One
+/// marker, because both ops name that axis `out`.
+pub struct OutAxis;
+impl WalkAxis for OutAxis {
+    const NAME: &'static str = "out";
+}
+
+/// The axis a [`Pitch`] is stated on and the key of [`crate::wire::BackGap`]: minted only from a
+/// marker ([`DimName::of`]), ordered by its wire spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DimName(&'static str);
+
+impl DimName {
+    /// The name the marker `A` states.
+    pub fn of<A: WalkAxis>() -> DimName {
+        DimName(A::NAME)
+    }
+
+    /// The axis's wire spelling — read where the back gap serializes, and nowhere else.
+    pub(crate) fn wire(self) -> &'static str {
+        self.0
+    }
+}
+
+/// The KIND of axis a [`Pitch`] is stated on — rows or the operand's stick — the one fact the
+/// back-gap law reads besides its two extents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PitchAxis {
+    /// A non-stick axis: the swept extent is the op's whole `N_` sweep along it, element for
+    /// element.
+    Rows,
+    /// The operand's stick axis, in sticks of this format: the swept extent rounds up to whole
+    /// sticks and the declared extent is whole sticks (torch-spyre's `superdsc.py:1630-1633`; dxp
+    /// rounds then adds the gap, `dsc/dsc2.cpp:3930-3956`). Card-proven: 40/40 cells bit-exact.
+    Stick(Df),
+}
+
+/// The back-gap law in one type: `gap = declared − swept`, `swept` the op's whole swept extent
+/// along the axis (an HBM view's capacity is `N_`, `dsc/dsc2.cpp:3626-3632`), stick-rounded on the
+/// stick axis; torch-spyre states the same (`superdsc.py:1686-1691`). Card-measured: `pitch −
+/// per-core extent` reads gap fill past block 0; `pitch − whole extent` is bit-exact.
+///
+/// The gap is a [`NonZeroU32`]: an extent at the swept one is no pitch ([`Pitch::past`] answers
+/// `None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pitch {
+    /// The axis the pitch is stated on — the key its back gap is written under
+    /// ([`crate::wire::BackGap`]).
+    dim: DimName,
+    /// The kind of axis the pitch was built on — kept so a time-tiled trip re-builds it through
+    /// the same constructor ([`Pitch::per_trip`]) instead of re-deciding which law applies.
+    axis: PitchAxis,
+    declared: u32,
+    gap: NonZeroU32,
+}
+
+impl Pitch {
+    /// The one constructor: axis `dim` of kind `axis`, swept `swept` elements, allocated
+    /// `declared`. `Ok(None)` when `declared` is the (stick-rounded) swept extent. Refuses a
+    /// `declared` shorter than the sweep, and a stick-axis `declared` that is not whole sticks.
+    pub fn past(
+        dim: DimName,
+        axis: PitchAxis,
+        swept: u32,
+        declared: u32,
+    ) -> Result<Option<Pitch>, SuperDscError> {
+        let swept = match axis {
+            PitchAxis::Rows => swept,
+            PitchAxis::Stick(df) => {
+                let lanes = df.elems_per_stick();
+                if !declared.is_multiple_of(lanes) {
+                    return Err(SuperDscError(format!(
+                        "a stick axis declared {declared} elements long — an allocation is whole \
+                         {lanes}-element sticks"
+                    )));
+                }
+                swept.checked_next_multiple_of(lanes).ok_or_else(|| {
+                    SuperDscError(format!(
+                        "a stick axis swept {swept} elements does not round to whole \
+                         {lanes}-element sticks inside u32"
+                    ))
+                })?
+            }
+        };
+        let gap = declared.checked_sub(swept).ok_or_else(|| {
+            SuperDscError(format!(
+                "an axis swept {swept} elements at a pitch of {declared} — a pitch shorter than \
+                 the extent would land the next step inside this one"
+            ))
+        })?;
+        Ok(NonZeroU32::new(gap).map(|gap| Pitch {
+            dim,
+            axis,
+            declared,
+            gap,
+        }))
+    }
+
+    /// The allocation's extent along the axis — what an ADDRESS reads.
+    pub fn declared(self) -> u32 {
+        self.declared
+    }
+
+    /// The elements the walk skips past the whole swept extent before the next outer step — what
+    /// `backGapCore_` carries. Never zero, by type.
+    pub fn gap(self) -> NonZeroU32 {
+        self.gap
+    }
+
+    /// The axis the pitch is stated on — the key of its back gap.
+    pub fn dim(self) -> DimName {
+        self.dim
+    }
+
+    /// ⭐ THE SAME PITCH OVER ONE TRIP OF A TIME-TILED OP — the axis swept `swept` elements a trip
+    /// (the trip's whole `N_` along it), the allocation unchanged. Built by the ONE constructor
+    /// ([`Pitch::past`]) over this pitch's own axis and declared extent, so the trip's gap is the
+    /// law's, never a re-derivation of it; `Ok(None)` when one trip sweeps the whole allocation.
+    pub fn per_trip(self, swept: u32) -> Result<Option<Pitch>, SuperDscError> {
+        Pitch::past(self.dim, self.axis, swept, self.declared)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TensorArg<const D: usize> {
     is_input: bool,
@@ -2378,17 +2616,12 @@ pub struct TensorArg<const D: usize> {
     /// convert) yet ADDRESS RowBlocked (the residual is RowBlocked, and a flat rank-3 read row-mixes). Default
     /// `false` = rank-based (`for_view_df`). Set via [`TensorArg::with_row_blocked`].
     row_blocked: bool,
-    /// Per-dim PHYSICAL device extent, distinct from this op's own iteration-space view of that dim
-    /// (`device_dims`/`op.iter.extent`) — torch-spyre's `arg.device_size` (`superdsc.py:447-469`), which
-    /// every stride/offset is derived from, NOT from `iteration_space[dim]`. `None` at an index means
-    /// "this tensor's physical extent for that dim IS the op's own iteration extent" (the overwhelmingly
-    /// common case — a tensor allocated exactly to the shape this one op produces/consumes), so every
-    /// existing call site is a no-op (`[None; D]` from `TensorArg::new`). `Some(phys)` declares the tensor
-    /// is actually a slice/reuse of a LARGER physical allocation along that dim (`phys > it_dim_size`) —
-    /// torch-spyre's `dev_dim_size > it_dim_size` case — so address/stride derivation for that dim must use
-    /// `phys`, not the op's logical extent, mirroring torch-spyre's `strides[dim] = strides[dim] //
-    /// dev_dim_size * it_dim_size` rescale exactly. Set via [`TensorArg::with_device_extent`].
-    device_extent: [Option<u32>; D],
+    /// Per-dim device axis ([`DeviceAxis`]): how each `layout` dim sits in its allocation,
+    /// torch-spyre's `arg.device_size` (`superdsc.py:447-469`). [`DeviceAxis::Swept`] (the default)
+    /// is the op's own extent; a window ([`TensorArg::with_device_extent`]) or a pitch
+    /// ([`TensorArg::with_pitch`]) declares a larger allocation that every address reader folds
+    /// over ([`ArgView::declared_extents`]). One mechanism per axis.
+    device_extent: [DeviceAxis; D],
     /// How this view presents the tensor's own frame, for the arrangement authority ([`ViewFrame`]).
     frame: ViewFrame,
     /// ⭐ THE ORDER dxp READS THIS TENSOR'S DIMS IN, when it is not `layout`'s. dxp takes
@@ -2448,10 +2681,34 @@ impl<const D: usize> TensorArg<D> {
             offset_elems: 0,
             df: Df::Fp16,
             row_blocked: false,
-            device_extent: [None; D],
+            device_extent: [DeviceAxis::Swept; D],
             frame: ViewFrame::Own,
             device_order: None,
         })
+    }
+
+    /// A gather's index operand: [`Role::Index`], every axis active, HBM-resident, in the index
+    /// table's own `df`. `Role::Input` would share `primaryDsInfo_["INPUT"]` with the activation,
+    /// which wins by insertion order, so the index's layout and stick size would never be emitted
+    /// (pinned by `the_index_operand_carries_the_vendors_own_dtype_and_its_own_layout`).
+    fn index_operand(
+        name: String,
+        device_dims: [IterSym; D],
+        layout: [&'static str; D],
+        stick: &'static str,
+        df: Df,
+    ) -> Result<TensorArg<D>, SuperDscError> {
+        let index = TensorArg::new(
+            true,
+            name,
+            Role::Index,
+            [Scale::Active; D],
+            device_dims,
+            layout,
+            stick,
+            Allocation::Hbm,
+        )?;
+        Ok(TensorArg { df, ..index })
     }
 
     /// State the order dxp reads this tensor's dims in — innermost first — when it is not `layout`'s
@@ -2506,9 +2763,27 @@ impl<const D: usize> TensorArg<D> {
     /// Set the dataspace dtype (default [`Df::Fp16`]) — for the packed fp8 / int8 / fp32-merge tensors.
     /// Chains off [`TensorArg::new`]. The `wordLength` / `stickSize_` / `dataFormat_` emitted for this
     /// arg all derive from `df`, so declaring it here is the ONLY place a non-fp16 residency is chosen.
-    pub fn with_df(mut self, df: Df) -> TensorArg<D> {
+    /// Refused by name on a view whose stick axis already states a pitch (`state_df`, the one
+    /// writer of `df`).
+    pub fn with_df(mut self, df: Df) -> Result<TensorArg<D>, SuperDscError> {
+        self.state_df(df)?;
+        Ok(self)
+    }
+
+    /// The one writer of `df` ([`Self::with_df`], [`AnyTensorArg::set_df`]). A stick-axis pitch
+    /// freezes the format (its gap is in that df's sticks), so a change under it is refused;
+    /// restating the same df passes.
+    fn state_df(&mut self, df: Df) -> Result<(), SuperDscError> {
+        if df != self.df && matches!(self.device_extent[self.stick_idx], DeviceAxis::Pitch(_)) {
+            return Err(SuperDscError(format!(
+                "TensorArg '{}': the stick axis '{}' states a pitch in {:?} sticks — re-formatting \
+                 the view to {df:?} would leave its back gap in another format's sticks; state the \
+                 df before the pitch",
+                self.name, self.stick, self.df
+            )));
+        }
         self.df = df;
-        self
+        Ok(())
     }
 
     /// FORCE the RowBlocked device layout (see the `row_blocked` field). The fp32 RMSNorm island's
@@ -2522,19 +2797,107 @@ impl<const D: usize> TensorArg<D> {
     /// op's own iteration-space view of it — torch-spyre's `arg.device_size` (`superdsc.py:447-469`).
     /// `dim` must name one of `layout`'s entries (a `cargo build` `Err` otherwise, same discipline as
     /// [`TensorArg::new`]'s stick-dim witness). Chains off [`TensorArg::new`].
+    ///
+    /// The dim is a WINDOW of the allocation ([`DeviceAxis::Window`]): its extent reaches the
+    /// address readers, never a stride past the swept extent. An axis that already states a pitch
+    /// is refused by name — one axis, one mechanism.
     pub fn with_device_extent(
         mut self,
         dim: &'static str,
         phys_extent: u32,
     ) -> Result<TensorArg<D>, SuperDscError> {
-        let idx = self.layout.iter().position(|&d| d == dim).ok_or_else(|| {
+        self.state_window(dim, phys_extent)?;
+        Ok(self)
+    }
+
+    /// Iterate axis `A` whole, the next outer step `declared` elements on: the walk's back gap
+    /// ([`DeviceAxis::Pitch`]), built once by [`Pitch::past`] over `A`'s whole sweep. `declared` at
+    /// the sweep is no pitch. Refused: `A` not in the layout, an axis that already states a window,
+    /// a pitch shorter than the sweep, an LX-resident view. On the stick axis the df is then frozen
+    /// ([`Self::with_df`]).
+    pub fn with_pitch<A: WalkAxis>(
+        mut self,
+        plan: &WorkPlan,
+        declared: u32,
+    ) -> Result<TensorArg<D>, SuperDscError> {
+        self.state_pitch::<A>(plan, declared)?;
+        Ok(self)
+    }
+
+    /// Where `dim` sits in this view's layout — the one lookup every per-axis statement makes.
+    fn axis_at(&self, dim: &'static str, what: &str) -> Result<usize, SuperDscError> {
+        self.layout.iter().position(|&d| d == dim).ok_or_else(|| {
             SuperDscError(format!(
-                "TensorArg '{}': device_extent dim '{dim}' is not in layout {:?}",
+                "TensorArg '{}': {what} dim '{dim}' is not in layout {:?}",
                 self.name, self.layout
             ))
+        })
+    }
+
+    /// THE ONE WRITER OF A [`DeviceAxis::Window`] — [`Self::with_device_extent`] and the
+    /// rank-erased [`AnyTensorArg::set_device_extent`] both go through it.
+    fn state_window(&mut self, dim: &'static str, phys_extent: u32) -> Result<(), SuperDscError> {
+        let idx = self.axis_at(dim, "device_extent")?;
+        if let DeviceAxis::Pitch(p) = self.device_extent[idx] {
+            return Err(SuperDscError(format!(
+                "TensorArg '{}': axis '{dim}' already states a pitch of {} — a window of a \
+                 {phys_extent}-long allocation is the other device mechanism for the axis, and one \
+                 axis states one",
+                self.name,
+                p.declared()
+            )));
+        }
+        self.device_extent[idx] = DeviceAxis::Window(phys_extent);
+        Ok(())
+    }
+
+    /// THE ONE WRITER OF A [`DeviceAxis::Pitch`] — [`Self::with_pitch`] and the rank-erased
+    /// [`AnyTensorArg::set_pitch`] both go through it. Re-stating a pitch over the same slot is
+    /// the same law again (the last statement holds); a window there is the other mechanism and
+    /// is refused.
+    fn state_pitch<A: WalkAxis>(
+        &mut self,
+        plan: &WorkPlan,
+        declared: u32,
+    ) -> Result<(), SuperDscError> {
+        let dim = A::NAME;
+        let idx = self.axis_at(dim, "pitch")?;
+        if let DeviceAxis::Window(p) = self.device_extent[idx] {
+            return Err(SuperDscError(format!(
+                "TensorArg '{}': axis '{dim}' already states a window of a {p}-long allocation — a \
+                 pitch of {declared} is the other device mechanism for the axis, and one axis \
+                 states one",
+                self.name
+            )));
+        }
+        // ⭐ THE STICK AXIS TAKES `PitchAxis::Stick`'s LAW, stated once: the sweep rounds UP to
+        // whole sticks of the view's df — which the pitch then freezes (`state_df`). Card-proven
+        // by step 0 of the rope plan (2026-11-19: 40/40 cells bit-exact, `{"out": {"-1": "128"}}`
+        // in ELEMENTS, accepted by dxp).
+        let axis = if idx == self.stick_idx {
+            PitchAxis::Stick(self.df)
+        } else {
+            PitchAxis::Rows
+        };
+        let swept = plan.extent(dim);
+        let pitch = Pitch::past(DimName::of::<A>(), axis, swept, declared).map_err(|e| {
+            SuperDscError(format!("TensorArg '{}': axis '{dim}': {}", self.name, e.0))
         })?;
-        self.device_extent[idx] = Some(phys_extent);
-        Ok(self)
+        if pitch.is_some() {
+            self.allocation.carries_pitch_on(&self.name, &[dim])?;
+        }
+        self.device_extent[idx] = pitch.map_or(DeviceAxis::Swept, DeviceAxis::Pitch);
+        Ok(())
+    }
+
+    /// The dims this view states a pitch on — what the residency half of the law reads.
+    fn pitched_dims(&self) -> Vec<&'static str> {
+        self.layout
+            .iter()
+            .zip(&self.device_extent)
+            .filter(|(_, a)| matches!(a, DeviceAxis::Pitch(_)))
+            .map(|(&d, _)| d)
+            .collect()
     }
 }
 
@@ -2574,9 +2937,11 @@ pub struct ArgView<'a> {
     pub df: Df,
     /// FORCE RowBlocked device addressing regardless of rank (the fp32 island `ElementArrangement`).
     pub row_blocked: bool,
-    /// Per-`layout`-dim physical device extent override (torch-spyre `arg.device_size`) — `None` means
-    /// "physical extent == this op's own iteration extent for that dim" (see [`TensorArg::device_extent`]).
-    pub device_extent: &'a [Option<u32>],
+    /// Per-`layout`-dim device axis (torch-spyre `arg.device_size`) — [`DeviceAxis::Swept`] means
+    /// "physical extent == this op's own iteration extent for that dim" (see [`TensorArg`]'s
+    /// `device_extent`). Every address reader reads [`Self::declared_extents`]; only the walk tells
+    /// a window ([`Self::window_extents`]) from a pitch ([`crate::wire::BackGap`]).
+    pub device_extent: &'a [DeviceAxis],
     /// How the view presents the tensor's own frame ([`ViewFrame`]).
     pub frame: ViewFrame,
     /// The order dxp reads the dims in, innermost first, when it is not `layout`'s (see
@@ -2585,9 +2950,80 @@ pub struct ArgView<'a> {
 }
 
 impl ArgView<'_> {
+    /// The physical extent every ADDRESS reader folds over, per `layout` dim — a window's and a
+    /// pitch's alike ([`DeviceAxis::declared`]); `None` where the axis is swept whole.
+    pub fn declared_extents(&self) -> Vec<Option<usize>> {
+        self.device_extent
+            .iter()
+            .map(|a| a.declared().map(|p| p as usize))
+            .collect()
+    }
+
+    /// The extent the walk's `maxDimSizes_` reads, per `layout` dim — a WINDOW's only. A pitch
+    /// never reaches it: there it would be a size cap, not a stride; its stride is the back gap.
+    pub fn window_extents(&self) -> Vec<Option<usize>> {
+        self.device_extent
+            .iter()
+            .map(|a| match *a {
+                DeviceAxis::Window(p) => Some(p as usize),
+                DeviceAxis::Swept | DeviceAxis::Pitch(_) => None,
+            })
+            .collect()
+    }
+
     /// The order dxp reads this view's dims in, innermost first: the stated order, else `layout`.
     pub fn device_dims_order(&self) -> &[&'static str] {
         self.device_order.map_or(self.layout, |o| o.dims)
+    }
+
+    /// The broadcast-axis / device-order law: an input axis the source's frame lacks is a
+    /// zero-stride fact, never a `RedNonStick` marker under an order that re-derives the frame (dxp
+    /// derives every stride from `layoutDimOrder_`, `dsc/dsc2.cpp:2971-2979`).
+    ///
+    /// * No stated order (the marker over the source's own frame: rmsnorm gamma, reduced-dim row,
+    ///   softcap cap, fused-epilogue operand): passes.
+    /// * The layout read innermost-first — its row dims reversed, the stick last — at any rank:
+    ///   passes. Rank 3 is the spray's swap (`SprayOrder::device_layout`); rank 4 is the one-op GQA
+    ///   expansion (`expand_runs_opspec`), card-proven on #1439 (granite-3.1-8b 142/142 and
+    ///   gemma-4-12b 131/131 byte-identical to the per-slot copies' answers).
+    /// * An order that moves the stick dim: refuses (at gemma-4 rung 29 the expansion's phantom `x`
+    ///   under `["y","out","x","mb"]` read V at `g·W² + b·W`).
+    /// * Any other row permutation: unproven, refuses until it has a card proof.
+    ///
+    /// A broadcast in a refused form is stated as explicit strides
+    /// ([`crate::ir::bridge::tiled_op_sdsc_op::StickRuns`]).
+    pub fn broadcast_order_law(&self) -> Result<(), SuperDscError> {
+        if self.is_input && self.scale.contains(&Scale::RedNonStick) && self.device_order.is_some()
+        {
+            // The layout read innermost-first: the stick last in the layout and in the order, the
+            // row dims reversed under it — the one card-proven form at every rank.
+            let rank = self.layout.len();
+            let innermost_first = self.stick_idx == rank - 1
+                && self
+                    .layout
+                    .iter()
+                    .take(rank - 1)
+                    .rev()
+                    .chain(std::iter::once(&self.stick))
+                    .eq(self.device_dims_order().iter());
+            if !innermost_first {
+                return Err(SuperDscError(format!(
+                    "operand '{}': an input axis the source's own frame lacks (scale \
+                     RedNonStick) stated under device order {:?} over layout {:?} — the ONE \
+                     proven stated order for a marked input is the layout read innermost-first \
+                     (its row dims reversed, the stick last: the spray at rank 3, the one-op \
+                     expansion at rank 4). A stick-moving order re-derives the source's frame and walks \
+                     the marked axis at its dense stride (MEASURED at gemma-4 rung 29: \
+                     g·W² + b·W, every row, every head); any other row-dim permutation is \
+                     unproven and refuses until it arrives with its own card proof. State the \
+                     broadcast as explicit strides (StickRuns) instead.",
+                    self.name,
+                    self.device_dims_order(),
+                    self.layout
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -2614,13 +3050,14 @@ impl AnyTensorArg {
     }
 
     /// Set the dtype on the wrapped arg (rank-erased) — the typed way for a matmul builder to declare
-    /// its fp8/int8 operands after construction, without a per-rank `with_df`. Mirrors [`TensorArg::with_df`].
-    pub fn set_df(&mut self, df: Df) {
+    /// its fp8/int8 operands after construction, without a per-rank `with_df`. Mirrors [`TensorArg::with_df`]:
+    /// the same one writer of `df`, the same refusal by name on a stick-pitched view.
+    pub fn set_df(&mut self, df: Df) -> Result<(), SuperDscError> {
         match self {
-            AnyTensorArg::R1(t) => t.df = df,
-            AnyTensorArg::R2(t) => t.df = df,
-            AnyTensorArg::R3(t) => t.df = df,
-            AnyTensorArg::R4(t) => t.df = df,
+            AnyTensorArg::R1(t) => t.state_df(df),
+            AnyTensorArg::R2(t) => t.state_df(df),
+            AnyTensorArg::R3(t) => t.state_df(df),
+            AnyTensorArg::R4(t) => t.state_df(df),
         }
     }
 
@@ -2629,12 +3066,24 @@ impl AnyTensorArg {
     /// in the [`crate::placement::BundleLayout`] — the same name-keyed authority that resolves its
     /// address — so an operand declared LX-resident there is flipped here rather than by every
     /// builder growing a residency parameter. Byte-identical for every HBM tensor.
-    pub fn set_allocation(&mut self, allocation: Allocation) {
+    ///
+    /// ⛔ AN LX RESIDENCY ON A PITCHED VIEW IS REFUSED BY NAME, and the view is left as it was —
+    /// the residency half of the back-gap law, read from its one statement on [`Allocation`]
+    /// ([`TensorArg::with_pitch`] reads the same statement from the other side).
+    pub fn set_allocation(&mut self, allocation: Allocation) -> Result<(), SuperDscError> {
+        fn set<const D: usize>(
+            t: &mut TensorArg<D>,
+            allocation: Allocation,
+        ) -> Result<(), SuperDscError> {
+            allocation.carries_pitch_on(&t.name, &t.pitched_dims())?;
+            t.allocation = allocation;
+            Ok(())
+        }
         match self {
-            AnyTensorArg::R1(t) => t.allocation = allocation,
-            AnyTensorArg::R2(t) => t.allocation = allocation,
-            AnyTensorArg::R3(t) => t.allocation = allocation,
-            AnyTensorArg::R4(t) => t.allocation = allocation,
+            AnyTensorArg::R1(t) => set(t, allocation),
+            AnyTensorArg::R2(t) => set(t, allocation),
+            AnyTensorArg::R3(t) => set(t, allocation),
+            AnyTensorArg::R4(t) => set(t, allocation),
         }
     }
 
@@ -2663,26 +3112,38 @@ impl AnyTensorArg {
         }
     }
 
-    /// Rank-erased [`TensorArg::with_device_extent`] setter — declares one `layout` dim's TRUE
-    /// physical extent on an arg a builder already assembled. For the windowed dense matmul
+    /// Rank-erased [`TensorArg::with_device_extent`] — declares one `layout` dim a WINDOW of a
+    /// larger allocation on an arg a builder already assembled. For the windowed dense matmul
     /// (`assemble_matmul_windowed`), whose kernel is a K/N-tiled slice of the caller's own weight
-    /// buffer: the swept `in` extent is the tile's k while the allocation's is the tensor's, and the
-    /// stick-group stride must come from the allocation. PANICS if `dim` is not in the arg's layout,
-    /// same discipline as [`Self::set_scale_for_dim`].
-    pub fn set_device_extent(&mut self, dim: &'static str, phys_extent: u32) {
-        fn set<const D: usize>(t: &mut TensorArg<D>, dim: &'static str, phys_extent: u32) {
-            let idx = t
-                .layout
-                .iter()
-                .position(|&d| d == dim)
-                .unwrap_or_else(|| panic!("set_device_extent: '{dim}' not in {:?}", t.layout));
-            t.device_extent[idx] = Some(phys_extent);
-        }
+    /// buffer: the swept `in` extent is the tile's k while the allocation's is the tensor's. The
+    /// same refusals as [`TensorArg::with_device_extent`], by name: a dim not in the layout, an
+    /// axis that already states a pitch.
+    pub fn set_device_extent(
+        &mut self,
+        dim: &'static str,
+        phys_extent: u32,
+    ) -> Result<(), SuperDscError> {
         match self {
-            AnyTensorArg::R1(t) => set(t, dim, phys_extent),
-            AnyTensorArg::R2(t) => set(t, dim, phys_extent),
-            AnyTensorArg::R3(t) => set(t, dim, phys_extent),
-            AnyTensorArg::R4(t) => set(t, dim, phys_extent),
+            AnyTensorArg::R1(t) => t.state_window(dim, phys_extent),
+            AnyTensorArg::R2(t) => t.state_window(dim, phys_extent),
+            AnyTensorArg::R3(t) => t.state_window(dim, phys_extent),
+            AnyTensorArg::R4(t) => t.state_window(dim, phys_extent),
+        }
+    }
+
+    /// Rank-erased [`TensorArg::with_pitch`] — a door that assembled its args through a
+    /// rank-generic builder (the convert band, the row-sliced contraction) states a pitch here,
+    /// over the same one slot. The same law and the same refusals, by name.
+    pub fn set_pitch<A: WalkAxis>(
+        &mut self,
+        plan: &WorkPlan,
+        declared: u32,
+    ) -> Result<(), SuperDscError> {
+        match self {
+            AnyTensorArg::R1(t) => t.state_pitch::<A>(plan, declared),
+            AnyTensorArg::R2(t) => t.state_pitch::<A>(plan, declared),
+            AnyTensorArg::R3(t) => t.state_pitch::<A>(plan, declared),
+            AnyTensorArg::R4(t) => t.state_pitch::<A>(plan, declared),
         }
     }
 
@@ -4660,24 +5121,14 @@ impl OpSpec {
             1 => {
                 let layout = [pins[0].0];
                 AnyTensorArg::R1(
-                    TensorArg::<1>::new(
-                        true,
+                    TensorArg::<1>::index_operand(
                         index_name,
-                        // ⛔ `Role::Index`, NOT `Role::Input` — see [`Role::Index`]. Under `Input` the
-                        // index shares `primaryDsInfo_["INPUT"]` with the activation, which wins by
-                        // insertion order, so the index's own layout and stick size are never emitted.
-                        // Both defects are pinned by
-                        // `the_index_operand_carries_the_vendors_own_dtype_and_its_own_layout`,
-                        // fail-first-verified by reverting each one.
-                        Role::Index,
-                        [Scale::Active],
                         self.iter.iter_syms(layout),
                         layout,
                         stick,
-                        Allocation::Hbm,
+                        df,
                     )
                     .ok()?
-                    .with_df(df)
                     // ⭐ THIS OP'S RUN OF THE TABLE — see [`EntryBase`]. Zero for every uncut gather,
                     // which is what `resolve_seg_base` already did with no offset at all.
                     .with_offset(first_entry.entries()),
@@ -4686,19 +5137,14 @@ impl OpSpec {
             2 => {
                 let layout = [pins[0].0, pins[1].0];
                 AnyTensorArg::R2(
-                    TensorArg::<2>::new(
-                        true,
+                    TensorArg::<2>::index_operand(
                         index_name,
-                        // `Role::Index` — same reason as the rank-1 arm above.
-                        Role::Index,
-                        [Scale::Active; 2],
                         self.iter.iter_syms(layout),
                         layout,
                         stick,
-                        Allocation::Hbm,
+                        df,
                     )
                     .ok()?
-                    .with_df(df)
                     .with_offset(first_entry.entries()),
                 )
             }
@@ -4720,14 +5166,14 @@ impl OpSpec {
     /// so this can never disagree with the decision that determined whether "y" exists — the ONE
     /// question, asked once, [`Self::attach_fused_epilogue`]'s `broadcast_batch` relies on instead of
     /// making the caller re-derive "is this op batched" (`batch > 1`) in a SECOND place that could
-    /// drift out of sync with `matmul_dims`'s own answer. "y" is hardcoded here (not imported from
-    /// `matmul::walk::YAxis::NAME`) deliberately: this module is the FOUNDATION `matmul/opspec.rs`
-    /// builds on, so importing from it backwards would invert that layering for one string constant.
+    /// drift out of sync with `matmul_dims`'s own answer. The name is [`YAxis::NAME`], the axis
+    /// vocabulary's one spelling, stated in this FOUNDATION module that `matmul/opspec.rs` builds
+    /// on.
     pub fn batch_dim_name(&self) -> Option<&'static str> {
         self.iter
             .dims()
             .iter()
-            .find(|d| d.name == "y")
+            .find(|d| d.name == YAxis::NAME)
             .map(|d| d.name)
     }
 
@@ -4805,6 +5251,241 @@ mod tests {
         assert!(StickExtent::<Fp16>::new(65).is_err()); // not a multiple of 64
         assert!(StickExtent::<Fp16>::new(0).is_err());
         assert_eq!(StickExtent::<Fp16>::new(384).unwrap().stick_count(), 6);
+    }
+
+    /// The broadcast/order law's fixture: the five un-ordered marker forms and the canonical spray
+    /// pass; the phantom-axis shape (a marked `x` under a stick-moving order) refuses at the arg
+    /// and at emission.
+    #[test]
+    fn the_census_of_broadcast_markers_holds_the_order_law() {
+        let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
+            name,
+            size,
+            is_reduction: false,
+            is_stick,
+            df: Df::Fp16,
+        };
+        let plan3 = WorkPlan::divide(
+            &[
+                dim("mb", 8, false),
+                dim("out", 64, true),
+                dim("y", 128, false),
+            ],
+            crate::device_gen::whole(),
+            crate::work::EwDivision::Law.splitter(),
+        )
+        .expect("a rank-3 plan");
+        let row = |name: &str, scale: [Scale; 3], layout: [&'static str; 3]| {
+            AnyTensorArg::R3(
+                TensorArg::<3>::new(
+                    true,
+                    name.to_string(),
+                    Role::Input,
+                    scale,
+                    plan3.iter_syms(layout),
+                    layout,
+                    "out",
+                    Allocation::Hbm,
+                )
+                .expect("a legitimate broadcast row"),
+            )
+        };
+        // The census's five legitimate un-ordered rows, at their own construction forms. The
+        // marker with NO stated order — dxp derives strides from the unpermuted frame, where
+        // the collapsed dim's read is the vendor's reduced-dim law.
+        let rows = [
+            // The rmsnorm gamma / vocab-wide x·gamma (`EwOperand`'s mb_broadcast arm).
+            row(
+                "gamma",
+                [Scale::RedNonStick, Scale::Active, Scale::Active],
+                ["mb", "out", "y"],
+            ),
+            // The merged source's vendor reduced-dim row (the spray dim, stride-0 read).
+            row(
+                "merged",
+                [Scale::RedNonStick, Scale::Active, Scale::Active],
+                ["mb", "out", "y"],
+            ),
+            // `EwOperand`'s y-broadcast arm (the tanhsoftcap cap's form).
+            row(
+                "y_bcast",
+                [Scale::Active, Scale::Active, Scale::RedNonStick],
+                ["mb", "out", "y"],
+            ),
+            // The sprayed source in the `[mb, y, out]` order.
+            row(
+                "sprayed",
+                [Scale::Active, Scale::RedNonStick, Scale::Active],
+                ["mb", "y", "out"],
+            ),
+            // The fused-epilogue route: the marker set AFTER construction (`set_scale_for_dim`).
+            {
+                let mut fused = row("fused", [Scale::Active; 3], ["mb", "out", "y"]);
+                fused.set_scale_for_dim("mb", Scale::RedNonStick);
+                fused
+            },
+        ];
+        for leg in &rows {
+            assert!(
+                leg.view().broadcast_order_law().is_ok(),
+                "a collapsed dim over the source's own unpermuted frame is the vendor's law"
+            );
+        }
+        // The spray row — the counterexample that refined the law: the marker under the
+        // CANONICAL respelling of its own layout (the row dims swap, the stick KEEPS its
+        // layout position), `SprayOrder::Outer::device_layout` — the card-proven
+        // prompt-mask-add form (`a_y_major_op_takes_one_spray_per_core`).
+        let spray_layout = ["y", "mb", "out"];
+        let spray = AnyTensorArg::R3(
+            TensorArg::<3>::new(
+                true,
+                "mask".to_string(),
+                Role::Input,
+                [Scale::RedNonStick, Scale::Active, Scale::Active],
+                plan3.iter_syms(spray_layout),
+                spray_layout,
+                "out",
+                Allocation::Hbm,
+            )
+            .expect("the spray row builds")
+            .with_device_order(["mb", "y", "out"])
+            .expect("the canonical respelling is a permutation"),
+        );
+        assert!(
+            spray.view().broadcast_order_law().is_ok(),
+            "the marker under the canonical respelling — the stick keeps its layout position — \
+             is the card-proven spray form"
+        );
+        // The phantom-axis shape — the fired defect's own input (the deleted expansion op's):
+        // a marked `x` the source's frame lacks, PLUS a stated device order.
+        let plan4 = WorkPlan::divide(
+            &[
+                dim("mb", 8, false),
+                dim("x", 4, false),
+                dim("y", 64, false),
+                dim("out", 128, true),
+            ],
+            crate::device_gen::whole(),
+            |_, _| std::collections::BTreeMap::new(),
+        )
+        .expect("a rank-4 plan");
+        let layout4 = ["mb", "x", "y", "out"];
+        let phantom = TensorArg::<4>::new(
+            true,
+            "w".to_string(),
+            Role::Output,
+            [
+                Scale::Active,
+                Scale::RedNonStick,
+                Scale::Active,
+                Scale::Active,
+            ],
+            plan4.iter_syms(layout4),
+            layout4,
+            "out",
+            Allocation::Hbm,
+        )
+        .expect("the arg builds — the gate is at the law, not the constructor")
+        .with_device_order(["y", "out", "x", "mb"])
+        .expect("the order is a permutation — the law refuses the COMBINATION");
+        let phantom = AnyTensorArg::R4(phantom);
+        let err = phantom
+            .view()
+            .broadcast_order_law()
+            .expect_err("the phantom shape refuses");
+        assert!(
+            err.0.contains("rung 29"),
+            "the refusal names the measured kill: {}",
+            err.0
+        );
+        // The RANK-4 ROW REVERSAL, stick last — the one-op GQA expansion's own input
+        // (`expand_runs_opspec`), admitted by its card proof (#1439: granite-3.1-8b 142/142 and
+        // gemma-4-12b 131/131, byte-identical to the per-slot copies).
+        let reversal = AnyTensorArg::R4(
+            TensorArg::<4>::new(
+                true,
+                "reversal".to_string(),
+                Role::Input,
+                [
+                    Scale::Active,
+                    Scale::RedNonStick,
+                    Scale::Active,
+                    Scale::Active,
+                ],
+                plan4.iter_syms(layout4),
+                layout4,
+                "out",
+                Allocation::Hbm,
+            )
+            .expect("the reversal row builds")
+            .with_device_order(["y", "x", "mb", "out"])
+            .expect("a permutation with the stick last"),
+        );
+        assert!(
+            reversal.view().broadcast_order_law().is_ok(),
+            "the layout read innermost-first is the card-proven form at rank 4"
+        );
+        // The UNPROVEN MIDDLE — a row-dim permutation with the stick UNMOVED that is not the
+        // layout read innermost-first: the compiler's answer to an unmeasured form is refusal,
+        // not assumption. It refuses until it arrives with its own card proof.
+        let middle_layout = ["mb", "x", "y", "out"];
+        let middle = AnyTensorArg::R4(
+            TensorArg::<4>::new(
+                true,
+                "middle".to_string(),
+                Role::Input,
+                [
+                    Scale::Active,
+                    Scale::RedNonStick,
+                    Scale::Active,
+                    Scale::Active,
+                ],
+                plan4.iter_syms(middle_layout),
+                middle_layout,
+                "out",
+                Allocation::Hbm,
+            )
+            .expect("the middle row builds")
+            .with_device_order(["x", "y", "mb", "out"])
+            .expect("a permutation with the stick unmoved"),
+        );
+        let err = middle
+            .view()
+            .broadcast_order_law()
+            .expect_err("the unproven middle refuses");
+        assert!(
+            err.0.contains("unproven"),
+            "the refusal names the unproven form: {}",
+            err.0
+        );
+        // And at the one choke point: the emission refuses the op that carries it, whatever
+        // route built the arg.
+        let output = TensorArg::<4>::new(
+            false,
+            "expanded".to_string(),
+            Role::Output,
+            [Scale::Active; 4],
+            plan4.iter_syms(layout4),
+            layout4,
+            "out",
+            Allocation::Hbm,
+        )
+        .expect("the output builds");
+        let op = OpSpec::new(
+            OpFunc::Identity,
+            plan4,
+            vec![phantom],
+            AnyTensorArg::R4(output),
+        )
+        .expect("the op builds");
+        let folds = SdscFoldSet::new(op.iter.cores_used());
+        let err = crate::emit::emit_sdsc("phantom_o1", &op, &folds, None)
+            .expect_err("the emission refuses the phantom shape");
+        assert!(
+            err.0.contains("rung 29"),
+            "the choke point names the measured kill: {}",
+            err.0
+        );
     }
 
     /// ⭐ A MID-STICK RUN START CANNOT BE BUILT — `covering`'s start half IS the check, with the

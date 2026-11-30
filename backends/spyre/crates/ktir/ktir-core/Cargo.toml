@@ -20,7 +20,7 @@ autobins = false
 autoexamples = false
 autotests = false
 autobenches = false
-description = "KTIR IR types, parser, affine, dtypes, and f16 codec (RFC 0682). Dependency-free."
+description = "KTIR IR types, parser, affine, dtypes, and f16 codec (RFC 0682). Its one dependency is the tree's float8 codec (scratchy-tensors)."
 readme = false
 license = "Apache-2.0"
 repository = "https://github.com/torch-spyre/ktir-cpu"
@@ -39,3 +39,7 @@ path = "src/lib.rs"
 # scratchy-target-spyre → its compiler → its models → the spyre-hw worker and CLI.
 # Deliberately not a default: naming no chip must fail, never silently pick one.
 snt1p0 = []
+
+[dependencies]
+# The tree's one float8_e4m3fn codec (`codec` re-exports it).
+scratchy-tensors = { path = "../../../../../crates/tensors" }

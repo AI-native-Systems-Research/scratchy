@@ -110,14 +110,15 @@ pub struct ForwardInputs<'a> {
     /// Stage the embedding and rotary tables stick-scattered. UNCONDITIONAL for the device, but
     /// [`stick_scatter`] is the identity at one row, so decode may pass either.
     pub stick_major: bool,
-    /// ⭐ THE PAGED STEP'S TABLES ON THE CARD — [`crate::paged_step::card_step_sources`] /
-    /// [`crate::paged_step::card_batch_sources`] of the request's KV blocks at the body that runs.
-    /// `Some` exactly when the bundle states a paged step ([`ForwardShape::paged`]).
+    /// ⭐ THE PAGED STEPS' TABLES ON THE CARD — [`crate::paged_step::card_step_sources`] /
+    /// [`crate::paged_step::card_batch_sources`] of the request's KV blocks at the body that runs,
+    /// one set per attention class, class-sorted as [`ForwardShape::paged`]. `Some` exactly when
+    /// the bundle states a paged step.
     ///
     /// ⛔ NOT DERIVABLE HERE. Which physical page holds a request's block is the scheduler's grant,
     /// and it CHURNS as requests are admitted, evicted and share a cached prefix — an input, read by
     /// the caller from the live block table, never recomputed from `positions`.
-    pub paged: Option<&'a crate::paged_step::CardSources>,
+    pub paged: Option<&'a [crate::paged_step::CardSources]>,
 }
 
 /// Run one host kernel and return the values it fills its operand with.
@@ -144,22 +145,29 @@ pub fn kernel_values<'a>(
     // named here rather than filled in.
     if let ForwardKernel::Paged = step.kernel {
         let tid = step.tensor.tid();
-        let card = inp.paged.ok_or_else(|| {
+        let cards = inp.paged.ok_or_else(|| {
             format!(
                 "paged step t{tid} on a forward with no KV blocks: an unstaged page table reads as \
                  ZERO, and page 0 is a REAL page — every block would read page 0's keys"
             )
         })?;
-        if let Some((_, mask)) = card.masks.iter().find(|(m, _)| *m == tid) {
+        // ⭐ THE CLASS'S OWN SET — a hybrid model's classes each stage their own tables, and the
+        // tid names which class's set this step reads.
+        if let Some((_, mask)) = cards
+            .iter()
+            .flat_map(|c| c.masks.iter())
+            .find(|(m, _)| *m == tid)
+        {
             return Ok(Staged::Table(Box::new(mask)));
         }
-        return card
-            .words(tid)
+        return cards
+            .iter()
+            .find_map(|c| c.words(tid))
             .map(|w| Staged::I32(w.to_vec()))
             .ok_or_else(|| {
                 format!(
-                    "paged step t{tid}: the step staged no such table — the forward's step and the \
-                     bundle's are not one step"
+                    "paged step t{tid}: no class's step staged such a table — the forward's step \
+                     and the bundle's are not one step"
                 )
             });
     }
@@ -258,12 +266,20 @@ pub fn kernel_values<'a>(
         }
         ForwardKernel::Cos(i) | ForwardKernel::Sin(i) => {
             let want_cos = matches!(step.kernel, ForwardKernel::Cos(_));
-            let srcs = if want_cos {
-                &shape.cos_srcs
+            // A sin source carries the table its rope reads, baked beside it; a cos source has none.
+            let (w, kind, table) = if want_cos {
+                let &(_, w, kind) = shape
+                    .cos_srcs
+                    .get(i)
+                    .ok_or_else(|| format!("no rotary source {i}"))?;
+                (w, kind, None)
             } else {
-                &shape.sin_srcs
+                let &(_, w, kind, table) = shape
+                    .sin_srcs
+                    .get(i)
+                    .ok_or_else(|| format!("no rotary source {i}"))?;
+                (w, kind, Some(table))
             };
-            let &(_, w, kind) = srcs.get(i).ok_or_else(|| format!("no rotary source {i}"))?;
             if inp.positions.len() < rows {
                 return Err(format!("no position for row {}", inp.positions.len()));
             }
@@ -273,6 +289,7 @@ pub fn kernel_values<'a>(
                 kind,
                 freqs: crate::manifest::RopeFreqs::of(kind),
                 want_cos,
+                table,
             })
         }
         ForwardKernel::Paged => unreachable!("served above, where its index words stay INTEGERS"),
@@ -393,6 +410,8 @@ struct RotaryRows<'a> {
     /// The class's frequencies, once per table — every row reuses them.
     freqs: crate::manifest::RopeFreqs,
     want_cos: bool,
+    /// A sin source's table form ([`crate::wiring::BakedSinTable`]); `None` for a cos source.
+    table: Option<crate::wiring::BakedSinTable>,
 }
 
 impl CardTable for RotaryRows<'_> {
@@ -401,15 +420,21 @@ impl CardTable for RotaryRows<'_> {
     }
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
         let (c, s) = self.freqs.cos_sin(self.positions[r]);
-        let hd: Vec<crate::sen_convert::SenF16> = if self.want_cos { &c } else { &s }
+        let (width, hd) = (self.layout.cols, self.kind.head_dim() as usize);
+        if let Some(t) = self.table.as_ref().filter(|t| t.is_signed()) {
+            // ⭐ THE DEVICE FORM: `sin'` for a rope whose rotate keeps its sign in the table —
+            // the tiled row signed through the baked form's one law (`SinTable::sign_heads`),
+            // the row the gate's f32 table is signed by, never derived here.
+            let mut tiled = tile_rotary_row(&s, width, hd);
+            t.sign_heads(&mut tiled);
+            crate::sen_convert::f32_to_sen_slice(&tiled, row);
+            return;
+        }
+        let hd_row: Vec<crate::sen_convert::SenF16> = if self.want_cos { &c } else { &s }
             .iter()
             .map(|&v| crate::sen_convert::f32_to_sen(v))
             .collect();
-        row.copy_from_slice(&tile_rotary_row(
-            &hd,
-            self.layout.cols,
-            self.kind.head_dim() as usize,
-        ));
+        row.copy_from_slice(&tile_rotary_row(&hd_row, width, hd));
     }
 }
 
@@ -518,12 +543,18 @@ pub struct ForwardShape {
     /// ⛔ BORROWED FROM THE EMITTED `Wiring`, NOT COPIED OUT OF IT. `to_vec()`-ing these
     /// duplicated a `&'static` slice the macro put in the binary, once per forward, per token.
     pub cos_srcs: &'static [(u32, u32, crate::wiring::RotaryKind)],
-    pub sin_srcs: &'static [(u32, u32, crate::wiring::RotaryKind)],
-    /// ⭐ THE BUNDLE'S PAGED STEP — its tables' tids. `Some` exactly when the bundle's attention reads
-    /// a paged step, so the tape carries a step per table iff the bundle placed it. A projection of the
-    /// wiring's own field, never a caller's opinion: a walk with no staged table gathers through zeros,
-    /// i.e. page 0.
-    pub paged: Option<crate::wiring::PagedStep>,
+    /// A sin source also carries the table its rope reads ([`crate::wiring::BakedSinTable`]).
+    pub sin_srcs: &'static [(
+        u32,
+        u32,
+        crate::wiring::RotaryKind,
+        crate::wiring::BakedSinTable,
+    )],
+    /// ⭐ THE BUNDLE'S PAGED STEPS — every attention class's tables' tids, one step per class
+    /// (a hybrid model's sliding and global layers carry different tables), `[]` when the bundle's
+    /// attention reads no paged step. A projection of the wiring's own field, never a caller's
+    /// opinion: a walk with no staged table gathers through zeros, i.e. page 0.
+    pub paged: Vec<crate::wiring::PagedStep>,
     pub n_consts: usize,
     /// ⭐⭐⭐ THE FORWARD'S OWN PHASE — which head the tape opens with, carried
     /// BY TYPE ([`ForwardPhase`]). DECODE opens with the chained head's two
@@ -588,10 +619,11 @@ impl ForwardShape {
                 tensor: PlaceId::Act(t),
             });
         }
-        // ⭐ THE PAGED STEP'S TABLES — a step each, the ones its card placements stage every step.
-        // See [`ForwardShape::paged`] for why the condition is the wiring and not a caller's opinion,
-        // and [`kernel_values`] for why a forward with no KV blocks is a refusal rather than a buffer.
-        if let Some(p) = self.paged {
+        // ⭐ THE PAGED STEPS' TABLES — a step each, the ones their card placements stage every
+        // step, one set per attention class. See [`ForwardShape::paged`] for why the condition is
+        // the wiring and not a caller's opinion, and [`kernel_values`] for why a forward with no
+        // KV blocks is a refusal rather than a buffer.
+        for p in &self.paged {
             for (tid, seat, _) in p.card_placements() {
                 if seat == crate::wiring::CardSeat::Step {
                     v.push(ForwardStep {
@@ -700,26 +732,22 @@ mod tests {
     /// The reserved sentinels, as every real wiring's step carries them — window 0's tids in the
     /// card stagers and the placements ARE these.
     const STEP: crate::wiring::PagedStep = crate::wiring::PagedStep {
-        mask: ktir_superdsc::reserved_tids::PAGED_MASK_TID,
-        page_table: ktir_superdsc::reserved_tids::PAGED_PAGE_TABLE_TID,
-        write_rows: ktir_superdsc::reserved_tids::PAGED_WRITE_ROWS_TID,
-        query_rows: ktir_superdsc::reserved_tids::PAGED_QUERY_ROWS_TID,
-        kv_row_pool: ktir_superdsc::reserved_tids::PAGED_KV_ROW_POOL_TID,
-        rep_rows: ktir_superdsc::reserved_tids::PAGED_REP_ROWS_TID,
-        chunk_pages: ktir_superdsc::reserved_tids::PAGED_CHUNK_PAGES_TID,
-        chunk_masks: ktir_superdsc::reserved_tids::PAGED_CHUNK_MASKS_TID,
-        int32_zero: ktir_superdsc::reserved_tids::PAGED_INT32_ZERO_TID,
-        pages: 4,
+        view: crate::wiring::ContextPages::new(std::num::NonZeroU32::MIN.saturating_add(3)),
+        pages: crate::pool_pages::PoolPages::of_nonzero(
+            std::num::NonZeroU32::MIN.saturating_add(3),
+        ),
         page_slots: 4,
-        rows: 3,
-        nkvh: 2,
-        q_width: 128,
-        head_size: 64,
-        walk: 4,
+        heads: crate::wiring::HeadGeometry::new(
+            crate::wiring::QueryHeads::new(2),
+            crate::wiring::KvHeads::new(2),
+            crate::wiring::HeadDim::new(64),
+            crate::wiring::RotDim::new(64),
+            crate::wiring::BlockSize::new(16),
+        ),
+        walk: crate::paged_step::WalkBlocks::new(std::num::NonZeroU32::MIN.saturating_add(3)),
         paged_rows: crate::paged_step::PagedRows::Sequence,
-        // One request of the graph's 3 rows — the mint's own spelling, const: the pair's held
-        // product IS the `rows` above, and each `None` arm is a fixture bug the const panic
-        // names (const panic takes a literal, so the messages are).
+        // One request of the graph's 3 rows — the mint's own spelling, const: each `None` arm is
+        // a fixture bug the const panic names (const panic takes a literal, so the messages are).
         extent: match crate::wiring::QueryExtent::of_baked_rung(
             match crate::wiring::RungWidth::of_baked_rows(3) {
                 ::core::option::Option::Some(w) => w,
@@ -734,6 +762,10 @@ mod tests {
                 ::core::panic!("the fixture's three rows by one request name a rung")
             }
         },
+        // The fixture's op is causal — its mask states no window — and it is the tape's only
+        // class, so its tids are the sentinels.
+        window: None,
+        class: crate::wiring::AttnClass::FIRST,
     };
 
     fn shape() -> ForwardShape {
@@ -741,15 +773,20 @@ mod tests {
             rows: 3,
             embed_src: 0,
             cos_srcs: &[(5, 64, KIND), (7, 64, KIND)],
-            sin_srcs: &[(6, 64, KIND), (8, 64, KIND)],
-            paged: Some(STEP),
+            // hd 64: a lane-factor class, so its table is the plain one.
+            sin_srcs: &[
+                (6, 64, KIND, crate::wiring::SinTable::Plain),
+                (8, 64, KIND, crate::wiring::SinTable::Plain),
+            ],
+            paged: vec![STEP],
             n_consts: 3,
             phase: ForwardPhase::Prefill,
         }
     }
 
-    /// Everything a forward of `shape()` reads, with the step's tables `card`.
-    fn inputs(card: Option<&crate::paged_step::CardSources>) -> ForwardInputs<'_> {
+    /// Everything a forward of `shape()` reads, with the step's tables `card` (one set per
+    /// class; the fixture's tape has one).
+    fn inputs(card: Option<&[crate::paged_step::CardSources]>) -> ForwardInputs<'_> {
         ForwardInputs {
             hidden: 64,
             embed_tokens: &[],
@@ -780,29 +817,38 @@ mod tests {
     /// card's placements hold. The index tables arrive as INTEGER words, the mask as values.
     #[test]
     fn the_paged_steps_are_the_card_steps_tables() {
-        let rows = crate::paged_step::StepRows::new(9, 3).expect("three rows is three rows");
+        let rows = crate::paged_step::StepRows::new(3, 9, 3).expect("three rows is three rows");
+        let crate::wiring::StepKind::Sequence(step) = STEP.kind() else {
+            panic!("the fixture is a sequence's step");
+        };
         let card = crate::paged_step::card_step_sources(
-            &STEP,
+            &step,
             &[crate::paged_step::RequestStep {
-                blocks: &[3, 1, 0],
+                blocks: &[
+                    crate::paged_step::PoolPage::of_block(2),
+                    crate::paged_step::PoolPage::of_block(0),
+                    crate::paged_step::PoolPage::NULL,
+                ],
                 rows,
             }],
         )
         .expect("staged");
-        let inp = inputs(Some(&card));
-        for t in [STEP.page_table, STEP.write_rows, STEP.query_rows] {
+        let cards = [card];
+        let inp = inputs(Some(&cards));
+        for t in [STEP.page_table(), STEP.write_rows(), STEP.query_rows()] {
             match staged(ForwardKernel::Paged, t, &inp).expect("a table") {
-                Staged::I32(w) => assert_eq!(Some(w.as_slice()), card.words(t), "t{t}"),
+                Staged::I32(w) => assert_eq!(Some(w.as_slice()), cards[0].words(t), "t{t}"),
                 _ => panic!("t{t}: an index table staged as anything but int32 words"),
             }
         }
-        match staged(ForwardKernel::Paged, STEP.mask, &inp).expect("a mask stack") {
-            Staged::Table(t) => assert_eq!(filled(&*t), filled(&card.masks[0].1)),
+        match staged(ForwardKernel::Paged, STEP.mask(), &inp).expect("a mask stack") {
+            Staged::Table(t) => assert_eq!(filled(&*t), filled(&cards[0].masks[0].1)),
             _ => panic!("a mask stack is a value table in the card's own fp16"),
         }
         // The pool's statics are staged at load, so the tape has no step for them.
         assert!(shape().steps().iter().all(|s| {
-            s.tensor != PlaceId::Act(STEP.kv_row_pool) && s.tensor != PlaceId::Act(STEP.int32_zero)
+            s.tensor != PlaceId::Act(STEP.kv_row_pool())
+                && s.tensor != PlaceId::Act(STEP.int32_zero())
         }));
     }
 
@@ -835,7 +881,10 @@ mod tests {
             let sh = ForwardShape {
                 rows,
                 cos_srcs: &[(5, 128, KIND), (7, 64, KIND)],
-                sin_srcs: &[(6, 128, KIND), (8, 64, KIND)],
+                sin_srcs: &[
+                    (6, 128, KIND, crate::wiring::SinTable::Plain),
+                    (8, 64, KIND, crate::wiring::SinTable::Plain),
+                ],
                 ..shape()
             };
             let inp = ForwardInputs {
@@ -864,8 +913,13 @@ mod tests {
                     }
                     ForwardKernel::Cos(i) | ForwardKernel::Sin(i) => {
                         let cos = matches!(st.kernel, ForwardKernel::Cos(_));
-                        let srcs = if cos { sh.cos_srcs } else { sh.sin_srcs };
-                        let (_, w, kind) = srcs[i];
+                        let (w, kind) = if cos {
+                            let (_, w, kind) = sh.cos_srcs[i];
+                            (w, kind)
+                        } else {
+                            let (_, w, kind, _) = sh.sin_srcs[i];
+                            (w, kind)
+                        };
                         let w = w as usize;
                         let mut col = vec![0.0f32; rows * w];
                         for r in 0..rows {
@@ -898,7 +952,12 @@ mod tests {
     #[test]
     fn a_paged_step_with_no_blocks_refuses_rather_than_reading_page_zero() {
         let inp = inputs(None);
-        for t in [STEP.page_table, STEP.mask, STEP.write_rows, STEP.query_rows] {
+        for t in [
+            STEP.page_table(),
+            STEP.mask(),
+            STEP.write_rows(),
+            STEP.query_rows(),
+        ] {
             match staged(ForwardKernel::Paged, t, &inp) {
                 Err(e) => assert!(e.contains("page 0 is a REAL page"), "t{t}: {e}"),
                 Ok(_) => panic!("t{t} staged with no blocks"),
@@ -910,10 +969,10 @@ mod tests {
     #[test]
     fn a_decode_batch_stages_its_own_tables() {
         let batch = ForwardShape {
-            paged: Some(crate::wiring::PagedStep {
+            paged: vec![crate::wiring::PagedStep {
                 paged_rows: crate::paged_step::PagedRows::Batch,
                 ..STEP
-            }),
+            }],
             ..shape()
         };
         let tids: Vec<PlaceId> = batch
@@ -923,14 +982,14 @@ mod tests {
             .map(|s| s.tensor)
             .collect();
         for t in [
-            STEP.rep_rows,
-            STEP.chunk_pages,
-            STEP.chunk_masks,
-            STEP.write_rows,
+            STEP.rep_rows(),
+            STEP.chunk_pages(),
+            STEP.chunk_masks(),
+            STEP.write_rows(),
         ] {
             assert!(tids.contains(&PlaceId::Act(t)), "t{t}");
         }
-        for t in [STEP.page_table, STEP.mask, STEP.query_rows] {
+        for t in [STEP.page_table(), STEP.mask(), STEP.query_rows()] {
             assert!(!tids.contains(&PlaceId::Act(t)), "t{t}");
         }
     }
@@ -981,7 +1040,7 @@ mod tests {
     #[test]
     fn a_bake_fact_removes_the_step_rather_than_branching() {
         let mut sh = shape();
-        sh.paged = None;
+        sh.paged = Vec::new();
         let kinds: Vec<ForwardKernel> = sh.steps().iter().map(|x| x.kernel).collect();
         assert!(!kinds.contains(&ForwardKernel::Paged));
         assert_eq!(kinds.last(), Some(&ForwardKernel::Decode));

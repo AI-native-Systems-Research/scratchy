@@ -35,13 +35,17 @@ use scratchy_tensors::GpuTensor;
 // models crate (where `#[forward]` expands) names every wiring type through this crate's root,
 // and `PagedStep` carries the pair ([`PagedStep::extent`]) — so its literal needs the types in
 // reach through the same prefix every other wiring type uses.
-pub use ktir_superdsc::sdsc_abstract::{QueryExtent, RungCap, RungWidth};
+pub use ktir_superdsc::sdsc_abstract::{
+    ContextPages, HeadWidth, QueryExtent, RotSign, RungCap, RungWidth, SignedSin, SinTable,
+};
+// The step's head facts, as the model facts state them — `PagedStep`'s literal names them through
+// this same prefix.
+pub use scratchy_triton_splice::{BlockSize, HeadDim, HeadGeometry, KvHeads, QueryHeads, RotDim};
 
-// ⭐ `act_name` MOVED TO `ktir_superdsc::place`, BESIDE THE `PlaceId` WHOSE `Display` IT CALLS. Its
-// whole body was `bundle::PlaceId::Act(tid).to_string()`, and that module's header already claimed
-// to hold "the ONE site that spells an operand" — so this was simply left behind when `PlaceId` and
-// the `SynthRole` vocabulary went. Its 22 call sites are all in the lowering, which is now in that
-// crate too.
+/// ⭐ A SIN SOURCE'S TABLE FORM, AS BAKED — [`SinTable`] over the bake's `&'static` sign list (a
+/// signed table's [`SignedSin::baked`], its width and one sign per stick of it), the fourth field
+/// of every [`Wiring::sin_srcs`] entry. The stagers read it; nothing at run time derives it.
+pub type BakedSinTable = SinTable<&'static [RotSign]>;
 
 /// The staged tensor of a linear layer, whatever its quant variant.
 ///
@@ -256,87 +260,6 @@ impl Wiring {
         )
     }
 
-    /// ⛔ THE CLASS SETS, CHECKED AGAINST THE PLACEMENTS — ONCE, AT LOAD.
-    ///
-    /// The bake used to emit the identity and rope-P tables as f32 LITERALS staged at the BASE head
-    /// dim, while the placement pass sized their tids at the MAX head dim over the tape's classes.
-    /// Both halves were individually "correct by construction" — the same shared helpers, the same
-    /// `ir` — and their disagreement was the gemma-4 card-garbage defect: a `[64,64]` table in a
-    /// `[128,128]` placement, the wide class's rope rotating pairs at half=32 and its GQA krep
-    /// reading slab 1 as zeros. No layer of the old check could see it, because the old check
-    /// (`verify_kernel_tables`'s literal-vs-freshcomputation form) re-staged at the SAME base head
-    /// dim the emission used.
-    ///
-    /// The class fix moves the tables to LOAD-TIME staging (a 512² literal table is 262k f32 of
-    /// expansion), so what the bake emits is the class SET — and the check that replaces the old
-    /// one is the fact that actually failed: every rope-P class tid must be placed at exactly
-    /// `hd_c² · 2` bytes, every identity class tid likewise, and every PLACED class tid must be in
-    /// the wiring's set. A mismatch means the wiring and the layout come from different bakes —
-    /// which is silent otherwise (fluent, incoherent output), and is exactly what an
-    /// "emu green, card garbage" divergence looks like from the inside: the emulator executes the
-    /// KTIR dialect ops and never reads these tids at all.
-    pub fn verify_class_placements(&self, layout: &bundle::BundleLayout<'_>) -> Result<(), String> {
-        use crate::lower_subtile_tape_to_superdsc as sd;
-        // One class family's check: every class in the wiring's set is placed at exactly hd²·2
-        // bytes, and every placed tid of that family is in the set. Both directions, because a
-        // one-sided check passes on exactly the desync that produced this bug (a stale set naming
-        // a tid the newer layout never placed, or a newer layout placing a class the wiring
-        // predates).
-        let check = |hds: &'static [u32],
-                     tid_of: fn(usize) -> u32,
-                     what: &str|
-         -> Result<(), String> {
-            for (class, &hd) in hds.iter().enumerate() {
-                let tid = tid_of(class);
-                let want = hd as u64 * hd as u64 * 2;
-                match layout.place_of_tid(tid) {
-                    Some(p) if p.size == want => {}
-                    Some(p) => {
-                        return Err(format!(
-                            "class {class} of {what} (t{tid}, head_dim {hd}) is placed at {} B, \
-                             but its table is {want} B — the wiring and the layout come from \
-                             different bakes; a table that does not fill its placement is the \
-                             wide-class-reads-zeros defect",
-                            p.size,
-                        ));
-                    }
-                    None => {
-                        return Err(format!(
-                            "class {class} of {what} (t{tid}, head_dim {hd}) is in the wiring's \
-                             class set but the layout never placed it — the wiring and the layout \
-                             come from different bakes"
-                        ));
-                    }
-                }
-            }
-            // The other direction: a placed tid of this family that the wiring's set does not
-            // resolve to. The family is identified by tid (`is_kernel_table_class_tid`), not by
-            // size — a size match is what a desynced pair would get WRONG, not right.
-            for p in layout.places.iter() {
-                let bundle::PlaceId::Act(tid) = p.id else {
-                    continue;
-                };
-                if sd::is_kernel_table_class_tid(tid, what)
-                    && !hds
-                        .iter()
-                        .enumerate()
-                        .any(|(class, _)| tid_of(class) == tid)
-                {
-                    return Err(format!(
-                        "the layout placed t{tid} ({} B) as a {what} class table, but the \
-                         wiring's class set {hds:?} does not name it — the wiring and the layout \
-                         come from different bakes",
-                        p.size,
-                    ));
-                }
-            }
-            Ok(())
-        };
-        check(self.rope_class_hds, sd::rope_p_class_tid, "rope-P")?;
-        check(self.attn_class_hds, sd::identity_class_tid, "identity")?;
-        Ok(())
-    }
-
     /// The query-row CAPACITY this bundle was baked at — the embedding activation's placement rows.
     ///
     /// ⛔⛔⛔ THIS IS A CAPACITY, NOT THE ROW COUNT OF A LAUNCH, AND IT IS NOT WHAT THE TAPE
@@ -364,7 +287,12 @@ impl Wiring {
         rows: StagedRows,
         n_consts: usize,
     ) -> crate::forward_tape::ForwardShape {
-        self.forward_shape_within(self.baked_row_capacity(), rows, self.paged, n_consts)
+        self.forward_shape_within(
+            self.baked_row_capacity(),
+            rows,
+            self.paged.to_vec(),
+            n_consts,
+        )
     }
 
     /// [`Self::forward_shape`] with the capacity and the paged step supplied by the CALLER rather
@@ -375,7 +303,7 @@ impl Wiring {
     /// tensor ids correctly while carrying only the single-request graph's ROW COUNT and step. A
     /// launch on the `B`-row rung is legitimate and [`Self::baked_row_capacity`] answers 1 for it, so
     /// checking against the wiring rejects a correct launch; and its step is the batch's, at the walk
-    /// of the body that runs ([`PagedStep::on_body`]).
+    /// of the body that runs ([`PagedStep::on_batch_body`]).
     ///
     /// ⛔ THE GUARD IS NOT WEAKENED, IT IS POINTED AT THE RIGHT NUMBER. `RowCapacity` still has no
     /// integer door: the only way to obtain one is this wiring's own placement
@@ -389,8 +317,9 @@ impl Wiring {
         cap: RowCapacity,
         // ⛔ THE ROWS THIS LAUNCH FILLS — 1 for a decode step, `mq` for a prompt chunk.
         rows: StagedRows,
-        // The step of the body that runs — this wiring's own for its own bundle.
-        paged: Option<PagedStep>,
+        // The steps of the body that runs — this wiring's own for its own bundle, one per
+        // attention class, already at the body's baked walk (`PagedStep::on_sequence_body`).
+        paged: Vec<PagedStep>,
         n_consts: usize,
     ) -> crate::forward_tape::ForwardShape {
         assert!(
@@ -464,8 +393,8 @@ impl GathersKv {
 ///
 /// Both were written by the same hand, in the same file, from the same assumption — which is why
 /// the fix is a TYPE and not two corrected call sites. There is no `From<usize>` and no
-/// conversion from a capacity: the only way in is [`Self::of_launch`], at the site that knows how
-/// many rows it is about to stage.
+/// conversion from a capacity: the ways in are [`Self::of_launch`], at the site that knows how
+/// many rows it is about to stage, and [`Self::of_rung`], a launch of a rung's every baked row.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct StagedRows(usize);
 
@@ -474,6 +403,12 @@ impl StagedRows {
     /// forward, and zero is the value this hardware reads as a maximum.
     pub fn of_launch(rows: usize) -> Option<StagedRows> {
         (rows >= 1).then_some(StagedRows(rows))
+    }
+
+    /// The rows a launch of a `width`-row rung fills — every one of the rung's baked rows, which
+    /// a launch binds whether live or padding. Total: a rung width is nonzero by type.
+    pub const fn of_rung(width: RungWidth) -> StagedRows {
+        StagedRows(width.count())
     }
 
     /// Exactly one row — a decode step. Named, so the common case cannot be spelled with a bare
@@ -642,6 +577,28 @@ impl RotaryKind {
     }
 }
 
+/// The sin table a rope source of class `kind` is staged as, read off the class head dim's rotate
+/// ([`ktir_superdsc::sdsc_abstract::RotateHalf::sin_table`]) by the bake and baked beside the
+/// source ([`Wiring::sin_srcs`]). A head dim with no factored rotate is a build error naming the
+/// model.
+pub fn sin_table_of(kind: RotaryKind, model: &str) -> SinTable<Vec<RotSign>> {
+    let hd = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
+        u64::from(kind.head_dim()),
+        model,
+    );
+    match ktir_superdsc::sdsc_abstract::RotateHalf::of(
+        hd,
+        ktir_superdsc::sdsc_abstract::Lanes::FP16,
+    ) {
+        Some(rotate) => rotate.sin_table(),
+        None => panic!(
+            "{model}: rotary class head_dim {} has no factored rotate-half form — its half \
+             straddles a stick, so no rope can read its table",
+            kind.head_dim()
+        ),
+    }
+}
+
 /// ⭐ THE PAGED STEP — what a paged forward's host fills each step, and the pool it fills it against.
 ///
 /// The attention reads its keys and values out of each layer's K and V POOLS (the cache tensors,
@@ -656,45 +613,114 @@ impl RotaryKind {
 /// persist across steps.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PagedStep {
-    pub mask: u32,
-    pub page_table: u32,
-    pub write_rows: u32,
-    pub query_rows: u32,
-    pub kv_row_pool: u32,
-    pub rep_rows: u32,
-    pub chunk_pages: u32,
-    pub chunk_masks: u32,
-    /// The int32 zero stick staged beside `kv_row_pool` ([`Self::card_int32_zero_bytes`]).
-    pub int32_zero: u32,
-    /// Pages in each layer's pools — the scheduler's block count.
-    pub pages: u32,
+    /// ⭐ THE PAGES THE KERNEL VIEWS — the context's ([`ContextPages`], the attention kernel's own
+    /// `NUM_PAGES`), minted with the step from the graph's cache and never re-placed: the one input
+    /// every walk of this step is stated over ([`Self::walk_at`]), so the walk the host stages and
+    /// the walk the kernel was compiled at are one law over one count.
+    pub view: ContextPages,
+    /// Pages in each layer's pools — the scheduler's block count. A step not yet placed holds its
+    /// context's pool ([`Self::view`]'s pages — the pool law off the card, `pool_pages::of_bake`);
+    /// the bake's pool once the step is placed over it ([`Self::over_pool`]).
+    pub pages: crate::pool_pages::PoolPages,
     /// Token slots per page — the scheduler's block size.
     pub page_slots: u32,
-    /// Query rows one forward of this bundle carries.
-    pub rows: u32,
-    /// KV heads per layer.
-    pub nkvh: u32,
-    /// The query's row width, `num_heads · head_size` — what a decode batch's fold cuts a query
-    /// row into whole sticks by ([`crate::paged_step::BatchChunking::of`]).
-    pub q_width: u32,
-    /// The head's width — whether a decode batch's fold may cut a page finer than its kv heads
-    /// ([`crate::paged_step::BatchChunking::of`]).
-    pub head_size: u32,
+    /// ⭐ THE CLASS'S HEAD GEOMETRY — the model facts' own value (query and kv heads, the head's
+    /// width, and the query width they make, proven at its constructor), so the step states its
+    /// kv heads, head width and query width once. Read through [`Self::nkvh`],
+    /// [`Self::head_size`] and [`Self::q_width`].
+    pub heads: HeadGeometry,
     /// Blocks of the page table this bundle's attention walks — the bake's
-    /// `scratchy_triton_splice::walk_pages` for the rung, so at most the context's pages.
-    pub walk: u32,
+    /// `scratchy_triton_splice::walk_pages` for the rung, so at most the context's pages: the
+    /// kernel's own `NUM_BLOCKS` type, nonzero by type.
+    pub walk: scratchy_triton_splice::WalkBlocks,
     /// What the rows are: one sequence's, or a decode batch's — one token of each of `rows`
     /// sequences, read by `batched_decode_head_major` ([`Self::batch`]).
     pub paged_rows: crate::paged_step::PagedRows,
     /// ⭐ THE QUERY'S EXTENT PAIR — the rung's own `(per-request width, capacity)`, minted once
-    /// at the bake from the rung (never a division of [`Self::rows`]) and threaded here so the
-    /// card stager and the layout state the per-request laws off the ONE pair the splice already
-    /// checks against the graph ([`QueryExtent`]'s own doc). The pair's held product IS
-    /// `rows` — the two are one fact in two spellings, pinned at the one mint
-    /// ([`crate::lower_subtile_tape_to_ktir::paged_step_of_ir`]'s agreement check) and maintained
-    /// by [`Self::on_body`]'s own re-mint, so a `PagedStep` can never carry a pair its rows
-    /// disagree with.
+    /// at the bake from the rung and threaded here so the card stager and the layout state the
+    /// per-request laws off the ONE pair the splice already checks against the graph
+    /// ([`QueryExtent`]'s own doc). Its held product is the step's query rows ([`Self::rows`]),
+    /// so the step states its rows once.
     pub extent: QueryExtent,
+    /// The op's own sliding window (`None`: causal): a query at `p` attends `[p − window + 1, p]`.
+    /// Every bound on the walk, the mask cutoff and the page table's first active block read this;
+    /// minted from the op's mask by [`crate::lower_subtile_tape_to_ktir::paged_step_of_ir`].
+    pub window: Option<std::num::NonZeroU32>,
+    /// The step's class: its index among the graph's attention geometries
+    /// (`scratchy_triton_splice::attn_step_classes`). A uniform model has only class 0 (the tids
+    /// above); a hybrid's classes each get their own tables (`PagedStepTids::of_class`,
+    /// `paged_window_of_class`).
+    pub class: AttnClass,
+}
+
+/// ⭐ AN ATTENTION CLASS — a step's index among the graph's distinct attention step geometries
+/// (`scratchy_triton_splice::attn_step_classes`'s order): the ONE index its tables' tids
+/// (`PagedStepTids::of_class`), its packed windows' (`paged_window_of_class`) and its rolled body
+/// (`RolledSuperDsc::bodies`) are all read by.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AttnClass(u32);
+
+impl AttnClass {
+    /// Class 0 — the only class a uniform model has.
+    pub const FIRST: AttnClass = AttnClass(0);
+
+    /// The class at `index` of the graph's class list.
+    pub const fn of_index(index: usize) -> AttnClass {
+        AttnClass(index as u32)
+    }
+
+    /// The class's index into every per-class list.
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl std::fmt::Display for AttnClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// ⭐ A PAGED STEP BY ITS ROWS' KIND — [`PagedStep::kind`]'s answer, exhaustive.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StepKind {
+    Sequence(SequenceStep),
+    Batch(BatchStep),
+}
+
+/// ⭐ ONE SEQUENCE'S STEP — a [`PagedStep`] whose rows are one request's (or a packed rung's windows
+/// of requests'). Minted only by [`PagedStep::kind`], so a sequence stager never re-checks the rows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SequenceStep(PagedStep);
+
+impl std::ops::Deref for SequenceStep {
+    type Target = PagedStep;
+    fn deref(&self) -> &PagedStep {
+        &self.0
+    }
+}
+
+/// ⭐ A DECODE BATCH'S STEP — a [`PagedStep`] whose rows are one token of each of its sequences, with
+/// the chunking its batched kernel folds the walk by. Minted only by [`PagedStep::kind`], so a batch
+/// stager never re-checks the rows nor re-derives the chunking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BatchStep {
+    step: PagedStep,
+    chunking: crate::paged_step::BatchChunking,
+}
+
+impl BatchStep {
+    /// The batch's chunking of its walk.
+    pub const fn chunking(&self) -> crate::paged_step::BatchChunking {
+        self.chunking
+    }
+}
+
+impl std::ops::Deref for BatchStep {
+    type Target = PagedStep;
+    fn deref(&self) -> &PagedStep {
+        &self.step
+    }
 }
 
 /// ⭐ THE ROW POOL'S PAGE — the bytes one page of `kv_row_pool` holds on the card: the run of
@@ -730,15 +756,90 @@ impl KvPool {
 }
 
 impl PagedStep {
+    /// Query rows one forward of this bundle carries — its [`Self::extent`]'s held product, so
+    /// the rows cannot disagree with the pair they are the product of.
+    pub const fn rows(self) -> u32 {
+        self.extent.graph_rows().get()
+    }
+
+    /// KV heads per layer — the class's geometry's.
+    pub const fn nkvh(self) -> KvHeads {
+        self.heads.kv_heads()
+    }
+
+    /// The head's width — whether a decode batch's fold may cut a page finer than its kv heads
+    /// ([`crate::paged_step::BatchChunking::of`]). The class's geometry's.
+    pub const fn head_size(self) -> HeadDim {
+        self.heads.head_dim()
+    }
+
+    /// The query's row width, `q_heads · head_size` — what a decode batch's fold cuts a query row
+    /// into whole sticks by ([`crate::paged_step::BatchChunking::of`]). The class's geometry's.
+    pub const fn q_width(self) -> u32 {
+        self.heads.q_width()
+    }
+
+    /// ⭐ THE STEP'S TABLES' TIDS — its class's own ([`scratchy_triton_splice::PagedStepTids::of_class`],
+    /// class 0 on the reserved sentinels). A pure function of [`Self::class`], so the step stores the
+    /// class alone: the tids cannot disagree with the class they belong to.
+    pub fn tids(self) -> scratchy_triton_splice::PagedStepTids {
+        scratchy_triton_splice::PagedStepTids::of_class(self.class.index())
+    }
+
+    /// The mask stack's tid ([`Self::tids`]).
+    pub fn mask(self) -> u32 {
+        self.tids().mask
+    }
+
+    /// The page index table's tid ([`Self::tids`]).
+    pub fn page_table(self) -> u32 {
+        self.tids().page_table
+    }
+
+    /// The KV write index's tid ([`Self::tids`]).
+    pub fn write_rows(self) -> u32 {
+        self.tids().write_rows
+    }
+
+    /// The query row index's tid ([`Self::tids`]).
+    pub fn query_rows(self) -> u32 {
+        self.tids().query_rows
+    }
+
+    /// `kv_row_pool`'s tid ([`Self::tids`]).
+    pub fn kv_row_pool(self) -> u32 {
+        self.tids().kv_row_pool
+    }
+
+    /// A decode batch's `rep_row_ids` tid ([`Self::tids`]).
+    pub fn rep_rows(self) -> u32 {
+        self.tids().rep_rows
+    }
+
+    /// A decode batch's `chunk_page_ids` tid ([`Self::tids`]).
+    pub fn chunk_pages(self) -> u32 {
+        self.tids().chunk_pages
+    }
+
+    /// A decode batch's `mask_by_chunk` tid ([`Self::tids`]).
+    pub fn chunk_masks(self) -> u32 {
+        self.tids().chunk_masks
+    }
+
+    /// The int32 zero stick staged beside `kv_row_pool` ([`Self::card_int32_zero_bytes`]).
+    pub fn int32_zero(self) -> u32 {
+        self.tids().int32_zero
+    }
+
     /// The blocks the scheduler may hand out — every page but the null page
     /// ([`crate::paged_step::page_of_block`]).
     pub const fn host_blocks(self) -> u32 {
-        self.pages - 1
+        self.pages.get() - 1
     }
 
     /// The pool's token capacity: every page's slots.
     pub const fn capacity(self) -> usize {
-        self.pages as usize * self.page_slots as usize
+        self.pages.get() as usize * self.page_slots as usize
     }
 
     /// ⭐ THE STEP OVER THE BAKE'S POOL — this step at the pool's pages
@@ -749,17 +850,24 @@ impl PagedStep {
     /// placement ([`crate::lower_subtile_tape_to_superdsc::place_kv_pools_at`]).
     pub const fn over_pool(self, pool: crate::pool_pages::PoolPages) -> Self {
         PagedStep {
-            pages: pool.get(),
+            pages: pool,
             ..self
         }
     }
 
-    /// ⭐ THE BUNDLE'S REACH — the positions its attention's walk covers. A step whose positions end at
-    /// or below this can run on the bundle from ANY start: the mask stack decides which walked keys each
-    /// row attends, so a prompt chunk over a cached prefix is this bundle's to run whenever the prefix
-    /// and the chunk both sit inside the walk. A step that ends past it would lose keys.
+    /// The positions the walk covers from its anchor. A step runs on the bundle when its
+    /// [`span`](Self::span) fits: a causal step from any start whose end fits, a windowed step by
+    /// its window's span.
     pub const fn reach(self) -> usize {
-        self.walk as usize * self.page_slots as usize
+        self.walk.get() as usize * self.page_slots as usize
+    }
+
+    /// The positions the step's queries sweep, from the earliest query's anchor block
+    /// ([`crate::paged_step::first_active`]) to the step's last position: `rows.end()` for a causal
+    /// op, the window's span for a windowed one. What [`crate::paged_step`]'s check admits against
+    /// [`Self::reach`].
+    pub fn span(self, rows: &crate::paged_step::StepRows) -> usize {
+        rows.end() - crate::paged_step::first_active(&self, rows) * self.page_slots as usize
     }
 
     /// A decode batch's chunking of this bundle's walk (`batched_decode_chunking`), derived from the
@@ -767,14 +875,33 @@ impl PagedStep {
     /// sequence's rows.
     pub const fn batch(self) -> Option<crate::paged_step::BatchChunking> {
         match self.paged_rows {
-            crate::paged_step::PagedRows::Batch => Some(crate::paged_step::BatchChunking::of(
-                self.rows,
-                self.walk,
-                self.nkvh,
-                self.q_width,
-                self.head_size,
-            )),
+            crate::paged_step::PagedRows::Batch => Some(self.chunking()),
             crate::paged_step::PagedRows::Sequence => None,
+        }
+    }
+
+    /// The chunking law over this step's rows and walk — read through [`Self::batch`] and
+    /// [`Self::kind`], the two places a batch's chunking is asked for.
+    const fn chunking(self) -> crate::paged_step::BatchChunking {
+        crate::paged_step::BatchChunking::of(
+            self.rows(),
+            self.walk.get(),
+            self.nkvh(),
+            self.q_width(),
+            self.head_size(),
+        )
+    }
+
+    /// ⭐ WHAT THIS STEP'S ROWS ARE, AS A TYPE — one sequence's ([`SequenceStep`]) or a decode batch's
+    /// ([`BatchStep`], its chunking carried beside it). The ONE mint of either: every stager takes the
+    /// kind it stages, so none re-checks the rows.
+    pub const fn kind(self) -> StepKind {
+        match self.paged_rows {
+            crate::paged_step::PagedRows::Sequence => StepKind::Sequence(SequenceStep(self)),
+            crate::paged_step::PagedRows::Batch => StepKind::Batch(BatchStep {
+                step: self,
+                chunking: self.chunking(),
+            }),
         }
     }
 
@@ -782,7 +909,25 @@ impl PagedStep {
     /// kernel at one query row of one sequence does; the prefill kernel past it and the batched
     /// decode kernel do not.
     pub const fn reads_kv_row_pool(self) -> bool {
-        self.rows == 1 && self.batch().is_none()
+        self.rows() == 1 && self.batch().is_none()
+    }
+
+    /// The folded-cache row: kv head `h` of the token at `pos` lives at pool row `(page · nkvh + h)
+    /// · page_slots + slot`, `page = blocks[pos / page_slots]`, `slot = pos % page_slots`, the
+    /// head-major page layout the kernels address. Every stager reads this.
+    pub fn cache_row(self, blocks: &[crate::paged_step::PoolPage], pos: usize, h: usize) -> usize {
+        let slots = self.page_slots as usize;
+        (blocks[pos / slots].get() as usize * self.nkvh().get() as usize + h) * slots + pos % slots
+    }
+
+    /// ⭐ THE NULL CACHE ROW — where a row with no request's KV write lands: [`NULL_SLOT`]'s own,
+    /// the null page's reserved slot, so nothing an empty slot writes reaches a request's cache
+    /// (the empty-slot law, `crate::paged_step`'s [`NULL_SLOT`]). The null spelling every stager
+    /// of sparse slots consumes; `cache_row` at the null page's own slot.
+    pub const fn null_cache_row(self, h: usize) -> usize {
+        let slots = self.page_slots as usize;
+        ((crate::paged_step::NULL_SLOT / slots) * self.nkvh().get() as usize + h) * slots
+            + crate::paged_step::NULL_SLOT % slots
     }
 
     /// ⭐ THE WALK'S STEP ON THE CARD — the bytes one trip moves the mask tile, and so the pitch the
@@ -803,11 +948,27 @@ impl PagedStep {
         rows as u64 * Df::Fp16.elems_per_stick() as u64 * 2
     }
 
+    /// ⭐ ONE WINDOW'S PAGE TABLE ON THE CARD, in bytes — one row per walked block, each at the
+    /// walk's card step ([`Self::card_walk_step`]). The ONE size both the placement
+    /// ([`Self::card_placements`]) and the card stager (`paged_step::card_step_sources`) read.
+    pub const fn card_window_table_bytes(self) -> usize {
+        self.walk.get() as usize * self.card_walk_step() as usize
+    }
+
+    /// ⭐ ONE WINDOW'S MASK STACK, in elements — `[walk · w, page_slots]`, `w` the extent's
+    /// per-request width. The ONE count both the placement (at two bytes an fp16 element) and the
+    /// card stager read.
+    pub const fn card_window_mask_elems(self) -> usize {
+        self.walk.get() as usize
+            * self.extent.per_request().get() as usize
+            * self.page_slots as usize
+    }
+
     /// `kv_row_pool` on the card: each page's run of `nkvh` rows held at
     /// [`KV_ROW_POOL_PAGE_BYTES`] int32 bytes — the run the decode walk's chained index
     /// copies per page — the pool's pages at the one page law.
     pub const fn card_kv_row_pool_bytes(self) -> u64 {
-        self.pages as u64 * KV_ROW_POOL_PAGE_BYTES
+        self.pages.get() as u64 * KV_ROW_POOL_PAGE_BYTES
     }
 
     /// The int32 zero stick on the card: one run of
@@ -828,57 +989,59 @@ impl PagedStep {
         let sticks = |words: u64| words.div_ceil(int32_stick) * int32_stick * 4;
         let slots = u64::from(self.page_slots);
         let mut v = vec![(
-            self.write_rows,
+            self.write_rows(),
             CardSeat::Step,
-            sticks(u64::from(self.rows * self.nkvh)),
+            sticks(u64::from(self.rows() * self.nkvh().get())),
         )];
         match self.batch() {
             Some(c) => {
                 let (chunks, entries) = (u64::from(c.num_chunks), u64::from(c.entries()));
                 v.extend([
                     (
-                        self.rep_rows,
+                        self.rep_rows(),
                         CardSeat::Step,
                         sticks(u64::from(c.index_rows())),
                     ),
                     (
-                        self.chunk_pages,
+                        self.chunk_pages(),
                         CardSeat::Step,
                         chunks * self.card_walk_step(),
                     ),
                     (
-                        self.chunk_masks,
+                        self.chunk_masks(),
                         CardSeat::Step,
                         chunks * entries * slots * 2,
                     ),
                 ]);
             }
             None => {
-                // ⭐ ONE ROW PER WINDOW, AT ITS OWN WINDOW TID — window `r`'s three tables (page
-                // table, mask stack, query rows) at
-                // [`ktir_superdsc::reserved_tids::paged_window_tid`] `r`, each its own region
-                // sized the ONE-REQUEST size (the step's walk), the windows
-                // packed in window order after the write rows. Window 0's tids ARE the step's
-                // own sentinels, so at one request the rows are exactly today's — same tids,
-                // same sizes, same order, byte for byte.
+                // One row per window at its own window tid of the step's class
+                // (`paged_window_of_class`), each the one-request size, packed in window order
+                // after the write rows. Window 0's tids are the class's step tables, so one class
+                // at one request is unchanged.
                 let w = u64::from(self.extent.per_request().get());
                 let windows = u64::from(self.extent.requests().get());
-                let window_tid = |r: u64, table: u32| {
-                    ktir_superdsc::reserved_tids::paged_window_tid(r as u32, table)
+                use scratchy_triton_splice::WindowTable as W;
+                let window_tid = |r: u64, table: W| {
+                    scratchy_triton_splice::paged_window_of_class(
+                        self.class.index(),
+                        r as u32,
+                        table,
+                    )
                 };
                 for r in 0..windows {
                     v.extend([
                         (
-                            window_tid(r, 1),
+                            window_tid(r, W::PageTable),
                             CardSeat::Step,
-                            u64::from(self.walk) * self.card_walk_step(),
+                            self.card_window_table_bytes() as u64,
                         ),
                         (
-                            window_tid(r, 2),
+                            window_tid(r, W::Mask),
                             CardSeat::Step,
-                            u64::from(self.walk) * w * slots * 2,
+                            self.card_window_mask_elems() as u64 * 2,
                         ),
-                        (window_tid(r, 0), CardSeat::Step, sticks(w)),
+                        (window_tid(r, W::QueryRows), CardSeat::Step, sticks(w)),
                     ]);
                 }
             }
@@ -889,12 +1052,12 @@ impl PagedStep {
         if self.reads_kv_row_pool() {
             v.extend([
                 (
-                    self.int32_zero,
+                    self.int32_zero(),
                     CardSeat::Static,
                     self.card_int32_zero_bytes(),
                 ),
                 (
-                    self.kv_row_pool,
+                    self.kv_row_pool(),
                     CardSeat::Static,
                     self.card_kv_row_pool_bytes(),
                 ),
@@ -903,59 +1066,89 @@ impl PagedStep {
         v
     }
 
-    /// ⭐ THE STEP OF THE BODY THAT RUNS — this bundle's pool and tids at a rung's own rows (a batch or
-    /// prompt-width rung is the same tape baked at `rows` rows), walking the blocks the body sweeps:
-    /// `swept` slots, whole pages for every body (a `walk_buckets` rung, or the ceiling's walk).
-    /// `None` when `swept` is no walk of this pool.
+    /// The walk of a body sweeping `swept` slots at `per_request` width: the splice's
+    /// [`scratchy_triton_splice::walk_of_sweep`] over [`Self::view`], the step's window and page
+    /// size. `None` when `swept` is no whole number of pages or reaches past the view.
     ///
-    /// ⭐ THE EXTENT IS THE LAUNCH'S OWN PAIR, by the launch's own kind — never a comparison
-    /// against the wiring's stated pair. The wiring states ONE representative of a tape the
-    /// ladders bake at several widths (the prefill ladder's rungs all bind the same tensor ids,
-    /// so one wiring serves them; `rows` here is the rung actually launching), and the runtime
-    /// truth is what the launch itself is: a `Sequence` launch is ONE request of `rows` rows —
-    /// `(rows, 1)` — and a `Batch` launch is one row per request — `(1, rows)`. Both are the
-    /// same law the bake's codegen minted each rung's own pair by, so a launch on the
-    /// representative's own width re-derives the wiring's pair exactly.
-    pub fn on_body(
-        self,
-        rows: u32,
-        paged_rows: crate::paged_step::PagedRows,
-        swept: u32,
-    ) -> Option<PagedStep> {
-        let walk = swept / self.page_slots;
-        let extent = match paged_rows {
-            crate::paged_step::PagedRows::Sequence => {
-                QueryExtent::of_baked_rung(RungWidth::of_baked_rows(rows)?, RungCap::ONE)?
-            }
-            crate::paged_step::PagedRows::Batch => {
-                QueryExtent::of_baked_rung(RungWidth::ONE, RungCap::of_baked_seqs(rows)?)?
-            }
-        };
-        (rows > 0 && walk > 0 && swept.is_multiple_of(self.page_slots) && walk <= self.pages)
-            .then_some(PagedStep {
-                rows,
-                paged_rows,
-                walk,
-                extent,
-                ..self
-            })
+    /// A windowed body walks its own bound
+    /// ([`window_walk_blocks`][crate::paged_step::window_walk_blocks]), not the rung's sweep; never
+    /// widening. Read through [`Self::staged_walk`], at the bake only.
+    fn walk_at(self, swept: u32, per_request: u32) -> Option<scratchy_triton_splice::WalkBlocks> {
+        (swept > 0
+            && swept.is_multiple_of(self.page_slots)
+            && swept / self.page_slots <= self.view.get())
+        .then(|| {
+            scratchy_triton_splice::walk_of_sweep(
+                swept,
+                self.rows(),
+                self.view.get(),
+                per_request,
+                self.window,
+                self.page_slots,
+            )
+        })
+        .and_then(std::num::NonZeroU32::new)
+        .map(scratchy_triton_splice::WalkBlocks::new)
     }
 
-    /// ⭐ THE PACKED LAUNCH'S EXTENT — the wiring's OWN stated pair, kept verbatim.
-    ///
-    /// A packed rung's wiring is not a representative of a tape baked at several widths: the
-    /// bake minted the pair `(w, s)` for THIS rung ([`QueryExtent`]'s own law), and a wave
-    /// launch IS that pair — `s` requests of `w` rows each, neither the one request of
-    /// [`Self::on_body`]'s `Sequence` law nor the one-row-per-request of its `Batch` law, so
-    /// there is no pair to re-derive from the launch's rows. Only the walk is the launch's to
-    /// derive, from the sweep of the body the session selected — exactly `on_body`'s own law.
-    pub fn on_body_packed(self, swept: u32) -> Option<PagedStep> {
-        let walk = swept / self.page_slots;
-        (self.extent.requests().get() > 1
-            && walk > 0
-            && swept.is_multiple_of(self.page_slots)
-            && walk <= self.pages)
-            .then_some(PagedStep { walk, ..self })
+    /// The walk this step is staged at for a body sweeping `swept` slots: the bake's one evaluation
+    /// of [`Self::walk_at`] at the step's own extent, recorded on the rung
+    /// ([`crate::bundle_code::RungBody::walk`]) so nothing at run time re-derives it. `None` when
+    /// `swept` is no walk of the view.
+    pub fn staged_walk(self, swept: u32) -> Option<scratchy_triton_splice::WalkBlocks> {
+        self.walk_at(swept, self.extent.per_request().get())
+    }
+
+    /// The step at a body's baked walk — the bake's view of the body it stages.
+    pub const fn at_walk(self, walk: scratchy_triton_splice::WalkBlocks) -> PagedStep {
+        PagedStep { walk, ..self }
+    }
+
+    /// ⭐ ONE SEQUENCE'S LAUNCH of a `width`-row rung at its body's baked walk — one request of
+    /// `width` rows ([`QueryExtent::one_request`]), the step as the kind its launch is, so the
+    /// sequence stager takes it without asking. Total: the walk is the bake's
+    /// ([`crate::bundle_code::RungBody::walk`]) and the pair is the width's.
+    pub const fn on_sequence_body(
+        self,
+        width: RungWidth,
+        walk: scratchy_triton_splice::WalkBlocks,
+    ) -> SequenceStep {
+        SequenceStep(PagedStep {
+            extent: QueryExtent::one_request(width),
+            paged_rows: crate::paged_step::PagedRows::Sequence,
+            walk,
+            ..self
+        })
+    }
+
+    /// ⭐ A DECODE BATCH'S LAUNCH of a `width`-row rung at its body's baked walk — `width` requests
+    /// of one row each ([`QueryExtent::one_row_each`]), its chunking carried beside it. Total.
+    pub const fn on_batch_body(
+        self,
+        width: RungWidth,
+        walk: scratchy_triton_splice::WalkBlocks,
+    ) -> BatchStep {
+        let step = PagedStep {
+            extent: QueryExtent::one_row_each(width),
+            paged_rows: crate::paged_step::PagedRows::Batch,
+            walk,
+            ..self
+        };
+        BatchStep {
+            step,
+            chunking: step.chunking(),
+        }
+    }
+
+    /// ⭐ A WAVE'S LAUNCH at its body's baked walk — the packed rung's wiring's OWN pair, kept
+    /// verbatim: the bake minted `(w, s)` for this rung ([`QueryExtent`]'s own law) and a wave
+    /// launch IS that pair, so only the walk is the body's. Total.
+    pub const fn on_body_packed(self, walk: scratchy_triton_splice::WalkBlocks) -> SequenceStep {
+        SequenceStep(PagedStep {
+            walk,
+            paged_rows: crate::paged_step::PagedRows::Sequence,
+            ..self
+        })
     }
 }
 
@@ -991,8 +1184,11 @@ pub struct Wiring {
     pub num_sources: u32,
     /// The AttnDecode runtime length mask, if the model has a maskable decode.
     pub attn_mask: Option<u32>,
-    /// The paged step's sources and pool — see [`PagedStep`]. `None` for a graph with no attention.
-    pub paged: Option<PagedStep>,
+    /// The paged steps' sources and pools, one per attention class, class-sorted (widest window
+    /// first; see [`PagedStep`]) — a hybrid-attention model's geometries each carry their own
+    /// tables, the reference's one `SpyreAttentionMetadataBuilder` per kv-cache group. A uniform
+    /// model carries exactly one, at class 0's sentinel tids. EMPTY for a graph with no attention.
+    pub paged: &'static [PagedStep],
     /// Baked `valid_len - 1`; a worker overrides per generated token.
     pub decode_position: u32,
     /// `[rows, cols]` per tensor id.
@@ -1009,21 +1205,21 @@ pub struct Wiring {
     /// Rotary `cos` / `sin` sources as `(id, full column width, rotary class)`.
     /// GQA gives more than one width (Q vs K), so this is a list, not a pair;
     /// a hybrid-attention arch (gemma-4) additionally gives CLASSES different
-    /// rotary tables, so every source carries its own [`RotaryKind`].
+    /// rotary tables, so every source carries its own [`RotaryKind`]. A SIN source also carries
+    /// the table its rope reads ([`BakedSinTable`] — signed for a rotate of stick moves, plain for a
+    /// lane factor's), baked here so every stager reads one fact.
     pub cos_srcs: &'static [(u32, u32, RotaryKind)],
-    pub sin_srcs: &'static [(u32, u32, RotaryKind)],
+    pub sin_srcs: &'static [(u32, u32, RotaryKind, BakedSinTable)],
     /// Per-layer AttnDecode wiring, in layer order.
     pub layers: &'static [LayerWiring],
     pub geometry: Geometry,
-    /// ⭐ THE KERNEL-TABLE CLASS SETS — this program's DISTINCT rope head dims and DISTINCT
-    /// attention head dims, each sorted descending. Index `i` of the rope set ↔ the tid
-    /// `rope_p_class_tid(i)` holding that class's `[hd,hd]` P table; index `i` of the attention
-    /// set ↔ `identity_class_tid(i)` holding that class's `[hd,hd]` identity. Class 0 of each is
-    /// the widest and keeps the pre-class sentinel (`ROPE_P_TID`/`IDENTITY_TID`), so a uniform
-    /// model names the same tids it always did.
+    /// The kernel-table class sets: the distinct head dims of ropes that read a P table (empty, or
+    /// `[64]`), and the distinct attention head dims, each descending. Rope class `i` is
+    /// `rope_p_class_tid(i)`, attention class `i` is `identity_class_tid(i)`; class 0 is the
+    /// sentinel.
     ///
-    /// ⛔ THE TABLES ARE BUILT AT LOAD, NOT BAKED AS LITERALS — a hybrid model's widest class is
-    /// `hd = 512` (gemma-4 production), and a 512² table is 262,144 f32 literals for one field,
+    /// ⛔ THE TABLES ARE BUILT AT LOAD, NOT BAKED AS LITERALS — a hybrid model's widest attention
+    /// class is `hd = 512` (gemma-4 production), and a 512² table is 262,144 f32 literals for one field,
     /// which is the expansion-cost rule broken in its most expensive form. The bake carries the
     /// class HEAD DIMS (a handful of u32s); `constant_acts` stages each class's table at load
     /// through the SAME shared helpers the emission used (`stage_kernel_table` + `rope_p_entry`),
@@ -1095,10 +1291,11 @@ pub struct Wiring {
     /// fresh seed/inv_t bind REFUSES LOUDLY (the PrefixMask precedent), never
     /// a held default, because a held seed row is a held TOKEN — every
     /// subsequent draw would repeat the same pick wherever temperature was
-    /// live. `None` on every rung that mints no draw (prefill rungs, host-sampled
-    /// emulators), and a `None` on a rung the worker samples through is a
-    /// wiring/consumer mismatch the launch gate names.
-    pub sample_seat: Option<SampleSeat>,
+    /// live. EVERY rung carries one: the bake mints the draw into every rung it
+    /// bakes (`mint_sample`, prefill and decode alike), and its codegen fails the
+    /// build on a rung that arrives without it — so no launch asks whether a seat
+    /// exists.
+    pub sample_seat: SampleSeat,
     /// ⭐ THE FORWARD'S OWN PHASE — the same
     /// [`crate::forward_tape::ForwardPhase`] the tape's shape carries, spelled
     /// once here and projected into the shape (`phase: self.phase`, never a
@@ -2016,14 +2213,6 @@ pub struct Wirings {
     pub decode: Wiring,
     /// `None` when the model bakes no batched-prefill program.
     pub prefill: Option<Wiring>,
-    /// ⭐ THE PACKED PREFIX RUNGS' OWN WIRINGS `[(width, seqs, Wiring)]` — one per
-    /// `(width, seqs)` pair the bake shipped (`PagedKvPool::packed_prefix_rungs`'s table), each
-    /// numbered by ITS OWN graph's tensor ids and carrying its own staged constants: a packed
-    /// rung's graph is lowered at `width · seqs` rows with its sampler folded to `seqs` rows, so
-    /// neither the solo prefill wiring nor the decode one can stage it. The worker picks the
-    /// entry whose pair matches the rung it loaded. EMPTY ⇒ no packed rungs baked (every model
-    /// whose ladder bakes none, and every build before the packed table existed).
-    pub packed_prefill: &'static [(u32, u32, Wiring)],
     /// ⭐ THE KV POOL THE BAKE PLACED — its pages (every wiring's [`PagedStep::pages`]) and one
     /// page of this world's pools: the serving step's KV budget and block. Every forward the bake
     /// ships places one; a forward whose decode places none fails the BUILD (the bake's
@@ -2049,18 +2238,18 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
     /// The rank-local batched-prefill bundle, when the model bakes one.
     pub prefill: Option<crate::manifest::KtirBundleData>,
     /// The world's ladders, as the one-rank bundle group carries its own
-    /// ([`crate::manifest::SengraphBundleGroup`]): the prefix-free prefill rungs, the decode batch
-    /// rungs and the prefix-capable prefill rungs — every rung the one-rank world serves, baked for
-    /// this world, so a sharded session serves every prompt length and live request count on its
-    /// own world's bundles.
-    pub prefill_rungs: &'static [(u32, &'static str)],
+    /// ([`crate::manifest::SengraphBundleGroup`]): the decode batch rungs and the prompt ladders —
+    /// every rung the one-rank world serves, baked for this world, so a sharded session serves every
+    /// prompt length and live request count on its own world's bundles.
     pub decode_rungs: &'static [(
         crate::manifest::RungSeqs,
         crate::manifest::SweptCols,
         crate::manifest::BundleSentinel,
         crate::manifest::RungLoadConsts,
     )],
-    pub prefill_prefix: &'static [(u32, u32, &'static str)],
+    /// The world's prompt ladders (a card-lowering field, as the bundle group's is).
+    #[cfg(feature = "spyre-lower")]
+    pub prompt: &'static crate::manifest::PromptLadders,
     /// Their launch wirings, numbered by the rank-local forwards' own tensor ids.
     pub wirings: Wirings,
     /// Per source of the one-rank forward (same indices): the slice each rank loads.
@@ -2375,10 +2564,11 @@ impl Wiring {
         r as usize * c as usize
     }
 
-    /// The KV capacity the bundle was baked at — its pools' token slots.
+    /// The KV capacity the bundle was baked at — its pools' token slots. The classes share one
+    /// pool (refused at the mint), so the first step's capacity is every class's.
     #[inline]
     pub fn capacity(&self) -> Option<usize> {
-        self.paged.map(PagedStep::capacity)
+        self.paged.first().map(|p| p.capacity())
     }
 }
 
@@ -2610,13 +2800,9 @@ pub fn synthetic_constants(env: &ConstantEnv) -> Vec<(u32, ConstValues)> {
     ));
 
     if hd >= 2 {
-        // ⭐ ONE ROPE-P PER ROPE CLASS, BUILT AT LOAD — the KERNEL of `rot = matmul(x, P)`, filled
-        // from the SHARED Kani-proven `rope_p_entry` so the on-card fill and the proof cannot
-        // drift, and staged through the kernel layout for the same reason as the identity. A
-        // composite single P is IMPOSSIBLE on a hybrid tape (the big class's contraction reads the
-        // small class's nonzero block as spurious ±1 terms), so one table per DISTINCT rope head
-        // dim. `hd >= 2` is the runtime's own guard on emitting a rope-P at all — a model with no
-        // rope has an empty class set and binds nothing, byte-identical to before.
+        // One rope-P per rope class, built at load from the Kani-proven `rope_p_entry` and staged
+        // through the kernel layout. Only a one-stick head's rope reads a table; one table per
+        // class, never a composite.
         for (class, &hd_c) in env.rope_class_hds.iter().enumerate() {
             if hd_c < 2 {
                 continue;
@@ -2969,120 +3155,6 @@ mod constant_tape_tests {
             get(sd::rope_p_class_tid(1)).unwrap(),
             "the two rope classes bound the SAME P — the composite-single-P defect"
         );
-    }
-
-    /// ⭐ THE LOAD-TIME CROSS-CHECK — `verify_class_placements` fires on exactly the desync that
-    /// produced the card garbage: a wiring/layout pair whose class set and placements disagree.
-    /// Both directions, because a one-sided check passes on the mismatch that actually happened
-    /// (the value/placement size disagreement) while missing the stale-set direction.
-    #[test]
-    fn the_class_placement_cross_check_fires_on_a_desynced_pair() {
-        use crate::lower_subtile_tape_to_superdsc as sd;
-        // A wiring with the gemma-4 tiny-allglobal class sets.
-        let wiring = Wiring {
-            rope_class_hds: &[128, 64],
-            attn_class_hds: &[128, 64],
-            ..uniform_wiring()
-        };
-        // A layout that places BOTH rope classes at the MAX size — the defect's exact shape: the
-        // placement pass's max-fold, held against the class set.
-        let lay_max = class_layout(&[
-            (sd::rope_p_class_tid(0), 128),
-            (sd::rope_p_class_tid(1), 128),
-        ]);
-        let why = wiring
-            .verify_class_placements(&lay_max)
-            .expect_err("a class-1 placement sized at the max must refuse");
-        assert!(
-            why.contains("t") && why.to_lowercase().contains("class 1"),
-            "the refusal names the class and its tid, got {why:?}"
-        );
-        // A layout that places only class 0 — the stale-set direction.
-        let lay_missing = class_layout(&[(sd::rope_p_class_tid(0), 128)]);
-        assert!(
-            wiring.verify_class_placements(&lay_missing).is_err(),
-            "a class the layout never placed must refuse"
-        );
-        // And the AGREED pair passes — the check is not a blanket refusal.
-        let lay_ok = class_layout(&[
-            (sd::rope_p_class_tid(0), 128),
-            (sd::rope_p_class_tid(1), 64),
-            (sd::identity_class_tid(0), 128),
-            (sd::identity_class_tid(1), 64),
-        ]);
-        wiring
-            .verify_class_placements(&lay_ok)
-            .expect("an agreed wiring/layout pair passes");
-
-        // ⭐ A UNIFORM MODEL'S PAIR, STILL ONE CLASS — the byte-identity case: class 0 is the
-        // sentinel and the check is satisfied by the single placement it always had.
-        let uniform = Wiring {
-            rope_class_hds: &[64],
-            attn_class_hds: &[64],
-            ..uniform_wiring()
-        };
-        let lay_uniform = class_layout(&[
-            (sd::rope_p_class_tid(0), 64),
-            (sd::identity_class_tid(0), 64),
-        ]);
-        uniform
-            .verify_class_placements(&lay_uniform)
-            .expect("a uniform model's single-class pair passes");
-    }
-
-    /// A minimal `Wiring` for the cross-check tests — only the class fields are load-bearing.
-    fn uniform_wiring() -> Wiring {
-        Wiring {
-            result: 0,
-            result_dtype: scratchy_tensors::DType::F16,
-            num_sources: 0,
-            attn_mask: None,
-            paged: None,
-            decode_position: 0,
-            tensor_shapes: &[],
-            embed_src: 0,
-            cos_srcs: &[],
-            sin_srcs: &[],
-            layers: &[],
-            geometry: Geometry {
-                hidden: 128,
-                kv_dim: 128,
-                vocab: 512,
-                layers: 1,
-                head_dim: 64,
-                nqh: 2,
-                rope_theta_bits: 0,
-            },
-            rope_class_hds: &[],
-            attn_class_hds: &[],
-            rms_invcols: &[],
-            scalarmul_scales: &[],
-            fp8_k_pads: &[],
-            weight_scale_folds: &[],
-            load_consts: &[],
-            sample_seat: None,
-            phase: crate::forward_tape::ForwardPhase::Prefill,
-        }
-    }
-
-    /// A layout placing one `[hd,hd]` fp16 table per `(tid, hd)` pair.
-    fn class_layout(tables: &[(u32, u32)]) -> bundle::BundleLayout<'static> {
-        bundle::BundleLayout {
-            places: std::borrow::Cow::Owned(
-                tables
-                    .iter()
-                    .map(|&(tid, hd)| bundle::Placement {
-                        id: bundle::PlaceId::Act(tid),
-                        segment: 0,
-                        bank: 0,
-                        offset: 0,
-                        size: hd as u64 * hd as u64 * 2,
-                        is_logits: false,
-                    })
-                    .collect(),
-            ),
-            ..Default::default()
-        }
     }
 
     /// The staged pad lanes spell the sampler's all-NaN answer (#666): an all-NaN row's one-hot

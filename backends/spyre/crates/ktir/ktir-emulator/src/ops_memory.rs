@@ -36,7 +36,7 @@
 //!   * **indirect** (`indirect_load` / `indirect_store`) — gather/scatter via
 //!     index views, mirroring `MemoryOps.indirect_*`.
 
-use crate::affine::{AffineMap, AffineSet, BoxSet, SymBoxSet, eval_bound};
+use crate::affine::{AffineExpr, AffineMap, AffineSet, BoxSet, SymBoxSet, eval_bound};
 use crate::context::CoreContext;
 use crate::dialects::{Dispatch, LatencyCategory};
 use crate::dtypes::DType;
@@ -600,12 +600,16 @@ pub fn indirect_load(
         ));
     }
 
+    let out_shape = result_shape.unwrap_or_else(|| iat.shape.clone());
+    let tile_ref = iat.parent_ref.to_tile_ref();
+    if let Some(offsets) = row_run_offsets(ctx, iat, &tile_ref) {
+        let mut tile = load_at_offsets(ctx, &tile_ref, &offsets?, None, Some(out_shape))?;
+        tile.index_unique_sticks = Some(0);
+        return Ok(tile);
+    }
     let points = enumerate_in_vso_order(iat);
     let (idx_values, idx_unique_sticks) = resolve_idx_reads(ctx, iat, &points)?;
     let coords = build_indirect_coords(iat, &idx_values, &points)?;
-
-    let out_shape = result_shape.unwrap_or_else(|| iat.shape.clone());
-    let tile_ref = iat.parent_ref.to_tile_ref();
     let mut tile = load_data(ctx, &tile_ref, Some(&coords), Some(out_shape))?;
     tile.index_unique_sticks = Some(idx_unique_sticks);
     Ok(tile)
@@ -634,12 +638,152 @@ pub fn indirect_store(
         ));
     }
 
+    let tile_ref = iat.parent_ref.to_tile_ref();
+    if let Some(offsets) = row_run_offsets(ctx, iat, &tile_ref) {
+        return store_at_offsets(ctx, &tile.as_f32(), &tile_ref, &offsets?, None);
+    }
     let points = enumerate_in_vso_order(iat);
     let (idx_values, idx_unique_sticks) = resolve_idx_reads(ctx, iat, &points)?;
     let coords = build_indirect_coords(iat, &idx_values, &points)?;
-    let tile_ref = iat.parent_ref.to_tile_ref();
     let data_sticks = store_data(ctx, tile, &tile_ref, Some(&coords))?;
     Ok(data_sticks + idx_unique_sticks)
+}
+
+/// How far `expr` moves per unit step of `dim` when it moves by a constant amount — `Some(0)` when
+/// it does not read `dim` at all, `None` when the step is not one constant (a floor-div, mod, max
+/// or min of `dim`, a product of `dim` by a non-constant, or a `ref` atom).
+fn step_along(expr: &AffineExpr, dim: usize) -> Option<i64> {
+    fn reads(expr: &AffineExpr, dim: usize) -> bool {
+        match expr {
+            AffineExpr::Dim(i) => *i == dim,
+            AffineExpr::Sym(_) | AffineExpr::Const(_) => false,
+            AffineExpr::Ref(_) => true,
+            AffineExpr::Neg(a) => reads(a, dim),
+            AffineExpr::Add(a, b)
+            | AffineExpr::Sub(a, b)
+            | AffineExpr::Mul(a, b)
+            | AffineExpr::FloorDiv(a, b)
+            | AffineExpr::Mod(a, b)
+            | AffineExpr::Max(a, b)
+            | AffineExpr::Min(a, b) => reads(a, dim) || reads(b, dim),
+        }
+    }
+    match expr {
+        AffineExpr::Dim(i) => Some(i64::from(*i == dim)),
+        AffineExpr::Sym(_) | AffineExpr::Const(_) => Some(0),
+        AffineExpr::Ref(_) => None,
+        AffineExpr::Neg(a) => step_along(a, dim).map(|s| -s),
+        AffineExpr::Add(a, b) => Some(step_along(a, dim)? + step_along(b, dim)?),
+        AffineExpr::Sub(a, b) => Some(step_along(a, dim)? - step_along(b, dim)?),
+        AffineExpr::Mul(a, b) => match (a, b) {
+            (AffineExpr::Const(c), x) | (x, AffineExpr::Const(c)) => Some(c * step_along(x, dim)?),
+            _ if !reads(a, dim) && !reads(b, dim) => Some(0),
+            _ => None,
+        },
+        AffineExpr::FloorDiv(..)
+        | AffineExpr::Mod(..)
+        | AffineExpr::Max(..)
+        | AffineExpr::Min(..) => (!reads(expr, dim)).then_some(0),
+    }
+}
+
+/// ⭐ THE ROW-RUN GATHER — the flat element offsets of an indirect access, resolved ONCE PER ROW of
+/// its variable space instead of once per point, when every coordinate moves by a constant along
+/// the innermost variable and no index read depends on it (a paged KV page: the block table names
+/// the page once per row, the row walks its columns). The points are the variable space's full box
+/// in row-major order — the order [`enumerate_in_vso_order`] yields — and each row's offsets are its
+/// first point's (the same index reads, the same coordinate law as [`build_indirect_coords`] and
+/// [`flat_memory_offsets`]) plus the constant step, so the offsets are the per-point path's own.
+/// `None` when the shape does not apply (a constrained or reordered variable space, a coordinate
+/// that does not step by a constant, metered sticks, a malformed tile the per-point path reports),
+/// and the caller takes the per-point path.
+fn row_run_offsets(
+    ctx: &CoreContext,
+    iat: &IndirectAccessTile,
+    tile_ref: &TileRef,
+) -> Option<Result<Vec<i64>, String>> {
+    let nv = iat.shape.len();
+    if ctx.track_sticks()
+        || nv == 0
+        || iat
+            .variables_space_order
+            .as_ref()
+            .is_some_and(|vso| !vso.is_identity())
+        || iat.variables_space_set.num_dims != nv
+        || !iat.variables_space_set.is_full(&iat.shape)
+        || iat.dim_subscripts.len() != tile_ref.strides.len()
+    {
+        return None;
+    }
+    let inner = nv - 1;
+    // Each coordinate's step along the innermost variable; an index read must not move along it.
+    let mut steps = Vec::with_capacity(iat.dim_subscripts.len());
+    for sub in &iat.dim_subscripts {
+        steps.push(match sub {
+            DimSubscript::Direct { var_index } if *var_index < nv => i64::from(*var_index == inner),
+            DimSubscript::DirectExpr { map } if !map.exprs.is_empty() => {
+                step_along(&map.exprs[0], inner)?
+            }
+            DimSubscript::DirectSub { sub } => step_along(&sub.expr, inner)?,
+            DimSubscript::Indirect { view, idx_exprs }
+                if *view < iat.index_views.len()
+                    && !idx_exprs.is_empty()
+                    && idx_exprs
+                        .iter()
+                        .all(|e| step_along(&e.expr, inner) == Some(0)) =>
+            {
+                0
+            }
+            _ => return None,
+        });
+    }
+    let step: i64 = steps
+        .iter()
+        .zip(&tile_ref.strides)
+        .map(|(s, st)| s * st)
+        .sum();
+    let width = iat.shape[inner];
+    let rows: usize = iat.shape[..inner].iter().product();
+    let mut offsets = Vec::with_capacity(rows * width);
+    let mut pt = vec![0i64; nv];
+    for _ in 0..rows {
+        let mut first = 0i64;
+        for (sub, &stride) in iat.dim_subscripts.iter().zip(&tile_ref.strides) {
+            let coord = match sub {
+                DimSubscript::Direct { var_index } => pt[*var_index],
+                DimSubscript::DirectExpr { map } => map.exprs[0].eval(&pt, &[]),
+                DimSubscript::DirectSub { sub } => sub.eval(&pt),
+                DimSubscript::Indirect { view, idx_exprs } => {
+                    let iv = &iat.index_views[*view];
+                    let bpe = iv.dtype.bytes_per_elem();
+                    let offset: i64 = idx_exprs
+                        .iter()
+                        .zip(&iv.strides)
+                        .map(|(e, &s)| e.eval(&pt) * s)
+                        .sum();
+                    let raw = read_raw(ctx, iv.space, iv.byte_address() + offset * bpe as i64, bpe);
+                    let raw_idx = decode(&raw, iv.dtype, 1)[0] as i64;
+                    if raw_idx < 0 {
+                        return Some(Err(format!(
+                            "indirect index {raw_idx} from index_view {view} is negative"
+                        )));
+                    }
+                    raw_idx
+                }
+            };
+            first += coord * stride;
+        }
+        offsets.extend((0..width as i64).map(|k| first + k * step));
+        // Advance the outer point (rightmost outer variable innermost).
+        for d in (0..inner).rev() {
+            pt[d] += 1;
+            if pt[d] < iat.shape[d] as i64 {
+                break;
+            }
+            pt[d] = 0;
+        }
+    }
+    Some(Ok(offsets))
 }
 
 /// Port of `_enumerate_in_vso_order`. Enumerate variable-space points; if a
@@ -652,7 +796,7 @@ fn enumerate_in_vso_order(iat: &IndirectAccessTile) -> Vec<Vec<i64>> {
     if let Some(vso) = &iat.variables_space_order
         && !vso.is_identity()
     {
-        points.sort_by_key(|a| vso.eval(a, &[]));
+        points.sort_by_cached_key(|a| vso.eval(a, &[]));
     }
     points
 }
@@ -711,6 +855,9 @@ fn resolve_idx_reads(
         };
         let mut sticks: std::collections::HashSet<i64> = std::collections::HashSet::new();
         let mut read_at: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        // The last address read and its value: a slab gather's consecutive points read one table
+        // entry, so most points are answered here without hashing.
+        let mut last: Option<(i64, i64)> = None;
 
         // For every enumerated point (and every indirect dim that uses this
         // view), read one index value. Indirect dims sharing a view append in
@@ -741,10 +888,17 @@ fn resolve_idx_reads(
                     if let Some(sb) = stick_bytes {
                         sticks.insert(byte_addr / sb);
                     }
-                    let v = *read_at.entry(byte_addr).or_insert_with(|| {
-                        let raw = read_raw(ctx, space, byte_addr, bpe);
-                        decode(&raw, iv.dtype, 1)[0] as i64
-                    });
+                    let v = match last {
+                        Some((addr, v)) if addr == byte_addr => v,
+                        _ => {
+                            let v = *read_at.entry(byte_addr).or_insert_with(|| {
+                                let raw = read_raw(ctx, space, byte_addr, bpe);
+                                decode(&raw, iv.dtype, 1)[0] as i64
+                            });
+                            last = Some((byte_addr, v));
+                            v
+                        }
+                    };
                     values.push(v);
                 }
             }
@@ -768,8 +922,9 @@ fn build_indirect_coords(
     idx_values: &std::collections::HashMap<usize, Vec<i64>>,
     points: &[Vec<i64>],
 ) -> Result<Vec<Vec<i64>>, String> {
-    // Per-view consumption cursors (positional, in lockstep with resolve_idx_reads).
-    let mut cursors: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    // Per-view consumption cursors (positional, in lockstep with resolve_idx_reads) — a tile names a
+    // handful of views, so a short list beats hashing per point.
+    let mut cursors: Vec<(usize, usize)> = Vec::new();
 
     let mut coords: Vec<Vec<i64>> = Vec::with_capacity(points.len());
     for pt in points {
@@ -783,14 +938,21 @@ fn build_indirect_coords(
                     coord.push(v);
                 }
                 DimSubscript::DirectExpr { map } => {
-                    let r = map.eval(pt, &[]);
-                    coord.push(r[0]);
+                    // The map's first result, evaluated alone — no result vector per point.
+                    coord.push(map.exprs[0].eval(pt, &[]));
                 }
                 DimSubscript::DirectSub { sub } => {
                     coord.push(sub.eval(pt));
                 }
                 DimSubscript::Indirect { view, .. } => {
-                    let cur = cursors.entry(*view).or_insert(0);
+                    let at = match cursors.iter().position(|(v, _)| v == view) {
+                        Some(at) => at,
+                        None => {
+                            cursors.push((*view, 0));
+                            cursors.len() - 1
+                        }
+                    };
+                    let cur = &mut cursors[at].1;
                     let vals = idx_values
                         .get(view)
                         .ok_or_else(|| format!("indirect: no resolved values for view {view}"))?;
@@ -950,29 +1112,31 @@ pub fn load_data(
             let outer_strides = &tile_ref.strides[..nd - 1];
             let outer_n = n / inner.max(1);
             let mut idx = vec![0usize; outer_shape.len()];
-            for run in 0..outer_n {
-                let elem_off: i64 = idx
-                    .iter()
-                    .zip(outer_strides)
-                    .map(|(&c, &s)| c as i64 * s)
-                    .sum();
-                let addr = tile_ref.base_ptr + elem_off * bpe as i64;
-                read_decoded_into(
-                    ctx,
-                    space,
-                    addr,
-                    &mut data[run * inner..run * inner + inner],
-                    dtype,
-                );
-                // Advance the outer multi-index (rightmost = innermost outer axis).
-                for d in (0..outer_shape.len()).rev() {
-                    idx[d] += 1;
-                    if idx[d] < outer_shape[d] {
-                        break;
+            // One cursor for every run: the runs of one tile sit in one allocation, which it
+            // resolves once.
+            with_read_cursor(ctx, space, |cursor| {
+                for run in 0..outer_n {
+                    let elem_off: i64 = idx
+                        .iter()
+                        .zip(outer_strides)
+                        .map(|(&c, &s)| c as i64 * s)
+                        .sum();
+                    let addr = tile_ref.base_ptr + elem_off * bpe as i64;
+                    cursor.read_decoded_into(
+                        addr,
+                        &mut data[run * inner..run * inner + inner],
+                        dtype,
+                    );
+                    // Advance the outer multi-index (rightmost = innermost outer axis).
+                    for d in (0..outer_shape.len()).rev() {
+                        idx[d] += 1;
+                        if idx[d] < outer_shape[d] {
+                            break;
+                        }
+                        idx[d] = 0;
                     }
-                    idx[d] = 0;
                 }
-            }
+            });
         }
         write_to_lx(ctx, &data, dtype);
         let out_shape = result_shape.unwrap_or_else(|| tile_ref.shape.clone());
@@ -989,12 +1153,27 @@ pub fn load_data(
         coords,
         stick_bytes,
     );
-    let (lo, span) = touched_span(ctx, space, tile_ref.base_ptr, &offsets, bpe);
+    load_at_offsets(ctx, tile_ref, &offsets, unique_sticks, result_shape)
+}
+
+/// The gather at flat element `offsets` off the view's base, in their order — the tail every
+/// offset-addressed load shares: one span read, then only the selected elements decoded.
+fn load_at_offsets(
+    ctx: &mut CoreContext,
+    tile_ref: &TileRef,
+    offsets: &[i64],
+    unique_sticks: Option<usize>,
+    result_shape: Option<Vec<usize>>,
+) -> Result<Tile, String> {
+    let dtype = tile_ref.dtype;
+    let bpe = dtype.bytes_per_elem();
+    let space = tile_ref.memref.space;
+    let (lo, span) = touched_span(ctx, space, tile_ref.base_ptr, offsets, bpe);
     let raw = read_raw(ctx, space, tile_ref.base_ptr + lo * bpe as i64, span * bpe);
     // Decode only the selected offsets — not the whole span (which can be ~18×
     // larger for strided accesses).
     let gathered = if lo == 0 {
-        decode_gather(&raw, &offsets, dtype)
+        decode_gather(&raw, offsets, dtype)
     } else {
         let rebased: Vec<i64> = offsets.iter().map(|o| o - lo).collect();
         decode_gather(&raw, &rebased, dtype)
@@ -1149,6 +1328,21 @@ pub fn store_data(
         coords,
         stick_bytes,
     );
+    store_at_offsets(ctx, &tile_data, tile_ref, &offsets, unique_sticks)
+}
+
+/// The scatter of `tile_data` to flat element `offsets` off the view's base — the tail every
+/// offset-addressed store shares: a read-modify-write of the span the offsets touch.
+fn store_at_offsets(
+    ctx: &mut CoreContext,
+    tile_data: &[f32],
+    tile_ref: &TileRef,
+    offsets: &[i64],
+    unique_sticks: Option<usize>,
+) -> Result<usize, String> {
+    let dtype = tile_ref.dtype;
+    let bpe = dtype.bytes_per_elem();
+    let space = tile_ref.memref.space;
     // Spec: a ktdp.store's data-tile shape is 1:1 with the access tile's logical
     // iteration shape, so the enumerated coord count must equal the data length.
     // A mismatch means the access tile escaped its nominal box (the production-
@@ -1165,7 +1359,7 @@ pub fn store_data(
             offsets.len()
         ));
     }
-    let (lo, span) = touched_span(ctx, space, tile_ref.base_ptr, &offsets, bpe);
+    let (lo, span) = touched_span(ctx, space, tile_ref.base_ptr, offsets, bpe);
     let at = tile_ref.base_ptr + lo * bpe as i64;
     let raw = read_raw(ctx, space, at, span * bpe);
     let mut flat = decode(&raw, dtype, span);
@@ -1337,20 +1531,19 @@ fn read_decoded(
     }
 }
 
-/// Decode `out.len()` elements at `byte_addr` directly INTO `out` (no Vec) — the
-/// row-contiguous load decodes each strided run into its slice of the result.
-fn read_decoded_into(
+/// Run `f` over a [`ReadCursor`](crate::machine_state::memory::ReadCursor) on the right backing
+/// store — the row-contiguous load decodes each strided run through it into its slice of the
+/// result.
+fn with_read_cursor<R>(
     ctx: &CoreContext,
     space: MemorySpace,
-    byte_addr: i64,
-    out: &mut [f32],
-    dtype: DType,
-) {
+    f: impl FnOnce(&mut crate::machine_state::memory::ReadCursor<'_>) -> R,
+) -> R {
     match space {
-        MemorySpace::Hbm => ctx.hbm.borrow().read_decoded_into(byte_addr, out, dtype),
+        MemorySpace::Hbm => f(&mut ctx.hbm.borrow().read_cursor()),
         MemorySpace::Lx { core_id } => {
             let lx = ctx.get_lx(core_id.map(|c| c as usize));
-            lx.borrow().read_decoded_into(byte_addr, out, dtype);
+            f(&mut lx.borrow().read_cursor())
         }
     }
 }

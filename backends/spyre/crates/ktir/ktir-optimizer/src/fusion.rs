@@ -65,27 +65,23 @@ pub struct ProgramSpec {
 }
 
 /// One execution unit produced by [`plan_segments`]: either a fused run of
-/// consecutive non-attention nodes (run once at grid `[1,1]`, with intra-segment
-/// HBM edges forwarded as SSA) or a single attention node kept verbatim so the
-/// executor runs it across its NATIVE head-parallel grid.
+/// consecutive fusable nodes (run once at grid `[1,1]`, with intra-segment HBM
+/// edges forwarded as SSA) or a single node kept verbatim so the executor runs
+/// it across its NATIVE grid.
 ///
-/// Why the split: an attention node selects its head with
-/// `ktdp.get_compute_tile_id` against a grid like `[32,1]`/`[9,1]`. Collapsed
-/// into a single `[1,1]` function that primitive returns 0, so only head 0's
-/// slice is computed — the rest of the output rows stay whatever the input was.
-/// Running that node SEPARATELY at its native grid drives every head's core
-/// (the per-node multi-core SPMD path, verified correct), and threading the
-/// inter-segment tensors through HBM stitches the segments back together in
-/// program order.
+/// Why the split: a node whose body reads `ktdp.get_compute_tile_id` (or a door) cannot collapse
+/// into a `[1,1]` function, where the tile id is 0 and a work-divided body computes only core 0's
+/// blocks ([`work_divided`]). Run separately at its native grid, with inter-segment tensors
+/// threaded through HBM.
 #[derive(Clone, Debug)]
 pub enum Segment<'a> {
-    /// A fused function over a maximal run of consecutive non-attention nodes.
+    /// A fused function over a maximal run of consecutive fusable nodes.
     /// Its `func.grid` is `[1,1]`; the GPU GEMM reconstruction handles the
     /// token-parallel (`[8,1]`) matmul nodes folded in here by ignoring the SPMD
     /// grid and rebuilding the whole GEMM. Pointer args are named `%t<id>_ptr`.
     Fused(FusedSegment<'a>),
-    /// A single node the executor must run SEPARATELY from any fused run — an
-    /// attention node at its native multi-core grid (the `bindings` carry the
+    /// A single node the executor must run SEPARATELY from any fused run — a
+    /// work-divided node at its native multi-core grid (the `bindings` carry the
     /// original arg→tensor mapping the executor marshals), or a chained-head
     /// DOOR (#603) whose host implementation the resident substitutes by
     /// `program` kind.
@@ -241,33 +237,46 @@ pub fn node_partition_dims(func: &IRFunction, node: &NodeSpec) -> PartitionDims 
     PartitionDims { reads, writes }
 }
 
+/// Work division, read off the body: true iff the op stream contains `ktdp.get_compute_tile_id`.
+/// `distribute_work` rewrites every `tt.get_program_id` into `scf.for %pid = %core_id to
+/// %num_blocks step %num_cores`, so such a body walks `1/NC` of its blocks per core and a fused
+/// `[1,1]` run computes core 0's only (the batch rung's sampler wrote row 0 and left rows 1..31 at
+/// their seed). It runs at its native grid ([`Segment::Native`]); a body with no tile-id read is
+/// whole-work at any grid.
+pub fn work_divided(func: &IRFunction) -> bool {
+    func.ops_deep()
+        .iter()
+        .any(|op| op.op_type == OpKind::KtdpGetComputeTileId)
+}
+
 /// Partition `spec` into ordered execution segments: maximal runs of consecutive
-/// non-attention nodes fused into one `[1,1]` function each, with every
-/// attention node kept as its own [`Segment::Native`] to run at its native grid.
+/// fusable nodes fused into one `[1,1]` function each, with every node a law
+/// holds out (a DOOR, a work-divided body) kept as its own [`Segment::Native`]
+/// to run at its native grid.
 ///
 /// Each fused segment is fused with a segment-LOCAL `ProgramSpec` whose
 /// `sources`/`results` are widened to pin every tensor that crosses the
 /// segment's boundary (read from another segment / a true source, or written
 /// for another segment / a true result) as an HBM pointer arg. Only edges
 /// internal to the run forward as SSA / `extract_slice`; boundary edges stay HBM
-/// so the caller can thread them between segments and the native attention nodes.
+/// so the caller can thread them between segments and the native nodes.
 ///
 /// The returned segments execute in order; the caller marshals one HBM buffer
 /// per tensor id, runs each segment (fused via the interpreter at `[1,1]`,
 /// native at its grid), and copies every output buffer forward — exactly the
-/// proven per-node threading, just with non-attention runs collapsed.
+/// proven per-node threading, just with fusable runs collapsed.
 pub fn plan_segments<'a>(
     a: &'a Arena,
     module: &IRModule<'a>,
     spec: &ProgramSpec,
 ) -> Result<Vec<Segment<'a>>, String> {
-    // No LX budget: maximal-fuse every non-attention run (the historical behavior;
+    // No LX budget: maximal-fuse every fusable run (the historical behavior;
     // the optimizer's own unit tests use this).
     plan_segments_budgeted(a, module, spec, usize::MAX, &HashMap::new())
 }
 
 /// Like [`plan_segments`], but bounds each FUSED segment's peak LX live-set to
-/// `lx_budget` bytes — splitting a maximal non-attention run into several fused
+/// `lx_budget` bytes — splitting a maximal fusable run into several fused
 /// segments when its co-resident `[m, *]` intermediates would overflow LX.
 /// `tensor_bytes[id]` is a tensor's LX footprint (numel × storage-dtype bytes).
 ///
@@ -283,26 +292,26 @@ pub fn plan_segments_budgeted<'a>(
     lx_budget: usize,
     tensor_bytes: &HashMap<u64, usize>,
 ) -> Result<Vec<Segment<'a>>, String> {
-    // Per-node DOOR classification (the chained head, #603). A door node's KTIR
-    // body is a STRUCTURAL SKELETON minted for the card-side door assembly — a
-    // load of the first operand's view and a store to the last — not door
-    // semantics, so executing it op by op inside a fused function computes a
-    // copy, not the door. Isolated as its own `Segment::Native` (the same law
-    // so the resident executor can substitute the host door, keyed on the
-    // node's CARRIED `program` kind — the mint's one statement of the fact,
-    // never the func name (the spelling this crate retired). NO opt-out: the
-    // door's decomposed path is the missing-Strides refusal, not an oracle, so
-    // there is nothing sound to fall back to.
-    let door: Vec<bool> = spec
+    // A node runs native, never collapsed into a fused `[1,1]` function, when:
+    //
+    // 1. it is a door (the chained head, #603): its KTIR body is a structural skeleton for the
+    //   card-side door, not door semantics; isolated so the resident executor substitutes the host
+    //   door, keyed on the node's carried `program` kind;
+    // 2. it is work-divided ([`work_divided`]): its own lowering divides its blocks across cores,
+    //   so it runs at its native grid.
+    let native: Vec<bool> = spec
         .nodes
         .iter()
         .map(|n| {
-            matches!(
+            if matches!(
                 n.program,
                 Program::EmbedRowGather { .. } | Program::ChainStage { .. }
-            )
+            ) {
+                return Ok(true);
+            }
+            Ok(work_divided(module.get_function(&n.func)?))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
 
     // For widening segment-local sources/results: which node indices produce /
     // consume each tensor, across the WHOLE program.
@@ -329,15 +338,15 @@ pub fn plan_segments_budgeted<'a>(
     let mut segments: Vec<Segment> = Vec::new();
     let mut i = 0;
     while i < spec.nodes.len() {
-        if door[i] {
+        if native[i] {
             segments.push(Segment::Native(spec.nodes[i].clone()));
             i += 1;
             continue;
         }
-        // Maximal run [start, j) of consecutive non-door nodes.
+        // Maximal run [start, j) of consecutive fusable nodes.
         let start = i;
         let mut j = i;
-        while j < spec.nodes.len() && !door[j] {
+        while j < spec.nodes.len() && !native[j] {
             j += 1;
         }
         // Split the maximal run into sub-runs that each fit the LX live-set
@@ -1220,6 +1229,44 @@ mod tests {
         (func, in_ssa, out_ssa)
     }
 
+    /// A work-divided node: the folded single-trip form the ladder mints for a pid-reading kernel
+    /// at one work item per core; the compute-tile id addresses the access tiles directly (the
+    /// sampler's `[pid, 0]` loads at grid `[rows]`).
+    fn work_divided_node(name: &str, shape: i64) -> (IRFunction<'static>, Ssa, Ssa) {
+        let mut ops = Ops::new();
+        let mk_view = |ops: &mut Ops, res: &'static str, arg: &'static str| {
+            let o = ops.op(Some(res), OpKind::KtdpConstructMemoryView, &[arg]);
+            let o = ops.attr(o, AttrKey::Shape, ops.int_list(vec![shape]));
+            let o = ops.attr(o, AttrKey::Strides, ops.int_list(vec![1]));
+            let o = ops.attr(o, AttrKey::MemorySpace, Attr::Str("HBM"));
+            ops.attr(o, AttrKey::Dtype, Attr::Dtype(DType::F16))
+        };
+        let mk_tile = |ops: &mut Ops, res: &'static str, view: &'static str| {
+            // The tile's index IS the landmark — core c's slice of the view.
+            let o = ops.op(Some(res), OpKind::KtdpConstructAccessTile, &[view, "%ctid"]);
+            ops.attr(o, AttrKey::Shape, ops.int_list(vec![shape]))
+        };
+        let body = vec![
+            ops.op(Some("%ctid"), OpKind::KtdpGetComputeTileId, &[]),
+            mk_view(&mut ops, "%vin", "%in"),
+            mk_tile(&mut ops, "%tin", "%vin"),
+            ops.op(Some("%loaded"), OpKind::KtdpLoad, &["%tin"]),
+            mk_view(&mut ops, "%vout", "%out"),
+            mk_tile(&mut ops, "%tout", "%vout"),
+            ops.op(None, OpKind::KtdpStore, &["%loaded", "%tout"]),
+            ops.op(None, OpKind::FuncReturn, &[]),
+        ];
+        let in_ssa = ops.ssa("%in");
+        let out_ssa = ops.ssa("%out");
+        let func = ops.func(
+            name,
+            &[("%in", IrType::Index), ("%out", IrType::Index)],
+            body,
+            (32, 1, 1),
+        );
+        (func, in_ssa, out_ssa)
+    }
+
     /// Consumer that reads a contiguous sub-tile of `%in` at a dynamic offset
     /// (`construct_access_tile %vin[%c0]`, identity base_map) — the tiled edge
     /// forwards via `tensor.extract_slice`. Produces a `tile`-sized result
@@ -1606,5 +1653,36 @@ mod tests {
             vec![1, 4],
             "intra-run edges forwarded: {tensor_ids:?}"
         );
+    }
+
+    #[test]
+    fn plan_isolates_work_divided_node_into_native_segment() {
+        // a -> b -> c where b's body reads the compute-tile id (the sampler's folded work loop):
+        // the planner isolates b as Native, the same law the resident's Native arm runs at the
+        // node's grid.
+        let (fa, a_in, a_out) = copy_node("a", 16, true);
+        let (fb, b_in, b_out) = work_divided_node("b", 16);
+        let (fc, c_in, c_out) = copy_node("c", 16, true);
+        let m = module(vec![fa, fb, fc]);
+        let spec = three_node_spec(a_in, a_out, b_in, b_out, c_in, c_out);
+        assert!(
+            !work_divided(&fa),
+            "a whole-work body does not read the tile id"
+        );
+        assert!(work_divided(&fb), "b's body reads the tile id");
+        let segs = plan_segments(Arena::global(), &m, &spec).unwrap();
+        assert_eq!(
+            segs.len(),
+            3,
+            "the work-divided node breaks the run: [fused a], [native b], [fused c]"
+        );
+        match &segs[1] {
+            Segment::Native(n) => {
+                assert_eq!(n.func, "b", "the work-divided node stays native")
+            }
+            _ => panic!("expected the work-divided node in a native segment, never fused"),
+        }
+        assert!(matches!(segs[0], Segment::Fused(_)), "node a fused");
+        assert!(matches!(segs[2], Segment::Fused(_)), "node c fused");
     }
 }

@@ -208,12 +208,10 @@ pub(crate) trait LaunchEnd {
     type Seat<'s>;
     /// What the launch hands back.
     type Out;
-    /// The end's seat, from the launch's own `(seat, width)` pair: [`Picks`] refuses a bundle
-    /// that mints no draw — before anything stages.
-    fn seat<'s>(
-        seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>>;
+    /// The end's seat, from the launch's own `(seat, width)` pair — every rung mints the draw, so
+    /// every launch has one.
+    fn seat<'s>(seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth))
+    -> Self::Seat<'s>;
     /// After the doorbell: defer what this end owes, and ARM THE STEP'S LANDING on the lead
     /// card's step queue — the read's own landing when this end picks (it fires behind the
     /// forward on the FIFO, so waiting it proves the forward retired), the forward latch when
@@ -241,12 +239,7 @@ impl LaunchEnd for Forwards {
     type Seat<'s> = ();
     type Out = ();
 
-    fn seat<'s>(
-        _seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        _b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>> {
-        Ok(())
-    }
+    fn seat(_seat: (&scratchy_target_spyre::wiring::SampleSeat, SeatWidth)) {}
 
     fn defer(
         pf: &mut SuperDscSession,
@@ -281,16 +274,9 @@ impl LaunchEnd for Picks {
     type Out = SubmittedDecode;
 
     fn seat<'s>(
-        seat: Option<(&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth)>,
-        b: &BundleMeta,
-    ) -> ExecutorResult<Self::Seat<'s>> {
-        seat.ok_or_else(|| {
-            werr(format!(
-                "bundle has no sampler seat (result t{}) — a launch cannot pick without the \
-                 minted draw",
-                b.result_id
-            ))
-        })
+        seat: (&'s scratchy_target_spyre::wiring::SampleSeat, SeatWidth),
+    ) -> Self::Seat<'s> {
+        seat
     }
 
     fn defer(
@@ -374,12 +360,15 @@ static PRIOR_LANDING: std::sync::Mutex<Option<scratchy_target_spyre_card::runtim
 
 /// ⭐ WHAT ONE CARD LAUNCH'S ROWS ARE, for the paged step: one sequence's rows — a prompt chunk, or
 /// the one-request decode — or one token of each of a decode batch's sequences. Each names its KV
-/// blocks as pool pages (`paged_step::page_of_block` of the scheduler's block table), which the
+/// blocks as pool pages (`paged_step::request_pages` of the scheduler's block table), which the
 /// step's tables are built from and which nothing here can recompute: which page holds a block is
 /// the scheduler's grant, and it churns.
 pub(crate) enum LaunchRows<'a> {
     /// One sequence: `rows.real` tokens from position `rows.start`, in the pages `blocks`.
-    Sequence { blocks: &'a [u32], rows: StepRows },
+    Sequence {
+        blocks: &'a [scratchy_target_spyre::paged_step::PoolPage],
+        rows: StepRows,
+    },
     /// A decode batch: one token per live sequence, in slot order; the rung's rows past them are
     /// padding, written at the null slot (`paged_step::batch_sources`).
     Batch { seqs: &'a [BatchSeq<'a>] },
@@ -413,9 +402,9 @@ impl LaunchRows<'_> {
     /// request's real rows (the count its concatenated host seeds carry).
     fn live(&self) -> usize {
         match self {
-            LaunchRows::Sequence { rows, .. } => rows.real.get(),
+            LaunchRows::Sequence { rows, .. } => rows.real(),
             LaunchRows::Batch { seqs } => seqs.len(),
-            LaunchRows::Packed { steps, .. } => steps.iter().map(|s| s.rows.real.get()).sum(),
+            LaunchRows::Packed { steps, .. } => steps.iter().map(|s| s.rows.real()).sum(),
         }
     }
 
@@ -441,7 +430,7 @@ impl LaunchRows<'_> {
     /// 0's last real row, so the seed law's `t[live_of(r)]` always names a real token.
     fn live_of(&self, r: usize) -> usize {
         match self {
-            LaunchRows::Sequence { rows, .. } => r.min(rows.real.get() - 1),
+            LaunchRows::Sequence { rows, .. } => rows.live(r),
             LaunchRows::Batch { seqs } => {
                 if r < seqs.len() {
                     r
@@ -454,11 +443,11 @@ impl LaunchRows<'_> {
                 let mut base = 0;
                 for (i, req) in steps.iter().enumerate() {
                     if i == q {
-                        return base + (r % width).min(req.rows.real.get() - 1);
+                        return base + req.rows.live(r % width);
                     }
-                    base += req.rows.real.get();
+                    base += req.rows.real();
                 }
-                steps[0].rows.real.get() - 1
+                steps[0].rows.last_live()
             }
         }
     }
@@ -580,64 +569,76 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
             "card launch at {seq_pos}: the session could not say which body runs: {e}"
         ))
     })?;
-    let swept = body
-        .swept()
-        .ok_or_else(|| {
-            werr(format!(
-                "card launch at {seq_pos}: the session selected a body with no ladder rung — an \
-                 unrolled bundle, which states no walk to stage"
-            ))
-        })?
-        .get();
-    let paged = b
-        .wiring
-        .paged
-        .ok_or_else(|| werr("this bundle states no paged step — its attention has no pools"))?;
-    // ⭐ THE EXTENT LAW IS THE LAUNCH'S OWN KIND — a sequence launch re-derives its pair from
-    // its rows, a decode batch from its count, and a WAVE keeps the packed rung's wiring's
-    // own pair (`on_body_packed`): the bake minted `(w, s)` for that rung, and the wave IS
-    // that pair, so there is nothing to re-derive.
-    let step = match &rows_in {
-        LaunchRows::Sequence { .. } => paged.on_body(
-            width.get(),
-            scratchy_target_spyre::paged_step::PagedRows::Sequence,
-            swept,
-        ),
-        LaunchRows::Batch { .. } => paged.on_body(
-            width.get(),
-            scratchy_target_spyre::paged_step::PagedRows::Batch,
-            swept,
-        ),
-        LaunchRows::Packed { .. } => paged.on_body_packed(swept),
-    }
-    .ok_or_else(|| {
+    // ⭐ EACH CLASS'S WALK IS ITS RUNG'S BAKED RECORD (`RungBody::walk`), never re-derived here.
+    let walks = body.walks().ok_or_else(|| {
         werr(format!(
-            "card launch: the body sweeps {swept} slot(s), which is no walk of this bundle's pool"
+            "card launch at {seq_pos}: the session selected a body with no ladder rung — an \
+             unrolled bundle, which states no walk to stage"
         ))
     })?;
-    let card = match &rows_in {
-        LaunchRows::Sequence { blocks, rows } => {
-            // One request's list: a sequence launch is one request today — the packing that
-            // widens this list is the concurrent-prefill rung's own step, not this front's.
-            scratchy_target_spyre::paged_step::card_step_sources(
-                &step,
-                &[scratchy_target_spyre::paged_step::RequestStep {
-                    blocks,
-                    rows: *rows,
-                }],
-            )
-        }
-        LaunchRows::Batch { seqs } => {
-            scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs)
-        }
-        // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages each
-        // request's three tables at its window's own tids and the empty slots past the live
-        // ones as no request's.
-        LaunchRows::Packed { steps, .. } => {
-            scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
-        }
+    // ⭐ EVERY CLASS'S STEP, at the body that runs — a hybrid model's attention geometries each
+    // carry their own tables, staged side by side. The extent law is the launch's own kind: a
+    // sequence launch re-derives its pair from its rows, a decode batch from its count, and a
+    // WAVE keeps the packed rung's wiring's own pair (`on_body_packed`): the bake minted
+    // `(w, s)` for that rung, and the wave IS that pair, so there is nothing to re-derive.
+    if b.wiring.paged.is_empty() {
+        return Err(werr(
+            "this bundle states no paged step — its attention has no pools",
+        ));
     }
-    .map_err(|e| werr(format!("card launch at {seq_pos}: paged step: {e}")))?;
+    // ⭐ EACH CLASS'S STEP, AS THE KIND ITS LAUNCH IS, STAGED BY THAT KIND'S STAGER — the step is
+    // minted for the launch at its class's baked walk (`on_sequence_body` / `on_batch_body` /
+    // `on_body_packed`, total), so no stager asks what its rows are. The records are the classes'
+    // in the wiring's order (the bake's `rung_bodies` states the order and the count).
+    let staging = |e: scratchy_target_spyre::paged_step::PagedStepError| {
+        werr(format!("card launch at {seq_pos}: paged step: {e}"))
+    };
+    let staged: Vec<(
+        scratchy_target_spyre::wiring::PagedStep,
+        scratchy_target_spyre::paged_step::CardSources,
+    )> = b
+        .wiring
+        .paged
+        .iter()
+        .zip(walks)
+        .map(|(&s, rung)| -> ExecutorResult<_> {
+            Ok(match &rows_in {
+                // One request's list: a sequence launch is one request today — the packing that
+                // widens this list is the concurrent-prefill rung's own step, not this front's.
+                LaunchRows::Sequence { blocks, rows } => {
+                    let step = s.on_sequence_body(width, rung.walk);
+                    let card = scratchy_target_spyre::paged_step::card_step_sources(
+                        &step,
+                        &[scratchy_target_spyre::paged_step::RequestStep {
+                            blocks,
+                            rows: *rows,
+                        }],
+                    )
+                    .map_err(staging)?;
+                    (*step, card)
+                }
+                LaunchRows::Batch { seqs } => {
+                    let step = s.on_batch_body(width, rung.walk);
+                    let card = scratchy_target_spyre::paged_step::card_batch_sources(&step, seqs)
+                        .map_err(staging)?;
+                    (*step, card)
+                }
+                // ⭐ THE WAVE'S OWN STEPS, one window per request — `card_step_sources` stages
+                // each request's three tables at its window's own tids and the empty slots past
+                // the live ones as no request's.
+                LaunchRows::Packed { steps, .. } => {
+                    let step = s.on_body_packed(rung.walk);
+                    let card = scratchy_target_spyre::paged_step::card_step_sources(&step, steps)
+                        .map_err(staging)?;
+                    (*step, card)
+                }
+            })
+        })
+        .collect::<ExecutorResult<_>>()?;
+    let (steps, card): (
+        Vec<scratchy_target_spyre::wiring::PagedStep>,
+        Vec<scratchy_target_spyre::paged_step::CardSources>,
+    ) = staged.into_iter().unzip();
     // ⭐ ONE TOKEN PER BOUND ROW — a pad row takes its live row's (`LaunchRows::live_of`). An
     // `OnCard` launch binds none: its seeds are the card's own ChainStage writes, which only a
     // decode-phase bundle's tape reads.
@@ -692,7 +693,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let shape = b.wiring.forward_shape_within(
         scratchy_target_spyre::wiring::RowCapacity::of_baked_rung(width),
         launch_rows,
-        Some(step),
+        steps,
         consts.len(),
     );
     let inputs = scratchy_target_spyre::forward_tape::ForwardInputs {
@@ -709,7 +710,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         positions: &positions,
         consts: &consts,
         stick_major: true,
-        paged: Some(&card),
+        paged: Some(card.as_slice()),
     };
     let fsteps = shape.steps();
     let fops = scratchy_target_spyre::forward_tape::operands(&fsteps);
@@ -753,18 +754,13 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     // ⭐ THE LAUNCH'S SEAT AND WIDTH, BOUND ONCE: the width is [`SeatWidth`]'s
     // ONE mint for the whole launch — the staging block and the end's read
     // below read this one value, never a second mint.
-    let seat_launch = match b.wiring.sample_seat.as_ref() {
-        Some(seat) => Some((seat, SeatWidth::of_launch(seat, &rows_in, width)?)),
-        None => None,
-    };
+    let seat = &b.wiring.sample_seat;
+    let seat_width = SeatWidth::of_launch(seat, &rows_in, width)?;
     // ⭐ THE END'S SEAT, TAKEN BEFORE ANYTHING STAGES: a launch that picks takes the launch's own
-    // (seat, width) pair as its binding — never a second Option walk and never an unwrap over a
-    // guard established lines earlier — and a picking launch whose bundle mints no draw is refused
-    // here, before a byte reaches the card.
-    // (the pair is `Copy` — a reference and a `Copy` width — so this binding
-    // copies it and the staging block below binds its own copy of the same one)
-    let end_seat = E::seat(seat_launch, b)?;
-    if let Some((seat, seat_width)) = seat_launch {
+    // (seat, width) pair as its binding (the pair is `Copy`, so the staging block below reads the
+    // same one).
+    let end_seat = E::seat((seat, seat_width));
+    {
         let laws: Vec<RowLaw<'_>> = match (seat_laws, &rows_in) {
             // A PROMPT CHUNK: one request, row `r` at its own position, a pad row clamped to the
             // last real one (the consumed pick is the last baked row's, so the pad row carries the
@@ -1558,17 +1554,6 @@ fn log_seat_tables(
     );
 }
 
-/// ⭐ THE PREFILL LADDERS THE CHUNK LOOP CLIMBS, ONE BUNDLE: the ladder a prompt's first chunk picks
-/// from (each rung walks only its own chunk's pages), and the ladder a continuation chunk picks from
-/// (each rung's walks reach up to the whole pool) — both borrowed mutably because the picked rung's
-/// session is run in place.
-pub(crate) struct PrefillLadders<'a> {
-    /// Ascending by baked width. A chunk at position 0 runs on the smallest rung holding it.
-    pub(crate) rungs: &'a mut [(usize, SuperDscSession)],
-    /// The rungs a chunk past position 0 runs on — its walk reaches every key before it.
-    pub(crate) prefix: &'a mut PrefixLadder,
-}
-
 /// ⭐ A PROMPT ON THE CARD — its tokens `start..start + toks.len()` as a sequence of chunks, each on
 /// the narrowest prefill rung that holds it and reaches its positions (`PagedStep::reach`): a chunk at
 /// position 0 on the ladder whose walk covers its own pages, a chunk past it on the ladder whose walk
@@ -1578,9 +1563,7 @@ pub(crate) struct PrefillLadders<'a> {
 /// the prompt runs its suffix: the rung's minted sampler picks the first generated token on the card.
 pub(crate) fn superdsc_forward_chunk(
     sh: &Shared<'_>,
-    ladders: PrefillLadders<'_>,
-    // The prompt chunks' wiring — every rung of both ladders binds its tensor ids.
-    prefill_meta: Option<&BundleMeta>,
+    chunks: &mut ChunkLadder,
     Chunk {
         state: req,
         id,
@@ -1589,26 +1572,17 @@ pub(crate) fn superdsc_forward_chunk(
         toks,
     }: Chunk<'_>,
 ) -> ExecutorResult<ChunkOut> {
-    let PrefillLadders { rungs, prefix } = ladders;
     let n = toks.len();
     if n == 0 {
         return Err(werr("superdsc_forward_chunk: n=0".to_string()));
     }
-    let pmeta = prefill_meta.ok_or_else(|| {
-        werr("superdsc prefill: this bundle bakes no prompt chunk — a prompt has nothing to run on")
-    })?;
     // ⭐ THE REQUEST'S KV BLOCKS — the scheduler's grant, read out of the one store it was installed
     // in, as pool pages. Its pages already hold the keys of positions `0..start` (this request's
     // earlier chunks, or the request whose prefix a cache hit shares).
-    let blocks: Vec<u32> = tokens
+    let blocks = tokens
         .block_table(id)
-        .map(|t| {
-            t.iter()
-                .map(|&b| scratchy_target_spyre::paged_step::page_of_block(b as u32))
-                .collect()
-        })
+        .map(scratchy_target_spyre::paged_step::request_pages)
         .unwrap_or_default();
-    let top_m = rungs.last().map(|(m, _)| *m).unwrap_or(0);
     let end = start + n;
     let mut pos = start;
     // ⭐ THE PROMPT'S OWED PICK — the prompt-final chunk's piece, riding the executor's
@@ -1618,27 +1592,19 @@ pub(crate) fn superdsc_forward_chunk(
     let mut owed: Option<crate::card::exec::InFlightStep> = None;
     while pos < end {
         let left = end - pos;
-        // ⭐ THE SEAT THE CHUNK RAN ON — carried beside the session it names, so the
-        // prompt-final chunk's piece can state which session owes its read (the drain
-        // resolves it back through `SuperDscBundle::step_session`).
-        let (width, sess, seat) = if pos == 0 {
-            let ri = prefill_rung_for(rungs, left.min(top_m))
-                .ok_or_else(|| werr("superdsc prefill: no prompt chunk rung baked".to_string()))?;
-            let (m, sess) = &mut rungs[ri];
-            (*m, sess, crate::card::types::StepSeat::Prefill(ri))
-        } else {
-            let r = prefix.rung_for(left).ok_or_else(|| {
-                werr(format!(
-                    "superdsc prefill: a chunk at position {pos} needs a rung whose walk reaches the \
-                     keys before it, and none is baked"
-                ))
-            })?;
-            (
-                r.width(),
-                prefix.session(r),
-                crate::card::types::StepSeat::Prefix(r),
-            )
-        };
+        // ⭐ THE ONE SELECTION — the chunk's rung by its reach and rows, its session and its wiring
+        // borrowed together off that one rung, and THE SEAT IT RAN ON carried beside them, so the
+        // prompt-final chunk's piece can state which session owes its read (the drain resolves it
+        // back through `SuperDscBundle::step_session`).
+        let seat = chunks.seat_for(pos, left);
+        let ChunkRung {
+            width: rung,
+            meta,
+            sess,
+        } = chunks.rung(seat);
+        let rung = *rung;
+        let seat = crate::card::types::StepSeat::Chunk(seat);
+        let width = rung.count();
         let real = left.min(width);
         let chunk_toks: Vec<usize> = (pos..pos + real)
             .map(|p| {
@@ -1652,8 +1618,6 @@ pub(crate) fn superdsc_forward_chunk(
             .collect::<ExecutorResult<Vec<usize>>>()?;
         let last = pos + real == end;
         let finishes = last && end >= tokens.prompt_len(id);
-        let rung = ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(width as u32)
-            .ok_or_else(|| werr("superdsc prefill: the selected rung has zero rows".to_string()))?;
         // ⭐ THE CHUNK'S END IS ITS OWN: a chunk that does not finish the prompt only
         // forwards ([`Forwards`] — its suffix never runs, nothing is read back, the host
         // returns while the card is still running it), and the chunk that finishes it picks
@@ -1669,9 +1633,10 @@ pub(crate) fn superdsc_forward_chunk(
         };
         let rows_in = LaunchRows::Sequence {
             blocks: &blocks,
-            rows: StepRows::new(pos, real).ok_or_else(|| {
+            rows: StepRows::new(width, pos, real).ok_or_else(|| {
                 werr(
-                    "superdsc prefill: a chunk of zero real rows — the chunker staged no chunk"
+                    "superdsc prefill: a chunk of zero real rows — or one wider than the rung — \
+                     the chunker staged no chunk"
                         .to_string(),
                 )
             })?,
@@ -1682,7 +1647,7 @@ pub(crate) fn superdsc_forward_chunk(
             // in submission order and the drain owns the pick's bookkeeping. The chunk's
             // debug readbacks — the `dbg_seat` logits line and the `dbg_tables` seat
             // readback — ride the piece's `sub` and print at the drain.
-            let sub = run_card_launch::<Picks>(rows_in, sh, sess, pmeta, rung, laws)?;
+            let sub = run_card_launch::<Picks>(rows_in, sh, sess, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
                 cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
                 sub,
@@ -1690,12 +1655,11 @@ pub(crate) fn superdsc_forward_chunk(
                 owed: crate::card::exec::Owed::Prompt { id: id.to_string() },
             });
         } else {
-            run_card_launch::<Forwards>(rows_in, sh, sess, pmeta, rung, laws)?;
+            run_card_launch::<Forwards>(rows_in, sh, sess, meta, rung, laws)?;
         }
         tracing::debug!(
-            "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} top_m={top_m} \
-             prefix={}",
-            pos > 0
+            "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} reach={:?}",
+            ChunkReach::of_start(pos)
         );
         pos += real;
     }
@@ -1717,7 +1681,7 @@ pub(crate) struct PackedTail {
     pub(crate) id: String,
     pub(crate) start: usize,
     pub(crate) toks: Vec<usize>,
-    pub(crate) blocks: Vec<u32>,
+    pub(crate) blocks: Vec<scratchy_target_spyre::paged_step::PoolPage>,
     pub(crate) draw: Option<SampledDraw>,
     pub(crate) finishes: bool,
 }
@@ -1757,8 +1721,12 @@ pub(crate) fn superdsc_forward_packed(
         .map(|t| {
             Ok(scratchy_target_spyre::paged_step::RequestStep {
                 blocks: &t.blocks,
-                rows: StepRows::new(t.start, t.toks.len()).ok_or_else(|| {
-                    werr("a wave tail of zero real rows — the gatherer staged no tail".to_string())
+                rows: StepRows::new(w, t.start, t.toks.len()).ok_or_else(|| {
+                    werr(
+                        "a wave tail of zero real rows — or one wider than its window — the \
+                         gatherer staged no tail"
+                            .to_string(),
+                    )
                 })?,
             })
         })
@@ -1839,41 +1807,15 @@ pub(crate) fn forward_chunk(
     sh: &Shared<'_>,
     session: &mut SendnnSession,
     b: &BundleMeta,
-    // The prompt chunks' wiring, which every rung of both prompt ladders binds.
-    prefill_meta: Option<&BundleMeta>,
-    Chunk {
-        state: req,
-        id,
-        tokens,
-        start,
-        toks,
-    }: Chunk<'_>,
+    chunk: Chunk<'_>,
 ) -> ExecutorResult<ChunkOut> {
     let SendnnSession::SuperDsc(sb) = session;
-    // ⭐ ONLY THE LADDERS: the prompt runs through the prompt-chunk rungs, and a generation step
+    // ⭐ ONLY THE LADDER: the prompt runs through the prompt-chunk rungs, and a generation step
     // decodes on the decode sessions through the shared decode path in `spyre_exec`. The cap-bucket
-    // meta `b` is not a fact this path reads: the ladder picks the rung.
-    let SuperDscBundle {
-        prefill_rungs,
-        prefill_prefix,
-        ..
-    } = sb;
+    // meta `b` is not a fact this path reads: the ladder picks the rung, and each rung carries its
+    // own wiring.
     let _ = b;
-    superdsc_forward_chunk(
-        sh,
-        PrefillLadders {
-            rungs: prefill_rungs.as_mut_slice(),
-            prefix: prefill_prefix,
-        },
-        prefill_meta,
-        Chunk {
-            state: req,
-            id,
-            tokens,
-            start,
-            toks,
-        },
-    )
+    superdsc_forward_chunk(sh, &mut sb.chunks, chunk)
 }
 
 /// ⭐ THE PAD CLAMP'S OWN PIN (auditor ruling 2026-10-27): a pad row's staged
@@ -1936,7 +1878,7 @@ mod pad_clamp_tests {
         // this pin checks is the same mint every launch reads.
         let rows_in = LaunchRows::Sequence {
             blocks: &[],
-            rows: scratchy_target_spyre::paged_step::StepRows::new(10, 4)
+            rows: scratchy_target_spyre::paged_step::StepRows::new(4, 10, 4)
                 .expect("the four-real-row rung the pad clamp pins stages"),
         };
         let binds = sample_binds(
@@ -2055,7 +1997,7 @@ mod pad_clamp_tests {
             embed_src: 1,
             cos_srcs: &[],
             sin_srcs: &[],
-            paged: None,
+            paged: Vec::new(),
             n_consts: 0,
             phase: scratchy_target_spyre::forward_tape::ForwardPhase::Decode { chain },
         };
