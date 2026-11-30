@@ -200,7 +200,7 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
             rank: cfg.tp_rank,
             is_driver_worker: cfg.tp_rank == 0,
             distributed_init_method: String::new(),
-            hf_token: cfg.hf_token.clone(),
+            hub: cfg.hub.clone(),
             gguf_file: cfg.gguf_file.clone(),
         };
         let mut worker = SpyreWorker::new(worker_config, cfg.model_path.clone());

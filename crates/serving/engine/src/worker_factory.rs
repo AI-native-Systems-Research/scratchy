@@ -9,7 +9,6 @@
 //! its [`WorkerFactory::create`] — no `#[cfg]` arms in the dispatch, and no device to select.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use scratchy_core_hub as hub;
 use scratchy_core_model::weight::HfModelConfig;
@@ -28,8 +27,8 @@ pub struct WorkerCreateConfig {
     pub model_path: String,
     /// Data type for model weights: "auto", "f16", "bf16".
     pub dtype: String,
-    /// Optional HuggingFace token for gated models.
-    pub hf_token: Option<String>,
+    /// The HF Hub access a fetch of the model takes (`fetch` builds: token, progress sink).
+    pub hub: Hub,
     /// KV cache block size in tokens (must match the scheduler's block size).
     pub block_size: scratchy_core_common::KvBlockTokens,
     /// Maximum tokens per scheduler iteration (controls arena pre-sizing).
@@ -210,7 +209,7 @@ pub fn linked_factory() -> anyhow::Result<&'static dyn WorkerFactory> {
     Ok(*factory)
 }
 
-pub use scratchy_core_hub::DownloadObserver;
+pub use scratchy_core_hub::{DownloadObserver, Hub};
 
 /// Resolve a model identifier to a local path. Single canonical
 /// implementation shared by every Worker `load_model` body and by
@@ -227,14 +226,12 @@ pub use scratchy_core_hub::DownloadObserver;
 ///    which `scr model pull` calls too: from the HF cache, and with the `fetch`
 ///    feature downloaded when the cache lacks it.
 ///
-/// `observer`: when `Some`, weight download progress is forwarded to it (and
-/// the stderr bars are suppressed) so a terminal-owning caller — the TUI —
-/// can render progress itself. `None` draws stderr bars (CLI / server).
+/// `hub` is what a fetch takes besides the id (`fetch` builds: the token for gated repos, and
+/// where weight-download progress is drawn).
 pub fn resolve_model_path(
     model_path: &str,
-    hf_token: Option<&str>,
     gguf_file: Option<&str>,
-    observer: Option<Arc<dyn DownloadObserver>>,
+    hub: &Hub,
 ) -> ExecutorResult<PathBuf> {
     let path = Path::new(model_path);
 
@@ -249,6 +246,6 @@ pub fn resolve_model_path(
     }
 
     let gguf = gguf_file.map_or(hub::Gguf::Auto, hub::Gguf::File);
-    hub::resolve(model_path, hf_token, gguf, observer)
+    hub.resolve(model_path, gguf)
         .map_err(|e| ExecutorError::WorkerInit(e.to_string()))
 }

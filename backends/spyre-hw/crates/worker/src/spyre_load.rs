@@ -890,9 +890,8 @@ impl SpyreWorker {
 
         let model_dir = resolve_model_path(
             &self.model_path,
-            self.config.hf_token.as_deref(),
             self.config.gguf_file.as_deref(),
-            None,
+            &self.config.hub,
         )?;
         let hf_config = HfModelConfig::from_dir(&model_dir)
             .map_err(|e| werr(format!("config.json in {}: {e}", model_dir.display())))?;

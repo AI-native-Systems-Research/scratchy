@@ -21,7 +21,7 @@ use goose_provider_types::errors::ProviderError;
 use goose_provider_types::model::ModelConfig;
 use rmcp::model::{CallToolRequestParams, Role, Tool, object};
 use scratchy_serving_api::engine::{AsyncEngine, LiveStats};
-use scratchy_serving_api::init::{DownloadObserver, VllmConfig, initialize_stack};
+use scratchy_serving_api::init::{DownloadObserver, Hub, VllmConfig, initialize_stack};
 use scratchy_serving_api::protocol;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -349,7 +349,10 @@ async fn ensure_engine(
             // Route HF shard-download progress into the TUI's own modal rather
             // than the default indicatif bars — those draw to stderr and sit
             // over the ratatui alt-screen, corrupting it.
-            download_observer: Some(download.clone() as Arc<dyn DownloadObserver>),
+            hub: Hub {
+                token: None,
+                observer: Some(download.clone() as Arc<dyn DownloadObserver>),
+            },
             ..Default::default()
         };
 

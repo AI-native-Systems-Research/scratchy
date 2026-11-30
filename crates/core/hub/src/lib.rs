@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A model from the HuggingFace Hub, as a local snapshot in the HF cache.
 //!
-//! [`resolve`] is the one routine for it — `scr model pull` and the engine's
+//! [`Hub::resolve`] is the one routine for it — `scr model pull` and the engine's
 //! `resolve_model_path` both call it. It answers from the cache first. With the `fetch` feature
 //! it downloads what the cache lacks, so which files a model needs, the order they are fetched
 //! in, and how their progress is drawn are decided once. Without `fetch` this crate compiles no
@@ -13,7 +13,7 @@ mod bar;
 mod fetch;
 
 use std::path::{Path, PathBuf};
-#[cfg(not(feature = "fetch"))]
+#[cfg(feature = "fetch")]
 use std::sync::Arc;
 
 #[cfg(not(feature = "fetch"))]
@@ -21,9 +21,6 @@ use hf_hub_downloader::{MAIN, cache};
 use tracing::warn;
 
 use scratchy_core_model::weight::{SafeTensorsIndex, unindexed_shards_in};
-
-#[cfg(feature = "fetch")]
-pub use fetch::resolve;
 
 const CONFIG: &str = "config.json";
 const SINGLE_FILE: &str = "model.safetensors";
@@ -46,15 +43,30 @@ pub enum Gguf<'a> {
     Auto,
 }
 
+/// What fetching a model from the Hub takes besides its id: a token for gated repos, and where
+/// weight-download progress is drawn. [`Hub::resolve`] resolves a model id with it.
+///
+/// Its fields exist only with `fetch`: a build with no network half takes no token, so none can
+/// be given to it and quietly ignored.
+#[derive(Debug, Clone, Default)]
+pub struct Hub {
+    /// HuggingFace token for gated repos.
+    #[cfg(feature = "fetch")]
+    pub token: Option<String>,
+    /// Where weight-download progress goes: a caller that owns the terminal (the TUI) draws it
+    /// itself; `None` draws stderr bars.
+    #[cfg(feature = "fetch")]
+    pub observer: Option<Arc<dyn DownloadObserver>>,
+}
+
 /// Sink for byte-level model-download progress, so a caller that owns the
 /// terminal (the ratatui TUI) can render its own progress instead of letting
 /// the default `indicatif` bars draw to stderr over its alt-screen.
 ///
 /// Methods are called from the parallel download threads (up to eight files
 /// at a time), keyed by filename — implementors must be internally
-/// synchronized. The `Debug` supertrait lets an
-/// `Option<Arc<dyn DownloadObserver>>` sit inside the `#[derive(Debug)]`
-/// `VllmConfig`.
+/// synchronized. The `Debug` supertrait lets one sit inside the `#[derive(Debug)]`
+/// [`Hub`].
 pub trait DownloadObserver: Send + Sync + std::fmt::Debug {
     /// A shard's download started; `total_bytes` is its full size.
     fn on_start(&self, shard: &str, total_bytes: usize);
@@ -110,22 +122,18 @@ pub enum DownloadError {
     NotCached { repo: String },
 }
 
-/// `repo_id`'s snapshot in the Hub cache: the snapshot directory for safetensors weights, or the
-/// `.gguf` itself — found without the network, since this build has none. `token` and `observer`
-/// are the network half's (`fetch`), unread here.
 #[cfg(not(feature = "fetch"))]
-pub fn resolve(
-    repo_id: &str,
-    _token: Option<&str>,
-    gguf: Gguf<'_>,
-    _observer: Option<Arc<dyn DownloadObserver>>,
-) -> Result<PathBuf, DownloadError> {
-    cached(&cache::default_root(), repo_id, gguf).ok_or_else(|| DownloadError::NotCached {
-        repo: repo_id.to_string(),
-    })
+impl Hub {
+    /// `repo_id`'s snapshot in the Hub cache: the snapshot directory for safetensors weights, or
+    /// the `.gguf` itself — found without the network, since this build has none.
+    pub fn resolve(&self, repo_id: &str, gguf: Gguf<'_>) -> Result<PathBuf, DownloadError> {
+        cached(&cache::default_root(), repo_id, gguf).ok_or_else(|| DownloadError::NotCached {
+            repo: repo_id.to_string(),
+        })
+    }
 }
 
-/// [`resolve`]'s answer from the cache under `root`, when it holds the model whole.
+/// [`Hub::resolve`]'s answer from the cache under `root`, when it holds the model whole.
 #[cfg(not(feature = "fetch"))]
 fn cached(root: &Path, repo_id: &str, gguf: Gguf<'_>) -> Option<PathBuf> {
     match gguf_choice(repo_id, gguf) {

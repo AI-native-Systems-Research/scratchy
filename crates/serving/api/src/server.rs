@@ -1310,8 +1310,8 @@ mod tests {
         // JSON format: scratchy_core_config should be a structured object.
         assert!(parsed.scratchy_core_config.is_object());
         assert_eq!(parsed.scratchy_core_config["model"], "test-model");
-        // hf_token should NOT appear (skip_serializing).
-        assert!(parsed.scratchy_core_config.get("hf_token").is_none());
+        // The Hub access (its token) should NOT appear (serde skip).
+        assert!(parsed.scratchy_core_config.get("hub").is_none());
     }
 
     /// `requests_served` is provenance: it answers "did the client under test

@@ -41,7 +41,8 @@ pub async fn run_batch(args: BatchArgs) -> Result<()> {
         max_num_batched_tokens: args.max_num_batched_tokens,
         disable_async_scheduling: args.disable_async_scheduling,
         enable_prefix_caching: !args.no_prefix_caching,
-        hf_token: args.hf_token,
+        #[cfg(feature = "fetch")]
+        hub: scratchy_serving_api::init::Hub::with_token(args.hf_token),
         gguf_file: args.gguf_file,
         ..VllmConfig::default()
     };

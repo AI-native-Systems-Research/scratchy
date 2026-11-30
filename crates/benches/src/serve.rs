@@ -592,10 +592,10 @@ fn run_bench_serve_blocking(args: BenchServeArgs) -> Result<()> {
     let tokenizer_id = args.tokenizer.as_deref().unwrap_or(&model);
     eprintln!("Loading tokenizer for {tokenizer_id}...");
     let tokenizer = {
-        use scratchy_serving_engine::worker_factory::resolve_model_path;
+        use scratchy_serving_engine::worker_factory::{Hub, resolve_model_path};
 
         // Use the same model resolution logic as scr serve
-        let model_dir = resolve_model_path(tokenizer_id, None, None, None)
+        let model_dir = resolve_model_path(tokenizer_id, None, &Hub::default())
             .map_err(|e| anyhow::anyhow!("Failed to resolve model path: {e}"))?;
 
         let tokenizer_path = model_dir.join("tokenizer.json");

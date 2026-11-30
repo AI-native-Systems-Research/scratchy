@@ -347,6 +347,7 @@ pub struct ServeArgs {
     pub max_num_batched_tokens: Option<usize>,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
@@ -582,6 +583,7 @@ pub struct ChatArgs {
     pub dtype: String,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 
@@ -710,6 +712,7 @@ pub struct BatchArgs {
     pub no_prefix_caching: bool,
 
     /// HuggingFace token for gated models.
+    #[cfg(feature = "fetch")]
     #[arg(long, env = "HF_TOKEN")]
     pub hf_token: Option<String>,
 

@@ -276,9 +276,10 @@ impl LLMBuilder {
         self
     }
 
-    /// Set the HuggingFace token for gated models.
+    /// Set the HuggingFace token for gated models: a `fetch` build's, which downloads them.
+    #[cfg(feature = "fetch")]
     pub fn hf_token(mut self, token: impl Into<String>) -> Self {
-        self.config.hf_token = Some(token.into());
+        self.config.hub.token = Some(token.into());
         self
     }
 
