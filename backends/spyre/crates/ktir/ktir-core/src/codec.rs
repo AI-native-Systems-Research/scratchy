@@ -468,11 +468,48 @@ fn decode_f16_into(bytes: &[u8], out: &mut [f32]) {
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+/// x86_64: F16C's `vcvtph2ps` widens 8 lanes at once where the CPU has it (every x86_64 CI
+/// runner and server since Ivy Bridge), detected at run time because the baseline target
+/// lacks it. Exact, like the aarch64 path, so it matches the table bit for bit.
+#[cfg(target_arch = "x86_64")]
 fn decode_f16_into(bytes: &[u8], out: &mut [f32]) {
+    if std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: the CPU supports F16C (and so AVX), checked just above.
+        unsafe { decode_f16_into_f16c(bytes, out) }
+    } else {
+        decode_f16_into_scalar(bytes, out);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn decode_f16_into_f16c(bytes: &[u8], out: &mut [f32]) {
+    use core::arch::x86_64::*;
+    let n = out.len();
+    let mut i = 0;
+    while i + 8 <= n {
+        // SAFETY: lanes `i..i + 8` are in bounds of `out` and (2 bytes each) of `bytes`, which
+        // `decode_into` only hands this path when it holds at least `2 * n`; both accesses are
+        // unaligned loads/stores.
+        unsafe {
+            let h = _mm_loadu_si128(bytes.as_ptr().add(i * 2).cast::<__m128i>());
+            _mm256_storeu_ps(out.as_mut_ptr().add(i), _mm256_cvtph_ps(h));
+        }
+        i += 8;
+    }
+    decode_f16_into_scalar(&bytes[i * 2..], &mut out[i..]);
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn decode_f16_into_scalar(bytes: &[u8], out: &mut [f32]) {
     for (i, o) in out.iter_mut().enumerate() {
         *o = f16_bits_to_f32(u16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]));
     }
+}
+
+#[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+fn decode_f16_into(bytes: &[u8], out: &mut [f32]) {
+    decode_f16_into_scalar(bytes, out);
 }
 
 #[cfg(target_arch = "aarch64")]
