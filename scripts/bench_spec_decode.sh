@@ -69,7 +69,7 @@ VLLM_BIN="${VLLM_RS_DIR}/target/release/scr"
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     echo "building scr (release, bench)..."
     cargo build --release -p scratchy-target-metal-cli \
-        --features bench,model/llama-3.2-3b,model/llama-3.2-1b
+        --features fetch,bench,model/llama-3.2-3b,model/llama-3.2-1b
 fi
 
 if [[ ! -x "${VLLM_BIN}" ]]; then

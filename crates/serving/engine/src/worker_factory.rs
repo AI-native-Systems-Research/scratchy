@@ -223,8 +223,9 @@ pub use scratchy_core_hub::DownloadObserver;
 /// Three cases:
 /// 1. Local `.gguf` file path → returns as-is.
 /// 2. Local directory → returns as-is.
-/// 3. HuggingFace Hub model ID → [`hub::download`], the one routine for it,
-///    which `scr model pull` calls too.
+/// 3. HuggingFace Hub model ID → [`hub::resolve`], the one routine for it,
+///    which `scr model pull` calls too: from the HF cache, and with the `fetch`
+///    feature downloaded when the cache lacks it.
 ///
 /// `observer`: when `Some`, weight download progress is forwarded to it (and
 /// the stderr bars are suppressed) so a terminal-owning caller — the TUI —
@@ -248,6 +249,6 @@ pub fn resolve_model_path(
     }
 
     let gguf = gguf_file.map_or(hub::Gguf::Auto, hub::Gguf::File);
-    hub::download(model_path, hf_token, gguf, observer)
+    hub::resolve(model_path, hf_token, gguf, observer)
         .map_err(|e| ExecutorError::WorkerInit(e.to_string()))
 }

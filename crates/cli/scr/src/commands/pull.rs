@@ -37,7 +37,7 @@ pub async fn run_pull(args: PullArgs) -> anyhow::Result<()> {
             (None, Some(quant)) => Gguf::Matching(quant),
             (None, None) => Gguf::Auto,
         };
-        hub::download(&model, hf_token.as_deref(), gguf, None)
+        hub::resolve(&model, hf_token.as_deref(), gguf, None)
     })
     .await??;
 

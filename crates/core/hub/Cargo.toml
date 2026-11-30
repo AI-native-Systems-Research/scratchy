@@ -4,15 +4,20 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Model downloads from the HuggingFace Hub for scratchy: weights, configs and GGUFs into the HF cache, with progress"
+description = "A HuggingFace Hub model as a local snapshot for scratchy: from the HF cache, and with `fetch` downloaded (weights, configs and GGUFs) with progress"
 
 # Its own crate, not a scratchy-core-model module: every build script links core-model (the
 # tokenizer bake, the weight helpers), and a module here would bring the downloader's HTTP and TLS
 # stack onto the host with it. Only the runtime downloads.
+[features]
+# The network half: whatever the cache lacks, downloaded from the Hub with progress bars. Off by
+# default; without it a model resolves from the HF cache alone, and no HTTP or TLS stack compiles.
+fetch = ["hf-hub-downloader/fetch", "dep:indicatif"]
+
 [dependencies]
 scratchy-core-model = { workspace = true }
-hf-hub-downloader = { workspace = true, features = ["fetch"] }
-indicatif = { workspace = true }
+hf-hub-downloader = { workspace = true }
+indicatif = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 

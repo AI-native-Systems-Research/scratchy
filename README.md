@@ -94,10 +94,13 @@ Note the convention for selecting models and quants:
   drafts with it (`--num-speculative-tokens 0` serves without). `spec/mtp`
   adds the other published drafters (the bf16 and QAT assistants, which draft
   when `--speculative-model` names them).
-- `model/hf-completions` — shell tab completion over the real HuggingFace ids
-  this build can actually run (`scr completions zsh --install`). **On by default**;
-  it resolves that list against huggingface.co at build time, so an air-gapped
-  build wants `--no-default-features`. See [`docs/BUILD.md`](docs/BUILD.md).
+- `fetch` — every network client: model downloads from the HuggingFace Hub
+  (`scr model pull`, and a model id the HF cache lacks at `chat`/`serve`
+  startup), `scr chat --url` and `scr complete` against a running server, and
+  tab completion over the real HuggingFace ids this build can run (resolved
+  against huggingface.co at build time). **Off by default**: a default build
+  compiles no HTTP or TLS stack and runs local paths and models already in the
+  HF cache. See [`docs/BUILD.md`](docs/BUILD.md).
 - The metal KV cache is **int8** for every model whose geometry takes it (the
   build names the ones that stay dense), fixed at build time:
   `--kv-cache-dtype` can only assert it. `--no-default-features --features

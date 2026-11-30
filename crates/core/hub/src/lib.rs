@@ -1,52 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Fetching a model from the HuggingFace Hub into the local cache.
+//! A model from the HuggingFace Hub, as a local snapshot in the HF cache.
 //!
-//! [`download`] is the one routine for it — `scr model pull` and the engine's
-//! `resolve_model_path` both call it — so which files a model needs, the
-//! order they are fetched in, and how their progress is drawn are decided
-//! once.
+//! [`resolve`] is the one routine for it — `scr model pull` and the engine's
+//! `resolve_model_path` both call it. It answers from the cache first. With the `fetch` feature
+//! it downloads what the cache lacks, so which files a model needs, the order they are fetched
+//! in, and how their progress is drawn are decided once. Without `fetch` this crate compiles no
+//! HTTP or TLS stack, and a model must already be in the cache.
 
+#[cfg(feature = "fetch")]
 mod bar;
+#[cfg(feature = "fetch")]
+mod fetch;
 
 use std::path::{Path, PathBuf};
+#[cfg(not(feature = "fetch"))]
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use hf_hub_downloader::{self as hfdl, Progress};
-use tracing::{info, warn};
+#[cfg(not(feature = "fetch"))]
+use hf_hub_downloader::{MAIN, cache};
+use tracing::warn;
 
-use scratchy_core_model::ModelError;
-use scratchy_core_model::weight::{
-    DiskSpaceError, SafeTensorsIndex, unindexed_shards, unindexed_shards_in,
-};
+use scratchy_core_model::weight::{SafeTensorsIndex, unindexed_shards_in};
 
-use bar::{Bar, Bars};
-
-/// Attempts per file before giving up, including the first.
-///
-/// The budget is per FILE, shared across every range that file is split
-/// into, so this is five for the whole download rather than five each.
-/// Retries are cheap: a range restarts from the offset its resume log
-/// recorded, so a reset costs the bytes since the last checkpoint and never
-/// re-fetches completed ones.
-const RETRIES: usize = 5;
-
-/// Shards downloading at once.
-///
-/// These MULTIPLY with the ranges each download splits itself into. The
-/// client's own permit cap (`max_concurrency`, 8) bounds the product and
-/// shares it round-robin between the shards asking, so eight shards move
-/// together at a connection each rather than one at a time at eight — while
-/// a single-file model spends the whole budget on ranges within that file.
-const SHARDS_AT_ONCE: usize = 8;
+#[cfg(feature = "fetch")]
+pub use fetch::resolve;
 
 const CONFIG: &str = "config.json";
 const SINGLE_FILE: &str = "model.safetensors";
 const SHARD_INDEX: &str = "model.safetensors.index.json";
-/// Gemma-4 (HF transformers#45205) ships its chat template as a standalone
-/// sibling file rather than inside `tokenizer_config.json`; most repos have
-/// none.
-const CHAT_TEMPLATE: &str = "chat_template.jinja";
 
 /// Quantisations picked, in this order, when a GGUF repo is fetched without
 /// saying which of its files to take.
@@ -69,9 +50,9 @@ pub enum Gguf<'a> {
 /// terminal (the ratatui TUI) can render its own progress instead of letting
 /// the default `indicatif` bars draw to stderr over its alt-screen.
 ///
-/// Methods are called from the parallel download threads (up to
-/// [`SHARDS_AT_ONCE`] files at a time), keyed by filename — implementors must
-/// be internally synchronized. The `Debug` supertrait lets an
+/// Methods are called from the parallel download threads (up to eight files
+/// at a time), keyed by filename — implementors must be internally
+/// synchronized. The `Debug` supertrait lets an
 /// `Option<Arc<dyn DownloadObserver>>` sit inside the `#[derive(Debug)]`
 /// `VllmConfig`.
 pub trait DownloadObserver: Send + Sync + std::fmt::Debug {
@@ -83,140 +64,109 @@ pub trait DownloadObserver: Send + Sync + std::fmt::Debug {
     fn on_finish(&self, shard: &str);
 }
 
-/// Why a model could not be fetched.
+/// Why a model could not be resolved.
 #[derive(Debug, thiserror::Error)]
 pub enum DownloadError {
+    #[cfg(feature = "fetch")]
     #[error("failed to download {file} for {repo}: {source}")]
     Fetch {
         repo: String,
         file: String,
         #[source]
-        source: Box<hfdl::Error>,
+        source: Box<hf_hub_downloader::Error>,
     },
 
+    #[cfg(feature = "fetch")]
     #[error("failed to parse the shard index of {repo}: {source}")]
     Index {
         repo: String,
         #[source]
-        source: ModelError,
+        source: scratchy_core_model::ModelError,
     },
 
+    #[cfg(feature = "fetch")]
     #[error("cannot download {repo}: {source}")]
     DiskSpace {
         repo: String,
         #[source]
-        source: DiskSpaceError,
+        source: scratchy_core_model::weight::DiskSpaceError,
     },
 
     /// The Hub reported neither weights layout present.
+    #[cfg(feature = "fetch")]
     #[error(
         "no safetensors weights found for {repo} \
          (no model.safetensors, model.safetensors.index.json or model-*-of-*.safetensors)"
     )]
     NoWeights { repo: String },
+
+    /// The cache does not hold the model whole, and this build has no network half to fetch it.
+    #[cfg(not(feature = "fetch"))]
+    #[error(
+        "{repo} is not wholly in the local HuggingFace cache, and this build cannot download it \
+         (it was built without the `fetch` feature): pass a local path, or pull the model with a \
+         `fetch` build"
+    )]
+    NotCached { repo: String },
 }
 
-/// Fetch `repo_id` into the Hub cache, and return where it landed: the
-/// snapshot directory for safetensors weights, or the `.gguf` itself.
-///
-/// Cache-first throughout. A model whose every weight file is already on
-/// disk is answered without touching the network, and an interrupted one
-/// resumes. Weights report their progress — to `observer` when a caller owns
-/// the terminal, as stderr bars otherwise; config and tokenizer files are
-/// too small to report at all.
-pub fn download(
+/// `repo_id`'s snapshot in the Hub cache: the snapshot directory for safetensors weights, or the
+/// `.gguf` itself — found without the network, since this build has none. `token` and `observer`
+/// are the network half's (`fetch`), unread here.
+#[cfg(not(feature = "fetch"))]
+pub fn resolve(
     repo_id: &str,
-    token: Option<&str>,
+    _token: Option<&str>,
     gguf: Gguf<'_>,
-    observer: Option<Arc<dyn DownloadObserver>>,
+    _observer: Option<Arc<dyn DownloadObserver>>,
 ) -> Result<PathBuf, DownloadError> {
-    let client = hfdl::Client::builder()
-        .retries(RETRIES)
-        .token(token.map(str::to_string))
-        .build();
-    let repo = client.model(repo_id);
-    let display = Display::new(observer);
+    cached(&cache::default_root(), repo_id, gguf).ok_or_else(|| DownloadError::NotCached {
+        repo: repo_id.to_string(),
+    })
+}
 
-    if let Gguf::Auto = gguf
-        && let Some(dir) = fully_cached(&repo)
-    {
-        // Backfills the template for caches pulled before it was part of the
-        // download set. One network fetch, ever: after it the cache holds the
-        // file or the Hub's 404 for it, and most repos have no such file.
-        let _ = repo.get(CHAT_TEMPLATE);
-        return Ok(dir);
-    }
-
-    info!("Downloading model from HuggingFace Hub: {repo_id}");
-
-    if let Some(file) = gguf_to_fetch(&repo, repo_id, gguf) {
-        info!("Downloading GGUF file: {file}");
-        let path = repo
-            .download(&file, &mut display.sink(&file))
-            .map_err(failed(repo_id, &file))?;
-        fetch_tokenizer(&repo);
-        return Ok(path);
-    }
-
-    let config = repo.get(CONFIG).map_err(failed(repo_id, CONFIG))?;
-    let dir = config
-        .parent()
-        .expect("a snapshot file sits in its snapshot directory")
-        .to_path_buf();
-    fetch_tokenizer(&repo);
-
-    // "This repo has no single-file weights" and "the single-file download
-    // failed" are different facts, and only the first means we should go
-    // looking for shards. Branching on the typed `NotFound` keeps a network
-    // error, a full disk or a bad digest from being reported as "no
-    // safetensors weights found" — the one cause they are not.
-    match repo.download(SINGLE_FILE, &mut display.sink(SINGLE_FILE)) {
-        Ok(_) => {
-            let files: Vec<String> = sidecar(&dir).into_iter().collect();
-            download_shards(&repo, repo_id, &files, &dir, &display)?;
-            return Ok(dir);
+/// [`resolve`]'s answer from the cache under `root`, when it holds the model whole.
+#[cfg(not(feature = "fetch"))]
+fn cached(root: &Path, repo_id: &str, gguf: Gguf<'_>) -> Option<PathBuf> {
+    match gguf_choice(repo_id, gguf) {
+        GgufChoice::Safetensors => {
+            cache::cached_path(root, repo_id, MAIN, CONFIG).and_then(|config| complete(&config))
         }
-        Err(e) if e.is_not_found() => {}
-        Err(e) => return Err(failed(repo_id, SINGLE_FILE)(e)),
+        GgufChoice::File(file) => cache::cached_path(root, repo_id, MAIN, file),
+        GgufChoice::Pick(wanted) => cached_pick(root, repo_id, wanted),
     }
-    let shards = match repo.get(SHARD_INDEX) {
-        Ok(index) => {
-            let index =
-                SafeTensorsIndex::from_file(index).map_err(|source| DownloadError::Index {
-                    repo: repo_id.to_string(),
-                    source,
-                })?;
-            // Fail fast on a full disk rather than starting a doomed multi-GB
-            // download (and burning the downloader's retry budget on ENOSPC,
-            // which never recovers). A disk-full download is what leaves the
-            // partial cache `fully_cached` detects and resumes.
-            index
-                .ensure_disk_space(&dir)
-                .map_err(|source| DownloadError::DiskSpace {
-                    repo: repo_id.to_string(),
-                    source,
-                })?;
-            index.shard_files()
-        }
-        // Some repos (ibm-granite/granite-4.2-30b-q4-mlx) ship
-        // `model-NNNNN-of-MMMMM.safetensors` shards with no index.
-        Err(e) if e.is_not_found() => {
-            let files = repo
-                .files()
-                .map_err(failed(repo_id, "the repo's file list"))?;
-            let shards = unindexed_shards(files);
-            if shards.is_empty() {
-                return Err(DownloadError::NoWeights {
-                    repo: repo_id.to_string(),
-                });
-            }
-            shards
-        }
-        Err(e) => return Err(failed(repo_id, SHARD_INDEX)(e)),
-    };
-    let files: Vec<String> = shards.into_iter().chain(sidecar(&dir)).collect();
-    download_shards(&repo, repo_id, &files, &dir, &display)?;
-    Ok(dir)
+}
+
+/// The `.gguf` among the cached snapshot's files that [`choose_gguf`] picks.
+#[cfg(not(feature = "fetch"))]
+fn cached_pick(root: &Path, repo_id: &str, wanted: Option<&str>) -> Option<PathBuf> {
+    let repo = cache::repo_dir(root, repo_id);
+    let commit = std::fs::read_to_string(cache::ref_path(&repo, MAIN)).ok()?;
+    let files = std::fs::read_dir(cache::snapshot_path(&repo, commit.trim(), ""))
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .collect();
+    let file = choose_gguf(files, wanted)?;
+    cache::cached_path(root, repo_id, MAIN, &file)
+}
+
+/// What a [`Gguf`] asks of a repo.
+enum GgufChoice<'a> {
+    /// Its safetensors weights.
+    Safetensors,
+    /// This `.gguf`, by name.
+    File(&'a str),
+    /// The `.gguf` [`choose_gguf`] picks from its files, matching this quantisation if given.
+    Pick(Option<&'a str>),
+}
+
+fn gguf_choice<'a>(repo_id: &str, gguf: Gguf<'a>) -> GgufChoice<'a> {
+    match gguf {
+        Gguf::File(file) => GgufChoice::File(file),
+        Gguf::Matching(quant) => GgufChoice::Pick(Some(quant)),
+        Gguf::Auto if repo_id.to_ascii_uppercase().contains("GGUF") => GgufChoice::Pick(None),
+        Gguf::Auto => GgufChoice::Safetensors,
+    }
 }
 
 /// The weight file the snapshot's `config.json` names beside its shards
@@ -227,35 +177,11 @@ fn sidecar(dir: &Path) -> Option<String> {
     config.sidecar_file().map(str::to_string)
 }
 
-fn failed<'a>(repo: &'a str, file: &'a str) -> impl FnOnce(hfdl::Error) -> DownloadError + 'a {
-    move |source| DownloadError::Fetch {
-        repo: repo.to_string(),
-        file: file.to_string(),
-        source: Box::new(source),
-    }
-}
-
-/// The snapshot directory, when the model is already wholly on disk — found
-/// without any network I/O, which would otherwise spend ~100ms on a TLS
-/// handshake and a probe for a model already here.
-fn fully_cached(repo: &hfdl::Repo<'_>) -> Option<PathBuf> {
-    let dir = repo.cached(CONFIG)?.parent()?.to_path_buf();
-    // `config.json` being present is NOT proof the model is: an interrupted
-    // pull commonly leaves config and index on disk but only some shards.
-    // Handed that directory, the weight loader dies deep in `mmap` with a
-    // bare "No such file or directory" — so check, and resume if short.
-    if !weights_present(&dir) {
-        info!(
-            "Cached model {} is incomplete (missing weight shards); resuming download",
-            dir.display()
-        );
-        return None;
-    }
-    info!(
-        "Using cached model: {} (HF cache, no network)",
-        dir.display()
-    );
-    Some(dir)
+/// The snapshot directory a cached `config.json` sits in, when every weight file the model needs
+/// is on disk beside it.
+fn complete(config: &Path) -> Option<PathBuf> {
+    let dir = config.parent()?.to_path_buf();
+    weights_present(&dir).then_some(dir)
 }
 
 /// Returns true iff every safetensors weight file this model references
@@ -286,17 +212,6 @@ fn weights_present(dir: &Path) -> bool {
     shards && sidecar(dir).is_none_or(|file| dir.join(file).exists())
 }
 
-fn gguf_to_fetch(repo: &hfdl::Repo<'_>, repo_id: &str, gguf: Gguf<'_>) -> Option<String> {
-    let wanted = match gguf {
-        Gguf::File(file) => return Some(file.to_string()),
-        Gguf::Matching(quant) => Some(quant),
-        Gguf::Auto if repo_id.to_ascii_uppercase().contains("GGUF") => None,
-        Gguf::Auto => return None,
-    };
-    let files = repo.files().ok()?;
-    choose_gguf(files, wanted)
-}
-
 /// The `.gguf` among `files` to fetch: the one matching `wanted` if any
 /// does, else the first of [`DEFAULT_GGUF`] present, else the first by name.
 fn choose_gguf(files: Vec<String>, wanted: Option<&str>) -> Option<String> {
@@ -320,126 +235,6 @@ fn choose_gguf(files: Vec<String>, wanted: Option<&str>) -> Option<String> {
     }
     ggufs.sort();
     (!ggufs.is_empty()).then(|| ggufs.swap_remove(0))
-}
-
-/// Best effort: a model still loads without them.
-fn fetch_tokenizer(repo: &hfdl::Repo<'_>) {
-    let _ = repo.get("tokenizer.json");
-    let _ = repo.get("tokenizer_config.json");
-    let _ = repo.get(CHAT_TEMPLATE);
-}
-
-fn download_shards(
-    repo: &hfdl::Repo<'_>,
-    repo_id: &str,
-    shards: &[String],
-    dir: &Path,
-    display: &Display,
-) -> Result<(), DownloadError> {
-    let needed: Vec<&String> = shards
-        .iter()
-        .filter(|shard| !dir.join(shard).exists())
-        .collect();
-
-    if needed.is_empty() {
-        info!("All {} shard files already cached", shards.len());
-        return Ok(());
-    }
-    info!(
-        "Downloading {} of {} shard files (up to {SHARDS_AT_ONCE} in parallel)",
-        needed.len(),
-        shards.len()
-    );
-
-    // A window, not batches: the next shard starts as soon as any one
-    // finishes, rather than when the slowest of the last eight does.
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let worker = || {
-        while !stop.load(Ordering::Relaxed) {
-            let Some(shard) = needed.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
-            if let Err(e) = repo.download(shard, &mut display.sink(shard)) {
-                stop.store(true, Ordering::Relaxed);
-                return Err(failed(repo_id, shard)(e));
-            }
-        }
-        Ok(())
-    };
-    std::thread::scope(|s| {
-        let running: Vec<_> = (0..SHARDS_AT_ONCE.min(needed.len()))
-            .map(|_| s.spawn(worker))
-            .collect();
-        running.into_iter().try_for_each(|worker| {
-            worker
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        })
-    })
-}
-
-/// Where download progress is drawn.
-enum Display {
-    /// A caller that owns the terminal — the TUI — draws it from here, and
-    /// nothing is written to stderr under its alt-screen.
-    Observer(Arc<dyn DownloadObserver>),
-    Bars(Bars),
-}
-
-impl Display {
-    fn new(observer: Option<Arc<dyn DownloadObserver>>) -> Self {
-        observer.map_or_else(|| Display::Bars(Bars::default()), Display::Observer)
-    }
-
-    fn sink(&self, file: &str) -> Sink {
-        match self {
-            Display::Observer(observer) => Sink::Observed {
-                observer: observer.clone(),
-                file: file.to_string(),
-            },
-            Display::Bars(bars) => Sink::Bar(bars.bar()),
-        }
-    }
-}
-
-/// One file's progress, wherever the [`Display`] sends it.
-enum Sink {
-    Bar(Bar),
-    Observed {
-        observer: Arc<dyn DownloadObserver>,
-        file: String,
-    },
-}
-
-impl Progress for Sink {
-    fn init(&mut self, total: u64, filename: &str) {
-        match self {
-            Sink::Bar(bar) => bar.init(total, filename),
-            Sink::Observed { observer, file } => observer.on_start(file, total as usize),
-        }
-    }
-
-    fn resumed(&mut self, bytes: u64) {
-        match self {
-            Sink::Bar(bar) => bar.resumed(bytes),
-            Sink::Observed { observer, file } => observer.on_advance(file, bytes as usize),
-        }
-    }
-
-    fn update(&mut self, delta: u64) {
-        match self {
-            Sink::Bar(bar) => bar.update(delta),
-            Sink::Observed { observer, file } => observer.on_advance(file, delta as usize),
-        }
-    }
-
-    fn finish(&mut self) {
-        match self {
-            Sink::Bar(bar) => bar.finish(),
-            Sink::Observed { observer, file } => observer.on_finish(file),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -517,6 +312,62 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(SINGLE_FILE), b"").unwrap();
         assert!(weights_present(dir.path()));
+    }
+
+    /// A cache laid out as the Hub client writes it: the `main` ref naming a commit, and a
+    /// snapshot of `files` (empty) under it.
+    #[cfg(not(feature = "fetch"))]
+    fn snapshot(root: &Path, repo_id: &str, files: &[&str]) -> PathBuf {
+        let repo = cache::repo_dir(root, repo_id);
+        let main = cache::ref_path(&repo, MAIN);
+        std::fs::create_dir_all(main.parent().unwrap()).unwrap();
+        std::fs::write(main, "c0ffee").unwrap();
+        let dir = cache::snapshot_path(&repo, "c0ffee", "");
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), b"").unwrap();
+        }
+        dir
+    }
+
+    /// Without `fetch` a cached model still resolves, by the same rules the network half uses:
+    /// safetensors only when complete, a GGUF by name or by the default pick.
+    #[cfg(not(feature = "fetch"))]
+    #[test]
+    fn a_cached_model_resolves_without_the_network() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+
+        let dir = snapshot(root, "org/model", &[CONFIG]);
+        std::fs::write(
+            dir.join(SHARD_INDEX),
+            r#"{"weight_map": {"a": "model-00001-of-00002.safetensors",
+                               "b": "model-00002-of-00002.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"").unwrap();
+        assert_eq!(
+            cached(root, "org/model", Gguf::Auto),
+            None,
+            "one of two shards"
+        );
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"").unwrap();
+        assert_eq!(cached(root, "org/model", Gguf::Auto), Some(dir));
+
+        let dir = snapshot(root, "org/model-GGUF", &["m-Q8_0.gguf", "m-Q4_K_M.gguf"]);
+        assert_eq!(
+            cached(root, "org/model-GGUF", Gguf::Auto),
+            Some(dir.join("m-Q4_K_M.gguf"))
+        );
+        assert_eq!(
+            cached(root, "org/model-GGUF", Gguf::Matching("q8_0")),
+            Some(dir.join("m-Q8_0.gguf"))
+        );
+        assert_eq!(
+            cached(root, "org/model-GGUF", Gguf::File("m-Q8_0.gguf")),
+            Some(dir.join("m-Q8_0.gguf"))
+        );
+        assert_eq!(cached(root, "org/absent", Gguf::Auto), None);
     }
 
     /// A config naming a sidecar weight file (`mtp_file`) is complete only with it: its shards

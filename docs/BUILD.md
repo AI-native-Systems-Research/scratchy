@@ -18,9 +18,14 @@ cargo build -p scratchy-target-spyre-cli --release --features spyre-emu,model/gr
 Each binary links its one target. Add
 `serve` for the HTTP server
 (`chat` — the in-process engine — is on by default), `multimodal` for the
-image-decode stack, `bench` for `scr bench serve`. Tab completion over real
-HuggingFace model ids is on by default in `scr` (`model/hf-completions`); pass
-`--no-default-features` to build with no network access at all. The metal KV
+image-decode stack, `bench` for `scr bench serve`, and `fetch` for every
+network client: model downloads from the HuggingFace Hub (`scr model pull`, and
+a model id the HF cache lacks at `chat`/`serve` startup), `scr chat --url` and
+`scr complete` against a running server, and the build-time query behind tab
+completion over real model ids ([below](#fetch--tab-completion-over-real-model-ids)).
+`fetch` is **off by default**: a default build compiles no HTTP or TLS stack and
+makes no network request, at build time or at run time, and runs a model given
+as a local path or as an id already in the HF cache (`scr model ls`). The metal KV
 cache is int8, fixed at build time — see
 [int8 KV](#int8-kv--the-metal-kv-cache-fixed-at-build-time); the spyre KV cache
 is float8 by default on card (`spyre-hw`) builds — see
@@ -234,7 +239,7 @@ is `scratchy_layers::kv_int8::codec_for` at spyre's `Fp8Heads`.
 `--features spyre-hw,kv/dense` keeps every model's KV cache 16-bit on a card
 build — the build for an fp16-KV A/B, with no `--no-default-features`.
 
-## `hf-completions` — shell tab completion over real model ids
+## `fetch` — tab completion over real model ids
 
 `scr completions bash` / `scr completions zsh` print a completion script for
 this binary. Install it once, either by hand:
@@ -268,9 +273,9 @@ clap command tree, so they always match the feature set it was built with —
 a `chat`-only build never offers `serve`. Re-run `--install` (or regenerate by
 hand) after rebuilding with different features.
 
-**Model names come from `hf-completions`, which is on by default.** The build
-asks huggingface.co which repos carry each compiled arch's family
-tag, then fetches each candidate's `config.json` and keeps only those whose
+**Model names come from the Hub in a `fetch` build** (scratchy-models'
+`hf-completions`, which `fetch` turns on). The build asks huggingface.co which
+repos carry each compiled arch's family tag, then fetches each candidate's `config.json` and keeps only those whose
 shape (`hidden_size`, `num_hidden_layers`, expert count) matches a compiled
 config AND whose `quantization_config` matches a compiled quant preset. So the
 completions obey `-Fmodel/<stem>` and `-Fquant/<preset>` exactly: an
@@ -280,26 +285,18 @@ baked into the binary as a `&'static [&'static str]` — **tab completion itself
 never touches the network.**
 
 ```bash
-cargo build -p scratchy-target-metal-cli --features model/llama-3.2-1b
+cargo build -p scratchy-target-metal-cli --features fetch,model/llama-3.2-1b
 scr model names --source compiled      # what this build resolved to
 ```
 
-- **On by default, opt out for an air-gapped build.** Verifying candidates
-  costs one HTTP request each — ~160 for a single small arch, and hundreds per
-  arch at `model/all` scope, which a clean build pays in full. To make no
-  network requests at all, drop the feature:
-
-  ```bash
-  cargo build -p scratchy-target-metal-cli --no-default-features \
-      --features chat,model/mtp-heads,model/llama-3.2-1b
-  ```
-
-  `ureq` is then not even linked into the build script, so the build cannot
-  reach the Hub by accident. The feature rides `scr`'s default features
-  (`model/hf-completions`); building `-p scratchy-models` or a models crate
-  directly does not turn it on (scratchy-models' own `default` stays empty,
-  which is what keeps CI's `--workspace` and `all` runs network-free). `spyre`
-  has it off by default (`hf-completions`): a card host's build is air-gapped.
+- **Off by default, with the rest of `fetch`.** Verifying candidates costs one
+  HTTP request each — ~160 for a single small arch, and hundreds per arch at
+  `model/all` scope, which a clean build pays in full. Without `fetch`, `ureq`
+  is not even linked into the build script, so the build cannot reach the Hub
+  by accident, and `scr` completes model names from the local HF cache alone.
+  Building `-p scratchy-models` or a models crate directly does not turn it on
+  either (scratchy-models' own `default` stays empty, which is what keeps CI's
+  `--workspace` and `all` runs network-free). `spyre` names the same `fetch`.
 - **The names come most downloaded first**, the Hub's own ranking, so the
   canonical checkpoint leads its fine-tunes. `scr model names --source compiled`
   prints them in that order. zsh shows them in that order too. bash ≥ 4.4 does

@@ -40,7 +40,8 @@ tracing = { workspace = true }
 
 # Server stack (in-process startup)
 scratchy-core-common = { workspace = true }
-scratchy-serving-api = { workspace = true }
+# `fetch`: a test's model the HF cache lacks downloads at server startup.
+scratchy-serving-api = { workspace = true, features = ["fetch"] }
 # Metal backend — used only to probe Metal 4 availability so GPU-only e2e tests
 # skip on hosted CI runners (paravirtual GPU without Metal 4).
 scratchy-target-metal = { path = "..", optional = true }

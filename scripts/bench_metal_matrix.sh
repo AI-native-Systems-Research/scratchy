@@ -1824,7 +1824,7 @@ PY
     [[ -n "${GRID_CONC_LIST}" ]] || GRID_CONC_LIST=${BASE_CONC}
 
     # metrics: scratchy's /metrics, whose speculative-decoding counters each cell reads (therm_now).
-    feats="serve,metrics,bench-datasets,model/$(model_preset "${stem}")${quant:+,quant/${quant}}"
+    feats="fetch,serve,metrics,bench-datasets,model/$(model_preset "${stem}")${quant:+,quant/${quant}}"
     build_secs=""; bytes=""; built=1
     if (( ! SKIP_BUILD )); then
         echo "--- build -F ${feats}"

@@ -7,15 +7,6 @@ publish = false
 description = "`scr`: the scratchy CLI on Apple silicon — the common CLI core's commands, served through the metal worker"
 
 [features]
-# Shell tab completion over real HuggingFace model ids is ON by default:
-# scratchy-models' `hf-completions`, whose build script resolves the candidate
-# list against huggingface.co at build time (see docs/BUILD.md). Completing
-# model names is the point of `scr completions`, and a binary that silently
-# can't do it is the confusing case, not the useful one. It and `mtp-heads`
-# are named here as `model/<feature>`, not as features of this crate:
-# `model/<feature>` already reaches every scratchy-models feature (see
-# `tests/arch_feature_passthrough.rs`).
-#
 # `mtp-heads` — multi-token-prediction drafting. Every selected model whose
 # checkpoint carries a head (Qwen3.5/3.6 MoE) compiles it, and so does every
 # selected model whose drafter is published as a model of its own (Gemma 4
@@ -24,13 +15,19 @@ description = "`scr`: the scratchy CLI on Apple silicon — the common CLI core'
 # `spec/mtp` adds the other published drafters (Gemma 4's bf16 and QAT
 # assistants), which draft only when `--speculative-model` names them.
 #
-# Dropping the defaults builds the same engine with no MTP heads and NO network access at build
-# time (air-gapped); name back what you want:
-#   cargo build -p scratchy-target-metal-cli --no-default-features --features chat,model/<stem>
-default = ["chat", "model/hf-completions", "model/mtp-heads"]
+# It is named here as `model/mtp-heads`, not as a feature of this crate: `model/<feature>` already
+# reaches every scratchy-models feature (see `tests/arch_feature_passthrough.rs`).
+#
+# The default build has no network client at all, at build time or at run time: `fetch` (below)
+# is off.
+default = ["chat", "model/mtp-heads"]
 
 # The common core's features, here so `scr`'s own build line names them.
 chat = ["scratchy-cli/chat"]
+# Every network client: HuggingFace Hub downloads and the client for a running server
+# (scratchy-cli's `fetch`), and the build-time HF query behind tab completion over real model ids
+# (`model/hf-completions`).
+fetch = ["scratchy-cli/fetch", "model/hf-completions"]
 serve = ["scratchy-cli/serve", "guided-decoding"]
 claude = ["scratchy-cli/claude", "serve"]
 otel = ["scratchy-cli/otel"]

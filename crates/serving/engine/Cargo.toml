@@ -9,6 +9,9 @@ description = "Engine core loop and request lifecycle for scratchy"
 [features]
 default = []
 guided-decoding = ["dep:llguidance", "dep:serde_json", "dep:toktrie"]
+# Models the HF cache lacks are downloaded (scratchy-core-hub's network half). Off: a model id
+# resolves from the cache alone, and no HTTP or TLS stack compiles.
+fetch = ["scratchy-core-hub/fetch"]
 
 [dependencies]
 scratchy-core-common = { workspace = true }
