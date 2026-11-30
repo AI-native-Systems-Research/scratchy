@@ -621,7 +621,7 @@ pub enum Instruction {
     /// Tuple fields: `(in_slot, out_slot, layer, num_experts, top_k,
     /// moe_intermediate_size, hidden_size, group_size, bits)`.
     /// `group_size` + `bits` come from the per-expert weight
-    /// `StorageFormat::Affine`; for the on-disk mlx-community 4bit
+    /// MLX-affine `StorageFormat::Mlx`; for the on-disk mlx-community 4bit
     /// MoE checkpoints those are `64` and `4` respectively.
     ///
     /// Softmax order is fixed by variant identity: Mixtral does

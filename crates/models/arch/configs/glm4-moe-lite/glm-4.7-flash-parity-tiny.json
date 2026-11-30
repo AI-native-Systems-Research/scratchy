@@ -29,14 +29,6 @@
   "q_lora_rank": 64,
   "qk_nope_head_dim": 64,
   "qk_rope_head_dim": 16,
-  "quantization": {
-    "group_size": 64,
-    "bits": 4
-  },
-  "quantization_config": {
-    "group_size": 64,
-    "bits": 4
-  },
   "rms_norm_eps": 1e-05,
   "rope_scaling": null,
   "rope_theta": 1000000,

@@ -1,5 +1,5 @@
 {
- "repo": "scratchery/gpt-oss-20b-4bit",
+ "repo": "jesusoctavioas/gpt-oss-20b-mlx-4Bit",
  "configs": [
   "gpt-oss/gpt-oss-20b"
  ],

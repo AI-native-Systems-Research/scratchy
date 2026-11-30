@@ -238,17 +238,19 @@ pub struct GptOssMoELayer {
     /// read back as the gathered score.
     pub router_bias: GpuTensor,
 
+    /// Each projection's codes, scales and — for a format that has them (MLX-affine; not
+    /// MXFP4) — biases, `[E, out, ..]`, as `codes` states.
     pub expert_gate_w: GpuTensor,
     pub expert_gate_scales: GpuTensor,
-    pub expert_gate_biases: GpuTensor,
+    pub expert_gate_biases: Option<GpuTensor>,
 
     pub expert_up_w: GpuTensor,
     pub expert_up_scales: GpuTensor,
-    pub expert_up_biases: GpuTensor,
+    pub expert_up_biases: Option<GpuTensor>,
 
     pub expert_down_w: GpuTensor,
     pub expert_down_scales: GpuTensor,
-    pub expert_down_biases: GpuTensor,
+    pub expert_down_biases: Option<GpuTensor>,
 
     /// Dense `[E, 2*intermediate_size]` per-expert gate/up LINEAR biases,
     /// gate rows then up rows — added by the gate/up gather kernel.
@@ -261,8 +263,8 @@ pub struct GptOssMoELayer {
     pub top_k: usize,
     pub intermediate_size: usize,
     pub hidden_size: usize,
-    pub group_size: u32,
-    pub bits: u32,
+    /// The experts' storage.
+    pub codes: scratchy_tensors::Codes,
 }
 
 // ---------------------------------------------------------------------------
@@ -562,7 +564,7 @@ impl scratchy_tensors::typed::RoleExtents for SharedFusedMoELayer {
 /// gate's and up's halves of their fused `[experts, 2·inner]`).
 impl scratchy_tensors::typed::RoleExtents for GptOssMoELayer {
     fn role_extents(&self, role: BundleRole) -> Option<Vec<usize>> {
-        let gs = self.group_size;
+        let gs = self.codes.group();
         let fused = match *self.gate_up_linear_bias.shape() {
             [e, two_inner] => Some(vec![e as usize, two_inner as usize / 2]),
             _ => None,

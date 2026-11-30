@@ -839,10 +839,7 @@ fn target_head(
     // sidecar file the checkpoint's config names (`mtp_file`, e.g. Nemotron-3 Super OptiQ's
     // `optiq/mtp.safetensors`): the shard index does not list its tensors, but the worker loads
     // the head from that file under the same `checkpoint_prefix`.
-    let sidecar = (target.extra.get("mtp_file"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .is_some_and(|file| target_dir.join(file).is_file());
+    let sidecar = (target.sidecar_file()).is_some_and(|file| target_dir.join(file).is_file());
     if in_checkpoint == Some(true) || sidecar {
         return Ok(Some((head, Draft::TargetHead)));
     }

@@ -213,9 +213,8 @@ fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String 
             }
         }
         Some(crate::quantization::QuantMethod::Ggml) => "q:ggml".to_string(),
-        Some(crate::quantization::QuantMethod::Affine {
-            bits,
-            group_size,
+        Some(crate::quantization::QuantMethod::Mlx {
+            codes,
             quantize_embed,
             bits_overrides,
             per_module,
@@ -233,15 +232,18 @@ fn dedup_quant_sig(method: Option<&crate::quantization::QuantMethod>) -> String 
             // vecs are already sorted, so the string is deterministic.
             let ov = bits_overrides
                 .iter()
-                .map(|(k, b)| format!("{k}={b}"))
+                .map(|(k, at)| format!("{k}={}", at.bits()))
                 .collect::<Vec<_>>()
                 .join(",");
             let pm = per_module
                 .iter()
-                .map(|(k, (b, g))| format!("{k}={b}/{g}"))
+                .map(|(k, at)| format!("{k}={}/{}", at.bits(), at.group()))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("q:affine-b{bits}-g{group_size}{qe}|ov[{ov}]|pm[{pm}]")
+            // The section default's format is the signature too: an MXFP4 default stores its
+            // unlisted experts apart from an affine one's.
+            let (mode, bits, group_size) = (codes.format().mode(), codes.bits(), codes.group());
+            format!("q:{mode}-b{bits}-g{group_size}{qe}|ov[{ov}]|pm[{pm}]")
         }
         Some(crate::quantization::QuantMethod::Nvfp4 { group_size }) => {
             format!("q:nvfp4-g{group_size}")

@@ -169,7 +169,8 @@ const GPT_OSS_WINDOW_BUCKET_CAP: u32 = 512;
 /// e2e case whose prefill carries the arch's special tokens (`<|start|>`/
 /// `<|message|>`/`<|end|>`, ids ≥ 200000) through the quantized embedding: raw-text
 /// prompts never exercise those embed rows. Greedy must reason here — mlx-lm
-/// continues `We need to answer: "The capital of France is". The answer: "Paris".`;
+/// continues `<|channel|>analysis<|message|>User asks: "The capital of France is". Likely they
+/// want`;
 /// echoing the user turn instead would indict the special-token path, not the model.
 #[cfg(selected_model = "gpt-oss/gpt-oss-20b")]
 const GPT_OSS_HARMONY_PROMPTS: &[&str] = &[
@@ -786,21 +787,20 @@ o2_cases! {
     // per-head embed_q / unembed_out), glm4-moe's MoE half.
     "glm4-moe-lite/glm-4.7-flash" => o2_glm_4_7_flash_mlx("mlx-community/GLM-4.7-Flash-4bit", Sampled);
     // gpt-oss: 120b is the first 2-bit checkpoint (mlx-affine-b2-g64-qembed,
-    // uniform 2-bit INCLUDING the router); 20b rides b4-qembed as the quality
-    // sanity anchor for the same arch (YaRN rope, attention sinks, biased
-    // router, SwiGLU-OAI experts with per-expert linear biases).
+    // uniform 2-bit INCLUDING the router).
     "gpt-oss/gpt-oss-120b" => o2_gpt_oss_120b_mlx("jesusoctavioas/gpt-oss-120b-mlx-2Bit", Sampled);
-    // gpt-oss 120b "proper" 3-bit (scratchery/gpt-oss-120b-3bit): experts at
-    // b3/g64 with attention 4, router 8, embed/lm_head 4 — the mixed-width
-    // recipe the uniform-2-bit ablation convicted. The 2-bit-experts leg of
-    // this same recipe is coherent at 20b (32 experts) but token soup at 120b
-    // (128-expert pool), so 3 is the expert floor at this scale; the mlx-lm
-    // control generates clean harmony reasoning from this checkpoint. The
-    // stem's own config carries the recipe (the qwen2.5-vl-3b-mlx
-    // convention), so no quant feature is needed to build this case.
-    "gpt-oss/gpt-oss-120b-3bit" => o2_gpt_oss_120b_3bit_mlx("scratchery/gpt-oss-120b-3bit", Sampled);
-    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_mlx("scratchery/gpt-oss-20b-4bit", Sampled);
-    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_mlx_long("scratchery/gpt-oss-20b-4bit", Sampled, GPT_OSS_LONG_PROMPTS @ GPT_OSS_LONG_BUCKET_CAP);
-    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_mlx_window("scratchery/gpt-oss-20b-4bit", Sampled, GPT_OSS_WINDOW_PROMPTS @ GPT_OSS_WINDOW_BUCKET_CAP);
-    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_mlx_harmony("scratchery/gpt-oss-20b-4bit", Sampled, GPT_OSS_HARMONY_PROMPTS @ GPT_OSS_HARMONY_BUCKET_CAP);
+    // gpt-oss 120b "proper" 3-bit (scratchery/gpt-oss-120b-3bit,
+    // mlx-affine-b3-g64-attn4-router8-qembed): experts at b3/g64 with attention 4,
+    // router 8, embed/lm_head 4 — the mixed-width recipe the uniform-2-bit ablation
+    // convicted. The 2-bit-experts leg of this same recipe is coherent at 20b (32
+    // experts) but token soup at 120b (128-expert pool), so 3 is the expert floor at
+    // this scale; the mlx-lm control generates clean harmony reasoning from this
+    // checkpoint.
+    "gpt-oss/gpt-oss-120b" => o2_gpt_oss_120b_3bit_mlx("scratchery/gpt-oss-120b-3bit", Sampled);
+    // gpt-oss-20b OptiQ (mlx-optiq-4bit): MXFP4 experts (the section default, as OpenAI ships
+    // them) under affine attention, router, embedding and lm_head at OptiQ's per-layer 4/8 bits.
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_long("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_LONG_PROMPTS @ GPT_OSS_LONG_BUCKET_CAP);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_window("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_WINDOW_PROMPTS @ GPT_OSS_WINDOW_BUCKET_CAP);
+    "gpt-oss/gpt-oss-20b" => o2_gpt_oss_20b_optiq_mlx_harmony("mlx-community/gpt-oss-20b-OptiQ-4bit", Sampled, GPT_OSS_HARMONY_PROMPTS @ GPT_OSS_HARMONY_BUCKET_CAP);
 }

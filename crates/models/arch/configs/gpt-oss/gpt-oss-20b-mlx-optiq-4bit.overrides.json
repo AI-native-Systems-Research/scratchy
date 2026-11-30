@@ -1,0 +1,1231 @@
+{
+  "eos_token_id": [
+    200002,
+    199999,
+    200012
+  ],
+  "quantization": {
+    "model.embed_tokens": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "lm_head": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    }
+  },
+  "quantization_config": {
+    "model.embed_tokens": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.1.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.2.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.3.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.4.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.5.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.6.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.7.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.8.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.9.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.10.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.11.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.12.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.13.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.14.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.15.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.16.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.17.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.18.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.19.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.20.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.q_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.21.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.k_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.self_attn.o_proj": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.22.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.q_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.k_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.v_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.self_attn.o_proj": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "model.layers.23.mlp.router": {
+      "bits": 8,
+      "group_size": 64,
+      "mode": "affine"
+    },
+    "lm_head": {
+      "bits": 4,
+      "group_size": 64,
+      "mode": "affine"
+    }
+  }
+}

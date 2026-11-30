@@ -31,6 +31,7 @@
 #include <metal_stdlib>
 #include "baked.h"
 #include "affine_codes.h"
+#include "fp4_codes.h"
 AFFINE_CODES_PLANES_DECL;
 #include "gated_act.h"
 #include "moe_route.h"
@@ -124,29 +125,29 @@ inline constexpr short get_bytes_per_pack() {
 }
 
 // ─────────────────────────────────────────────────────────────────
-// NVFP4 E2M1 decode. The 4-bit code is sign-magnitude: bit 3 = sign,
-// bits 0-2 = magnitude index into the E2M1 value table. Byte/nibble
-// layout is identical to MLX-affine int4 (low nibble = even element),
-// so the surrounding qmv/qmm_t machinery is shared verbatim; only the
-// per-code dequant differs (LUT lookup vs raw integer, and no per-group
-// bias). Matches Python vLLM's `kE2M1ToFloat` (`nvfp4_emulation_utils`).
+// MXFP4 (`scratchy_tensors::CodesFormat::Mxfp4`): E2M1 codes, two a byte (low nibble = even
+// element — MLX-affine int4's layout), one E8M0 exponent byte a group of 32, no bias — MLX
+// `fp_quantized.h`'s `qdot` (fp4) and `dequantize_scale` (e8m0). The matvec bodies below take
+// it through `codes_load` / `codes_dot` (`MX`), the three call sites where the two formats differ;
+// the E2M1 and E8M0 decodes are `fp4_codes.h`'s.
 // ─────────────────────────────────────────────────────────────────
-// E2M1 decode computed arithmetically — NO lookup table. A file-scope
-// `constant float[]` LUT compiles to a static initializer / global
-// constructor (`air.static_init` / `GLOBAL__sub_I`), which the MTL4
-// pipeline-compiler path does NOT run — leaving the table uninitialized
-// → garbage weights under MTL4 (MTL3 / offline-via-ShaderCache runs the
-// ctor, so the bug only surfaced in production, not in unit tests).
-// E2M1 = 1 sign · 2 exp · 1 mantissa: mag = (e==0) ? m·0.5
-// : (1 + m·0.5)·2^(e-1) → {0,.5,1,1.5,2,3,4,6} for codes 0..7,
-// bit-identical to the old LUT.
-inline float nvfp4_decode(uint code) {
-  uint e = (code >> 1u) & 0x3u;
-  uint m = code & 0x1u;
-  float mant = (e == 0u) ? (float(m) * 0.5f) : (1.0f + float(m) * 0.5f);
-  float scale = (e == 0u) ? 1.0f : float(1u << (e - 1u));
-  float mag = mant * scale;
-  return (code & 0x8u) ? -mag : mag;
+
+// The E2M1 codes' dot with `x_thread` over a lane's `N` values (4 codes a uint16, low nibble =
+// even element), times the group's `scale` — MLX `qdot`'s fp4 branch, for MXFP4 and NVFP4 alike.
+template <typename U, int values_per_thread>
+inline U e2m1_qdot(const device uint8_t* w, const thread U* x_thread, U scale, int N) {
+  const device uint16_t* ws = (const device uint16_t*)w;
+  U accum = 0;
+  for (int i = 0; i < (N / 4); i++) {
+    // Four codes as two half2s, 2^-14 of their E2M1 values (`e2m1_halves`); the scale carries
+    // the 2^14 back.
+    const uint word = ws[i];
+    const float2 a = float2(e2m1_halves(word | (word << 12)));
+    const float2 b = float2(e2m1_halves((word >> 8) | (word << 4)));
+    accum += x_thread[4 * i] * a.x + x_thread[4 * i + 1] * a.y;
+    accum += x_thread[4 * i + 2] * b.x + x_thread[4 * i + 3] * b.y;
+  }
+  return scale * U(E2M1_HALF_SCALE) * accum;
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -606,6 +607,69 @@ METAL_FUNC void adjust_matrix_offsets(
 }
 
 // ─────────────────────────────────────────────────────────────────
+// codes_load / codes_dot (`_safe`: a row's tail, its lane's `N` live values) — a matvec's lane
+// loads and dots by its weights' format: MLX-affine (`load_vector` pre-scales x for the bit
+// tricks, `qdot` adds `bias · sum`) or MXFP4 (`MX`: x as is, the E2M1 dot times the group's E8M0
+// scale).
+// ─────────────────────────────────────────────────────────────────
+
+template <bool MX, typename T, typename U, int values_per_thread, int bits,
+          typename P = const device T*>
+inline U codes_load(P x, thread U* x_thread) {
+  if constexpr (MX) {
+    for (int i = 0; i < values_per_thread; i++) {
+      x_thread[i] = x[i];
+    }
+    return 0;
+  } else {
+    return load_vector<T, U, values_per_thread, bits>(x, x_thread);
+  }
+}
+
+template <bool MX, typename T, typename U, int values_per_thread, int bits,
+          typename P = const device T*>
+inline U codes_load_safe(P x, thread U* x_thread, int N) {
+  if constexpr (MX) {
+    for (int i = 0; i < values_per_thread; i++) {
+      x_thread[i] = i < N ? U(x[i]) : U(0);
+    }
+    return 0;
+  } else {
+    return load_vector_safe<T, U, values_per_thread, bits>(x, x_thread, N);
+  }
+}
+
+template <bool MX, typename U, int values_per_thread, int bits, typename T_scale>
+inline U codes_dot(
+    const device uint8_t* w,
+    const thread U* x_thread,
+    const device T_scale* sl,
+    const device T_scale* bl,
+    U sum) {
+  if constexpr (MX) {
+    return e2m1_qdot<U, values_per_thread>(
+        w, x_thread, group_scale<U>(sl[0]), values_per_thread);
+  } else {
+    return qdot<U, values_per_thread, bits>(w, x_thread, U(sl[0]), U(bl[0]), sum);
+  }
+}
+
+template <bool MX, typename U, int values_per_thread, int bits, typename T_scale>
+inline U codes_dot_safe(
+    const device uint8_t* w,
+    const thread U* x_thread,
+    const device T_scale* sl,
+    const device T_scale* bl,
+    U sum,
+    int N) {
+  if constexpr (MX) {
+    return e2m1_qdot<U, values_per_thread>(w, x_thread, group_scale<U>(sl[0]), N);
+  } else {
+    return qdot_safe<U, values_per_thread, bits>(w, x_thread, U(sl[0]), U(bl[0]), sum, N);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────
 // qmv_quad_impl — quantized.h:692-747
 // ─────────────────────────────────────────────────────────────────
 
@@ -688,7 +752,8 @@ METAL_FUNC void qmv_quad_impl(
 // ─────────────────────────────────────────────────────────────────
 
 template <typename T_act, typename T_scale, int group_size, int bits,
-          typename Y = device T_act*, int results_per_simdgroup = 4>
+          typename Y = device T_act*, int results_per_simdgroup = 4, bool MX = false,
+          typename T_gain = T_scale>
 METAL_FUNC void qmv_fast_impl(
     const device uint32_t* w,
     const device T_scale* scales,
@@ -700,7 +765,7 @@ METAL_FUNC void qmv_fast_impl(
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
-    const device T_scale* gain = nullptr,
+    const device T_gain* gain = nullptr,
     const device T_act* bias = nullptr,
     int plane_n = 0,
     int plane_row0 = 0) {
@@ -745,10 +810,10 @@ METAL_FUNC void qmv_fast_impl(
     if (QMV_NORMED) {
       thread U xg[values_per_thread];
       qmv_normalize<U, values_per_thread>(x, gain, xg, sum_sq, values_per_thread);
-      sum = load_vector<T_act, U, values_per_thread, bits>(xg, x_thread);
+      sum = codes_load<MX, T_act, U, values_per_thread, bits>(xg, x_thread);
       gain += block_size;
     } else {
-      sum = load_vector<T_act, U, values_per_thread, bits>(x, x_thread);
+      sum = codes_load<MX, T_act, U, values_per_thread, bits>(x, x_thread);
     }
 
     // Under AFFINE_CODES_PLANES this lane's values_per_thread codes sit in their 64-input plane
@@ -756,16 +821,14 @@ METAL_FUNC void qmv_fast_impl(
     // a view of a block of them — the gated kernel's — names; else `out_vec_size`).
     const int kk = k + int(simd_lid) * values_per_thread;
     for (int row = 0; row < results_per_simdgroup; row++) {
-      auto wl = AFFINE_CODES_PLANES
+      auto wl = AFFINE_CODES_PLANES && !MX
           ? affine_codes_at((const device uchar*)w, plane_row0 + out_row + row, kk,
                             plane_n ? plane_n : out_vec_size, in_vec_size)
           : (const device uint8_t*)(ws + row * in_vec_size_w);
       const device T_scale* sl = scales + row * in_vec_size_g;
       const device T_scale* bl = biases + row * in_vec_size_g;
 
-      U s = sl[0];
-      U b = bl[0];
-      result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
+      result[row] += codes_dot<MX, U, values_per_thread, bits>(wl, x_thread, sl, bl, sum);
     }
 
     ws += block_size * bytes_per_pack / pack_factor;
@@ -788,7 +851,7 @@ METAL_FUNC void qmv_fast_impl(
 // ─────────────────────────────────────────────────────────────────
 
 template <typename T_act, typename T_scale, int group_size, int bits,
-          typename Y = device T_act*>
+          typename Y = device T_act*, bool MX = false, typename T_gain = T_scale>
 METAL_FUNC void qmv_impl(
     const device uint32_t* w,
     const device T_scale* scales,
@@ -800,7 +863,7 @@ METAL_FUNC void qmv_impl(
     uint3 tid [[threadgroup_position_in_grid]],
     uint simd_gid [[simdgroup_index_in_threadgroup]],
     uint simd_lid [[thread_index_in_simdgroup]],
-    const device T_scale* gain = nullptr,
+    const device T_gain* gain = nullptr,
     const device T_act* bias = nullptr) {
   constexpr int num_simdgroups = 2;
   constexpr int results_per_simdgroup = 4;
@@ -848,10 +911,10 @@ METAL_FUNC void qmv_impl(
       if (QMV_NORMED) {
         thread U xg[values_per_thread];
         qmv_normalize<U, values_per_thread>(x, gain, xg, sum_sq, values_per_thread);
-        sum = load_vector<T_act, U, values_per_thread, bits>(xg, x_thread);
+        sum = codes_load<MX, T_act, U, values_per_thread, bits>(xg, x_thread);
         gain += block_size;
       } else {
-        sum = load_vector<T_act, U, values_per_thread, bits>(x, x_thread);
+        sum = codes_load<MX, T_act, U, values_per_thread, bits>(x, x_thread);
       }
 
       for (int row = 0;
@@ -861,10 +924,7 @@ METAL_FUNC void qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         const device T_scale* bl = biases + row * in_vec_size_g;
 
-        U s = sl[0];
-        U b = bl[0];
-        result[row] +=
-            qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
+        result[row] += codes_dot<MX, U, values_per_thread, bits>(wl, x_thread, sl, bl, sum);
       }
 
       ws += block_size * bytes_per_pack / pack_factor;
@@ -881,9 +941,9 @@ METAL_FUNC void qmv_impl(
       if (QMV_NORMED) {
         thread U xg[values_per_thread];
         qmv_normalize<U, values_per_thread>(x, gain, xg, sum_sq, remaining);
-        sum = load_vector_safe<T_act, U, values_per_thread, bits>(xg, x_thread, remaining);
+        sum = codes_load_safe<MX, T_act, U, values_per_thread, bits>(xg, x_thread, remaining);
       } else {
-        sum = load_vector_safe<T_act, U, values_per_thread, bits>(x, x_thread, remaining);
+        sum = codes_load_safe<MX, T_act, U, values_per_thread, bits>(x, x_thread, remaining);
       }
 
       for (int row = 0;
@@ -893,10 +953,8 @@ METAL_FUNC void qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         const device T_scale* bl = biases + row * in_vec_size_g;
 
-        U s = sl[0];
-        U b = bl[0];
-        result[row] += qdot_safe<U, values_per_thread, bits>(
-            wl, x_thread, s, b, sum, remaining);
+        result[row] += codes_dot_safe<MX, U, values_per_thread, bits>(
+            wl, x_thread, sl, bl, sum, remaining);
       }
     }
 
@@ -926,10 +984,10 @@ METAL_FUNC void qmv_impl(
       if (QMV_NORMED) {
         thread U xg[values_per_thread];
         qmv_normalize<U, values_per_thread>(x, gain, xg, sum_sq, values_per_thread);
-        sum = load_vector<T_act, U, values_per_thread, bits>(xg, x_thread);
+        sum = codes_load<MX, T_act, U, values_per_thread, bits>(xg, x_thread);
         gain += block_size;
       } else {
-        sum = load_vector<T_act, U, values_per_thread, bits>(x, x_thread);
+        sum = codes_load<MX, T_act, U, values_per_thread, bits>(x, x_thread);
       }
 
       for (int row = 0; row < results_per_simdgroup; row++) {
@@ -937,10 +995,7 @@ METAL_FUNC void qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         const device T_scale* bl = biases + row * in_vec_size_g;
 
-        U s = sl[0];
-        U b = bl[0];
-        result[row] +=
-            qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
+        result[row] += codes_dot<MX, U, values_per_thread, bits>(wl, x_thread, sl, bl, sum);
       }
 
       ws += block_size * bytes_per_pack / pack_factor;
@@ -957,9 +1012,9 @@ METAL_FUNC void qmv_impl(
       if (QMV_NORMED) {
         thread U xg[values_per_thread];
         qmv_normalize<U, values_per_thread>(x, gain, xg, sum_sq, remaining);
-        sum = load_vector_safe<T_act, U, values_per_thread, bits>(xg, x_thread, remaining);
+        sum = codes_load_safe<MX, T_act, U, values_per_thread, bits>(xg, x_thread, remaining);
       } else {
-        sum = load_vector_safe<T_act, U, values_per_thread, bits>(x, x_thread, remaining);
+        sum = codes_load_safe<MX, T_act, U, values_per_thread, bits>(x, x_thread, remaining);
       }
 
       for (int row = 0; row < results_per_simdgroup; row++) {
@@ -967,10 +1022,8 @@ METAL_FUNC void qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         const device T_scale* bl = biases + row * in_vec_size_g;
 
-        U s = sl[0];
-        U b = bl[0];
-        result[row] += qdot_safe<U, values_per_thread, bits>(
-            wl, x_thread, s, b, sum, remaining);
+        result[row] += codes_dot_safe<MX, U, values_per_thread, bits>(
+            wl, x_thread, sl, bl, sum, remaining);
       }
     }
     const U scale = qmv_row_scale(QMV_NORMED ? simd_sum(sum_sq) : 0, in_vec_size);
@@ -1765,37 +1818,6 @@ INST_QMV_WIDE_ALL_B2(f16, half, f16, half, 64)
 // MLX's in-kernel `dequantize_scale<U,16>` fp8 path. group_size=16.
 // ─────────────────────────────────────────────────────────────────
 
-// nvfp4 dot — MLX `qdot` (fp4 branch): x·E2M1[code] over a group, ×scale,
-// no bias. `w` holds 4 codes per uint16 (low→high nibble = elems 4i..4i+3).
-template <typename U, int values_per_thread>
-inline U nvfp4_qdot(const device uint8_t* w, const thread U* x_thread, U scale) {
-  const device uint16_t* ws = (const device uint16_t*)w;
-  U accum = 0;
-  for (int i = 0; i < (values_per_thread / 4); i++) {
-    uint16_t word = ws[i];
-    accum += x_thread[4 * i] * nvfp4_decode(word & 0x000fu);
-    accum += x_thread[4 * i + 1] * nvfp4_decode((uint(word) >> 4) & 0x000fu);
-    accum += x_thread[4 * i + 2] * nvfp4_decode((uint(word) >> 8) & 0x000fu);
-    accum += x_thread[4 * i + 3] * nvfp4_decode((uint(word) >> 12) & 0x000fu);
-  }
-  return scale * accum;
-}
-
-template <typename U, int values_per_thread>
-inline U nvfp4_qdot_safe(
-    const device uint8_t* w, const thread U* x_thread, U scale, int N) {
-  const device uint16_t* ws = (const device uint16_t*)w;
-  U accum = 0;
-  for (int i = 0; i < (N / 4); i++) {
-    uint16_t word = ws[i];
-    accum += x_thread[4 * i] * nvfp4_decode(word & 0x000fu);
-    accum += x_thread[4 * i + 1] * nvfp4_decode((uint(word) >> 4) & 0x000fu);
-    accum += x_thread[4 * i + 2] * nvfp4_decode((uint(word) >> 8) & 0x000fu);
-    accum += x_thread[4 * i + 3] * nvfp4_decode((uint(word) >> 12) & 0x000fu);
-  }
-  return scale * accum;
-}
-
 // Clean nvfp4 matvec — mirrors MLX `fp_qmv_impl` line-for-line.
 template <typename T_act, typename T_scale, int group_size, int bits>
 inline void fp_qmv_impl(
@@ -1850,7 +1872,7 @@ inline void fp_qmv_impl(
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
-        result[row] += nvfp4_qdot<U, values_per_thread>(wl, x_thread, s);
+        result[row] += e2m1_qdot<U, values_per_thread>(wl, x_thread, s, values_per_thread);
       }
       ws += block_size * bytes_per_pack / pack_factor;
       scales += block_size / group_size;
@@ -1874,7 +1896,7 @@ inline void fp_qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
         result[row] +=
-            nvfp4_qdot_safe<U, values_per_thread>(wl, x_thread, s, remaining);
+            e2m1_qdot<U, values_per_thread>(wl, x_thread, s, remaining);
       }
     }
     for (int row = 0;
@@ -1901,7 +1923,7 @@ inline void fp_qmv_impl(
         auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
-        result[row] += nvfp4_qdot<U, values_per_thread>(wl, x_thread, s);
+        result[row] += e2m1_qdot<U, values_per_thread>(wl, x_thread, s, values_per_thread);
       }
       ws += block_size * bytes_per_pack / pack_factor;
       scales += block_size / group_size;
@@ -1923,7 +1945,7 @@ inline void fp_qmv_impl(
         const device T_scale* sl = scales + row * in_vec_size_g;
         U s = static_cast<U>(sl[0]);
         result[row] +=
-            nvfp4_qdot_safe<U, values_per_thread>(wl, x_thread, s, remaining);
+            e2m1_qdot<U, values_per_thread>(wl, x_thread, s, remaining);
       }
     }
     for (int row = 0; row < results_per_simdgroup; row++) {
@@ -2086,14 +2108,20 @@ constant constexpr bool ROUTED_SOFT = ROUTED && ROUTED_PRE == 1;
 SCRATCHY_CONSTANT_OPTIONAL(bool, GATED_LINEAR_BIAS_FC, 4);
 constant constexpr bool GATED_LINEAR_BIAS = GATED_LINEAR_BIAS_FC_SET && GATED_LINEAR_BIAS_FC;
 
+// A gather kernel's per-group weight scales: the model's scale dtype `T_scale` (MLX-affine), or
+// MXFP4's E8M0 exponent bytes (`MX`). The norm gain a kernel folds in stays a `T_scale`.
+template <typename T_scale, bool MX>
+using codes_scale_t = metal::conditional_t<MX, uint8_t, T_scale>;
+
 // Pair `nk`'s matvec over expert `expert_idx`'s weights: output block `block` (8 rows, 4 per
 // simdgroup) of `y`'s row `nk`, reading `x`'s row `x_row` — normalized by `gain` as it loads,
-// under QMV_NORMED (`MetalFusion::NormedQmv`: the MoE block's input norm, folded in).
-template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
+// under QMV_NORMED (`MetalFusion::NormedQmv`: the MoE block's input norm, folded in). `MX`: the
+// weights are MXFP4 (no biases), else MLX-affine.
+template <typename T_act, typename T_scale, int group_size, int bits, bool fast, bool MX>
 METAL_FUNC void gather_qmv_pair(
     const device uint32_t* w,
-    const device T_scale*  scales,
-    const device T_scale*  biases,
+    const device codes_scale_t<T_scale, MX>* scales,
+    const device codes_scale_t<T_scale, MX>* biases,
     const device T_act*    x,
     uint expert_idx,
     device T_act*          y,
@@ -2112,28 +2140,29 @@ METAL_FUNC void gather_qmv_pair(
   size_t expert_stride_w = size_t(IN_VEC_SIZE * bits / 32) * size_t(OUT_VEC_SIZE);
   size_t expert_stride_sb = size_t(IN_VEC_SIZE / group_size) * size_t(OUT_VEC_SIZE);
   const device uint32_t* w_e = w + expert_idx * expert_stride_w;
-  const device T_scale*  s_e = scales + expert_idx * expert_stride_sb;
-  const device T_scale*  b_e = biases + expert_idx * expert_stride_sb;
+  const device codes_scale_t<T_scale, MX>* s_e = scales + expert_idx * expert_stride_sb;
+  const device codes_scale_t<T_scale, MX>* b_e = biases + expert_idx * expert_stride_sb;
   const device T_act*    x_e = x + size_t(x_row) * size_t(IN_VEC_SIZE);
   device T_act*          y_e = y + size_t(nk) * size_t(OUT_VEC_SIZE);
 
   uint3 inner_tid = uint3(0, block, 0);
   if (fast) {
-    qmv_fast_impl<T_act, T_scale, group_size, bits>(
+    qmv_fast_impl<T_act, codes_scale_t<T_scale, MX>, group_size, bits, device T_act*, 4, MX,
+                  T_scale>(
         w_e, s_e, b_e, x_e, y_e, IN_VEC_SIZE, OUT_VEC_SIZE,
         inner_tid, simd_gid, simd_lid, gain);
   } else {
-    qmv_impl<T_act, T_scale, group_size, bits>(
+    qmv_impl<T_act, codes_scale_t<T_scale, MX>, group_size, bits, device T_act*, MX, T_scale>(
         w_e, s_e, b_e, x_e, y_e, IN_VEC_SIZE, OUT_VEC_SIZE,
         inner_tid, simd_gid, simd_lid, gain);
   }
 }
 
-template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
+template <typename T_act, typename T_scale, int group_size, int bits, bool fast, bool MX = false>
 [[kernel]] void affine_gather_qmv(
     const device uint32_t* w           [[buffer(0)]],
-    const device T_scale*  scales      [[buffer(1)]],
-    const device T_scale*  biases      [[buffer(2)]],
+    const device codes_scale_t<T_scale, MX>* scales      [[buffer(1)]],
+    const device codes_scale_t<T_scale, MX>* biases      [[buffer(2)]],
     const device T_act*    x           [[buffer(3)]],
     const device uint32_t* rhs_indices [[buffer(4)]],
     device T_act*          y           [[buffer(5)]],
@@ -2144,7 +2173,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
   // `tid.z` flattens the (token, top_k_slot) axis. tid.x is fixed
   // to 0 — the M-axis broadcast is folded into z.
   uint nk = tid.z;
-  gather_qmv_pair<T_act, T_scale, group_size, bits, fast>(
+  gather_qmv_pair<T_act, T_scale, group_size, bits, fast, MX>(
       w, scales, biases, x, rhs_indices[nk], y, nk, nk / uint(GATHER_PER_ROW), tid.y,
       simd_gid, simd_lid, gain);
 }
@@ -2179,17 +2208,17 @@ constant constexpr bool GATHER_SHARED_EXPERTS =
 // block's last rows there, raw, so this kernel takes an out_vec that is a multiple of 4. Routed,
 // the threadgroup picks its token's experts first (E <= 512: its 128 threads cover E / 4), and
 // the token's first threadgroup stores the picks into rhs_indices and their scores.
-template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
+template <typename T_act, typename T_scale, int group_size, int bits, bool fast, bool MX = false>
 [[kernel]] void affine_gather_qmv_gated(
     const device uint32_t* gate_w      [[buffer(0)]],
-    const device T_scale*  gate_scales [[buffer(1)]],
-    const device T_scale*  gate_biases [[buffer(2)]],
+    const device codes_scale_t<T_scale, MX>* gate_scales [[buffer(1)]],
+    const device codes_scale_t<T_scale, MX>* gate_biases [[buffer(2)]],
     const device T_act*    x           [[buffer(3)]],
     device uint32_t*       rhs_indices [[buffer(4)]],
     device T_act*          gate_y      [[buffer(5)]],
     const device uint32_t* up_w        [[buffer(6)]],
-    const device T_scale*  up_scales   [[buffer(7)]],
-    const device T_scale*  up_biases   [[buffer(8)]],
+    const device codes_scale_t<T_scale, MX>* up_scales   [[buffer(7)]],
+    const device codes_scale_t<T_scale, MX>* up_biases   [[buffer(8)]],
     device T_act*          up_y        [[buffer(9)]],
     const device T_act*    logits      [[buffer(10)]],
     device T_act*          scores      [[buffer(11)]],
@@ -2247,7 +2276,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
       continue;
     }
     if (!(UNGATED && up)) {
-      gather_qmv_pair<T_act, T_scale, group_size, bits, fast>(
+      gather_qmv_pair<T_act, T_scale, group_size, bits, fast, MX>(
           up ? up_w : gate_w, up ? up_scales : gate_scales, up ? up_biases : gate_biases, x,
           expert, up ? up_y : gate_y, nk, nk / uint(GATHER_PER_ROW), tid.y, simd_gid % 2,
           simd_lid, gain);
@@ -2310,11 +2339,11 @@ constant constexpr bool COMBINE_ROWS_SORTED = COMBINE_ROWS_SORTED_FC_SET && COMB
 // Dispatch (N, ceil(out_vec / 4), 1), threadgroup (32, top_k, 1): token n = tid.x (fastest, as
 // the gated kernel's pairs); simdgroup k runs pair (n, k)'s matvec over the 4-row group tid.y, then lanes 0-3 of simdgroup 0 combine the group's
 // rows. A pair row another threadgroup also writes (qmv_impl redoing a tail) gets the same bits.
-template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
+template <typename T_act, typename T_scale, int group_size, int bits, bool fast, bool MX = false>
 [[kernel]] void affine_gather_qmv_combine(
     const device uint32_t* w           [[buffer(0)]],
-    const device T_scale*  scales      [[buffer(1)]],
-    const device T_scale*  biases      [[buffer(2)]],
+    const device codes_scale_t<T_scale, MX>* scales      [[buffer(1)]],
+    const device codes_scale_t<T_scale, MX>* biases      [[buffer(2)]],
     const device T_act*    x           [[buffer(3)]],
     const device uint32_t* rhs_indices [[buffer(4)]],
     device T_act*          y           [[buffer(5)]],
@@ -2330,7 +2359,7 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
   uint n = tid.x;
   uint nk = n * uint(GATHER_PER_ROW) + simd_gid;
   const uint x_row = COMBINE_ROWS_SORTED ? pos[nk] : nk;
-  gather_qmv_pair<T_act, T_scale, group_size, bits, fast>(
+  gather_qmv_pair<T_act, T_scale, group_size, bits, fast, MX>(
       w, scales, biases, x, rhs_indices[nk], y, nk, x_row, tid.y / 2, tid.y % 2, simd_lid,
       nullptr);
   threadgroup_barrier(mem_flags::mem_device);
@@ -2371,6 +2400,22 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool fast>
   INST_GATHER_QMV(affine_gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type, gs, 4) \
   INST_GATHER_QMV(affine_qmv_gated,          act_tag, act_type, scale_tag, scale_type, gs, 4) \
   INST_GATHER_QMV(affine_gather_qmv_combine, act_tag, act_type, scale_tag, scale_type, gs, 4)
+
+// MXFP4 gather-qmv (gpt-oss OptiQ's experts): the same bodies at `MX`, E8M0 byte scales.
+#define INST_GATHER_QMV_MX(name, act_tag, act_type, scale_tag, scale_type)                     \
+  SCRATCHY_KERNEL(mxfp4_##name##_fast_##act_tag##_s_##scale_tag##_gs_32_b_4,                   \
+                  affine_##name<act_type, scale_type, 32, 4, true, true>)                      \
+  SCRATCHY_KERNEL(mxfp4_##name##_##act_tag##_s_##scale_tag##_gs_32_b_4,                        \
+                  affine_##name<act_type, scale_type, 32, 4, false, true>)
+
+#define INST_GATHER_QMV_ALL_MX(act_tag, act_type, scale_tag, scale_type) \
+  INST_GATHER_QMV_MX(gather_qmv,         act_tag, act_type, scale_tag, scale_type) \
+  INST_GATHER_QMV_MX(gather_qmv_gated,   act_tag, act_type, scale_tag, scale_type) \
+  INST_GATHER_QMV_MX(gather_qmv_combine, act_tag, act_type, scale_tag, scale_type)
+INST_GATHER_QMV_ALL_MX(f16,  half,   f16,  half)
+INST_GATHER_QMV_ALL_MX(bf16, bfloat, f16,  half)
+INST_GATHER_QMV_ALL_MX(bf16, bfloat, bf16, bfloat)
+INST_GATHER_QMV_ALL_MX(f16,  half,   bf16, bfloat)
 
 INST_GATHER_QMV_ALL(f16,  half,   f16, half,    32)
 INST_GATHER_QMV_ALL(f16,  half,   f16, half,    64)

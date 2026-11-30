@@ -159,15 +159,12 @@ all-arches = [
 "glm-4.5-air" = ["arch-glm4-moe"]
 "glm-4.5-air-parity-tiny" = ["arch-glm4-moe"]
 
-# glm4-moe-lite (4 configs)
+# glm4-moe-lite (2 configs)
 "glm-4.7-flash" = ["arch-glm4-moe-lite"]
-"glm-4.7-flash-optiq-2.5bit" = ["arch-glm4-moe-lite"]
-"glm-4.7-flash-optiq-3bit" = ["arch-glm4-moe-lite"]
 "glm-4.7-flash-parity-tiny" = ["arch-glm4-moe-lite"]
 
-# gpt-oss (4 configs)
+# gpt-oss (3 configs)
 "gpt-oss-120b" = ["arch-gpt-oss"]
-"gpt-oss-120b-3bit" = ["arch-gpt-oss"]
 "gpt-oss-120b-parity-tiny" = ["arch-gpt-oss"]
 "gpt-oss-20b" = ["arch-gpt-oss"]
 
@@ -292,9 +289,8 @@ all-arches = [
 "qwen2-vl-72b-instruct" = ["arch-qwen2-vl"]
 "qwen2-vl-7b-instruct" = ["arch-qwen2-vl"]
 
-# qwen3 (5 configs)
+# qwen3 (4 configs)
 "qwen3-0.6b-parity-tiny" = ["arch-qwen3"]
-"qwen3-0.6b-bnb-4bit" = ["arch-qwen3"]
 "qwen3-0.6b" = ["arch-qwen3"]
 "qwen3-1.7b" = ["arch-qwen3"]
 "qwen3-4b" = ["arch-qwen3"]
@@ -369,13 +365,10 @@ all-arches = [
 ]
 "glm4-moe-lite" = [
     "glm-4.7-flash",
-    "glm-4.7-flash-optiq-2.5bit",
-    "glm-4.7-flash-optiq-3bit",
     "glm-4.7-flash-parity-tiny",
 ]
 "gpt-oss" = [
     "gpt-oss-120b",
-    "gpt-oss-120b-3bit",
     "gpt-oss-120b-parity-tiny",
     "gpt-oss-20b",
 ]
@@ -502,7 +495,6 @@ all-arches = [
 ]
 "qwen3" = [
     "qwen3-0.6b-parity-tiny",
-    "qwen3-0.6b-bnb-4bit",
     "qwen3-0.6b",
     "qwen3-1.7b",
     "qwen3-4b",
@@ -564,7 +556,6 @@ all = [
     "glm-4.5-air",
     "glm-4.5-air-parity-tiny",
     "gpt-oss-120b",
-    "gpt-oss-120b-3bit",
     "gpt-oss-120b-parity-tiny",
     "gpt-oss-20b",
     "granite-3.0-2b-base",
@@ -661,7 +652,6 @@ all = [
     "qwen2-vl-72b-instruct",
     "qwen2-vl-7b-instruct",
     "qwen3-0.6b-parity-tiny",
-    "qwen3-0.6b-bnb-4bit",
     "qwen3-0.6b",
     "qwen3-1.7b",
     "qwen3-4b",

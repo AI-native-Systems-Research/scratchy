@@ -118,12 +118,20 @@ cargo build -p scratchy-target-metal-cli --features model/granite-3.1-2b-instruc
 not add to it.** If any preset both survives Cargo-feature scoping and is
 claimable on the active backend (metal only claims `mlx-affine-*`/`nvfp4` —
 see `quant_preset_active` in `crates/compiler/macros/src/config.rs`), every selected model in that arch
-gets its quant variant(s) *instead of* dense. A preset that wouldn't
+it applies to gets its quant variant(s) *instead of* dense. A preset applies
+to every config of its arch, or — declared with `configs` in the arch's
+`quantizations.json` — to just those (a recipe one checkpoint's per-module
+map completes, e.g. `mlx-optiq-4bit` on `gpt-oss-20b`). A preset that wouldn't
 actually synthesize on the active backend can never suppress dense, so a
 model never ends up with zero compiled variants.
 
+**Model and quant are orthogonal.** A model config under `configs/<arch>/`
+carries no quantization; a quantized checkpoint is its model's config plus a
+preset (plus, for its own per-module map or drift, a
+`<stem>-<preset>.overrides.json`), built as `model/<stem>,quant/<preset>`.
+
 - **`quant/<preset>`** — one specific preset, e.g. `quant/fp8-dynamic-per-channel`.
-- **`quant/mlx`** — shorthand for every MLX affine (int4) preset at once —
+- **`quant/mlx`** — shorthand for every MLX preset (affine and OptiQ) at once —
   the dominant use case on metal, but still opt-in (no backend
   defaults any preset on; a default-on preset would silently kill
   dense on every build using that backend).

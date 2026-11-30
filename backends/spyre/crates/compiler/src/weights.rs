@@ -71,11 +71,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
                             })
                             .flatten()
                     }) {
-                        Some(
-                            scratchy_forward_compiler_macro::quantization::StorageFormat::Affine {
-                                ..
-                            },
-                        ) => EmbedStorage::AffineQuant,
+                        Some(storage) if storage.affine().is_some() => EmbedStorage::AffineQuant,
                         _ => EmbedStorage::Dense,
                     },
                 },

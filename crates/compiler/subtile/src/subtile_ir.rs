@@ -981,14 +981,24 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::RouteScale { scale } => scale.to_bits().hash(h),
             SubOp::RouteExpertScale { router } => router.hash(h),
             SubOp::ExpertSort { experts, k, bundle } => (experts, k, bundle).hash(h),
-            // The per-layer expert width is class: an 8-bit and a 4-bit layer are different programs.
+            // The per-layer expert storage is class: an 8-bit and a 4-bit layer, an affine and an
+            // MXFP4 one, are different programs.
             SubOp::ExpertMatmul {
                 proj,
                 n,
                 k,
                 quant,
                 bundle,
-            } => (proj, n, k, quant.group().get(), quant.bits().get(), bundle).hash(h),
+            } => (
+                proj,
+                n,
+                k,
+                quant.codes().format(),
+                quant.group().get(),
+                quant.bits().get(),
+                bundle,
+            )
+                .hash(h),
             SubOp::ExpertGatedAct { act } => act.hash(h),
             SubOp::ExpertAct { act } => act.hash(h),
             SubOp::ExpertCombine { hidden, shared } => (hidden, shared).hash(h),

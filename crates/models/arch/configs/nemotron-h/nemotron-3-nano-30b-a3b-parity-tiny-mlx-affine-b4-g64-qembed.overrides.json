@@ -1,0 +1,56 @@
+{
+  "quantization": {
+    "backbone.layers.1.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.1.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.4.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.4.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.7.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.7.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "mode": "affine"
+  },
+  "quantization_config": {
+    "backbone.layers.1.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.1.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.4.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.4.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.7.mixer.switch_mlp.fc1": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "backbone.layers.7.mixer.switch_mlp.fc2": {
+      "bits": 4,
+      "group_size": 64
+    },
+    "mode": "affine"
+  }
+}

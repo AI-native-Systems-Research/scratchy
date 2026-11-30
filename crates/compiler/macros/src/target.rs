@@ -165,13 +165,6 @@ pub trait TargetEmitter: Sync {
         true
     }
 
-    /// Whether the target lowers a checkpoint whose own config states `method` (a checked-in
-    /// quantized base config). A config it does not lower is no model.
-    fn lowers_quantized_config(&self, method: &crate::quantization::QuantMethod) -> bool {
-        let _ = method;
-        true
-    }
-
     /// Whether the target lowers an affine checkpoint whose modules differ in width (a
     /// per-module override map). A target that does not refuses the model at its config.
     fn lowers_mixed_bit_affine(&self) -> bool {

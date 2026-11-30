@@ -212,6 +212,11 @@ pub enum KernelId {
     /// activations x the offset-8 4-bit codes.
     /// `affine_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
     AffineQmmW4a8,
+    /// The 8-bit W8A8 GEMM split over K on the matrix unit: the pre-pass's int8 activations x
+    /// the 8-bit codes, recentred to int8 as staged.
+    /// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`; bindings as
+    /// [`KernelId::AffineQmmW4a8`]'s.
+    AffineQmmW8a8,
     /// The MoE grouped W4A8 pre-pass over the padded rows (sentinel rows
     /// skipped): the token rows quantized to the int8 scratch.
     /// `affine_gather_w4a8_quant_<dtype>`; bindings `x @ 0, scratch @ 1,
@@ -568,6 +573,7 @@ impl KernelId {
             | Self::AffineQmmSmallM
             | Self::AffineW4a8Quant
             | Self::AffineQmmW4a8
+            | Self::AffineQmmW8a8
             | Self::AffineGatherW4a8Quant
             | Self::AffineGatherW4a8ActQuant
             | Self::AffineGatherQmmW4a8
@@ -1145,13 +1151,13 @@ impl SourceRef<'_> {
                 T::MoeRouterBias => Some(g.router_bias),
                 T::MoeExpertGateW => Some(g.expert_gate_w),
                 T::MoeExpertGateS => Some(g.expert_gate_scales),
-                T::MoeExpertGateB => Some(g.expert_gate_biases),
+                T::MoeExpertGateB => g.expert_gate_biases,
                 T::MoeExpertUpW => Some(g.expert_up_w),
                 T::MoeExpertUpS => Some(g.expert_up_scales),
-                T::MoeExpertUpB => Some(g.expert_up_biases),
+                T::MoeExpertUpB => g.expert_up_biases,
                 T::MoeExpertDownW => Some(g.expert_down_w),
                 T::MoeExpertDownS => Some(g.expert_down_scales),
-                T::MoeExpertDownB => Some(g.expert_down_biases),
+                T::MoeExpertDownB => g.expert_down_biases,
                 T::MoeExpertGateUpLinearBias => Some(g.gate_up_linear_bias),
                 T::MoeExpertDownLinearBias => Some(g.down_linear_bias),
                 _ => None,
@@ -2717,7 +2723,9 @@ impl RowTile {
     pub const fn of(kernel: KernelId) -> Option<Self> {
         const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
         match kernel {
-            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 => Some(Self::Rows32),
+            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8 => {
+                Some(Self::Rows32)
+            }
             KernelId::AffineQmmTNax => Some(Self::Rows64),
             _ => None,
         }

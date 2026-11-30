@@ -431,6 +431,14 @@ pub struct HfModelConfig {
 }
 
 impl HfModelConfig {
+    /// The weight file the checkpoint publishes beside its shards, its config's `mtp_file`: an
+    /// MLX conversion that strips the multi-token-prediction head out of the shards publishes it
+    /// there (Nemotron-3 Super OptiQ's `optiq/mtp.safetensors`, GLM-4.7-Flash OptiQ's
+    /// `mtp.safetensors`), under its head's `checkpoint_prefix`. The shard index does not list it.
+    pub fn sidecar_file(&self) -> Option<&str> {
+        (self.extra.get("mtp_file")?.as_str()).filter(|file| !file.is_empty())
+    }
+
     /// The name the checkpoint's model registers under: its first `architectures` entry, or its
     /// `model_type` when it lists none (an MLX multi-token-prediction drafter carries only
     /// `model_type: "qwen3_5_mtp"`).

@@ -574,13 +574,15 @@ fn head_weight(
     match node.inputs.get(idx) {
         Some(FufInput::Weight { storage, .. }) => match storage {
             StorageFormat::Dense => Ok(GemmWeight::Dense),
-            StorageFormat::Affine { bits, group_size } => AffineInt4::mint(*bits, *group_size, k)
-                .map(|affine| GemmWeight::Affine { affine })
-                .ok_or(BridgeError::UnsupportedWeight {
-                    tile,
-                    detail: "per-head affine weight: bits unsupported, or group_size does not \
+            StorageFormat::Mlx(codes) if codes.is_affine() => {
+                AffineInt4::mint(codes.bits(), codes.group(), k)
+                    .map(|affine| GemmWeight::Affine { affine })
+                    .ok_or(BridgeError::UnsupportedWeight {
+                        tile,
+                        detail: "per-head affine weight: bits unsupported, or group_size does not \
                              tile k",
-                }),
+                    })
+            }
             _ => Err(BridgeError::UnsupportedWeight {
                 tile,
                 detail: "per-head weight: only dense and MLX-affine storage are lowered",
@@ -998,8 +1000,8 @@ pub fn lower_decode_to_wavefront(
                     // MLX-affine packed weights — the format every 4-bit MLX checkpoint
                     // ships. `k` is the activation's column count, checked here against the
                     // group so a weight whose groups do not tile K cannot be lowered.
-                    Some(crate::quantization::StorageFormat::Affine { bits, group_size }) => {
-                        let affine = AffineInt4::mint(*bits, *group_size, k).ok_or(
+                    Some(crate::quantization::StorageFormat::Mlx(codes)) if codes.is_affine() => {
+                        let affine = AffineInt4::mint(codes.bits(), codes.group(), k).ok_or(
                             BridgeError::UnsupportedWeight {
                                 tile,
                                 detail: "affine weight: bits unsupported, or group_size does \
@@ -1563,9 +1565,9 @@ pub fn lower_decode_to_wavefront(
                     .get("routed_scaling_factor")
                     .map(|&f| f as f32)
                     .filter(|&f| f != 1.0);
-                let (group_size, bits) = match crate::weight_vocab::weight_storage_of(node) {
-                    Some(crate::quantization::StorageFormat::Affine { group_size, bits }) => {
-                        (*group_size, *bits)
+                let codes = match crate::weight_vocab::weight_storage_of(node) {
+                    Some(crate::quantization::StorageFormat::Mlx(codes)) if codes.is_affine() => {
+                        *codes
                     }
                     _ => {
                         return Err(BridgeError::NoKernel {
@@ -1621,7 +1623,7 @@ pub fn lower_decode_to_wavefront(
                     k,
                     inter: moe_inter,
                     hidden,
-                    quant: ExpertQuant::declared(group_size, bits),
+                    quant: ExpertQuant::of(codes),
                     bundle,
                     body,
                     shared: SharedExpertBound(shared),
@@ -1858,12 +1860,10 @@ pub fn lower_decode_to_wavefront(
                 // The EXPERT bundle's storage — the SECOND weight edge in
                 // DSL order (router first, switch_glu second); mixed-bit
                 // presets quantize the router differently. Falls back to
-                // (64, 4).
-                let (group_size, bits) = match ew.2 {
-                    crate::quantization::StorageFormat::Affine { group_size, bits } => {
-                        (group_size, bits)
-                    }
-                    _ => (64, 4),
+                // the dense/verbatim config's (`DENSE_CONFIG_EXPERT_CODES`).
+                let codes = match ew.2 {
+                    crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => codes,
+                    _ => crate::quantization::DENSE_CONFIG_EXPERT_CODES,
                 };
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over
@@ -1913,7 +1913,7 @@ pub fn lower_decode_to_wavefront(
                     k,
                     inter: moe_inter,
                     hidden,
-                    quant: ExpertQuant::declared(group_size, bits),
+                    quant: ExpertQuant::of(codes),
                     bundle: ExpertBundle::SwitchGlu,
                     body: ExpertBody::Gated(GatedAct::Gelu),
                     shared: SharedExpertBound(None),
@@ -1970,18 +1970,19 @@ pub fn lower_decode_to_wavefront(
                     .ok_or(BridgeError::MissingBound {
                         key: "moe_intermediate_size",
                     })? as u32;
-                let (group_size, bits) = match crate::weight_vocab::weight_storage_of(node) {
-                    Some(crate::quantization::StorageFormat::Affine { group_size, bits }) => {
-                        (*group_size, *bits)
-                    }
-                    _ => {
-                        return Err(BridgeError::NoKernel {
-                            tile,
-                            detail: "gptoss_moe without affine expert storage has no kernel \
+                // The bank's storage, as the bundle weight's FUF storage states it
+                // (`storage_format_for_weight`: a gpt-oss bundle's is its expert bank's).
+                let quant =
+                    match (crate::weight_vocab::weight_storage_of(node)).and_then(|s| s.mlx()) {
+                        Some(codes) => ExpertQuant::of(codes),
+                        None => {
+                            return Err(BridgeError::NoKernel {
+                                tile,
+                                detail: "gptoss_moe without MLX expert storage has no kernel \
                                      (no expert kernel takes dense expert storage)",
-                        });
-                    }
-                };
+                            });
+                        }
+                    };
                 // The SwiGLU-OAI limit is BAKED as 7.0 into the kernels
                 // (`swiglu_oai_mul_f`, the GATED_ACT==2 epilogue); gpt-oss is
                 // the only consumer, so a config carrying any other limit is
@@ -2021,7 +2022,7 @@ pub fn lower_decode_to_wavefront(
                     k,
                     inter: moe_inter,
                     hidden,
-                    quant: ExpertQuant::declared(group_size, bits),
+                    quant,
                     bundle: ExpertBundle::GptOss,
                     body: ExpertBody::Gated(GatedAct::SwigluOai),
                     shared: SharedExpertBound(None),
@@ -2292,10 +2293,7 @@ fn affine_gs_bits(fuf: &Fuf, id: u32, index: Option<UnrollIndex>) -> Option<(u32
                 && wid.0 == id
                 && *widx == index
             {
-                return match storage {
-                    StorageFormat::Affine { bits, group_size } => Some((*group_size, *bits)),
-                    _ => None,
-                };
+                return storage.affine();
             }
         }
     }

@@ -729,6 +729,85 @@ impl AffineCodesTarget {
             AffineCodes::AsWritten
         }
     }
+
+    /// [`Self::for_bits`] for codes stored `format`: as written unless the format's kernels read
+    /// them rewritten ([`MetalCodes::rewritable`]).
+    pub fn for_codes(self, format: scratchy_tensors::CodesFormat, bits: u32) -> AffineCodes {
+        match MetalCodes::of(format).rewritable {
+            true => self.for_bits(bits),
+            false => AffineCodes::AsWritten,
+        }
+    }
+}
+
+/// What metal's kernels make of a storage format ([`scratchy_tensors::CodesFormat`]'s rows): the
+/// one table the lowering reads a format's kernel facts from.
+#[derive(Clone, Copy, Debug)]
+pub struct MetalCodes {
+    /// Whether its kernels may read its codes stored otherwise than written (offset-8, planes:
+    /// MLX-affine's 4-bit codes, [`AffineCodesTarget::for_bits`]).
+    pub rewritable: bool,
+    /// How its NAX expert GEMM fills a W tile.
+    pub nax: NaxLoader,
+    /// How its W4A8 expert GEMM (int8 activations, the matrix unit's int8 lane) reads its codes.
+    pub w4a8: W4a8Weights,
+}
+
+/// How a W4A8 expert GEMM (`quantized_qmm_nax.metal`) reads a format's codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum W4a8Weights {
+    /// As `int4b_format` operands, straight from memory: MLX-affine 4-bit codes stored offset-8
+    /// ([`AffineCodes::Offset8`]), in groups of a [`super::ids::NaxGroupSize`]
+    /// (`affine_gather_qmm_w4a8`).
+    Int4Offset8,
+    /// Decoded a chunk at a time into a simdgroup's own threadgroup tile of int8s (MXFP4's E2M1
+    /// codes doubled, exact but past int4's range), in its format's own groups, split over K
+    /// (`mxfp4_gather_qmm_w4a8_splitk`).
+    StagedE2m1,
+}
+
+impl MetalCodes {
+    pub const fn of(format: scratchy_tensors::CodesFormat) -> Self {
+        match format {
+            scratchy_tensors::CodesFormat::Affine => Self {
+                rewritable: true,
+                nax: NaxLoader::Block,
+                w4a8: W4a8Weights::Int4Offset8,
+            },
+            scratchy_tensors::CodesFormat::Mxfp4 => Self {
+                rewritable: false,
+                nax: NaxLoader::Inline,
+                w4a8: W4a8Weights::StagedE2m1,
+            },
+        }
+    }
+}
+
+/// How a NAX expert GEMM fills its W tile (`quantized_qmm_nax.metal`'s `qmm_t_nax_impl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NaxLoader {
+    /// MLX's `QuantizedBlockLoader`: one scale a thread a K step, so a group no smaller than the
+    /// tile's K (a [`super::ids::NaxGroupSize`]); with the producer schedule
+    /// ([`super::quantized::NaxDequant`]).
+    Block,
+    /// The inline FP4 loader: each byte's own group's scale, so any group its format is written
+    /// at; every simdgroup loads W (no producer schedule).
+    Inline,
+}
+
+impl NaxLoader {
+    /// Whether it reads codes written in groups of `group` (one of their format's own).
+    pub const fn takes(self, group: u32) -> bool {
+        match self {
+            Self::Block => super::ids::NaxGroupSize::new(group).is_some(),
+            Self::Inline => true,
+        }
+    }
+
+    /// Whether it has the producer schedule.
+    pub const fn producer(self) -> bool {
+        matches!(self, Self::Block)
+    }
 }
 
 // ── MLX-affine matmul ABI ─────────────────────────────────────────
@@ -752,6 +831,7 @@ pub const AFFINE_MATMUL_KERNELS: &[KernelId] = &[
     KernelId::AffineQmmTNax,
     KernelId::AffineQmmTSplitK,
     KernelId::AffineQmmW4a8,
+    KernelId::AffineQmmW8a8,
 ];
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those instantiated for int4 codes alone.
@@ -759,7 +839,11 @@ pub const INT4_MATMUL_KERNELS: &[KernelId] = &[KernelId::AffineQmmTSplitK, Kerne
 
 /// Of [`AFFINE_MATMUL_KERNELS`], those on the matrix unit (`quantized_qmm_nax`), instantiated for
 /// its groups alone.
-pub const NAX_MATMUL_KERNELS: &[KernelId] = &[KernelId::AffineQmmTNax, KernelId::AffineQmmW4a8];
+pub const NAX_MATMUL_KERNELS: &[KernelId] = &[
+    KernelId::AffineQmmTNax,
+    KernelId::AffineQmmW4a8,
+    KernelId::AffineQmmW8a8,
+];
 
 // ── MLX-affine QMV (decode matvec) ────────────────────────────────
 

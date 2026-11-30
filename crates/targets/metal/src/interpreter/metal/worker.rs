@@ -1554,6 +1554,7 @@ fn kernel_kind(id: StepKernel) -> KernelKind {
         | K::AffineQmmSmallM
         | K::AffineW4a8Quant
         | K::AffineQmmW4a8
+        | K::AffineQmmW8a8
         | K::AffineGatherW4a8Quant
         | K::AffineGatherQmmW4a8
         | K::Nvfp4Qmv
