@@ -16,7 +16,9 @@ use hf_hub_downloader::{self as hfdl, Progress};
 use tracing::{info, warn};
 
 use scratchy_core_model::ModelError;
-use scratchy_core_model::weight::{DiskSpaceError, SafeTensorsIndex, unindexed_shards, unindexed_shards_in};
+use scratchy_core_model::weight::{
+    DiskSpaceError, SafeTensorsIndex, unindexed_shards, unindexed_shards_in,
+};
 
 use bar::{Bar, Bars};
 

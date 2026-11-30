@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{Error, MAIN, Result, cache, fetch, limit};
 
-
 /// Receives download progress. Implementors drive whatever UI they like;
 /// this crate deliberately has no opinion and no `indicatif` dependency.
 pub trait Progress: Send {
