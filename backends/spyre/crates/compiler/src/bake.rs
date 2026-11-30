@@ -3359,11 +3359,27 @@ pub(crate) fn dump_wavefront_mega(
                     // card, which runs every chunk past a prompt's first — and,
                     // off the card, where a prompt chunk past its first page
                     // runs on the prefill ladder, every bucket above a
-                    // prefix-free chunk's own pages.
+                    // prefix-free chunk's own pages. ONE family takes the fine
+                    // chunk ladder: a solo (one-request) prompt chunk of
+                    // `PREFILL_CHUNK_SLOTS` rows, whose walk advances 4 pages
+                    // per chunk — every other family (decode, batch, packed,
+                    // the other prefill widths) keeps the geometric one.
                     let prefix_free_chunk = is_prefill
                         && active_cap
                             == scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::NONE;
-                    let sweep = scratchy_target_spyre::paged_step::walk_buckets(context_pages)
+                    let solo_prompt_chunk = is_prefill
+                        && prefill_seqs == 1
+                        && prefill_mq
+                            == Some(
+                                ktir_superdsc::sdsc_abstract::PagedKvPool::PREFILL_CHUNK_SLOTS
+                                    as u32,
+                            );
+                    let buckets = if solo_prompt_chunk {
+                        scratchy_target_spyre::paged_step::chunk_walk_buckets(context_pages)
+                    } else {
+                        scratchy_target_spyre::paged_step::walk_buckets(context_pages)
+                    };
+                    let sweep = buckets
                         .into_iter()
                         .filter(|&b| {
                             if prefix_free_chunk {

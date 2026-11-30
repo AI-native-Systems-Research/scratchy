@@ -2074,7 +2074,11 @@ impl BakeBudget {
     /// prefix-capable rung, `perf/spyre-prefill-512-main`), dense gemma-4-12b fp8 72.7
     /// (3490 / 48). The ceiling holds ~5× the post-rewrite 2b's density and ~3.5× the 12b's —
     /// headroom for the rope whole-chunk rewrite to move the 2b again, not room for a ladder
-    /// rung to double. ⚠️ PROVISIONAL: the full gemma-4-26b (30 layers × 128 experts) is
+    /// rung to double. The fine chunk ladder is scoped to the ONE family that walks it (a solo
+    /// prompt chunk), not every family: an all-families fine ladder refused here at 23,305
+    /// groups / 582.6 per layer (measured 2026-11-29) — the refusal that scoped it back — and
+    /// the one-family ladder's own bundle count is the bake gate's to measure.
+    /// ⚠️ PROVISIONAL: the full gemma-4-26b (30 layers × 128 experts) is
     /// unmeasured; tiny26's MoE routing alone was 46–70% of every bundle, so its density lands
     /// somewhere above the dense models' and its first bake calibrates this the same way — by
     /// refusing with the measured count if it must.
