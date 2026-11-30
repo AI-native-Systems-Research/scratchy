@@ -373,8 +373,11 @@ impl<'a> AffineSet<'a> {
             shape.len()
         );
         let mut out = Vec::new();
+        // A set holding every corner of the box holds the whole box (it is convex — see
+        // [`Self::is_full`]), so its points need no constraint check each.
+        let full = syms.is_empty() && self.is_full(shape);
         product(shape, &mut |pt| {
-            if self.contains(pt, syms) {
+            if full || self.contains(pt, syms) {
                 out.push(pt.to_vec());
             }
         });
