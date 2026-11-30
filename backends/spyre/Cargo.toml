@@ -47,7 +47,8 @@ anyhow = "1"
 # dependency sites (target-specific + non-default-features) like it did in
 # https://github.com/AI-native-Systems-Research/scratchy/pull/59.
 blas-src = { version = "0.14", default-features = false }
-# 2.6, not 2.7: 2.7 always builds the `zerocopy-derive` proc macro (see the root Cargo.toml).
+# 2.6, not 2.7: 2.7 always builds the `zerocopy-derive` proc macro. The cost, the clippy ban
+# that covers it and when to unpin: see the root Cargo.toml.
 half = "~2.6"
 inventory = "0.3"
 libc = "0.2"

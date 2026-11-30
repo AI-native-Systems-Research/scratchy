@@ -21,6 +21,11 @@
 # The bans below make skipping that door a clippy error (CI runs `-D
 # warnings`) instead of a field panic. `crates/core/tls` carries its own
 # clippy.toml so its single construction site is exempt without an #[allow].
+#
+# 🛑 NO NaN-UNSAFE half max/min.
+#
+# `half` is pinned to ~2.6 (root Cargo.toml), whose `f16`/`bf16` `max`/`min` return NaN when
+# `self` is NaN (half#126, fixed in 2.7.0). Compare in f32 instead.
 disallowed-methods = [
     { path = "objc2_metal::MTLCommandQueue::commandBuffer", reason = "classic MTL3 is banned — the metal backend is Metal 4 only; dispatch via mtl4_dispatch / run_bucket_mtl4" },
     { path = "ureq::Agent::config_builder", reason = "the one client-TLS door: build agents from scratchy_tls::agent_config(), never a bare config_builder (rustls-no-provider panics without it)" },
@@ -33,4 +38,8 @@ disallowed-methods = [
     { path = "ureq::delete", reason = "the one client-TLS door: one-shots run on a default agent with no provider; build agents from scratchy_tls::agent_config()" },
     { path = "ureq::head", reason = "the one client-TLS door: one-shots run on a default agent with no provider; build agents from scratchy_tls::agent_config()" },
     { path = "ureq::tls::TlsConfig::builder", reason = "the one client-TLS door: the provider is installed by scratchy-tls; take the whole config from scratchy_tls::agent_config()" },
+    { path = "half::f16::max", reason = "half ~2.6 propagates NaN here when self is NaN (half#126); compare in f32" },
+    { path = "half::f16::min", reason = "half ~2.6 propagates NaN here when self is NaN (half#126); compare in f32" },
+    { path = "half::bf16::max", reason = "half ~2.6 propagates NaN here when self is NaN (half#126); compare in f32" },
+    { path = "half::bf16::min", reason = "half ~2.6 propagates NaN here when self is NaN (half#126); compare in f32" },
 ]
