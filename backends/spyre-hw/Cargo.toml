@@ -24,7 +24,8 @@ license = "Apache-2.0"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
-half = "2.7"
+# 2.6, not 2.7: 2.7 always builds the `zerocopy-derive` proc macro (see the root Cargo.toml).
+half = "~2.6"
 inventory = "0.3"
 libc = "0.2"
 rayon = "1"

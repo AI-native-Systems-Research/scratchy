@@ -157,7 +157,10 @@ byteorder = "1"
 
 # Tensor ops
 safetensors = { version = "0.8", default-features = false, features = ["alloc"] }
-half = "2.7"
+# 2.6, not 2.7: 2.7 makes `zerocopy` (with its `derive` proc macro, ~80G instructions per cold
+# build, ~3% of a model build) a required dependency; 2.6 keeps it optional, and nothing here
+# enables it.
+half = "~2.6"
 memmap2 = "0.9"
 
 # Span query language
