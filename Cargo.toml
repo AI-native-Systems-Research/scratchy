@@ -169,6 +169,7 @@ ndarray = "0.17"
 
 # Progress bars
 indicatif = "0.18"
+nanoprogress = "0.1"
 
 # CLI
 clap = { version = "4", features = ["derive", "env"] }

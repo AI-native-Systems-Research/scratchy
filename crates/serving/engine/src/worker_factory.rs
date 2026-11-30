@@ -123,9 +123,6 @@ pub enum Draft {
 /// than a bare `Box<dyn Worker>`.
 pub type WorkerCreationResult = (Box<dyn Worker>, HfModelConfig, Option<PathBuf>, usize);
 
-/// A progress callback the factory may wire into the worker during load.
-pub type ProgressCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
-
 /// A backend's worker constructor, registered via `inventory::submit!`. A binary links exactly
 /// one: the worker crate of its target ([`linked_factory`]).
 pub trait WorkerFactory: Sync {
@@ -134,11 +131,7 @@ pub trait WorkerFactory: Sync {
 
     /// Construct → init → load → extract for this backend, returning the
     /// worker plus the metadata `initialize_core` needs.
-    fn create(
-        &self,
-        cfg: WorkerCreateConfig,
-        progress: Option<ProgressCallback>,
-    ) -> anyhow::Result<WorkerCreationResult>;
+    fn create(&self, cfg: WorkerCreateConfig) -> anyhow::Result<WorkerCreationResult>;
 
     /// Total device memory (bytes) and device name for the active backend, if
     /// it can be queried without a constructed worker (used to pick batch-size

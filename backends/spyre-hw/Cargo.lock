@@ -1381,6 +1381,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanoprogress"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "740ae294ec06507f2b5b25cc30e90d9a3d6ee0d2bda2c8d50ac980b47d2b0233"
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2256,11 +2262,11 @@ dependencies = [
  "axum",
  "axum-server",
  "http",
- "indicatif",
  "inventory",
  "itertools",
  "minijinja",
  "minijinja-contrib",
+ "nanoprogress",
  "prometheus",
  "rand",
  "rayon",

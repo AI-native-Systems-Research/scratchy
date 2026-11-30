@@ -192,7 +192,6 @@ impl scratchy_serving_engine::worker_factory::WorkerFactory for SpyreWorkerFacto
     fn create(
         &self,
         cfg: scratchy_serving_engine::worker_factory::WorkerCreateConfig,
-        _progress: Option<scratchy_serving_engine::worker_factory::ProgressCallback>,
     ) -> anyhow::Result<scratchy_serving_engine::worker_factory::WorkerCreationResult> {
         use anyhow::Context as _;
         let worker_config = WorkerConfig {

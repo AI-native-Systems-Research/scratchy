@@ -144,7 +144,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     let scratchy_core_config_snapshot = config.clone();
 
     // Initialize the stack (progress bar is created automatically inside initialize_stack)
-    let mut stack = tokio::task::spawn_blocking(move || initialize_stack(&config, None))
+    let mut stack = tokio::task::spawn_blocking(move || initialize_stack(&config))
         .await
         .expect("initialize_stack panicked")?;
 

@@ -34,7 +34,6 @@ pub mod metrics;
 pub mod multimodal;
 #[cfg(feature = "metrics")]
 pub mod orca;
-pub mod progress;
 pub mod protocol;
 #[cfg(feature = "serve")]
 pub mod query;

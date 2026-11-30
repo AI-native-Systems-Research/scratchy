@@ -356,15 +356,8 @@ async fn ensure_engine(
             ..Default::default()
         };
 
-        // The StartupProgress bar is likewise disabled (it too draws to stderr
-        // over the alt-screen); the TUI renders build state itself.
         download.begin();
-        let joined = tokio::task::spawn_blocking(move || {
-            let progress =
-                std::sync::Arc::new(scratchy_serving_api::progress::StartupProgress::new(false));
-            initialize_stack(&config, Some(progress))
-        })
-        .await;
+        let joined = tokio::task::spawn_blocking(move || initialize_stack(&config)).await;
         // Record any build failure in the tracker (with the full error chain,
         // e.g. the "insufficient disk space" cause) so the TUI can surface it —
         // otherwise a failed build (especially the background prewarm, whose

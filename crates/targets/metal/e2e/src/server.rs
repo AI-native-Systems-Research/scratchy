@@ -370,7 +370,7 @@ impl TestServerBuilder {
             init_timeout,
             tokio::task::spawn_blocking(move || {
                 eprintln!("[E2E] spawn_blocking: calling initialize_stack");
-                let result = scratchy_serving_api::init::initialize_stack(&config, None);
+                let result = scratchy_serving_api::init::initialize_stack(&config);
                 eprintln!("[E2E] initialize_stack returned: {}", result.is_ok());
                 result
             }),
