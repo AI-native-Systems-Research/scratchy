@@ -3237,6 +3237,9 @@ mod tests {
         let html = render(super::datasets::section("rag", &machines, &machines));
         assert!(html.contains("vs oMLX</strong>"), "ratios while all answer");
         assert!(!html.contains("most requests failed"));
+        // Each ratio square carries its log2, for charts.js to re-colour when
+        // the scale's zoom moves the colour range.
+        assert!(html.matches("data-log2=\"").count() > html.matches("data-log2=\"\"").count());
         let omlx = runs[0].models[0].tasks_omlx.iter_mut().flatten();
         for c in omlx.filter(|c| c.workload == "rag") {
             let sent = c.completed.unwrap() + c.failed.unwrap_or(0);
@@ -3247,6 +3250,11 @@ mod tests {
         let html = render(super::datasets::section("rag", &machines, &machines));
         assert!(html.contains("most requests failed"));
         assert!(!html.contains("vs oMLX</strong>"), "no square has a ratio");
+        // Every data-log2 is empty: no square has a ratio to re-colour.
+        assert_eq!(
+            html.matches("data-log2=\"").count(),
+            html.matches("data-log2=\"\"").count()
+        );
     }
 
     /// The summary map's 2u and 4u rows are E2E × J: in a bucket, the median end-to-end

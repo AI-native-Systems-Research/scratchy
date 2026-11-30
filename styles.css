@@ -128,6 +128,10 @@ cds-stack > * { min-width: 0; }
 /* The colour-scale step of the heat map square under the pointer (charts.js). */
 [data-step][data-active] { outline: 2px solid var(--cds-focus, #0f62fe); outline-offset: 1px; position: relative; z-index: 1; }
 
+/* A colour scale's zoom button that cannot go further (charts.js): the range
+ * is at its floor or its cap, so the direction is spent. */
+[data-zoom-in][disabled], [data-zoom-out][disabled] { opacity: 0.5; cursor: default; }
+
 /* A content switcher's hidden panel (carbon.rs ContentPanel) keeps its width,
  * at no height: what holds the panels is as wide as the widest, whichever is
  * shown. */

@@ -47,6 +47,90 @@
     }
     return out;
   }
+  // The ratio maps' colour-range zoom: one span for the whole page, in octaves
+  // either way from ×1, every scale and every ratio map together. The build's
+  // span (the scale's data-span) is the floor — narrower would colour
+  // run-to-run noise (×0.96 to ×1.04, the gray middle step) as signal — and
+  // ×1024 the cap. A page with no ratio scale never initializes: every zoom
+  // call is a no-op. `moved` says a zoom was applied at least once, so the
+  // summary squares' build-time colours are left alone until one is.
+  var span = null, floor = 0, moved = false;
+  var ratioCharts = [];
+  var CAP = 10;
+  function zoomed() {
+    if (span === null) {
+      var scale = document.querySelector('div[data-span]');
+      floor = scale ? Number(scale.getAttribute('data-span')) : 0;
+      span = floor;
+    }
+    return span;
+  }
+  // The domain of a ratio heatmap's spec, taking the page's span. Mutated in
+  // place: highlightSteps holds the same object, and reads it per hover.
+  function zoomDomain(spec) {
+    var domain = spec.options.heatmap.colorDomain;
+    if (domain) { domain.min = -span; domain.max = span; }
+  }
+  function applyZoom(next) {
+    if (!zoomed()) return;
+    span = Math.min(CAP, Math.max(floor, next));
+    moved = true;
+    ratioCharts.forEach(function (d) {
+      zoomDomain(d.spec);
+      d.chart.model.setOptions(themed(d.spec.options, theme()));
+    });
+    recolorSquares();
+    relabelScales();
+    document.querySelectorAll('[data-zoom-in]').forEach(function (b) { b.disabled = span >= CAP; });
+    document.querySelectorAll('[data-zoom-out]').forEach(function (b) { b.disabled = span <= floor; });
+  }
+  // The summary maps' squares are plain HTML the build coloured; a zoom
+  // re-colours them from a scale's own swatches, resolved for the page's
+  // theme the way their light-dark() inline colours resolve. The swatches
+  // stand fastest at the top; data-step counts from the slowest, the way the
+  // heatmap's colours do.
+  function recolorSquares() {
+    if (!moved) return;
+    var scale = document.querySelector('div[data-span]');
+    var swatches = scale ? scale.querySelectorAll('[data-step]') : [];
+    if (!swatches.length) return;
+    var steps = swatches.length;
+    var colours = {};
+    swatches.forEach(function (s) {
+      colours[s.getAttribute('data-step')] = getComputedStyle(s).backgroundColor;
+    });
+    document.querySelectorAll('[data-log2]').forEach(function (square) {
+      var log2 = square.getAttribute('data-log2');
+      if (!log2) return;
+      var step = Math.floor((Number(log2) + span) / (2 * span) * steps);
+      step = Math.min(steps - 1, Math.max(0, step));
+      var colour = colours[step];
+      square.style.background = colour;
+      square.style.color = luminance(colour) > 0.4 ? '#161616' : '#ffffff';
+    });
+  }
+  // Every scale's end labels and their definitions follow the zoom; the
+  // middle, ×1, never moves. The build wrote the floor's own words, so zooming
+  // back to the floor writes the same ones back.
+  function relabelScales() {
+    if (!zoomed()) return;
+    var fast = Math.pow(2, span);
+    var slow = fast <= 8 ? '×' + 1 / fast : '×1/' + fast;
+    var quarter = fast === 4 ? 'a quarter' : '1/' + fast;
+    document.querySelectorAll('div[data-span]').forEach(function (scale) {
+      relabel(scale.querySelector('[data-end="fast"]'), '×' + fast,
+        'scratchy at least ' + fast + ' times as fast as the engine the map compares it with; anything faster takes this colour too.');
+      relabel(scale.querySelector('[data-end="slow"]'), slow,
+        'scratchy at most ' + quarter + ' as fast as the engine the map compares it with, ' + fast + ' times slower; anything slower takes this colour too.');
+    });
+  }
+  function relabel(end, factor, definition) {
+    if (!end) return;
+    var strong = end.querySelector('strong');
+    if (strong) strong.textContent = factor;
+    var tip = end.querySelector('span[slot="definition"]');
+    if (tip) tip.textContent = definition;
+  }
   function drawNear() {
     var drawn = [];
     var current = theme();
@@ -63,6 +147,9 @@
       if (t.key === current.key) return;
       current = t;
       drawn.forEach(function (d) { d.chart.model.setOptions(themed(d.options, t)); });
+      // A zoomed page's summary squares took fixed colours; they follow the
+      // theme now, as their light-dark() ones would have.
+      recolorSquares();
     }).observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
   }
   // Draws one chart in the theme `t`.
@@ -71,6 +158,9 @@
     var id = el.getAttribute('data-chart-id');
     // The side file's specs arrive parsed; an inline one is its attribute's text.
     var spec = id === null ? JSON.parse(el.getAttribute('data-chart')) : specs[Number(id)];
+    // A ratio heatmap joins the zoom: its domain takes the page's span before
+    // its first draw, for a zoom that moved while it was still off screen.
+    if (spec.ratio && spec.options.heatmap && zoomed()) zoomDomain(spec);
     if (spec.ratio) {
       var total = spec.options.locale.translations.total;
       spec.options.tooltip = {
@@ -110,6 +200,8 @@
       };
     }
     var chart = new charts[spec.kind](el, { data: spec.data, options: themed(spec.options, t) });
+    // Drawn ratio heatmaps are the set the zoom re-domains.
+    if (spec.ratio && spec.options.heatmap) ratioCharts.push({ chart: chart, spec: spec });
     // Its own block's scale first: a page of several glances has one scale each, under one id.
     var block = el.closest('[data-glance]');
     var scale = el.dataset.scale &&
@@ -262,6 +354,13 @@
       });
     });
   }
+  // The zoom buttons, wherever on the page they are (a scale may sit in a
+  // hidden switcher panel): one delegation for them all.
+  document.addEventListener('click', function (e) {
+    var button = e.target && e.target.closest && e.target.closest('[data-zoom-in], [data-zoom-out]');
+    if (!button || button.disabled) return;
+    applyZoom(zoomed() + (button.hasAttribute('data-zoom-in') ? 1 : -1));
+  });
   if (document.readyState === 'complete') whenLaidOut();
   else window.addEventListener('load', whenLaidOut, { once: true });
 })();
