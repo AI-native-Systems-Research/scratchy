@@ -2843,22 +2843,41 @@ impl StagedWeightView<'_> {
                 ]))
             }
         };
-        if !gemm {
-            return Some((0..n).map(decode).collect());
-        }
-        // The `[cols, rows]` → `[rows, cols]` transpose, in square blocks: a row-by-row walk
+        // The image in row ranges, one per core: the reference is otherwise single-threaded,
+        // and a weight's decode is its largest cost. A GEMM weight's `[cols, rows]` →
+        // `[rows, cols]` transpose goes in square blocks within each range: a row-by-row walk
         // reads the source at a stride of `rows` elements, a cache miss per element.
         const BLOCK: usize = 64;
         let mut out = vec![0f32; n];
-        for j0 in (0..cols).step_by(BLOCK) {
-            for l0 in (0..rows).step_by(BLOCK) {
-                for j in j0..(j0 + BLOCK).min(cols) {
-                    for l in l0..(l0 + BLOCK).min(rows) {
-                        out[l * cols + j] = decode(j * rows + l);
-                    }
-                }
-            }
+        if n == 0 {
+            return Some(out);
         }
+        let cores = std::thread::available_parallelism().map_or(1, |c| c.get());
+        let range_rows = rows.div_ceil(cores);
+        let decode = &decode;
+        std::thread::scope(|scope| {
+            for (r, range) in out.chunks_mut(range_rows * cols).enumerate() {
+                let row0 = r * range_rows;
+                scope.spawn(move || {
+                    let range_len = range.len() / cols;
+                    if !gemm {
+                        for (e, v) in range.iter_mut().enumerate() {
+                            *v = decode(row0 * cols + e);
+                        }
+                        return;
+                    }
+                    for j0 in (0..cols).step_by(BLOCK) {
+                        for l0 in (0..range_len).step_by(BLOCK) {
+                            for j in j0..(j0 + BLOCK).min(cols) {
+                                for l in l0..(l0 + BLOCK).min(range_len) {
+                                    range[l * cols + j] = decode(j * rows + row0 + l);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
         Some(out)
     }
 
