@@ -632,18 +632,21 @@ jobs:
       # are linted and their unit tests run here, on the emu stack this job
       # already builds — including the decode-routing predicate that keeps
       # 1-token slices of unfinished prompts out of batched decode. A model
-      # feature must be named (zero-model is a build-time panic); granite is
-      # the one the card builds use. The worker is in the card workspace, where
+      # feature must be named (zero-model is a build-time panic). The emulator
+      # bake numerically gates every rung of both ladders, so the model is the
+      # paged parity fixture: its 21 gates take seconds, where a full-size
+      # model's emulator run walks its whole KV reach per rung (granite-3.1-8b:
+      # 33 gates, ~10 min on a laptop). The worker is in the card workspace, where
       # the `spyre` CLI is the crate that names the model scope (`model/<stem>`),
       # so it is selected beside the worker.
       - name: Clippy (spyre worker, all targets)
         working-directory: backends/spyre-hw
         run: cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli --all-targets
-          --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings
+          --features spyre-emu,model/gemma-4-12b-it-parity-tiny-paged,snt1p0 -- -D warnings
       - name: Test (spyre worker unit tests)
         working-directory: backends/spyre-hw
         run: cargo test -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli
-          --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 --lib
+          --features spyre-emu,model/gemma-4-12b-it-parity-tiny-paged,snt1p0 --lib
       # The same modules at -D warnings, all targets: no other step lints them, so lint debt
       # piled up unseen (#616's 9 errors). llama-3.2-1b is the smallest model whose bundles bake
       # clean here.
