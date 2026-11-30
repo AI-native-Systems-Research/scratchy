@@ -2837,7 +2837,10 @@ impl StagedWeightView<'_> {
             if fp8 {
                 ktir_core::codec::e4m3_to_f32(bytes[e])
             } else {
-                ktir_core::codec::f16_bits_to_f32(u16::from_le_bytes([bytes[e * 2], bytes[e * 2 + 1]]))
+                ktir_core::codec::f16_bits_to_f32(u16::from_le_bytes([
+                    bytes[e * 2],
+                    bytes[e * 2 + 1],
+                ]))
             }
         };
         if !gemm {
@@ -5272,23 +5275,32 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             observables.len()
         ));
     }
-    let out = session
-        .run_step(0, sources, &compare)
-        .map_err(|e| format!("gate run: {e}"))?;
     // ── Compare at the floor, against the in-memory reference ──
+    // The reference reads nothing the emulator run writes, so it evaluates on its own thread
+    // while the session runs; both live until the judge either way.
     // `mut` in the judge: the teacher-forced walk borrows the golden's staged sources through it
     // (pointer-swapped per node, restored before return). The golden's rows below `real` are
     // clamp-invariant (a row's own position is its index while it is real), so ONE golden
     // serves both the full-rows probe and the pad probe below.
-    let mut eval_bufs = eval_golden_buffers(
-        ir,
-        &staged_rope,
-        &view,
-        covering,
-        None,
-        &|tid| tid as usize,
-        packed,
-    );
+    let (out, mut eval_bufs) = std::thread::scope(|scope| {
+        let golden = scope.spawn(|| {
+            eval_golden_buffers(
+                ir,
+                &staged_rope,
+                &view,
+                covering,
+                None,
+                &|tid| tid as usize,
+                packed,
+            )
+        });
+        let out = session.run_step(0, sources, &compare);
+        let golden = golden
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (out, golden)
+    });
+    let out = out.map_err(|e| format!("gate run: {e}"))?;
     let GateWorst {
         local_clean: worst_local_clean,
         local_fp8: worst_local_fp8,
