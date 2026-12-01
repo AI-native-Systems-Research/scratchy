@@ -999,8 +999,7 @@ impl MetalAllocator {
                         let fd = file.as_raw_fd();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((chunk_src, chunk_dst, chunk_sz, ready)) = jobs.get(i)
-                            else {
+                            let Some((chunk_src, chunk_dst, chunk_sz, ready)) = jobs.get(i) else {
                                 break;
                             };
                             // `chunk_src` is an offset within the mmap of the
