@@ -20,7 +20,7 @@
 
 #![allow(dead_code)]
 
-use crate::classified::{OpKind, Program, UnrollIndex, WeightId};
+use crate::classified::{OpKind, Program, UnrollIndex, WeightId, WeightRead};
 use crate::config::ModelParams;
 use crate::fuf::{Fuf, FufInput};
 
@@ -1509,10 +1509,6 @@ pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
         None => panic!("MLX-affine takes 4 bits in groups of 64"),
     };
 
-/// The ops whose bundle weight is a routed-expert bank ([`moe_expert_codes`] resolves its
-/// storage).
-pub const EXPERT_BANK_OPS: [OpKind; 3] = [OpKind::Moe, OpKind::GemmaMoe, OpKind::GptOssMoe];
-
 /// Whether the `ignore` entry `excl` names a weight: a plain entry by suffix of its dotted DSL path,
 /// a `re:<pattern>` entry (compressed-tensors) by its checkpoint `module` path
 /// ([`ignore_regex_matches`]).
@@ -1742,10 +1738,11 @@ pub fn storage_format_for_weight(
     let mut reached_by_matmul = false;
     let affine_method = matches!(qc.method, QuantMethod::Mlx { .. });
     for node in &fuf.nodes {
-        let consumer = node.op == OpKind::Gemm
-            || EXPERT_BANK_OPS.contains(&node.op)
-            || node.op == OpKind::HeadMatmul
-            || (affine_method && node.op == OpKind::Embed);
+        let consumer = match node.op.weight_read() {
+            WeightRead::Matmul | WeightRead::ExpertBank => true,
+            WeightRead::Table => affine_method,
+            WeightRead::AsWritten => false,
+        };
         if !consumer {
             continue;
         }
@@ -1770,7 +1767,7 @@ pub fn storage_format_for_weight(
     // ([`mlx_role_codes`] at the router's path).
     let bank = affine_method
         && (fuf.nodes.iter()).any(|n| {
-            EXPERT_BANK_OPS.contains(&n.op)
+            n.op.weight_read() == WeightRead::ExpertBank
                 && (n.inputs.iter())
                     .any(|i| matches!(i, FufInput::Weight { id: w, .. } if *w == id))
         });

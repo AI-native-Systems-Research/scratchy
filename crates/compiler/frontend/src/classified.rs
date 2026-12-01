@@ -274,403 +274,554 @@ impl ExternKind {
     }
 }
 
-/// The fixed enum of DSL op kinds. One variant per op, no
-/// tile-kind sub-variants. Extending the DSL with a new op means
-/// adding one variant here, one shape signature in Phase 4, and
-/// one kernel implementation — nothing else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum OpKind {
-    Embed,
-    RmsNorm,
-    Gemm,
-    RopeAppend,
-    /// RoPE that pairs adjacent elements `(2i, 2i+1)` for rotation
-    /// instead of NeoX's `(i, i + half_dim)`. Different element
-    /// pairing → genuinely different math, hence its own variant
-    /// rather than a flag on `RopeAppend`. Used by Cohere's CommandR
-    /// family.
-    RopeAppendInterleaved,
-    /// `(k, v) = kv_append(k, v, kv_cache[layer])` — append K and V to the
-    /// layer's paged KV cache AS PROJECTED: the KV writer of an attention
-    /// with no positional rotation (Nemotron-H). Both outputs are their
-    /// inputs, unchanged; the query never passes through it.
-    KvAppend,
-    Attention,
-    /// Same signature as `Attention`; picked by the DSL body at
-    /// sliding-window attention layers. The distinction is carried
-    /// through the FUF so the solver can match distinct Impls
-    /// (dense flash-attn vs. window-masked flash-attn).
-    SlidingAttention,
-    /// Full attention with per-head learned sink logits (gpt-oss).
-    /// `sink_attention(q, k, v, sinks, kv_cache, block_table)`: same
-    /// q/k/v geometry as `Attention`, plus a rank-1 weight
-    /// `[num_attention_heads]`. The sink rides to the kernel as a
-    /// trailing weight-source input on the shared attention sub-op and
-    /// enters the online softmax as one extra column, added UNSCALED
-    /// after qk·sm_scale (never multiplied by it) and dropped before
-    /// the ·V accumulation. Distinct OpKind (rather than a flag on
-    /// `Attention`) so the no-sink kernels compile bit-identically to
-    /// the pre-change binaries.
-    SinkAttention,
-    /// `SinkSlidingAttention`: [`Self::SinkAttention`] at a
-    /// sliding-window layer — the same kernel with the window baked,
-    /// exactly as [`Self::SlidingAttention`] relates to
-    /// [`Self::Attention`].
-    SinkSlidingAttention,
-    /// RoPE on a query alone, at the row's position: `rope_query(q, positions, rotary)`. A model
-    /// that appends no K/V of its own (a drafter reading its target's KV) ropes its query apart.
-    RopeQuery,
-    /// `shared_attention(q, kv_cache[layer], block_table)`: [`Self::Attention`] over the cache's
-    /// KV alone — the step appends none, so every key is one the cache holds, up to the row's used
-    /// length. A drafter reads its target's KV with it (the target layer its class reads).
-    SharedAttention,
-    /// [`Self::SharedAttention`] at a sliding-window layer, as [`Self::SlidingAttention`] relates
-    /// to [`Self::Attention`].
-    SharedSlidingAttention,
-    /// `export_hidden(x)`: the hidden state the forward exports for a reader after it (an MTP
-    /// drafter's next draft), in place of the final matmul's input.
-    ExportHidden,
-    /// `capture_hidden(x)`: a layer's output rows copied into their column block of the rows a
-    /// drafter reads (Splash's target capture, runtime/model/QwenTarget.cpp `addCapture`): the
-    /// block of the layer's place in `draft_capture_layers`. Identity: it returns `x`.
-    CaptureHidden,
-    /// `draft_context_kv(kv, k_norm, positions, rotary)`: a DFlash2 drafter's context commit of
-    /// one layer (Splash `draft_context_kv_commit` / `prefill_draft_context_kv`): each row's keys
-    /// (normed, roped) and values written into the layer's ring at the row's position. Identity: it
-    /// returns `kv`.
-    DraftContextKv,
-    /// `draft_window_store(context, positions)`: a DFlash2 drafter's commit of its context rows
-    /// into the lane's context window at their positions, 4-bit (Splash `DFlashContextWindow`,
-    /// `DraftAttention::addWindowStore`, runtime/model/DFlashDraft.cpp:118-180), from which a
-    /// prefix-cache hit rebuilds the lane's rings. Identity: it returns `context`.
-    DraftWindowStore,
-    /// `draft_window_load(context, positions)`: the context rows of the forward's positions, out
-    /// of the lane's context window, written over `context` (Splash `addWindowLoad`, in
-    /// `DFlashDraft::addContextRebuild`, DFlashDraft.cpp:184-198). Only a forward rebuilding the
-    /// lane's rings plays it: a commit's layers read the rows its store took, exact.
-    DraftWindowLoad,
-    /// `draft_conv(x, dynamic, base)` / `draft_conv(x, dynamic, base, residual)`: one stage of a
-    /// DFlash2 drafter's dynamic convolution (Splash `draft_conv`): each channel of a block row
-    /// and of the row before it, weighted by the stage's base kernel plus the channel group's
-    /// dynamic weight; the second stage (with the residual) adds it.
-    DraftConv,
-    /// `draft_attention(qkv, q_norm, k_norm, positions, rotary)`: a DFlash2 drafter's attention
-    /// of one layer (Splash `draft_attention_qkv`, `_bf16_split`, `_bf16_reduce`, `_reorder`):
-    /// each block row's query over the layer's ring and the block's own rows, every one of which
-    /// it sees. `[.., num_attention_heads * head_dim]`.
-    DraftAttention,
-    /// `draft_select(logits, selector, predecessor_codebook, successor_codebook)`: a DFlash2
-    /// drafter's proposals (Splash `draft_select_top16_sharded`, `_edges`, `_dflash`,
-    /// `draft_verify_rows`): each proposal row's top-16 candidates, scored with the codebooks from
-    /// the previous choice, walked into the block's proposals, and the rows its target verifies.
-    /// Identity: it returns `logits`.
-    DraftSelect,
-    /// Variable-length attention used by vision encoders (Qwen2-VL,
-    /// Qwen2.5-VL, ViT-style towers). Same q/k/v shape as `Attention`
-    /// but with a `cu_seqlens` ragged-batch index instead of a paged
-    /// `kv_cache + block_table`, and a `max_seqlen` scalar that the
-    /// kernel uses to size shared-mem tiles. Inputs:
-    /// `(q, k, v, cu_seqlens, max_seqlen)`. Shape-preserving on q.
-    /// Distinct OpKind so vision-side Impls (FlashAttention varlen,
-    /// windowed varlen) match without fighting text-side Attention's
-    /// heads-layout anchoring.
-    VarlenAttention,
-    Silu,
-    /// Gaussian-Error Linear Unit, tanh approximation:
-    /// `0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))`.
-    /// Distinct from `GeluErf` and `QuickGelu` — the three differ in
-    /// numerics. Locked to tanh-form by its current consumers (the
-    /// `(Gelu, Mul)` fusion patterns in Gemma2/3 MLPs).
-    Gelu,
-    /// Quick-GELU: `x * sigmoid(1.702 * x)`. Used by Qwen2-VL's vision
-    /// MLP and CLIP/ViT-style towers. Unary elementwise, shape-preserving.
-    /// Numerically distinct from `Gelu` (tanh) and `GeluErf` (erf).
-    QuickGelu,
-    /// Erf-form GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`. Used by
-    /// SigLIP, BERT, and other vision/text towers that ship their
-    /// MLP weights calibrated for the exact-erf form. Unary
-    /// elementwise, shape-preserving. Numerically distinct from
-    /// tanh-form `Gelu` and `QuickGelu`.
-    GeluErf,
-    /// Squared ReLU: `relu(x)^2` (mlx `nn.relu2`). The non-gated MLP
-    /// activation of Nemotron-H's dense, shared-expert and routed-expert
-    /// MLPs. Unary elementwise, shape-preserving.
-    Relu2,
-    /// Tanh-based soft-cap: `y = cap * tanh(x / cap)`. Unary
-    /// elementwise with an additional scalar argument; shape-
-    /// preserving. Used at logit exit for architectures that cap
-    /// large pre-softmax magnitudes.
-    TanhSoftCap,
-    /// Unit-gain RMSNorm — no learnable scale (mlx `RMSNormNoScale`).
-    /// Gemma4 `v_norm`: V is rms-normalized per head before the cache
-    /// write with NO weight on disk. DSL `rmsnorm_unit(x)`; the Impl
-    /// bakes the per-head reduction width from the attention class
-    /// (sliding vs global) at fan_out time.
-    RmsNormUnit,
-    /// Multiply by a loaded `[1]`-shaped weight (Gemma4 `layer_scalar`
-    /// applied to the hidden state at the end of every layer). DSL
-    /// `scalar_weight_mul(x, layer_scalar[layer])`. Distinct from
-    /// `ScalarMul` (compile-time constant) and `Mul` (same-shape
-    /// elementwise).
-    ScalarWeightMul,
-    Add,
-    /// Tensor-tensor elementwise subtract: `sub(x, y) -> x - y`.
-    /// Shape-preserving like `Add`. Exists as a math primitive so
-    /// the LayerNorm pattern can be written as
-    /// `(mean, sub, rmsnorm)` and claimed by a fusion Impl rather
-    /// than the DSL hiding the centering math behind a `layer_norm`
-    /// opcode. Like `Silu` / `Mul`, has no singleton Impl — every
-    /// `Sub` tile must be claimed by a fusion Impl or the solver
-    /// reports `UnclaimedTile`.
-    Sub,
-    /// Last-dim reduction: `mean(x: [..., D]) -> [..., D]`. The output
-    /// is shape-preserving (rather than rank-reducing) because Mean
-    /// only ever appears inside the `(mean, sub, rmsnorm)` fusion
-    /// pattern claimed by the LayerNorm Impl — the produced tile is
-    /// never actually materialized as a standalone kernel, so the
-    /// shape system records identity to keep the downstream `sub(x,
-    /// mean_x)` legal under same-shape binary elementwise unification.
-    /// Like `Silu` / `Mul`, has no singleton Impl.
-    Mean,
-    /// Tensor-parallel all-reduce-sum across `tp_world_size` ranks,
-    /// in place. Identity-shape: `(x: [...]) -> [...]`. Never appears
-    /// in any per-arch DSL — produced exclusively by the lowering
-    /// pass that inserts one of these after every `Gemm` whose weight
-    /// has shard-kind `ShardDim1` (row-parallel: `o_proj`,
-    /// `down_proj`). At `tp_world_size = 1` the pass is a no-op so no
-    /// FUF carries this op kind (only tp = 1 is emitted).
-    AllReduce,
-    /// Tensor-parallel all-gather along the LAST dim of one input
-    /// tile across `tp_world_size` ranks. Output shape is the input
-    /// shape with the last dim multiplied by `tp_world_size`. Like
-    /// `AllReduce`, never appears in any DSL — produced exclusively
-    /// by the lowering pass at tp>1. Inserted after the `Gemm` whose
-    /// weight is `lm_head` (vocab-parallel `ShardDim0`): the per-rank
-    /// matmul produces partial logits `[N, vocab/tp]` and the
-    /// AllGather reassembles `[N, vocab]` for the sampler. Mirrors
-    /// Python vLLM's `tensor_model_parallel_all_gather` on the
-    /// `LogitsProcessor` path. Lowers to `Instruction::AllGather`.
-    AllGather,
-    /// Multimodal embed splice: D2D-copies projected vision-encoder
-    /// embeddings into the placeholder rows of the post-embed hidden
-    /// states. Identity-shape in-place mutation: `(x: [...]) -> [...]`.
-    /// Never appears in any per-arch DSL — produced exclusively by
-    /// `tp_lowering::insert_mm_splices`, which walks the FUF post-
-    /// `insert_all_reduces` and appends one `MmEmbedSplice` after
-    /// every `OpKind::Embed` (or after the `AllReduce` the tp pass
-    /// chained onto it). Runs on every rank; at runtime the op is a
-    /// no-op for text-only batches (empty `ForwardCtx::embed_patches`).
-    ///
-    /// Lives at the TP pass's layer (not the DSL) so the splice runs
-    /// AFTER the vocab-parallel Embed's AllReduce-sum at tp>1, where
-    /// otherwise each rank would overwrite the patch rows and the
-    /// AllReduce would multiply the splice by `tp_world_size`. At
-    /// tp=1 no AllReduce fires, and the splice sits directly on the
-    /// Embed output — same semantics as the pre-refactor
-    /// `Instruction::Embed::eval` inline splice.
-    ///
-    /// CONSTRUCTED ONLY by `tp_lowering::insert_mm_splices`, which runs
-    /// only for a target that splices: the op exists on such a target only.
-    MmEmbedSplice,
-    /// Broadcast-add of a learned per-feature bias vector across the
-    /// batch/token dimensions: `bias_add(x: [..., D], b: [D]) -> [..., D]`.
-    /// Semantically distinct from `Add` — `Add` is same-shape
-    /// elementwise (residual stream), `BiasAdd` is a vector
-    /// broadcast-add (affine-transform completion). Kept as its own
-    /// op so fusion patterns that fold bias into a GEMM epilog
-    /// (`(Gemm, BiasAdd)` → cuBLAS `gemm_bias`) can match distinctly
-    /// from patterns that consume residual `Add`.
-    BiasAdd,
-    /// Elementwise multiplication. Produced by the DSL's `*`
-    /// operator (e.g. `gate * up` in the SwiGLU MLP). Not reachable
-    /// from `from_name` because `*` is a binary operator at the
-    /// parse level rather than a named call.
-    Mul,
-    /// Shape view — reinterprets a tensor under a different rank
-    /// without moving or copying data. Element count is preserved;
-    /// the codegen maps to `OwnedTensor::reshape` / `TensorView::reshape`
-    /// (metadata-only). A DSL `reshape(x, [..])` classifies to it (e.g. a per-head rmsnorm's
-    /// `[num_tokens * heads, D]` view of a gemm's `[num_tokens, heads * D]`); the target shape
-    /// is stored in [`Program::reshape_targets`] keyed by the new local's id, and the typed-Rust
-    /// emit pass types it as the structural regrouping it names. Not exposed to DSL authors via
-    /// `from_name` — add an entry there if a future pattern needs
-    /// explicit user-written reshape.
-    Reshape,
-    /// Vision RoPE pair-rotation: `(q', k') = vision_rope(q, k, cos, sin)`.
-    /// 2-target tuple-returning; both outputs are shape-preserving on
-    /// their respective inputs. Distinct from `RopeAppend` because it
-    /// has no `kv_cache` extern (vision encoders have no KV cache —
-    /// the encoder runs as one-shot prefill) and no `positions`
-    /// extern (vision RoPE indexes off `grid_thw`-derived row/col
-    /// positions baked into `cos`/`sin`). Used by Qwen2-VL and
-    /// Qwen2.5-VL vision towers; expected reuse by future ViT-RoPE
-    /// architectures.
-    VisionRope,
-    /// Multi-head latent attention's kv_a split: `[T, kv_lora_rank + qk_rope_head_dim]` into
-    /// `(kv_latent: [T, kv_lora_rank], k_pe: [T, qk_rope_head_dim])`, the compressed latent then
-    /// the one rope key every head shares. DSL form: `(kv_latent, k_pe) = mla_split(kv_a)`;
-    /// tuple-returning, the 2-target binding handled in `Stmt::AssignTuple`.
-    MlaSplit,
-    /// Multi-head latent attention's cache write: rotates each query head's rope part (its last
-    /// `qk_rope_head_dim` lanes, after `qk_nope_head_dim` un-roped ones) and the shared rope key,
-    /// pairing lanes `(2i, 2i + 1)`, and writes the token's latent row `[kv_latent | roped k_pe]`
-    /// to the layer's paged cache. DSL form: `(q, kv_latent, k_pe) = mla_append(q, kv_latent,
-    /// k_pe, positions, rotary, kv_cache[layer])`; `kv_latent` passes through.
-    MlaAppend,
-    /// Absorbed multi-head latent attention over the cache [`OpKind::MlaAppend`] wrote: each
-    /// head's latent query (its no-rope query folded through its key decompression, a
-    /// [`OpKind::HeadMatmul`]) and its rotated rope part scored against every cached latent row
-    /// up to its position, scaled by `1/sqrt(qk_nope_head_dim + qk_rope_head_dim)`; out, each
-    /// head's softmax-weighted latent rows. DSL form: `latent = mla_attention(q_latent, q, k_pe,
-    /// kv_cache[layer], block_table)`, `k_pe` the cache writer's output. Output: `[T,
-    /// num_attention_heads * kv_lora_rank]`.
-    MlaAttention,
-    /// A matmul per head: each of the weight's `H` blocks (`[H, K, N]`) times the first `K` lanes
-    /// of its head's part of `x` (`x` is `H` equal parts), into that head's `N` output lanes.
-    /// MLX's `MultiLinear`; MLA's query absorption (`embed_q`) and value decompression
-    /// (`unembed_out`). DSL form: `y = head_matmul(x, w[layer])`. Output: `[T, H * N]`.
-    HeadMatmul,
-    /// MoE block — gate routing + top-K fused GEMM for routed experts
-    /// plus an optional shared expert. The DSL form is the same across
-    /// every MoE arch: `moe_out = moe_block(x, moe[layer])`. Mirrors
-    /// HF Python naming (`MixtralSparseMoeBlock`,
-    /// `Qwen2MoeSparseMoeBlock`, `DeepseekV2MoE`). The forward math
-    /// (no shared / sigmoid-gated shared / scaled-plain-add shared)
-    /// is encoded in the loaded layer struct (`FusedMoELayer` /
-    /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8/Ggml
-    /// flavors), and each is claimed by a distinct `Implementation`
-    /// keyed on the rust_type fingerprint of the `moe[layer]` weight
-    /// accessor. Shape-preserving.
-    Moe,
-    /// Gemma-4 fused MoE block (`Gemma4ForConditionalGeneration` 26B-A4B).
-    /// DSL form: `h2 = gemma_moe(router_in, expert_in, router[layer],
-    /// experts.switch_glu[layer])`. Unlike [`OpKind::Moe`] it takes TWO
-    /// activation inputs (the router runs on the post-attention residual
-    /// `router_in`; the experts on the pre-FF2-normed `expert_in`) and TWO
-    /// weight bundles (a `GemmaRouterLayer` at base `router` carrying the
-    /// 8-bit dequant'd dense gate + per-expert score scale + RMSNorm gain,
-    /// and a router-less `SwitchGluExpertsLayer` at base `experts.switch_glu`
-    /// carrying the 4-bit GeGLU experts). Routing = folded-temperature
-    /// softmax over the top-k scores × per-expert-scale; experts use
-    /// GeGLU (not SiLU). No shared expert. Output = `expert_in` shape.
-    /// lowered by a target's Gemma MoE arm.
-    GemmaMoe,
-    /// gpt-oss fused MoE block (`GptOssForCausalLM`, 20b / 120b). DSL
-    /// form: `h = gptoss_moe(x, mlp[layer])` — like [`OpKind::Moe`] it
-    /// takes ONE activation input and ONE weight bundle, but the router
-    /// is linear WITH bias (a dense F32 `[E]` added to the logits before
-    /// top-k and read back as the gathered score), the post-gather
-    /// normalizer is a softmax over the top-4 (no renorm), and the
-    /// experts are SwiGLU-OAI (`y = (clamp(u,±7)+1)·min(g,7)·
-    /// sigmoid(1.702·g)`) with per-expert LINEAR biases on gate/up/down.
-    /// Resolves to a `GptOssMoELayer` at base `mlp`. Shape-preserving.
-    /// lowered by a target's gpt-oss MoE arm.
-    GptOssMoe,
-    /// Gated-DeltaNet linear attention (Qwen3.5 / Qwen3-Next). One coarse op
-    /// orchestrating the surviving `gdn_*` kernels: causal conv1d(+SiLU) →
-    /// split q/k/v → input-dependent gating → recurrent delta-rule scan →
-    /// gated RMSNorm. DSL form:
-    /// `core = gated_delta_net(qkv, z, a, b, linear_attn[layer])` where
-    /// `qkv = in_proj_qkv` `[T, conv_dim]`, `z = in_proj_z` `[T, value_dim]`,
-    /// `a/b = in_proj_{a,b}` `[T, num_v_heads]`, and `linear_attn[layer]`
-    /// resolves to a `GatedDeltaNetLayer` (conv1d / A_log / dt_bias / norm).
-    /// The recurrent + conv state is the ambient `ForwardCtx::recurrent_state`
-    /// (non-paged, one slot/seq) selected by `recurrent_state_indices`, read at
-    /// the `layer` carried on the `Instruction`. Output: `[T, value_dim]`
-    /// (feeds `out_proj`). Used by Qwen3.5 / Qwen3-Next linear layers.
-    GatedDeltaNet,
-    /// Mamba-2 selective state-space mixer (Nemotron-H). One coarse op over
-    /// the WHOLE `in_proj` output: `y = mamba2(zxbcdt, mamba[layer])` where
-    /// `zxbcdt` `[T, mamba_in_proj_dim]` = `z`[d_inner] | `xBC`[conv_dim] |
-    /// `dt`[num_heads]. Causal conv1d (+bias, +SiLU) on `xBC` → split
-    /// `x`|`B`|`C` → `S_h = exp(dt·A)·S_h + dt·x_h⊗B_g`, `y_h = S_h·C_g +
-    /// D_h·x_h` → gate-before-norm grouped RMSNorm `rmsnorm_g(silu(z)·y)·w`.
-    /// `mamba[layer]` resolves to the same recurrent-mixer bundle as GDN
-    /// (`GatedDeltaNetLayer`, with its conv bias and `D`), and the conv/ssm
-    /// state is the same ambient one-slot-per-sequence pool. Output
-    /// `[T, mamba_d_inner]` (feeds `out_proj`).
-    Mamba2,
-    /// Qwen3.5 attention output-gate split. Deinterleaves the DOUBLED
-    /// `q_proj` output `[T, num_heads*2*head_dim]` (viewed `[T, nh, 2, hd]`)
-    /// into `query` (`[:,:,0,:]`) and `gate` (`[:,:,1,:]`), each
-    /// `[T, num_heads*head_dim]`. Tuple-returning (`(q, gate) = gate_split(qg)`);
-    /// the 2-target binding is handled in `Stmt::AssignTuple` like `MlaSplit`.
-    /// Used only by Qwen3.5 full-attention layers (`attn_output_gate=True`).
-    GateSplit,
-    /// Qwen3.5 attention output gate application: `out = attn * sigmoid(gate)`.
-    /// Shape-preserving 2-input elementwise. A fused op because bare `*` and
-    /// `sigmoid` are not DSL-callable (`Silu`/`Mul` are synthesis-only).
-    GateApply,
-    /// Row concatenation of two same-width tiles: `concat(a, b)` is `[T, W] ++ [T, W] →
-    /// [T, 2W]`, `out[t] = a[t] ++ b[t]`. The input fusion of an MTP head
-    /// (`fc(concat(norm(embed(tok)), norm(target_hidden)))`); equal widths keep the output
-    /// width a product (`2·W`), which every such head has.
-    Concat,
-    /// Qwen3.5-MoE shared-expert combine: `out = routed + shared_y *
-    /// sigmoid(g)` with `g` `[T, 1]` broadcast across the hidden axis.
-    /// 3-input elementwise-with-row-broadcast; a fused op because bare
-    /// `*`/`sigmoid` aren't DSL-callable and `Mul`'s shape sig unifies
-    /// dims, so `[T, 1] × [T, H]` cannot be expressed with `mul`.
-    GateScale,
-    /// Host-staged rows → tile materialization. Synthesized by
-    /// `rows_lowering::materialize_rows` between `fuf::unroll` and the solver, one per row
-    /// extern the body reads: takes zero FUF inputs and produces a single rank-2 output
-    /// `[num_tokens, width]` whose runtime value is the source's `ForwardCtx` view
-    /// (`ctx.fwd.pixels`, the interpolated `pos_embeds`, a target's hidden rows).
-    ///
-    /// Mirrors the role `EmbedRefImpl` plays for `input_ids`: every downstream Impl reads its
-    /// inputs as `FufInput::Tile { id, slot }`, so the extern → tile transition has to happen
-    /// exactly once, up-front, rather than being hand-unrolled into every per-Impl `fan_out`.
-    ///
-    /// No DSL surface — `from_name` deliberately omits it. The
-    /// lowering pass writes `outputs[0]` directly (same pattern as
-    /// `AllGather` and `MmEmbedSplice`); no typed signature names it.
-    LoadRows(scratchy_tensors::compiler_ids::RowsExtern),
-    /// Row-permutation gather: `out = embedding_gather(x, indices)`.
-    /// `x` is a rank-2 tile `[L, N]` (any inner-dim factorization);
-    /// `indices` is a vision-prelude extern of `[`[`ExternKind::WindowIndex`]`
-    /// or [`ExternKind::ReverseIndices`]`]` (rank-1 u32 of length L). Output
-    /// is `[L, N]` with row `i` set to `x[indices[i]]`. Distinct OpKind
-    /// from `Embed` (which gathers off a learned embedding table) and
-    /// from `Reshape` (which is metadata-only) — this is a real
-    /// permutation kernel call. Used by Qwen2.5-VL's window-attention
-    /// dispatch: tokens + cos/sin tables are gather-permuted into
-    /// window order on encoder entry, and the merger output is
-    /// gather-permuted back to natural order at exit.
-    EmbeddingGather,
-    /// 2-D non-overlapping average-pool over the patch grid:
-    /// `out = avg_pool_2d(x: [L, e]) -> [L / vision_pool_factor, e]`.
-    ///
-    /// Models the Gemma3-MM SigLIP→text projector, which reshapes the
-    /// flat patch grid `[ph², e]` to `[ph, ph, e]`, applies a stride-k
-    /// k×k AvgPool2d (k = `vision_pool_kernel`), and flattens back to
-    /// `[(ph/k)², e]`. The k² spatial cells contributing to each output
-    /// row are NOT contiguous in row-major `[ph², e]` — they're spread
-    /// across k different rows separated by `ph` row-strides — so the
-    /// pool can't be expressed as `reshape + mean + gather` over
-    /// existing ops; it needs its own kernel that walks the 2-D grid.
-    ///
-    /// Shape: leading dim divides by `vision_pool_factor = k * k`
-    /// (`Dim::Div`); trailing dim is preserved. The kernel reads
-    /// `vision_patch_grid_side` and `vision_pool_kernel` off
-    /// `CanonicalParams` so it can convert flat-row index → (row, col)
-    /// and walk the k² source cells per output row.
-    AvgPool2d,
-    /// CLIP-class CLS-token strip: `strip_cls(x) -> [L-1, e]`. Removes
-    /// the leading CLS row that LLaVA-1.5's CLIP encoder produces.
-    StripCls,
-    /// Vision-tower learned positional embedding lookup:
-    /// `pos_embed(position_ids, weight) -> [num_tokens, vision_embed_dim]`.
-    /// Mirror of [`Self::Embed`] but anchored on
-    /// `vision_num_positions` / `vision_embed_dim` instead of
-    /// `vocab_size` / `hidden_size`. Used by SigLIP-style encoders
-    /// (Gemma3-MM today, LLaVA / InternVL on the horizon) where the
-    /// patch-embed Conv2d output gets a learned per-position bias
-    /// added before the encoder blocks. The `position_ids` arg is the
-    /// vision-prelude [`ExternKind::PositionIds`] extern; the runtime
-    /// reuses `kernels::embedding_gather_masked` (the same kernel
-    /// `Instruction::Embed` calls) reading `ctx.fwd.position_ids`.
-    PosEmbed,
+/// Where a program states an op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    /// A call by its name in a `#[forward]` body (`head_matmul(x, w)`): [`OpKind::from_name`].
+    Call,
+    /// A binary operator (`*`).
+    Operator,
+    /// An expression of its own (`reshape(x, [..])`, `ast::Expr::Reshape`).
+    Expression,
+    /// None: a lowering pass alone produces it.
+    Lowering,
+}
+
+/// How an op reads a weight it is given, as a quantization method stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeightRead {
+    /// A matmul's operand: stored as the method stores a linear.
+    Matmul,
+    /// A routed-expert bank: stored as the method stores its experts.
+    ExpertBank,
+    /// An embedding table, its rows gathered: an MLX method's quantized table.
+    Table,
+    /// As written: a norm's gain, a bias, an attention sink, a state.
+    AsWritten,
+}
+
+/// Declares [`OpKind`], a row per op: its doc, then in its one `#[op(..)]` every fact its readers
+/// take. Every row states every fact, so an op is added in its row alone, and a row missing one
+/// fails the build.
+///
+/// - `name`: the op's DSL name ([`OpKind::as_str`]), and a `Call` op's ident
+///   ([`OpKind::from_name`]).
+/// - `surface`: where a program states it ([`Surface`]).
+/// - `weights`: how it reads a weight it is given ([`OpKind::weight_read`]).
+macro_rules! ops {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum OpKind {
+            $(
+                $(#[doc = $doc:literal])*
+                #[op(name: $name:literal, surface: $surface:ident, weights: $weights:ident)]
+                $op:ident $(($payload:ty))?,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        pub enum OpKind {
+            $($(#[doc = $doc])* $op $(($payload))?,)*
+        }
+
+        impl OpKind {
+            /// The op a DSL op-call ident names: a [`Surface::Call`] row's.
+            pub fn from_name(name: &str) -> Option<Self> {
+                $(ops!(@call name, $surface, $op, $name);)*
+                None
+            }
+
+            /// The op's DSL name.
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$op { .. } => $name,)*
+                }
+            }
+
+            /// Where a program states it.
+            pub fn surface(self) -> Surface {
+                match self {
+                    $(Self::$op { .. } => Surface::$surface,)*
+                }
+            }
+
+            /// How it reads a weight it is given.
+            pub fn weight_read(self) -> WeightRead {
+                match self {
+                    $(Self::$op { .. } => WeightRead::$weights,)*
+                }
+            }
+        }
+    };
+    (@call $ident:ident, Call, $op:ident, $name:literal) => {
+        if $ident == $name {
+            return Some(Self::$op);
+        }
+    };
+    (@call $ident:ident, $surface:ident, $op:ident, $name:literal) => {};
+}
+
+ops! {
+    /// The fixed enum of DSL op kinds. One variant per op, no
+    /// tile-kind sub-variants. Extending the DSL with a new op means
+    /// adding one variant here, one shape signature in Phase 4, and
+    /// one kernel implementation — nothing else.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum OpKind {
+        #[op(name: "embed", surface: Call, weights: Table)]
+        Embed,
+        #[op(name: "rmsnorm", surface: Call, weights: AsWritten)]
+        RmsNorm,
+        #[op(name: "gemm", surface: Call, weights: Matmul)]
+        Gemm,
+        #[op(name: "rope_append", surface: Call, weights: AsWritten)]
+        RopeAppend,
+        /// RoPE that pairs adjacent elements `(2i, 2i+1)` for rotation
+        /// instead of NeoX's `(i, i + half_dim)`. Different element
+        /// pairing → genuinely different math, hence its own variant
+        /// rather than a flag on `RopeAppend`. Used by Cohere's CommandR
+        /// family.
+        #[op(name: "rope_append_interleaved", surface: Call, weights: AsWritten)]
+        RopeAppendInterleaved,
+        /// `(k, v) = kv_append(k, v, kv_cache[layer])` — append K and V to the
+        /// layer's paged KV cache AS PROJECTED: the KV writer of an attention
+        /// with no positional rotation (Nemotron-H). Both outputs are their
+        /// inputs, unchanged; the query never passes through it.
+        #[op(name: "kv_append", surface: Call, weights: AsWritten)]
+        KvAppend,
+        #[op(name: "attention", surface: Call, weights: AsWritten)]
+        Attention,
+        /// Same signature as `Attention`; picked by the DSL body at
+        /// sliding-window attention layers. The distinction is carried
+        /// through the FUF so the solver can match distinct Impls
+        /// (dense flash-attn vs. window-masked flash-attn).
+        #[op(name: "sliding_attention", surface: Call, weights: AsWritten)]
+        SlidingAttention,
+        /// Full attention with per-head learned sink logits (gpt-oss).
+        /// `sink_attention(q, k, v, sinks, kv_cache, block_table)`: same
+        /// q/k/v geometry as `Attention`, plus a rank-1 weight
+        /// `[num_attention_heads]`. The sink rides to the kernel as a
+        /// trailing weight-source input on the shared attention sub-op and
+        /// enters the online softmax as one extra column, added UNSCALED
+        /// after qk·sm_scale (never multiplied by it) and dropped before
+        /// the ·V accumulation. Distinct OpKind (rather than a flag on
+        /// `Attention`) so the no-sink kernels compile bit-identically to
+        /// the pre-change binaries.
+        #[op(name: "sink_attention", surface: Call, weights: AsWritten)]
+        SinkAttention,
+        /// `SinkSlidingAttention`: [`Self::SinkAttention`] at a
+        /// sliding-window layer — the same kernel with the window baked,
+        /// exactly as [`Self::SlidingAttention`] relates to
+        /// [`Self::Attention`].
+        #[op(name: "sink_sliding_attention", surface: Call, weights: AsWritten)]
+        SinkSlidingAttention,
+        /// RoPE on a query alone, at the row's position: `rope_query(q, positions, rotary)`. A model
+        /// that appends no K/V of its own (a drafter reading its target's KV) ropes its query apart.
+        #[op(name: "rope_query", surface: Call, weights: AsWritten)]
+        RopeQuery,
+        /// `shared_attention(q, kv_cache[layer], block_table)`: [`Self::Attention`] over the cache's
+        /// KV alone — the step appends none, so every key is one the cache holds, up to the row's used
+        /// length. A drafter reads its target's KV with it (the target layer its class reads).
+        #[op(name: "shared_attention", surface: Call, weights: AsWritten)]
+        SharedAttention,
+        /// [`Self::SharedAttention`] at a sliding-window layer, as [`Self::SlidingAttention`] relates
+        /// to [`Self::Attention`].
+        #[op(name: "shared_sliding_attention", surface: Call, weights: AsWritten)]
+        SharedSlidingAttention,
+        /// `export_hidden(x)`: the hidden state the forward exports for a reader after it (an MTP
+        /// drafter's next draft), in place of the final matmul's input.
+        #[op(name: "export_hidden", surface: Call, weights: AsWritten)]
+        ExportHidden,
+        /// `capture_hidden(x)`: a layer's output rows copied into their column block of the rows a
+        /// drafter reads (Splash's target capture, runtime/model/QwenTarget.cpp `addCapture`): the
+        /// block of the layer's place in `draft_capture_layers`. Identity: it returns `x`.
+        #[op(name: "capture_hidden", surface: Call, weights: AsWritten)]
+        CaptureHidden,
+        /// `draft_context_kv(kv, k_norm, positions, rotary)`: a DFlash2 drafter's context commit of
+        /// one layer (Splash `draft_context_kv_commit` / `prefill_draft_context_kv`): each row's keys
+        /// (normed, roped) and values written into the layer's ring at the row's position. Identity: it
+        /// returns `kv`.
+        #[op(name: "draft_context_kv", surface: Call, weights: AsWritten)]
+        DraftContextKv,
+        /// `draft_window_store(context, positions)`: a DFlash2 drafter's commit of its context rows
+        /// into the lane's context window at their positions, 4-bit (Splash `DFlashContextWindow`,
+        /// `DraftAttention::addWindowStore`, runtime/model/DFlashDraft.cpp:118-180), from which a
+        /// prefix-cache hit rebuilds the lane's rings. Identity: it returns `context`.
+        #[op(name: "draft_window_store", surface: Call, weights: AsWritten)]
+        DraftWindowStore,
+        /// `draft_window_load(context, positions)`: the context rows of the forward's positions, out
+        /// of the lane's context window, written over `context` (Splash `addWindowLoad`, in
+        /// `DFlashDraft::addContextRebuild`, DFlashDraft.cpp:184-198). Only a forward rebuilding the
+        /// lane's rings plays it: a commit's layers read the rows its store took, exact.
+        #[op(name: "draft_window_load", surface: Call, weights: AsWritten)]
+        DraftWindowLoad,
+        /// `draft_conv(x, dynamic, base)` / `draft_conv(x, dynamic, base, residual)`: one stage of a
+        /// DFlash2 drafter's dynamic convolution (Splash `draft_conv`): each channel of a block row
+        /// and of the row before it, weighted by the stage's base kernel plus the channel group's
+        /// dynamic weight; the second stage (with the residual) adds it.
+        #[op(name: "draft_conv", surface: Call, weights: AsWritten)]
+        DraftConv,
+        /// `draft_attention(qkv, q_norm, k_norm, positions, rotary)`: a DFlash2 drafter's attention
+        /// of one layer (Splash `draft_attention_qkv`, `_bf16_split`, `_bf16_reduce`, `_reorder`):
+        /// each block row's query over the layer's ring and the block's own rows, every one of which
+        /// it sees. `[.., num_attention_heads * head_dim]`.
+        #[op(name: "draft_attention", surface: Call, weights: AsWritten)]
+        DraftAttention,
+        /// `draft_select(logits, selector, predecessor_codebook, successor_codebook)`: a DFlash2
+        /// drafter's proposals (Splash `draft_select_top16_sharded`, `_edges`, `_dflash`,
+        /// `draft_verify_rows`): each proposal row's top-16 candidates, scored with the codebooks from
+        /// the previous choice, walked into the block's proposals, and the rows its target verifies.
+        /// Identity: it returns `logits`.
+        #[op(name: "draft_select", surface: Call, weights: AsWritten)]
+        DraftSelect,
+        /// Variable-length attention used by vision encoders (Qwen2-VL,
+        /// Qwen2.5-VL, ViT-style towers). Same q/k/v shape as `Attention`
+        /// but with a `cu_seqlens` ragged-batch index instead of a paged
+        /// `kv_cache + block_table`, and a `max_seqlen` scalar that the
+        /// kernel uses to size shared-mem tiles. Inputs:
+        /// `(q, k, v, cu_seqlens, max_seqlen)`. Shape-preserving on q.
+        /// Distinct OpKind so vision-side Impls (FlashAttention varlen,
+        /// windowed varlen) match without fighting text-side Attention's
+        /// heads-layout anchoring.
+        // The vision tower's ops (`varlen_attention`, `vision_rope`, `quick_gelu`, `gelu_erf`)
+        // share the name lookup with the decoder: their names are unused there, and a
+        // `#[forward]` body that wrote `varlen_attention(...)` parses but is rejected by the
+        // decoder's externs (`cu_seqlens` and `max_seqlen` resolve under `Prelude::Vision` alone).
+        #[op(name: "varlen_attention", surface: Call, weights: AsWritten)]
+        VarlenAttention,
+        #[op(name: "silu", surface: Call, weights: AsWritten)]
+        Silu,
+        /// Gaussian-Error Linear Unit, tanh approximation:
+        /// `0.5 * x * (1 + tanh(sqrt(2/π) * (x + 0.044715 * x^3)))`.
+        /// Distinct from `GeluErf` and `QuickGelu` — the three differ in
+        /// numerics. Locked to tanh-form by its current consumers (the
+        /// `(Gelu, Mul)` fusion patterns in Gemma2/3 MLPs).
+        #[op(name: "gelu", surface: Call, weights: AsWritten)]
+        Gelu,
+        /// Quick-GELU: `x * sigmoid(1.702 * x)`. Used by Qwen2-VL's vision
+        /// MLP and CLIP/ViT-style towers. Unary elementwise, shape-preserving.
+        /// Numerically distinct from `Gelu` (tanh) and `GeluErf` (erf).
+        #[op(name: "quick_gelu", surface: Call, weights: AsWritten)]
+        QuickGelu,
+        /// Erf-form GELU: `0.5 * x * (1 + erf(x / sqrt(2)))`. Used by
+        /// SigLIP, BERT, and other vision/text towers that ship their
+        /// MLP weights calibrated for the exact-erf form. Unary
+        /// elementwise, shape-preserving. Numerically distinct from
+        /// tanh-form `Gelu` and `QuickGelu`.
+        #[op(name: "gelu_erf", surface: Call, weights: AsWritten)]
+        GeluErf,
+        /// Squared ReLU: `relu(x)^2` (mlx `nn.relu2`). The non-gated MLP
+        /// activation of Nemotron-H's dense, shared-expert and routed-expert
+        /// MLPs. Unary elementwise, shape-preserving.
+        #[op(name: "relu2", surface: Call, weights: AsWritten)]
+        Relu2,
+        /// Tanh-based soft-cap: `y = cap * tanh(x / cap)`. Unary
+        /// elementwise with an additional scalar argument; shape-
+        /// preserving. Used at logit exit for architectures that cap
+        /// large pre-softmax magnitudes.
+        #[op(name: "tanh_softcap", surface: Call, weights: AsWritten)]
+        TanhSoftCap,
+        /// Unit-gain RMSNorm — no learnable scale (mlx `RMSNormNoScale`).
+        /// Gemma4 `v_norm`: V is rms-normalized per head before the cache
+        /// write with NO weight on disk. DSL `rmsnorm_unit(x)`; the Impl
+        /// bakes the per-head reduction width from the attention class
+        /// (sliding vs global) at fan_out time.
+        #[op(name: "rmsnorm_unit", surface: Call, weights: AsWritten)]
+        RmsNormUnit,
+        /// Multiply by a loaded `[1]`-shaped weight (Gemma4 `layer_scalar`
+        /// applied to the hidden state at the end of every layer). DSL
+        /// `scalar_weight_mul(x, layer_scalar[layer])`. Distinct from
+        /// `ScalarMul` (compile-time constant) and `Mul` (same-shape
+        /// elementwise).
+        #[op(name: "scalar_weight_mul", surface: Call, weights: AsWritten)]
+        ScalarWeightMul,
+        #[op(name: "add", surface: Call, weights: AsWritten)]
+        Add,
+        /// Tensor-tensor elementwise subtract: `sub(x, y) -> x - y`.
+        /// Shape-preserving like `Add`. Exists as a math primitive so
+        /// the LayerNorm pattern can be written as
+        /// `(mean, sub, rmsnorm)` and claimed by a fusion Impl rather
+        /// than the DSL hiding the centering math behind a `layer_norm`
+        /// opcode. Like `Silu` / `Mul`, has no singleton Impl — every
+        /// `Sub` tile must be claimed by a fusion Impl or the solver
+        /// reports `UnclaimedTile`.
+        #[op(name: "sub", surface: Call, weights: AsWritten)]
+        Sub,
+        /// Last-dim reduction: `mean(x: [..., D]) -> [..., D]`. The output
+        /// is shape-preserving (rather than rank-reducing) because Mean
+        /// only ever appears inside the `(mean, sub, rmsnorm)` fusion
+        /// pattern claimed by the LayerNorm Impl — the produced tile is
+        /// never actually materialized as a standalone kernel, so the
+        /// shape system records identity to keep the downstream `sub(x,
+        /// mean_x)` legal under same-shape binary elementwise unification.
+        /// Like `Silu` / `Mul`, has no singleton Impl.
+        #[op(name: "mean", surface: Call, weights: AsWritten)]
+        Mean,
+        /// Tensor-parallel all-reduce-sum across `tp_world_size` ranks,
+        /// in place. Identity-shape: `(x: [...]) -> [...]`. Never appears
+        /// in any per-arch DSL — produced exclusively by the lowering
+        /// pass that inserts one of these after every `Gemm` whose weight
+        /// has shard-kind `ShardDim1` (row-parallel: `o_proj`,
+        /// `down_proj`). At `tp_world_size = 1` the pass is a no-op so no
+        /// FUF carries this op kind (only tp = 1 is emitted).
+        #[op(name: "all_reduce", surface: Lowering, weights: AsWritten)]
+        AllReduce,
+        /// Tensor-parallel all-gather along the LAST dim of one input
+        /// tile across `tp_world_size` ranks. Output shape is the input
+        /// shape with the last dim multiplied by `tp_world_size`. Like
+        /// `AllReduce`, never appears in any DSL — produced exclusively
+        /// by the lowering pass at tp>1. Inserted after the `Gemm` whose
+        /// weight is `lm_head` (vocab-parallel `ShardDim0`): the per-rank
+        /// matmul produces partial logits `[N, vocab/tp]` and the
+        /// AllGather reassembles `[N, vocab]` for the sampler. Mirrors
+        /// Python vLLM's `tensor_model_parallel_all_gather` on the
+        /// `LogitsProcessor` path. Lowers to `Instruction::AllGather`.
+        #[op(name: "all_gather", surface: Lowering, weights: AsWritten)]
+        AllGather,
+        /// Multimodal embed splice: D2D-copies projected vision-encoder
+        /// embeddings into the placeholder rows of the post-embed hidden
+        /// states. Identity-shape in-place mutation: `(x: [...]) -> [...]`.
+        /// Never appears in any per-arch DSL — produced exclusively by
+        /// `tp_lowering::insert_mm_splices`, which walks the FUF post-
+        /// `insert_all_reduces` and appends one `MmEmbedSplice` after
+        /// every `OpKind::Embed` (or after the `AllReduce` the tp pass
+        /// chained onto it). Runs on every rank; at runtime the op is a
+        /// no-op for text-only batches (empty `ForwardCtx::embed_patches`).
+        ///
+        /// Lives at the TP pass's layer (not the DSL) so the splice runs
+        /// AFTER the vocab-parallel Embed's AllReduce-sum at tp>1, where
+        /// otherwise each rank would overwrite the patch rows and the
+        /// AllReduce would multiply the splice by `tp_world_size`. At
+        /// tp=1 no AllReduce fires, and the splice sits directly on the
+        /// Embed output — same semantics as the pre-refactor
+        /// `Instruction::Embed::eval` inline splice.
+        ///
+        /// CONSTRUCTED ONLY by `tp_lowering::insert_mm_splices`, which runs
+        /// only for a target that splices: the op exists on such a target only.
+        #[op(name: "mm_embed_splice", surface: Lowering, weights: AsWritten)]
+        MmEmbedSplice,
+        /// Broadcast-add of a learned per-feature bias vector across the
+        /// batch/token dimensions: `bias_add(x: [..., D], b: [D]) -> [..., D]`.
+        /// Semantically distinct from `Add` — `Add` is same-shape
+        /// elementwise (residual stream), `BiasAdd` is a vector
+        /// broadcast-add (affine-transform completion). Kept as its own
+        /// op so fusion patterns that fold bias into a GEMM epilog
+        /// (`(Gemm, BiasAdd)` → cuBLAS `gemm_bias`) can match distinctly
+        /// from patterns that consume residual `Add`.
+        #[op(name: "bias_add", surface: Call, weights: AsWritten)]
+        BiasAdd,
+        /// Elementwise multiplication. Produced by the DSL's `*`
+        /// operator (e.g. `gate * up` in the SwiGLU MLP). Not reachable
+        /// from `from_name` because `*` is a binary operator at the
+        /// parse level rather than a named call.
+        #[op(name: "mul", surface: Operator, weights: AsWritten)]
+        Mul,
+        /// Shape view — reinterprets a tensor under a different rank
+        /// without moving or copying data. Element count is preserved;
+        /// the codegen maps to `OwnedTensor::reshape` / `TensorView::reshape`
+        /// (metadata-only). A DSL `reshape(x, [..])` classifies to it (e.g. a per-head rmsnorm's
+        /// `[num_tokens * heads, D]` view of a gemm's `[num_tokens, heads * D]`); the target shape
+        /// is stored in [`Program::reshape_targets`] keyed by the new local's id, and the typed-Rust
+        /// emit pass types it as the structural regrouping it names. Not exposed to DSL authors via
+        /// `from_name` — add an entry there if a future pattern needs
+        /// explicit user-written reshape.
+        #[op(name: "reshape", surface: Expression, weights: AsWritten)]
+        Reshape,
+        /// Vision RoPE pair-rotation: `(q', k') = vision_rope(q, k, cos, sin)`.
+        /// 2-target tuple-returning; both outputs are shape-preserving on
+        /// their respective inputs. Distinct from `RopeAppend` because it
+        /// has no `kv_cache` extern (vision encoders have no KV cache —
+        /// the encoder runs as one-shot prefill) and no `positions`
+        /// extern (vision RoPE indexes off `grid_thw`-derived row/col
+        /// positions baked into `cos`/`sin`). Used by Qwen2-VL and
+        /// Qwen2.5-VL vision towers; expected reuse by future ViT-RoPE
+        /// architectures.
+        #[op(name: "vision_rope", surface: Call, weights: AsWritten)]
+        VisionRope,
+        /// Multi-head latent attention's kv_a split: `[T, kv_lora_rank + qk_rope_head_dim]` into
+        /// `(kv_latent: [T, kv_lora_rank], k_pe: [T, qk_rope_head_dim])`, the compressed latent then
+        /// the one rope key every head shares. DSL form: `(kv_latent, k_pe) = mla_split(kv_a)`;
+        /// tuple-returning, the 2-target binding handled in `Stmt::AssignTuple`.
+        #[op(name: "mla_split", surface: Call, weights: AsWritten)]
+        MlaSplit,
+        /// Multi-head latent attention's cache write: rotates each query head's rope part (its last
+        /// `qk_rope_head_dim` lanes, after `qk_nope_head_dim` un-roped ones) and the shared rope key,
+        /// pairing lanes `(2i, 2i + 1)`, and writes the token's latent row `[kv_latent | roped k_pe]`
+        /// to the layer's paged cache. DSL form: `(q, kv_latent, k_pe) = mla_append(q, kv_latent,
+        /// k_pe, positions, rotary, kv_cache[layer])`; `kv_latent` passes through.
+        #[op(name: "mla_append", surface: Call, weights: AsWritten)]
+        MlaAppend,
+        /// Absorbed multi-head latent attention over the cache [`OpKind::MlaAppend`] wrote: each
+        /// head's latent query (its no-rope query folded through its key decompression, a
+        /// [`OpKind::HeadMatmul`]) and its rotated rope part scored against every cached latent row
+        /// up to its position, scaled by `1/sqrt(qk_nope_head_dim + qk_rope_head_dim)`; out, each
+        /// head's softmax-weighted latent rows. DSL form: `latent = mla_attention(q_latent, q, k_pe,
+        /// kv_cache[layer], block_table)`, `k_pe` the cache writer's output. Output: `[T,
+        /// num_attention_heads * kv_lora_rank]`.
+        #[op(name: "mla_attention", surface: Call, weights: AsWritten)]
+        MlaAttention,
+        /// A matmul per head: each of the weight's `H` blocks (`[H, K, N]`) times the first `K` lanes
+        /// of its head's part of `x` (`x` is `H` equal parts), into that head's `N` output lanes.
+        /// MLX's `MultiLinear`; MLA's query absorption (`embed_q`) and value decompression
+        /// (`unembed_out`). DSL form: `y = head_matmul(x, w[layer])`. Output: `[T, H * N]`.
+        #[op(name: "head_matmul", surface: Call, weights: Matmul)]
+        HeadMatmul,
+        /// MoE block — gate routing + top-K fused GEMM for routed experts
+        /// plus an optional shared expert. The DSL form is the same across
+        /// every MoE arch: `moe_out = moe_block(x, moe[layer])`. Mirrors
+        /// HF Python naming (`MixtralSparseMoeBlock`,
+        /// `Qwen2MoeSparseMoeBlock`, `DeepseekV2MoE`). The forward math
+        /// (no shared / sigmoid-gated shared / scaled-plain-add shared)
+        /// is encoded in the loaded layer struct (`FusedMoELayer` /
+        /// `SharedFusedMoELayer` / `DeepSeekV2MoELayer` + their FP8/Ggml
+        /// flavors), and each is claimed by a distinct `Implementation`
+        /// keyed on the rust_type fingerprint of the `moe[layer]` weight
+        /// accessor. Shape-preserving.
+        #[op(name: "moe_block", surface: Call, weights: ExpertBank)]
+        Moe,
+        /// Gemma-4 fused MoE block (`Gemma4ForConditionalGeneration` 26B-A4B).
+        /// DSL form: `h2 = gemma_moe(router_in, expert_in, router[layer],
+        /// experts.switch_glu[layer])`. Unlike [`OpKind::Moe`] it takes TWO
+        /// activation inputs (the router runs on the post-attention residual
+        /// `router_in`; the experts on the pre-FF2-normed `expert_in`) and TWO
+        /// weight bundles (a `GemmaRouterLayer` at base `router` carrying the
+        /// 8-bit dequant'd dense gate + per-expert score scale + RMSNorm gain,
+        /// and a router-less `SwitchGluExpertsLayer` at base `experts.switch_glu`
+        /// carrying the 4-bit GeGLU experts). Routing = folded-temperature
+        /// softmax over the top-k scores × per-expert-scale; experts use
+        /// GeGLU (not SiLU). No shared expert. Output = `expert_in` shape.
+        /// lowered by a target's Gemma MoE arm.
+        #[op(name: "gemma_moe", surface: Call, weights: ExpertBank)]
+        GemmaMoe,
+        /// gpt-oss fused MoE block (`GptOssForCausalLM`, 20b / 120b). DSL
+        /// form: `h = gptoss_moe(x, mlp[layer])` — like [`OpKind::Moe`] it
+        /// takes ONE activation input and ONE weight bundle, but the router
+        /// is linear WITH bias (a dense F32 `[E]` added to the logits before
+        /// top-k and read back as the gathered score), the post-gather
+        /// normalizer is a softmax over the top-4 (no renorm), and the
+        /// experts are SwiGLU-OAI (`y = (clamp(u,±7)+1)·min(g,7)·
+        /// sigmoid(1.702·g)`) with per-expert LINEAR biases on gate/up/down.
+        /// Resolves to a `GptOssMoELayer` at base `mlp`. Shape-preserving.
+        /// lowered by a target's gpt-oss MoE arm.
+        #[op(name: "gptoss_moe", surface: Call, weights: ExpertBank)]
+        GptOssMoe,
+        /// Gated-DeltaNet linear attention (Qwen3.5 / Qwen3-Next). One coarse op
+        /// orchestrating the surviving `gdn_*` kernels: causal conv1d(+SiLU) →
+        /// split q/k/v → input-dependent gating → recurrent delta-rule scan →
+        /// gated RMSNorm. DSL form:
+        /// `core = gated_delta_net(qkv, z, a, b, linear_attn[layer])` where
+        /// `qkv = in_proj_qkv` `[T, conv_dim]`, `z = in_proj_z` `[T, value_dim]`,
+        /// `a/b = in_proj_{a,b}` `[T, num_v_heads]`, and `linear_attn[layer]`
+        /// resolves to a `GatedDeltaNetLayer` (conv1d / A_log / dt_bias / norm).
+        /// The recurrent + conv state is the ambient `ForwardCtx::recurrent_state`
+        /// (non-paged, one slot/seq) selected by `recurrent_state_indices`, read at
+        /// the `layer` carried on the `Instruction`. Output: `[T, value_dim]`
+        /// (feeds `out_proj`). Used by Qwen3.5 / Qwen3-Next linear layers.
+        #[op(name: "gated_delta_net", surface: Call, weights: AsWritten)]
+        GatedDeltaNet,
+        /// Mamba-2 selective state-space mixer (Nemotron-H). One coarse op over
+        /// the WHOLE `in_proj` output: `y = mamba2(zxbcdt, mamba[layer])` where
+        /// `zxbcdt` `[T, mamba_in_proj_dim]` = `z`[d_inner] | `xBC`[conv_dim] |
+        /// `dt`[num_heads]. Causal conv1d (+bias, +SiLU) on `xBC` → split
+        /// `x`|`B`|`C` → `S_h = exp(dt·A)·S_h + dt·x_h⊗B_g`, `y_h = S_h·C_g +
+        /// D_h·x_h` → gate-before-norm grouped RMSNorm `rmsnorm_g(silu(z)·y)·w`.
+        /// `mamba[layer]` resolves to the same recurrent-mixer bundle as GDN
+        /// (`GatedDeltaNetLayer`, with its conv bias and `D`), and the conv/ssm
+        /// state is the same ambient one-slot-per-sequence pool. Output
+        /// `[T, mamba_d_inner]` (feeds `out_proj`).
+        #[op(name: "mamba2", surface: Call, weights: AsWritten)]
+        Mamba2,
+        /// Qwen3.5 attention output-gate split. Deinterleaves the DOUBLED
+        /// `q_proj` output `[T, num_heads*2*head_dim]` (viewed `[T, nh, 2, hd]`)
+        /// into `query` (`[:,:,0,:]`) and `gate` (`[:,:,1,:]`), each
+        /// `[T, num_heads*head_dim]`. Tuple-returning (`(q, gate) = gate_split(qg)`);
+        /// the 2-target binding is handled in `Stmt::AssignTuple` like `MlaSplit`.
+        /// Used only by Qwen3.5 full-attention layers (`attn_output_gate=True`).
+        #[op(name: "gate_split", surface: Call, weights: AsWritten)]
+        GateSplit,
+        /// Qwen3.5 attention output gate application: `out = attn * sigmoid(gate)`.
+        /// Shape-preserving 2-input elementwise. A fused op because bare `*` and
+        /// `sigmoid` are not DSL-callable (`Silu`/`Mul` are synthesis-only).
+        #[op(name: "gate_apply", surface: Call, weights: AsWritten)]
+        GateApply,
+        /// Row concatenation of two same-width tiles: `concat(a, b)` is `[T, W] ++ [T, W] →
+        /// [T, 2W]`, `out[t] = a[t] ++ b[t]`. The input fusion of an MTP head
+        /// (`fc(concat(norm(embed(tok)), norm(target_hidden)))`); equal widths keep the output
+        /// width a product (`2·W`), which every such head has.
+        #[op(name: "concat", surface: Call, weights: AsWritten)]
+        Concat,
+        /// Qwen3.5-MoE shared-expert combine: `out = routed + shared_y *
+        /// sigmoid(g)` with `g` `[T, 1]` broadcast across the hidden axis.
+        /// 3-input elementwise-with-row-broadcast; a fused op because bare
+        /// `*`/`sigmoid` aren't DSL-callable and `Mul`'s shape sig unifies
+        /// dims, so `[T, 1] × [T, H]` cannot be expressed with `mul`.
+        #[op(name: "gate_scale", surface: Call, weights: AsWritten)]
+        GateScale,
+        /// Host-staged rows → tile materialization. Synthesized by
+        /// `rows_lowering::materialize_rows` between `fuf::unroll` and the solver, one per row
+        /// extern the body reads: takes zero FUF inputs and produces a single rank-2 output
+        /// `[num_tokens, width]` whose runtime value is the source's `ForwardCtx` view
+        /// (`ctx.fwd.pixels`, the interpolated `pos_embeds`, a target's hidden rows).
+        ///
+        /// Mirrors the role `EmbedRefImpl` plays for `input_ids`: every downstream Impl reads its
+        /// inputs as `FufInput::Tile { id, slot }`, so the extern → tile transition has to happen
+        /// exactly once, up-front, rather than being hand-unrolled into every per-Impl `fan_out`.
+        ///
+        /// No DSL surface — `from_name` deliberately omits it. The
+        /// lowering pass writes `outputs[0]` directly (same pattern as
+        /// `AllGather` and `MmEmbedSplice`); no typed signature names it.
+        #[op(name: "load_rows", surface: Lowering, weights: AsWritten)]
+        LoadRows(scratchy_tensors::compiler_ids::RowsExtern),
+        /// Row-permutation gather: `out = embedding_gather(x, indices)`.
+        /// `x` is a rank-2 tile `[L, N]` (any inner-dim factorization);
+        /// `indices` is a vision-prelude extern of `[`[`ExternKind::WindowIndex`]`
+        /// or [`ExternKind::ReverseIndices`]`]` (rank-1 u32 of length L). Output
+        /// is `[L, N]` with row `i` set to `x[indices[i]]`. Distinct OpKind
+        /// from `Embed` (which gathers off a learned embedding table) and
+        /// from `Reshape` (which is metadata-only) — this is a real
+        /// permutation kernel call. Used by Qwen2.5-VL's window-attention
+        /// dispatch: tokens + cos/sin tables are gather-permuted into
+        /// window order on encoder entry, and the merger output is
+        /// gather-permuted back to natural order at exit.
+        #[op(name: "embedding_gather", surface: Call, weights: AsWritten)]
+        EmbeddingGather,
+        /// 2-D non-overlapping average-pool over the patch grid:
+        /// `out = avg_pool_2d(x: [L, e]) -> [L / vision_pool_factor, e]`.
+        ///
+        /// Models the Gemma3-MM SigLIP→text projector, which reshapes the
+        /// flat patch grid `[ph², e]` to `[ph, ph, e]`, applies a stride-k
+        /// k×k AvgPool2d (k = `vision_pool_kernel`), and flattens back to
+        /// `[(ph/k)², e]`. The k² spatial cells contributing to each output
+        /// row are NOT contiguous in row-major `[ph², e]` — they're spread
+        /// across k different rows separated by `ph` row-strides — so the
+        /// pool can't be expressed as `reshape + mean + gather` over
+        /// existing ops; it needs its own kernel that walks the 2-D grid.
+        ///
+        /// Shape: leading dim divides by `vision_pool_factor = k * k`
+        /// (`Dim::Div`); trailing dim is preserved. The kernel reads
+        /// `vision_patch_grid_side` and `vision_pool_kernel` off
+        /// `CanonicalParams` so it can convert flat-row index → (row, col)
+        /// and walk the k² source cells per output row.
+        #[op(name: "avg_pool_2d", surface: Call, weights: AsWritten)]
+        AvgPool2d,
+        /// CLIP-class CLS-token strip: `strip_cls(x) -> [L-1, e]`. Removes
+        /// the leading CLS row that LLaVA-1.5's CLIP encoder produces.
+        #[op(name: "strip_cls", surface: Call, weights: AsWritten)]
+        StripCls,
+        /// Vision-tower learned positional embedding lookup:
+        /// `pos_embed(position_ids, weight) -> [num_tokens, vision_embed_dim]`.
+        /// Mirror of [`Self::Embed`] but anchored on
+        /// `vision_num_positions` / `vision_embed_dim` instead of
+        /// `vocab_size` / `hidden_size`. Used by SigLIP-style encoders
+        /// (Gemma3-MM today, LLaVA / InternVL on the horizon) where the
+        /// patch-embed Conv2d output gets a learned per-position bias
+        /// added before the encoder blocks. The `position_ids` arg is the
+        /// vision-prelude [`ExternKind::PositionIds`] extern; the runtime
+        /// reuses `kernels::embedding_gather_masked` (the same kernel
+        /// `Instruction::Embed` calls) reading `ctx.fwd.position_ids`.
+        #[op(name: "pos_embed", surface: Call, weights: AsWritten)]
+        PosEmbed,
+    }
 }
 
 impl OpKind {
@@ -686,150 +837,6 @@ impl OpKind {
     /// latent row.
     pub fn ropes_keys_at_write(self) -> bool {
         matches!(self, Self::MlaAppend)
-    }
-
-    /// Map a DSL op-call ident to its `OpKind`. Binary operators
-    /// (currently just `*`) do not flow through this path.
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "embed" => Some(Self::Embed),
-            "rmsnorm" => Some(Self::RmsNorm),
-            "gemm" => Some(Self::Gemm),
-            "rope_append" => Some(Self::RopeAppend),
-            "rope_append_interleaved" => Some(Self::RopeAppendInterleaved),
-            "kv_append" => Some(Self::KvAppend),
-            "attention" => Some(Self::Attention),
-            "sliding_attention" => Some(Self::SlidingAttention),
-            "sink_attention" => Some(Self::SinkAttention),
-            "sink_sliding_attention" => Some(Self::SinkSlidingAttention),
-            "rope_query" => Some(Self::RopeQuery),
-            "shared_attention" => Some(Self::SharedAttention),
-            "shared_sliding_attention" => Some(Self::SharedSlidingAttention),
-            "export_hidden" => Some(Self::ExportHidden),
-            "capture_hidden" => Some(Self::CaptureHidden),
-            "draft_context_kv" => Some(Self::DraftContextKv),
-            "draft_window_store" => Some(Self::DraftWindowStore),
-            "draft_window_load" => Some(Self::DraftWindowLoad),
-            "draft_conv" => Some(Self::DraftConv),
-            "draft_attention" => Some(Self::DraftAttention),
-            "draft_select" => Some(Self::DraftSelect),
-            // Vision-tower ops. Unambiguous names: the four below are
-            // unused on the decoder side, so the lookup is shared with
-            // the decoder prelude — a `#[forward]` body that wrote
-            // `varlen_attention(...)` would parse but get rejected by
-            // the decoder-side externs (cu_seqlens / max_seqlen are
-            // only resolvable under `Prelude::Vision`). Pairs with the
-            // shape signatures in `shape::sig_varlen_attention`,
-            // `sig_vision_rope`, and `sig_unary_elementwise` (the two
-            // GELU variants).
-            "varlen_attention" => Some(Self::VarlenAttention),
-            "vision_rope" => Some(Self::VisionRope),
-            "quick_gelu" => Some(Self::QuickGelu),
-            "gelu_erf" => Some(Self::GeluErf),
-            "relu2" => Some(Self::Relu2),
-            "silu" => Some(Self::Silu),
-            "gelu" => Some(Self::Gelu),
-            "tanh_softcap" => Some(Self::TanhSoftCap),
-            "rmsnorm_unit" => Some(Self::RmsNormUnit),
-            "scalar_weight_mul" => Some(Self::ScalarWeightMul),
-            "add" => Some(Self::Add),
-            "sub" => Some(Self::Sub),
-            "mean" => Some(Self::Mean),
-            "bias_add" => Some(Self::BiasAdd),
-            // `Reshape` is the DSL's `reshape(x, [..])` expression
-            // (`ast::Expr::Reshape`), never a call by name: not listed
-            // in `from_name`.
-            "mla_split" => Some(Self::MlaSplit),
-            "mla_append" => Some(Self::MlaAppend),
-            "mla_attention" => Some(Self::MlaAttention),
-            "head_matmul" => Some(Self::HeadMatmul),
-            "moe_block" => Some(Self::Moe),
-            "gemma_moe" => Some(Self::GemmaMoe),
-            "gptoss_moe" => Some(Self::GptOssMoe),
-            "gated_delta_net" => Some(Self::GatedDeltaNet),
-            "mamba2" => Some(Self::Mamba2),
-            "gate_split" => Some(Self::GateSplit),
-            "gate_apply" => Some(Self::GateApply),
-            "concat" => Some(Self::Concat),
-            "gate_scale" => Some(Self::GateScale),
-            "embedding_gather" => Some(Self::EmbeddingGather),
-            "avg_pool_2d" => Some(Self::AvgPool2d),
-            "strip_cls" => Some(Self::StripCls),
-            "pos_embed" => Some(Self::PosEmbed),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Embed => "embed",
-            Self::RmsNorm => "rmsnorm",
-            Self::Gemm => "gemm",
-            Self::RopeAppend => "rope_append",
-            Self::RopeAppendInterleaved => "rope_append_interleaved",
-            Self::KvAppend => "kv_append",
-            Self::Attention => "attention",
-            Self::SlidingAttention => "sliding_attention",
-            Self::SinkAttention => "sink_attention",
-            Self::SinkSlidingAttention => "sink_sliding_attention",
-            Self::RopeQuery => "rope_query",
-            Self::SharedAttention => "shared_attention",
-            Self::SharedSlidingAttention => "shared_sliding_attention",
-            Self::ExportHidden => "export_hidden",
-            Self::CaptureHidden => "capture_hidden",
-            Self::DraftContextKv => "draft_context_kv",
-            Self::DraftWindowStore => "draft_window_store",
-            Self::DraftWindowLoad => "draft_window_load",
-            Self::DraftConv => "draft_conv",
-            Self::DraftAttention => "draft_attention",
-            Self::DraftSelect => "draft_select",
-            Self::VarlenAttention => "varlen_attention",
-            Self::Silu => "silu",
-            Self::Gelu => "gelu",
-            Self::QuickGelu => "quick_gelu",
-            Self::GeluErf => "gelu_erf",
-            Self::Relu2 => "relu2",
-            Self::VisionRope => "vision_rope",
-            Self::TanhSoftCap => "tanh_softcap",
-            Self::RmsNormUnit => "rmsnorm_unit",
-            Self::ScalarWeightMul => "scalar_weight_mul",
-            Self::Add => "add",
-            Self::Sub => "sub",
-            Self::Mean => "mean",
-            Self::BiasAdd => "bias_add",
-            Self::Mul => "mul",
-            Self::Reshape => "reshape",
-            Self::MlaSplit => "mla_split",
-            Self::MlaAppend => "mla_append",
-            Self::MlaAttention => "mla_attention",
-            Self::HeadMatmul => "head_matmul",
-            Self::Moe => "moe_block",
-            Self::GemmaMoe => "gemma_moe",
-            Self::GptOssMoe => "gptoss_moe",
-            Self::GatedDeltaNet => "gated_delta_net",
-            Self::Mamba2 => "mamba2",
-            Self::GateSplit => "gate_split",
-            Self::GateApply => "gate_apply",
-            Self::Concat => "concat",
-            Self::GateScale => "gate_scale",
-            // No DSL surface — produced only by the post-FUF lowering
-            // pass at tp>1. `from_name` deliberately omits it so a
-            // user can't write `all_reduce(...)` in a `#[forward]`
-            // body; the canonical path is the lowering pass.
-            Self::AllReduce => "all_reduce",
-            // Same DSL-omission story as AllReduce — only the
-            // lowering pass produces this op kind.
-            Self::AllGather => "all_gather",
-            // Lowering-pass-only op kind — see `OpKind::MmEmbedSplice`
-            // doc-comment. No DSL surface.
-            Self::MmEmbedSplice => "mm_embed_splice",
-            // Lowering-pass-only op kind — see `OpKind::LoadRows` doc-comment. No DSL surface.
-            Self::LoadRows(_) => "load_rows",
-            Self::EmbeddingGather => "embedding_gather",
-            Self::AvgPool2d => "avg_pool_2d",
-            Self::StripCls => "strip_cls",
-            Self::PosEmbed => "pos_embed",
-        }
     }
 }
 
