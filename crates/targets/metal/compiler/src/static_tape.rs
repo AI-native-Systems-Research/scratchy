@@ -709,7 +709,7 @@ impl TypedGemms {
             sources,
         } = *reads;
         use scratchy_target_metal::tape::kernel_constants::{
-            AFFINE_K, AFFINE_MATMUL_KERNELS, AFFINE_N, INT4_MATMUL_KERNELS, NAX_MATMUL_KERNELS,
+            AFFINE_K, AFFINE_N, AffineMatmulCodes, AffineMatmulUnit,
         };
         use scratchy_target_metal::tape::lowered::{Binding, WeightTensor};
         let typed_weight =
@@ -823,8 +823,8 @@ impl TypedGemms {
                 } if typed.contains(ix) => Some(ix.0),
                 _ => None,
             });
-            match weight {
-                Some(ix) if AFFINE_MATMUL_KERNELS.contains(&kernel) => {
+            match (weight, kernel.affine_matmul()) {
+                (Some(ix), Some(matmul)) => {
                     let Some(read) = affine.get_mut(&ix) else {
                         return Err(BakeDefect(format!(
                             "{kernel:?} reads typed weight family {ix}, which no affine matmul \
@@ -844,16 +844,16 @@ impl TypedGemms {
                             read.k, read.n
                         )));
                     }
-                    read.int4 |= INT4_MATMUL_KERNELS.contains(&kernel);
-                    read.nax |= NAX_MATMUL_KERNELS.contains(&kernel);
+                    read.int4 |= matmul.codes == AffineMatmulCodes::Int4;
+                    read.nax |= matmul.unit == AffineMatmulUnit::Nax;
                 }
-                _ if AFFINE_MATMUL_KERNELS.contains(&kernel) => {
+                (None, Some(_)) => {
                     return Err(BakeDefect(format!(
                         "{kernel:?} reads a weight no typed slot holds: every affine matmul's \
                          weight is a typed handle's"
                     )));
                 }
-                _ => {}
+                (_, None) => {}
             }
         }
         Ok(Self {

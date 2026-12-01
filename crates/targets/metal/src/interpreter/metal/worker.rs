@@ -1493,104 +1493,21 @@ impl<W: CanonicalParams> MetalWorker<W> {
     }
 }
 
-/// Whether the compiler folded several ops into this single dispatch — the
-/// `Fused*` kernels plus the multi-op rope/norm variants.
+/// Whether the compiler folded several ops into this dispatch ([`KernelId::fused`]).
 #[cfg(feature = "forward-telemetry")]
 fn is_fused(id: StepKernel) -> bool {
-    use KernelId as K;
-    let StepKernel::Kernel(id) = id else {
-        return false;
-    };
-    matches!(
-        id,
-        K::FusedAddRmsNorm
-            | K::FusedGateUpSiluMul
-            | K::AffineQmvGated
-            | K::RopeAppendNormed
-            | K::NormAddScalarMul
-            | K::AttentionDecodeInt8
-    )
+    match id {
+        StepKernel::Kernel(id) => id.fused(),
+        StepKernel::Gemm => false,
+    }
 }
 
-/// Map a lowered kernel identifier onto the arch-agnostic family the UI colors
-/// the live dispatch tape by. Exhaustive on purpose: a new `KernelId` variant
-/// forces a classification decision here rather than silently defaulting.
+/// The family the UI colours the live dispatch tape by ([`KernelId::telemetry_kind`]).
 #[cfg(feature = "forward-telemetry")]
 fn kernel_kind(id: StepKernel) -> KernelKind {
-    use KernelId as K;
-    let StepKernel::Kernel(id) = id else {
-        return KernelKind::Gemm;
-    };
     match id {
-        K::Embed | K::AffineEmbed | K::EmbeddingGather | K::MmEmbedSplice => KernelKind::Embed,
-        K::RmsNorm | K::RmsNormUnit | K::FusedAddRmsNorm | K::NormAddScalarMul | K::RowProgram => {
-            KernelKind::Norm
-        }
-        K::RopeAppendNormed
-        | K::RopeAppend
-        | K::KvAppend
-        | K::RopeOnceNax
-        | K::RopeOnceSteel
-        | K::RopeOnceGqaShared => KernelKind::Rope,
-        K::AttentionViaCache
-        | K::AttentionDecodeInt8
-        | K::AttentionDecodeCombine
-        | K::AttentionVerifyPack
-        | K::AttentionVerifySplit
-        | K::AttentionPrefillSdpaPaged => KernelKind::Attention,
-        K::GatedDeltaNet => KernelKind::GatedDeltaNet,
-        K::NormedGemv
-        | K::AffineQmvQuad
-        | K::AffineQmvFast
-        | K::AffineQmvWide
-        | K::AffineQmvTiny
-        | K::AffineQmv
-        | K::AffineQmvGated
-        | K::AffineQmmT
-        | K::AffineGatherQmmT
-        | K::AffineGatherQmmTNax
-        | K::AffineQmmTSplitK
-        | K::AffineQmmTNax
-        | K::AffineQmmSmallM
-        | K::AffineW4a8Quant
-        | K::AffineQmmW4a8
-        | K::AffineQmmW8a8
-        | K::AffineGatherW4a8Quant
-        | K::AffineGatherQmmW4a8
-        | K::Nvfp4Qmv
-        | K::Nvfp4QmmT
-        | K::Nvfp4QmmTNax
-        | K::AffineGatherQmvFast
-        | K::AffineGatherQmv
-        | K::SplitKReduceSum => KernelKind::Gemm,
-        K::MoeWeightedSum
-        | K::MoeGroupOffsets
-        | K::MoeGroupScatter
-        | K::MoeGroupScatterQ8
-        | K::MoePerExpertScale
-        | K::GateApply
-        | K::GateScale
-        | K::GateSplit
-        | K::ArgPartitionTopK
-        | K::TakeAlongAxis => KernelKind::Moe,
-        K::FusedGateUpSiluMul | K::SiluMul | K::GeluMul | K::AffineGatherW4a8ActQuant => {
-            KernelKind::Mlp
-        }
-        K::GatherSampledRows | K::PutSampledRowsBack | K::Softmax | K::SliceTrailingColsU32 => {
-            KernelKind::Sample
-        }
-        K::VisionLayerNorm | K::VisionRope | K::VisionVarlenAttn | K::AvgPool2d | K::VisionGelu => {
-            KernelKind::Vision
-        }
-        K::ScalarWeightMul
-        | K::ScalarMul
-        | K::TanhSoftCap
-        | K::Add
-        | K::BiasAdd
-        | K::Reshape
-        | K::KvStage
-        | K::LoadRows
-        | K::ConcatRows => KernelKind::Elementwise,
+        StepKernel::Kernel(id) => id.telemetry_kind(),
+        StepKernel::Gemm => KernelKind::Gemm,
     }
 }
 

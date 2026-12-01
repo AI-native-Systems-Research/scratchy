@@ -19,506 +19,732 @@ use crate::tape::ids::{
     BucketM, CommandIx, DecodeRows, LayerId, MaxBlocksPerSeq, PartArray, PartIx, SourceIx,
 };
 
-/// One-of identifier for the kernel a `LoweredCommand` invokes.
+/// Declares [`KernelId`], a row per kernel: its doc, then in its one `#[kernel(..)]` every fact
+/// its readers take, each a `const fn` of the id. Every row states every fact, so a kernel is
+/// added in its row alone, and a row missing one fails the build.
 ///
-/// The `MetalWorker` resolves `(KernelId, bucket)` against a
-/// `SpecializedPipelineCache` (Phase 5.B) to find the right
-/// `MTLComputePipelineState`. Each variant corresponds to one Metal
-/// kernel under `crates/targets/metal/shaders/` and one
-/// recorder under `crates/targets/metal/src/instruction_executor/`.
-///
-/// The set is closed and small on purpose: the TinyLlama-1.1B critical
-/// path covers ~13 of these, with more added as additional models come
-/// online.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
-pub enum KernelId {
-    /// Token embedding gather: rows of `embed_tokens.weight` indexed
-    /// by `input_ids`. Output `[num_tokens, hidden_size]`.
-    Embed,
-    /// Standalone RMSNorm: `out = weight * x / sqrt(mean(x²) + eps)`.
-    RmsNorm,
-    /// Unit-gain RMSNorm (no weight — mlx `RMSNormNoScale`, Gemma4
-    /// `v_norm`). Maps to `rmsnorm_unit_<dtype>_specialized` in
-    /// `rmsnorm.metallib`.
-    RmsNormUnit,
-    /// Multiply by a loaded `[1]`-shaped weight (Gemma4
-    /// `layer_scalar`). Maps to `scalar_weight_mul_<dtype>_specialized`
-    /// in `elementwise.metallib`.
-    ScalarWeightMul,
-    NormAddScalarMul,
-    /// A group of row-wise steps over one width (`row_program.metal`).
-    RowProgram,
-    RopeAppendNormed,
-    /// Fused residual-add + RMSNorm: writes `residual += delta` and
-    /// publishes `weight * residual / sqrt(mean(residual²) + eps)`.
-    FusedAddRmsNorm,
-    /// A one-row GEMM that RMS-normalizes its input as it loads it (`gemv_normed_*`): a router's
-    /// logits with its pre-norm folded in.
-    NormedGemv,
-    /// Fused gate-up SwiGLU MLP: `silu(gate) * up` after a single GEMM
-    /// produces the stacked `[gate; up]` activation. TinyLlama-1.1B's
-    /// MLP path.
-    FusedGateUpSiluMul,
-    /// Apply RoPE to a fresh QKV projection and write K/V to the
-    /// paged KV cache at the per-request slot. Output: rotated Q
-    /// only (K/V are sunk into cache).
-    RopeAppend,
-    /// Write a fresh K/V projection, un-rotated, to the paged KV cache
-    /// at the per-request slot (no-RoPE attention). `kv_append_<dtype>`
-    /// in `kv_append.metallib`.
-    KvAppend,
-    /// Decode-bucket attention reading from the paged KV cache.
-    /// Single-query-token-per-sequence path.
-    AttentionViaCache,
-    /// Prefill-bucket attention reading from the paged KV cache.
-    /// Faithful MLX `sdpa_vector` port: 1 Q per threadgroup,
-    /// online softmax + per-simdgroup K-axis split (same outer
-    /// structure as the decode kernel `AttentionViaCache`), with K/V
-    /// access through `block_table` indirection. K-axis covers the
-    /// FULL `seqused_k[seq]` (prefix + new), and the per-Q causal
-    /// mask shifts by `(seqused_k[seq] - new_q_for_seq)` to account
-    /// for prior cached prefix. Required for chunked prefill,
-    /// prefix caching, mixed prefill/decode batches, and multi-turn
-    /// chat continuation. The only prefill kernel emitted by metal
-    /// post-Phase B (the legacy contiguous and non-paged sdpa
-    /// kernels were retired once `Instruction::AttentionPrefillPaged`
-    /// became the universal metal prefill emitter).
-    AttentionPrefillSdpaPaged,
-    /// Spans rope-on-read (NAX prefill): ropes one request+layer's K from
-    /// the paged cache ONCE into the shared `Binding::RopedKScratch` buffer,
-    /// so the NAX attention that follows reads pre-roped K with no per-tile
-    /// rotation. Emitted only when `use_nax && W::ROPE_ON_READ`. Maps to
-    /// `rope_once_nax_<dtype>_bd<head_dim>_bs16` in the `attention_steel_nax_paged`
-    /// library.
-    RopeOnceNax,
-    /// Spans rope-on-read (SIMDGROUP steel prefill): the simdgroup twin of
-    /// `RopeOnceNax`. Ropes one request+layer's K from the paged cache ONCE
-    /// into the shared `Binding::RopedKScratch` buffer, so the
-    /// `attention_steel_paged` attention that follows reads pre-roped K with no
-    /// per-tile rotation. Emitted only when `use_steel && !use_nax &&
-    /// W::ROPE_ON_READ`. Maps to `rope_once_steel_<dtype>_bd<head_dim>_bs16` in
-    /// the `attention_steel_paged` library (covers the simdgroup head dims
-    /// 64/96/128/256, incl. SmolLM's hd64).
-    RopeOnceSteel,
-    /// Spans rope-on-read (GQA-COOPERATIVE shared prefill): the gqa_shared twin
-    /// of `RopeOnceNax`/`RopeOnceSteel`. Ropes one request+layer's K from the
-    /// paged cache ONCE into the shared `Binding::RopedKScratch` buffer, so the
-    /// `attention_prefill_sdpa_gqa_shared_*` attention that follows reads
-    /// pre-roped K (no per-tile smem rotation). Emitted only when
-    /// `use_gqa_shared && W::ROPE_ON_READ`. Covers the head dims with no steel
-    /// instantiation that fall to gqa_shared (gemma4 global: hd 512, bs 32) —
-    /// the symbol reads head_dim/block_size from function constants, so one
-    /// pair (`rope_once_gqa_shared_<dtype>_specialized`, in the `attention`
-    /// library) covers any shape the gqa_shared kernel takes.
-    RopeOnceGqaShared,
-    /// Pure scalar broadcast multiply: `out = x * scale`.
-    ScalarMul,
-    /// Final logit softcapping: `out = cap * tanh(x / cap)` with the
-    /// cap baked from `W::FINAL_LOGIT_SOFTCAPPING` as function
-    /// constant 0 (Gemma2/Gemma4). Maps to
-    /// `tanh_soft_cap_{f16,bf16}_specialized` in `elementwise.metallib`.
-    TanhSoftCap,
-    /// Elementwise residual add: `lhs += rhs`. Output is the lhs slot
-    /// rebound (in-place semantics).
-    Add,
-    /// Per-row bias broadcast add: `out[m, n] = in[m, n] + bias[n]`.
-    /// Singleton claim used by `MetalBiasAddImpl` for Qwen2/Qwen2.5
-    /// (and any other) QKV biases that the synth megakernel doesn't
-    /// absorb at the current bucket M (e.g. M ≥ 2 prefill where the
-    /// solver's cost CSV picks unfused). Maps to
-    /// `bias_add_{f16,bf16}_specialized` in `elementwise.metallib`;
-    /// `num_cols` rides on `function_constant(0)`.
-    BiasAdd,
-    /// Static reshape: rebinds a slot to a fresh logical shape; does
-    /// not touch device memory. Lowering treats this as a metadata
-    /// op — no `LoweredCommand` is emitted, only the slot's logical
-    /// shape registers in the dispatcher.
-    /// (Present in this enum for symmetry / future zero-copy ops.)
-    Reshape,
-    /// MLX-affine int4 decode matvec, K∈{64,128} ∧ pow2 bits.
-    /// Maps to `affine_qmv_quad_<dtype>_gs_<gs>_b_4_d_<K>_batch_<batched>`
-    /// in `quantized_qmv.metallib`. Faithful port of MLX's
-    /// `affine_qmv_quad` (`quantized.h:1444`).
-    AffineQmvQuad,
-    /// MLX-affine int4 decode matvec, `N % 8 == 0 ∧ K % 512 == 0`.
-    /// Maps to `affine_qmv_fast_<dtype>_gs_<gs>_b_4_batch_<batched>`; the m≥2 fold
-    /// buckets without the wide band (pre-M5) name its 8-row-threadgroup twin
-    /// `affine_qmv_fast_<dtype>_gs_<gs>_b_4_t8_batch_0`.
-    /// Faithful port of MLX's `affine_qmv_fast` (`quantized.h:1496`).
-    AffineQmvFast,
-    /// MLX-affine int4 decode matvec, generic shape fallback.
-    /// Maps to `affine_qmv_<dtype>_gs_<gs>_b_4_batch_<batched>`.
-    /// Faithful port of MLX's `affine_qmv` (`quantized.h:1548`).
-    AffineQmv,
-    /// A dense gated MLP of one row: the gate and up matvecs (`AffineQmvFast` / `AffineQmv`'s)
-    /// and `act(gate) * up`, in one command. Maps to
-    /// `affine_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
-    AffineQmvGated,
-    /// MLX-affine int4 small-M band matvec (`2 ≤ M < vector_limit`):
-    /// each weight group dequantized once, reused across the
-    /// threadgroup's `nv` input vectors. Maps to
-    /// `affine_qmv_wide_<dtype>_gs_<gs>_b_4_nv_<nv>_kl_8_batch_0`.
-    /// Faithful port of MLX's `affine_qmv_wide` (`quantized.h:1723`).
-    AffineQmvWide,
-    /// Sub-tile-N (`N < 8`) one-row matvec, power-of-two bits: both
-    /// simdgroups of one threadgroup split K, partials combined through
-    /// threadgroup memory — where the generic kernel parks a whole
-    /// simdgroup and serializes K. Maps to
-    /// `affine_qmv_tiny_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>_batch_0`.
-    AffineQmvTiny,
-    /// MLX-affine int4 prefill matmul, transpose=true. Maps to
-    /// `affine_qmm_t_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0` in
-    /// `quantized_qmm.metallib`. Faithful port of MLX's
-    /// `affine_qmm_t` (`quantized.h:1707`).
-    AffineQmmT,
-    /// MoE grouped expert GEMM (mlx `affine_gather_qmm_rhs`). Same as
-    /// `AffineQmmT` but selects the per-expert weight slab via an
-    /// `indices` buffer (the padded, expert-sorted per-row expert id);
-    /// trailing sentinel tiles (`expert == QMM_NUM_EXPERTS`) skip. Maps
-    /// to `affine_gather_qmm_t_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
-    /// _batch_0` in `quantized_qmm.metallib`. Bindings add `indices @ 5`;
-    /// constants reuse `QMM_K/N/M` (0/1/2) + `QMM_NUM_EXPERTS` (4).
-    AffineGatherQmmT,
-    /// MoE grouped expert GEMM on the M5 matrix accelerator (NAX) — the
-    /// fast path for the MoE prefill (the steel `AffineGatherQmmT` runs
-    /// ~5-10x slower per call). BM=64 tile. Maps to
-    /// `affine_gather_qmm_t_nax_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
-    /// _batch_0` in `quantized_qmm_nax.metallib`. Same bindings/constants
-    /// as `AffineGatherQmmT`. Dispatched when `is_nax_capable` + N%64==0
-    /// + gs in {64,128}.
-    AffineGatherQmmTNax,
-    /// MLX-affine int4 prefill matmul, transpose=true, split-K
-    /// variant for small-M / B=1 shapes. Maps to
-    /// `affine_qmm_t_splitk_<dtype>_gs_<gs>_b_4_alN_<bool>`. Faithful
-    /// port of MLX's `affine_qmm_t_splitk` (`quantized.h:1780`).
-    /// Downstream sum-reduce across the split_k partition axis is
-    /// emitted by the lowering pass (mirroring
-    /// `quantized.cpp:861 strided_reduce_general_dispatch`).
-    AffineQmmTSplitK,
-    /// NAX (Apple9 / M4+) prefill matmul — 64×64×64 MPP matmul2d tile.
-    /// Maps to `affine_qmm_t_nax_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0`
-    /// in `quantized_qmm_nax.metallib`. Only dispatched when
-    /// `is_nax_capable(profile.generation)` and `K % 64 == 0`.
-    AffineQmmTNax,
-    /// NAX decode-batch matmul: the 4-bit codes as the MPP `matmul2d`
-    /// operand, one threadgroup's rows covering the batch, so each weight is
-    /// read once per 8 or 16 rows. Maps to `affine_qmm_small_m_*` in
-    /// `quantized_qmm_nax.metallib`; runs on `SMALL_M_TOKENS` steps only.
-    AffineQmmSmallM,
-    /// W4A8 pre-pass: quantizes a GEMM's activations to int8 per (row,
-    /// 64-chunk) into the shared scratch. `affine_w4a8_quant_<dtype>`.
-    AffineW4a8Quant,
-    /// W4A8 GEMM on the matrix unit's int8 lane: the pre-pass's int8
-    /// activations x the offset-8 4-bit codes.
-    /// `affine_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
-    AffineQmmW4a8,
-    /// The 8-bit W8A8 GEMM split over K on the matrix unit: the pre-pass's int8 activations x
-    /// the 8-bit codes, recentred to int8 as staged.
-    /// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`; bindings as
-    /// [`KernelId::AffineQmmW4a8`]'s.
-    AffineQmmW8a8,
-    /// The MoE grouped W4A8 pre-pass over the padded rows (sentinel rows
-    /// skipped): the token rows quantized to the int8 scratch.
-    /// `affine_gather_w4a8_quant_<dtype>`; bindings `x @ 0, scratch @ 1,
-    /// indices @ 2`.
-    AffineGatherW4a8Quant,
-    /// The grouped act fused into [`KernelId::AffineGatherW4a8Quant`]:
-    /// `act(gate) * up` (an ungated expert's `act(up)`, the up rows bound
-    /// at the gate slot) quantized straight to the int8 scratch — the bf16
-    /// intermediate the separated pair wrote and re-read never exists.
-    /// `affine_gather_w4a8_quant_<act>_<dtype>`; bindings `gate @ 0,
-    /// up @ 1, scratch @ 2, indices @ 3`, the gpt-oss gate/up LINEAR biases
-    /// at `4` behind `W4A8GQ_LINEAR_BIAS` (constant slot 7).
-    AffineGatherW4a8ActQuant,
-    /// The MoE grouped expert GEMM on the int8 lane: each 32-row tile's
-    /// expert slab x its int8 rows.
-    /// `affine_gather_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
-    AffineGatherQmmW4a8,
-    /// NVFP4 int4 decode matvec (generic). Maps to
-    /// `nvfp4_qmv_<dtype>_s_<scale>_gs_16_b_4_batch_0` in the
-    /// `quantized_qmv.metallib` (nvfp4 kernels share that library with
-    /// the affine `qmv` ones). Same structure as `AffineQmv`; the only
-    /// difference is the E2M1-LUT weight decode (no per-group bias).
-    Nvfp4Qmv,
-    /// NVFP4 int4 prefill matmul (transpose=true, standard tile). Maps
-    /// to `nvfp4_qmm_t_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
-    /// in `quantized_qmm.metallib`. Mirrors `AffineQmmT`.
-    Nvfp4QmmT,
-    /// NVFP4 int4 prefill matmul on NAX (Apple9 / M4+) — 64×64 MPP
-    /// matmul2d tile. Maps to
-    /// `nvfp4_qmm_t_nax_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
-    /// in `quantized_qmm_nax.metallib`. Dispatched (in place of
-    /// `Nvfp4QmmT`) when `is_nax_capable(profile.generation)` and
-    /// `K % 64 == 0`. Mirrors `AffineQmmTNax`.
-    Nvfp4QmmTNax,
-    /// Fused `silu(gate) * up` for the decomposed q-MLP path. The
-    /// macro emits this after a pair of `AffineQmm` GEMMs when the
-    /// gate/up Linears are MLX-affine quantized (plan P12 branch
-    /// (i)). Maps to `silu_mul_<dtype>` in `silu_mul.metallib`.
-    SiluMul,
-    /// GELU (tanh approx) sibling of [`KernelId::SiluMul`] for the
-    /// decomposed GeGLU q-MLP path (Gemma2/3/4). Maps to
-    /// `gelu_mul_<dtype>` in `silu_mul.metallib`.
-    GeluMul,
-    /// gpt-oss SwiGLU-OAI sibling of [`KernelId::SiluMul`] for the
-    /// decomposed gpt-oss MoE expert tail (the fused path is
-    /// `MoeGateUpAct`'s `GATED_ACT == 2` epilogue). Maps to
-    /// `swiglu_oai_mul_<dtype>` in `silu_mul.metallib`.
-    SwigluOaiMul,
-    /// Qwen3.5 attention output gate `out = attn * sigmoid(gate)`. Maps
-    /// to `gate_apply_<dtype>` in `gate_apply.metallib`.
-    GateApply,
-    /// Qwen3.5-MoE shared-expert combine `out = routed + shared_y *
-    /// sigmoid(g)` with `g` `[T, 1]` row-broadcast. Maps to
-    /// `gate_scale_<dtype>` in `gate_scale.metallib`.
-    GateScale,
-    /// Qwen3.5 attention output-gate split: per-head deinterleave of the
-    /// doubled `q_proj` output into `query` + `gate`. Maps to
-    /// `gate_split_<dtype>` in `gate_split.metallib`.
-    GateSplit,
-    /// Qwen3.5 / Qwen3-Next Gated-DeltaNet linear-attention core. Maps to
-    /// the `gated_delta_*` kernels in `gated_delta.metallib`.
-    GatedDeltaNet,
-    /// Each row's column window (`slice_cols_<dtype>`, `slice_cols.metal`).
-    SliceCols,
-    /// A matmul per head (`head_qmv_<dtype>_s_<scale>` / `head_mv_<dtype>`,
-    /// `head_matmul.metal`).
-    HeadMatmul,
-    /// Multi-head latent attention's query rotation (`mla_rope_q_<dtype>`, `mla.metal`).
-    MlaRopeQ,
-    /// Multi-head latent attention's cache write (`mla_append_<dtype>`, `mla.metal`).
-    MlaAppend,
-    /// Multi-head latent attention's absorbed attention over the cache
-    /// (`mla_attend_<dtype>`, `mla.metal`).
-    MlaAttend,
-    /// The merge of a partitioned MLA attention's partials (`mla_attend_merge_<dtype>`,
-    /// `mla.metal`).
-    MlaAttendMerge,
-    /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
-    /// `AffineQmmTSplitK` produces. Maps to
-    /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
-    /// Lowered alongside `AffineQmmTSplitK` so the worker sees
-    /// (qmm_t_splitk → scratch, reduce → out) as adjacent commands.
-    SplitKReduceSum,
-    /// MLX-affine int4 quantized embedding lookup: gather + dequant
-    /// in one pass. Maps to
-    /// `affine_embed_<dtype>_gs_<gs>_b_4` in
-    /// `quantized_dequantize.metallib`. Faithful port of MLX's
-    /// `nn.QuantizedEmbedding.__call__`
-    /// (`python/mlx/nn/layers/quantized.py:144`).
-    AffineEmbed,
-    /// Swap the step's sampled rows of a buffer to its front, in order,
-    /// in place: the lm_head input before the lm_head slice's matvec
-    /// runs at the sampled rows alone, or every row's logits compacted
-    /// to the sampled rows' where the lm_head ran over every row. Maps to
-    /// `gather_sampled_rows_{f16,bf16}_specialized` in
-    /// `sample_rows.metallib`. Reads the rows from the runtime
-    /// buffers the worker re-writes each forward() —
-    /// `RuntimeBindingKind::{SampleIndices, NumSampleRowsU32}`.
-    GatherSampledRows,
-    /// Paired with [`KernelId::GatherSampledRows`]: the gather undone, in
-    /// place — the lm_head input's sampled rows put back after the
-    /// slice's matvec read them, so the final hidden states read as the
-    /// backbone wrote them. Maps to
-    /// `put_sampled_rows_back_{f16,bf16}_specialized` in
-    /// `sample_rows.metallib`.
-    PutSampledRowsBack,
-    /// Row-wise precise softmax (MoE router prerequisite). Faithful
-    /// port of MLX `softmax_single_row` from
-    /// `mlx/backend/metal/kernels/softmax.h:10-98`. Bindings:
-    /// `(in @ 0, out @ 1)`, the row width baked (`SoftmaxConstants`). Dispatch
-    /// shape: `(rows, 1, 1)` threadgroups × `(256, 1, 1)` threads. Maps to
-    /// `block_softmax_precise_{float16,bfloat16}` in `softmax.metal`.
-    Softmax,
-    /// Row-wise full ascending argsort. Used as the "argpartition+
-    /// trailing-k slice" equivalent in the MoE router lowering for
-    /// the small router widths (E ≤ 256) we target. Bindings:
-    /// `(in @ 0, out_u32 @ 1)`, the axis and strides baked
-    /// (`ArgsortConstants`). Dispatch: `(1, rows, 1)` threadgroups ×
-    /// `(bn, 1, 1)` threads where `bn ∈ {32,64}` covers the experts. Symbol:
-    /// `c_arg_block_sort_<dtype>_uint32_bn<bn>_tn4` in
-    /// `argpartition.metal`. Lowering pairs this with
-    /// `SliceTrailingColsU32` to recover top-k indices.
-    ArgPartitionTopK,
-    /// 2-D contiguous take-along-axis gather: pulls the `[top_k]`
-    /// scores per row from the `[num_experts]` softmax output via
-    /// the `[num_tokens, top_k]` top-k index buffer. Faithful port
-    /// of MLX `take_along_axis_2d_contig` (gather_axis.h). Bindings:
-    /// `(src @ 0, idx_u32 @ 1, out @ 2)`, both axes baked
-    /// (`MoeTopKConstants`). Dispatch (converted to threadgroup form):
-    /// `(ceil(idx_axis/tg_x), rows, 1)` × `(min(32, idx_axis), 1, 1)`.
-    /// Symbol: `take_along_axis_2d_contig_{float16,bfloat16}` in
-    /// `take_along_axis.metal`.
-    TakeAlongAxis,
-    /// Per-row "drop everything but the trailing `top_k` columns"
-    /// u32 slicer. Sits between [`KernelId::ArgPartitionTopK`] and
-    /// [`KernelId::TakeAlongAxis`] to convert the full sorted-ascending
-    /// `[rows, num_experts]` index tensor into `[rows, top_k]`.
-    /// Bindings: `(src_u32 @ 0, dst_u32 @ 1)`, both axes baked
-    /// (`MoeTopKConstants`). Dispatch (threads-form converted to tg):
-    /// `(ceil(top_k/tg_x), rows, 1)` × `(min(32, top_k), 1, 1)`.
-    /// Symbol: `slice_trailing_cols_u32` in `slice_trailing_cols.metal`.
-    SliceTrailingColsU32,
-    /// MoE per-expert gather-matvec, fast variant
-    /// (`N % 8 == 0 && K % 512 == 0`). Faithful port of MLX
-    /// `affine_gather_qmv_fast` (`quantized.h:1899`). Used for the
-    /// 3× SwitchGLU gate/up/down projections inside one MoE block.
-    /// Bindings: `(packed_w @ 0, scales @ 1, biases @ 2, x @ 3,
-    /// rhs_indices @ 4, y @ 5)`. Baked constants 0/1/2 carry K/N and the
-    /// output rows one x row feeds (`AffineGatherQmvConstants`). Dispatch:
-    /// `(1, N/8, num_tokens*top_k)` threadgroups × `(32, 2, 1)` threads.
-    /// Symbol: `affine_gather_qmv_fast_<dtype>_s_<sdtype>_gs_<gs>_b_4`
-    /// in `quantized_qmv.metallib`.
-    AffineGatherQmvFast,
-    /// MLX-affine int4 gather-matvec generic-shape fallback. Same
-    /// bindings + dispatch as [`KernelId::AffineGatherQmvFast`].
-    /// Symbol: `affine_gather_qmv_<dtype>_s_<sdtype>_gs_<gs>_b_4`.
-    AffineGatherQmv,
-    /// A gathered MoE bake's gate and up expert matvecs and `act(gate) * up`, in one command.
-    /// Bindings: gate `(w @ 0, scales @ 1, biases @ 2)`, `x @ 3`, `rhs_indices @ 4`, gate rows
-    /// `@ 5` (left holding the activation), up `(w @ 6, scales @ 7, biases @ 8)`, up rows `@ 9`
-    /// (`AffineGatedQmvConstants`). Dispatch `(1, N/8, num_tokens*top_k)` × `(32, 4, 1)`. Symbol:
-    /// `affine_gather_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
-    MoeGateUpAct,
-    /// A gathered MoE bake's down expert matvecs and the weighted combine, in one command.
-    /// Bindings: `(w @ 0, scales @ 1, biases @ 2, x @ 3, rhs_indices @ 4)`, pair rows `@ 5`,
-    /// `scores @ 6`, `out @ 7` (`AffineCombineQmvConstants`). Dispatch `(1, N/4, num_tokens)` ×
-    /// `(32, top_k, 1)`. Symbol: `affine_gather_qmv_combine[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
-    MoeDownCombine,
-    /// A MoE block's routing, from the router logits to each token's top-k indices and scores,
-    /// in one command (`MoeRouteConstants`). Bindings: `(logits @ 0, indices @ 1, scores @ 2,
-    /// per-expert scales @ 3)`. Dispatch `(1, num_tokens, 1)` × `(bn, 1, 1)`. Symbol:
-    /// `moe_route_<dtype>_bn<bn>`.
-    MoeRoute,
-    /// `out[n, d] = Σ_k expert[n, k, d] * scores[n, k]` — the final
-    /// MoE reduction. Function-constant specialization on top_k
-    /// (constant 0) and hidden (constant 1); a sorted bake reads pair
-    /// rows through the sort's `pos @ 3` (constant 2). Bindings:
-    /// `(expert_out @ 0, scores @ 1, out @ 2)`. Dispatch:
-    /// `(ceil(hidden/tg_x), num_tokens, 1)` × `(min(64, hidden), 1, 1)`.
-    /// Symbol: `moe_weighted_sum_{float16,bfloat16}` in
-    /// `moe_weighted_sum.metallib`.
-    MoeWeightedSum,
-    /// MoE grouped-GEMM prefill: histogram `topk_inds` + padded
-    /// exclusive-scan offsets. Single threadgroup. Function constants
-    /// `MG_M` (0) / `MG_NUM_EXPERTS` (1), and the init's `MG_MPAD_MAX` (2) /
-    /// `MG_SENTINEL` (7): every threadgroup also sentinel-fills its rows of
-    /// `indices_pad` and zeroes its `fill` counters. Bindings `(topk_inds @ 0,
-    /// count @ 1, offset @ 2, total @ 3, num_tokens @ 4, indices_pad @ 5,
-    /// fill @ 6)`. Symbol `moe_group_offsets` in `moe_group.metallib`.
-    MoeGroupOffsets,
-    /// MoE grouped-GEMM prefill: scatter each (token,expert) row to its
-    /// padded slot, recording `pos`, `indices_pad`, and the gathered
-    /// `x_pad` row. Function constants `MG_M`(0)/`MG_NUM_EXPERTS`(1)/
-    /// `MG_TOP_K`(3)/`MG_K`(4). Bindings `(topk_inds @ 0, offset @ 1,
-    /// x @ 2, fill @ 3, pos @ 4, indices_pad @ 5, x_pad @ 6)`. Symbol
-    /// `moe_group_scatter_{float16,bfloat16}`.
-    MoeGroupScatter,
-    /// `MoeGroupScatter` for the W4A8 grouped GEMM: scatters the tokens'
-    /// int8 rows + per-64-chunk scales (quantized once, before the scatter)
-    /// into the padded layout. Also `MG_MPAD_MAX` (2). Symbol
-    /// `moe_group_scatter_q8`.
-    MoeGroupScatterQ8,
-    /// Gemma-4 per-expert score scale (the `gemma_moe` op): in place,
-    /// `topk_scores[m, j] *= per_expert_scale[topk_inds[m, j]]` over the
-    /// `[M, top_k]` gathered top-k scores. Bindings: `(topk_scores @ 0
-    /// in/out f16/bf16, topk_inds @ 1 u32, per_expert_scale @ 2 f16/bf16)`;
-    /// function constant `MPES_N` (0). Dispatch one thread per `(m, j)`. Symbol:
-    /// `moe_per_expert_scale_{float16,bfloat16}` in
-    /// `moe_per_expert_scale.metallib`.
-    MoePerExpertScale,
-    /// Vision-tower LayerNorm-with-bias (Qwen3.5-VL ViT norm1/norm2/
-    /// merger.norm). Maps to `vision_layernorm_{f16,bf16}` in
-    /// `vision_layernorm.metallib`. Bindings: `(out @ 0, in @ 1,
-    /// weight @ 2, bias @ 3)`; function constants LN_M/LN_HIDDEN/LN_EPS.
-    VisionLayerNorm,
-    /// Vision-tower 2D NeoX RoPE (rotate_half), applied independently
-    /// to q and k. Maps to `vision_rope_2d_{f16,bf16}` in
-    /// `vision_rope_2d.metallib`. Bindings: `(out @ 0, x @ 1, freqs @ 2)`;
-    /// function constants VR_HEAD_DIM/VR_NUM_HEADS/VR_N_ELEMS.
-    VisionRope,
-    /// Vision-tower bidirectional varlen SDPA. Maps to
-    /// `vision_varlen_attn_{f16,bf16}` in `vision_varlen_attn.metallib`.
-    /// Bindings: `(out @ 0, q @ 1, k @ 2, v @ 3, cu_seqlens @ 4)`;
-    /// function constants VA_HEAD_DIM/VA_NUM_HEADS/VA_NUM_SEGS/
-    /// VA_N_TOKENS/VA_SCALE.
-    VisionVarlenAttn,
-    /// Row gather by a runtime u32 index buffer (`embedding_gather.metal`)
-    /// — Qwen2.5-VL window permutation / inverse.
-    EmbeddingGather,
-    /// 2-D non-overlapping average pool (`avg_pool_2d.metal`) — the
-    /// Gemma3-MM SigLIP→text projector's k×k spatial collapse.
-    AvgPool2d,
-    /// Standalone tanh-approx GELU (Qwen3.5-VL ViT MLP / merger MLP).
-    /// Maps to `gelu_tanh_{f16,bf16}` (and the erf / quick flavours) in
-    /// `activation.metal`. Bindings: `(out @ 0, in @ 1)`, `GeluConstants` baked.
-    VisionGelu,
-    /// Copy a host-staged rows runtime extern (vision pixels, position embeddings, a target's
-    /// hidden states) into an arena slot (materialized by `rows_lowering::materialize_rows`).
-    /// Maps to `copy_rows_{f16,bf16}` in `elementwise.metallib`.
-    LoadRows,
-    /// Row concatenation `out[t] = a[t] ++ b[t]` of two same-width activations (an MTP head's
-    /// input fusion). Maps to `concat_rows_{f16,bf16}` in `elementwise.metallib`.
-    ConcatRows,
-    /// Multimodal embed splice — scatter the projected vision embeddings
-    /// (`MmEmbeds`) into the text embedding stream at the placeholder
-    /// rows (`MmDstRows`). Maps to `mm_embed_splice_{f16,bf16}` in
-    /// `elementwise.metal`. Bindings: `(embed @ 0 in/out, mm @ 1,
-    /// dst_rows @ 2)`, `MmEmbedSpliceConstants` baked.
-    MmEmbedSplice,
-    /// Int8 prefill: write a layer's cached K (or V) rows for the step's sequences into the
-    /// reused fp16 scratch, decoded and rotated back, right before that layer's prefill
-    /// attention; the step's writer filled the new rows. Maps to `kv_stage_{f16,bf16}` in
-    /// `attention.metallib`. The int8 store is the only persistent KV; the scratch holds one
-    /// layer's dense image for the attention read, then is reused.
-    KvStage,
-    /// The decode attention reading the int8 store, a KV head's query heads together
-    /// (`attention_decode_gqa_int8_*`): its threadgroups count the query-head groups and
-    /// `ATTN_SPLITS` key runs.
-    AttentionDecodeInt8,
-    /// [`Self::AttentionDecodeInt8`]'s second pass (`attention_via_cache_v2_combine_*`): merges
-    /// each query head's partials into its output.
-    AttentionDecodeCombine,
-    /// A verify step's lanes' query rows packed a KV head's group to a 64-row tile
-    /// (`attention_verify_pack_q_*`), for [`Self::AttentionVerifySplit`].
-    AttentionVerifyPack,
-    /// The packed NAX paged attention with its keys split (`..._packed_split<S>`): a threadgroup a
-    /// (split, KV head, sequence), storing token-keyed partials for `AttentionDecodeCombine`.
-    AttentionVerifySplit,
-    // ── Splash's DFlash2 drafter (`dflash2.metal`, `dflash2_select.metal`) ──────────────────────
-    /// A captured layer's rows into their block of the rows a drafter reads (Splash's
-    /// `row_copy`, `QwenTarget::addCapture`): `copy_rows_strided_{f16,bf16}` in
-    /// `elementwise.metal`.
-    CaptureRows,
-    /// One stage of a drafter's dynamic convolution: `draft_conv_<dtype>`.
-    DraftConv,
-    /// A draft attention's q/k norms, RoPE and layouts: `draft_attention_qkv_<dtype>_rope_<r>`.
-    DraftAttentionQkv,
-    /// A draft attention's splits over the ring and the block: `draft_attention_split_<dtype>`.
-    DraftAttentionSplit,
-    /// A draft attention's fixed-order combine: `draft_attention_reduce_<dtype>`.
-    DraftAttentionReduce,
-    /// A draft attention's rows back in row order: `draft_attention_reorder_<dtype>`.
-    DraftAttentionReorder,
-    /// A cycle's context commit of its retained rows: `draft_context_kv_commit_<dtype>_rope_<r>`.
-    DraftContextCommit,
-    /// A prompt's context commit: `prefill_draft_context_kv_<dtype>_rope_<r>`.
-    DraftContextPrefill,
-    /// A cycle's commit of its retained rows into its lanes' context windows:
-    /// `draft_window_store_commit_<dtype>`.
-    DraftWindowStoreCommit,
-    /// A prompt's commit into its sequences' context windows: `prefill_draft_window_store_<dtype>`.
-    DraftWindowStorePrefill,
-    /// A ring rebuild's rows out of its sequences' context windows: `draft_window_load_<dtype>`.
-    DraftWindowLoad,
-    /// A proposal row's sharded top-16: `draft_select_top16_sharded_<dtype>`.
-    DraftSelectTop16,
-    /// The candidates' edge tables: `draft_select_edges_<dtype>`.
-    DraftSelectEdges,
-    /// The walk into the proposals: `draft_select_dflash`.
-    DraftSelectWalk,
-    /// The rows each lane's target verifies: `draft_verify_rows`.
-    DraftVerifyRows,
+/// - `scope`: the sequences of a step its command computes correctly ([`KernelId::seq_scope`]).
+/// - `kind`, `dispatch`: the family the live tape colours it by, and whether it folds several ops
+///   into its one dispatch (`Single` | `Fused`), under `forward-telemetry`
+///   ([`KernelId::telemetry_kind`], [`KernelId::fused`]).
+/// - `tile`: the rows a threadgroup writes along its row axis when its grid tiles the logits
+///   ([`KernelId::row_tile`]).
+/// - `matmul`: the MLX-affine matmul it is, if it reads one's weight
+///   ([`KernelId::affine_matmul`]).
+macro_rules! kernels {
+    (
+        $(#[$enum_meta:meta])*
+        pub enum KernelId {
+            $(
+                $(#[doc = $doc:literal])*
+                #[kernel(
+                    scope: $scope:ident,
+                    kind: $kind:ident,
+                    dispatch: $dispatch:ident,
+                    tile: $tile:expr,
+                    matmul: $matmul:expr $(,)?
+                )]
+                $name:ident,
+            )*
+        }
+    ) => {
+        $(#[$enum_meta])*
+        pub enum KernelId {
+            $($(#[doc = $doc])* $name,)*
+        }
+
+        impl KernelId {
+            /// Which sequences of a step its command computes correctly.
+            pub const fn seq_scope(self) -> SeqScope {
+                match self {
+                    $(Self::$name => SeqScope::$scope,)*
+                }
+            }
+
+            /// Its tile writing the logits over every row of a step, its grid scaled by the
+            /// step's rows (`None`: a kernel the table does not tile, whose logits the buffer
+            /// holds for the bucket's every row).
+            pub const fn row_tile(self) -> Option<RowTile> {
+                use RowTile::*;
+                match self {
+                    $(Self::$name => $tile,)*
+                }
+            }
+
+            /// The MLX-affine matmul it is, if it reads one's weight.
+            pub const fn affine_matmul(self) -> Option<crate::tape::kernel_constants::AffineMatmul> {
+                use crate::tape::kernel_constants::{
+                    AffineMatmul as Affine, AffineMatmulCodes::*, AffineMatmulUnit::*,
+                };
+                match self {
+                    $(Self::$name => $matmul,)*
+                }
+            }
+
+            /// The family the live tape colours it by.
+            #[cfg(feature = "forward-telemetry")]
+            pub const fn telemetry_kind(self) -> scratchy_core_common::forward_telemetry::KernelKind {
+                use scratchy_core_common::forward_telemetry::KernelKind;
+                match self {
+                    $(Self::$name => KernelKind::$kind,)*
+                }
+            }
+
+            /// Whether the compiler folded several ops into its one dispatch.
+            #[cfg(feature = "forward-telemetry")]
+            pub const fn fused(self) -> bool {
+                match self {
+                    $(Self::$name => kernels!(@fused $dispatch),)*
+                }
+            }
+        }
+    };
+    (@fused Single) => {
+        false
+    };
+    (@fused Fused) => {
+        true
+    };
+}
+
+kernels! {
+    /// One-of identifier for the kernel a `LoweredCommand` invokes.
+    ///
+    /// The `MetalWorker` resolves `(KernelId, bucket)` against a
+    /// `SpecializedPipelineCache` (Phase 5.B) to find the right
+    /// `MTLComputePipelineState`. Each variant corresponds to one Metal
+    /// kernel under `crates/targets/metal/shaders/` and one
+    /// recorder under `crates/targets/metal/src/instruction_executor/`.
+    ///
+    /// The set is closed and small on purpose: the TinyLlama-1.1B critical
+    /// path covers ~13 of these, with more added as additional models come
+    /// online.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+    pub enum KernelId {
+        /// Token embedding gather: rows of `embed_tokens.weight` indexed
+        /// by `input_ids`. Output `[num_tokens, hidden_size]`.
+        #[kernel(scope: AllRows, kind: Embed, dispatch: Single, tile: None, matmul: None)]
+        Embed,
+        /// Standalone RMSNorm: `out = weight * x / sqrt(mean(x²) + eps)`.
+        #[kernel(scope: AllRows, kind: Norm, dispatch: Single, tile: None, matmul: None)]
+        RmsNorm,
+        /// Unit-gain RMSNorm (no weight — mlx `RMSNormNoScale`, Gemma4
+        /// `v_norm`). Maps to `rmsnorm_unit_<dtype>_specialized` in
+        /// `rmsnorm.metallib`.
+        #[kernel(scope: AllRows, kind: Norm, dispatch: Single, tile: None, matmul: None)]
+        RmsNormUnit,
+        /// Multiply by a loaded `[1]`-shaped weight (Gemma4
+        /// `layer_scalar`). Maps to `scalar_weight_mul_<dtype>_specialized`
+        /// in `elementwise.metallib`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        ScalarWeightMul,
+        #[kernel(scope: AllRows, kind: Norm, dispatch: Fused, tile: None, matmul: None)]
+        NormAddScalarMul,
+        /// A group of row-wise steps over one width (`row_program.metal`).
+        #[kernel(scope: AllRows, kind: Norm, dispatch: Single, tile: None, matmul: None)]
+        RowProgram,
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Fused, tile: None, matmul: None)]
+        RopeAppendNormed,
+        /// Fused residual-add + RMSNorm: writes `residual += delta` and
+        /// publishes `weight * residual / sqrt(mean(residual²) + eps)`.
+        #[kernel(scope: AllRows, kind: Norm, dispatch: Fused, tile: None, matmul: None)]
+        FusedAddRmsNorm,
+        /// A one-row GEMM that RMS-normalizes its input as it loads it (`gemv_normed_*`): a router's
+        /// logits with its pre-norm folded in.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        NormedGemv,
+        /// Fused gate-up SwiGLU MLP: `silu(gate) * up` after a single GEMM
+        /// produces the stacked `[gate; up]` activation. TinyLlama-1.1B's
+        /// MLP path.
+        #[kernel(scope: AllRows, kind: Mlp, dispatch: Fused, tile: None, matmul: None)]
+        FusedGateUpSiluMul,
+        /// Apply RoPE to a fresh QKV projection and write K/V to the
+        /// paged KV cache at the per-request slot. Output: rotated Q
+        /// only (K/V are sunk into cache).
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        RopeAppend,
+        /// Write a fresh K/V projection, un-rotated, to the paged KV cache
+        /// at the per-request slot (no-RoPE attention). `kv_append_<dtype>`
+        /// in `kv_append.metallib`.
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        KvAppend,
+        /// Decode-bucket attention reading from the paged KV cache.
+        /// Single-query-token-per-sequence path.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        AttentionViaCache,
+        /// Prefill-bucket attention reading from the paged KV cache.
+        /// Faithful MLX `sdpa_vector` port: 1 Q per threadgroup,
+        /// online softmax + per-simdgroup K-axis split (same outer
+        /// structure as the decode kernel `AttentionViaCache`), with K/V
+        /// access through `block_table` indirection. K-axis covers the
+        /// FULL `seqused_k[seq]` (prefix + new), and the per-Q causal
+        /// mask shifts by `(seqused_k[seq] - new_q_for_seq)` to account
+        /// for prior cached prefix. Required for chunked prefill,
+        /// prefix caching, mixed prefill/decode batches, and multi-turn
+        /// chat continuation. The only prefill kernel emitted by metal
+        /// post-Phase B (the legacy contiguous and non-paged sdpa
+        /// kernels were retired once `Instruction::AttentionPrefillPaged`
+        /// became the universal metal prefill emitter).
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        AttentionPrefillSdpaPaged,
+        /// Spans rope-on-read (NAX prefill): ropes one request+layer's K from
+        /// the paged cache ONCE into the shared `Binding::RopedKScratch` buffer,
+        /// so the NAX attention that follows reads pre-roped K with no per-tile
+        /// rotation. Emitted only when `use_nax && W::ROPE_ON_READ`. Maps to
+        /// `rope_once_nax_<dtype>_bd<head_dim>_bs16` in the `attention_steel_nax_paged`
+        /// library.
+        #[kernel(scope: RowZero, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        RopeOnceNax,
+        /// Spans rope-on-read (SIMDGROUP steel prefill): the simdgroup twin of
+        /// `RopeOnceNax`. Ropes one request+layer's K from the paged cache ONCE
+        /// into the shared `Binding::RopedKScratch` buffer, so the
+        /// `attention_steel_paged` attention that follows reads pre-roped K with no
+        /// per-tile rotation. Emitted only when `use_steel && !use_nax &&
+        /// W::ROPE_ON_READ`. Maps to `rope_once_steel_<dtype>_bd<head_dim>_bs16` in
+        /// the `attention_steel_paged` library (covers the simdgroup head dims
+        /// 64/96/128/256, incl. SmolLM's hd64).
+        #[kernel(scope: RowZero, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        RopeOnceSteel,
+        /// Spans rope-on-read (GQA-COOPERATIVE shared prefill): the gqa_shared twin
+        /// of `RopeOnceNax`/`RopeOnceSteel`. Ropes one request+layer's K from the
+        /// paged cache ONCE into the shared `Binding::RopedKScratch` buffer, so the
+        /// `attention_prefill_sdpa_gqa_shared_*` attention that follows reads
+        /// pre-roped K (no per-tile smem rotation). Emitted only when
+        /// `use_gqa_shared && W::ROPE_ON_READ`. Covers the head dims with no steel
+        /// instantiation that fall to gqa_shared (gemma4 global: hd 512, bs 32) —
+        /// the symbol reads head_dim/block_size from function constants, so one
+        /// pair (`rope_once_gqa_shared_<dtype>_specialized`, in the `attention`
+        /// library) covers any shape the gqa_shared kernel takes.
+        #[kernel(scope: RowZero, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        RopeOnceGqaShared,
+        /// Pure scalar broadcast multiply: `out = x * scale`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        ScalarMul,
+        /// Final logit softcapping: `out = cap * tanh(x / cap)` with the
+        /// cap baked from `W::FINAL_LOGIT_SOFTCAPPING` as function
+        /// constant 0 (Gemma2/Gemma4). Maps to
+        /// `tanh_soft_cap_{f16,bf16}_specialized` in `elementwise.metallib`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        TanhSoftCap,
+        /// Elementwise residual add: `lhs += rhs`. Output is the lhs slot
+        /// rebound (in-place semantics).
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        Add,
+        /// Per-row bias broadcast add: `out[m, n] = in[m, n] + bias[n]`.
+        /// Singleton claim used by `MetalBiasAddImpl` for Qwen2/Qwen2.5
+        /// (and any other) QKV biases that the synth megakernel doesn't
+        /// absorb at the current bucket M (e.g. M ≥ 2 prefill where the
+        /// solver's cost CSV picks unfused). Maps to
+        /// `bias_add_{f16,bf16}_specialized` in `elementwise.metallib`;
+        /// `num_cols` rides on `function_constant(0)`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        BiasAdd,
+        /// Static reshape: rebinds a slot to a fresh logical shape; does
+        /// not touch device memory. Lowering treats this as a metadata
+        /// op — no `LoweredCommand` is emitted, only the slot's logical
+        /// shape registers in the dispatcher.
+        /// (Present in this enum for symmetry / future zero-copy ops.)
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        Reshape,
+        /// MLX-affine int4 decode matvec, K∈{64,128} ∧ pow2 bits.
+        /// Maps to `affine_qmv_quad_<dtype>_gs_<gs>_b_4_d_<K>_batch_<batched>`
+        /// in `quantized_qmv.metallib`. Faithful port of MLX's
+        /// `affine_qmv_quad` (`quantized.h:1444`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmvQuad,
+        /// MLX-affine int4 decode matvec, `N % 8 == 0 ∧ K % 512 == 0`.
+        /// Maps to `affine_qmv_fast_<dtype>_gs_<gs>_b_4_batch_<batched>`; the m≥2 fold
+        /// buckets without the wide band (pre-M5) name its 8-row-threadgroup twin
+        /// `affine_qmv_fast_<dtype>_gs_<gs>_b_4_t8_batch_0`.
+        /// Faithful port of MLX's `affine_qmv_fast` (`quantized.h:1496`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmvFast,
+        /// MLX-affine int4 decode matvec, generic shape fallback.
+        /// Maps to `affine_qmv_<dtype>_gs_<gs>_b_4_batch_<batched>`.
+        /// Faithful port of MLX's `affine_qmv` (`quantized.h:1548`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmv,
+        /// A dense gated MLP of one row: the gate and up matvecs (`AffineQmvFast` / `AffineQmv`'s)
+        /// and `act(gate) * up`, in one command. Maps to
+        /// `affine_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Fused, tile: None, matmul: None)]
+        AffineQmvGated,
+        /// MLX-affine int4 small-M band matvec (`2 ≤ M < vector_limit`):
+        /// each weight group dequantized once, reused across the
+        /// threadgroup's `nv` input vectors. Maps to
+        /// `affine_qmv_wide_<dtype>_gs_<gs>_b_4_nv_<nv>_kl_8_batch_0`.
+        /// Faithful port of MLX's `affine_qmv_wide` (`quantized.h:1723`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmvWide,
+        /// Sub-tile-N (`N < 8`) one-row matvec, power-of-two bits: both
+        /// simdgroups of one threadgroup split K, partials combined through
+        /// threadgroup memory — where the generic kernel parks a whole
+        /// simdgroup and serializes K. Maps to
+        /// `affine_qmv_tiny_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>_batch_0`.
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmvTiny,
+        /// MLX-affine int4 prefill matmul, transpose=true. Maps to
+        /// `affine_qmm_t_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0` in
+        /// `quantized_qmm.metallib`. Faithful port of MLX's
+        /// `affine_qmm_t` (`quantized.h:1707`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: Some(Rows32),
+            matmul: Some(Affine { codes: Any, unit: Simd }),
+        )]
+        AffineQmmT,
+        /// MoE grouped expert GEMM (mlx `affine_gather_qmm_rhs`). Same as
+        /// `AffineQmmT` but selects the per-expert weight slab via an
+        /// `indices` buffer (the padded, expert-sorted per-row expert id);
+        /// trailing sentinel tiles (`expert == QMM_NUM_EXPERTS`) skip. Maps
+        /// to `affine_gather_qmm_t_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
+        /// _batch_0` in `quantized_qmm.metallib`. Bindings add `indices @ 5`;
+        /// constants reuse `QMM_K/N/M` (0/1/2) + `QMM_NUM_EXPERTS` (4).
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherQmmT,
+        /// MoE grouped expert GEMM on the M5 matrix accelerator (NAX) — the
+        /// fast path for the MoE prefill (the steel `AffineGatherQmmT` runs
+        /// ~5-10x slower per call). BM=64 tile. Maps to
+        /// `affine_gather_qmm_t_nax_<dtype>_s_<scale>_gs_<gs>_b_4_alN_<bool>
+        /// _batch_0` in `quantized_qmm_nax.metallib`. Same bindings/constants
+        /// as `AffineGatherQmmT`. Dispatched when `is_nax_capable` + N%64==0
+        /// + gs in {64,128}.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherQmmTNax,
+        /// MLX-affine int4 prefill matmul, transpose=true, split-K
+        /// variant for small-M / B=1 shapes. Maps to
+        /// `affine_qmm_t_splitk_<dtype>_gs_<gs>_b_4_alN_<bool>`. Faithful
+        /// port of MLX's `affine_qmm_t_splitk` (`quantized.h:1780`).
+        /// Downstream sum-reduce across the split_k partition axis is
+        /// emitted by the lowering pass (mirroring
+        /// `quantized.cpp:861 strided_reduce_general_dispatch`).
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: None,
+            matmul: Some(Affine { codes: Int4, unit: Simd }),
+        )]
+        AffineQmmTSplitK,
+        /// NAX (Apple9 / M4+) prefill matmul — 64×64×64 MPP matmul2d tile.
+        /// Maps to `affine_qmm_t_nax_<dtype>_gs_<gs>_b_4_alN_<bool>_batch_0`
+        /// in `quantized_qmm_nax.metallib`. Only dispatched when
+        /// `is_nax_capable(profile.generation)` and `K % 64 == 0`.
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: Some(Rows64),
+            matmul: Some(Affine { codes: Any, unit: Nax }),
+        )]
+        AffineQmmTNax,
+        /// NAX decode-batch matmul: the 4-bit codes as the MPP `matmul2d`
+        /// operand, one threadgroup's rows covering the batch, so each weight is
+        /// read once per 8 or 16 rows. Maps to `affine_qmm_small_m_*` in
+        /// `quantized_qmm_nax.metallib`; runs on `SMALL_M_TOKENS` steps only.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineQmmSmallM,
+        /// W4A8 pre-pass: quantizes a GEMM's activations to int8 per (row,
+        /// 64-chunk) into the shared scratch. `affine_w4a8_quant_<dtype>`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineW4a8Quant,
+        /// W4A8 GEMM on the matrix unit's int8 lane: the pre-pass's int8
+        /// activations x the offset-8 4-bit codes.
+        /// `affine_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: Some(Rows32),
+            matmul: Some(Affine { codes: Int4, unit: Nax }),
+        )]
+        AffineQmmW4a8,
+        /// The 8-bit W8A8 GEMM split over K on the matrix unit: the pre-pass's int8 activations x
+        /// the 8-bit codes, recentred to int8 as staged.
+        /// `affine_qmm_w8a8_splitk_<dtype>_s_<scale>_gs_<gs>_tn_32_ks_<ways>`; bindings as
+        /// [`KernelId::AffineQmmW4a8`]'s.
+        #[kernel(
+            scope: AllRows, kind: Gemm, dispatch: Single, tile: Some(Rows32),
+            matmul: Some(Affine { codes: Any, unit: Nax }),
+        )]
+        AffineQmmW8a8,
+        /// The MoE grouped W4A8 pre-pass over the padded rows (sentinel rows
+        /// skipped): the token rows quantized to the int8 scratch.
+        /// `affine_gather_w4a8_quant_<dtype>`; bindings `x @ 0, scratch @ 1,
+        /// indices @ 2`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherW4a8Quant,
+        /// The grouped act fused into [`KernelId::AffineGatherW4a8Quant`]:
+        /// `act(gate) * up` (an ungated expert's `act(up)`, the up rows bound
+        /// at the gate slot) quantized straight to the int8 scratch — the bf16
+        /// intermediate the separated pair wrote and re-read never exists.
+        /// `affine_gather_w4a8_quant_<act>_<dtype>`; bindings `gate @ 0,
+        /// up @ 1, scratch @ 2, indices @ 3`, the gpt-oss gate/up LINEAR biases
+        /// at `4` behind `W4A8GQ_LINEAR_BIAS` (constant slot 7).
+        #[kernel(scope: AllRows, kind: Mlp, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherW4a8ActQuant,
+        /// The MoE grouped expert GEMM on the int8 lane: each 32-row tile's
+        /// expert slab x its int8 rows.
+        /// `affine_gather_qmm_w4a8_<dtype>_s_<scale>_gs_<gs>_tn_<tn>_nsg_<nsg>`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherQmmW4a8,
+        /// NVFP4 int4 decode matvec (generic). Maps to
+        /// `nvfp4_qmv_<dtype>_s_<scale>_gs_16_b_4_batch_0` in the
+        /// `quantized_qmv.metallib` (nvfp4 kernels share that library with
+        /// the affine `qmv` ones). Same structure as `AffineQmv`; the only
+        /// difference is the E2M1-LUT weight decode (no per-group bias).
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        Nvfp4Qmv,
+        /// NVFP4 int4 prefill matmul (transpose=true, standard tile). Maps
+        /// to `nvfp4_qmm_t_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
+        /// in `quantized_qmm.metallib`. Mirrors `AffineQmmT`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        Nvfp4QmmT,
+        /// NVFP4 int4 prefill matmul on NAX (Apple9 / M4+) — 64×64 MPP
+        /// matmul2d tile. Maps to
+        /// `nvfp4_qmm_t_nax_<dtype>_s_<scale>_gs_16_b_4_alN_<bool>_batch_0`
+        /// in `quantized_qmm_nax.metallib`. Dispatched (in place of
+        /// `Nvfp4QmmT`) when `is_nax_capable(profile.generation)` and
+        /// `K % 64 == 0`. Mirrors `AffineQmmTNax`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        Nvfp4QmmTNax,
+        /// Fused `silu(gate) * up` for the decomposed q-MLP path. The
+        /// macro emits this after a pair of `AffineQmm` GEMMs when the
+        /// gate/up Linears are MLX-affine quantized (plan P12 branch
+        /// (i)). Maps to `silu_mul_<dtype>` in `silu_mul.metallib`.
+        #[kernel(scope: AllRows, kind: Mlp, dispatch: Single, tile: None, matmul: None)]
+        SiluMul,
+        /// GELU (tanh approx) sibling of [`KernelId::SiluMul`] for the
+        /// decomposed GeGLU q-MLP path (Gemma2/3/4). Maps to
+        /// `gelu_mul_<dtype>` in `silu_mul.metallib`.
+        #[kernel(scope: AllRows, kind: Mlp, dispatch: Single, tile: None, matmul: None)]
+        GeluMul,
+        /// gpt-oss SwiGLU-OAI sibling of [`KernelId::SiluMul`] for the
+        /// decomposed gpt-oss MoE expert tail (the fused path is
+        /// `MoeGateUpAct`'s `GATED_ACT == 2` epilogue). Maps to
+        /// `swiglu_oai_mul_<dtype>` in `silu_mul.metallib`.
+        #[kernel(scope: AllRows, kind: Mlp, dispatch: Single, tile: None, matmul: None)]
+        SwigluOaiMul,
+        /// Qwen3.5 attention output gate `out = attn * sigmoid(gate)`. Maps
+        /// to `gate_apply_<dtype>` in `gate_apply.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        GateApply,
+        /// Qwen3.5-MoE shared-expert combine `out = routed + shared_y *
+        /// sigmoid(g)` with `g` `[T, 1]` row-broadcast. Maps to
+        /// `gate_scale_<dtype>` in `gate_scale.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        GateScale,
+        /// Qwen3.5 attention output-gate split: per-head deinterleave of the
+        /// doubled `q_proj` output into `query` + `gate`. Maps to
+        /// `gate_split_<dtype>` in `gate_split.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        GateSplit,
+        /// Qwen3.5 / Qwen3-Next Gated-DeltaNet linear-attention core. Maps to
+        /// the `gated_delta_*` kernels in `gated_delta.metallib`.
+        #[kernel(scope: AllRows, kind: GatedDeltaNet, dispatch: Single, tile: None, matmul: None)]
+        GatedDeltaNet,
+        // Each row of these is a token of its own sequence: the attention reads its sequence's
+        // rows through `cu_seqlens_q`.
+        /// Each row's column window (`slice_cols_<dtype>`, `slice_cols.metal`).
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        SliceCols,
+        /// A matmul per head (`head_qmv_<dtype>_s_<scale>` / `head_mv_<dtype>`,
+        /// `head_matmul.metal`).
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        HeadMatmul,
+        /// Multi-head latent attention's query rotation (`mla_rope_q_<dtype>`, `mla.metal`).
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        MlaRopeQ,
+        /// Multi-head latent attention's cache write (`mla_append_<dtype>`, `mla.metal`).
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        MlaAppend,
+        /// Multi-head latent attention's absorbed attention over the cache
+        /// (`mla_attend_<dtype>`, `mla.metal`).
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        MlaAttend,
+        /// The merge of a partitioned MLA attention's partials (`mla_attend_merge_<dtype>`,
+        /// `mla.metal`).
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        MlaAttendMerge,
+        /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
+        /// `AffineQmmTSplitK` produces. Maps to
+        /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
+        /// Lowered alongside `AffineQmmTSplitK` so the worker sees
+        /// (qmm_t_splitk → scratch, reduce → out) as adjacent commands.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        SplitKReduceSum,
+        /// MLX-affine int4 quantized embedding lookup: gather + dequant
+        /// in one pass. Maps to
+        /// `affine_embed_<dtype>_gs_<gs>_b_4` in
+        /// `quantized_dequantize.metallib`. Faithful port of MLX's
+        /// `nn.QuantizedEmbedding.__call__`
+        /// (`python/mlx/nn/layers/quantized.py:144`).
+        #[kernel(scope: AllRows, kind: Embed, dispatch: Single, tile: None, matmul: None)]
+        AffineEmbed,
+        /// Swap the step's sampled rows of a buffer to its front, in order,
+        /// in place: the lm_head input before the lm_head slice's matvec
+        /// runs at the sampled rows alone, or every row's logits compacted
+        /// to the sampled rows' where the lm_head ran over every row. Maps to
+        /// `gather_sampled_rows_{f16,bf16}_specialized` in
+        /// `sample_rows.metallib`. Reads the rows from the runtime
+        /// buffers the worker re-writes each forward() —
+        /// `RuntimeBindingKind::{SampleIndices, NumSampleRowsU32}`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        GatherSampledRows,
+        /// Paired with [`KernelId::GatherSampledRows`]: the gather undone, in
+        /// place — the lm_head input's sampled rows put back after the
+        /// slice's matvec read them, so the final hidden states read as the
+        /// backbone wrote them. Maps to
+        /// `put_sampled_rows_back_{f16,bf16}_specialized` in
+        /// `sample_rows.metallib`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        PutSampledRowsBack,
+        /// Row-wise precise softmax (MoE router prerequisite). Faithful
+        /// port of MLX `softmax_single_row` from
+        /// `mlx/backend/metal/kernels/softmax.h:10-98`. Bindings:
+        /// `(in @ 0, out @ 1)`, the row width baked (`SoftmaxConstants`). Dispatch
+        /// shape: `(rows, 1, 1)` threadgroups × `(256, 1, 1)` threads. Maps to
+        /// `block_softmax_precise_{float16,bfloat16}` in `softmax.metal`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        Softmax,
+        /// Row-wise full ascending argsort. Used as the "argpartition+
+        /// trailing-k slice" equivalent in the MoE router lowering for
+        /// the small router widths (E ≤ 256) we target. Bindings:
+        /// `(in @ 0, out_u32 @ 1)`, the axis and strides baked
+        /// (`ArgsortConstants`). Dispatch: `(1, rows, 1)` threadgroups ×
+        /// `(bn, 1, 1)` threads where `bn ∈ {32,64}` covers the experts. Symbol:
+        /// `c_arg_block_sort_<dtype>_uint32_bn<bn>_tn4` in
+        /// `argpartition.metal`. Lowering pairs this with
+        /// `SliceTrailingColsU32` to recover top-k indices.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        ArgPartitionTopK,
+        /// 2-D contiguous take-along-axis gather: pulls the `[top_k]`
+        /// scores per row from the `[num_experts]` softmax output via
+        /// the `[num_tokens, top_k]` top-k index buffer. Faithful port
+        /// of MLX `take_along_axis_2d_contig` (gather_axis.h). Bindings:
+        /// `(src @ 0, idx_u32 @ 1, out @ 2)`, both axes baked
+        /// (`MoeTopKConstants`). Dispatch (converted to threadgroup form):
+        /// `(ceil(idx_axis/tg_x), rows, 1)` × `(min(32, idx_axis), 1, 1)`.
+        /// Symbol: `take_along_axis_2d_contig_{float16,bfloat16}` in
+        /// `take_along_axis.metal`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        TakeAlongAxis,
+        /// Per-row "drop everything but the trailing `top_k` columns"
+        /// u32 slicer. Sits between [`KernelId::ArgPartitionTopK`] and
+        /// [`KernelId::TakeAlongAxis`] to convert the full sorted-ascending
+        /// `[rows, num_experts]` index tensor into `[rows, top_k]`.
+        /// Bindings: `(src_u32 @ 0, dst_u32 @ 1)`, both axes baked
+        /// (`MoeTopKConstants`). Dispatch (threads-form converted to tg):
+        /// `(ceil(top_k/tg_x), rows, 1)` × `(min(32, top_k), 1, 1)`.
+        /// Symbol: `slice_trailing_cols_u32` in `slice_trailing_cols.metal`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        SliceTrailingColsU32,
+        /// MoE per-expert gather-matvec, fast variant
+        /// (`N % 8 == 0 && K % 512 == 0`). Faithful port of MLX
+        /// `affine_gather_qmv_fast` (`quantized.h:1899`). Used for the
+        /// 3× SwitchGLU gate/up/down projections inside one MoE block.
+        /// Bindings: `(packed_w @ 0, scales @ 1, biases @ 2, x @ 3,
+        /// rhs_indices @ 4, y @ 5)`. Baked constants 0/1/2 carry K/N and the
+        /// output rows one x row feeds (`AffineGatherQmvConstants`). Dispatch:
+        /// `(1, N/8, num_tokens*top_k)` threadgroups × `(32, 2, 1)` threads.
+        /// Symbol: `affine_gather_qmv_fast_<dtype>_s_<sdtype>_gs_<gs>_b_4`
+        /// in `quantized_qmv.metallib`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherQmvFast,
+        /// MLX-affine int4 gather-matvec generic-shape fallback. Same
+        /// bindings + dispatch as [`KernelId::AffineGatherQmvFast`].
+        /// Symbol: `affine_gather_qmv_<dtype>_s_<sdtype>_gs_<gs>_b_4`.
+        #[kernel(scope: AllRows, kind: Gemm, dispatch: Single, tile: None, matmul: None)]
+        AffineGatherQmv,
+        /// A gathered MoE bake's gate and up expert matvecs and `act(gate) * up`, in one command.
+        /// Bindings: gate `(w @ 0, scales @ 1, biases @ 2)`, `x @ 3`, `rhs_indices @ 4`, gate rows
+        /// `@ 5` (left holding the activation), up `(w @ 6, scales @ 7, biases @ 8)`, up rows `@ 9`
+        /// (`AffineGatedQmvConstants`). Dispatch `(1, N/8, num_tokens*top_k)` × `(32, 4, 1)`. Symbol:
+        /// `affine_gather_qmv_gated[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Fused, tile: None, matmul: None)]
+        MoeGateUpAct,
+        /// A gathered MoE bake's down expert matvecs and the weighted combine, in one command.
+        /// Bindings: `(w @ 0, scales @ 1, biases @ 2, x @ 3, rhs_indices @ 4)`, pair rows `@ 5`,
+        /// `scores @ 6`, `out @ 7` (`AffineCombineQmvConstants`). Dispatch `(1, N/4, num_tokens)` ×
+        /// `(32, top_k, 1)`. Symbol: `affine_gather_qmv_combine[_fast]_<dtype>_s_<sdtype>_gs_<gs>_b_<bits>`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Fused, tile: None, matmul: None)]
+        MoeDownCombine,
+        /// A MoE block's routing, from the router logits to each token's top-k indices and scores,
+        /// in one command (`MoeRouteConstants`). Bindings: `(logits @ 0, indices @ 1, scores @ 2,
+        /// per-expert scales @ 3)`. Dispatch `(1, num_tokens, 1)` × `(bn, 1, 1)`. Symbol:
+        /// `moe_route_<dtype>_bn<bn>`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Fused, tile: None, matmul: None)]
+        MoeRoute,
+        /// `out[n, d] = Σ_k expert[n, k, d] * scores[n, k]` — the final
+        /// MoE reduction. Function-constant specialization on top_k
+        /// (constant 0) and hidden (constant 1); a sorted bake reads pair
+        /// rows through the sort's `pos @ 3` (constant 2). Bindings:
+        /// `(expert_out @ 0, scores @ 1, out @ 2)`. Dispatch:
+        /// `(ceil(hidden/tg_x), num_tokens, 1)` × `(min(64, hidden), 1, 1)`.
+        /// Symbol: `moe_weighted_sum_{float16,bfloat16}` in
+        /// `moe_weighted_sum.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        MoeWeightedSum,
+        /// MoE grouped-GEMM prefill: histogram `topk_inds` + padded
+        /// exclusive-scan offsets. Single threadgroup. Function constants
+        /// `MG_M` (0) / `MG_NUM_EXPERTS` (1), and the init's `MG_MPAD_MAX` (2) /
+        /// `MG_SENTINEL` (7): every threadgroup also sentinel-fills its rows of
+        /// `indices_pad` and zeroes its `fill` counters. Bindings `(topk_inds @ 0,
+        /// count @ 1, offset @ 2, total @ 3, num_tokens @ 4, indices_pad @ 5,
+        /// fill @ 6)`. Symbol `moe_group_offsets` in `moe_group.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        MoeGroupOffsets,
+        /// MoE grouped-GEMM prefill: scatter each (token,expert) row to its
+        /// padded slot, recording `pos`, `indices_pad`, and the gathered
+        /// `x_pad` row. Function constants `MG_M`(0)/`MG_NUM_EXPERTS`(1)/
+        /// `MG_TOP_K`(3)/`MG_K`(4). Bindings `(topk_inds @ 0, offset @ 1,
+        /// x @ 2, fill @ 3, pos @ 4, indices_pad @ 5, x_pad @ 6)`. Symbol
+        /// `moe_group_scatter_{float16,bfloat16}`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        MoeGroupScatter,
+        /// `MoeGroupScatter` for the W4A8 grouped GEMM: scatters the tokens'
+        /// int8 rows + per-64-chunk scales (quantized once, before the scatter)
+        /// into the padded layout. Also `MG_MPAD_MAX` (2). Symbol
+        /// `moe_group_scatter_q8`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        MoeGroupScatterQ8,
+        /// Gemma-4 per-expert score scale (the `gemma_moe` op): in place,
+        /// `topk_scores[m, j] *= per_expert_scale[topk_inds[m, j]]` over the
+        /// `[M, top_k]` gathered top-k scores. Bindings: `(topk_scores @ 0
+        /// in/out f16/bf16, topk_inds @ 1 u32, per_expert_scale @ 2 f16/bf16)`;
+        /// function constant `MPES_N` (0). Dispatch one thread per `(m, j)`. Symbol:
+        /// `moe_per_expert_scale_{float16,bfloat16}` in
+        /// `moe_per_expert_scale.metallib`.
+        #[kernel(scope: AllRows, kind: Moe, dispatch: Single, tile: None, matmul: None)]
+        MoePerExpertScale,
+        /// Vision-tower LayerNorm-with-bias (Qwen3.5-VL ViT norm1/norm2/
+        /// merger.norm). Maps to `vision_layernorm_{f16,bf16}` in
+        /// `vision_layernorm.metallib`. Bindings: `(out @ 0, in @ 1,
+        /// weight @ 2, bias @ 3)`; function constants LN_M/LN_HIDDEN/LN_EPS.
+        #[kernel(scope: AllRows, kind: Vision, dispatch: Single, tile: None, matmul: None)]
+        VisionLayerNorm,
+        /// Vision-tower 2D NeoX RoPE (rotate_half), applied independently
+        /// to q and k. Maps to `vision_rope_2d_{f16,bf16}` in
+        /// `vision_rope_2d.metallib`. Bindings: `(out @ 0, x @ 1, freqs @ 2)`;
+        /// function constants VR_HEAD_DIM/VR_NUM_HEADS/VR_N_ELEMS.
+        #[kernel(scope: AllRows, kind: Vision, dispatch: Single, tile: None, matmul: None)]
+        VisionRope,
+        /// Vision-tower bidirectional varlen SDPA. Maps to
+        /// `vision_varlen_attn_{f16,bf16}` in `vision_varlen_attn.metallib`.
+        /// Bindings: `(out @ 0, q @ 1, k @ 2, v @ 3, cu_seqlens @ 4)`;
+        /// function constants VA_HEAD_DIM/VA_NUM_HEADS/VA_NUM_SEGS/
+        /// VA_N_TOKENS/VA_SCALE.
+        #[kernel(scope: AllRows, kind: Vision, dispatch: Single, tile: None, matmul: None)]
+        VisionVarlenAttn,
+        /// Row gather by a runtime u32 index buffer (`embedding_gather.metal`)
+        /// — Qwen2.5-VL window permutation / inverse.
+        #[kernel(scope: AllRows, kind: Embed, dispatch: Single, tile: None, matmul: None)]
+        EmbeddingGather,
+        /// 2-D non-overlapping average pool (`avg_pool_2d.metal`) — the
+        /// Gemma3-MM SigLIP→text projector's k×k spatial collapse.
+        #[kernel(scope: AllRows, kind: Vision, dispatch: Single, tile: None, matmul: None)]
+        AvgPool2d,
+        /// Standalone tanh-approx GELU (Qwen3.5-VL ViT MLP / merger MLP).
+        /// Maps to `gelu_tanh_{f16,bf16}` (and the erf / quick flavours) in
+        /// `activation.metal`. Bindings: `(out @ 0, in @ 1)`, `GeluConstants` baked.
+        #[kernel(scope: AllRows, kind: Vision, dispatch: Single, tile: None, matmul: None)]
+        VisionGelu,
+        /// Copy a host-staged rows runtime extern (vision pixels, position embeddings, a target's
+        /// hidden states) into an arena slot (materialized by `rows_lowering::materialize_rows`).
+        /// Maps to `copy_rows_{f16,bf16}` in `elementwise.metallib`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        LoadRows,
+        /// Row concatenation `out[t] = a[t] ++ b[t]` of two same-width activations (an MTP head's
+        /// input fusion). Maps to `concat_rows_{f16,bf16}` in `elementwise.metallib`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        ConcatRows,
+        /// Multimodal embed splice — scatter the projected vision embeddings
+        /// (`MmEmbeds`) into the text embedding stream at the placeholder
+        /// rows (`MmDstRows`). Maps to `mm_embed_splice_{f16,bf16}` in
+        /// `elementwise.metal`. Bindings: `(embed @ 0 in/out, mm @ 1,
+        /// dst_rows @ 2)`, `MmEmbedSpliceConstants` baked.
+        #[kernel(scope: AllRows, kind: Embed, dispatch: Single, tile: None, matmul: None)]
+        MmEmbedSplice,
+        /// Int8 prefill: write a layer's cached K (or V) rows for the step's sequences into the
+        /// reused fp16 scratch, decoded and rotated back, right before that layer's prefill
+        /// attention; the step's writer filled the new rows. Maps to `kv_stage_{f16,bf16}` in
+        /// `attention.metallib`. The int8 store is the only persistent KV; the scratch holds one
+        /// layer's dense image for the attention read, then is reused.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        KvStage,
+        /// The decode attention reading the int8 store, a KV head's query heads together
+        /// (`attention_decode_gqa_int8_*`): its threadgroups count the query-head groups and
+        /// `ATTN_SPLITS` key runs.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Fused, tile: None, matmul: None)]
+        AttentionDecodeInt8,
+        /// [`Self::AttentionDecodeInt8`]'s second pass (`attention_via_cache_v2_combine_*`): merges
+        /// each query head's partials into its output.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        AttentionDecodeCombine,
+        /// A verify step's lanes' query rows packed a KV head's group to a 64-row tile
+        /// (`attention_verify_pack_q_*`), for [`Self::AttentionVerifySplit`].
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        AttentionVerifyPack,
+        /// The packed NAX paged attention with its keys split (`..._packed_split<S>`): a threadgroup a
+        /// (split, KV head, sequence), storing token-keyed partials for `AttentionDecodeCombine`.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        AttentionVerifySplit,
+        // ── Splash's DFlash2 drafter (`dflash2.metal`, `dflash2_select.metal`) ──────────────────
+        // Each lane is a sequence, read through its own ring slot.
+        /// A captured layer's rows into their block of the rows a drafter reads (Splash's
+        /// `row_copy`, `QwenTarget::addCapture`): `copy_rows_strided_{f16,bf16}` in
+        /// `elementwise.metal`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        CaptureRows,
+        /// One stage of a drafter's dynamic convolution: `draft_conv_<dtype>`.
+        #[kernel(scope: AllRows, kind: Other, dispatch: Single, tile: None, matmul: None)]
+        DraftConv,
+        /// A draft attention's q/k norms, RoPE and layouts: `draft_attention_qkv_<dtype>_rope_<r>`.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        DraftAttentionQkv,
+        /// A draft attention's splits over the ring and the block: `draft_attention_split_<dtype>`.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        DraftAttentionSplit,
+        /// A draft attention's fixed-order combine: `draft_attention_reduce_<dtype>`.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        DraftAttentionReduce,
+        /// A draft attention's rows back in row order: `draft_attention_reorder_<dtype>`.
+        #[kernel(scope: AllRows, kind: Attention, dispatch: Single, tile: None, matmul: None)]
+        DraftAttentionReorder,
+        /// A cycle's context commit of its retained rows: `draft_context_kv_commit_<dtype>_rope_<r>`.
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        DraftContextCommit,
+        /// A prompt's context commit: `prefill_draft_context_kv_<dtype>_rope_<r>`.
+        #[kernel(scope: AllRows, kind: Rope, dispatch: Single, tile: None, matmul: None)]
+        DraftContextPrefill,
+        /// A cycle's commit of its retained rows into its lanes' context windows:
+        /// `draft_window_store_commit_<dtype>`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        DraftWindowStoreCommit,
+        /// A prompt's commit into its sequences' context windows: `prefill_draft_window_store_<dtype>`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        DraftWindowStorePrefill,
+        /// A ring rebuild's rows out of its sequences' context windows: `draft_window_load_<dtype>`.
+        #[kernel(scope: AllRows, kind: Elementwise, dispatch: Single, tile: None, matmul: None)]
+        DraftWindowLoad,
+        /// A proposal row's sharded top-16: `draft_select_top16_sharded_<dtype>`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        DraftSelectTop16,
+        /// The candidates' edge tables: `draft_select_edges_<dtype>`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        DraftSelectEdges,
+        /// The walk into the proposals: `draft_select_dflash`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        DraftSelectWalk,
+        /// The rows each lane's target verifies: `draft_verify_rows`.
+        #[kernel(scope: AllRows, kind: Sample, dispatch: Single, tile: None, matmul: None)]
+        DraftVerifyRows,
+    }
 }
 
 /// Which sequences of a step a command computes correctly.
@@ -532,120 +758,6 @@ pub enum SeqScope {
     /// or keys staged from row 0). The lowering runs such a command on
     /// single-sequence steps only, beside a per-row twin for the rest.
     RowZero,
-}
-
-impl KernelId {
-    /// No wildcard arm: a new kernel must say whether it reads every sequence.
-    pub const fn seq_scope(self) -> SeqScope {
-        match self {
-            Self::RopeOnceNax
-            | Self::RopeOnceSteel
-            | Self::RopeOnceGqaShared => SeqScope::RowZero,
-            Self::Embed
-            | Self::RmsNorm
-            | Self::RmsNormUnit
-            | Self::ScalarWeightMul
-            | Self::NormAddScalarMul
-            | Self::RopeAppendNormed
-            | Self::FusedAddRmsNorm
-            | Self::NormedGemv
-            | Self::FusedGateUpSiluMul
-            | Self::RopeAppend
-            | Self::KvAppend
-            | Self::AttentionViaCache
-            | Self::AttentionPrefillSdpaPaged
-            | Self::ScalarMul
-            | Self::TanhSoftCap
-            | Self::Add
-            | Self::BiasAdd
-            | Self::Reshape
-            | Self::AffineQmvQuad
-            | Self::AffineQmvFast
-            | Self::AffineQmv
-            | Self::AffineQmvGated
-            | Self::AffineQmvWide
-            | Self::AffineQmvTiny
-            | Self::AffineQmmT
-            | Self::AffineGatherQmmT
-            | Self::AffineGatherQmmTNax
-            | Self::AffineQmmTSplitK
-            | Self::AffineQmmTNax
-            | Self::AffineQmmSmallM
-            | Self::AffineW4a8Quant
-            | Self::AffineQmmW4a8
-            | Self::AffineQmmW8a8
-            | Self::AffineGatherW4a8Quant
-            | Self::AffineGatherW4a8ActQuant
-            | Self::AffineGatherQmmW4a8
-            | Self::Nvfp4Qmv
-            | Self::Nvfp4QmmT
-            | Self::Nvfp4QmmTNax
-            | Self::SiluMul
-            | Self::GeluMul
-            | Self::SwigluOaiMul
-            | Self::GateApply
-            | Self::GateScale
-            | Self::GateSplit
-            | Self::GatedDeltaNet
-            | Self::SplitKReduceSum
-            | Self::AffineEmbed
-            | Self::GatherSampledRows
-            | Self::PutSampledRowsBack
-            | Self::Softmax
-            | Self::ArgPartitionTopK
-            | Self::TakeAlongAxis
-            | Self::SliceTrailingColsU32
-            | Self::AffineGatherQmvFast
-            | Self::AffineGatherQmv
-            | Self::MoeGateUpAct
-            | Self::MoeDownCombine
-            | Self::MoeRoute
-            | Self::MoeWeightedSum
-            | Self::MoeGroupOffsets
-            | Self::MoeGroupScatter
-            | Self::MoeGroupScatterQ8
-            | Self::MoePerExpertScale
-            | Self::VisionLayerNorm
-            | Self::VisionRope
-            | Self::VisionVarlenAttn
-            | Self::EmbeddingGather
-            | Self::AvgPool2d
-            | Self::VisionGelu
-            | Self::LoadRows
-            | Self::ConcatRows
-            | Self::MmEmbedSplice
-            | Self::KvStage
-            | Self::RowProgram
-            | Self::AttentionDecodeInt8
-            | Self::AttentionDecodeCombine
-            | Self::AttentionVerifyPack
-            | Self::AttentionVerifySplit
-            // Each lane is a sequence, read through its own ring slot.
-            | Self::CaptureRows
-            | Self::DraftConv
-            | Self::DraftAttentionQkv
-            | Self::DraftAttentionSplit
-            | Self::DraftAttentionReduce
-            | Self::DraftAttentionReorder
-            | Self::DraftContextCommit
-            | Self::DraftContextPrefill
-            | Self::DraftWindowStoreCommit
-            | Self::DraftWindowStorePrefill
-            | Self::DraftWindowLoad
-            | Self::DraftSelectTop16
-            | Self::DraftSelectEdges
-            | Self::DraftSelectWalk
-            | Self::DraftVerifyRows
-            // Each row is a token of its own sequence: the attention reads its sequence's rows
-            // through `cu_seqlens_q`.
-            | Self::SliceCols
-            | Self::HeadMatmul
-            | Self::MlaRopeQ
-            | Self::MlaAppend
-            | Self::MlaAttend
-            | Self::MlaAttendMerge => SeqScope::AllRows,
-        }
-    }
 }
 
 /// `MetalDtype` relocated to the cfg-free `scratchy-tensors` core so
@@ -2705,7 +2817,7 @@ pub struct LogitsOverflow {
 }
 
 /// The rows one threadgroup of a command over the logits writes along its row axis: the tile of
-/// the kernel ([`RowTile::of`]), never zero.
+/// the kernel ([`KernelId::row_tile`]), never zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub enum RowTile {
     /// A row a threadgroup: the sampled rows' matvec and logit tail, their grid SET to the rows.
@@ -2717,20 +2829,6 @@ pub enum RowTile {
 }
 
 impl RowTile {
-    /// The tile of `kernel` writing the logits over every row of a step, its grid scaled by the
-    /// step's rows (`None`: a kernel this table does not tile, whose logits the buffer holds for
-    /// the bucket's every row).
-    pub const fn of(kernel: KernelId) -> Option<Self> {
-        const _: () = assert!(crate::quantized::W4A8_TILE_ROWS == 32);
-        match kernel {
-            KernelId::AffineQmmT | KernelId::AffineQmmW4a8 | KernelId::AffineQmmW8a8 => {
-                Some(Self::Rows32)
-            }
-            KernelId::AffineQmmTNax => Some(Self::Rows64),
-            _ => None,
-        }
-    }
-
     pub const fn get(self) -> u32 {
         match self {
             Self::Row => 1,
@@ -2739,6 +2837,12 @@ impl RowTile {
         }
     }
 }
+
+// The W4A8 GEMM's row of the kernel table tiles the logits by that GEMM's own rows.
+const _: () = assert!(matches!(
+    KernelId::AffineQmmW4a8.row_tile(),
+    Some(t) if t.get() == crate::quantized::W4A8_TILE_ROWS
+));
 
 /// The threadgroups a grid axis of `baseline` of them, baked for `bucket_m` rows, runs at `live`
 /// rows: `⌈baseline · live / bucket_m⌉`, `live` capped at the bucket — the scaling the worker
