@@ -111,9 +111,6 @@ unsafe fn xor_codes_0x88(ptr: *mut u8, len: usize) {
 struct BoundAffineCodes {
     /// (length, how every reader reads it) — two readers can never disagree.
     reads: std::collections::BTreeMap<usize, (usize, AffineCodes)>,
-    /// Ranges of a sidecar-served region its blob lacks offset-8: source
-    /// address → the stored copy's address.
-    copies: std::collections::HashMap<usize, usize>,
 }
 
 /// Why [`MetalAllocator::bind_affine_codes`] refused a codes range.
@@ -134,11 +131,6 @@ pub enum AffineCodesBindError {
         bound: usize,
         bound_len: usize,
     },
-    /// A sidecar-served range is stored offset-8, but this command reads
-    /// it as written.
-    StoredOffset8 { addr: usize },
-    /// Allocating the stored copy of a stale sidecar's range failed.
-    Copy(anyhow::Error),
 }
 
 impl std::fmt::Display for AffineCodesBindError {
@@ -162,13 +154,6 @@ impl std::fmt::Display for AffineCodesBindError {
                     "affine codes {addr:#x}+{len} overlap bound range {bound:#x}+{bound_len}"
                 )
             }
-            Self::StoredOffset8 { addr } => {
-                write!(
-                    f,
-                    "affine codes {addr:#x} are stored offset-8 but read as written"
-                )
-            }
-            Self::Copy(e) => write!(f, "storing a copy of affine codes: {e}"),
         }
     }
 }
@@ -627,12 +612,11 @@ impl MetalAllocator {
     /// The buffer binding for the MLX-affine codes `ptr..ptr + len`,
     /// stored the way the reading command's kernel reads them (`codes`,
     /// from its constants). On `Offset8` they are stored XOR 0x88 — signed
-    /// q - 8 — once, in place: in a copied region (whose sidecar writer
-    /// persists them that way and lists the range) or a weight arena. A
-    /// region served from a sidecar that already stores the range binds it
-    /// as is; one whose sidecar lacks it binds a stored copy and drops the
-    /// sidecar, so the next launch rebuilds it.
-    ///
+    /// q - 8 — once, in place: in a copied region or a weight arena. Every
+    /// launch stores its own ranges (a region's map starts empty), and the
+    /// reads table above refuses two readers that disagree, so a range
+    /// already stored is always stored exactly the way this reader reads
+    /// it.
     pub fn bind_affine_codes(
         &self,
         ptr: *const u8,
@@ -670,11 +654,6 @@ impl MetalAllocator {
                 true
             }
         };
-        if let Some(&copy) = bound.copies.get(&p) {
-            return self
-                .buffer_for(copy as *const u8)
-                .ok_or(AffineCodesBindError::NotAllocated { addr: copy });
-        }
         // In a region: bind in place, storing on first bind. Every write
         // goes through the allocator's own mapping of the range, never
         // the caller's pointer.
@@ -689,71 +668,30 @@ impl MetalAllocator {
                     .get(&off)
                     .filter(|(l, _)| *l == len)
                     .map(|&(_, how)| how);
-                // SAFETY: `off + len` is within the region's aligned mapping.
-                let at = unsafe { r.aligned_base.add(off) };
-                Some(match (StoredCodes::of(codes), has) {
-                    (None, Some(_)) => Err(None),
-                    (None, None) => Ok((r.aligned_buffer.clone(), off as u64)),
-                    (Some(want), Some(how)) if want == how => {
-                        Ok((r.aligned_buffer.clone(), off as u64))
-                    }
-                    (Some(want), None) => {
-                        // SAFETY: inside the region's writable aligned buffer;
-                        // no command has run.
-                        unsafe { store_codes(at, len, want) };
-                        stored.insert(off, (len, want));
-                        Ok((r.aligned_buffer.clone(), off as u64))
-                    }
-                    // A range stored otherwise than this launch reads it: copy
-                    // the tensor's source bytes and store the codes on the
-                    // copy. A copied region's range has none to copy from.
-                    (Some(want), Some(_)) => {
-                        let src = (r.tensors.iter())
-                            .find(|t| t.dst_offset == off && t.len == len)
-                            .map(|t| r.base.wrapping_add(t.src_offset));
-                        match src {
-                            Some(src) => Err(Some((want, src))),
-                            None => Err(None),
-                        }
-                    }
-                })
+                if let (Some(want), None) = (StoredCodes::of(codes), has) {
+                    // SAFETY: inside the region's writable aligned buffer;
+                    // no command has run.
+                    unsafe { store_codes(r.aligned_base.add(off), len, want) };
+                    stored.insert(off, (len, want));
+                }
+                Some((r.aligned_buffer.clone(), off as u64))
             })
         };
-        match in_region {
-            Some(Ok(binding)) => Ok(binding),
-            Some(Err(None)) => Err(AffineCodesBindError::StoredOffset8 { addr: p }),
-            Some(Err(Some((want, src)))) => {
-                let copy = self
-                    .alloc_uninit_weights(len)
-                    .map_err(AffineCodesBindError::Copy)?;
-                // SAFETY: `src..src + len` is the tensor's bytes in the region's source
-                // mapping, which the region keeps alive; `copy` is a fresh `len`-byte weight
-                // allocation.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src, copy, len);
-                    store_codes(copy, len, want);
-                }
-                bound.copies.insert(p, copy as usize);
-                self.buffer_for(copy)
-                    .ok_or(AffineCodesBindError::NotAllocated {
-                        addr: copy as usize,
-                    })
-            }
-            None => {
-                let (buffer, off) = self
-                    .buffer_for(ptr)
-                    .ok_or(AffineCodesBindError::NotAllocated { addr: p })?;
-                if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
-                    // SAFETY: the range lies in `buffer`'s shared contents
-                    // (resolved above); no command has run.
-                    unsafe {
-                        let at = buffer.contents().as_ptr().cast::<u8>().add(off as usize);
-                        store_codes(at, len, want);
-                    }
-                }
-                Ok((buffer, off))
+        if let Some(binding) = in_region {
+            return Ok(binding);
+        }
+        let (buffer, off) = self
+            .buffer_for(ptr)
+            .ok_or(AffineCodesBindError::NotAllocated { addr: p })?;
+        if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
+            // SAFETY: the range lies in `buffer`'s shared contents
+            // (resolved above); no command has run.
+            unsafe {
+                let at = buffer.contents().as_ptr().cast::<u8>().add(off as usize);
+                store_codes(at, len, want);
             }
         }
+        Ok((buffer, off))
     }
 
     /// Parse a safetensors header (`[u64 header_size_le][JSON header]

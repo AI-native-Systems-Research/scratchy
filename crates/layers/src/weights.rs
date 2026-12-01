@@ -587,7 +587,7 @@ impl<A: DeviceAllocator> GpuWeights<A> {
             mmaps.push((shard_name, mmap));
         }
         // Register every shard's mmap with the allocator so a `take()` can
-        // alias the safetensors pages directly (zero-copy weight load).
+        // bind its tensors from the registered region.
         // `register_mmap` runs the whole realign copy for a shard — on
         // metal, staged `pread`s into a 16-aligned per-tensor layout — so
         // shards register in PARALLEL: their buffers, fds and source files
