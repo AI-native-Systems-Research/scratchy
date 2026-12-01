@@ -245,8 +245,8 @@ bimodal ITL distribution in this repo for a week
    `crates/benches/src/startup_exec/mod.rs`).
 
    The gate runs where its verdict guards a comparison: any run timing a
-   comparison engine (every full run), or `--parity` forcing it (the smoke
-   run's setup check). A scratchy-only quick run skips it — the mlx-lm side
+   comparison engine (every full run, one that reuses a rival's earlier
+   numbers too), or `--parity` forcing it (the smoke run's setup check). A scratchy-only quick run skips it — the mlx-lm side
    reloads the whole checkpoint once per gate prompt, which on the large
    models can outlast the run itself — and records `parity_mlx_lm: null`
    with `parity_skipped` saying why.
@@ -515,7 +515,11 @@ quick run; on a full run, the whole share on a Mac of 64 GB or more (the dev set
 2 and 4 users, about 805 a cell, within about 3.5 points of accuracy), and 200 on a smaller one.
 So a quick run's cells are the first questions of a full run's, and a quick run that borrows a
 full run's rival takes the rival's cell cut to those first questions: its times and accuracy
-over them alone, its energy the whole cell's. The accuracy table has a row a users count: at
+over them alone, its energy the whole cell's. A full run leaves a default rival out for a model,
+and the page borrows it the same way, where the site's newest run of that Mac that timed it ran
+the same version and pin of it, on the same checkpoint and served files, and asked the same
+cells and tasks: the runner prints each decision and records a reuse as `rivals_reused` on the
+model. `--retime-rivals` times them anyway. The accuracy table has a row a users count: at
 temperature 0 accuracy should not move with load, and the rows show whether it did.
 
 Runs before these changes forced MuSiQue's cells above 1 user, and the 1-user cell before #1208,

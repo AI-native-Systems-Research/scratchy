@@ -35,7 +35,8 @@ runs everything else.
   form: an estimated 1.5 hours on a base M5 (scratchy's share of the full
   run's grid, plus builds and startup). Report the run's length.
 - A **full run** renews every number: `--full` adds the comparison engines
-  (oMLX; oMLX TurboQuant is an ablation of its own, run by name), frozen
+  (oMLX; oMLX TurboQuant is an ablation of its own, run by name), except a
+  rival nothing changed for (**Rivals timed before** under step 3), frozen
   (needs `sudo purge`) and three reps of the startup ladder, on the same
   grid as a quick run. On a base M5 that is an estimated 3 hours (50
   requests a cell, measured per request in an earlier full run); a 64 GB
@@ -237,6 +238,17 @@ echo "exit ${PIPESTATUS[0]}"
 run under the pins: scratchy alone, no frozen rung, one rep, and step 4
 reports its scope as `quick`.
 
+**Rivals timed before.** For each model, a full run first reads the site
+branch's runs of this Mac (it fetches upstream `site`) and leaves a default
+rival out where the newest run that timed it there had the same version and
+pin, checkpoint, served files and cells and tasks. It prints one line per
+decision: `--- oMLX: reusing <date>'s numbers for <stem> (same version,
+checkpoint and tasks)`, or `--- oMLX: timing <stem>: <what changed>`. The
+model's JSON records a reuse (`rivals_reused`), and the page shows that run's
+numbers dated, as for a quick run. The parity gate still runs. Offline, open
+loop, or with no site data, every rival is timed; `--retime-rivals` times
+them anyway, and a rival named in `--engines` is always timed.
+
 **A full run of scratchy alone** keeps everything else a full run does (the
 frozen rung, three reps, the longer grid answers, the larger MuSiQue sets) and
 times no comparison engine. It needs only scratchy's pin. With no engine to
@@ -323,6 +335,8 @@ act on each one as it appears:
   there (without it, it moves on and exits 1 at the end). The lines under it
   show both answers; `the ... child crashed` means one side crashed rather
   than disagreed. Then go to **On a parity failure** below.
+- `--- oMLX: reusing ...` or `--- oMLX: timing <stem>: ...`: the rival
+  decision above. Tell the user which models reused which run.
 - `json -> <path>`: the run has finished writing its JSON.
 
 **On a build failure:** check whether it's a regression on `main` or a
