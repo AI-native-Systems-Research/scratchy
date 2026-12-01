@@ -148,6 +148,9 @@ fn output_stick(
     out.stick.dims().iter().map(|&(d, n)| (d.name(), n)).unzip()
 }
 
+/// The probe's dxp input, for re-running the dxp leg by hand (`TRANSPOSE_PROBE_DIR`): written through
+/// the crate's dxp door, so only a build with `dxp` (which links deeptools-rs) has it.
+#[cfg(feature = "dxp")]
 fn write_probe_dir(label: &str, op: &EmittedOp<ktir_superdsc::collective::TpWorld<1>>) {
     let Ok(root) = std::env::var("TRANSPOSE_PROBE_DIR") else {
         return;
@@ -211,6 +214,7 @@ fn every_transpose_shape_carries_the_two_dim_block_stick_that_dxp_refuses() {
              SNComputeLowering.cpp:74. If this is now ONE dim, the refusal may be gone — re-run \
              the dxp leg (see the module docs) before changing this assertion",
         );
+        #[cfg(feature = "dxp")]
         write_probe_dir(&format!("{label}_{mb}x{out}"), &op);
     }
     assert!(
@@ -291,6 +295,7 @@ fn the_restickify_door_carries_a_one_dim_output_stick_for_the_same_relayout() {
          `Ddc::transformForInterSliceRestickify` land on a single-dim loop. A two-dim stick here \
          would put this door on the same refusal as the transpose",
     );
+    #[cfg(feature = "dxp")]
     write_probe_dir("restickify_kt_64x64", &op);
 }
 
@@ -377,6 +382,7 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
              axis, ITS last dim — the residency `StickLayout::kernel` reads). Either one moving \
              re-points the descriptor at bytes nobody wrote",
         );
+        #[cfg(feature = "dxp")]
         write_probe_dir(&format!("rerouted_{label}_{mb}x{out}"), &op);
     }
 }

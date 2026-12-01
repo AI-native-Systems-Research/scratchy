@@ -53,6 +53,12 @@ serde_json = "1"
 # exactly how a green result comes to cover a leg nobody drove.
 triton-frontend = { path = "../triton-frontend" }
 
-[dev-dependencies]
-# The examples and tests drive dxp's door: this crate with it.
-triton-ktir-superdsc = { path = ".", features = ["dxp"] }
+# The examples that drive dxp's door build with it (`--features dxp`), which links deeptools-rs; the
+# tests build without it (the transpose probe's optional dxp-input dump is `dxp`-only).
+[[example]]
+name = "bake"
+required-features = ["dxp"]
+
+[[example]]
+name = "bake_py"
+required-features = ["dxp"]
