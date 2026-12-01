@@ -3660,8 +3660,8 @@ impl FrameLaw {
                 // a banded launch — per-core tiles over positions, the band the launch's own.
                 Program::Rope => FrameLaw::OwnLaw,
                 // the page walk and the pool scatter — gathered and scattered rows, the
-                // pools' own frames.
-                Program::PagedAttn | Program::PagedKvWrite => FrameLaw::OwnLaw,
+                // pools' own frames; the MoE's expert entries are gathered pool rows too.
+                Program::PagedAttn | Program::PagedKvWrite | Program::Moe => FrameLaw::OwnLaw,
                 // door-assembled gather legs — the index sticks' own frames.
                 Program::EmbedRowGather { .. } | Program::ChainStage { .. } => FrameLaw::OwnLaw,
             },
@@ -8915,23 +8915,15 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
     };
     let mut out: Vec<f32> = Vec::new();
     for op in f.operations.iter() {
-        let scalar_side = matches!(
-            op.op_type,
-            OpKind::ArithMulf | OpKind::ArithMinnumf | OpKind::ArithMaxnumf
-        );
-        let binary = scalar_side
-            || matches!(
-                op.op_type,
-                OpKind::ArithAddf | OpKind::ArithSubf | OpKind::ArithDivf
-            );
-        let [a, b] = op.operands[..] else { continue };
-        if !binary {
+        let Some(reader) = splat_reader(op.op_type) else {
             continue;
-        }
+        };
+        let [a, b] = op.operands[..] else { continue };
         for (x, other) in [(a, b), (b, a)] {
             let Some(v) = splat_value(x) else { continue };
-            let absorbed =
-                scalar_side && splat_value(other).is_none() && !bcasts.contains_key(&other);
+            let absorbed = reader == SplatReader::ScalarSide
+                && splat_value(other).is_none()
+                && !bcasts.contains_key(&other);
             if !absorbed && !out.iter().any(|y| y.to_bits() == v.to_bits()) {
                 out.push(v);
             }
@@ -8940,19 +8932,38 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
     Ok(out)
 }
 
+/// How a binary float op reads a splatted constant operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplatReader {
+    /// As a dense buffer of its one value, always.
+    Dense,
+    /// As a scalar operand when the other side is a dense tensor (`ScalarMul`, `ScalarBinary`),
+    /// else as a dense buffer.
+    ScalarSide,
+}
+
+/// ⭐ THE BINARY FLOAT OPS THAT READ A SPLATTED CONSTANT AS AN OPERAND — one statement for the
+/// registry ([`splat_fill_values`]) and the body's prefill ([`dense_splat_operands`]), so the two
+/// cannot disagree about which constants are materialized. The ordered compare is here because the
+/// equality mask lowers to `Elementwise(Equal)` over the compare's own two operands
+/// ([`program_equal_masks`]), and operand resolution fills a splat side like any other.
+fn splat_reader(op: OpKind) -> Option<SplatReader> {
+    match op {
+        OpKind::ArithMulf | OpKind::ArithMinnumf | OpKind::ArithMaxnumf => {
+            Some(SplatReader::ScalarSide)
+        }
+        OpKind::ArithAddf | OpKind::ArithSubf | OpKind::ArithDivf | OpKind::ArithCmpf => {
+            Some(SplatReader::Dense)
+        }
+        _ => None,
+    }
+}
+
 /// The splatted float constants a binary float op reads as OPERANDS — the values the walk's body
 /// materializes before its descriptors begin. A contraction's `outs` and a reduction's init are not
 /// among them: those are the op's own seeds, never read as data.
 fn dense_splat_operands(f: &IRFunction<'static>, o: &Operation<'static>) -> Vec<Ssa> {
-    if !matches!(
-        o.op_type,
-        OpKind::ArithAddf
-            | OpKind::ArithSubf
-            | OpKind::ArithMulf
-            | OpKind::ArithDivf
-            | OpKind::ArithMinnumf
-            | OpKind::ArithMaxnumf
-    ) {
+    if splat_reader(o.op_type).is_none() {
         return Vec::new();
     }
     let def_of = |s: Ssa| f.operations.iter().find(|x| x.result == Some(s));

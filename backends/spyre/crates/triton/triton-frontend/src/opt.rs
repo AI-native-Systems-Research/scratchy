@@ -90,6 +90,11 @@ pub fn make_ttir(m: &mut Module) -> Result<()> {
         changed |= combine_add_ptrs(m);
         changed |= sort_commutative_operands(m);
         changed |= promote_single_trip_loops(m);
+        // DEAD OPS GO BEFORE CSE, as upstream's canonicalizer erases them before its `cse` runs:
+        // CSE keeps the FIRST of two equal ops, so a dead copy left standing would keep its
+        // position and the live one's would be lost — `moe_gathered`'s last top-k round broadcasts
+        // its pick for a compare nothing reads, and the golden keeps the broadcast at its live use.
+        changed |= dce(m);
         changed |= cse(m);
         changed |= dce(m);
         if !changed {

@@ -418,6 +418,7 @@ fn program_kind_tokens(
         Program::PagedAttn => quote! { __KProgram::PagedAttn },
         Program::PagedKvWrite => quote! { __KProgram::PagedKvWrite },
         Program::KvQuantize => quote! { __KProgram::KvQuantize },
+        Program::Moe => quote! { __KProgram::Moe },
         Program::Transpose => quote! { __KProgram::Transpose },
         Program::EmbedRowGather { k, hidden } => {
             let k = proc_macro2::Literal::u32_unsuffixed(*k);

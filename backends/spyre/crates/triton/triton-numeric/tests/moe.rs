@@ -33,6 +33,8 @@ const E: usize = 64;
 const TOP_K: usize = 8;
 const CHUNKS: usize = 2;
 const S: usize = H / CHUNKS;
+/// The gathered kernel's slot tile: `TOP_K` in whole 64-lane sticks.
+const SLOTS: usize = TOP_K.div_ceil(64) * 64;
 
 /// The operands both kernels share, in order.
 const SHARED: &[(&str, &str)] = &[
@@ -50,19 +52,28 @@ const GATHERED_SCRATCH: &[(&str, &str)] = &[("ids", "*i32"), ("wts", "*fp16"), (
 /// `moe_persistent`'s scratch.
 const PERSISTENT_SCRATCH: &[(&str, &str)] = &[("act", "*fp16")];
 
-fn spec(kernel: &str, scratch: &[(&str, &str)], tokens: usize) -> KernelSpec {
+/// `kernel`'s spec: the shared operands then `scratch`, the shared constexprs then `extra`.
+fn spec(
+    kernel: &str,
+    scratch: &[(&str, &str)],
+    tokens: usize,
+    extra: &[(&'static str, usize)],
+) -> KernelSpec {
     let mut signature = HashMap::new();
     for (k, v) in SHARED.iter().chain(scratch) {
         signature.insert(k.to_string(), ArgSpec::parse(v).expect("pointer spec"));
     }
-    let ces: [(&str, Val); 6] = [
-        ("TOKENS", Val::Int(tokens as i128)),
-        ("H", Val::Int(H as i128)),
-        ("I", Val::Int(I as i128)),
-        ("E", Val::Int(E as i128)),
-        ("TOP_K", Val::Int(TOP_K as i128)),
-        ("CHUNKS", Val::Int(CHUNKS as i128)),
-    ];
+    let ces = [
+        ("TOKENS", tokens),
+        ("H", H),
+        ("I", I),
+        ("E", E),
+        ("TOP_K", TOP_K),
+        ("CHUNKS", CHUNKS),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    .map(|(k, v)| (k, Val::Int(v as i128)));
     let mut constexprs = HashMap::new();
     for (k, v) in ces {
         signature.insert(
@@ -326,19 +337,28 @@ fn compare(name: &str, x: &Inputs, got: &[f64], gathered: bool) {
 #[test]
 fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
     const TOKENS: usize = 2;
-    let f = lowered(&spec("moe_gathered", GATHERED_SCRATCH, TOKENS));
+    let f = lowered(&spec(
+        "moe_gathered",
+        GATHERED_SCRATCH,
+        TOKENS,
+        &[("SLOTS", SLOTS)],
+    ));
     let x = inputs(TOKENS);
     let read = execute(
         &f,
         &x,
         vec![
-            (vec![TOKENS, TOP_K], DType::I32),
-            (vec![TOKENS, TOP_K], DType::F16),
+            (vec![TOKENS, SLOTS], DType::I32),
+            (vec![TOKENS, SLOTS], DType::F16),
             (vec![TOKENS * TOP_K, I], DType::F16),
         ],
     );
-    // The routing first: the ids the kernel stored must be the reference's top-k.
-    let got_ids: Vec<usize> = read[&6].iter().map(|&v| v as usize).collect();
+    // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be
+    // the reference's top-k.
+    let got_ids: Vec<usize> = read[&6]
+        .chunks(SLOTS)
+        .flat_map(|row| row[..TOP_K].iter().map(|&v| v as usize))
+        .collect();
     let want_ids: Vec<usize> = (0..TOKENS).flat_map(|t| route(&x, t).0).collect();
     assert_eq!(got_ids, want_ids, "the kernel routed to different experts");
     compare("moe_gathered", &x, &read[&5], true);
@@ -347,7 +367,7 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
 #[test]
 fn the_executed_persistent_kernel_computes_the_references_persistent_moe() {
     const TOKENS: usize = 4;
-    let f = lowered(&spec("moe_persistent", PERSISTENT_SCRATCH, TOKENS));
+    let f = lowered(&spec("moe_persistent", PERSISTENT_SCRATCH, TOKENS, &[]));
     let x = inputs(TOKENS);
     let read = execute(&f, &x, vec![(vec![E * TOKENS, I], DType::F16)]);
     compare("moe_persistent", &x, &read[&5], false);

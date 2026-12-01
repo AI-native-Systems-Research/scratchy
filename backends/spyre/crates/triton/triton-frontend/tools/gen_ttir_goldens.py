@@ -99,8 +99,9 @@ def cases():
     geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2}
     out.append(dict(
         name="moe", fn=moe.moe_gathered,
-        signature={**shared, "ids": "*i32", "wts": "*fp16", "act": "*fp16", **consts},
-        constexprs={"TOKENS": 2, **geometry},
+        signature={**shared, "ids": "*i32", "wts": "*fp16", "act": "*fp16", **consts,
+                   "SLOTS": "constexpr"},
+        constexprs={"TOKENS": 2, **geometry, "SLOTS": 64},
         grid=(1,),
     ))
     out.append(dict(

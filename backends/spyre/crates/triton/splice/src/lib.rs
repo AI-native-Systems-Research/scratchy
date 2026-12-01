@@ -6013,14 +6013,16 @@ mod production_ktir_dump {
             v.push((name, k.src, k.spec, vec![1]));
         }
         // ── moe.py's two forms at the numeric tests' geometry — H=128 in two chunks, I=64,
-        // E=64, top-8; two tokens gathered, four persistent — at grid [1]. ──
-        for (kernel, scratch, tokens) in [
+        // E=64, top-8 (the gathered slots one stick); two tokens gathered, four persistent — at
+        // grid [1]. ──
+        for (kernel, scratch, tokens, extra) in [
             (
                 "moe_gathered",
                 &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")][..],
                 2,
+                &[("SLOTS", Val::Int(64))][..],
             ),
-            ("moe_persistent", &[("act", "*fp16")][..], 4),
+            ("moe_persistent", &[("act", "*fp16")][..], 4, &[][..]),
         ] {
             let ptrs: Vec<(&str, &str)> = [
                 ("x", "*fp16"),
@@ -6033,14 +6035,17 @@ mod production_ktir_dump {
             .into_iter()
             .chain(scratch.iter().copied())
             .collect();
-            let ces = [
+            let ces: Vec<(&str, Val)> = [
                 ("TOKENS", Val::Int(tokens)),
                 ("H", Val::Int(128)),
                 ("I", Val::Int(64)),
                 ("E", Val::Int(64)),
                 ("TOP_K", Val::Int(8)),
                 ("CHUNKS", Val::Int(2)),
-            ];
+            ]
+            .into_iter()
+            .chain(extra.iter().cloned())
+            .collect();
             v.push((kernel, MOE, spec("moe.py", kernel, &ptrs, &ces), vec![1]));
         }
         // ── sample_fwd.py: the token draw at solo and batched grids — the sampler this

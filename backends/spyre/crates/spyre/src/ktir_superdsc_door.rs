@@ -154,6 +154,14 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
             &r,
             lower_function(k, layout, sym_id_base, None, quantized),
         ),
+        // The MoE is its routing's reduces and selects, the routed expert entries' gathers (the
+        // walk's indirect access tiles) and their dots — generic ops of the walk, as the paged
+        // forms'. No door fact is read off the program.
+        Program::Moe => windowed(
+            name,
+            &r,
+            lower_function(k, layout, sym_id_base, None, quantized),
+        ),
         // ⭐ THE CHAINED HEAD'S ROW PRODUCTION — the same no-door-to-cross shape as the
         // transpose: the three legs (slab gather, restickify transpose, row gather) are
         // parameterised by the extents its own regions state. See [`lk::embed_row_gather`]

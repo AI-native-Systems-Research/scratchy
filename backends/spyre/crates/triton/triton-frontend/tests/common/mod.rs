@@ -237,8 +237,14 @@ pub fn expert_slab() -> Case {
 /// One of `kernels/moe.py`'s two forms at `tools/gen_ttir_goldens.py`'s geometry: `H = 128` in
 /// two chunks of one stick, `I = 64`, `E = 64`, top-8, at `tokens` rows. Both take the experts'
 /// input, the router's logits, the three chunked expert pools and the output, then their own
-/// `scratch`.
-fn moe_form(name: &str, kernel: &str, scratch: &[(&str, &str)], tokens: i128) -> Case {
+/// `scratch`; the shared constexprs, then their own `extra`.
+fn moe_form(
+    name: &str,
+    kernel: &str,
+    scratch: &[(&str, &str)],
+    tokens: i128,
+    extra: &[(&'static str, i128)],
+) -> Case {
     let shared: &[(&str, &str)] = &[
         ("x", "*fp16"),
         ("router_logits", "*fp16"),
@@ -247,14 +253,18 @@ fn moe_form(name: &str, kernel: &str, scratch: &[(&str, &str)], tokens: i128) ->
         ("down", "*fp16"),
         ("out", "*fp16"),
     ];
-    let constexprs = [
-        ("TOKENS", Val::Int(tokens)),
-        ("H", Val::Int(128)),
-        ("I", Val::Int(64)),
-        ("E", Val::Int(64)),
-        ("TOP_K", Val::Int(8)),
-        ("CHUNKS", Val::Int(2)),
-    ];
+    let constexprs: Vec<(&str, Val)> = [
+        ("TOKENS", tokens),
+        ("H", 128),
+        ("I", 64),
+        ("E", 64),
+        ("TOP_K", 8),
+        ("CHUNKS", 2),
+    ]
+    .into_iter()
+    .chain(extra.iter().copied())
+    .map(|(k, v)| (k, Val::Int(v)))
+    .collect();
     let sig: Vec<(&str, &str)> = shared
         .iter()
         .chain(scratch)
@@ -264,19 +274,27 @@ fn moe_form(name: &str, kernel: &str, scratch: &[(&str, &str)], tokens: i128) ->
     build(name, "spyre/moe", kernel, &sig, &constexprs)
 }
 
-/// `moe_gathered` at two tokens; its scratch is the routed ids, weights and activations.
+/// `moe_gathered` at two tokens, its slots one stick; its scratch is the routed ids, weights and
+/// activations.
 pub fn moe() -> Case {
     moe_form(
         "moe",
         "moe_gathered",
         &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")],
         2,
+        &[("SLOTS", 64)],
     )
 }
 
 /// `moe_persistent` at four tokens; its scratch is every expert's activations.
 pub fn moe_persistent() -> Case {
-    moe_form("moe_persistent", "moe_persistent", &[("act", "*fp16")], 4)
+    moe_form(
+        "moe_persistent",
+        "moe_persistent",
+        &[("act", "*fp16")],
+        4,
+        &[],
+    )
 }
 
 /// `rmsnorm.py`'s `SIGNATURE`.

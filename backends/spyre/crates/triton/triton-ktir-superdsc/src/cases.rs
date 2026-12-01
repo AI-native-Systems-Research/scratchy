@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE TWENTY-FIVE CONFIGURATIONS, STATED ONCE.
+//! THE TWENTY-SIX CONFIGURATIONS, STATED ONCE.
 //!
 //! A "configuration" is a `.py` fixture plus the `tl.constexpr` values and the launch grid it is
 //! compiled at. Three consumers need that tuple: `examples/bake_py` (the dxp bake),
@@ -82,6 +82,10 @@ pub const ALL: &[&str] = &[
     // ⭐ THE PROMPT CHUNK'S ATTENTION, from the card's own kernel: the same 20-token chunk's walk
     // over its one page (see the row).
     "paged_attn_prefill_prompt",
+    // ⭐ THE GATHERED MoE at a decode step's one token, from the card's own kernel, at
+    // gemma-4-26b-a4b's widths: hidden 2816 in the chunk law's 4 chunks, inter 704, 128 experts,
+    // top-8.
+    "moe_gathered_decode",
 ];
 
 pub fn root() -> PathBuf {
@@ -672,6 +676,36 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
             vec![1],
             Program::PagedAttn,
         ),
+        // `_derive_moe_chunks(2816, 8, 64, 32)` = 4: 44 sticks, and 4 chunks × top-8 = 32 entries
+        // spread over the 32 cores.
+        "moe_gathered_decode" => (
+            kernel_spec(
+                "moe",
+                "moe_gathered",
+                &[
+                    ("x", "*fp16"),
+                    ("router_logits", "*fp16"),
+                    ("gate", "*fp16"),
+                    ("up", "*fp16"),
+                    ("down", "*fp16"),
+                    ("out", "*fp16"),
+                    ("ids", "*i32"),
+                    ("wts", "*fp16"),
+                    ("act", "*fp16"),
+                ],
+                &[
+                    ("TOKENS", Val::Int(1)),
+                    ("H", Val::Int(2816)),
+                    ("I", Val::Int(704)),
+                    ("E", Val::Int(128)),
+                    ("TOP_K", Val::Int(8)),
+                    ("CHUNKS", Val::Int(4)),
+                    ("SLOTS", Val::Int(64)),
+                ],
+            ),
+            vec![1],
+            Program::Moe,
+        ),
         "hash_noise" => (
             spec(
                 "hash_noise_probe",
@@ -1220,7 +1254,7 @@ mod tests {
         }
         assert_eq!(
             super::ALL.len(),
-            25,
+            26,
             "a configuration was added or removed: update ALL (and the module title) deliberately"
         );
     }

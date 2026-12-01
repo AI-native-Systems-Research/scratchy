@@ -33,6 +33,10 @@ Where Triton spells a torch op differently, the spelling is Triton's and the op 
   (`(expert_out * weights[..., None]).sum(dim=1)`).
 * `tl.exp` takes f32, so the softmax is the f32 island their `_route_reduce_dtype` asks for at
   `E` a whole number of sticks, narrowed back as their `.to(router_logits.dtype)` narrows it.
+* Their top-k values and ids are `[rows, top_k]`; here a token's slots are a tile `SLOTS` wide,
+  `TOP_K` rounded up to whole sticks (the device computes over whole sticks, as their persistent
+  route widens its weights to `stick` lanes). Slot `j < TOP_K` holds the `j`-th pick; the rest
+  hold weight 0 and are never read.
 
 Every loop is `tl.static_range`: every offset but the routed expert id is a trace-time constant,
 and the id is the only data-dependent address in the program.
@@ -40,10 +44,10 @@ and the id is the only data-dependent address in the program.
 THE SPLICE'S OWN CONTRACT:
 
 * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`, then the scratch the
-  program round-trips through memory: `ids` `[TOKENS, TOP_K]`, the routed expert ids as int32
-  (the slab gather reads its index through a pointer); `wts` `[TOKENS, TOP_K]`, the routing
+  program round-trips through memory: `ids` `[TOKENS, SLOTS]`, the routed expert ids as int32
+  (the slab gather reads its index through a pointer); `wts` `[TOKENS, SLOTS]`, the routing
   weights; `act` `[TOKENS * TOP_K, I]`, the activated rows (their `activated`).
-* CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`.
+* CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`, `SLOTS`.
 * GRID: `[1]`.
 """
 
@@ -64,10 +68,36 @@ def _gelu_tanh(g, ROWS: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def _take_max(p, lanes):
+    """One round of `torch.topk` over `p` `[TOKENS, E]`: each row's maximum `[TOKENS, 1]`, the
+    highest lane holding it `[TOKENS, 1]`, and that lane's one-hot `[TOKENS, E]` mask. `lanes` is
+    the ONE-BASED lane number `[1, E]` (`lane + 1`), and so is the lane returned.
+
+    Spelled in the device's vocabulary: a compare is the 0/1 tile `(a == b).to(f16)` (the
+    device's `Equal`), never an `i1` feeding a select; every value is a 2-D tile, and a value
+    broadcast across a row or column is a reduce's result with its unit dim inserted. The lane is
+    `max(hit · lanes)`, exact for every lane an f16 holds as an integer (up to 2048), and one-based
+    so that a lane missing from `hit` (a 0) never ties one in it."""
+    mx = tl.max(p, 1).to(tl.float16)[:, None]
+    hit = (p == mx).to(tl.float16)
+    pick = tl.max(hit * lanes, 1).to(tl.float16)[:, None]
+    sel = (lanes == pick).to(tl.float16)
+    return mx, pick, sel
+
+
+@triton.jit
+def _mask_taken(p, sel, TOKENS: tl.constexpr, E: tl.constexpr):
+    """The round's lane taken out of the next: a probability lies in `[0, 1]`, so the taken lane
+    pushed down by 2 lies below every lane still in the row."""
+    return p - sel * tl.full([TOKENS, E], 2.0, tl.float16)
+
+
+@triton.jit
 def moe_gathered(x, router_logits, gate, up, down, out,  #
                  ids, wts, act,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
-                 E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr):
+                 E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
+                 SLOTS: tl.constexpr):
     S: tl.constexpr = H // CHUNKS
 
     # ── `_routing_weights`, `full_softmax` ────────────────────────────────────────
@@ -79,34 +109,26 @@ def moe_gathered(x, router_logits, gate, up, down, out,  #
     probs = tl.fdiv(ex, tl.sum(ex, 1)[:, None]).to(tl.float16)
 
     # `selected_values, indices = _topk(probs, top_k)`, `TOP_K` rounds (see the module doc).
-    # Every select is tile-on-tile f16: a bare Python float in a `tl.where` becomes an f32 tensor.
-    # A per-lane value enters a `[TOKENS, E]` select as itself (`tl.where` broadcasts it), never
-    # as `offs + zeros`: that add of a zero splat is the shape upstream's `reorder-broadcast`
-    # rewrites, and staying out of its reach keeps our make_ttir and theirs one form.
-    offs = tl.arange(0, E).to(tl.float16)
-    koffs = tl.arange(0, TOP_K).to(tl.float16)
-    vals = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
-    idsf = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
-    neg_inf = tl.full([TOKENS, E], float("-inf"), tl.float16)
-    no_lane = tl.full([TOKENS, E], -1.0, tl.float16)
-    one_k = tl.full([TOP_K], 1.0, tl.float16)
-    zero_k = tl.zeros([TOP_K], dtype=tl.float16)
+    lanes = (tl.arange(0, E) + 1).to(tl.float16)[None, :]
+    koffs = tl.arange(0, SLOTS).to(tl.float16)[None, :]
+    vals = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
+    picks = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
     p = probs
     for j in tl.static_range(0, TOP_K):
-        mx = tl.max(p, 1).to(tl.float16)
-        lanes = tl.where(p == mx[:, None], offs[None, :], no_lane)
-        idx = tl.max(lanes, 1).to(tl.float16)
-        oh = tl.where(koffs == j, one_k, zero_k)[None, :]
-        vals = vals + mx[:, None] * oh
-        idsf = idsf + idx[:, None] * oh
-        p = tl.where(offs[None, :] == idx[:, None], neg_inf, p)
+        mx, pick, sel = _take_max(p, lanes)
+        oh = (koffs == j).to(tl.float16)
+        vals = vals + mx * oh
+        picks = picks + pick * oh
+        p = _mask_taken(p, sel, TOKENS, E)
+    # The one-based picks, back to expert ids.
+    idsf = picks - tl.full([TOKENS, SLOTS], 1.0, tl.float16)
 
     # `weights = selected_values / selected_values.sum(-1, keepdim=True)`.
     weights = tl.fdiv(vals, tl.sum(vals, 1).to(tl.float16)[:, None])
 
     # The routed ids land as int32: the slab gather reads them back through a pointer.
-    ids_desc = tl.make_tensor_descriptor(ids, shape=[TOKENS, TOP_K], strides=[TOP_K, 1],
-                                         block_shape=[TOKENS, TOP_K])
+    ids_desc = tl.make_tensor_descriptor(ids, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
+                                         block_shape=[TOKENS, SLOTS])
     ids_desc.store([0, 0], idsf.to(tl.int32))
 
     # ── the gathered experts ─────────────────────────────────────────────────────────
@@ -121,17 +143,17 @@ def moe_gathered(x, router_logits, gate, up, down, out,  #
                                          block_shape=[1, S])
     act_desc = tl.make_tensor_descriptor(act, shape=[TOKENS * TOP_K, I], strides=[I, 1],
                                          block_shape=[1, I])
-    w_desc = tl.make_tensor_descriptor(wts, shape=[TOKENS, TOP_K], strides=[TOP_K, 1],
-                                       block_shape=[1, TOP_K])
-    w_desc_all = tl.make_tensor_descriptor(wts, shape=[TOKENS, TOP_K], strides=[TOP_K, 1],
-                                           block_shape=[TOKENS, TOP_K])
+    w_desc = tl.make_tensor_descriptor(wts, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
+                                       block_shape=[1, SLOTS])
+    w_desc_all = tl.make_tensor_descriptor(wts, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
+                                           block_shape=[TOKENS, SLOTS])
     w_desc_all.store([0, 0], weights)
 
     # `activated = _activation(gate_out, up_out, "gelu_tanh")` for every routed row
     # `t * TOP_K + j`, staged in `act` as their `activated` is a tensor of those rows.
     for t in tl.static_range(0, TOKENS):
         for j in tl.static_range(0, TOP_K):
-            e = tl.load(ids + (t * TOP_K + j))
+            e = tl.load(ids + (t * SLOTS + j))
             # `gate_out = torch.bmm(inputs, gate[slice_index])`, summed over the chunks
             # (`gate_out.reshape(rows, chunks, 1, inter).sum(dim=1)`); `up_out` the same.
             gate_out = tl.zeros([1, I], dtype=tl.float16)
@@ -151,13 +173,12 @@ def moe_gathered(x, router_logits, gate, up, down, out,  #
         for c in tl.static_range(0, CHUNKS):
             acc = tl.zeros([1, S], dtype=tl.float16)
             for j in tl.static_range(0, TOP_K):
-                e = tl.load(ids + (t * TOP_K + j))
-                d = tl.reshape(down_desc.load([e * CHUNKS + c, 0, 0]), [I, S])
+                e = tl.load(ids + (t * SLOTS + j))
+                d =tl.reshape(down_desc.load([e * CHUNKS + c, 0, 0]), [I, S])
                 part = tl.dot(act_desc.load([t * TOP_K + j, 0]), d,
                               tl.zeros([1, S], dtype=tl.float16))
-                w = tl.sum(tl.where(koffs[None, :] == j, wrow,
-                                    tl.zeros([1, TOP_K], tl.float16)), 1)
-                acc = acc + part * w[:, None]
+                w = tl.sum(wrow * (koffs == j).to(tl.float16), 1)[:, None]
+                acc = acc + part * w
             out_desc.store([t, c * S], acc)
 
 
@@ -198,19 +219,15 @@ def moe_persistent(x, router_logits, gate, up, down, out,  #
     # `_moe_persistent_routing`: `_, selected = _topk(values, top_k)`, `TOP_K` rounds as
     # `moe_gathered`'s; `keep_by_index(values, selected, -1, 0.0)` keeps each selected lane's
     # probability and zeroes the rest; `weights / weights.sum(-1, keepdim=True)`.
-    offs = tl.arange(0, E).to(tl.float16)
-    neg_inf = tl.full([TOKENS, E], float("-inf"), tl.float16)
-    no_lane = tl.full([TOKENS, E], -1.0, tl.float16)
-    zero_e = tl.zeros([TOKENS, E], dtype=tl.float16)
-    kept = zero_e
+    # A lane is taken at most once, so adding each round's one-hot share of `probs` keeps every
+    # selected lane's probability exactly and leaves the rest 0.
+    lanes = (tl.arange(0, E) + 1).to(tl.float16)[None, :]
+    kept = tl.zeros([TOKENS, E], dtype=tl.float16)
     p = probs
     for j in tl.static_range(0, TOP_K):
-        mx = tl.max(p, 1).to(tl.float16)
-        lanes = tl.where(p == mx[:, None], offs[None, :], no_lane)
-        idx = tl.max(lanes, 1).to(tl.float16)
-        sel = offs[None, :] == idx[:, None]
-        kept = tl.where(sel, probs, kept)
-        p = tl.where(sel, neg_inf, p)
+        mx, pick, sel = _take_max(p, lanes)
+        kept = kept + probs * sel
+        p = _mask_taken(p, sel, TOKENS, E)
     route = tl.fdiv(kept, tl.sum(kept, 1).to(tl.float16)[:, None])
 
     # ── `_experts`: `for_each_tile` over the experts ──────────────────────────────────
@@ -250,6 +267,6 @@ def moe_persistent(x, router_logits, gate, up, down, out,  #
             d = tl.reshape(down_desc.load([e * CHUNKS + c, 0, 0]), [I, S])
             part = tl.dot(act_desc.load([e * TOKENS, 0]), d,
                           tl.zeros([TOKENS, S], dtype=tl.float16))
-            w = tl.sum(tl.where(offs[None, :] == e, route, zero_e), 1)
-            acc = acc + part * w[:, None]
+            w = tl.sum(route * (lanes == e + 1).to(tl.float16), 1)[:, None]
+            acc = acc + part * w
         out_desc.store([0, c * S], acc)

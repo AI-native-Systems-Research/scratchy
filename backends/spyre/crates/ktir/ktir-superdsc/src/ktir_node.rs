@@ -270,6 +270,13 @@ pub enum Program {
     /// one whole `[T, kv_width]` tensor saturated and cast to float8 e4m3, its ops lowered one by one
     /// by the walk. Its parameters: the f16 rows, then the float8 rows.
     KvQuantize,
+    /// THE MIXTURE OF EXPERTS — `kernels/moe.py`, spyre-inference's `_moe_gathered` /
+    /// `_moe_persistent`: the routing from the router's logits, then each routed expert's chunk
+    /// entries read from the pools (the gathered form's `ktdp.construct_indirect_access_tile`
+    /// loads at the routed ids; the persistent form's direct loads at every expert). Their
+    /// parameters: `x`, `router_logits`, the gate, up and down pools, `out`, then the kernel's
+    /// scratch. Its SuperDSC lowering is the generic whole-function route, as the paged forms'.
+    Moe,
     /// A 2-D BLOCK TRANSPOSE of a whole tensor — `[mb, out]` → `[out, mb]`, one
     /// `interslicetranspose_fp16` on the PT unit. See
     /// [`transpose`](crate::emit::lower_ktir_to_superdsc::transpose).

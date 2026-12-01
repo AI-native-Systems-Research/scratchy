@@ -923,7 +923,10 @@ fn reserved_consts_for(p: Program) -> Option<&'static [&'static str]> {
         // are bound at the paged step's reserved tids (`PAGED_STEP_BASE`), but as parameters: no
         // body names one.
         | Program::PagedAttn
-        | Program::PagedKvWrite => None,
+        | Program::PagedKvWrite
+        // The MoE's pools, logits and scratch are tensor parameters the host binds; no body
+        // names a reserved tid.
+        | Program::Moe => None,
         // ⭐ NO ENTRY POINT ON THIS LADDER, SO NO CONSTANTS TO NAME. None of these programs has a
         // body this crate's door can reach — the splice's registry produces none of them (its
         // by-name refusals stop their SubOps at the producer), and the door itself refuses them by
@@ -1223,6 +1226,8 @@ fn scales_for(
         // write is a pure scatter; neither reads the registry.
         | Program::PagedAttn
         | Program::PagedKvWrite
+        // The MoE's constants (the gelu's, the softmax's) are immediates of its own body.
+        | Program::Moe
         // `EmbedRowGather` and `ChainStage` are the spyre door's `#603` bodies (see the
         // same note at `reserved_consts_for`); on THIS ladder they are refused at both
         // the splice and the door, so there is no body to ask.
