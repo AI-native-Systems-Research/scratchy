@@ -7602,8 +7602,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 // the query HEAD, and each head contracts against its kv head's kernel block — the
                 // page's OWN block, unexpanded: the group of query heads that share a kv head folds
                 // into the contraction's own flat row
-                // ([`crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split`]'s
-                // group form), so every core reads one kernel at one start and NO expansion op runs.
+                // ([`crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split_grouped`],
+                // under the fold minted here, once), so every core reads one kernel at one start.
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
@@ -7628,18 +7628,20 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         ));
                     }
                     let heads = geom.heads;
-                    if !heads.is_multiple_of(batch) || !w.v_rows.is_multiple_of(batch) {
+                    let Some(fold) =
+                        crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::GqaFold::of(
+                            heads, batch,
+                        )
+                    else {
                         return err(format!(
                             "{}: {heads} query heads over a {batch}-batch kernel t{} `[{}, {}]` — \
                              each kv head serves a whole group of query heads",
                             f.name, w.tid, w.v_rows, w.v_cols
                         ));
-                    }
+                    };
                     Lowering::BatchMatmul {
-                        batch: heads,
-                        activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner {
-                            group: heads / batch,
-                        },
+                        batch: fold.heads(),
+                        activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner { fold },
                     }
                 }
                 Lowering::BatchMatmul {

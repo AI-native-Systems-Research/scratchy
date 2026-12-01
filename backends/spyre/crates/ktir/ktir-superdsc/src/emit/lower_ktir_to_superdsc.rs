@@ -6250,10 +6250,10 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     }
     let stick = Fp16::ELEMS_PER_STICK;
     // The kernel's own block count: under the query-row-major form each KV head's block serves a
-    // whole `group` of query heads, so the kernel holds `batch / group` blocks; every other form
-    // holds one per batch.
+    // whole group of query heads, so the kernel holds the fold's kv heads; every other form holds
+    // one per batch.
     let kernel_batches = match activation {
-        BatchFrame::HeadsInner { group } => batch / group,
+        BatchFrame::HeadsInner { fold } => fold.kv_heads(),
         BatchFrame::Flat | BatchFrame::Blocks => batch,
     };
     if batch == 0 || !a.v_rows.is_multiple_of(batch) || !w.v_rows.is_multiple_of(kernel_batches) {
@@ -6281,7 +6281,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // the rows split into the plan's chunks and every batch on every core, its kernel the kv head's
     // own block read from HBM at one start — the group of query heads that share a kv head folded
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
-    if let BatchFrame::HeadsInner { group } = activation {
+    if let BatchFrame::HeadsInner { fold } = activation {
         let Some(crate::placement::WalkDivision::HeadsInner { chunks }) =
             layout.and_then(|l| l.lx_division.get())
         else {
@@ -6289,15 +6289,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 "{name}: a query-row-major contraction outside the plan that holds the walk so"
             ));
         };
-        use crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::{
-            BatchRows, matmul_opspec_rows_split,
-        };
-        let op = matmul_opspec_rows_split(
-            batch,
+        use crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split_grouped;
+        let op = matmul_opspec_rows_split_grouped(
+            fold,
             (m, n, k),
             chunks,
-            group,
-            (BatchRows::Inner, BatchRows::Inner),
             (&a.name(), &w.name(), &out.name()),
         )
         .map_err(|message| Error {
@@ -6411,10 +6407,13 @@ pub enum BatchFrame {
     /// The query-row-major frame of the prompt trip ([`crate::placement::WalkDivision::HeadsInner`]):
     /// the stick-major flat frame `[r·b, c]` with batch `i`'s row `p` at flat row `p·b + i`, every
     /// batch's row `p` together — read and written by the row-split contraction
-    /// ([`crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split`]) against
-    /// the kernel's own kv-head blocks, `group` query heads to one: the group folds into the flat
-    /// row's own `y` place (`p·batch + kv·group + g`), and the kernel is read once per kv head.
-    HeadsInner { group: u32 },
+    /// ([`crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split_grouped`])
+    /// against the kernel's own kv-head blocks, the fold's group of query heads to one: the group
+    /// folds into the flat row's own `y` place (`p·heads + kv·group + g`), and the kernel is read once
+    /// per kv head.
+    HeadsInner {
+        fold: crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::GqaFold,
+    },
 }
 
 /// A rank-3 `linalg.transpose` `[b, r, c] → [b, c, r]` — ONE 2-D relayout per batch, through the
