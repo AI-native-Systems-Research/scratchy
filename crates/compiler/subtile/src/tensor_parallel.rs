@@ -2305,27 +2305,37 @@ mod tests {
     #[test]
     fn a_per_head_v_norm_keeps_the_kv_write_head_split() {
         let input = per_head_v_norm_input();
-        let sf = shard::<TpWorld<4>>(&input, SplitGranule::of::<64>(), &[]).unwrap();
-        assert_eq!(
-            kinds(&sf),
-            vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce]
-        );
-        // V, its view, its norm and its flatten; the rope append; the attention.
-        for (i, want) in [
-            (3, Placement::Split(Axis::Cols)),
-            (6, Placement::Split(Axis::Cols)),
-            (8, Placement::Split(Axis::Cols)),
-            (9, Placement::Split(Axis::Cols)),
-        ] {
-            assert_eq!(sf.placements[i], want, "op {i}");
-        }
-        for i in [4, 5] {
-            assert!(
-                matches!(sf.placements[i], Placement::Split(Axis::HeadRows { .. })),
-                "op {i}: {:?}",
-                sf.placements[i]
+        // At tp4 a rank holds 2 of the 8 KV heads; at tp8 exactly one, so a norm wider than a
+        // head could not keep the split there.
+        fn placed<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{}",
+                T::RANKS
             );
+            // V, its flatten, the rope append and the attention stay column-split.
+            for i in [3, 6, 8, 9] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::Cols),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            // The per-head view and its norm split by head rows.
+            for i in [4, 5] {
+                assert!(
+                    matches!(sf.placements[i], Placement::Split(Axis::HeadRows { .. })),
+                    "tp{} op {i}: {:?}",
+                    T::RANKS,
+                    sf.placements[i]
+                );
+            }
         }
+        placed::<TpWorld<4>>(&input);
+        placed::<TpWorld<8>>(&input);
         sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
