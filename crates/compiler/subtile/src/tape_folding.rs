@@ -1728,35 +1728,53 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         };
         let q = self.peel(q0, gain_norm, unit_norm)?;
         let k = self.peel(k0, gain_norm, unit_norm)?;
-        // V is not peeled: the fold fires only when the rope's V operand is the per-head view
-        // around a unit norm (`[m, heads·d] → [m·heads, d]`, the norm, and back to the split's own
-        // width), every op of it read by the next alone. The kernel norms each head itself, so it
-        // reads the projection the split read. A unit norm over the whole row is not what the
-        // kernel computes, so it never folds.
-        let single = |j: usize| self.absorbed[j].is_none() && self.consumers[j] == 1;
-        let per_head = |j: usize| match ops.op(j) {
-            SubOp::Reshape {
-                rows: RowScale::Times(h),
-                ..
-            } => h.get() > 1,
-            _ => false,
-        };
-        let Some(norm) = ops
-            .in_op(v0, 0)?
-            .filter(|_| row_preserving_view(ops.op(v0)))
+        // V is not peeled. The kernel norms each head of the layer's class itself, so it absorbs a
+        // unit norm of V only where that norm is one head wide: the rope's V operand IS such a
+        // norm (a class of one kv head, whose row is its head), or the per-head view around one
+        // (`[m, heads·d] → [m·heads, d]`, the norm, and back to the split's own width). Every op
+        // folded is read by the next alone. A norm over any other width is not what the kernel
+        // computes, so it never folds.
+        let SubOp::RopeAppend {
+            attention, attn, ..
+        } = ops.op(i)
         else {
             return Ok(());
         };
-        let Some(split) = ops.in_op(norm, 0)?.filter(|s| per_head(*s)) else {
-            return Ok(());
+        let head = attention.class(attn.class()).head_dim().get();
+        let single = |j: usize| self.absorbed[j].is_none() && self.consumers[j] == 1;
+        let (v, v_folded) = if ops.kind(v0) == unit_norm {
+            if ops.cols[v0] != head {
+                return Ok(());
+            }
+            (ops.in_op(v0, 0)?.unwrap_or(v0), vec![v0])
+        } else {
+            let per_head = |j: usize| match ops.op(j) {
+                SubOp::Reshape {
+                    rows: RowScale::Times(h),
+                    ..
+                } => h.get() > 1,
+                _ => false,
+            };
+            let Some(norm) = ops
+                .in_op(v0, 0)?
+                .filter(|_| row_preserving_view(ops.op(v0)))
+            else {
+                return Ok(());
+            };
+            let Some(split) = ops.in_op(norm, 0)?.filter(|s| per_head(*s)) else {
+                return Ok(());
+            };
+            let Some(raw) = ops.in_op(split, 0)? else {
+                return Ok(());
+            };
+            if ops.kind(norm) != unit_norm
+                || ops.cols[norm] != head
+                || ops.cols[v0] != ops.cols[raw]
+            {
+                return Ok(());
+            }
+            (raw, vec![v0, norm, split])
         };
-        let Some(raw) = ops.in_op(split, 0)? else {
-            return Ok(());
-        };
-        if ops.kind(norm) != unit_norm || ops.cols[v0] != ops.cols[raw] {
-            return Ok(());
-        }
-        let (v, v_folded) = (raw, [v0, norm, split]);
         if !v_folded.iter().all(|j| single(*j)) {
             return Ok(());
         }
@@ -3233,11 +3251,11 @@ mod tests {
         assert_eq!(f.role(s[12]), StepRole::Absorbed { into: s[13] });
     }
 
-    /// A unit norm over V's whole row is not what the kernel computes (it norms each head), so the
-    /// rope never folds it: the norm stays a step of its own and the rope only pairs with the
-    /// rotation.
+    /// A unit norm over V's whole row of several heads is not what the kernel computes (it norms
+    /// each head), so the rope never folds it: the norm stays a step of its own and the rope only
+    /// pairs with the rotation.
     #[test]
-    fn a_rope_never_folds_a_whole_row_unit_norm_of_its_v() {
+    fn a_rope_never_folds_a_unit_norm_of_v_wider_than_its_head() {
         let mut ops = rope_ops(false);
         // The view, the norm and the flatten (10..=12) become one unit norm over the projection;
         // the rope and the tail move to 11 and 12.
@@ -3260,6 +3278,38 @@ mod tests {
         assert_eq!(f.role(s[11]), StepRole::Drives(&paired));
         assert_eq!(f.role(s[10]), StepRole::Kept);
         assert!(f.fold_facts().normed_rope.is_empty());
+    }
+
+    /// A unit norm over V's whole row folds when that row is one head: a class of one kv head
+    /// (Gemma's global V), whose row the kernel's per-head norm covers exactly.
+    #[test]
+    fn a_rope_folds_a_whole_row_unit_norm_of_a_one_head_v() {
+        let mut ops = rope_ops(false);
+        let (_, _, mut rope, mut tail) = (
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+        );
+        ops[10] = op(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![Op(2)]);
+        // One kv head of 128 lanes: V's whole row is its head.
+        rope.op = SubOp::rope_append(
+            one_layer_attention(256, 128, 128),
+            crate::subtile_ir::RopeClass::Base,
+            0,
+            AttnMask::Causal,
+            RopeFormTag::NeoX,
+        );
+        rope.inputs[3] = Op(10);
+        ops.push(rope);
+        tail.inputs = vec![Op(6), Op(11)];
+        ops.push(tail);
+        let (s, f) = rope_fold_of(ops, &TABLE);
+        assert_eq!(f.role(s[10]), StepRole::Absorbed { into: s[11] });
+        assert_eq!(
+            f.fold_facts().normed_rope.into_iter().collect::<Vec<_>>(),
+            [s[11]]
+        );
     }
 
     /// A coded KV writer folds the codec's K and V encodes after it into the command its own
