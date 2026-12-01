@@ -2256,4 +2256,88 @@ mod tests {
         assert_eq!(quantizes.len(), 2, "the split quantize and the whole one");
         assert_eq!(quantizes[1].inputs, [InputRef::Op(sf.collectives[0].op)]);
     }
+
+    /// The decode layer with Gemma's V: normed per head (`v_norm`, `RMSNormNoScale(head_dim)`) —
+    /// split into its kv heads, unit-normed, flattened back — between `v_proj` and its readers.
+    fn per_head_v_norm_input() -> LoweringInput {
+        let (h, kv, hd) = (2048, 512, 64);
+        let mut input = crate::fixtures::one_layer_input_shaped(h, kv, 8192, hd);
+        // Ops after `v_proj` (3) move up by the three the norm inserts; V's readers read the
+        // flatten (6) where they read the projection.
+        let shift = |r: &mut InputRef| match r {
+            InputRef::Op(j) if *j > 3 => *j += 3,
+            InputRef::Op(3) => *r = InputRef::Op(6),
+            _ => {}
+        };
+        for o in &mut input.ops[4..] {
+            o.inputs.iter_mut().for_each(shift);
+        }
+        let heads = NonZeroU32::new(kv / hd).unwrap();
+        let one = NonZeroU32::new(1).unwrap();
+        let norm = [
+            OpDesc::literal(
+                SubOp::Reshape {
+                    rows: crate::subtile_ir::RowScale::Times(heads),
+                    cols: hd,
+                },
+                1,
+                vec![InputRef::Op(3)],
+            ),
+            OpDesc::literal(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![InputRef::Op(4)]),
+            OpDesc::literal(
+                SubOp::Reshape {
+                    rows: crate::subtile_ir::RowScale::Times(one),
+                    cols: kv,
+                },
+                1,
+                vec![InputRef::Op(5)],
+            ),
+        ];
+        input.ops.splice(4..4, norm);
+        input.result += 3;
+        input
+    }
+
+    /// ⭐ A PER-HEAD NORM KEEPS THE KV WRITE HEAD-SPLIT. The view turns V's column split into a
+    /// head-row split, the norm keeps it, the flatten turns it back — so the KV writer and the
+    /// attention stay head-split on every rank, with no gather of V, and the forward is the
+    /// unsharded one.
+    #[test]
+    fn a_per_head_v_norm_keeps_the_kv_write_head_split() {
+        let input = per_head_v_norm_input();
+        // At tp4 a rank holds 2 of the 8 KV heads; at tp8 exactly one, so a norm wider than a
+        // head could not keep the split there.
+        fn placed<T: World>(input: &LoweringInput) {
+            let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
+            assert_eq!(
+                kinds(&sf),
+                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                "tp{}",
+                T::RANKS
+            );
+            // V, its flatten, the rope append and the attention stay column-split.
+            for i in [3, 6, 8, 9] {
+                assert_eq!(
+                    sf.placements[i],
+                    Placement::Split(Axis::Cols),
+                    "tp{} op {i}",
+                    T::RANKS
+                );
+            }
+            // The per-head view and its norm split by head rows.
+            for i in [4, 5] {
+                assert!(
+                    matches!(sf.placements[i], Placement::Split(Axis::HeadRows { .. })),
+                    "tp{} op {i}: {:?}",
+                    T::RANKS,
+                    sf.placements[i]
+                );
+            }
+        }
+        placed::<TpWorld<4>>(&input);
+        placed::<TpWorld<8>>(&input);
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
 }
