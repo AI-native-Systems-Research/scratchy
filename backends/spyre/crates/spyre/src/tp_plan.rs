@@ -142,7 +142,12 @@ mod tests {
                 hidden_bytes * u64::from(WINDOW_ROWS)
             );
             assert_eq!(consume_fragments::<T>(operands[0], 1).unwrap().len(), 1);
-            assert_eq!(consume_fragments::<T>(operands[0], WINDOW_ROWS).unwrap().len(), 1);
+            assert_eq!(
+                consume_fragments::<T>(operands[0], WINDOW_ROWS)
+                    .unwrap()
+                    .len(),
+                1
+            );
         }
         at_every_world!(check);
     }
@@ -173,7 +178,10 @@ mod tests {
                     * u64::from(<Fp16 as DataFormat>::WORD_LENGTH)
                     * u64::from(ANSWER_ROWS)
             );
-            assert_eq!(consume_fragments::<T>(operand, ANSWER_ROWS).unwrap().len(), 1);
+            assert_eq!(
+                consume_fragments::<T>(operand, ANSWER_ROWS).unwrap().len(),
+                1
+            );
             let as_tokens = CollectiveOperand::new(CollectiveRows::Tokens, operand.cols());
             assert!(RecvWindow::<T>::block_bytes_for(as_tokens).is_none());
             assert_eq!(
@@ -881,7 +889,11 @@ mod tests {
             assert_eq!(first.segment, SegRole::Weight.segment());
             assert_eq!(first.offset % 128, 0);
             let hidden = CollectiveOperand::new(CollectiveRows::Tokens, 2048);
-            assert_eq!(first.size, hidden.block_bytes(), "the down projection's all-reduce");
+            assert_eq!(
+                first.size,
+                hidden.block_bytes(),
+                "the down projection's all-reduce"
+            );
             for (i, tid) in blocks.iter().enumerate() {
                 let p = layout.placements[tid];
                 assert_eq!((p.segment, p.bank, p.size), (first.segment, 0, first.size));

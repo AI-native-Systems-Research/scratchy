@@ -35,7 +35,7 @@
 //! Reshape as the identity over the element sequence (exactly the law whose
 //! device-side cost this fusion deletes).
 
-use scratchy_subtile::extent::{Dims, Extent};
+use scratchy_subtile::extent::Dims;
 use scratchy_subtile::subtile_ir::{
     EwKind, GainConvention, RowScale, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId,
     TensorRegion, TensorShape,

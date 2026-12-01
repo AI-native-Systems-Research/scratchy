@@ -88,8 +88,6 @@ half = { workspace = true }
 memmap2 = { workspace = true }
 anyhow = { workspace = true }
 tracing = { workspace = true }
-# The bake's group digest (`group_digest`) — the version the workspace already builds.
-sha2 = "0.11"
 # `graph_wiring` lowers the unrolled graph's nodes in parallel.
 rayon = { workspace = true }
 serde = { workspace = true }
@@ -153,3 +151,8 @@ ktir-emulator = { path = "../ktir/ktir-emulator", optional = true, features = ["
 # it keeps a typo in the cfg name an error while stopping the lint complaining about the name itself.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# Writes the device compiler's input (`write_dxp_input`): the dump's, which links deeptools-rs.
+[[example]]
+name = "dump_tp_consume_sdsc"
+required-features = ["superdsc-dump"]

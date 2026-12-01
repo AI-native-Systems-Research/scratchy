@@ -151,7 +151,7 @@ sent back regardless of how well it works:
 
 Pick your target's CLI (`scr` on metal: `-p scratchy-target-metal-cli`; `spyre`: built in
 its own workspace, `cd backends/spyre-hw && cargo build`, a card build with senlib-rs checked
-out inside the tree — [docs/BUILD.md](docs/BUILD.md#building-spyre-for-a-card); `cuda`: built in its own workspace,
+out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda`: built in its own workspace,
 `cd backends/cuda && cargo build`, FP8 models only) and
 name at least one model. Naming zero models is a **build-time panic**, not a
 silent empty binary.
@@ -199,8 +199,9 @@ break:
 ```bash
 # Format (fmt job) — cheap, run it always
 cargo fmt --all -- --check
-cargo fmt --manifest-path backends/spyre/Cargo.toml --all -- --check
-cargo fmt --manifest-path backends/spyre-hw/Cargo.toml --all -- --check
+# spyre's two: no `--all`, which would also format senlib-rs (in-tree, not this repo's code)
+cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
+rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
 
 # macOS / metal job

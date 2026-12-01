@@ -1149,16 +1149,17 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
         .filter(|_| <T as ktir_superdsc::collective::World>::SHARDED)
         .map(|n| crate::tp_plan::collective_operand(n, ir));
-    let block = ktir_superdsc::collective::RecvWindow::<T>::block_for(operands).map_err(|widest| {
-        SuperDscError(format!(
-            "a collective's operand ({:?} rows, {} columns) is {} bytes a block — no receive \
+    let block =
+        ktir_superdsc::collective::RecvWindow::<T>::block_for(operands).map_err(|widest| {
+            SuperDscError(format!(
+                "a collective's operand ({:?} rows, {} columns) is {} bytes a block — no receive \
              window of a {}-rank world holds it",
-            widest.rows(),
-            widest.cols(),
-            widest.block_bytes(),
-            <T as ktir_superdsc::collective::World>::RANKS
-        ))
-    })?;
+                widest.rows(),
+                widest.cols(),
+                widest.block_bytes(),
+                <T as ktir_superdsc::collective::World>::RANKS
+            ))
+        })?;
     if let Some(block) = block {
         let w = SegRole::Weight.segment();
         let window = ktir_superdsc::collective::RecvWindow::<T>::new(align128(seg_bytes[w]), block)

@@ -905,8 +905,11 @@ jobs:
       # backends/spyre, backends/spyre-hw and backends/cuda are their own workspaces, so the root
       # --all above never reaches them. `cargo fmt` resolves backends/spyre's manifests, whose
       # device compiler sits in the in-tree senlib-rs checkout: the stub satisfies that resolution.
+      # No `--all` here: it would also format the workspace's path dependencies outside it, and
+      # the device compiler is senlib-rs's code (the stub's, on this runner), not this tree's. The
+      # workspace's members are every crate under backends/spyre.
       - run: scripts/ci-senlib-stub.sh
-      - run: cargo fmt --manifest-path backends/spyre/Cargo.toml --all -- --check
+      - run: cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
       - run: cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
       # backends/spyre-hw is its own workspace too, but `cargo fmt` there resolves the
       # workspace's manifests and its flex-rs path dep reaches for the in-tree senlib-rs
