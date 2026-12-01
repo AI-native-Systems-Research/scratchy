@@ -45,7 +45,11 @@ def gemma4():
             ks_heads = reshape(ks, [num_tokens * num_key_value_heads, head_dim])
             ks_heads = rmsnorm(ks_heads, self_attn.k_norm[layer])
             ks = reshape(ks_heads, [num_tokens, num_key_value_heads * head_dim])
-            vs = rmsnorm_unit(gemm(pre_attn_normed, self_attn.v_proj[layer]))
+            # HF's `v_norm` is per head too (`RMSNormNoScale(head_dim)`), as the global V's.
+            vs = gemm(pre_attn_normed, self_attn.v_proj[layer])
+            vs_heads = reshape(vs, [num_tokens * num_key_value_heads, head_dim])
+            vs_heads = rmsnorm_unit(vs_heads)
+            vs = reshape(vs_heads, [num_tokens, num_key_value_heads * head_dim])
             (qs, ks, vs) = rope_append(qs, ks, vs, positions, rotary_local, kv_cache[layer])
             attns = sliding_attention(qs, ks, vs, kv_cache[layer], block_table)
             oproj = gemm(attns, self_attn.o_proj[layer])
