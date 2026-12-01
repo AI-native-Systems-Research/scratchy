@@ -1526,7 +1526,10 @@ mod rows_split_tests {
         // stick-blocked row frame is `c·16·8·64` elements (a row's place in its first stick
         // group, `rows` interleaved inside one — the RowBlocked packing), `×2` bytes.
         let step = (0..8).map(|c| c * 16 * 8 * 64 * 2).collect::<Vec<u64>>();
-        assert_eq!(ops[0], (serde_json::json!(["y", "x", "mb", "in"]), step.clone()));
+        assert_eq!(
+            ops[0],
+            (serde_json::json!(["y", "x", "mb", "in"]), step.clone())
+        );
         assert_eq!(ops[2], (serde_json::json!(["y", "x", "mb", "out"]), step));
     }
 }

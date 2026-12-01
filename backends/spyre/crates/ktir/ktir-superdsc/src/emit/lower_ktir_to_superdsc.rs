@@ -6256,10 +6256,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         BatchFrame::HeadsInner { group } => batch / group,
         BatchFrame::Flat | BatchFrame::Blocks => batch,
     };
-    if batch == 0
-        || !a.v_rows.is_multiple_of(batch)
-        || !w.v_rows.is_multiple_of(kernel_batches)
-    {
+    if batch == 0 || !a.v_rows.is_multiple_of(batch) || !w.v_rows.is_multiple_of(kernel_batches) {
         return err(format!(
             "{name}: a {batch}-batch contraction over t{} `[{}, {}]` and t{} `[{}, {}]` — each \
              operand's flat frame holds whole batches (the kernel's {kernel_batches})",

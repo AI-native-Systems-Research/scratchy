@@ -7000,9 +7000,11 @@ mod walk_on_the_card {
             // stick wide), and the query's one `* SCALE`, taken out of the
             // trip so the score tile is not scaled again every page.
             assert!(
-                ops[..first].iter().all(|e| ["fill", "gather", "permute", "scalarmul"]
+                ops[..first]
                     .iter()
-                    .any(|p| e.op_name.starts_with(p))),
+                    .all(|e| ["fill", "gather", "permute", "scalarmul"]
+                        .iter()
+                        .any(|p| e.op_name.starts_with(p))),
                 "mq={mq}: only fills, the query's gather, its relayout and its scale precede the body"
             );
             assert_eq!(
@@ -7601,9 +7603,7 @@ mod walk_on_the_card {
         );
         let laid: Vec<&str> = ops
             .iter()
-            .filter(|e| {
-                e.op_name.starts_with("gather_o") || e.op_name.starts_with("transpose_o")
-            })
+            .filter(|e| e.op_name.starts_with("gather_o") || e.op_name.starts_with("transpose_o"))
             .filter_map(|e| e.arg_bindings.last().map(|a| a.buffer.as_str()))
             .collect();
         for &i in &bmms {
