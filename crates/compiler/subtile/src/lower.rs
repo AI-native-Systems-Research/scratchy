@@ -16,7 +16,7 @@
 //! fused arm, so fusion must happen before scheduling places the pair
 //! on workers.
 
-use crate::subtile_ir::{Arch, EwKind, NeoX, OpStage, RopeForm, SourceShape, SubOp};
+use crate::subtile_ir::{Arch, EwKind, NeoX, SourceShape, SubOp};
 
 /// One input edge of an op: a prior op's output, or an external source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,73 +195,6 @@ pub enum AdditiveOffset {
     Bias,
     /// A view: operand 0's offset, unchanged.
     OfOperand0,
-}
-
-impl<F: RopeForm, S: OpStage> SubOp<F, S> {
-    /// This op's [`AdditiveOffset`], or `None` for an op a cached K/V is never
-    /// produced by. Exhaustive: a new op states its rule before it compiles.
-    pub fn additive_offset(&self) -> Option<AdditiveOffset> {
-        use SubOp as O;
-        match self {
-            O::MatmulTile { .. }
-            | O::SumReduce { .. }
-            | O::RmsNorm { .. }
-            | O::RmsNormApply { .. }
-            | O::RmsNormUnit { .. } => Some(AdditiveOffset::Absent),
-            O::Elementwise(EwKind::BiasAdd) => Some(AdditiveOffset::Bias),
-            // A float8 quantize carries its operand's offset: it rounds the values it is given.
-            O::Reshape { .. } | O::KvQuantize { .. } => Some(AdditiveOffset::OfOperand0),
-            O::Elementwise(
-                EwKind::Silu
-                | EwKind::Gelu
-                | EwKind::Mul
-                | EwKind::Add
-                | EwKind::QuickGelu
-                | EwKind::GeluErf
-                | EwKind::Relu2
-                | EwKind::Sub,
-            )
-            | O::RmsNormReduce { .. }
-            | O::TanhSoftCap { .. }
-            | O::ScalarWeightMul
-            | O::GateSplit { .. }
-            | O::GateApply
-            | O::Concat { .. }
-            | O::GateScale
-            | O::LoadRows { .. }
-            | O::EmbeddingGather { .. }
-            | O::VisionRope
-            | O::VarlenAttention { .. }
-            | O::EncoderAttn { .. }
-            | O::GatedDeltaNet
-            | O::Mamba2 { .. }
-            | O::CaptureHidden { .. }
-            | O::DraftConv { .. }
-            | O::DraftAttention { .. }
-            | O::DraftContextKv { .. }
-            | O::DraftWindowStore
-            | O::DraftWindowLoad
-            | O::DraftSelect
-            | expansion_ops!()
-            | O::ScalarMul { .. }
-            | O::SiluMul
-            | O::Mean
-            | O::SliceCols { .. }
-            | O::MlaRopeQ { .. }
-            | O::MlaAppend { .. }
-            | O::HeadMatmul { .. }
-            | O::MlaAttend { .. }
-            | O::AllReduce
-            | O::AllGather { .. }
-            | O::RopeRotate { .. }
-            | O::RopeAppend { .. }
-            | O::KvAppend { .. }
-            | O::AttnDecode { .. }
-            | O::Sample { .. }
-            | O::EmbedRowGather { .. }
-            | O::ChainStage { .. } => None,
-        }
-    }
 }
 
 /// The projection — its op index and weight — whose bias the KV operand

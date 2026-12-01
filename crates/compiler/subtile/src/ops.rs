@@ -71,6 +71,13 @@
 //!     the correct default for any op, so an op without a rule costs collectives, never
 //!     correctness.
 //!
+//! - `second` is the shape of a two-output op's SECOND buffer: `[none]` (one output), `[out]` (the
+//!   first output's), `[in1]` (operand 1's).
+//! - `offset` is the learned constant its output carries on top of the input-dependent part
+//!   ([`crate::lower::AdditiveOffset`]), which a per-vector-norm KV codec removes: `[absent]`
+//!   (a projection or a norm), `[bias]` (its bias source, operand 1), `[in0]` (operand 0's: a view
+//!   or a float8 quantize), `[none]` (an op no cached K/V is produced by).
+//!
 //! Rows after `@expansion` are the ops one construct expands to (an arch-level MoE block, or the KV
 //! codec or sampled rows a target's facts insert); they also generate `expansion_ops!()`, the
 //! pattern a target without them refuses by.
@@ -82,130 +89,180 @@ macro_rules! for_each_subop {
         $cb! {
             // 2 = [act, W] fp16 / affine; 3 = [act, W, w_scale] fp8 W8A8.
             MatmulTile [SubOp::MatmulTile { .. }] arity = (|n| n == 2 || n == 3),
-                cols = [field n], rows = [in0], gemm_w = [in 1], tp = [contract];
+                cols = [field n], rows = [in0], gemm_w = [in 1], tp = [contract],
+                second = [none], offset = [absent];
             SumReduce [SubOp::SumReduce { .. }] arity = (|n| n >= 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [linear];
+                gemm_w = [none], tp = [linear],
+                second = [none], offset = [absent];
             // The one op with its own row scale: `m · mult / div`, stated by its payload.
             Reshape [SubOp::Reshape { .. }] arity = (|n| n == 1), cols = [field cols],
-                rows = [scale rows], gemm_w = [none], tp = [view];
+                rows = [scale rows], gemm_w = [none], tp = [view],
+                second = [none], offset = [in0];
             Silu [SubOp::Elementwise(EwKind::Silu)] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             Gelu [SubOp::Elementwise(EwKind::Gelu)] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             QuickGelu [SubOp::Elementwise(EwKind::QuickGelu)] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [pointwise];
+                rows = [in0], gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             GeluErf [SubOp::Elementwise(EwKind::GeluErf)] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [pointwise];
+                rows = [in0], gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             Relu2 [SubOp::Elementwise(EwKind::Relu2)] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [pointwise];
+                rows = [in0], gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             Mul [SubOp::Elementwise(EwKind::Mul)] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             Add [SubOp::Elementwise(EwKind::Add)] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [linear];
+                gemm_w = [none], tp = [linear],
+                second = [none], offset = [none];
             Sub [SubOp::Elementwise(EwKind::Sub)] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             BiasAdd [SubOp::Elementwise(EwKind::BiasAdd)] arity = (|n| n == 2), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [pointwise];
+                rows = [in0], gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [bias];
             ScalarMul [SubOp::ScalarMul { .. }] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [linear];
+                gemm_w = [none], tp = [linear],
+                second = [none], offset = [none];
             SiluMul [SubOp::SiluMul] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             RmsNorm [SubOp::RmsNorm { .. }] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [rowwise];
+                gemm_w = [none], tp = [rowwise],
+                second = [none], offset = [absent];
             RmsNormReduce [SubOp::RmsNormReduce { .. }] arity = (|n| n == 1), cols = [one],
-                rows = [in0], gemm_w = [none], tp = [rowwise];
+                rows = [in0], gemm_w = [none], tp = [rowwise],
+                second = [none], offset = [none];
             RmsNormApply [SubOp::RmsNormApply { .. }] arity = (|n| n == 3), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [rowwise];
+                rows = [in0], gemm_w = [none], tp = [rowwise],
+                second = [none], offset = [absent];
             RopeRotate [SubOp::RopeRotate { .. }] arity = (|n| n == 3), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [heads];
+                gemm_w = [none], tp = [heads],
+                second = [none], offset = [none];
             // E.12: RopeAppend takes [K, cos, sin, V, K_cache, V_cache]
             // — the caches are per-layer PrefixK / PrefixV sources used
             // as TMA-store destinations for the new decode token's K/V.
             RopeAppend [SubOp::RopeAppend { .. }] arity = (|n| n == 6), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [heads];
+                gemm_w = [none], tp = [heads],
+                second = [none], offset = [none];
             // `[K, V, K_cache, V_cache]`: the un-rotated writer.
             KvAppend [SubOp::KvAppend { .. }] arity = (|n| n == 4), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [heads];
+                gemm_w = [none], tp = [heads],
+                second = [none], offset = [none];
             // `[Q, (K_seg, V_seg)...]`, optionally with a trailing
             // `[num_heads]` sinks weight source (gpt-oss attention
             // sinks — a 6th input read as a weight, not a K/V pair).
             AttnDecode [SubOp::AttnDecode { .. }] arity = (|n| (n >= 3 && n % 2 == 1) || n == 6),
-                cols = [q_width_masked attention mask], rows = [in0], gemm_w = [none], tp = [heads];
+                cols = [q_width_masked attention mask], rows = [in0], gemm_w = [none], tp = [heads],
+                second = [none], offset = [none];
             TanhSoftCap [SubOp::TanhSoftCap { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [pointwise];
+                rows = [in0], gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [none];
             RmsNormUnit [SubOp::RmsNormUnit { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [rowwise];
+                rows = [in0], gemm_w = [none], tp = [rowwise],
+                second = [none], offset = [absent];
             ScalarWeightMul [SubOp::ScalarWeightMul] arity = (|n| n == 2), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [linear];
+                rows = [in0], gemm_w = [none], tp = [linear],
+                second = [none], offset = [none];
             GateSplit [SubOp::GateSplit { .. }] arity = (|n| n == 1), cols = [field half_cols],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [out], offset = [none];
             GateApply [SubOp::GateApply] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             Concat [SubOp::Concat { .. }] arity = (|n| n == 2), cols = [field cols],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             GateScale [SubOp::GateScale] arity = (|n| n == 3), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // Splash's DFlash2 drafter. The ring a draft attention reads and a context commit
             // writes is runtime-ambient per layer, as a GDN's state: no operand.
             CaptureHidden [SubOp::CaptureHidden { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[x, dynamic, base]`, plus the residual for the finishing stage.
             DraftConv [SubOp::DraftConv { .. }] arity = (|n| n == 3 || n == 4), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[qkv, q_norm, k_norm, cos, sin]`.
             DraftAttention [SubOp::DraftAttention { .. }] arity = (|n| n == 5),
-                cols = [field width], rows = [in0], gemm_w = [none], tp = [whole];
+                cols = [field width], rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[kv, k_norm, cos, sin]`.
             DraftContextKv [SubOp::DraftContextKv { .. }] arity = (|n| n == 4), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[context]`: its window is runtime-ambient per lane, its positions the forward's.
             DraftWindowStore [SubOp::DraftWindowStore] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             DraftWindowLoad [SubOp::DraftWindowLoad] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[logits, selector, predecessor_codebook, successor_codebook]`.
             DraftSelect [SubOp::DraftSelect] arity = (|n| n == 4), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // Host-staged: the buffer is delivered by the runtime, not by an operand — so there is
             // no operand to inherit rows from.
             LoadRows [SubOp::LoadRows { .. }] arity = (|n| n == 0), cols = [field width],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // The index table is a runtime input, not an operand — hence ONE.
             EmbeddingGather [SubOp::EmbeddingGather { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             VisionRope [SubOp::VisionRope] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [in1], offset = [none];
             VarlenAttention [SubOp::VarlenAttention { .. }] arity = (|n| n == 3), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             EncoderAttn [SubOp::EncoderAttn { .. }] arity = (|n| n == 3),
                 cols = [q_width_base attention],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             GatedDeltaNet [SubOp::GatedDeltaNet] arity = (|n| n == 5), cols = [in1], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             Mamba2 [SubOp::Mamba2 { .. }] arity = (|n| n == 2), cols = [field inner],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             Mean [SubOp::Mean] arity = (|n| n == 1), cols = [one], rows = [in0], gemm_w = [none],
-                tp = [rowwise];
+                tp = [rowwise],
+                second = [none], offset = [none];
             // Multi-head latent attention. Its cache is runtime-ambient per layer, as a GDN's
             // state: no operand. The per-head matmul's weight is staged by its own path, not as
             // a gemm's.
             SliceCols [SubOp::SliceCols { .. }] arity = (|n| n == 1), cols = [field cols],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             MlaRopeQ [SubOp::MlaRopeQ { .. }] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[latent, k_pe]`: the output is the rotated key.
             MlaAppend [SubOp::MlaAppend { .. }] arity = (|n| n == 2), cols = [in1], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             HeadMatmul [SubOp::HeadMatmul { .. }] arity = (|n| n == 2), cols = [field n],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[q_latent, q, k_pe]`: the output is as wide as the latent queries.
             MlaAttend [SubOp::MlaAttend { .. }] arity = (|n| n == 3), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // Inserted by `tensor_parallel::shard` alone — never stated by a front end.
             AllReduce [SubOp::AllReduce] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [collective];
+                gemm_w = [none], tp = [collective],
+                second = [none], offset = [none];
             AllGather [SubOp::AllGather { .. }] arity = (|n| n == 1), cols = [field cols],
-                rows = [in0], gemm_w = [none], tp = [collective];
+                rows = [in0], gemm_w = [none], tp = [collective],
+                second = [none], offset = [none];
             // The token draw: one `[rows, PAD_V]` logits block, its four
             // per-row `[rows, 1]` seed word tables and per-row temperature
             // reciprocals, plus the twenty staged tables (functions of the
@@ -219,25 +276,29 @@ macro_rules! for_each_subop {
             // equal). ⭐ NO ROW WORD in the key (the P3 localization
             // ruling, 2026-10-27): the seed quadruple is request-owned.
             Sample [SubOp::Sample { .. }] arity = (|n| n == 26), cols = [stick],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // The chained head's row gather: `[s_stick, l_stick, embed_matrix]` —
             // the s stick's rows out (one per request), `hidden` wide (the op's
             // own field, never a shape read). The matrix is read as DATA already
             // staged as the lm-head's gemm weight; classifying it gemm_w here
             // would double-stage it.
             EmbedRowGather [SubOp::EmbedRowGather { .. }] arity = (|n| n == 3),
-                cols = [field hidden], rows = [in0], gemm_w = [none], tp = [whole];
+                cols = [field hidden], rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // The pick staged into the persistent chain placements through the
             // decompose tables: the fresh s-value stick out, one u32 stick wide
             // (`[ustick]` — CHAIN_IDX_BLOCK, the SENUINT32 stick), one row per
             // pick row (the write-through is GPU-only, RopeAppend's law).
             ChainStage [SubOp::ChainStage { .. }] arity = (|n| n == 5), cols = [ustick],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // A float8 KV writer's whole-tensor quantize: `[x]`, the writer's value operand, out at
             // its shape — an arena activation, so not an expansion row (an expansion op's output is
             // a runtime store off the arena).
             KvQuantize [SubOp::KvQuantize { .. }] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [pointwise],
+                second = [none], offset = [in0];
             // The ops one construct expands to (a MoE block, a KV codec's steps, sampled rows) —
             // also generating `expansion_ops!()`, the pattern a target without them refuses by.
             @expansion
@@ -245,58 +306,81 @@ macro_rules! for_each_subop {
             // this step's tokens. An un-rotated writer (`kv_append`, Nemotron-H) has no rotary
             // row, so its encode reads the cache alone.
             KvEncode [SubOp::KvEncode { .. }] arity = (|n| (1..=3).contains(&n)), cols = [one],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             KvStage [SubOp::KvStage { .. }] arity = (|n| n == 1), cols = [one], rows = [m],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[q, out, packed_k, packed_v]`, optionally with the attention's
             // trailing `[num_heads]` sinks weight source (gpt-oss attention
             // sinks — the 5th input read as a weight, as the dense form's 6th).
             AttnPackedKv [SubOp::AttnPackedKv] arity = (|n| n == 4 || n == 5), cols = [in1],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouterNorm [SubOp::RouterNorm { .. }] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouterLogits [SubOp::RouterLogits { .. }] arity = (|n| n == 2), cols = [nz experts],
-                rows = [in0], gemm_w = [in 1], tp = [whole];
+                rows = [in0], gemm_w = [in 1], tp = [whole],
+                second = [none], offset = [none];
             RouteSoftmax [SubOp::RouteSoftmax] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteSigmoidBias [SubOp::RouteSigmoidBias { .. }] arity = (|n| n == 2), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteBias [SubOp::RouteBias { .. }] arity = (|n| n == 2), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteArgsort [SubOp::RouteArgsort] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteTopK [SubOp::RouteTopK { .. }] arity = (|n| n == 1), cols = [nz k], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteGatherScores [SubOp::RouteGatherScores] arity = (|n| n == 2), cols = [in1],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteScale [SubOp::RouteScale { .. }] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteRenorm [SubOp::RouteRenorm] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             RouteExpertScale [SubOp::RouteExpertScale { .. }] arity = (|n| n == 3), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // The MoE pair-row ops: their `[pairs]` cols class lays the rows out `[m, k·w]`, so the
             // registered row count is the token count and the pair structure is the target's to
             // derive. ExpertUnsort restores TOKEN order from pair rows.
             ExpertSort [SubOp::ExpertSort { .. }] arity = (|n| n == 2), cols = [pairs in0 k],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             ExpertMatmul [SubOp::ExpertMatmul { .. }] arity = (|n| n == 3 || n == 4), cols = [pairs n k],
-                rows = [m], gemm_w = [in 2], tp = [whole];
+                rows = [m], gemm_w = [in 2], tp = [whole],
+                second = [none], offset = [none];
             ExpertGatedAct [SubOp::ExpertGatedAct { .. }] arity = (|n| n == 2), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             ExpertAct [SubOp::ExpertAct { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             ExpertUnsort [SubOp::ExpertUnsort] arity = (|n| n == 2), cols = [in0], rows = [m],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             ExpertCombine [SubOp::ExpertCombine { .. }] arity = (|n| n == 2), cols = [field hidden],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [whole],
+                second = [none], offset = [none];
             // `[rows, over, weight]`, or `[.., weight, w_scale]` for an fp8 matmul.
             AllRowsMatmul [SubOp::AllRowsMatmul] arity = (|n| n == 3 || n == 4), cols = [in1],
-                rows = [in0], gemm_w = [in 2], tp = [whole];
+                rows = [in0], gemm_w = [in 2], tp = [whole],
+                second = [none], offset = [none];
         }
     };
 }
@@ -440,16 +524,52 @@ macro_rules! __tp_body {
     };
 }
 
+// ── Derived: the second output ──────────────────────────────────────
+// `[none]` — one output; `[out]` — the first output's shape (`GateSplit`'s gate, both halves of the
+// doubled `q_proj` row); `[in1]` — operand 1's (`VisionRope`'s k', its k's).
+macro_rules! __second_body {
+    ($out:ident, $operand:ident, [none]) => {
+        None
+    };
+    ($out:ident, $operand:ident, [out]) => {
+        Some($out)
+    };
+    ($out:ident, $operand:ident, [in1]) => {
+        Some($operand(1))
+    };
+}
+
+// ── Derived: the additive offset ────────────────────────────────────
+// `[absent]` — a projection or a norm; `[bias]` — adds its bias source (operand 1); `[in0]` — a
+// view, or a float8 quantize that rounds the values it is given: operand 0's; `[none]` — an op no
+// cached K/V is produced by.
+macro_rules! __offset_body {
+    ([none]) => {
+        None
+    };
+    ([absent]) => {
+        Some($crate::lower::AdditiveOffset::Absent)
+    };
+    ([bias]) => {
+        Some($crate::lower::AdditiveOffset::Bias)
+    };
+    ([in0]) => {
+        Some($crate::lower::AdditiveOffset::OfOperand0)
+    };
+}
+
 macro_rules! __derive_registry {
     ($( $kind:ident [$pat:pat] arity = (|$an:ident| $arity:expr), cols = $cols:tt,
-        rows = $rows:tt, gemm_w = $gw:tt, tp = $tp:tt; )*
+        rows = $rows:tt, gemm_w = $gw:tt, tp = $tp:tt, second = $sec:tt,
+        offset = $off:tt; )*
      @expansion $( $ek:ident [$ep:pat] arity = (|$ean:ident| $ea:expr), cols = $ec:tt,
-        rows = $erc:tt, gemm_w = $egw:tt, tp = $etp:tt; )*) => {
+        rows = $erc:tt, gemm_w = $egw:tt, tp = $etp:tt, second = $esec:tt,
+        offset = $eoff:tt; )*) => {
         __derive_registry! {
             $( $kind [$pat] arity = (|$an| $arity), cols = $cols, rows = $rows, gemm_w = $gw,
-                tp = $tp; )*
+                tp = $tp, second = $sec, offset = $off; )*
             $( $ek [$ep] arity = (|$ean| $ea), cols = $ec, rows = $erc, gemm_w = $egw,
-                tp = $etp; )*
+                tp = $etp, second = $esec, offset = $eoff; )*
         }
 
         /// Every op an arch-level construct expands to, as ONE match pattern (use it with
@@ -462,7 +582,8 @@ macro_rules! __derive_registry {
         }
     };
     ($( $kind:ident [$pat:pat] arity = (|$an:ident| $arity:expr), cols = $cols:tt,
-        rows = $rows:tt, gemm_w = $gw:tt, tp = $tp:tt; )*) => {
+        rows = $rows:tt, gemm_w = $gw:tt, tp = $tp:tt, second = $sec:tt,
+        offset = $off:tt; )*) => {
         /// An op without its fields: how a declared target table names an op. Derived from the
         /// registry, so no table keeps a parallel list.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -553,6 +674,28 @@ macro_rules! __derive_registry {
                 use $crate::subtile_ir::{EwKind, SubOp};
                 match self {
                     $( $pat => __tp_body!($tp), )*
+                }
+            }
+            /// The `(rows, cols)` of a two-output op's SECOND buffer, given its first output's
+            /// `out` and its operands' shapes (`operand(k)`, `k` below the op's arity); `None`
+            /// for an op with one output (its row's `second` class).
+            pub fn second_output_shape(
+                &self,
+                out: (u32, u32),
+                operand: impl Fn(usize) -> (u32, u32),
+            ) -> Option<(u32, u32)> {
+                use $crate::subtile_ir::{EwKind, SubOp};
+                match self {
+                    $( $pat => __second_body!(out, operand, $sec), )*
+                }
+            }
+
+            /// The op's [`crate::lower::AdditiveOffset`], or `None` for an op a cached K/V is
+            /// never produced by (its row's `offset` class).
+            pub fn additive_offset(&self) -> Option<$crate::lower::AdditiveOffset> {
+                use $crate::subtile_ir::{EwKind, SubOp};
+                match self {
+                    $( $pat => __offset_body!($off), )*
                 }
             }
         }
