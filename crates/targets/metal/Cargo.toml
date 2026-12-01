@@ -94,7 +94,7 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "MTL4PipelineState",
     "MTL4SpecializedFunctionDescriptor",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSRange", "NSString"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSRange", "NSString"] }
 # `device::gpu_cores` reads the GPU core count from the IO registry.
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFNumber", "CFString"] }
 dispatch2 = "0.3"

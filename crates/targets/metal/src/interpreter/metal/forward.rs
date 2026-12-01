@@ -330,7 +330,26 @@ pub enum DeviceInputInto {
 pub enum Delivered {
     /// It ran, for its GPU span.
     Ok(GpuSpan),
-    Err(String),
+    Err(GpuFault),
+}
+
+/// A command buffer's GPU execution error, as its commit feedback reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GpuFault {
+    /// The GPU could not keep what the command buffer declares resident: the driver's
+    /// kIOGPUCommandBufferCallbackErrorOutOfMemory, under `MTL4CommandQueueErrorOutOfMemory` or
+    /// `MTLCommandBufferErrorOutOfMemory`.
+    OutOfMemory(String),
+    /// Any other execution error.
+    Other(String),
+}
+
+impl std::fmt::Display for GpuFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::OutOfMemory(msg) | Self::Other(msg) => f.write_str(msg),
+        }
+    }
 }
 
 /// A command buffer's span on the GPU: its commit feedback's `GPUEndTime - GPUStartTime`, the time
@@ -366,7 +385,7 @@ impl CommitFeedback {
     }
 
     /// What it said, waiting for the handler to say it.
-    fn wait(&self) -> Delivered {
+    pub(crate) fn wait(&self) -> Delivered {
         let started = std::time::Instant::now();
         let mut d = self.delivered.lock().expect("commit feedback mutex");
         loop {
@@ -664,7 +683,7 @@ impl From<WorkerError> for ForwardError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CommitFeedback, Delivered};
+    use super::{CommitFeedback, Delivered, GpuFault};
 
     /// A wait that starts before the commit feedback arrives, as it can once the shared event has
     /// fired, waits for it, and every wait after sees the same: a failed command buffer is never
@@ -676,10 +695,12 @@ mod tests {
             let feedback = std::sync::Arc::clone(&feedback);
             move || {
                 std::thread::sleep(std::time::Duration::from_millis(50));
-                feedback.deliver(Delivered::Err("out of memory".into()));
+                feedback.deliver(Delivered::Err(GpuFault::OutOfMemory(
+                    "out of memory".into(),
+                )));
             }
         });
-        let failed = Delivered::Err("out of memory".into());
+        let failed = Delivered::Err(GpuFault::OutOfMemory("out of memory".into()));
         assert_eq!(feedback.wait(), failed, "the first wait");
         assert_eq!(feedback.wait(), failed, "a later wait");
         handler.join().expect("the handler thread");

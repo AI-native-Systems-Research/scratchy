@@ -25,6 +25,11 @@ pub const BASE_MAX_NUM_SEQS: usize = SchedulerConfig::DEFAULT_MAX_NUM_SEQS;
 /// what "affordable" means.
 pub const KV_FLOOR_BYTES: usize = 1 << 30;
 
+/// The redundancy buffer every budget leaves unclaimed beside weights, activations and KV
+/// ([`compute_available_kv_bytes`]): ONE home, read by the KV formula, the width resolver and the
+/// held-budget law ([`held_ceiling`]).
+pub const REDUNDANCY_BYTES: usize = 150 * 1024 * 1024;
+
 /// Everything the shared unset-`--max-num-seqs` resolver needs. A backend
 /// builds this at the END of `load_model` (weights resident, the model's
 /// GDN config answerable) and nothing else — the resolver is backend-neutral
@@ -69,11 +74,6 @@ pub struct MaxNumSeqsFacts {
 }
 
 impl MaxNumSeqsFacts {
-    /// The 150 MiB redundancy buffer `compute_available_kv_bytes` subtracts
-    /// alongside weights and activations — the resolver budgets the same
-    /// term so an unset default leaves the same KV the formula would.
-    const REDUNDANCY_BYTES: usize = 150 * 1024 * 1024;
-
     /// The largest width whose per-sequence + fixed costs still leave the KV
     /// floor AFTER the snapshot pool the ONE law carves from those leftovers:
     /// `budget − fixed − n·per_row − pool(n) ≥ KV_FLOOR_BYTES`. Floored at
@@ -92,7 +92,9 @@ impl MaxNumSeqsFacts {
         let fixed = self
             .allocated_bytes
             .saturating_add(self.peak_activation_bytes)
-            .saturating_add(Self::REDUNDANCY_BYTES);
+            // The redundancy buffer `compute_available_kv_bytes` subtracts: the resolver budgets
+            // the same term so an unset default leaves the same KV the formula would.
+            .saturating_add(REDUNDANCY_BYTES);
         // What a width leaves after its own per-row and the fixed terms…
         let left = |n: usize| {
             budget
@@ -258,10 +260,39 @@ pub fn compute_available_kv_bytes(
     peak_activation_bytes: usize,
     gpu_memory_utilization: f64,
 ) -> usize {
-    let redundancy_buffer: usize = 150 * 1024 * 1024; // 150 MiB
-    let non_kv_cache = weights_and_overhead + peak_activation_bytes + redundancy_buffer;
+    let non_kv_cache = weights_and_overhead + peak_activation_bytes + REDUNDANCY_BYTES;
     let requested = (total_memory as f64 * gpu_memory_utilization) as usize;
     requested.saturating_sub(non_kv_cache)
+}
+
+/// ⭐ THE HELD-BUDGET LAW — the largest budget ceiling the device keeps resident, for a backend
+/// that maps what its budget sizes before it serves, and so can ask the device first.
+///
+/// A device's own working-set figure is a recommendation, not the limit its driver enforces on
+/// what is resident at once, and no API states that limit. So the budget is sized under the
+/// device's figure (`asked`), and `holds(ceiling)` sizes the budget under `ceiling` and asks the
+/// device whether it keeps what that budget maps resident. A device that holds `asked` gets it
+/// unchanged, for one probe. Otherwise the ceilings between `held` (one known to fit: what is
+/// resident already) and `asked` are bisected until the gap is within [`REDUNDANCY_BYTES`], the
+/// margin every budget already leaves unclaimed. The largest ceiling the device held is returned,
+/// and `held` when it held none of them: the caller's budget guard then names what does not fit.
+pub fn held_ceiling<E>(
+    asked: usize,
+    held: usize,
+    mut holds: impl FnMut(usize) -> Result<bool, E>,
+) -> Result<usize, E> {
+    if holds(asked)? {
+        return Ok(asked);
+    }
+    let (mut lo, mut hi) = (held.min(asked), asked);
+    while hi - lo > REDUNDANCY_BYTES {
+        let mid = lo + (hi - lo) / 2;
+        match holds(mid)? {
+            true => lo = mid,
+            false => hi = mid,
+        }
+    }
+    Ok(lo)
 }
 
 /// Outcome of target-reactive prefill-bucket selection.
@@ -374,7 +405,7 @@ mod max_num_seqs_default_tests {
     /// sized against.
     fn kv_left(f: &MaxNumSeqsFacts, width: usize) -> i64 {
         let per_row = f.recurrent_per_slot_bytes.unwrap_or(0) + f.sampler_bytes_per_row;
-        let fixed = f.allocated_bytes + f.peak_activation_bytes + MaxNumSeqsFacts::REDUNDANCY_BYTES;
+        let fixed = f.allocated_bytes + f.peak_activation_bytes + super::REDUNDANCY_BYTES;
         let left = f.device_budget_bytes.unwrap_or(0) - fixed - per_row * width;
         let pool = match f.snapshot_pool.as_ref() {
             None => 0,
@@ -858,5 +889,74 @@ mod bucket_selection_tests {
             .max(weights + est_floored + KV_FLOOR_BYTES as u64)
             .min(working_set);
         assert!(refloored >= floored);
+    }
+}
+
+#[cfg(test)]
+mod held_ceiling_tests {
+    use super::{REDUNDANCY_BYTES, held_ceiling};
+
+    const GIB: usize = 1024 * 1024 * 1024;
+
+    /// The ceilings a device whose driver keeps `limit` resident is asked about, and what the law
+    /// settles on.
+    fn probe(asked: usize, held: usize, limit: usize) -> (usize, Vec<usize>) {
+        let mut asks = Vec::new();
+        let settled = held_ceiling(asked, held, |c| {
+            asks.push(c);
+            Ok::<_, ()>(c <= limit)
+        });
+        (settled.expect("an infallible probe"), asks)
+    }
+
+    /// A device that holds the budget it was sized for keeps it, for one probe.
+    #[test]
+    fn a_device_that_holds_the_budget_keeps_it() {
+        let asked = 25 * GIB;
+        assert_eq!(probe(asked, 18 * GIB, 28 * GIB), (asked, vec![asked]));
+        assert_eq!(probe(asked, 18 * GIB, asked), (asked, vec![asked]));
+    }
+
+    /// A device whose limit sits under the budget settles on a ceiling it held, within the
+    /// redundancy buffer of its limit, never asked about one past the budget.
+    #[test]
+    fn a_budget_past_the_limit_settles_just_under_it() {
+        let (asked, held) = (25 * GIB + GIB / 3, 18 * GIB);
+        for limit in [held + 1, 20 * GIB, 23 * GIB + GIB / 2, asked - 1] {
+            let (settled, asks) = probe(asked, held, limit);
+            assert!(settled <= limit, "{settled} past the limit {limit}");
+            assert!(
+                limit - settled <= REDUNDANCY_BYTES,
+                "{settled} is {} under the limit {limit}",
+                limit - settled,
+            );
+            assert!(asks.iter().all(|&c| (held..=asked).contains(&c)));
+            // Bisection: the probes are logarithmic in the gap, not linear.
+            let gap = (asked - held).div_ceil(REDUNDANCY_BYTES);
+            assert!(
+                asks.len() <= 2 + gap.ilog2() as usize,
+                "{} probes",
+                asks.len()
+            );
+        }
+    }
+
+    /// A device that holds none of the ceilings returns the one known to fit, and the caller's
+    /// budget guard names what does not.
+    #[test]
+    fn a_device_that_holds_nothing_returns_what_is_resident() {
+        let (settled, _) = probe(25 * GIB, 18 * GIB, 0);
+        assert_eq!(settled, 18 * GIB);
+    }
+
+    /// A probe that fails for a reason other than memory stops the search with its error.
+    #[test]
+    fn a_failing_probe_stops_the_search() {
+        let mut asks = 0;
+        let settled = held_ceiling(25 * GIB, 18 * GIB, |_| {
+            asks += 1;
+            Err::<bool, _>("device lost")
+        });
+        assert_eq!((settled, asks), (Err("device lost"), 1));
     }
 }

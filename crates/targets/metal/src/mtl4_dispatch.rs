@@ -20,6 +20,9 @@ use objc2_metal::{
     MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
 
+use crate::interpreter::metal::GpuFault;
+use crate::interpreter::metal::forward::{CommitFeedback, Delivered};
+use crate::interpreter::metal::pool::commit_options;
 use crate::residency::{MetalResidencySet, Pinned};
 
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -404,7 +407,92 @@ pub fn make_resident(device: &Device, set: &MetalResidencySet) {
     batch.commit(true);
 }
 
+/// Whether the device keeps `bytes` more wired memory resident beside every allocation `sets`
+/// hold, mapped as a pool's stores are: placement-sparse buffers, their tiles mapped from fresh
+/// heaps ([`crate::sparse_kv::SparseStores`]) in a wired set of their own, each written whole by
+/// one command buffer that declares that set and `sets`, as a forward's declares what it reads.
+/// `Err` with the command buffer's fault ([`GpuFault::OutOfMemory`] when the device could not
+/// keep it all resident); every store, heap and the wired set are released before this returns,
+/// either way. No store is longer than the device's `maxBufferLength`.
+pub fn holds_beside(
+    device: &Device,
+    sets: &[&MetalResidencySet],
+    bytes: usize,
+) -> Result<(), GpuFault> {
+    let Some(batch) = Mtl4DispatchBatch::begin(device) else {
+        return Ok(());
+    };
+    let wired = MetalResidencySet::new(device);
+    let refused = |e: String| GpuFault::OutOfMemory(format!("mapping {bytes} bytes: {e}"));
+    let longest = device.maxBufferLength().max(1);
+    let layout: Vec<(usize, bool)> = (0..bytes.div_ceil(longest))
+        .map(|i| (longest.min(bytes - i * longest), false))
+        .collect();
+    let mapper = crate::sparse_kv::KvMapper::new(device).map_err(refused)?;
+    let mut stores =
+        crate::sparse_kv::SparseStores::new(device, &wired, 1, 1, &layout).map_err(refused)?;
+    stores.grow_to(1, &mapper).map_err(refused)?;
+    for set in sets.iter().copied().chain([&wired]) {
+        batch.declare(set);
+    }
+    for (i, &(len, _)) in layout.iter().enumerate() {
+        // SAFETY: a mapped store's bytes, pinned in a set the command buffer declares.
+        unsafe {
+            batch.encoder().fillBuffer_range_value(
+                &stores.buffer(i),
+                objc2_foundation::NSRange::new(0, len),
+                0,
+            )
+        };
+    }
+    let ran = batch.commit_reported();
+    drop(stores);
+    wired.shutdown();
+    ran
+}
+
 impl Mtl4DispatchBatch {
+    /// End encoding, commit the batch's residency set, THEN attach it to the command buffer
+    /// (between begin and endCommandBuffer) so the driver wires every bound + dereferenced buffer
+    /// for it, and end the command buffer: what every commit submits. Attaching after the commit
+    /// (rather than while empty) avoids any chance of binding an empty snapshot.
+    fn end(&mut self) -> std::ptr::NonNull<ProtocolObject<dyn MTL4CommandBuffer>> {
+        self.enc.endEncoding();
+        self.res.commit();
+        let cb_ptr: *mut AnyObject =
+            Retained::as_ptr(&self.cb) as *const AnyObject as *mut AnyObject;
+        unsafe {
+            self.res.attach_to_mtl4_command_buffer(cb_ptr);
+        }
+        let cb_protocol: &ProtocolObject<dyn MTL4CommandBuffer> = &self.cb;
+        let cb_nn = std::ptr::NonNull::from(cb_protocol);
+        self.cb.endCommandBuffer();
+        cb_nn
+    }
+
+    /// Commit and wait, as [`commit`](Self::commit) with `wait`, and say how the command buffer
+    /// went: its commit feedback's word, which that wait does not read.
+    pub fn commit_reported(mut self) -> Result<(), GpuFault> {
+        let cb_nn = self.end();
+        let feedback = std::sync::Arc::new(CommitFeedback::default());
+        let options = commit_options(&feedback);
+        let mut cb_array = [cb_nn];
+        unsafe {
+            self.queue4.commit_count_options(
+                std::ptr::NonNull::from(&mut cb_array[0]),
+                1,
+                &options,
+            );
+        }
+        self.queue4
+            .signalEvent_value(ProtocolObject::from_ref(&*self.event), 1);
+        wait_drained(&self.event, 1);
+        match feedback.wait() {
+            Delivered::Ok(_) => Ok(()),
+            Delivered::Err(fault) => Err(fault),
+        }
+    }
+
     /// Open a fresh MTL4 command buffer + compute encoder + residency set.
     /// Returns `None` if the host has no MTL4 queue (caller should skip).
     pub fn begin(device: &Device) -> Option<Self> {
@@ -530,20 +618,7 @@ impl Mtl4DispatchBatch {
     /// sees the result — and keeps the batch's resources alive via a commit-
     /// feedback handler that drops them only after GPU completion.
     pub fn commit(mut self, wait: bool) {
-        self.enc.endEncoding();
-        // Commit the now-populated residency set, THEN attach it to the CB
-        // (between begin and endCommandBuffer) so the driver wires every bound +
-        // dereferenced buffer for this CB. Attaching after the commit (rather
-        // than while empty) avoids any chance of binding an empty snapshot.
-        self.res.commit();
-        let cb_ptr: *mut AnyObject =
-            Retained::as_ptr(&self.cb) as *const AnyObject as *mut AnyObject;
-        unsafe {
-            self.res.attach_to_mtl4_command_buffer(cb_ptr);
-        }
-        let cb_protocol: &ProtocolObject<dyn MTL4CommandBuffer> = &self.cb;
-        let cb_nn = std::ptr::NonNull::from(cb_protocol);
-        self.cb.endCommandBuffer();
+        let cb_nn = self.end();
         if wait {
             let mut cb_array = [cb_nn];
             unsafe {
@@ -592,5 +667,30 @@ impl Mtl4DispatchBatch {
             // Drop our `block` handle: Metal retained it in `addFeedbackHandler`
             // and releases it after firing, dropping the captured resources.
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_metal::MTLDevice as _;
+
+    use super::holds_beside;
+
+    /// The device keeps a store it has room for resident, its command buffer reporting no fault,
+    /// and the store and its heap are released before the answer returns.
+    #[test]
+    fn a_store_the_device_has_room_for_is_held_then_released() {
+        let Some(device) = crate::detect_device().map(|d| d.device) else {
+            eprintln!("skipping: no Metal 4 GPU");
+            return;
+        };
+        let store = 64 << 20;
+        let before = device.currentAllocatedSize();
+        assert_eq!(holds_beside(&device, &[], store), Ok(()));
+        let after = device.currentAllocatedSize();
+        assert!(
+            after < before + store,
+            "{after} bytes allocated after the probe, {before} before it"
+        );
     }
 }

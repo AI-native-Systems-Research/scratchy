@@ -1892,13 +1892,34 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
     }
 }
 
+/// Whether `e`, or an error under it, says the device could not keep a command buffer's resident
+/// set resident: MTL4 reports it as an MTL4 queue error over
+/// `MTL4CommandQueueErrorOutOfMemory` (over IOGPU's kIOGPUCommandBufferCallbackErrorOutOfMemory),
+/// a command buffer's own as `MTLCommandBufferErrorOutOfMemory`.
+fn out_of_memory(e: &objc2_foundation::NSError) -> bool {
+    // SAFETY: framework constants, read.
+    let (queue, buffer) = unsafe {
+        (
+            objc2_metal::MTL4CommandQueueErrorDomain,
+            objc2_metal::MTLCommandBufferErrorDomain,
+        )
+    };
+    let domain = e.domain();
+    (*domain == *queue && e.code() == objc2_metal::MTL4CommandQueueError::OutOfMemory.0)
+        || (*domain == *buffer
+            && usize::try_from(e.code()) == Ok(objc2_metal::MTLCommandBufferError::OutOfMemory.0))
+        || e.underlyingErrors()
+            .iter()
+            .any(|under| out_of_memory(&under))
+}
+
 /// Commit options for ONE command buffer, whose feedback handler delivers how that command buffer
 /// went into `feedback`: its GPU execution error (e.g. kIOGPUCommandBufferCallbackErrorOutOfMemory),
 /// or that it had none. Every wait waits for it — a silently-failed command buffer otherwise
 /// produces all-zero outputs and degenerate logits (the macOS 26.5.1 Qwen3.5-MoE "!!!!" failure
 /// mode), and the handler is not ordered before the event the queue signals — and one of its own
 /// means a later command buffer's error can neither be taken for it nor consumed by it.
-fn commit_options(
+pub(crate) fn commit_options(
     feedback: &std::sync::Arc<CommitFeedback>,
 ) -> objc2::rc::Retained<objc2_metal::MTL4CommitOptions> {
     let options = objc2_metal::MTL4CommitOptions::new();
@@ -1910,32 +1931,29 @@ fn commit_options(
             use objc2_metal::MTL4CommitFeedback as _;
             let fb = unsafe { feedback.as_ref() };
             if let Some(e) = fb.error() {
-                let msg = format!("{e}");
-                eprintln!("[scratchy-target-metal] GPU COMMIT ERROR: {msg}");
-                // Dump the FULL NSError — code/domain/userInfo. MTL
-                // folds the faulting-encoder label + GPU fault info
-                // into userInfo (MTLCommandBufferEncoderInfoErrorKey),
-                // which the bare Display ("...error 1.") drops. This
-                // is the only signal that names WHICH dispatch faulted.
-                eprintln!(
-                    "[scratchy-target-metal] GPU COMMIT ERROR code={} domain={}",
-                    e.code(),
-                    e.domain(),
-                );
-                // userInfo carries NSUnderlyingError /
-                // NSMultipleUnderlyingErrorsKey whose NESTED NSError
-                // userInfo holds the real per-encoder fault reason.
-                // Debug prints only pointers; NSObject `description`
-                // recurses and renders the whole tree.
-                {
+                // The FULL NSError — code/domain/userInfo, for the wait that surfaces it. MTL
+                // folds the faulting-encoder label + GPU fault info into userInfo
+                // (MTLCommandBufferEncoderInfoErrorKey), which the bare Display ("...error 1.")
+                // drops: the only signal that names WHICH dispatch faulted. userInfo carries
+                // NSUnderlyingError / NSMultipleUnderlyingErrorsKey whose NESTED NSError
+                // userInfo holds the real per-encoder fault reason; Debug prints only pointers,
+                // NSObject `description` recurses and renders the whole tree.
+                let desc: objc2::rc::Retained<objc2_foundation::NSString> = {
                     use objc2::runtime::AnyObject;
                     let ui = e.userInfo();
                     let ui_obj: &AnyObject = &ui;
-                    let desc: objc2::rc::Retained<objc2_foundation::NSString> =
-                        unsafe { objc2::msg_send![ui_obj, description] };
-                    eprintln!("[scratchy-target-metal] GPU COMMIT ERROR userInfo: {desc}");
-                }
-                err_slot.deliver(Delivered::Err(msg));
+                    unsafe { objc2::msg_send![ui_obj, description] }
+                };
+                let msg = format!(
+                    "{e} (code={} domain={}) userInfo: {desc}",
+                    e.code(),
+                    e.domain()
+                );
+                let out_of_memory = out_of_memory(&e);
+                err_slot.deliver(Delivered::Err(match out_of_memory {
+                    true => super::GpuFault::OutOfMemory(msg),
+                    false => super::GpuFault::Other(msg),
+                }));
             } else {
                 let seconds = (fb.GPUEndTime() - fb.GPUStartTime()).max(0.0);
                 err_slot.deliver(Delivered::Ok(super::forward::GpuSpan(
@@ -3222,7 +3240,9 @@ mod tests {
         event.setSignaledValue(2);
         let failed = |value| {
             let error = Arc::new(CommitFeedback::default());
-            error.deliver(Delivered::Err(format!("command buffer {value} failed")));
+            error.deliver(Delivered::Err(crate::interpreter::metal::GpuFault::Other(
+                format!("command buffer {value} failed"),
+            )));
             InFlight {
                 event: event.clone(),
                 value,

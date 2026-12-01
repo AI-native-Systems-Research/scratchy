@@ -210,6 +210,9 @@ pub struct MetalWorker {
     /// exactly this many — one process, one number. `None` until
     /// `load_model` resolves it.
     resolved_max_num_seqs: Option<usize>,
+    /// The budget the device keeps resident, when it does not keep the one its working set sizes
+    /// ([`Self::probe_device_budget`], once, before the width resolves); `None` when it keeps that.
+    held_budget: Option<usize>,
     /// Loaded scratchy-forward-compiler weights — `Box<dyn MetalWeights>`
     /// dispatched through `try_load`. The trait `forward` body
     /// collapses to the per-canonical metal `forward` fn; the worker
@@ -943,6 +946,7 @@ impl MetalWorker {
             gpu_device: None,
             metal_prefill_bucket_max_m: None,
             resolved_max_num_seqs: None,
+            held_budget: None,
             model: None,
             #[cfg(feature = "vision")]
             mm: None,
@@ -1077,6 +1081,105 @@ impl MetalWorker {
             .unwrap_or(4096)
     }
 
+    /// THE device budget every budget site reads: `recommendedMaxWorkingSetSize ×
+    /// gpu_memory_utilization`, or the budget the device keeps resident when it does not keep that
+    /// ([`Self::probe_device_budget`]). `None` without a device.
+    fn device_budget(&self) -> Option<usize> {
+        let dev = self.metal_device.as_ref()?;
+        let sized = dev.device.recommendedMaxWorkingSetSize() as f64;
+        Some(
+            self.held_budget
+                .unwrap_or((sized * self.config.gpu_memory_utilization) as usize),
+        )
+    }
+
+    /// Find whether the device keeps the budget its working set sizes resident, before anything
+    /// that budget sizes is mapped, and before the width resolves against it.
+    ///
+    /// `recommendedMaxWorkingSetSize` is Apple's recommendation, not the limit the driver
+    /// enforces on what a command buffer keeps resident, and no API states that limit: on a 36 GB
+    /// M3 Pro a command buffer faults out of memory with ~24 GiB allocated against 28 GiB
+    /// recommended, where a 32 GB M5 keeps more than its recommended figure resident. So the
+    /// device is asked ([`holds_beside`]): stores of the bytes a budget maps before the run
+    /// serves, mapped as the pools' are, made resident beside the weights in one command buffer
+    /// as a forward's declares them. That is everything the budget sizes past what is resident
+    /// now, for a model whose pools are mapped whole at startup ([`KvBacking::Allocated`]); the
+    /// activations its first forward maps, for one whose pool grows as it is reached. A device
+    /// that keeps the budget keeps it, for that one command buffer. One that does not settles on
+    /// the largest budget it keeps ([`gpu_budget::held_ceiling`]), and every budget site reads
+    /// that ([`Self::device_budget`]): the default width, the snapshot slots, the prefill bucket
+    /// and the KV all shrink through the arithmetic that sizes them, and nothing is mapped twice.
+    ///
+    /// [`holds_beside`]: scratchy_target_metal::mtl4_dispatch::holds_beside
+    /// [`KvBacking::Allocated`]: scratchy_core_common::KvBacking::Allocated
+    /// [`gpu_budget::held_ceiling`]: scratchy_serving_engine::gpu_budget::held_ceiling
+    fn probe_device_budget(
+        &mut self,
+        model: &dyn scratchy_target_metal::MetalWeights,
+        gpu_device: &scratchy_target_metal::GpuDevice,
+    ) -> ExecutorResult<()> {
+        use scratchy_target_metal::interpreter::metal::GpuFault;
+        let (Some(asked), Some(dev)) = (self.device_budget(), self.metal_device.as_ref()) else {
+            return Ok(());
+        };
+        let resident = dev.device.currentAllocatedSize();
+        let maps_whole =
+            self.kv_backing_of(Some(model)) == scratchy_core_common::KvBacking::Allocated;
+        let full_cap = self.kv_block_cap(usize::MAX);
+        let sets = [
+            gpu_device.allocator.residency(),
+            gpu_device.allocator.weights_residency(),
+        ];
+        let holds = |budget: usize| -> ExecutorResult<bool> {
+            let maps = match maps_whole {
+                true => budget.saturating_sub(resident),
+                false => self.metal_peak_activation_estimate(
+                    Some(model),
+                    Some(gpu_device),
+                    Some(MetalBudget {
+                        total: budget,
+                        resident,
+                    }),
+                    full_cap,
+                )?,
+            };
+            let started = std::time::Instant::now();
+            let held = match scratchy_target_metal::mtl4_dispatch::holds_beside(
+                &dev.device,
+                &sets,
+                maps,
+            ) {
+                Ok(()) => true,
+                Err(GpuFault::OutOfMemory(_)) => false,
+                Err(GpuFault::Other(e)) => {
+                    return Err(ExecutorError::WorkerInit(format!(
+                        "asking the device whether it keeps {maps} bytes resident: {e}"
+                    )));
+                }
+            };
+            tracing::debug!(
+                "ScratchyWorker(metal): a {:.2} GiB budget maps {:.2} GiB at startup; the device \
+                 {} it resident ({:?})",
+                budget as f64 / 1_073_741_824.0,
+                maps as f64 / 1_073_741_824.0,
+                if held { "keeps" } else { "does not keep" },
+                started.elapsed(),
+            );
+            Ok(held)
+        };
+        let held = scratchy_serving_engine::gpu_budget::held_ceiling(asked, resident, holds)?;
+        if held < asked {
+            info!(
+                "ScratchyWorker(metal): budget {:.2} GiB — what the device keeps resident beside \
+                 the weights, asked at startup; its working set sizes {:.2} GiB",
+                held as f64 / 1_073_741_824.0,
+                asked as f64 / 1_073_741_824.0,
+            );
+            self.held_budget = Some(held);
+        }
+        Ok(())
+    }
+
     /// ⭐⭐⭐ THE UNSET `--max-num-seqs` ANSWER — called at the END of `load_model`,
     /// after weights are resident and `model.recurrent_state()` is answerable, and BEFORE every
     /// consumer of the width (the sampler arena below, the GDN state pool + slot allocator in
@@ -1159,9 +1262,7 @@ impl MetalWorker {
                     .as_ref()
                     .map(|dev| {
                         (
-                            (dev.device.recommendedMaxWorkingSetSize() as f64
-                                * self.config.gpu_memory_utilization)
-                                as usize,
+                            self.device_budget().unwrap_or(0),
                             dev.device.currentAllocatedSize(),
                         )
                     })
@@ -1260,10 +1361,7 @@ impl MetalWorker {
         let budget = budget.unwrap_or_else(|| {
             let device = self.metal_device.as_ref();
             MetalBudget {
-                total: device.map_or(0, |dev| {
-                    (dev.device.recommendedMaxWorkingSetSize() as f64
-                        * self.config.gpu_memory_utilization) as usize
-                }),
+                total: self.device_budget().unwrap_or(0),
                 resident: device.map_or(0, |dev| dev.device.currentAllocatedSize()),
             }
         });
@@ -3028,6 +3126,20 @@ impl MetalWorker {
             scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE,
         );
         (bytes > 0).then_some(bytes)
+    }
+
+    /// How `model`'s KV is backed ([`Worker::kv_backing`]): the recurrent-state fact, not the
+    /// snapshot count — a recurrent model's KV is allocated whole at startup even when prefix
+    /// caching is off (pool empty), as mapping while serving is what this backend never does for
+    /// them. `None` reads the loaded model (`load_model` hands its local in before then).
+    fn kv_backing_of(
+        &self,
+        model: Option<&dyn scratchy_target_metal::MetalWeights>,
+    ) -> scratchy_core_common::KvBacking {
+        match self.recurrent_slot_bytes(model) {
+            Some(_) => scratchy_core_common::KvBacking::Allocated,
+            None => scratchy_core_common::KvBacking::OnFirstUse,
+        }
     }
 
     /// The snapshot pool law's ONE input derivation (the law itself is
@@ -6591,6 +6703,7 @@ impl Worker for MetalWorker {
         // `initialize_cache`, spec-decode chain bounds). The target and the
         // `gpu_device` it needs for rung picking are still locals here
         // (fields assigned at the end of load_model) — pass them in.
+        self.probe_device_budget(model.as_ref(), &gpu_device)?;
         self.resolve_max_num_seqs(
             model.as_ref(),
             &arch,
@@ -7216,7 +7329,8 @@ impl Worker for MetalWorker {
         // the weight footprint on this box and falsely trip the OOM guard.
         let working_set = metal_device.device.recommendedMaxWorkingSetSize() as usize;
         // Budget = recommended working set × `gpu_memory_utilization` — the
-        // same utilization-governed sizing every other backend uses.
+        // same utilization-governed sizing every other backend uses — or what
+        // the device keeps resident of it ([`Self::device_budget`]).
         //
         // We used to additionally floor this at `maxBufferLength − 1.2 GiB`
         // (~17.5 GiB on a 32 GiB M-series) on the theory that one command
@@ -7228,10 +7342,10 @@ impl Worker for MetalWorker {
         // floor was starving KV: gemma-4-26b got only 5,712 tokens (1.3 GiB)
         // when `working_set·util` leaves room for ~22k. Dropping it takes
         // gemma-4-26b to 21,984 tokens with no OOM on a 32 GiB M5.
-        // `gpu_memory_utilization` (default 0.9) is the headroom knob — lower it
-        // for a model that trips `kIOGPUCommandBufferCallbackErrorOutOfMemory`.
-        let utilization_budget = (working_set as f64 * self.config.gpu_memory_utilization) as usize;
-        let mut total = utilization_budget;
+        // `gpu_memory_utilization` (default 0.9) is the headroom knob; a device
+        // that does not keep that budget resident budgets what it does keep
+        // (`Self::device_budget`).
+        let utilization_budget = self.device_budget().unwrap_or(0);
         // Reserve room for the Gated-DeltaNet recurrent-state pool. It is
         // built in `initialize_cache` (which runs AFTER this), so it is
         // NOT yet in `currentAllocatedSize`; fold it into the non-KV
@@ -7292,6 +7406,10 @@ impl Worker for MetalWorker {
             total,
             resident: weights_and_overhead,
         };
+        // The floor lifts the budget no higher than the working set — or than the budget the
+        // device keeps resident, when it was found to keep less (`Self::probe_device_budget`).
+        let ceiling = self.held_budget.unwrap_or(working_set);
+        let mut total = utilization_budget;
         let mut peak_activation_estimate =
             self.metal_peak_activation_estimate(None, None, Some(budget(total)), full_cap)?;
         for _ in 0..8 {
@@ -7301,7 +7419,7 @@ impl Worker for MetalWorker {
                         .saturating_add(peak_activation_estimate)
                         .saturating_add(scratchy_serving_engine::gpu_budget::KV_FLOOR_BYTES),
                 )
-                .min(working_set);
+                .min(ceiling);
             if floored <= total {
                 break;
             }
@@ -9615,14 +9733,7 @@ impl Worker for MetalWorker {
     /// block a step names, so the scheduler must hand out blocks already mapped before never-used
     /// ones, or distinct prompts one at a time map the pool far past what they hold.
     fn kv_backing(&self) -> scratchy_core_common::KvBacking {
-        // The recurrent-state fact, not the snapshot count: a recurrent model's KV is
-        // allocated whole at startup even when prefix caching is off (pool empty) — mapping
-        // while serving is what this backend never does for them.
-        if self.recurrent_slot_bytes(None).is_some() {
-            scratchy_core_common::KvBacking::Allocated
-        } else {
-            scratchy_core_common::KvBacking::OnFirstUse
-        }
+        self.kv_backing_of(None)
     }
 
     /// The blocks the shared pool's stores have mapped, and int8's (every store registered for

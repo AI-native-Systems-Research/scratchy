@@ -44,7 +44,7 @@ pub use crate::BLOCKS_PER_CHUNK;
 pub use bucket::{BakedBucket, BakedBuckets, Buckets, Door, Fits, Picked, bucket, bucket_row};
 pub use forward::{
     Deferral, DeviceInput, DeviceInputInto, DraftInputs, ForwardError, ForwardInputs, ForwardReads,
-    GpuSpan, InFlight, build_mrope_cos_sin_override, last_gpu_span,
+    GpuFault, GpuSpan, InFlight, build_mrope_cos_sin_override, last_gpu_span,
 };
 pub use pool::{
     FoldBand, MetalBucketSpec, MetalRungs, MetalWorkerPool, Onto, PROMPT_SCORING_ROWS, PickedRung,
