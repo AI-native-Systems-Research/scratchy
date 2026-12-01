@@ -45,8 +45,9 @@ submitted.
 
 ## Check
 
-What CI runs (the `fmt` job, and the `linux-cuda` job, which a PR runs only when its diff touches
-`backends/cuda`, the root crates CUDA builds on, or the workflow), with no toolchain and no GPU:
+What CI runs (the `fmt` job, and the `linux-cuda` job, whose steps a PR skips only when every file
+it changes is in a crate outside this workspace's graph, `scripts/ci-cuda-scope.sh`), with no
+toolchain and no GPU:
 
 ```bash
 cargo fmt --all --check

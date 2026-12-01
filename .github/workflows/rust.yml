@@ -24,8 +24,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # Linux / amd64 — whole-workspace lint, of the root one's Linux-buildable
   # members and the Spyre target's own (backends/spyre). The CUDA target's own
-  # (backends/cuda) is linted in linux-cuda, which a PR runs only when it can
-  # change what CUDA builds.
+  # (backends/cuda) is linted in linux-cuda, whose steps a PR skips only when it
+  # changes nothing in the CUDA workspace's graph.
   #
   # Metal is Apple-only, so the root workspace is linted here without it; the
   # spyre workspace is linted at one model. The runner has no Spyre card, so
@@ -602,27 +602,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # A PR runs this job only when its diff can change what CUDA builds: the CUDA workspace, the
-      # root crates it builds on, or this workflow. A push to main always runs it, the net for
-      # anything the list misses.
+      # A PR skips this job's steps only when every file it changes is in a crate outside the CUDA
+      # workspace's graph, read from backends/cuda/Cargo.lock (scripts/ci-cuda-scope.sh). Any
+      # other file runs them, so a gap in the scope fails closed. A push to main always runs them.
       - name: Scope (cuda)
         id: cuda-scope
         working-directory: .
         run: |
           if [ "${{ github.event_name }}" = pull_request ]; then
-            files=$(git diff --name-only HEAD^1 HEAD)
-            if grep -qE '^(backends/cuda/|crates/(compiler|tensors|models|core|layers|state|serving)/|\.github/workflows/rust\.yml$)' <<<"$files"; then
-              echo run=true >> "$GITHUB_OUTPUT"
-            else
-              echo run=false >> "$GITHUB_OUTPUT"
-            fi
+            scripts/ci-cuda-scope.sh changed HEAD^1 HEAD >> "$GITHUB_OUTPUT"
           else
-            echo run=true >> "$GITHUB_OUTPUT"
+            echo cuda=true >> "$GITHUB_OUTPUT"
           fi
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
       - uses: Swatinem/rust-cache@v2
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         with:
           key: linux-cuda
           workspaces: backends/cuda -> target
@@ -631,33 +626,33 @@ jobs:
       # `nvcc` feature, which is off. One model, the 27B under the one preset CUDA builds; the
       # other two FP8 models expand in the tape steps below.
       - name: Clippy (cuda workspace)
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo clippy --workspace --all-targets
           --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel
           -- -D warnings
       - name: Host tests
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda -p scratchy-target-cuda-compiler
       - name: ThunderKittens source check
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda --test kernels_use_thunderkittens
       # The worker links the models crate, so its tests name a model, through the CLI's aliases.
       - name: Worker and CLI tests
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda-worker -p scratchy-target-cuda-cli
           --features model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel
       - name: Tapes (Qwen3.8-27B)
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda-models
           --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel
           --test cuda_tapes_27b_fp8 --test kernel_choices
       - name: Tapes (Qwen3.6-35B-A3B)
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda-models
           --features scratchy-models/qwen3.6-35b-a3b,scratchy-quantizations/fp8-dynamic-per-channel
           --test cuda_tapes_35b_fp8 --test kernel_choices
       - name: Tapes (Gemma 4 26B-A4B)
-        if: steps.cuda-scope.outputs.run == 'true'
+        if: steps.cuda-scope.outputs.cuda == 'true'
         run: cargo test -p scratchy-target-cuda-models
           --features scratchy-models/gemma-4-26b-a4b-it,scratchy-quantizations/fp8-dynamic-per-channel
           --test cuda_tapes_gemma4_fp8 --test kernel_choices
