@@ -161,6 +161,7 @@ fn read(site: &Site) -> Result<Vec<Run>, String> {
         run.file = Path::new(DATA).join(at);
         runs.push(run);
     }
+    data::keep_the_newest_lineup(&mut runs);
     if errors.is_empty() {
         Ok(runs)
     } else {
@@ -3467,6 +3468,46 @@ mod tests {
         assert!(
             !map.contains(">Dense<"),
             "no Mac ran the lineup's Dense model: no column"
+        );
+    }
+
+    /// Every run keeps only the newest lineup: an older run loses a class the newest lineup lacks
+    /// and that class's models, and a run from before the lineup loses the models it doesn't run.
+    #[test]
+    fn every_run_keeps_only_the_newest_lineup() {
+        let mut runs = fixtures(&[
+            "apple-m4-max-2026-10-13T221900Z-2683d8c3.json",
+            "apple-m4-max-2026-10-29T013115Z-8385aba7.json",
+            "apple-m4-max-2026-10-29T013115Z-8385aba7.json",
+        ]);
+        // The newest run's lineup has left a class.
+        runs[2].generated_utc =
+            serde_json::from_value(serde_json::json!("2026-12-01T00:00:00Z")).unwrap();
+        let mut lineup = runs[2].config.classes.clone().unwrap();
+        let gone = lineup.pop().unwrap();
+        runs[2].config.classes = Some(lineup.clone());
+        let stems: Vec<&str> = (lineup.iter())
+            .flat_map(|c| [c.small.as_str(), c.large.as_str()])
+            .collect();
+        super::data::keep_the_newest_lineup(&mut runs);
+        let classes: Vec<&str> = (runs[1].config.classes.iter().flatten())
+            .map(|c| c.class.as_str())
+            .collect();
+        assert!(
+            !classes.contains(&gone.class.as_str()),
+            "the older run loses the class"
+        );
+        assert_eq!(classes.len(), lineup.len());
+        for run in &runs {
+            assert!(run.models.iter().all(|m| stems.contains(&m.stem.as_str())));
+        }
+        assert!(
+            runs[0].models.is_empty(),
+            "the pre-lineup run ran none of the lineup's models"
+        );
+        assert!(
+            !runs[1].models.is_empty(),
+            "the older run keeps the classes still in the lineup"
         );
     }
 

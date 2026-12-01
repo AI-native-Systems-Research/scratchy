@@ -111,6 +111,33 @@ impl Run {
     }
 }
 
+/// Keep only the newest lineup in every run, as the runs load. The newest lineup is the classes of
+/// the newest run that records one, the bench's `CLASSES` when it ran. A class it doesn't have has
+/// left the round, and so has a model none of its classes runs: every run drops them, so no map,
+/// table or chart shows them, and a change to the bench's lineup needs no change here. Runs spell
+/// a class in either case. Before any run records a lineup, every run stays as it is.
+pub fn keep_the_newest_lineup(runs: &mut [Run]) {
+    let Some(newest) = (runs.iter().filter(|r| r.config.classes.is_some()))
+        .max_by(|a, b| a.generated_utc.cmp(&b.generated_utc))
+    else {
+        return;
+    };
+    let lineup = newest.config.classes.clone().unwrap_or_default();
+    let classes: Vec<String> = lineup
+        .iter()
+        .map(|c| c.class.to_ascii_lowercase())
+        .collect();
+    let stems: Vec<String> = (lineup.iter())
+        .flat_map(|c| [c.small.clone(), c.large.clone()])
+        .collect();
+    for run in runs {
+        if let Some(cs) = run.config.classes.as_mut() {
+            cs.retain(|c| classes.contains(&c.class.to_ascii_lowercase()));
+        }
+        run.models.retain(|m| stems.contains(&m.stem));
+    }
+}
+
 /// The fewest milliseconds a prompt's prefill takes, a 100 of its tokens, and at all: a first token
 /// sooner than either was not the prompt's. On the published runs the fastest real reading is 21 ms
 /// (granite-4.2-3b, 128 prompt tokens, on the M5 Max), twice [`PREFILL_FLOOR_MS`]; oMLX 0.7.3's
