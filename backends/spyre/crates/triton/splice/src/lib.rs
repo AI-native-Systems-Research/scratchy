@@ -6997,12 +6997,13 @@ mod walk_on_the_card {
             // relaunch shifts the segment the registry constants live in) — beside the query's own
             // `index_select`, which spyre-inference runs before its walk, and a prompt's relayout of
             // those rows query-row-major, the frame its trip runs in (one permute at a head one
-            // stick wide).
+            // stick wide), and the query's one `* SCALE`, taken out of the
+            // trip so the score tile is not scaled again every page.
             assert!(
-                ops[..first].iter().all(|e| ["fill", "gather", "permute"]
+                ops[..first].iter().all(|e| ["fill", "gather", "permute", "scalarmul"]
                     .iter()
                     .any(|p| e.op_name.starts_with(p))),
-                "mq={mq}: only fills, the query's gather and its relayout precede the body"
+                "mq={mq}: only fills, the query's gather, its relayout and its scale precede the body"
             );
             assert_eq!(
                 ops[..first]
@@ -7395,13 +7396,14 @@ mod walk_on_the_card {
     /// reads one kernel at one start, from HBM, the
     /// mask added a stick plane at a time sprayed over each query row's heads in place, and the
     /// scores, the softmax and the carried state all in each core's LX. The trip's ops do not grow
-    /// with the rows: 21 at either head dim, each page gathered in one op (the reference's own trip
-    /// count). At 512 rows every value still fits, because a pin is held
+    /// with the rows: 20 at either head dim (the scale is the query's, applied once before the
+    /// walk), each page gathered in one op (the reference's own trip count). At 512 rows every
+    /// value still fits, because a pin is held
     /// for its value's lifetime rather than the walk's (torch-spyre's placement), so values the trip
     /// is done with hand their bytes to the next.
     #[test]
     fn the_prompt_trip_splits_its_query_rows_across_the_cores_in_lx() {
-        for (mq, hd, trip) in [(128, 64, 21), (512, 64, 21), (128, 128, 21), (512, 128, 21)] {
+        for (mq, hd, trip) in [(128, 64, 20), (512, 64, 20), (128, 128, 20), (512, 128, 20)] {
             let blocks = 4;
             let node = walk_at(mq, blocks, hd);
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
