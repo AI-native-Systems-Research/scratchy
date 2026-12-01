@@ -378,9 +378,11 @@ inline void attn_rope_on_read(thread float* k_loc, uint qk_per_thread, uint simd
 // (`x = s·D·H·(scale·code)`). A span block's K is stored unroped, as the dense cache holds it, so
 // the attention's rope-on-read takes it unchanged.
 //
-// One (logical block, kv head, sequence) per threadgroup, a simdgroup a row of the block; each
-// lane owns `qk` contiguous elements of its row. Grid (block-table width, num_kv_heads,
-// num_seqs), threads (32 · block size), rows past `seq_used_k` skipped. Bindings:
+// One (logical block, kv head, sequence) per threadgroup; its simdgroups take the block's rows in
+// turn (row `t` to simdgroup `t mod simdgroups`), so a block wider than a threadgroup's simdgroups
+// still stages whole. Each lane owns `qk` contiguous elements of its row. Grid (block-table width,
+// num_kv_heads, num_seqs), threads (32 · the dispatch's simdgroups), rows past `seq_used_k`
+// skipped. Bindings:
 //   0 cache (the layer's K or V scratch, chunk table)  1 block_table  2 seq_used_k
 //   3 cu_seqlens_q  4 slot_mapping  5 codes  6 scales
 template <typename T>
@@ -394,12 +396,12 @@ kernel void kv_stage(
     device const float*    scales       [[buffer(6)]],
     uint3 tg       [[threadgroup_position_in_grid]],
     uint  simd_gid [[simdgroup_index_in_threadgroup]],
-    uint  simd_lid [[thread_index_in_simdgroup]])
+    uint  simd_lid [[thread_index_in_simdgroup]],
+    uint  simdgroups [[simdgroups_per_threadgroup]])
 {
     const uint head_dim = ATTN_HEAD_DIM;
     const uint num_kv = ATTN_NUM_KV_HEADS;
     const uint block_size = ATTN_BLOCK_SIZE;
-    const uint t = simd_gid;
     const uint qk_per_thread = head_dim / 32u;
     const uint logical_block = tg.x;
     const uint kv_head = tg.y;
@@ -427,29 +429,31 @@ kernel void kv_stage(
         + (blk_in_chunk * num_kv + kv_head) * block_size * head_dim;
     const uint e0 = simd_lid * qk_per_thread;
     const float s = rsqrt(float(head_dim));
-    const uint i = logical_block * block_size + t;
-    if (i >= kv_len) {
-        return;
-    }
-    // The step's new keys are in the scratch their writer just filled — unless the slot is the
-    // spans write-skip sentinel (a reused block: nothing was written, the key lives only in the
-    // int8 store). Uniform across the simdgroup.
-    const bool cached =
-        i < prefix_len || slot_mapping[q_start + (i - prefix_len)] == 0xFFFFFFFFu;
-    if (!cached) {
-        return;
-    }
-    const uint store_row = (physical_block * block_size + t) * num_kv + kv_head;
-    const float scale = scales[store_row] * s;
-    device const char* c = codes + store_row * head_dim + e0;
-    float x[16];
-    for (uint j = 0; j < qk_per_thread; ++j) {
-        x[j] = float(c[j]);
-    }
-    kv_wht(x, qk_per_thread, simd_lid);
-    device T* row = block + t * head_dim + e0;
-    for (uint j = 0; j < qk_per_thread; ++j) {
-        row[j] = T(x[j] * scale * kv_sign(e0 + j));
+    for (uint t = simd_gid; t < block_size; t += simdgroups) {
+        const uint i = logical_block * block_size + t;
+        if (i >= kv_len) {
+            break;
+        }
+        // The step's new keys are in the scratch their writer just filled — unless the slot is
+        // the spans write-skip sentinel (a reused block: nothing was written, the key lives only
+        // in the int8 store). Uniform across the simdgroup.
+        const bool cached =
+            i < prefix_len || slot_mapping[q_start + (i - prefix_len)] == 0xFFFFFFFFu;
+        if (!cached) {
+            continue;
+        }
+        const uint store_row = (physical_block * block_size + t) * num_kv + kv_head;
+        const float scale = scales[store_row] * s;
+        device const char* c = codes + store_row * head_dim + e0;
+        float x[16];
+        for (uint j = 0; j < qk_per_thread; ++j) {
+            x[j] = float(c[j]);
+        }
+        kv_wht(x, qk_per_thread, simd_lid);
+        device T* row = block + t * head_dim + e0;
+        for (uint j = 0; j < qk_per_thread; ++j) {
+            row[j] = T(x[j] * scale * kv_sign(e0 + j));
+        }
     }
 }
 

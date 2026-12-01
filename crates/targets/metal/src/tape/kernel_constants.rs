@@ -1531,9 +1531,6 @@ const MLA_TILE_MATRIX_OPS: u32 = 4;
 /// page.
 const MLA_TILE_KEYS: u32 = 32;
 
-/// The most simdgroups a threadgroup runs: its 1024 threads.
-const MLA_TILE_WARPS: u32 = 32;
-
 /// How a tiled MLA attention (a prefill-shaped bucket's) spreads a threadgroup's queries over its
 /// warps: its unit's blocks of queries, each `latent / warp_lanes` warps, a warp the output's
 /// `warp_lanes` latent lanes and a step's `keys` cached rows (one page group). Only
@@ -1569,7 +1566,7 @@ impl MlaAttendTiles {
             && mla.rope().get().is_multiple_of(fragment)
             && keys.is_multiple_of(fragment)
             && block_size.is_multiple_of(keys)
-            && warps <= MLA_TILE_WARPS;
+            && warps <= crate::tape::lowering::MAX_SIMDGROUPS_PER_THREADGROUP;
         shaped.then_some(Self {
             unit,
             warp_lanes: crate::tape::ids::WarpLanes(warp_lanes),
