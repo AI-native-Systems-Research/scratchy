@@ -723,6 +723,10 @@ fn sample_slice_command(
     }
 }
 
+/// The most simdgroups a `kv_stage` threadgroup runs: a pipeline's default
+/// `maxTotalThreadsPerThreadgroup` (1024 threads) over a simdgroup's 32 lanes.
+const KV_STAGE_MAX_SIMDGROUPS: u32 = 1024 / 32;
+
 /// Int8 prefill: the per-layer staging command — the layer's cached K (or V) rows for every
 /// sequence of the step, decoded and rotated back into the fp16 scratch (`kv_stage`). The grid
 /// (block-table width, num_kv_heads, num_seqs) is overridden by the worker per forward; the baked
@@ -750,10 +754,11 @@ fn kv_stage_command(
             }),
         }
         .into_baked(),
-        // A simdgroup a row of the block.
+        // A simdgroup a row of the block, up to the threadgroup's limit; past it the simdgroups
+        // take the block's rows in turn.
         dispatch: DispatchShape {
             threadgroups: (1, global.kv_heads().get(), bucket_m),
-            threads_per_threadgroup: (32 * global.page().get(), 1, 1),
+            threads_per_threadgroup: (32 * global.page().get().min(KV_STAGE_MAX_SIMDGROUPS), 1, 1),
             m_scaling: None,
         },
         bindings: super::kernel_bindings::KvStageBindingSet {
