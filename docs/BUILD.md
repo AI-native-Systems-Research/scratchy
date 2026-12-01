@@ -65,8 +65,11 @@ names this checkout's own directory, so the layout is:
 ```
 
 ```bash
-# once per tree: senlib-rs inside it (a worktree of an existing clone works the same way)
-git clone <senlib-rs remote> senlib-rs        # or: git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs"
+# once per tree: senlib-rs inside it (a worktree of an existing clone works the same way);
+# use the senlib-rs branch that matches this tree's (a scratchy PR names the senlib-rs PR it needs)
+git clone git@github.ibm.com:cloud-computer/senlib-rs.git senlib-rs
+#   or: git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs" <branch>
+# card hosts only: senlib-rs-red beside the tree (see below for where it comes from)
 # the card binary, from the card workspace, with red's values patched in for this one command
 cd backends/spyre-hw
 cargo build --release --config patches/oco.toml \
@@ -79,12 +82,18 @@ cargo build --release --config patches/oco.toml \
 - `patches/oco.toml` is a `paths` override onto `../../../senlib-rs-red` (relative to
   `backends/spyre-hw`). Without it the build links senlib-rs's export-controlled stub and
   fails loudly; an absent red checkout fails it the same way.
+- senlib-rs-red is export-controlled: it is not cloned on a developer machine, and it never
+  enters a tree that is synced to a pod. A card host carries its own copy (on the pods,
+  `/work/senlib-rs-red`); a new tree on that host puts it beside itself by copying or
+  cloning that one, and the build reads it from there. Getting access to it goes through
+  its owners, not this repository.
 - Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`); the
   emulator and `spyre-lower` builds resolve senlib-rs but compile none of it. CI resolves
   against `scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub (and
   refuses to write over a real checkout).
-- On a pod the tree arrives by `oc rsync --delete` of a worktree, `senlib-rs/` included;
-  `senlib-rs-red` stays on the pod beside it.
+- On a pod the tree arrives by `oc rsync --delete` of a worktree, `senlib-rs/` included:
+  the pods have no credentials for github.ibm.com, so senlib-rs is checked out where they
+  exist and synced in with the tree. `senlib-rs-red` stays on the pod beside it.
 
 ## There is no default model, quant or drafter scope
 
