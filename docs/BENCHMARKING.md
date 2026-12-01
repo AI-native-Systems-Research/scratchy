@@ -564,7 +564,7 @@ cells above 1 user run open loop:
 - **Natural text, not random token IDs.** Each prompt is a slice of exactly its length of real
   text (`bench serve --dataset-name natural`: the ShareGPT file's human turns, cut at seeded
   offsets, the same prompts on every engine). Random token IDs route a mixture-of-experts model's
-  experts unlike any real prompt, and three of the small set's four models are MoE.
+  experts unlike any real prompt, and every model of the small set is MoE.
 - **Open loop above 1 user (`--open-loop`).** Without it, every grid cell is stacked, *u* users
   at once. With it, a cell at *u* users offers `GRID_LOAD` (1) × the rate of scratchy's
   own 1-user cell at the same prompt and answer length, on a Poisson schedule; *u* is only its cap
