@@ -7389,20 +7389,19 @@ mod walk_on_the_card {
 
     /// ⭐⭐ THE PROMPT TRIP IN torch-spyre's FORM — its compiled prefill's: the query rows split across
     /// the cores, each core holding whole query rows of every head (row `p·32 + h`), the scores and
-    /// the value product each ONE contraction over every query head against the kv head's block
-    /// expanded once per query head of its group — laid by the expansion's own group-slot copies,
-    /// one copy op per query head of the group into the one kernel scratch (the phantom-axis
-    /// broadcast op that did it in one is deleted: its stick-moving device order was the rung-29
-    /// card corruption) — read by every core at one start, from HBM, the
+    /// the value product each ONE contraction over every query head against the kv head's OWN block,
+    /// unexpanded — the group of query heads that share a kv head folded into the contraction's own
+    /// flat row (its `y` place, `p·batch + kv·group + g`), so no expansion op runs and every core
+    /// reads one kernel at one start, from HBM, the
     /// mask added a stick plane at a time sprayed over each query row's heads in place, and the
     /// scores, the softmax and the carried state all in each core's LX. The trip's ops do not grow
-    /// with the rows: 23 at either head dim, each page gathered in one op and each kv expansion one
-    /// op (the reference's trip is 21). At 512 rows every value still fits, because a pin is held
+    /// with the rows: 21 at either head dim, each page gathered in one op (the reference's own trip
+    /// count). At 512 rows every value still fits, because a pin is held
     /// for its value's lifetime rather than the walk's (torch-spyre's placement), so values the trip
     /// is done with hand their bytes to the next.
     #[test]
     fn the_prompt_trip_splits_its_query_rows_across_the_cores_in_lx() {
-        for (mq, hd, trip) in [(128, 64, 23), (512, 64, 23), (128, 128, 23), (512, 128, 23)] {
+        for (mq, hd, trip) in [(128, 64, 21), (512, 64, 21), (128, 128, 21), (512, 128, 21)] {
             let blocks = 4;
             let node = walk_at(mq, blocks, hd);
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
@@ -7426,41 +7425,38 @@ mod walk_on_the_card {
                     .filter(|e| e.op_name.starts_with(prefix))
                     .collect()
             };
-            let expanded: Vec<&str> = named("expand")
-                .iter()
-                .map(|e| {
-                    e.arg_bindings
-                        .last()
-                        .expect("the expansion")
-                        .buffer
-                        .as_str()
-                })
-                .collect();
-            let bmms = named("bmm");
-            // The walk's 32 query heads over its 8 kv heads: ONE expansion op serves the group.
-            assert_eq!(
-                (expanded.len(), bmms.len()),
-                (2, 2),
-                "mq={mq} hd={hd}: one expansion op and one contraction for the scores and for the \
-                 value product"
+            // The walk's 32 query heads over its 8 kv heads: NO expansion op — the group folds
+            // into the contraction's own flat row, and each contraction's kernel is a page block
+            // the trip itself laid (the restickified K, the gathered V), read unexpanded.
+            assert!(
+                named("expand").is_empty(),
+                "mq={mq} hd={hd}: no expansion op on the trip"
             );
+            let bmms = named("bmm");
+            assert_eq!(
+                bmms.len(),
+                2,
+                "mq={mq} hd={hd}: one contraction for the scores and one for the value product"
+            );
+            let laid: Vec<&str> = body
+                .iter()
+                .filter(|e| {
+                    e.op_name.starts_with("gather_o") || e.op_name.starts_with("transpose_o")
+                })
+                .filter_map(|e| e.arg_bindings.last().map(|a| a.buffer.as_str()))
+                .collect();
             for e in bmms.iter() {
                 let [a, k, out] = e.arg_bindings.as_slice() else {
                     panic!("{}: activation, kernel, output", e.op_name);
                 };
-                let slots = expanded
-                    .iter()
-                    .filter(|kernel| k.buffer == **kernel)
-                    .count();
-                assert_eq!(
-                    slots, 1,
-                    "mq={mq} hd={hd} {}: its kernel scratch laid by one expansion op for its \
-                     whole group",
-                    e.op_name
-                );
                 assert!(
                     !lx(&k.buffer),
                     "mq={mq} hd={hd} {}: its kernel read from HBM at one start",
+                    e.op_name
+                );
+                assert!(
+                    laid.contains(&k.buffer.as_str()),
+                    "mq={mq} hd={hd} {}: its kernel the page's own block, unexpanded",
                     e.op_name
                 );
                 assert!(
@@ -7530,8 +7526,9 @@ mod walk_on_the_card {
     /// laid query-row-major before the walk — the table laid row-major, its rows gathered there, each
     /// head's row laid stick-major into `[64·32, 128]`, row `p·32 + h`: two whole-tensor permutes —
     /// and the output back after it (each head's row laid row-major, scattered into the output laid
-    /// row-major and back: three), so each contraction is ONE op over every query head, its kernel the kv
-    /// head's block expanded once per query head of its group, and nothing re-lays a head on a trip.
+    /// row-major and back: three), so each contraction is ONE op over every query head, its kernel the
+    /// kv head's OWN block unexpanded (the group folded into the contraction's flat row), and nothing
+    /// re-lays a head on a trip.
     /// Each page (8 kv heads × [`SchedulerBlockTokens::REFERENCE`] slots × 128, 256 KB) is gathered in ONE op, as the
     /// reference's compiled prefill gathers it (`sdsc_4` / `sdsc_5`): its one entry the page, every kv
     /// head's block landed stick-major — no pieces, no scaled page id, no permute on the trip.
@@ -7587,38 +7584,32 @@ mod walk_on_the_card {
                 e.op_name
             );
         }
-        // Each contraction is one op on every trip, its kernel an expansion the trip lays.
-        let expanded: Vec<&str> = named("expand")
-            .into_iter()
-            .map(|i| {
-                assert!(ops[i].walk.is_some(), "{}: on the trip", ops[i].op_name);
-                ops[i]
-                    .arg_bindings
-                    .iter()
-                    .find(|x| !x.is_input)
-                    .expect("the expansion")
-                    .buffer
-                    .as_str()
-            })
-            .collect();
-        let bmms = named("bmm");
-        // The walk's 32 query heads over its 8 kv heads: each contraction's kernel is ONE
-        // expansion op serving the whole group.
-        assert_eq!(
-            (expanded.len(), bmms.len()),
-            (2, 2),
-            "the scores and the value product: one expansion op and one contraction each"
+        // Each contraction is one op on every trip, its kernel the page's OWN block — the group
+        // of query heads that share a kv head folds into the contraction's flat row, so no
+        // expansion op runs.
+        assert!(
+            named("expand").is_empty(),
+            "no expansion op anywhere: the group folds into the contraction's own flat row"
         );
+        let bmms = named("bmm");
+        assert_eq!(
+            bmms.len(),
+            2,
+            "the scores and the value product: one contraction each"
+        );
+        let laid: Vec<&str> = ops
+            .iter()
+            .filter(|e| {
+                e.op_name.starts_with("gather_o") || e.op_name.starts_with("transpose_o")
+            })
+            .filter_map(|e| e.arg_bindings.last().map(|a| a.buffer.as_str()))
+            .collect();
         for &i in &bmms {
             let e = &ops[i];
             assert!(e.walk.is_some(), "{}: on the trip", e.op_name);
-            let slots = expanded
-                .iter()
-                .filter(|kernel| e.arg_bindings[1].buffer == **kernel)
-                .count();
-            assert_eq!(
-                slots, 1,
-                "{}: its kernel scratch laid by one expansion op for its whole group",
+            assert!(
+                laid.contains(&e.arg_bindings[1].buffer.as_str()),
+                "{}: its kernel a block the walk itself laid, unexpanded",
                 e.op_name
             );
         }

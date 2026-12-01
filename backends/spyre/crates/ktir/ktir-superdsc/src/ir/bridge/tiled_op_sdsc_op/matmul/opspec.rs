@@ -4,7 +4,7 @@
 use super::dims::{matmul_dims, matmul_split_map, matmul_split_map_for};
 use super::walk::{
     InAxis, MatmulWrapperSite, MbAxis, OutAxis, RungRegime, SharedKernelBmmForm,
-    SharedKernelBmmRegime, Walk2, Walk3, WalkAxis,
+    SharedKernelBmmRegime, Walk2, Walk3, WalkAxis, YAxis,
 };
 use crate::ir::island::tile_op::TileOp;
 use crate::sdsc_abstract::{MatK, MatM, MatN, MatY, PhysM};
@@ -1165,10 +1165,20 @@ impl BatchRows {
 /// differ. Both are flat stick-major frames read through
 /// [`crate::superdsc_opspec::ViewFrame::FoldedRows`]. The kernel is the batch's blocks one after another
 /// (`['in','out','x']`), as [`matmul_opspec_x_batched`]'s.
+///
+/// ⭐ GQA — `group` is the query heads one kv head serves. The kernel's own batch is the KV HEAD,
+/// not the query head: the iteration space gains ONE non-reduction `y` dim of size `group` (the
+/// codebase's GQA-group axis, the pmask score's own) and `x` becomes the kv-head count
+/// `batch / group`, while the kernel still names `x`, `in`, `out` only — read once per kv head,
+/// the way a plain matmul's kernel ignores `mb`. The batch-minor activation and output fold
+/// `[mb, x, y]` outermost-first into the flat row `p·batch + kv·group + g` — the same bytes as
+/// the groupless form's `p·batch + h` with `h = kv·group + g`, so no op that produces or consumes
+/// those rows moves. `group = 1` is the groupless form unchanged: no `y` dim, `x` the whole batch.
 pub fn matmul_opspec_rows_split(
     batch: u32,
     (m, n, k): (u32, u32, u32),
     chunks: u32,
+    group: u32,
     (a_rows, o_rows): (BatchRows, BatchRows),
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
@@ -1186,6 +1196,12 @@ pub fn matmul_opspec_rows_split(
             cores = crate::device_gen::BUILD_CORES
         ));
     }
+    if group == 0 || !batch.is_multiple_of(group) {
+        return Err(format!(
+            "matmul_opspec_rows_split('{o_name}'): {batch} batch(es) over {group}-head groups — \
+             the batch holds whole groups"
+        ));
+    }
     let dim = |name: &'static str, size: u32, is_reduction: bool, is_stick: bool| ItDim {
         name,
         size,
@@ -1193,36 +1209,76 @@ pub fn matmul_opspec_rows_split(
         is_stick,
         df: Df::Fp16,
     };
-    let dims = [
-        dim("x", batch, false, false),
-        dim(MbAxis::NAME, m, false, false),
-        dim(OutAxis::NAME, n_ext.elems(), false, true),
-        dim(InAxis::NAME, k_ext.elems(), true, true),
-    ];
+    let dims: Vec<ItDim> = if group == 1 {
+        vec![
+            dim("x", batch, false, false),
+            dim(MbAxis::NAME, m, false, false),
+            dim(OutAxis::NAME, n_ext.elems(), false, true),
+            dim(InAxis::NAME, k_ext.elems(), true, true),
+        ]
+    } else {
+        vec![
+            dim("x", batch / group, false, false),
+            dim(YAxis::NAME, group, false, false),
+            dim(MbAxis::NAME, m, false, false),
+            dim(OutAxis::NAME, n_ext.elems(), false, true),
+            dim(InAxis::NAME, k_ext.elems(), true, true),
+        ]
+    };
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
         std::collections::BTreeMap::from([(MbAxis::NAME, chunks)])
     })?;
     let active = [Scale::Active, Scale::Active, Scale::Active];
+    // `group = 1` is the groupless rank-3 form verbatim. A group folds ONE more non-stick place
+    // into the flat row, batch-minor: `[mb, x, y, stick]`, read by dxp innermost-first
+    // `[y, x, mb, stick]` — the flat row `p·batch + kv·group + g`.
     let rows = |is_input: bool,
                 name: &str,
                 role: Role,
                 order: BatchRows,
                 stick: &'static str|
-     -> Result<TensorArg<3>, String> {
-        TensorArg::<3>::new(
-            is_input,
-            name.to_string(),
-            role,
-            active,
-            plan.iter_syms(order.layout(stick)),
-            order.layout(stick),
-            stick,
-            Allocation::Hbm,
-        )
-        .map_err(|e| e.0)?
-        .with_frame(ViewFrame::FoldedRows)
-        .with_device_order(order.device(stick))
-        .map_err(|e| e.0)
+     -> Result<AnyTensorArg, String> {
+        if group == 1 {
+            Ok(AnyTensorArg::R3(
+                TensorArg::<3>::new(
+                    is_input,
+                    name.to_string(),
+                    role,
+                    active,
+                    plan.iter_syms(order.layout(stick)),
+                    order.layout(stick),
+                    stick,
+                    Allocation::Hbm,
+                )
+                .map_err(|e| e.0)?
+                .with_frame(ViewFrame::FoldedRows)
+                .with_device_order(order.device(stick))
+                .map_err(|e| e.0)?,
+            ))
+        } else {
+            match order {
+                BatchRows::Outer => Err(format!(
+                    "matmul_opspec_rows_split('{name}'): an outer-minor frame over a {group}-head \
+                     group — the group folds batch-minor, every group's row together"
+                )),
+                BatchRows::Inner => Ok(AnyTensorArg::R4(
+                    TensorArg::<4>::new(
+                        is_input,
+                        name.to_string(),
+                        role,
+                        [Scale::Active, Scale::Active, Scale::Active, Scale::Active],
+                        plan.iter_syms([MbAxis::NAME, "x", YAxis::NAME, stick]),
+                        [MbAxis::NAME, "x", YAxis::NAME, stick],
+                        stick,
+                        Allocation::Hbm,
+                    )
+                    .map_err(|e| e.0)?
+                    .with_frame(ViewFrame::FoldedRows)
+                    .with_device_order([YAxis::NAME, "x", MbAxis::NAME, stick])
+                    .map_err(|e| e.0)?,
+                )),
+            }
+        }
     };
     let input = rows(true, a_name, Role::Input, a_rows, InAxis::NAME)?;
     let kernel = TensorArg::<3>::new(
@@ -1242,8 +1298,8 @@ pub fn matmul_opspec_rows_split(
     OpSpec::new(
         OpFunc::matmul(batch),
         plan,
-        vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
-        AnyTensorArg::R3(output),
+        vec![input, AnyTensorArg::R3(kernel)],
+        output,
     )
     .map_err(|e| e.0)
 }
@@ -1378,6 +1434,7 @@ mod rows_split_tests {
             8,
             (512, 128, 64),
             16,
+            1,
             (BatchRows::Outer, BatchRows::Inner),
             ("q", "kt", "sc"),
         )
@@ -1413,10 +1470,63 @@ mod rows_split_tests {
                 8,
                 (500, 128, 64),
                 16,
+                1,
                 (BatchRows::Inner, BatchRows::Inner),
                 ("a", "w", "o"),
             )
             .is_err()
         );
+    }
+
+    /// A batch that does not hold whole groups is refused.
+    #[test]
+    fn a_batch_without_whole_groups_is_refused() {
+        assert!(
+            matmul_opspec_rows_split(
+                8,
+                (512, 128, 64),
+                16,
+                3,
+                (BatchRows::Inner, BatchRows::Inner),
+                ("a", "w", "o"),
+            )
+            .is_err()
+        );
+    }
+
+    /// ⭐ GQA AT granite-3.1-8b's OWN RATIO — 8 query heads over 2 kv heads (`group = 4`): the
+    /// kernel names `x`, `in`, `out` ONLY (read once per kv head, the way a plain matmul's kernel
+    /// ignores `mb`), and the batch-minor activation and output fold `[mb, x, y]` outermost-first
+    /// into the flat row `p·8 + kv·4 + g` — the same bytes the groupless form's `p·8 + h` holds
+    /// with `h = kv·4 + g`, so every core's start and every sweep inside it address the rows the
+    /// producing ops already laid. The kernel's one start for every core is the whole point: no
+    /// expansion op, the page's own block read as-is.
+    #[test]
+    fn the_group_folds_into_the_flat_row_and_the_kernel_names_no_group_dim() {
+        let op = matmul_opspec_rows_split(
+            8,
+            (128, 128, 128),
+            8,
+            4,
+            (BatchRows::Inner, BatchRows::Inner),
+            ("q", "kt", "sc"),
+        )
+        .expect("the 8b prompt score leg at G=4 builds");
+        // The iteration space: 2 kv heads of a 4-head group, the rows as stated.
+        assert_eq!(op.iter.extent("x"), 2);
+        assert_eq!(op.iter.extent(YAxis::NAME), 4);
+        assert_eq!(op.iter.extent(MbAxis::NAME), 128);
+        assert_eq!(op.iter.split_of(MbAxis::NAME), 8);
+        let ops = operands(&op);
+        // The kernel: `['in','out','x']` — no group dim — at ONE start for every core.
+        assert_eq!(ops[1], (serde_json::json!(["in", "out", "x"]), vec![0; 8]));
+        // The activation and the output: `[y, x, mb, stick]` innermost-first, so the flat row
+        // folds `p·8 + kv·4 + g` — the fold's mb stride is the WHOLE batch `x·y = 8`, not
+        // `x = 2` alone: core `c`'s 16-row chunk starts at flat row `c·16·8`, which in the
+        // stick-blocked row frame is `c·16·8·64` elements (a row's place in its first stick
+        // group, `rows` interleaved inside one — the RowBlocked packing), `×2` bytes.
+        let step = (0..8).map(|c| c * 16 * 8 * 64 * 2).collect::<Vec<u64>>();
+        assert_eq!(ops[0], (serde_json::json!(["y", "x", "mb", "in"]), step.clone()));
+        assert_eq!(ops[2], (serde_json::json!(["y", "x", "mb", "out"]), step));
     }
 }

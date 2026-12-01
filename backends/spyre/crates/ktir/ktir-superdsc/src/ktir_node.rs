@@ -740,8 +740,6 @@ pub enum Scratch {
     HeadMajorBlocks,
     /// A head-major pair's middle frame.
     HeadMajorMid,
-    /// A batched contraction's kernel, expanded to its query heads.
-    BatchKernelBlocks,
     /// A batched contraction's activation, laid as blocks.
     BatchActivationBlocks,
     /// The wide levels of a leading-axis fold that halves (`emit::whole_function`'s reduce arm).
