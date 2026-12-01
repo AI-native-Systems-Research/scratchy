@@ -1392,18 +1392,18 @@ task_share() { # load
 # loop (the base rate, scratchy's only); "rate:<i>", the i-th of TASK_RATE_STEPS, open loop at
 # that fraction of the base rate; or a users count, closed loop (every cell without --open-loop).
 run_task_cell() { # prefix workload load
-    local load="$3" key conc rate="" timed=1 base_json
+    local load="$3" cell_key conc rate="" timed=1 base_json
     case "${load}" in
-        base)   key=base; conc=1 ;;
-        rate:*) key="${load#rate:}"; conc=$(max_of "${GRID_CONC_LIST}")
+        base)   cell_key=base; conc=1 ;;
+        rate:*) cell_key="${load#rate:}"; conc=$(max_of "${GRID_CONC_LIST}")
                 # The base rate is scratchy's, so every engine is offered the same rates.
                 base_json="${RAW}/scale-${stem}.tasks-$2@base.json"
-                rate=$(task_rate "${base_json}" "$2" "${key}")
+                rate=$(task_rate "${base_json}" "$2" "${cell_key}")
                 if [[ -z "${rate}" ]]; then
-                    printf '    %-28s no base rate measured (%s); skipped\n' "tasks=$2@${key}" "${base_json##*/}"
+                    printf '    %-28s no base rate measured (%s); skipped\n' "tasks=$2@${cell_key}" "${base_json##*/}"
                     return 0
                 fi ;;
-        *)      key="${load}"; conc="${load}" ;;
+        *)      cell_key="${load}"; conc="${load}" ;;
     esac
     if (( cells_hung )); then
         (( cells_dead )) && return 0
@@ -1417,12 +1417,12 @@ run_task_cell() { # prefix workload load
             return 0
         fi
     fi
-    local out_json="$1.tasks-$2@${key}.json" seed rc=0 w="$2" share=""
+    local out_json="$1.tasks-$2@${cell_key}.json" seed rc=0 w="$2" share=""
     local n=$(( conc * SCALE_ROUNDS > TASK_MIN_PROMPTS ? conc * SCALE_ROUNDS : TASK_MIN_PROMPTS ))
     local -a extra=() chat=() pace=()
     # Seeded by model, workload and load: the same tasks on every engine at each load. MuSiQue's
     # by model alone, every load the same split of the dev set, each load its own share of it.
-    seed=$(printf '%s' "${SCALE_SEED_BASE}:${stem}:tasks:$2:${key}" | cksum | cut -d' ' -f1)
+    seed=$(printf '%s' "${SCALE_SEED_BASE}:${stem}:tasks:$2:${cell_key}" | cksum | cut -d' ' -f1)
     if [[ "${w}" == rag ]]; then
         seed=$(printf '%s' "${SCALE_SEED_BASE}:${stem}:tasks:$2" | cksum | cut -d' ' -f1)
         share=$(task_share "${load}")
@@ -1453,7 +1453,7 @@ run_task_cell() { # prefix workload load
     # sharegpt single-turn stays a completions request, timed as every suite times it; the others
     # are chat, with answers ending on their own and thinking off.
     [[ "${w}" != sharegpt ]] && chat=(--chat-template-kwargs "${TASK_TEMPLATE_KWARGS}")
-    printf '    %-28s %-12s ' "tasks=${w}@${key}" "${rate:+${rate}/s}${rate:-conc ${conc}}"
+    printf '    %-28s %-12s ' "tasks=${w}@${cell_key}" "${rate:+${rate}/s}${rate:-conc ${conc}}"
     local mem="${out_json%.json}.mem" sampler=""
     rm -f "${mem}"
     [[ -n "${srv}" ]] && { mem_sampler "${srv}" "${mem}" & sampler=$!; }

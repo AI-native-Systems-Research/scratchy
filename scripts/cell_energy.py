@@ -20,10 +20,11 @@ import math
 import sys
 
 # How much of a window the log may miss and still be read: the larger of a fixed slack, a
-# sample's own interval running a little over a second, and a share of the window, so a cell of
-# hours keeps its energy over a gap of seconds in the log.
+# sample's own interval running a little over a second, and a share of the window. The sampler
+# misses 0.14% of a window at the median and 0.20% at most (a base M5's full run, 2026-12-01),
+# so the share sits above that and a cell of fifteen minutes or hours keeps its energy.
 SLACK_S = 1.5
-SLACK_SHARE = 0.001
+SLACK_SHARE = 0.005
 
 
 def read(power_csv):
