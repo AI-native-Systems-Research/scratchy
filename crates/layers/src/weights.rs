@@ -584,18 +584,44 @@ impl<A: DeviceAllocator> GpuWeights<A> {
         for (shard_name, result) in shard_files.iter().zip(shard_results) {
             let (shard_tensors, mmap) = result?;
             tensors.extend(shard_tensors);
-            // Register every shard's mmap with the allocator so
-            // a `take()` can alias the safetensors pages directly
-            // (zero-copy weight load). `register_mmap` dispatches
-            // background `pread`s to populate a 16-aligned per-tensor
-            // layout; per-tensor join happens at `take()` time inside
-            // `alloc_and_copy_host`. A backend that keeps the no-op
-            // `register_mmap` default issues the readahead hint via
-            // `prefault_mmap` instead.
-            allocator.register_mmap(&dir.join(shard_name), Arc::clone(&mmap))?;
-            allocator.prefault_mmap(&mmap);
-            mmaps.push(mmap);
+            mmaps.push((shard_name, mmap));
         }
+        // Register every shard's mmap with the allocator so a `take()` can
+        // alias the safetensors pages directly (zero-copy weight load).
+        // `register_mmap` runs the whole realign copy for a shard — on
+        // metal, staged `pread`s into a 16-aligned per-tensor layout — so
+        // shards register in PARALLEL: their buffers, fds and source files
+        // are disjoint, and a 10-shard checkpoint's copies would otherwise
+        // serialize into 10 sequential disk passes (measured on
+        // gpt-oss-120b-3bit: 15.1 s serial). Errors propagate in shard
+        // order, as the sequential loop did. A backend that keeps the
+        // no-op `register_mmap` default issues the readahead hint via
+        // `prefault_mmap` instead — also per shard, inside the same
+        // spawned registration.
+        let registrations: Vec<Result<()>> = {
+            let dir = &dir;
+            let allocator = &allocator;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = mmaps
+                    .iter()
+                    .map(|(shard_name, mmap)| {
+                        scope.spawn(move || {
+                            let path = dir.join(shard_name);
+                            let registered = allocator.register_mmap(&path, Arc::clone(mmap));
+                            if registered.is_ok() {
+                                allocator.prefault_mmap(mmap);
+                            }
+                            registered
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        for (result, (shard_name, _)) in registrations.into_iter().zip(&mmaps) {
+            result.with_context(|| format!("registering shard {shard_name}"))?;
+        }
+        let mmaps: Vec<Arc<memmap2::Mmap>> = mmaps.into_iter().map(|(_, m)| m).collect();
 
         Ok(Self {
             tensors,
