@@ -723,9 +723,11 @@ fn sample_slice_command(
     }
 }
 
-/// The most simdgroups a `kv_stage` threadgroup runs: a pipeline's default
-/// `maxTotalThreadsPerThreadgroup` (1024 threads) over a simdgroup's 32 lanes.
-const KV_STAGE_MAX_SIMDGROUPS: u32 = 1024 / 32;
+/// `kv_stage`'s threads per threadgroup for a page of `page_rows` rows: a simdgroup a row, up to a
+/// threadgroup's [`MAX_SIMDGROUPS_PER_THREADGROUP`]; past it the simdgroups take the rows in turn.
+pub fn kv_stage_threads_per_threadgroup(page_rows: u32) -> u32 {
+    32 * page_rows.min(MAX_SIMDGROUPS_PER_THREADGROUP)
+}
 
 /// Int8 prefill: the per-layer staging command — the layer's cached K (or V) rows for every
 /// sequence of the step, decoded and rotated back into the fp16 scratch (`kv_stage`). The grid
@@ -754,11 +756,9 @@ fn kv_stage_command(
             }),
         }
         .into_baked(),
-        // A simdgroup a row of the block, up to the threadgroup's limit; past it the simdgroups
-        // take the block's rows in turn.
         dispatch: DispatchShape {
             threadgroups: (1, global.kv_heads().get(), bucket_m),
-            threads_per_threadgroup: (32 * global.page().get().min(KV_STAGE_MAX_SIMDGROUPS), 1, 1),
+            threads_per_threadgroup: (kv_stage_threads_per_threadgroup(global.page().get()), 1, 1),
             m_scaling: None,
         },
         bindings: super::kernel_bindings::KvStageBindingSet {
@@ -7048,7 +7048,7 @@ pub fn mla_attend_tiling(
         .find(|d| heads.is_multiple_of(*d))
         .unwrap_or(1);
     let lanes = 4 * latent;
-    let simdgroups = (0..=MLA_MAX_SIMDGROUPS.ilog2())
+    let simdgroups = (0..=MAX_SIMDGROUPS_PER_THREADGROUP.ilog2())
         .rev()
         .map(|p| 1u32 << p)
         .find(|sg| sg * lanes <= MLA_MERGE_BYTES)
@@ -7097,8 +7097,9 @@ const MLA_HEADS_PER_TG: u32 = 1;
 /// a threadgroup's 32 KiB, a hand-picked budget.
 const MLA_MERGE_BYTES: u32 = 16 * 1024;
 
-/// The most simdgroups an MLA attention threadgroup runs: a threadgroup's 1024 threads.
-const MLA_MAX_SIMDGROUPS: u32 = 32;
+/// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
+/// (1024 threads) over a simdgroup's 32 lanes.
+pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
 
 /// The threadgroup memory every Metal target holds (`threadgroup_memory_bytes` in
 /// [`crate::tape::targets`]).
@@ -7108,7 +7109,8 @@ pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
 // MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
 // `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
 const _: () = assert!(
-    MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MLA_MAX_SIMDGROUPS <= METAL_THREADGROUP_BYTES,
+    MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
+        <= METAL_THREADGROUP_BYTES,
     "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 

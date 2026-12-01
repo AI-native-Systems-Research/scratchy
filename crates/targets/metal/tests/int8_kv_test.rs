@@ -641,60 +641,70 @@ fn the_stage_writes_cached_rows_decoded_and_keeps_the_new() {
                 ConstantValue::uint(13, 1),
             ],
         );
-        // The scratch's new rows hold a marker the stage must not touch.
-        let marker = 3.0f32;
-        let elems = max_blocks * num_kv * BLOCK_SIZE * d;
-        let scratch = buf_bf16(&device, &vec![marker; elems]);
-        let table = buf_bytes(&device, bytes_of(&[scratch.gpuAddress()]));
-        let bt: Vec<u32> = (0..max_blocks as u32).collect();
-        let block_table = buf_bytes(&device, bytes_of(&bt));
-        let seq_used = buf_bytes(&device, bytes_of(&[kv_len as u32]));
-        let cu = buf_bytes(&device, bytes_of(&[0u32, new as u32]));
-        let slots: Vec<u32> = ((kv_len - new) as u32..kv_len as u32).collect();
-        let slot_mapping = buf_bytes(&device, bytes_of(&slots));
-        let bufs: Vec<&Buffer> = vec![
-            &table,
-            &block_table,
-            &seq_used,
-            &cu,
-            &slot_mapping,
-            &store.codes_k,
-            &store.scales_k,
-            // The scratch is written through its chunk table's address: bound past the
-            // kernel's slots, so it is resident.
-            &scratch,
-        ];
-        assert!(common::dispatch_threadgroups(
-            &device,
-            &p,
-            &bufs,
-            size(max_blocks, num_kv, 1),
-            size(32 * BLOCK_SIZE, 1, 1),
-        ));
-        let got = read_bf16(&scratch, elems);
-        for t in 0..kv_len {
-            for h in 0..num_kv {
-                let at = ((t / BLOCK_SIZE * num_kv + h) * BLOCK_SIZE + t % BLOCK_SIZE) * d;
-                let row = &got[at..][..d];
-                if t >= kv_len - new {
+        // The lowering's dispatch (a simdgroup a row here), and fewer simdgroups than rows, which
+        // wrap round the page unevenly — a page wider than a threadgroup's simdgroups (gemma-4's
+        // global class) stages that way.
+        for threads in [
+            scratchy_target_metal::tape::lowering::kv_stage_threads_per_threadgroup(
+                BLOCK_SIZE as u32,
+            ) as usize,
+            32 * 3,
+        ] {
+            // The scratch's new rows hold a marker the stage must not touch.
+            let marker = 3.0f32;
+            let elems = max_blocks * num_kv * BLOCK_SIZE * d;
+            let scratch = buf_bf16(&device, &vec![marker; elems]);
+            let table = buf_bytes(&device, bytes_of(&[scratch.gpuAddress()]));
+            let bt: Vec<u32> = (0..max_blocks as u32).collect();
+            let block_table = buf_bytes(&device, bytes_of(&bt));
+            let seq_used = buf_bytes(&device, bytes_of(&[kv_len as u32]));
+            let cu = buf_bytes(&device, bytes_of(&[0u32, new as u32]));
+            let slots: Vec<u32> = ((kv_len - new) as u32..kv_len as u32).collect();
+            let slot_mapping = buf_bytes(&device, bytes_of(&slots));
+            let bufs: Vec<&Buffer> = vec![
+                &table,
+                &block_table,
+                &seq_used,
+                &cu,
+                &slot_mapping,
+                &store.codes_k,
+                &store.scales_k,
+                // The scratch is written through its chunk table's address: bound past the
+                // kernel's slots, so it is resident.
+                &scratch,
+            ];
+            assert!(common::dispatch_threadgroups(
+                &device,
+                &p,
+                &bufs,
+                size(max_blocks, num_kv, 1),
+                size(threads, 1, 1),
+            ));
+            let got = read_bf16(&scratch, elems);
+            for t in 0..kv_len {
+                for h in 0..num_kv {
+                    let at = ((t / BLOCK_SIZE * num_kv + h) * BLOCK_SIZE + t % BLOCK_SIZE) * d;
+                    let row = &got[at..][..d];
+                    if t >= kv_len - new {
+                        assert!(
+                            row.iter().all(|&x| x == marker),
+                            "d{d} {threads} threads: new row {t} touched"
+                        );
+                        continue;
+                    }
+                    let want = &store.k[(t * num_kv + h) * d..][..d];
+                    let err = row
+                        .iter()
+                        .zip(want)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
                     assert!(
-                        row.iter().all(|&x| x == marker),
-                        "d{d}: new row {t} touched"
+                        err < 2e-2,
+                        "d{d} {threads} threads row {t} head {h}: max err {err}: got {:?} want {:?}",
+                        &row[..6],
+                        &want[..6]
                     );
-                    continue;
                 }
-                let want = &store.k[(t * num_kv + h) * d..][..d];
-                let err = row
-                    .iter()
-                    .zip(want)
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
-                assert!(
-                    err < 2e-2,
-                    "d{d} row {t} head {h}: max err {err}: got {:?} want {:?}",
-                    &row[..6],
-                    &want[..6]
-                );
             }
         }
     }
