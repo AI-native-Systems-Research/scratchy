@@ -320,10 +320,11 @@ template <typename T>
 // WARP_LANES warps; warp `wn` of a block scores page group `wn` of a step (KEYS cached
 // rows) over the whole query, the block's scores cross its warps through
 // threadgroup memory once a step, and each warp applies the online softmax
-// and accumulates its WARP_LANES-lane slice of the output. Every fragment
-// loads straight from device memory: a query fragment from `q_latent` or
-// `q`, a cached row's from the K or V store (HALF is whole fragments, so no
-// fragment straddles the two). The heads of a row share its keys and its
+// and accumulates its WARP_LANES-lane slice of the output. A query fragment
+// loads from the threadgroup's queries, staged once in threadgroup memory
+// where they fit (else from `q_latent` or `q`); a cached row's loads straight
+// from the K or V store (HALF is whole fragments, so no fragment straddles
+// the two). The heads of a row share its keys and its
 // causal limit; a query attends to the cached rows up to its row's position.
 //
 // Bindings as `mla_attend`'s, less the partials (buffer(8)).
@@ -423,6 +424,32 @@ void mla_attend_tiles(
         return mla_rows_at<T>(store, blocks, num_pages, key);
     };
 
+    // A block's scores of a step, lane by lane (lane-preserving, as the wide kernel's), a buffer
+    // a step parity where two fit beside the staged queries.
+    constexpr int kSPerLane = stile_t::kElemsPerTile;
+    constexpr int kPart = 32 * kSPerLane;
+    constexpr int kSBytes = WM * WN * kPart * int(sizeof(AccumType));
+    // The threadgroup's queries, staged in threadgroup memory once where they fit beside one
+    // step's scores: every warp of a block reads the whole of its block's queries every step,
+    // from there rather than from device memory. Else each warp reads them from `q_latent` / `q`.
+    constexpr int kQElems = WM * ROWS * int(MLA_ROW);
+    constexpr bool QS = kQElems * int(sizeof(T)) + kSBytes <= int(MLA_TG_BYTES);
+    constexpr int kQBytes = QS ? kQElems * int(sizeof(T)) : 0;
+    threadgroup T qs[QS ? kQElems : 1];
+    threadgroup T* qblk = qs + int(rb) * ROWS * int(MLA_ROW);
+    if (QS) {
+        const int valid = lim_rows > 0 ? min(int(lim_rows), int(ROWS))
+                                       : min(int(tile_items), int(ROWS));
+        for (int idx = int(wn) * 32 + int(simd_lane_id); idx < ROWS * int(MLA_ROW);
+             idx += WN * 32) {
+            const int r = min(idx / int(MLA_ROW), valid - 1);
+            const int e = idx % int(MLA_ROW);
+            qblk[idx] = e < int(MLA_LATENT) ? ql[r * ld_lat + e]
+                                            : qr[r * ld_q + (e - int(MLA_LATENT))];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     // S = Q K^T of page group `g` over the whole query: its latent lanes then its rope lanes,
     // against the rows' lanes in the K store then the V store.
     auto do_qk_group = [&](int g, thread stile_t& Sg) {
@@ -438,7 +465,10 @@ void mla_attend_tiles(
             const int ld = latent ? ld_lat : ld_q;
             device const T* qsrc = (latent ? ql + dd * kU : qr + (dd - LATENT_FRAGS) * kU)
                 + int(sm) * ld + int(sn);
-            if (rows == ROWS) {
+            if (QS) {
+                Qt.template load<T, 1, 1, int(MLA_ROW), 1>(
+                    qblk + dd * kU + int(sm) * int(MLA_ROW) + int(sn));
+            } else if (rows == ROWS) {
                 Qt.template load<T, 1, 1>(qsrc, ld);
             } else {
                 Qt.template load_safe<T, 1, 1>(qsrc, ld, short2(kU, short(rows - sm)));
@@ -534,11 +564,7 @@ void mla_attend_tiles(
         }
     };
 
-    // A block's scores of a step, lane by lane (lane-preserving, as the wide kernel's), a buffer
-    // a step parity where two fit.
-    constexpr int kSPerLane = stile_t::kElemsPerTile;
-    constexpr int kPart = 32 * kSPerLane;
-    constexpr int kBufs = 2 * WM * WN * kPart * int(sizeof(AccumType)) <= int(MLA_TG_BYTES) ? 2 : 1;
+    constexpr int kBufs = 2 * kSBytes + kQBytes <= int(MLA_TG_BYTES) ? 2 : 1;
     threadgroup AccumType sx[kBufs * WM * WN * kPart];
 
     for (int kb0 = 0; kb0 < kb_lim; kb0 += WN) {
