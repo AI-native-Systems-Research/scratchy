@@ -2650,7 +2650,7 @@ pub(super) fn lineup<'a>(machines: &BTreeMap<&str, MachineRuns<'a>>) -> Option<L
         .flat_map(|mr| mr.runs.iter().copied())
         .collect();
     runs.sort_by(|a, b| b.generated_utc.cmp(&a.generated_utc));
-    let newest = runs.iter().find(|r| r.config.classes.is_some())?;
+    let newest = data::newest_with_lineup(runs.iter().copied())?;
     // Runs from before `large_from_gb` split the sets at 64 GB.
     let large_from_gb = newest.config.large_from_gb.unwrap_or(64);
     let shapes = (Set::ALL.into_iter())

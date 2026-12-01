@@ -111,15 +111,20 @@ impl Run {
     }
 }
 
-/// Keep only the newest lineup in every run, as the runs load. The newest lineup is the classes of
-/// the newest run that records one, the bench's `CLASSES` when it ran. A class it doesn't have has
+/// The newest run that records a lineup (`config.classes`): its classes are the newest lineup, the
+/// bench's `CLASSES` when it ran. None before any run records one.
+pub fn newest_with_lineup<'a>(runs: impl IntoIterator<Item = &'a Run>) -> Option<&'a Run> {
+    (runs.into_iter().filter(|r| r.config.classes.is_some()))
+        .max_by(|a, b| a.generated_utc.cmp(&b.generated_utc))
+}
+
+/// Keep only the newest lineup in every run, as the runs load. The newest lineup is
+/// [`newest_with_lineup`]'s. A class it doesn't have has
 /// left the round, and so has a model none of its classes runs: every run drops them, so no map,
 /// table or chart shows them, and a change to the bench's lineup needs no change here. Runs spell
 /// a class in either case. Before any run records a lineup, every run stays as it is.
 pub fn keep_the_newest_lineup(runs: &mut [Run]) {
-    let Some(newest) = (runs.iter().filter(|r| r.config.classes.is_some()))
-        .max_by(|a, b| a.generated_utc.cmp(&b.generated_utc))
-    else {
+    let Some(newest) = newest_with_lineup(runs.iter()) else {
         return;
     };
     let lineup = newest.config.classes.clone().unwrap_or_default();
