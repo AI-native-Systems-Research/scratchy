@@ -459,6 +459,8 @@ Before copying, ask the user to confirm if any of these is true:
 - the run has fewer models than the round it ran (this Mac's four, or all
   seven with `--models full`), not counting a model skipped for memory
 - `commit` isn't upstream `main`
+- `commit` is older than the newest run's on the site: the site takes its lineup from
+  the newest run by time, so an older commit's lineup would become the page's
 - any model's `parity` is `False` (it failed the gate), or `None` with no
   `parity_skipped` reason (the gate should have run but didn't, as on a full
   run without mlx-lm). `None` with `parity_skipped` is a quick run, as
