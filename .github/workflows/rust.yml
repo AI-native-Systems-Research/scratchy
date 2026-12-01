@@ -923,5 +923,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # Standard library only (scripts/cc_trace.py and its tests): no install step.
+      # Standard library only: no install step.
       - run: python3 -m unittest discover -s scripts/tests -v
