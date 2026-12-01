@@ -407,7 +407,7 @@ fn sample_rows(
 }
 
 /// What `commands` write of `slot` — the logits of a step that samples every row it runs, its
-/// grid scaled by them: each command's kernel tile ([`RowTile::of`]) where its grid tiles the
+/// grid scaled by them: each command's kernel tile ([`KernelId::row_tile`]) where its grid tiles the
 /// bucket's rows in it (`⌈bucket_m / tile⌉` threadgroups on the scaled axis), the largest of them
 /// ([`LogitsRows::Sampled`]); the bucket's rows ([`LogitsRows::Bucket`]) when a command writing it
 /// has no tile in the table, scales no row axis, sets one, or tiles otherwise.
@@ -419,7 +419,7 @@ fn rows_written(commands: &[GatedCommand], slot: Slot) -> LogitsRows {
     // A GEMM's grid is the worker's pick: it has no tile here.
     let tiles = commands.iter().filter(binds).map(|c| {
         let c = c.dispatch()?;
-        let tile = RowTile::of(c.kernel)?;
+        let tile = c.kernel.row_tile()?;
         let Some(MScaling {
             axis,
             bucket_m,

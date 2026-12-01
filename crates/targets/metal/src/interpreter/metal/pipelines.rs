@@ -467,9 +467,7 @@ mod tests {
             (KernelId::Embed, MetalDtype::F16) => ("embed", "embed_f16_specialized"),
             (KernelId::Embed, MetalDtype::Bf16) => ("embed", "embed_bf16_specialized"),
             (KernelId::RmsNorm, MetalDtype::F16) => ("rmsnorm", "rmsnorm_f16_s_f16_specialized"),
-            (KernelId::RmsNorm, MetalDtype::Bf16) => {
-                ("rmsnorm", "rmsnorm_bf16_s_f16_specialized")
-            }
+            (KernelId::RmsNorm, MetalDtype::Bf16) => ("rmsnorm", "rmsnorm_bf16_s_f16_specialized"),
             (KernelId::FusedAddRmsNorm, MetalDtype::F16) => (
                 "fused_add_rmsnorm",
                 "fused_add_rmsnorm_f16_s_f16_specialized",
@@ -548,112 +546,9 @@ mod tests {
             // / `qmm_t_kernel_static_name`). When the AffineQmm path
             // wants helper coverage in this module, add arms that return
             // `("quantized_qmv", qmv_kernel_static_name(...))` etc.
-            (
-                KernelId::AffineQmvQuad
-                | KernelId::AffineQmvFast
-                | KernelId::AffineQmv
-                | KernelId::AffineQmvGated
-                | KernelId::AffineQmvWide
-                | KernelId::AffineQmvTiny
-                | KernelId::AffineQmmT
-                | KernelId::AffineQmmTSplitK
-                | KernelId::AffineQmmTNax
-                | KernelId::AffineQmmSmallM
-                | KernelId::AffineW4a8Quant
-                | KernelId::AffineQmmW4a8
-                | KernelId::AffineQmmW8a8
-                | KernelId::AffineGatherW4a8Quant
-                | KernelId::AffineGatherW4a8ActQuant
-                | KernelId::AffineGatherQmmW4a8
-                | KernelId::Nvfp4Qmv
-                | KernelId::Nvfp4QmmT
-                | KernelId::Nvfp4QmmTNax
-                | KernelId::AffineEmbed
-                | KernelId::SiluMul
-                | KernelId::GeluMul
-                | KernelId::SwigluOaiMul
-                | KernelId::GateApply
-                | KernelId::GateSplit
-                | KernelId::GateScale
-                | KernelId::GatedDeltaNet
-                | KernelId::SliceCols
-                | KernelId::HeadMatmul
-                | KernelId::MlaRopeQ
-                | KernelId::MlaAppend
-                | KernelId::MlaAttend
-                | KernelId::MlaAttendMerge
-                | KernelId::CaptureRows
-                | KernelId::DraftConv
-                | KernelId::DraftAttentionQkv
-                | KernelId::DraftAttentionSplit
-                | KernelId::DraftAttentionReduce
-                | KernelId::DraftAttentionReorder
-                | KernelId::DraftContextCommit
-                | KernelId::DraftContextPrefill
-                | KernelId::DraftWindowStoreCommit
-                | KernelId::DraftWindowStorePrefill
-                | KernelId::DraftWindowLoad
-                | KernelId::DraftSelectTop16
-                | KernelId::DraftSelectEdges
-                | KernelId::DraftSelectWalk
-                | KernelId::DraftVerifyRows
-                | KernelId::SplitKReduceSum
-            | KernelId::RmsNormUnit
-            | KernelId::ScalarWeightMul
-            | KernelId::NormAddScalarMul
-            | KernelId::RowProgram
-            | KernelId::NormedGemv
-            | KernelId::RopeAppendNormed
-            | KernelId::KvStage
-            | KernelId::TanhSoftCap
-            | KernelId::GatherSampledRows
-            | KernelId::PutSampledRowsBack
-            | KernelId::Softmax
-            | KernelId::ArgPartitionTopK
-            | KernelId::TakeAlongAxis
-            | KernelId::SliceTrailingColsU32
-            | KernelId::AffineGatherQmvFast
-            | KernelId::AffineGatherQmv
-            | KernelId::MoeGateUpAct
-            | KernelId::MoeDownCombine
-            | KernelId::MoeRoute
-            | KernelId::AffineGatherQmmT
-            | KernelId::AffineGatherQmmTNax
-            | KernelId::MoeGroupOffsets
-            | KernelId::MoeGroupScatter
-            | KernelId::MoeGroupScatterQ8
-            | KernelId::MoeWeightedSum
-            | KernelId::MoePerExpertScale
-            | KernelId::VisionLayerNorm
-            | KernelId::VisionRope
-            | KernelId::VisionVarlenAttn
-            | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
-            | KernelId::VisionGelu
-            | KernelId::KvAppend
-            | KernelId::LoadRows
-            | KernelId::ConcatRows
-            | KernelId::MmEmbedSplice
-            | KernelId::AttentionDecodeInt8
-            | KernelId::AttentionDecodeCombine
-            | KernelId::AttentionVerifyPack
-            | KernelId::AttentionVerifySplit
-            // BiasAdd specialized pipeline reads `num_cols` from
-            // `function_constant(0)`. The test helper's
-            // `(kernel, bucket_m)` API can't supply a per-call N;
-            // production wiring goes through
-            // `pipeline_for_command(cmd)` which carries the constants
-            // on the LoweredCommand directly.
-            | KernelId::BiasAdd,
-                _,
-            ) => {
-                unreachable!(
-                    "kernel_msl_names: Affine*/SiluMul/SplitKReduceSum/BiasAdd not wired into the \
-                     synthetic test helper — see comment above; production lookup uses \
-                     `pipeline_for_command(cmd)` directly"
-                );
-            }
-            (_, MetalDtype::Int4) => unreachable!("Int4 filtered at fn entry"),
+            _ => unreachable!(
+                "kernel_msl_names: {kernel:?} is not wired into the synthetic test helper"
+            ),
         })
     }
 
@@ -752,104 +647,9 @@ mod tests {
             }
             KernelId::Add | KernelId::ScalarMul => Vec::new(),
             KernelId::Reshape => return Err(PipelineLookupError::MetadataOnly(KernelId::Reshape)),
-            KernelId::AffineQmvQuad
-            | KernelId::AffineQmvFast
-            | KernelId::AffineQmv
-            | KernelId::AffineQmvGated
-            | KernelId::AffineQmvWide
-            | KernelId::AffineQmvTiny
-            | KernelId::AffineQmmT
-            | KernelId::AffineQmmTSplitK
-            | KernelId::AffineQmmTNax
-            | KernelId::AffineQmmSmallM
-            | KernelId::AffineW4a8Quant
-            | KernelId::AffineQmmW4a8
-            | KernelId::AffineQmmW8a8
-            | KernelId::AffineGatherW4a8Quant
-            | KernelId::AffineGatherW4a8ActQuant
-            | KernelId::AffineGatherQmmW4a8
-            | KernelId::Nvfp4Qmv
-            | KernelId::Nvfp4QmmT
-            | KernelId::Nvfp4QmmTNax
-            | KernelId::AffineEmbed
-            | KernelId::SiluMul
-            | KernelId::GeluMul
-            | KernelId::SwigluOaiMul
-            | KernelId::GateApply
-            | KernelId::GateSplit
-            | KernelId::GateScale
-            | KernelId::GatedDeltaNet
-            | KernelId::SliceCols
-            | KernelId::HeadMatmul
-            | KernelId::MlaRopeQ
-            | KernelId::MlaAppend
-            | KernelId::MlaAttend
-            | KernelId::MlaAttendMerge
-            | KernelId::CaptureRows
-            | KernelId::DraftConv
-            | KernelId::DraftAttentionQkv
-            | KernelId::DraftAttentionSplit
-            | KernelId::DraftAttentionReduce
-            | KernelId::DraftAttentionReorder
-            | KernelId::DraftContextCommit
-            | KernelId::DraftContextPrefill
-            | KernelId::DraftWindowStoreCommit
-            | KernelId::DraftWindowStorePrefill
-            | KernelId::DraftWindowLoad
-            | KernelId::DraftSelectTop16
-            | KernelId::DraftSelectEdges
-            | KernelId::DraftSelectWalk
-            | KernelId::DraftVerifyRows
-            | KernelId::SplitKReduceSum
-            | KernelId::RopeOnceNax
-            | KernelId::RopeOnceSteel
-            | KernelId::RopeOnceGqaShared
-            | KernelId::RmsNormUnit
-            | KernelId::ScalarWeightMul
-            | KernelId::NormAddScalarMul
-            | KernelId::RowProgram
-            | KernelId::NormedGemv
-            | KernelId::RopeAppendNormed
-            | KernelId::KvStage
-            | KernelId::TanhSoftCap
-            | KernelId::GatherSampledRows
-            | KernelId::PutSampledRowsBack
-            | KernelId::Softmax
-            | KernelId::ArgPartitionTopK
-            | KernelId::TakeAlongAxis
-            | KernelId::SliceTrailingColsU32
-            | KernelId::AffineGatherQmvFast
-            | KernelId::AffineGatherQmv
-            | KernelId::MoeGateUpAct
-            | KernelId::MoeDownCombine
-            | KernelId::MoeRoute
-            | KernelId::AffineGatherQmmT
-            | KernelId::AffineGatherQmmTNax
-            | KernelId::MoeGroupOffsets
-            | KernelId::MoeGroupScatter
-            | KernelId::MoeGroupScatterQ8
-            | KernelId::MoeWeightedSum
-            | KernelId::MoePerExpertScale
-            | KernelId::VisionLayerNorm
-            | KernelId::VisionRope
-            | KernelId::VisionVarlenAttn
-            | KernelId::EmbeddingGather
-            | KernelId::AvgPool2d
-            | KernelId::VisionGelu
-            | KernelId::KvAppend
-            | KernelId::LoadRows
-            | KernelId::ConcatRows
-            | KernelId::MmEmbedSplice
-            | KernelId::AttentionDecodeInt8
-            | KernelId::AttentionDecodeCombine
-            | KernelId::AttentionVerifyPack
-            | KernelId::AttentionVerifySplit
-            | KernelId::BiasAdd => {
-                unreachable!(
-                    "constants_for: Affine*/SiluMul/SplitKReduceSum/BiasAdd/Attn* not wired into \
-                     the synthetic test helper — production constants ride on the LoweredCommand"
-                );
-            }
+            _ => unreachable!(
+                "constants_for: {kernel:?} is not wired into the synthetic test helper"
+            ),
         };
         Ok(cv)
     }
