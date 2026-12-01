@@ -7599,9 +7599,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
             let program = match program {
                 // ⭐ THE PROMPT TRIP'S CONTRACTION ([`crate::placement::WalkDivision::HeadsInner`]): its
                 // activation is query-row-major, the geometry's `heads` heads of its `rows` rows, so the batch is
-                // the query HEAD, and each head contracts against its kv head's kernel block — laid
-                // once per query head of a group first (torch-spyre's own expansion), so every core
-                // reads one kernel at one start.
+                // the query HEAD, and each head contracts against its kv head's kernel block — the
+                // page's OWN block, unexpanded: the group of query heads that share a kv head folds
+                // into the contraction's own flat row
+                // ([`crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_rows_split_grouped`],
+                // under the fold minted here, once), so every core reads one kernel at one start.
                 Lowering::BatchMatmul {
                     batch,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
@@ -7626,56 +7628,20 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         ));
                     }
                     let heads = geom.heads;
-                    if !heads.is_multiple_of(batch) || !w.v_rows.is_multiple_of(batch) {
+                    let Some(fold) =
+                        crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::GqaFold::of(
+                            heads, batch,
+                        )
+                    else {
                         return err(format!(
                             "{}: {heads} query heads over a {batch}-batch kernel t{} `[{}, {}]` — \
                              each kv head serves a whole group of query heads",
                             f.name, w.tid, w.v_rows, w.v_cols
                         ));
-                    }
-                    let block_rows = w.v_rows / batch;
-                    let tid = mint_scratch(k, layout, floor, res, Scratch::BatchKernelBlocks);
-                    let expanded = stick_major_region(
-                        tid,
-                        heads * block_rows,
-                        w.v_cols / crate::work::FP16_ELEMS_PER_STICK,
-                        layout,
-                    );
-                    // ⭐ THE EXPANSION'S GEOMETRY IS A TYPED FACT, verified against the kernel's
-                    // own frame by the sealed constructor — a source that is not `batch` blocks
-                    // of `block_rows` rows (the W²-producing mis-statement) refuses at bake.
-                    let blocks = crate::ir::bridge::tiled_op_sdsc_op::ExpandedBlocks::of(
-                        batch,
-                        heads / batch,
-                        block_rows,
-                        w.v_cols,
-                        w.v_rows,
-                        w.v_cols,
-                    )
-                    .map_err(|message| Error {
-                        message: format!("{}: {message}", f.name),
-                    })?;
-                    out.extend(
-                        crate::ir::bridge::tiled_op_sdsc_op::assemble_expand_blocks(
-                            &format!("expand_o{tid}"),
-                            &w.name(),
-                            &expanded.name(),
-                            blocks,
-                            sym_id_base,
-                            Some(layout),
-                        )
-                        .map_err(|message| Error {
-                            message: format!("{}: {message}", f.name),
-                        })?,
-                    );
-                    batch_blocks.insert(tid, w.v_cols);
-                    per_op[1] = Region {
-                        is_out: false,
-                        ..expanded
                     };
                     Lowering::BatchMatmul {
-                        batch: heads,
-                        activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner,
+                        batch: fold.heads(),
+                        activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner { fold },
                     }
                 }
                 Lowering::BatchMatmul {

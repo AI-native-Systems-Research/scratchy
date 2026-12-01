@@ -73,6 +73,8 @@ def page_attn_head_major_prefill_kernel(query, query_row_index, k_pages, v_pages
     #                                                 padded_query_len, head_size)
     q = tl.reshape(tl.trans(tl.reshape(q_rows, [P, NUM_HEADS, HEAD_SIZE]), (1, 0, 2)),
                    [NUM_KV_HEADS, G * P, HEAD_SIZE])
+    # the `* scale` of `scores` below, taken into `q` once instead of into every trip's scores
+    q = q * SCALE
 
     k_unfolded = tl.make_tensor_descriptor(k_pages, shape=[NUM_PAGES,
                                                            NUM_KV_HEADS * BLOCK_SIZE * HEAD_SIZE],
@@ -102,7 +104,7 @@ def page_attn_head_major_prefill_kernel(query, query_row_index, k_pages, v_pages
             k_page = k_page.to(q.dtype)
             v_page = v_page.to(q.dtype)
         # scores = torch.matmul(q, k_page.transpose(-2, -1)) * scale
-        scores = tl.reshape(tl.dot(q, tl.trans(k_page, (0, 2, 1)), out_dtype=tl.float16) * SCALE,
+        scores = tl.reshape(tl.dot(q, tl.trans(k_page, (0, 2, 1)), out_dtype=tl.float16),
                             [NUM_KV_HEADS, G, P, BLOCK_SIZE])
         # scores = scores + mask_tile[0]
         scores = scores + masks.load([i * P, 0])[None, None, :, :]

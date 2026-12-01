@@ -2983,11 +2983,12 @@ impl ArgView<'_> {
     /// * No stated order (the marker over the source's own frame: rmsnorm gamma, reduced-dim row,
     ///   softcap cap, fused-epilogue operand): passes.
     /// * The layout read innermost-first — its row dims reversed, the stick last — at any rank:
-    ///   passes. Rank 3 is the spray's swap (`SprayOrder::device_layout`); rank 4 is the one-op GQA
-    ///   expansion (`expand_runs_opspec`), card-proven on #1439 (granite-3.1-8b 142/142 and
-    ///   gemma-4-12b 131/131 byte-identical to the per-slot copies' answers).
-    /// * An order that moves the stick dim: refuses (at gemma-4 rung 29 the expansion's phantom `x`
-    ///   under `["y","out","x","mb"]` read V at `g·W² + b·W`).
+    ///   passes. The law states the reading, not a rank. The spray's swap
+    ///   (`SprayOrder::device_layout`) reads it at rank 3, and #1439 card-proved it at rank 4
+    ///   (granite-3.1-8b 142/142 and gemma-4-12b 131/131 byte-identical to the per-slot copies'
+    ///   answers).
+    /// * An order that moves the stick dim: refuses (at gemma-4 rung 29 a phantom `x` under
+    ///   `["y","out","x","mb"]` read V at `g·W² + b·W`).
     /// * Any other row permutation: unproven, refuses until it has a card proof.
     ///
     /// A broadcast in a refused form is stated as explicit strides
@@ -3011,8 +3012,8 @@ impl ArgView<'_> {
                     "operand '{}': an input axis the source's own frame lacks (scale \
                      RedNonStick) stated under device order {:?} over layout {:?} — the ONE \
                      proven stated order for a marked input is the layout read innermost-first \
-                     (its row dims reversed, the stick last: the spray at rank 3, the one-op \
-                     expansion at rank 4). A stick-moving order re-derives the source's frame and walks \
+                     (its row dims reversed, the stick last: card-proven at ranks 3 and \
+                     4). A stick-moving order re-derives the source's frame and walks \
                      the marked axis at its dense stride (MEASURED at gemma-4 rung 29: \
                      g·W² + b·W, every row, every head); any other row-dim permutation is \
                      unproven and refuses until it arrives with its own card proof. State the \
@@ -5398,9 +5399,8 @@ mod tests {
             "the refusal names the measured kill: {}",
             err.0
         );
-        // The RANK-4 ROW REVERSAL, stick last — the one-op GQA expansion's own input
-        // (`expand_runs_opspec`), admitted by its card proof (#1439: granite-3.1-8b 142/142 and
-        // gemma-4-12b 131/131, byte-identical to the per-slot copies).
+        // The RANK-4 ROW REVERSAL, stick last — admitted by its card proof (#1439: granite-3.1-8b
+        // 142/142 and gemma-4-12b 131/131, byte-identical to the per-slot copies).
         let reversal = AnyTensorArg::R4(
             TensorArg::<4>::new(
                 true,
