@@ -56,13 +56,14 @@
 # --scale-grid-users-output's (64).
 # --scale-grid-users-output "" runs the whole cube.
 #
-# With mlx-lm, a blocking parity gate runs first: `scr chat` vs mlx_lm.generate,
+# With mlx-lm, a blocking parity gate runs first: `scr chat` vs mlx-lm,
 # greedy, CLI mode (the ladder is server mode, so the gate is its own call).
-# Where the two answers' text differs, scripts/parity_ties.py has mlx-lm judge
+# scripts/parity_ties.py loads the model in mlx-lm once and answers every gate
+# prompt as mlx_lm.generate would. Where the two answers' text differs, it judges
 # each token scratchy picked: a near-tie two correct stacks break differently
 # passes, and the run records it as "parity_ties". A failure skips every timing
 # stage (all engines) for that model and is recorded as "parity_mlx_lm": false.
-# The gate reloads the whole checkpoint on the mlx-lm side once per prompt, so
+# The gate loads the whole checkpoint a second time on the mlx-lm side, so
 # it runs only where its verdict guards a comparison: a run timing any
 # comparison engine (every --full run), or --parity forcing it (the smoke
 # run's setup check). A scratchy-only run — the quick form — skips it and
@@ -591,7 +592,7 @@ engine_on() { # key binvar: does this row run? Installed, and selected.
     [[ -n "${!2}" ]] || return 1
     [[ "${ENGINES_ON}," == *",$1,"* ]]
 }
-# The parity gate's mlx-lm side reloads the whole checkpoint once per prompt,
+# The parity gate's mlx-lm side loads the whole checkpoint a second time,
 # which on the large models can outlast a scratchy-only run, and its verdict
 # only guards a comparison. So it runs when a comparison engine is timed (the
 # --full run's default pair) or --parity forces it; the quick form, scratchy
@@ -1933,7 +1934,7 @@ PY
     # its own CLI-mode call, not part of the server-mode ladder; only its exit
     # code matters. A failure skips every engine for this model: with no
     # scratchy numbers there is nothing to compare against. PARITY gates it:
-    # the mlx-lm side reloads the whole checkpoint once per prompt, so a
+    # the mlx-lm side loads the whole checkpoint a second time, so a
     # scratchy-only run — the quick form — skips it (see PARITY above).
     parity_ok=1
     if (( built && PARITY )) && [[ -n "${MLX_PYTHON}" ]]; then
@@ -1945,9 +1946,8 @@ PY
         if "${BIN}" bench startup --model "${id}" --exec --mode cli --scenarios warm --port "${PORT}" \
                 --child-cmd "${model_bin} chat -m ${id} -q {prompt} --max-tokens {output_len} --temperature 0" \
                 --backend scratchy \
-                --parity-cmd "${MLX_PYTHON} -m mlx_lm.generate --model ${id} --prompt {prompt} --max-tokens {output_len} --temp 0${pconfig:+ --chat-template-config ${pconfig}}" \
+                --parity-cmd "${MLX_PYTHON} -I ${ROOT}/scripts/parity_ties.py --model ${id}${pconfig:+ --chat-template-config ${pconfig}}" \
                 --parity-backend mlx-lm \
-                --parity-score-cmd "${MLX_PYTHON} -I ${ROOT}/scripts/parity_ties.py --model ${id} --prompt {prompt} --tokens {tokens}${pconfig:+ --chat-template-config ${pconfig}}" \
                 >"${RAW}/parity-${stem}.log" 2>&1; then
             # One line per prompt (name, OK or TIE, agree n/m chars), whatever the prompts are,
             # and each near-tie token.

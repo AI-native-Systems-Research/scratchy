@@ -178,21 +178,19 @@ pub struct ExecArgs {
     #[arg(long, default_value_t = 600)]
     pub ready_timeout_s: u64,
 
-    /// A second `--child-cmd` to run the blocking parity gate against before
-    /// any timing. A broken dequant path can be fast, so timing a wrong
-    /// computation is worse than not timing at all.
+    /// The reference to run the blocking parity gate against before any
+    /// timing. A broken dequant path can be fast, so timing a wrong
+    /// computation is worse than not timing at all. One process for every
+    /// gate prompt (scripts/parity_ties.py): it reads a JSON request a line
+    /// on stdin, `{"prompt", "max_tokens"}` for its greedy answer or
+    /// `{"prompt", "tokens"}` to score the `--child-cmd` side's answer token
+    /// ids where the two answers' text differs, and replies a JSON line each.
     #[arg(long, value_parser = ChildCommand::parse, requires = "parity_backend")]
     pub parity_cmd: Option<ChildCommand>,
 
     /// Which framework `--parity-cmd` is, for its banner rules.
     #[arg(long, value_enum, default_value_t = Backend::MlxLm)]
     pub parity_backend: Backend,
-
-    /// Where the two answers' text differs, a command that judges each token they disagree on
-    /// (scripts/parity_ties.py): `{prompt}` is the prompt and `{tokens}` a JSON file of the
-    /// `--child-cmd` side's answer token ids. Without it, any difference fails the gate.
-    #[arg(long, value_parser = ChildCommand::parse, requires = "parity_cmd")]
-    pub parity_score_cmd: Option<ChildCommand>,
 }
 
 /// A child command, already split into argv.

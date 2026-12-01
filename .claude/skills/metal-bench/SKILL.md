@@ -173,7 +173,7 @@ pmset -g batt | head -1
 sysctl -n hw.memsize | awk '{print $1/2^30 " GB"}'
 osascript -e 'quit app "Ollama"' 2>/dev/null   # the desktop app competes for memory
 sleep 2; pkill -f '/Applications/Ollama.app/'  # quitting the app leaves its `ollama serve` on :11434
-pgrep -fl 'bench_metal_matrix|scr bench|scr-|mlx_lm.(server|generate)|llama-server|vllm serve|omlx|mistralrs serve|splash serve'   # leftovers from an earlier run
+pgrep -fl 'bench_metal_matrix|scr bench|scr-|mlx_lm.(server|generate)|parity_ties.py|llama-server|vllm serve|omlx|mistralrs serve|splash serve'   # leftovers from an earlier run
 lsof -nP -iTCP:8751 -sTCP:LISTEN               # the script's --port
 ```
 
@@ -280,7 +280,7 @@ gate isn't timed on any engine, because there would be no scratchy numbers
 to compare against. The gate needs mlx-lm, and runs wherever a comparison
 engine is timed — every full run — or wherever `--parity` forces it (the
 smoke run passes it). A scratchy-only quick run skips it — the mlx-lm side
-reloads the whole checkpoint once per gate prompt, which on the large models
+loads the whole checkpoint a second time, which on the large models
 can outlast the run — and records `parity_mlx_lm: null` with `parity_skipped`
 saying why. Rules and rationale are in `docs/BENCHMARKING.md` (fairness
 rule 3).
@@ -387,10 +387,10 @@ steps, and the `scr bench` and server it started keep running. Stop all of
 them:
 
 ```bash
-pkill -TERM -f 'bench_metal_matrix.sh|scr bench (startup|serve)|mlx_lm.(server|generate)|llama-server|vllm serve|omlx|mistralrs serve|splash serve'
+pkill -TERM -f 'bench_metal_matrix.sh|scr bench (startup|serve)|mlx_lm.(server|generate)|parity_ties.py|llama-server|vllm serve|omlx|mistralrs serve|splash serve'
 pkill -TERM -f '(^|/)scr chat -m '    # the parity gate's scratchy side
 sleep 10
-pgrep -fl 'bench_metal_matrix|scr bench|scr-|mlx_lm.(server|generate)|llama-server|vllm serve|omlx|mistralrs serve|splash serve'
+pgrep -fl 'bench_metal_matrix|scr bench|scr-|mlx_lm.(server|generate)|parity_ties.py|llama-server|vllm serve|omlx|mistralrs serve|splash serve'
 lsof -nP -iTCP:8751 -sTCP:LISTEN -t | xargs kill 2>/dev/null   # whatever server the run started
 ```
 

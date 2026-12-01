@@ -35,7 +35,7 @@
 //! weak witness on Linux — a verified 500 MiB eviction was observed producing a
 //! single major fault.
 
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -1268,33 +1268,79 @@ fn diag_token_ids(stderr: &str) -> Option<Vec<u32>> {
     serde_json::from_str(list).ok()
 }
 
-/// Score an answer whose text differs: run `score_cmd` on its token ids.
-fn score_ties(score_cmd: &[String], prompt: &str, tokens: &[u32]) -> Result<Ties> {
-    let file = std::env::temp_dir().join(format!("parity-tokens-{}.json", std::process::id()));
-    std::fs::write(&file, serde_json::to_string(tokens)?)?;
-    let argv: Vec<String> = score_cmd
-        .iter()
-        .map(|a| {
-            a.replace("{prompt}", prompt)
-                .replace("{tokens}", &file.to_string_lossy())
+/// The reference side of the parity gate, one process for every prompt so it loads the model
+/// once (scripts/parity_ties.py). It reads one JSON request a line on stdin and writes one JSON
+/// reply a line on stdout: `{"prompt", "max_tokens"}` asks for its greedy answer (`{"text"}`),
+/// `{"prompt", "tokens"}` for its score of the other side's answer ([`Ties`]).
+struct Runner {
+    child: Child,
+    stdin: std::process::ChildStdin,
+    stdout: BufReader<std::process::ChildStdout>,
+    stderr: PathBuf,
+    backend: Backend,
+}
+
+impl Runner {
+    fn spawn(argv: &[String], backend: Backend) -> Result<Self> {
+        let stderr = std::env::temp_dir().join(format!("parity-runner-{}.err", std::process::id()));
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&stderr)?)
+            .spawn()
+            .with_context(|| format!("failed to exec {}", argv[0]))?;
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = BufReader::new(child.stdout.take().expect("piped"));
+        Ok(Self {
+            child,
+            stdin,
+            stdout,
+            stderr,
+            backend,
         })
-        .collect();
-    let out = Command::new(&argv[0])
-        .args(&argv[1..])
-        .stderr(Stdio::inherit())
-        .output()
-        .with_context(|| format!("failed to exec {}", argv[0]));
-    let _ = std::fs::remove_file(&file);
-    let out = out?;
-    anyhow::ensure!(
-        out.status.success(),
-        "the parity score command {}",
-        out.status
-    );
-    let text = String::from_utf8_lossy(&out.stdout);
-    let last = text.lines().rev().find(|l| l.trim_start().starts_with('{'));
-    serde_json::from_str(last.unwrap_or_default())
-        .with_context(|| format!("the parity score command printed no result: {text}"))
+    }
+
+    /// Send one request and read its reply, skipping any line that is not JSON (a library
+    /// printing to stdout). A child that exits first crashed.
+    fn ask<T: serde::de::DeserializeOwned>(
+        &mut self,
+        req: serde_json::Value,
+        name: &str,
+    ) -> Result<T> {
+        let backend = self.backend;
+        let mut line = String::new();
+        if writeln!(self.stdin, "{req}").is_ok() {
+            while matches!(self.stdout.read_line(&mut line), Ok(n) if n > 0) {
+                if line.trim_start().starts_with('{') {
+                    return serde_json::from_str(&line).with_context(|| {
+                        format!("the {backend:?} child's reply on the {name} prompt: {line}")
+                    });
+                }
+                line.clear();
+            }
+        }
+        let status = self.child.wait().map(|s| s.to_string()).unwrap_or_default();
+        let err = std::fs::read(&self.stderr).unwrap_or_default();
+        let tail = String::from_utf8_lossy(&err[err.len().saturating_sub(STDERR_TAIL_BYTES)..]);
+        anyhow::bail!(
+            "the {backend:?} child crashed on the {name} prompt: {status}; its stderr ended:\n{}",
+            tail.trim()
+        )
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.stderr);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Answer {
+    text: String,
 }
 
 fn parity_gate(
@@ -1303,33 +1349,43 @@ fn parity_gate(
     b_cmd: &[String],
     b_backend: Backend,
     model: &str,
-    score_cmd: Option<&[String]>,
 ) -> Result<()> {
     println!("=== parity gate: same model, greedy, high-confidence prompts ===");
-    let mut failures = Vec::new();
-    // A side that crashes after printing part of an answer would otherwise
-    // read as a mismatch, and send the reader hunting a dequant bug.
-    let answer = |cmd: &[String], backend: Backend, name: &str, prompt: &str, ntok: usize| {
-        let rep = run_cli(&expand(cmd, prompt, ntok), backend)
-            .with_context(|| format!("the {backend:?} child crashed on the {name} prompt"))?;
-        if let Some(why) = rep.crash {
-            anyhow::bail!("the {backend:?} child crashed on the {name} prompt: {why}");
-        }
-        Ok((normalize(&rep.text, backend), rep.stderr_tail))
-    };
+    let prompts = parity_prompts(model);
     // `scr chat` prints its answer's token ids with VLLM_PRINT_TOKEN_IDS set, which the score
-    // command reads; only that child gets it.
-    let a_cmd: Vec<String> = match score_cmd {
-        Some(_) => ["/usr/bin/env", "VLLM_PRINT_TOKEN_IDS=1"]
-            .iter()
-            .map(|s| s.to_string())
-            .chain(a_cmd.iter().cloned())
-            .collect(),
-        None => a_cmd.to_vec(),
-    };
-    for (name, prompt, ntok) in parity_prompts(model) {
-        let (a, a_err) = answer(&a_cmd, a_backend, name, prompt, *ntok)?;
-        let (b, _) = answer(b_cmd, b_backend, name, prompt, *ntok)?;
+    // reads; only that child gets it.
+    let a_cmd: Vec<String> = ["/usr/bin/env", "VLLM_PRINT_TOKEN_IDS=1"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain(a_cmd.iter().cloned())
+        .collect();
+    // Every prompt on this side first, so the reference's copy of the weights is never
+    // resident next to it. A side that crashes after printing part of an answer would
+    // otherwise read as a mismatch, and send the reader hunting a dequant bug.
+    let a_side = prompts
+        .iter()
+        .map(|(name, prompt, ntok)| {
+            let rep = run_cli(&expand(&a_cmd, prompt, *ntok), a_backend)
+                .with_context(|| format!("the {a_backend:?} child crashed on the {name} prompt"))?;
+            if let Some(why) = rep.crash {
+                anyhow::bail!("the {a_backend:?} child crashed on the {name} prompt: {why}");
+            }
+            Ok((normalize(&rep.text, a_backend), rep.stderr_tail))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut runner = Runner::spawn(b_cmd, b_backend)?;
+    let b_side = prompts
+        .iter()
+        .map(|(name, prompt, ntok)| {
+            let r: Answer = runner.ask(
+                serde_json::json!({"prompt": prompt, "max_tokens": ntok}),
+                name,
+            )?;
+            Ok(normalize(&r.text, b_backend))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut failures = Vec::new();
+    for (((name, prompt, _), (a, a_err)), b) in prompts.iter().zip(&a_side).zip(&b_side) {
         let agree = a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count();
         let common = a.chars().count().min(b.chars().count());
         let exact = common > 0 && agree == common;
@@ -1339,14 +1395,15 @@ fn parity_gate(
         }
         // Where the text differs, the reference judges each token scratchy picked: a near-tie
         // passes, anything else fails.
-        let judged = score_cmd.map(|cmd| -> Result<Ties> {
-            let ids = diag_token_ids(&a_err).with_context(|| {
+        let judged = diag_token_ids(a_err)
+            .with_context(|| {
                 format!("the {a_backend:?} child printed no token ids on the {name} prompt")
-            })?;
-            score_ties(cmd, prompt, &ids)
-        });
+            })
+            .and_then(|ids| {
+                runner.ask::<Ties>(serde_json::json!({"prompt": prompt, "tokens": ids}), name)
+            });
         let verdict = match judged {
-            Some(Ok(t)) if t.differ.is_empty() => {
+            Ok(t) if t.differ.is_empty() => {
                 println!(
                     "  {name:<9} OK    every one of its {} tokens is mlx-lm's top (the text differs \
                      only in how it prints)",
@@ -1354,9 +1411,8 @@ fn parity_gate(
                 );
                 continue;
             }
-            None => Err("no score command".to_string()),
-            Some(Err(e)) => Err(format!("{e:#}")),
-            Some(Ok(t)) => match t.defect() {
+            Err(e) => Err(format!("{e:#}")),
+            Ok(t) => match t.defect() {
                 None => Ok(t),
                 Some(why) => {
                     print_ties(&t);
@@ -1453,19 +1509,10 @@ pub(crate) fn run(args: &BenchStartupArgs) -> Result<()> {
             ex.port
         );
     }
-    if let Some(ref parity) = ex.parity_cmd {
-        anyhow::ensure!(
-            parity.has_placeholder() && child.has_placeholder(),
-            "the parity gate runs both children in CLI mode, so --parity-cmd and --child-cmd \
-             both need a {{prompt}} placeholder"
-        );
-        if let Some(why) = ex.parity_backend.rejects_cli_mode() {
-            anyhow::bail!(
-                "--parity-backend {:?} cannot run the gate. {why}",
-                ex.parity_backend
-            );
-        }
-    }
+    anyhow::ensure!(
+        ex.parity_cmd.is_none() || child.has_placeholder(),
+        "the parity gate runs --child-cmd in CLI mode, so it needs a {{prompt}} placeholder"
+    );
 
     let model = args.resolved_model().map_err(|e| anyhow::anyhow!(e))?;
     let agent = crate::http::agent(false);
@@ -1481,15 +1528,7 @@ pub(crate) fn run(args: &BenchStartupArgs) -> Result<()> {
     };
 
     if let Some(ref other) = ex.parity_cmd {
-        let score = ex.parity_score_cmd.as_ref().map(|c| c.argv.as_slice());
-        parity_gate(
-            &argv,
-            ex.backend,
-            &other.argv,
-            ex.parity_backend,
-            &model,
-            score,
-        )?;
+        parity_gate(&argv, ex.backend, &other.argv, ex.parity_backend, &model)?;
     }
 
     // Provenance: a number without its machine state is not a result.
@@ -1897,20 +1936,15 @@ mod tests {
         let good: Vec<String> = ["/bin/sh", "-c", "echo {prompt}"]
             .map(String::from)
             .to_vec();
-        let crashing: Vec<String> = [
-            "/bin/sh",
-            "-c",
-            "echo {prompt}; echo 'killed by OOM' >&2; exit 1",
-        ]
-        .map(String::from)
-        .to_vec();
+        let crashing: Vec<String> = ["/bin/sh", "-c", "echo 'killed by OOM' >&2; exit 1"]
+            .map(String::from)
+            .to_vec();
         let err = parity_gate(
             &good,
             Backend::Scratchy,
             &crashing,
             Backend::Scratchy,
             "mlx-community/Qwen3.6-35B-A3B-4bit",
-            None,
         )
         .expect_err("a crashing side fails the gate");
         let msg = format!("{err:#}");
@@ -1971,49 +2005,35 @@ mod tests {
         );
     }
 
-    /// Text that differs passes when the score command calls every differing token a near-tie,
-    /// and fails when it does not; without a score command, any difference fails.
+    /// Text that differs passes when the reference's score calls every differing token a
+    /// near-tie, and fails when it does not.
     #[test]
     fn the_gate_passes_a_near_tie_the_score_command_measured() {
         let sh = |cmd: &str| -> Vec<String> { ["/bin/sh", "-c", cmd].map(String::from).to_vec() };
         let scratchy = sh("echo We need {prompt}; echo '[diag] token_ids=[1, 2, 3]' >&2");
-        let reference = sh("echo The user {prompt}");
-        let scored = |json: &str| sh(&format!("cat {{tokens}} >/dev/null && echo '{json}'"));
+        let reference = |ties: &str| {
+            sh(&format!(
+                r#"while read -r l; do case "$l" in *'"tokens"'*) echo '{ties}' ;; *) echo '{{"text": "The user"}}' ;; esac; done"#
+            ))
+        };
         let model = "mlx-community/some-model-4bit";
-        let near = scored(
+        let near = reference(
             r#"{"tokens": 3, "differ": [{"at": 0, "scratchy": "We", "mlx_lm": "The", "gap": 1.5}], "max_gap": 1.5, "mean_logprob": -0.141, "reference_mean_logprob": -0.079}"#,
         );
         parity_gate(
             &scratchy,
             Backend::Scratchy,
-            &reference,
+            &near,
             Backend::Scratchy,
             model,
-            Some(&near),
         )
         .expect("an answer the reference finds as likely as its own passes");
-        let far = scored(
+        let far = reference(
             r#"{"tokens": 3, "differ": [{"at": 0, "scratchy": "We", "mlx_lm": "The", "gap": 9.5}], "max_gap": 9.5, "mean_logprob": -6.2, "reference_mean_logprob": -0.1}"#,
         );
-        let err = parity_gate(
-            &scratchy,
-            Backend::Scratchy,
-            &reference,
-            Backend::Scratchy,
-            model,
-            Some(&far),
-        )
-        .expect_err("an answer the reference finds far less likely fails");
+        let err = parity_gate(&scratchy, Backend::Scratchy, &far, Backend::Scratchy, model)
+            .expect_err("an answer the reference finds far less likely fails");
         assert!(format!("{err:#}").contains("load path"));
-        parity_gate(
-            &scratchy,
-            Backend::Scratchy,
-            &reference,
-            Backend::Scratchy,
-            model,
-            None,
-        )
-        .expect_err("without a score command any difference fails");
     }
 
     /// The gate asks GLM-4.5-Air-3bit and Qwen3.6-35B-A3B questions their

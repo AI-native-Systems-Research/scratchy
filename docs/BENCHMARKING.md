@@ -247,18 +247,18 @@ bimodal ITL distribution in this repo for a week
    The gate runs where its verdict guards a comparison: any run timing a
    comparison engine (every full run), or `--parity` forcing it (the smoke
    run's setup check). A scratchy-only quick run skips it — the mlx-lm side
-   reloads the whole checkpoint once per gate prompt, which on the large
-   models can outlast the run itself — and records `parity_mlx_lm: null`
-   with `parity_skipped` saying why.
+   loads the whole checkpoint a second time, which on the large models can
+   outlast the run itself — and records `parity_mlx_lm: null` with
+   `parity_skipped` saying why.
 
    Some models tie on every prompt: gpt-oss and Nemotron-3 think before they
    answer, and their thought opens on near-ties of 0.0–0.75 logits whatever
    the question. For them no prompt choice helps, so where the two answers'
-   text differs the gate asks the reference to judge (`--parity-score-cmd`,
-   `scripts/parity_ties.py`): mlx-lm runs one forward over the prompt and
-   scratchy's own answer token ids, teacher-forced, and scores the whole
-   answer as its mean log-probability per token, next to mlx-lm's own greedy
-   answer of the same length. A prompt passes when scratchy's answer scores
+   text differs the gate asks the reference to judge (`scripts/parity_ties.py`,
+   the `--parity-cmd` that also gave mlx-lm's answer): mlx-lm runs one
+   forward over the prompt and scratchy's own answer token ids,
+   teacher-forced, and scores the whole answer as its mean log-probability
+   per token, next to mlx-lm's own greedy answer of the same length. A prompt passes when scratchy's answer scores
    within `SCORE_NATS` (0.5) nats a token of the reference's. A correct
    stack that broke a near-tie differently writes text the reference finds
    about as likely as its own; a wrong computation writes text it finds far
@@ -420,14 +420,15 @@ scr bench startup --exec -m "$MODEL" \
     --child-cmd "target/release/scr serve $MODEL --port 8731 --no-prefix-caching" \
     --scenarios frozen,cold --reps 2 --evict purge
 
-# CLI mode needs {prompt}; add a blocking parity gate against mlx-lm.
+# CLI mode needs {prompt}; add a blocking parity gate against mlx-lm, which
+# loads the model once and answers every gate prompt.
 # Thinking models: pin mlx-lm to the checkpoint template's own default
 # (scr chat renders it; mlx_lm.generate turns thinking on) — e.g. gemma-4
 # needs --chat-template-config '{"enable_thinking":false}'.
 sudo -v
 scr bench startup --exec -m "$MODEL" --mode cli \
     --child-cmd "target/release/scr chat -m $MODEL -q {prompt} --max-tokens {output_len}" \
-    --parity-cmd "python -m mlx_lm.generate --model $MODEL --prompt {prompt} --max-tokens {output_len}" \
+    --parity-cmd "python -I scripts/parity_ties.py --model $MODEL" \
     --scenarios frozen,cold --evict purge
 ```
 
