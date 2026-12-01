@@ -58,19 +58,19 @@ pub fn parse_type(s: &str) -> Option<Type> {
     if let Some(rest) = s.strip_prefix("!tt.tensordesc<") {
         let inner = rest.strip_suffix('>')?;
         let (shape, elem) = parse_shaped(inner)?;
-        return Some(Type::TensorDesc(shape, Rc::new(elem)));
+        return Some(Type::TensorDesc(shape.into(), Rc::new(elem)));
     }
     if let Some(rest) = s.strip_prefix("tensor<") {
         let inner = rest.strip_suffix('>')?;
         let (shape, elem) = parse_shaped(inner)?;
-        return Some(Type::Tensor(shape, Rc::new(elem)));
+        return Some(Type::Tensor(shape.into(), Rc::new(elem)));
     }
     // A bare `<f16>` / `<64x128xf16>` appears in tt.make_tensor_descriptor's tail form.
     if let Some(rest) = s.strip_prefix('<') {
         let inner = rest.strip_suffix('>')?;
         if inner.contains('x') {
             let (shape, elem) = parse_shaped(inner)?;
-            return Some(Type::Tensor(shape, Rc::new(elem)));
+            return Some(Type::Tensor(shape.into(), Rc::new(elem)));
         }
         return parse_type(inner);
     }
@@ -258,7 +258,11 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn new_value(&mut self, ty: Type, loc: Loc) -> ValueId {
         let id = ValueId(self.m.values.len() as u32);
-        self.m.values.push(ValueInfo { ty, loc });
+        self.m.values.push(ValueInfo {
+            ty,
+            loc,
+            described: None,
+        });
         id
     }
 
@@ -1145,7 +1149,7 @@ fn infer_result_types(name: &str, work: &str, op: &Op, p: &Parser) -> Vec<Type> 
                     } else {
                         block.scalar().clone()
                     };
-                    return vec![Type::TensorDesc(shape, Rc::new(e))];
+                    return vec![Type::TensorDesc(shape.into(), Rc::new(e))];
                 }
             }
         }

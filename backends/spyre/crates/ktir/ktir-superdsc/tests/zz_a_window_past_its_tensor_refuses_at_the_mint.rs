@@ -264,7 +264,12 @@ fn a_core_local_lx_window_refuses_an_offset_and_op_local_is_bounded() {
         .claim_op_local_for_test(
             &mut ktir_superdsc::placement::LxScope::for_test(),
             op_id,
-            ktir_superdsc::placement::OpLocalShape::rows_of_one_stick(std::num::NonZeroU32::MIN),
+            ktir_superdsc::placement::OpLocalShape::rows_of_one_stick(
+                ktir_superdsc::sdsc_abstract::RowCount::of_token_rows(
+                    ktir_superdsc::extent::Extent::lit(1),
+                ),
+            )
+            .expect("one row"),
         )
         .unwrap();
     let op_stk = Stk::<RowBlockedTag>::new(name.clone(), StickLayout::row_blocked(1, 64)).unwrap();

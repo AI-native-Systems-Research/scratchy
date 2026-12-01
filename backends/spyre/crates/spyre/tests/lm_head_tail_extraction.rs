@@ -45,6 +45,7 @@
 //! mis-extracted row moves every logit by O(1) — far above the 5% bar.
 //! ⛔ NO SEED SEARCH — well-conditioned by construction.
 
+use scratchy_subtile::extent::{Dims, Extent};
 use scratchy_subtile::subtile_ir::{
     GainConvention, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
 };
@@ -55,30 +56,12 @@ use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
 /// `[k, n]` logical orientation.
 fn tail_ir(m: u32, hidden: u32, vocab: u32) -> SubtileIR {
     let tensors = vec![
-        TensorShape {
-            rows: m,
-            cols: hidden,
-        }, // t0 x (source)
-        TensorShape {
-            rows: 1,
-            cols: hidden,
-        }, // t1 gamma (source)
-        TensorShape {
-            rows: hidden,
-            cols: vocab,
-        }, // t2 lm_head weight [k, n] (source)
-        TensorShape {
-            rows: m,
-            cols: hidden,
-        }, // t3 norm out
-        TensorShape {
-            rows: m,
-            cols: vocab,
-        }, // t4 logits
-        TensorShape {
-            rows: m,
-            cols: vocab,
-        }, // t5 capped (result)
+        TensorShape::lit(m, hidden),     // t0 x (source)
+        TensorShape::lit(1, hidden),     // t1 gamma (source)
+        TensorShape::lit(hidden, vocab), // t2 lm_head weight [k, n] (source)
+        TensorShape::lit(m, hidden),     // t3 norm out
+        TensorShape::lit(m, vocab),      // t4 logits
+        TensorShape::lit(m, vocab),      // t5 capped (result)
     ];
     let num_sources = 3u32;
     let whole = |t: usize| TensorRegion {
@@ -118,6 +101,7 @@ fn tail_ir(m: u32, hidden: u32, vocab: u32) -> SubtileIR {
         ),
     ];
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources,
         nodes,
@@ -184,7 +168,8 @@ fn run_tail(
         &weight_ids,
         superdsc::ActiveCap::FULL,
         false,
-        pair_of_one_request(ir, ir.tensors[ir.result.index()].rows),
+        pair_of_one_request(ir, ir.tensors[ir.result.index()].rows.len()),
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .unwrap_or_else(|e| panic!("lower the lm-head tail: {e:?}"));
     // The window is stated EXPLICITLY: this hand-lowered test graph minted no LX
@@ -208,7 +193,10 @@ fn run_tail(
                     (
                         id as u64,
                         v.clone(),
-                        vec![ir.tensors[id].rows as usize, ir.tensors[id].cols as usize],
+                        vec![
+                            ir.tensors[id].rows.len() as usize,
+                            ir.tensors[id].cols.len() as usize,
+                        ],
                     )
                 })
                 .collect(),
@@ -245,6 +233,7 @@ fn the_prefill_lm_head_tail_extracts_the_last_row() {
         superdsc::ActiveCap::FULL,
         false,
         pair_of_one_request(&ir, m),
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .unwrap_or_else(|e| panic!("lower the lm-head tail: {e:?}"));
     let lmlast: Vec<&str> = ops
@@ -331,7 +320,7 @@ fn the_tail_extracts_the_last_real_row_not_the_pad_row() {
 
 #[test]
 fn the_tail_at_m1_still_matches_the_reference() {
-    // The decode-shaped tail: m=1 means no fold (rows.len == 1 fails
+    // The decode-shaped tail: m=1 means no fold (rows.len() == 1 fails
     // `is_prefill_lm_head_tail`) and the plain m=1 path must hold.
     let (m, hidden, vocab) = (1u32, 512u32, 96u32);
     let ir = tail_ir(m, hidden, vocab);
@@ -350,6 +339,7 @@ fn the_tail_at_m1_still_matches_the_reference() {
         superdsc::ActiveCap::FULL,
         false,
         pair_of_one_request(&ir, m),
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .unwrap_or_else(|e| panic!("lower the m=1 tail: {e:?}"));
     let lmlast: Vec<&str> = ops
@@ -396,18 +386,12 @@ fn the_fold_refuses_a_width_collision_that_feeds_the_result_through_rope() {
     // The cos/sin tables are PER-POSITION `[m, qw]` rows — the rope program views
     // them as `[rows*tbl_cols]` and reads position `ri`'s row at `ri*tbl_cols`.
     let tensors = vec![
-        TensorShape {
-            rows: m,
-            cols: hidden,
-        }, // t0 x (source)
-        TensorShape {
-            rows: hidden,
-            cols: qw,
-        }, // t1 Wq (source)
-        TensorShape { rows: m, cols: qw }, // t2 cos (source)
-        TensorShape { rows: m, cols: qw }, // t3 sin (source)
-        TensorShape { rows: m, cols: qw }, // t4 q
-        TensorShape { rows: m, cols: qw }, // t5 roped (result)
+        TensorShape::lit(m, hidden),  // t0 x (source)
+        TensorShape::lit(hidden, qw), // t1 Wq (source)
+        TensorShape::lit(m, qw),      // t2 cos (source)
+        TensorShape::lit(m, qw),      // t3 sin (source)
+        TensorShape::lit(m, qw),      // t4 q
+        TensorShape::lit(m, qw),      // t5 roped (result)
     ];
     let num_sources = 4u32; // x, Wq, cos, sin
     let whole = |t: usize| TensorRegion {
@@ -421,8 +405,8 @@ fn the_fold_refuses_a_width_collision_that_feeds_the_result_through_rope() {
     let row = |t: usize, ri: u32| TensorRegion {
         tensor: TensorId::from_index(t),
         region: scratchy_subtile::subtile_ir::Region {
-            rows: scratchy_subtile::subtile_ir::Range::new(ri, 1),
-            cols: scratchy_subtile::subtile_ir::Range::new(0, qw),
+            rows: scratchy_subtile::subtile_ir::Range::new(ri, Extent::lit(1)),
+            cols: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(qw)),
         },
     };
     let mk = |id: usize, op: SubOp, inputs: Vec<TensorRegion>, output: TensorRegion| SubtileNode {
@@ -453,6 +437,7 @@ fn the_fold_refuses_a_width_collision_that_feeds_the_result_through_rope() {
         ));
     }
     let ir = SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources,
         nodes,
@@ -469,6 +454,7 @@ fn the_fold_refuses_a_width_collision_that_feeds_the_result_through_rope() {
         superdsc::ActiveCap::FULL,
         false,
         pair_of_one_request(&ir, m),
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .unwrap_or_else(|e| panic!("lower the collision graph: {e:?}"));
     let lmlast: Vec<&str> = ops

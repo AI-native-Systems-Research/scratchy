@@ -16,6 +16,7 @@
 //! fused arm, so fusion must happen before scheduling places the pair
 //! on workers.
 
+use crate::extent::{DimId, Dims, Extent};
 use crate::subtile_ir::{Arch, EwKind, NeoX, OpStage, RopeForm, SourceShape, SubOp};
 
 /// One input edge of an op: a prior op's output, or an external source.
@@ -330,9 +331,39 @@ mod additive_offset_tests {
 #[derive(Clone, Debug)]
 pub struct OpDesc {
     pub op: ArchOp,
-    /// Row count (M); decode is 1.
-    pub m: u32,
+    /// Row count (M), with its dim; decode is 1.
+    pub m: Extent,
     pub inputs: Vec<InputRef>,
+    /// The dim of the op's output width ([`SubOp::out_cols_extent`]).
+    pub cols: ColsDim,
+}
+
+/// Whose word the dim of an op's output width is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColsDim {
+    /// The registry's: the width is an operand's, or one the compiler fixes.
+    Derived,
+    /// The op carries its width, and the number it carries is a literal.
+    Lit,
+    /// The op carries its width, the value of this dim.
+    Of(DimId),
+}
+
+impl OpDesc {
+    /// An op whose extents are literals: `m` rows, and the width it carries (if it carries one) a
+    /// literal too.
+    pub fn literal(op: ArchOp, m: u32, inputs: Vec<InputRef>) -> Self {
+        Self {
+            op,
+            m: Extent::lit(m),
+            inputs,
+            cols: if op.carries_cols() {
+                ColsDim::Lit
+            } else {
+                ColsDim::Derived
+            },
+        }
+    }
 }
 
 /// A whole forward, ready to lower.
@@ -341,6 +372,9 @@ pub struct LoweringInput {
     /// External tensors (weights / activations / externs), indexed by
     /// `InputRef::Ext` and by `SourceId` in the produced graph.
     pub sources: Vec<SourceShape>,
+    /// The dims every extent of `sources` and `ops` names, each held once; the lowered graph's
+    /// table starts as this one.
+    pub dims: Dims,
     /// Ops in topological order; op `i` may reference ops `< i`.
     pub ops: Vec<OpDesc>,
     /// Which op's output is the forward's result.
@@ -484,17 +518,20 @@ pub fn fuse_silu_mul(input: &LoweringInput) -> LoweringInput {
                 op: SubOp::SiluMul,
                 m: od.m,
                 inputs: vec![remap(*gate), remap(*up)],
+                cols: ColsDim::Derived,
             });
         } else {
             ops.push(OpDesc {
                 op: od.op,
                 m: od.m,
                 inputs: od.inputs.iter().map(|r| remap(*r)).collect(),
+                cols: od.cols,
             });
         }
     }
     LoweringInput {
         sources: input.sources.clone(),
+        dims: input.dims.clone(),
         ops,
         result: new_idx[input.result],
         exported: input.exported.map(|e| new_idx[e]),

@@ -1387,11 +1387,6 @@ fn emit_superdsc_wiring(
     }
 }
 
-/// The SuperDSC AoT cache root (peer of `sengraphforge_cache_dir`). The
-/// proc-macro DROPS one bundle dir `<fp>/` (sdsc_{i}.json + bundle.mlir) per
-/// runnable graph here; build.rs will
-/// `dxp_standalone --bundle -d <fp>` each into a device program. Fixed path so
-/// both sides agree without a build-graph edge — same contract as sengraphforge.
 /// ⭐⭐⭐⭐⭐ TURN THE EMITTED BUNDLES INTO RUST STRUCTS — the whole of getting a SuperDSC bundle into
 /// the binary.
 ///
@@ -1427,21 +1422,11 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
     // programs the group already carries ARE what gets inventoried — nothing is submitted to that
     // queue and nothing reads a result from it. Draining it would refuse a build that has every
     // program it needs.
-    #[cfg(feature = "spyre-hw")]
-    match scratchy_target_spyre::superdsc_bake::finish_global() {
-        Ok(Some(stats)) => eprintln!(
-            "[spyre] the device compiler built {} launch group(s) inline during the emit ({:.1} MB \
-             of device code); {} skipped as byte-identical to one already compiled; {} kept from \
-             an earlier build; peak staging {:.1} MB",
-            stats.groups,
-            stats.device_bytes as f64 / 1048576.0,
-            stats.memo_hits,
-            stats.disk_hits,
-            stats.peak_staged_bytes as f64 / 1048576.0,
-        ),
-        Ok(None) => {}
-        Err(e) => panic!("[spyre] {e}"),
-    }
+    // ⭐ ON A CARD THE IMAGES ARE THE MODELS CRATE'S: every launch group is on the op tape
+    // (`superdsc_bake::Tape`), and what its launch names of the compiled program — its
+    // `job_bin_ptr` and its image — is a hole in this glue the models crate fills from the
+    // compiled tape group. On the emulator there is nothing to compile: the programs the group
+    // carries ARE what gets inventoried.
     // ⭐ EVERY WORLD'S BUNDLES, EACH AS ITS WORLD'S TYPE: the one-rank forward's and, when the build
     // names a sharded world, `Build`'s. A bundle is rendered with its world spelled in its type
     // (`BundleCode::<'static, W>`), so the registry downcast finds it in that world alone.
@@ -1471,68 +1456,86 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
         Err(_) => return proc_macro2::TokenStream::new(),
     };
     let mut out = proc_macro2::TokenStream::new();
-    let (mut n_groups, mut n_bytes) = (0usize, 0usize);
+    let mut n_bytes = 0usize;
     // ⭐ ONE INTERNER FOR THE WHOLE EMISSION — every bundle's launches reach the same 33-ish
     // programs, so they share one set of `const` items rather than each carrying its own copy.
     let mut interner = crate::ktir_tokens::ProgramInterner::default();
-    let mut places_interner = PlacesInterner::default();
+    let mut layouts = LayoutInterners::default();
     // ⭐ ONE IMAGE INTERNER FOR THE WHOLE EMISSION — both worlds' groups share one blob, one
     // dictionary, one row table, exactly as they share the programs and placement tables above.
-    let mut image_interner = ImageInterner::default();
+    // This emission's image table on the tape, minted when the first launch that runs a tape
+    // group is rendered.
+    let mut table = TapeTable::default();
     let n_bundles = alone.len() + sharded.len();
     let world_alone = quote! { ::scratchy_target_spyre::bundle_code::collective::TpWorld<1> };
     // The binary's own `Build` — `SUPERDSC_TP`'s assertion holds it to the world baked here.
     let world_build = quote! { ::scratchy_target_spyre::bundle_code::collective::Build };
-    bundle_items(
+    let alone_groups = bundle_items(
         &alone,
         &world_alone,
         &mut interner,
-        &mut places_interner,
-        &mut image_interner,
+        &mut layouts,
+        &mut table,
         &mut out,
-        (&mut n_groups, &mut n_bytes),
+        &mut n_bytes,
     );
-    bundle_items(
+    let sharded_groups = bundle_items(
         &sharded,
         &world_build,
         &mut interner,
-        &mut places_interner,
-        &mut image_interner,
+        &mut layouts,
+        &mut table,
         &mut out,
-        (&mut n_groups, &mut n_bytes),
+        &mut n_bytes,
     );
-    // ── THE BAKE BUDGET, PER MODEL (see `scratchy_target_spyre::superdsc_bake::BakeBudget`) ──
+    let n_groups = alone_groups.total() + sharded_groups.total();
+    // ── THE BAKE BUDGET, PER MODEL AND PER WORLD (see `scratchy_target_spyre::superdsc_bake::
+    //    BakeBudget::world_verdict`) ──
     //    Launch-group COUNT is the dxp floor's multiplication lever: the floor is total compile
     //    cost ÷ the queue's width, so a ladder that doubles its rungs doubles the floor no
     //    parallelism recovers. Checked at the drain — one `#[forward]` expansion, i.e. one
-    //    model's whole ladder — and scaled per LAYER, because the models in scope span the
-    //    measured 25 groups/layer (granite-2b, 40 layers) to 73 (gemma-4-12b, 48): a flat
-    //    ceiling tight enough to hold the 2b refuses the 12b. Card-only: on the emulator the
-    //    drained groups are one-per-op KTIR programs, a different unit this budget never sees.
+    //    model's whole ladder — for each world on its own: its compute groups scaled per LAYER,
+    //    because the models in scope span the measured 25 groups/layer (granite-2b, 40 layers) to
+    //    73 (gemma-4-12b, 48), and its collectives' consume groups held to the world's own law,
+    //    which a wider world widens by construction. Card-only: on the emulator the drained
+    //    groups are one-per-op KTIR programs, a different unit this budget never sees.
     #[cfg(feature = "spyre-lower")]
     {
+        use scratchy_target_spyre::superdsc_bake::BakeBudget;
         let layers = model.text.layers.get();
-        let per_layer = scratchy_target_spyre::superdsc_bake::BakeBudget::MAX_GROUPS_PER_LAYER;
-        let ceiling = layers * per_layer;
-        if n_groups > ceiling {
-            panic!(
-                "[spyre-superdsc] {}: {n_groups} launch group(s) across {layers} layer(s) is \
-                 PAST THE BAKE BUDGET of {per_layer} groups per layer ({ceiling} total). Group \
-                 count is the dxp floor's multiplication lever — a ladder this wide is a bake \
-                 that grew, not one a wider queue absorbs. Moving the budget is a measured \
-                 decision that names the bake; this refusal is the measurement.",
-                model.source_stem
-            );
+        let verdicts = [
+            BakeBudget::world_verdict(&model.source_stem, layers, &alone_groups),
+            BakeBudget::world_verdict(&model.source_stem, layers, &sharded_groups),
+        ];
+        for verdict in verdicts {
+            if let Err(e) = verdict {
+                panic!("[spyre-superdsc] {e}");
+            }
         }
     }
     // The programs are `const` items and the placement tables `static`s; both precede the
     // `inventory::submit!`s that name them. The packed images are one more `static` of the same
     // kind: `__SDSC_IMAGES`, the one table every launch group's `BakedImage::Baked` names.
     let programs = interner.items();
-    let tables = places_interner.items();
-    let (images_static, packed) = image_interner.pack(&images);
+    let tables = layouts.places.items();
+    let weights = layouts.weights.items();
+    // A table on the tape is the models crate's to pack, once its groups are compiled: a hole.
+    let (images_static, packed) = match table.0 {
+        Some((tape, table)) => (
+            hole_ident(
+                tape,
+                scratchy_target_spyre::superdsc_bake::Hole::Images { table },
+            ),
+            PackedImages {
+                frames: 0,
+                blob_bytes: 0,
+                dict_bytes: 0,
+            },
+        ),
+        None => pack_images(&[], &images),
+    };
     let preamble = crate::ktir_tokens::preamble();
-    out = quote! { #preamble #(#programs)* #(#tables)* #images_static #out };
+    out = quote! { #preamble #(#programs)* #(#tables)* #(#weights)* #images_static #out };
     let packed_note = if packed.frames > 0 {
         format!(
             " packed to {:.1} MB in {} zstd frame(s) against a {:.0} KB dictionary",
@@ -1544,9 +1547,15 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
         String::new()
     };
     eprintln!(
-        "[spyre-superdsc] baked {} bundle(s) / {n_groups} launch group(s) / {} distinct program(s) \
+        "[spyre-superdsc] baked {} bundle(s) / {n_groups} launch group(s) (one rank: {} compute + \
+         {} collective; {}-rank world: {} compute + {} collective) / {} distinct program(s) \
          / {:.1} MB of device code{packed_note} into the binary as Rust structs",
         n_bundles,
+        alone_groups.compute,
+        alone_groups.collective(),
+        <Build as World>::RANKS,
+        sharded_groups.compute,
+        sharded_groups.collective(),
         interner.items().len(),
         n_bytes as f64 / 1048576.0,
     );
@@ -1555,26 +1564,29 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
 
 /// Render one world's drained bundles as `inventory` registrations — each `BundleCode::<'static, W>`
 /// (`world` is `W`'s path), registered type-erased so a lookup of world `W` finds it by downcast.
-fn bundle_items<T: scratchy_target_spyre::bundle_code::collective::Tp>(
-    bundles: &[scratchy_target_spyre::bundle_code::BundleCode<'static, T>],
+fn bundle_items<'b, T: scratchy_target_spyre::bundle_code::collective::Tp>(
+    bundles: &'b [scratchy_target_spyre::lower_subtile_tape_to_superdsc::TapedBundle<T>],
     world: &proc_macro2::TokenStream,
     interner: &mut crate::ktir_tokens::ProgramInterner,
-    places_interner: &mut PlacesInterner,
-    image_interner: &mut ImageInterner,
+    layouts: &mut LayoutInterners<'b>,
+    table: &mut TapeTable,
     out: &mut proc_macro2::TokenStream,
-    (n_groups, n_bytes): (&mut usize, &mut usize),
-) {
-    for b in bundles {
+    n_bytes: &mut usize,
+) -> scratchy_target_spyre::superdsc_bake::WorldGroups<T> {
+    let mut counted = scratchy_target_spyre::superdsc_bake::WorldGroups::<T>::default();
+    for scratchy_target_spyre::lower_subtile_tape_to_superdsc::TapedBundle { code: b, taped } in
+        bundles
+    {
         let fp = proc_macro2::Literal::string(&b.fp);
-        let layout = layout_tokens(&b.layout, places_interner);
+        let layout = layout_tokens(&b.layout, layouts);
         let groups = b
             .groups
             .iter()
             .enumerate()
             .map(|(i, g)| {
-                *n_groups += 1;
+                counted.count(g);
                 *n_bytes += g.init_binary.len();
-                launch_tokens(g, i, interner, image_interner)
+                launch_tokens(g, i, taped[i], interner, table)
             })
             .collect::<Vec<_>>();
         let reroll = match &b.reroll {
@@ -1597,6 +1609,7 @@ fn bundle_items<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             }
         });
     }
+    counted
 }
 
 /// A `Cow::Borrowed` string literal — every `Cow<'static, str>` field in the baked artifact.
@@ -1639,7 +1652,7 @@ fn synth_role_tokens(
     r: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::SynthRole,
 ) -> proc_macro2::TokenStream {
     use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::SynthRole as R;
-    let b = quote! { ::scratchy_target_spyre::bundle_code::SynthRole };
+    let b = quote! { __KRole };
     match r {
         R::Rot => quote! { #b::Rot },
         // The chained head's synthetics (Front C): the per-request slabs the
@@ -1763,20 +1776,20 @@ fn place_id_tokens(
     match id {
         P::Act(t) => {
             let t = proc_macro2::Literal::u32_unsuffixed(*t);
-            quote! { ::scratchy_target_spyre::bundle_code::PlaceId::Act(#t) }
+            quote! { __KPlace::Act(#t) }
         }
         P::Synth { of, role } => {
             let of = proc_macro2::Literal::u32_unsuffixed(*of);
             let role = synth_role_tokens(role);
             quote! {
-                ::scratchy_target_spyre::bundle_code::PlaceId::Synth { of: #of, role: #role }
+                __KPlace::Synth { of: #of, role: #role }
             }
         }
         P::OpLocal { of, role } => {
             let of = proc_macro2::Literal::u32_unsuffixed(*of);
             let role = op_local_role_tokens(role);
             quote! {
-                ::scratchy_target_spyre::bundle_code::PlaceId::OpLocal { of: #of, role: #role }
+                __KPlace::OpLocal { of: #of, role: #role }
             }
         }
     }
@@ -1788,7 +1801,7 @@ pub(crate) fn op_local_role_tokens(
     r: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::OpLocalRole,
 ) -> proc_macro2::TokenStream {
     use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::OpLocalKind as K;
-    let b = quote! { ::scratchy_target_spyre::bundle_code::OpLocalRole };
+    let b = quote! { __KOpLocal };
     match r.kind() {
         K::Rinv => quote! { #b::RINV },
     }
@@ -1813,7 +1826,7 @@ fn placement_tokens(
         proc_macro2::Literal::u64_unsuffixed(*size),
     );
     quote! {
-        ::scratchy_target_spyre::bundle_code::Placement {
+        __KPlacement {
             id: #id, segment: #segment, bank: #bank, offset: #offset, size: #size,
             is_logits: #is_logits,
         }
@@ -1840,15 +1853,13 @@ fn kernel_weight_tokens(
     let arm = match arm {
         bundle::WalkArm::Permutation { order } => {
             let order = cow_u8s(order);
-            quote! {
-                ::scratchy_target_spyre::bundle_code::WalkArm::Permutation { order: #order }
-            }
+            quote! { __KArm::Permutation { order: #order } }
         }
         bundle::WalkArm::InnerContig => {
-            quote! { ::scratchy_target_spyre::bundle_code::WalkArm::InnerContig }
+            quote! { __KArm::InnerContig }
         }
         bundle::WalkArm::PerElement => {
-            quote! { ::scratchy_target_spyre::bundle_code::WalkArm::PerElement }
+            quote! { __KArm::PerElement }
         }
     };
     let axes = cow_axis_pairs(axes);
@@ -1857,53 +1868,144 @@ fn kernel_weight_tokens(
         proc_macro2::Literal::u32_unsuffixed(*word_length),
     );
     quote! {
-        ::scratchy_target_spyre::bundle_code::KernelWeight {
+        __KWeight {
             id: #id, axes: #axes, arm: #arm,
             stick_size: #stick_size, word_length: #word_length,
         }
     }
 }
 
-/// ⭐ ONE `static` PER DISTINCT PLACEMENT TABLE — the rungs of a ladder share one resident layout, so
-/// most bundles' tables are the same table. MEASURED on granite-2b: the 223 bundles carried 223 tables
-/// (~1,550 placements each, 76 MB of the 100 MB generated source) and only 102 were distinct.
+/// ⭐ EACH DISTINCT PLACEMENT ONCE, EACH DISTINCT TABLE ONCE — the rungs of a ladder share most of
+/// their placements, and most bundles' tables are the same table. One row list,
+/// `__SDSC_PLACE_ROWS`, holds every distinct placement of the emission; one `static` per distinct
+/// table names its rows. MEASURED at 4fb7d26b8, granite-2b: 80 tables held 103,714 placements, only
+/// 33,129 of them distinct (22 MB of the glue).
 ///
-/// Keyed by the table's rendered tokens — which ARE its value — so two tables share a `static` only
-/// when every placement in them is the same.
+/// Keyed by value: a row by the placement, a table by its rows, so two tables share a `static` only
+/// when they name the same placements in the same order.
 #[derive(Default)]
-struct PlacesInterner {
-    seen: std::collections::HashMap<String, proc_macro2::Ident>,
+struct PlacesInterner<'b> {
+    rows: std::collections::HashMap<
+        &'b scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::Placement,
+        u32,
+    >,
+    row_items: Vec<proc_macro2::TokenStream>,
+    tables: std::collections::HashMap<Vec<u32>, proc_macro2::Ident>,
     items: Vec<proc_macro2::TokenStream>,
 }
 
-impl PlacesInterner {
-    /// The `static` naming `places`, defined on first sight.
+impl<'b> PlacesInterner<'b> {
+    /// The row list's name.
+    fn rows_ident() -> proc_macro2::Ident {
+        proc_macro2::Ident::new("__SDSC_PLACE_ROWS", proc_macro2::Span::call_site())
+    }
+
+    /// The `static` naming `places`' table, defined on first sight; each of its placements a row
+    /// of the one row list, added on first sight.
     fn ident(
         &mut self,
-        places: &[scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::Placement],
+        places: &'b scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::Places<'static>,
     ) -> proc_macro2::Ident {
-        let rows: Vec<proc_macro2::TokenStream> = places.iter().map(placement_tokens).collect();
-        let body = quote! { [#(#rows),*] };
-        let key = body.to_string();
-        if let Some(id) = self.seen.get(&key) {
-            return id.clone();
-        }
-        let id = proc_macro2::Ident::new(
-            &format!("__SDSC_PLACES_{}", self.items.len()),
-            proc_macro2::Span::call_site(),
-        );
-        let n = proc_macro2::Literal::usize_unsuffixed(places.len());
-        self.items.push(quote! {
-            static #id: [::scratchy_target_spyre::bundle_code::Placement; #n] = #body;
-        });
-        self.seen.insert(key, id.clone());
-        id
+        let row_items = &mut self.row_items;
+        let table: Vec<u32> = places
+            .iter()
+            .map(|p| {
+                *self.rows.entry(p).or_insert_with(|| {
+                    row_items.push(placement_tokens(p));
+                    (row_items.len() - 1) as u32
+                })
+            })
+            .collect();
+        let n = self.items.len();
+        let items = &mut self.items;
+        self.tables
+            .entry(table)
+            .or_insert_with_key(|table| {
+                let id = proc_macro2::Ident::new(
+                    &format!("__SDSC_PLACES_{n}"),
+                    proc_macro2::Span::call_site(),
+                );
+                let rows_id = Self::rows_ident();
+                let rows = table
+                    .iter()
+                    .map(|r| proc_macro2::Literal::u32_unsuffixed(*r));
+                items.push(quote! {
+                    static #id: __KPlaceTable<'static> =
+                        __KPlaceTable::baked(&#rows_id, &[#(__KRow(#rows)),*]);
+                });
+                id
+            })
+            .clone()
+    }
+
+    /// The row list and the table `static`s, to place ahead of the bundles that name them.
+    fn items(&self) -> Vec<proc_macro2::TokenStream> {
+        let rows_id = Self::rows_ident();
+        let len = proc_macro2::Literal::usize_unsuffixed(self.row_items.len());
+        let rows = &self.row_items;
+        std::iter::once(quote! {
+            static #rows_id: [__KPlacement; #len] = [#(#rows),*];
+        })
+        .chain(self.items.iter().cloned())
+        .collect()
+    }
+}
+
+/// ⭐ ONE `static` PER DISTINCT KERNEL-WEIGHT LIST. The list is a fact of the model's weights, so
+/// every bundle of a world carries the same one. MEASURED at 4fb7d26b8: granite-2b's 335 bundles each
+/// spelled the same 119 KB list (40 MB of its 65.5 MB glue); 8b fp8 tp4's 667 carried two.
+///
+/// Keyed by the list's value, which the drained bundles hold for the whole emission, so a list is
+/// rendered once, on first sight.
+#[derive(Default)]
+struct KernelWeightsInterner<'b> {
+    seen: std::collections::HashMap<
+        &'b [scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::KernelWeight<
+            'static,
+        >],
+        proc_macro2::Ident,
+    >,
+    items: Vec<proc_macro2::TokenStream>,
+}
+
+impl<'b> KernelWeightsInterner<'b> {
+    /// The `static` naming `weights`, defined on first sight.
+    fn ident(
+        &mut self,
+        weights: &'b [scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::KernelWeight<
+            'static,
+        >],
+    ) -> proc_macro2::Ident {
+        let n = self.items.len();
+        let items = &mut self.items;
+        self.seen
+            .entry(weights)
+            .or_insert_with(|| {
+                let id = proc_macro2::Ident::new(
+                    &format!("__SDSC_KERNEL_WEIGHTS_{n}"),
+                    proc_macro2::Span::call_site(),
+                );
+                let rows = weights.iter().map(kernel_weight_tokens);
+                let len = proc_macro2::Literal::usize_unsuffixed(weights.len());
+                items.push(quote! {
+                    static #id: [__KWeight<'static>; #len] = [#(#rows),*];
+                });
+                id
+            })
+            .clone()
     }
 
     /// The `static` items to place ahead of the bundles that name them.
     fn items(&self) -> &[proc_macro2::TokenStream] {
         &self.items
     }
+}
+
+/// The layout tables one emission shares: its placement tables and its kernel-weight lists.
+#[derive(Default)]
+struct LayoutInterners<'b> {
+    places: PlacesInterner<'b>,
+    weights: KernelWeightsInterner<'b>,
 }
 
 /// The whole memory plan.
@@ -1913,9 +2015,9 @@ impl PlacesInterner {
 const TP_WORLD: u32 =
     <scratchy_target_spyre::bundle_code::collective::Build as scratchy_target_spyre::bundle_code::collective::World>::RANKS;
 
-fn layout_tokens(
-    l: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::BundleLayout<'_>,
-    places_interner: &mut PlacesInterner,
+fn layout_tokens<'b>(
+    l: &'b scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::BundleLayout<'static>,
+    layouts: &mut LayoutInterners<'b>,
 ) -> proc_macro2::TokenStream {
     let scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::BundleLayout {
         segment_bytes,
@@ -1942,8 +2044,8 @@ fn layout_tokens(
     let kvbanks = kv_bank_bytes
         .iter()
         .map(|b| proc_macro2::Literal::u64_unsuffixed(*b));
-    let places = places_interner.ident(places);
-    let kws = kernel_weights.iter().map(kernel_weight_tokens);
+    let places = layouts.places.ident(places);
+    let kws = layouts.weights.ident(kernel_weights);
     // The exact value, as its BITS — these are the granite ScalarMul multipliers (a rounded one is a
     // quietly wrong model) and the page walk's `-inf` seed (which no float literal spells).
     let scales = scalarmul_scales.iter().map(|s| f32_bits(*s));
@@ -2001,8 +2103,8 @@ fn layout_tokens(
             weight_bank_bytes: ::std::borrow::Cow::Borrowed(&[#(#wbanks),*]),
             kv_bank_bytes: ::std::borrow::Cow::Borrowed(&[#(#kvbanks),*]),
             weight_tail: #tail,
-            places: ::std::borrow::Cow::Borrowed(&#places),
-            kernel_weights: ::std::borrow::Cow::Borrowed(&[#(#kws),*]),
+            places: __KPlaces::baked(&#places),
+            kernel_weights: ::std::borrow::Cow::Borrowed(&#kws),
             scalarmul_scales: ::std::borrow::Cow::Borrowed(&[#(#scales),*]),
             weight_scale_folds: ::std::borrow::Cow::Borrowed(&[#(#folds),*]),
             kv_request_stride_bytes: #krs,
@@ -2023,8 +2125,9 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
     // expansion — the tokens borrow it rather than copying it.
     g: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::LaunchGroup<'static, T>,
     index: usize,
+    taped: Option<scratchy_target_spyre::superdsc_bake::TapeGroupIx>,
     interner: &mut crate::ktir_tokens::ProgramInterner,
-    image_interner: &mut ImageInterner,
+    table: &mut TapeTable,
 ) -> proc_macro2::TokenStream {
     let scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::LaunchGroup {
         kv,
@@ -2118,33 +2221,44 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
         }
         None => quote! { ::std::option::Option::None },
     };
-    let jbp = proc_macro2::Literal::u64_unsuffixed(*job_bin_ptr);
-    // ⭐ THE IMAGE, AS ITS BUILD'S ONE PACKED TABLE — metal's AOT precedent: one dictionary over the
-    // whole build, one frame per DISTINCT image, the row minted here and the frame written at the
-    // splice by `ImageInterner::pack`. An empty image (dxp compiled a group to a job plan alone)
-    // carries no row: it stays raw bytes, so a build with no images gets no blob, no dictionary,
-    // and no static.
-    let image = match init_binary {
-        scratchy_target_spyre::bundle_code::BakedImage::Raw(c) if c.is_empty() => quote! {
-            ::scratchy_target_spyre::bundle_code::BakedImage::Raw(
-                ::std::borrow::Cow::Borrowed(&[])
+    // ⭐ A LAUNCH THAT RUNS A TAPE GROUP NAMES ITS COMPILED PROGRAM THROUGH TWO HOLES — its
+    // `job_bin_ptr` and its image — which the models crate fills from the compiled group
+    // ([`fill_tape_glue`], whose image rows are this emission's table's, in hole order).
+    let (jbp, image) = match taped {
+        Some(ix) => {
+            let (tape, t) = table.of_tape();
+            let group = ix.get();
+            (
+                hole_ident(
+                    tape,
+                    scratchy_target_spyre::superdsc_bake::Hole::JobBinPtr { group },
+                ),
+                hole_ident(
+                    tape,
+                    scratchy_target_spyre::superdsc_bake::Hole::Image { group, table: t },
+                ),
             )
-        },
-        scratchy_target_spyre::bundle_code::BakedImage::Raw(c) => {
-            let row = image_interner.image(c.as_ref());
-            let row = proc_macro2::Literal::u32_unsuffixed(row);
-            quote! {
-                ::scratchy_target_spyre::bundle_code::BakedImage::Baked {
-                    images: &__SDSC_IMAGES,
-                    row: #row,
-                }
-            }
         }
-        // The arena's groups are built by `into_code` from dxp's output, raw — a `Baked` image here
-        // would mean an already-emitted group was re-emitted, which the interners exist to prevent.
-        // This names it at the bake rather than emitting a frame of a frame.
-        scratchy_target_spyre::bundle_code::BakedImage::Baked { .. } => {
-            panic!("[spyre-superdsc] launch group {index}: re-emitting an already-baked image")
+        None => {
+            let jbp = proc_macro2::Literal::u64_unsuffixed(*job_bin_ptr);
+            // ⭐ THE IMAGE, AS ITS BUILD'S ONE PACKED TABLE — metal's AOT precedent: one dictionary over the
+            // whole build, one frame per DISTINCT image, the row minted here and the frame written at the
+            // splice by `ImageInterner::pack`. An empty image (dxp compiled a group to a job plan alone)
+            // carries no row: it stays raw bytes, so a build with no images gets no blob, no dictionary,
+            // and no static.
+            let image = match init_binary {
+                scratchy_target_spyre::bundle_code::BakedImage::Raw(c) => {
+                    raw_image_tokens(c.as_ref())
+                }
+                // The arena's groups are built by `into_code` from dxp's output, raw — a `Baked`
+                // image here would mean an already-emitted group was re-emitted, which the
+                // interners exist to prevent. This names it at the bake rather than emitting a
+                // frame of a frame.
+                scratchy_target_spyre::bundle_code::BakedImage::Baked { .. } => panic!(
+                    "[spyre-superdsc] launch group {index}: re-emitting an already-baked image"
+                ),
+            };
+            (quote! { #jbp }, image)
         }
     };
     // The correction flits are kilobytes at most (a 128-byte flit per symbolic address), so they go out
@@ -2174,6 +2288,197 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
     }
 }
 
+/// An image the emission holds as bytes — every launch's without a tape (the emulator's, a group
+/// compiled to a job plan alone): raw, no table row.
+fn raw_image_tokens(bytes: &[u8]) -> proc_macro2::TokenStream {
+    let bytes = bytes
+        .iter()
+        .map(|b| proc_macro2::Literal::u8_unsuffixed(*b));
+    quote! {
+        ::scratchy_target_spyre::bundle_code::BakedImage::Raw(
+            ::std::borrow::Cow::Borrowed(&[#(#bytes),*])
+        )
+    }
+}
+
+/// ⭐ THE IMAGE, AS ITS BUILD'S ONE PACKED TABLE — metal's AOT precedent: one dictionary over the
+/// whole build, one frame per DISTINCT image, at row `row` of the table ([`pack_images`]). An empty
+/// image (dxp compiled a group to a job plan alone) carries no row: it stays raw, empty.
+fn image_row_tokens(row: Option<u32>) -> proc_macro2::TokenStream {
+    match row {
+        None => raw_image_tokens(&[]),
+        Some(row) => {
+            let row = proc_macro2::Literal::u32_unsuffixed(row);
+            quote! {
+                ::scratchy_target_spyre::bundle_code::BakedImage::Baked {
+                    images: &__SDSC_IMAGES,
+                    row: #row,
+                }
+            }
+        }
+    }
+}
+
+/// One emission's image table on the op tape, minted with the first launch that runs a tape group.
+#[derive(Default)]
+struct TapeTable(Option<(&'static scratchy_target_spyre::superdsc_bake::Tape, u32)>);
+
+impl TapeTable {
+    /// The tape and this emission's table on it.
+    fn of_tape(&mut self) -> (&'static scratchy_target_spyre::superdsc_bake::Tape, u32) {
+        *self.0.get_or_insert_with(|| {
+            let tape = scratchy_target_spyre::superdsc_bake::tape()
+                .expect("a launch runs a tape group only in a build with a tape");
+            (tape, tape.table())
+        })
+    }
+}
+
+/// A new hole in the glue, as the one identifier that stands for it.
+fn hole_ident(
+    tape: &scratchy_target_spyre::superdsc_bake::Tape,
+    hole: scratchy_target_spyre::superdsc_bake::Hole,
+) -> proc_macro2::TokenStream {
+    let n = tape.hole(hole);
+    let id = quote::format_ident!("{}{n}", scratchy_target_spyre::superdsc_bake::Hole::MARK);
+    quote! { #id }
+}
+
+/// ⭐ THE GLUE, FILLED: the front's rendered modules (`glue`, the op tape crate's) with every hole
+/// replaced by what the compiled tape groups (`compiled`, by tape index) make of it — a group's
+/// `job_bin_ptr`, its image's row in its emission's table, the table's one `static` (its blob and
+/// dictionary written under `out/superdsc-code`) — and written into `out`; every other file the
+/// front wrote copied as it is.
+///
+/// A hole is its [`Hole::MARK`] and its number, rendered as one identifier and a space; the value
+/// is rendered by the same renderer ([`scratchy_forward_compiler_macro::render_tokens`]), which
+/// writes each token context-free, so the filled file is the one the front would have rendered
+/// with the values in hand.
+///
+/// [`Hole::MARK`]: scratchy_target_spyre::superdsc_bake::Hole::MARK
+pub fn fill_tape_glue(
+    glue: &std::path::Path,
+    out: &std::path::Path,
+    holes: &[scratchy_target_spyre::superdsc_bake::Hole],
+    mut compiled: Vec<scratchy_target_spyre::superdsc_bake::CompiledGroup>,
+) {
+    use scratchy_target_spyre::superdsc_bake::Hole;
+    // Every group's image, taken out of its compile (no copy); a table refers to them.
+    let images: Vec<Vec<u8>> = compiled
+        .iter_mut()
+        .map(|c| std::mem::take(&mut c.init_binary))
+        .collect();
+    // ⭐ EACH TABLE'S ROWS IN CONTENT ORDER: its distinct images sorted by their bytes. A row is a
+    // fact of the image set alone — no bundle's name and no walk order moves it — so renaming or
+    // reordering bundles repacks nothing.
+    let mut tables: std::collections::BTreeMap<u32, Vec<&[u8]>> = Default::default();
+    for h in holes {
+        if let Hole::Image { group, table } = *h {
+            let image = &images[group as usize];
+            if !image.is_empty() {
+                tables.entry(table).or_default().push(image);
+            }
+        }
+    }
+    for rows in tables.values_mut() {
+        rows.sort_unstable();
+        rows.dedup();
+    }
+    let images_dir = out.join("superdsc-code");
+    let mut filled: Vec<String> = Vec::with_capacity(holes.len());
+    for h in holes {
+        let tokens = match *h {
+            Hole::JobBinPtr { group } => {
+                let jbp =
+                    proc_macro2::Literal::u64_unsuffixed(compiled[group as usize].job_bin_ptr);
+                quote! { #jbp }
+            }
+            Hole::Image { group, table } => {
+                let image = &images[group as usize][..];
+                image_row_tokens((!image.is_empty()).then(|| {
+                    let rows = &tables[&table];
+                    rows.binary_search(&image)
+                        .expect("a table holds its images") as u32
+                }))
+            }
+            Hole::Images { table } => {
+                let rows = tables.get(&table).map_or(&[][..], Vec::as_slice);
+                let (tokens, packed) = pack_images(rows, &images_dir);
+                eprintln!(
+                    "[spyre-superdsc] image table {table}: {} frame(s), {:.1} MB against a {:.0} KB \
+                     dictionary",
+                    packed.frames,
+                    packed.blob_bytes as f64 / 1048576.0,
+                    packed.dict_bytes as f64 / 1024.0,
+                );
+                tokens
+            }
+        };
+        let mut text = String::new();
+        scratchy_forward_compiler_macro::render_tokens(tokens, &mut text);
+        filled.push(text);
+    }
+    copy_filled(glue, out, &filled);
+}
+
+/// Every file under `from` into `to`, each `.rs` with its holes filled from `filled`.
+fn copy_filled(from: &std::path::Path, to: &std::path::Path, filled: &[String]) {
+    let entries = std::fs::read_dir(from).unwrap_or_else(|e| {
+        panic!(
+            "[spyre-superdsc] reading the glue at {}: {e}",
+            from.display()
+        )
+    });
+    for e in entries.flatten() {
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        if src.is_dir() {
+            std::fs::create_dir_all(&dst)
+                .unwrap_or_else(|e| panic!("[spyre-superdsc] creating {}: {e}", dst.display()));
+            copy_filled(&src, &dst, filled);
+            continue;
+        }
+        let bytes = std::fs::read(&src)
+            .unwrap_or_else(|e| panic!("[spyre-superdsc] reading {}: {e}", src.display()));
+        let bytes = match (
+            src.extension().is_some_and(|x| x == "rs"),
+            String::from_utf8(bytes),
+        ) {
+            (true, Ok(text)) => fill_holes(&text, filled).into_bytes(),
+            (_, Ok(text)) => text.into_bytes(),
+            (_, Err(e)) => e.into_bytes(),
+        };
+        let unchanged = std::fs::read(&dst).is_ok_and(|old| old == bytes);
+        if !unchanged {
+            std::fs::write(&dst, &bytes)
+                .unwrap_or_else(|e| panic!("[spyre-superdsc] writing {}: {e}", dst.display()));
+        }
+    }
+}
+
+/// `text` with each `MARK<n> ` replaced by `filled[n]`.
+fn fill_holes(text: &str, filled: &[String]) -> String {
+    let mark = scratchy_target_spyre::superdsc_bake::Hole::MARK;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(mark) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + mark.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let n: usize = after[..digits]
+            .parse()
+            .unwrap_or_else(|_| panic!("[spyre-superdsc] a glue hole without its number"));
+        assert_eq!(
+            after.as_bytes().get(digits),
+            Some(&b' '),
+            "[spyre-superdsc] a glue hole renders as one identifier and a space"
+        );
+        out.push_str(&filled[n]);
+        rest = &after[digits + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// An `f32` as the expression of its exact BITS — `f32::from_bits(0x…)`, a const expression that
 /// spells every value, the infinities included, which `Literal::f32_*` refuses.
 fn f32_bits(v: f32) -> proc_macro2::TokenStream {
@@ -2181,136 +2486,110 @@ fn f32_bits(v: f32) -> proc_macro2::TokenStream {
     quote! { f32::from_bits(#bits) }
 }
 
-/// ⭐ THE EMISSION'S ONE IMAGE TABLE — the interner for device images, as [`PlacesInterner`] is for
-/// placement tables: minted row-by-row during the walk, materialized once at the splice. The packing
-/// is the metal AOT precedent (`crates/targets/metal/src/aot.rs`, `pack`): one dictionary trained on
-/// every image the build bakes — near-copies share their bytes through it — and each distinct image
-/// one zstd frame against it, all frames in one `include_bytes!`'d blob.
-#[derive(Default)]
-struct ImageInterner {
-    /// DISTINCT images by their exact bytes — the map IS the store, and the value is the row a
-    /// launch group's token names. Content addressing is the whole point: bundles dxp compiled to
-    /// the same image share one frame (measured on granite-3.1-8b fp8: 456 groups, 356 distinct
-    /// images), exactly as bundles with one placement table share one static. The bytes are copied
-    /// out of the arena here — the one cost of content addressing — and live only for the expansion.
-    index: std::collections::HashMap<Vec<u8>, u32>,
-}
-
-/// What `ImageInterner::pack` wrote, for the bake's own report.
-struct PackedImages {
+/// What [`pack_images`] wrote, for the bake's own report.
+pub struct PackedImages {
     frames: usize,
     blob_bytes: u64,
     dict_bytes: u64,
 }
 
-impl ImageInterner {
-    /// The row for `bytes`, minted on first sight.
-    fn image(&mut self, bytes: &[u8]) -> u32 {
-        if let Some(row) = self.index.get(bytes) {
-            return *row;
-        }
-        let row = self.index.len() as u32;
-        self.index.insert(bytes.to_vec(), row);
-        row
+/// ⭐ THE EMISSION'S ONE IMAGE TABLE, MATERIALIZED (the packing is the metal AOT precedent,
+/// `crates/targets/metal/src/aot.rs`'s `pack`): one dictionary trained on every image of the table
+/// — near-copies share their bytes through it — and each distinct image (`rows`, one per row, in
+/// row order) one zstd frame against it, all frames in one `include_bytes!`'d blob written under
+/// `dir`; returns the one `static` every `BakedImage::Baked` names. No images, no output.
+pub fn pack_images(
+    rows: &[&[u8]],
+    dir: &std::path::Path,
+) -> (proc_macro2::TokenStream, PackedImages) {
+    if rows.is_empty() {
+        return (
+            proc_macro2::TokenStream::new(),
+            PackedImages {
+                frames: 0,
+                blob_bytes: 0,
+                dict_bytes: 0,
+            },
+        );
     }
-
-    /// Materialize the table: train the dictionary over every distinct image, compress each to a
-    /// frame, write the blob and the dictionary under `dir`, and return the one `static` every
-    /// `BakedImage::Baked` names. No images, no output: an emulator build emits nothing.
-    fn pack(self, dir: &std::path::Path) -> (proc_macro2::TokenStream, PackedImages) {
-        if self.index.is_empty() {
-            return (
-                proc_macro2::TokenStream::new(),
-                PackedImages {
-                    frames: 0,
-                    blob_bytes: 0,
-                    dict_bytes: 0,
-                },
+    // ── Metal's `pack` constants, verbatim in meaning ──
+    // The dictionary holds at most this much: the bytes a build's images share.
+    const DICTIONARY: usize = 1 << 20;
+    // The samples the dictionary is trained on are the images cut to this size, so one image
+    // alone is samples enough.
+    const SAMPLE: usize = 4 << 10;
+    // The level to compress at: the dictionary carries the shared bytes, and higher levels save
+    // under a fifth more for several times the build time.
+    const LEVEL: i32 = 3;
+    let all: Vec<u8> = rows.concat();
+    let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
+    // Training on too few bytes for a dictionary leaves it empty: each frame then stands alone.
+    let dictionary = zstd::dict::from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
+    use rayon::prelude::*;
+    let frames: Vec<(Vec<u8>, usize)> = rows
+        .par_iter()
+        .map(|image| {
+            zstd::bulk::Compressor::with_dictionary(LEVEL, &dictionary)
+                .and_then(|mut c| c.compress(image))
+                .unwrap_or_else(|e| panic!("[spyre-superdsc] compress a device image: {e}"))
+        })
+        .zip(rows.par_iter().map(|image| image.len()))
+        .collect();
+    let mut blob: Vec<u8> = Vec::with_capacity(frames.iter().map(|(f, _)| f.len()).sum());
+    let row_tokens: Vec<proc_macro2::TokenStream> = frames
+        .iter()
+        .map(|(frame, len)| {
+            let offset = proc_macro2::Literal::u32_unsuffixed(blob.len() as u32);
+            blob.extend_from_slice(frame);
+            let frame_len = proc_macro2::Literal::u32_unsuffixed(frame.len() as u32);
+            let len = proc_macro2::Literal::u32_unsuffixed(*len as u32);
+            quote! {
+                ::scratchy_target_spyre::bundle_code::BakedFrame {
+                    offset: #offset,
+                    frame_len: #frame_len,
+                    len: #len,
+                }
+            }
+        })
+        .collect();
+    let write = |name: &str, bytes: &[u8]| {
+        // The directory is ours to make: nothing else writes under it anymore (the per-group
+        // files that used to create it are gone), and a first build has no OUT_DIR subtree.
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            panic!(
+                "[spyre-superdsc] creating the packed image directory {}: {e}",
+                dir.display()
             );
         }
-        // First-seen order: the row a launch group's token already names is this position.
-        let mut rows: Vec<(&Vec<u8>, &u32)> = self.index.iter().collect();
-        rows.sort_by_key(|(_, row)| **row);
-        // ── Metal's `pack` constants, verbatim in meaning ──
-        // The dictionary holds at most this much: the bytes a build's images share.
-        const DICTIONARY: usize = 1 << 20;
-        // The samples the dictionary is trained on are the images cut to this size, so one image
-        // alone is samples enough.
-        const SAMPLE: usize = 4 << 10;
-        // The level to compress at: the dictionary carries the shared bytes, and higher levels save
-        // under a fifth more for several times the build time.
-        const LEVEL: i32 = 3;
-        let all: Vec<u8> = rows.iter().flat_map(|(b, _)| b.iter().copied()).collect();
-        let samples: Vec<usize> = all.chunks(SAMPLE).map(<[u8]>::len).collect();
-        // Training on too few bytes for a dictionary leaves it empty: each frame then stands alone.
-        let dictionary =
-            zstd::dict::from_continuous(&all, &samples, DICTIONARY).unwrap_or_default();
-        use rayon::prelude::*;
-        let frames: Vec<(Vec<u8>, usize)> = rows
-            .par_iter()
-            .map(|(image, _)| {
-                zstd::bulk::Compressor::with_dictionary(LEVEL, &dictionary)
-                    .and_then(|mut c| c.compress(image))
-                    .unwrap_or_else(|e| panic!("[spyre-superdsc] compress a device image: {e}"))
-            })
-            .zip(rows.par_iter().map(|(image, _)| image.len()))
-            .collect();
-        let mut blob: Vec<u8> = Vec::with_capacity(frames.iter().map(|(f, _)| f.len()).sum());
-        let row_tokens: Vec<proc_macro2::TokenStream> = frames
-            .iter()
-            .map(|(frame, len)| {
-                let offset = proc_macro2::Literal::u32_unsuffixed(blob.len() as u32);
-                blob.extend_from_slice(frame);
-                let frame_len = proc_macro2::Literal::u32_unsuffixed(frame.len() as u32);
-                let len = proc_macro2::Literal::u32_unsuffixed(*len as u32);
-                quote! {
-                    ::scratchy_target_spyre::bundle_code::BakedFrame {
-                        offset: #offset,
-                        frame_len: #frame_len,
-                        len: #len,
-                    }
-                }
-            })
-            .collect();
-        let write = |name: &str, bytes: &[u8]| {
-            // The directory is ours to make: nothing else writes under it anymore (the per-group
-            // files that used to create it are gone), and a first build has no OUT_DIR subtree.
-            if let Err(e) = std::fs::create_dir_all(dir) {
-                panic!(
-                    "[spyre-superdsc] creating the packed image directory {}: {e}",
-                    dir.display()
-                );
-            }
-            let dst = dir.join(name);
-            if let Err(e) = std::fs::write(&dst, bytes) {
-                panic!(
-                    "[spyre-superdsc] writing the packed device images to {}: {e} — they are \
-                     `include_bytes!`d into the binary, so there is no fallback",
-                    dst.display()
-                );
-            }
-        };
-        write("images.bin", &blob);
-        write("images.dict", &dictionary);
-        let stats = PackedImages {
-            frames: frames.len(),
-            blob_bytes: blob.len() as u64,
-            dict_bytes: dictionary.len() as u64,
-        };
-        let tokens = quote! {
-            static __SDSC_IMAGES: ::scratchy_target_spyre::bundle_code::BakedImages =
-                ::scratchy_target_spyre::bundle_code::BakedImages {
-                    blob: ::core::include_bytes!(::core::concat!(
-                        ::core::env!("OUT_DIR"), "/superdsc-code/images.bin"
-                    )) as &[u8],
-                    dictionary: ::core::include_bytes!(::core::concat!(
-                        ::core::env!("OUT_DIR"), "/superdsc-code/images.dict"
-                    )) as &[u8],
-                    frames: &[#(#row_tokens),*],
-                };
-        };
-        (tokens, stats)
-    }
+        let dst = dir.join(name);
+        if let Err(e) = std::fs::write(&dst, bytes) {
+            panic!(
+                "[spyre-superdsc] writing the packed device images to {}: {e} — they are \
+                 `include_bytes!`d into the binary, so there is no fallback",
+                dst.display()
+            );
+        }
+    };
+    write("images.bin", &blob);
+    write("images.dict", &dictionary);
+    let stats = PackedImages {
+        frames: frames.len(),
+        blob_bytes: blob.len() as u64,
+        dict_bytes: dictionary.len() as u64,
+    };
+    let tokens = quote! {
+        static __SDSC_IMAGES: ::scratchy_target_spyre::bundle_code::BakedImages =
+            ::scratchy_target_spyre::bundle_code::BakedImages {
+                blob: ::core::include_bytes!(::core::concat!(
+                    ::core::env!("OUT_DIR"), "/superdsc-code/images.bin"
+                )) as &[u8],
+                dictionary: ::core::include_bytes!(::core::concat!(
+                    ::core::env!("OUT_DIR"), "/superdsc-code/images.dict"
+                )) as &[u8],
+                frames: &[#(#row_tokens),*],
+            };
+    };
+    (tokens, stats)
 }
 
 /// The re-rolled layer loop, with every sibling it names.
@@ -3820,6 +4099,7 @@ pub(crate) fn dump_wavefront_mega(
                     // start==0 chunk, FULL for the continuation bundle.
                     rows_are_requests,
                     query_rows,
+                    scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
                 )
                 .map(|rolled| {
                     // The walk rungs: every bucket below a whole-pool walk — a
@@ -3873,6 +4153,7 @@ pub(crate) fn dump_wavefront_mega(
                         ladder.into_par_iter().map(|(rung, rung_swept)| {
                             match superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                                 &tape_rolled, &krg, &weight_ids, rung, rows_are_requests, query_rows,
+                                scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
                             ) {
                                 Ok(rr) => (rung, rung_swept, rr),
                                 // ⛔ A RUNG THE LADDER ASKED FOR MUST LOWER (#1023). Dropping it
@@ -4001,7 +4282,13 @@ pub(crate) fn dump_wavefront_mega(
                                 // the matmul pre-tiling needed: an emulator-motivated transform
                                 // applied upstream of both consumers, moved to the consumer that
                                 // wants it.
-                                let unrolled = superdsc::unroll_layers::<$W>(&rolled);
+                                // Only the emulator reads the unrolled list; the card bakes
+                                // the rolled body (the interior rungs below split the same way).
+                                let unrolled = if card {
+                                    Vec::new()
+                                } else {
+                                    superdsc::unroll_layers::<$W>(&rolled)
+                                };
                                 let pre = if card {
                                     superdsc::emit_bundle::<$W>(
                                         &rolled.prefix,
@@ -5127,16 +5414,18 @@ pub(crate) fn dump_wavefront_mega(
         // m=1 decode tape and baked as the sendnn bundle. This is the only sendnn
         // lowering. This is also the TOP decode cap bucket (cap == prefix_len); the
         // narrower buckets are baked below.
-        let mut decode_declared = declare_one(
-            &lowered,
-            format!("ktir_decode_{stem_id}"),
-            prefix_len.get(),
-            None, // decode path (Store + PagedAttnCompute) -- no prefill width
-            1,    // no prefill rung: no packed count to state
-            scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
-            SOLO_DECODE_ROWS,
-            None,
-        );
+        let declare_decode = || {
+            declare_one(
+                &lowered,
+                format!("ktir_decode_{stem_id}"),
+                prefix_len.get(),
+                None, // decode path (Store + PagedAttnCompute) -- no prefill width
+                1,    // no prefill rung: no packed count to state
+                scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
+                SOLO_DECODE_ROWS,
+                None,
+            )
+        };
 
         // ⭐ THE SHARDED WORLD — the same decode forward, sharded `TP_WORLD` ways by the shared
         // analysis and baked through the same pipeline into its own world's state. Every collective
@@ -5145,9 +5434,9 @@ pub(crate) fn dump_wavefront_mega(
         //
         // ⭐ BAKED ONLY WHEN THE BUILD NAMES IT (`tp/<W>` → this crate's `tp-<W>`, read once as
         // `TP_WORLD`): a build that names no world bakes none, and ships an empty `SUPERDSC_TP`.
-        let (tp_sources, mut tp_decode): (
+        let (tp_sources, tp_decode_lwd): (
             Option<Vec<scratchy_subtile::tensor_parallel::SourceShard>>,
-            Twin,
+            Option<BakeTape>,
         ) = if !<
             scratchy_target_spyre::bundle_code::collective::Build as scratchy_target_spyre::bundle_code::collective::World
         >::SHARDED
@@ -5244,9 +5533,24 @@ pub(crate) fn dump_wavefront_mega(
                     g.row, g.table
                 );
             }
-            let declared = declare_sharded(&tp_lwd, format!("ktir_decode_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
-                None, 1, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, SOLO_DECODE_ROWS, Some(&sf.sources));
-            (Some(sf.sources), Some((tp_lwd, declared)))
+            (Some(sf.sources), Some(tp_lwd))
+        };
+        let declare_tp_decode = || {
+            tp_decode_lwd
+                .as_ref()
+                .zip(tp_sources.as_deref())
+                .map(|(tp_lwd, shards)| {
+                    declare_sharded(
+                        tp_lwd,
+                        format!("ktir_decode_tp{TP_WORLD}_{stem_id}"),
+                        prefix_len.get(),
+                        None,
+                        1,
+                        scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
+                        SOLO_DECODE_ROWS,
+                        Some(shards),
+                    )
+                })
         };
         // The decode's source bindings, named apart: every later rung of the sharded world checks
         // its cuts against them (`refuse_if_staged_cut_apart`), and the prefill ladder's own
@@ -5270,8 +5574,7 @@ pub(crate) fn dump_wavefront_mega(
         // through `superdsc_decode_rungs` / `BatchSlot`, which it consults under `spyre-hw` alone —
         // an emulator build sets `batched_prefill: None` (`spyre_load.rs:1713`) and never runs one.
         // Five more whole-model bakes for nothing.
-        let mut batch_sessions: Vec<Session> = Vec::new();
-        if cfg!(feature = "spyre-lower") {
+        let batch_widths: Vec<u32> = if cfg!(feature = "spyre-lower") {
             // RUNGS PAST 8. A decode step's cost is dominated by a FIXED penalty for leaving the
             // mq==1 fast path — the body goes 271 ops/layer at one request to 612 at two, then only
             // +16 per further request — plus one launch per request. Measured 36 ms fixed + ~2 ms per
@@ -5289,75 +5592,82 @@ pub(crate) fn dump_wavefront_mega(
             // ops at 32 requests, ~4 minutes alone), and dxp compiles groups in submission order, so
             // emitted last it started ~200 s into a granite-2b bake and WAS the bake's tail. Order is
             // free here: `decode_rung_lits` sorts the ladder by width before baking it.
-            for seqs in ktir_superdsc::sdsc_abstract::PagedKvPool::BATCH_RUNGS
+            ktir_superdsc::sdsc_abstract::PagedKvPool::BATCH_RUNGS
                 .into_iter()
                 .rev()
-            {
-                match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
-                    fuf,
-                    inferred,
-                    decode_bounds,
-                    &bridge,
-                    scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
-                        scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
-                            prefix_len,
-                        ),
-                    ),
-                    seqs,
-                    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
-                ) {
-                    Ok(lwd_b) => {
-                        let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
-                        let declared = declare_one(
-                            &lwd_b,
-                            format!("ktir_decode_{stem_id}"),
-                            // `cap`: this bundle is baked for the full prefix.
-                            prefix_len.get(),
-                            // `prefill_mq`: decode, so it does not apply.
-                            None,
-                            1,
-                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
-                            seqs,
-                            None,
-                        );
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let batch_session = |seqs: u32| -> Session {
+            match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
+                fuf,
+                inferred,
+                decode_bounds,
+                &bridge,
+                scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
+                    scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
+                ),
+                seqs,
+                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            ) {
+                Ok(lwd_b) => {
+                    let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
+                    let (declared, tp) = rayon::join(
+                        || {
+                            declare_one(
+                                &lwd_b,
+                                format!("ktir_decode_{stem_id}"),
+                                // `cap`: this bundle is baked for the full prefix.
+                                prefix_len.get(),
+                                // `prefill_mq`: decode, so it does not apply.
+                                None,
+                                1,
+                                scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
+                                seqs,
+                                None,
+                            )
+                        },
                         // ⭐ AND THE RUNG IN THE SHARDED WORLD: a sharded session serves every live
                         // request count on its own world's rung, never the one-rank ladder's.
-                        let tp = tp_sources.as_deref().map(|shards| {
-                            let (tp_lwd, sf_b) =
-                                scratchy_subtile::tensor_parallel::shard_lowered::<
-                                    scratchy_target_spyre::bundle_code::collective::Build,
-                                    _,
-                                >(
-                                    &lwd_b,
-                                    scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
-                                    &chained_row_gathers(&lwd_b, model, true),
-                                )
-                                .unwrap_or_else(|e| {
-                                    panic!(
-                                        "[spyre-tp] {stem}: the {TP_WORLD}-rank decode batch \
-                                     seqs={seqs} is malformed — {e:?}"
+                        || {
+                            tp_sources.as_deref().map(|shards| {
+                                let (tp_lwd, sf_b) =
+                                    scratchy_subtile::tensor_parallel::shard_lowered::<
+                                        scratchy_target_spyre::bundle_code::collective::Build,
+                                        _,
+                                    >(
+                                        &lwd_b,
+                                        scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        &chained_row_gathers(&lwd_b, model, true),
                                     )
-                                });
-                            refuse_if_staged_cut_apart(
-                                stem,
-                                &format!("ktir_decode_tp{TP_WORLD}_{stem_id} seqs={seqs}"),
-                                (lowered.bindings(), shards),
-                                (lwd_b.bindings(), &sf_b.sources),
-                            );
-                            let declared = declare_sharded(&tp_lwd, format!("ktir_decode_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
-                                None, 1, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, seqs, Some(&sf_b.sources));
-                            (tp_lwd, declared)
-                        });
-                        batch_sessions.push((lwd_b, declared, tp));
-                    }
-                    Err(e) => panic!(
-                        "[spyre-superdsc] {stem}: decode batch rung seqs={seqs} NOT LOWERED — {e}. \
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "[spyre-tp] {stem}: the {TP_WORLD}-rank decode batch \
+                                         seqs={seqs} is malformed — {e:?}"
+                                        )
+                                    });
+                                refuse_if_staged_cut_apart(
+                                    stem,
+                                    &format!("ktir_decode_tp{TP_WORLD}_{stem_id} seqs={seqs}"),
+                                    (lowered.bindings(), shards),
+                                    (lwd_b.bindings(), &sf_b.sources),
+                                );
+                                let declared = declare_sharded(&tp_lwd, format!("ktir_decode_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
+                                    None, 1, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, seqs, Some(&sf_b.sources));
+                                (tp_lwd, declared)
+                            })
+                        },
+                    );
+                    (lwd_b, declared, tp)
+                }
+                Err(e) => panic!(
+                    "[spyre-superdsc] {stem}: decode batch rung seqs={seqs} NOT LOWERED — {e}. \
                          Every rung the bake was asked for must lower; a skip ships a binary whose \
                          batch silently runs elsewhere"
-                    ),
-                }
+                ),
             }
-        }
+        };
 
         // ⭐ THE HEAD WIDTH IS MINTED AS A TYPE at the bake's one door: whole sticks or a BUILD
         // ERROR that names the model and its head_dim (the config's, typed at load).
@@ -5428,10 +5738,8 @@ pub(crate) fn dump_wavefront_mega(
         } else {
             Some(prefill_m).filter(|&v| v > 1).into_iter().collect()
         };
-        // ⭐ THE RUNGS ARE DECLARED IN PARALLEL — each is a whole-model walk reading nothing another writes. A rung that does not lower PANICS inside its own walk.
-        let mut prefill_sessions: Vec<(u32, Session)> = {
-            use rayon::prelude::*;
-            prefill_rung_widths.par_iter().map(|&pl| -> (u32, Session) {
+        // A rung that does not lower PANICS inside its own walk.
+        let prefill_session = |pl: u32| -> Session {
             let lowered = to_wavefront::lower_decode_to_wavefront(
                 fuf,
                 inferred,
@@ -5499,31 +5807,35 @@ pub(crate) fn dump_wavefront_mega(
                     }
                     let bake_rung = bake_rung_with!(declare_one);
                     let bake_rung_sharded = bake_rung_with!(declare_sharded);
-                    let declared = bake_rung(&lwd_p, format!("ktir_prefill_{stem_id}"), None);
-                    // ⭐ AND THE RUNG IN THE TWO-RANK WORLD, iff that world baked its decode — a
-                    // world ships whole or not at all.
-                    let tp2 = tp_sources.as_deref().map(|decode_cuts| {
-                        let (tp_lwd, sf_p) = scratchy_subtile::tensor_parallel::shard_lowered::<
-                            scratchy_target_spyre::bundle_code::collective::Build,
-                        _,
-                    >(
-                            &lwd_p,
-                            scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
-                            &[],
-                        )
-                        .unwrap_or_else(|e| {
-                            panic!("[spyre-tp] {stem}: the {TP_WORLD}-rank prefill m={pl} is malformed — {e:?}")
-                        });
-                        refuse_if_staged_cut_apart(
-                            stem,
-                            &format!("ktir_prefill_tp{TP_WORLD}_{stem_id} m={pl}"),
-                            (decode_bindings, decode_cuts),
-                            (lwd_p.bindings(), &sf_p.sources),
-                        );
-                        let declared = bake_rung_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), Some(&sf_p.sources));
-                        (tp_lwd, declared)
-                    });
-                    (pl, (lwd_p, declared, tp2))
+                    let (declared, tp2) = rayon::join(
+                        || bake_rung(&lwd_p, format!("ktir_prefill_{stem_id}"), None),
+                        // ⭐ AND THE RUNG IN THE TWO-RANK WORLD, iff that world baked its decode — a
+                        // world ships whole or not at all.
+                        || {
+                            tp_sources.as_deref().map(|decode_cuts| {
+                                let (tp_lwd, sf_p) = scratchy_subtile::tensor_parallel::shard_lowered::<
+                                    scratchy_target_spyre::bundle_code::collective::Build,
+                                _,
+                            >(
+                                    &lwd_p,
+                                    scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                    &[],
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!("[spyre-tp] {stem}: the {TP_WORLD}-rank prefill m={pl} is malformed — {e:?}")
+                                });
+                                refuse_if_staged_cut_apart(
+                                    stem,
+                                    &format!("ktir_prefill_tp{TP_WORLD}_{stem_id} m={pl}"),
+                                    (decode_bindings, decode_cuts),
+                                    (lwd_p.bindings(), &sf_p.sources),
+                                );
+                                let declared = bake_rung_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), Some(&sf_p.sources));
+                                (tp_lwd, declared)
+                            })
+                        },
+                    );
+                    (lwd_p, declared, tp2)
                 }
                 Err(e) => {
                     panic!(
@@ -5533,8 +5845,33 @@ pub(crate) fn dump_wavefront_mega(
                     )
                 }
             }
-            }).collect()
         };
+        // ⭐ EVERY SESSION'S WALK AND DECLARE PASS AT ONCE — each is a whole-model walk reading
+        // nothing another writes, so the decode, its twin, the batch ladder and the prefill ladder
+        // are one fan-out, collected in the bake's order.
+        let ((mut decode_declared, tp_declared), (mut batch_sessions, mut prefill_sessions)) = {
+            use rayon::prelude::*;
+            rayon::join(
+                || rayon::join(declare_decode, declare_tp_decode),
+                || {
+                    rayon::join(
+                        || {
+                            batch_widths
+                                .par_iter()
+                                .map(|&seqs| batch_session(seqs))
+                                .collect::<Vec<Session>>()
+                        },
+                        || {
+                            prefill_rung_widths
+                                .par_iter()
+                                .map(|&pl| (pl, prefill_session(pl)))
+                                .collect::<Vec<(u32, Session)>>()
+                        },
+                    )
+                },
+            )
+        };
+        let mut tp_decode: Twin = tp_decode_lwd.zip(tp_declared);
         // The prefill widths whose walk lowered — each one bakes, or its real pass fails the build — the ladder the prefix-capable rungs are asked from.
         let lowered_widths: Vec<u32> = prefill_sessions
             .iter()
@@ -5556,149 +5893,167 @@ pub(crate) fn dump_wavefront_mega(
         // narrowest.
         // ⛔ ONE WIDTH WAS THE MEASURED COST. This baked the widest rung alone, and a 52-row tail ran a
         // full 512-row chunk — granite-3.1-2b at ~2k tokens: 460 ms against 384 ms on the 256-row build.
-        let mut prefix_sessions: Vec<Session> = Vec::new();
-        let mut packed_sessions: Vec<Session> = Vec::new();
         let (asked, packed_asked) = if cfg!(feature = "spyre-lower") {
-            let asked = ktir_superdsc::sdsc_abstract::PagedKvPool::prefix_rungs(&lowered_widths);
-            for &m in &asked {
-                match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
-                    fuf,
-                    inferred,
-                    decode_bounds,
-                    &bridge,
-                    scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
-                        scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
-                            prefix_len,
-                        ),
-                    ),
-                    m,
-                    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
-                ) {
-                    Ok(lwd_p) => {
-                        let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
-                        let declared = declare_one(
-                            &lwd_p,
-                            format!("ktir_prefill_{stem_id}"),
-                            prefix_len.get(),
-                            Some(m),
-                            1, // a prompt chunk is one request
-                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
-                            1,
-                            None,
-                        );
+            (
+                ktir_superdsc::sdsc_abstract::PagedKvPool::prefix_rungs(&lowered_widths),
+                ktir_superdsc::sdsc_abstract::PagedKvPool::packed_prefix_rungs(&lowered_widths),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let prefix_session = |m: u32| -> Session {
+            match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
+                fuf,
+                inferred,
+                decode_bounds,
+                &bridge,
+                scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
+                    scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
+                ),
+                m,
+                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            ) {
+                Ok(lwd_p) => {
+                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
+                    let (declared, tp) = rayon::join(
+                        || {
+                            declare_one(
+                                &lwd_p,
+                                format!("ktir_prefill_{stem_id}"),
+                                prefix_len.get(),
+                                Some(m),
+                                1, // a prompt chunk is one request
+                                scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
+                                1,
+                                None,
+                            )
+                        },
                         // ⭐ AND THE RUNG IN THE SHARDED WORLD — a world ships whole or not at all: a
                         // continuation chunk on a sharded session runs on ITS world's prefix rung.
-                        let tp = tp_sources.as_deref().map(|decode_cuts| {
-                            let (tp_lwd, sf_p) = scratchy_subtile::tensor_parallel::shard_lowered::<
-                                scratchy_target_spyre::bundle_code::collective::Build,
-                            _,
-                        >(
-                                &lwd_p,
-                                scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
-                                &[],
-                            )
-                            .unwrap_or_else(|e| {
-                                panic!(
-                                    "[spyre-tp] {stem}: the {TP_WORLD}-rank prefix prefill m={m} \
-                                     is malformed — {e:?}"
-                                )
-                            });
-                            // The rung's OWN slice laws, as the prefix-free ladder passes its own:
-                            // a prompt's rows are staged whole, never the decode's gathered row.
-                            refuse_if_staged_cut_apart(
-                                stem,
-                                &format!("ktir_prefill_tp{TP_WORLD}_{stem_id} prefix m={m}"),
-                                (decode_bindings, decode_cuts),
-                                (lwd_p.bindings(), &sf_p.sources),
-                            );
-                            let declared = declare_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
-                                Some(m), 1, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, 1, Some(&sf_p.sources));
-                            (tp_lwd, declared)
-                        });
-                        prefix_sessions.push((lwd_p, declared, tp));
-                    }
-                    Err(e) => panic!(
-                        "[spyre-superdsc] {stem}: prefix-capable prefill rung m={m} NOT LOWERED — \
-                         {e}. Every rung the bake was asked for must lower"
-                    ),
-                }
-            }
-            // ⭐⭐ THE PACKED RUNGS — `PagedKvPool::packed_prefix_rungs`, the same ladder's
-            // products at more than one sequence. A cache-hit tail is a whole continuation
-            // chunk (start>0) of its own; a wave of k concurrent tails is ONE launch of a
-            // (w, s) rung — s windows of w rows over s requests' resident prefixes, the
-            // attention spliced s times at window-local tables (the U1 unroll). The rung's
-            // graph is the PRODUCT's (w·s rows, lowered here), its per-request width stated
-            // by the pair, not divided back out of the rows.
-            let packed_asked =
-                ktir_superdsc::sdsc_abstract::PagedKvPool::packed_prefix_rungs(&lowered_widths);
-            for &(w, s) in &packed_asked {
-                match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
-                    fuf,
-                    inferred,
-                    decode_bounds,
-                    &bridge,
-                    scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
-                        scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
-                            prefix_len,
-                        ),
-                    ),
-                    w * s,
-                    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
-                ) {
-                    Ok(lwd_p) => {
-                        let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
-                        let declared = declare_one(
-                            &lwd_p,
-                            format!("ktir_prefill_{stem_id}"),
-                            prefix_len.get(),
-                            Some(w),
-                            s,
-                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
-                            1,
-                            None,
-                        );
-                        // ⭐ AND THE RUNG IN THE SHARDED WORLD — a wave on a sharded session
-                        // runs on ITS world's packed rung.
-                        let tp = tp_sources.as_deref().map(|decode_cuts| {
-                            let (tp_lwd, sf_p) =
-                                scratchy_subtile::tensor_parallel::shard_lowered::<
+                        || {
+                            tp_sources.as_deref().map(|decode_cuts| {
+                                let (tp_lwd, sf_p) = scratchy_subtile::tensor_parallel::shard_lowered::<
                                     scratchy_target_spyre::bundle_code::collective::Build,
-                                    _,
-                                >(
+                                _,
+                            >(
                                     &lwd_p,
                                     scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
                                     &[],
                                 )
                                 .unwrap_or_else(|e| {
                                     panic!(
-                                        "[spyre-tp] {stem}: the {TP_WORLD}-rank packed prefill \
-                                         (w={w}, s={s}) is malformed — {e:?}"
+                                        "[spyre-tp] {stem}: the {TP_WORLD}-rank prefix prefill m={m} \
+                                         is malformed — {e:?}"
                                     )
                                 });
-                            refuse_if_staged_cut_apart(
-                                stem,
-                                &format!(
-                                    "ktir_prefill_tp{TP_WORLD}_{stem_id} packed (w={w}, s={s})"
-                                ),
-                                (decode_bindings, decode_cuts),
-                                (lwd_p.bindings(), &sf_p.sources),
-                            );
-                            let declared = declare_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
-                                Some(w), s, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, 1, Some(&sf_p.sources));
-                            (tp_lwd, declared)
-                        });
-                        packed_sessions.push((lwd_p, declared, tp));
-                    }
-                    Err(e) => panic!(
-                        "[spyre-superdsc] {stem}: packed prefill rung (w={w}, s={s}) NOT \
-                         LOWERED — {e}. Every rung the bake was asked for must lower"
-                    ),
+                                // The rung's OWN slice laws, as the prefix-free ladder passes its own:
+                                // a prompt's rows are staged whole, never the decode's gathered row.
+                                refuse_if_staged_cut_apart(
+                                    stem,
+                                    &format!("ktir_prefill_tp{TP_WORLD}_{stem_id} prefix m={m}"),
+                                    (decode_bindings, decode_cuts),
+                                    (lwd_p.bindings(), &sf_p.sources),
+                                );
+                                let declared = declare_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
+                                    Some(m), 1, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, 1, Some(&sf_p.sources));
+                                (tp_lwd, declared)
+                            })
+                        },
+                    );
+                    (lwd_p, declared, tp)
                 }
+                Err(e) => panic!(
+                    "[spyre-superdsc] {stem}: prefix-capable prefill rung m={m} NOT LOWERED — \
+                         {e}. Every rung the bake was asked for must lower"
+                ),
             }
-            (asked, packed_asked)
-        } else {
-            (Vec::new(), Vec::new())
+        };
+        // ⭐⭐ THE PACKED RUNGS — `PagedKvPool::packed_prefix_rungs`, the same ladder's
+        // products at more than one sequence. A cache-hit tail is a whole continuation
+        // chunk (start>0) of its own; a wave of k concurrent tails is ONE launch of a
+        // (w, s) rung — s windows of w rows over s requests' resident prefixes, the
+        // attention spliced s times at window-local tables (the U1 unroll). The rung's
+        // graph is the PRODUCT's (w·s rows, lowered here), its per-request width stated
+        // by the pair, not divided back out of the rows.
+        let packed_session = |(w, s): (u32, u32)| -> Session {
+            match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
+                fuf,
+                inferred,
+                decode_bounds,
+                &bridge,
+                scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
+                    scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
+                ),
+                w * s,
+                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            ) {
+                Ok(lwd_p) => {
+                    let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
+                    let (declared, tp) = rayon::join(
+                        || {
+                            declare_one(
+                                &lwd_p,
+                                format!("ktir_prefill_{stem_id}"),
+                                prefix_len.get(),
+                                Some(w),
+                                s,
+                                scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL,
+                                1,
+                                None,
+                            )
+                        },
+                        // ⭐ AND THE RUNG IN THE SHARDED WORLD — a wave on a sharded session
+                        // runs on ITS world's packed rung.
+                        || {
+                            tp_sources.as_deref().map(|decode_cuts| {
+                                let (tp_lwd, sf_p) =
+                                    scratchy_subtile::tensor_parallel::shard_lowered::<
+                                        scratchy_target_spyre::bundle_code::collective::Build,
+                                        _,
+                                    >(
+                                        &lwd_p,
+                                        scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        &[],
+                                    )
+                                    .unwrap_or_else(|e| {
+                                        panic!(
+                                            "[spyre-tp] {stem}: the {TP_WORLD}-rank packed prefill \
+                                             (w={w}, s={s}) is malformed — {e:?}"
+                                        )
+                                    });
+                                refuse_if_staged_cut_apart(
+                                    stem,
+                                    &format!(
+                                        "ktir_prefill_tp{TP_WORLD}_{stem_id} packed (w={w}, s={s})"
+                                    ),
+                                    (decode_bindings, decode_cuts),
+                                    (lwd_p.bindings(), &sf_p.sources),
+                                );
+                                let declared = declare_sharded(&tp_lwd, format!("ktir_prefill_tp{TP_WORLD}_{stem_id}"), prefix_len.get(),
+                                    Some(w), s, scratchy_target_spyre::lower_subtile_tape_to_superdsc::ActiveCap::FULL, 1, Some(&sf_p.sources));
+                                (tp_lwd, declared)
+                            })
+                        },
+                    );
+                    (lwd_p, declared, tp)
+                }
+                Err(e) => panic!(
+                    "[spyre-superdsc] {stem}: packed prefill rung (w={w}, s={s}) NOT \
+                         LOWERED — {e}. Every rung the bake was asked for must lower"
+                ),
+            }
+        };
+        let (mut prefix_sessions, mut packed_sessions): (Vec<Session>, Vec<Session>) = {
+            use rayon::prelude::*;
+            rayon::join(
+                || asked.par_iter().map(|&m| prefix_session(m)).collect(),
+                || {
+                    packed_asked
+                        .par_iter()
+                        .map(|&p| packed_session(p))
+                        .collect()
+                },
+            )
         };
         // ⭐ EACH WORLD'S POOL, ONCE — each world's sessions apart, each world's decode its owner (`pool_world`).
         let (one_rank_pages, tp_pages) = {
@@ -5730,26 +6085,67 @@ pub(crate) fn dump_wavefront_mega(
             .as_ref()
             .and_then(|(_, d)| d.as_ref())
             .map(|d| d.baked_pool(tp_pages));
-        // ── EVERY SESSION'S REAL PASS, committed in the bake's order ──
-        let real_one_session = |lwd: &BakeTape, declared: Option<Declared<One>>| -> GroupGraphs {
-            declared.map_or_else(Vec::new, |d| {
-                let ((_, groups), fx) = real_one(lwd, d);
-                commit_bake(&one_rank, lwd, fx);
-                groups
-            })
+        // ── EVERY SESSION'S REAL PASS AT ONCE, committed in the bake's order ──
+        // A real pass records its effects and `commit_bake` alone applies them: the decode, its
+        // batch ladder, the prefill ladder ascending (the last rung that baked is the ceiling), then
+        // the prefix and packed rungs, each session's one-rank effects before its twin's.
+        let (n_batch, n_prefill) = (batch_sessions.len(), prefill_sessions.len());
+        let sessions: Vec<Session> = std::iter::once((lowered, decode_declared, tp_decode))
+            .chain(batch_sessions)
+            .chain(prefill_sessions.into_iter().map(|(_, s)| s))
+            .chain(prefix_sessions)
+            .chain(packed_sessions)
+            .collect();
+        /// A session's real pass: its tape, its one-rank bake's groups and effects, and its twin's
+        /// tape and effects.
+        type Real = (
+            BakeTape,
+            Option<(GroupGraphs, Vec<BakeEffect>)>,
+            Option<(BakeTape, Vec<BakeEffect>)>,
+        );
+        let real: Vec<Real> = {
+            use rayon::prelude::*;
+            sessions
+                .into_par_iter()
+                .map(|(lwd, declared, twin)| -> Real {
+                    let (one, tp) = rayon::join(
+                        || {
+                            declared.map(|d| {
+                                let ((_, groups), fx) = real_one(&lwd, d);
+                                (groups, fx)
+                            })
+                        },
+                        || {
+                            twin.and_then(|(tp_lwd, declared)| {
+                                declared.map(|d| {
+                                    let (_, fx) = real_sharded(&tp_lwd, d);
+                                    (tp_lwd, fx)
+                                })
+                            })
+                        },
+                    );
+                    (lwd, one, tp)
+                })
+                .collect()
         };
-        let real_sharded_session = |twin: Twin| {
-            if let Some((tp_lwd, Some(d))) = twin {
-                let (_, fx) = real_sharded(&tp_lwd, d);
-                commit_bake(&sharded_world, &tp_lwd, fx);
-            }
+        let mut real = real.into_iter();
+        let mut commit = |n: usize| -> Vec<GroupGraphs> {
+            real.by_ref()
+                .take(n)
+                .map(|(lwd, one, tp)| {
+                    let groups = one.map_or_else(Vec::new, |(groups, fx)| {
+                        commit_bake(&one_rank, &lwd, fx);
+                        groups
+                    });
+                    if let Some((tp_lwd, fx)) = tp {
+                        commit_bake(&sharded_world, &tp_lwd, fx);
+                    }
+                    groups
+                })
+                .collect()
         };
-        let mut default_decode_groups = real_one_session(&lowered, decode_declared);
-        real_sharded_session(tp_decode);
-        for (lwd_b, declared, tp) in batch_sessions {
-            real_one_session(&lwd_b, declared);
-            real_sharded_session(tp);
-        }
+        let mut default_decode_groups = commit(1).pop().unwrap_or_default();
+        commit(n_batch);
         // SuperDSC replaces the sengraph ENTIRELY: every session's real pass above (`world_bake!`'s
         // second closure) baked the work-divided dxp bundle
         // and set `superdsc_fp`, but the SENGRAPH decode lowering is REFUSED for granite (the lm_head
@@ -5761,32 +6157,7 @@ pub(crate) fn dump_wavefront_mega(
         if default_decode_groups.is_empty() && superdsc_fp.borrow().is_some() {
             default_decode_groups.push((0u32, 0u32, 0u32, String::new()));
         }
-        // ⭐ THE PREFILL RUNGS' REAL PASSES RUN IN PARALLEL AND COMMIT IN ORDER — a real pass records its effects and `commit_bake` alone applies them, rung by rung, ascending: the last rung that baked is the ceiling.
-        type RungFx = (
-            BakeTape,
-            Vec<BakeEffect>,
-            Option<(BakeTape, Vec<BakeEffect>)>,
-        );
-        let prefill_real: Vec<RungFx> = {
-            use rayon::prelude::*;
-            prefill_sessions
-                .into_par_iter()
-                .map(|(_, (lwd_p, declared, tp))| -> RungFx {
-                    let fx = declared.map_or_else(Vec::new, |d| real_one(&lwd_p, d).1);
-                    let tp2 = tp.map(|(tp_lwd, declared)| {
-                        let fx = declared.map_or_else(Vec::new, |d| real_sharded(&tp_lwd, d).1);
-                        (tp_lwd, fx)
-                    });
-                    (lwd_p, fx, tp2)
-                })
-                .collect()
-        };
-        for (lwd_p, fx, tp2) in prefill_real {
-            commit_bake(&one_rank, &lwd_p, fx);
-            if let Some((tp_lwd, fx)) = tp2 {
-                commit_bake(&sharded_world, &tp_lwd, fx);
-            }
-        }
+        commit(n_prefill);
         // ⛔⛔⛔ AND THE LADDER THAT LOWERED MUST REACH THE POOL'S WINDOW, for a model that admits it — on
         // the rungs codegen actually baked, never the const ladder. A short ladder runs, correctly and
         // slowly, with nothing anywhere saying so; see `PagedKvPool::prefill_ladder_reaches_the_window`.
@@ -5809,10 +6180,7 @@ pub(crate) fn dump_wavefront_mega(
             }
         }
 
-        for (lwd_p, declared, tp) in prefix_sessions.into_iter().chain(packed_sessions) {
-            real_one_session(&lwd_p, declared);
-            real_sharded_session(tp);
-        }
+        commit(usize::MAX);
         if cfg!(feature = "spyre-lower") {
             // ⛔⛔⛔ EVERY WORLD'S PREFIX TABLES SHIP WHOLE — the one-rank world's and, when the
             // bake sharded one, the sharded world's OWN. A rung the bake asked for that a world
@@ -6330,6 +6698,101 @@ pub(crate) fn dump_wavefront_mega(
 mod tests {
     use super::emu_prefill_lx_width;
     use scratchy_forward_compiler_macro::fixtures::{config_of, fuf_of, variant_of};
+
+    /// ⭐ A PLACEMENT IS EMITTED ONCE, HOWEVER MANY TABLES NAME IT: every distinct placement is
+    /// one row of the one row list, every distinct table one `static` of row indices, and two
+    /// layouts with the same placements name the same table.
+    #[test]
+    fn a_placement_row_is_emitted_once() {
+        use super::{LayoutInterners, layout_tokens};
+        use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::{
+            BundleLayout, PlaceId, Placement,
+        };
+        let place = |tid, offset| Placement {
+            id: PlaceId::Act(tid),
+            segment: 3,
+            bank: 0,
+            offset,
+            size: 128,
+            is_logits: false,
+        };
+        let layout = |p: Vec<Placement>| BundleLayout {
+            places: p.into(),
+            ..Default::default()
+        };
+        let layouts = [
+            layout(vec![place(11, 0), place(12, 128)]),
+            layout(vec![place(11, 0), place(12, 128)]),
+            layout(vec![place(12, 128), place(13, 256)]),
+        ];
+        let mut interners = LayoutInterners::default();
+        let rendered: Vec<String> = layouts
+            .iter()
+            .map(|l| layout_tokens(l, &mut interners).to_string())
+            .collect();
+        let items = interners.places.items();
+        assert_eq!(items.len(), 3, "one row list and two distinct tables");
+        let rows = items[0].to_string();
+        for tid in ["Act (11)", "Act (12)", "Act (13)"] {
+            assert_eq!(rows.matches(tid).count(), 1, "{tid} is one row");
+        }
+        assert_eq!(rows.matches("__KPlacement {").count(), 3);
+        assert_eq!(items[1].to_string().matches("__KRow (").count(), 2);
+        assert!(items[2].to_string().contains("[__KRow (1) , __KRow (2)]"));
+        assert_eq!(
+            rendered[0], rendered[1],
+            "one table, one static named by both"
+        );
+        assert!(rendered[0].contains("__SDSC_PLACES_0"));
+        assert!(rendered[2].contains("__SDSC_PLACES_1"));
+        assert!(rendered.iter().all(|r| !r.contains("__KPlacement {")));
+    }
+
+    /// ⭐ A KERNEL-WEIGHT LIST IS EMITTED ONCE, HOWEVER MANY BUNDLES CARRY IT: two layouts with the
+    /// same list name one `static`, a third with another list names a second, and each list's rows
+    /// are spelled once in the emission.
+    #[test]
+    fn a_kernel_weight_list_is_emitted_once() {
+        use super::{LayoutInterners, layout_tokens};
+        use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::{
+            BundleLayout, KernelWeight, PlaceId, WalkArm,
+        };
+        use std::borrow::Cow;
+        let weight = |tid| KernelWeight {
+            id: PlaceId::Act(tid),
+            axes: Cow::Owned(vec![(4, 64), (64, 1)]),
+            arm: WalkArm::InnerContig,
+            stick_size: 64,
+            word_length: 2,
+        };
+        let layout = |w: Vec<KernelWeight<'static>>| BundleLayout {
+            kernel_weights: Cow::Owned(w),
+            ..Default::default()
+        };
+        let layouts = [
+            layout(vec![weight(7), weight(9)]),
+            layout(vec![weight(7), weight(9)]),
+            layout(vec![weight(8)]),
+        ];
+        let mut interners = LayoutInterners::default();
+        let rendered: Vec<String> = layouts
+            .iter()
+            .map(|l| layout_tokens(l, &mut interners).to_string())
+            .collect();
+        let weights = &interners.weights;
+        assert_eq!(weights.items().len(), 2, "two distinct lists, two statics");
+        assert_eq!(
+            rendered[0], rendered[1],
+            "one list, one static named by both"
+        );
+        assert!(rendered[0].contains("__SDSC_KERNEL_WEIGHTS_0"));
+        assert!(rendered[2].contains("__SDSC_KERNEL_WEIGHTS_1"));
+        let emitted: String = weights.items().iter().map(|t| t.to_string()).collect();
+        for (tid, times) in [("Act (7)", 1), ("Act (9)", 1), ("Act (8)", 1)] {
+            assert_eq!(emitted.matches(tid).count(), times, "{tid} is spelled once");
+        }
+        assert!(rendered.iter().all(|r| !r.contains("__KWeight {")));
+    }
 
     /// ⛔ THE REGRESSION THIS GATE EXISTS FOR: the emu's ONE baked prefill width
     /// is DERIVED per model (`emu_prefill_lx_width`) from its own fp8 gemms —

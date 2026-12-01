@@ -21,7 +21,11 @@ use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::matmul_opspec;
 fn split_triple(n: u32, k: u32) -> (u32, u32, u32) {
     let spec = matmul_opspec(1, n, k, 1, "t_a", "t_w", "t_o").expect("a one-row projection");
     let s = &spec.iter;
-    (s.split_of("mb"), s.split_of("out"), s.split_of("in"))
+    (
+        s.split_of(ktir_superdsc::wire::Dim::Mb),
+        s.split_of(ktir_superdsc::wire::Dim::Out),
+        s.split_of(ktir_superdsc::wire::Dim::In),
+    )
 }
 
 /// granite-3.1-8b fp16 decode: every projection on all 32 cores, at its exact split.
@@ -124,7 +128,11 @@ fn every_granite_8b_fp8_decode_contraction_runs_on_all_32_cores() {
         )
         .expect("a one-row fp8 contraction");
         let s = &spec.iter;
-        let got = (s.split_of("mb"), s.split_of("out"), s.split_of("in"));
+        let got = (
+            s.split_of(ktir_superdsc::wire::Dim::Mb),
+            s.split_of(ktir_superdsc::wire::Dim::Out),
+            s.split_of(ktir_superdsc::wire::Dim::In),
+        );
         assert_eq!(
             got, want,
             "granite-8b fp8 {name} [{k} -> {n}]: (mb, out, in)"
@@ -142,12 +150,15 @@ fn a_prompt_chunk_keeps_the_cost_models_split() {
     let spec =
         matmul_opspec(256, 12800, 4096, 1, "t_a", "t_w", "t_o").expect("a prompt projection");
     assert_eq!(
-        spec.iter.split_of("in"),
+        spec.iter.split_of(ktir_superdsc::wire::Dim::In),
         1,
         "gate at m=256 stays unsplit on `in`"
     );
     assert_eq!(
-        (spec.iter.split_of("mb"), spec.iter.split_of("out")),
+        (
+            spec.iter.split_of(ktir_superdsc::wire::Dim::Mb),
+            spec.iter.split_of(ktir_superdsc::wire::Dim::Out)
+        ),
         (4, 8),
         "gate at m=256 keeps the cost model's mb4·out8"
     );

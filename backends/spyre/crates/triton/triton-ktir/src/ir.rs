@@ -11,6 +11,7 @@
 //! a conversion pass that could only ever be the identity.
 
 use std::collections::HashMap;
+pub use triton_frontend::ttir::Shape;
 
 //===----------------------------------------------------------------------===//
 // Ssa
@@ -887,17 +888,17 @@ pub const DYNAMIC: i64 = i64::MIN;
 pub enum IrType {
     /// `tensor<D0xD1x...xE>`
     Tensor {
-        dims: Vec<i64>,
+        dims: Shape,
         elem: DType,
     },
     /// `memref<D0xD1x...xE>`
     MemRef {
-        dims: Vec<i64>,
+        dims: Shape,
         elem: DType,
     },
     /// `!ktdp.access_tile<D0x...xindex>`
     AccessTile {
-        dims: Vec<i64>,
+        dims: Shape,
     },
     /// `!tt.ptr<E>`
     Ptr {
@@ -907,7 +908,7 @@ pub enum IrType {
     /// descriptor patterns read (never the load's result type; a rank-reduced
     /// load would otherwise build a tile that mismatches the view).
     TensorDesc {
-        dims: Vec<i64>,
+        dims: Shape,
         elem: DType,
     },
     Index,
@@ -964,7 +965,19 @@ impl IrType {
         }
     }
 
-    pub fn with_dims(&self, d: Vec<i64>) -> IrType {
+    /// The shape with each axis's arithmetic over the kernel's constexprs, for a shaped type.
+    pub fn shape(&self) -> Option<&Shape> {
+        match self {
+            IrType::Tensor { dims, .. }
+            | IrType::MemRef { dims, .. }
+            | IrType::AccessTile { dims }
+            | IrType::TensorDesc { dims, .. } => Some(dims),
+            _ => None,
+        }
+    }
+
+    pub fn with_dims(&self, d: impl Into<Shape>) -> IrType {
+        let d = d.into();
         match self {
             IrType::Tensor { elem, .. } => IrType::Tensor {
                 dims: d,
@@ -1153,6 +1166,12 @@ pub struct Module {
     /// C++ it is ported from cannot -- MLIR's own names are regenerated on every
     /// print. The printer uses these to make a golden diff legible; no pass may.
     pub hints: HashMap<Ssa, String>,
+    /// ⭐ EACH DESCRIPTOR'S SHAPE, AS THE KERNEL COMPUTED IT — the front end's
+    /// `ValueInfo::described` of every `tt.make_tensor_descriptor` result whose `shape=` is
+    /// compile-time: the numbers its shape operands state, with their arithmetic. Out of band like
+    /// [`Module::hints`]: the descriptor's type holds the block and its operands the numbers.
+    /// `convert_ttir_to_ktdp` gives the memory view it builds this shape.
+    pub described: HashMap<Ssa, Shape>,
 }
 
 impl Module {
@@ -1518,12 +1537,12 @@ mod tests {
         // The distinction LegalizeTypes' island gate turns on: a memref<f32> must
         // never be retyped, or its bytes are reinterpreted as f16.
         let t = IrType::Tensor {
-            dims: vec![64],
+            dims: vec![64].into(),
             elem: DType::F32,
         };
         assert!(t.is_compute_f32() && !t.is_out_of_scope_f32());
         let m = IrType::MemRef {
-            dims: vec![64],
+            dims: vec![64].into(),
             elem: DType::F32,
         };
         assert!(!m.is_compute_f32() && m.is_out_of_scope_f32());

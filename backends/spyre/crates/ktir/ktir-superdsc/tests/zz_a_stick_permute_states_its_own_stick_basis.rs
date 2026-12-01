@@ -31,8 +31,8 @@ fn permute(rows: u32, sticks: u32, df: Df) -> Result<EmittedOp<TpWorld<1>>, Stri
         "src",
         "dst",
         StickPermuteSpec {
-            rows,
-            sticks,
+            rows: ktir_superdsc::extent::Extent::lit(rows),
+            sticks: ktir_superdsc::extent::Extent::lit(sticks),
             df,
             direction: StickPermute::StickToRow,
             src_elems: 0,

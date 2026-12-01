@@ -538,7 +538,7 @@ pub fn lower_canonical(
         }
         for (j, od) in l.input.ops.iter().enumerate() {
             if let scratchy_subtile::subtile_ir::SubOp::ExpertSort { k, .. } = od.op {
-                free[j] |= od.m.saturating_mul(k.get())
+                free[j] |= od.m.len().saturating_mul(k.get())
                     < scratchy_target_metal::op_abi::METAL_SORTED_PAIRS;
             }
         }

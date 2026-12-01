@@ -1,0 +1,16 @@
+[package]
+name = "scratchy-target-spyre-tape-shard-1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shard 1 of the op tape's programs (see ktir_superdsc::tape): compiled at once with the others"
+build = "../../shard/build.rs"
+
+[lib]
+path = "../../shard/lib.rs"
+
+[dependencies]
+scratchy-target-spyre-tape = { path = "../.." }
+ktir-superdsc = { path = "../../../../ktir/ktir-superdsc" }
+# The laws' types: each declared dim a `Dim` carrying its number.
+scratchy-tensors = { path = "../../../../../../../crates/tensors" }

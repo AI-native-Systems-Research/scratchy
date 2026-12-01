@@ -81,7 +81,7 @@ pub fn gemma_moe_block_input(m: u32) -> LoweringInput {
         ExpertBundle::SwitchGlu,
     );
     let gemma = RouterBundle::Gemma;
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     let expert = |proj, n, inputs| {
         op(
             SubOp::ExpertMatmul {
@@ -104,43 +104,23 @@ pub fn gemma_moe_block_input(m: u32) -> LoweringInput {
         )
     };
     use InputRef::{Ext, Op};
-    let row = |cols| SourceShape { rows: 1, cols };
+    let row = |cols| SourceShape::lit(1, cols);
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: m, cols: H },
+            SourceShape::lit(m, H),
             row(H),
-            SourceShape {
-                rows: H,
-                cols: DENSE_I,
-            },
-            SourceShape {
-                rows: H,
-                cols: DENSE_I,
-            },
-            SourceShape {
-                rows: DENSE_I,
-                cols: H,
-            },
+            SourceShape::lit(H, DENSE_I),
+            SourceShape::lit(H, DENSE_I),
+            SourceShape::lit(DENSE_I, H),
             row(H),
             row(H),
-            SourceShape {
-                rows: H,
-                cols: EXPERTS,
-            },
+            SourceShape::lit(H, EXPERTS),
             row(EXPERTS),
-            SourceShape {
-                rows: EXPERTS * I,
-                cols: H,
-            },
-            SourceShape {
-                rows: EXPERTS * I,
-                cols: H,
-            },
-            SourceShape {
-                rows: EXPERTS * H,
-                cols: I,
-            },
+            SourceShape::lit(EXPERTS * I, H),
+            SourceShape::lit(EXPERTS * I, H),
+            SourceShape::lit(EXPERTS * H, I),
         ],
         ops: vec![
             op(

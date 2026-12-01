@@ -54,7 +54,7 @@ pub enum TileOpKind {
 /// thin, checked FRONT END to machinery that already carries the core-split and LX-fit proofs.
 pub struct TileOp {
     pub kind: TileOpKind,
-    pub dims: Vec<ItDim>,
+    pub dims: crate::superdsc_opspec::OpDims,
     /// The stick (device format) of the OUTPUT/tiled dim — drives the `time_tile_for_lx` stick-count
     /// search. Matches `StickLayout::df` of the tensor whose `out`/N dim this op tiles.
     pub df: Df,
@@ -63,15 +63,19 @@ pub struct TileOp {
 impl TileOp {
     /// The plain mint — a `TileOp` whose operands are its own extents (every matmul, gather,
     /// scatter, reduce and whole-tensor pointwise op).
-    pub fn new(kind: TileOpKind, dims: Vec<ItDim>, df: Df) -> Self {
-        TileOp { kind, dims, df }
+    pub fn new(kind: TileOpKind, dims: &[ItDim], df: Df) -> Self {
+        TileOp {
+            kind,
+            dims: crate::superdsc_opspec::OpDims::of(dims),
+            df,
+        }
     }
 
     /// Build a `TileOp` from an operand's [`StickLayout`] plus the extra dims a matmul/reduce needs
     /// beyond the layout's own `(rows, cols)` — e.g. a matmul's `in`(K)/`out`(N) or a batched
     /// attention's `y`(heads). `sl` supplies `df` (the stick basis) directly — one less place for the
     /// stick width to be hand-copied and drift from the tensor's real device format.
-    pub fn from_layout(kind: TileOpKind, sl: &StickLayout, dims: Vec<ItDim>) -> Self {
+    pub fn from_layout(kind: TileOpKind, sl: &StickLayout, dims: &[ItDim]) -> Self {
         TileOp::new(kind, dims, sl.df)
     }
 
@@ -84,23 +88,31 @@ impl TileOp {
         let ext = |name: &str| {
             self.dims
                 .iter()
-                .find(|d| d.name == name)
-                .map_or(1, |d| d.size as u64)
+                .find(|d| d.name() == name)
+                .map_or(1, |d| d.size.get() as u64)
         };
         let word = self.df.word_length() as u64;
         let batch = ext("x").max(1) * ext("y").max(1);
         match self.kind {
             TileOpKind::PointwiseOrReduce { n_operands } => {
-                let elems: u64 = self.dims.iter().map(|d| d.size.max(1) as u64).product();
+                let elems: u64 = self
+                    .dims
+                    .iter()
+                    .map(|d| d.size.get().max(1) as u64)
+                    .product();
                 n_operands as u64 * elems * word
             }
             TileOpKind::SeededReduce => {
-                let elems: u64 = self.dims.iter().map(|d| d.size.max(1) as u64).product();
+                let elems: u64 = self
+                    .dims
+                    .iter()
+                    .map(|d| d.size.get().max(1) as u64)
+                    .product();
                 let rows: u64 = self
                     .dims
                     .iter()
                     .filter(|d| !d.is_stick && !d.is_reduction)
-                    .map(|d| d.size.max(1) as u64)
+                    .map(|d| d.size.get().max(1) as u64)
                     .product();
                 (elems + rows * self.df.elems_per_stick() as u64) * word
             }
@@ -134,7 +146,7 @@ impl TileOp {
     pub fn tile(
         &self,
         budget: CoreBudget,
-        splitter: impl Fn(&[ItDim], u32) -> std::collections::BTreeMap<&'static str, u32>,
+        splitter: impl Fn(&[ItDim], u32) -> crate::work_split::Splits,
         tiled_dim: &'static str,
     ) -> Result<TiledOp, crate::superdsc_error::SuperDscError> {
         crate::ir::bridge::tile_op_tiled_op::run_tiler(self, budget, splitter, tiled_dim)
@@ -159,9 +171,12 @@ impl TileOp {
 /// PSUM accumulation" but is pure over-counting: the true fp8 residency is 1,090,688 B, which fits
 /// with a third of LX spare. The OUTPUT stays FP16_BYTES; an fp8 matmul accumulates into fp16.
 pub fn matmul_lx_resident_generic(plan: &WorkPlan, out_per_time: u32, operand_df: Df) -> u64 {
-    let per_core_mb = plan.per_core_extent("mb") as u64;
-    let k = plan.per_core_extent("in") as u64;
-    let batch = plan.extent("x").max(plan.extent("y")).max(1) as u64;
+    let per_core_mb = plan.per_core_extent(crate::wire::Dim::Mb) as u64;
+    let k = plan.per_core_extent(crate::wire::Dim::In) as u64;
+    let batch = plan
+        .extent(crate::wire::Dim::X)
+        .max(plan.extent(crate::wire::Dim::Y))
+        .max(1) as u64;
     let opt = out_per_time as u64;
     let operand_bytes = operand_df.word_length() as u64;
     let a = per_core_mb * k * batch * operand_bytes;
@@ -179,7 +194,7 @@ pub fn pointwise_lx_resident_generic(
     out_per_time: u32,
     df: Df,
 ) -> u64 {
-    let per_core_mb = plan.per_core_extent("mb") as u64;
+    let per_core_mb = plan.per_core_extent(crate::wire::Dim::Mb) as u64;
     let opt = out_per_time as u64;
     // ⭐ THE ROW-SPLIT (Y) MODE'S SPRAY CHARGE — the spray dim is a real iteration extent (the
     // TileOp's `y`), so a core whose slice leaves it unsplit holds ALL its sprays' rows: the
@@ -189,7 +204,7 @@ pub fn pointwise_lx_resident_generic(
     // moves. The y-BROADCAST operand itself does not range over `y` (its scale is `RedNonStick`
     // there), so this over-charges it by its spray count — the safe direction, the same
     // conservatism the matmul formula applies to its own batch operands.
-    let sprays = plan.per_core_extent("y") as u64;
+    let sprays = plan.per_core_extent(crate::wire::Dim::Y) as u64;
     n_operands * per_core_mb * opt * sprays * df.word_length() as u64
 }
 
@@ -212,7 +227,7 @@ pub fn pointwise_lx_resident_generic(
 /// reduce that fit before still fits, byte-identically; only a reduce the old model
 /// over-billed past the budget gains back a trip count it never truly needed.
 pub fn seeded_reduce_lx_resident_generic(plan: &WorkPlan, out_per_time: u32, df: Df) -> u64 {
-    let per_core_mb = plan.per_core_extent("mb") as u64;
+    let per_core_mb = plan.per_core_extent(crate::wire::Dim::Mb) as u64;
     let opt = out_per_time as u64;
     let word = df.word_length() as u64;
     per_core_mb * opt * word + per_core_mb * df.elems_per_stick() as u64 * word
@@ -225,22 +240,22 @@ mod proofs {
     fn small_plan(mb: u32, out: u32, y: u32) -> WorkPlan {
         let dims = vec![
             ItDim {
-                name: "mb",
-                size: mb,
+                dim: crate::wire::Dim::Mb,
+                size: crate::extent::Extent::lit(mb),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: out,
+                dim: crate::wire::Dim::Out,
+                size: crate::extent::Extent::lit(out),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "y",
-                size: y,
+                dim: crate::wire::Dim::Y,
+                size: crate::extent::Extent::lit(y),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
@@ -266,7 +281,7 @@ mod proofs {
         let plan = small_plan(mb, out, 1);
         let op = TileOp {
             kind: TileOpKind::PointwiseOrReduce { n_operands },
-            dims: plan.dims().to_vec(),
+            dims: crate::superdsc_opspec::OpDims::of(plan.dims()),
             df: Df::Fp16,
         };
         let via_tileop = op.resident_bytes(&plan, out_per_time);
@@ -290,7 +305,7 @@ mod proofs {
         let plan = small_plan(mb, out, y);
         let op = TileOp {
             kind: TileOpKind::Matmul,
-            dims: plan.dims().to_vec(),
+            dims: crate::superdsc_opspec::OpDims::of(plan.dims()),
             df: Df::Fp16,
         };
         let via_tileop = op.resident_bytes(&plan, out_per_time);
@@ -324,7 +339,7 @@ mod proofs {
             kani::assume(out_per_time % df.elems_per_stick() == 0);
             let op = TileOp {
                 kind: TileOpKind::SeededReduce,
-                dims: plan.dims().to_vec(),
+                dims: crate::superdsc_opspec::OpDims::of(plan.dims()),
                 df,
             };
             let via_tileop = op.resident_bytes(&plan, out_per_time);
@@ -349,12 +364,12 @@ mod proofs {
         let plan = small_plan(1, out, 1);
         let pw = TileOp {
             kind: TileOpKind::PointwiseOrReduce { n_operands: 2 },
-            dims: plan.dims().to_vec(),
+            dims: crate::superdsc_opspec::OpDims::of(plan.dims()),
             df: Df::Fp16,
         };
         let mm = TileOp {
             kind: TileOpKind::Matmul,
-            dims: plan.dims().to_vec(),
+            dims: crate::superdsc_opspec::OpDims::of(plan.dims()),
             df: Df::Fp16,
         };
         assert_eq!(

@@ -9,8 +9,8 @@
 //! the device executes are the same value; these tokens are how it survives the compile, not an
 //! interchange format. There is no text form of a program at any point.
 //!
-//! ⭐ THE ENUM SPELLINGS ARE THE COMPILER'S TO CHECK. A variant is emitted by its own `Debug` name
-//! and lands in the generated source as a path, so a variant that does not exist is a build error
+//! ⭐ THE ENUM SPELLINGS ARE THE COMPILER'S TO CHECK. A variant is emitted by its own name, the
+//! `&'static str` its declaration spells (`variant_name`), and lands in the generated source as a path, so a variant that does not exist is a build error
 //! at the use site rather than a string nobody validates.
 
 use quote::quote;
@@ -39,16 +39,18 @@ pub fn preamble() -> proc_macro2::TokenStream {
         };
         #[allow(unused_imports)]
         use ::scratchy_target_spyre::bundle_code::{
-            Elementwise as __KElem, LaunchProgram as __KProg, PlaceId as __KPlace,
-            Program as __KProgram, SynthRole as __KRole,
+            Elementwise as __KElem, KernelWeight as __KWeight, LaunchProgram as __KProg,
+            OpLocalRole as __KOpLocal, PlaceId as __KPlace, PlaceRow as __KRow, PlaceTable as __KPlaceTable,
+            Placement as __KPlacement, Places as __KPlaces, Program as __KProgram,
+            SynthRole as __KRole, WalkArm as __KArm,
         };
         #[allow(unused_imports)]
         use ::std::borrow::Cow::Borrowed as __KCow;
     }
 }
 
-fn variant(name: String) -> proc_macro2::TokenStream {
-    let id = proc_macro2::Ident::new(&name, proc_macro2::Span::call_site());
+fn variant(name: &'static str) -> proc_macro2::TokenStream {
+    let id = proc_macro2::Ident::new(name, proc_macro2::Span::call_site());
     quote! { #id }
 }
 
@@ -58,17 +60,17 @@ fn ssa(s: ktir_core::ir::Ssa) -> proc_macro2::TokenStream {
 }
 
 fn dtype(d: ktir_core::dtypes::DType) -> proc_macro2::TokenStream {
-    let v = variant(format!("{d:?}"));
+    let v = variant(d.variant_name());
     quote! { __KDTy::#v }
 }
 
 fn opkind(k: ktir_core::opkind::OpKind) -> proc_macro2::TokenStream {
-    let v = variant(format!("{k:?}"));
+    let v = variant(k.variant_name());
     quote! { __KOpKind::#v }
 }
 
 fn attrkey(k: ktir_core::attrkey::AttrKey) -> proc_macro2::TokenStream {
-    let v = variant(format!("{k:?}"));
+    let v = variant(k.variant_name());
     quote! { __KAttrKey::#v }
 }
 
@@ -386,7 +388,7 @@ fn function_tokens(f: &ktir_core::ir::IRFunction<'static>) -> proc_macro2::Token
 /// ⭐ THE CARRIED KIND, AS TOKENS. [`LaunchProgram::program`] is a pure carry the hw runtime never
 /// reads, but the emitted `__KProg` literals must still FILL it — a struct literal with a missing
 /// field is an E0063 wall (2770 of them on the first compile that reached the emitted source).
-/// Unit variants ride the module's own Debug-name idiom; the three payload variants render their
+/// Unit variants ride the module's own variant-name idiom; the three payload variants render their
 /// fields explicitly, unsuffixed, the same as every other literal here.
 ///
 /// ⛔ NO `_` ARM: a new `Program` variant is a compile error at THIS match, the same
@@ -398,7 +400,7 @@ fn program_kind_tokens(
     use scratchy_target_spyre::bundle_code::Program;
     match p {
         Program::Elementwise(e) => {
-            let v = variant(format!("{e:?}"));
+            let v = variant(e.variant_name());
             quote! { __KProgram::Elementwise(__KElem::#v) }
         }
         Program::SiluMul => quote! { __KProgram::SiluMul },
@@ -525,7 +527,7 @@ fn synth_role_tokens(
             quote! { #path::LAcc(#i) }
         }
         // The amax partial slot — indexed like the four above; the catch-all below would render
-        // `FqAmaxP(2)` from Debug, which is not an ident.
+        // the name alone, dropping the slot.
         R::FqAmaxP(j) => {
             let j = proc_macro2::Literal::u32_unsuffixed(j);
             quote! { #path::FqAmaxP(#j) }
@@ -544,7 +546,7 @@ fn synth_role_tokens(
             quote! { #path::GatherVLx(#h) }
         }
         other => {
-            let v = variant(format!("{other:?}"));
+            let v = variant(other.variant_name());
             quote! { #path::#v }
         }
     }

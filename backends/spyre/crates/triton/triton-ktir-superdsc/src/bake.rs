@@ -73,18 +73,19 @@
 //! loaded; and perturbing ONE start address in `sdsc_5.json` changes `init_binary.bin`'s md5 at the
 //! same byte length, so the job binary is a function of our descriptors and not a canned artifact.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
+use dxp_frontend::stage::ChunkStages;
 use ktir_superdsc::emit::EmittedOp;
-use ktir_superdsc::wire::SdscOp;
+use ktir_superdsc::tape::DscIx;
+use ktir_superdsc::wire::{Dsc, SdscOp};
 
 use crate::Error;
 
-/// The files `dxp_standalone -d <dir>` reads, as `(filename, contents)` — `sdsc_N.json` per trip
-/// then `bundle.mlir`, flat, in the order the bundle lists them.
-pub fn dxp_input<T: ktir_superdsc::collective::Tp>(
+/// Every op's trips in sequence, flat in execute order, each with its op.
+fn flat_trips<T: ktir_superdsc::collective::Tp>(
     ops: &[EmittedOp<T>],
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<(&EmittedOp<T>, SdscOp)>, Error> {
     // ⛔ REFUSE A KTIR-ONLY OP RATHER THAN REACH ITS DESCRIPTOR. `EmittedOp::op` is `None` for one
     // and `dsc()` PANICS on it ("a KTIR op has no SuperDSC descriptor"). Nothing our bodies emit is
     // KTIR-only today, and a bundle short a program is the failure to see, not to skip past.
@@ -133,24 +134,7 @@ pub fn dxp_input<T: ktir_superdsc::collective::Tp>(
         .iter()
         .flat_map(|e| trips(e).into_iter().map(move |t| (e, t)))
         .collect();
-    let mut files: Vec<(String, String)> = Vec::new();
-    let mut names: Vec<String> = Vec::new();
-    for (idx, (e, trip)) in flat.iter().enumerate() {
-        let name = format!("sdsc_{idx}.json");
-        // `{idx}_{op_name}`, and `idx` is the position in the execute list — see the module doc on
-        // ModuleStitcher.cpp:216.
-        let key = format!("{idx}_{}", e.op_name);
-        let one: BTreeMap<&str, &SdscOp> = BTreeMap::from([(key.as_str(), trip)]);
-        // COMPACT. Nothing reads these by eye and indentation was ~2/3 of every byte in the
-        // producer's own measurement; the consumer parses either.
-        let json = serde_json::to_string(&one).map_err(|err| Error {
-            stage: "bake",
-            message: format!("{}: cannot serialize its descriptor: {err}", e.op_name),
-        })?;
-        files.push((name.clone(), json));
-        names.push(name);
-    }
-    if names.is_empty() {
+    if flat.is_empty() {
         return Err(Error {
             stage: "bake",
             message:
@@ -159,12 +143,84 @@ pub fn dxp_input<T: ktir_superdsc::collective::Tp>(
                     .to_string(),
         });
     }
-    files.push(("bundle.mlir".to_string(), bundle_mlir(&names)));
-    Ok(files)
+    Ok(flat)
 }
 
-/// Write [`dxp_input`] into `dir`, creating it. FLAT — the contract is two kinds of file and no
-/// subdirectory.
+/// `flat` as the frontend takes a group: each trip under its op's name. `{idx}_{op_name}` keys each
+/// program, and `idx` is its position in the execute list — see the module doc on
+/// ModuleStitcher.cpp:216.
+fn programs<'a, T: ktir_superdsc::collective::Tp>(
+    flat: &'a [(&'a EmittedOp<T>, SdscOp)],
+) -> Vec<(&'a str, &'a SdscOp)> {
+    flat.iter()
+        .map(|(e, trip)| (e.op_name.as_str(), trip))
+        .collect()
+}
+
+/// Each trip's descriptor's place among the group's distinct descriptors, in first-met order: the
+/// tape's [`DscIx`], for a group compiled on its own.
+fn dscs(group: &[(&str, &SdscOp)]) -> Vec<DscIx> {
+    let mut seen: HashMap<&Dsc, DscIx> = HashMap::new();
+    group
+        .iter()
+        .map(|&(_, op)| {
+            let next = DscIx(u32::try_from(seen.len()).expect("a group's program count"));
+            *seen.entry(op.dscs_.dsc()).or_insert(next)
+        })
+        .collect()
+}
+
+/// Each program's chunk stages, as the front decides them, for a group compiled on its own.
+fn stages(group: &[(&str, &SdscOp)]) -> Vec<ChunkStages> {
+    type Chip = ktir_core::ddl_binds::Baked;
+    group
+        .iter()
+        .map(|&(_, op)| {
+            ChunkStages::of::<Chip, { <Chip as ktir_core::ddl_binds::DeviceGen>::CORELETS as usize }>(op)
+        })
+        .collect()
+}
+
+/// The files `dxp_standalone --resume <dir> -d <dir>` reads, as `(filename, contents)`
+/// ([`dxp_frontend::input::files`] at [`dxp_frontend::input::Boundary::Lowered`]): dxp's scheduled
+/// boundary of the trips, `scheduled.json` then `scheduled.mlir`, flat.
+pub fn dxp_input<T: ktir_superdsc::collective::Tp>(
+    ops: &[EmittedOp<T>],
+) -> Result<Vec<(String, String)>, Error> {
+    let flat = flat_trips(ops)?;
+    Ok(dxp_frontend::baked_input(
+        &programs(&flat),
+        dxp_frontend::input::Boundary::Lowered,
+    ))
+}
+
+/// The trips compiled — dxp's whole pipeline on them, in Rust (`dxp_frontend::input::compile`, the
+/// bake's own compile) — writing `<dir>/spyreCodeDir/{init_binary.bin, spyrecode.json}`.
+pub fn compile<T: ktir_superdsc::collective::Tp>(
+    dir: &std::path::Path,
+    ops: &[EmittedOp<T>],
+) -> Result<(), Error> {
+    let flat = flat_trips(ops)?;
+    let group = programs(&flat);
+    let memo = dxp_frontend::BakedDccMemo::new();
+    let stages = stages(&group);
+    let stages: Vec<&ChunkStages> = stages.iter().collect();
+    let emitted = dxp_frontend::baked_compile_group(&group, &dscs(&group), &stages, &memo)
+        .map_err(|outcome| Error {
+            stage: "bake",
+            message: format!(
+                "codegen refused {}: {:?}",
+                dir.display(),
+                outcome.diagnostics
+            ),
+        })?;
+    emitted.write(dir).map_err(|e| Error {
+        stage: "bake",
+        message: format!("cannot write under {}: {e}", dir.display()),
+    })
+}
+
+/// Write [`dxp_input`] into `dir`, creating it. FLAT — no subdirectory.
 pub fn write_dir<T: ktir_superdsc::collective::Tp>(
     dir: &std::path::Path,
     ops: &[EmittedOp<T>],
@@ -183,18 +239,6 @@ pub fn write_dir<T: ktir_superdsc::collective::Tp>(
     Ok(files.into_iter().map(|(n, _)| n).collect())
 }
 
-/// One flat `sdsc_execute` per program, no signature, no operands, no `symbol_ids` — byte-identical
-/// to `test_scatter_1core/bundle.mlir` and to scratchy's `bundle_mlir`, tabs included.
-fn bundle_mlir(sdsc_filenames: &[String]) -> String {
-    let mut body = String::new();
-    for f in sdsc_filenames {
-        body.push_str(&format!(
-            "    sdscbundle.sdsc_execute () {{sdsc_filename=\"{f}\"}}\n"
-        ));
-    }
-    format!("module {{\n  func.func @sdsc_bundle() {{\n{body}    return\n  }}\n}}\n")
-}
-
 /// One [`EmittedOp`]'s CONCRETE per-trip descriptors — scratchy's `concrete_trips`.
 ///
 /// A `time == 1` op yields its descriptor. A `time == N` op yields N copies, trip `t` with every
@@ -208,26 +252,16 @@ fn trips<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> Vec<SdscOp> {
     (0..e.time)
         .map(|t| {
             let mut op = e.dsc().clone();
-            for dsc_map in op.dscs_.iter_mut() {
-                for dsc in dsc_map.values_mut() {
-                    for mut node in dsc.scheduleTree_.edit() {
-                        let ti = node.operand();
-                        let Some(stride) = e.affine_strides.get(ti).and_then(|m| m.get("out"))
-                        else {
-                            continue; // non-tiled tensor — base address unchanged.
-                        };
-                        let bump = t as i64 * *stride;
-                        for v in node.start_addrs().values_mut() {
-                            // The address is a STRING on the wire (the torch-spyre frontend's form).
-                            // A value that does not parse is a descriptor this bump cannot express,
-                            // and silently treating it as 0 would move the tensor to segment 0 — so
-                            // it is left ALONE rather than zeroed.
-                            if let Ok(base) = v.parse::<i64>() {
-                                *v = (base + bump).to_string();
-                            }
-                        }
-                    }
-                }
+            for mut node in op.edit() {
+                let ti = node.operand();
+                let Some(stride) = e.affine_strides.get(ti).and_then(|m| m.get("out")) else {
+                    continue; // non-tiled tensor — base address unchanged.
+                };
+                let bump = t as i64 * *stride;
+                let base = node.start_base();
+                *base = base
+                    .checked_add_signed(bump)
+                    .expect("a trip's address is an address");
             }
             op
         })

@@ -271,6 +271,7 @@ fn two_trip_program(swapped: Swapped) -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -326,17 +327,14 @@ fn emitted(
 fn index_run_base(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
-    let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let node = dsc
-        .scheduleTree_
-        .iter()
-        .find(|n| n.nodeType_ == "allocate" && n.indirectAllocType_ == "index_tensor")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    let node = op.dsc().placed().find(|n| {
+        n.nodeType_ == "allocate"
+            && matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Index { .. }
+            )
+    })?;
+    Some(node.base())
 }
 
 /// ⭐⭐⭐ TWO TRIPS WITH DIFFERENT START ENTRIES GATHER FROM DIFFERENT INDEX WORDS, and the

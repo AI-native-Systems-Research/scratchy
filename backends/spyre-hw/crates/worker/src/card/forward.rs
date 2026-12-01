@@ -1830,6 +1830,7 @@ mod pad_clamp_tests {
     /// staging this module pins runs against the real seat's own strides: the
     /// seat cannot drift from the law because it IS the law's own output.
     fn seat_of(rows: u32) -> scratchy_target_spyre::wiring::SampleSeat {
+        use scratchy_subtile::extent::Dims;
         use scratchy_subtile::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
         use scratchy_subtile::subtile_ir::{
             SampleRows, SourceShape, SubOp, lower_region, mint_sample,
@@ -1837,16 +1838,17 @@ mod pad_clamp_tests {
         // K=1, vocab 5 — the one-request lm-head shape the mint admits, the
         // same fixture the spyre crate's own mint tests pin.
         let input = LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![SourceShape { rows, cols: 1 }, SourceShape { rows, cols: 5 }],
-            ops: vec![OpDesc {
-                op: SubOp::MatmulTile {
+            sources: vec![SourceShape::lit(rows, 1), SourceShape::lit(rows, 5)],
+            ops: vec![OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 5,
                     weight: GemmWeight::Dense,
                 },
-                m: rows,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            }],
+                rows,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            )],
             result: 0,
         };
         let nz = std::num::NonZeroU32::new(64).expect("64 is a whole stick");

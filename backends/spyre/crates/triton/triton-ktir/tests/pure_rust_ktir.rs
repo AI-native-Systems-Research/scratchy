@@ -1287,7 +1287,7 @@ fn the_recorded_divergence_does_not_absorb_a_real_regression() {
 fn the_transpose_fold_only_folds_a_dead_dot_weight() {
     let ssa = Ssa;
     let ty = || IrType::Tensor {
-        dims: vec![64, 64],
+        dims: vec![64, 64].into(),
         elem: DType::F16,
     };
     // `tt.trans %1 -> %2`, then a consumer.

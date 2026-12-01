@@ -46,22 +46,22 @@ use ktir_superdsc::work::distribute_cores;
 fn rmsnorm_mean_dims(rows: u32) -> [ItDim; 3] {
     [
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: ktir_superdsc::wire::Dim::Mb,
+            size: ktir_superdsc::extent::Extent::lit(rows),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: 2048,
+            dim: ktir_superdsc::wire::Dim::Out,
+            size: ktir_superdsc::extent::Extent::lit(2048),
             is_reduction: true,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: ktir_superdsc::wire::Dim::Y,
+            size: ktir_superdsc::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
@@ -83,22 +83,22 @@ const PROJ: [(&str, u32, u32); 7] = [
 fn matmul_dims(rows: u32, n: u32, k: u32) -> [ItDim; 3] {
     [
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: ktir_superdsc::wire::Dim::Mb,
+            size: ktir_superdsc::extent::Extent::lit(rows),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: n,
+            dim: ktir_superdsc::wire::Dim::Out,
+            size: ktir_superdsc::extent::Extent::lit(n),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "in",
-            size: k,
+            dim: ktir_superdsc::wire::Dim::In,
+            size: ktir_superdsc::extent::Extent::lit(k),
             is_reduction: true,
             is_stick: true,
             df: Df::Fp8,
@@ -108,12 +108,13 @@ fn matmul_dims(rows: u32, n: u32, k: u32) -> [ItDim; 3] {
 
 /// The division as a sorted list, and the split of one named axis (absent ⇒ `1`, i.e. unsplit).
 fn division(dims: &[ItDim]) -> Vec<(&'static str, u32)> {
-    let mut v: Vec<_> = distribute_cores(dims, 32).into_iter().collect();
-    v.sort();
-    v
+    distribute_cores(dims, 32)
+        .iter()
+        .map(|(d, s)| (d.name(), s))
+        .collect()
 }
-fn split_of(dims: &[ItDim], axis: &str) -> u32 {
-    distribute_cores(dims, 32).get(axis).copied().unwrap_or(1)
+fn split_of(dims: &[ItDim], axis: ktir_superdsc::wire::Dim) -> u32 {
+    distribute_cores(dims, 32).of_dim(axis)
 }
 
 /// ⭐ HALF ONE: **the summation order is NOT what moves.** Every decode rung contracts K on ONE core
@@ -134,23 +135,23 @@ fn no_decode_rung_splits_its_k_contraction_so_summation_order_is_not_the_variabl
     for rung in [1u32, 2, 4, 8, 16, 32] {
         let d = rmsnorm_mean_dims(rung);
         assert_eq!(
-            split_of(&d, "out"),
+            split_of(&d, ktir_superdsc::wire::Dim::Out),
             1,
             "the rmsnorm mean over 2048 fp16 columns is split {} ways across cores at rows={rung} — \
              its partials are then summed in a different order than at another rung, and THAT would \
              explain a batched row differing from a solo row. Re-open the summation-order reading.",
-            split_of(&d, "out"),
+            split_of(&d, ktir_superdsc::wire::Dim::Out),
         );
         for (name, n, k) in PROJ {
             let d = matmul_dims(rung, n, k);
             assert_eq!(
-                split_of(&d, "in"),
+                split_of(&d, ktir_superdsc::wire::Dim::In),
                 1,
                 "{name} (n={n} k={k}) splits its K contraction {} ways at rows={rung}: its output \
                  elements are PSUM sums of per-core partials, so this op's rounding is rung-dependent \
                  by summation order. That is a DIFFERENT (and fixable-by-pinning) cause than the one \
                  this file pins — re-localize before trusting the doc above.",
-                split_of(&d, "in"),
+                split_of(&d, ktir_superdsc::wire::Dim::In),
             );
         }
     }
@@ -174,14 +175,16 @@ fn the_output_division_of_every_projection_moves_with_the_rung_width() {
     let mut moved = Vec::new();
     for (name, n, k) in PROJ {
         let solo = division(&matmul_dims(1, n, k));
-        let solo_out = split_of(&matmul_dims(1, n, k), "out");
+        let solo_out = split_of(&matmul_dims(1, n, k), ktir_superdsc::wire::Dim::Out);
         for rung in [2u32, 4, 8] {
             let d = matmul_dims(rung, n, k);
             eprintln!(
                 "{name:10} n={n:5} k={k:5}  m=1 -> {solo:?}   m={rung} -> {:?}",
                 division(&d)
             );
-            if split_of(&d, "out") != solo_out || split_of(&d, "mb") != 1 {
+            if split_of(&d, ktir_superdsc::wire::Dim::Out) != solo_out
+                || split_of(&d, ktir_superdsc::wire::Dim::Mb) != 1
+            {
                 moved.push((name, rung));
             }
         }

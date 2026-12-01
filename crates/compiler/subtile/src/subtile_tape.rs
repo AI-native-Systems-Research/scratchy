@@ -1362,9 +1362,9 @@ fn reroll_fingerprint(instr: &Instr, classes: &[u64]) -> u64 {
                         let _ = per_layer;
                         1u8.hash(&mut h);
                         region.rows.start.hash(&mut h);
-                        region.rows.len.hash(&mut h);
+                        region.rows.len().hash(&mut h);
                         region.cols.start.hash(&mut h);
-                        region.cols.len.hash(&mut h);
+                        region.cols.len().hash(&mut h);
                     }
                 }
             }
@@ -1724,6 +1724,11 @@ fn detect_repeating_run_subtile(fp: &[u64]) -> Option<(usize, usize, u32)> {
     }
     let mut best: Option<(usize, usize, u32, usize)> = None; // (start,period,iters,span)
     for start in 0..n {
+        // A run from `start` spans at most `n - start`: once the best spans that much, no later
+        // start can span more.
+        if best.is_some_and(|b| b.3 >= n - start) {
+            break;
+        }
         let max_period = (n - start) / 2;
         for period in 1..=max_period {
             if fp[start..start + period] != fp[start + period..start + 2 * period] {
@@ -2694,6 +2699,7 @@ pub fn play_skeleton(tape: &SubtileTape) -> Vec<PlayStep> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::extent::{Dims, Extent};
     use crate::fixtures::fixture_attention;
     use crate::subtile_ir::{
         EwKind, KvCacheLayout, KvCacheProducer, NeoX, Range, Region, SoftmaxStateId, SubOp,
@@ -2702,29 +2708,27 @@ pub(crate) mod tests {
 
     /// A minimal SubtileIR: source[1,4] → silu → result[1,4].
     fn tiny_graph() -> SubtileIR<NeoX> {
-        let tensors = vec![
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
-        ];
+        let tensors = vec![TensorShape::lit(1, 4), TensorShape::lit(1, 4)];
         let nodes = vec![SubtileNode {
             id: SubtileId(0),
             op: SubOp::Elementwise(EwKind::Silu),
             inputs: vec![TensorRegion {
                 tensor: TensorId(0),
                 region: Region {
-                    rows: Range::new(0, 1),
-                    cols: Range::new(0, 4),
+                    rows: Range::new(0, Extent::lit(1)),
+                    cols: Range::new(0, Extent::lit(4)),
                 },
             }],
             output: TensorRegion {
                 tensor: TensorId(1),
                 region: Region {
-                    rows: Range::new(0, 1),
-                    cols: Range::new(0, 4),
+                    rows: Range::new(0, Extent::lit(1)),
+                    cols: Range::new(0, Extent::lit(4)),
                 },
             },
         }];
         SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 1,
             nodes,
@@ -2748,14 +2752,14 @@ pub(crate) mod tests {
             inputs: vec![TensorRegion {
                 tensor: in_t,
                 region: Region {
-                    rows: Range::new(0, 1),
+                    rows: Range::new(0, Extent::lit(1)),
                     cols: in_cols,
                 },
             }],
             output: TensorRegion {
                 tensor: out_t,
                 region: Region {
-                    rows: Range::new(0, 1),
+                    rows: Range::new(0, Extent::lit(1)),
                     cols: out_cols,
                 },
             },
@@ -2765,27 +2769,28 @@ pub(crate) mod tests {
     /// 2-node chain: source → silu(0) → silu(1).
     fn chain_graph() -> SubtileIR<NeoX> {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
+            TensorShape::lit(1, 4),
+            TensorShape::lit(1, 4),
+            TensorShape::lit(1, 4),
         ];
         SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 1,
             nodes: vec![
                 silu_node(
                     0,
                     TensorId(0),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(1),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     1,
                     TensorId(1),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(2),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ),
             ],
             result: TensorId(2),
@@ -3014,35 +3019,36 @@ pub(crate) mod tests {
     #[test]
     fn lower_chain_threads_slots_through() {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
+            TensorShape::lit(1, 4),
+            TensorShape::lit(1, 4),
+            TensorShape::lit(1, 4),
+            TensorShape::lit(1, 4),
         ];
         let nodes = vec![
             silu_node(
                 0,
                 TensorId(0),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
                 TensorId(1),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
             ),
             silu_node(
                 1,
                 TensorId(1),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
                 TensorId(2),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
             ),
             silu_node(
                 2,
                 TensorId(2),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
                 TensorId(3),
-                Range::new(0, 4),
+                Range::new(0, Extent::lit(4)),
             ),
         ];
         let g: SubtileIR<NeoX> = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 1,
             nodes,
@@ -3081,10 +3087,10 @@ pub(crate) mod tests {
     #[test]
     fn lower_attn_decode_is_plain_compute() {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 },
-            TensorShape { rows: 4, cols: 4 },
-            TensorShape { rows: 4, cols: 4 },
-            TensorShape { rows: 1, cols: 4 },
+            TensorShape::lit(1, 4),
+            TensorShape::lit(4, 4),
+            TensorShape::lit(4, 4),
+            TensorShape::lit(1, 4),
         ];
         let attn: SubtileNode<NeoX> = SubtileNode {
             id: SubtileId(0),
@@ -3100,34 +3106,35 @@ pub(crate) mod tests {
                 TensorRegion {
                     tensor: TensorId(0),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
                     tensor: TensorId(1),
                     region: Region {
-                        rows: Range::new(0, 4),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(4)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
                     tensor: TensorId(2),
                     region: Region {
-                        rows: Range::new(0, 4),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(4)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
             ],
             output: TensorRegion {
                 tensor: TensorId(3),
                 region: Region {
-                    rows: Range::new(0, 1),
-                    cols: Range::new(0, 4),
+                    rows: Range::new(0, Extent::lit(1)),
+                    cols: Range::new(0, Extent::lit(4)),
                 },
             },
         };
         let g: SubtileIR<NeoX> = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 3,
             nodes: vec![attn],
@@ -3154,11 +3161,11 @@ pub(crate) mod tests {
     fn lower_diamond_threads_multi_reader_correctly() {
         // Diamond: source → silu(0) → silu(1), silu(0) → silu(2), silu(1)+silu(2) → mul(3).
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 }, // source
-            TensorShape { rows: 1, cols: 4 }, // silu(0) out
-            TensorShape { rows: 1, cols: 4 }, // silu(1) out
-            TensorShape { rows: 1, cols: 4 }, // silu(2) out
-            TensorShape { rows: 1, cols: 4 }, // mul(3) out
+            TensorShape::lit(1, 4), // source
+            TensorShape::lit(1, 4), // silu(0) out
+            TensorShape::lit(1, 4), // silu(1) out
+            TensorShape::lit(1, 4), // silu(2) out
+            TensorShape::lit(1, 4), // mul(3) out
         ];
         let mul_3 = SubtileNode::<NeoX> {
             id: SubtileId(3),
@@ -3167,50 +3174,51 @@ pub(crate) mod tests {
                 TensorRegion {
                     tensor: TensorId(2),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
                     tensor: TensorId(3),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
             ],
             output: TensorRegion {
                 tensor: TensorId(4),
                 region: Region {
-                    rows: Range::new(0, 1),
-                    cols: Range::new(0, 4),
+                    rows: Range::new(0, Extent::lit(1)),
+                    cols: Range::new(0, Extent::lit(4)),
                 },
             },
         };
         let g: SubtileIR<NeoX> = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 1,
             nodes: vec![
                 silu_node(
                     0,
                     TensorId(0),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(1),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     1,
                     TensorId(1),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(2),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ),
                 silu_node(
                     2,
                     TensorId(1),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(3),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ),
                 mul_3,
             ],
@@ -3301,14 +3309,14 @@ pub(crate) mod tests {
         // sources: 0 = x, 1/2/3 = W_0/W_1/W_2.
         // op outputs: r_0=T(4), r_1=T(5), r_2=T(6), r_3=T(7).
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 }, // 0 x
-            TensorShape { rows: 1, cols: 4 }, // 1 W_0
-            TensorShape { rows: 1, cols: 4 }, // 2 W_1
-            TensorShape { rows: 1, cols: 4 }, // 3 W_2
-            TensorShape { rows: 1, cols: 4 }, // 4 r_0 (embed out)
-            TensorShape { rows: 1, cols: 4 }, // 5 r_1
-            TensorShape { rows: 1, cols: 4 }, // 6 r_2
-            TensorShape { rows: 1, cols: 4 }, // 7 r_3
+            TensorShape::lit(1, 4), // 0 x
+            TensorShape::lit(1, 4), // 1 W_0
+            TensorShape::lit(1, 4), // 2 W_1
+            TensorShape::lit(1, 4), // 3 W_2
+            TensorShape::lit(1, 4), // 4 r_0 (embed out)
+            TensorShape::lit(1, 4), // 5 r_1
+            TensorShape::lit(1, 4), // 6 r_2
+            TensorShape::lit(1, 4), // 7 r_3
         ];
         let mul = |id: u32, res: u32, w: u32, out: u32| SubtileNode::<NeoX> {
             id: SubtileId(id),
@@ -3317,36 +3325,37 @@ pub(crate) mod tests {
                 TensorRegion {
                     tensor: TensorId(res),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
                 TensorRegion {
                     tensor: TensorId(w),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
             ],
             output: TensorRegion {
                 tensor: TensorId(out),
                 region: Region {
-                    rows: Range::new(0, 1),
-                    cols: Range::new(0, 4),
+                    rows: Range::new(0, Extent::lit(1)),
+                    cols: Range::new(0, Extent::lit(4)),
                 },
             },
         };
         SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 4,
             nodes: vec![
                 silu_node(
                     0,
                     TensorId(0),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                     TensorId(4),
-                    Range::new(0, 4),
+                    Range::new(0, Extent::lit(4)),
                 ), // r_0 = silu(x)
                 mul(1, 4, 1, 5), // r_1 = r_0 * W_0
                 mul(2, 5, 2, 6), // r_2 = r_1 * W_1
@@ -3492,7 +3501,7 @@ pub(crate) mod tests {
         let nz = |n| std::num::NonZeroU32::new(n).unwrap();
         let (experts, k) = (NumExperts::new(nz(4)), TopK::new(nz(2)));
         let (router, bundle) = (RouterBundle::Fused, ExpertBundle::Fused);
-        let op = |op, inputs| OpDesc { op, m: 1, inputs };
+        let op = |op, inputs| OpDesc::literal(op, 1, inputs);
         let weight = GemmWeight::Dense;
         let mut ops = vec![];
         for bits in [8, 4] {
@@ -3531,9 +3540,10 @@ pub(crate) mod tests {
             ]);
         }
         let input = LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: [(1, 64), (64, 64), (1, 1)]
-                .map(|(rows, cols)| SourceShape { rows, cols })
+                .map(|(rows, cols)| SourceShape::lit(rows, cols))
                 .to_vec(),
             result: ops.len() - 1,
             ops,
@@ -3575,13 +3585,13 @@ pub(crate) mod tests {
         // tensors are separate sources per layer, like the real KV pool.)
         let mut tensors = Vec::new();
         for _ in 0..21 {
-            tensors.push(TensorShape { rows: 1, cols: 4 });
+            tensors.push(TensorShape::lit(1, 4));
         }
         let cos = TensorId(7);
         let sin = TensorId(8);
         // op outputs: 21 = r_0; 22..28 = r_1..r_6; 29 = y; 30..36 = rope intermediates.
         for _ in 0..16 {
-            tensors.push(TensorShape { rows: 1, cols: 4 });
+            tensors.push(TensorShape::lit(1, 4));
         }
         let r0 = TensorId(21);
         let r_out = |layer: u32| TensorId(22 + layer);
@@ -3590,13 +3600,19 @@ pub(crate) mod tests {
         let tr = |t: u32| TensorRegion {
             tensor: TensorId(t),
             region: Region {
-                rows: Range::new(0, 1),
-                cols: Range::new(0, 4),
+                rows: Range::new(0, Extent::lit(1)),
+                cols: Range::new(0, Extent::lit(4)),
             },
         };
         let mut nodes = vec![
             // prefix: r_0 = silu(x)
-            silu_node(0, TensorId(0), Range::new(0, 4), r0, Range::new(0, 4)),
+            silu_node(
+                0,
+                TensorId(0),
+                Range::new(0, Extent::lit(4)),
+                r0,
+                Range::new(0, Extent::lit(4)),
+            ),
         ];
         for layer in 0..6u32 {
             let r_in = if layer == 0 { r0 } else { r_out(layer - 1) };
@@ -3636,11 +3652,12 @@ pub(crate) mod tests {
         nodes.push(silu_node(
             13,
             r_out(5),
-            Range::new(0, 4),
+            Range::new(0, Extent::lit(4)),
             y,
-            Range::new(0, 4),
+            Range::new(0, Extent::lit(4)),
         ));
         SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 21,
             nodes,

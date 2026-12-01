@@ -63,6 +63,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ir::*;
 use crate::passes::walk::{self, OpPath};
 use crate::{Refusal, Result};
+use triton_frontend::ttir::Ext;
 
 const PASS: &str = "spyre-to-ktir";
 
@@ -561,7 +562,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
             .with_result(
                 view,
                 IrType::MemRef {
-                    dims: vec![1, 1],
+                    dims: vec![1, 1].into(),
                     elem,
                 },
             )
@@ -581,7 +582,12 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
             .with_result(c0, IrType::Index)
             .with_attr(AttrKey::Value, Attr::Int(0));
         let tile_op = Op::new(OpKind::KtdpConstructAccessTile)
-            .with_result(tile, IrType::AccessTile { dims: vec![1, 1] })
+            .with_result(
+                tile,
+                IrType::AccessTile {
+                    dims: vec![1, 1].into(),
+                },
+            )
             .with_operands([view, r0, c0])
             .with_attr(AttrKey::BaseMap, Attr::AffineMap(identity_map(2)))
             .with_attr(
@@ -594,7 +600,7 @@ fn expand_splat_of_scalar_argument(module: &mut Module) -> Result<()> {
             .with_result(
                 loaded,
                 IrType::Tensor {
-                    dims: vec![1, 1],
+                    dims: vec![1, 1].into(),
                     elem,
                 },
             )
@@ -1093,14 +1099,13 @@ fn convert_reduce(module: &mut Module, index: &DefIndex, path: &OpPath) -> Resul
     // The scalar form reduces `[1, N]` over axis 1 into `[1]`.
     let mut pre: Vec<Op> = Vec::new();
     let (source, src_rank, axis, out_ty, out) = if to_scalar {
-        let n = src_ty.dims().expect("rank 1")[0];
         let expanded = module.fresh_named(&hint);
         pre.push(
             Op::new(OpKind::TensorExpandShape)
                 .with_result(
                     expanded,
                     IrType::Tensor {
-                        dims: vec![1, n],
+                        dims: Shape::of([Ext::lit(1), src_ty.shape().expect("rank 1").ext(0)]),
                         elem,
                     },
                 )
@@ -1108,7 +1113,7 @@ fn convert_reduce(module: &mut Module, index: &DefIndex, path: &OpPath) -> Resul
                 .with_attr(AttrKey::Axis, Attr::Int(0)),
         );
         let one = IrType::Tensor {
-            dims: vec![1],
+            dims: vec![1].into(),
             elem,
         };
         (expanded, 2, 1, one, module.fresh_named(&hint))
@@ -1234,9 +1239,9 @@ fn convert_broadcast(module: &mut Module, index: &DefIndex, path: &OpPath) -> Re
 
     let hint = module.hint(op.results[0]);
     // Drop the unit dims so the generic's ins map is a projected permutation.
-    let collapsed_shape: Vec<i64> = kept.iter().map(|d| sd[*d]).collect();
+    let src_shape = src_ty.shape().cloned().unwrap_or_default();
     let collapsed_ty = IrType::Tensor {
-        dims: collapsed_shape,
+        dims: Shape::of(kept.iter().map(|d| src_shape.ext(*d))),
         elem: src_ty.elem().unwrap_or(DType::F16),
     };
     let src = module.fresh_named(&hint);
@@ -3913,7 +3918,9 @@ module {
             .expect("a [1,1] access tile");
         assert_eq!(
             tile.result_types[0],
-            IrType::AccessTile { dims: vec![1, 1] }
+            IrType::AccessTile {
+                dims: vec![1, 1].into()
+            }
         );
         let view = ops
             .iter()
@@ -3922,7 +3929,7 @@ module {
         assert_eq!(
             view.result_types[0],
             IrType::MemRef {
-                dims: vec![1, 1],
+                dims: vec![1, 1].into(),
                 elem: DType::F16
             }
         );

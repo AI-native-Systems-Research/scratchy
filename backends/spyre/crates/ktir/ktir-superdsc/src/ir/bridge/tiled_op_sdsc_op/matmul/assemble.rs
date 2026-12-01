@@ -1,7 +1,7 @@
 //! Matmul family: the `assemble_matmul*` wrappers (opspec builder + `emit_sdsc_tiled`). See
 //! `super`'s module doc.
 
-use super::opspec::{matmul_opspec, matmul_opspec_batched, matmul_opspec_off, matmul_opspec_split};
+use super::opspec::{matmul_opspec_batched, matmul_opspec_off, matmul_opspec_split};
 use super::walk::SharedKernelBmmForm;
 use crate::emit::EmittedOp;
 use crate::placement::BundleLayout;
@@ -26,6 +26,11 @@ pub fn assemble_matmul<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let mut sym_id_base: i64 = 0;
+    let (m, n, k) = (
+        MatM::of_token_rows(m),
+        MatN::of_out_features(n),
+        MatK::of_in_features(k),
+    );
     assemble_matmul_seeded(op_name, m, n, k, batch, a, w, o, &mut sym_id_base, layout)
 }
 
@@ -34,9 +39,9 @@ pub fn assemble_matmul<T: crate::collective::Tp>(
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_matmul_seeded<T: crate::collective::Tp>(
     op_name: &str,
-    m: u32,
-    n: u32,
-    k: u32,
+    m: MatM,
+    n: MatN,
+    k: MatK,
     batch: u32,
     a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
     w: &Stk<crate::sdsc_abstract::KernelTag>,
@@ -67,9 +72,9 @@ pub fn assemble_matmul_seeded<T: crate::collective::Tp>(
 #[allow(clippy::too_many_arguments)]
 pub fn try_assemble_matmul_seeded<T: crate::collective::Tp>(
     op_name: &str,
-    m: u32,
-    n: u32,
-    k: u32,
+    m: MatM,
+    n: MatN,
+    k: MatK,
     batch: u32,
     a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
     w: &Stk<crate::sdsc_abstract::KernelTag>,
@@ -80,12 +85,31 @@ pub fn try_assemble_matmul_seeded<T: crate::collective::Tp>(
     // ⛔ THE OCCUPANCY PAD IS ONLY REAL IF SOMETHING RESERVED IT — see
     // [`out_width_the_weight_holds`]. A no-op for every caller whose layout reserves the padded
     // weight; it drops the pad for a producer whose weight is the CALLER'S OWN tensor.
-    let n = out_width_the_weight_holds(layout, w.name(), m, n, k);
+    // The width the weight holds is the declared one unless the pad was dropped, which is the
+    // target's number.
+    let held = out_width_the_weight_holds(layout, w.name(), m.get(), n.get(), k.get());
+    let n = if held == n.get() {
+        n
+    } else {
+        MatN::of_out_features(held)
+    };
     // TYPED OPERANDS (compile-time addressing safety): a matmul's activation is RowBlocked, its weight
     // is a Kernel, its output is RowBlocked — a `cargo build` type error otherwise (you cannot hand a
     // `Flat`/`RowScalar` tensor here). The handles carry only the emitter NAME into `matmul_opspec`
     // (which owns df/shape), so the emit is byte-identical — the types are a pure addressing guard.
-    let op = matmul_opspec(m, n, k, batch, a.name(), w.name(), o.name())?;
+    let op = matmul_opspec_off::<Fp16>(
+        m,
+        n,
+        k,
+        MatY::of_batch(batch),
+        SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness()),
+        a.name(),
+        w.name(),
+        o.name(),
+        0,
+        0,
+        0,
+    )?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
@@ -169,15 +193,12 @@ pub fn assemble_matmul_split<T: crate::collective::Tp>(
     o_name: &str,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
-    splitter: impl Fn(
-        &[crate::superdsc_opspec::ItDim],
-        u32,
-    ) -> std::collections::BTreeMap<&'static str, u32>,
+    splitter: impl Fn(&[crate::superdsc_opspec::ItDim], u32) -> crate::work_split::Splits,
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let op = matmul_opspec_split::<Fp16, _>(
-        m,
-        n,
-        k,
+        crate::extent::Extent::lit(m),
+        crate::extent::Extent::lit(n),
+        crate::extent::Extent::lit(k),
         super::opspec::MatmulRows::whole(batch),
         a_name,
         w_name,
@@ -381,11 +402,8 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
     if w_in_phys != k.get()
         && let Some(dsc) = emitted.op.as_mut()
     {
-        for dsc_map in dsc.dscs_.iter_mut() {
-            for d in dsc_map.values_mut() {
-                d.N_.in_ = w_in_phys as i64;
-            }
-        }
+        let dsc = dsc.dscs_.dsc_mut();
+        dsc.space = dsc.space.resident(crate::wire::Dim::In, w_in_phys);
     }
     Ok(emitted)
 }
@@ -525,9 +543,9 @@ pub fn assemble_matmul_rows<T: crate::collective::Tp>(
 ) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
     let form = SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness());
     let op = matmul_opspec_split::<Fp16, _>(
-        shape.m.get(),
-        shape.n.get(),
-        shape.k.get(),
+        shape.m.extent(),
+        shape.n.extent(),
+        shape.k.extent(),
         super::opspec::MatmulRows::unbatched(super::opspec::PhysRows {
             activation: shape.a_rows,
             output: shape.rows,

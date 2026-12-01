@@ -164,6 +164,7 @@ fn scale_program(view: ScaleView) -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -205,11 +206,14 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
 fn dsc(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> &ktir_superdsc::wire::Dsc {
+    op.dsc().dscs_.dsc()
+}
+
+/// The descriptor of a one-world op, with its bases.
+fn sdsc(
+    op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
+) -> &ktir_superdsc::wire::SdscOp {
     op.dsc()
-        .dscs_
-        .first()
-        .and_then(|m| m.values().next())
-        .expect("the scalarmul has a descriptor")
 }
 
 /// Every declared operand's device address, in `labeledDs_` order. The scalarmul's operand
@@ -218,19 +222,13 @@ fn dsc(
 /// appears is which buffer the op reads, and under `layout_for` the three parameters sit at
 /// three DISTINCT placements.
 /// placements — so which address appears is which buffer the op reads.
-fn operand_addresses(d: &ktir_superdsc::wire::Dsc) -> Vec<u64> {
-    d.labeledDs_
-        .iter()
-        .filter_map(|l| {
-            d.scheduleTree_
-                .iter()
-                .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == l.ldsIdx_)
-                .and_then(|n| {
-                    n.startAddressCoreCorelet_
-                        .data_
-                        .get("[0, 0, 0]")
-                        .and_then(|v| v.parse().ok())
-                })
+fn operand_addresses(op: &ktir_superdsc::wire::SdscOp) -> Vec<u64> {
+    let d = op.dscs_.dsc();
+    d.labeled()
+        .filter_map(|(idx, _)| {
+            op.placed()
+                .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == idx)
+                .map(|n| n.base())
         })
         .collect()
 }
@@ -327,7 +325,9 @@ fn the_bound_scale_operand_is_the_parameters_own_placement() {
     let d = dsc(op);
     // The op is a `multiply`.
     assert!(
-        d.computeOp_.iter().any(|c| c.opFuncName == "mul"),
+        d.computeOp_
+            .iter()
+            .any(|c| c.opFuncName.to_string() == "mul"),
         "a scalarmul is a `mul` opFunc (`multiply` is the OpFunc KEY, `mul` its dxp spelling): {}",
         op.op_name
     );
@@ -335,7 +335,7 @@ fn the_bound_scale_operand_is_the_parameters_own_placement() {
     // instead would carry NO operand at the scale parameter's placement at all — the registry
     // slot's tid is a different number, and a baked `const:` ride would need a different
     // placement.
-    let inputs = operand_addresses(d);
+    let inputs = operand_addresses(sdsc(op));
     assert!(
         inputs.contains(&SCALE_ADDR),
         "the scale operand reads the scale parameter at {SCALE_ADDR:#x} — got operand addresses \
@@ -439,8 +439,7 @@ fn a_baked_scale_does_not_read_the_scale_parameter() {
     let [op] = &ops[..] else {
         panic!("one mulf is one scalarmul");
     };
-    let d = dsc(op);
-    let inputs = operand_addresses(d);
+    let inputs = operand_addresses(sdsc(op));
     assert!(
         !inputs.contains(&SCALE_ADDR),
         "the BAKED arm's scale operand is the registry slot's placement, NOT the scale \

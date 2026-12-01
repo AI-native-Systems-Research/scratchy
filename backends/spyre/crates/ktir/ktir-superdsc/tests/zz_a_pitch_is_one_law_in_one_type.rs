@@ -24,13 +24,13 @@ use ktir_superdsc::superdsc_opspec::{
     Allocation, AnyTensorArg, CoreBudget, DeviceAxis, Df, DimName, InAxis, ItDim, MbAxis, OutAxis,
     Pitch, PitchAxis, Role, Scale, TensorArg, WorkPlan, YAxis,
 };
-use ktir_superdsc::wire::BackGap;
+use ktir_superdsc::wire::{BackGap, Dim};
 use std::num::NonZeroU32;
 
-fn dim(name: &'static str, size: u32, is_stick: bool) -> ItDim {
+fn dim(dim: Dim, size: u32, is_stick: bool) -> ItDim {
     ItDim {
-        name,
-        size,
+        dim,
+        size: ktir_superdsc::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
@@ -41,9 +41,9 @@ fn dim(name: &'static str, size: u32, is_stick: bool) -> ItDim {
 fn plan() -> WorkPlan {
     WorkPlan::divide(
         &[
-            dim("y", 3, false),
-            dim("mb", 4, false),
-            dim("out", 128, true),
+            dim(Dim::Y, 3, false),
+            dim(Dim::Mb, 4, false),
+            dim(Dim::Out, 128, true),
         ],
         CoreBudget::whole(),
         |_, _| Default::default(),
@@ -340,7 +340,7 @@ fn the_back_gap_is_read_off_the_pitch_and_spelled_as_dxp_parses_it() {
     assert_eq!(gap.gap::<MbAxis>(), Some(nz(6)));
     assert_eq!(gap.gap::<YAxis>(), None);
     assert_eq!(
-        serde_json::to_value(&gap).expect("the gap serializes"),
+        serde_json::to_value(gap).expect("the gap serializes"),
         serde_json::json!({"mb": {"-1": "6"}})
     );
     // Two pitched axes, each keyed by its own marker.

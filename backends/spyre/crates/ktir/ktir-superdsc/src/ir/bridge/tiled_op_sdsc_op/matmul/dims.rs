@@ -16,7 +16,7 @@ use crate::superdsc_opspec::{DataFormat, Df};
 /// express: an fp8 matmul can only be built from `StickExtent<Fp8>` extents, and its
 /// dims carry `Df::Fp8` ⇒ 128, never fp16's 64.
 pub fn matmul_dims<DF: DataFormat>(
-    m: u32,
+    m: crate::extent::Extent,
     n_ext: &crate::superdsc_opspec::StickExtent<DF>,
     k_ext: &crate::superdsc_opspec::StickExtent<DF>,
     batch: u32,
@@ -27,22 +27,22 @@ pub fn matmul_dims<DF: DataFormat>(
     // (the prefill collapse). A TRUE batched matmul (batch>1, attention bmm) keeps `y`=batch.
     let mut dims = vec![
         crate::superdsc_opspec::ItDim {
-            name: MbAxis::NAME,
+            dim: MbAxis::DIM,
             size: m,
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16, // M (token) axis is not a stick axis — basis unused.
         },
         crate::superdsc_opspec::ItDim {
-            name: OutAxis::NAME,
-            size: n_ext.elems(),
+            dim: OutAxis::DIM,
+            size: n_ext.extent(),
             is_reduction: false,
             is_stick: true,
             df: DF::DF, // stick basis = DF::ELEMS_PER_STICK (fp16=64, fp8=128), type-sourced.
         },
         crate::superdsc_opspec::ItDim {
-            name: InAxis::NAME,
-            size: k_ext.elems(),
+            dim: InAxis::DIM,
+            size: k_ext.extent(),
             is_reduction: true,
             is_stick: true,
             df: DF::DF,
@@ -50,8 +50,8 @@ pub fn matmul_dims<DF: DataFormat>(
     ];
     if batch > 1 {
         dims.push(crate::superdsc_opspec::ItDim {
-            name: YAxis::NAME,
-            size: batch,
+            dim: YAxis::DIM,
+            size: crate::extent::Extent::lit(batch),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16, // batch axis is not a stick axis — basis unused.
@@ -102,7 +102,7 @@ pub fn matmul_dims<DF: DataFormat>(
 pub fn matmul_split_map(
     dims: &[crate::superdsc_opspec::ItDim],
     max_cores: u32,
-) -> std::collections::BTreeMap<&'static str, u32> {
+) -> crate::work_split::Splits {
     matmul_split_map_inner(dims, max_cores, BatchedSplit::JointCostModel)
 }
 
@@ -112,14 +112,13 @@ pub fn matmul_split_map(
 pub(crate) fn matmul_split_map_batch_requests(
     dims: &[crate::superdsc_opspec::ItDim],
     max_cores: u32,
-) -> std::collections::BTreeMap<&'static str, u32> {
+) -> crate::work_split::Splits {
     matmul_split_map_inner(dims, max_cores, BatchedSplit::BatchDividesFirst)
 }
 
 /// The work-division splitter signature `TileOp::tile` consumes — the type a rung regime's
 /// [`super::walk::RungRegime::split_map`] answers with.
-pub(crate) type SplitMapFn =
-    fn(&[crate::superdsc_opspec::ItDim], u32) -> std::collections::BTreeMap<&'static str, u32>;
+pub(crate) type SplitMapFn = fn(&[crate::superdsc_opspec::ItDim], u32) -> crate::work_split::Splits;
 
 /// The live splitter FOR a shared-kernel bmm form. Each regime pairs its splitter with its walk in
 /// ONE [`super::walk::RungRegime`] impl, so the split policy and the declared order cannot be
@@ -153,13 +152,13 @@ fn matmul_split_map_inner(
     dims: &[crate::superdsc_opspec::ItDim],
     max_cores: u32,
     batched_split: BatchedSplit,
-) -> std::collections::BTreeMap<&'static str, u32> {
+) -> crate::work_split::Splits {
     use crate::work::{FP16_ELEMS_PER_STICK, core_split, matmul_cost_split, matmul_split_plan};
 
     let ext = |name: &str| {
         dims.iter()
-            .find(|d| d.name == name)
-            .map(|d| d.size)
+            .find(|d| d.name() == name)
+            .map(|d| d.size.get())
             .unwrap_or(1)
     };
     // Stick basis for the OUTPUT (N) axis: 64 for fp16, 128 for fp8 — so the `out`
@@ -168,7 +167,7 @@ fn matmul_split_map_inner(
     // L3DlOpsScheduler:1070); using `d.df` keeps every core ≥1 fp8 (128-lane) stick.
     let out_stick_elems = dims
         .iter()
-        .find(|d| d.name == OutAxis::NAME)
+        .find(|d| d.name() == OutAxis::NAME)
         .map(|d| d.df.elems_per_stick())
         .unwrap_or(FP16_ELEMS_PER_STICK);
     let out_sticks = |elems: u32| elems.div_ceil(out_stick_elems);
@@ -178,7 +177,7 @@ fn matmul_split_map_inner(
         ext(OutAxis::NAME),
         ext(InAxis::NAME),
     );
-    let mut map = std::collections::BTreeMap::new();
+    let mut map = crate::work_split::Splits::NONE;
     // WHICH DIMS A MATMUL'S WORK IS SPLIT ON (`SCRATCHY_SDSC_SPLIT_TRACE=1`). This is the one thing
     // no counter here reports and the one that decides weight TRAFFIC: an `mb` split hands every
     // core the SAME stationary weight (see the HW CAP note below), so `mb=c` reads the weight c
@@ -246,7 +245,7 @@ fn matmul_split_map_inner(
                 // trivially whole sticks, so the fallback is the unsplit reduction the decode branch runs.
                 let in_stick_elems = dims
                     .iter()
-                    .find(|d| d.name == InAxis::NAME)
+                    .find(|d| d.name() == InAxis::NAME)
                     .map(|d| d.df.elems_per_stick())
                     .unwrap_or(FP16_ELEMS_PER_STICK);
                 while s.k > 1
@@ -273,13 +272,13 @@ fn matmul_split_map_inner(
                 // digits) — so the clamp is REMOVED to keep every card-validated non-windowed bundle
                 // byte-identical, and the `in` split stays legal exactly as the twin proves it.
                 if s.m > 1 {
-                    map.insert(MbAxis::NAME, s.m);
+                    map = map.with(MbAxis::DIM, s.m);
                 }
                 if s.n > 1 {
-                    map.insert(OutAxis::NAME, s.n);
+                    map = map.with(OutAxis::DIM, s.n);
                 }
                 if s.k > 1 {
-                    map.insert(InAxis::NAME, s.k);
+                    map = map.with(InAxis::DIM, s.k);
                 }
             } else {
                 // ONE ROW: not the cost model (it prices M-tile shapes a single row does not have), but
@@ -294,7 +293,7 @@ fn matmul_split_map_inner(
                 // `in` slice is whole fp8 sticks by construction.
                 let in_stick_elems = dims
                     .iter()
-                    .find(|d| d.name == InAxis::NAME)
+                    .find(|d| d.name() == InAxis::NAME)
                     .map(|d| d.df.elems_per_stick())
                     .unwrap_or(FP16_ELEMS_PER_STICK);
                 let (out_split, in_split) = crate::work::one_row_core_fill(
@@ -303,10 +302,10 @@ fn matmul_split_map_inner(
                     max_cores,
                 );
                 if out_split > 1 {
-                    map.insert(OutAxis::NAME, out_split);
+                    map = map.with(OutAxis::DIM, out_split);
                 }
                 if in_split > 1 {
-                    map.insert(InAxis::NAME, in_split);
+                    map = map.with(InAxis::DIM, in_split);
                 }
             }
         } else if mb == 1 {
@@ -318,13 +317,13 @@ fn matmul_split_map_inner(
             // the one shared output stick, exactly as it does for the multi-stick fill's `in` factor.
             let in_stick_elems = dims
                 .iter()
-                .find(|d| d.name == InAxis::NAME)
+                .find(|d| d.name() == InAxis::NAME)
                 .map(|d| d.df.elems_per_stick())
                 .unwrap_or(FP16_ELEMS_PER_STICK);
             let (_, in_split) =
                 crate::work::one_row_core_fill(1, in_.div_ceil(in_stick_elems), max_cores);
             if in_split > 1 {
-                map.insert(InAxis::NAME, in_split);
+                map = map.with(InAxis::DIM, in_split);
             }
         } else {
             // Single-stick output = the matmul-by-ones REDUCE (rmmsum / fp8 amax) — a SCRATCHY construct,
@@ -333,7 +332,7 @@ fn matmul_split_map_inner(
             // keeps a plain `mb` core_split.
             let mb_split = core_split(mb, max_cores);
             if mb_split > 1 {
-                map.insert(MbAxis::NAME, mb_split);
+                map = map.with(MbAxis::DIM, mb_split);
             }
         }
     } else {
@@ -348,25 +347,23 @@ fn matmul_split_map_inner(
                 s
             }
         };
-        for (name, v) in [
-            (YAxis::NAME, s.b),
-            (MbAxis::NAME, s.m),
-            (OutAxis::NAME, s.n),
-            (InAxis::NAME, s.k),
+        for (dim, v) in [
+            (YAxis::DIM, s.b),
+            (MbAxis::DIM, s.m),
+            (OutAxis::DIM, s.n),
+            (InAxis::DIM, s.k),
         ] {
-            if v > 1 {
-                map.insert(name, v);
-            }
+            map = map.with(dim, v);
         }
     }
     if trace {
         eprintln!(
             "[sdsc-split] mb={mb:<4} out={out:<6} in={in_:<6} y={y:<3} -> {}",
-            if map.is_empty() {
+            if map.is_none() {
                 "UNSPLIT (1 core)".to_string()
             } else {
                 map.iter()
-                    .map(|(k, v)| format!("{k}={v}"))
+                    .map(|(k, v)| format!("{}={v}", k.name()))
                     .collect::<Vec<_>>()
                     .join(" ")
             }

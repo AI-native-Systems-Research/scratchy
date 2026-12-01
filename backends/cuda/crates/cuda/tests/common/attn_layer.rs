@@ -91,8 +91,8 @@ pub fn attn_layer_input(m: u32) -> LoweringInput {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
-    let shape = |rows, cols| SourceShape { rows, cols };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
+    let shape = |rows, cols| SourceShape::lit(rows, cols);
     let view = |heads: u32, cols| SubOp::Reshape {
         rows: RowScale::Times(NonZeroU32::new(heads).expect("a non-zero head count")),
         cols,
@@ -100,6 +100,7 @@ pub fn attn_layer_input(m: u32) -> LoweringInput {
     // 8 query heads over 2 kv heads, one class (#1093: the ops carry the model's `Attention`).
     let attention = attention_at(HEADS, KV_HEADS, HD, SCALE);
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, H),

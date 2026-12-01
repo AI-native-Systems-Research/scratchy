@@ -27,6 +27,12 @@ pub fn eval_dim_with(dim: &Dim, bounds: &BTreeMap<String, u64>) -> Option<u64> {
             .iter()
             .map(|t| eval_dim_with(t, bounds))
             .try_fold(0u64, |acc, v| v.map(|x| acc.saturating_add(x))),
+        Dim::CeilDiv(num, den) => {
+            let n = eval_dim_with(num, bounds)?;
+            let d = eval_dim_with(den, bounds)?;
+            n.checked_add(d.checked_sub(1)?)?.checked_div(d)
+        }
+        Dim::Min(a, b) => Some(eval_dim_with(a, bounds)?.min(eval_dim_with(b, bounds)?)),
         Dim::Div(num, den) | Dim::FloorDiv(num, den) => {
             let n = eval_dim_with(num, bounds)?;
             let d = eval_dim_with(den, bounds)?;

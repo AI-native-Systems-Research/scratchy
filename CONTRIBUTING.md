@@ -150,7 +150,8 @@ sent back regardless of how well it works:
 #### Build — scope to one model
 
 Pick your target's CLI (`scr` on metal: `-p scratchy-target-metal-cli`; `spyre`: built in
-its own workspace, `cd backends/spyre-hw && cargo build`; `cuda`: built in its own workspace,
+its own workspace, `cd backends/spyre-hw && cargo build`, a card build with senlib-rs checked
+out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda`: built in its own workspace,
 `cd backends/cuda && cargo build`, FP8 models only) and
 name at least one model. Naming zero models is a **build-time panic**, not a
 silent empty binary.
@@ -198,8 +199,9 @@ break:
 ```bash
 # Format (fmt job) — cheap, run it always
 cargo fmt --all -- --check
-cargo fmt --manifest-path backends/spyre/Cargo.toml --all -- --check
-cargo fmt --manifest-path backends/spyre-hw/Cargo.toml --all -- --check
+# spyre's two: no `--all`, which would also format senlib-rs (in-tree, not this repo's code)
+cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
+rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
 
 # macOS / metal job
@@ -210,7 +212,10 @@ cargo clippy -p scratchy-target-metal-models \
 # is the only lint coverage the build-time HF query gets). Needs network.
 cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D warnings
 
-# Linux / workspace job: the root workspace, then spyre's two (backends/spyre, backends/spyre-hw)
+# Linux / workspace job: the root workspace, then spyre's two (backends/spyre, backends/spyre-hw).
+# Both spyre workspaces resolve senlib-rs (and deeptools-rs in it) at the tree's `senlib-rs/`:
+# with no real checkout there, write CI's manifest-only stub first.
+scripts/ci-senlib-stub.sh
 cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
   --exclude scratchy-target-metal \
   --exclude scratchy-target-metal-cli \
@@ -218,9 +223,12 @@ cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
   --exclude scratchy-target-metal-models \
   --exclude scratchy-target-metal-worker -- -D warnings
 (cd backends/spyre && \
-  cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings)
-(cd backends/spyre-hw && SCRATCHY_SKIP_SENDNN_CXX=1 \
-  cargo clippy --workspace --features model/granite-3.1-8b-instruct -- -D warnings)
+  cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
+    --exclude scratchy-target-spyre-bake -- -D warnings)
+# The card workspace's own clippy compiles flex-rs, so it needs the real senlib-rs checkout:
+# it is scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
+(cd backends/spyre-hw && cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
+  --all-targets --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings)
 # ... and the CUDA workspace (backends/cuda), no nvcc; linux-cuda then runs its host and tape tests
 (cd backends/cuda && cargo clippy --workspace --all-targets \
   --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel \

@@ -13,6 +13,21 @@ members = [
     "crates/bundle",
     "crates/compiler",
     "crates/models",
+    # The op tape: the front, run once; the models crate's build script is compiled against it.
+    "crates/models/tape",
+    # The tape's programs, in shards that compile at once (`ktir_superdsc::tape::TAPE_SHARDS`).
+    "crates/models/tape/shards/0",
+    "crates/models/tape/shards/1",
+    "crates/models/tape/shards/2",
+    "crates/models/tape/shards/3",
+    "crates/models/tape/shards/4",
+    "crates/models/tape/shards/5",
+    "crates/models/tape/shards/6",
+    "crates/models/tape/shards/7",
+    # The device compile: dxp over the tape, the one crate of the bake that links dxp (deeptools-rs,
+    # the sibling senlib-rs checkout's). Only a `spyre-hw` build compiles it; CI, which has no
+    # deeptools-rs, excludes it from `--workspace`.
+    "crates/models/bake",
     # The vendored KTIR crates — IBM's IR + emulator, in-tree so the IR types are CONSTRUCTIBLE
     # from the lowering rather than reached through a text round trip.
     "crates/ktir/ktir-core",
@@ -51,9 +66,16 @@ half = "2.7"
 inventory = "0.3"
 libc = "0.2"
 memmap2 = "0.9"
+mimalloc = { version = "0.1", default-features = false }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The device compiler, deeptools-rs: IBM-derived, so it lives in the senlib-rs repository (IBM-internal
+# git), whose checkout sits inside this tree at `senlib-rs/` (gitignored), as the card workspace's
+# flex-rs does. It reaches back into this workspace's ktir crates by a path inside the same tree. An
+# absent checkout fails resolution loudly; CI resolves against scripts/ci-senlib-stub.sh's
+# manifest-only stub.
+dxp-frontend = { path = "../../senlib-rs/deeptools-rs/crates/dxp-frontend" }
 tempfile = "3"
 # No default features: they add only `attributes`, the `#[instrument]` macro (tracing-attributes,
 # a proc-macro crate), which nothing in the tree uses.
@@ -76,6 +98,12 @@ debug = 0
 
 [profile.dev.build-override]
 opt-level = 3
+# The build script runs the whole device compile (dxp, in process) at every model build; dev's
+# debug assertions and overflow checks would run inside it too. Off, as a release build already
+# runs it: no code reads `cfg(debug_assertions)`, so a bake that passes them emits the same bytes
+# without them.
+debug-assertions = false
+overflow-checks = false
 
 [profile.release.build-override]
 opt-level = 3

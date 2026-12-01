@@ -32,7 +32,7 @@
 use std::cmp::Ordering;
 
 use crate::handoff::{Expansion, ExpansionId, LoweredDecode};
-use crate::lower::{GemmWeightKind, InputRef, LoweringInput, OpDesc};
+use crate::lower::{ColsDim, GemmWeightKind, InputRef, LoweringInput, OpDesc};
 use crate::subtile_ir::SubOp;
 
 /// A target's sampled rows, as data.
@@ -131,7 +131,7 @@ pub fn expand_sample_rows(
 ) -> Result<LoweredDecode, SampleRowsError> {
     let (_, r) = logit_tail(&l.input);
     let od = &l.input.ops[r];
-    if rows == ResultRows::Every || od.m < 2 {
+    if rows == ResultRows::Every || od.m.len() < 2 {
         return Ok(l.clone());
     }
     let name = od.op.name();
@@ -158,20 +158,26 @@ pub fn expand_sample_rows(
         InputRef::Op(j) => InputRef::Op(at(j)),
         ext => ext,
     };
-    let desc = |op, inputs| OpDesc {
+    let desc = |op, inputs, cols| OpDesc {
         op,
         m: od.m,
         inputs,
+        cols,
     };
     let weights: Vec<InputRef> = weights.iter().map(input).collect();
     let chain = |first: Vec<InputRef>| first.into_iter().chain(weights.iter().copied()).collect();
     let construct = [
-        desc(SubOp::SampleRowsGather, vec![input(rows)]),
-        desc(od.op, chain(vec![InputRef::Op(gather)])),
-        desc(SubOp::SampleRowsScatter, vec![InputRef::Op(matmul)]),
+        desc(SubOp::SampleRowsGather, vec![input(rows)], ColsDim::Derived),
+        desc(od.op, chain(vec![InputRef::Op(gather)]), od.cols),
+        desc(
+            SubOp::SampleRowsScatter,
+            vec![InputRef::Op(matmul)],
+            ColsDim::Derived,
+        ),
         desc(
             SubOp::AllRowsMatmul,
             chain(vec![InputRef::Op(gather), InputRef::Op(scatter)]),
+            ColsDim::Derived,
         ),
     ];
     let mut x = l.clone();
@@ -206,6 +212,7 @@ pub fn expand_sample_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::Dims;
     use crate::handoff::SourceBinding;
     use crate::lower::{AffineInt4, GemmWeight, LoweringInput};
     use crate::subtile_ir::{GainConvention, SourceShape, ValidatedGraph, lower_region};
@@ -226,20 +233,18 @@ mod tests {
     /// A final norm and the result projection onto a 512-wide vocabulary, `m` rows each: op `i`
     /// realizes tile `i`.
     fn head(m: u32, weight: GemmWeight) -> LoweredDecode {
-        let desc = |op, inputs| OpDesc { op, m, inputs };
+        let desc = |op, inputs| OpDesc::literal(op, m, inputs);
         let norm = SubOp::RmsNorm {
             eps: 1e-5,
             gain: GainConvention::Scale,
         };
         let input = LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: 1, cols: 256 },
-                SourceShape { rows: 1, cols: 256 },
-                SourceShape {
-                    rows: 256,
-                    cols: 512,
-                },
+                SourceShape::lit(1, 256),
+                SourceShape::lit(1, 256),
+                SourceShape::lit(256, 512),
             ],
             ops: vec![
                 desc(norm, vec![Ext(0), Ext(1)]),
@@ -300,7 +305,7 @@ mod tests {
                 .all(|e| e.is_some_and(|e| e.guard.is_none()))
         );
         assert_eq!(x.op_expansion[0], None);
-        assert!(x.input.ops.iter().all(|od| od.m == 2));
+        assert!(x.input.ops.iter().all(|od| od.m.len() == 2));
     }
 
     /// One row per sequence, or a result whose caller reads every row: the op list comes back as
@@ -363,12 +368,8 @@ mod tests {
 
     /// `l` with `op` over op `of`'s output appended as its result, on a tile of its own.
     fn then(mut l: LoweredDecode, op: crate::lower::ArchOp, of: usize) -> LoweredDecode {
-        let m = l.input.ops[of].m;
-        l.input.ops.push(OpDesc {
-            op,
-            m,
-            inputs: vec![Op(of)],
-        });
+        let m = l.input.ops[of].m.len();
+        l.input.ops.push(OpDesc::literal(op, m, vec![Op(of)]));
         l.input.result = l.input.ops.len() - 1;
         l.op_tiles.push(Some((l.input.ops.len() as u32 - 1, 0)));
         l.op_expansion.push(None);

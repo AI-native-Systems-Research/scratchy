@@ -306,6 +306,37 @@ impl TensorMemoryBytes {
     }
 }
 
+/// A chip's core generation as dxp names it (`IsaCoreGen`, `sys-arch-spec/isa/isa.hpp`): the
+/// generations of the chips scratchy builds for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum CoreGen {
+    /// `RCUDD1A_ISA`: Spyre generation 1.
+    Rcudd1a,
+}
+
+impl CoreGen {
+    /// `arch >= RCUDD1A_ISA` (`IsaCoreGen`'s order).
+    pub const fn rcudd1a_or_later(self) -> bool {
+        match self {
+            Self::Rcudd1a => true,
+        }
+    }
+
+    /// `arch <= RCUDD1A_ISA` (`IsaCoreGen`'s order).
+    pub const fn rcudd1a_or_earlier(self) -> bool {
+        match self {
+            Self::Rcudd1a => true,
+        }
+    }
+
+    /// `arch >= SEN1P5_ISA` (`IsaCoreGen`'s order).
+    pub const fn sen1p5_or_later(self) -> bool {
+        match self {
+            Self::Rcudd1a => false,
+        }
+    }
+}
+
 /// A device GENERATION. Each generation states its own device facts — the
 /// op/dtype/layout table AND the geometry constants below — so a lowering
 /// reads them through the generation it bakes for, never as free constants.
@@ -432,6 +463,75 @@ pub trait DeviceGen {
     /// table, not a derivation — the staging over it lives in
     /// `ktir-superdsc`'s `element_arrangement`.
     const DL16TOFP32_PERMUTATION: [u8; 64];
+
+    /// The top of each core's LX that dxp keeps for program and debug data:
+    /// dxp tracks `LX_CAPACITY_BYTES - LX_PROGRAM_RESERVE_BYTES` per core.
+    const LX_PROGRAM_RESERVE_BYTES: u64;
+    /// One corelet's L0, in bytes.
+    const L0_BYTES: u64;
+    /// One corelet's L0 scale buffer, in bytes (none on gen1).
+    const L0_SCALE_BYTES: u64;
+    /// PT rows per corelet: each has its own ARF, IRF and XRF.
+    const PT_ROWS: u32;
+    /// The core generation dxp builds the chip's `SenSystemDef` for (`IsaCoreGen`), which its
+    /// scheduler reads (`L3DlOpsScheduler::setLxBufferType`).
+    const CORE_GEN: CoreGen;
+    /// The register files dxp's scheduler allocates from, one of each per
+    /// corelet (per PT row for the PT ones).
+    const SFP_LRF: RegFile;
+    const SFP_STATE: RegFile;
+    const PE_LRF: RegFile;
+    const PE_STATE: RegFile;
+    const PT_ARF: RegFile;
+    const PT_IRF: RegFile;
+    const PT_XRF: RegFile;
+    const LXLU_SCALE: RegFile;
+    /// The most sticks one L3 load or store request moves (`l3BurstSize`).
+    const L3_BURST_STICKS: u32;
+    /// The most sticks one LX load or store request moves (`lxBurstSize`).
+    const LX_BURST_STICKS: u32;
+    /// The most sticks one L0 load or store request moves (`l0BurstSize`).
+    const L0_BURST_STICKS: u32;
+    /// The largest trip count one loop count register holds (`maxLoopCountPerLCCR`).
+    const MAX_LOOP_COUNT: u64;
+    /// PT columns per row (`numPTCols`).
+    const PT_COLS: u32;
+    /// SIMD lanes per PT (`numSimdPerPT`).
+    const SIMD_PER_PT: u32;
+    /// The slices of a stick (`numSlicesPerStick`).
+    const SLICES_PER_STICK: u32;
+    /// Sub-SIMD lanes per SIMD lane, by the format a matmul computes in (`numSubSimdPerPT`).
+    const SUB_SIMD_PER_PT: SubSimd;
+    /// The core clock, in GHz (`coreFreq`).
+    const CORE_GHZ: f64;
+    /// HBM bandwidth, in GB/s (`hbmBw`).
+    const HBM_GBPS: f64;
+    /// The largest group id a group tag register names (`maxGroupID`): the group a multicast L3
+    /// load is tagged with.
+    const MAX_GTR_GROUP_ID: u32;
+    /// The group tag registers of an L3 load or store unit
+    /// (`regInfoPerUnit.at(L3LU|L3SU).at(RegType::GTR).maxNum`).
+    const L3_GTR_REGS: u32;
+    /// The bits of an L3 load or store unit's immutable address register, counted in sticks
+    /// (`regInfoPerUnit.at(L3LU|L3SU).at(RegType::EBR).bitSize`).
+    const L3_EBR_BITS: u32;
+}
+
+/// Sub-SIMD lanes per SIMD lane of a PT, by the format it computes in (`numSubSimdPerPT`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SubSimd {
+    pub fp16: u32,
+    pub int8: u32,
+    pub fp8: u32,
+}
+
+/// A register file: how many registers, each this many bits wide. dxp sizes
+/// a register file's tracker as `registers * bits` and allocates whole
+/// registers (`bits` at a time).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RegFile {
+    pub registers: u32,
+    pub bits: u32,
 }
 
 /// Spyre generation 1 — the card this tree bakes today.
@@ -891,6 +991,91 @@ impl DeviceGen for Gen1 {
     /// `element_arrangement`; only the table itself moved here, so a
     /// generation is one impl with its own measured permutation.
     const DL16TOFP32_PERMUTATION: [u8; 64] = dl16tofp32_permutation();
+
+    // The rest are deeptools' `SenSystemDef` for gen1, which it builds as
+    // `IsaCoreGen::RCUDD1A_ISA`, its `DEFAULT_ISA` (sys-arch-spec/isa/isa.hpp:31).
+
+    /// 64 KiB: `lxCapacity = lxCap - 64 * 1024; // for program+debug data`
+    /// (sys-arch-spec/sysdef.cpp:100).
+    const LX_PROGRAM_RESERVE_BYTES: u64 = 64 * 1024;
+    /// 64 sticks: `l0Capacity = ... 64 * bytesPerStick` (sysdef.cpp:96).
+    const L0_BYTES: u64 = 64 * Self::FLIT_BYTES;
+    /// None: `l0ScaleCapacity = ... 0` (sysdef.cpp:98).
+    const L0_SCALE_BYTES: u64 = 0;
+    /// 8: `numPTRows = ... 8` (sysdef.cpp:112).
+    const PT_ROWS: u32 = 8;
+    /// `IsaCoreGen::DEFAULT_ISA = RCUDD1A_ISA` (sys-arch-spec/isa/isa.hpp:31), what
+    /// `Isa::defaultCoreGen` returns and dxp builds gen1 for.
+    const CORE_GEN: CoreGen = CoreGen::Rcudd1a;
+    /// sysdef.cpp:289-291.
+    const SFP_LRF: RegFile = RegFile {
+        registers: 16,
+        bits: 128,
+    };
+    const SFP_STATE: RegFile = RegFile {
+        registers: 1,
+        bits: 128,
+    };
+    /// sysdef.cpp:304-306.
+    const PE_LRF: RegFile = RegFile {
+        registers: 16,
+        bits: 128,
+    };
+    const PE_STATE: RegFile = RegFile {
+        registers: 1,
+        bits: 128,
+    };
+    /// sysdef.cpp:323 (the ARF: gen1 is not before RCUDD1A_ISA).
+    const PT_ARF: RegFile = RegFile {
+        registers: 4,
+        bits: 128,
+    };
+    /// sysdef.cpp:333.
+    const PT_IRF: RegFile = RegFile {
+        registers: 2,
+        bits: 128,
+    };
+    /// sysdef.cpp:327.
+    const PT_XRF: RegFile = RegFile {
+        registers: 64,
+        bits: 128,
+    };
+    /// sysdef.cpp:256.
+    const LXLU_SCALE: RegFile = RegFile {
+        registers: 1,
+        bits: 1024,
+    };
+    /// 32: `l3BurstSize = 32` (sysdef.cpp:104).
+    const L3_BURST_STICKS: u32 = 32;
+    /// 64: `lxBurstSize = 64` (sysdef.cpp:105).
+    const LX_BURST_STICKS: u32 = 64;
+    /// 64: `l0BurstSize = 64` (sysdef.cpp:106).
+    const L0_BURST_STICKS: u32 = 64;
+    /// 65535: `maxLoopCountPerLCCR = 65535` (sysdef.cpp:117).
+    const MAX_LOOP_COUNT: u64 = 65535;
+    /// 8: `numPTCols = 8` (sysdef.cpp:113).
+    const PT_COLS: u32 = 8;
+    /// 8: `numSimdPerPT = 8` (sysdef.cpp:115).
+    const SIMD_PER_PT: u32 = 8;
+    /// 8: `numSlicesPerStick = 8` (sysdef.cpp:118).
+    const SLICES_PER_STICK: u32 = 8;
+    /// sysdef.cpp:120-122, gen1 not after RCUDD1A_ISA.
+    const SUB_SIMD_PER_PT: SubSimd = SubSimd {
+        fp16: 1,
+        int8: 4,
+        fp8: 2,
+    };
+    /// 1.5: `coreFreq = 1.5` (sysdef.cpp:110).
+    const CORE_GHZ: f64 = 1.5;
+    /// 170: `hbmBw`, gen1 at RCUDD1A_ISA with more than one core (sysdef.cpp:130-132).
+    const HBM_GBPS: f64 = 170.0;
+    /// 63: `maxGroupID = 64 - 1`, 6 bits of group id (sysdef.cpp:119).
+    const MAX_GTR_GROUP_ID: u32 = 63;
+    /// 8: `regInfoPerUnit[L3LU][GTR] = {8, ...}`, and L3SU's alike (sysdef.cpp:218, 241).
+    const L3_GTR_REGS: u32 = 8;
+    /// 30: `regInfoPerUnit[L3LU][EBR] = {8, 30, ...}` below `SEN1P5_ISA`, and L3SU's alike
+    /// (sysdef.cpp:209-210, 232-233).
+    const L3_EBR_BITS: u32 = 30;
 }
 
 /// The const constructor behind Gen1's

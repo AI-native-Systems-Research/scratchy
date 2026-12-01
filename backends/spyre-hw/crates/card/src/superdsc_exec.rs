@@ -1995,9 +1995,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                  logits buffer stays zero, argmax lands on a constant token id, and every completion \
                  comes back EMPTY (`finish_reason: \"length\"`, ~0.6 ms/token) with no error anywhere. \
                  REFUSING TO LOAD: serving this is strictly worse than not starting. The cause is a \
-                 BAKE that emitted placements without programs — set `DEEPTOOLS_PATH` (and the \
-                 deeptools `LD_LIBRARY_PATH`) in the stage that runs `cargo build`, not only at \
-                 runtime.",
+                 BAKE that emitted placements without programs — a plan-only build (`spyre-lower` \
+                 without `spyre-hw`) compiles no device image.",
                 self.code.fp,
             );
         }

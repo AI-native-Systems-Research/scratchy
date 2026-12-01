@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ⭐ THE CARD-HOST GATE: every check CI used to run on backends/spyre-hw that must
 # COMPILE senlib-rs's flex-rs, plus the card runs that prove the transport live. The
-# workspace resolves flex-rs by path into a sibling
-# senlib-rs checkout (IBM-internal git — a card host fact), so no GitHub runner can
+# workspace resolves flex-rs by path into the senlib-rs checkout inside the tree
+# (`senlib-rs/`, IBM-internal git — a card host fact), so no GitHub runner can
 # run these; CI's counterpart (scripts/ci-senlib-stub.sh) covers the steps that only
 # resolve. Run this on a card host, from anywhere in the scratchy tree:
 #
 #   scripts/spyre-hw-card-gate.sh
 #
-# It fails loudly (never skips) when the sibling checkout is absent. Everything here
+# It fails loudly (never skips) when that checkout is absent. Everything here
 # but the last leg is clippy and compile-only doctests — the export-controlled stub
 # senlib-rs names is enough for those; the last leg LINKS and RUNS on the cards
 # (`cards_all_gather alone2`, #1429's count law), so it takes the oco route
@@ -19,9 +19,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 hw="$root/backends/spyre-hw"
 
 # The seam's own layout contract: an absent checkout fails by path — never a fallback.
-if [ ! -f "$hw/../../../senlib-rs/crates/flex-rs/Cargo.toml" ]; then
-    echo "scripts/spyre-hw-card-gate.sh: no senlib-rs checkout at the sibling path" >&2
-    echo "this gate compiles flex-rs, which lives in senlib-rs (IBM-internal) beside the tree" >&2
+if [ ! -f "$root/senlib-rs/crates/flex-rs/Cargo.toml" ]; then
+    echo "scripts/spyre-hw-card-gate.sh: no senlib-rs checkout at $root/senlib-rs" >&2
+    echo "this gate compiles flex-rs, which lives in senlib-rs (IBM-internal), checked out in the tree" >&2
     exit 1
 fi
 

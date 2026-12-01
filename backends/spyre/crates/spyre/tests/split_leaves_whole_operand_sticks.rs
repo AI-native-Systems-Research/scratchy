@@ -55,7 +55,7 @@ fn splits(m: u32, n: u32, k: u32, df: Df) -> std::collections::BTreeMap<String, 
     spec.iter
         .splits()
         .iter()
-        .map(|(k, v)| ((*k).to_string(), *v))
+        .map(|(k, v)| (k.name().to_string(), v))
         .collect()
 }
 

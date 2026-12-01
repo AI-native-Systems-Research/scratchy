@@ -69,7 +69,7 @@ pub fn moe_input(m: u32) -> LoweringInput {
         TopK::new(nz(TOP_K)),
         ExpertBundle::SharedFused,
     );
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     let expert = |proj, n, inputs| {
         op(
             SubOp::ExpertMatmul {
@@ -93,15 +93,16 @@ pub fn moe_input(m: u32) -> LoweringInput {
     };
     use InputRef::{Ext, Op};
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: m, cols: H },
-            SourceShape { rows: 1, cols: H },
-            SourceShape { rows: 1, cols: 1 },
-            SourceShape { rows: H, cols: I },
-            SourceShape { rows: H, cols: I },
-            SourceShape { rows: H, cols: 1 },
-            SourceShape { rows: I, cols: H },
+            SourceShape::lit(m, H),
+            SourceShape::lit(1, H),
+            SourceShape::lit(1, 1),
+            SourceShape::lit(H, I),
+            SourceShape::lit(H, I),
+            SourceShape::lit(H, 1),
+            SourceShape::lit(I, H),
         ],
         ops: vec![
             op(

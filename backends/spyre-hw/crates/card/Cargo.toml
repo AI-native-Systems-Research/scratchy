@@ -55,8 +55,11 @@ tracing-subscriber = { workspace = true }
 # (the splice's own constructors), lowers and places them as a one-kernel bundle, and reads the
 # e4m3 codec it checks its pattern against.
 scratchy-triton-splice = { path = "../../../spyre/crates/triton/splice" }
-triton-ktir-superdsc = { path = "../../../spyre/crates/triton/triton-ktir-superdsc" }
+triton-ktir-superdsc = { path = "../../../spyre/crates/triton/triton-ktir-superdsc", features = ["dxp"] }
 ktir-core = { path = "../../../spyre/crates/ktir/ktir-core" }
+# EXAMPLES ONLY. `kv_fp8_round_trip` compiles its bundles with the bake's own compile, and
+# refuses up front on a build without the deeptools data it reads.
+dxp-frontend = { path = "../../../../senlib-rs/deeptools-rs/crates/dxp-frontend" }
 
 # The examples run on a card: every one launches through flex-rs.
 #

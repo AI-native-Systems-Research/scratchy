@@ -16,9 +16,11 @@
 //! [`EmittedOp`]: crate::lower_subtile_tape_to_superdsc::EmittedOp
 
 use crate::lower_subtile_tape_to_superdsc::*;
+use crate::superdsc_bake::{ModelName, dim_table};
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::ktir_node::ActiveCap;
 use ktir_superdsc::superdsc_opspec::{DataFormat, DeviceTileLayout};
+use scratchy_subtile::extent::Extent;
 use scratchy_subtile::subtile_ir::chain_slab_entries;
 use scratchy_subtile::subtile_ir::{RopeForm, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId};
 
@@ -399,12 +401,12 @@ fn chain_skeleton<F: RopeForm>(
     let extent = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
         let s = ir.tensors[tr.tensor.index()];
         (
-            (s.rows as i64, s.cols as i64),
+            (s.rows.len() as i64, s.cols.len() as i64),
             (
                 tr.region.rows.start as i64,
                 tr.region.cols.start as i64,
-                tr.region.rows.len as i64,
-                tr.region.cols.len as i64,
+                tr.region.rows.len() as i64,
+                tr.region.cols.len() as i64,
             ),
         )
     };
@@ -494,6 +496,7 @@ fn chain_skeleton<F: RopeForm>(
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     })
@@ -600,19 +603,20 @@ fn ktir_only<T: ktir_superdsc::collective::Tp>(
 /// receive window on this card's DMA engine. The consume names the operand and this fragment
 /// ([`TpConsume`]), which is all the sends need.
 ///
-/// ⛔ ONE FRAGMENT: a window block holds one fragment — `WINDOW_ROWS` rows of the operand
-/// (`RecvWindow::block_bytes_for`), more than any bundle hands a collective — so every operand is
-/// one, and each send is a run of messages when it passes the cap. An operand with more rows than a
-/// block is refused by name.
+/// ⛔ ONE FRAGMENT: a window block holds one fragment — the most rows of the operand's kind
+/// ([`crate::tp_plan::collective_operand`]), as many as any bundle hands that collective — so every
+/// operand is one, and each send is a run of messages when it passes the cap. An operand with more
+/// rows than its block is refused by name.
 ///
 /// [`TpConsume`]: ktir_superdsc::collective::TpConsume
 fn send_fragment<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
     kind: ktir_superdsc::collective::CollectiveKind,
 ) -> Result<ktir_superdsc::collective::Fragment, NodeLowering<T>> {
-    let x = node.inputs[0];
-    let (rows, cols) = (x.region.rows.len, x.region.cols.len);
-    match crate::tp_plan::consume_fragments::<T>(rows, cols).as_deref() {
+    let operand = crate::tp_plan::collective_operand(node, ir);
+    let (rows, cols) = (node.inputs[0].region.rows.len(), operand.cols());
+    match crate::tp_plan::consume_fragments::<T>(operand, rows).as_deref() {
         Ok([f]) => Ok(*f),
         Ok(more) => Err(NodeLowering::Unhandled(format!(
             "the {kind:?} operand [{rows}, {cols}] is {} p2p fragments — more rows than a \
@@ -655,20 +659,20 @@ fn whole_block(
     TensorRegion {
         tensor,
         region: Region {
-            rows: Range::new(0, rows),
-            cols: Range::new(0, cols),
+            rows: Range::new(0, Extent::lit(rows)),
+            cols: Range::new(0, Extent::lit(cols)),
         },
     }
 }
 
-/// ⭐ WHAT A PAIRWISE ROUND SENDS AND ADDS TO — the all-reduce's running sum entering `round`: the
-/// node's own operand in round 0, and after it the node's output, which the round before wrote. The
-/// emitter's consumes and the bake's emulator gate both read it here.
-pub(crate) fn pairwise_operand<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+/// ⭐ WHAT AN EXCHANGE SENDS — a collective's first exchange its node's own operand; every later
+/// one (an all-reduce's round past 0) the running sum entering it, the node's output, which the
+/// round before wrote. The emitter's consumes and the bake's emulator gate both read it here.
+pub(crate) fn exchange_operand<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
-    round: ktir_superdsc::collective::PairwiseRound<T>,
+    exchange: ktir_superdsc::collective::Exchange<T>,
 ) -> scratchy_subtile::subtile_ir::TensorRegion {
-    if round.get() == 0 {
+    if exchange.index() == 0 {
         node.inputs[0]
     } else {
         node.output
@@ -701,11 +705,11 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
-    use ktir_superdsc::collective::{CollectiveKind, Exchange, TpConsume, pairwise_rounds, ranks};
+    use ktir_superdsc::collective::{CollectiveKind, TpConsume};
     use scratchy_subtile::subtile_ir::{EwKind, Range, Region, TensorRegion};
     let x = node.inputs[0];
-    let rows = x.region.rows.len;
-    let f = match send_fragment::<T, F>(node, CollectiveKind::AllReduce) {
+    let rows = x.region.rows.len();
+    let f = match send_fragment::<T, F>(node, ir, CollectiveKind::AllReduce) {
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
@@ -715,55 +719,55 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         tensor: r.tensor,
         region: Region {
             rows: r.region.rows,
-            cols: Range::new(r.region.cols.start + f.first_col(), f.cols()),
+            cols: Range::new(r.region.cols.start + f.first_col(), Extent::lit(f.cols())),
         },
     };
     let out = fragment_of(node.output);
     let mut ops = Vec::new();
-    for me in ranks::<T>() {
-        for round in pairwise_rounds::<T>() {
-            let acc = fragment_of(pairwise_operand(node, round));
-            let partner = me.partner(round);
-            let consume = TpConsume {
-                kind: CollectiveKind::AllReduce,
-                operand: ktir_superdsc::place::PlaceId::Act(acc.tensor.index() as u32),
-                fragment: f,
-                plays_at: me,
-                cut,
-                exchange: Exchange::Pairwise(round),
-            };
-            let add = SubtileNode {
-                id: node.id,
-                op: SubOp::Elementwise(EwKind::Add),
-                inputs: vec![
-                    acc,
+    // ⭐ THE CONSUMES ARE THE KIND'S LAW: `CollectiveKind::consumes`, which the bake's budget
+    // counts by. A round adds its exchange's one peer — the round's partner — to the running sum.
+    for (me, exchange) in CollectiveKind::AllReduce.consumes::<T>() {
+        let acc = fragment_of(exchange_operand(node, exchange));
+        let consume = TpConsume {
+            kind: CollectiveKind::AllReduce,
+            operand: ktir_superdsc::place::PlaceId::Act(acc.tensor.index() as u32),
+            fragment: f,
+            plays_at: me,
+            cut,
+            exchange,
+        };
+        let add = SubtileNode {
+            id: node.id,
+            op: SubOp::Elementwise(EwKind::Add),
+            inputs: std::iter::once(acc)
+                .chain(exchange.peers(me).map(|partner| {
                     whole_block(
                         TensorId::from_index(cut.block_tid(partner) as usize),
                         rows,
                         f.cols(),
-                    ),
-                ],
-                output: out,
-            };
-            let mut e = match scratchy_triton_splice::lower(&add, ir, rows_are_requests) {
-                Ok(e) => e,
-                Err(reason) => return NodeLowering::Unhandled(reason),
-            };
-            // One name per (rank, round): they share the node's id, and a launch's name is its
-            // program's identity.
-            let name = format!(
-                "tpreduce_s{}_r{}_p{}",
-                node.id.index(),
-                me.get(),
-                round.get()
-            );
-            if let Some(kt) = e.ktir.as_mut() {
-                kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
-            }
-            e.op_name = name;
-            e.tp_consume = Some(consume);
-            ops.push(e);
+                    )
+                }))
+                .collect(),
+            output: out,
+        };
+        let mut e = match scratchy_triton_splice::lower(&add, ir, rows_are_requests) {
+            Ok(e) => e,
+            Err(reason) => return NodeLowering::Unhandled(reason),
+        };
+        // One name per (rank, round): they share the node's id, and a launch's name is its
+        // program's identity.
+        let name = format!(
+            "tpreduce_s{}_r{}_p{}",
+            node.id.index(),
+            me.get(),
+            exchange.index()
+        );
+        if let Some(kt) = e.ktir.as_mut() {
+            kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
         }
+        e.op_name = name;
+        e.tp_consume = Some(consume);
+        ops.push(e);
     }
     NodeLowering::Ops(ops)
 }
@@ -775,7 +779,7 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 /// rank, so they fuse into its consume group and every other rank skips it whole.
 ///
 /// ⛔ ONE FRAGMENT. A block copy moves a WHOLE source, and a window block holds one fragment —
-/// `WINDOW_ROWS` rows of the block, which every block a bundle hands a gather fits.
+/// the most rows of the gather operand's kind, which every block a bundle hands a gather fits.
 ///
 /// [`TpConsume`]: ktir_superdsc::collective::TpConsume
 fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
@@ -783,12 +787,10 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     cols: u32,
 ) -> NodeLowering<T> {
-    use ktir_superdsc::collective::{
-        CollectiveKind, Exchange, STICK_ELEMS, TpConsume, World, ranks,
-    };
+    use ktir_superdsc::collective::{CollectiveKind, STICK_ELEMS, TpConsume, World, ranks};
     use scratchy_subtile::subtile_ir::{Range, Region, TensorRegion};
     let x = node.inputs[0];
-    let (rows, lc) = (x.region.rows.len, x.region.cols.len);
+    let (rows, lc) = (x.region.rows.len(), x.region.cols.len());
     let w = <T as World>::RANKS;
     // ⭐ THE BLOCKS COVER THE WIDTH, THE LAST ONE MAYBE PADDED. Rank `r`'s block is `lc` columns
     // at column `r·lc`, and the gathered value is the first `cols` of them — every column, at an
@@ -803,7 +805,7 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         ));
     }
     let width_of = |rank: u32| lc.min(span - rank * lc);
-    let fragment = match send_fragment::<T, F>(node, CollectiveKind::AllGather) {
+    let fragment = match send_fragment::<T, F>(node, ir, CollectiveKind::AllGather) {
         Ok(f) => f,
         Err(refusal) => return refusal,
     };
@@ -812,25 +814,30 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         tensor: node.output.tensor,
         region: Region {
             rows: node.output.region.rows,
-            cols: Range::new(node.output.region.cols.start + rank * lc, width_of(rank)),
+            cols: Range::new(
+                node.output.region.cols.start + rank * lc,
+                Extent::lit(width_of(rank)),
+            ),
         },
     };
     let own = |rank: u32| TensorRegion {
         tensor: x.tensor,
         region: Region {
             rows: x.region.rows,
-            cols: Range::new(x.region.cols.start, width_of(rank)),
+            cols: Range::new(x.region.cols.start, Extent::lit(width_of(rank))),
         },
     };
     let mut ops = Vec::with_capacity((w * w) as usize);
-    for me in ranks::<T>() {
+    // ⭐ THE CONSUMES ARE THE KIND'S LAW: `CollectiveKind::consumes`, which the bake's budget
+    // counts by — one per rank, its one every-peer exchange.
+    for (me, exchange) in CollectiveKind::AllGather.consumes::<T>() {
         let consume = TpConsume {
             kind: CollectiveKind::AllGather,
             operand: ktir_superdsc::place::PlaceId::Act(x.tensor.index() as u32),
             fragment,
             plays_at: me,
             cut,
-            exchange: Exchange::EveryPeer,
+            exchange,
         };
         for s in ranks::<T>() {
             let src = if s == me {
@@ -861,6 +868,24 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     NodeLowering::Ops(ops)
 }
 
+/// The weight folds of one IR — [`scalar_mul_weight_folds`] and [`attn_scale_weight_folds`] —
+/// recognised ONCE for a walk over its nodes. Each recognizer scans the whole graph per candidate,
+/// so asking it again at every node made the walk cubic in the graph: 290,623 scans over
+/// 201 million nodes on granite-3.1-2b's front.
+pub(crate) struct WeightFolds {
+    scalar_mul: Vec<(SubtileId, u32, f32)>,
+    attn: Vec<(SubtileId, u32, u32, f32)>,
+}
+
+impl WeightFolds {
+    pub(crate) fn of<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        WeightFolds {
+            scalar_mul: scalar_mul_weight_folds(ir),
+            attn: attn_scale_weight_folds(ir),
+        }
+    }
+}
+
 /// Lower ONE [`SubtileNode`] to its SuperDSC op(s) — the single source of the the
 /// per-`SubOp` match. `ir` is needed only for `AttnDecode`'s cache-capacity lookup.
 /// ⭐⭐⭐ ONE NODE, ONE PROGRAM.
@@ -872,6 +897,8 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
+    // The IR's weight folds, recognised once for the whole walk ([`WeightFolds::of`]).
+    folds: &WeightFolds,
     // Sweep KV extent for AttnDecode (paged-attn ladder rung); FULL ⇒ full cap. See main's
     // `lower_attn_node`.
     active_cap: ActiveCap,
@@ -898,9 +925,10 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // tid the producer's own op writes, holding exactly the folded product the reader wanted),
     // and on the card the producer's placement IS the bytes the layout alias pointed the folded
     // tid at, so the descriptor half does not move.
-    let fold_sources: std::collections::BTreeMap<u32, _> = scalar_mul_weight_folds(ir)
-        .into_iter()
-        .map(|(id, _, _)| {
+    let fold_sources: std::collections::BTreeMap<u32, _> = folds
+        .scalar_mul
+        .iter()
+        .map(|&(id, _, _)| {
             let folded = &ir.nodes[id.index()];
             (folded.output.tensor.index() as u32, folded.inputs[0])
         })
@@ -1153,10 +1181,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // — the multiplier stops being a per-step `[1,1]` const + a pointwise `mul` and becomes
         // a load-time fact. See that function for why the recognition refuses shared weights.
         SubOp::ScalarMul { .. } => {
-            if scalar_mul_weight_folds(ir)
-                .iter()
-                .any(|(id, _, _)| *id == node.id)
-            {
+            if folds.scalar_mul.iter().any(|(id, _, _)| *id == node.id) {
                 return HostRouted("ScalarMulWeightFold");
             }
             match scratchy_triton_splice::lower_all(node, ir, rows_are_requests, query_rows) {
@@ -1174,9 +1199,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             // interprets `qk · 1.0` over the pre-scaled weights the fold staged — while the
             // real multiplier rides the fold list into the staged W_q/W_k bytes, where
             // `(q·√s)·(k·√s)ᵀ` reproduces `(q·kᵀ)·s` exactly.
-            let folded = attn_scale_weight_folds(ir)
-                .iter()
-                .any(|(id, ..)| *id == node.id);
+            let folded = folds.attn.iter().any(|(id, ..)| *id == node.id);
             let scale_site = if folded {
                 scratchy_subtile::subtile_ir::AttnScaleSite::FoldedIntoWeights
             } else {
@@ -1214,6 +1237,23 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         other => other,
     }
 }
+/// ⭐ THE DECLARED DIMS OF `ops`, NUMBERED BY THE BUILD'S DIMS TABLE. The splice numbers each
+/// extent of a program's value shapes by its row of the graph's `Dims` ([`ktir_superdsc::ktir_node::KtirNode::values`]); every
+/// rung's graph numbers its own, so a walk that hands its programs on to the descriptors renumbers
+/// each by `model`'s entry in the build's table ([`dim_table`]), which the tape spells as a type.
+fn declare_dims<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    ops: &mut [EmittedOp<T>],
+    ir: &SubtileIR<F>,
+    model: ModelName<'_>,
+) {
+    for k in ops.iter_mut().filter_map(|e| e.ktir.as_mut()) {
+        k.values = k
+            .values
+            .as_ref()
+            .map(|values| values.renamed(&mut |e| dim_table().declare(model, &ir.dims, e)));
+    }
+}
+
 /// The PRODUCER half over a whole UNROLLED graph: one KTIR program per node, plus the bundle layout
 /// every one of them resolves its addresses through.
 ///
@@ -1233,6 +1273,8 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     rows_are_requests: bool,
     // The rung's query extent pair — threaded to the attention splice ([`lower_one_node`]).
     query_rows: scratchy_triton_splice::GraphExtent,
+    // The model the graph is of: whose dims table its programs' declared dims are numbered by.
+    model: ModelName<'_>,
 ) -> Result<(Vec<EmittedOp<T>>, BundleLayout), SuperDscError> {
     // GLOBAL ≤7-segment memory layout (task #55) computed ONCE for the whole bundle.
     // Every op resolves each tensor's HBM address from this (by `t{id}` name) so a
@@ -1264,8 +1306,9 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // RE-ROLLED tape-driven path reuses the SAME helper, walking only the loop body
     // once — see `lower_subtile_tape_to_superdsc`.) MatmulTile's Err is still a hard
     // stop; everything else collects into the worklist/host-routed sets below.
+    let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
-        match lower_one_node(node, ir, active_cap, rows_are_requests, query_rows) {
+        match lower_one_node(node, ir, &folds, active_cap, rows_are_requests, query_rows) {
             NodeLowering::Ops(v) => ops.extend(v),
             NodeLowering::Unhandled(s) => {
                 // A MALFORMED matmul is an immediate hard stop (it must never bake);
@@ -1290,6 +1333,7 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             unhandled.into_iter().collect::<Vec<_>>().join(", "),
         )));
     }
+    declare_dims(&mut ops, ir, model);
     Ok((ops, bundle_layout))
 }
 
@@ -1309,9 +1353,16 @@ pub fn lower_graph_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     active_cap: ActiveCap,
     rows_are_requests: bool,
     query_rows: scratchy_triton_splice::GraphExtent,
+    model: ModelName<'_>,
 ) -> Result<(Vec<EmittedOp<T>>, BundleLayout), SuperDscError> {
-    let (programs, mut bundle_layout) =
-        lower_graph_to_ktir(ir, weight_ids, active_cap, rows_are_requests, query_rows)?;
+    let (programs, mut bundle_layout) = lower_graph_to_ktir(
+        ir,
+        weight_ids,
+        active_cap,
+        rows_are_requests,
+        query_rows,
+        model,
+    )?;
     let mut sym_id_base: i64 = 0;
     let mut fp8_quantized = ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
     let mut ops: Vec<EmittedOp<T>> = Vec::with_capacity(programs.len());
@@ -1571,8 +1622,8 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
             }
             Ok(end)
         };
-        let rows = merge("rows", row_spans, stated.rows)?;
-        let cols = merge("cols", col_spans, stated.cols)?;
+        let rows = merge("rows", row_spans, stated.rows.len())?;
+        let cols = merge("cols", col_spans, stated.cols.len())?;
         pairs.insert(w, (rows, cols));
     }
     Ok(pairs)
@@ -1584,7 +1635,9 @@ pub(crate) fn gemm_weight_host_pairs<F: RopeForm>(
 pub(crate) fn tensor_shapes_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Vec<(u32, u32)>, SuperDscError> {
-    let mut shapes: Vec<(u32, u32)> = ir.tensors.iter().map(|t| (t.rows, t.cols)).collect();
+    let mut shapes: Vec<(u32, u32)> = (ir.tensors.iter())
+        .map(|t| (t.rows.len(), t.cols.len()))
+        .collect();
     for (&w, &(rows, cols)) in &gemm_weight_host_pairs(ir)? {
         shapes[w as usize] = (rows, cols);
     }
@@ -1638,7 +1691,7 @@ pub fn paged_step_of_ir<F: RopeForm>(
                     n.output.tensor.index()
                 ))
             })?;
-            let rows = ir.tensors[cache.tensor.index()].rows;
+            let rows = ir.tensors[cache.tensor.index()].rows.len();
             let Some(cache_slots) =
                 std::num::NonZeroU32::new(rows).filter(|r| r.get().is_multiple_of(slots))
             else {
@@ -1777,6 +1830,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Option<(u32, u32)>,
         Vec<(u32, ktir_superdsc::element_arrangement::ElementArrangement)>,
     );
+    let folds = WeightFolds::of(ir);
     let per_node: Vec<Result<Vec<WiredProgram>, SuperDscError>> = {
         use rayon::prelude::*;
         ir.nodes
@@ -1793,6 +1847,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 let ops = match lower_one_node::<T, F>(
                     node,
                     ir,
+                    &folds,
                     ActiveCap::FULL,
                     paged_rows == scratchy_triton_splice::PagedRows::Batch,
                     query_rows,
@@ -1840,7 +1895,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                                          v pool, page table, mask"
                                     ))
                                 })?;
-                            Some((mid.get(), ir.tensors[pool].rows))
+                            Some((mid.get(), ir.tensors[pool].rows.len()))
                         }
                         None => None,
                     };
@@ -2227,7 +2282,7 @@ pub fn chain_of_ir<F: RopeForm>(ir: &SubtileIR<F>) -> crate::wiring::ChainFact {
 /// widened table's pad at a world of one, one rank's vocabulary block when the projection is
 /// split (`mint_embed_chain`'s `block`). Read off the gather the mint spliced, never re-derived.
 fn chain_block_cols<F: RopeForm>(gather: &SubtileNode<F>, ir: &SubtileIR<F>) -> u32 {
-    ir.shape(gather.inputs[2].tensor).cols
+    ir.shape(gather.inputs[2].tensor).cols.len()
 }
 
 /// ⭐ THE ARRANGEMENT FACTS OFF THE MINTED `Sample` NODE ALONE — the gate-side
@@ -2253,12 +2308,14 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     SuperDscError,
 > {
     let mut out = std::collections::BTreeMap::new();
+    let folds = WeightFolds::of(ir);
     for node in ir
         .nodes
         .iter()
         .filter(|n| matches!(n.op, SubOp::Sample { .. }))
     {
-        let ops = match lower_one_node::<T, F>(node, ir, ActiveCap::FULL, false, query_rows) {
+        let ops = match lower_one_node::<T, F>(node, ir, &folds, ActiveCap::FULL, false, query_rows)
+        {
             NodeLowering::Ops(v) => v,
             NodeLowering::HostRouted(_) => continue,
             NodeLowering::Unhandled(why) => return Err(SuperDscError(why)),
@@ -2349,12 +2406,12 @@ pub fn sample_seat_of_ir<F: RopeForm>(
                 let word_tid = node.inputs[1 + k].tensor;
                 let word_shape = ir.tensors[word_tid.index()];
                 assert_eq!(
-                    word_shape.cols,
+                    word_shape.cols.len(),
                     1,
                     "the seed word table t{} is {} wide, not the one word of its own \
                      `[rows, 1]` class — the mint and the seat disagree on the seed's shape",
                     word_tid.index(),
-                    word_shape.cols
+                    word_shape.cols.len()
                 );
                 *tid = word_tid.index() as u32;
             }
@@ -2381,7 +2438,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             // `row_footprint_bytes`: the footprint's occupancy pad is a
             // WEIGHT-STREAMING reservation — the readback reads the placed
             // row, never the pad, so the two deliberately differ.)
-            let idx_row_words = ir.tensors[node.output.tensor.index()].cols;
+            let idx_row_words = ir.tensors[node.output.tensor.index()].cols.len();
             Ok(Some(crate::wiring::SampleSeat {
                 seed_words,
                 invt: node.inputs[5].tensor.index() as u32,
@@ -2504,9 +2561,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     rows_are_requests: bool,
     // The rung's query extent pair — threaded to the attention splice ([`lower_one_node`]).
     query_rows: scratchy_triton_splice::GraphExtent,
+    // The model the graph is of: whose dims table its programs' declared dims are numbered by.
+    model: ModelName<'_>,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
+    let folds = WeightFolds::of(ir);
     // ⭐ THE GEMM WEIGHTS' HOST PAIRS — the union of each weight's matmul consumers'
     // view regions, computed ONCE here: the wiring's `tensor_shapes` and the
     // three-width-laws check's worker law both read this map, so the host pair
@@ -2839,7 +2899,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     {
                         kernel0.push((
                             n.inputs[1].tensor.index() as u32,
-                            n.inputs[0].region.cols.len,
+                            n.inputs[0].region.cols.len(),
                             // DEVICE out extent via the TYPE-SAFE `DeviceWidth` — the SAME rule as the
                             // worker's weight zero-pad and the slot reservation, so the RetileDescriptor
                             // device_size, the per-core address, and the staged buffer agree by
@@ -2853,7 +2913,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                             // For any weight crossing the util floor at m=1 — every dense weight — the two
                             // laws are IDENTICAL at every bucket (both bump), so those manifests are
                             // byte-identical to before.
-                            DeviceWidth::for_pointwise(n.output.region.cols.len).get(),
+                            DeviceWidth::for_pointwise(n.output.region.cols.len()).get(),
                         ));
                         // KSPLIT fp32-merge (lm_head first-test, n>16384): the split weight ALSO needs B
                         // block-weight descriptors `[KB,N]` under reserved tids `ksplit_block_tid(b)`, matching
@@ -2988,7 +3048,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         group_weight_banks[seg].insert(p.bank);
                     }
                 }
-                match lower_one_node(n, ir, active_cap, rows_are_requests, query_rows) {
+                match lower_one_node(n, ir, &folds, active_cap, rows_are_requests, query_rows) {
                     NodeLowering::Ops(v) => {
                         if seg == 0 {
                             prefix.extend(v);
@@ -3017,6 +3077,11 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             unhandled.into_iter().collect::<Vec<_>>().join(", "),
         )));
     }
+    declare_dims(&mut prefix, ir, model);
+    for b in &mut bodies {
+        declare_dims(&mut b.ops, ir, model);
+    }
+    declare_dims(&mut suffix, ir, model);
     for (bi, b) in bodies.iter().enumerate() {
         if b.layer_ids.len() != b.iters as usize {
             return Err(SuperDscError(format!(
@@ -3264,7 +3329,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     host_pairs
                         .get(&t)
                         .map(|&(_, cols)| cols)
-                        .unwrap_or(ir.tensors[t as usize].cols),
+                        .unwrap_or(ir.tensors[t as usize].cols.len()),
                 )
                 .get();
                 let slot = bundle_layout.placements.get(&t);
@@ -3643,6 +3708,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
 #[cfg(test)]
 mod scalar_mul_weight_fold_tests {
     use super::*;
+    use scratchy_subtile::extent::Dims;
     use scratchy_subtile::lower::GemmWeight;
     use scratchy_subtile::subtile_ir::{Region, TensorId, TensorRegion, TensorShape};
 
@@ -3663,13 +3729,13 @@ mod scalar_mul_weight_fold_tests {
         as_result: bool,
     ) -> SubtileIR {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 8 },  // t0 = x
-            TensorShape { rows: 8, cols: 16 }, // t1 = W
-            TensorShape { rows: 1, cols: 16 }, // t2 = x·W
-            TensorShape { rows: 1, cols: 16 }, // t3 = (x·W)·s
-            TensorShape { rows: 16, cols: 4 }, // t4 = W2 (the consumer's own weight)
-            TensorShape { rows: 1, cols: 4 },  // t5 = the consumer's output
-            TensorShape { rows: 1, cols: 16 }, // t6 = spare
+            TensorShape::lit(1, 8),  // t0 = x
+            TensorShape::lit(8, 16), // t1 = W
+            TensorShape::lit(1, 16), // t2 = x·W
+            TensorShape::lit(1, 16), // t3 = (x·W)·s
+            TensorShape::lit(16, 4), // t4 = W2 (the consumer's own weight)
+            TensorShape::lit(1, 4),  // t5 = the consumer's output
+            TensorShape::lit(1, 16), // t6 = spare
         ];
         let whole = |t: usize| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -3692,8 +3758,8 @@ mod scalar_mul_weight_fold_tests {
                     TensorRegion {
                         tensor: TensorId::from_index(2),
                         region: Region {
-                            rows: scratchy_subtile::subtile_ir::Range::new(0, 1),
-                            cols: scratchy_subtile::subtile_ir::Range::new(0, 8),
+                            rows: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(1)),
+                            cols: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(8)),
                         },
                     }
                 } else {
@@ -3737,8 +3803,8 @@ mod scalar_mul_weight_fold_tests {
                     inputs: vec![TensorRegion {
                         tensor: TensorId::from_index(2),
                         region: Region {
-                            rows: scratchy_subtile::subtile_ir::Range::new(0, 1),
-                            cols: scratchy_subtile::subtile_ir::Range::new(0, 8),
+                            rows: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(1)),
+                            cols: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(8)),
                         },
                     }],
                     output: whole(6),
@@ -3746,6 +3812,7 @@ mod scalar_mul_weight_fold_tests {
             );
         }
         SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 3,
             nodes,
@@ -3818,13 +3885,13 @@ mod scalar_mul_weight_fold_tests {
     #[test]
     fn the_fp8_w8a8_multiplier_folds_into_the_dequant_row() {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 8 },  // t0 = qA
-            TensorShape { rows: 8, cols: 16 }, // t1 = qW (fp8 payload)
-            TensorShape { rows: 1, cols: 16 }, // t2 = ws (the dequant row)
-            TensorShape { rows: 1, cols: 16 }, // t3 = (qA·qW)·a·ws
-            TensorShape { rows: 1, cols: 16 }, // t4 = scaled
-            TensorShape { rows: 16, cols: 4 }, // t5 = the consumer's own dense weight
-            TensorShape { rows: 1, cols: 4 },  // t6 = consumer output
+            TensorShape::lit(1, 8),  // t0 = qA
+            TensorShape::lit(8, 16), // t1 = qW (fp8 payload)
+            TensorShape::lit(1, 16), // t2 = ws (the dequant row)
+            TensorShape::lit(1, 16), // t3 = (qA·qW)·a·ws
+            TensorShape::lit(1, 16), // t4 = scaled
+            TensorShape::lit(16, 4), // t5 = the consumer's own dense weight
+            TensorShape::lit(1, 4),  // t6 = consumer output
         ];
         let whole = |t: usize| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -3857,6 +3924,7 @@ mod scalar_mul_weight_fold_tests {
             },
         ];
         let ir: SubtileIR = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 3,
             nodes,
@@ -3874,6 +3942,7 @@ mod scalar_mul_weight_fold_tests {
 #[cfg(test)]
 mod attn_scale_weight_fold_tests {
     use super::*;
+    use scratchy_subtile::extent::Dims;
     use scratchy_subtile::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
 
     /// granite's decode attention chain and its refusals, as one fixture with switches, built
@@ -3913,7 +3982,8 @@ mod attn_scale_weight_fold_tests {
         // so the geometry is inert — it just has to exist.
         let attention = scratchy_subtile::fixtures::attention_at(2, 1, 8, scale);
         let hd = scratchy_ir::model_facts::HeadDim::new(8);
-        let shape = |rows: u32, cols: u32| scratchy_subtile::subtile_ir::SourceShape { rows, cols };
+        let shape =
+            |rows: u32, cols: u32| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
         let sources = vec![
             shape(1, 8),  // 0: x (hidden 8)
             shape(8, 16), // 1: W_q [K=q_width rows? no — row-major [K, N] = [8, 16]]
@@ -3937,40 +4007,40 @@ mod attn_scale_weight_fold_tests {
         };
         let mut ops = vec![
             // 0: q = x · W_q
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 16,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            },
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
             // 1: q_rot = rope_rotate(q, cos, sin)
-            OpDesc {
-                op: SubOp::rope_rotate(hd),
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(6), InputRef::Ext(7)],
-            },
+            OpDesc::literal(
+                SubOp::rope_rotate(hd),
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(6), InputRef::Ext(7)],
+            ),
             // 2: k = x · W_k
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 8,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(2)],
-            },
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(2)],
+            ),
             // 3: k_rot = rope_append(k, cos, sin, v, prefix_k, prefix_v) — writing the paged cache
-            OpDesc {
-                op: SubOp::rope_append(
+            OpDesc::literal(
+                SubOp::rope_append(
                     attention,
                     scratchy_subtile::subtile_ir::RopeClass::Base,
                     0,
                     scratchy_subtile::subtile_ir::AttnMask::Causal,
                     scratchy_subtile::subtile_ir::RopeFormTag::NeoX,
                 ),
-                m: 1,
-                inputs: vec![
+                1,
+                vec![
                     InputRef::Op(2),
                     InputRef::Ext(6),
                     InputRef::Ext(7),
@@ -3978,59 +4048,60 @@ mod attn_scale_weight_fold_tests {
                     InputRef::Ext(4),
                     InputRef::Ext(5),
                 ],
-            },
+            ),
             // 4: attn = AttnDecode(q_rot, prefix_k, prefix_v, k_rot, v)
-            OpDesc {
-                op: SubOp::attn_decode(
+            OpDesc::literal(
+                SubOp::attn_decode(
                     attention,
                     33,
                     scratchy_subtile::subtile_ir::AttnMask::Causal,
                 ),
-                m: 1,
-                inputs: vec![
+                1,
+                vec![
                     q_ref,
                     InputRef::Ext(4),
                     InputRef::Ext(5),
                     k_ref,
                     InputRef::Ext(3),
                 ],
-            },
+            ),
         ];
         if shared_w_q {
             // A second matmul over W_q — the fused-QKV table: one projection weight, two matmuls.
-            ops.push(OpDesc {
-                op: SubOp::MatmulTile {
+            ops.push(OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 16,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            });
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ));
         }
         if shared_q_product {
             // A second consumer of the UNSCALED q product — over its own weight, so it is not
             // itself a fold candidate.
-            ops.push(OpDesc {
-                op: SubOp::MatmulTile {
+            ops.push(OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 4,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(8)],
-            });
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(8)],
+            ));
         }
         if shared_roped_q {
             // A second consumer of the ROPED q — what the fold would hand pre-scaled bytes.
-            ops.push(OpDesc {
-                op: SubOp::MatmulTile {
+            ops.push(OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 4,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(1), InputRef::Ext(8)],
-            });
+                1,
+                vec![InputRef::Op(1), InputRef::Ext(8)],
+            ));
         }
         let input = LoweringInput {
+            dims: Dims::default(),
             sources,
             ops,
             result: 4,
@@ -4069,10 +4140,12 @@ mod attn_scale_weight_fold_tests {
     /// f16 floor gate's permitted class.
     #[test]
     fn the_fp8_attention_folds_into_the_dequant_rows() {
-        let shape = |rows: u32, cols: u32| scratchy_subtile::subtile_ir::SourceShape { rows, cols };
+        let shape =
+            |rows: u32, cols: u32| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
         let attention = scratchy_subtile::fixtures::attention_at(2, 1, 8, 4.0);
         let hd = scratchy_ir::model_facts::HeadDim::new(8);
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: vec![
                 shape(1, 8),  // 0: x
                 shape(8, 16), // 1: qW_q — the fp8 PAYLOAD
@@ -4086,37 +4159,37 @@ mod attn_scale_weight_fold_tests {
                 shape(1, 16), // 9: sin
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 16,
                         weight: GemmWeight::Fp8Dynamic,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
-                },
-                OpDesc {
-                    op: SubOp::rope_rotate(hd),
-                    m: 1,
-                    inputs: vec![InputRef::Op(0), InputRef::Ext(8), InputRef::Ext(9)],
-                },
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
+                ),
+                OpDesc::literal(
+                    SubOp::rope_rotate(hd),
+                    1,
+                    vec![InputRef::Op(0), InputRef::Ext(8), InputRef::Ext(9)],
+                ),
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 8,
                         weight: GemmWeight::Fp8Dynamic,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(3), InputRef::Ext(4)],
-                },
-                OpDesc {
-                    op: SubOp::rope_append(
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(3), InputRef::Ext(4)],
+                ),
+                OpDesc::literal(
+                    SubOp::rope_append(
                         attention,
                         scratchy_subtile::subtile_ir::RopeClass::Base,
                         0,
                         scratchy_subtile::subtile_ir::AttnMask::Causal,
                         scratchy_subtile::subtile_ir::RopeFormTag::NeoX,
                     ),
-                    m: 1,
-                    inputs: vec![
+                    1,
+                    vec![
                         InputRef::Op(2),
                         InputRef::Ext(8),
                         InputRef::Ext(9),
@@ -4124,22 +4197,22 @@ mod attn_scale_weight_fold_tests {
                         InputRef::Ext(6),
                         InputRef::Ext(7),
                     ],
-                },
-                OpDesc {
-                    op: SubOp::attn_decode(
+                ),
+                OpDesc::literal(
+                    SubOp::attn_decode(
                         attention,
                         33,
                         scratchy_subtile::subtile_ir::AttnMask::Causal,
                     ),
-                    m: 1,
-                    inputs: vec![
+                    1,
+                    vec![
                         InputRef::Op(1),
                         InputRef::Ext(6),
                         InputRef::Ext(7),
                         InputRef::Op(3),
                         InputRef::Ext(5),
                     ],
-                },
+                ),
             ],
             result: 4,
             exported: None,

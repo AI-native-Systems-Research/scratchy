@@ -33,6 +33,7 @@
 use ktir_core::arena::Arena;
 use ktir_core::ir::IRFunction;
 use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, embed_row_gather};
+use ktir_superdsc::extent::Extent;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::PlaceId;
 use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
@@ -44,20 +45,7 @@ const K: u32 = 4;
 
 /// One whole-view region of `[rows, cols]` at `tid`.
 fn region(tid: u32, rows: u32, cols: u32, is_out: bool) -> Region {
-    Region {
-        tid,
-        v_rows: rows,
-        v_cols: cols,
-        r_start: 0,
-        c_start: 0,
-        r_len: rows,
-        c_len: cols,
-        r_cover: (0, rows),
-        c_cover: (0, cols),
-        is_out,
-        is_fp8: false,
-        band: None,
-    }
+    Region::whole(tid, [rows, cols].map(Extent::lit), is_out)
 }
 
 /// The node: an `EmbedRowGather` payload stating the entry count.
@@ -84,6 +72,7 @@ fn node() -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }

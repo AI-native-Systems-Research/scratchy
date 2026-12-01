@@ -290,7 +290,14 @@ fn a_whole_tensor_convert_past_its_handle_refuses() {
     let (act, afp8) = (rbl("act", 1, 128), rb_df("afp8", 1, 128, Df::Fp8));
     let mut sym = 0i64;
     let built = assemble_convert::<ktir_superdsc::collective::TpWorld<1>>(
-        "fq", "qfp8ch", 1, 128, &act, &afp8, &mut sym, None,
+        "fq",
+        "qfp8ch",
+        ktir_superdsc::extent::Extent::lit(1),
+        ktir_superdsc::extent::Extent::lit(128),
+        &act,
+        &afp8,
+        &mut sym,
+        None,
     );
     assert!(
         built.as_ref().is_ok_and(|e| e.op.is_some()),
@@ -300,7 +307,16 @@ fn a_whole_tensor_convert_past_its_handle_refuses() {
     let small = rbl("act", 1, 64);
     let r = {
         let mut sym = 0i64;
-        assemble_convert("fq", "qfp8ch", 1, 128, &small, &afp8, &mut sym, None)
+        assemble_convert(
+            "fq",
+            "qfp8ch",
+            ktir_superdsc::extent::Extent::lit(1),
+            ktir_superdsc::extent::Extent::lit(128),
+            &small,
+            &afp8,
+            &mut sym,
+            None,
+        )
     };
     let msg = refused(r);
     assert!(
@@ -318,8 +334,8 @@ fn a_transpose_over_a_handle_smaller_than_its_view_refuses() {
     let mut sym = 0i64;
     let built = try_assemble_restickify_transpose_2d::<ktir_superdsc::collective::TpWorld<1>>(
         "tr",
-        128,
-        128,
+        ktir_superdsc::extent::Extent::lit(128),
+        ktir_superdsc::extent::Extent::lit(128),
         &rbl("t_in", 128, 128),
         &rbl("t_out", 128, 128),
         &mut sym,
@@ -330,8 +346,8 @@ fn a_transpose_over_a_handle_smaller_than_its_view_refuses() {
     let mut sym = 0i64;
     let err = match try_assemble_restickify_transpose_2d::<ktir_superdsc::collective::TpWorld<1>>(
         "tr",
-        128,
-        128,
+        ktir_superdsc::extent::Extent::lit(128),
+        ktir_superdsc::extent::Extent::lit(128),
         &rbl("t_in", 64, 64),
         &rbl("t_out", 128, 128),
         &mut sym,

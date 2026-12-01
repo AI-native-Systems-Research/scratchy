@@ -327,11 +327,7 @@ fn a_split_unpinned_axis_of_the_kernel_is_refused() {
     op.iter = ktir_superdsc::superdsc_opspec::WorkPlan::divide(
         &dims,
         ktir_superdsc::superdsc_opspec::CoreBudget::whole(),
-        |_, _| {
-            let mut m = std::collections::BTreeMap::new();
-            m.insert("in", 2u32);
-            m
-        },
+        |_, _| ktir_superdsc::work_split::Splits::NONE.with(ktir_superdsc::wire::Dim::In, 2),
     )
     .expect("a plan that splits the K axis builds");
     let folds = SdscFoldSet::new(op.iter.cores_used());
@@ -390,14 +386,18 @@ fn the_index_plan_is_the_whole_table_per_core() {
         .iter
         .of_index_entries(&[("mb", PageExtent::single_position())])
         .expect("96 tokens divide by a pin of 1");
-    assert_eq!(plan.extent("mb"), 96, "the whole table");
     assert_eq!(
-        plan.split_of("mb"),
+        plan.extent(ktir_superdsc::wire::Dim::Mb),
+        96,
+        "the whole table"
+    );
+    assert_eq!(
+        plan.split_of(ktir_superdsc::wire::Dim::Mb),
         1,
         "the mb split removed — every core reads the same table"
     );
     assert_eq!(
-        op.iter.split_of("mb"),
+        op.iter.split_of(ktir_superdsc::wire::Dim::Mb),
         32,
         "the OP still divides mb 32 ways (3 rows/core)"
     );
@@ -443,12 +443,10 @@ fn the_plan_under_a_token_plane_gather_splits_mb_only_at_a_multi_stick_out() {
         }
     }
     // THE PLAN IS THE PROBE'S LAW: the entry axis at its own core_split, nothing else.
-    let mut expect: std::collections::BTreeMap<&'static str, u32> =
-        std::collections::BTreeMap::new();
-    expect.insert("mb", 2);
+    let expect = ktir_superdsc::work_split::Splits::NONE.with(ktir_superdsc::wire::Dim::Mb, 2);
     assert_eq!(
         op.iter.splits(),
-        &expect,
+        expect,
         "mb only — core_split(2, 32); the cost model's {{in:2, out:11}} is unwritable under \
          the gather (skip_addr would step a fraction of the expert plane)"
     );
@@ -467,7 +465,7 @@ fn the_plan_under_a_token_plane_gather_splits_mb_only_at_a_multi_stick_out() {
         .of_index_entries(&[("mb", PageExtent::single_position())])
         .expect("2 tokens divide by a pin of 1");
     assert_eq!(
-        plan.split_of("mb"),
+        plan.split_of(ktir_superdsc::wire::Dim::Mb),
         1,
         "the mb split removed from the index plan — every core reads the same table"
     );

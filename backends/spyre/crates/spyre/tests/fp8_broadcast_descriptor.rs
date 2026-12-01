@@ -41,8 +41,8 @@ fn wide_scalar_broadcast_descriptor_matches_proven_forms() {
     // The residual-stream shapes the fp8 quant chain really emits: token rows, feature cols,
     // and the ONE-STICK-wide per-row scale tensors.
     let (m, k) = (
-        RowCount::of_token_rows(31),
-        BlockCols::of_feature_cols(2048),
+        RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(31)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(2048)),
     );
     let stk = BlockCols::of_one_stick(Lanes::FP16);
 

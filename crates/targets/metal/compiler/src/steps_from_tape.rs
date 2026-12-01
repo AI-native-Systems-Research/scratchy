@@ -549,7 +549,7 @@ impl Recording<'_> {
 
     /// The width of the rows source op `i` writes: its output tensor's columns.
     fn width(&self, i: usize) -> st::ActivationWidth {
-        st::ActivationWidth::of_cols(self.graph.shape(self.graph.op_output[i]).cols)
+        st::ActivationWidth::of_cols(self.graph.shape(self.graph.op_output[i]).cols.len())
     }
 
     /// Op `i`'s MLX-affine group and width, as the kernels take them; refused when no kernel is
@@ -872,8 +872,8 @@ impl Recording<'_> {
     /// The width of op `i`'s operand `k` rows: a step's output, or a source's columns.
     fn operand_width(&self, i: usize, k: u8) -> Result<W, StepRefusal> {
         match self.arg(i, k)? {
-            InputRef::Op(a) => Ok(W(self.graph.shape(self.graph.op_output[a]).cols)),
-            InputRef::Ext(e) => Ok(W(self.l.input.sources[e].cols)),
+            InputRef::Op(a) => Ok(W(self.graph.shape(self.graph.op_output[a]).cols.len())),
+            InputRef::Ext(e) => Ok(W(self.l.input.sources[e].cols.len())),
         }
     }
 
@@ -1169,7 +1169,7 @@ impl Recording<'_> {
         let zero = self.embedded_hidden(e);
         let base = self.facts.embed_base.to_string();
         // The embedding table's rows: a drafter reading its target's table writes its target's.
-        let width = st::ActivationWidth::of_cols(self.l.input.sources[e].cols);
+        let width = st::ActivationWidth::of_cols(self.l.input.sources[e].cols.len());
         let (embed, kind) = match self.facts.embed_quant {
             Some((gs, bits)) => (
                 MetalStep::AffineEmbed(zero, gs, bits, width),
@@ -1661,7 +1661,7 @@ impl Recording<'_> {
         let members = steps.iter().flatten().map(|s| self.op_at(i, *s));
         let members = members.collect::<Result<Vec<usize>, _>>()?;
         let no = || self.no(i, Refused::FusionShape);
-        let width = W(self.graph.shape(self.graph.op_output[i]).cols);
+        let width = W(self.graph.shape(self.graph.op_output[i]).cols.len());
         let mut prog = st::RowProgram {
             instrs: [None; st::ROW_PROGRAM_INSTRS],
             inputs: [None; 4],
@@ -1914,7 +1914,7 @@ impl Recording<'_> {
                         rows: RowScale::Times(k),
                         cols,
                     } => (W(cols), k.get()),
-                    _ => (W(self.graph.shape(self.graph.op_output[i]).cols), 1),
+                    _ => (W(self.graph.shape(self.graph.op_output[i]).cols.len()), 1),
                 };
                 // The (w + offset) gain add rides the norm's writes, ahead of its output.
                 let writes = self.gain_add(i)?.into_iter().chain([out]).collect();
@@ -1946,7 +1946,7 @@ impl Recording<'_> {
         };
         let (mut out, mut input, e) = (self.colour(mm)?, self.read(mm, 0)?, self.weight_of(mm)?);
         let layer = self.layer(e);
-        let k = self.graph.tensors[e].rows;
+        let k = self.graph.tensors[e].rows.len();
         let (nd, kd) = (st::NDim(n), st::KDim(k));
         let mut site = self.site(mm, WeightKind::Linear, e)?;
         // What the matmul's folds put around its dot: the norm its input passes through (it reads
@@ -2204,7 +2204,7 @@ impl Recording<'_> {
                 use AttnMask::{Causal, SlidingWindow as Sliding};
                 // `Sliding` matches ANY window size — this dispatch cares only
                 // about the CLASS (which kernel lowers), never the span.
-                let (step, sites) = match (self.l.input.ops[i].m > 1, mask) {
+                let (step, sites) = match (self.l.input.ops[i].m.len() > 1, mask) {
                     (true, Sliding { .. }) => {
                         (S::SlidingAttentionPrefillPaged(q, out, layer, neox), vec![])
                     }
@@ -2282,7 +2282,7 @@ impl Recording<'_> {
                 e.sig.kv_r = Some(layer);
                 // A one-row full-attention decode may pass its partials through the op scratch
                 // (`attention_decode_gqa_int8`).
-                if class == AttnMask::Causal && self.l.input.ops[i].m <= 1 {
+                if class == AttnMask::Causal && self.l.input.ops[i].m.len() <= 1 {
                     e.sig.op_scratch = Access::Write;
                 }
                 e

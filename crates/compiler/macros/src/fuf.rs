@@ -720,7 +720,9 @@ mod tests {
                         | Dim::Mul(_)
                         | Dim::Add(_)
                         | Dim::Div(_, _)
-                        | Dim::FloorDiv(_, _) => {}
+                        | Dim::FloorDiv(_, _)
+                        | Dim::CeilDiv(_, _)
+                        | Dim::Min(_, _) => {}
                     }
                 }
             }

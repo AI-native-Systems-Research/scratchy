@@ -27,7 +27,7 @@ use crate::superdsc_opspec::{DataFormat, Df};
 
 /// HBM SEGMENT each tensor ROLE owns in the packed bundle (≤7; seg7 is the
 /// flex-reserved program segment, never a data operand). Indexes [`crate::wire::SEGMENT_OFFSETS`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, serde::Serialize)]
 pub enum SegRole {
     // DIAGNOSTIC SWAP (2026-06-28): Intermediate↔Activation (was 0/3) to land the SFP
     // transcendental's operands (meps/inv = Intermediates) in REGION 0 like torch-spyre's
@@ -119,7 +119,7 @@ pub const WEIGHT_SPILL_SEGS: [usize; 1] = [6];
 /// (49.1 of 49.6 ms) in the MLP group: 224 sticks on 32 cores is 7 sticks a core, a prime, so each of
 /// gate and up ran 7 one-stick trips where 200 sticks on 25 cores runs 4 two-stick trips. The suffix
 /// that reads the spilled embedding ran 3.37 ms a step against 3.35 ms in place.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum WeightTail {
     /// Every weight sits in the weight segment: it fits one device region.
     #[default]
@@ -178,7 +178,7 @@ impl KvBank {
 }
 
 /// One tensor's global placement in the packed bundle.
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Hash, serde::Serialize)]
 pub struct TensorPlacement {
     /// SubtileIR tensor id (the stable global name is `t{id}`).
     pub tid: u32,
@@ -202,7 +202,7 @@ pub struct TensorPlacement {
 /// contiguous `device_size` order.
 ///
 /// [`DeviceTileLayout`]: crate::superdsc_opspec::DeviceTileLayout
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Hash, serde::Serialize)]
 pub struct RetileDescriptor {
     /// Device extents in dim_map order, e.g. `[out/64, in, 64]` for a `[in,out]` KERNEL.
     pub device_size: Vec<u64>,
@@ -417,7 +417,7 @@ pub struct BundleLayout {
 /// hands out `[align128(cursor), +align128(bytes))` and advances the cursor past it, recording the
 /// offset and the size together. No two names can share a byte, and no name can have an offset
 /// without a size — the facts an after-the-fact overlap audit used to re-check.
-#[derive(Clone, Debug, Default, serde::Serialize)]
+#[derive(Clone, Debug, Default, Hash, serde::Serialize)]
 pub struct SynthAlloc {
     next: u64,
     map: std::collections::BTreeMap<String, u64>,
@@ -614,22 +614,31 @@ pub struct LxScope {
 pub struct OpLocalClass(u64);
 
 /// An op-local pin's SHAPE: `rows` one-stick fp16 rows — the per-row scalar an op chain writes and
-/// reads back (the rmsnorm `rinv`). `rows` is non-zero by type, so the footprint is at least one
-/// stick and its class is positive by construction.
+/// reads back (the rmsnorm `rinv`). `rows` is non-zero by construction, so the footprint is at
+/// least one stick and its class is positive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpLocalShape {
-    rows: std::num::NonZeroU32,
+    rows: crate::sdsc_abstract::RowCount,
 }
 
 impl OpLocalShape {
-    /// `rows` one-stick rows.
-    pub const fn rows_of_one_stick(rows: std::num::NonZeroU32) -> OpLocalShape {
-        OpLocalShape { rows }
+    /// `rows` one-stick rows; `None` for no row.
+    pub const fn rows_of_one_stick(rows: crate::sdsc_abstract::RowCount) -> Option<OpLocalShape> {
+        if rows.get() == 0 {
+            None
+        } else {
+            Some(OpLocalShape { rows })
+        }
     }
 
     /// The pin's row count.
     pub const fn rows(self) -> u32 {
         self.rows.get()
+    }
+
+    /// The pin's rows, with the dim they are the value of.
+    pub const fn row_count(self) -> crate::sdsc_abstract::RowCount {
+        self.rows
     }
 
     /// The pin's width, one fp16 stick.
@@ -818,6 +827,60 @@ pub(crate) fn window_fits_declared(
         ));
     }
     Ok(())
+}
+
+/// ⭐ A LAYOUT'S IDENTITY, HASHED AS THE VALUE IT IS: every field a bundle's placements and its
+/// serialized plan state, each in its own type (a float as its bits). The exhaustive destructure is
+/// the guard: a field added to the layout names itself here or does not compile, so no field the
+/// plan carries can be left out of the bundle's fingerprint. The interior-mutable working state
+/// (the name table, the cursors, the planner's probe and plan, the arrangement authority) is the
+/// lowering's scratch, not the plan, and is not hashed — as the serialized plan never carried it.
+impl std::hash::Hash for BundleLayout {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        let BundleLayout {
+            placements,
+            ids: _,
+            inter_cursor: _,
+            segment_bytes,
+            weight_bank_bytes,
+            kv_bank_bytes,
+            kv_block_banks: _,
+            weight_tail,
+            kernel_weights,
+            scalarmul_scales,
+            weight_scale_folds,
+            rope_class_hds,
+            attn_class_hds,
+            synth,
+            lx: _,
+            lx_planned: _,
+            lx_probe: _,
+            lx_division: _,
+            arrangements: _,
+            kv_request_stride_bytes,
+            num_sources,
+            resident_source_tids,
+            frames: _,
+        } = self;
+        placements.hash(h);
+        segment_bytes.hash(h);
+        weight_bank_bytes.hash(h);
+        kv_bank_bytes.hash(h);
+        weight_tail.hash(h);
+        kernel_weights.hash(h);
+        for s in scalarmul_scales {
+            s.to_bits().hash(h);
+        }
+        for (tid, m) in weight_scale_folds {
+            (tid, m.to_bits()).hash(h);
+        }
+        rope_class_hds.hash(h);
+        attn_class_hds.hash(h);
+        synth.borrow().hash(h);
+        kv_request_stride_bytes.hash(h);
+        num_sources.hash(h);
+        resident_source_tids.hash(h);
+    }
 }
 
 impl BundleLayout {

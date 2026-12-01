@@ -1,0 +1,16 @@
+[package]
+name = "scratchy-target-spyre-bake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The device compile of the selected models: dxp over the op tape's statics, in the models crate's build path — the one crate of the bake that links dxp"
+
+[features]
+# THE CHIP, forwarded to dxp's (and so ktir-core's) one selection, as every spyre crate forwards it.
+snt1p0 = ["dxp-frontend/snt1p0"]
+
+[dependencies]
+# dxp's pipeline in Rust: each launch group of the tape compiled with it.
+dxp-frontend = { workspace = true }
+# The tape's types: the groups it is handed and the compiled groups it hands back.
+ktir-superdsc = { path = "../../ktir/ktir-superdsc" }

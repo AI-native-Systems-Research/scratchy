@@ -14,8 +14,9 @@
 
 use std::collections::HashMap;
 
+use crate::extent::Extent;
 use crate::handoff::{EmbedState, Expansion, ExpansionId, LoweredDecode};
-use crate::lower::{ArchOp, InputRef, LoweringInput, OpDesc, kv_operand_bias};
+use crate::lower::{ArchOp, ColsDim, InputRef, LoweringInput, OpDesc, kv_operand_bias};
 use crate::subtile_ir::{KvOperand, RopeFormTag, SubOp};
 
 /// An attention's STEP SEGMENT, by role — the new tokens' `(K, V)` it reads beside its resident
@@ -217,7 +218,7 @@ pub fn expand_kv_codec(
         match od.op {
             SubOp::RopeAppend { .. } | SubOp::KvAppend { .. } => x.writer(i, facts)?,
             SubOp::AttnDecode { .. } => {
-                let around = if od.m == 1 {
+                let around = if od.m.len() == 1 {
                     &facts.decode
                 } else {
                     &facts.prefill
@@ -234,6 +235,7 @@ pub fn expand_kv_codec(
     Ok(l.with_ops(
         LoweringInput {
             sources: l.input.sources.clone(),
+            dims: l.input.dims.clone(),
             ops: x.ops,
             result: x.read_as[l.input.result],
             exported: l.input.exported.map(|e| x.read_as[e]),
@@ -329,12 +331,18 @@ impl Expander<'_> {
     fn push(
         &mut self,
         op: ArchOp,
-        m: u32,
+        m: Extent,
         inputs: Vec<InputRef>,
+        cols: ColsDim,
         tile: Option<(u32, u8)>,
         expansion: Option<Expansion>,
     ) -> usize {
-        self.ops.push(OpDesc { op, m, inputs });
+        self.ops.push(OpDesc {
+            op,
+            m,
+            inputs,
+            cols,
+        });
         self.tiles.push(tile);
         self.expansion.push(expansion);
         self.ops.len() - 1
@@ -344,7 +352,7 @@ impl Expander<'_> {
     fn push_own(&mut self, i: usize, expansion: Option<Expansion>) -> usize {
         let od = &self.l.input.ops[i];
         let inputs = od.inputs.iter().map(|r| self.input(*r)).collect();
-        let at = self.push(od.op, od.m, inputs, self.l.op_tiles[i], expansion);
+        let at = self.push(od.op, od.m, inputs, od.cols, self.l.op_tiles[i], expansion);
         self.at[i] = at;
         at
     }
@@ -387,7 +395,8 @@ impl Expander<'_> {
             let inputs = inputs.into_iter().map(|r| self.input(r)).collect();
             let encode = SubOp::KvEncode { operand: g.step };
             let guard = Some(g.guard);
-            let e = self.push(encode, m, inputs, None, Some(Expansion { id, guard }));
+            let expansion = Some(Expansion { id, guard });
+            let e = self.push(encode, m, inputs, ColsDim::Derived, None, expansion);
             // It reads the cache half through the cache, not the writer.
             self.unnamed_reads.push((at, e));
             packed.push((g.step, e));
@@ -440,7 +449,8 @@ impl Expander<'_> {
             match g.step {
                 Before::Stage(operand) => {
                     let stage = SubOp::KvStage { operand };
-                    staged.push(self.push(stage, m, vec![packed_of(operand)?], None, expansion));
+                    let read = vec![packed_of(operand)?];
+                    staged.push(self.push(stage, m, read, ColsDim::Derived, None, expansion));
                 }
             }
         }
@@ -471,7 +481,7 @@ impl Expander<'_> {
                     (SubOp::AttnPackedKv, inputs)
                 }
             };
-            out = self.push(op, m, inputs, self.tiles[out], expansion);
+            out = self.push(op, m, inputs, ColsDim::Derived, self.tiles[out], expansion);
         }
         self.read_as[i] = out;
         Ok(())
@@ -552,6 +562,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
                     op: SubOp::rope_rotate(head_dim),
                     m: od.m,
                     inputs: vec![operand(0)?, operand(1)?, operand(2)?],
+                    cols: ColsDim::Derived,
                 });
                 // The rotated K is the tile the writer's output realized.
                 tiles.push(l.op_tiles[i]);
@@ -589,6 +600,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
                     op: od.op,
                     m: od.m,
                     inputs,
+                    cols: od.cols,
                 });
                 tiles.push(l.op_tiles[i]);
                 expansion.push(l.op_expansion[i]);
@@ -613,6 +625,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
                 op: SubOp::KvQuantize { operand, scales },
                 m: od.m,
                 inputs: vec![x],
+                cols: ColsDim::Derived,
             });
             tiles.push(None);
             expansion.push(own);
@@ -624,6 +637,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
             op: writer,
             m: od.m,
             inputs: vec![kq, vq, k_cache, v_cache],
+            cols: ColsDim::Derived,
         });
         tiles.push(rotation.map_or(l.op_tiles[i], |_| None));
         expansion.push(own);
@@ -633,6 +647,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
     Ok(l.with_ops(
         LoweringInput {
             sources: l.input.sources.clone(),
+            dims: l.input.dims.clone(),
             ops: out,
             result: read_as[l.input.result],
             exported: l.input.exported.map(|e| read_as[e]),
@@ -651,6 +666,7 @@ pub fn expand_kv_quantize<E: EmbedState>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::Extent;
     use crate::fixtures::{
         INT8_SHAPED_CODEC as FACTS, front_end_lowered as lowered, one_layer_attention,
         one_layer_input_shaped,
@@ -662,7 +678,7 @@ mod tests {
     /// The one-layer fixture (llama-shaped, head dim `hd`) with every op `m` rows.
     fn layer(hd: u32, m: u32) -> LoweredDecode {
         let mut input = one_layer_input_shaped(256, 64, 512, hd);
-        input.ops.iter_mut().for_each(|od| od.m = m);
+        input.ops.iter_mut().for_each(|od| od.m = Extent::lit(m));
         lowered(input)
     }
 
@@ -683,22 +699,19 @@ mod tests {
         let unrotated = |m: u32| {
             let mut input = one_layer_input_shaped(256, 64, 512, 64);
             // The query as projected; K and V written as projected.
-            input.ops[4] = OpDesc {
-                op: SubOp::ScalarMul { scale: 1.0 },
+            input.ops[4] =
+                OpDesc::literal(SubOp::ScalarMul { scale: 1.0 }, m, vec![InputRef::Op(1)]);
+            input.ops[5] = OpDesc::literal(
+                SubOp::kv_append(attention, HeadDim::new(64), 0, AttnMask::Causal),
                 m,
-                inputs: vec![InputRef::Op(1)],
-            };
-            input.ops[5] = OpDesc {
-                op: SubOp::kv_append(attention, HeadDim::new(64), 0, AttnMask::Causal),
-                m,
-                inputs: vec![
+                vec![
                     InputRef::Op(2),
                     InputRef::Op(3),
                     InputRef::Ext(7),
                     InputRef::Ext(8),
                 ],
-            };
-            input.ops.iter_mut().for_each(|od| od.m = m);
+            );
+            input.ops.iter_mut().for_each(|od| od.m = Extent::lit(m));
             expand_kv_codec(&lowered(input), &FACTS).expect("expands")
         };
         use InputRef::{Ext, Op};
@@ -780,9 +793,9 @@ mod tests {
     #[test]
     fn a_sinks_attention_twins_with_its_trailing_weight() {
         let mut input = one_layer_input_shaped(256, 64, 512, 64);
-        input.ops.iter_mut().for_each(|od| od.m = 1);
+        input.ops.iter_mut().for_each(|od| od.m = Extent::lit(1));
         let sinks = input.sources.len();
-        input.sources.push(SourceShape { rows: 1, cols: 4 });
+        input.sources.push(SourceShape::lit(1, 4));
         input.ops[6].inputs.push(InputRef::Ext(sinks));
         let x = expand_kv_codec(&lowered(input), &FACTS).expect("expands");
         use InputRef::{Ext, Op};
@@ -839,13 +852,13 @@ mod tests {
         let SubOp::AttnDecode { .. } = l.input.ops[6].op else {
             panic!("op 6 is the fixture's attention");
         };
-        l.input.ops[6] = OpDesc {
-            op: SubOp::EncoderAttn {
+        l.input.ops[6] = OpDesc::literal(
+            SubOp::EncoderAttn {
                 attention: one_layer_attention(256, 64, 64),
             },
-            m: 1,
-            inputs: vec![InputRef::Op(4), InputRef::Op(5), InputRef::Op(3)],
-        };
+            1,
+            vec![InputRef::Op(4), InputRef::Op(5), InputRef::Op(3)],
+        );
         let x = expand_kv_codec(&l, &FACTS).expect("expands");
         assert_eq!(
             shape(&x)[5..9],
@@ -925,13 +938,13 @@ mod tests {
     fn an_encode_reads_its_operands_bias_projection() {
         let mut input = one_layer_input_shaped(256, 64, 512, 64);
         let bias = input.sources.len();
-        input.sources.push(SourceShape { rows: 1, cols: 64 });
+        input.sources.push(SourceShape::lit(1, 64));
         // K = k_proj (op 2, weight source 3) + its bias; the rope (now op 6) appends it.
-        let biased = OpDesc {
-            op: SubOp::Elementwise(EwKind::BiasAdd),
-            m: 1,
-            inputs: vec![InputRef::Op(2), InputRef::Ext(bias)],
-        };
+        let biased = OpDesc::literal(
+            SubOp::Elementwise(EwKind::BiasAdd),
+            1,
+            vec![InputRef::Op(2), InputRef::Ext(bias)],
+        );
         insert(&mut input, 4, biased);
         input.ops[6].inputs[0] = InputRef::Op(4);
         let x = expand_kv_codec(&lowered(input), &FACTS).expect("expands");
@@ -1023,16 +1036,12 @@ mod tests {
         use scratchy_ir::model_facts::HeadDim;
         let attention = one_layer_attention(256, 64, 64);
         let mut input = one_layer_input_shaped(256, 64, 512, 64);
-        input.ops[4] = OpDesc {
-            op: SubOp::ScalarMul { scale: 1.0 },
-            m: 1,
-            inputs: vec![Op(1)],
-        };
-        input.ops[5] = OpDesc {
-            op: SubOp::kv_append(attention, HeadDim::new(64), 0, AttnMask::Causal),
-            m: 1,
-            inputs: vec![Op(2), Op(3), Ext(7), Ext(8)],
-        };
+        input.ops[4] = OpDesc::literal(SubOp::ScalarMul { scale: 1.0 }, 1, vec![Op(1)]);
+        input.ops[5] = OpDesc::literal(
+            SubOp::kv_append(attention, HeadDim::new(64), 0, AttnMask::Causal),
+            1,
+            vec![Op(2), Op(3), Ext(7), Ext(8)],
+        );
         let x = expand_kv_quantize(&lowered(input), scratchy_ir::KvCacheScales::Unscaled)
             .expect("expands");
         assert_eq!(

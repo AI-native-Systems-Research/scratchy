@@ -77,7 +77,7 @@ fn emit(member: OpFunc, geom: TopKGeom) -> Result<serde_json::Value, String> {
     Ok(serde_json::to_value(&e.op).unwrap())
 }
 
-/// The emitted dsc body (`dscs_[0]["topk"]`) — the level `N_`, the layouts, the computeOp row
+/// The emitted dsc body (`dscs_["topk"]`) — the level `N_`, the layouts, the computeOp row
 /// and `constantInfo_` live at.
 fn body(d: &serde_json::Value) -> &serde_json::Value {
     &d["dscs_"][0]["topk"]

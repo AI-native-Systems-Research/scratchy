@@ -457,7 +457,7 @@ fn run_loaded(
         kv_bank_bytes: std::borrow::Cow::Owned(Vec::new()),
         // No weight tail to spill: a single-kernel bundle's parameters are one region each.
         weight_tail: scratchy_target_spyre::bundle_code::WeightTail::InPlace,
-        places: std::borrow::Cow::Owned(places),
+        places: places.into(),
         kernel_weights: std::borrow::Cow::Owned(Vec::new()),
         // The producer's scalar registry. `layout::for_node` fills it for an rmsnorm epsilon or a
         // scalarmul multiplier; a bundle whose ops read none states an empty one, and an empty one is

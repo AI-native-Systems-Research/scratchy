@@ -13,7 +13,8 @@
 
 use crate::device_gen::DeviceGen;
 use crate::superdsc_opspec::{CoreBudget, DataFormat, Df, Fp16, ItDim, WorkPlan};
-use std::collections::BTreeMap;
+use crate::wire::Dim;
+use crate::work_split::Splits;
 
 /// Corelets per compute tile — READ from the baked generation's table
 /// (`<Baked as DeviceGen>::CORELETS`, the vendor's own default, under its
@@ -37,10 +38,10 @@ pub const MAX_SPAN_BYTES: u64 = 256 * 1024 * 1024;
 // ───────────────────────────────────────────────────────────────────────────
 
 /// Largest divisor of `size` that does not exceed `max_cores` (so the split is
-/// always even). `core_split(384, 32) = 32`; `core_split(320, 32) = 16` (320 =
-/// 2^6·5, largest divisor ≤32 is 16). Mirrors work_division.py `core_split`.
-pub fn core_split(size: u32, max_cores: u32) -> u32 {
-    let mut i = max_cores.min(size.max(1));
+/// always even). `core_split(384, 32) = 32`; `core_split(200, 32) = 25` (200 =
+/// 2^3·5^2, largest divisor ≤32 is 25). Mirrors work_division.py `core_split`.
+pub const fn core_split(size: u32, max_cores: u32) -> u32 {
+    let mut i = min(max_cores, if size == 0 { 1 } else { size });
     while i >= 1 {
         if size.is_multiple_of(i) {
             return i;
@@ -50,15 +51,70 @@ pub fn core_split(size: u32, max_cores: u32) -> u32 {
     1
 }
 
+/// `a.min(b)`, in `const` context.
+const fn min(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+/// The first of `dims` that is `want`, unreduced and off the stick axis: the op's row dim of that
+/// name, as the splitters read it.
+const fn row_dim(dims: &[ItDim], want: Dim) -> Option<ItDim> {
+    let mut i = 0;
+    while i < dims.len() {
+        let d = dims[i];
+        if d.dim as usize == want as usize && !d.is_reduction && !d.is_stick {
+            return Some(d);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// `dims`' places, ordered by descending extent, ties in `dims` order (a stable sort), each kept
+/// only if `keep` says so: the order the splitters spend their cores in. `len` of them are filled.
+const fn largest_first(dims: &[ItDim], keep: [bool; Dim::COUNT]) -> ([usize; Dim::COUNT], usize) {
+    let mut order = [0usize; Dim::COUNT];
+    let mut len = 0;
+    let mut i = 0;
+    while i < dims.len() {
+        if keep[i] {
+            // Insert after every kept dim at least as large (stable).
+            let mut at = len;
+            while at > 0 && dims[order[at - 1]].size.get() < dims[i].size.get() {
+                order[at] = order[at - 1];
+                at -= 1;
+            }
+            order[at] = i;
+            len += 1;
+        }
+        i += 1;
+    }
+    (order, len)
+}
+
+/// A dim's split basis: its stick count at its own format if it is the stick axis, else its extent.
+const fn basis(d: ItDim) -> u32 {
+    if d.is_stick {
+        d.size.get().div_ceil(d.df.elems_per_stick())
+    } else {
+        d.size.get()
+    }
+}
+
 /// The cores a gather or scatter of `entries` index entries divides over: the most, at most
 /// `max_cores`, that split the entries evenly into runs each dividing `stick` (the entries one index
 /// register holds) — so no core's run straddles two sticks of the table
 /// (`emit::index_stick_starts`). At most `stick` entries it is [`core_split`]: one entry a core.
 /// `None` when no division does (more entries than `max_cores` sticks).
-pub fn index_core_split(entries: u32, max_cores: u32, stick: u32) -> Option<u32> {
-    (1..=max_cores.min(entries.max(1)))
-        .rev()
-        .find(|&c| entries.is_multiple_of(c) && stick.is_multiple_of(entries / c))
+pub const fn index_core_split(entries: u32, max_cores: u32, stick: u32) -> Option<u32> {
+    let mut c = min(max_cores, if entries == 0 { 1 } else { entries });
+    while c >= 1 {
+        if entries.is_multiple_of(c) && stick.is_multiple_of(entries / c) {
+            return Some(c);
+        }
+        c -= 1;
+    }
+    None
 }
 
 /// ⭐⭐⭐ THE ONE-ROW MATMUL'S CORE FILL — `(out, in)` cores for a matmul whose `mb` is one row, both in
@@ -89,14 +145,18 @@ pub fn index_core_split(entries: u32, max_cores: u32, stick: u32) -> Option<u32>
 ///
 /// When `out` alone already fills `max_cores` (or nothing larger exists) this returns `(out, 1)` —
 /// the out-only split, byte-identical to what one row emitted before the fill.
-pub fn one_row_core_fill(out_sticks: u32, in_sticks: u32, max_cores: u32) -> (u32, u32) {
+pub const fn one_row_core_fill(out_sticks: u32, in_sticks: u32, max_cores: u32) -> (u32, u32) {
     let mut best = (core_split(out_sticks, max_cores), 1u32);
     let mut o = 1u32;
-    while o <= out_sticks.min(max_cores) {
+    while o <= min(out_sticks, max_cores) {
         if out_sticks.is_multiple_of(o) {
             let mut i = 1u32;
-            while i <= in_sticks.min(max_cores / o) {
-                if in_sticks.is_multiple_of(i) && (o * i, o) > (best.0 * best.1, best.0) {
+            while i <= min(in_sticks, max_cores / o) {
+                // `(o * i, o) > (best cores, best out)`, lexicographically.
+                let (cores, best_cores) = (o * i, best.0 * best.1);
+                if in_sticks.is_multiple_of(i)
+                    && (cores > best_cores || (cores == best_cores && o > best.0))
+                {
                     best = (o, i);
                 }
                 i += 1;
@@ -108,7 +168,7 @@ pub fn one_row_core_fill(out_sticks: u32, in_sticks: u32, max_cores: u32) -> (u3
 }
 
 /// Stick count for an extent on the stick axis: ceil(size / 64) for fp16.
-pub fn stick_count(elems: u32) -> u32 {
+pub const fn stick_count(elems: u32) -> u32 {
     elems.div_ceil(FP16_ELEMS_PER_STICK)
 }
 
@@ -455,72 +515,43 @@ impl DeviceWidth {
 /// Example (the real `sdsc_bmm_autoBuffer.json`): dims mb=384(out), out=384(out),
 /// in=64(reduction) → split `out` 2 and `mb` 16 → 32 cores
 /// (`numWkSlicesPerDim_:{out:2, mb:16}`), reduction `in` left unsplit.
-pub fn distribute_cores(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str, u32> {
-    let mut splits: BTreeMap<&'static str, u32> = BTreeMap::new();
+pub const fn distribute_cores(dims: &[ItDim], max_cores: u32) -> Splits {
+    let mut splits = Splits::NONE;
     let mut remaining = max_cores;
-
-    // ── ROW (mb/free) dim FIRST — unify with the matmul's mb-first partition (`matmul_split_map` ⭐). ──
-    // A FLAT (row-major, `mq_flat_activation`) mq>1 activation lives in HBM row-major: the per-core start
-    // is `r·cols` and the coordInfo walks the row's features CONTIGUOUSLY (stick-groups `eps` apart). If
-    // instead the OUT dim is split and mb is left WHOLE (the old largest-first order), a core owns one
-    // 64-stick across ALL rows but the walk still advances each row by `eps` — so row `r` of out-core `c`
-    // lands at `(c+r)·eps` (ROW-MIXING: scalarmul wrote only `mb+out/eps−1` of `mb·out/eps` stick-groups,
-    // measured `nz=3968=(c+r)·64`). Splitting `mb` first makes each core own WHOLE rows (≤1 row/core for
-    // mq ≤ cores), so the flat start alone places the row and there is no mb-stride to mis-walk — the
-    // SAME reason the matmul (mb-split) is correct while the pointwise (out-split) was not. Byte-identical
-    // at mb==1 (decode: `core_split(1,·)=1`, falls through to the out loop) and for single-stick ops (a
-    // 1-stick `out` can't split, so mb was split anyway). NOTE: mq > cores leaves >1 row/core → the
-    // mb-walk row-mixing returns; that regime needs the per-tensor flat `stride_map` (see
-    // `element_arrangement_design.md`), not just the split.
-    if let Some(mb) = dims
-        .iter()
-        .find(|d| d.name == "mb" && !d.is_reduction && !d.is_stick)
-    {
-        let split = core_split(mb.size, remaining);
+    // ROW (mb) FIRST (see above).
+    if let Some(mb) = row_dim(dims, Dim::Mb) {
+        let split = core_split(mb.size.get(), remaining);
         if split > 1 {
-            splits.insert(mb.name, split);
+            splits = splits.with(mb.dim, split);
             remaining /= split;
         }
     }
-
-    // Then the remaining OUTPUT dims, largest extent first (most parallelism, no PSUM merge).
-    let mut outs: Vec<&ItDim> = dims
-        .iter()
-        .filter(|d| !d.is_reduction && d.name != "mb")
-        .collect();
-    outs.sort_by_key(|d| std::cmp::Reverse(d.size));
-    for d in outs {
+    // Then the remaining OUTPUT dims, largest extent first (most parallelism, no PSUM merge). Stick
+    // dims split by STICK COUNT at the dim's OPERAND format (fp16=64, fp8/int8=128) — NOT a
+    // hardcoded 64: a fp8-output op (the qfp8ch activation quantizer) whose stick dim is split at
+    // the fp16 64-basis hands a core a 64-wide slab = HALF a 128-fp8 stick (dxp
+    // `L3DlOpsScheduler:1070`).
+    let mut keep = [false; Dim::COUNT];
+    let mut i = 0;
+    while i < dims.len() {
+        keep[i] = !dims[i].is_reduction && dims[i].dim as usize != Dim::Mb as usize;
+        i += 1;
+    }
+    let (order, len) = largest_first(dims, keep);
+    let mut k = 0;
+    while k < len {
         if remaining <= 1 {
             break;
         }
-        // Stick dims split by STICK COUNT at the dim's OPERAND format (fp16=64, fp8/int8=128) —
-        // NOT a hardcoded 64. A fp8-output op (the qfp8ch activation quantizer) whose stick dim is
-        // split at the fp16 64-basis hands a core a 64-wide slab = HALF a 128-fp8 stick (dxp
-        // `L3DlOpsScheduler:1070`). Deriving from `df` keeps each core ≥1 whole DF-stick. fp16
-        // dims are byte-identical (df.elems_per_stick()==64==the old stick_count basis).
-        let basis = if d.is_stick {
-            d.size.div_ceil(d.df.elems_per_stick())
-        } else {
-            d.size
-        };
-        let split = core_split(basis, remaining);
+        let d = dims[order[k]];
+        let split = core_split(basis(d), remaining);
         if split > 1 {
-            splits.insert(d.name, split);
+            splits = splits.with(d.dim, split);
             remaining /= split;
         }
+        k += 1;
     }
-
-    // NO reduction-dim split. Splitting the reduced dim makes each core compute a
-    // PARTIAL result that must accumulate into the SAME output address — but the
-    // #50 per-core addressing gives those cores one shared output byte with no
-    // confirmed PSUM-accumulate semantic for a standalone reduce (unlike matmul,
-    // which rides its own `matmul_split_map`). That is exactly the collision the
-    // #50 build guard rejects (observed: RMSNorm mean `[1,576]→[1,1]` over 32
-    // cores → all write 0x4_0000_0000). So an op routed through `distribute_cores`
-    // (reduce / pointwise / silu) splits ONLY its disjoint OUTPUT dims; a reduce
-    // whose output is one stick (decode m=1) correctly lands on 1 core (it is tiny
-    // — the 211 matmuls are where the 32-core win lives). Cross-core PSUM reduce is
-    // a future optimization that needs the accumulate addressing, not this path.
+    // NO reduction-dim split (see above).
     splits
 }
 
@@ -528,19 +559,18 @@ pub fn distribute_cores(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str
 /// the reduced axis's stick count within the core budget, so every core's run is whole sticks. Reached
 /// only through `reduce::ReduceDivision::ReducedAxis`, whose op's template combines the per-core
 /// partials. A reduction with no reduced stick axis takes no split.
-pub fn distribute_cores_reduced_axis(
-    dims: &[ItDim],
-    max_cores: u32,
-) -> BTreeMap<&'static str, u32> {
-    let mut splits = BTreeMap::new();
-    if let Some(d) = dims.iter().find(|d| d.is_reduction && d.is_stick) {
-        let sticks = d.size.div_ceil(d.df.elems_per_stick()).max(1);
-        let split = core_split(sticks, max_cores);
-        if split > 1 {
-            splits.insert(d.name, split);
+pub const fn distribute_cores_reduced_axis(dims: &[ItDim], max_cores: u32) -> Splits {
+    let mut i = 0;
+    while i < dims.len() {
+        let d = dims[i];
+        if d.is_reduction && d.is_stick {
+            let sticks = d.size.get().div_ceil(d.df.elems_per_stick());
+            let split = core_split(if sticks == 0 { 1 } else { sticks }, max_cores);
+            return Splits::NONE.with(d.dim, split);
         }
+        i += 1;
     }
-    splits
+    Splits::NONE
 }
 
 /// ⭐⭐⭐ HOW AN ELEMENTWISE OP's CORES ARE SPENT — rows first or sticks first, decided by the op's operand
@@ -578,13 +608,12 @@ pub enum EwDivision {
 /// budget, as many cores as divide `n` evenly ([`core_split`]), each holding that many consecutive
 /// groups (a decode batch's `J · B · KV` blocks over 32 cores, 8 blocks a core). [`distribute_cores`]
 /// for an op whose rows the groups do not divide.
-pub fn row_groups(dims: &[ItDim], max_cores: u32, n: u32) -> BTreeMap<&'static str, u32> {
+pub const fn row_groups(dims: &[ItDim], max_cores: u32, n: u32) -> Splits {
     let cores = core_split(n, max_cores);
-    match dims
-        .iter()
-        .find(|d| d.name == "mb" && !d.is_reduction && !d.is_stick)
-    {
-        Some(mb) if cores > 1 && mb.size.is_multiple_of(n) => BTreeMap::from([(mb.name, cores)]),
+    match row_dim(dims, Dim::Mb) {
+        Some(mb) if cores > 1 && mb.size.get().is_multiple_of(n) => {
+            Splits::NONE.with(mb.dim, cores)
+        }
         _ => distribute_cores(dims, max_cores),
     }
 }
@@ -636,8 +665,13 @@ impl EwDivision {
     /// The splitter this division names, in the shape [`WorkPlan::divide`] takes. [`Self::Law`] is not a
     /// splitter until it is resolved, so it names the rows-first one — the law's answer when there is
     /// nothing to resolve it on — and every door resolves before asking.
-    pub fn splitter(self) -> impl Fn(&[ItDim], u32) -> BTreeMap<&'static str, u32> {
-        move |dims, max_cores| match self {
+    pub fn splitter(self) -> impl Fn(&[ItDim], u32) -> Splits {
+        move |dims, max_cores| self.split(dims, max_cores)
+    }
+
+    /// The split this division makes of `dims` over `max_cores` cores.
+    pub const fn split(self, dims: &[ItDim], max_cores: u32) -> Splits {
+        match self {
             EwDivision::Law | EwDivision::RowsFirst => distribute_cores(dims, max_cores),
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
@@ -678,7 +712,7 @@ impl EwDivision {
 /// gathered matmul arm states it inline over its own re-division. Both cite the same
 /// `skip_addr` derivation; this type is where the law lives for the door that hit it.
 pub struct GatherSplit {
-    splits: BTreeMap<&'static str, u32>,
+    splits: Splits,
 }
 
 impl GatherSplit {
@@ -691,7 +725,7 @@ impl GatherSplit {
     pub fn over_entries(dims: &[ItDim], max_cores: u32, entry_page: u32) -> Result<Self, String> {
         let Some(mb) = dims
             .iter()
-            .find(|d| d.name == "mb" && !d.is_reduction && !d.is_stick)
+            .find(|d| d.dim == crate::wire::Dim::Mb && !d.is_reduction && !d.is_stick)
         else {
             return Err(
                 "the op's work plan has no `mb` dim for the entries to enumerate — a gathered \
@@ -699,27 +733,24 @@ impl GatherSplit {
                     .to_string(),
             );
         };
-        if entry_page == 0 || mb.size % entry_page != 0 {
+        if entry_page == 0 || mb.size.get() % entry_page != 0 {
             return Err(format!(
                 "the gather pages `mb` by {entry_page} position(s) and the axis is {} \
                  positions — an entry would cover a fraction of the axis, and a partial entry \
                  is an address",
-                mb.size
+                mb.size.get()
             ));
         }
-        let entries = mb.size / entry_page;
-        let mut splits = BTreeMap::new();
-        let split = core_split(entries, max_cores);
-        if split > 1 {
-            splits.insert(mb.name, split);
-        }
-        Ok(GatherSplit { splits })
+        let entries = mb.size.get() / entry_page;
+        Ok(GatherSplit {
+            splits: Splits::NONE.with(mb.dim, core_split(entries, max_cores)),
+        })
     }
 
     /// The minted split — `mb` alone. The tiler consumes this verbatim; there is no door that
     /// hands a gathered op any other division.
-    pub fn splits(&self) -> &BTreeMap<&'static str, u32> {
-        &self.splits
+    pub const fn splits(&self) -> Splits {
+        self.splits
     }
 }
 
@@ -732,22 +763,76 @@ pub enum CoreDivision {
     Gathered(GatherSplit),
 }
 
+// ── The splitters' laws, evaluated by rustc ──────────────────────────────────────────────────────
+const fn it(dim: Dim, size: u32, is_reduction: bool, is_stick: bool) -> ItDim {
+    ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
+        is_reduction,
+        is_stick,
+        df: Df::Fp16,
+    }
+}
+/// The vendor's `sdsc_bmm_autoBuffer` iteration space: rows first takes every core on `mb`.
+const BMM_DIMS: [ItDim; 3] = [
+    it(Dim::Mb, 384, false, false),
+    it(Dim::Out, 384, false, true),
+    it(Dim::In, 64, true, true),
+];
+const _: () = assert!(distribute_cores(&BMM_DIMS, 32).of_dim(Dim::Mb) == 32);
+const _: () = assert!(distribute_cores(&BMM_DIMS, 32).product() == 32);
+// A reduction is never split, even when nothing else can take the cores.
+const _: () = assert!(distribute_cores(&BMM_DIMS, 32).of_dim(Dim::In) == 1);
+/// granite-3.1-8b's second MLP column chunk: 72 sticks over 256 rows. The stick split filling the
+/// most cores, the widest of those, is `out:8 × mb:4` — never the stranding `out:24`.
+const MLP_CHUNK: [ItDim; 2] = [
+    it(Dim::Mb, 256, false, false),
+    it(Dim::Out, 72 * 64, false, true),
+];
+const _: () = assert!(
+    distribute_cores_sticks_first(&MLP_CHUNK, 32).of_dim(Dim::Out) == 8
+        && distribute_cores_sticks_first(&MLP_CHUNK, 32).of_dim(Dim::Mb) == 4
+);
+// One decode row: `mb` cannot split, so the out sticks take the cores.
+const DECODE: [ItDim; 2] = [
+    it(Dim::Mb, 1, false, false),
+    it(Dim::Out, 2048, false, true),
+];
+const _: () = assert!(distribute_cores(&DECODE, 32).of_dim(Dim::Out) == 32);
+// The prompt mask spray `[y = 32, mb = 21]`: one head block a core, the rows whole.
+const SPRAY: [ItDim; 3] = [
+    it(Dim::Y, 32, false, false),
+    it(Dim::Mb, 21, false, false),
+    it(Dim::Out, 64, false, true),
+];
+const _: () = assert!(
+    layout_first(&SPRAY, 32, [Dim::Y, Dim::Mb]).of_dim(Dim::Y) == 32
+        && layout_first(&SPRAY, 32, [Dim::Y, Dim::Mb]).of_dim(Dim::Mb) == 1
+);
+const _: () = assert!(core_split(320, 32) == 32 && core_split(200, 32) == 25);
+const _: () = assert!(core_split(1, 32) == 1 && core_split(0, 32) == 1);
+const _: () = assert!(matches!(one_row_core_fill(200, 64, 32), (8, 4)));
+const _: () = assert!(matches!(index_core_split(64, 32, 32), Some(32)));
+
 #[cfg(test)]
 mod gather_split_tests {
     use super::{CoreDivision, GatherSplit, ItDim};
     use crate::superdsc_opspec::Df;
-    use std::collections::BTreeMap;
 
     /// A tile's `[mb, out, y]` dims — the spelling every pointwise gather states.
     fn dims(mb: u32, out: u32) -> Vec<ItDim> {
-        let d = |name: &'static str, size: u32, is_stick: bool| ItDim {
-            name,
-            size,
+        let d = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
             is_reduction: false,
             is_stick,
             df: Df::Fp16,
         };
-        vec![d("mb", mb, false), d("out", out, true), d("y", 1, false)]
+        vec![
+            d(crate::wire::Dim::Mb, mb, false),
+            d(crate::wire::Dim::Out, out, true),
+            d(crate::wire::Dim::Y, 1, false),
+        ]
     }
 
     /// ⭐ THE SPLIT IS THE ENTRY AXIS ALONE — at the prefill kernel's own current form (32
@@ -759,7 +844,7 @@ mod gather_split_tests {
         let g = GatherSplit::over_entries(&dims(32, 256), 32, 1).expect("32 entries on 32 cores");
         assert_eq!(
             g.splits(),
-            &BTreeMap::from([("mb", 32u32)]),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 32)]),
             "`mb` takes all the cores; `out` stays whole however many sticks it spans"
         );
     }
@@ -776,7 +861,7 @@ mod gather_split_tests {
         let g = GatherSplit::over_entries(&dims(8, 256), 32, 1).expect("8 entries on 32 cores");
         assert_eq!(
             g.splits(),
-            &BTreeMap::from([("mb", 8u32)]),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 8)]),
             "8 whole entries, one per core, `out` never the filler"
         );
     }
@@ -787,7 +872,7 @@ mod gather_split_tests {
     fn one_entry_is_the_vendors_own_one_core_gather() {
         let g = GatherSplit::over_entries(&dims(1, 256), 32, 1).expect("1 entry on 32 cores");
         assert!(
-            g.splits().is_empty(),
+            g.splits().is_none(),
             "a single entry leaves `mb` unsplit — one core, one whole entry"
         );
     }
@@ -797,12 +882,15 @@ mod gather_split_tests {
     #[test]
     fn more_entries_than_cores_split_at_the_largest_divisor() {
         let g = GatherSplit::over_entries(&dims(64, 256), 32, 1).expect("64 entries on 32 cores");
-        assert_eq!(g.splits(), &BTreeMap::from([("mb", 32u32)]));
+        assert_eq!(
+            g.splits(),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 32)])
+        );
         let g = GatherSplit::over_entries(&dims(48, 256), 32, 1)
             .expect("48 entries: 24 whole entries per core pair, no other axis touched");
         assert_eq!(
             g.splits(),
-            &BTreeMap::from([("mb", 24u32)]),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 24)]),
             "the largest divisor within the budget — 48 has no 32, and `out` is not the filler"
         );
     }
@@ -825,8 +913,8 @@ mod gather_split_tests {
     #[test]
     fn a_plan_with_no_mb_dim_is_refused() {
         let d = ItDim {
-            name: "out",
-            size: 256,
+            dim: crate::wire::Dim::Out,
+            size: crate::extent::Extent::lit(256),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
@@ -847,7 +935,7 @@ mod gather_split_tests {
         let g = GatherSplit::over_entries(&dims(64, 64), 32, 2).expect("32 whole entries");
         assert_eq!(
             g.splits(),
-            &BTreeMap::from([("mb", 32u32)]),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 32)]),
             "the split is over entries, not positions"
         );
     }
@@ -858,7 +946,10 @@ mod gather_split_tests {
     fn the_enum_carries_either_the_law_or_the_mint() {
         let g = GatherSplit::over_entries(&dims(32, 256), 32, 1).expect("the mint");
         match CoreDivision::Gathered(g) {
-            CoreDivision::Gathered(g) => assert_eq!(g.splits(), &BTreeMap::from([("mb", 32u32)])),
+            CoreDivision::Gathered(g) => assert_eq!(
+                g.splits(),
+                crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 32)])
+            ),
             CoreDivision::Ew(_) => panic!("the minted split round-trips"),
         }
     }
@@ -878,54 +969,77 @@ mod gather_split_tests {
 /// `out:32` line in #549's sweep. It is also why this can never use FEWER cores than [`distribute_cores`]:
 /// that plan's stick split is one of the candidates, and `mb` given at least as many cores splits at
 /// least as far.
-pub fn distribute_cores_sticks_first(
-    dims: &[ItDim],
-    max_cores: u32,
-) -> BTreeMap<&'static str, u32> {
-    let mut splits: BTreeMap<&'static str, u32> = BTreeMap::new();
-    let outs: Vec<&ItDim> = dims.iter().filter(|d| !d.is_reduction).collect();
-    let stick = outs.iter().copied().find(|d| d.is_stick);
-    let mb = outs.iter().copied().find(|d| d.name == "mb" && !d.is_stick);
+pub const fn distribute_cores_sticks_first(dims: &[ItDim], max_cores: u32) -> Splits {
+    let mut splits = Splits::NONE;
+    // The first unreduced stick dim, and the first unreduced `mb` off the stick axis.
+    let mut stick: Option<ItDim> = None;
+    let mut i = 0;
+    while i < dims.len() {
+        if !dims[i].is_reduction && dims[i].is_stick {
+            stick = Some(dims[i]);
+            break;
+        }
+        i += 1;
+    }
+    let mb = row_dim(dims, Dim::Mb);
     let mut remaining = max_cores;
     if let Some(s) = stick {
-        let sticks = s.size.div_ceil(s.df.elems_per_stick());
-        let mb_size = mb.map_or(1, |d| d.size);
+        let sticks = s.size.get().div_ceil(s.df.elems_per_stick());
+        let mb_size = match mb {
+            Some(d) => d.size.get(),
+            None => 1,
+        };
         // The stick split filling the most cores with `mb`; ON A TIE, THE WIDER STICK SPLIT — the most
         // contiguous sticks per core is what #549's (e) cells measured as the win, so among equal core
-        // counts the plan leans to `out`. 1 is always a candidate (it divides everything), so the search is
-        // never empty. Pinned against the whole candidate set by the exhaustive test.
-        let (ss, ms) = (1..=sticks.min(max_cores))
-            .filter(|c| sticks.is_multiple_of(*c))
-            .map(|c| (c, core_split(mb_size, max_cores / c)))
-            .max_by_key(|&(c, m)| (c * m, c))
-            .unwrap_or((1, 1));
-        if ss > 1 {
-            splits.insert(s.name, ss);
+        // counts the plan leans to `out`. 1 is always a candidate (it divides everything). Of equal
+        // `(cores, stick split)` keys the LAST candidate wins, as `Iterator::max_by_key` picks.
+        let (mut ss, mut ms) = (1u32, 1u32);
+        let mut best: Option<(u32, u32)> = None;
+        let mut c = 1;
+        while c <= min(sticks, max_cores) {
+            if sticks.is_multiple_of(c) {
+                let m = core_split(mb_size, max_cores / c);
+                let better = match best {
+                    None => true,
+                    Some((cores, split)) => c * m > cores || (c * m == cores && c >= split),
+                };
+                if better {
+                    best = Some((c * m, c));
+                    (ss, ms) = (c, m);
+                }
+            }
+            c += 1;
         }
-        if ms > 1
-            && let Some(d) = mb
-        {
-            splits.insert(d.name, ms);
+        splits = splits.with(s.dim, ss);
+        if let Some(d) = mb {
+            splits = splits.with(d.dim, ms);
         }
         remaining = max_cores / (ss * ms);
     }
     // Then the other output dims (and `mb`, when there is no stick dim), largest first.
-    let mut rest: Vec<&ItDim> = outs
-        .into_iter()
-        .filter(|d| {
-            !splits.contains_key(d.name) && !d.is_stick && !(stick.is_some() && d.name == "mb")
-        })
-        .collect();
-    rest.sort_by_key(|d| std::cmp::Reverse(d.size));
-    for d in rest {
+    let mut keep = [false; Dim::COUNT];
+    let mut i = 0;
+    while i < dims.len() {
+        let d = dims[i];
+        keep[i] = !d.is_reduction
+            && !splits.cuts(d.dim)
+            && !d.is_stick
+            && !(stick.is_some() && d.dim as usize == Dim::Mb as usize);
+        i += 1;
+    }
+    let (order, len) = largest_first(dims, keep);
+    let mut k = 0;
+    while k < len {
         if remaining <= 1 {
             break;
         }
-        let split = core_split(d.size, remaining);
+        let d = dims[order[k]];
+        let split = core_split(d.size.get(), remaining);
         if split > 1 {
-            splits.insert(d.name, split);
+            splits = splits.with(d.dim, split);
             remaining /= split;
         }
+        k += 1;
     }
     splits
 }
@@ -949,81 +1063,38 @@ pub fn distribute_cores_sticks_first(
 /// The outer dim takes [`core_split`]'s largest divisor within the budget, and the inner dim the
 /// rest only when that split is the outer dim's whole extent; the stick dim is never split (a
 /// row-split op is one stick wide).
-pub fn distribute_cores_layout_first(
-    rows: [&'static str; 2],
-) -> impl Fn(&[ItDim], u32) -> BTreeMap<&'static str, u32> {
-    move |dims: &[ItDim], max_cores: u32| {
-        let mut splits = BTreeMap::new();
-        let extent = |name: &str| {
-            dims.iter()
-                .find(|d| d.name == name && !d.is_reduction && !d.is_stick)
-                .map(|d| d.size)
-        };
-        let (Some(outer), Some(inner)) = (extent(rows[0]), extent(rows[1])) else {
-            return splits;
-        };
-        let so = core_split(outer, max_cores);
-        if so > 1 {
-            splits.insert(rows[0], so);
-        }
-        if so == outer {
-            let si = core_split(inner, max_cores / so.max(1));
-            if si > 1 {
-                splits.insert(rows[1], si);
-            }
-        }
-        splits
+pub fn distribute_cores_layout_first(rows: [Dim; 2]) -> impl Fn(&[ItDim], u32) -> Splits {
+    move |dims: &[ItDim], max_cores: u32| layout_first(dims, max_cores, rows)
+}
+
+/// [`distribute_cores_layout_first`]'s split of `dims` over `max_cores` cores.
+pub const fn layout_first(dims: &[ItDim], max_cores: u32, rows: [Dim; 2]) -> Splits {
+    let (Some(outer), Some(inner)) = (row_dim(dims, rows[0]), row_dim(dims, rows[1])) else {
+        return Splits::NONE;
+    };
+    let so = core_split(outer.size.get(), max_cores);
+    let mut splits = Splits::NONE.with(rows[0], so);
+    if so == outer.size.get() {
+        let si = core_split(inner.size.get(), max_cores / if so == 0 { 1 } else { so });
+        splits = splits.with(rows[1], si);
     }
+    splits
 }
 
 /// The law [`distribute_cores_layout_first`] spends cores under, checked on a finished plan: a core
 /// that holds more than one of `rows[0]` (the outer row dim of the op's layout) holds all of
 /// `rows[1]`. `Err` names the per-core extents and the row-mixing they make.
-pub fn layout_walk_is_whole(plan: &WorkPlan, rows: [&'static str; 2]) -> Result<(), String> {
+pub fn layout_walk_is_whole(plan: &WorkPlan, rows: [Dim; 2]) -> Result<(), String> {
     let (outer, inner) = (plan.per_core_extent(rows[0]), plan.split_of(rows[1]));
     if outer > 1 && inner > 1 {
+        let (o, i) = (rows[0].name(), rows[1].name());
         return Err(format!(
-            "each core holds {outer} of `{}` and a {inner}-way split of `{}` inside it — a core steps \
-             `{}` by its own slice of `{}`, not the tensor's, so its blocks land short and the cores' \
-             writes overlap (the row-mixing `distribute_cores_layout_first` exists to prevent)",
-            rows[0], rows[1], rows[0], rows[1]
+            "each core holds {outer} of `{o}` and a {inner}-way split of `{i}` inside it — a core steps \
+             `{o}` by its own slice of `{i}`, not the tensor's, so its blocks land short and the cores' \
+             writes overlap (the row-mixing `distribute_cores_layout_first` exists to prevent)"
         ));
     }
     Ok(())
-}
-
-/// Per-core slice index along each split dim, for `coreIdToWkSlice_`. Cores are
-/// numbered row-major over the split dims in `splits` insertion order: for
-/// `{out:2, mb:16}`, core c → out = c/16, mb = c%16 (matches the real fixture:
-/// cores 0..15 → out0/mb0..15, cores 16..31 → out1/mb0..15). `splits` is the
-/// [`WorkPlan`]'s validated split map (≤32 by type).
-pub fn core_to_wk_slice(
-    plan: &WorkPlan,
-    all_dims: &[&'static str],
-) -> BTreeMap<String, BTreeMap<&'static str, crate::superdsc_opspec::SliceIndex>> {
-    use crate::superdsc_opspec::SliceIndex;
-    let cores = plan.cores_used().get().max(1);
-    // Split dims in a stable order (largest split first matches the fixture's
-    // outer→inner core numbering: out (×2) outer, mb (×16) inner).
-    let mut split_dims: Vec<(&&'static str, &u32)> = plan.splits().iter().collect();
-    split_dims.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-    let mut out = BTreeMap::new();
-    for c in 0..cores {
-        let mut idx = c;
-        let mut slice: BTreeMap<&'static str, SliceIndex> = BTreeMap::new();
-        // Inner-most (smallest split) varies fastest. EVERY core's slice index comes from
-        // this one mixed-radix decomposition — cores 2..n are enumerated by the same
-        // digits as cores 0..1, never extrapolated from them.
-        for (name, split) in split_dims.iter().rev() {
-            slice.insert(**name, SliceIndex::of_core_decomposition(idx % **split));
-            idx /= **split;
-        }
-        for d in all_dims {
-            slice.entry(d).or_insert(SliceIndex::UNSPLIT);
-        }
-        out.insert(c.to_string(), slice);
-    }
-    out
 }
 
 /// How a matmul/bmm is split across cores per dim (batch/M/N/K split counts;
@@ -1617,22 +1688,22 @@ mod kani_proofs {
 
 #[cfg(test)]
 mod layout_first_tests {
-    use super::{distribute_cores_layout_first, layout_walk_is_whole};
+    use super::{Dim, Splits, distribute_cores_layout_first, layout_walk_is_whole};
     use crate::superdsc_opspec::{Df, ItDim, WorkPlan};
 
     /// A row-split op's `[mb, out, y]` dims at one stick.
     fn dims(mb: u32, y: u32) -> Vec<ItDim> {
-        let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-            name,
-            size,
+        let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
             is_reduction: false,
             is_stick,
             df: Df::Fp16,
         };
         vec![
-            dim("mb", mb, false),
-            dim("out", 64, true),
-            dim("y", y, false),
+            dim(crate::wire::Dim::Mb, mb, false),
+            dim(crate::wire::Dim::Out, 64, true),
+            dim(crate::wire::Dim::Y, y, false),
         ]
     }
 
@@ -1642,7 +1713,7 @@ mod layout_first_tests {
     /// inner one.
     #[test]
     fn a_row_split_plan_never_walks_its_outer_dim_over_a_split_inner_one() {
-        for rows in [["y", "mb"], ["mb", "y"]] {
+        for rows in [[Dim::Y, Dim::Mb], [Dim::Mb, Dim::Y]] {
             for y in 1..=96 {
                 for mb in (1..=64).chain([71, 96, 128, 256, 512]) {
                     let plan = WorkPlan::divide(
@@ -1651,7 +1722,11 @@ mod layout_first_tests {
                         distribute_cores_layout_first(rows),
                     )
                     .unwrap_or_else(|e| panic!("{rows:?} y={y} mb={mb}: refused: {e}"));
-                    assert_eq!(plan.split_of("out"), 1, "{rows:?} y={y} mb={mb}: out split");
+                    assert_eq!(
+                        plan.split_of(crate::wire::Dim::Out),
+                        1,
+                        "{rows:?} y={y} mb={mb}: out split"
+                    );
                     layout_walk_is_whole(&plan, rows)
                         .unwrap_or_else(|e| panic!("{rows:?} y={y} mb={mb}: {e}"));
                 }
@@ -1668,10 +1743,13 @@ mod layout_first_tests {
             let plan = WorkPlan::divide(
                 &dims(mb, y),
                 crate::superdsc_opspec::CoreBudget::whole(),
-                distribute_cores_layout_first(["y", "mb"]),
+                distribute_cores_layout_first([crate::wire::Dim::Y, crate::wire::Dim::Mb]),
             )
             .unwrap_or_else(|e| panic!("y={y} mb={mb}: {e}"));
-            (plan.split_of("y"), plan.split_of("mb"))
+            (
+                plan.split_of(crate::wire::Dim::Y),
+                plan.split_of(crate::wire::Dim::Mb),
+            )
         };
         assert_eq!(divide(21, 32), (32, 1));
         // The J-slot merge's `[y = 4, mb = 64]`: one spray per core, so its rows split too.
@@ -1687,10 +1765,10 @@ mod layout_first_tests {
         let plan = WorkPlan::divide(
             &dims(21, 32),
             crate::superdsc_opspec::CoreBudget::whole(),
-            |_, _| [("mb", 21)].into_iter().collect(),
+            |_, _| Splits::NONE.with(Dim::Mb, 21),
         )
         .expect("a 21-way row split is a valid plan");
-        assert!(layout_walk_is_whole(&plan, ["y", "mb"]).is_err());
+        assert!(layout_walk_is_whole(&plan, [crate::wire::Dim::Y, crate::wire::Dim::Mb]).is_err());
     }
 }
 
@@ -1703,19 +1781,19 @@ mod byte_law_tests {
     /// A binary fp16 op's `[mb, out, y]` declaration — `out` the stick axis, `n_operands` = the two
     /// inputs plus the output.
     fn op(rows: u32, cols: u32) -> TileOp {
-        let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-            name,
-            size,
+        let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
             is_reduction: false,
             is_stick,
             df: Df::Fp16,
         };
         TileOp::new(
             TileOpKind::PointwiseOrReduce { n_operands: 3 },
-            vec![
-                dim("mb", rows, false),
-                dim("out", cols, true),
-                dim("y", 1, false),
+            &[
+                dim(crate::wire::Dim::Mb, rows, false),
+                dim(crate::wire::Dim::Out, cols, true),
+                dim(crate::wire::Dim::Y, 1, false),
             ],
             Df::Fp16,
         )

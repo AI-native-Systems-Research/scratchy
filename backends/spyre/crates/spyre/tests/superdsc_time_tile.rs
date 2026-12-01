@@ -30,8 +30,8 @@ use ktir_superdsc::superdsc_opspec::{
     Allocation, DataFormat, Df, FP16_BYTES, Fp16, ItDim, OpFunc, Role, Scale, TensorArg,
     USABLE_LX_BYTES, WorkPlan,
 };
+use scratchy_subtile::extent::Dims;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
-use std::collections::BTreeMap;
 
 // ── GUARD (the LOOP, 2026-06-25): every emitted `opFuncName` MUST be in dxp's
 //    recognized set (dscdefn.cpp `opFuncsToString`), else on-card DtException
@@ -240,8 +240,8 @@ fn reduce_and_multiop_invariants() {
     let mut sym = 0i64;
     let ops = assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
         "g",
-        64,
-        576,
+        ktir_superdsc::extent::Extent::lit(64),
+        ktir_superdsc::extent::Extent::lit(576),
         "x",
         "w",
         ktir_superdsc::place::SynthId::Act(7),
@@ -384,8 +384,8 @@ fn rmsnorm_rinv_is_pinned_lx() {
         let mut sym = 0i64;
         assemble_rmsnorm(
             "g",
-            rows,
-            576,
+            ktir_superdsc::extent::Extent::lit(rows),
+            ktir_superdsc::extent::Extent::lit(576),
             "t1",
             "t2",
             ktir_superdsc::place::SynthId::Act(7),
@@ -586,8 +586,8 @@ fn norm_in(
 > {
     assemble_rmsnorm(
         prefix,
-        64,
-        576,
+        ktir_superdsc::extent::Extent::lit(64),
+        ktir_superdsc::extent::Extent::lit(576),
         "t1",
         "t2",
         ktir_superdsc::place::SynthId::Act(out),
@@ -681,8 +681,8 @@ fn a_second_same_class_pin_refuses_without_a_layout_too() {
         let mut sym = 0i64;
         assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
             &format!("n{out}"),
-            64,
-            576,
+            ktir_superdsc::extent::Extent::lit(64),
+            ktir_superdsc::extent::Extent::lit(576),
             "t1",
             "t2",
             ktir_superdsc::place::SynthId::Act(out),
@@ -900,7 +900,7 @@ fn per_core_addresses_use_distinct_segments_and_disjoint_cores() {
         distinct_a, 16,
         "A split on mb(16) only → 16 distinct per-core slices: {a:?}"
     );
-    // Core numbering (core_to_wk_slice): the LARGER split is the outer (slower)
+    // Core numbering (WorkSplit::slice_of): the LARGER split is the outer (slower)
     // dim, so mb(×16) is outer and out(×2) is inner. Cores c and c+1 differ only in
     // `out` (which A lacks) → SAME A slice; cores c and c+2 step one `mb` slice.
     assert_eq!(
@@ -949,6 +949,7 @@ fn an_unbatched_fp16_matmul_is_one_descriptor() {
             true,
             // The graph's own extent pair: 64 rows that are 64 requests — one row each.
             graph,
+            scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
         )
         .expect("KTIR for a 64x16384x2048 matmul");
     let (dscs, _) = superdsc::lower_graph_to_superdsc::<ktir_superdsc::collective::TpWorld<1>, _>(
@@ -958,6 +959,7 @@ fn an_unbatched_fp16_matmul_is_one_descriptor() {
         true,
         // Same pair as the KTIR half above: 64 requests of one row.
         graph,
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .expect("SuperDSC for a 64x16384x2048 matmul");
     let [e] = &dscs[..] else {
@@ -1006,9 +1008,9 @@ fn assert_the_multi_stick_batched_matmul_is_refused() {
         ktir_superdsc::collective::TpWorld<1>,
     >(
         "matmul_o7",
-        64,
-        16384,
-        2048,
+        ktir_superdsc::sdsc_abstract::MatM::of_token_rows(64),
+        ktir_superdsc::sdsc_abstract::MatN::of_out_features(16384),
+        ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
         2,
         &emit::rb("a", 64, 2048),
         &Stk::<KernelTag>::kernel(2048_usize, 16384_usize, "w"),
@@ -1071,9 +1073,9 @@ fn single_matmul_ir(m: u32, n: u32, k: u32) -> scratchy_subtile::subtile_ir::Sub
         SubOp, SubtileIR, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
     };
     let tensors = vec![
-        TensorShape { rows: m, cols: k },
-        TensorShape { rows: k, cols: n },
-        TensorShape { rows: m, cols: n },
+        TensorShape::lit(m, k),
+        TensorShape::lit(k, n),
+        TensorShape::lit(m, n),
     ];
     let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -1089,6 +1091,7 @@ fn single_matmul_ir(m: u32, n: u32, k: u32) -> scratchy_subtile::subtile_ir::Sub
         output: whole(2, &tensors),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -1102,36 +1105,36 @@ fn single_matmul_ir(m: u32, n: u32, k: u32) -> scratchy_subtile::subtile_ir::Sub
 fn matmul_plan(m: u32, n: u32, k: u32, batch: u32, mb: u32, out: u32) -> WorkPlan {
     let dims = [
         ItDim {
-            name: "mb",
-            size: m,
+            dim: ktir_superdsc::wire::Dim::Mb,
+            size: ktir_superdsc::extent::Extent::lit(m),
             df: Df::Fp16,
             is_reduction: false,
             is_stick: false,
         },
         ItDim {
-            name: "out",
-            size: n,
+            dim: ktir_superdsc::wire::Dim::Out,
+            size: ktir_superdsc::extent::Extent::lit(n),
             df: Df::Fp16,
             is_reduction: false,
             is_stick: true,
         },
         ItDim {
-            name: "in",
-            size: k,
+            dim: ktir_superdsc::wire::Dim::In,
+            size: ktir_superdsc::extent::Extent::lit(k),
             df: Df::Fp16,
             is_reduction: true,
             is_stick: true,
         },
         ItDim {
-            name: "x",
-            size: batch,
+            dim: ktir_superdsc::wire::Dim::X,
+            size: ktir_superdsc::extent::Extent::lit(batch),
             df: Df::Fp16,
             is_reduction: false,
             is_stick: false,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: ktir_superdsc::wire::Dim::Y,
+            size: ktir_superdsc::extent::Extent::lit(1),
             df: Df::Fp16,
             is_reduction: false,
             is_stick: false,
@@ -1140,16 +1143,21 @@ fn matmul_plan(m: u32, n: u32, k: u32, batch: u32, mb: u32, out: u32) -> WorkPla
     WorkPlan::divide(
         &dims,
         ktir_superdsc::superdsc_opspec::CoreBudget::whole(),
-        |_, _| BTreeMap::from([("mb", mb), ("out", out)]),
+        |_, _| {
+            ktir_superdsc::work_split::Splits::of(&[
+                (ktir_superdsc::wire::Dim::Mb, mb),
+                (ktir_superdsc::wire::Dim::Out, out),
+            ])
+        },
     )
     .unwrap()
 }
 
 /// The matmul per-core LX residency (A + W + O), fp16 = 2 B, INCLUDING batch.
 fn resident(plan: &WorkPlan, out_per_time: u32) -> u64 {
-    let per_core_mb = plan.per_core_extent("mb") as u64;
-    let k = plan.extent("in") as u64;
-    let batch = plan.extent("x").max(1) as u64;
+    let per_core_mb = plan.per_core_extent(ktir_superdsc::wire::Dim::Mb) as u64;
+    let k = plan.extent(ktir_superdsc::wire::Dim::In) as u64;
+    let batch = plan.extent(ktir_superdsc::wire::Dim::X).max(1) as u64;
     let opt = out_per_time as u64;
     per_core_mb * k * batch * FP16_BYTES
         + k * opt * batch * FP16_BYTES
@@ -1161,7 +1169,7 @@ fn resident(plan: &WorkPlan, out_per_time: u32) -> u64 {
 fn ffn_matmul_time_tiles_to_64_multiple() {
     // 384×2048×2048 batch1, split mb16×out2 → per_core_out=1024 → time=4.
     let plan = matmul_plan(384, 2048, 2048, 1, 16, 2);
-    assert_eq!(plan.per_core_extent("out"), 1024);
+    assert_eq!(plan.per_core_extent(ktir_superdsc::wire::Dim::Out), 1024);
     let tt = plan
         .time_tile_for_lx(resident, "out")
         .expect("ffn must tile, not Err")
@@ -1183,7 +1191,7 @@ fn ffn_matmul_time_tiles_to_64_multiple() {
 fn bmm_fits_lx_in_one_trip() {
     // 384×384×64 batch16, split mb16×out2 → per_core_out=192, resident 576 KiB.
     let plan = matmul_plan(384, 384, 64, 16, 16, 2);
-    assert_eq!(plan.per_core_extent("out"), 192);
+    assert_eq!(plan.per_core_extent(ktir_superdsc::wire::Dim::Out), 192);
     let r = resident(&plan, 192);
     assert_eq!(r, 589_824, "bmm per-core resident incl. batch = 576 KiB");
     assert!(r < USABLE_LX_BYTES);
@@ -1214,6 +1222,8 @@ fn impossibly_large_matmul_is_build_err() {
 // contraction is one stick, the only `y`-batched form the build admits. An
 // unbatched fp16 matmul is handed to dxp whole
 // (`an_unbatched_fp16_matmul_is_one_descriptor`).
+// Renders dxp's bundle (`emit_bundle_mlir`): the dump's (`superdsc-dump`), which links deeptools-rs.
+#[cfg(feature = "superdsc-dump")]
 #[test]
 fn tiled_bundle_mlir_is_concrete_unroll() {
     // CONCRETE-UNROLL (task #53): a time=N tiled op pre-unrolls into N FLAT
@@ -1265,6 +1275,8 @@ fn tiled_bundle_mlir_is_concrete_unroll() {
 }
 
 // (iv-b) ── a time=1 op's bundle.mlir is byte-identical to the historical flat form ──
+// dxp's bundle renderer: the dump's (`superdsc-dump`), which links deeptools-rs.
+#[cfg(feature = "superdsc-dump")]
 #[test]
 fn time1_bundle_mlir_is_byte_identical_to_flat() {
     let emitted = superdsc::assemble_matmul::<ktir_superdsc::collective::TpWorld<1>>(
@@ -1281,7 +1293,7 @@ fn time1_bundle_mlir_is_byte_identical_to_flat() {
     .expect("assemble_matmul builds");
     assert_eq!(emitted.time, 1, "bmm must NOT time-tile");
     let via_emitted = superdsc::emit_bundle_mlir(&[emitted]);
-    let flat = superdsc::bundle_mlir(&["sdsc_0.json".to_string()]);
+    let flat = dxp_frontend::input::bundle_mlir(&["sdsc_0.json".to_string()]);
     assert_eq!(
         via_emitted, flat,
         "all-time=1 bundle.mlir must equal the flat form"
@@ -1294,6 +1306,8 @@ fn time1_bundle_mlir_is_byte_identical_to_flat() {
 //    run. NOT a unit assertion — the de-risk instrument for "does the typed
 //    minimal frontend format (time=1) and the time-tiled format clear 1535 on the
 //    card?". Per THE LOOP: any residual DtException → a new Rust witness here.
+// Writes dxp's input (`write_dxp_input`): the dump's (`superdsc-dump`), which links deeptools-rs.
+#[cfg(feature = "superdsc-dump")]
 #[test]
 #[ignore]
 fn dump_gate_bundles() {
@@ -1371,8 +1385,12 @@ fn dump_gate_bundles() {
     //     (broadcast read). Tests whether dxp accepts a broadcast operand.
     let bc = emit::assemble_broadcast_mul_gate::<ktir_superdsc::collective::TpWorld<1>>(
         "bcast_mul",
-        ktir_superdsc::sdsc_abstract::RowCount::of_token_rows(64),
-        ktir_superdsc::sdsc_abstract::BlockCols::of_feature_cols(256),
+        ktir_superdsc::sdsc_abstract::RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(
+            64,
+        )),
+        ktir_superdsc::sdsc_abstract::BlockCols::of_feature_cols(
+            ktir_superdsc::extent::Extent::lit(256),
+        ),
         "bc_x",
         "bc_v",
         "bc_o",
@@ -1386,8 +1404,8 @@ fn dump_gate_bundles() {
     let mut sym = 0i64;
     let rms = assemble_rmsnorm::<ktir_superdsc::collective::TpWorld<1>>(
         "gate",
-        64,
-        576,
+        ktir_superdsc::extent::Extent::lit(64),
+        ktir_superdsc::extent::Extent::lit(576),
         "rms_x",
         "rms_w",
         ktir_superdsc::place::SynthId::Act(7),

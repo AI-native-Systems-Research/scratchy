@@ -5,6 +5,7 @@
 //! baked programs reach the binary as const tokens (`ktir_tokens`).
 
 mod bake;
+pub use bake::fill_tape_glue;
 mod ktir_tokens;
 mod weights;
 
@@ -241,6 +242,11 @@ impl TargetEmitter for Spyre {
 
     fn bake_model(&self, cx: &BakeCx<'_>) -> TokenStream {
         let mut out = TokenStream::new();
+        if let Some(tape) = scratchy_target_spyre::superdsc_bake::tape() {
+            let dims = scratchy_forward_compiler_macro::codegen::all_dim_markers(cx.model)
+                .unwrap_or_else(|e| panic!("[spyre] {}: {e}", cx.model.source_stem));
+            tape.facts(&cx.model.name, dims.to_string(), dim_speller(cx.model));
+        }
         match cx.decode_bounds {
             Some(decode_bounds) => bake::dump_wavefront_mega(
                 cx.program,
@@ -259,6 +265,76 @@ impl TargetEmitter for Spyre {
         }
         out
     }
+}
+
+/// How `model` spells a dim it declares as a type over the tape's facts
+/// ([`scratchy_target_spyre::superdsc_bake::DimSpeller`]): through `codegen::dim_type`, the glue's
+/// own spelling. A bound the declaring graph holds at the model's config value is the model's
+/// marker (`facts::<model>::__dims`); one it holds at another number is a workload rung's
+/// (`num_tokens`), spelled as that rung's marker (`facts::<model>::rungs::<rung>`), the rung named
+/// by and holding those numbers. A dim whose number is not its value under those bounds is spelled
+/// as its number.
+fn dim_speller(
+    model: &scratchy_forward_compiler_macro::config::ModelParams,
+) -> scratchy_target_spyre::superdsc_bake::DimSpeller {
+    use scratchy_forward_compiler_macro::codegen::{bound_marker, dim_type, unsigned_tokens};
+    use scratchy_target_spyre::superdsc_bake::{RungFacts, Spelled};
+    let bounds = model.bounds.clone();
+    let module = model.name.clone();
+    Box::new(move |dim, n, graph| {
+        let module = quote::format_ident!("{module}");
+        // The rung's bounds: the graph's number for each bound the config does not state at it.
+        let rung: std::collections::BTreeMap<&str, u32> = graph
+            .iter()
+            .filter(|&(k, &v)| bounds.get(k) != Some(&u64::from(v)))
+            .map(|(k, &v)| (k.as_str(), v))
+            .collect();
+        let mut at = bounds.clone();
+        at.extend(rung.iter().map(|(&k, &v)| (k.to_string(), u64::from(v))));
+        let rung_name = (!rung.is_empty()).then(|| {
+            let parts: Vec<String> = rung.iter().map(|(k, v)| format!("{k}_{v}")).collect();
+            quote::format_ident!("{}", parts.join("__"))
+        });
+        let of_bounds =
+            scratchy_forward_compiler_macro::shape::eval_closed_dim(dim, &at) == Some(u64::from(n));
+        let mut names_rung = false;
+        let spelled = of_bounds.then(|| {
+            dim_type(dim, &mut |name| {
+                let marker = bound_marker(name);
+                Ok(match (&rung_name, rung.contains_key(name)) {
+                    (Some(r), true) => {
+                        names_rung = true;
+                        quote::quote!(crate::facts::#module::rungs::#r::#marker)
+                    }
+                    _ => quote::quote!(crate::facts::#module::__dims::#marker),
+                })
+            })
+        });
+        match spelled {
+            Some(Ok(t)) => Spelled {
+                ty: t.to_string(),
+                rung: rung_name.filter(|_| names_rung).map(|r| RungFacts {
+                    name: r.to_string(),
+                    items: rung
+                        .iter()
+                        .map(|(k, &v)| {
+                            let marker = bound_marker(k);
+                            let num = unsigned_tokens(u64::from(v));
+                            quote::quote! {
+                                pub enum #marker {}
+                                impl ::scratchy_tensors::typed::Dim for #marker { type Num = #num; }
+                            }
+                            .to_string()
+                        })
+                        .collect(),
+                }),
+            },
+            _ => Spelled {
+                ty: unsigned_tokens(u64::from(n)).to_string(),
+                rung: None,
+            },
+        }
+    })
 }
 
 #[cfg(test)]

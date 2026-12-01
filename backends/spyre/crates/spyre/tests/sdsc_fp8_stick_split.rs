@@ -74,8 +74,8 @@ fn fp8_matmul_splits_on_128_stick_not_64() {
     )
     .expect("fp16 256×256 matmul must emit");
 
-    let s8 = f8.iter.split_of("out");
-    let s16 = f16.iter.split_of("out");
+    let s8 = f8.iter.split_of(ktir_superdsc::wire::Dim::Out);
+    let s16 = f16.iter.split_of(ktir_superdsc::wire::Dim::Out);
 
     // fp8: 256 / 128 = 2 sticks ⇒ split ≤ 2, and every per-core `out` extent is a whole 128-stick.
     assert!(
@@ -210,8 +210,8 @@ fn fp8_large_matmul_time_tile_never_substick() {
     ] {
         let f = matmul_opspec_off::<Fp8>(mm(1), nn(n), kk(k), yy(), pf(), "a", "w", "o", 0, 0, 0)
             .unwrap_or_else(|e| panic!("{tag} N={n} K={k} fp8 must emit, got Err: {e}"));
-        let split = f.iter.split_of("out").max(1);
-        let per_core = f.iter.per_core_extent("out");
+        let split = f.iter.split_of(ktir_superdsc::wire::Dim::Out).max(1);
+        let per_core = f.iter.per_core_extent(ktir_superdsc::wire::Dim::Out);
         let time = f.time_tile().map(|t| t.count()).unwrap_or(1).max(1);
         let per_core_per_trip = per_core / time;
         assert_eq!(
@@ -234,8 +234,8 @@ fn qfp8ch_convert_splits_on_128_fp8_output() {
         let e = assemble_convert::<ktir_superdsc::collective::TpWorld<1>>(
             "fq_afp8",
             "qfp8ch",
-            1,
-            cols,
+            ktir_superdsc::extent::Extent::lit(1),
+            ktir_superdsc::extent::Extent::lit(cols),
             &rb("act", 1, cols),
             &rb("afp8", 1, cols),
             &mut sym,
@@ -244,9 +244,8 @@ fn qfp8ch_convert_splits_on_128_fp8_output() {
         .expect("assemble_convert builds");
         let split = e
             .dsc()
-            .numWkSlicesPerDim_
-            .get("out")
-            .copied()
+            .work
+            .slices(ktir_superdsc::wire::Dim::Out)
             .unwrap_or(1)
             .max(1);
         let per_core = cols / split;

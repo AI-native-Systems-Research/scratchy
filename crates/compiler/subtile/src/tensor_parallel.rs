@@ -63,6 +63,8 @@
 
 use std::num::NonZeroU32;
 
+use crate::extent::{Dims, Extent};
+use crate::lower::ColsDim;
 use crate::lower::{GemmWeight, InputRef, LoweringInput, OpDesc};
 use crate::subtile_ir::{RopeForm, RowScale, SourceShape, SubOp, SubtileIR, TensorShape};
 
@@ -102,6 +104,10 @@ pub enum TpRule {
     Linear,
     /// Channel-local, not linear.
     Pointwise,
+    /// Channel-local, its output an ENCODING (a cache format) no collective moves: split like
+    /// [`Self::Pointwise`], and made whole by encoding its whole operand — the collective moves
+    /// the activation it encodes, never the encoded value.
+    Encode,
     /// Reduces over each row's whole column extent.
     Rowwise,
     /// Local to an attention head.
@@ -165,25 +171,26 @@ impl SourceShard {
         }
     }
 
-    /// The source's per-rank shape.
-    pub fn local_shape<T: World>(self, s: SourceShape) -> SourceShape {
+    /// The source's per-rank shape: a split axis the quotient of the whole one by the world,
+    /// interned into `dims`, and a padded block the block law's own number.
+    pub fn local_shape<T: World>(self, s: SourceShape, dims: &mut Dims) -> SourceShape {
         let w = T::RANKS;
         match self {
             Self::Whole | Self::Partial => s,
             Self::Rows | Self::HeadRows { .. } => SourceShape {
-                rows: s.rows / w,
+                rows: dims.quotient(s.rows, w),
                 cols: s.cols,
             },
             Self::Cols => SourceShape {
                 rows: s.rows,
-                cols: s.cols / w,
+                cols: dims.quotient(s.cols, w),
             },
             Self::ColBlocks { block } => SourceShape {
                 rows: s.rows,
-                cols: block.get(),
+                cols: Extent::lit(block.get()),
             },
             Self::RowBlocks { block } => SourceShape {
-                rows: block.get(),
+                rows: Extent::lit(block.get()),
                 cols: s.cols,
             },
         }
@@ -270,6 +277,10 @@ struct Weave<'a, T: World> {
     granule: u32,
     /// Global `(rows, cols)` of every input op's output.
     shape: Vec<(u32, u32)>,
+    /// The same, with each extent's dim.
+    extent: Vec<(Extent, Extent)>,
+    /// The per-rank forward's dims: the input's, and the quotients its splits make.
+    dims: Dims,
     place: Vec<Placement>,
     src: Vec<Option<SourceShard>>,
     ops: Vec<OpDesc>,
@@ -309,7 +320,7 @@ enum Follow {
 impl<T: World> Weave<'_, T> {
     fn src_shape(&self, e: usize) -> (u32, u32) {
         let s = self.input.sources[e];
-        (s.rows, s.cols)
+        (s.rows.len(), s.cols.len())
     }
 
     fn operand_shape(&self, r: InputRef) -> (u32, u32) {
@@ -338,11 +349,11 @@ impl<T: World> Weave<'_, T> {
     fn can_adopt(&self, e: usize, want: SourceShard) -> bool {
         let fits = match want {
             SourceShard::Whole => true,
-            SourceShard::Rows => self.input.sources[e].rows.is_multiple_of(T::RANKS),
-            SourceShard::Cols => self.input.sources[e].cols.is_multiple_of(T::RANKS),
+            SourceShard::Rows => self.input.sources[e].rows.len().is_multiple_of(T::RANKS),
+            SourceShard::Cols => self.input.sources[e].cols.len().is_multiple_of(T::RANKS),
             SourceShard::HeadRows { heads } => {
                 heads.get().is_multiple_of(T::RANKS)
-                    && self.input.sources[e].rows.is_multiple_of(heads.get())
+                    && (self.input.sources[e].rows.len()).is_multiple_of(heads.get())
             }
             SourceShard::Partial
             | SourceShard::ColBlocks { .. }
@@ -385,6 +396,7 @@ impl<T: World> Weave<'_, T> {
                     CollectiveKind::AllReduce,
                     r,
                     self.input.sources[e].rows,
+                    ColsDim::Derived,
                 );
                 self.whole_of_src[e] = Some(at);
                 Ok(InputRef::Op(at))
@@ -393,19 +405,22 @@ impl<T: World> Weave<'_, T> {
         }
     }
 
-    /// Push collective `op` reading the local value `reads` (`m` rows) and record its site.
+    /// Push collective `op` reading the local value `reads` (`m` rows, its width's dim `cols`)
+    /// and record its site.
     fn weave(
         &mut self,
         op: SubOp<crate::subtile_ir::NeoX, crate::subtile_ir::Arch>,
         kind: CollectiveKind,
         reads: InputRef,
-        m: u32,
+        m: Extent,
+        cols: ColsDim,
     ) -> usize {
         let at = self.ops.len();
         self.ops.push(OpDesc {
             op,
             m,
             inputs: vec![reads],
+            cols,
         });
         self.collectives.push(CollectiveSite {
             op: at,
@@ -418,14 +433,22 @@ impl<T: World> Weave<'_, T> {
     /// [`Self::whole`] of input op `j`'s output: the local op computing it whole — its own local
     /// op when it is already whole, else the collective woven in to make it so.
     fn whole_op(&mut self, j: usize) -> Result<usize, ShardRefusal> {
-        let (kind, op) = match self.place[j] {
+        if self.place[j] != Placement::Whole && self.input.ops[j].op.tp_rule() == TpRule::Encode {
+            return self.encode_whole(j);
+        }
+        let (kind, op, cols) = match self.place[j] {
             Placement::Whole => return Ok(self.op_map[j]),
-            Placement::Partial => (CollectiveKind::AllReduce, SubOp::AllReduce),
+            Placement::Partial => (
+                CollectiveKind::AllReduce,
+                SubOp::AllReduce,
+                ColsDim::Derived,
+            ),
             Placement::Split(Axis::Cols) => (
                 CollectiveKind::AllGather,
                 SubOp::AllGather {
                     cols: self.shape[j].1,
                 },
+                ColsDim::Of(self.extent[j].1.dim()),
             ),
             Placement::Split(Axis::HeadRows { .. }) => {
                 return Err(ShardRefusal::HeadRowsEscape { op: j });
@@ -435,7 +458,25 @@ impl<T: World> Weave<'_, T> {
             return Ok(k);
         }
         let reads = InputRef::Op(self.op_map[j]);
-        let at = self.weave(op, kind, reads, self.input.ops[j].m);
+        let at = self.weave(op, kind, reads, self.input.ops[j].m, cols);
+        self.whole_of[j] = Some(at);
+        Ok(at)
+    }
+
+    /// [`Self::whole_op`] of an [`TpRule::Encode`] op `j`: the op again, over its operands made
+    /// whole — so the collective that makes them whole moves the activation, and the encoded
+    /// value every rank reads is encoded on that rank.
+    fn encode_whole(&mut self, j: usize) -> Result<usize, ShardRefusal> {
+        if let Some(k) = self.whole_of[j] {
+            return Ok(k);
+        }
+        let desc = self.input.ops[j].clone();
+        let mut inputs = Vec::with_capacity(desc.inputs.len());
+        for r in &desc.inputs {
+            inputs.push(self.whole(*r)?);
+        }
+        let at = self.ops.len();
+        self.ops.push(OpDesc { inputs, ..desc });
         self.whole_of[j] = Some(at);
         Ok(at)
     }
@@ -445,6 +486,29 @@ impl<T: World> Weave<'_, T> {
         match r {
             InputRef::Op(j) => InputRef::Op(self.op_map[j]),
             ext => ext,
+        }
+    }
+
+    /// The dim of local `op`'s width, standing for input op `i`: none for a width the registry
+    /// derives, input op `i`'s own for a width the split left whole, the quotient by the world for
+    /// an even share, and a padded block's own number.
+    fn local_cols(
+        &mut self,
+        i: usize,
+        op: &SubOp<crate::subtile_ir::NeoX, crate::subtile_ir::Arch>,
+    ) -> ColsDim {
+        if !op.carries_cols() {
+            return ColsDim::Derived;
+        }
+        let desc = &self.input.ops[i];
+        let local = op.out_cols(|k| self.operand_shape(desc.inputs[k]).1);
+        let whole = self.extent[i].1;
+        if local == whole.len() {
+            desc.cols
+        } else if local * T::RANKS == whole.len() {
+            ColsDim::Of(self.dims.quotient(whole, T::RANKS).dim())
+        } else {
+            ColsDim::Lit
         }
     }
 
@@ -498,7 +562,7 @@ impl<T: World> Weave<'_, T> {
             TpRule::Whole => self.replicate(i),
             TpRule::Contract => self.contract(i, &desc),
             TpRule::Linear => self.channel_local(i, &desc, true),
-            TpRule::Pointwise => self.channel_local(i, &desc, false),
+            TpRule::Pointwise | TpRule::Encode => self.channel_local(i, &desc, false),
             TpRule::Rowwise => self.rowwise(i, &desc),
             TpRule::Heads => self.heads(i, &desc),
             TpRule::View => self.view(i, &desc),
@@ -924,10 +988,33 @@ pub fn op_shapes(input: &LoweringInput) -> Vec<(u32, u32)> {
     for desc in &input.ops {
         let dims = |r: InputRef, shape: &[(u32, u32)]| match r {
             InputRef::Op(j) => shape[j],
-            InputRef::Ext(e) => (input.sources[e].rows, input.sources[e].cols),
+            InputRef::Ext(e) => (input.sources[e].rows.len(), input.sources[e].cols.len()),
         };
         let cols = desc.op.out_cols(|k| dims(desc.inputs[k], &shape).1);
-        let rows = desc.op.out_rows(desc.m, |k| dims(desc.inputs[k], &shape).0);
+        let rows = desc
+            .op
+            .out_rows(desc.m.len(), |k| dims(desc.inputs[k], &shape).0);
+        shape.push((rows, cols));
+    }
+    shape
+}
+
+/// [`op_shapes`] with each extent's dim: every op's output `(rows, cols)` through the registry's
+/// extent derivations, as `lower_region` derives them, the dims a row scale makes interned into
+/// `dims`.
+pub fn op_extents(input: &LoweringInput, dims: &mut Dims) -> Vec<(Extent, Extent)> {
+    let mut shape: Vec<(Extent, Extent)> = Vec::with_capacity(input.ops.len());
+    for desc in &input.ops {
+        let of = |r: InputRef, shape: &[(Extent, Extent)]| match r {
+            InputRef::Op(j) => shape[j],
+            InputRef::Ext(e) => (input.sources[e].rows, input.sources[e].cols),
+        };
+        let cols = desc
+            .op
+            .out_cols_extent(|k| of(desc.inputs[k], &shape).1, desc.cols);
+        let rows = desc
+            .op
+            .out_rows_extent(desc.m, |k| of(desc.inputs[k], &shape).0, dims);
         shape.push((rows, cols));
     }
     shape
@@ -959,11 +1046,15 @@ pub fn shard<T: World>(
     let () = T::NONEMPTY;
     let n = input.ops.len();
     let shape = op_shapes(input);
+    let mut dims = input.dims.clone();
+    let extent = op_extents(input, &mut dims);
     let mut wv = Weave::<T> {
         input,
         world: core::marker::PhantomData,
         granule: granule.get(),
         shape,
+        extent,
+        dims,
         place: Vec::with_capacity(n),
         src: vec![None; input.sources.len()],
         ops: Vec::with_capacity(n),
@@ -985,7 +1076,7 @@ pub fn shard<T: World>(
         else {
             return Err(ShardRefusal::MalformedGather { gather: g });
         };
-        if row.cols != table.rows || g.row == g.table || wv.src[g.row].is_some() {
+        if row.cols.len() != table.rows.len() || g.row == g.table || wv.src[g.row].is_some() {
             return Err(ShardRefusal::MalformedGather { gather: g });
         }
         // The table's column law is the projection's own when the table is the result
@@ -994,8 +1085,8 @@ pub fn shard<T: World>(
             .result_projection
             .filter(|&p| input.ops[p].inputs.get(1) == Some(&InputRef::Ext(g.table)));
         let law = match projection {
-            Some(p) => wv.n_split(p, table.cols).map(|(_, cols_law, _)| cols_law),
-            None => wv.splits(table.cols).then_some(SourceShard::Cols),
+            Some(p) => (wv.n_split(p, table.cols.len())).map(|(_, cols_law, _)| cols_law),
+            None => wv.splits(table.cols.len()).then_some(SourceShard::Cols),
         };
         if let Some(law) = law.filter(|l| T::SHARDED && wv.can_adopt(g.table, *l)) {
             wv.src[g.table] = Some(law);
@@ -1042,10 +1133,12 @@ pub fn shard<T: World>(
             .any(|r| matches!(r, InputRef::Op(j) if wv.padded[*j]));
         wv.padded.push(split_cols && (pads || inherits));
         wv.op_map.push(wv.ops.len());
+        let cols = wv.local_cols(i, &d.op);
         wv.ops.push(OpDesc {
             op: d.op,
             m: input_op.m,
             inputs: d.inputs,
+            cols,
         });
         wv.place.push(d.out);
     }
@@ -1061,11 +1154,12 @@ pub fn shard<T: World>(
         .sources
         .iter()
         .zip(&sources)
-        .map(|(s, sh)| sh.local_shape::<T>(*s))
+        .map(|(s, sh)| sh.local_shape::<T>(*s, &mut wv.dims))
         .collect();
     Ok(ShardedForward {
         local: LoweringInput {
             sources: local_sources,
+            dims: wv.dims,
             ops: wv.ops,
             result,
             exported,
@@ -1176,7 +1270,7 @@ pub fn slice_source<E: SliceElement, T: World>(
     shard: SourceShard,
     rank: Rank<T>,
 ) -> Vec<E> {
-    let (rows, cols) = (shape.rows as usize, shape.cols as usize);
+    let (rows, cols) = (shape.rows.len() as usize, shape.cols.len() as usize);
     let (w, r) = (T::RANKS as usize, rank.get() as usize);
     debug_assert_eq!(full.len(), rows * cols, "source buffer vs its shape");
     match shard {
@@ -1253,7 +1347,7 @@ pub fn slice_source_all_ranks<E: SliceElement, T: World>(
     shape: SourceShape,
     shard: SourceShard,
 ) -> Vec<Vec<E>> {
-    let (rows, cols) = (shape.rows as usize, shape.cols as usize);
+    let (rows, cols) = (shape.rows.len() as usize, shape.cols.len() as usize);
     let w = T::RANKS as usize;
     debug_assert_eq!(full.len(), rows * cols, "source buffer vs its shape");
     let mut out = vec![Vec::new(); w];
@@ -1421,7 +1515,7 @@ pub fn eval_ranks<F: RopeForm, T: World>(
             let mut b: Vec<Vec<f32>> = graph
                 .tensors
                 .iter()
-                .map(|t| vec![0f32; (t.rows * t.cols) as usize])
+                .map(|t| vec![0f32; (t.rows.len() * t.cols.len()) as usize])
                 .collect();
             for (s, src) in srcs.iter().enumerate() {
                 b[s].copy_from_slice(src);
@@ -1472,7 +1566,7 @@ mod tests {
             .sources
             .iter()
             .enumerate()
-            .map(|(e, s)| fill((s.rows * s.cols) as usize, e as u32))
+            .map(|(e, s)| fill((s.rows.len() * s.cols.len()) as usize, e as u32))
             .collect()
     }
 
@@ -1659,11 +1753,11 @@ mod tests {
     fn a_stated_collective_is_refused() {
         let mut input = one_layer_input();
         let last = input.ops.len() - 1;
-        input.ops.push(OpDesc {
-            op: SubOp::AllReduce,
-            m: 1,
-            inputs: vec![InputRef::Op(last)],
-        });
+        input.ops.push(OpDesc::literal(
+            SubOp::AllReduce,
+            1,
+            vec![InputRef::Op(last)],
+        ));
         input.result = last + 1;
         assert!(matches!(
             shard::<TpWorld<2>>(&input, SplitGranule::of::<64>(), &[]),
@@ -1677,31 +1771,28 @@ mod tests {
     fn tied_head_input(vocab: u32) -> (LoweringInput, RowGather) {
         use crate::subtile_ir::GainConvention;
         let mut input = crate::fixtures::one_layer_input_shaped(256, 128, 512, 64);
-        let h = input.sources[0].cols;
+        let h = input.sources[0].cols.len();
         let gain = input.sources.len();
-        input.sources.push(SourceShape { rows: 1, cols: h });
+        input.sources.push(SourceShape::lit(1, h));
         let table = input.sources.len();
-        input.sources.push(SourceShape {
-            rows: h,
-            cols: vocab,
-        });
+        input.sources.push(SourceShape::lit(h, vocab));
         let norm = input.ops.len();
-        input.ops.push(OpDesc {
-            op: SubOp::RmsNorm {
+        input.ops.push(OpDesc::literal(
+            SubOp::RmsNorm {
                 eps: 1e-5,
                 gain: GainConvention::Scale,
             },
-            m: 1,
-            inputs: vec![InputRef::Op(input.result), InputRef::Ext(gain)],
-        });
-        input.ops.push(OpDesc {
-            op: SubOp::MatmulTile {
+            1,
+            vec![InputRef::Op(input.result), InputRef::Ext(gain)],
+        ));
+        input.ops.push(OpDesc::literal(
+            SubOp::MatmulTile {
                 n: vocab,
                 weight: GemmWeight::Dense,
             },
-            m: 1,
-            inputs: vec![InputRef::Op(norm), InputRef::Ext(table)],
-        });
+            1,
+            vec![InputRef::Op(norm), InputRef::Ext(table)],
+        ));
         input.result = norm + 1;
         (input, RowGather { row: 0, table })
     }
@@ -1739,7 +1830,7 @@ mod tests {
         // itself on its owner, zero elsewhere — and the forward is the unsharded one.
         let token = 700;
         let mut full = sources_of(&input);
-        let (h, vocab) = (input.sources[0].cols as usize, 1024usize);
+        let (h, vocab) = (input.sources[0].cols.len() as usize, 1024usize);
         full[gather.row] = (0..h)
             .map(|k| full[gather.table][k * vocab + token])
             .collect();
@@ -1877,7 +1968,7 @@ mod tests {
 
         // The reference: the one-rank forward with the token's column staged as its row.
         let mut full = sources_of(&input);
-        let h = input.sources[0].cols as usize;
+        let h = input.sources[0].cols.len() as usize;
         full[gather.row] = (0..h)
             .map(|k| full[gather.table][k * vocab as usize + token as usize])
             .collect();
@@ -1888,7 +1979,10 @@ mod tests {
         // Each rank: its slices, then its own block's sticks and tables.
         let k = chain_slab_entries(h as u64) as u32;
         let words = |v: Vec<u32>| -> Vec<f32> { v.into_iter().map(|x| x as f32).collect() };
-        let tab_rows = g.shape(TensorId::from_index(mint.s_stick.index() + 2)).rows;
+        let tab_rows = g
+            .shape(TensorId::from_index(mint.s_stick.index() + 2))
+            .rows
+            .len();
         let per_rank = |r: Rank<W>| -> Vec<Vec<f32>> {
             let block = ChainBlock::of_rank(lc, r);
             let mut srcs: Vec<Vec<f32>> = full
@@ -2044,14 +2138,17 @@ mod tests {
         // and both padded-block orientations ([5, 8] / [8, 5], block 3) so the last
         // rank's block runs past the source.
         let cases = [
-            (SourceShape { rows: 6, cols: 8 }, 2),
-            (SourceShape { rows: 6, cols: 8 }, 4),
-            (SourceShape { rows: 5, cols: 8 }, 2),
-            (SourceShape { rows: 8, cols: 5 }, 4),
+            (SourceShape::lit(6, 8), 2),
+            (SourceShape::lit(6, 8), 4),
+            (SourceShape::lit(5, 8), 2),
+            (SourceShape::lit(8, 5), 4),
         ];
         for (shape, w) in cases {
             for law in laws {
-                let full = fill((shape.rows * shape.cols) as usize, shape.cols * 7 + w);
+                let full = fill(
+                    (shape.rows.len() * shape.cols.len()) as usize,
+                    shape.cols.len() * 7 + w,
+                );
                 macro_rules! check {
                     ($t:ty) => {{
                         let all = slice_source_all_ranks::<f32, $t>(&full, shape, law);
@@ -2085,7 +2182,7 @@ mod tests {
         let block = NonZeroU32::new(2).unwrap();
         // [2, 3]: 0 1 2 / 3 4 5.
         let full = [0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0];
-        let shape = SourceShape { rows: 2, cols: 3 };
+        let shape = SourceShape::lit(2, 3);
         let cols = SourceShard::ColBlocks { block };
         assert_eq!(
             slice_source(&full, shape, cols, r0),
@@ -2096,7 +2193,7 @@ mod tests {
             vec![2.0, 0.0, 5.0, 0.0]
         );
         // [3, 2]: 0 1 / 2 3 / 4 5.
-        let shape = SourceShape { rows: 3, cols: 2 };
+        let shape = SourceShape::lit(3, 2);
         let rows = SourceShard::RowBlocks { block };
         assert_eq!(
             slice_source(&full, shape, rows, r0),
@@ -2106,5 +2203,57 @@ mod tests {
             slice_source(&full, shape, rows, r1),
             vec![4.0, 5.0, 0.0, 0.0]
         );
+    }
+
+    /// ⭐ AN ENCODING IS NEVER GATHERED: a split float8 quantize read whole is quantized again
+    /// over its gathered operand — the one all-gather moves the projection's activation, never
+    /// the quantize's float8 output — and the forward is the unsharded one.
+    #[test]
+    fn a_split_encoding_read_whole_gathers_its_activation() {
+        let input = LoweringInput {
+            dims: Dims::default(),
+            sources: vec![SourceShape::lit(1, 256), SourceShape::lit(256, 512)],
+            ops: vec![
+                OpDesc::literal(
+                    SubOp::MatmulTile {
+                        n: 512,
+                        weight: crate::lower::GemmWeight::Dense,
+                    },
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(
+                    SubOp::KvQuantize {
+                        operand: crate::subtile_ir::KvOperand::K,
+                        scales: scratchy_ir::KvCacheScales::Unscaled,
+                    },
+                    1,
+                    vec![InputRef::Op(0)],
+                ),
+                OpDesc::literal(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![InputRef::Op(1)]),
+            ],
+            result: 2,
+            exported: None,
+        };
+        for check in [
+            |i: &LoweringInput| encoding_gathers_its_activation::<TpWorld<2>>(i),
+            |i: &LoweringInput| encoding_gathers_its_activation::<TpWorld<4>>(i),
+        ] {
+            check(&input);
+        }
+        sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+    }
+
+    fn encoding_gathers_its_activation<T: World>(input: &LoweringInput) {
+        let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
+        assert_eq!(sf.placements[1], Placement::Split(Axis::Cols));
+        assert_eq!(kinds(&sf), vec![CollectiveKind::AllGather]);
+        assert_eq!(sf.collectives[0].reads, InputRef::Op(sf.op_map[0]));
+        let quantizes: Vec<&OpDesc> = (sf.local.ops.iter())
+            .filter(|o| matches!(o.op, SubOp::KvQuantize { .. }))
+            .collect();
+        assert_eq!(quantizes.len(), 2, "the split quantize and the whole one");
+        assert_eq!(quantizes[1].inputs, [InputRef::Op(sf.collectives[0].op)]);
     }
 }

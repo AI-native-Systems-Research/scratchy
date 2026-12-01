@@ -127,8 +127,8 @@ pub fn gemma_attn_input(m: u32) -> LoweringInput {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
-    let shape = |rows, cols| SourceShape { rows, cols };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
+    let shape = |rows, cols| SourceShape::lit(rows, cols);
     let view = |heads: u32, cols| SubOp::Reshape {
         rows: RowScale::Times(NonZeroU32::new(heads).expect("a non-zero head count")),
         cols,
@@ -138,6 +138,7 @@ pub fn gemma_attn_input(m: u32) -> LoweringInput {
         window: NonZeroU32::new(WINDOW).expect("a window"),
     };
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, H),
@@ -268,8 +269,8 @@ fn global_layer(m: u32, x: InputRef, src: usize, op0: usize) -> (Vec<SourceShape
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
-    let shape = |rows, cols| SourceShape { rows, cols };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
+    let shape = |rows, cols| SourceShape::lit(rows, cols);
     let view = |heads: u32, cols| SubOp::Reshape {
         rows: RowScale::Times(NonZeroU32::new(heads).expect("a non-zero head count")),
         cols,
@@ -344,8 +345,9 @@ fn bind_global(l: &mut LoweredDecode, src: usize) {
 /// The global layer alone at `m` rows: source 0 `x` (the embedded hidden), then its 12.
 pub fn gemma_attn_global(m: u32) -> LoweredDecode {
     let (mut sources, ops) = global_layer(m, InputRef::Ext(0), 1, 0);
-    sources.insert(0, SourceShape { rows: m, cols: H });
+    sources.insert(0, SourceShape::lit(m, H));
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources,
         ops,

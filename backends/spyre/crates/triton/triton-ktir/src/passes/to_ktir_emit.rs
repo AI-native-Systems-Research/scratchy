@@ -105,15 +105,15 @@ fn dtype(d: DType) -> Result<KDType> {
 fn irtype<'a>(t: &IrType, a: &'a Arena) -> Result<KIrType<'a>> {
     Ok(match t {
         IrType::Tensor { dims, elem } => KIrType::Tensor {
-            dims: a.ints(dims.clone()),
+            dims: a.ints(dims.to_vec()),
             elem: dtype(*elem)?,
         },
         IrType::MemRef { dims, elem } => KIrType::MemRef {
-            dims: a.ints(dims.clone()),
+            dims: a.ints(dims.to_vec()),
             elem: dtype(*elem)?,
         },
         IrType::AccessTile { dims } => KIrType::AccessTile {
-            dims: a.ints(dims.clone()),
+            dims: a.ints(dims.to_vec()),
         },
         IrType::Index => KIrType::Index,
         IrType::Scalar(d) => KIrType::Scalar(dtype(*d)?),
@@ -1467,6 +1467,33 @@ fn every_parameter_states_its_width(m: &Module, region: &Region, grid: usize) ->
 /// Run [`crate::passes::to_ktir`] first: this refuses every `tt.*` op by name, because
 /// their type cannot hold one and a module that looks converted but is not is precisely
 /// what that pass exists to prevent.
+/// ⭐ EVERY VALUE'S SHAPE THAT WAS COMPUTED FROM THE KERNEL'S CONSTEXPRS — each result of the kernel
+/// whose type keeps an axis's arithmetic ([`crate::ir::Shape`]), under the SSA [`lower`] gives it
+/// (the same number: a value [`lower`] mints of its own keeps the literal shape its type states).
+/// A consumer that knows what each constexpr is the value of reads these shapes over its own dims.
+pub fn derived_shapes(m: &Module) -> Result<Vec<(KSsa, crate::ir::Shape)>> {
+    fn walk(ops: &[Op], out: &mut Vec<(KSsa, crate::ir::Shape)>) {
+        for op in ops {
+            for (v, t) in op.results.iter().zip(&op.result_types) {
+                if let Some(s) = t.shape().filter(|s| s.is_derived()) {
+                    out.push((ssa(*v), s.clone()));
+                }
+            }
+            for r in &op.regions {
+                for (v, t) in &r.args {
+                    if let Some(s) = t.shape().filter(|s| s.is_derived()) {
+                        out.push((ssa(*v), s.clone()));
+                    }
+                }
+                walk(&r.ops, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(std::slice::from_ref(m.kernel()?), &mut out);
+    Ok(out)
+}
+
 pub fn lower<'a>(m: &Module, a: &'a Arena) -> Result<IRFunction<'a>> {
     let func = m.kernel()?;
     if func.kind != OpKind::FuncFunc {

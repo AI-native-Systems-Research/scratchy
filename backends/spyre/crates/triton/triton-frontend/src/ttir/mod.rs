@@ -33,6 +33,9 @@ use std::rc::Rc;
 
 pub mod parse;
 pub mod print;
+pub mod shape;
+
+pub use shape::{Derive, Ext, ParamIx, Shape};
 
 // ===----------------------------------------------------------------------===//
 //                                    Types
@@ -91,9 +94,9 @@ pub enum Type {
     Ptr(Rc<Type>, u32),
     /// `tensor<AxBxT>`. An empty shape is NOT a legal tensor here -- a rank-0 value is
     /// the scalar `T` itself, which is how Triton models scalars.
-    Tensor(Vec<i64>, Rc<Type>),
+    Tensor(Shape, Rc<Type>),
     /// `!tt.tensordesc<AxBxT>`
-    TensorDesc(Vec<i64>, Rc<Type>),
+    TensorDesc(Shape, Rc<Type>),
     /// The result-less `tt.return` / `tt.descriptor_store` case.
     Void,
 }
@@ -118,10 +121,10 @@ impl Type {
         Type::Float(FloatKind::F32)
     }
     pub fn tensor(shape: &[i64], elem: Type) -> Type {
-        Type::Tensor(shape.to_vec(), Rc::new(elem))
+        Type::Tensor(shape.into(), Rc::new(elem))
     }
     pub fn desc(shape: &[i64], elem: Type) -> Type {
-        Type::TensorDesc(shape.to_vec(), Rc::new(elem))
+        Type::TensorDesc(shape.into(), Rc::new(elem))
     }
     pub fn ptr(elem: Type) -> Type {
         Type::Ptr(Rc::new(elem), 1)
@@ -142,6 +145,14 @@ impl Type {
         match self {
             Type::Tensor(s, _) | Type::TensorDesc(s, _) => s,
             _ => &[],
+        }
+    }
+
+    /// The shape with each axis's arithmetic ([`Shape`]); the empty shape for a scalar.
+    pub fn shape_ext(&self) -> Shape {
+        match self {
+            Type::Tensor(s, _) | Type::TensorDesc(s, _) => s.clone(),
+            _ => Shape::default(),
         }
     }
 
@@ -233,14 +244,14 @@ impl fmt::Display for Type {
             Type::Ptr(e, _) => write!(f, "!tt.ptr<{e}>"),
             Type::Tensor(s, e) => {
                 f.write_str("tensor<")?;
-                for d in s {
+                for d in s.iter() {
                     write!(f, "{d}x")?;
                 }
                 write!(f, "{e}>")
             }
             Type::TensorDesc(s, e) => {
                 f.write_str("!tt.tensordesc<")?;
-                for d in s {
+                for d in s.iter() {
                     write!(f, "{d}x")?;
                 }
                 write!(f, "{}>", desc_block_elem(e))
@@ -434,6 +445,12 @@ pub struct ValueId(pub u32);
 pub struct ValueInfo {
     pub ty: Type,
     pub loc: Loc,
+    /// ⭐ A DESCRIPTOR'S SHAPE, AS THE KERNEL COMPUTED IT — the tensor a `tt.make_tensor_descriptor`
+    /// describes: its `shape=` operands' numbers with their arithmetic ([`Shape`]). The type holds
+    /// only the block (`!tt.tensordesc<tensor<BxT>>`) and the operands only the numbers, so the
+    /// arithmetic rides the value, out of band like its location: nothing prints or compares it.
+    /// `None` for every other value, and for a descriptor whose shape is a runtime value.
+    pub described: Option<Shape>,
 }
 
 /// An operation. `name` is the full MLIR spelling (`arith.addf`, `tt.descriptor_load`).

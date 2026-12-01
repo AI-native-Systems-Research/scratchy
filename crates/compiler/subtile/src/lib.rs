@@ -18,6 +18,7 @@
 // First, so the pattern it generates (`expansion_ops!`) is in textual scope for every module.
 #[macro_use]
 pub mod ops;
+pub mod extent;
 pub mod fixtures;
 pub mod lower;
 /// The dataflow facts one persistent kernel needs to play a tape: waits, units, coherence.

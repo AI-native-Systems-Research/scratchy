@@ -69,29 +69,35 @@ pub(crate) fn reduce_stick_elems(cols: u32, df: Df) -> Result<u32, String> {
 /// extent alongside, the number the coordinate mask is computed from.
 fn reduce_dims_kind(
     op: OpFunc,
-    rows: u32,
-    cols: u32,
+    rows: crate::extent::Extent,
+    cols: crate::extent::Extent,
     df: Df,
 ) -> Result<(Vec<crate::superdsc_opspec::ItDim>, TileOpKind, u32), String> {
-    let stick_elems = reduce_stick_elems(cols, df)?;
+    let stick_elems = reduce_stick_elems(cols.get(), df)?;
+    // The width padded up to a whole stick is the target's number, not the dim's.
+    let out = if stick_elems == cols.get() {
+        cols
+    } else {
+        crate::extent::Extent::lit(stick_elems)
+    };
     let dims = vec![
         crate::superdsc_opspec::ItDim {
-            name: "mb",
+            dim: crate::wire::Dim::Mb,
             size: rows,
             is_reduction: false,
             is_stick: false,
             df,
         },
         crate::superdsc_opspec::ItDim {
-            name: "out",
-            size: stick_elems,
+            dim: crate::wire::Dim::Out,
+            size: out,
             is_reduction: true,
             is_stick: true,
             df,
         },
         crate::superdsc_opspec::ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df,
@@ -142,7 +148,7 @@ fn reduce_coordinate_mask(
         ));
     }
     Ok(Some(SamvCoordinateMask {
-        dim: "out",
+        dim: crate::wire::Dim::Out,
         valid: cols,
         pad,
         mask_bits: if matches!(op, OpFunc::Max) { 0xFFFE } else { 0 },
@@ -297,8 +303,8 @@ pub fn reduce_opspec_df(
 ) -> Result<OpSpec, String> {
     reduce_opspec_df_divided(
         op,
-        rows,
-        cols,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
         (data_name, accum_name),
         head_major,
         df,
@@ -310,23 +316,25 @@ pub fn reduce_opspec_df(
 /// [`ReduceDivision::Groups`] is the scratchpad plan's ([`assemble_reduce_seeded`]).
 pub fn reduce_opspec_df_divided(
     op: OpFunc,
-    rows: u32,
-    cols: u32,
+    // The reduce's rows and its reduced width, each with the dim it is the value of.
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     (data_name, accum_name): (&str, &str),
     head_major: bool,
     df: Df,
     division: ReduceDivision,
 ) -> Result<OpSpec, String> {
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     // LOWER to TileIR: this reduce's iteration domain + kind, ONE `TileOp` declaration instead of
     // the inline `WorkPlan::divide` + hand-picked `pointwise_lx_resident` closure — reached from the
     // REAL `lower_one_node` SubtileTape dispatch (every reduce: rmsnorm's mean, softmax's max/sum,
     // fp8's amax), same as `pointwise_opspec`. The kind comes off the DDL's own input arity, and the
     // seeded accum is charged at its TRUE one-stick-per-row size — see [`reduce_tile_kind`].
-    let (dims, kind, stick_elems) = reduce_dims_kind(op, rows, cols, df)?;
+    let (dims, kind, stick_elems) = reduce_dims_kind(op, rows_e, cols_e, df)?;
     // The pad-lane mask, stated before anything else so an unmaskable shape (fp32 + pad) is a
     // build Err here, not a descriptor that silently folds its padding into the result.
     let coordinate_mask = reduce_coordinate_mask(op, cols, stick_elems, df, accum_name)?;
-    let tile_op = TileOp::new(kind, dims.clone(), df);
+    let tile_op = TileOp::new(kind, &dims, df);
     let tiled = match division {
         ReduceDivision::Groups(n) => tile_op.tile(
             crate::device_gen::whole(),
@@ -508,8 +516,8 @@ pub fn assemble_reduce<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     assemble_reduce_seeded(
         op_name,
         op_func,
-        rows,
-        cols,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
         data,
         accum,
         &mut sym_id_base,
@@ -522,8 +530,9 @@ pub fn assemble_reduce<T: crate::collective::Tp, D: KindTag, A: KindTag>(
 pub fn assemble_reduce_seeded<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     op_name: &str,
     op_func: &'static str,
-    rows: u32,
-    cols: u32,
+    // The reduce's rows and its reduced width, each with the dim it is the value of.
+    rows: crate::extent::Extent,
+    cols: crate::extent::Extent,
     data: &Stk<D>,
     accum: &Stk<A>,
     sym_id_base: &mut i64,
@@ -747,11 +756,16 @@ pub fn reduce_opspec_off_divided<D: KindTag, A: KindTag>(
     }
     // LOWER to TileIR: same pattern as `reduce_opspec_df` — the per-head/offset reduce variant
     // over the SAME shared declaration, kind picked off the DDL arity ([`reduce_tile_kind`]).
-    let (dims, kind, stick_elems) = reduce_dims_kind(op, rows, cols, df)?;
+    let (dims, kind, stick_elems) = reduce_dims_kind(
+        op,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
+        df,
+    )?;
     // The pad-lane mask (see `reduce_opspec_df`'s identical call): stated first so an
     // unmaskable shape is a build Err, never a silently-wrong descriptor.
     let coordinate_mask = reduce_coordinate_mask(op, cols, stick_elems, df, accum_name)?;
-    let tile_op = TileOp::new(kind, dims.clone(), df);
+    let tile_op = TileOp::new(kind, &dims, df);
     let tiled = match division {
         ReduceDivision::Rows => tile_op.tile(crate::device_gen::whole(), distribute_cores, "out"),
         ReduceDivision::Groups(n) => tile_op.tile(
@@ -1253,7 +1267,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     layout: Option<&BundleLayout>,
 ) -> Result<Option<Vec<EmittedOp<T>>>, crate::superdsc_error::SuperDscError> {
     let rows = s.rows.get();
-    let rows_t = crate::sdsc_abstract::RowCount::of_token_rows(rows);
+    let rows_t = crate::sdsc_abstract::RowCount::of_token_rows(crate::extent::Extent::lit(rows));
     // The parent's full column extent, read off the handle — the nest every slice corner is
     // addressed within, the one law the caller cannot restate differently.
     let probe_data = win_reduce_data(
@@ -1261,7 +1275,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         s.data,
         s.data_col.dev(),
         rows_t,
-        crate::sdsc_abstract::BlockCols::of_feature_cols(s.cols),
+        crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(s.cols)),
         s.df,
         &format!("{}: the long-reduce probe's data window", s.op_name),
     )
@@ -1286,7 +1300,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         scaling: ScalingExtent::whole(s.cols),
     })
     .map_err(|e| crate::superdsc_error::SuperDscError(format!("{}: {e}", s.op_name)))?;
-    if probe.iter.split_of("out") > 1 {
+    if probe.iter.split_of(crate::wire::Dim::Out) > 1 {
         return Ok(None);
     }
     // The tiler's own typed answer: `None` is one trip (the reduce fits — the caller's single
@@ -1332,7 +1346,9 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
             s.data,
             corner,
             rows_t,
-            crate::sdsc_abstract::BlockCols::of_feature_cols(slice_cols),
+            crate::sdsc_abstract::BlockCols::of_feature_cols(crate::extent::Extent::lit(
+                slice_cols,
+            )),
             s.df,
             &format!("{op_name}: the slice's data window"),
         )
@@ -1389,7 +1405,7 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     // lanes wide, a width the fp16-stick door cannot even spell (and an fp16 add over fp32
     // lanes would mis-read every value).
     let combine_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(
-        u32::try_from(s.accum.layout().cols).unwrap_or(stick),
+        crate::extent::Extent::lit(u32::try_from(s.accum.layout().cols).unwrap_or(stick)),
     );
     let combine = combine_op_func_of(s.op);
     for (i, p) in partials.iter().enumerate() {
@@ -1412,8 +1428,8 @@ pub fn assemble_reduce_split<T: crate::collective::Tp, D: KindTag, A: KindTag>(
         } else {
             let mut op = crate::emit::pointwise_broadcast_opspec_df(
                 op_func_from_str(combine),
-                rows,
-                stick,
+                crate::extent::Extent::lit(rows),
+                crate::extent::Extent::lit(stick),
                 &[
                     crate::emit::In::sliced(s.accum, s.accum_off).ew(),
                     crate::emit::In::full(p).ew(),
@@ -1741,22 +1757,22 @@ mod the_arity_is_checked_where_the_op_is_built {
     fn plan() -> WorkPlan {
         let dims = [
             ItDim {
-                name: "mb",
-                size: 4,
+                dim: crate::wire::Dim::Mb,
+                size: crate::extent::Extent::lit(4),
                 is_reduction: false,
                 is_stick: false,
                 df: crate::superdsc_opspec::Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: 64,
+                dim: crate::wire::Dim::Out,
+                size: crate::extent::Extent::lit(64),
                 is_reduction: true,
                 is_stick: true,
                 df: crate::superdsc_opspec::Df::Fp16,
             },
         ];
         WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| {
-            std::collections::BTreeMap::new()
+            crate::work_split::Splits::NONE
         })
         .expect("a two-dim plan divides")
     }

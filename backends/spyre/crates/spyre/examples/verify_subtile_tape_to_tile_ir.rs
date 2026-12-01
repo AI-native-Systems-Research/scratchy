@@ -101,10 +101,11 @@ fn verify_rope_pure_syntax() {
     let mb_dim = tile_op
         .dims
         .iter()
-        .find(|d| d.name == "mb")
+        .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
         .expect("mb present");
     assert_eq!(
-        mb_dim.size, 1,
+        mb_dim.size.get(),
+        1,
         "rope_rotate_only_input is rows=1 by construction"
     );
 
@@ -157,21 +158,25 @@ fn verify_gemm_m1() {
         let mb_dim = tile_op
             .dims
             .iter()
-            .find(|d| d.name == "mb")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
             .expect("mb dim present");
         let in_dim = tile_op
             .dims
             .iter()
-            .find(|d| d.name == "in")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::In)
             .expect("in (K) dim present");
         let out_dim = tile_op
             .dims
             .iter()
-            .find(|d| d.name == "out")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Out)
             .expect("out (N) dim present");
-        assert_eq!(mb_dim.size, 1, "gemm_m1_only_input is m=1 by construction");
-        assert_eq!(in_dim.size, 2048, "K extent matches the fixture");
-        assert_eq!(out_dim.size, 2048, "N extent matches the fixture");
+        assert_eq!(
+            mb_dim.size.get(),
+            1,
+            "gemm_m1_only_input is m=1 by construction"
+        );
+        assert_eq!(in_dim.size.get(), 2048, "K extent matches the fixture");
+        assert_eq!(out_dim.size.get(), 2048, "N extent matches the fixture");
 
         let tiled = tile_op
             .tile(
@@ -225,21 +230,23 @@ fn verify_add_only() {
         let mb_dim = tile_op
             .dims
             .iter()
-            .find(|d| d.name == "mb")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
             .expect("mb dim present");
         let out_dim = tile_op
             .dims
             .iter()
-            .find(|d| d.name == "out")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Out)
             .expect("out dim present");
         // The TileOp's extents match the fixture's KNOWN shape — proving the lowering reads shape
         // off the node (rows==1 hits the SAME arm any rows would), not a hardcoded constant.
         assert_eq!(
-            mb_dim.size, expect_rows,
+            mb_dim.size.get(),
+            expect_rows,
             "mb extent matches the fixture's row count"
         );
         assert_eq!(
-            out_dim.size, expect_cols,
+            out_dim.size.get(),
+            expect_cols,
             "out extent matches the fixture's col count"
         );
         assert!(

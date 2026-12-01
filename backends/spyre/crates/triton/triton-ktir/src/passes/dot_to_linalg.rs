@@ -163,7 +163,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         // so reaching this refusal means hand-written IR.
         let dims_of = |t: &IrType| -> Option<Vec<i64>> {
             match t {
-                IrType::Tensor { dims, .. } => Some(dims.clone()),
+                IrType::Tensor { dims, .. } => Some(dims.to_vec()),
                 _ => None,
             }
         };

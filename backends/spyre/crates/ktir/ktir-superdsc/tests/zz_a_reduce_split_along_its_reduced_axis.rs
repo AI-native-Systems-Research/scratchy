@@ -40,8 +40,8 @@ fn handles() -> (Stk<RowBlockedTag>, Stk<RowBlockedTag>, RowCount, BlockCols) {
     (
         data,
         accum,
-        RowCount::of_head_major_rows(ROWS),
-        BlockCols::of_feature_cols(COLS),
+        RowCount::of_head_major_rows(ktir_superdsc::extent::Extent::lit(ROWS)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(COLS)),
     )
 }
 
@@ -196,7 +196,7 @@ fn the_row_division_is_unchanged() {
     )
     .unwrap();
     assert_eq!(spec.iter.splits(), plain.iter.splits());
-    assert_eq!(spec.iter.split_of("mb"), 32);
+    assert_eq!(spec.iter.split_of(ktir_superdsc::wire::Dim::Mb), 32);
 }
 
 /// One staged group for `dxp_standalone -d <dir>` (the dump's own dir contract).

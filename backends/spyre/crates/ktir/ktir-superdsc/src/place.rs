@@ -15,176 +15,178 @@
 
 use std::fmt;
 
-/// What a synthetic intermediate IS — the role it plays for the tensor it derives from.
-///
-/// ⛔ THESE ARE NOT NAME SUFFIXES. Every one of these was a `format!("{out}_rot")`-style
-/// string built at one site and matched at another, which is a join on a spelling. The role
-/// is a fact about the lowering, so it is a value; the spelling exists only in [`Display`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum SynthRole {
-    // ── rope ──
-    Rot,
-    Xc,
-    Rs,
-    // ── ffn ──
-    Silu,
-    // ── attention scratch ──
-    Qs,
-    KRep,
-    VRep,
-    NewKRep,
-    NewVRep,
-    NewKScaled,
-    // ── fp8 activation quantization ──
-    FqAbsX,
-    FqAfp8,
-    FqAmax,
-    FqAmaxFl,
-    FqAscale,
-    FqChi,
-    FqCl,
-    FqInvS,
-    FqSc,
-    FqDqA,
-    FqMm,
-    FqRaw,
-    /// ⭐ ONE amax PARTIAL SLOT — the `[m, 64]` max a SINGLE time-slice of the wide reduce produced,
-    /// before the `maximum` combine folds them into [`FqAmax`]. Indexed (like `Blk`) because the number
-    /// of partials is the reduce's own time-tile count, known only at bake.
-    FqAmaxP(u32),
-    /// ⭐ ONE SEEDED-REDUCE PARTIAL SLOT — the `[rows, stick]` result a SINGLE time-slice of a
-    /// long reduce produced, before the per-kind combine folds them into the reduce's own accum.
-    /// Indexed (like [`Self::FqAmaxP`]) because the number of partials is the reduce's own
-    /// time-tile count, known only at bake. Minted by the ONE long-reduce split body
-    /// (`reduce::assemble_reduce_split`), under the reduce's own place — never per caller.
-    ReducePartial(u32),
-    // ── rmsnorm scratch ──
-    Sq16,
-    Mean,
-    Meps,
-    /// The GAINLESS rmsnorm's `1/√(mean+eps)` — an HBM synthetic (`assemble_rmsnorm_unit`). The
-    /// gained form's reciprocal root is an op-local LX pin, [`OpLocalRole`], not this.
-    Rinv,
-    Xn,
-    /// ⭐ THE `(1 + w)` GAIN ROW — `gamma + GAIN_OFFSET`, the OnePlusScale
-    /// convention's applied gain as ONE `[1, cols]` (plain) / `[1, d]` (windowed)
-    /// buffer the door fills with a single `add` ahead of the gain multiply. The
-    /// stored gamma row itself is never rewritten — the checkpoint's value rides
-    /// untouched, the offset is applied on the fly, the same formula the program
-    /// states.
-    Gw,
-    /// ⭐ ONE HEAD'S reduced-scalar block of the FUSED per-head norm sandwich
-    /// (`WindowedRmsNorm`) — the `[m, stick]` mean / mean+eps / reciprocal of head `h`
-    /// alone, at offset ZERO of its own buffer. Indexed (like [`Self::FqAmaxP`]) because
-    /// the head count is the sandwich's own, known only at bake; and PER-HEAD rather
-    /// than one `[H·m, stick]` buffer with offsets because a reduce's accum must sit at
-    /// a whole-block shift of its own slab for the stick-major rank-2 path (the fp8
-    /// amax-partial precedent) — a shared buffer's `h·m·stick` offsets are not
-    /// block-aligned at the reduce's `[m, D]` block, and the flat rank-3 fallback would
-    /// then read the stick-major `sq16` write scrambled. Three roles, one law.
-    HeadMean(u32),
-    HeadMeps(u32),
-    HeadRinv(u32),
-    // ── tanh softcap scratch ──
-    /// `tanh(x/cap)` — the divided half of `cap·tanh(x/cap)`, one `[rows, cols]`
-    /// buffer reused as its own tanh's destination.
-    Tanhc,
-    // ⛔ THE MoE ROLES ARE GONE — the row-softmax, expert-combine, route-argsort and
-    // expert-matmul scratches (RMax..XDqA) existed only for the hand-written per-op
-    // MoE card lowering, which is deleted: the MoE lowers only from `kernels/moe.py`
-    // through KTIR.
-    // ── the HARDWARE GATHER's contiguous destinations ──
-    //
-    // ⭐⭐⭐ THE TWO SCRATCHES THAT GIVE THE FOLD A REQUEST AXIS. A fold pass reads the paged KV pool,
-    // whose rows have no uniform per-request pitch BY LAW (`PagedKvPool::addr` — "a request is a set of
-    // SLOTS, never a coordinate the device computes with"), so a `y = request` matmul over the pool
-    // cannot exist. A gathered COPY lands each (kv head, slot window, request) block at a pitch THIS
-    // compiler chose, and the score/value matmuls then read that at the stride dxp derives.
-    //
-    // ⛔ TWO ROLES, NOT ONE INDEXED ROLE: the Kᵗ plane and the V plane are read by different legs with
-    // different kernel shapes (`[hd, slots]` vs `[slots, hd]`) and are copied by two ops, so one shared
-    // buffer would have the value leg reading the score leg's blocks.
-    GatherKt,
-    GatherV,
-    // ── the SPLIT-KV CHUNK's wide buffers (`ChunkScratch`) ──
-    //
-    // `[nkvh][gqa][chunk slots]`: each kv head owns a WHOLE `[gqa, slots]` RowBlocked block, never a row
-    // slice of a taller multi-stick buffer (see `ChunkScratch::rows_corner` for the card measurement that
-    // forbids the slice).
-    ChunkSc,
-    ChunkESub,
-    ChunkExp,
-    // The one-request decode's query re-laid group-major above one slab (`QGroupBlock`):
-    // `[nkvh][gqa, hd]`, each kv head's group a whole block of its own.
-    ChunkQGroup,
-    // One-stick partial reductions of a chunk whose row max / denominator is cut into parts (`[rows, 64]`,
-    // like the online-softmax state), combined part after part. INDEXED: a prompt chunk's denominator
-    // holds one partial per probability part.
-    ChunkRed(u32),
-    // ── the CHUNK-FORMED causal new-token block's wide buffers (`NewBlockForm::Chunk`) — the same
-    //    `[nkvh][gqa·mq][mq_pad]` whole-block law as the chunk's ──
-    NewChunkSc,
-    NewChunkESub,
-    NewChunkExp,
-    // ── flash-attention online-softmax state ──
-    NewKt,
-    Sc,
-    BMax,
-    NewM,
-    Corr,
-    CorrSubT,
-    ExpB,
-    ESubT,
-    BSum,
-    OTmp,
-    LTmp,
-    RunM,
-    RunL,
-    RunO,
-    // ── K-split / down-projection blocking ──
-    Blk(u32),
-    Acc(u32),
-    LBlk(u32),
-    LAcc(u32),
-    // ── the split-KV chunk's LX-resident Kᵗ and V, one core-local tensor per (part, kv head)
-    //    (`ChunkScratch::lx_form`): a core-local pin holds one slice at one address, so parts and kv heads
-    //    cannot share one tensor at offsets ──
-    GatherKtLx(u32),
-    GatherVLx(u32),
-    // ── the chained head (#603) ──
-    //
-    // ⭐ THE PER-STEP SLABS `Program::ChainStage` / `Program::EmbedRowGather` lower
-    // through. The decompose's two u32 tables are NOT synths — they are ordinary
-    // graph sources the mint inserts (the argmax nine's own idiom), staged once at
-    // load through the load-const registry; the placements here are only the
-    // gather/transpose scratch, sized at expansion as arena activations.
-    /// The `[width·hidden, 64]` copy of the batch's picked 64-column slabs of the
-    /// (tied) embedding matrix — `EmbedRowGather`'s leg-1 destination, one request's
-    /// `[hidden, 64]` block per row at element base `row·hidden·64` (request-major;
-    /// at width 1 this IS the single `[hidden, 64]` slab).
-    ChainSlab,
-    /// ⭐ THE TRANSPOSED SLABS, `[width·(64+1), hidden]` — request r's rows `64r..64r+64`
-    /// are `EmbedRowGather`'s leg-2 transpose of r's [`ChainSlab`] block, and ROW `64r+64`
-    /// IS r's SENTINEL'S RESERVED ZERO ROW: never written by any op, staged zero once at
-    /// prepare (the synthetic-constants law), so the lane-64 sentinel pick (`l_tab`'s
-    /// past-`pad_vocab` mapping) reads a ZERO ROW, never past the placement. The one-row
-    /// cost per request — `hidden · 2 B` — is the price of keeping an already-broken chat
-    /// off the device bus (the loud `idx >= vocab` refusal at the readback still fires;
-    /// this row only keeps the bus quiet while it does).
-    ChainSlabT,
-    /// ⭐⭐ THE REQUEST-MAJOR ROWS, `[width·row_entries, 64]` — `EmbedRowGather`'s leg-3
-    /// destination at width > 1, ONE STICK WIDE (the KV fold's own card-proven dest class:
-    /// `cols == one stick`, where the gather's row-major-over-entries write and the
-    /// RowBlocked handle coincide), request r's picked row at sticks
-    /// `[r·row_entries, (r+1)·row_entries)`. This is NOT the body's operand: the emission
-    /// reads the m>1 residual stream STICK-MAJOR (`spyre_forward.rs:228-235`), so leg 4 —
-    /// a pointwise-identity relayout, a Flat `[width, hidden]` read of THIS scratch into
-    /// the RowBlocked `[width, hidden]` activation — exists exactly when
-    /// `sdsc_abstract::row_major_is_stick_major(width, hidden)` is FALSE (a derived layout
-    /// fact, never a width branch; `embed_row_relayout_proofs` is the Kani record). ELIDED
-    /// entirely at the coincidence — width 1 keeps the tip's exact `[1, hidden]` dest and
-    /// this role is never minted.
-    ChainRow,
+ktir_core::with_variant_names! {
+    /// What a synthetic intermediate IS — the role it plays for the tensor it derives from.
+    ///
+    /// ⛔ THESE ARE NOT NAME SUFFIXES. Every one of these was a `format!("{out}_rot")`-style
+    /// string built at one site and matched at another, which is a join on a spelling. The role
+    /// is a fact about the lowering, so it is a value; the spelling exists only in [`Display`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub enum SynthRole {
+        // ── rope ──
+        Rot,
+        Xc,
+        Rs,
+        // ── ffn ──
+        Silu,
+        // ── attention scratch ──
+        Qs,
+        KRep,
+        VRep,
+        NewKRep,
+        NewVRep,
+        NewKScaled,
+        // ── fp8 activation quantization ──
+        FqAbsX,
+        FqAfp8,
+        FqAmax,
+        FqAmaxFl,
+        FqAscale,
+        FqChi,
+        FqCl,
+        FqInvS,
+        FqSc,
+        FqDqA,
+        FqMm,
+        FqRaw,
+        /// ⭐ ONE amax PARTIAL SLOT — the `[m, 64]` max a SINGLE time-slice of the wide reduce produced,
+        /// before the `maximum` combine folds them into [`FqAmax`]. Indexed (like `Blk`) because the number
+        /// of partials is the reduce's own time-tile count, known only at bake.
+        FqAmaxP(u32),
+        /// ⭐ ONE SEEDED-REDUCE PARTIAL SLOT — the `[rows, stick]` result a SINGLE time-slice of a
+        /// long reduce produced, before the per-kind combine folds them into the reduce's own accum.
+        /// Indexed (like [`Self::FqAmaxP`]) because the number of partials is the reduce's own
+        /// time-tile count, known only at bake. Minted by the ONE long-reduce split body
+        /// (`reduce::assemble_reduce_split`), under the reduce's own place — never per caller.
+        ReducePartial(u32),
+        // ── rmsnorm scratch ──
+        Sq16,
+        Mean,
+        Meps,
+        /// The GAINLESS rmsnorm's `1/√(mean+eps)` — an HBM synthetic (`assemble_rmsnorm_unit`). The
+        /// gained form's reciprocal root is an op-local LX pin, [`OpLocalRole`], not this.
+        Rinv,
+        Xn,
+        /// ⭐ THE `(1 + w)` GAIN ROW — `gamma + GAIN_OFFSET`, the OnePlusScale
+        /// convention's applied gain as ONE `[1, cols]` (plain) / `[1, d]` (windowed)
+        /// buffer the door fills with a single `add` ahead of the gain multiply. The
+        /// stored gamma row itself is never rewritten — the checkpoint's value rides
+        /// untouched, the offset is applied on the fly, the same formula the program
+        /// states.
+        Gw,
+        /// ⭐ ONE HEAD'S reduced-scalar block of the FUSED per-head norm sandwich
+        /// (`WindowedRmsNorm`) — the `[m, stick]` mean / mean+eps / reciprocal of head `h`
+        /// alone, at offset ZERO of its own buffer. Indexed (like [`Self::FqAmaxP`]) because
+        /// the head count is the sandwich's own, known only at bake; and PER-HEAD rather
+        /// than one `[H·m, stick]` buffer with offsets because a reduce's accum must sit at
+        /// a whole-block shift of its own slab for the stick-major rank-2 path (the fp8
+        /// amax-partial precedent) — a shared buffer's `h·m·stick` offsets are not
+        /// block-aligned at the reduce's `[m, D]` block, and the flat rank-3 fallback would
+        /// then read the stick-major `sq16` write scrambled. Three roles, one law.
+        HeadMean(u32),
+        HeadMeps(u32),
+        HeadRinv(u32),
+        // ── tanh softcap scratch ──
+        /// `tanh(x/cap)` — the divided half of `cap·tanh(x/cap)`, one `[rows, cols]`
+        /// buffer reused as its own tanh's destination.
+        Tanhc,
+        // ⛔ THE MoE ROLES ARE GONE — the row-softmax, expert-combine, route-argsort and
+        // expert-matmul scratches (RMax..XDqA) existed only for the hand-written per-op
+        // MoE card lowering, which is deleted: the MoE lowers only from `kernels/moe.py`
+        // through KTIR.
+        // ── the HARDWARE GATHER's contiguous destinations ──
+        //
+        // ⭐⭐⭐ THE TWO SCRATCHES THAT GIVE THE FOLD A REQUEST AXIS. A fold pass reads the paged KV pool,
+        // whose rows have no uniform per-request pitch BY LAW (`PagedKvPool::addr` — "a request is a set of
+        // SLOTS, never a coordinate the device computes with"), so a `y = request` matmul over the pool
+        // cannot exist. A gathered COPY lands each (kv head, slot window, request) block at a pitch THIS
+        // compiler chose, and the score/value matmuls then read that at the stride dxp derives.
+        //
+        // ⛔ TWO ROLES, NOT ONE INDEXED ROLE: the Kᵗ plane and the V plane are read by different legs with
+        // different kernel shapes (`[hd, slots]` vs `[slots, hd]`) and are copied by two ops, so one shared
+        // buffer would have the value leg reading the score leg's blocks.
+        GatherKt,
+        GatherV,
+        // ── the SPLIT-KV CHUNK's wide buffers (`ChunkScratch`) ──
+        //
+        // `[nkvh][gqa][chunk slots]`: each kv head owns a WHOLE `[gqa, slots]` RowBlocked block, never a row
+        // slice of a taller multi-stick buffer (see `ChunkScratch::rows_corner` for the card measurement that
+        // forbids the slice).
+        ChunkSc,
+        ChunkESub,
+        ChunkExp,
+        // The one-request decode's query re-laid group-major above one slab (`QGroupBlock`):
+        // `[nkvh][gqa, hd]`, each kv head's group a whole block of its own.
+        ChunkQGroup,
+        // One-stick partial reductions of a chunk whose row max / denominator is cut into parts (`[rows, 64]`,
+        // like the online-softmax state), combined part after part. INDEXED: a prompt chunk's denominator
+        // holds one partial per probability part.
+        ChunkRed(u32),
+        // ── the CHUNK-FORMED causal new-token block's wide buffers (`NewBlockForm::Chunk`) — the same
+        //    `[nkvh][gqa·mq][mq_pad]` whole-block law as the chunk's ──
+        NewChunkSc,
+        NewChunkESub,
+        NewChunkExp,
+        // ── flash-attention online-softmax state ──
+        NewKt,
+        Sc,
+        BMax,
+        NewM,
+        Corr,
+        CorrSubT,
+        ExpB,
+        ESubT,
+        BSum,
+        OTmp,
+        LTmp,
+        RunM,
+        RunL,
+        RunO,
+        // ── K-split / down-projection blocking ──
+        Blk(u32),
+        Acc(u32),
+        LBlk(u32),
+        LAcc(u32),
+        // ── the split-KV chunk's LX-resident Kᵗ and V, one core-local tensor per (part, kv head)
+        //    (`ChunkScratch::lx_form`): a core-local pin holds one slice at one address, so parts and kv heads
+        //    cannot share one tensor at offsets ──
+        GatherKtLx(u32),
+        GatherVLx(u32),
+        // ── the chained head (#603) ──
+        //
+        // ⭐ THE PER-STEP SLABS `Program::ChainStage` / `Program::EmbedRowGather` lower
+        // through. The decompose's two u32 tables are NOT synths — they are ordinary
+        // graph sources the mint inserts (the argmax nine's own idiom), staged once at
+        // load through the load-const registry; the placements here are only the
+        // gather/transpose scratch, sized at expansion as arena activations.
+        /// The `[width·hidden, 64]` copy of the batch's picked 64-column slabs of the
+        /// (tied) embedding matrix — `EmbedRowGather`'s leg-1 destination, one request's
+        /// `[hidden, 64]` block per row at element base `row·hidden·64` (request-major;
+        /// at width 1 this IS the single `[hidden, 64]` slab).
+        ChainSlab,
+        /// ⭐ THE TRANSPOSED SLABS, `[width·(64+1), hidden]` — request r's rows `64r..64r+64`
+        /// are `EmbedRowGather`'s leg-2 transpose of r's [`ChainSlab`] block, and ROW `64r+64`
+        /// IS r's SENTINEL'S RESERVED ZERO ROW: never written by any op, staged zero once at
+        /// prepare (the synthetic-constants law), so the lane-64 sentinel pick (`l_tab`'s
+        /// past-`pad_vocab` mapping) reads a ZERO ROW, never past the placement. The one-row
+        /// cost per request — `hidden · 2 B` — is the price of keeping an already-broken chat
+        /// off the device bus (the loud `idx >= vocab` refusal at the readback still fires;
+        /// this row only keeps the bus quiet while it does).
+        ChainSlabT,
+        /// ⭐⭐ THE REQUEST-MAJOR ROWS, `[width·row_entries, 64]` — `EmbedRowGather`'s leg-3
+        /// destination at width > 1, ONE STICK WIDE (the KV fold's own card-proven dest class:
+        /// `cols == one stick`, where the gather's row-major-over-entries write and the
+        /// RowBlocked handle coincide), request r's picked row at sticks
+        /// `[r·row_entries, (r+1)·row_entries)`. This is NOT the body's operand: the emission
+        /// reads the m>1 residual stream STICK-MAJOR (`spyre_forward.rs:228-235`), so leg 4 —
+        /// a pointwise-identity relayout, a Flat `[width, hidden]` read of THIS scratch into
+        /// the RowBlocked `[width, hidden]` activation — exists exactly when
+        /// `sdsc_abstract::row_major_is_stick_major(width, hidden)` is FALSE (a derived layout
+        /// fact, never a width branch; `embed_row_relayout_proofs` is the Kani record). ELIDED
+        /// entirely at the coincidence — width 1 keeps the tip's exact `[1, hidden]` dest and
+        /// this role is never minted.
+        ChainRow,
+    }
 }
 
 impl fmt::Display for SynthRole {

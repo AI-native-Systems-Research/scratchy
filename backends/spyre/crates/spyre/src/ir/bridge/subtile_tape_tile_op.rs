@@ -66,25 +66,25 @@ pub fn lower_tape_to_tile_ir<F: scratchy_subtile::subtile_ir::RopeForm>(
 pub(crate) fn node_to_tile_ops<F: scratchy_subtile::subtile_ir::RopeForm>(
     n: &SubtileNode<F>,
 ) -> Result<Vec<TileOp>, String> {
-    let rows = n.output.region.rows.len;
-    let cols = n.output.region.cols.len;
+    let rows = n.output.region.rows.len();
+    let cols = n.output.region.cols.len();
     let mb = ItDim {
-        name: "mb",
-        size: rows,
+        dim: ktir_superdsc::wire::Dim::Mb,
+        size: ktir_superdsc::extent::Extent::lit(rows),
         is_reduction: false,
         is_stick: false,
         df: Df::Fp16,
     };
     let out_active = ItDim {
-        name: "out",
-        size: cols.max(1),
+        dim: ktir_superdsc::wire::Dim::Out,
+        size: ktir_superdsc::extent::Extent::lit(cols.max(1)),
         is_reduction: false,
         is_stick: true,
         df: Df::Fp16,
     };
     let y = ItDim {
-        name: "y",
-        size: 1,
+        dim: ktir_superdsc::wire::Dim::Y,
+        size: ktir_superdsc::extent::Extent::lit(1),
         is_reduction: false,
         is_stick: false,
         df: Df::Fp16,
@@ -166,7 +166,7 @@ pub(crate) fn node_to_tile_ops<F: scratchy_subtile::subtile_ir::RopeForm>(
             };
             Ok(vec![TileOp::new(
                 TileOpKind::PointwiseOrReduce { n_operands },
-                vec![mb, out_active, y],
+                &[mb, out_active, y],
                 Df::Fp16,
             )])
         }
@@ -201,15 +201,15 @@ pub(crate) fn node_to_tile_ops<F: scratchy_subtile::subtile_ir::RopeForm>(
             let dev_cols =
                 crate::lower_subtile_tape_to_superdsc::DeviceWidth::for_pointwise(cols).get();
             let out_dev = ItDim {
-                name: "out",
-                size: dev_cols.max(1),
+                dim: ktir_superdsc::wire::Dim::Out,
+                size: ktir_superdsc::extent::Extent::lit(dev_cols.max(1)),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
             };
             Ok(vec![TileOp::new(
                 TileOpKind::PointwiseOrReduce { n_operands: 2 },
-                vec![mb, out_dev, y],
+                &[mb, out_dev, y],
                 Df::Fp16,
             )])
         }
@@ -220,11 +220,11 @@ pub(crate) fn node_to_tile_ops<F: scratchy_subtile::subtile_ir::RopeForm>(
             let hidden = n
                 .inputs
                 .first()
-                .map(|t| t.region.cols.len)
+                .map(|t| t.region.cols.len())
                 .unwrap_or(cols.max(1));
             let reduce_out = ItDim {
-                name: "out",
-                size: hidden.max(1),
+                dim: ktir_superdsc::wire::Dim::Out,
+                size: ktir_superdsc::extent::Extent::lit(hidden.max(1)),
                 is_reduction: true,
                 is_stick: true,
                 df: Df::Fp16,
@@ -232,7 +232,7 @@ pub(crate) fn node_to_tile_ops<F: scratchy_subtile::subtile_ir::RopeForm>(
             Ok(vec![TileOp::new(
                 // data + accum
                 TileOpKind::PointwiseOrReduce { n_operands: 2 },
-                vec![mb, reduce_out, y],
+                &[mb, reduce_out, y],
                 Df::Fp16,
             )])
         } // RmsNormApply (x * inv_rms * gamma) and the whole-form RmsNorm are both shape-preserving
@@ -265,12 +265,12 @@ fn matmul_tile_dims(
     out_active: ItDim,
     y: ItDim,
 ) -> Result<Vec<TileOp>, String> {
-    let k = n.inputs.first().map(|t| t.region.cols.len).unwrap_or(1);
+    let k = n.inputs.first().map(|t| t.region.cols.len()).unwrap_or(1);
     let dims = vec![
         mb,
         ItDim {
-            name: "in",
-            size: k.max(1),
+            dim: ktir_superdsc::wire::Dim::In,
+            size: ktir_superdsc::extent::Extent::lit(k.max(1)),
             is_reduction: true,
             is_stick: false,
             df: Df::Fp16,
@@ -278,7 +278,7 @@ fn matmul_tile_dims(
         out_active,
         y,
     ];
-    Ok(vec![TileOp::new(TileOpKind::Matmul, dims, Df::Fp16)])
+    Ok(vec![TileOp::new(TileOpKind::Matmul, &dims, Df::Fp16)])
 }
 
 #[cfg(test)]
@@ -323,10 +323,18 @@ mod tests {
                 "a plain Elementwise node is exactly one TileOp"
             );
             let tile_op = &tc.tile_ops[0];
-            let mb_dim = tile_op.dims.iter().find(|d| d.name == "mb").unwrap();
-            let out_dim = tile_op.dims.iter().find(|d| d.name == "out").unwrap();
-            assert_eq!(mb_dim.size, node.output.region.rows.len);
-            assert_eq!(out_dim.size, node.output.region.cols.len);
+            let mb_dim = tile_op
+                .dims
+                .iter()
+                .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
+                .unwrap();
+            let out_dim = tile_op
+                .dims
+                .iter()
+                .find(|d| d.dim == ktir_superdsc::wire::Dim::Out)
+                .unwrap();
+            assert_eq!(mb_dim.size.get(), node.output.region.rows.len());
+            assert_eq!(out_dim.size.get(), node.output.region.cols.len());
             assert!(matches!(
                 tile_op.kind,
                 TileOpKind::PointwiseOrReduce { n_operands: 3 }
@@ -348,9 +356,13 @@ mod tests {
         let mb_dim = tiled[0].tile_ops[0]
             .dims
             .iter()
-            .find(|d| d.name == "mb")
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
             .unwrap();
-        assert_eq!(mb_dim.size, 1, "add_only_input is m=1 by construction");
+        assert_eq!(
+            mb_dim.size.get(),
+            1,
+            "add_only_input is m=1 by construction"
+        );
     }
 
     /// RoPE lowers as PURE SYNTAX: ONE `TileOp` reflecting the node's own `[rows,cols]` shape and its
@@ -378,9 +390,14 @@ mod tests {
             matches!(ops[0].kind, TileOpKind::PointwiseOrReduce { n_operands: 4 }),
             "3 declared inputs (x, cos, sin) + 1 output"
         );
-        let mb_dim = ops[0].dims.iter().find(|d| d.name == "mb").unwrap();
+        let mb_dim = ops[0]
+            .dims
+            .iter()
+            .find(|d| d.dim == ktir_superdsc::wire::Dim::Mb)
+            .unwrap();
         assert_eq!(
-            mb_dim.size, 1,
+            mb_dim.size.get(),
+            1,
             "rope_rotate_only_input is rows=1 by construction"
         );
     }

@@ -43,87 +43,89 @@
 // `ActiveCap::decode_ladder` aligns each rung to; `Fp16` is the format that answers it.
 use crate::superdsc_opspec::{DataFormat, Fp16};
 
-/// Which elementwise function a program computes — see [`Program::Elementwise`].
-///
-/// ⛔ THE KINDS THE DEVICE CANNOT DO ARE VARIANTS TOO. `QuickGelu`/`GeluErf` have no DDL primitive,
-/// and they are named here rather than absent so a producer emitting one gets a refusal that NAMES
-/// it — substituting the nearest primitive would run a different function and report success.
-/// `QuickGelu` is x·σ(1.702x) and `GeluErf` the exact-erf gelu; neither is `OpFunc::Gelu`'s tanh
-/// polynomial, and there is no `OpFunc` for either.
-///
-/// ⛔⛔ `Sub` WAS IN THAT LIST AND IT DID NOT BELONG THERE. The refusal's stated reason was "Sub
-/// takes a `[m, 1]` broadcast operand that `pw2` cannot express", and every clause of that was
-/// false: `OpFunc::Subtract` exists, spells `"sub"` — which is in the on-card-verified recognized
-/// set (`backends/spyre/crates/spyre/tests/superdsc_time_tile.rs`, asserted against dxp's own
-/// `dscdefn.cpp opFuncsToString`) — `pw2` has no arity law and `In::col` expresses exactly the
-/// `[m, 1]` operand it claimed was inexpressible, and
-/// [`elementwise`](crate::emit::lower_ktir_to_superdsc::elementwise) never calls `pw2` at all. A
-/// NON-broadcasting subtract is structurally identical to `Add`/`Mul`; the reference evaluator
-/// permits `bc == ac || bc == 1` for all three ALIKE, so broadcasting was never `Sub`-specific. The
-/// real hazard — an operand whose extent differs from the output's — is now guarded for EVERY
-/// binary kind by the extent check in `elementwise`, which is where it always belonged.
-///
-/// ⭐ THE POINTWISE SET IS THE `OpFunc` SET, NOT A HAND-PICKED FOUR. Every variant below resolves
-/// through `op_func_from_str` to an `OpFunc` that already existed; a target that has the primitive
-/// should not refuse the op merely because this enum never named it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Elementwise {
-    Silu,
-    Gelu,
-    Mul,
-    Add,
-    QuickGelu,
-    GeluErf,
-    /// `a - b`. `OpFunc::Subtract`, dxp `"sub"`.
-    Sub,
-    // ── UNARY (`OpFunc` + `op_func_from_str` arm already existed for every one) ──
-    /// `e^x`. Live on card already via the attention softmax (`attn.rs`).
-    Exp,
-    /// `ln(x)`. The card's own `log` opFunc (`OpFuncs::LOG_FWD`, `arch_enums.cpp`) —
-    /// the on-card Gumbel noise's `g = -log(-log(u))` (front-b-noise, auditor order
-    /// 2026-10-26). Reached only from the whole-function walk over a Triton
-    /// program's `math.log`; a `Program::Elementwise(Log)` producer would state it
-    /// directly the way an `Exp` one does.
-    Log,
-    /// `-x`. The card's own `neg` opFunc (`OpFuncs::NEG`, `arch_enums.cpp`) — the
-    /// on-card Gumbel noise's `g = -log(-log(u))` negates twice around the inner
-    /// log (front-b-noise, auditor order 2026-10-26). Reached from the
-    /// whole-function walk over a Triton program's `arith.negf` once the silu
-    /// longhand recogniser stops claiming every negf as its own.
-    Neg,
-    /// `1/√x`. Live on card already via the rms normalisation (`rmsnorm.rs`).
-    Rsqrt,
-    /// `√x`.
-    Sqrt,
-    /// `|x|`. Live on card already via the fp8 quantiser's absmax (`ktir_matmul_fp8.rs`).
-    Abs,
-    /// `1/x`. Live on card already via the fp8 quantiser's scale (`ktir_matmul_fp8.rs`).
-    Reciprocal,
-    /// `σ(x)`.
-    Sigmoid,
-    /// `tanh(x)`.
-    Tanh,
-    /// `x·tanh(ln(1 + e^x))`.
-    Mish,
-    // ── BINARY ──
-    /// `a / b`. Live on card already via the attention rescale (`attn.rs`).
-    RealDiv,
-    /// `max(a, b)`. Live on card already via the attention running max (`attn.rs`) and the fp8
-    /// quantiser's clamp (`ktir_matmul_fp8.rs`).
-    Maximum,
-    /// `min(a, b)`. Live on card already via the fp8 quantiser's clamp (`ktir_matmul_fp8.rs`).
-    Minimum,
-    /// `a == b` as 0/1 fp16. `OpFunc::Equal`, dxp `"equal"` — the vendor realizes it as `EQUAL`
-    /// into a BOOL state reg then `SELECT(plus1, zero)` (`broadcast_ops.ddl:41`), so the
-    /// wire-level result IS fp16 0.0/1.0, the same arity-2 broadcast-op shape as
-    /// `maximum`/`minimum`. NaN compares FALSE, matching the emulator's ordered `cmpf oeq`.
+ktir_core::with_variant_names! {
+    /// Which elementwise function a program computes — see [`Program::Elementwise`].
     ///
-    /// ⭐ IT IS BACK FOR THE SAMPLER (#813 carried it for the argmax; #926's revert took it
-    /// with the rest). The Gumbel-max body is an EQUALITY SELECTION — `score == max` is the
-    /// one-hot the staged ramps and index tables read the draw back out through — and no
-    /// other elementwise op expresses it: `maximum` answers the larger operand, not the
-    /// compare, and a subtract-then-sign trick rounds near-ties into false zeros in f16.
-    Equal,
+    /// ⛔ THE KINDS THE DEVICE CANNOT DO ARE VARIANTS TOO. `QuickGelu`/`GeluErf` have no DDL primitive,
+    /// and they are named here rather than absent so a producer emitting one gets a refusal that NAMES
+    /// it — substituting the nearest primitive would run a different function and report success.
+    /// `QuickGelu` is x·σ(1.702x) and `GeluErf` the exact-erf gelu; neither is `OpFunc::Gelu`'s tanh
+    /// polynomial, and there is no `OpFunc` for either.
+    ///
+    /// ⛔⛔ `Sub` WAS IN THAT LIST AND IT DID NOT BELONG THERE. The refusal's stated reason was "Sub
+    /// takes a `[m, 1]` broadcast operand that `pw2` cannot express", and every clause of that was
+    /// false: `OpFunc::Subtract` exists, spells `"sub"` — which is in the on-card-verified recognized
+    /// set (`backends/spyre/crates/spyre/tests/superdsc_time_tile.rs`, asserted against dxp's own
+    /// `dscdefn.cpp opFuncsToString`) — `pw2` has no arity law and `In::col` expresses exactly the
+    /// `[m, 1]` operand it claimed was inexpressible, and
+    /// [`elementwise`](crate::emit::lower_ktir_to_superdsc::elementwise) never calls `pw2` at all. A
+    /// NON-broadcasting subtract is structurally identical to `Add`/`Mul`; the reference evaluator
+    /// permits `bc == ac || bc == 1` for all three ALIKE, so broadcasting was never `Sub`-specific. The
+    /// real hazard — an operand whose extent differs from the output's — is now guarded for EVERY
+    /// binary kind by the extent check in `elementwise`, which is where it always belonged.
+    ///
+    /// ⭐ THE POINTWISE SET IS THE `OpFunc` SET, NOT A HAND-PICKED FOUR. Every variant below resolves
+    /// through `op_func_from_str` to an `OpFunc` that already existed; a target that has the primitive
+    /// should not refuse the op merely because this enum never named it.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Elementwise {
+        Silu,
+        Gelu,
+        Mul,
+        Add,
+        QuickGelu,
+        GeluErf,
+        /// `a - b`. `OpFunc::Subtract`, dxp `"sub"`.
+        Sub,
+        // ── UNARY (`OpFunc` + `op_func_from_str` arm already existed for every one) ──
+        /// `e^x`. Live on card already via the attention softmax (`attn.rs`).
+        Exp,
+        /// `ln(x)`. The card's own `log` opFunc (`OpFuncs::LOG_FWD`, `arch_enums.cpp`) —
+        /// the on-card Gumbel noise's `g = -log(-log(u))` (front-b-noise, auditor order
+        /// 2026-10-26). Reached only from the whole-function walk over a Triton
+        /// program's `math.log`; a `Program::Elementwise(Log)` producer would state it
+        /// directly the way an `Exp` one does.
+        Log,
+        /// `-x`. The card's own `neg` opFunc (`OpFuncs::NEG`, `arch_enums.cpp`) — the
+        /// on-card Gumbel noise's `g = -log(-log(u))` negates twice around the inner
+        /// log (front-b-noise, auditor order 2026-10-26). Reached from the
+        /// whole-function walk over a Triton program's `arith.negf` once the silu
+        /// longhand recogniser stops claiming every negf as its own.
+        Neg,
+        /// `1/√x`. Live on card already via the rms normalisation (`rmsnorm.rs`).
+        Rsqrt,
+        /// `√x`.
+        Sqrt,
+        /// `|x|`. Live on card already via the fp8 quantiser's absmax (`ktir_matmul_fp8.rs`).
+        Abs,
+        /// `1/x`. Live on card already via the fp8 quantiser's scale (`ktir_matmul_fp8.rs`).
+        Reciprocal,
+        /// `σ(x)`.
+        Sigmoid,
+        /// `tanh(x)`.
+        Tanh,
+        /// `x·tanh(ln(1 + e^x))`.
+        Mish,
+        // ── BINARY ──
+        /// `a / b`. Live on card already via the attention rescale (`attn.rs`).
+        RealDiv,
+        /// `max(a, b)`. Live on card already via the attention running max (`attn.rs`) and the fp8
+        /// quantiser's clamp (`ktir_matmul_fp8.rs`).
+        Maximum,
+        /// `min(a, b)`. Live on card already via the fp8 quantiser's clamp (`ktir_matmul_fp8.rs`).
+        Minimum,
+        /// `a == b` as 0/1 fp16. `OpFunc::Equal`, dxp `"equal"` — the vendor realizes it as `EQUAL`
+        /// into a BOOL state reg then `SELECT(plus1, zero)` (`broadcast_ops.ddl:41`), so the
+        /// wire-level result IS fp16 0.0/1.0, the same arity-2 broadcast-op shape as
+        /// `maximum`/`minimum`. NaN compares FALSE, matching the emulator's ordered `cmpf oeq`.
+        ///
+        /// ⭐ IT IS BACK FOR THE SAMPLER (#813 carried it for the argmax; #926's revert took it
+        /// with the rest). The Gumbel-max body is an EQUALITY SELECTION — `score == max` is the
+        /// one-hot the staged ramps and index tables read the draw back out through — and no
+        /// other elementwise op expresses it: `maximum` answers the larger operand, not the
+        /// compare, and a subtract-then-sign trick rounds near-ties into false zeros in f16.
+        Equal,
+    }
 }
 
 impl Elementwise {
@@ -667,6 +669,12 @@ pub struct KtirNode {
     /// [`lmlast`](crate::emit::lower_ktir_to_superdsc::lmlast) refuses by name when they are
     /// absent — the one reader, the one mint.
     pub answer_rows: Option<crate::sdsc_abstract::AnswerRows>,
+    /// ⭐ EACH VALUE'S SHAPE, AS THE PRODUCER KNOWS IT ([`ValueDims`]) — every result of the program
+    /// whose producer computed its shape from dims it knows: a Triton kernel's intermediate, whose
+    /// shape is arithmetic over the constexprs the producer bound from the graph's dims. The walk
+    /// builds an op's iteration dims from its result's. `None` for a program whose producer
+    /// states none.
+    pub values: Option<ValueDims>,
     /// ⭐ THE MINT RECORD — every intermediate tid this node's lowering minted, by the SSA
     /// value that needed it. `whole_function`'s `mint_inter` consults it FIRST and replays
     /// the recorded tid when the SAME layout already declared that tid's synthetic — which is
@@ -680,6 +688,71 @@ pub struct KtirNode {
     pub minted: std::sync::Mutex<std::collections::HashMap<MintKey, u32>>,
     /// The scratchpad plan this walking program was lowered under ([`WalkPlan`]), once it has been.
     pub lx_plan: std::sync::Mutex<Option<WalkPlan>>,
+}
+
+/// ⭐ A COMPILED KERNEL'S VALUE SHAPES, OVER ITS PARAMETERS: each axis the arithmetic the kernel
+/// computed it by from its parameters, held once per compiled kernel and shared by every program
+/// that splices it. A program names its kernel's table and the extent each parameter is bound to
+/// ([`ValueDims`]); an axis resolves over those where a reader asks for it.
+pub trait ValueShapes: Send + Sync {
+    /// `v`'s shape, each axis over `params` (each kernel parameter's extent by its position, `None`
+    /// for one bound to no extent, which is then the literal it was compiled at), if the kernel
+    /// computed it from its parameters.
+    fn shape(
+        &self,
+        v: ktir_core::ir::Ssa,
+        params: &[Option<crate::extent::Extent>],
+    ) -> Option<Box<[crate::extent::Extent]>>;
+}
+
+/// The shapes a producer knows of a program's values: its kernel's table ([`ValueShapes`]) and the
+/// extent each of the kernel's parameters is bound to. Each axis is an [`Extent`], the number the
+/// program's type states and the dim it is the value of.
+///
+/// [`Extent`]: crate::extent::Extent
+#[derive(Clone)]
+pub struct ValueDims {
+    shapes: std::sync::Arc<dyn ValueShapes>,
+    params: Box<[Option<crate::extent::Extent>]>,
+}
+
+impl ValueDims {
+    /// The values of a kernel whose shapes are `shapes`, its parameters bound to `params`.
+    pub fn new(
+        shapes: std::sync::Arc<dyn ValueShapes>,
+        params: Box<[Option<crate::extent::Extent>]>,
+    ) -> ValueDims {
+        ValueDims { shapes, params }
+    }
+
+    /// `v`'s shape, if the producer knows it.
+    pub fn get(&self, v: ktir_core::ir::Ssa) -> Option<Box<[crate::extent::Extent]>> {
+        self.shapes.shape(v, &self.params)
+    }
+
+    /// The same values with every producer dim their parameters name renamed by `rename`
+    /// ([`crate::extent::Extent::renamed`]): a shape resolves over renamed parameters to the
+    /// renaming of the shape.
+    pub fn renamed(
+        &self,
+        rename: &mut impl FnMut(crate::extent::Extent) -> crate::extent::Extent,
+    ) -> ValueDims {
+        ValueDims {
+            shapes: std::sync::Arc::clone(&self.shapes),
+            params: self
+                .params
+                .iter()
+                .map(|p| p.map(|e| e.renamed(rename)))
+                .collect(),
+        }
+    }
+}
+
+impl KtirNode {
+    /// The shape the producer knows of `v`, if it knows one.
+    pub fn value_dims(&self, v: ktir_core::ir::Ssa) -> Option<Box<[crate::extent::Extent]>> {
+        self.values.as_ref()?.get(v)
+    }
 }
 
 /// The scratchpad plan a walking program was lowered under ([`crate::emit::lx_plan`]): the division
@@ -775,6 +848,7 @@ impl Clone for KtirNode {
             mask: self.mask,
             node_out_tid: self.node_out_tid,
             answer_rows: self.answer_rows,
+            values: self.values.clone(),
             minted: std::sync::Mutex::new(
                 self.minted
                     .lock()

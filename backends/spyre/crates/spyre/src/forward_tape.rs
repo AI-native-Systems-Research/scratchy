@@ -1091,7 +1091,7 @@ mod tests {
         };
         // Everything placed ⇒ nothing unplaced.
         let full = BundleLayout {
-            places: std::borrow::Cow::Owned(bound.iter().map(|id| place(*id)).collect()),
+            places: bound.iter().map(|id| place(*id)).collect::<Vec<_>>().into(),
             ..BundleLayout::default()
         };
         assert!(
@@ -1102,13 +1102,12 @@ mod tests {
         // Drop ONE placement — the tape's bind for it now has nowhere to land.
         let missing = bound[1];
         let holey = BundleLayout {
-            places: std::borrow::Cow::Owned(
-                bound
-                    .iter()
-                    .filter(|id| **id != missing)
-                    .map(|id| place(*id))
-                    .collect(),
-            ),
+            places: bound
+                .iter()
+                .filter(|id| **id != missing)
+                .map(|id| place(*id))
+                .collect::<Vec<_>>()
+                .into(),
             ..BundleLayout::default()
         };
         assert_eq!(sh.unplaced(&holey), vec![missing]);

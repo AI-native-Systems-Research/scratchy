@@ -59,6 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ActiveCap::FULL,
         false,
         one_row_one_request(&ir)?,
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .map_err(|e| format!("the sharded sublayer does not lower: {e:?}"))?;
     let consumes: Vec<_> = ops
@@ -104,6 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ActiveCap::FULL,
         false,
         one_row_one_request(&ir)?,
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .map_err(|e| format!("the sharded projection does not lower: {e:?}"))?;
     let consumes: Vec<_> = ops

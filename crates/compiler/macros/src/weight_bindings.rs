@@ -521,6 +521,7 @@ pub fn from_tape(
 mod tests {
     use super::*;
     use crate::classified::Prelude;
+    use scratchy_subtile::extent::Dims;
     use scratchy_subtile::lower::{LoweringInput, OpDesc};
     use scratchy_subtile::subtile_ir::SourceShape;
 
@@ -553,43 +554,39 @@ mod tests {
     }
 
     fn gemm(w_ext: usize) -> OpDesc {
-        OpDesc {
-            op: SubOp::MatmulTile {
+        OpDesc::literal(
+            SubOp::MatmulTile {
                 n: 8,
                 weight: GemmWeight::Dense,
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
-        }
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
+        )
     }
 
     fn norm(w_ext: usize) -> OpDesc {
-        OpDesc {
-            op: SubOp::RmsNorm {
+        OpDesc::literal(
+            SubOp::RmsNorm {
                 eps: 1e-5,
                 gain: scratchy_subtile::subtile_ir::GainConvention::Scale,
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
-        }
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
+        )
     }
 
     /// `silu(x)` over op `src` — the middle of a gate/up MLP tail.
     fn silu(src: usize) -> OpDesc {
-        OpDesc {
-            op: SubOp::Elementwise(EwKind::Silu),
-            m: 1,
-            inputs: vec![InputRef::Op(src)],
-        }
+        OpDesc::literal(SubOp::Elementwise(EwKind::Silu), 1, vec![InputRef::Op(src)])
     }
 
     /// `a * b` over two ops — the `Mul` that closes the tail.
     fn mul(a: usize, b: usize) -> OpDesc {
-        OpDesc {
-            op: SubOp::Elementwise(EwKind::Mul),
-            m: 1,
-            inputs: vec![InputRef::Op(a), InputRef::Op(b)],
-        }
+        OpDesc::literal(
+            SubOp::Elementwise(EwKind::Mul),
+            1,
+            vec![InputRef::Op(a), InputRef::Op(b)],
+        )
     }
 
     /// The MLP tail `silu(gate(x)) * up(x)`: ops 0=gate, 1=silu, 2=up, 3=mul.
@@ -677,14 +674,14 @@ mod tests {
     /// A gemm over weight binding `w_ext` stored MLX-affine at `bits` in groups of 64.
     fn affine_gemm(w_ext: usize, bits: u32) -> OpDesc {
         let affine = scratchy_subtile::lower::AffineInt4::mint(bits, 64, 64).expect("mints");
-        OpDesc {
-            op: SubOp::MatmulTile {
+        OpDesc::literal(
+            SubOp::MatmulTile {
                 n: 8,
                 weight: GemmWeight::Affine { affine },
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
-        }
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(w_ext)],
+        )
     }
 
     /// A weight whose layers' gemms read it at different MLX-affine codes (an OptiQ per-module
@@ -742,8 +739,9 @@ mod tests {
         let n_ops = ops.len();
         LoweredDecode::new(
             LoweringInput {
+                dims: Dims::default(),
                 exported: None,
-                sources: vec![SourceShape { rows: 1, cols: 8 }; bindings.len()],
+                sources: vec![SourceShape::lit(1, 8); bindings.len()],
                 ops,
                 result: n_ops.saturating_sub(1),
             },
@@ -883,14 +881,11 @@ mod tests {
                     SourceBinding::EmbeddedHidden,
                     SourceBinding::Weight { id: 0, index: None },
                 ],
-                vec![OpDesc {
-                    // `Mul` binds no weight in any real tape; pointing one at a
-                    // weight external is the stand-in for a NEW opcode nobody
-                    // has taught this walk yet.
-                    op: SubOp::Elementwise(EwKind::Mul),
-                    m: 1,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                }],
+                vec![OpDesc::literal(
+                    SubOp::Elementwise(EwKind::Mul),
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                )],
             ),
             &program,
             // these fixtures describe a split MLP and a dense embedding — the shape they

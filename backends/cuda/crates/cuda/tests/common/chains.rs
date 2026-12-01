@@ -256,26 +256,27 @@ pub const HIDDEN: u32 = 512;
 /// `x [m, k0]` through one dense GEMM per `ns` entry, each reading the one before; the last is
 /// the result. Every source bound to a weight, as the shared front end binds them.
 pub fn chain_input(m: u32, k0: u32, ns: &[u32]) -> LoweringInput {
-    let mut sources = vec![SourceShape { rows: m, cols: k0 }];
+    let mut sources = vec![SourceShape::lit(m, k0)];
     let mut ops = Vec::new();
     let mut k = k0;
     for (i, &n) in ns.iter().enumerate() {
-        sources.push(SourceShape { rows: k, cols: n });
+        sources.push(SourceShape::lit(k, n));
         let act = match i {
             0 => InputRef::Ext(0),
             i => InputRef::Op(i - 1),
         };
-        ops.push(OpDesc {
-            op: SubOp::MatmulTile {
+        ops.push(OpDesc::literal(
+            SubOp::MatmulTile {
                 n,
                 weight: GemmWeight::Dense,
             },
             m,
-            inputs: vec![act, InputRef::Ext(i + 1)],
-        });
+            vec![act, InputRef::Ext(i + 1)],
+        ));
         k = n;
     }
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         result: ops.len() - 1,
         sources,

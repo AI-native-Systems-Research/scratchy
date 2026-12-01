@@ -212,6 +212,42 @@ where
     type Num = typenum::Quot<A::Num, B::Num>;
 }
 
+/// The ceiling quotient `⌈A / B⌉`, a partial `B` counted whole: `(A + B - 1) // B`.
+///
+/// ```
+/// # use scratchy_tensors::typed::{CeilDiv, DimN};
+/// # use scratchy_tensors::typed::typenum::{U5, U30, U32};
+/// assert_eq!(<CeilDiv<U32, U5> as DimN>::N, 7);
+/// assert_eq!(<CeilDiv<U30, U5> as DimN>::N, 6);
+/// ```
+pub struct CeilDiv<A, B>(PhantomData<(A, B)>);
+
+impl<A: Dim, B: Dim> Dim for CeilDiv<A, B>
+where
+    A::Num: core::ops::Add<B::Num>,
+    typenum::Sum<A::Num, B::Num>: core::ops::Sub<typenum::B1>,
+    typenum::Sub1<typenum::Sum<A::Num, B::Num>>: core::ops::Div<B::Num, Output: Unsigned>,
+{
+    type Num = typenum::Quot<typenum::Sub1<typenum::Sum<A::Num, B::Num>>, B::Num>;
+}
+
+/// The lesser of `A` and `B`.
+///
+/// ```
+/// # use scratchy_tensors::typed::{DimN, Min};
+/// # use scratchy_tensors::typed::typenum::{U5, U32};
+/// assert_eq!(<Min<U32, U5> as DimN>::N, 5);
+/// assert_eq!(<Min<U5, U32> as DimN>::N, 5);
+/// ```
+pub struct Min<A, B>(PhantomData<(A, B)>);
+
+impl<A: Dim, B: Dim> Dim for Min<A, B>
+where
+    A::Num: typenum::Min<B::Num, Output: Unsigned>,
+{
+    type Num = typenum::Minimum<A::Num, B::Num>;
+}
+
 /// A device layer's extents, in the order its weight's declared shape states them.
 pub trait Extents<const R: usize> {
     fn extents(&self) -> [usize; R];

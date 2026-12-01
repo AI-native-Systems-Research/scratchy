@@ -62,6 +62,10 @@
 //! ```bash
 //! tests/page_gather_sweep_run.sh <dir> <warm-tree-at-this-sha> <verdict-log>
 //! ```
+//!
+//! It writes dxp's input (`write_dxp_input`): the dump's (`superdsc-dump`), which links
+//! deeptools-rs, so it builds only with that feature.
+#![cfg(feature = "superdsc-dump")]
 
 use ktir_core::affine::{AffineExpr, AffineMap};
 use ktir_core::arena::Arena;
@@ -75,6 +79,7 @@ use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::wire::Dim;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
 
 /// The stick, the one constant every frame law below is stated over.
@@ -576,6 +581,7 @@ fn paged_program(frame: Frame, entries: u64, slab: u64, pages: u64) -> KtirNode 
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -611,15 +617,15 @@ fn classify(
             .ok_or_else(|| format!("the op names no landing tid: {name}"))
     };
     let tid = landing_tid(&first.op_name)?;
-    let dsc = first.dsc();
-    let Some(dsc) = dsc.dscs_.first().and_then(|m| m.values().next()) else {
-        return Err("the gather op states no descriptor".into());
+    // An extent of `N_`; a dim the op does not iterate reads as no extent any frame states.
+    let n_of = |o: &EmittedOp<ktir_superdsc::collective::TpWorld<1>>, d: Dim| {
+        o.dsc().n().get(d).map_or(u64::MAX, u64::from)
     };
     let (mb, y, x, out) = (
-        dsc.N_.mb_ as u64,
-        dsc.N_.y_ as u64,
-        dsc.N_.x_ as u64,
-        dsc.N_.out_ as u64,
+        n_of(first, Dim::Mb),
+        n_of(first, Dim::Y),
+        n_of(first, Dim::X),
+        n_of(first, Dim::Out),
     );
     // The restickify's one whole stick permute — present only at a rank-2 multi-stick
     // multi-entry frame, and then the runner reads ITS destination (the frame's own column).
@@ -633,13 +639,7 @@ fn classify(
             // respelling), each chunk ≤ the 32-entry index stick.
             let mut seen = 0u64;
             for g in &gathers {
-                let d = g.dsc();
-                let d = d
-                    .dscs_
-                    .first()
-                    .and_then(|m| m.values().next())
-                    .ok_or("a chunk states no descriptor")?;
-                seen += d.N_.mb_ as u64;
+                seen += n_of(g, Dim::Mb);
             }
             if y != 1 || x != rows || out != cols || seen != entries {
                 return Err(format!(
@@ -659,13 +659,7 @@ fn classify(
         Frame::Blocked { blocks, rows, cols } => {
             let mut seen = 0u64;
             for g in &gathers {
-                let d = g.dsc();
-                let d = d
-                    .dscs_
-                    .first()
-                    .and_then(|m| m.values().next())
-                    .ok_or("a chunk states no descriptor")?;
-                seen += d.N_.mb_ as u64;
+                seen += n_of(g, Dim::Mb);
             }
             if y != blocks || x != rows || out != cols || seen != entries {
                 return Err(format!(
@@ -688,13 +682,7 @@ fn classify(
                 // the one-stick width — stick-major and row-major are the same bytes.
                 let mut seen = 0u64;
                 for g in &gathers {
-                    let d = g.dsc();
-                    let d = d
-                        .dscs_
-                        .first()
-                        .and_then(|m| m.values().next())
-                        .ok_or("a chunk states no descriptor")?;
-                    seen += d.N_.mb_ as u64;
+                    seen += n_of(g, Dim::Mb);
                 }
                 if y != 1 || x != slab / w || out != w || seen != entries {
                     return Err(format!(
@@ -717,13 +705,7 @@ fn classify(
                 // destination is the frame's own column — the buffer the runner reads back.
                 let mut seen = 0u64;
                 for g in &gathers {
-                    let d = g.dsc();
-                    let d = d
-                        .dscs_
-                        .first()
-                        .and_then(|m| m.values().next())
-                        .ok_or("a chunk states no descriptor")?;
-                    seen += d.N_.mb_ as u64;
+                    seen += n_of(g, Dim::Mb);
                 }
                 if y != slab / w || x != 1 || out != w || seen != entries {
                     return Err(format!(

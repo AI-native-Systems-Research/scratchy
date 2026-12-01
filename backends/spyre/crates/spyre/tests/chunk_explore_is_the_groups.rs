@@ -8,9 +8,10 @@
 //! 35300-token prompt; granite-3.1-8b fp16 decode at 10,086 tokens: ITL p50 305.9 → 233.1 ms. Same
 //! descriptors both ways.
 //!
-//! These tests read the [`GroupInput`] `render_dxp_input` produces, which is what the bake's submit
-//! site seals and hands to the compiler (`SealedGroup::of_rendered`) — the explorer setting a child is
-//! spawned with comes from nowhere else.
+//! These tests read the [`GroupInput`] `render_dxp_input` produces, which is what the op tape records
+//! and dxp compiles — the explorer setting a group compiles under is its trips' own
+//! (`ChunkExplore::of_group` over each trip's `SdscOp::explore`, which the emitter decides where it
+//! admits the gathered KERNEL), and comes from nowhere else.
 
 use ktir_superdsc::emit;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::gather_copy_opspec;
@@ -23,9 +24,9 @@ use ktir_superdsc::superdsc_opspec::{
     DataFormat, Df, EntryBase, Fp8, Fp16, GatherIndex, GatherRun, KernelAxis, PageExtent, Role,
     SdscFoldSet,
 };
-use scratchy_target_spyre::dxp_cache::GroupDigest;
+use ktir_superdsc::wire::ChunkExplore;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
-use scratchy_target_spyre::superdsc_bake::{ChunkExplore, EmitNs, GroupId, SealedGroup};
+use scratchy_target_spyre::superdsc_bake::Tape;
 
 /// A dense projection as every granite layer emits it: an unbatched fp16 matmul, no gather.
 fn dense_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
@@ -110,23 +111,17 @@ fn gather_copy() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
 fn groups(
     ops: &[emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>],
 ) -> Vec<superdsc::GroupInput> {
-    superdsc::render_dxp_input(ops, superdsc::FoldGrouping::Split).expect("the groups render")
+    superdsc::render_dxp_input(ops, superdsc::FoldGrouping::Split)
 }
 
-/// The explorer setting each group's dxp child is spawned with: the render sealed exactly as the
-/// bake's submit site seals it.
+/// The explorer setting each group compiles under: dxp's own reading of the group's trips.
+fn explore(g: &superdsc::GroupInput) -> ChunkExplore {
+    ChunkExplore::of_group(g.trips.iter().map(|(_, trip)| trip))
+}
+
+/// The explorer setting each group of `ops` compiles under.
 fn submitted(ops: &[emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>]) -> Vec<ChunkExplore> {
-    groups(ops)
-        .iter()
-        .map(|g| {
-            let id = GroupId {
-                fp: "test".to_string(),
-                ns: EmitNs::mint(),
-                group: g.group,
-            };
-            SealedGroup::of_rendered(std::env::temp_dir(), id, g).explore()
-        })
-        .collect()
+    groups(ops).iter().map(explore).collect()
 }
 
 #[test]
@@ -160,60 +155,59 @@ fn a_kernel_less_gather_runs_the_explorer() {
     );
 }
 
-/// ⛔ THE SETTING IS COMPILER INPUT, SO IT IS IN THE KEY. Same group, the setting flipped: the
-/// memo and the disk cache key on `key`, and a key that ignored the setting would hand a group the
-/// program compiled under the other one.
+/// ⛔ THE SETTING IS COMPILER INPUT, SO IT IS THE GROUP'S: a group's identity on the op tape is its
+/// trips, and the setting is a function of them, so two groups that compile under different
+/// settings are different trips — different tape groups — and one tape group cannot be handed a
+/// program compiled under the other setting.
 #[test]
-fn the_explorer_setting_is_part_of_the_groups_key() {
+fn the_explorer_setting_is_part_of_the_groups_identity() {
     let [run] = &groups(&[dense_matmul()])[..] else {
         panic!("one dense matmul is one group")
     };
     let [skip] = &groups(&[gathered_expert_matmul()])[..] else {
         panic!("one gathered matmul is one group")
     };
-    assert_ne!(run.key, skip.key);
-    // Same files, both settings: the key must still differ — and neither may equal the files'
-    // untagged digest, which is what every entry written before the setting was per group is keyed
-    // by (all of them compiled with the explorer off).
-    let rekey = |g: &superdsc::GroupInput, explore: ChunkExplore| {
-        GroupDigest::of_compile(&g.files, explore.digest_tag())
-    };
-    assert_eq!(rekey(run, ChunkExplore::Run), run.key);
-    assert_eq!(rekey(skip, ChunkExplore::Skip), skip.key);
-    assert_ne!(
-        rekey(run, ChunkExplore::Skip),
-        run.key,
-        "the same files under the other explorer setting must not share the key"
+    assert_eq!(explore(run), ChunkExplore::Run);
+    assert_eq!(explore(skip), ChunkExplore::Skip);
+    let tape = Tape::default();
+    let (a, b) = (
+        tape.group(run.trips.clone()),
+        tape.group(skip.trips.clone()),
     );
     assert_ne!(
-        GroupDigest::of(&run.files),
-        run.key,
-        "a Run group must miss every entry keyed before the setting entered the key"
+        a, b,
+        "groups of different settings are different tape groups"
+    );
+    let [again] = &groups(&[dense_matmul()])[..] else {
+        panic!("one dense matmul is one group")
+    };
+    assert_eq!(
+        tape.group(again.trips.clone()),
+        a,
+        "the same trips are the same tape group, under the same setting"
     );
 }
 
-/// A group is ONE dxp compile, so one gathered-kernel trip anywhere in it decides for the group —
+/// A group is ONE compile, so one gathered-kernel trip anywhere in it decides for the group —
 /// and only the group holding it skips.
 #[test]
 fn one_gathered_trip_turns_its_group_off_and_no_other() {
     let rendered = groups(&[dense_matmul(), gathered_expert_matmul(), dense_matmul()]);
-    for g in &rendered {
-        let holds_the_gather = g.files.iter().any(|(_, j)| j.contains("emmm_s0_o9"));
+    for g in rendered {
+        let holds_the_gather = g
+            .trips
+            .iter()
+            .any(|(_, trip)| trip.dscs_.name().contains("emmm_s0_o9"));
         let want = if holds_the_gather {
             ChunkExplore::Skip
         } else {
             ChunkExplore::Run
         };
-        let id = GroupId {
-            fp: "test".to_string(),
-            ns: EmitNs::mint(),
-            group: g.group,
-        };
+        let group = g.group;
         assert_eq!(
-            SealedGroup::of_rendered(std::env::temp_dir(), id, g).explore(),
+            explore(&g),
             want,
-            "group {} (holds the gathered matmul: {holds_the_gather})",
-            g.group
+            "group {group} (holds the gathered matmul: {holds_the_gather})",
         );
     }
 }

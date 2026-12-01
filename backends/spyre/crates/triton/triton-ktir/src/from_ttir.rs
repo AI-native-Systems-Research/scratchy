@@ -234,6 +234,9 @@ pub fn convert(m: &ttir::Module) -> Result<Module> {
         if let Some(name) = v.loc.name() {
             out.hints.insert(Ssa(i as u32), name.to_string());
         }
+        if let Some(shape) = &v.described {
+            out.described.insert(Ssa(i as u32), shape.clone());
+        }
     }
 
     if m.funcs.is_empty() {

@@ -372,6 +372,7 @@ fn combine_add_ptrs_in(
             fresh.push(ValueInfo {
                 ty: tys[a.0 as usize].clone(),
                 loc: op.loc.clone(),
+                described: None,
             });
             let mut add = Op::new("arith.addi", op.loc.clone());
             add.operands = vec![a, b];

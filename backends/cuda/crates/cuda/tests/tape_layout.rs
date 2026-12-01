@@ -71,7 +71,7 @@ fn lower_with(
 ) -> Result<scratchy_target_cuda_compiler::canonical::CudaCanonical, CanonicalRefusal> {
     let at = CanonicalAt {
         stem: "fixture",
-        m: u64::from(l.input.ops[0].m),
+        m: u64::from(l.input.ops[0].m.len()),
         rows: scratchy_subtile::sample_rows::ResultRows::Every,
     };
     lower_canonical(l, facts, at)
@@ -430,22 +430,23 @@ fn no_mlp_step_touches_the_absorbed_silus_colour() {
 // ── The row kernels' refusals ──────────────────────────────────────
 
 const fn shape(rows: u32, cols: u32) -> SourceShape {
-    SourceShape { rows, cols }
+    SourceShape::lit(rows, cols)
 }
 
 /// `RmsNorm(x [m, cols], g)`, `x` the embedded hidden and `g` a weight of shape `gain`.
 fn norm_only(m: u32, cols: u32, eps: f32, gain: SourceShape) -> LoweredDecode {
     with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![shape(m, cols), gain],
-        ops: vec![OpDesc {
-            op: SubOp::RmsNorm {
+        ops: vec![OpDesc::literal(
+            SubOp::RmsNorm {
                 eps,
                 gain: GainConvention::OnePlusScale,
             },
             m,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     })
 }
@@ -458,13 +459,10 @@ fn ew_only(kind: EwKind, m: u32, cols: u32, b: Option<SourceShape>) -> LoweredDe
         .map(InputRef::Ext)
         .collect();
     with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources,
-        ops: vec![OpDesc {
-            op: SubOp::Elementwise(kind),
-            m,
-            inputs,
-        }],
+        ops: vec![OpDesc::literal(SubOp::Elementwise(kind), m, inputs)],
         result: 0,
     })
 }
@@ -622,14 +620,14 @@ fn a_norm_gain_that_is_not_a_weight_is_refused() {
 
     // A computed gain: the second norm's gain is the first norm's `[1, H]` output.
     let mut input = norm_only(1, H, EPS, shape(1, H)).input;
-    input.ops.push(OpDesc {
-        op: SubOp::RmsNorm {
+    input.ops.push(OpDesc::literal(
+        SubOp::RmsNorm {
             eps: EPS,
             gain: GainConvention::OnePlusScale,
         },
-        m: 1,
-        inputs: vec![InputRef::Ext(0), InputRef::Op(0)],
-    });
+        1,
+        vec![InputRef::Ext(0), InputRef::Op(0)],
+    ));
     input.result = 1;
     let e = refused(&with_hidden(input), &["operand 1", "computed value"]);
     assert!(matches!(
@@ -714,7 +712,7 @@ fn a_view_that_changes_the_element_count_is_refused() {
         rows: RowScale::Times(NonZeroU32::new(8).unwrap()),
         cols: 128,
     };
-    l.input.sources[3] = SourceShape { rows: 1, cols: 128 };
+    l.input.sources[3] = SourceShape::lit(1, 128);
     let e = refused(&l, &["Reshape", "cannot be a view", "524288", "262144"]);
     assert!(matches!(
         e,
@@ -732,16 +730,17 @@ fn a_view_that_changes_the_element_count_is_refused() {
 #[test]
 fn a_view_of_a_source_is_refused() {
     let l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![shape(256, 2048)],
-        ops: vec![OpDesc {
-            op: SubOp::Reshape {
+        ops: vec![OpDesc::literal(
+            SubOp::Reshape {
                 rows: RowScale::Times(NonZeroU32::new(8).unwrap()),
                 cols: 256,
             },
-            m: 256,
-            inputs: vec![InputRef::Ext(0)],
-        }],
+            256,
+            vec![InputRef::Ext(0)],
+        )],
         result: 0,
     });
     let e = refused(&l, &["Reshape", "source"]);
@@ -790,17 +789,18 @@ fn a_rope_operand_that_is_not_the_global_table_is_refused() {
 /// table.
 fn rope_only(tokens: u32, cols: u32, head_dim: u32) -> LoweredDecode {
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(tokens, cols),
             shape(tokens, cols),
             shape(tokens, cols),
         ],
-        ops: vec![OpDesc {
-            op: SubOp::rope_rotate(HeadDim::new(head_dim)),
-            m: tokens,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
-        }],
+        ops: vec![OpDesc::literal(
+            SubOp::rope_rotate(HeadDim::new(head_dim)),
+            tokens,
+            vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
+        )],
         result: 0,
     });
     rebind(&mut l, |b| b[1] = SourceBinding::Cos { local: false });
@@ -881,27 +881,28 @@ fn every_rope_shape_rule_is_refused() {
 #[test]
 fn a_rope_whose_rows_are_not_the_tokens_is_refused() {
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![shape(256, 4096), shape(512, 2048), shape(512, 2048)],
         ops: vec![
-            OpDesc {
-                op: SubOp::Elementwise(EwKind::Add),
-                m: 256,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(0)],
-            },
-            OpDesc {
-                op: SubOp::Reshape {
+            OpDesc::literal(
+                SubOp::Elementwise(EwKind::Add),
+                256,
+                vec![InputRef::Ext(0), InputRef::Ext(0)],
+            ),
+            OpDesc::literal(
+                SubOp::Reshape {
                     rows: RowScale::Times(NonZeroU32::new(2).unwrap()),
                     cols: 2048,
                 },
-                m: 256,
-                inputs: vec![InputRef::Op(0)],
-            },
-            OpDesc {
-                op: SubOp::rope_rotate(HeadDim::new(256)),
-                m: 256,
-                inputs: vec![InputRef::Op(1), InputRef::Ext(1), InputRef::Ext(2)],
-            },
+                256,
+                vec![InputRef::Op(0)],
+            ),
+            OpDesc::literal(
+                SubOp::rope_rotate(HeadDim::new(256)),
+                256,
+                vec![InputRef::Op(1), InputRef::Ext(1), InputRef::Ext(2)],
+            ),
         ],
         result: 2,
     });
@@ -1182,6 +1183,7 @@ fn a_rope_append_of_another_head_dim_is_refused() {
 /// `[tokens, cols]`, the global table, `v` a weight, layer 3's prefix cache.
 fn rope_append_only(tokens: u32, cols: u32) -> LoweredDecode {
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(tokens, cols),
@@ -1191,11 +1193,11 @@ fn rope_append_only(tokens: u32, cols: u32) -> LoweredDecode {
             shape(PREFIX_CAPACITY, cols),
             shape(PREFIX_CAPACITY, cols),
         ],
-        ops: vec![OpDesc {
-            op: rope_append_op(256, LAYER, AttnMask::Causal, RopeFormTag::NeoX),
-            m: tokens,
-            inputs: (0..6).map(InputRef::Ext).collect(),
-        }],
+        ops: vec![OpDesc::literal(
+            rope_append_op(256, LAYER, AttnMask::Causal, RopeFormTag::NeoX),
+            tokens,
+            (0..6).map(InputRef::Ext).collect(),
+        )],
         result: 0,
     });
     rebind(&mut l, |b| b[1] = SourceBinding::Cos { local: false });
@@ -1417,6 +1419,7 @@ fn a_kv_layer_above_u32_is_refused() {
 fn attn_only(m: u32, a: Attention) -> LoweredDecode {
     let g: HeadGeometry = a.base();
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, g.q_width()),
@@ -1425,11 +1428,11 @@ fn attn_only(m: u32, a: Attention) -> LoweredDecode {
             shape(m, g.kv_width()),
             shape(m, g.kv_width()),
         ],
-        ops: vec![OpDesc {
-            op: SubOp::attn_decode(a, PREFIX_CAPACITY, AttnMask::Causal),
+        ops: vec![OpDesc::literal(
+            SubOp::attn_decode(a, PREFIX_CAPACITY, AttnMask::Causal),
             m,
-            inputs: (0..5).map(InputRef::Ext).collect(),
-        }],
+            (0..5).map(InputRef::Ext).collect(),
+        )],
         result: 0,
     });
     rebind(&mut l, |b| {
@@ -2069,8 +2072,9 @@ fn a_gdn_op_whose_rows_disagree_is_refused() {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     let mut l = with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, H),
@@ -2149,7 +2153,7 @@ fn two_gdn_layers_of_two_geometries_are_refused() {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m: 256, inputs };
+    let op = |op, inputs| OpDesc::literal(op, 256, inputs);
     input.ops.push(op(
         SubOp::RmsNorm {
             eps: 1e-6,
@@ -2450,8 +2454,8 @@ fn a_gemma_moe_of_another_expert_count_is_refused() {
             _ => {}
         }
     }
-    l.input.sources[2].cols = 64;
-    l.input.sources[3].cols = 64;
+    l.input.sources[2].cols = scratchy_subtile::extent::Extent::lit(64);
+    l.input.sources[3].cols = scratchy_subtile::extent::Extent::lit(64);
     let e = refused_with(&l, GEMMA_MOE_FACTS, &["64 experts", "[128, 256]"]);
     assert!(
         matches!(
@@ -2821,10 +2825,10 @@ fn an_affine_expert_bank_is_refused() {
     use scratchy_subtile::handoff::BundleTensor;
     use scratchy_subtile::lower::{ExpertQuant, ExpertWeight};
     let mut l = gemma_moe(512);
-    l.input.sources.push(SourceShape {
-        rows: common::gemma_moe::EXPERTS * common::gemma_moe::I,
-        cols: 1,
-    });
+    l.input.sources.push(SourceShape::lit(
+        common::gemma_moe::EXPERTS * common::gemma_moe::I,
+        1,
+    ));
     rebind(&mut l, |b| {
         b.push(SourceBinding::BundleTensor {
             id: common::gemma_moe::BANK,
@@ -2876,13 +2880,14 @@ fn gemma_vnorm_facts() -> LoweringFacts {
 /// `y = RmsNormUnit(x)` over `x [m, cols]`, the embedded hidden.
 fn vnorm(m: u32, cols: u32) -> LoweredDecode {
     with_hidden(LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
-        sources: vec![SourceShape { rows: m, cols }],
-        ops: vec![OpDesc {
-            op: SubOp::RmsNormUnit { eps: 1e-6 },
+        sources: vec![SourceShape::lit(m, cols)],
+        ops: vec![OpDesc::literal(
+            SubOp::RmsNormUnit { eps: 1e-6 },
             m,
-            inputs: vec![InputRef::Ext(0)],
-        }],
+            vec![InputRef::Ext(0)],
+        )],
         result: 0,
     })
 }
