@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE FUSED MoE KERNEL, through the ladder: `kernels/moe.py` (router + experts, one program)
-//! from Python to the emulator, against an f64 model of the card's W8A8 numerics.
+//! THE GATHERED MoE KERNEL, through the ladder: `kernels/moe.py` (`moe_gathered`, the reference's
+//! `_moe_gathered` at its gemma-4 recipe) from Python to the emulator, against an f64 model of the
+//! reference's own math.
 //!
 //! ```text
 //!   triton_frontend      .py -> TTIR       (include_str!'d from the spyre target: the file
@@ -15,7 +16,6 @@ use std::collections::HashMap;
 
 use ktir_core::arena::Arena;
 use ktir_core::ir::IRFunction;
-use ktir_core::opkind::OpKind;
 use triton_frontend::codegen::{self, ArgSpec, KernelSpec};
 use triton_frontend::opt;
 use triton_frontend::semantic::Val;
@@ -23,29 +23,27 @@ use triton_frontend::target::Target;
 
 const SRC: &str = include_str!("../../../../kernels/moe.py");
 
-/// The golden geometry (`triton-frontend`'s `common::moe`): one token, 64 experts, top-8.
-const M: usize = 1;
+/// A small geometry with the real one's structure: two tokens, 64 experts (a whole number of
+/// f16 sticks, so the softmax is the f32 island), top-8, the hidden axis in two chunks of one
+/// stick each.
+const TOKENS: usize = 2;
 const H: usize = 128;
 const I: usize = 64;
 const E: usize = 64;
-const K: usize = 8;
+const TOP_K: usize = 8;
+const CHUNKS: usize = 2;
+const S: usize = H / CHUNKS;
 
 const PTRS: &[(&str, &str)] = &[
-    ("desc_xr", "*fp16"),
-    ("desc_rg", "*fp16"),
-    ("desc_rw", "*fp16"),
-    ("desc_pes", "*fp16"),
-    ("desc_xe", "*fp16"),
-    ("desc_wg", "*fp8e4nv"),
-    ("desc_sg", "*fp16"),
-    ("desc_wu", "*fp8e4nv"),
-    ("desc_su", "*fp16"),
-    ("desc_wd", "*fp8e4nv"),
-    ("desc_sd", "*fp16"),
-    ("desc_o", "*fp16"),
-    ("desc_ids", "*i32"),
-    ("desc_rs", "*fp16"),
-    ("desc_act", "*fp16"),
+    ("x", "*fp16"),
+    ("router_logits", "*fp16"),
+    ("gate", "*fp16"),
+    ("up", "*fp16"),
+    ("down", "*fp16"),
+    ("out", "*fp16"),
+    ("ids", "*i32"),
+    ("wts", "*fp16"),
+    ("act", "*fp16"),
 ];
 
 fn spec() -> KernelSpec {
@@ -53,18 +51,13 @@ fn spec() -> KernelSpec {
     for (k, v) in PTRS {
         signature.insert(k.to_string(), ArgSpec::parse(v).expect("pointer spec"));
     }
-    let h = H as f64;
-    let ces: [(&str, Val); 10] = [
-        ("M", Val::Int(M as i128)),
+    let ces: [(&str, Val); 6] = [
+        ("TOKENS", Val::Int(TOKENS as i128)),
         ("H", Val::Int(H as i128)),
         ("I", Val::Int(I as i128)),
         ("E", Val::Int(E as i128)),
-        ("K", Val::Int(K as i128)),
-        ("EPS", Val::Float(1e-6)),
-        ("INV_H", Val::Float(1.0 / h)),
-        ("TEMP", Val::Float(h.powf(-0.5))),
-        ("INV_QMAX", Val::Float(1.0 / 448.0)),
-        ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
+        ("TOP_K", Val::Int(TOP_K as i128)),
+        ("CHUNKS", Val::Int(CHUNKS as i128)),
     ];
     let mut constexprs = HashMap::new();
     for (k, v) in ces {
@@ -75,7 +68,7 @@ fn spec() -> KernelSpec {
         constexprs.insert(k.to_string(), v);
     }
     KernelSpec {
-        kernel: "moe_fwd".to_string(),
+        kernel: "moe_gathered".to_string(),
         signature,
         constexprs,
         file: "moe.py".to_string(),
@@ -105,58 +98,27 @@ fn f16(v: f64) -> f64 {
     ktir_core::codec::decode(&b, 1, ktir_core::dtypes::DType::F16)[0] as f64
 }
 
-/// Round to e4m3 (RTNE; NaN past the finite range, as on the card) — the card's `qfp8ch`. The
-/// kernel clamps to ±448 first, so its codes never reach the NaN band.
-fn e4m3(v: f64) -> f64 {
-    ktir_core::codec::e4m3_to_f32(ktir_core::codec::f32_to_e4m3(v as f32)) as f64
-}
-
-/// `quantscalepertokenfp8`: `min(max(amax · 1/448, 1/448²), 448)` at f16.
-fn fp8_scale(amax: f64) -> f64 {
-    f16(f16(amax * f16(1.0 / 448.0))
-        .max(f16(1.0 / 448.0 / 448.0))
-        .min(448.0))
-}
-
-/// The W8A8 product of one row: `((codes · Wcodes) · s) · w_scale`, f16 at each step.
-fn w8a8(codes: &[f64], s: f64, w: &[f64], w_scale: &[f64], n: usize) -> Vec<f64> {
-    let k = codes.len();
-    (0..n)
-        .map(|j| {
-            let dot: f64 = (0..k).map(|c| codes[c] * w[j * k + c]).sum();
-            f16(f16(f16(dot) * s) * w_scale[j])
-        })
-        .collect()
-}
-
-/// The gelu-tanh the kernel spells: `g / (1 + exp(-1.5957691216057308 · (g + 0.044715 g³)))`,
-/// the cubic and the exp in f32, the sum and divide in f16.
+/// `F.gelu(x, approximate="tanh")` as the kernel spells it: the cubic and the exp in f32, the
+/// sum and divide in f16.
 fn gelu(g: f64) -> f64 {
     let g32 = g as f32;
-    // The kernel's `1.5957691216057308` (= 2·√(2/π)), at the f32 the island computes in.
     let v = 1.595_769_2_f32 * (g32 + 0.044_715_f32 * g32 * g32 * g32);
     let e = f16((-v).exp() as f64);
     f16(g / f16(1.0 + e))
 }
 
 struct Inputs {
-    xr: Vec<f64>,
-    rg: Vec<f64>,
-    rw: Vec<f64>,
-    pes: Vec<f64>,
-    xe: Vec<f64>,
-    wg: Vec<f64>,
-    sg: Vec<f64>,
-    wu: Vec<f64>,
-    su: Vec<f64>,
-    wd: Vec<f64>,
-    sd: Vec<f64>,
+    x: Vec<f64>,
+    logits: Vec<f64>,
+    /// `[E * CHUNKS, S, I]`.
+    gate: Vec<f64>,
+    up: Vec<f64>,
+    /// `[E * CHUNKS, I, S]`.
+    down: Vec<f64>,
 }
 
-/// A deterministic, well-conditioned draw. Every fp8 code is a REPRESENTABLE e4m3 value, so
-/// the banks are exact; scales sit in [0.75, 1.25]; the router weights are spread so the
-/// top-8 has clear gaps (a near-tie at the 8/9 boundary would make the reference's own f16
-/// logit rounding decide a slot).
+/// A deterministic draw. Each token's logits are a permutation of evenly spaced values, so its
+/// probabilities are distinct at f16 and the top-k has no tie.
 fn inputs() -> Inputs {
     struct Draw(u64);
     impl Draw {
@@ -172,141 +134,99 @@ fn inputs() -> Inputs {
         }
     }
     let mut d = Draw(0x5eed_c0de);
-    let xr: Vec<f64> = (0..M * H).map(|_| f16(d.sym(1.0))).collect();
-    let rg: Vec<f64> = (0..H).map(|_| f16(1.0 + d.sym(0.25))).collect();
-    // Router rows: a per-expert bias along a fixed direction makes the logits well spread.
-    let dir: Vec<f64> = (0..H).map(|_| d.sym(1.0)).collect();
-    let rw: Vec<f64> = (0..E * H)
-        .map(|i| {
-            let (e, h) = (i / H, i % H);
-            f16(0.02 * (e as f64 - E as f64 / 2.0) * dir[h] + d.sym(0.05))
-        })
-        .collect();
-    let pes: Vec<f64> = (0..E).map(|_| f16(0.5 + d.u())).collect();
-    let xe: Vec<f64> = (0..M * H).map(|_| f16(d.sym(1.0))).collect();
-    let wg: Vec<f64> = (0..E * I * H).map(|_| e4m3(d.sym(2.0))).collect();
-    let wu: Vec<f64> = (0..E * I * H).map(|_| e4m3(d.sym(2.0))).collect();
-    let wd: Vec<f64> = (0..E * H * I).map(|_| e4m3(d.sym(2.0))).collect();
-    let sg: Vec<f64> = (0..E * I).map(|_| f16(0.75 + 0.5 * d.u())).collect();
-    let su: Vec<f64> = (0..E * I).map(|_| f16(0.75 + 0.5 * d.u())).collect();
-    let sd: Vec<f64> = (0..E * H).map(|_| f16(0.75 + 0.5 * d.u())).collect();
+    let x: Vec<f64> = (0..TOKENS * H).map(|_| f16(d.sym(1.0))).collect();
+    let mut logits = Vec::with_capacity(TOKENS * E);
+    for _ in 0..TOKENS {
+        let mut perm: Vec<usize> = (0..E).collect();
+        for i in (1..E).rev() {
+            let j = (d.u() * (i + 1) as f64) as usize % (i + 1);
+            perm.swap(i, j);
+        }
+        logits.extend(perm.iter().map(|&p| f16(4.0 * p as f64 / E as f64 - 2.0)));
+    }
+    let w = |d: &mut Draw, n: usize| -> Vec<f64> { (0..n).map(|_| f16(d.sym(0.125))).collect() };
+    let gate = w(&mut d, E * CHUNKS * S * I);
+    let up = w(&mut d, E * CHUNKS * S * I);
+    let down = w(&mut d, E * CHUNKS * I * S);
     Inputs {
-        xr,
-        rg,
-        rw,
-        pes,
-        xe,
-        wg,
-        sg,
-        wu,
-        su,
-        wd,
-        sd,
+        x,
+        logits,
+        gate,
+        up,
+        down,
     }
 }
 
-/// The routing the kernel computes: rmsnorm, f16 logits, top-K (descending; ties to the
-/// higher id), softmax over the K at `H^-0.5`, × the selected per-expert scales.
-fn route(x: &Inputs, m: usize) -> (Vec<usize>, Vec<f64>) {
-    let row = &x.xr[m * H..(m + 1) * H];
-    let ms = f16(f16(row.iter().map(|v| f16(v * v)).sum::<f64>()) * f16(1.0 / H as f64));
-    let r = f16(1.0 / (ms + f16(1e-6)).sqrt());
-    let xn: Vec<f64> = (0..H).map(|h| f16(f16(row[h] * r) * x.rg[h])).collect();
-    let mut lg: Vec<f64> = (0..E)
-        .map(|e| f16((0..H).map(|h| xn[h] * x.rw[e * H + h]).sum()))
-        .collect();
-    let mut ids = Vec::with_capacity(K);
-    let mut vals = Vec::with_capacity(K);
-    for _ in 0..K {
-        let mx = lg.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let id = (0..E).rev().find(|&e| lg[e] == mx).expect("a max lane");
-        ids.push(id);
-        vals.push(mx);
-        lg[id] = f64::NEG_INFINITY;
-    }
-    let temp = f16((H as f64).powf(-0.5));
-    let sv: Vec<f64> = vals.iter().map(|v| f16(v * temp)).collect();
-    let mx = sv.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-    let ex: Vec<f64> = sv.iter().map(|v| (v - mx).exp()).collect();
+/// `_routing_weights(router_logits, top_k, "full_softmax", float32)`: the f32 softmax narrowed to
+/// f16, its top-k (descending), each weight its value over the selected sum.
+fn route(x: &Inputs, t: usize) -> (Vec<usize>, Vec<f64>) {
+    let row = &x.logits[t * E..(t + 1) * E];
+    let mx = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    let ex: Vec<f64> = row.iter().map(|v| ((v - mx) as f32).exp() as f64).collect();
     let sum: f64 = ex.iter().sum();
-    let w = (0..K)
-        .map(|j| f16(f16(ex[j] / sum) * x.pes[ids[j]]))
-        .collect();
+    let mut probs: Vec<f64> = ex.iter().map(|v| f16(v / sum)).collect();
+    let mut ids = Vec::with_capacity(TOP_K);
+    let mut vals = Vec::with_capacity(TOP_K);
+    for _ in 0..TOP_K {
+        let m = probs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let id = (0..E).rev().find(|&e| probs[e] == m).expect("a max lane");
+        ids.push(id);
+        vals.push(m);
+        probs[id] = f64::NEG_INFINITY;
+    }
+    let total = f16(vals.iter().sum());
+    let w = vals.iter().map(|v| f16(v / total)).collect();
     (ids, w)
 }
 
-/// The down projection's activation-scale grain: the PAIR's own row (what the kernel
-/// computes), or one scale over all K activations (the control: a kernel that shared one
-/// down scale across the pairs must be told apart from one that does not).
-#[derive(Clone, Copy, PartialEq)]
-enum DownScale {
-    PerPair,
-    SharedOverK,
-}
-
-/// `out[m]`, the card's W8A8 numerics op by op.
-fn reference(x: &Inputs, ids_override: Option<&[usize]>) -> Vec<f64> {
-    reference_at(x, ids_override, DownScale::PerPair)
-}
-
-fn reference_at(x: &Inputs, ids_override: Option<&[usize]>, grain: DownScale) -> Vec<f64> {
-    let mut out = vec![0.0; M * H];
-    for m in 0..M {
-        let (mut ids, w) = route(x, m);
+/// `out[t]`: their gathered experts, chunk by chunk, at f16 between the steps.
+fn reference(x: &Inputs, ids_override: Option<&[Vec<usize>]>) -> Vec<f64> {
+    let mut out = vec![0.0; TOKENS * H];
+    for t in 0..TOKENS {
+        let (mut ids, w) = route(x, t);
         if let Some(o) = ids_override {
-            ids = o.to_vec();
+            ids = o[t].clone();
         }
-        let xe = &x.xe[m * H..(m + 1) * H];
-        let sx = fp8_scale(xe.iter().fold(0.0f64, |a, v| a.max(v.abs())));
-        let inv = f16(1.0 / sx);
-        let qx: Vec<f64> = xe
-            .iter()
-            .map(|v| e4m3(f16(v * inv).clamp(-448.0, 448.0)))
-            .collect();
+        let xt = &x.x[t * H..(t + 1) * H];
         let acts: Vec<Vec<f64>> = ids
             .iter()
             .map(|&e| {
-                let slab = |b: &[f64]| b[e * I * H..(e + 1) * I * H].to_vec();
-                let gate = w8a8(&qx, sx, &slab(&x.wg), &x.sg[e * I..(e + 1) * I], I);
-                let up = w8a8(&qx, sx, &slab(&x.wu), &x.su[e * I..(e + 1) * I], I);
-                (0..I).map(|c| f16(gelu(gate[c]) * up[c])).collect()
+                let proj = |pool: &[f64]| -> Vec<f64> {
+                    let mut acc = vec![0.0f64; I];
+                    for c in 0..CHUNKS {
+                        let entry = &pool[(e * CHUNKS + c) * S * I..(e * CHUNKS + c + 1) * S * I];
+                        for (i, a) in acc.iter_mut().enumerate() {
+                            let dot: f64 =
+                                (0..S).map(|s| xt[c * S + s] * entry[s * I + i]).sum();
+                            *a = f16(*a + f16(dot));
+                        }
+                    }
+                    acc
+                };
+                let (g, u) = (proj(&x.gate), proj(&x.up));
+                (0..I).map(|i| f16(gelu(g[i]) * u[i])).collect()
             })
             .collect();
-        let amax = |row: &[f64]| row.iter().fold(0.0f64, |a, v| a.max(v.abs()));
-        let shared = acts.iter().map(|r| amax(r)).fold(0.0f64, f64::max);
-        let mut acc = vec![0.0f64; H];
-        for (j, &e) in ids.iter().enumerate() {
-            // The PAIR's own activation scale: one row of the `[K, I]` matrix.
-            let sa = fp8_scale(f16(match grain {
-                DownScale::PerPair => amax(&acts[j]),
-                DownScale::SharedOverK => shared,
-            }));
-            let inv_a = f16(1.0 / sa);
-            let qa: Vec<f64> = acts[j]
-                .iter()
-                .map(|v| e4m3(f16(v * inv_a).clamp(-448.0, 448.0)))
-                .collect();
-            let down = w8a8(
-                &qa,
-                sa,
-                &x.wd[e * H * I..(e + 1) * H * I],
-                &x.sd[e * H..(e + 1) * H],
-                H,
-            );
-            for h in 0..H {
-                acc[h] = f16(acc[h] + f16(down[h] * w[j]));
+        for c in 0..CHUNKS {
+            let mut acc = vec![0.0f64; S];
+            for (j, &e) in ids.iter().enumerate() {
+                let entry = &x.down[(e * CHUNKS + c) * I * S..(e * CHUNKS + c + 1) * I * S];
+                for (s, a) in acc.iter_mut().enumerate() {
+                    let part = f16((0..I).map(|i| acts[j][i] * entry[i * S + s]).sum());
+                    *a = f16(*a + f16(part * w[j]));
+                }
             }
+            out[t * H + c * S..t * H + (c + 1) * S].copy_from_slice(&acc);
         }
-        out[m * H..(m + 1) * H].copy_from_slice(&acc);
     }
     out
 }
 
 /// THE EXECUTED KERNEL against the reference, with a CONTROL: the same reference with every
-/// routed id moved to its neighbour must be visibly different from what ran, or the
-/// comparison could not see which experts the kernel read.
+/// routed id moved to its neighbour must be visibly different from what ran, or the comparison
+/// could not see which experts the kernel read.
 #[test]
-fn the_executed_kernel_computes_the_cards_w8a8_moe() {
+fn the_executed_kernel_computes_the_references_gathered_moe() {
     use ktir_core::dtypes::DType;
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
@@ -315,33 +235,18 @@ fn the_executed_kernel_computes_the_cards_w8a8_moe() {
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
     };
-    let fp8b = |v: &[f64]| -> Vec<u8> {
-        v.iter()
-            .map(|&a| ktir_core::codec::f32_to_e4m3(a as f32))
-            .collect()
-    };
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
-    assert_eq!(
-        params.len(),
-        PTRS.len(),
-        "one argument per pointer parameter"
-    );
+    assert_eq!(params.len(), PTRS.len(), "one argument per pointer parameter");
     let bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
-        (f16b(&x.xr), vec![M, H], DType::F16),
-        (f16b(&x.rg), vec![H], DType::F16),
-        (f16b(&x.rw), vec![E, H], DType::F16),
-        (f16b(&x.pes), vec![E], DType::F16),
-        (f16b(&x.xe), vec![M, H], DType::F16),
-        (fp8b(&x.wg), vec![E, I, H], DType::Fp8E4m3),
-        (f16b(&x.sg), vec![E, I], DType::F16),
-        (fp8b(&x.wu), vec![E, I, H], DType::Fp8E4m3),
-        (f16b(&x.su), vec![E, I], DType::F16),
-        (fp8b(&x.wd), vec![E, H, I], DType::Fp8E4m3),
-        (f16b(&x.sd), vec![E, H], DType::F16),
-        (f16b(&[0.0; M * H]), vec![M, H], DType::F16),
-        (vec![0u8; M * K * 4], vec![M, K], DType::I32),
-        (f16b(&[0.0; M * K]), vec![M, K], DType::F16),
-        (f16b(&[0.0; M * K * I]), vec![M, K * I], DType::F16),
+        (f16b(&x.x), vec![TOKENS, H], DType::F16),
+        (f16b(&x.logits), vec![TOKENS, E], DType::F16),
+        (f16b(&x.gate), vec![E * CHUNKS, S, I], DType::F16),
+        (f16b(&x.up), vec![E * CHUNKS, S, I], DType::F16),
+        (f16b(&x.down), vec![E * CHUNKS, I, S], DType::F16),
+        (f16b(&[0.0; TOKENS * H]), vec![TOKENS, H], DType::F16),
+        (vec![0u8; TOKENS * TOP_K * 4], vec![TOKENS, TOP_K], DType::I32),
+        (f16b(&[0.0; TOKENS * TOP_K]), vec![TOKENS, TOP_K], DType::F16),
+        (f16b(&[0.0; TOKENS * TOP_K * I]), vec![TOKENS * TOP_K, I], DType::F16),
     ];
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
@@ -362,12 +267,14 @@ fn the_executed_kernel_computes_the_cards_w8a8_moe() {
             .map(|&v| v as f64)
             .collect()
     };
-    let got = read(11);
-    // The routing first: the ids the kernel stored must be the reference's.
-    let (want_ids, _) = route(&x, 0);
-    let got_ids: Vec<usize> = read(12).iter().map(|&v| v as usize).collect();
+
+    // The routing first: the ids the kernel stored must be the reference's top-k.
+    let got_ids: Vec<usize> = read(6).iter().map(|&v| v as usize).collect();
+    let want: Vec<(Vec<usize>, Vec<f64>)> = (0..TOKENS).map(|t| route(&x, t)).collect();
+    let want_ids: Vec<usize> = want.iter().flat_map(|(ids, _)| ids.clone()).collect();
     assert_eq!(got_ids, want_ids, "the kernel routed to different experts");
 
+    let got = read(5);
     let truth = reference(&x, None);
     let scale = truth.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-3);
     let worst = got
@@ -375,16 +282,16 @@ fn the_executed_kernel_computes_the_cards_w8a8_moe() {
         .zip(&truth)
         .map(|(g, t)| (g - t).abs() / scale)
         .fold(0.0f64, f64::max);
-    println!(
-        "moe  n={}  worst err {worst:.3e} (of the output's max {scale:.3})",
-        M * H
-    );
+    println!("moe_gathered  n={}  worst err {worst:.3e} (of the output's max {scale:.3})", TOKENS * H);
     assert!(
         worst < 2e-2,
-        "the executed MoE differs from the W8A8 reference by {worst:.3e} of the output scale"
+        "the executed MoE differs from the reference by {worst:.3e} of the output scale"
     );
 
-    let shifted: Vec<usize> = want_ids.iter().map(|&e| (e + 1) % E).collect();
+    let shifted: Vec<Vec<usize>> = want
+        .iter()
+        .map(|(ids, _)| ids.iter().map(|&e| (e + 1) % E).collect())
+        .collect();
     let control = reference(&x, Some(&shifted));
     let control_err = got
         .iter()
@@ -395,39 +302,5 @@ fn the_executed_kernel_computes_the_cards_w8a8_moe() {
         control_err > 1e-1,
         "the shifted-expert model agrees with the kernel to {control_err:.3e}, so this \
          comparison cannot see which experts the kernel read"
-    );
-
-    // THE SCALE-GRAIN CONTROL: the same routing with ONE down scale over all K activations
-    // must differ from what ran by more than the comparison's own bar, or the per-pair
-    // claim above is untested — a kernel at either grain would pass it.
-    let shared = reference_at(&x, None, DownScale::SharedOverK);
-    let grain_err = got
-        .iter()
-        .zip(&shared)
-        .map(|(g, c)| (g - c).abs() / scale)
-        .fold(0.0f64, f64::max);
-    println!("moe  shared-down-scale control err {grain_err:.3e}");
-    assert!(
-        grain_err > worst * 4.0 && grain_err > 2e-3,
-        "the shared-down-scale model agrees with the kernel to {grain_err:.3e} (the per-pair \
-         reference to {worst:.3e}), so this comparison cannot tell the down scale's grain"
-    );
-}
-
-/// The handoff census: every routed pair's three expert slabs and their three scale rows
-/// reach the emulator as indirect tiles — `M · K · (3 + 3)` at pass 1's gate/up and pass 2's
-/// down — so the numbers measure the gathers, not a folded-away direct read.
-#[test]
-fn every_routed_slab_reaches_the_emulator_as_an_indirect_tile() {
-    let f = lowered();
-    let n = f
-        .ops_deep()
-        .into_iter()
-        .filter(|op| op.op_type == OpKind::KtdpConstructIndirectAccessTile)
-        .count();
-    assert_eq!(
-        n,
-        M * K * 6,
-        "gate, up, down and their three scale rows, per pair"
     );
 }
