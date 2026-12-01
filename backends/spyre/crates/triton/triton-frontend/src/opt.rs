@@ -2105,9 +2105,15 @@ fn effect(op: &Op) -> Eff {
 /// (the single `tt.descriptor_store` at the end of every kernel, and anything containing
 /// one).
 ///
-/// A region-carrying op is never itself merged. Two `tt.reduce`s with identical bodies are
-/// equal in MLIR's eyes, but proving it needs a structural region comparison and no
-/// fixture has two.
+/// # REGION-CARRYING OPS: equal when their regions are
+///
+/// `CSE.cpp` merges a memory-effect-free op with regions too, when every region has at most
+/// one block, through `OperationEquivalence::isEquivalentTo`: the regions are compared
+/// structurally, block arguments corresponding by position, each inner result to the
+/// result in the same position, and an operand defined OUTSIDE the region equal only to
+/// itself. [`region_key`] is that comparison as a key. `moe.py`'s `moe_gathered` reads each
+/// routed slot's weight (`tl.sum(tl.where(...), 1)`, a `tt.reduce`) once per chunk of the
+/// hidden axis, and the golden has one reduce per slot.
 pub fn cse(m: &mut Module) -> bool {
     let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
     for f in &mut m.funcs {
@@ -2161,7 +2167,31 @@ fn cse_ops(
                 }
             }
             scopes.pop();
-            keep.push(op);
+            let single_blocks = op.regions.iter().all(|r| r.blocks.len() <= 1);
+            if op.results.is_empty() || !single_blocks || effect(&op) != Eff::Pure {
+                keep.push(op);
+                continue;
+            }
+            let key = format!(
+                "{}{}",
+                cse_key(&op, values),
+                region_key(&op.regions, values)
+            );
+            match scopes.iter().rev().find_map(|s| s.pure.get(&key)).cloned() {
+                Some(prev) => {
+                    for (r, p) in op.results.iter().zip(prev.iter()) {
+                        subst.insert(*r, *p);
+                    }
+                }
+                None => {
+                    scopes
+                        .last_mut()
+                        .expect("a scope is always open")
+                        .pure
+                        .insert(key, op.results.clone());
+                    keep.push(op);
+                }
+            }
             continue;
         }
         if op.results.is_empty() {
@@ -2221,6 +2251,60 @@ fn cse_key(op: &Op, values: &[crate::ttir::ValueInfo]) -> String {
     for r in &op.results {
         s.push_str(&format!("{},", values[r.0 as usize].ty));
     }
+    s
+}
+
+/// `OperationEquivalence`'s region comparison as a key: every value DEFINED in the regions (a
+/// block argument or an inner result) is named by its position of definition, so two regions
+/// that differ only in their value ids key the same; a value from outside keeps its id.
+fn region_key(regions: &[Region], values: &[crate::ttir::ValueInfo]) -> String {
+    fn walk(
+        regions: &[Region],
+        values: &[crate::ttir::ValueInfo],
+        local: &mut HashMap<ValueId, usize>,
+        s: &mut String,
+    ) {
+        let name = |v: &ValueId, local: &HashMap<ValueId, usize>| match local.get(v) {
+            Some(n) => format!("L{n}"),
+            None => format!("%{}", v.0),
+        };
+        for r in regions {
+            s.push_str("{region");
+            for b in &r.blocks {
+                s.push_str("(block");
+                for a in &b.args {
+                    let n = local.len();
+                    local.insert(*a, n);
+                    s.push_str(&format!(" L{n}:{}", values[a.0 as usize].ty));
+                }
+                s.push(')');
+                for op in &b.ops {
+                    s.push_str(&op.name);
+                    s.push('(');
+                    for o in &op.operands {
+                        s.push_str(&name(o, local));
+                        s.push(',');
+                    }
+                    s.push_str(") {");
+                    for (k, v) in &op.attrs {
+                        s.push_str(&format!("{k}={},", attr_key(v)));
+                    }
+                    s.push('}');
+                    walk(&op.regions, values, local, s);
+                    s.push_str(" -> ");
+                    for res in &op.results {
+                        let n = local.len();
+                        local.insert(*res, n);
+                        s.push_str(&format!("L{n}:{},", values[res.0 as usize].ty));
+                    }
+                    s.push(';');
+                }
+            }
+            s.push('}');
+        }
+    }
+    let mut s = String::new();
+    walk(regions, values, &mut HashMap::new(), &mut s);
     s
 }
 

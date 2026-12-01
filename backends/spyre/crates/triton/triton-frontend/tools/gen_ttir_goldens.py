@@ -18,8 +18,13 @@ lowering. So this writes BOTH, distinguished by suffix:
 
 Run:
 
-    PYTHONPATH=python TRITON_BACKENDS_IN_TREE=1 python3 \
-        third_party/spyre/rust/triton-frontend/tools/gen_ttir_goldens.py [outdir]
+    PYTHONPATH=<triton-spyre>/python TRITON_BACKENDS_IN_TREE=1 python3 \
+        backends/spyre/crates/triton/triton-frontend/tools/gen_ttir_goldens.py [outdir]
+
+with real Triton (a built triton-spyre checkout) on the path. The fixtures are this tree's
+`crates/triton/test-fixtures`; a SHIPPED kernel (`moe`) is loaded BY PATH from this tree's
+`backends/spyre/kernels`, the file the splice splices, never a copy that could drift --
+the golden_diff suite diffs that same file (`fixture_path`'s `spyre/` law).
 
 Fixtures that FAIL are reported with their exception quoted and a nonzero exit, never
 skipped silently: `bias_add_f32` is expected to fail here (a module global read inside
@@ -32,8 +37,8 @@ import sys
 import traceback
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-_ROOT = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", ".."))
-_FIX = os.path.join(_ROOT, "third_party", "spyre", "test", "fixtures")
+_FIX = os.path.abspath(os.path.join(_HERE, "..", "..", "test-fixtures"))
+_KERNELS = os.path.abspath(os.path.join(_HERE, "..", "..", "..", "..", "kernels"))
 sys.path.insert(0, _FIX)
 
 # The fixtures import torch only for their host-side `inputs()`/`reference()` halves,
@@ -69,7 +74,45 @@ EXPECTED_FAIL = {
 }
 
 
+def _shipped(name):
+    """A shipped kernel module, loaded by path from `_KERNELS` under its file stem: Triton
+    mangles a called helper by its module's name (`moe._gelu_tanh__...`), and the Rust front
+    end names a module by its file's stem."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_KERNELS, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def cases():
+    out = _fixture_cases()
+    # `kernels/moe.py`'s two forms at `triton-frontend/tests/common/mod.rs`'s `moe()` /
+    # `moe_persistent()` geometry: H=128 in two chunks of one stick, I=64, E=64, top-8; two
+    # tokens gathered, four persistent.
+    moe = _shipped("moe")
+    shared = {"x": "*fp16", "router_logits": "*fp16", "gate": "*fp16", "up": "*fp16",
+              "down": "*fp16", "out": "*fp16"}
+    consts = {"TOKENS": "constexpr", "H": "constexpr", "I": "constexpr", "E": "constexpr",
+              "TOP_K": "constexpr", "CHUNKS": "constexpr"}
+    geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2}
+    out.append(dict(
+        name="moe", fn=moe.moe_gathered,
+        signature={**shared, "ids": "*i32", "wts": "*fp16", "act": "*fp16", **consts},
+        constexprs={"TOKENS": 2, **geometry},
+        grid=(1,),
+    ))
+    out.append(dict(
+        name="moe_persistent", fn=moe.moe_persistent,
+        signature={**shared, "act": "*fp16", **consts},
+        constexprs={"TOKENS": 4, **geometry},
+        grid=(1,),
+    ))
+    return out
+
+
+def _fixture_cases():
     import attention_flash as A
     import swiglu_mlp as S
     import vector_add as V
@@ -149,6 +192,26 @@ def cases():
     return out
 
 
+def _codegen(backend, options):
+    """The spyre backend's codegen functions with the dot floor's ROW bound at 1.
+
+    `min_dot_size` is only an assertion in `semantic.py`'s `dot` -- it emits nothing -- and
+    the spyre backend states it as a permissive floor that "must not reject valid shapes".
+    Its `M >= 4` rejects the one-row dots of a decode kernel (`moe_gathered`'s `[1, S] @
+    [S, I]`), which the Rust front end this golden is the oracle for admits and the ladder
+    lowers. N and K keep the backend's one-stick bound.
+    """
+    fns = dict(backend.get_codegen_implementation(options))
+    floor = fns["min_dot_size"]
+
+    def min_dot_size(lhs_ty, rhs_ty):
+        _, n, k = floor(lhs_ty, rhs_ty)
+        return (1, n, k)
+
+    fns["min_dot_size"] = min_dot_size
+    return fns
+
+
 def main():
     outdir = sys.argv[1] if len(sys.argv) > 1 else os.path.join(_HERE, "..", "tests",
                                                                 "goldens")
@@ -165,8 +228,7 @@ def main():
             ctx = ir.context()
             ir.load_dialects(ctx)
             backend.load_dialects(ctx)
-            mod = src.make_ir(SPYRE, options,
-                              backend.get_codegen_implementation(options),
+            mod = src.make_ir(SPYRE, options, _codegen(backend, options),
                               backend.get_module_map(), ctx)
             mod.context = ctx
             raw = str(mod)

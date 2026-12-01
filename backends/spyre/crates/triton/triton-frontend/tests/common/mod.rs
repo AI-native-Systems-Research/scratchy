@@ -234,110 +234,49 @@ pub fn expert_slab() -> Case {
     )
 }
 
-/// `kernels/moe.py`'s signature: the router's input, gain, projection and per-expert scale;
-/// the experts' input; the three fp8 banks and their scales; the output; the scratch.
-const MOE: &[(&str, &str)] = &[
-    ("desc_xr", "*fp16"),
-    ("desc_rg", "*fp16"),
-    ("desc_rw", "*fp16"),
-    ("desc_pes", "*fp16"),
-    ("desc_xe", "*fp16"),
-    ("desc_wg", "*fp8e4nv"),
-    ("desc_sg", "*fp16"),
-    ("desc_wu", "*fp8e4nv"),
-    ("desc_su", "*fp16"),
-    ("desc_wd", "*fp8e4nv"),
-    ("desc_sd", "*fp16"),
-    ("desc_o", "*fp16"),
-    ("desc_ids", "*i32"),
-    ("desc_rs", "*fp16"),
-    ("desc_act", "*fp16"),
-    ("M", "constexpr"),
-    ("H", "constexpr"),
-    ("I", "constexpr"),
-    ("E", "constexpr"),
-    ("K", "constexpr"),
-    ("EPS", "constexpr"),
-    ("INV_H", "constexpr"),
-    ("TEMP", "constexpr"),
-    ("INV_QMAX", "constexpr"),
-    ("SCALE_FLOOR", "constexpr"),
-];
+/// One of `kernels/moe.py`'s two forms at `tools/gen_ttir_goldens.py`'s geometry: `H = 128` in
+/// two chunks of one stick, `I = 64`, `E = 64`, top-8, at `tokens` rows. Both take the experts'
+/// input, the router's logits, the three chunked expert pools and the output, then their own
+/// `scratch`.
+fn moe_form(name: &str, kernel: &str, scratch: &[(&str, &str)], tokens: i128) -> Case {
+    let shared: &[(&str, &str)] = &[
+        ("x", "*fp16"),
+        ("router_logits", "*fp16"),
+        ("gate", "*fp16"),
+        ("up", "*fp16"),
+        ("down", "*fp16"),
+        ("out", "*fp16"),
+    ];
+    let constexprs = [
+        ("TOKENS", Val::Int(tokens)),
+        ("H", Val::Int(128)),
+        ("I", Val::Int(64)),
+        ("E", Val::Int(64)),
+        ("TOP_K", Val::Int(8)),
+        ("CHUNKS", Val::Int(2)),
+    ];
+    let sig: Vec<(&str, &str)> = shared
+        .iter()
+        .chain(scratch)
+        .copied()
+        .chain(constexprs.iter().map(|(k, _)| (*k, "constexpr")))
+        .collect();
+    build(name, "spyre/moe", kernel, &sig, &constexprs)
+}
 
-/// The fused MoE kernel at the smallest geometry the golden's real-Triton compile admits:
-/// one token, `E = 64` (the router dot's `N` at the M=1 dot floor `(1, 64, 64)`), `K = 8`
-/// (the `[M, K]` id and weight blocks need 16 bytes a row), `H = 128`, `I = 64`.
+/// `moe_gathered` at two tokens; its scratch is the routed ids, weights and activations.
 pub fn moe() -> Case {
-    let h = 128.0f64;
-    build(
+    moe_form(
         "moe",
-        "spyre/moe",
-        "moe_fwd",
-        MOE,
-        &[
-            ("M", Val::Int(1)),
-            ("H", Val::Int(128)),
-            ("I", Val::Int(64)),
-            ("E", Val::Int(64)),
-            ("K", Val::Int(8)),
-            ("EPS", Val::Float(1e-6)),
-            ("INV_H", Val::Float(1.0 / h)),
-            ("TEMP", Val::Float(h.powf(-0.5))),
-            ("INV_QMAX", Val::Float(1.0 / 448.0)),
-            ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
-        ],
+        "moe_gathered",
+        &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")],
+        2,
     )
 }
 
-/// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.
-const MOE_PREFILL: &[(&str, &str)] = &[
-    ("desc_xr", "*fp16"),
-    ("desc_rg", "*fp16"),
-    ("desc_rw", "*fp16"),
-    ("desc_pes", "*fp16"),
-    ("desc_xe", "*fp16"),
-    ("desc_wg", "*fp8e4nv"),
-    ("desc_sg", "*fp16"),
-    ("desc_wu", "*fp8e4nv"),
-    ("desc_su", "*fp16"),
-    ("desc_wd", "*fp8e4nv"),
-    ("desc_sd", "*fp16"),
-    ("desc_o", "*fp16"),
-    ("desc_dense", "*fp16"),
-    ("T", "constexpr"),
-    ("H", "constexpr"),
-    ("I", "constexpr"),
-    ("E", "constexpr"),
-    ("K", "constexpr"),
-    ("EPS", "constexpr"),
-    ("INV_H", "constexpr"),
-    ("TEMP", "constexpr"),
-    ("INV_QMAX", "constexpr"),
-    ("SCALE_FLOOR", "constexpr"),
-];
-
-/// The prompt MoE kernel at the golden's geometry: 16 prompt rows, `E = 64`, `K = 8`,
-/// `H = 128`, `I = 64` — `moe()`'s widths with a token tile in place of one token.
-pub fn moe_prefill() -> Case {
-    let h = 128.0f64;
-    build(
-        "moe_prefill",
-        "spyre/moe_prefill",
-        "moe_prefill_fwd",
-        MOE_PREFILL,
-        &[
-            ("T", Val::Int(16)),
-            ("H", Val::Int(128)),
-            ("I", Val::Int(64)),
-            ("E", Val::Int(64)),
-            ("K", Val::Int(8)),
-            ("EPS", Val::Float(1e-6)),
-            ("INV_H", Val::Float(1.0 / h)),
-            ("TEMP", Val::Float(h.powf(-0.5))),
-            ("INV_QMAX", Val::Float(1.0 / 448.0)),
-            ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
-        ],
-    )
+/// `moe_persistent` at four tokens; its scratch is every expert's activations.
+pub fn moe_persistent() -> Case {
+    moe_form("moe_persistent", "moe_persistent", &[("act", "*fp16")], 4)
 }
 
 /// `rmsnorm.py`'s `SIGNATURE`.

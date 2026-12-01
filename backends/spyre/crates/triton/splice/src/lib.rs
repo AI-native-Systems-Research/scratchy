@@ -5442,7 +5442,6 @@ mod production_ktir_dump {
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
     const MOE: &str = include_str!("../../../../kernels/moe.py");
-    const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
     const SAMPLE: &str = include_str!("../../../../kernels/sample_fwd.py");
     const RMSNORM: &str = include_str!("../../../../kernels/rmsnorm.py");
@@ -6013,73 +6012,37 @@ mod production_ktir_dump {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
             v.push((name, k.src, k.spec, vec![1]));
         }
-        // ── moe.py / moe_prefill.py: the MoE numeric tests' golden geometry — the
-        // smallest geometry the real-Triton compile admits — at grid [1]. ──
-        let h = 128.0f64;
-        let moe_ces = |rows: &'static str, m: i128| -> Vec<(&'static str, Val)> {
-            vec![
-                (rows, Val::Int(m)),
+        // ── moe.py's two forms at the numeric tests' geometry — H=128 in two chunks, I=64,
+        // E=64, top-8; two tokens gathered, four persistent — at grid [1]. ──
+        for (kernel, scratch, tokens) in [
+            (
+                "moe_gathered",
+                &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")][..],
+                2,
+            ),
+            ("moe_persistent", &[("act", "*fp16")][..], 4),
+        ] {
+            let ptrs: Vec<(&str, &str)> = [
+                ("x", "*fp16"),
+                ("router_logits", "*fp16"),
+                ("gate", "*fp16"),
+                ("up", "*fp16"),
+                ("down", "*fp16"),
+                ("out", "*fp16"),
+            ]
+            .into_iter()
+            .chain(scratch.iter().copied())
+            .collect();
+            let ces = [
+                ("TOKENS", Val::Int(tokens)),
                 ("H", Val::Int(128)),
                 ("I", Val::Int(64)),
                 ("E", Val::Int(64)),
-                ("K", Val::Int(8)),
-                ("EPS", Val::Float(1e-6)),
-                ("INV_H", Val::Float(1.0 / h)),
-                ("TEMP", Val::Float(h.powf(-0.5))),
-                ("INV_QMAX", Val::Float(1.0 / 448.0)),
-                ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
-            ]
-        };
-        let moe_ptrs: &[(&str, &str)] = &[
-            ("desc_xr", "*fp16"),
-            ("desc_rg", "*fp16"),
-            ("desc_rw", "*fp16"),
-            ("desc_pes", "*fp16"),
-            ("desc_xe", "*fp16"),
-            ("desc_wg", "*fp8e4nv"),
-            ("desc_sg", "*fp16"),
-            ("desc_wu", "*fp8e4nv"),
-            ("desc_su", "*fp16"),
-            ("desc_wd", "*fp8e4nv"),
-            ("desc_sd", "*fp16"),
-            ("desc_o", "*fp16"),
-            ("desc_ids", "*i32"),
-            ("desc_rs", "*fp16"),
-            ("desc_act", "*fp16"),
-        ];
-        v.push((
-            "moe_fwd",
-            MOE,
-            spec("moe.py", "moe_fwd", moe_ptrs, &moe_ces("M", 1)),
-            vec![1],
-        ));
-        // `moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route
-        // (`desc_dense`) — no id/scratch sticks, the route is dense in the prompt form.
-        v.push((
-            "moe_prefill_fwd",
-            MOE_PREFILL,
-            spec(
-                "moe_prefill.py",
-                "moe_prefill_fwd",
-                &[
-                    ("desc_xr", "*fp16"),
-                    ("desc_rg", "*fp16"),
-                    ("desc_rw", "*fp16"),
-                    ("desc_pes", "*fp16"),
-                    ("desc_xe", "*fp16"),
-                    ("desc_wg", "*fp8e4nv"),
-                    ("desc_sg", "*fp16"),
-                    ("desc_wu", "*fp8e4nv"),
-                    ("desc_su", "*fp16"),
-                    ("desc_wd", "*fp8e4nv"),
-                    ("desc_sd", "*fp16"),
-                    ("desc_o", "*fp16"),
-                    ("desc_dense", "*fp16"),
-                ],
-                &moe_ces("T", 16),
-            ),
-            vec![1],
-        ));
+                ("TOP_K", Val::Int(8)),
+                ("CHUNKS", Val::Int(2)),
+            ];
+            v.push((kernel, MOE, spec("moe.py", kernel, &ptrs, &ces), vec![1]));
+        }
         // ── sample_fwd.py: the token draw at solo and batched grids — the sampler this
         // proof guards, and the ONE kernel the grid-[B] fix is allowed to move. The
         // spec mirrors the `SubOp::Sample` arm of `kernel_spec`'s registry row: the
@@ -6213,7 +6176,9 @@ mod production_ktir_dump {
             // only from `kernels/moe.py` through KTIR, and no per-op row names a
             // program for it. Stating one in a dump driver would be routing invented
             // outside the registry.
-            "moe_fwd" | "moe_prefill_fwd" => Some("no Program variant — the MoE has no door row"),
+            "moe_gathered" | "moe_persistent" => {
+                Some("no Program variant — the MoE has no door row")
+            }
             _ => None,
         }
     }
@@ -6418,7 +6383,7 @@ mod production_ktir_dump {
         skipped.sort_unstable();
         assert_eq!(
             skipped,
-            ["moe_fwd", "moe_prefill_fwd", "rope_fwd"],
+            ["moe_gathered", "moe_persistent", "rope_fwd"],
             "the named skips moved"
         );
     }

@@ -156,21 +156,22 @@ fn expert_slab_matches_golden() {
     check_case(&common::expert_slab());
 }
 
-/// The fused gemma-4 MoE kernel, router + experts in one program (`kernels/moe.py`): the
-/// slab gather three times per pair, the fp8 activation quantize (`tl.abs`, `tl.minimum`, the
-/// `tt.fp_to_fp` round trip), and the round-form top-k. The golden is real Triton's
-/// `make_ir` of the shipped kernel file.
+/// The gathered gemma-4 MoE kernel (`kernels/moe.py`'s `moe_gathered`): the f32 softmax over
+/// the router's logits, the round-form top-k, the routed ids through an int32 pointer, and the
+/// slab gather of each routed expert's chunks. The golden is real Triton's `make_ir` of the
+/// shipped kernel file.
 #[test]
 fn moe_matches_golden() {
     check_case(&common::moe());
 }
 
-/// The PROMPT MoE kernel (`kernels/moe_prefill.py`): `moe.py`'s router over a token tile,
-/// a dense `[T, E]` route, and every expert swept with direct slab loads. The golden is
-/// real Triton's `make_ir` of the shipped kernel file.
+/// The persistent gemma-4 MoE kernel (`kernels/moe.py`'s `moe_persistent`): the same routing
+/// kept as a dense `[TOKENS, E]` route, and every expert swept with direct slab loads at
+/// trace-time constant entries. The golden is real Triton's `make_ir` of the shipped kernel
+/// file.
 #[test]
-fn moe_prefill_matches_golden() {
-    check_case(&common::moe_prefill());
+fn moe_persistent_matches_golden() {
+    check_case(&common::moe_persistent());
 }
 
 /// Granite's RMSNorm: a `tl.sum` reduction (which brings in two generated `standard.*`
