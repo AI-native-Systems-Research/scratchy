@@ -17,16 +17,6 @@ use scratchy_tensors::DeviceAllocator;
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Device = Retained<ProtocolObject<dyn MTLDevice>>;
 
-/// Send wrapper so a detached background thread can hold a Metal buffer
-/// alive past the spawning scope. `Retained<…MTLBuffer>` is `!Send`, but
-/// a post-copy weight buffer is immutable and `StorageModeShared`, so
-/// retaining/reading it from another thread is sound. Used to keep the
-/// sidecar-writer's source allocation mapped until the write finishes
-/// even if the owning `MmapRegion` is torn down first. (regression: c54955a3)
-struct BufKeepAlive(#[allow(dead_code)] Buffer);
-// SAFETY: see doc comment — immutable shared-storage buffer, read-only access.
-unsafe impl Send for BufKeepAlive {}
-
 const DEFAULT_CHUNK_BYTES: usize = 256 * 1024 * 1024;
 
 struct MetalArena {
@@ -38,131 +28,6 @@ struct MetalArena {
 
 unsafe impl Send for MetalArena {}
 unsafe impl Sync for MetalArena {}
-
-/// Latch flipped by the executor once model load + warmup complete.
-/// Background sidecar writers wait on it so the one-time cache build
-/// never contends with the load itself (observed: writers racing the
-/// realign-copy turned an 8-9.5 s miss launch into 18.6 s — three I/O
-/// streams + ~19 GiB of dirtied page cache on a 32 GiB box).
-static WEIGHTS_LOAD_COMPLETE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// Called by the worker after warmup. Idempotent.
-pub fn signal_weights_load_complete() {
-    WEIGHTS_LOAD_COMPLETE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Set by [`join_sidecar_writers`]: no tape will bind after it, so a writer
-/// still waiting on its region's [`RegionSettled`] skips its build rather than
-/// persist codes stored in an unknown form.
-static SIDECAR_DRAINING: AtomicBool = AtomicBool::new(false);
-
-/// Last-resort cancel for the background weight-cache writer threads. `join_sidecar_writers` sets
-/// it only when a build overruns the drain budget — a genuinely wedged
-/// write (full disk / dead device). Writers poll it between chunks, drop
-/// their temp file, and bail, so the one-time cache build can never hold
-/// process exit hostage.
-static CANCEL_CACHE_WRITE: AtomicBool = AtomicBool::new(false);
-
-/// Cheap `Relaxed` read for the writer's copy loop.
-fn cache_write_cancelled() -> bool {
-    CANCEL_CACHE_WRITE.load(Ordering::Relaxed)
-}
-
-/// Registry of in-flight background sidecar writers. A short-lived
-/// process (the `scr` CLI) MUST drain this before exit via
-/// `join_sidecar_writers`: the writers are detached, so on a fast
-/// `scr chat -q …` the process exits before the multi-GB write
-/// finishes, the temp file is discarded, and the cache never persists —
-/// so every launch re-pays the cold realign-copy (~1.7 s on M1 Max)
-/// instead of taking the warm zero-copy path (~0.3 s). (regression: c54955a3)
-static SIDECAR_WRITERS: Mutex<Vec<std::thread::JoinHandle<()>>> = Mutex::new(Vec::new());
-
-/// Block until every pending aligned-sidecar writer has finished, so the
-/// one-time cache build survives process exit. Silent no-op on the warm
-/// path (nothing building). Prints a hysteresis notice only if the flush
-/// actually takes a beat — a fast build stays quiet, so steady-state
-/// launches show nothing. Idempotent; safe from any teardown path.
-///
-/// Two hazards this must not hit:
-///   * Writers park up to 180 s on [`WEIGHTS_LOAD_COMPLETE`] (they wait so
-///     the build never contends with load). By the time we drain, load is
-///     over by definition — and a load that *fails* after some shards
-///     spawned writers drops the worker straight into this join while the
-///     latch is still unset, so every writer would burn its full 180 s
-///     timeout here and the process looks wedged on "Completing initial
-///     model caching…". Release the latch first.
-///   * A genuinely stuck write (full disk / dead device) must never wedge
-///     exit forever: after a generous budget, cancel and detach.
-pub fn join_sidecar_writers() {
-    // Release any writer still parked on the load-complete latch: at drain
-    // time load is finished (or aborted), so waiting longer only stalls
-    // exit. This is what turns the failed-load teardown from a 180 s stall
-    // into an immediate return.
-    signal_weights_load_complete();
-    SIDECAR_DRAINING.store(true, Ordering::Release);
-
-    let handles: Vec<std::thread::JoinHandle<()>> = match SIDECAR_WRITERS.lock() {
-        Ok(mut v) => std::mem::take(&mut *v),
-        Err(_) => return,
-    };
-    if handles.is_empty() {
-        return;
-    }
-    let done = Arc::new(AtomicBool::new(false));
-    let watchdog = {
-        let done = Arc::clone(&done);
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if !done.load(Ordering::Acquire) {
-                eprintln!(
-                    "Completing initial model caching… (first run only; later launches load instantly)"
-                );
-            }
-        })
-    };
-
-    // Generous budget: a healthy first-run build (~19 GiB for the largest
-    // shard) finishes well under a minute even on a slow disk, so this
-    // never fires on a good build — it only rescues exit from a wedged
-    // write. `JoinHandle` has no timed join, so poll `is_finished`.
-    const DRAIN_BUDGET_SECS: u64 = 300;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(DRAIN_BUDGET_SECS);
-    while std::time::Instant::now() < deadline {
-        if handles.iter().all(|h| h.is_finished()) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if handles.iter().any(|h| !h.is_finished()) {
-        // Overran the budget — cancel, give writers a beat to drop their
-        // temp files, then detach whatever's still stuck in a syscall.
-        CANCEL_CACHE_WRITE.store(true, Ordering::Release);
-        eprintln!(
-            "aligned-cache: build exceeded {DRAIN_BUDGET_SECS}s and was cancelled so exit \
-             isn't blocked; it will rebuild on the next launch"
-        );
-        let hard = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < hard && handles.iter().any(|h| !h.is_finished()) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-    // Reap the finished writers; drop (detach) any still stuck after the
-    // cancel window rather than block on their join.
-    for h in handles {
-        if h.is_finished() {
-            let _ = h.join();
-        }
-    }
-    done.store(true, Ordering::Release);
-    let _ = watchdog.join();
-}
-
-/// Bump when the packed layout rule changes (MIN_BIND_ALIGN, packing
-/// order, …) — invalidates every existing sidecar. 2: the blob stores the
-/// `offset8` code ranges XOR 0x88 and the meta lists them. 3: it stores the
-/// `planes` ranges regrouped as well (`AffineCodes::Planes`).
-const ALIGNED_CACHE_LAYOUT_VERSION: u32 = 3;
 
 /// How a region's 4-bit code range is stored, past as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,18 +50,10 @@ impl StoredCodes {
 }
 
 /// A region's 4-bit code ranges not stored as written (aligned-buffer offset →
-/// (length, how)). Shared with the region's sidecar writer, which snapshots the
-/// blob and the ranges under this lock.
+/// (length, how)) — the in-launch record of which ranges were already stored
+/// in place, so a second bind reads them instead of re-storing.
 type StoredRanges = std::collections::BTreeMap<usize, (usize, StoredCodes)>;
 type Offset8Ranges = Arc<Mutex<StoredRanges>>;
-
-/// Set once a pool whose tapes read a region's codes has bound them ([`MetalAllocator::
-/// settle_affine_codes`]): the region's sidecar writer waits on it, so the cache it persists holds
-/// every range that pool stored. Per region, not per process: a drafter's pool binds its own
-/// region after the target's pool settles, and a process-wide latch released the drafter's
-/// writer before the drafter stored its codes (its sidecar missed them and was rebuilt every
-/// second launch).
-type RegionSettled = Arc<AtomicBool>;
 
 /// Store `len` bytes of as-written codes at `ptr` the way `how` says, in place: XOR 0x88, and
 /// for planes regroup them a 64-input chunk at a time (`affine_codes.h`) through a scratch of
@@ -248,103 +105,12 @@ unsafe fn xor_codes_0x88(ptr: *mut u8, len: usize) {
     }
 }
 
-/// Identity + validity data for one shard's aligned sidecar.
-#[derive(Clone, Debug)]
-struct AlignedCacheMeta {
-    src_size: u64,
-    src_mtime_ns: u128,
-    aligned_capacity: usize,
-    /// `~/.cache/scratchy/metal-aligned-weights/<hash>-<shard>.bin`
-    bin: std::path::PathBuf,
-    /// The original (un-canonicalized) source weight path. Recorded only
-    /// so tooling (`scr model cache inspect`) can label a sidecar with the
-    /// model it came from — including local-path loads that can't be
-    /// reverse-mapped from the HF cache. Not part of the validity check.
-    src_path: String,
-}
-
-impl AlignedCacheMeta {
-    fn cache_bin_path(&self) -> std::path::PathBuf {
-        self.bin.clone()
-    }
-    fn meta_json_path(&self) -> std::path::PathBuf {
-        self.bin.with_extension("meta.json")
-    }
-    fn to_json(&self, stored: &StoredRanges) -> String {
-        // `src_path` is JSON-escaped via serde (paths may contain quotes,
-        // backslashes, unicode); the rest are numbers.
-        let src_path = serde_json::to_string(&self.src_path).unwrap_or_else(|_| "\"\"".to_string());
-        let offset8: Vec<String> = (stored.iter())
-            .filter(|(_, (_, how))| *how == StoredCodes::Offset8)
-            .map(|(o, (l, _))| format!("[{o},{l}]"))
-            .collect();
-        let planes: Vec<String> = (stored.iter())
-            .filter_map(|(o, (l, how))| match how {
-                StoredCodes::Planes { k } => Some(format!("[{o},{l},{k}]")),
-                StoredCodes::Offset8 => None,
-            })
-            .collect();
-        format!(
-            "{{\"layout_version\":{},\"src_size\":{},\"src_mtime_ns\":{},\"aligned_capacity\":{},\"src_path\":{},\"offset8\":[{}],\"planes\":[{}]}}",
-            ALIGNED_CACHE_LAYOUT_VERSION,
-            self.src_size,
-            self.src_mtime_ns,
-            self.aligned_capacity,
-            src_path,
-            offset8.join(","),
-            planes.join(","),
-        )
-    }
-    /// The code ranges the blob stores past as written (see [`Offset8Ranges`]),
-    /// iff bin + meta exist and match this source + layout. The meta is
-    /// the commit record: the builder renames it into place only after
-    /// the blob is fully written, synced, and renamed, so a meta that
-    /// exists and matches names a complete blob.
-    fn offset8_if_valid_on_disk(&self) -> Option<StoredRanges> {
-        let meta_str = std::fs::read_to_string(self.meta_json_path()).ok()?;
-        let j = serde_json::from_str::<serde_json::Value>(&meta_str).ok()?;
-        let ok = j.get("layout_version").and_then(|v| v.as_u64())
-            == Some(ALIGNED_CACHE_LAYOUT_VERSION as u64)
-            && j.get("src_size").and_then(|v| v.as_u64()) == Some(self.src_size)
-            && j.get("src_mtime_ns").and_then(|v| v.as_u128_lossy()) == Some(self.src_mtime_ns)
-            && j.get("aligned_capacity").and_then(|v| v.as_u64())
-                == Some(self.aligned_capacity as u64)
-            && std::fs::metadata(&self.bin)
-                .is_ok_and(|m| m.len() as usize == self.aligned_capacity);
-        if !ok {
-            return None;
-        }
-        let n = |r: &serde_json::Value, i| r.get(i).and_then(|v| v.as_u64());
-        let offset8 = (j.get("offset8")?.as_array()?.iter())
-            .map(|r| Some((n(r, 0)? as usize, (n(r, 1)? as usize, StoredCodes::Offset8))));
-        let planes = (j.get("planes")?.as_array()?.iter()).map(|r| {
-            let how = StoredCodes::Planes { k: n(r, 2)? as u32 };
-            Some((n(r, 0)? as usize, (n(r, 1)? as usize, how)))
-        });
-        offset8.chain(planes).collect()
-    }
-}
-
-/// `as_u128` polyfill — serde_json numbers cap at u64/f64; mtime_ns is
-/// stored as a JSON number that fits u64 in practice (year 2554).
-trait U128Lossy {
-    fn as_u128_lossy(&self) -> Option<u128>;
-}
-impl U128Lossy for serde_json::Value {
-    fn as_u128_lossy(&self) -> Option<u128> {
-        self.as_u64().map(|v| v as u128)
-    }
-}
-
 /// The MLX-affine codes ranges a [`MetalAllocator`] has bound, keyed by
 /// source address.
 #[derive(Default)]
 struct BoundAffineCodes {
     /// (length, how every reader reads it) — two readers can never disagree.
     reads: std::collections::BTreeMap<usize, (usize, AffineCodes)>,
-    /// Ranges of a sidecar-served region its blob lacks offset-8: source
-    /// address → the stored copy's address.
-    copies: std::collections::HashMap<usize, usize>,
 }
 
 /// Why [`MetalAllocator::bind_affine_codes`] refused a codes range.
@@ -365,11 +131,6 @@ pub enum AffineCodesBindError {
         bound: usize,
         bound_len: usize,
     },
-    /// A sidecar-served range is stored offset-8, but this command reads
-    /// it as written.
-    StoredOffset8 { addr: usize },
-    /// Allocating the stored copy of a stale sidecar's range failed.
-    Copy(anyhow::Error),
 }
 
 impl std::fmt::Display for AffineCodesBindError {
@@ -393,13 +154,6 @@ impl std::fmt::Display for AffineCodesBindError {
                     "affine codes {addr:#x}+{len} overlap bound range {bound:#x}+{bound_len}"
                 )
             }
-            Self::StoredOffset8 { addr } => {
-                write!(
-                    f,
-                    "affine codes {addr:#x} are stored offset-8 but read as written"
-                )
-            }
-            Self::Copy(e) => write!(f, "storing a copy of affine codes: {e}"),
         }
     }
 }
@@ -489,19 +243,8 @@ struct MmapRegion {
     /// `alloc_and_copy_host`.
     tensors: Vec<MmapTensor>,
     _mmap: Arc<memmap2::Mmap>,
-    /// When the region is served from the aligned sidecar cache,
-    /// `aligned_buffer` is a bytesNoCopy wrap of THIS mapping —
-    /// keep it alive for the buffer's lifetime.
-    _cache_mmap: Option<Arc<memmap2::Mmap>>,
     /// Code ranges stored past as written in `aligned_buffer` (offset-8, or planes).
     offset8: Offset8Ranges,
-    /// Whether a pool reading the region's codes has bound them ([`RegionSettled`]).
-    settled: RegionSettled,
-    /// The sidecar this region was served from, if any. Its mapping is
-    /// read-only: a code range its blob does not store offset-8 is bound
-    /// from a stored copy, and the sidecar is dropped so the next launch
-    /// rebuilds it.
-    served_from: Option<AlignedCacheMeta>,
 }
 
 unsafe impl Send for MmapRegion {}
@@ -866,36 +609,14 @@ impl MetalAllocator {
         self.affine_codes_target().for_bits(bits.get())
     }
 
-    /// After a pool has bound every codes range its tapes read (`ptrs`, through
-    /// [`Self::bind_affine_codes`]): the regions holding them are settled, so their sidecar writers
-    /// may persist them ([`RegionSettled`]). A region no pool binds codes in — a model without
-    /// affine weights — settles when the load completes or the writers drain.
-    pub fn settle_affine_codes(&self, ptrs: &[*const u8]) {
-        let mmaps = self.mmaps.lock().expect("MetalAllocator mmaps Mutex");
-        for r in mmaps.iter() {
-            let (lo, hi) = (
-                r.aligned_base as usize,
-                r.aligned_base as usize + r.aligned_capacity,
-            );
-            let held = |p: &*const u8| {
-                let src = *p as usize;
-                (lo..hi).contains(&src) || (r.base as usize..r.base as usize + r.len).contains(&src)
-            };
-            if ptrs.iter().any(held) {
-                r.settled.store(true, Ordering::Release);
-            }
-        }
-    }
-
     /// The buffer binding for the MLX-affine codes `ptr..ptr + len`,
     /// stored the way the reading command's kernel reads them (`codes`,
     /// from its constants). On `Offset8` they are stored XOR 0x88 — signed
-    /// q - 8 — once, in place: in a copied region (whose sidecar writer
-    /// persists them that way and lists the range) or a weight arena. A
-    /// region served from a sidecar that already stores the range binds it
-    /// as is; one whose sidecar lacks it binds a stored copy and drops the
-    /// sidecar, so the next launch rebuilds it.
-    ///
+    /// q - 8 — once, in place: in a copied region or a weight arena. Every
+    /// launch stores its own ranges (a region's map starts empty), and the
+    /// reads table above refuses two readers that disagree, so a range
+    /// already stored is always stored exactly the way this reader reads
+    /// it.
     pub fn bind_affine_codes(
         &self,
         ptr: *const u8,
@@ -933,14 +654,9 @@ impl MetalAllocator {
                 true
             }
         };
-        if let Some(&copy) = bound.copies.get(&p) {
-            return self
-                .buffer_for(copy as *const u8)
-                .ok_or(AffineCodesBindError::NotAllocated { addr: copy });
-        }
-        // In a region: bind in place, storing on first bind; a stale sidecar
-        // hands back its meta and the range. Every write goes through the
-        // allocator's own mapping of the range, never the caller's pointer.
+        // In a region: bind in place, storing on first bind. Every write
+        // goes through the allocator's own mapping of the range, never
+        // the caller's pointer.
         let in_region = {
             let mmaps = self.mmaps.lock().expect("MetalAllocator mmaps Mutex");
             mmaps.iter().find_map(|r| {
@@ -952,84 +668,30 @@ impl MetalAllocator {
                     .get(&off)
                     .filter(|(l, _)| *l == len)
                     .map(|&(_, how)| how);
-                // SAFETY: `off + len` is within the region's aligned mapping.
-                let at = unsafe { r.aligned_base.add(off) };
-                Some(match (StoredCodes::of(codes), has, &r.served_from) {
-                    (None, Some(_), _) => Err(None),
-                    (None, None, _) => Ok((r.aligned_buffer.clone(), off as u64)),
-                    (Some(want), Some(how), _) if want == how => {
-                        Ok((r.aligned_buffer.clone(), off as u64))
-                    }
-                    (Some(want), None, None) => {
-                        // SAFETY: inside the region's writable aligned buffer;
-                        // no command has run, and its writer snapshots under
-                        // this lock.
-                        unsafe { store_codes(at, len, want) };
-                        stored.insert(off, (len, want));
-                        Ok((r.aligned_buffer.clone(), off as u64))
-                    }
-                    // A sidecar that stores the range otherwise, or not at all: a stored copy
-                    // of the source file's bytes (the blob's are not as written), the sidecar
-                    // rebuilt. A copied region's range stored otherwise has none to copy from.
-                    (Some(want), stored_as, served) => {
-                        let src = (r.tensors.iter())
-                            .find(|t| t.dst_offset == off && t.len == len)
-                            .map(|t| r.base.wrapping_add(t.src_offset));
-                        match (src, stored_as, served) {
-                            (Some(src), _, Some(_)) | (Some(src), None, None) => {
-                                Err(Some((served.clone(), want, src)))
-                            }
-                            _ => Err(None),
-                        }
-                    }
-                })
+                if let (Some(want), None) = (StoredCodes::of(codes), has) {
+                    // SAFETY: inside the region's writable aligned buffer;
+                    // no command has run.
+                    unsafe { store_codes(r.aligned_base.add(off), len, want) };
+                    stored.insert(off, (len, want));
+                }
+                Some((r.aligned_buffer.clone(), off as u64))
             })
         };
-        match in_region {
-            Some(Ok(binding)) => Ok(binding),
-            Some(Err(None)) => Err(AffineCodesBindError::StoredOffset8 { addr: p }),
-            Some(Err(Some((served, want, src)))) => {
-                if let Some(meta) = served
-                    && std::fs::remove_file(meta.meta_json_path()).is_ok()
-                {
-                    tracing::warn!(
-                        "aligned-cache: {} stores codes otherwise than this launch reads them \
-                         ({len} bytes at {p:#x} read {codes:?}); storing copies and dropping the \
-                         sidecar for the next launch to rebuild",
-                        meta.bin.display()
-                    );
-                }
-                let copy = self
-                    .alloc_uninit_weights(len)
-                    .map_err(AffineCodesBindError::Copy)?;
-                // SAFETY: `src..src + len` is the tensor's bytes in the region's source
-                // mapping, which the region keeps alive; `copy` is a fresh `len`-byte weight
-                // allocation.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src, copy, len);
-                    store_codes(copy, len, want);
-                }
-                bound.copies.insert(p, copy as usize);
-                self.buffer_for(copy)
-                    .ok_or(AffineCodesBindError::NotAllocated {
-                        addr: copy as usize,
-                    })
-            }
-            None => {
-                let (buffer, off) = self
-                    .buffer_for(ptr)
-                    .ok_or(AffineCodesBindError::NotAllocated { addr: p })?;
-                if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
-                    // SAFETY: the range lies in `buffer`'s shared contents
-                    // (resolved above); no command has run.
-                    unsafe {
-                        let at = buffer.contents().as_ptr().cast::<u8>().add(off as usize);
-                        store_codes(at, len, want);
-                    }
-                }
-                Ok((buffer, off))
+        if let Some(binding) = in_region {
+            return Ok(binding);
+        }
+        let (buffer, off) = self
+            .buffer_for(ptr)
+            .ok_or(AffineCodesBindError::NotAllocated { addr: p })?;
+        if let (true, Some(want)) = (first, StoredCodes::of(codes)) {
+            // SAFETY: the range lies in `buffer`'s shared contents
+            // (resolved above); no command has run.
+            unsafe {
+                let at = buffer.contents().as_ptr().cast::<u8>().add(off as usize);
+                store_codes(at, len, want);
             }
         }
+        Ok((buffer, off))
     }
 
     /// Parse a safetensors header (`[u64 header_size_le][JSON header]
@@ -1124,417 +786,23 @@ impl MetalAllocator {
             .saturating_mul(Self::MIN_BIND_ALIGN)
             .max(Self::MIN_BIND_ALIGN);
 
-        // ── Aligned sidecar cache (zero-copy relaunch) ────────────────
+        // ── Align at load, no persistent cache ────────────────────────
         //
-        // The realign-copy below is a pure function of (source file,
-        // packing layout). Persist its output once, then on later
-        // launches mmap the cached aligned blob and wrap it as a
-        // bytesNoCopy MTLBuffer — no copy, single memory copy total
-        // (the file pages ARE the buffer; load-time footprint halves).
-        // Measured on Qwen3.5-35B (18.99 GiB): warm relaunch pays only
-        // the residency wiring (~3.3-3.7 s) instead of the ~8 s copy.
-        //
-        // Validity: source (size, mtime_ns) + layout version +
-        // aligned_capacity, stored in a sidecar .meta.json.
-        //
-        let cache_enabled = true;
-        let meta = Self::aligned_cache_meta(path, aligned_capacity);
-        let cache_file = meta
-            .as_ref()
-            .filter(|_| cache_enabled)
-            .map(|m| m.cache_bin_path());
-        if let (Some(cf), Some(m)) = (cache_file.as_ref(), meta.as_ref())
-            && let Some(offset8) = m.offset8_if_valid_on_disk().filter(|o| {
-                o.is_empty() || self.affine_codes_target().for_bits(4) != AffineCodes::AsWritten
-            })
-        {
-            match Self::register_from_aligned_cache(
-                self,
-                m.clone(),
-                offset8,
-                base,
-                len,
-                &packed,
-                mmap,
-            ) {
-                Ok(()) => {
-                    tracing::info!(
-                        "aligned-cache HIT: {} served zero-copy from {}",
-                        path.display(),
-                        cf.display()
-                    );
-                    return Ok(());
-                }
-                Err((e, mmap_back)) => {
-                    tracing::warn!(
-                        "aligned-cache: rejected {} ({e}); deleting and falling back to copy",
-                        cf.display()
-                    );
-                    // Self-heal: a cache that fails to map must not be
-                    // retried forever.
-                    if let Some(m) = meta.as_ref() {
-                        let _ = std::fs::remove_file(m.meta_json_path());
-                    }
-                    let _ = std::fs::remove_file(cf);
-                    return self.register_mmap_copy_path(
-                        path,
-                        mmap_back,
-                        base,
-                        len,
-                        packed,
-                        aligned_capacity,
-                        meta,
-                        cache_enabled,
-                    );
-                }
-            }
-        }
-        self.register_mmap_copy_path(
-            path,
-            mmap,
-            base,
-            len,
-            packed,
-            aligned_capacity,
-            meta,
-            cache_enabled,
-        )
+        // The realign-copy is a pure function of (source file, packing
+        // layout), and with the staged-`pread` copy it runs at disk speed
+        // (measured on M5 Max: 8-12.5 GB/s per shard, shards in parallel —
+        // a 14.3 GiB model's copies land in ~1.2 s, a 48 GiB model's in
+        // ~7.4 s). A persisted sidecar of the aligned blob bought only
+        // ~1.7-4 s per relaunch over this, at a second copy of every
+        // model's weights on disk, a versioned layout to keep valid, and
+        // a background writer whose drain blocked process exit — deleted
+        // (measured side-by-side: no-cache launches beat the cache-build
+        // launch on every model, and beat omlx's first-request load).
+        self.register_mmap_copy_path(path, mmap, base, len, packed, aligned_capacity)
     }
 
-    /// Compute the sidecar identity for `path`, or None when source
-    /// metadata is unavailable. mtime_ns truncates to u64 range (fine
-    /// until year 2554); cache dir is created lazily by the writer.
-    fn aligned_cache_meta(path: &Path, aligned_capacity: usize) -> Option<AlignedCacheMeta> {
-        let md = std::fs::metadata(path).ok()?;
-        let mtime = md.modified().ok()?;
-        let src_mtime_ns =
-            mtime.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() & (u64::MAX as u128);
-        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        canon.hash(&mut h);
-        let dir = scratchy_core_common::cache::aligned_weights_dir("metal");
-        let stem = path
-            .file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "shard".into());
-        let bin = dir.join(format!("{:016x}-{stem}.bin", h.finish()));
-        Some(AlignedCacheMeta {
-            src_size: md.len(),
-            src_mtime_ns,
-            aligned_capacity,
-            bin,
-            src_path: path.to_string_lossy().into_owned(),
-        })
-    }
-
-    /// Cache-hit path: mmap the aligned sidecar and wrap it as a
-    /// bytesNoCopy MTLBuffer — no copy; the file pages are the
-    /// buffer. On failure returns the source mmap back so the caller
-    /// can fall through to the copy path.
-    #[allow(clippy::result_large_err)]
-    fn register_from_aligned_cache(
-        &self,
-        meta: AlignedCacheMeta,
-        offset8: StoredRanges,
-        base: *const u8,
-        len: usize,
-        packed: &[(usize, usize, usize)],
-        mmap: Arc<memmap2::Mmap>,
-    ) -> std::result::Result<(), (anyhow::Error, Arc<memmap2::Mmap>)> {
-        let aligned_capacity = meta.aligned_capacity;
-        let file = match std::fs::File::open(&meta.bin) {
-            Ok(f) => f,
-            Err(e) => return Err((e.into(), mmap)),
-        };
-        let cache_mmap = match unsafe { memmap2::Mmap::map(&file) } {
-            Ok(m) => Arc::new(m),
-            Err(e) => return Err((e.into(), mmap)),
-        };
-        if cache_mmap.len() != aligned_capacity {
-            return Err((
-                anyhow::anyhow!(
-                    "sidecar size {} != expected aligned_capacity {}",
-                    cache_mmap.len(),
-                    aligned_capacity
-                ),
-                mmap,
-            ));
-        }
-        let page: usize = 16384;
-        let rounded = aligned_capacity.div_ceil(page) * page;
-        let ptr = cache_mmap.as_ptr() as *mut std::ffi::c_void;
-        let Some(nn) = std::ptr::NonNull::new(ptr) else {
-            return Err((anyhow::anyhow!("null mmap base"), mmap));
-        };
-        let Some(buffer) = (unsafe {
-            self.device
-                .newBufferWithBytesNoCopy_length_options_deallocator(
-                    nn,
-                    rounded,
-                    MTLResourceOptions::StorageModeShared,
-                    None,
-                )
-        }) else {
-            return Err((
-                anyhow::anyhow!("newBufferWithBytesNoCopy returned nil"),
-                mmap,
-            ));
-        };
-        // Weight buffer (mmap cache-hit, bytesNoCopy). Goes in the weights
-        // set so it is left pageable (default WeightResidency::Unwired).
-        // Commit here so the add takes effect on a distinct un-wired set
-        // (the wired set is also committed per-forward in the pool; a
-        // double-commit when the two alias is harmless). Weight loading is
-        // one-time at startup, before any forward's command buffer exists.
-        let buffer = self.weights_residency.pin(buffer);
-        self.weights_residency.commit();
-
-        let tensors: Vec<MmapTensor> = packed
-            .iter()
-            .map(|&(src_off, sz, dst_off)| MmapTensor {
-                src_offset: src_off,
-                len: sz,
-                dst_offset: dst_off,
-                // Bytes are already on disk — every tensor is ready.
-                ready: Arc::new(TensorReady::new(0)),
-            })
-            .collect();
-
-        let aligned_base = cache_mmap.as_ptr() as *mut u8;
-        self.mmaps
-            .lock()
-            .expect("MetalAllocator mmaps Mutex")
-            .push(MmapRegion {
-                base,
-                len,
-                aligned_buffer: buffer,
-                aligned_base,
-                aligned_capacity,
-                tensors,
-                _mmap: mmap,
-                _cache_mmap: Some(cache_mmap),
-                offset8: Arc::new(Mutex::new(offset8)),
-                settled: Arc::new(AtomicBool::new(true)),
-                served_from: Some(meta),
-            });
-        Ok(())
-    }
-
-    /// Background sidecar writer: temp file + atomic rename, meta json
-    /// last (a crash leaves an invalid/incomplete cache that the
-    /// validity check rejects). Weights are immutable after the load
-    /// copy completes. `keepalive` retains the source `dst_buffer` for
-    /// the lifetime of this detached write: on a short run the caller
-    /// can tear down `self.mmaps` (the buffer's other owner) while the
-    /// write is still in flight — the guard defers that deallocation
-    /// until the write returns, instead of reading freed pages. It
-    /// never blocks exit. (regression: c54955a3)
-    fn spawn_aligned_cache_writer(
-        cache_bin: std::path::PathBuf,
-        aligned_base: usize,
-        len: usize,
-        meta: AlignedCacheMeta,
-        keepalive: BufKeepAlive,
-        offset8: Offset8Ranges,
-        settled: RegionSettled,
-    ) {
-        let handle = std::thread::spawn(move || {
-            let _keepalive = keepalive;
-            // Stay out of the load's way: wait for warmup (bounded so
-            // short-lived tools still build their cache eventually). Bail
-            // early if teardown cancelled us mid-wait.
-            let t_wait = std::time::Instant::now();
-            while !((WEIGHTS_LOAD_COMPLETE.load(Ordering::Acquire)
-                || t_wait.elapsed() >= std::time::Duration::from_secs(180))
-                && settled.load(Ordering::Acquire))
-            {
-                if cache_write_cancelled() {
-                    return;
-                }
-                if SIDECAR_DRAINING.load(Ordering::Acquire) {
-                    tracing::info!(
-                        "aligned-cache: no tape bound {}'s weights; skipping",
-                        cache_bin.display()
-                    );
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-            if cache_write_cancelled() {
-                return;
-            }
-            let t0 = std::time::Instant::now();
-            if let Some(dir) = cache_bin.parent()
-                && let Err(e) = std::fs::create_dir_all(dir)
-            {
-                tracing::warn!("aligned-cache: create_dir_all failed: {e}");
-                return;
-            }
-            // Single-builder exclusion across PROCESSES: flock on a
-            // sidecar lock file. The kernel releases the lock on any
-            // process death (including SIGKILL), so there is no stale-
-            // lock protocol. A second `scr` launched in parallel
-            // skips the build — the winner produces the cache, and the
-            // loser has already loaded via the copy path anyway
-            // (waiting would be strictly slower than the copy it
-            // already did).
-            let lock_path = cache_bin.with_extension("lock");
-            let Ok(lock_file) = std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&lock_path)
-            else {
-                tracing::warn!("aligned-cache: cannot open lock file; skipping build");
-                return;
-            };
-            {
-                use std::os::fd::AsRawFd;
-                let rc =
-                    unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-                if rc != 0 {
-                    tracing::info!(
-                        "aligned-cache: another process is building {}; skipping",
-                        cache_bin.display()
-                    );
-                    return;
-                }
-            }
-            // Holding the lock: re-check (the other process may have
-            // finished the build while we waited on the latch) and
-            // sweep any orphaned tmp from a killed builder.
-            if meta.offset8_if_valid_on_disk().is_some() {
-                tracing::info!(
-                    "aligned-cache: {} already built; skipping",
-                    cache_bin.display()
-                );
-                return;
-            }
-            // Pid-suffixed tmp: even if exclusion is ever bypassed,
-            // two builders can't truncate each other's stream; rename
-            // is atomic and both write identical bytes.
-            let tmp = cache_bin.with_extension(format!("tmp.{}", std::process::id()));
-            if let Some(dir) = cache_bin.parent()
-                && let Some(stem) = cache_bin
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                && let Ok(rd) = std::fs::read_dir(dir)
-            {
-                let prefix = stem.strip_suffix(".bin").unwrap_or(&stem);
-                for e in rd.flatten() {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(prefix) && name.contains(".tmp") {
-                        let _ = std::fs::remove_file(e.path());
-                    }
-                }
-            }
-            // Snapshot the blob and its offset8 ranges together.
-            let offset8 = offset8.lock().expect("offset8 ranges Mutex");
-            let write = || -> std::io::Result<()> {
-                use std::io::Write;
-                // Around the page cache: don't dirty ~19 GiB of it for a
-                // write-once blob — keeps the source/weight pages (and
-                // everything else) resident.
-                let file = crate::uncached_file::UncachedFile::new(std::fs::File::create(&tmp)?)?;
-                let mut f = std::io::BufWriter::with_capacity(8 << 20, file.file());
-                const CHUNK: usize = 64 << 20;
-                let mut off = 0usize;
-                while off < len {
-                    // Teardown cancelled the build (overran the drain
-                    // budget): stop now — the caller removes the temp file.
-                    if cache_write_cancelled() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "weight-cache write cancelled during teardown",
-                        ));
-                    }
-                    let n = (len - off).min(CHUNK);
-                    let s =
-                        unsafe { std::slice::from_raw_parts((aligned_base + off) as *const u8, n) };
-                    f.write_all(s)?;
-                    off += n;
-                }
-                f.flush()?;
-                f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
-                Ok(())
-            };
-            if let Err(e) = write() {
-                tracing::warn!("aligned-cache: build failed ({e}); removing temp");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            if let Err(e) = std::fs::rename(&tmp, &cache_bin) {
-                tracing::warn!("aligned-cache: rename failed: {e}");
-                let _ = std::fs::remove_file(&tmp);
-                return;
-            }
-            // Commit: the blob is complete, synced, and renamed into
-            // place; renaming the meta in marks the cache done.
-            let meta_tmp = meta
-                .meta_json_path()
-                .with_extension(format!("json.tmp.{}", std::process::id()));
-            if let Err(e) = std::fs::write(&meta_tmp, meta.to_json(&offset8))
-                .and_then(|()| std::fs::rename(&meta_tmp, meta.meta_json_path()))
-            {
-                tracing::warn!("aligned-cache: meta write failed: {e}");
-                let _ = std::fs::remove_file(&meta_tmp);
-                return;
-            }
-            tracing::info!(
-                "aligned-cache: built {} ({:.2} GiB) in {:?} — next launch loads zero-copy",
-                cache_bin.display(),
-                len as f64 / (1 << 30) as f64,
-                t0.elapsed()
-            );
-        });
-        // Register so a short-lived process can drain the build before
-        // exit (see join_sidecar_writers); otherwise the cache never
-        // persists and every launch re-pays the cold copy.
-        if let Ok(mut writers) = SIDECAR_WRITERS.lock() {
-            writers.push(handle);
-        }
-    }
-
-    /// Drop the source pages of `[start, start + range_len)` — a range inside
-    /// the mapping `[map_base, map_base + map_len)` — from the process's
-    /// resident set, so the realign copy's source side stays a bounded
-    /// readahead window instead of a second weights-sized resident set
-    /// (#411).
-    ///
-    /// `msync(MS_INVALIDATE)`, not `madvise(MADV_DONTNEED)`: on macOS,
-    /// DONTNEED is a no-op on `MAP_SHARED` file mappings (measured: a
-    /// 512 MiB touched shared read-only mapping advised DONTNEED kept all
-    /// 513 MiB resident), while MS_INVALIDATE drops the clean pages (same
-    /// probe: 513 → 449 MiB for a 64 MiB mid-range call) and any later
-    /// reader re-faults the same bytes from the file — the mapping is
-    /// read-only, so no page can be dirty and nothing can be lost.
-    ///
-    /// Two alignment rules, both measured: the start address must be
-    /// page-aligned (an unaligned start returns EINVAL and drops nothing),
-    /// and the range must not extend past the mapping's end (also EINVAL);
-    /// an unaligned end *inside* the mapping is accepted. Hence the round
-    /// down / clamp here. `PAGE` is 16 KiB — safe on a 4 KiB-page Mac too,
-    /// where it only rounds to a coarser boundary that is still aligned.
-    fn invalidate_shared_pages(map_base: usize, map_len: usize, start: usize, range_len: usize) {
-        const PAGE: usize = 16 * 1024;
-        debug_assert!(start >= map_base && start + range_len <= map_base + map_len);
-        let lo = start & !(PAGE - 1);
-        let hi = ((start + range_len + PAGE - 1) & !(PAGE - 1)).min(map_base + map_len);
-        if hi > lo {
-            // SAFETY: `[lo, hi)` lies inside the mapped range — `lo` is at
-            // or above the page-aligned `map_base`, `hi` is clamped to the
-            // mapping's end — and the pages are clean (read-only mapping).
-            unsafe {
-                libc::msync(lo as *mut libc::c_void, hi - lo, libc::MS_INVALIDATE);
-            }
-        }
-    }
-
-    /// The pre-sidecar `register_mmap` tail: allocate the aligned
-    /// buffer, copy every tensor into it (page-fault bound; WILLNEED
-    /// hinted), then optionally build the sidecar in the background.
-    #[allow(clippy::too_many_arguments)]
+    /// The one load path: allocate the aligned buffer, copy every tensor
+    /// into it (staged `pread` — see the copy loop), register the region.
     fn register_mmap_copy_path(
         &self,
         path: &Path,
@@ -1543,8 +811,6 @@ impl MetalAllocator {
         len: usize,
         packed: Vec<(usize, usize, usize)>,
         aligned_capacity: usize,
-        meta: Option<AlignedCacheMeta>,
-        cache_enabled: bool,
     ) -> Result<()> {
         let dst_buffer = self
             .device
@@ -1560,10 +826,10 @@ impl MetalAllocator {
             !aligned_base.is_null(),
             "MetalAllocator::register_mmap: destination buffer.contents() is null"
         );
-        // Validate that the file exists / is openable; per-task we
-        // re-open by path so each worker has its own fd (concurrent
-        // `pread` on a shared fd on macOS appears to interleave reads
-        // in practice — verified by bisect against sync-chunked).
+        // Validate that the file exists / is openable. Each worker opens
+        // its OWN fd for the `pread` loop below: the mmap is never
+        // faulted, so the copy does not read through it at all — the
+        // mapping exists only as the region-registry key base.
         std::fs::File::open(path)
             .with_context(|| format!("MetalAllocator::register_mmap: open {}", path.display()))?;
 
@@ -1577,50 +843,45 @@ impl MetalAllocator {
         // a single dispatch.
         const READ_CHUNK: usize = 16 * 1024 * 1024;
 
-        /// How far past the chunk being copied the kernel keeps streaming
-        /// source pages in (`MADV_WILLNEED`), bounding the mapping's
-        /// resident set during the realign copy. Big enough that the
-        /// copier never outruns the disk (the copy is disk-bound with or
-        /// without a bigger window — with a warm page cache the load's
-        /// parse→routing span measured the same within noise, 576 ms
-        /// before vs 650 ms after on granite-3.3-2b's 1.36 GiB, and a
-        /// cold cache leaves nothing to prefault ahead of), small enough
-        /// that the source copy is a few hundred MiB of RSS, not another
-        /// weights-sized resident set.
-        const READAHEAD_WINDOW: usize = 256 * 1024 * 1024;
-
-        // mmap source base — usize for Send across rayon closures. The
-        // backing `Arc<Mmap>` is held alive in the `MmapRegion` below
-        // for the lifetime of every captured pointer.
-        let src_base_usize = base as usize;
-
         // Build per-tensor entries + a flat work-list of chunk copies.
         //
-        // Userspace memcpy from the mmap'd safetensors region into the
-        // StorageModeShared MTLBuffer.
+        // Staged `pread` into the StorageModeShared MTLBuffer: each worker
+        // reads its chunk from the file into a private staging buffer, then
+        // memcpys staging → MTLBuffer.
         //
-        // Why not `pread`: on macOS, `pread` into the `contents()` of a
-        // large StorageModeShared MTLBuffer fails with EFAULT — the
-        // kernel can't DMA into GPU-mapped pages. Empirically this hits
-        // any shard above ~2 GiB; the standalone
-        // `large_buffer_offset_probe_test` confirmed userspace memcpy
-        // into the same buffer at 4.68 GiB offset DOES work.
+        // Why not `pread` straight into the buffer: on macOS, `pread` into
+        // the `contents()` of a large StorageModeShared MTLBuffer fails
+        // with EFAULT — the kernel can't DMA into GPU-mapped pages.
+        // Empirically this hits any shard above ~2 GiB; the standalone
+        // `large_buffer_offset_probe_test` confirmed userspace memcpy into
+        // the same buffer at 4.68 GiB offset DOES work. So the read lands
+        // in normal heap pages first, and a plain memcpy crosses the last
+        // hop (measured on M5 Max, 5 GiB shard: memcpy into the shared
+        // buffer alone runs ~18 GB/s — the destination was never slow).
         //
-        // Why PARALLEL: the copy is page-fault bound — every source
-        // page is a cold file page the kernel reads from NVMe on
-        // first touch. A single thread faults sequentially at queue
-        // depth ~1 and measured 1.33 GiB/s (13.9 s for the 18.6 GiB
-        // Qwen3.5-35B). Scoped worker threads fault disjoint 16 MiB
-        // chunks concurrently, restoring NVMe queue depth. The old
-        // `rayon::spawn` version was removed over a 'static-capture
-        // lifetime puzzle; `std::thread::scope` borrows instead, so
-        // the buffer pointer never needs 'static.
+        // Why not read through the mmap (the old design): every source page
+        // is a cold file page, and faulting it through the mapping costs a
+        // synchronous kernel round trip under the VM object lock — the old
+        // loop measured ~0.55 GB/s per shard stream (3 parallel shards:
+        // 13.6 GiB in 8.2 s ≈ 1.7 GB/s aggregate) while the same file read
+        // with plain `read()` delivers 6.6 GB/s single-stream cold, and
+        // this staged pread loop 11.75 GB/s (1 worker, warm cache) to
+        // 19 GB/s (4 workers). `pread` keeps the NVMe queue deep without
+        // touching the fault path at all.
         //
-        // SAFETY: every chunk's dst is a disjoint range inside the
-        // freshly-allocated destination MTLBuffer (alive in this
-        // scope, moved into MmapRegion below); src points into the
-        // mmap'd file region (Arc'd into MmapRegion's `_mmap`). No
-        // two chunks overlap.
+        // The mmap is never faulted by the copy — it stays a pure
+        // region-registry key base, so the source's resident set is ZERO,
+        // not the #411-era readahead window: the process never holds both
+        // the checkpoint and the aligned buffer.
+        //
+        // Each worker holds its own fd: a shared fd's concurrent `pread`s
+        // on macOS can interleave (verified by bisect against sync-chunked
+        // in the original implementation of this loop).
+        //
+        // SAFETY: every chunk's dst is a disjoint range inside the freshly
+        // allocated destination MTLBuffer (alive in this scope, moved into
+        // MmapRegion below); the staging buffer is worker-private. No two
+        // chunks overlap.
         let mut tensors: Vec<MmapTensor> = Vec::with_capacity(packed.len());
         // (src_off, dst_off, len, per-tensor ready handle)
         let mut chunk_jobs: Vec<(usize, usize, usize, Arc<TensorReady>)> = Vec::new();
@@ -1645,99 +906,102 @@ impl MetalAllocator {
             });
         }
         {
-            // Bounded readahead + drop-behind, so the source mapping's
-            // resident set stays a window, not the shard.
-            //
-            // What this replaced: one MADV_WILLNEED over the whole mapping
-            // before the copy loop, which faulted the entire shard in
-            // ahead of the copier — during the load the process then held
-            // BOTH the checkpoint's pages and the fresh StorageModeShared
-            // buffer, so peak RSS ≈ 2× the weights (#411; measured on
-            // granite-3.3-2b: 2,986 MiB against 1,359 MiB of weights).
-            // On a Mac that cannot hold both next to the OS (gemma-4-26b
-            // on a 36 GB M3 Pro) macOS pages the machine to death exactly
-            // when the loader is paying for the disk anyway, and the
-            // worker's own budget (`weights+overhead`) understates the
-            // process by the whole source copy.
-            //
-            // Instead: before each chunk, WILLNEED only the chunk plus a
-            // READAHEAD window past it; after copying, invalidate the
-            // chunk's source pages (see [`invalidate_shared_pages`]). The
-            // pipeline keeps the kernel streaming ahead of the copier
-            // (the copy stays disk-bound either way — the window merely
-            // bounds how far ahead the pages land), and the source's
-            // resident set is bounded by the window instead of the file.
-            //
-            // 1 worker: the copy is page-fault bound and macOS
-            // serializes fault handling on the VM object lock — extra
-            // threads measured NEUTRAL-to-WORSE (2w: 27 s, 4w: 22 s,
-            // 8w: 14.5 s vs 1w+prefetch: 7.4 s, 4w+prefetch: 9.7 s on
-            // Qwen3.5-35B's 18.6 GiB).
-            let n_workers = 1;
-            // Ascending source offset, so the window advances one way
-            // (chunks are disjoint: safetensors tensors never overlap).
+            // 4 workers: with the fault path gone, extra threads are pure
+            // queue depth (measured 1w: 11.75 GB/s → 4w: 19 GB/s warm on a
+            // 5 GiB shard; cold is NVMe-bound either way). Ascending
+            // source offset keeps the reads sequential per pass (chunks
+            // are disjoint: safetensors tensors never overlap).
+            let n_workers = 4;
             chunk_jobs.sort_by_key(|j| j.0);
             let next = std::sync::atomic::AtomicUsize::new(0);
             let jobs = &chunk_jobs;
+            // One fd per worker, opened before the scope so an open failure
+            // is a plain `?` (the path was validated above; this covers a
+            // race with the file disappearing). First error wins; workers
+            // stop on it. No consumer can be parked on a `TensorReady` for
+            // this region: it is registered only after the copy completes,
+            // so unsignaled chunks on the error path leak nothing.
+            let mut fds: Vec<(std::fs::File, Vec<u8>)> = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let file = std::fs::File::open(path).with_context(|| {
+                    format!("MetalAllocator::register_mmap: open {}", path.display())
+                })?;
+                fds.push((file, vec![0u8; READ_CHUNK]));
+            }
+            let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let t_copy = std::time::Instant::now();
             std::thread::scope(|scope| {
-                for _ in 0..n_workers {
+                for (file, staging) in &mut fds {
                     scope.spawn(|| {
+                        use std::os::fd::AsRawFd;
+                        let fd = file.as_raw_fd();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some((chunk_src, chunk_dst, chunk_sz, ready)) = jobs.get(i) else {
                                 break;
                             };
-                            // Refill the readahead window past this chunk.
-                            // SAFETY: `[src, min(src+chunk+window, len))`
-                            // is inside the mapped range `[base, base+len)`.
+                            // `chunk_src` is an offset within the mmap of the
+                            // WHOLE file, so it is the file offset directly.
+                            let mut done = 0usize;
+                            while done < *chunk_sz {
+                                let got = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        staging.as_mut_ptr().add(done) as *mut libc::c_void,
+                                        *chunk_sz - done,
+                                        (chunk_src + done) as libc::off_t,
+                                    )
+                                };
+                                if got <= 0 {
+                                    let err = anyhow::anyhow!(
+                                        "realign copy: pread {} at {} returned {got}",
+                                        path.display(),
+                                        chunk_src + done
+                                    );
+                                    let mut slot = failure.lock().expect("realign failure slot");
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    return;
+                                }
+                                done += got as usize;
+                            }
+                            // SAFETY: dst is a disjoint range inside the
+                            // destination MTLBuffer; staging is
+                            // worker-private and holds exactly `chunk_sz`
+                            // bytes read from the file.
                             unsafe {
-                                let ahead = (chunk_src + chunk_sz + READAHEAD_WINDOW).min(len);
-                                libc::madvise(
-                                    (src_base_usize + chunk_src) as *mut libc::c_void,
-                                    ahead - chunk_src,
-                                    libc::MADV_WILLNEED,
+                                std::ptr::copy_nonoverlapping(
+                                    staging.as_ptr(),
+                                    (dst_base_usize + chunk_dst) as *mut u8,
+                                    *chunk_sz,
                                 );
                             }
-                            let dst = (dst_base_usize + chunk_dst) as *mut u8;
-                            let src = (src_base_usize + chunk_src) as *const u8;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(src, dst, *chunk_sz);
-                            }
-                            // Drop what the copier just consumed.
-                            Self::invalidate_shared_pages(
-                                src_base_usize,
-                                len,
-                                src_base_usize + chunk_src,
-                                *chunk_sz,
-                            );
                             ready.signal_chunk();
                         }
                     });
                 }
             });
-            // Tail sweep: the last window's ahead-pages and the header
-            // page are done with — nothing reads the mapping again.
-            Self::invalidate_shared_pages(src_base_usize, len, src_base_usize, len);
+            if let Some(err) = failure.into_inner().expect("realign failure slot") {
+                return Err(err);
+            }
+            let copied: usize = chunk_jobs.iter().map(|j| j.2).sum();
+            tracing::info!(
+                "realign-copy: {} ({:.2} GiB) in {:?} = {:.2} GB/s",
+                path.display(),
+                copied as f64 / (1 << 30) as f64,
+                t_copy.elapsed(),
+                copied as f64 / 1e9 / t_copy.elapsed().as_secs_f64(),
+            );
         }
 
         // Weight buffer (aligned copy path). Weights set → pageable by
         // default (WeightResidency::Unwired). Commit so a distinct un-wired
-        // set registers the add (see the cache-hit path above).
+        // set registers the add.
         let dst_buffer = self.weights_residency.pin(dst_buffer);
         self.weights_residency.commit();
 
-        let cache_path = if cache_enabled {
-            meta.as_ref().map(|m| m.cache_bin_path())
-        } else {
-            None
-        };
-        let aligned_base_for_writer = aligned_base as usize;
-        // Clone before the buffer is moved into the MmapRegion: the
-        // writer thread holds this to keep the allocation alive past a
-        // short-run teardown (see spawn_aligned_cache_writer).
-        let writer_keepalive = BufKeepAlive(dst_buffer.clone());
         let offset8: Offset8Ranges = Arc::default();
-        let settled: RegionSettled = Arc::default();
         self.mmaps
             .lock()
             .expect("MetalAllocator mmaps Mutex")
@@ -1749,29 +1013,8 @@ impl MetalAllocator {
                 aligned_capacity,
                 tensors,
                 _mmap: mmap,
-                _cache_mmap: None,
                 offset8: Arc::clone(&offset8),
-                settled: Arc::clone(&settled),
-                served_from: None,
             });
-
-        // Build the sidecar in the background so the NEXT launch takes
-        // the zero-copy path. Weights are immutable post-copy apart from
-        // their code ranges' one-time offset-8 store, which the writer
-        // waits out and snapshots under the same lock.
-        if let (Some(cp), Some(m)) = (cache_path, meta) {
-            Self::spawn_aligned_cache_writer(
-                cp,
-                aligned_base_for_writer,
-                aligned_capacity,
-                m,
-                writer_keepalive,
-                offset8,
-                settled,
-            );
-        } else {
-            drop(writer_keepalive);
-        }
         Ok(())
     }
 
@@ -2203,29 +1446,6 @@ mod tests {
     }
 
     #[test]
-    fn aligned_meta_json_records_escaped_src_path() {
-        // `src_path` lets `scr model cache inspect` label a sidecar with its
-        // model — including local-path loads. It must be emitted and
-        // JSON-escaped (paths can contain quotes/backslashes).
-        let meta = AlignedCacheMeta {
-            src_size: 123,
-            src_mtime_ns: 456,
-            aligned_capacity: 789,
-            bin: std::path::PathBuf::from("/tmp/x.bin"),
-            src_path: "/weird/pa\"th/model.safetensors".to_string(),
-        };
-        let json = meta.to_json(&StoredRanges::from([
-            (64, (128, StoredCodes::Offset8)),
-            (256, (512, StoredCodes::Planes { k: 128 })),
-        ]));
-        let v: serde_json::Value = serde_json::from_str(&json).expect("to_json emits valid JSON");
-        assert_eq!(v["src_path"], "/weird/pa\"th/model.safetensors");
-        assert_eq!(v["layout_version"], ALIGNED_CACHE_LAYOUT_VERSION);
-        assert_eq!(v["offset8"], serde_json::json!([[64, 128]]));
-        assert_eq!(v["planes"], serde_json::json!([[256, 512, 128]]));
-    }
-
-    #[test]
     fn parse_safetensors_rejects_truncated_shard() {
         // Minimal safetensors: [u64 header_len][json][data]. One tensor
         // "w" of `data_len` bytes at data_offsets [0, data_len].
@@ -2515,58 +1735,6 @@ mod tests {
                 Err(AffineCodesBindError::ReadersDisagree { .. })
             ));
         }
-    }
-
-    /// A pool settles only the regions holding codes it bound: a drafter's region waits for the
-    /// drafter's pool, whatever the target's pool settled before it.
-    #[test]
-    fn settling_codes_releases_only_the_regions_that_hold_them() {
-        let Some(device) = try_device() else {
-            eprintln!("skipping: no Metal device");
-            return;
-        };
-        let alloc = MetalAllocator::new(device.clone());
-        let region = |bytes: usize| {
-            let buffer = device
-                .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
-                .expect("a buffer");
-            let base = buffer.contents().as_ptr().cast::<u8>();
-            let settled: RegionSettled = Arc::default();
-            alloc.mmaps.lock().unwrap().push(MmapRegion {
-                base,
-                len: bytes,
-                aligned_buffer: alloc.weights_residency.pin(buffer),
-                aligned_base: base,
-                aligned_capacity: bytes,
-                tensors: Vec::new(),
-                _mmap: Arc::new(
-                    memmap2::MmapOptions::new()
-                        .len(1)
-                        .map_anon()
-                        .unwrap()
-                        .make_read_only()
-                        .unwrap(),
-                ),
-                _cache_mmap: None,
-                offset8: Arc::default(),
-                settled: Arc::clone(&settled),
-                served_from: None,
-            });
-            (base, settled)
-        };
-        let (target, target_settled) = region(4096);
-        let (draft, draft_settled) = region(4096);
-        alloc.settle_affine_codes(&[target.wrapping_add(64).cast_const()]);
-        assert!(
-            target_settled.load(Ordering::Acquire),
-            "the target's region settles"
-        );
-        assert!(
-            !draft_settled.load(Ordering::Acquire),
-            "the drafter's waits for its own pool"
-        );
-        alloc.settle_affine_codes(&[draft.cast_const()]);
-        assert!(draft_settled.load(Ordering::Acquire));
     }
 
     #[test]

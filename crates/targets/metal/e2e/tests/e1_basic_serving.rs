@@ -707,76 +707,17 @@ async fn test_t1_float16_chat_basic() {
 // ===========================================================================
 // E1c: Metal startup-time regression locks (MLX/Metal-only)
 //
-// Guards two regressions from commit `c54955a3` (aligned-sidecar weight
-// cache): the sidecar must PERSIST across a process teardown (so warm
-// launches stay fast instead of re-paying the ~1.7 s cold realign-copy every
-// time), and the warm startup-time distribution must stay within margin.
-// Named `test_t1_smollm_*` so the SmolLM-tier CI filter runs them with no
+// The warm startup-time distribution must stay within margin. Named
+// `test_t1_smollm_*` so the SmolLM-tier CI filter runs them with no
 // workflow change. Tunables: VLLM_TEST_STARTUP_{ITERS,BASELINE_MS,MODEL}.
 // ===========================================================================
 
 #[cfg(feature = "metal")]
 mod metal_startup {
-    use std::path::{Path, PathBuf};
-    use std::time::{Instant, SystemTime};
+    use std::time::Instant;
 
     use scratchy_e2e::TestModels;
     use scratchy_serving_api::llm::{ChatMessage, LLM, SamplingParams};
-
-    /// Redirects `$XDG_CACHE_HOME` (where the scratchy aligned-sidecar cache
-    /// lives) into a temp dir so a test starts cold, and restores it on drop
-    /// so sibling tests in this binary are unaffected. HF model resolution
-    /// uses `~/.cache/huggingface` independently, so it is untouched.
-    struct CacheHomeGuard {
-        prev: Option<std::ffi::OsString>,
-        tmp: tempfile::TempDir,
-    }
-
-    impl CacheHomeGuard {
-        fn new() -> Self {
-            let tmp = tempfile::tempdir().expect("tempdir");
-            let prev = std::env::var_os("XDG_CACHE_HOME");
-            // SAFETY: e2e tests run single-threaded (`--test-threads=1`).
-            unsafe { std::env::set_var("XDG_CACHE_HOME", tmp.path()) };
-            Self { prev, tmp }
-        }
-        fn aligned_cache_dir(&self) -> PathBuf {
-            self.tmp
-                .path()
-                .join("scratchy")
-                .join("metal-aligned-weights")
-        }
-    }
-
-    impl Drop for CacheHomeGuard {
-        fn drop(&mut self) {
-            // SAFETY: single-threaded; see `new`.
-            unsafe {
-                match &self.prev {
-                    Some(v) => std::env::set_var("XDG_CACHE_HOME", v),
-                    None => std::env::remove_var("XDG_CACHE_HOME"),
-                }
-            }
-        }
-    }
-
-    /// `(path, mtime)` for every `*.bin` sidecar in `dir` (empty if absent).
-    fn sidecar_bins(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return Vec::new();
-        };
-        let mut out: Vec<(PathBuf, SystemTime)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "bin"))
-            .filter_map(|p| {
-                let mtime = std::fs::metadata(&p).ok()?.modified().ok()?;
-                Some((p, mtime))
-            })
-            .collect();
-        out.sort();
-        out
-    }
 
     fn startup_model() -> String {
         std::env::var("VLLM_TEST_STARTUP_MODEL").unwrap_or_else(|_| TestModels::SMOLLM.to_string())
@@ -804,8 +745,6 @@ mod metal_startup {
             !out.outputs[0].text.is_empty(),
             "generation should produce text"
         );
-        // `llm` drops here: InprocClient::drop joins the executor thread, whose
-        // teardown drains the sidecar writer before this returns.
         build_ms
     }
 
@@ -817,62 +756,24 @@ mod metal_startup {
 
     #[test]
     #[ignore]
-    fn test_t1_smollm_aligned_cache_persists() {
-        scratchy_e2e::skip_if_no_gpu!();
-        scratchy_core_common::telemetry::init_tracing("off");
-        let guard = CacheHomeGuard::new();
-        let cache_dir = guard.aligned_cache_dir();
-        assert!(
-            sidecar_bins(&cache_dir).is_empty(),
-            "cache must start cold (dir: {})",
-            cache_dir.display()
-        );
-        let model = startup_model();
-
-        // Cold run builds the sidecar, then tears down.
-        timed_load_generate_drop(&model);
-
-        // REGRESSION LOCK #1: the sidecar must be on disk the instant the LLM
-        // drops (the writer must be joined on teardown, not left detached).
-        let after_cold = sidecar_bins(&cache_dir);
-        assert!(
-            !after_cold.is_empty(),
-            "aligned sidecar cache must persist after a single short run — dir: {}",
-            cache_dir.display()
-        );
-
-        // Warm run must reuse the persisted cache unchanged (no rebuild), and
-        // reaching here proves two full load/drop cycles tore down cleanly —
-        // no teardown segfault.
-        timed_load_generate_drop(&model);
-        assert_eq!(
-            after_cold,
-            sidecar_bins(&cache_dir),
-            "warm launch must reuse the persisted sidecar unchanged (no rebuild)"
-        );
-    }
-
-    #[test]
-    #[ignore]
     fn test_t1_smollm_startup_distribution() {
         scratchy_e2e::skip_if_no_gpu!();
         scratchy_core_common::telemetry::init_tracing("off");
-        let _guard = CacheHomeGuard::new();
         let model = startup_model();
         let iters: usize = std::env::var("VLLM_TEST_STARTUP_ITERS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(25);
         // Known-good warm startup floor (ms); all gates scale from it. Locally
-        // warm load is ~450 ms, so 500 leaves a little headroom. Override per
+        // a warm load is ~450 ms, so 500 leaves a little headroom. Override per
         // machine if CI hardware differs materially.
         let baseline: f64 = std::env::var("VLLM_TEST_STARTUP_BASELINE_MS")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(500.0);
 
-        // Untimed warmup: first load is cold (builds + persists the sidecar);
-        // every timed iteration below exercises the warm zero-copy path.
+        // Untimed warmup: the first load pays one-time JIT/pipeline setup;
+        // every timed iteration below exercises the steady-state path.
         timed_load_generate_drop(&model);
 
         let mut samples: Vec<f64> = (0..iters)
@@ -890,8 +791,8 @@ mod metal_startup {
         // Widening margins: the fast floor must stay fast (tight on min) while
         // the tail gets progressively more slack so occasional slow launches
         // (GC pauses, scheduler hiccups, CI noise) don't flake the gate. A real
-        // regression — every launch re-paying the cold copy (~1.5 s+) — pushes
-        // even `min` past its 1.25× limit and fails loudly.
+        // regression — every load blowing past the floor — pushes even `min`
+        // past its 1.25× limit and fails loudly.
         let gates = [
             ("min", min, 1.25),
             ("p25", p25, 1.5),
