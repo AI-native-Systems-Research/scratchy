@@ -93,7 +93,12 @@ cargo build --release --config patches/oco.toml \
   refuses to write over a real checkout).
 - On a pod the tree arrives by `oc rsync --delete` of a worktree, `senlib-rs/` included:
   the pods have no credentials for github.ibm.com, so senlib-rs is checked out where they
-  exist and synced in with the tree. `senlib-rs-red` stays on the pod beside it.
+  exist and synced in with the tree. `senlib-rs-red` stays on the pod beside it. On the dev
+  pods `HOME` is `/work` and the Rust toolchain is in `~/.cargo/bin`, which is not on the
+  default `PATH`.
+- The card samples with temperature alone. A checkpoint whose `generation_config.json` asks
+  for `top_k`/`top_p` (gemma-4's does: `top_k` 64, `top_p` 0.95) is refused by the worker
+  with the chat line above; run it with `--temperature 0` (greedy).
 
 ## There is no default model, quant or drafter scope
 
