@@ -2866,6 +2866,9 @@ mod tests {
             "t",
             Instant::now(),
         );
+        // The body has a proper end, so the client keeps the connection for reuse; the server
+        // drains until the client hangs up, so the client must be dropped before it is joined.
+        drop(client);
         server.join().unwrap();
         assert!(r.success, "failed: {}", r.error);
         assert_eq!(r.generated_text, "Paris");
@@ -2977,6 +2980,7 @@ mod tests {
                 top_k: None,
             };
             let result = send_request(&client, "p", 4, "r", Instant::now());
+            drop(client);
             server.join().unwrap();
             result.success
         };
