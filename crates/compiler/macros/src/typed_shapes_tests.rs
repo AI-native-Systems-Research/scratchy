@@ -193,16 +193,17 @@ fn gemma4_reshapes_left(config: &str) -> (usize, usize) {
 }
 
 /// A regrouping by a factor of 1 is the identity for that model and erased: Gemma 4 12B's single
-/// global KV head makes its global K split, its K merge and its V merge identities (3 of the 9).
+/// global KV head makes its global K split, its K merge and its V merge identities (3 of the 11).
+/// Its sliding V's per-head split and merge (8 KV heads) are real and kept.
 #[test]
 fn a_split_by_one_and_its_merge_are_erased() {
-    assert_eq!(gemma4_reshapes_left("gemma-4-12b-it.json"), (9, 6));
+    assert_eq!(gemma4_reshapes_left("gemma-4-12b-it.json"), (11, 8));
 }
 
 /// A real split (factor above 1) is kept: Gemma 4 31B's four global KV heads keep every regrouping.
 #[test]
 fn a_real_split_is_kept() {
-    assert_eq!(gemma4_reshapes_left("gemma-4-31b-it.json"), (9, 9));
+    assert_eq!(gemma4_reshapes_left("gemma-4-31b-it.json"), (11, 11));
 }
 
 /// gemma4-moe (Gemma 4's attention plus the fused sparse block) unrolls from its trace.

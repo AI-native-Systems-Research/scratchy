@@ -28,7 +28,9 @@ use std::collections::BTreeMap;
 use crate::handoff::{LoweredDecode, SourceBinding};
 use crate::lower::GemmWeightKind;
 use crate::ops::SubOpKind;
-use crate::subtile_ir::{ExpertBundle, KvOperand, NumExperts, SubOp, SubtileIR, TensorId, TopK};
+use crate::subtile_ir::{
+    ExpertBundle, KvOperand, NumExperts, RowScale, SubOp, SubtileIR, TensorId, TopK,
+};
 use crate::subtile_tape::{SlotId, SubtileTape};
 use crate::tape_colouring::FoldFacts;
 use crate::tape_steps::{Operand, OperandIx, StepPos, TapeReadError, read_steps};
@@ -1726,11 +1728,56 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
         };
         let q = self.peel(q0, gain_norm, unit_norm)?;
         let k = self.peel(k0, gain_norm, unit_norm)?;
-        // V is not peeled: the fold fires only when the rope's V operand IS the unit norm.
-        if ops.kind(v0) != unit_norm || self.absorbed[v0].is_some() || self.consumers[v0] != 1 {
+        // V is not peeled. The kernel norms each head of the layer's class itself, so it absorbs a
+        // unit norm of V only where that norm is one head wide: the rope's V operand IS such a
+        // norm (a class of one kv head, whose row is its head), or the per-head view around one
+        // (`[m, heads·d] → [m·heads, d]`, the norm, and back to the split's own width). Every op
+        // folded is read by the next alone. A norm over any other width is not what the kernel
+        // computes, so it never folds.
+        let SubOp::RopeAppend {
+            attention, attn, ..
+        } = ops.op(i)
+        else {
+            return Ok(());
+        };
+        let head = attention.class(attn.class()).head_dim().get();
+        let single = |j: usize| self.absorbed[j].is_none() && self.consumers[j] == 1;
+        let (v, v_folded) = if ops.kind(v0) == unit_norm {
+            if ops.cols[v0] != head {
+                return Ok(());
+            }
+            (ops.in_op(v0, 0)?.unwrap_or(v0), vec![v0])
+        } else {
+            let per_head = |j: usize| match ops.op(j) {
+                SubOp::Reshape {
+                    rows: RowScale::Times(h),
+                    ..
+                } => h.get() > 1,
+                _ => false,
+            };
+            let Some(norm) = ops
+                .in_op(v0, 0)?
+                .filter(|_| row_preserving_view(ops.op(v0)))
+            else {
+                return Ok(());
+            };
+            let Some(split) = ops.in_op(norm, 0)?.filter(|s| per_head(*s)) else {
+                return Ok(());
+            };
+            let Some(raw) = ops.in_op(split, 0)? else {
+                return Ok(());
+            };
+            if ops.kind(norm) != unit_norm
+                || ops.cols[norm] != head
+                || ops.cols[v0] != ops.cols[raw]
+            {
+                return Ok(());
+            }
+            (raw, vec![v0, norm, split])
+        };
+        if !v_folded.iter().all(|j| single(*j)) {
             return Ok(());
         }
-        let v = ops.in_op(v0, 0)?.unwrap_or(v0);
         let shape = FusedShape::NormedRope {
             q: ops.slot[q.raw],
             k: ops.slot[k.raw],
@@ -1738,7 +1785,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
             q_gain: q.gain,
             k_gain: k.gain,
         };
-        for f in q.folded.iter().chain(&k.folded).chain([&v0]) {
+        for f in q.folded.iter().chain(&k.folded).chain(&v_folded) {
             self.absorbed[*f] = Some(i);
         }
         self.record(i, kernel, shape);
@@ -3079,9 +3126,10 @@ mod tests {
         assert_eq!(f.role(s[3]), StepRole::Drives(&plain));
     }
 
-    /// Q/K/V projections; per-head gain-normed Q and K back to rows; a unit-normed V; the query
-    /// rotation and the K/V rope. `tail` reads the rope and the rotation, and the V norm when
-    /// `v_read_again` holds.
+    /// Q/K/V projections; per-head gain-normed Q and K back to rows; V unit-normed per head
+    /// (Gemma's sliding `v_norm`: split into its heads, normed, flattened back); the query rotation
+    /// and the K/V rope. `tail` reads the rope and the rotation, and the normed V when `v_read_again`
+    /// holds.
     fn rope_ops(v_read_again: bool) -> Vec<OpDesc> {
         // The per-head views as the bridge mints them: `desc.m` is the TOKEN count (1, decode —
         // the bridge never rescales it through a view), the row scale rides the Reshape payload
@@ -3103,7 +3151,9 @@ mod tests {
             view(2, 64, 1),
             op(RMS, 1, vec![Op(7), Ext(5)]),
             view(1, 128, 8),
-            op(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![Op(2)]),
+            view(2, 64, 2),
+            op(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![Op(10)]),
+            view(1, 128, 11),
             op(
                 SubOp::rope_append(
                     one_layer_attention(256, 64, 64),
@@ -3113,17 +3163,21 @@ mod tests {
                     RopeFormTag::NeoX,
                 ),
                 1,
-                vec![Op(9), Ext(6), Ext(7), Op(10), Ext(8), Ext(9)],
+                vec![Op(9), Ext(6), Ext(7), Op(12), Ext(8), Ext(9)],
             ),
-            op(ADD, 1, vec![Op(6), Op(11)]),
+            op(ADD, 1, vec![Op(6), Op(13)]),
         ];
         if v_read_again {
-            v.push(op(MUL, 1, vec![Op(12), Op(10)]));
+            v.push(op(MUL, 1, vec![Op(14), Op(12)]));
         }
         v
     }
 
     fn rope_fold(v_read_again: bool, table: &FusionTable<Kern>) -> (Vec<SlotId>, TapeFolds<Kern>) {
+        rope_fold_of(rope_ops(v_read_again), table)
+    }
+
+    fn rope_fold_of(ops: Vec<OpDesc>, table: &FusionTable<Kern>) -> (Vec<SlotId>, TapeFolds<Kern>) {
         let src = [
             (1, 128),
             (128, 128),
@@ -3144,11 +3198,11 @@ mod tests {
             SourceBinding::PrefixK { layer: 0 },
             SourceBinding::PrefixV { layer: 0 },
         ]);
-        fold(&src, bindings, rope_ops(v_read_again), &[], table, SPLIT)
+        fold(&src, bindings, ops, &[], table, SPLIT)
     }
 
     #[test]
-    fn a_rope_folds_its_norms_only_when_its_v_is_a_single_reader_unit_norm() {
+    fn a_rope_folds_its_norms_only_when_its_v_is_a_single_reader_per_head_unit_norm() {
         let (s, f) = rope_fold(false, &TABLE);
         let normed = Fusion {
             kernel: Kern::NormedRope,
@@ -3167,23 +3221,23 @@ mod tests {
                 }),
             },
         };
-        assert_eq!(f.role(s[11]), StepRole::Drives(&normed));
-        for folded in [4, 5, 6, 8, 9, 10] {
-            assert_eq!(f.role(s[folded]), StepRole::Absorbed { into: s[11] });
+        assert_eq!(f.role(s[13]), StepRole::Drives(&normed));
+        for folded in [4, 5, 6, 8, 9, 10, 11, 12] {
+            assert_eq!(f.role(s[folded]), StepRole::Absorbed { into: s[13] });
         }
         assert_eq!(
             f.fold_facts().normed_rope.into_iter().collect::<Vec<_>>(),
-            [s[11]]
+            [s[13]]
         );
 
-        // A second reader of the unit norm blocks the fold; the rotation still pairs with the rope.
+        // A second reader of the normed V blocks the fold; the rotation still pairs with the rope.
         let (s, f) = rope_fold(true, &TABLE);
         let paired = Fusion {
             kernel: Kern::Rope,
             shape: FusedShape::Sibling { sibling: s[6] },
         };
-        assert_eq!(f.role(s[11]), StepRole::Drives(&paired));
-        assert_eq!(f.role(s[10]), StepRole::Kept);
+        assert_eq!(f.role(s[13]), StepRole::Drives(&paired));
+        assert_eq!(f.role(s[12]), StepRole::Kept);
         assert!(f.fold_facts().normed_rope.is_empty());
 
         // Unless the table declares that reader's operand is not dataflow.
@@ -3196,7 +3250,68 @@ mod tests {
             rows: None,
         };
         let (s, f) = rope_fold(true, &V_NOT_READ);
+        assert_eq!(f.role(s[12]), StepRole::Absorbed { into: s[13] });
+    }
+
+    /// A unit norm over V's whole row of several heads is not what the kernel computes (it norms
+    /// each head), so the rope never folds it: the norm stays a step of its own and the rope only
+    /// pairs with the rotation.
+    #[test]
+    fn a_rope_never_folds_a_unit_norm_of_v_wider_than_its_head() {
+        let mut ops = rope_ops(false);
+        // The view, the norm and the flatten (10..=12) become one unit norm over the projection;
+        // the rope and the tail move to 11 and 12.
+        let (_, _, mut rope, mut tail) = (
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+        );
+        ops[10] = op(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![Op(2)]);
+        rope.inputs[3] = Op(10);
+        ops.push(rope);
+        tail.inputs = vec![Op(6), Op(11)];
+        ops.push(tail);
+        let (s, f) = rope_fold_of(ops, &TABLE);
+        let paired = Fusion {
+            kernel: Kern::Rope,
+            shape: FusedShape::Sibling { sibling: s[6] },
+        };
+        assert_eq!(f.role(s[11]), StepRole::Drives(&paired));
+        assert_eq!(f.role(s[10]), StepRole::Kept);
+        assert!(f.fold_facts().normed_rope.is_empty());
+    }
+
+    /// A unit norm over V's whole row folds when that row is one head: a class of one kv head
+    /// (Gemma's global V), whose row the kernel's per-head norm covers exactly.
+    #[test]
+    fn a_rope_folds_a_whole_row_unit_norm_of_a_one_head_v() {
+        let mut ops = rope_ops(false);
+        let (_, _, mut rope, mut tail) = (
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+            ops.remove(11),
+        );
+        ops[10] = op(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![Op(2)]);
+        // One kv head of 128 lanes: V's whole row is its head.
+        rope.op = SubOp::rope_append(
+            one_layer_attention(256, 128, 128),
+            crate::subtile_ir::RopeClass::Base,
+            0,
+            AttnMask::Causal,
+            RopeFormTag::NeoX,
+        );
+        rope.inputs[3] = Op(10);
+        ops.push(rope);
+        tail.inputs = vec![Op(6), Op(11)];
+        ops.push(tail);
+        let (s, f) = rope_fold_of(ops, &TABLE);
         assert_eq!(f.role(s[10]), StepRole::Absorbed { into: s[11] });
+        assert_eq!(
+            f.fold_facts().normed_rope.into_iter().collect::<Vec<_>>(),
+            [s[11]]
+        );
     }
 
     /// A coded KV writer folds the codec's K and V encodes after it into the command its own
