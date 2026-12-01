@@ -842,7 +842,7 @@ impl Bytes {
 /// Each MLX checkpoint's weights: the `.safetensors` files scratchy and mlx-lm
 /// load, summed from the Hugging Face API (main, 2026-10-12). ollama runs its
 /// own build of the same model, named on its row.
-const WEIGHTS: [(&str, Bytes); 20] = [
+const WEIGHTS: [(&str, Bytes); 22] = [
     (
         "mlx-community/granite-3.3-2b-instruct-4bit",
         Bytes(1_425_458_043),
@@ -889,6 +889,13 @@ const WEIGHTS: [(&str, Bytes); 20] = [
     ),
     // The MLA class's model from 2026-11-25, from the same API (main).
     ("mlx-community/GLM-4.7-Flash-4bit", Bytes(16_852_441_819)),
+    // The OptiQ checkpoints the bench moved to on 2026-11-30: GLM's with its mtp.safetensors
+    // head, which scratchy loads, and gpt-oss-20b's MXFP4 experts.
+    ("scratchery/GLM-4.7-Flash-OptiQ-3bit", Bytes(13_862_570_863)),
+    (
+        "mlx-community/gpt-oss-20b-OptiQ-4bit",
+        Bytes(11_623_702_006),
+    ),
 ];
 
 impl Model {
