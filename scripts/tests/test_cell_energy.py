@@ -126,8 +126,17 @@ class Window(unittest.TestCase):
         self.assertAlmostEqual(e["cpu_j"], 7200.0, places=1)
         self.assertEqual(e["window_s"], 7200.0)
 
+    def test_a_quarter_hour_window_keeps_its_energy_over_the_samplers_own_misses(self):
+        # The sampler misses about 0.2% of a window, spread across it: 927 s with 2 s missing
+        # (a base M5's oMLX MuSiQue cell, 2026-12-01) is past the fixed slack, under the share.
+        log = rows(*[(1, 0, 0)] * 927)
+        del log[300], log[600]
+        e = cell_energy.window(log, 100.0, 1027.0)
+        self.assertIsNotNone(e)
+        self.assertEqual(e["uncovered_s"], 2.0)
+
     def test_a_short_window_still_needs_the_fixed_slack(self):
-        # 3 s missing from a 10 s window: the share would allow 0.1 s, the fixed slack 1.5 s.
+        # 3 s missing from a 10 s window: the share would allow 0.05 s, the fixed slack 1.5 s.
         log = rows(*[(1, 0, 0)] * 10)
         del log[4:7]
         self.assertIsNone(cell_energy.window(log, 100.0, 110.0))
