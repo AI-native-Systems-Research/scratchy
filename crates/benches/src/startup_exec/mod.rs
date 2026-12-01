@@ -171,16 +171,11 @@ fn spawn_child(argv: &[String]) -> Result<Child> {
 
 /// Kill the child's whole process group, then reap the child itself.
 ///
-/// How long `kill_group` waits after SIGTERM before it sends SIGKILL. Mirrors
-/// a target's aligned-weights sidecar writer's own drain budget
-/// (`DRAIN_BUDGET_SECS` in `join_sidecar_writers`): a server tearing down
-/// gracefully flushes one-time on-disk caches, the sidecar's background writer
-/// only persists its build through that drain, and the writer's own watchdog
-/// cancels a wedged write at the same 300 s this waits — so a healthy drain is
-/// never killed mid-write, and a stuck child never stalls the harness past the
-/// deadline its own shutdown would have enforced anyway. A server with nothing
-/// to flush exits on SIGTERM at once, so a launch that built nothing pays
-/// nothing.
+/// How long `kill_group` waits after SIGTERM before it sends SIGKILL: a
+/// server tearing down gracefully may flush one-time on-disk caches, so a
+/// healthy drain is never killed mid-write, and a stuck child never stalls
+/// the harness past a generous deadline. A server with nothing to flush
+/// exits on SIGTERM at once, so a launch that built nothing pays nothing.
 const KILL_GRACE: Duration = Duration::from_secs(300);
 
 /// A server is not necessarily one process. vLLM's API server spawns
@@ -196,13 +191,10 @@ const KILL_GRACE: Duration = Duration::from_secs(300);
 /// SIGTERM first, SIGKILL only after [`KILL_GRACE`]. The order is
 /// load-bearing, not politeness: the ladder's COLD/WARM rungs mean "the
 /// derived on-disk caches are populated", and a cache that is only written by
-/// a graceful shutdown never populates under a straight SIGKILL. A target's
-/// aligned-weights sidecar is exactly that — its background writer
-/// is detached, persists only through `join_sidecar_writers` at exit, and a
-/// SIGKILL discards the build mid-write. Measured consequence: every primed
-/// launch re-paid the realign copy (peak RSS ≈ 2× the weights, #411), so the
-/// ladder's COLD/WARM reps measured the one-shot copy path instead of the
-/// settled state their rung names.
+/// a graceful shutdown never populates under a straight SIGKILL. scratchy's
+/// load path no longer writes a derived weights cache, so its COLD and WARM
+/// rungs now measure the same align-at-load copy — the rung distinction
+/// remains for targets and tools whose caches do persist.
 fn kill_group(child: &mut Child) -> Result<ChildUsage> {
     let pid = child.id() as libc::pid_t;
     // A child that died during startup was already reaped by `wait_ready`'s

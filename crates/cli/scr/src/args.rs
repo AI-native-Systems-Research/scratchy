@@ -219,7 +219,7 @@ pub enum ModelSubcommand {
     Rm(RmArgs),
     /// Convert model weights between formats (stub).
     Convert(ConvertArgs),
-    /// Inspect and clean on-disk caches (HuggingFace Hub + scratchy weights).
+    /// Inspect and clean on-disk caches (HuggingFace Hub).
     Cache(CacheCommand),
     /// Print the per-bucket backbone instruction list for compiled
     /// scratchy variants. Optional positional filters AND-substring
@@ -805,9 +805,9 @@ pub struct CacheCommand {
 #[derive(Subcommand, Debug)]
 pub enum CacheSubcommand {
     /// Remove cached model weights to reclaim disk space. Scans the
-    /// HuggingFace Hub cache and the scratchy aligned-weight cache.
+    /// HuggingFace Hub cache.
     Clean(CacheCleanArgs),
-    /// Show a disk-consumption breakdown of both caches (read-only).
+    /// Show a disk-consumption breakdown of the cache (read-only).
     Inspect(CacheInspectArgs),
 }
 

@@ -6002,19 +6002,6 @@ fn argument_table_on(
 }
 
 /// Guarantee the one-time aligned-sidecar build survives process exit
-/// even when `shutdown()` is never called — the in-process CLI path
-/// tears down by dropping the worker, not via an explicit executor
-/// shutdown, so a short `scr chat -q …` would otherwise exit mid-write
-/// and the cache would never persist (every launch re-pays the cold
-/// realign-copy). `drop` runs before the worker's device/buffer fields,
-/// so the writer's source stays valid; the drain is idempotent with the
-/// one in `shutdown()`. (regression: c54955a3)
-impl Drop for MetalWorker {
-    fn drop(&mut self) {
-        scratchy_target_metal::metal_allocator::join_sidecar_writers();
-    }
-}
-
 /// Releases the wired GPU residency if the guarded scope unwinds due to a panic.
 ///
 /// A worker-thread panic (e.g. a GPU command-buffer error the generated forward
@@ -9494,12 +9481,6 @@ impl Worker for MetalWorker {
     fn compile_or_warm_up_model(&mut self) -> ExecutorResult<()> {
         // Metal pipelines are JIT-compiled lazily via the MetalWorkerPool's
         // function-constant cache; no eager warmup needed for Step 2.
-        //
-        // Release the aligned-sidecar cache writers: load + KV init are
-        // done, so the one-time background build no longer contends
-        // with the realign-copy's page-ins (the contention turned an
-        // 8-9.5 s miss launch into 18.6 s).
-        scratchy_target_metal::metal_allocator::signal_weights_load_complete();
         Ok(())
     }
 
@@ -9512,14 +9493,6 @@ impl Worker for MetalWorker {
                 tracing::warn!("deferred forward failed at shutdown: {e}");
             }
         }
-        // Drain any in-flight aligned-sidecar writer FIRST, while the
-        // source buffers it reads are still alive on `self`. The writer
-        // is detached, so on a short `scr chat -q` run the process would
-        // otherwise exit mid-write — the cache never persists and every
-        // launch re-pays the cold realign-copy. Blocks only on the
-        // one-time first-run build; warm runs find nothing and return
-        // instantly. (regression: c54955a3)
-        scratchy_target_metal::metal_allocator::join_sidecar_writers();
         // Nor a command buffer making the weights resident: a launch can end before it is done.
         for resident in self.weights_resident.drain(..) {
             let _ = resident.join();

@@ -294,15 +294,11 @@ These favour one side or the other and must travel with any published number.
   already in the binary. A real engineering advantage, and also why startup
   numbers flatter scratchy. The build cost is a one-off; record it as a footnote
   rather than folding it into a scenario.
-- **Derived on-disk caches have no cross-framework equivalent.** scratchy can
-  keep an aligned-weights sidecar; `--remove-path` puts it on the FROZEN rung so
-  it is neither charged per launch nor hidden. Measured caveat: for
-  `Llama-3.2-3B-Instruct-4bit` the sidecar is neither needed nor rebuilt —
-  scratchy writes it only from the realign-*copy* path
-  (`crates/targets/metal/src/metal_allocator.rs`) and that checkpoint loads
-  648/648 tensors zero-copy from the HF mmap. For that model FROZEN→COLD is a
-  page-cache delta only. It is *not* inert for checkpoints needing realignment
-  (the code cites Qwen3.5-35B at 18.99 GiB). **Re-check per model.**
+- **scratchy aligns weights at load, on purpose.** Every launch stages a
+  `pread` copy of the checkpoint into an aligned GPU buffer (no persistent
+  on-disk sidecar); with the staged copy measuring 11–19 GB/s it costs a
+  fraction of the load. Charge it to every launch scenario — it is not
+  amortizable, and nothing is hidden between runs.
 - **KV-cache dtype is not matched by default.** A default metal build stores
   KV as TurboQuant codes (3-bit for the Llama family, 4-bit otherwise; the
   `turboquant` feature) while mlx-lm uses an uncompressed cache — a *quality*
