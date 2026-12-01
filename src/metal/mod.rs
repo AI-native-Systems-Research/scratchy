@@ -199,6 +199,9 @@ fn compared_cells(run: &Run) -> Option<Compared<'_>> {
 /// frozen rung keeps scratchy's last frozen launches. Each one filled in is recorded in
 /// [`Model::borrowed`] with the run it came from, which the page shows beside it.
 ///
+/// A rival is borrowed only from a run of the same checkpoint (`model_id`): a stem that moved to
+/// other weights is not compared with the rival's numbers for the old ones.
+///
 /// Every run keeps what it measured. A later run that left an engine out shows that engine's
 /// newest earlier numbers, when that earlier run measured the cells this one compares
 /// ([`compared_cells`]): a run of another shape (other prompts, users counts or answer lengths
@@ -215,26 +218,26 @@ fn borrow_earlier(runs: &mut [Run]) {
     let shape_of: Vec<usize> = (0..runs.len())
         .map(|i| (0..=i).find(|&j| shapes[j] == shapes[i]).unwrap_or(i))
         .collect();
-    // Per (machine, model): each engine's numbers, with when and the shape they were measured at,
-    // and scratchy's frozen launches, with when, as last measured.
+    // Per (machine, model, checkpoint): each engine's numbers, with when and the shape they were
+    // measured at; per (machine, model), scratchy's frozen launches, with when, as last measured.
     type Measured = (
         Option<Vec<data::Rep>>,
         Option<Vec<data::Cell>>,
         data::Utc,
         usize,
     );
-    let mut engines: BTreeMap<(String, String, &str), Measured> = BTreeMap::new();
+    let mut engines: BTreeMap<(String, String, String, &str), Measured> = BTreeMap::new();
     let mut frozen: BTreeMap<(String, String), (Vec<data::Rep>, data::Utc)> = BTreeMap::new();
-    // Per (machine, model, engine): its dataset cells as last measured, each tagged with when,
-    // with the task cap and the scaling they were measured under (whose rounds say how many tasks
-    // each cell sent).
+    // Per (machine, model, checkpoint, engine): its dataset cells as last measured, each tagged
+    // with when, with the task cap and the scaling they were measured under (whose rounds say how
+    // many tasks each cell sent).
     type Tasked = (
         Vec<data::TaskCell>,
         Option<u32>,
         Option<data::TaskSizing>,
         Option<String>,
     );
-    let mut task_cells: BTreeMap<(String, String, &str), Tasked> = BTreeMap::new();
+    let mut task_cells: BTreeMap<(String, String, String, &str), Tasked> = BTreeMap::new();
     for i in order {
         let run = &mut runs[i];
         let (chip, when) = (
@@ -243,8 +246,9 @@ fn borrow_earlier(runs: &mut [Run]) {
         );
         for m in &mut run.models {
             let at = (chip.clone(), m.stem.clone());
+            let id = m.model_id.clone();
             for e in Engine::RIVALS {
-                let key = (at.0.clone(), at.1.clone(), e.key());
+                let key = (at.0.clone(), at.1.clone(), id.clone(), e.key());
                 let (ladder, cells) = e.fields_mut(m);
                 let measured = ladder.as_ref().is_some_and(|l| !l.is_empty())
                     || cells.as_ref().is_some_and(|c| !c.is_empty());
@@ -293,7 +297,7 @@ fn borrow_earlier(runs: &mut [Run]) {
             let accuracy_tasks = (run.config.scaling.as_ref()).and_then(|s| s.accuracy_tasks);
             for e in Engine::RIVALS {
                 let Some(slot) = e.tasks_mut(m) else { continue };
-                let key = (at.0.clone(), at.1.clone(), e.key());
+                let key = (at.0.clone(), at.1.clone(), id.clone(), e.key());
                 match slot.as_ref().filter(|c| !c.is_empty()) {
                     Some(cells) => {
                         // Kept tagged with when, for a later run that borrows them; this run's
@@ -5206,6 +5210,34 @@ mod tests {
             }
         }
         assert!(borrowed > 0, "the full run measured oMLX on some model");
+    }
+
+    /// A rival is borrowed only from a run of the same checkpoint: once a stem names other
+    /// weights, the earlier run's rival, its ladder, cells and tasks alike, measured the old ones.
+    #[test]
+    fn a_rival_is_borrowed_only_from_a_run_of_the_same_checkpoint() {
+        use super::numbers::Engine;
+        for name in [
+            "apple-m3-pro-2026-10-21T145041Z-a7820fbc.json",
+            REQUESTS_FIXTURE,
+        ] {
+            for (id, borrows) in [(None, true), (Some("someone/other-weights"), false)] {
+                let mut later: serde_json::Value =
+                    serde_json::from_str(&fixture_text(name)).unwrap();
+                later["generated_utc"] = "2026-12-01T00:00:00Z".into();
+                let m = later["models"][0].as_object_mut().unwrap();
+                m.retain(|k, _| !k.ends_with("_omlx"));
+                if let Some(id) = id {
+                    m.insert("model_id".into(), id.into());
+                }
+                let mut runs = fixtures(&[name]);
+                runs.push(serde_json::from_value(later).unwrap());
+                super::borrow_earlier(&mut runs);
+                let m = &runs[1].models[0];
+                let lent = m.borrowed.contains_key(Engine::Omlx.key()) || m.tasks_omlx.is_some();
+                assert_eq!(lent, borrows, "{name}, model_id {id:?}");
+            }
+        }
     }
 
     /// A run in the quick-run shape: a 4x4 users x prompt grid at 64-token answers, out to 32k,
