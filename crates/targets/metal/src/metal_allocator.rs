@@ -1432,31 +1432,87 @@ impl MetalAllocator {
             // Snapshot the blob and its offset8 ranges together.
             let offset8 = offset8.lock().expect("offset8 ranges Mutex");
             let write = || -> std::io::Result<()> {
-                use std::io::Write;
+                use std::os::unix::fs::FileExt;
                 // Around the page cache: don't dirty ~19 GiB of it for a
                 // write-once blob — keeps the source/weight pages (and
                 // everything else) resident.
-                let file = crate::uncached_file::UncachedFile::new(std::fs::File::create(&tmp)?)?;
-                let mut f = std::io::BufWriter::with_capacity(8 << 20, file.file());
+                //
+                // 4 positioned writers, one fd each (`F_NOCACHE` is per
+                // descriptor, and concurrent positional writes on a shared
+                // fd are exactly the interleaving the original pread loop
+                // was bisected against): a single `F_NOCACHE` stream
+                // measured ~1.1 GB/s per shard blob (4.6 s for 4.95 GiB —
+                // the drain's long pole on a one-shot launch); parallel
+                // streams keep the NVMe write queue deep like the load's
+                // preads do.
+                std::fs::File::create(&tmp)?;
                 const CHUNK: usize = 64 << 20;
-                let mut off = 0usize;
-                while off < len {
-                    // Teardown cancelled the build (overran the drain
-                    // budget): stop now — the caller removes the temp file.
-                    if cache_write_cancelled() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::Interrupted,
-                            "weight-cache write cancelled during teardown",
-                        ));
+                const N_WRITERS: usize = 4;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let failure: Mutex<Option<std::io::Error>> = Mutex::new(None);
+                std::thread::scope(|scope| {
+                    for _ in 0..N_WRITERS {
+                        scope.spawn(|| {
+                            let file = std::fs::OpenOptions::new().write(true).open(&tmp)
+                                .and_then(crate::uncached_file::UncachedFile::new);
+                            let Ok(file) = file else {
+                                let mut slot = failure.lock().expect("writer failure slot");
+                                if slot.is_none() {
+                                    *slot = Some(std::io::Error::last_os_error());
+                                }
+                                return;
+                            };
+                            let file = file.file();
+                            loop {
+                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let off = i * CHUNK;
+                                if off >= len {
+                                    break;
+                                }
+                                // Teardown cancelled the build (overran the
+                                // drain budget): stop now — the caller
+                                // removes the temp file.
+                                if cache_write_cancelled() {
+                                    let mut slot = failure.lock().expect("writer failure slot");
+                                    if slot.is_none() {
+                                        *slot = Some(std::io::Error::new(
+                                            std::io::ErrorKind::Interrupted,
+                                            "weight-cache write cancelled during teardown",
+                                        ));
+                                    }
+                                    return;
+                                }
+                                let n = (len - off).min(CHUNK);
+                                // SAFETY: `[aligned_base + off, +n)` is inside
+                                // the region's aligned buffer, immutable
+                                // apart from code ranges the writer already
+                                // snapshotted under the offset8 lock.
+                                let s = unsafe {
+                                    std::slice::from_raw_parts(
+                                        (aligned_base + off) as *const u8,
+                                        n,
+                                    )
+                                };
+                                if let Err(e) = file.write_all_at(s, off as u64) {
+                                    let mut slot = failure.lock().expect("writer failure slot");
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                    return;
+                                }
+                            }
+                        });
                     }
-                    let n = (len - off).min(CHUNK);
-                    let s =
-                        unsafe { std::slice::from_raw_parts((aligned_base + off) as *const u8, n) };
-                    f.write_all(s)?;
-                    off += n;
+                });
+                if let Some(e) = failure.into_inner().expect("writer failure slot") {
+                    return Err(e);
                 }
-                f.flush()?;
-                f.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+                // One handle over the finished blob: sync, then rename below.
+                crate::uncached_file::UncachedFile::new(
+                    std::fs::OpenOptions::new().write(true).open(&tmp)?,
+                )?
+                .file()
+                .sync_all()?;
                 Ok(())
             };
             if let Err(e) = write() {
@@ -1496,44 +1552,9 @@ impl MetalAllocator {
         }
     }
 
-    /// Drop the source pages of `[start, start + range_len)` — a range inside
-    /// the mapping `[map_base, map_base + map_len)` — from the process's
-    /// resident set, so the realign copy's source side stays a bounded
-    /// readahead window instead of a second weights-sized resident set
-    /// (#411).
-    ///
-    /// `msync(MS_INVALIDATE)`, not `madvise(MADV_DONTNEED)`: on macOS,
-    /// DONTNEED is a no-op on `MAP_SHARED` file mappings (measured: a
-    /// 512 MiB touched shared read-only mapping advised DONTNEED kept all
-    /// 513 MiB resident), while MS_INVALIDATE drops the clean pages (same
-    /// probe: 513 → 449 MiB for a 64 MiB mid-range call) and any later
-    /// reader re-faults the same bytes from the file — the mapping is
-    /// read-only, so no page can be dirty and nothing can be lost.
-    ///
-    /// Two alignment rules, both measured: the start address must be
-    /// page-aligned (an unaligned start returns EINVAL and drops nothing),
-    /// and the range must not extend past the mapping's end (also EINVAL);
-    /// an unaligned end *inside* the mapping is accepted. Hence the round
-    /// down / clamp here. `PAGE` is 16 KiB — safe on a 4 KiB-page Mac too,
-    /// where it only rounds to a coarser boundary that is still aligned.
-    fn invalidate_shared_pages(map_base: usize, map_len: usize, start: usize, range_len: usize) {
-        const PAGE: usize = 16 * 1024;
-        debug_assert!(start >= map_base && start + range_len <= map_base + map_len);
-        let lo = start & !(PAGE - 1);
-        let hi = ((start + range_len + PAGE - 1) & !(PAGE - 1)).min(map_base + map_len);
-        if hi > lo {
-            // SAFETY: `[lo, hi)` lies inside the mapped range — `lo` is at
-            // or above the page-aligned `map_base`, `hi` is clamped to the
-            // mapping's end — and the pages are clean (read-only mapping).
-            unsafe {
-                libc::msync(lo as *mut libc::c_void, hi - lo, libc::MS_INVALIDATE);
-            }
-        }
-    }
-
-    /// The pre-sidecar `register_mmap` tail: allocate the aligned
-    /// buffer, copy every tensor into it (page-fault bound; WILLNEED
-    /// hinted), then optionally build the sidecar in the background.
+    /// The pre-sidecar `register_mmap` tail: allocate the aligned buffer,
+    /// copy every tensor into it (staged `pread` — see the copy loop), then
+    /// optionally build the sidecar in the background.
     #[allow(clippy::too_many_arguments)]
     fn register_mmap_copy_path(
         &self,
@@ -1560,10 +1581,10 @@ impl MetalAllocator {
             !aligned_base.is_null(),
             "MetalAllocator::register_mmap: destination buffer.contents() is null"
         );
-        // Validate that the file exists / is openable; per-task we
-        // re-open by path so each worker has its own fd (concurrent
-        // `pread` on a shared fd on macOS appears to interleave reads
-        // in practice — verified by bisect against sync-chunked).
+        // Validate that the file exists / is openable. Each worker opens
+        // its OWN fd for the `pread` loop below: the mmap is never
+        // faulted, so the copy does not read through it at all — the
+        // mapping exists only as the region-registry key base.
         std::fs::File::open(path)
             .with_context(|| format!("MetalAllocator::register_mmap: open {}", path.display()))?;
 
@@ -1577,50 +1598,45 @@ impl MetalAllocator {
         // a single dispatch.
         const READ_CHUNK: usize = 16 * 1024 * 1024;
 
-        /// How far past the chunk being copied the kernel keeps streaming
-        /// source pages in (`MADV_WILLNEED`), bounding the mapping's
-        /// resident set during the realign copy. Big enough that the
-        /// copier never outruns the disk (the copy is disk-bound with or
-        /// without a bigger window — with a warm page cache the load's
-        /// parse→routing span measured the same within noise, 576 ms
-        /// before vs 650 ms after on granite-3.3-2b's 1.36 GiB, and a
-        /// cold cache leaves nothing to prefault ahead of), small enough
-        /// that the source copy is a few hundred MiB of RSS, not another
-        /// weights-sized resident set.
-        const READAHEAD_WINDOW: usize = 256 * 1024 * 1024;
-
-        // mmap source base — usize for Send across rayon closures. The
-        // backing `Arc<Mmap>` is held alive in the `MmapRegion` below
-        // for the lifetime of every captured pointer.
-        let src_base_usize = base as usize;
-
         // Build per-tensor entries + a flat work-list of chunk copies.
         //
-        // Userspace memcpy from the mmap'd safetensors region into the
-        // StorageModeShared MTLBuffer.
+        // Staged `pread` into the StorageModeShared MTLBuffer: each worker
+        // reads its chunk from the file into a private staging buffer, then
+        // memcpys staging → MTLBuffer.
         //
-        // Why not `pread`: on macOS, `pread` into the `contents()` of a
-        // large StorageModeShared MTLBuffer fails with EFAULT — the
-        // kernel can't DMA into GPU-mapped pages. Empirically this hits
-        // any shard above ~2 GiB; the standalone
-        // `large_buffer_offset_probe_test` confirmed userspace memcpy
-        // into the same buffer at 4.68 GiB offset DOES work.
+        // Why not `pread` straight into the buffer: on macOS, `pread` into
+        // the `contents()` of a large StorageModeShared MTLBuffer fails
+        // with EFAULT — the kernel can't DMA into GPU-mapped pages.
+        // Empirically this hits any shard above ~2 GiB; the standalone
+        // `large_buffer_offset_probe_test` confirmed userspace memcpy into
+        // the same buffer at 4.68 GiB offset DOES work. So the read lands
+        // in normal heap pages first, and a plain memcpy crosses the last
+        // hop (measured on M5 Max, 5 GiB shard: memcpy into the shared
+        // buffer alone runs ~18 GB/s — the destination was never slow).
         //
-        // Why PARALLEL: the copy is page-fault bound — every source
-        // page is a cold file page the kernel reads from NVMe on
-        // first touch. A single thread faults sequentially at queue
-        // depth ~1 and measured 1.33 GiB/s (13.9 s for the 18.6 GiB
-        // Qwen3.5-35B). Scoped worker threads fault disjoint 16 MiB
-        // chunks concurrently, restoring NVMe queue depth. The old
-        // `rayon::spawn` version was removed over a 'static-capture
-        // lifetime puzzle; `std::thread::scope` borrows instead, so
-        // the buffer pointer never needs 'static.
+        // Why not read through the mmap (the old design): every source page
+        // is a cold file page, and faulting it through the mapping costs a
+        // synchronous kernel round trip under the VM object lock — the old
+        // loop measured ~0.55 GB/s per shard stream (3 parallel shards:
+        // 13.6 GiB in 8.2 s ≈ 1.7 GB/s aggregate) while the same file read
+        // with plain `read()` delivers 6.6 GB/s single-stream cold, and
+        // this staged pread loop 11.75 GB/s (1 worker, warm cache) to
+        // 19 GB/s (4 workers). `pread` keeps the NVMe queue deep without
+        // touching the fault path at all.
         //
-        // SAFETY: every chunk's dst is a disjoint range inside the
-        // freshly-allocated destination MTLBuffer (alive in this
-        // scope, moved into MmapRegion below); src points into the
-        // mmap'd file region (Arc'd into MmapRegion's `_mmap`). No
-        // two chunks overlap.
+        // The mmap is never faulted by the copy — it stays a pure
+        // region-registry key base, so the source's resident set is ZERO,
+        // not the #411-era readahead window: the process never holds both
+        // the checkpoint and the aligned buffer.
+        //
+        // Each worker holds its own fd: a shared fd's concurrent `pread`s
+        // on macOS can interleave (verified by bisect against sync-chunked
+        // in the original implementation of this loop).
+        //
+        // SAFETY: every chunk's dst is a disjoint range inside the freshly
+        // allocated destination MTLBuffer (alive in this scope, moved into
+        // MmapRegion below); the staging buffer is worker-private. No two
+        // chunks overlap.
         let mut tensors: Vec<MmapTensor> = Vec::with_capacity(packed.len());
         // (src_off, dst_off, len, per-tensor ready handle)
         let mut chunk_jobs: Vec<(usize, usize, usize, Arc<TensorReady>)> = Vec::new();
@@ -1645,79 +1661,94 @@ impl MetalAllocator {
             });
         }
         {
-            // Bounded readahead + drop-behind, so the source mapping's
-            // resident set stays a window, not the shard.
-            //
-            // What this replaced: one MADV_WILLNEED over the whole mapping
-            // before the copy loop, which faulted the entire shard in
-            // ahead of the copier — during the load the process then held
-            // BOTH the checkpoint's pages and the fresh StorageModeShared
-            // buffer, so peak RSS ≈ 2× the weights (#411; measured on
-            // granite-3.3-2b: 2,986 MiB against 1,359 MiB of weights).
-            // On a Mac that cannot hold both next to the OS (gemma-4-26b
-            // on a 36 GB M3 Pro) macOS pages the machine to death exactly
-            // when the loader is paying for the disk anyway, and the
-            // worker's own budget (`weights+overhead`) understates the
-            // process by the whole source copy.
-            //
-            // Instead: before each chunk, WILLNEED only the chunk plus a
-            // READAHEAD window past it; after copying, invalidate the
-            // chunk's source pages (see [`invalidate_shared_pages`]). The
-            // pipeline keeps the kernel streaming ahead of the copier
-            // (the copy stays disk-bound either way — the window merely
-            // bounds how far ahead the pages land), and the source's
-            // resident set is bounded by the window instead of the file.
-            //
-            // 1 worker: the copy is page-fault bound and macOS
-            // serializes fault handling on the VM object lock — extra
-            // threads measured NEUTRAL-to-WORSE (2w: 27 s, 4w: 22 s,
-            // 8w: 14.5 s vs 1w+prefetch: 7.4 s, 4w+prefetch: 9.7 s on
-            // Qwen3.5-35B's 18.6 GiB).
-            let n_workers = 1;
-            // Ascending source offset, so the window advances one way
-            // (chunks are disjoint: safetensors tensors never overlap).
+            // 4 workers: with the fault path gone, extra threads are pure
+            // queue depth (measured 1w: 11.75 GB/s → 4w: 19 GB/s warm on a
+            // 5 GiB shard; cold is NVMe-bound either way). Ascending
+            // source offset keeps the reads sequential per pass (chunks
+            // are disjoint: safetensors tensors never overlap).
+            let n_workers = 4;
             chunk_jobs.sort_by_key(|j| j.0);
             let next = std::sync::atomic::AtomicUsize::new(0);
             let jobs = &chunk_jobs;
+            // One fd per worker, opened before the scope so an open failure
+            // is a plain `?` (the path was validated above; this covers a
+            // race with the file disappearing). First error wins; workers
+            // stop on it. No consumer can be parked on a `TensorReady` for
+            // this region: it is registered only after the copy completes,
+            // so unsignaled chunks on the error path leak nothing.
+            let mut fds: Vec<(std::fs::File, Vec<u8>)> = Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                let file = std::fs::File::open(path).with_context(|| {
+                    format!("MetalAllocator::register_mmap: open {}", path.display())
+                })?;
+                fds.push((file, vec![0u8; READ_CHUNK]));
+            }
+            let failure: Mutex<Option<anyhow::Error>> = Mutex::new(None);
+            let t_copy = std::time::Instant::now();
             std::thread::scope(|scope| {
-                for _ in 0..n_workers {
+                for (file, staging) in &mut fds {
                     scope.spawn(|| {
+                        use std::os::fd::AsRawFd;
+                        let fd = file.as_raw_fd();
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((chunk_src, chunk_dst, chunk_sz, ready)) = jobs.get(i) else {
+                            let Some((chunk_src, chunk_dst, chunk_sz, ready)) = jobs.get(i)
+                            else {
                                 break;
                             };
-                            // Refill the readahead window past this chunk.
-                            // SAFETY: `[src, min(src+chunk+window, len))`
-                            // is inside the mapped range `[base, base+len)`.
+                            // `chunk_src` is an offset within the mmap of the
+                            // WHOLE file, so it is the file offset directly.
+                            let mut done = 0usize;
+                            while done < *chunk_sz {
+                                let got = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        staging.as_mut_ptr().add(done) as *mut libc::c_void,
+                                        *chunk_sz - done,
+                                        (chunk_src + done) as libc::off_t,
+                                    )
+                                };
+                                if got <= 0 {
+                                    let err = anyhow::anyhow!(
+                                        "realign copy: pread {} at {} returned {got}",
+                                        path.display(),
+                                        chunk_src + done
+                                    );
+                                    let mut slot = failure.lock().expect("realign failure slot");
+                                    if slot.is_none() {
+                                        *slot = Some(err);
+                                    }
+                                    return;
+                                }
+                                done += got as usize;
+                            }
+                            // SAFETY: dst is a disjoint range inside the
+                            // destination MTLBuffer; staging is
+                            // worker-private and holds exactly `chunk_sz`
+                            // bytes read from the file.
                             unsafe {
-                                let ahead = (chunk_src + chunk_sz + READAHEAD_WINDOW).min(len);
-                                libc::madvise(
-                                    (src_base_usize + chunk_src) as *mut libc::c_void,
-                                    ahead - chunk_src,
-                                    libc::MADV_WILLNEED,
+                                std::ptr::copy_nonoverlapping(
+                                    staging.as_ptr(),
+                                    (dst_base_usize + chunk_dst) as *mut u8,
+                                    *chunk_sz,
                                 );
                             }
-                            let dst = (dst_base_usize + chunk_dst) as *mut u8;
-                            let src = (src_base_usize + chunk_src) as *const u8;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(src, dst, *chunk_sz);
-                            }
-                            // Drop what the copier just consumed.
-                            Self::invalidate_shared_pages(
-                                src_base_usize,
-                                len,
-                                src_base_usize + chunk_src,
-                                *chunk_sz,
-                            );
                             ready.signal_chunk();
                         }
                     });
                 }
             });
-            // Tail sweep: the last window's ahead-pages and the header
-            // page are done with — nothing reads the mapping again.
-            Self::invalidate_shared_pages(src_base_usize, len, src_base_usize, len);
+            if let Some(err) = failure.into_inner().expect("realign failure slot") {
+                return Err(err);
+            }
+            let copied: usize = chunk_jobs.iter().map(|j| j.2).sum();
+            tracing::info!(
+                "realign-copy: {} ({:.2} GiB) in {:?} = {:.2} GB/s",
+                path.display(),
+                copied as f64 / (1 << 30) as f64,
+                t_copy.elapsed(),
+                copied as f64 / 1e9 / t_copy.elapsed().as_secs_f64(),
+            );
         }
 
         // Weight buffer (aligned copy path). Weights set → pageable by
