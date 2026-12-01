@@ -1254,13 +1254,7 @@ run_rep() { # prefix axis rung input output conc repeat
     fi
     printf '    %-16s in %-5s out %-5s conc %-3s%s ' "$2=$3${tag#:}" "$4" "$5" "$6" \
         "${pace[1]:+ @ ${pace[1]}/s}"
-    # --resume: a cell an earlier run of this output finished cleanly is kept, not measured again.
-    if (( RESUME )) && python3 -c 'import json, sys; j = json.load(open(sys.argv[1]))
-sys.exit(not j.get("completed") or any(j.get(k) for k in ("failed", "timed_out", "dead_server")))' \
-            "${out_json}" 2>/dev/null; then
-        echo "$(numbers "${out_json}") · kept (--resume)"
-        return 0
-    fi
+    resume_kept "${out_json}" numbers && return 0
     local mem="${out_json%.json}.mem" sampler="" therm_before therm_after
     rm -f "${mem}"
     therm_before="$(therm_now)"
@@ -1388,6 +1382,14 @@ task_share() { # load
     echo "no MuSiQue share for load $1 among ${loads[*]}" >&2
     return 1
 }
+# --resume: a cell an earlier run of this output finished cleanly is kept, not measured again;
+# prints its numbers with the cell's own formatter, as a measured cell would, and says so.
+resume_kept() { # out_json formatter
+    (( RESUME )) && python3 -c 'import json, sys; j = json.load(open(sys.argv[1]))
+sys.exit(not j.get("completed") or any(j.get(k) for k in ("failed", "empty_answers", "timed_out", "dead_server")))' \
+        "$1" 2>/dev/null || return 1
+    echo "$("$2" "$1") · kept (--resume)"
+}
 # A task cell's offered load, for "<prefix>.tasks-<workload>@<key>.json": "base", 1 user closed
 # loop (the base rate, scratchy's only); "rate:<i>", the i-th of TASK_RATE_STEPS, open loop at
 # that fraction of the base rate; or a users count, closed loop (every cell without --open-loop).
@@ -1454,6 +1456,7 @@ run_task_cell() { # prefix workload load
     # are chat, with answers ending on their own and thinking off.
     [[ "${w}" != sharegpt ]] && chat=(--chat-template-kwargs "${TASK_TEMPLATE_KWARGS}")
     printf '    %-28s %-12s ' "tasks=${w}@${cell_key}" "${rate:+${rate}/s}${rate:-conc ${conc}}"
+    resume_kept "${out_json}" task_numbers && return 0
     local mem="${out_json%.json}.mem" sampler=""
     rm -f "${mem}"
     [[ -n "${srv}" ]] && { mem_sampler "${srv}" "${mem}" & sampler=$!; }
