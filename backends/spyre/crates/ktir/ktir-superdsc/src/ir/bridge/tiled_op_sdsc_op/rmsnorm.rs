@@ -32,6 +32,7 @@ use super::reduce::{
     assemble_reduce_seeded, assemble_reduce_split,
 };
 use crate::emit::{EmittedOp, In, op_func_from_str, pw1, pw2, rb};
+use crate::extent::Extent;
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{BlockCols, Lanes, RowCount};
 use crate::superdsc_opspec::{DataFormat, Df, Fp16};
@@ -49,8 +50,9 @@ use crate::superdsc_opspec::{DataFormat, Df, Fp16};
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     prefix: &str,
-    rows: u32,
-    cols: u32,
+    // The norm's token rows and feature width, each with the dim it is the value of.
+    rows_e: Extent,
+    cols_e: Extent,
     x: &str,
     gamma: &str,
     out_id: crate::place::SynthId,
@@ -60,6 +62,7 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     lx_scope: &mut crate::placement::LxScope,
 ) -> Result<Vec<EmittedOp<T>>, crate::superdsc_error::SuperDscError> {
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     use crate::place::SynthRole as R;
     let stk = Fp16::ELEMS_PER_STICK; // 64 — the per-row reduce/scalar lane (one fp16 stick)
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
@@ -122,8 +125,8 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     let xn = rb(&xn, rows, cols);
     // The norm's typed extents: `rows` is the residual stream's token rows, `cols` its feature
     // width, and the per-row mean/rsqrt scalars live in ONE-STICK-wide tensors.
-    let t_rows = RowCount::of_token_rows(rows);
-    let f_cols = BlockCols::of_feature_cols(cols);
+    let t_rows = RowCount::of_token_rows(rows_e);
+    let f_cols = BlockCols::of_feature_cols(cols_e);
     let s_cols = BlockCols::of_one_stick(Lanes::FP16);
     // The `spyre_rms_norm` formula with the vendor's own LAYER-norm head (their
     // `spyre_layer_norm`, decompositions.py:1020, opens with exactly this reduce):
@@ -167,8 +170,8 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
         ops.push(assemble_reduce_seeded(
             &rmmean_op,
             "exx2",
-            rows,
-            cols,
+            rows_e,
+            cols_e,
             &x,
             &mean,
             sym_id_base,
@@ -207,7 +210,7 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
     // The pin's one statement of its extents: `rows` one-stick rows. A norm over zero rows has no
     // row to normalise, so the row count is refused HERE, at the one mint — the reduce above
     // refuses it too, over the same count.
-    let pin_rows = std::num::NonZeroU32::new(rows).ok_or_else(|| {
+    let pin_shape = crate::placement::OpLocalShape::rows_of_one_stick(t_rows).ok_or_else(|| {
         crate::superdsc_error::SuperDscError(format!(
             "rmsnorm {prefix}: a norm needs at least one row"
         ))
@@ -216,7 +219,7 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
         crate::emit::OpLocalPair {
             of: out_id,
             role: crate::place::OpLocalRole::RINV,
-            shape: crate::placement::OpLocalShape::rows_of_one_stick(pin_rows),
+            shape: pin_shape,
             // 1/√(E[x²]+eps)
             writer: crate::emit::PinWriter {
                 op_name: format!("rmrsqrt_{prefix}"),
@@ -250,8 +253,8 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
             ops.push(pw2(
                 &format!("rmga_{prefix}"),
                 "add",
-                RowCount::of_token_rows(1),
-                BlockCols::of_feature_cols(cols),
+                RowCount::of_token_rows(Extent::lit(1)),
+                BlockCols::of_feature_cols(cols_e),
                 In::mb(&gamma),
                 In::scalar(ones),
                 gw_handle,
@@ -292,14 +295,16 @@ pub fn assemble_rmsnorm<T: crate::collective::Tp>(
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
     prefix: &str,
-    rows: u32,
-    cols: u32,
+    // The norm's token rows and feature width, each with the dim it is the value of.
+    rows_e: Extent,
+    cols_e: Extent,
     x: &str,
     out_id: crate::place::SynthId,
     eps_const: &str,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, crate::superdsc_error::SuperDscError> {
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     use crate::place::SynthRole as R;
     let stk = Fp16::ELEMS_PER_STICK; // 64 — the per-row reduce/scalar lane (one fp16 stick)
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
@@ -329,8 +334,8 @@ pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
     let meps = rb(&meps, rows, stk);
     let eps = rb(eps_const, 1, stk);
     let rinv = rb(&rinv, rows, stk);
-    let t_rows = RowCount::of_token_rows(rows);
-    let f_cols = BlockCols::of_feature_cols(cols);
+    let t_rows = RowCount::of_token_rows(rows_e);
+    let f_cols = BlockCols::of_feature_cols(cols_e);
     let s_cols = BlockCols::of_one_stick(Lanes::FP16);
     // Steps 1–4 are `assemble_rmsnorm` verbatim — the same formula up to the
     // normalising multiply, because a unit-gain norm is the same norm.
@@ -373,8 +378,8 @@ pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
         ops.push(assemble_reduce_seeded(
             &rmmean_op,
             "mean",
-            rows,
-            cols,
+            rows_e,
+            cols_e,
             &sq16,
             &mean,
             sym_id_base,
@@ -436,14 +441,16 @@ pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_tanhsoftcap<T: crate::collective::Tp>(
     prefix: &str,
-    rows: u32,
-    cols: u32,
+    // The norm's token rows and feature width, each with the dim it is the value of.
+    rows_e: Extent,
+    cols_e: Extent,
     x: &str,
     out_id: crate::place::SynthId,
     cap_const: &str,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, crate::superdsc_error::SuperDscError> {
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     use crate::place::SynthRole as R;
     let mut ops: Vec<EmittedOp<T>> = Vec::new();
     let out_s = out_id.to_string();
@@ -456,8 +463,8 @@ pub fn assemble_tanhsoftcap<T: crate::collective::Tp>(
     let out = rb(out, rows, cols);
     let tanhc = rb(&tanhc, rows, cols);
     let cap = rb(cap_const, 1, Fp16::ELEMS_PER_STICK);
-    let t_rows = RowCount::of_token_rows(rows);
-    let f_cols = BlockCols::of_feature_cols(cols);
+    let t_rows = RowCount::of_token_rows(rows_e);
+    let f_cols = BlockCols::of_feature_cols(cols_e);
     // 1. scaled = x / cap (the cap `[1,1]` const, out-broadcast — the rmsnorm's
     //    `eps` operand mode).
     ops.push(pw2(

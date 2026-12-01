@@ -38,6 +38,7 @@
 
 #![allow(dead_code)]
 
+pub use crate::extent::{DimId, Dims, Extent};
 use scratchy_ir::model_facts::{Attention, HeadDim, Mla, QueryHeads};
 use std::marker::PhantomData;
 
@@ -70,19 +71,32 @@ impl SubtileId {
     }
 }
 
-/// Half-open range `[start, start + len)` along one axis.
+/// Half-open range `[start, start + len)` along one axis, its length an [`Extent`]: the number and
+/// the dim it is the value of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub start: u32,
-    pub len: u32,
+    extent: Extent,
 }
 
 impl Range {
-    pub fn new(start: u32, len: u32) -> Self {
-        Self { start, len }
+    pub fn new(start: u32, extent: Extent) -> Self {
+        Self { start, extent }
+    }
+    /// The length's number.
+    pub fn len(&self) -> u32 {
+        self.extent.len()
+    }
+    /// Whether the range is empty.
+    pub fn is_empty(&self) -> bool {
+        self.extent.is_empty()
+    }
+    /// The length, with its dim.
+    pub fn extent(&self) -> Extent {
+        self.extent
     }
     pub fn end(&self) -> u32 {
-        self.start + self.len
+        self.start + self.len()
     }
 }
 
@@ -97,8 +111,18 @@ pub struct Region {
 /// `LoweringInput`-side bridge in [`crate::lower`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SourceShape {
-    pub rows: u32,
-    pub cols: u32,
+    pub rows: Extent,
+    pub cols: Extent,
+}
+
+impl SourceShape {
+    /// A source whose extents are both literals.
+    pub const fn lit(rows: u32, cols: u32) -> Self {
+        Self {
+            rows: Extent::lit(rows),
+            cols: Extent::lit(cols),
+        }
+    }
 }
 
 /// Elementwise op kind. Numerics mirror `cpu_golden` exactly.
@@ -165,11 +189,19 @@ impl TensorId {
 /// Logical shape of a tensor (row-major `[rows, cols]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TensorShape {
-    pub rows: u32,
-    pub cols: u32,
+    pub rows: Extent,
+    pub cols: Extent,
 }
 
 impl TensorShape {
+    /// A tensor whose extents are both literals.
+    pub const fn lit(rows: u32, cols: u32) -> Self {
+        Self {
+            rows: Extent::lit(rows),
+            cols: Extent::lit(cols),
+        }
+    }
+
     /// The region covering the whole tensor.
     pub fn whole(&self) -> Region {
         Region {
@@ -1952,7 +1984,7 @@ pub const SAMPLE_LOGITS_INPUT: usize = 0;
 /// One unit of work: reads `inputs` (regions of tensors), computes its
 /// `op`, and writes the result to `output` (a region of one op-output
 /// tensor). Produces a dense
-/// `[output.region.rows.len, output.region.cols.len]` buffer that is
+/// `[output.region.rows.len(), output.region.cols.len()]` buffer that is
 /// scattered into the output tensor.
 #[derive(Clone, Debug)]
 pub struct SubtileNode<F: RopeForm = NeoX> {
@@ -1970,6 +2002,8 @@ pub struct SubtileNode<F: RopeForm = NeoX> {
 #[derive(Clone, Debug)]
 pub struct SubtileIR<F: RopeForm = NeoX> {
     pub tensors: Vec<TensorShape>,
+    /// The dims every extent of `tensors` and of the nodes' regions names, each held once.
+    pub dims: Dims,
     /// `tensors[0..num_sources]` are leaf sources.
     pub num_sources: u32,
     pub nodes: Vec<SubtileNode<F>>,
@@ -2148,15 +2182,16 @@ pub enum SampleRows {
 /// suffix computes S logits rows; a draw at `mq` would read rows nobody wrote
 /// and break the kernel's grid law).
 pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) -> SampleMint {
-    let result_rows = graph.tensors[graph.result.index()].rows;
-    let vocab = graph.tensors[graph.result.index()].cols;
-    let pad_vocab = sample_pad_vocab(vocab);
+    let result_rows = graph.tensors[graph.result.index()].rows.len();
+    let vocab = graph.tensors[graph.result.index()].cols.len();
+    // The padded width is the mint's law over the vocabulary, a number of its own.
+    let pad_vocab = Extent::lit(sample_pad_vocab(vocab));
     let rows = match suffix {
-        SampleRows::All => result_rows,
-        SampleRows::Folded { requests } => requests.get(),
+        SampleRows::All => graph.tensors[graph.result.index()].rows,
+        SampleRows::Folded { requests } => Extent::lit(requests.get()),
     };
     assert!(
-        rows >= 1,
+        !rows.is_empty(),
         "the sampler serves at least one row; this graph's result tensor has {result_rows} rows"
     );
     // The twenty-five staged sources, in the kernel's operand order after the
@@ -2184,78 +2219,123 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
         // ⭐ NO ROW WORD (auditor ruling 2026-10-27, the P3 localization):
         // the hash key is request-owned alone — the seed and the request's
         // own step count — never the baked row the request lands in.
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
         // invt — [rows, 1] f32, staged every step with the seed words.
-        TensorShape { rows, cols: 1 },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
         // bramp, lramp — the periodic decreasing ramps.
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         // binc, linc — the periodic increasing index tables.
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         // ones, sixtyfour — the [1, BLOCK] widen tables.
         TensorShape {
-            rows: 1,
-            cols: SAMPLE_BLOCK,
+            rows: Extent::lit(1),
+            cols: Extent::lit(SAMPLE_BLOCK),
         },
         TensorShape {
-            rows: 1,
-            cols: SAMPLE_BLOCK,
+            rows: Extent::lit(1),
+            cols: Extent::lit(SAMPLE_BLOCK),
         },
         // padoff — the pad law's offset row.
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         // gramp, ginc — the two-level ramp's group pair.
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         // hc1, hc2, hc3, c256 — the i32 hash and wrap-fold constants,
         // `[rows, 1]`: the same word at every row's stick head, the seed
         // words' own class (baked by the bake at the rung's rows; the worker
         // writes nothing for them), broadcast by their consuming ops.
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
         // lane — the per-lane index row, staged f32 (the fptosi exit reads
         // it as an integer-valued f32).
         TensorShape {
-            rows: 1,
+            rows: Extent::lit(1),
             cols: pad_vocab,
         },
         // fm8, ftop, fzero, fhalf, fm22 — the fold's f32 constants,
         // `[rows, 1]` (the seeds' own class, broadcast operands).
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
-        TensorShape { rows, cols: 1 },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
         // cmin — the fp16 island's clamp (2^-14, the smallest normal),
         // `[rows, 1]`: the `maximum`'s broadcast operand, the seeds' own
         // class.
-        TensorShape { rows, cols: 1 },
+        TensorShape {
+            rows,
+            cols: Extent::lit(1),
+        },
     ];
     let shift = tables.len() as u32;
     let n_src = graph.num_sources;
@@ -2328,7 +2408,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     let idx = TensorId(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows,
-        cols: SAMPLE_BLOCK,
+        cols: Extent::lit(SAMPLE_BLOCK),
     });
     let whole = |t: TensorId| TensorRegion {
         tensor: t,
@@ -2358,7 +2438,10 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     }
     graph.nodes.push(SubtileNode {
         id: SubtileId(graph.nodes.len() as u32),
-        op: SubOp::Sample { vocab, rows },
+        op: SubOp::Sample {
+            vocab,
+            rows: rows.len(),
+        },
         inputs,
         output: whole(idx),
     });
@@ -2369,8 +2452,8 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
     graph.result = idx;
     SampleMint {
         vocab,
-        pad_vocab,
-        rows,
+        pad_vocab: pad_vocab.len(),
+        rows: rows.len(),
         seed_words,
         invt,
     }
@@ -2389,7 +2472,7 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
 /// region on them is those rows: the gather's operand is then a whole S-row tensor, contiguous,
 /// and the fold writes its m=S product into exactly it. (A tail with no gather — every one-rank
 /// graph — keeps its declared rows: its rows are read locally, never sent.)
-fn fold_gathered_tail<F: RopeForm>(graph: &mut SubtileIR<F>, gathered: TensorId, rows: u32) {
+fn fold_gathered_tail<F: RopeForm>(graph: &mut SubtileIR<F>, gathered: TensorId, rows: Extent) {
     let mut tail = vec![gathered];
     let mut t = graph
         .nodes
@@ -2940,9 +3023,10 @@ pub fn widen_tied_embed_weight<F: RopeForm>(graph: &mut SubtileIR<F>) -> Option<
     if !graph.is_source(weight) {
         return None;
     }
-    let vocab = graph.tensors[weight.index()].cols;
+    let vocab = graph.tensors[weight.index()].cols.len();
     let pad_vocab = sample_pad_vocab(vocab);
-    graph.tensors[weight.index()].cols = pad_vocab;
+    // The padded width is the widening's law over the vocabulary, a number of its own.
+    graph.tensors[weight.index()].cols = Extent::lit(pad_vocab);
     Some(TiedEmbedWiden {
         weight,
         vocab,
@@ -3108,7 +3192,7 @@ pub fn mint_embed_chain<F: RopeForm>(
     );
     let (w_rows, w_cols) = {
         let s = graph.shape(weight);
-        (s.rows, s.cols)
+        (s.rows, s.cols.len())
     };
     // ⭐ THE WIDENED-LAW ASSERT — the typed proof the per-graph widening pass
     // ([`widen_tied_embed_weight`]) ran on THIS rung, once and exactly right:
@@ -3151,13 +3235,14 @@ pub fn mint_embed_chain<F: RopeForm>(
     let embed_shape = graph.shape(embed_row);
     let width = embed_shape.rows;
     assert_eq!(
-        embed_shape.cols, w_rows,
+        embed_shape.cols.len(),
+        w_rows.len(),
         "mint_embed_chain: the embed rows must be [width, hidden] with hidden = the \
          lm-head weight's row count"
     );
     assert_eq!(
-        graph.shape(pick_stick).rows,
-        width,
+        graph.shape(pick_stick).rows.len(),
+        width.len(),
         "mint_embed_chain: the pick stick must carry one row per request row (the \
          batch width this graph serves)"
     );
@@ -3220,13 +3305,16 @@ pub fn mint_embed_chain<F: RopeForm>(
     // hidden ≤ 2048 (the degenerate the cut must keep byte-identical), 2 at
     // granite-3.1-8b's 4096 (64 one-stick entries — the row gather runs one
     // op per index stick, the KV fold's own cut).
-    let l_sticks = chain_l_sticks(hidden);
+    let l_sticks = chain_l_sticks(hidden.len());
+    let stick_rows = graph.dims.scaled(width, l_sticks, 1);
+    // The tables' extents are the chain's laws over the vocabulary, numbers of their own.
+    let (table_rows_extent, idx_block) = (Extent::lit(table_rows), Extent::lit(CHAIN_IDX_BLOCK));
     graph.tensors.splice(
         n_src as usize..n_src as usize,
         [
             TensorShape {
                 rows: width,
-                cols: CHAIN_IDX_BLOCK,
+                cols: idx_block,
             },
             // ⭐ THE L STICK IS ONE STICK WIDE — [width·l_sticks, 32], row r's
             // l_sticks sticks then row r+1's (op (r, b) of the door's per-stick
@@ -3239,16 +3327,16 @@ pub fn mint_embed_chain<F: RopeForm>(
             // address cannot be ambiguous. At l_sticks = 1 (every hidden
             // ≤ 2048) both forms are identical.
             TensorShape {
-                rows: width * l_sticks,
-                cols: CHAIN_IDX_BLOCK,
+                rows: stick_rows,
+                cols: idx_block,
             },
             TensorShape {
-                rows: table_rows,
-                cols: CHAIN_IDX_BLOCK,
+                rows: table_rows_extent,
+                cols: idx_block,
             },
             TensorShape {
-                rows: table_rows,
-                cols: CHAIN_IDX_BLOCK * l_sticks,
+                rows: table_rows_extent,
+                cols: Extent::lit(CHAIN_IDX_BLOCK * l_sticks),
             },
         ],
     );
@@ -3280,7 +3368,7 @@ pub fn mint_embed_chain<F: RopeForm>(
         SubtileNode {
             id: SubtileId(0),
             op: SubOp::EmbedRowGather {
-                hidden,
+                hidden: hidden.len(),
                 replaces: embed_row,
             },
             inputs: vec![
@@ -3337,11 +3425,11 @@ pub fn mint_embed_chain<F: RopeForm>(
                 assert_eq!(
                     (
                         inp.region.rows.start,
-                        inp.region.rows.len,
+                        inp.region.rows.len(),
                         inp.region.cols.start,
-                        inp.region.cols.len
+                        inp.region.cols.len()
                     ),
-                    (0, width, 0, hidden),
+                    (0, width.len(), 0, hidden.len()),
                     "mint_embed_chain: a consumer reads a SLICE of the embed rows — the \
                      chain replaces the WHOLE tensor only"
                 );
@@ -3368,17 +3456,18 @@ pub fn mint_embed_chain<F: RopeForm>(
     // caller context it names — the hidden that could miss is THIS graph's
     // hidden, the lm-head weight's row count, and the assert below re-states
     // the contract with both numbers should it ever break.
-    let k = chain_slab_entries(u64::from(hidden)) as u32;
+    let k = chain_slab_entries(u64::from(hidden.len())) as u32;
     assert!(
-        (1..=CHAIN_IDX_BLOCK).contains(&k) && hidden.is_multiple_of(k),
+        (1..=CHAIN_IDX_BLOCK).contains(&k) && hidden.len().is_multiple_of(k),
         "mint_embed_chain: chain_slab_entries answered k = {k} for hidden \
-         {hidden} — the entry count must divide the hidden and sit inside the \
-         index stick (CHAIN_IDX_BLOCK)"
+         {} — the entry count must divide the hidden and sit inside the \
+         index stick (CHAIN_IDX_BLOCK)",
+        hidden.len()
     );
     let stage_out = TensorId(graph.tensors.len() as u32);
     graph.tensors.push(TensorShape {
         rows: width,
-        cols: CHAIN_IDX_BLOCK,
+        cols: idx_block,
     });
     graph.nodes.push(SubtileNode {
         id: SubtileId(graph.nodes.len() as u32),
@@ -3398,12 +3487,12 @@ pub fn mint_embed_chain<F: RopeForm>(
     });
 
     EmbedChainMint {
-        hidden,
+        hidden: hidden.len(),
         // The REAL vocab — the caller's own statement, the number the bake
         // log reports; the weight's stated cols are the PAD by the widening
         // pass's law, asserted above.
         vocab,
-        width,
+        width: width.len(),
         s_stick,
         l_stick,
         block: w_cols,
@@ -3420,11 +3509,11 @@ pub(crate) fn gather<F: RopeForm>(
 ) -> (Vec<f32>, u32, u32) {
     let shape = graph.shape(tr.tensor);
     let src = &bufs[tr.tensor.0 as usize];
-    let (r, c) = (tr.region.rows.len, tr.region.cols.len);
+    let (r, c) = (tr.region.rows.len(), tr.region.cols.len());
     let mut out = Vec::with_capacity((r * c) as usize);
     for i in 0..r {
         let row = tr.region.rows.start + i;
-        let base = ((row * shape.cols) + tr.region.cols.start) as usize;
+        let base = ((row * shape.cols.len()) + tr.region.cols.start) as usize;
         out.extend_from_slice(&src[base..base + c as usize]);
     }
     (out, r, c)
@@ -3438,7 +3527,7 @@ pub fn scatter(
     data: &[f32],
     shape: TensorShape,
 ) {
-    let (r, c) = (region.rows.len as usize, region.cols.len as usize);
+    let (r, c) = (region.rows.len() as usize, region.cols.len() as usize);
     // Host-evaluator helper; r * c == data.len() is structurally
     // entailed by callers (eval_node always builds out from the
     // region geometry it then scatters with). Defensive in debug only.
@@ -3446,7 +3535,7 @@ pub fn scatter(
     let dst = &mut bufs[tensor.0 as usize];
     for i in 0..r {
         let row = region.rows.start as usize + i;
-        let base = row * shape.cols as usize + region.cols.start as usize;
+        let base = row * shape.cols.len() as usize + region.cols.start as usize;
         dst[base..base + c].copy_from_slice(&data[i * c..(i + 1) * c]);
     }
 }
@@ -3468,7 +3557,7 @@ pub fn eval_dag<F: RopeForm>(graph: &SubtileIR<F>, sources: &[&[f32]]) -> Vec<Ve
     let mut bufs: Vec<Vec<f32>> = graph
         .tensors
         .iter()
-        .map(|t| vec![0f32; (t.rows * t.cols) as usize])
+        .map(|t| vec![0f32; (t.rows.len() * t.cols.len()) as usize])
         .collect();
     for (s, src) in sources.iter().enumerate() {
         debug_assert_eq!(src.len(), bufs[s].len(), "source {s} buffer size mismatch");
@@ -3507,8 +3596,8 @@ fn rope_eval<F: RopeForm>(
     bufs: &[Vec<f32>],
     head_dim: u32,
 ) -> Vec<f32> {
-    let out_rows = node.output.region.rows.len;
-    let out_cols = node.output.region.cols.len;
+    let out_rows = node.output.region.rows.len();
+    let out_cols = node.output.region.cols.len();
     let (x, xr, xc) = gather(&node.inputs[0], graph, bufs);
     let (cos, cr, cc) = gather(&node.inputs[1], graph, bufs);
     let (sin, sr, sc) = gather(&node.inputs[2], graph, bufs);
@@ -3579,8 +3668,8 @@ pub fn eval_node<F: RopeForm>(
     scale_site: AttnScaleSite,
     bufs: &[Vec<f32>],
 ) -> Vec<f32> {
-    let out_rows = node.output.region.rows.len;
-    let out_cols = node.output.region.cols.len;
+    let out_rows = node.output.region.rows.len();
+    let out_cols = node.output.region.cols.len();
     match node.op {
         SubOp::MatmulTile { .. } => {
             let (a, ar, ac) = gather(&node.inputs[0], graph, bufs);
@@ -4512,8 +4601,8 @@ pub fn validate<F: RopeForm>(graph: &SubtileIR<F>) -> Result<usize, String> {
             return Err(format!("node {i} writes leaf source tensor {}", ot.0));
         }
         let oshape = graph.shape(ot);
-        if node.output.region.rows.end() > oshape.rows
-            || node.output.region.cols.end() > oshape.cols
+        if node.output.region.rows.end() > oshape.rows.len()
+            || node.output.region.cols.end() > oshape.cols.len()
         {
             return Err(format!("node {i} output region exceeds tensor {}", ot.0));
         }
@@ -4526,7 +4615,9 @@ pub fn validate<F: RopeForm>(graph: &SubtileIR<F>) -> Result<usize, String> {
                 ));
             }
             let ishape = graph.shape(inp.tensor);
-            if inp.region.rows.end() > ishape.rows || inp.region.cols.end() > ishape.cols {
+            if inp.region.rows.end() > ishape.rows.len()
+                || inp.region.cols.end() > ishape.cols.len()
+            {
                 return Err(format!(
                     "node {i} op {:?} input {a} region rows..{} cols..{} exceeds \
                      tensor {} shape [rows {}, cols {}]",
@@ -4534,8 +4625,8 @@ pub fn validate<F: RopeForm>(graph: &SubtileIR<F>) -> Result<usize, String> {
                     inp.region.rows.end(),
                     inp.region.cols.end(),
                     inp.tensor.0,
-                    ishape.rows,
-                    ishape.cols,
+                    ishape.rows.len(),
+                    ishape.cols.len(),
                 ));
             }
             if !graph.is_source(inp.tensor) {
@@ -4565,22 +4656,25 @@ pub fn validate<F: RopeForm>(graph: &SubtileIR<F>) -> Result<usize, String> {
 // ── LoweringInput → SubtileIR ──────────────────────────────────────
 
 /// Tile `[0, total)` into contiguous blocks of width `block` (last block
-/// may be shorter). `block.get() >= total` yields a single whole block.
+/// may be shorter). `block.get() >= total` yields a single whole block, `total` itself; a block
+/// of a split is the tiling's width, a literal.
 ///
 /// `block: NonZeroU32` discharges the load-bearing termination invariant
 /// at the type level — `block == 0` would loop forever, and that must
 /// be a compile error, not a runtime assert.
-pub fn n_blocks(total: u32, block: std::num::NonZeroU32) -> Vec<Range> {
+pub fn n_blocks(total: Extent, block: std::num::NonZeroU32) -> Vec<Range> {
     let block = block.get();
+    if total.len() <= block {
+        // One whole block (an empty `total` keeps one empty block).
+        return vec![Range::new(0, total)];
+    }
+    let total = total.len();
     let mut out = Vec::new();
     let mut start = 0;
     while start < total {
         let len = block.min(total - start);
-        out.push(Range::new(start, len));
+        out.push(Range::new(start, Extent::lit(len)));
         start += len;
-    }
-    if out.is_empty() {
-        out.push(Range::new(0, 0)); // total==0 (degenerate); keep one empty block
     }
     out
 }
@@ -4596,7 +4690,7 @@ pub fn n_blocks(total: u32, block: std::num::NonZeroU32) -> Vec<Range> {
 /// any `.expect()`, since `NonZeroU32::saturating_mul` preserves
 /// nonzero by type.
 pub fn head_blocks(
-    total: u32,
+    total: Extent,
     nb: std::num::NonZeroU32,
     head_dim: std::num::NonZeroU32,
 ) -> Vec<Range> {
@@ -4632,6 +4726,7 @@ pub fn lower_region(
 ) -> SubtileIR<NeoX> {
     use crate::lower::InputRef;
     let num_sources = input.sources.len() as u32;
+    let mut dims = input.dims.clone();
     let mut tensors: Vec<TensorShape> = input
         .sources
         .iter()
@@ -4641,7 +4736,7 @@ pub fn lower_region(
         })
         .collect();
     let mut op_tensor: Vec<TensorId> = Vec::with_capacity(input.ops.len());
-    let mut op_cols: Vec<u32> = Vec::with_capacity(input.ops.len());
+    let mut op_cols: Vec<Extent> = Vec::with_capacity(input.ops.len());
     let mut nodes: Vec<SubtileNode<NeoX>> = Vec::new();
     // RopeAppend node id keyed by the K-cache TensorId it writes — used
     // to compute `KvCacheProducer` for any AttnDecode that reads the
@@ -4653,9 +4748,9 @@ pub fn lower_region(
     // Resolve an InputRef to (tensor id, shape).
     let resolve = |r: InputRef,
                    op_tensor: &[TensorId],
-                   op_cols: &[u32],
+                   op_cols: &[Extent],
                    tensors: &[TensorShape]|
-     -> (TensorId, u32, u32) {
+     -> (TensorId, Extent, Extent) {
         match r {
             InputRef::Op(j) => {
                 let t = op_tensor[j];
@@ -4685,7 +4780,7 @@ pub fn lower_region(
             .inputs
             .first()
             .map(|r| resolve(*r, &op_tensor, &op_cols, &tensors));
-        let in0_named = |what: &str| -> (TensorId, u32, u32) {
+        let in0_named = |what: &str| -> (TensorId, Extent, Extent) {
             in0.unwrap_or_else(|| {
                 panic!(
                     "{what} reads operand 0, but {:?} was lowered with no operands",
@@ -4695,9 +4790,10 @@ pub fn lower_region(
         };
         // The registry decides which operand sets the output width, so
         // hand it a lookup rather than in0 alone.
-        let out_cols = desc
-            .op
-            .out_cols(|k| resolve(desc.inputs[k], &op_tensor, &op_cols, &tensors).2);
+        let out_cols = desc.op.out_cols_extent(
+            |k| resolve(desc.inputs[k], &op_tensor, &op_cols, &tensors).2,
+            desc.cols,
+        );
         // ⭐ TRUE OUTPUT ROW COUNT — `desc.m` is the TOKEN count, and the two diverge
         // exactly once a Reshape view enters the chain. The bridge stamps every op's
         // `m` with the token count (it never rescales through a per-head view), so the
@@ -4710,9 +4806,11 @@ pub fn lower_region(
         // Under-stating them (registering everything at `m`) made the Reshape count law
         // fire on every per-head view AND reserved the re-laid buffer at a fraction of
         // its size.
-        let out_rows: u32 = desc.op.out_rows(m, |k| {
-            resolve(desc.inputs[k], &op_tensor, &op_cols, &tensors).1
-        });
+        let out_rows = desc.op.out_rows_extent(
+            m,
+            |k| resolve(desc.inputs[k], &op_tensor, &op_cols, &tensors).1,
+            &mut dims,
+        );
         let out_t = TensorId(tensors.len() as u32);
         tensors.push(TensorShape {
             rows: out_rows,
@@ -4978,7 +5076,8 @@ pub fn lower_region(
             // interpreter caught: the K-only path used the slice width
             // 128 as the row stride instead of N). `nb` still tiles
             // rmsnorm / rope / elementwise below.
-            let whole = Range::new(0, n);
+            debug_assert_eq!(out_cols.len(), n, "MatmulTile's width is its own n");
+            let whole = Range::new(0, out_cols);
             let id = SubtileId(nodes.len() as u32);
             let mut mm_inputs = vec![
                 act,
@@ -5092,12 +5191,12 @@ pub fn lower_region(
                             if let Some(r) = inputs.get_mut(idx) {
                                 let rows = r.region.rows;
                                 debug_assert!(
-                                    prefix_rows <= rows.len,
+                                    prefix_rows <= rows.len(),
                                     "AttnDecode valid_len-1 prefix ({prefix_rows}) exceeds \
                                      cache capacity ({}) — valid_len must be <= cache rows",
-                                    rows.len,
+                                    rows.len(),
                                 );
-                                r.region.rows = Range::new(rows.start, prefix_rows);
+                                r.region.rows = Range::new(rows.start, Extent::lit(prefix_rows));
                             }
                         }
                     }
@@ -5123,6 +5222,7 @@ pub fn lower_region(
 
     SubtileIR {
         tensors,
+        dims,
         num_sources,
         nodes,
         result: op_tensor[input.result],
@@ -5164,7 +5264,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
     for node in &graph.nodes {
         new_id_for_old.push(next_new_id);
         if matches!(node.op, SubOp::RmsNorm { .. }) {
-            let hidden = node.output.region.cols.len;
+            let hidden = node.output.region.cols.extent();
             let n_apply = n_blocks(hidden, nb).len() as u32;
             next_new_id += 1 + n_apply;
         } else {
@@ -5181,11 +5281,14 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                 let x_in = node.inputs[0];
                 let gamma_in = node.inputs[1];
                 let y_out = node.output;
-                let m = y_out.region.rows.len;
-                let hidden = y_out.region.cols.len;
+                let m = y_out.region.rows.extent();
+                let hidden = y_out.region.cols.extent();
 
                 let inv_rms_t = TensorId(tensors.len() as u32);
-                tensors.push(TensorShape { rows: m, cols: 1 });
+                tensors.push(TensorShape {
+                    rows: m,
+                    cols: Extent::lit(1),
+                });
 
                 // 1 RmsNormReduce: reads x (whole), writes inv_rms (whole).
                 nodes.push(SubtileNode {
@@ -5199,7 +5302,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                         tensor: inv_rms_t,
                         region: Region {
                             rows: Range::new(0, m),
-                            cols: Range::new(0, 1),
+                            cols: Range::new(0, Extent::lit(1)),
                         },
                     },
                 });
@@ -5222,21 +5325,21 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                                 tensor: x_in.tensor,
                                 region: Region {
                                     rows: x_in.region.rows,
-                                    cols: Range::new(x_col_start + blk.start, blk.len),
+                                    cols: Range::new(x_col_start + blk.start, blk.extent()),
                                 },
                             },
                             TensorRegion {
                                 tensor: inv_rms_t,
                                 region: Region {
                                     rows: Range::new(0, m),
-                                    cols: Range::new(0, 1),
+                                    cols: Range::new(0, Extent::lit(1)),
                                 },
                             },
                             TensorRegion {
                                 tensor: gamma_in.tensor,
                                 region: Region {
                                     rows: gamma_in.region.rows,
-                                    cols: Range::new(gamma_col_start + blk.start, blk.len),
+                                    cols: Range::new(gamma_col_start + blk.start, blk.extent()),
                                 },
                             },
                         ],
@@ -5244,7 +5347,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
                             tensor: y_out.tensor,
                             region: Region {
                                 rows: y_out.region.rows,
-                                cols: Range::new(y_col_start + blk.start, blk.len),
+                                cols: Range::new(y_col_start + blk.start, blk.extent()),
                             },
                         },
                     });
@@ -5296,6 +5399,7 @@ pub fn decompose_rmsnorm<F: RopeForm>(
 
     SubtileIR {
         tensors,
+        dims: graph.dims.clone(),
         num_sources: graph.num_sources,
         nodes,
         result: graph.result,
@@ -5337,13 +5441,13 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
         new_id_for_old.push(next_new_id);
         match node.op {
             SubOp::RopeRotate { head_dim, .. } => {
-                let total_cols = node.output.region.cols.len;
+                let total_cols = node.output.region.cols.extent();
                 next_new_id += head_blocks(total_cols, nb, head_dim.nonzero()).len() as u32;
             }
             SubOp::RopeAppend {
                 attention, rope, ..
             } => {
-                let total_cols = node.output.region.cols.len;
+                let total_cols = node.output.region.cols.extent();
                 next_new_id +=
                     head_blocks(total_cols, nb, rope.head_dim(attention).nonzero()).len() as u32;
             }
@@ -5360,7 +5464,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                 let q_in = node.inputs[0];
                 let cos_in = node.inputs[1];
                 let sin_in = node.inputs[2];
-                let total_cols = node.output.region.cols.len;
+                let total_cols = node.output.region.cols.extent();
                 let head_dim_nz = head_dim.nonzero();
                 let q_col_start = q_in.region.cols.start;
                 let out_col_start = node.output.region.cols.start;
@@ -5376,7 +5480,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                                 tensor: q_in.tensor,
                                 region: Region {
                                     rows: q_in.region.rows,
-                                    cols: Range::new(q_col_start + blk.start, blk.len),
+                                    cols: Range::new(q_col_start + blk.start, blk.extent()),
                                 },
                             },
                             cos_in,
@@ -5386,7 +5490,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                             tensor: node.output.tensor,
                             region: Region {
                                 rows: node.output.region.rows,
-                                cols: Range::new(out_col_start + blk.start, blk.len),
+                                cols: Range::new(out_col_start + blk.start, blk.extent()),
                             },
                         },
                     });
@@ -5410,7 +5514,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                 let v_in = node.inputs[3];
                 let kcache_in = node.inputs[4];
                 let vcache_in = node.inputs[5];
-                let total_cols = node.output.region.cols.len;
+                let total_cols = node.output.region.cols.extent();
                 let head_dim_nz = rope.head_dim(attention).nonzero();
                 let k_col_start = k_in.region.cols.start;
                 let v_col_start = v_in.region.cols.start;
@@ -5432,7 +5536,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                                 tensor: k_in.tensor,
                                 region: Region {
                                     rows: k_in.region.rows,
-                                    cols: Range::new(k_col_start + blk.start, blk.len),
+                                    cols: Range::new(k_col_start + blk.start, blk.extent()),
                                 },
                             },
                             cos_in,
@@ -5441,7 +5545,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                                 tensor: v_in.tensor,
                                 region: Region {
                                     rows: v_in.region.rows,
-                                    cols: Range::new(v_col_start + blk.start, blk.len),
+                                    cols: Range::new(v_col_start + blk.start, blk.extent()),
                                 },
                             },
                             kcache_in,
@@ -5451,7 +5555,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
                             tensor: node.output.tensor,
                             region: Region {
                                 rows: node.output.region.rows,
-                                cols: Range::new(out_col_start + blk.start, blk.len),
+                                cols: Range::new(out_col_start + blk.start, blk.extent()),
                             },
                         },
                     });
@@ -5505,6 +5609,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
 
     SubtileIR {
         tensors,
+        dims: graph.dims.clone(),
         num_sources: graph.num_sources,
         nodes,
         result: graph.result,
@@ -5518,6 +5623,7 @@ pub fn head_tile_rope<F: RopeForm>(graph: &SubtileIR<F>, nb: std::num::NonZeroU3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::{Dims, Extent};
     use crate::fixtures::attention_at;
 
     /// The LOGICAL half of Reshape's contract: it preserves the element
@@ -5538,18 +5644,13 @@ mod tests {
         let src: Vec<f32> = (0..(m * heads * hd)).map(|i| i as f32 * 0.5).collect();
 
         let tensors = vec![
-            TensorShape {
-                rows: m as u32,
-                cols: (heads * hd) as u32,
-            },
-            TensorShape {
-                rows: (m * heads) as u32,
-                cols: hd as u32,
-            },
+            TensorShape::lit(m as u32, (heads * hd) as u32),
+            TensorShape::lit((m * heads) as u32, hd as u32),
         ];
         let out_t = TensorId::from_index(1);
         let g = SubtileIR::<NeoX> {
             tensors,
+            dims: Dims::default(),
             num_sources: 1,
             nodes: vec![SubtileNode {
                 id: SubtileId::from_index(0),
@@ -5560,15 +5661,15 @@ mod tests {
                 inputs: vec![TensorRegion {
                     tensor: TensorId::from_index(0),
                     region: Region {
-                        rows: Range::new(0, m as u32),
-                        cols: Range::new(0, (heads * hd) as u32),
+                        rows: Range::new(0, Extent::lit(m as u32)),
+                        cols: Range::new(0, Extent::lit((heads * hd) as u32)),
                     },
                 }],
                 output: TensorRegion {
                     tensor: out_t,
                     region: Region {
-                        rows: Range::new(0, (m * heads) as u32),
-                        cols: Range::new(0, hd as u32),
+                        rows: Range::new(0, Extent::lit((m * heads) as u32)),
+                        cols: Range::new(0, Extent::lit(hd as u32)),
                     },
                 },
             }],
@@ -5598,45 +5699,39 @@ mod tests {
         let nz = |k| std::num::NonZeroU32::new(k).unwrap();
         let (heads, hd) = (2u32, 64u32);
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: 1, cols: 128 },
-                SourceShape {
-                    rows: 128,
-                    cols: 128,
-                },
-                SourceShape { rows: 1, cols: 64 },
+                SourceShape::lit(1, 128),
+                SourceShape::lit(128, 128),
+                SourceShape::lit(1, 64),
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 128,
                         weight: crate::lower::GemmWeight::Dense,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::Reshape {
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(
+                    SubOp::Reshape {
                         rows: RowScale::Times(nz(heads)),
                         cols: hd,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Op(0)],
-                },
-                OpDesc {
-                    op: SubOp::RmsNormUnit { eps: 1e-6 },
-                    m: 1,
-                    inputs: vec![InputRef::Op(1)],
-                },
-                OpDesc {
-                    op: SubOp::Reshape {
+                    1,
+                    vec![InputRef::Op(0)],
+                ),
+                OpDesc::literal(SubOp::RmsNormUnit { eps: 1e-6 }, 1, vec![InputRef::Op(1)]),
+                OpDesc::literal(
+                    SubOp::Reshape {
                         rows: RowScale::Times(nz(1)),
                         cols: heads * hd,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Op(2)],
-                },
+                    1,
+                    vec![InputRef::Op(2)],
+                ),
             ],
             result: 3,
         };
@@ -5644,7 +5739,7 @@ mod tests {
         assert!(validate(&g).is_ok(), "a per-head chain must validate");
         // The projections stay at the token count; the per-head view and its norm register
         // the RE-LAID rows; the flatten-back divides them back.
-        let shape = |i: usize| (g.tensors[i].rows, g.tensors[i].cols);
+        let shape = |i: usize| (g.tensors[i].rows.len(), g.tensors[i].cols.len());
         assert_eq!(shape(3), (1, 128), "the projection is [m, heads·hd]");
         assert_eq!(shape(4), (heads, hd), "the view is [m·heads, hd]");
         assert_eq!(shape(5), (heads, hd), "the norm inherits the view's rows");
@@ -5655,7 +5750,7 @@ mod tests {
         );
         // And the node regions state the same extents — the regions are what every target's
         // lowering reads.
-        let rows_of = |n: usize| g.nodes[n].output.region.rows.len;
+        let rows_of = |n: usize| g.nodes[n].output.region.rows.len();
         assert_eq!(
             (rows_of(0), rows_of(1), rows_of(2), rows_of(3)),
             (1, heads, heads, 1)
@@ -5668,30 +5763,27 @@ mod tests {
     fn a_merger_view_registers_its_divided_rows() {
         let nz = |k| std::num::NonZeroU32::new(k).unwrap();
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![SourceShape { rows: 4, cols: 64 }],
+            sources: vec![SourceShape::lit(4, 64)],
             ops: vec![
-                OpDesc {
-                    op: SubOp::Reshape {
+                OpDesc::literal(
+                    SubOp::Reshape {
                         rows: RowScale::Over(nz(2)),
                         cols: 128,
                     },
-                    m: 4,
-                    inputs: vec![InputRef::Ext(0)],
-                },
-                OpDesc {
-                    op: SubOp::RmsNormUnit { eps: 1e-6 },
-                    m: 4,
-                    inputs: vec![InputRef::Op(0)],
-                },
+                    4,
+                    vec![InputRef::Ext(0)],
+                ),
+                OpDesc::literal(SubOp::RmsNormUnit { eps: 1e-6 }, 4, vec![InputRef::Op(0)]),
             ],
             result: 1,
         };
         let g = lower_region(&input, nz(64));
         assert!(validate(&g).is_ok(), "a merger chain must validate");
-        assert_eq!((g.tensors[1].rows, g.tensors[1].cols), (2, 128));
+        assert_eq!((g.tensors[1].rows.len(), g.tensors[1].cols.len()), (2, 128));
         assert_eq!(
-            (g.tensors[2].rows, g.tensors[2].cols),
+            (g.tensors[2].rows.len(), g.tensors[2].cols.len()),
             (2, 128),
             "the op after the merger inherits the DIVIDED rows, not the token count"
         );
@@ -5746,25 +5838,19 @@ mod tests {
     fn tiled_elementwise_depends_on_matching_block() {
         let (m, n, k) = (1u32, 6u32, 8u32);
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: m, cols: k },
-                SourceShape { rows: n, cols: k },
-            ],
+            sources: vec![SourceShape::lit(m, k), SourceShape::lit(n, k)],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n,
                         weight: crate::lower::GemmWeight::Dense,
                     },
                     m,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::Elementwise(EwKind::Silu),
-                    m,
-                    inputs: vec![InputRef::Op(0)],
-                },
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(SubOp::Elementwise(EwKind::Silu), m, vec![InputRef::Op(0)]),
             ],
             result: 1,
         };
@@ -5791,34 +5877,31 @@ mod tests {
     fn silu_mul_nblock_aligns_with_two_gemms() {
         let (m, k, n) = (1u32, 4u32, 6u32);
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: m, cols: k }, // 0: x  [m, k]
-                SourceShape { rows: k, cols: n }, // 1: Wg [k, n] (gate)
-                SourceShape { rows: k, cols: n }, // 2: Wu [k, n] (up)
+                SourceShape::lit(m, k), // 0: x  [m, k]
+                SourceShape::lit(k, n), // 1: Wg [k, n] (gate)
+                SourceShape::lit(k, n), // 2: Wu [k, n] (up)
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n,
                         weight: crate::lower::GemmWeight::Dense,
                     },
                     m,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)], // gate = x @ Wg
-                },
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n,
                         weight: crate::lower::GemmWeight::Dense,
                     },
                     m,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(2)], // up   = x @ Wu
-                },
-                OpDesc {
-                    op: SubOp::SiluMul,
-                    m,
-                    inputs: vec![InputRef::Op(0), InputRef::Op(1)], // SiluMul(gate, up)
-                },
+                    vec![InputRef::Ext(0), InputRef::Ext(2)],
+                ),
+                OpDesc::literal(SubOp::SiluMul, m, vec![InputRef::Op(0), InputRef::Op(1)]),
             ],
             result: 2,
         };
@@ -5854,25 +5937,26 @@ mod tests {
     fn decompose_rmsnorm_rewrites_into_reduce_plus_apply_chunks() {
         let (m, k) = (1u32, 6u32);
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: m, cols: k }, // 0: x     [m, k]
-                SourceShape { rows: 1, cols: k }, // 1: gamma [1, k]
+                SourceShape::lit(m, k), // 0: x     [m, k]
+                SourceShape::lit(1, k), // 1: gamma [1, k]
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::RmsNorm {
+                OpDesc::literal(
+                    SubOp::RmsNorm {
                         eps: 1e-6,
                         gain: GainConvention::Scale,
                     },
                     m,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::Elementwise(EwKind::Mul),
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(
+                    SubOp::Elementwise(EwKind::Mul),
                     m,
-                    inputs: vec![InputRef::Op(0), InputRef::Op(0)], // self-mul keeps it elementwise
-                },
+                    vec![InputRef::Op(0), InputRef::Op(0)],
+                ),
             ],
             result: 1,
         };
@@ -5933,30 +6017,28 @@ mod tests {
         let (m, hd, hq, h) = (1u32, 2u32, 4u32, 4u32);
         let qdim = hq * hd; // 8
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: m, cols: h }, // 0: x  [m, h]
-                SourceShape {
-                    rows: h,
-                    cols: qdim,
-                }, // 1: Wq [h, qdim]
-                SourceShape { rows: 1, cols: hd }, // 2: cos
-                SourceShape { rows: 1, cols: hd }, // 3: sin
+                SourceShape::lit(m, h),    // 0: x  [m, h]
+                SourceShape::lit(h, qdim), // 1: Wq [h, qdim]
+                SourceShape::lit(1, hd),   // 2: cos
+                SourceShape::lit(1, hd),   // 3: sin
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: qdim,
                         weight: crate::lower::GemmWeight::Dense,
                     },
                     m,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::rope_rotate(HeadDim::new(hd)),
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(
+                    SubOp::rope_rotate(HeadDim::new(hd)),
                     m,
-                    inputs: vec![InputRef::Op(0), InputRef::Ext(2), InputRef::Ext(3)],
-                },
+                    vec![InputRef::Op(0), InputRef::Ext(2), InputRef::Ext(3)],
+                ),
             ],
             result: 1,
         };
@@ -5975,14 +6057,14 @@ mod tests {
         assert!(matches!(g.nodes[2].op, SubOp::RopeRotate { .. }));
         // Chunk 0 reads cols [0..4]; chunk 1 reads cols [4..8].
         assert_eq!(g.nodes[1].inputs[0].region.cols.start, 0);
-        assert_eq!(g.nodes[1].inputs[0].region.cols.len, 4);
+        assert_eq!(g.nodes[1].inputs[0].region.cols.len(), 4);
         assert_eq!(g.nodes[2].inputs[0].region.cols.start, 4);
-        assert_eq!(g.nodes[2].inputs[0].region.cols.len, 4);
+        assert_eq!(g.nodes[2].inputs[0].region.cols.len(), 4);
         // Output regions match.
         assert_eq!(g.nodes[1].output.region.cols.start, 0);
-        assert_eq!(g.nodes[1].output.region.cols.len, 4);
+        assert_eq!(g.nodes[1].output.region.cols.len(), 4);
         assert_eq!(g.nodes[2].output.region.cols.start, 4);
-        assert_eq!(g.nodes[2].output.region.cols.len, 4);
+        assert_eq!(g.nodes[2].output.region.cols.len(), 4);
 
         // Each rope chunk reads its head-aligned cols from the single
         // whole Gemm output (gemms emit whole now).
@@ -6004,40 +6086,28 @@ mod tests {
         let attention = attention_at(hq, hkv, hd, 0.125);
         let kvdim = hkv * hd; // = qdim (hq * hd) = 4
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape { rows: m, cols: hd }, // 0: q   [m, qdim]
-                SourceShape {
-                    rows: m,
-                    cols: kvdim,
-                }, // 1: k_in [m, kvdim]
-                SourceShape { rows: 1, cols: hd }, // 2: cos
-                SourceShape { rows: 1, cols: hd }, // 3: sin
-                SourceShape {
-                    rows: m,
-                    cols: kvdim,
-                }, // 4: v_in
-                SourceShape {
-                    rows: l,
-                    cols: kvdim,
-                }, // 5: prefixK
-                SourceShape {
-                    rows: l,
-                    cols: kvdim,
-                }, // 6: prefixV
+                SourceShape::lit(m, hd),    // 0: q   [m, qdim]
+                SourceShape::lit(m, kvdim), // 1: k_in [m, kvdim]
+                SourceShape::lit(1, hd),    // 2: cos
+                SourceShape::lit(1, hd),    // 3: sin
+                SourceShape::lit(m, kvdim), // 4: v_in
+                SourceShape::lit(l, kvdim), // 5: prefixK
+                SourceShape::lit(l, kvdim), // 6: prefixV
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::rope_append(
+                OpDesc::literal(
+                    SubOp::rope_append(
                         attention,
-                        // A uniform fixture: the base class states the same head dim.
                         RopeClass::Base,
                         0,
                         AttnMask::Causal,
                         RopeFormTag::NeoX,
                     ),
                     m,
-                    inputs: vec![
+                    vec![
                         InputRef::Ext(1),
                         InputRef::Ext(2),
                         InputRef::Ext(3),
@@ -6045,19 +6115,18 @@ mod tests {
                         InputRef::Ext(5),
                         InputRef::Ext(6),
                     ],
-                },
-                OpDesc {
-                    // l prefix rows (fully valid) ++ 1 new = l+1 valid positions.
-                    op: SubOp::attn_decode(attention, l + 1, AttnMask::Causal),
+                ),
+                OpDesc::literal(
+                    SubOp::attn_decode(attention, l + 1, AttnMask::Causal),
                     m,
-                    inputs: vec![
+                    vec![
                         InputRef::Ext(0),
                         InputRef::Ext(5),
                         InputRef::Ext(6),
                         InputRef::Op(0), // rope_append's K output
                         InputRef::Ext(0),
                     ],
-                },
+                ),
             ],
             result: 1,
         };
@@ -6099,8 +6168,9 @@ mod tests {
         let (m, hq, hkv, hd, l, layer) = (1u32, 2u32, 1u32, 4u32, 3u32, 5u32);
         let attention = attention_at(hq, hkv, hd, 0.5);
         let (qdim, kvdim) = (hq * hd, hkv * hd);
-        let source = |rows, cols| SourceShape { rows, cols };
+        let source = |rows, cols| SourceShape::lit(rows, cols);
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
                 source(m, qdim),  // 0: q
@@ -6110,27 +6180,27 @@ mod tests {
                 source(l, kvdim), // 4: prefixV
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::kv_append(attention, HeadDim::new(hd), layer, AttnMask::Causal),
+                OpDesc::literal(
+                    SubOp::kv_append(attention, HeadDim::new(hd), layer, AttnMask::Causal),
                     m,
-                    inputs: vec![
+                    vec![
                         InputRef::Ext(1),
                         InputRef::Ext(2),
                         InputRef::Ext(3),
                         InputRef::Ext(4),
                     ],
-                },
-                OpDesc {
-                    op: SubOp::attn_decode(attention, l + 1, AttnMask::Causal),
+                ),
+                OpDesc::literal(
+                    SubOp::attn_decode(attention, l + 1, AttnMask::Causal),
                     m,
-                    inputs: vec![
+                    vec![
                         InputRef::Ext(0),
                         InputRef::Ext(3),
                         InputRef::Ext(4),
                         InputRef::Op(0),
                         InputRef::Ext(2),
                     ],
-                },
+                ),
             ],
             result: 1,
         };
@@ -6181,10 +6251,11 @@ mod tests {
     #[test]
     fn validate_rejects_uncovered_read() {
         let tensors = vec![
-            TensorShape { rows: 1, cols: 4 }, // 0 source
-            TensorShape { rows: 1, cols: 4 }, // 1 op output (never written)
+            TensorShape::lit(1, 4), // 0 source
+            TensorShape::lit(1, 4), // 1 op output (never written)
         ];
         let bad: SubtileIR = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 1,
             nodes: vec![SubtileNode {
@@ -6193,15 +6264,15 @@ mod tests {
                 inputs: vec![TensorRegion {
                     tensor: TensorId(1), // reads op-output 1, which no prior node wrote
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 }],
                 output: TensorRegion {
                     tensor: TensorId(1),
                     region: Region {
-                        rows: Range::new(0, 1),
-                        cols: Range::new(0, 4),
+                        rows: Range::new(0, Extent::lit(1)),
+                        cols: Range::new(0, Extent::lit(4)),
                     },
                 },
             }],
@@ -6250,28 +6321,19 @@ mod tests {
     fn a_folded_tail_gathers_its_one_row() {
         let nz = |k| std::num::NonZeroU32::new(k).unwrap();
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: 4, cols: 64 },
-                SourceShape {
-                    rows: 64,
-                    cols: 2048,
-                },
-            ],
+            sources: vec![SourceShape::lit(4, 64), SourceShape::lit(64, 2048)],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 2048,
                         weight: crate::lower::GemmWeight::Dense,
                     },
-                    m: 4,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::AllGather { cols: 4096 },
-                    m: 4,
-                    inputs: vec![InputRef::Op(0)],
-                },
+                    4,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(SubOp::AllGather { cols: 4096 }, 4, vec![InputRef::Op(0)]),
             ],
             result: 1,
         };
@@ -6291,9 +6353,9 @@ mod tests {
                 .find(|n| matches!(n.op, SubOp::MatmulTile { .. }))
                 .expect("the projection");
             (
-                gather.inputs[0].region.rows.len,
-                g.shape(gather.inputs[0].tensor).rows,
-                g.shape(projection.output.tensor).rows,
+                gather.inputs[0].region.rows.len(),
+                g.shape(gather.inputs[0].tensor).rows.len(),
+                g.shape(projection.output.tensor).rows.len(),
             )
         };
         // Folded: a whole one-row tensor all the way down — the gather's operand is contiguous.
@@ -6324,28 +6386,19 @@ mod tests {
     fn a_folded_packed_tail_gathers_its_own_rows() {
         let nz = |k| std::num::NonZeroU32::new(k).unwrap();
         let input = crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: 12, cols: 64 },
-                SourceShape {
-                    rows: 64,
-                    cols: 2048,
-                },
-            ],
+            sources: vec![SourceShape::lit(12, 64), SourceShape::lit(64, 2048)],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 2048,
                         weight: crate::lower::GemmWeight::Dense,
                     },
-                    m: 12,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
-                OpDesc {
-                    op: SubOp::AllGather { cols: 4096 },
-                    m: 12,
-                    inputs: vec![InputRef::Op(0)],
-                },
+                    12,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
+                OpDesc::literal(SubOp::AllGather { cols: 4096 }, 12, vec![InputRef::Op(0)]),
             ],
             result: 1,
         };
@@ -6366,9 +6419,9 @@ mod tests {
         // fold's own S=3 all the way down.
         assert_eq!(
             (
-                gather.inputs[0].region.rows.len,
-                g.shape(gather.inputs[0].tensor).rows,
-                g.shape(projection.output.tensor).rows,
+                gather.inputs[0].region.rows.len(),
+                g.shape(gather.inputs[0].tensor).rows.len(),
+                g.shape(projection.output.tensor).rows.len(),
             ),
             (3, 3, 3)
         );
@@ -6380,8 +6433,8 @@ mod tests {
             .expect("the minted sample");
         assert_eq!(
             (
-                sample.inputs[0].region.rows.len,
-                g.shape(sample.inputs[0].tensor).rows
+                sample.inputs[0].region.rows.len(),
+                g.shape(sample.inputs[0].tensor).rows.len()
             ),
             (3, 3)
         );
@@ -6389,32 +6442,27 @@ mod tests {
 
     fn chained_head_fixture(width: u32, hidden: u32) -> crate::lower::LoweringInput {
         crate::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
             sources: vec![
-                SourceShape {
-                    rows: width,
-                    cols: hidden,
-                },
-                SourceShape {
-                    rows: hidden,
-                    cols: FIXTURE_VOCAB,
-                },
+                SourceShape::lit(width, hidden),
+                SourceShape::lit(hidden, FIXTURE_VOCAB),
             ],
             ops: vec![
-                OpDesc {
-                    op: SubOp::MatmulTile {
+                OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: FIXTURE_VOCAB,
                         weight: crate::lower::GemmWeight::Dense,
                     },
-                    m: width,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                },
+                    width,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                ),
                 // THE SYNTHETIC PICK PRODUCER — test fixture only.
-                OpDesc {
-                    op: SubOp::ScalarMul { scale: 1.0 },
-                    m: width,
-                    inputs: vec![InputRef::Op(0)],
-                },
+                OpDesc::literal(
+                    SubOp::ScalarMul { scale: 1.0 },
+                    width,
+                    vec![InputRef::Op(0)],
+                ),
             ],
             result: 1,
         }
@@ -6467,16 +6515,34 @@ mod tests {
             assert_eq!(g.num_sources, 6, "four sources were inserted");
             let table_rows = 4096 + SAMPLE_SENTINEL_OFFSET + 1;
             // hidden 2: k=1, l_sticks=1 — the degenerate's shapes.
-            assert_eq!((g.tensors[2].rows, g.tensors[2].cols), (width, 32));
-            assert_eq!((g.tensors[3].rows, g.tensors[3].cols), (width, 32));
-            assert_eq!((g.tensors[4].rows, g.tensors[4].cols), (table_rows, 32));
-            assert_eq!((g.tensors[5].rows, g.tensors[5].cols), (table_rows, 32));
+            assert_eq!(
+                (g.tensors[2].rows.len(), g.tensors[2].cols.len()),
+                (width, 32)
+            );
+            assert_eq!(
+                (g.tensors[3].rows.len(), g.tensors[3].cols.len()),
+                (width, 32)
+            );
+            assert_eq!(
+                (g.tensors[4].rows.len(), g.tensors[4].cols.len()),
+                (table_rows, 32)
+            );
+            assert_eq!(
+                (g.tensors[5].rows.len(), g.tensors[5].cols.len()),
+                (table_rows, 32)
+            );
             // The old op outputs moved +4: the matmul out t2 -> t6, the pick
             // stick (the result) t3 -> t7; the two real sources are untouched.
             assert_eq!(g.result.0, 4 + 3, "the result re-point survived the bump");
             assert_eq!(g.op_output, vec![TensorId(6), TensorId(7)]);
-            assert_eq!((g.tensors[0].rows, g.tensors[0].cols), (width, 2));
-            assert_eq!((g.tensors[1].rows, g.tensors[1].cols), (2, 4096));
+            assert_eq!(
+                (g.tensors[0].rows.len(), g.tensors[0].cols.len()),
+                (width, 2)
+            );
+            assert_eq!(
+                (g.tensors[1].rows.len(), g.tensors[1].cols.len()),
+                (2, 4096)
+            );
 
             // The gather node at position 0: the s stick, the l stick, then
             // the WEIGHT SOURCE (untouched by the bump), the fresh
@@ -6500,7 +6566,10 @@ mod tests {
                 "the s stick, the l stick, the weight source"
             );
             assert_eq!(gather.output.tensor.0, 8);
-            assert_eq!((g.tensors[8].rows, g.tensors[8].cols), (width, 2));
+            assert_eq!(
+                (g.tensors[8].rows.len(), g.tensors[8].cols.len()),
+                (width, 2)
+            );
 
             // The matmul's activation is the gather's output now; its weight
             // is the same source it always read.
@@ -6537,7 +6606,10 @@ mod tests {
                 "the pick's stick, the s stick, the l stick, the two tables"
             );
             assert_eq!(stage.output.tensor.0, 9);
-            assert_eq!((g.tensors[9].rows, g.tensors[9].cols), (width, 32));
+            assert_eq!(
+                (g.tensors[9].rows.len(), g.tensors[9].cols.len()),
+                (width, 32)
+            );
 
             // Dense ids after the position-0 insert, and the graph validates.
             for (i, node) in g.nodes.iter().enumerate() {
@@ -6553,8 +6625,8 @@ mod tests {
         let mint = mint_embed_chain(&mut g, TensorId(0), TensorId(3), FIXTURE_VOCAB);
         assert_eq!(
             (
-                g.tensors[mint.l_stick.index()].rows,
-                g.tensors[mint.l_stick.index()].cols
+                g.tensors[mint.l_stick.index()].rows.len(),
+                g.tensors[mint.l_stick.index()].cols.len()
             ),
             (4, 32),
             "the l stick is ONE STICK WIDE — [width·l_sticks, 32]: row r's l_sticks sticks \
@@ -6562,7 +6634,10 @@ mod tests {
         );
         let l_tab = TensorId(mint.s_stick.0 + 3);
         assert_eq!(
-            (g.tensors[l_tab.index()].rows, g.tensors[l_tab.index()].cols),
+            (
+                g.tensors[l_tab.index()].rows.len(),
+                g.tensors[l_tab.index()].cols.len()
+            ),
             (8257, 64),
             "the l table's row width is the pair law: l_tab cols == the l stick's cols"
         );
@@ -6653,7 +6728,7 @@ mod tests {
             // The tables are the one-rank decompose — its whole widened table, block 0 — staged
             // at the extent the minted graph states, never a second derivation.
             let whole = ChainBlock::whole(pad as u32);
-            let rows_of = |tid: usize| chained.tensors[tid].rows;
+            let rows_of = |tid: usize| chained.tensors[tid].rows.len();
             let words = |v: Vec<u32>| v.into_iter().map(|x| x as f32);
             let tabs = [
                 (0..rows_of(4))
@@ -6754,8 +6829,9 @@ mod tests {
         .iter()
         .flat_map(|ramp| ramp.iter().map(|&x| x as f32))
         .collect();
-        let tab_len =
-            |tid: u32| (g.tensors[tid as usize].rows * g.tensors[tid as usize].cols) as usize;
+        let tab_len = |tid: u32| {
+            (g.tensors[tid as usize].rows.len() * g.tensors[tid as usize].cols.len()) as usize
+        };
         let bufs = eval_dag(
             &g,
             &[
@@ -6827,8 +6903,9 @@ mod tests {
             .iter()
             .flat_map(|&(_, l)| chain_l_stick_ramp(l, hidden).into_iter().map(|x| x as f32))
             .collect();
-        let tab_len =
-            |tid: u32| (g.tensors[tid as usize].rows * g.tensors[tid as usize].cols) as usize;
+        let tab_len = |tid: u32| {
+            (g.tensors[tid as usize].rows.len() * g.tensors[tid as usize].cols.len()) as usize
+        };
         let bufs = eval_dag(
             &g,
             &[
@@ -6930,26 +7007,18 @@ mod tests {
             let whole = |t: u32, rows: u32, cols: u32| TensorRegion {
                 tensor: TensorId(t),
                 region: Region {
-                    rows: Range::new(0, rows),
-                    cols: Range::new(0, cols),
+                    rows: Range::new(0, Extent::lit(rows)),
+                    cols: Range::new(0, Extent::lit(cols)),
                 },
             };
             let l_rows = width * chain_l_sticks(hidden);
             let g: SubtileIR = SubtileIR {
+                dims: Dims::default(),
                 tensors: vec![
-                    TensorShape {
-                        rows: width,
-                        cols: CHAIN_IDX_BLOCK,
-                    },
-                    TensorShape {
-                        rows: l_rows,
-                        cols: CHAIN_IDX_BLOCK,
-                    },
-                    TensorShape { rows: hidden, cols },
-                    TensorShape {
-                        rows: width,
-                        cols: hidden,
-                    },
+                    TensorShape::lit(width, CHAIN_IDX_BLOCK),
+                    TensorShape::lit(l_rows, CHAIN_IDX_BLOCK),
+                    TensorShape::lit(hidden, cols),
+                    TensorShape::lit(width, hidden),
                 ],
                 num_sources: 3,
                 nodes: vec![SubtileNode {
@@ -7099,7 +7168,7 @@ mod tests {
         // base: 4 q-heads / 1 kv-head / hd 128 ⇒ q width 512, kv width 128.
         let (t, s) = (2u32, 5u32);
         let graph = |attention: Attention| {
-            let shape = |rows: u32, cols: u32| TensorShape { rows, cols };
+            let shape = |rows: u32, cols: u32| TensorShape::lit(rows, cols);
             let tensors = vec![
                 shape(t, 512), // 0: q
                 shape(s, 128), // 1: k
@@ -7113,6 +7182,7 @@ mod tests {
             let regions = vec![whole(0, &tensors), whole(1, &tensors), whole(2, &tensors)];
             let out = whole(3, &tensors);
             SubtileIR {
+                dims: Dims::default(),
                 tensors,
                 num_sources: 3,
                 nodes: vec![SubtileNode::<NeoX> {
@@ -7153,19 +7223,17 @@ mod tests {
         // K=1 and the activation is [1]: the weight row IS the logits row.
         let draw = |w0: &[f32; 5]| -> Vec<f32> {
             let input = crate::lower::LoweringInput {
+                dims: Dims::default(),
                 exported: None,
-                sources: vec![
-                    SourceShape { rows: 1, cols: 1 },
-                    SourceShape { rows: 1, cols: 5 },
-                ],
-                ops: vec![OpDesc {
-                    op: SubOp::MatmulTile {
+                sources: vec![SourceShape::lit(1, 1), SourceShape::lit(1, 5)],
+                ops: vec![OpDesc::literal(
+                    SubOp::MatmulTile {
                         n: 5,
                         weight: crate::lower::GemmWeight::Dense,
                     },
-                    m: 1,
-                    inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-                }],
+                    1,
+                    vec![InputRef::Ext(0), InputRef::Ext(1)],
+                )],
                 result: 0,
             };
             let mut g = lower_region(&input, nz(64));
@@ -7174,7 +7242,7 @@ mod tests {
             // The twenty tables are the worker's load-time staging, which the reference
             // never reads, so they ride as zeros at the minted graph's own sizes.
             let mut srcs: Vec<Vec<f32>> = (0..g.num_sources as usize)
-                .map(|s| vec![0.0; (g.tensors[s].rows * g.tensors[s].cols) as usize])
+                .map(|s| vec![0.0; (g.tensors[s].rows.len() * g.tensors[s].cols.len()) as usize])
                 .collect();
             srcs[0] = vec![1.0];
             srcs[1] = w0.to_vec();
@@ -7208,19 +7276,17 @@ mod sample_rows_tests {
     /// splice seat with — handed to `lower_region`.
     fn lm_head(m: u32) -> SubtileIR<NeoX> {
         let input = LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: m, cols: 1 },
-                SourceShape { rows: 1, cols: 5 },
-            ],
-            ops: vec![OpDesc {
-                op: SubOp::MatmulTile {
+            sources: vec![SourceShape::lit(m, 1), SourceShape::lit(1, 5)],
+            ops: vec![OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 5,
                     weight: GemmWeight::Dense,
                 },
                 m,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            }],
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            )],
             result: 0,
         };
         lower_region(&input, std::num::NonZeroU32::new(64).unwrap())
@@ -7253,19 +7319,19 @@ mod sample_rows_tests {
             assert_eq!(rows, k, "the node's own row count is k = {k}");
             let logits = &sample.inputs[0];
             assert_eq!(
-                (logits.region.rows.start, logits.region.rows.len),
+                (logits.region.rows.start, logits.region.rows.len()),
                 (0, k),
                 "the draw reads rows 0..k of the logits storage at k = {k}"
             );
             assert_eq!(
-                g.tensors[logits.tensor.index()].rows,
+                g.tensors[logits.tensor.index()].rows.len(),
                 mq,
                 "the result tensor's DECLARED rows stay mq — only the region states the fold"
             );
             assert_eq!(
                 (
                     sample.output.region.rows.start,
-                    sample.output.region.rows.len
+                    sample.output.region.rows.len()
                 ),
                 (0, k),
                 "the idx stick holds k = {k} picks"
@@ -7275,7 +7341,7 @@ mod sample_rows_tests {
             // [k, 1] i32 source, one row per request.
             let seed = g.tensors[mint.seed_words[0].index()];
             assert_eq!(
-                (seed.rows, seed.cols),
+                (seed.rows.len(), seed.cols.len()),
                 (k, 1),
                 "the per-row seat sits at k = {k} rows"
             );
@@ -7295,6 +7361,6 @@ mod sample_rows_tests {
             .iter()
             .find(|n| matches!(n.op, SubOp::Sample { .. }))
             .expect("the mint appended the draw");
-        assert_eq!(sample.inputs[0].region.rows.len, mq);
+        assert_eq!(sample.inputs[0].region.rows.len(), mq);
     }
 }

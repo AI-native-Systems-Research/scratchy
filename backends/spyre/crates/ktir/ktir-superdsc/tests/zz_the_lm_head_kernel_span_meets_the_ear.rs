@@ -31,6 +31,7 @@ use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{
 };
 use ktir_superdsc::sdsc_abstract::{KernelTag, MatK, MatM, MatN, Stk};
 use ktir_superdsc::superdsc_opspec::Df;
+use ktir_superdsc::wire::Dim;
 
 /// The refused op's own geometry, read off the 2026-11-17 bake (`sdsc_41.json`):
 /// `N_ {in: 3840, out: 262144, mb: 7}`, `numWkSlicesPerDim {in: 1, mb: 7, out: 4}`,
@@ -63,9 +64,9 @@ fn whole_form(m: MatM, k: MatK, n: MatN) -> Op {
     let (mu, ku, nu) = (m.get(), k.get(), n.get());
     assemble_matmul_seeded(
         &op_name(m, k, n),
-        mu,
-        nu,
-        ku,
+        m,
+        n,
+        k,
         1,
         &rb("a", mu, ku),
         &Stk::<KernelTag>::kernel(ku as usize, nu as usize, "w"),
@@ -119,35 +120,35 @@ fn the_whole_form_is_the_refused_op() {
         PER_CORE_OUT as u64 * K as u64
     );
     let sp = op.op.as_ref().expect("a descriptor");
-    assert_eq!(sp.numWkSlicesPerDim_["mb"], M, "mb splits per the bake");
     assert_eq!(
-        sp.numWkSlicesPerDim_["out"], OUT_SPLIT,
+        sp.work.slices(Dim::Mb).expect("a split mb"),
+        M,
+        "mb splits per the bake"
+    );
+    assert_eq!(
+        sp.work.slices(Dim::Out).expect("a split out"),
+        OUT_SPLIT,
         "out splits per the bake"
     );
-    assert_eq!(sp.numWkSlicesPerDim_.get("in").copied().unwrap_or(1), 1);
-    let dsc = op
-        .op
-        .as_ref()
-        .and_then(|o| o.dscs_.first())
-        .and_then(|m| m.values().next())
-        .expect("a dsc");
+    assert_eq!(sp.work.slices(Dim::In).unwrap_or(1), 1);
+    let dsc = op.op.as_ref().expect("a descriptor");
     // The trips divide BOTH the iteration extent and the per-core stage — the
     // per-trip form `rewrite_op_for_time_tile` writes — and they must COVER the
     // vocabulary exactly: `time · N_.out_ == n`.
     assert_eq!(
-        op.time as i64 * dsc.N_.out_,
+        op.time as i64 * i64::from(dsc.n().get(Dim::Out).expect("N_ out")),
         N as i64,
         "the {} trips of N_.out_ {} must sum to the whole vocabulary",
         op.time,
-        dsc.N_.out_
+        i64::from(dsc.n().get(Dim::Out).expect("N_ out"))
     );
     assert_eq!(
-        op.time as i64 * dsc.dataStageParam_["0"].ss_.out_,
+        op.time as i64 * i64::from(dsc.per_core().get(Dim::Out).expect("per-core out")),
         PER_CORE_OUT as i64,
         "the trips divide the per-core out extent exactly"
     );
     // The per-trip kernel span — the trip's per-core `out` times the whole `in` — fits the EAR.
-    let per_trip = dsc.dataStageParam_["0"].ss_.out_ * K as i64;
+    let per_trip = i64::from(dsc.per_core().get(Dim::Out).expect("per-core out")) * K as i64;
     assert!(
         per_trip as u64 <= (1u64 << 21) * 64,
         "the per-trip kernel span {per_trip} elements must fit the EAR"
@@ -155,7 +156,10 @@ fn the_whole_form_is_the_refused_op() {
     eprintln!(
         "M7 HEAD: {} trips, N_.out_ {}, per-core ss_ {{in: {}, out: {}}} — per-trip span \
          {per_trip} elements",
-        op.time, dsc.N_.out_, dsc.dataStageParam_["0"].ss_.in_, dsc.dataStageParam_["0"].ss_.out_,
+        op.time,
+        i64::from(dsc.n().get(Dim::Out).expect("N_ out")),
+        i64::from(dsc.per_core().get(Dim::In).expect("per-core in")),
+        i64::from(dsc.per_core().get(Dim::Out).expect("per-core out")),
     );
 }
 
@@ -173,15 +177,17 @@ fn the_one_row_head_stays_whole_dxp() {
         "the one-row 12b head (span 31,457,280) fits the EAR — whole-dxp"
     );
     let sp = op.op.as_ref().expect("a descriptor");
-    assert_eq!(sp.numWkSlicesPerDim_["out"], 32, "the one-row fill split");
-    let dsc = op
-        .op
-        .as_ref()
-        .and_then(|o| o.dscs_.first())
-        .and_then(|m| m.values().next())
-        .expect("a dsc");
-    assert_eq!(dsc.N_.out_, N as i64);
-    assert_eq!(dsc.dataStageParam_["0"].ss_.out_, (N / 32) as i64);
+    assert_eq!(
+        sp.work.slices(Dim::Out).expect("a split out"),
+        32,
+        "the one-row fill split"
+    );
+    let dsc = op.op.as_ref().expect("a descriptor");
+    assert_eq!(i64::from(dsc.n().get(Dim::Out).expect("N_ out")), N as i64);
+    assert_eq!(
+        i64::from(dsc.per_core().get(Dim::Out).expect("per-core out")),
+        (N / 32) as i64
+    );
 }
 
 /// granite's head — 21× inside the EAR, whole-dxp, unchanged.
@@ -209,7 +215,7 @@ fn the_12b_two_row_head_stays_whole_dxp() {
     // time term `hasMutableAddrOverflow` compares: 124,927,872), so a span that fits is one dxp
     // accepts — the law is never looser than dxp's own.
     let sp = op.op.as_ref().expect("a descriptor");
-    let span = (N / sp.numWkSlicesPerDim_["out"]) as u64 * K as u64;
+    let span = (N / sp.work.slices(Dim::Out).expect("a split out")) as u64 * K as u64;
     assert_eq!(
         span, 125_829_120,
         "the division dxp was run on: {{in:2, mb:2, out:8}}"
@@ -230,14 +236,10 @@ fn the_heads_at_the_ear_take_the_form_their_span_says() {
             MatK::of_in_features(k),
             MatN::of_out_features(N),
         );
-        let dsc = op
-            .op
-            .as_ref()
-            .and_then(|o| o.dscs_.first())
-            .and_then(|m| m.values().next())
-            .expect("a dsc");
+        let dsc = op.op.as_ref().expect("a descriptor");
         // The whole-dxp division's per-core `out`: the trips divide it, so undo them.
-        let per_core_out = op.time as u64 * dsc.dataStageParam_["0"].ss_.out_ as u64;
+        let per_core_out =
+            op.time as u64 * i64::from(dsc.per_core().get(Dim::Out).expect("per-core out")) as u64;
         let span = per_core_out * k as u64;
         assert!(
             span.abs_diff(LIMIT) * 20 < LIMIT,
@@ -270,14 +272,9 @@ fn the_31b_two_row_head_takes_the_trips() {
         op.time > 1,
         "the 31b two-row head (span 176,160,768) is past the EAR — trips"
     );
-    let dsc = op
-        .op
-        .as_ref()
-        .and_then(|o| o.dscs_.first())
-        .and_then(|m| m.values().next())
-        .expect("a dsc");
+    let dsc = op.op.as_ref().expect("a descriptor");
     assert_eq!(
-        op.time as i64 * dsc.N_.out_,
+        op.time as i64 * i64::from(dsc.n().get(Dim::Out).expect("N_ out")),
         N as i64,
         "the trips cover the vocabulary exactly"
     );

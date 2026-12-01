@@ -135,8 +135,12 @@ fn main() -> Result<()> {
         let e = assemble_pointwise_broadcast::<ktir_superdsc::collective::TpWorld<1>>(
             "PW",
             "multiply",
-            ktir_superdsc::sdsc_abstract::RowCount::of_token_rows(8),
-            ktir_superdsc::sdsc_abstract::BlockCols::of_feature_cols(2048),
+            ktir_superdsc::sdsc_abstract::RowCount::of_token_rows(
+                ktir_superdsc::extent::Extent::lit(8),
+            ),
+            ktir_superdsc::sdsc_abstract::BlockCols::of_feature_cols(
+                ktir_superdsc::extent::Extent::lit(2048),
+            ),
             &ops,
             &rbh("Tensor2", 8, 2048)?,
             &mut sib,

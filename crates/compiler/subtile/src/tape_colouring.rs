@@ -629,7 +629,7 @@ pub fn colour_tape(
         Some(Operand::Step(q)) => steps[*q].shape,
         Some(Operand::Source(t)) => {
             let shape = graph.shape(*t);
-            (shape.rows, shape.cols)
+            (shape.rows.len(), shape.cols.len())
         }
         None => {
             missing.set(missing.get().or(Some(k)));
@@ -697,7 +697,7 @@ fn steps_of<'a>(
                 op: s.op,
                 rule: (facts.rule)(s.op),
                 operands: s.operands,
-                shape: (shape.rows, shape.cols),
+                shape: (shape.rows.len(), shape.cols.len()),
                 output: s.output,
             }
         })
@@ -707,6 +707,7 @@ fn steps_of<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::Dims;
     use crate::lower::{ArchOp, GemmWeight, InputRef, LoweringInput, OpDesc};
     use crate::subtile_ir::{
         EwKind, GainConvention, RowScale, SourceShape, ValidatedGraph, lower_region,
@@ -752,15 +753,11 @@ mod tests {
 
     fn gemm(n: u32, inputs: Vec<InputRef>) -> OpDesc {
         let weight = GemmWeight::Dense;
-        OpDesc {
-            op: SubOp::MatmulTile { n, weight },
-            m: 1,
-            inputs,
-        }
+        OpDesc::literal(SubOp::MatmulTile { n, weight }, 1, inputs)
     }
 
     fn op(op: ArchOp, m: u32, inputs: Vec<InputRef>) -> OpDesc {
-        OpDesc { op, m, inputs }
+        OpDesc::literal(op, m, inputs)
     }
 
     fn weights(n: usize) -> Vec<SourceBinding> {
@@ -788,9 +785,10 @@ mod tests {
         folds: impl Fn(&[SlotId]) -> FoldFacts,
     ) -> Result<(Vec<Option<u32>>, TapeColouring), ColourError> {
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: sources
                 .iter()
-                .map(|&(rows, cols)| SourceShape { rows, cols })
+                .map(|&(rows, cols)| SourceShape::lit(rows, cols))
                 .collect(),
             result: ops.len() - 1,
             exported: None,
@@ -1035,9 +1033,10 @@ mod tests {
             gemm(128, vec![Op(4), Ext(2)]),
         ];
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: [(1, 64), (64, 64), (64, 128), (128, 64)]
                 .iter()
-                .map(|&(rows, cols)| SourceShape { rows, cols })
+                .map(|&(rows, cols)| SourceShape::lit(rows, cols))
                 .collect(),
             result: ops.len() - 1,
             exported: None,
@@ -1053,7 +1052,7 @@ mod tests {
                 Instr::Compute { node, writes, .. } => {
                     let node = &graph.nodes[node.index()];
                     let shape = graph.shape(node.output.tensor);
-                    Some((*writes, &node.op, (shape.rows, shape.cols)))
+                    Some((*writes, &node.op, (shape.rows.len(), shape.cols.len())))
                 }
                 _ => None,
             })
@@ -1095,21 +1094,22 @@ mod tests {
         };
         let (m, half) = (4, 128);
         let ops = vec![
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 2 * half,
                     weight: GemmWeight::Dense,
                 },
                 m,
-                inputs: vec![Ext(0), Ext(1)],
-            },
+                vec![Ext(0), Ext(1)],
+            ),
             op(SubOp::GateSplit { half_cols: half }, m, vec![Op(0)]),
             op(SubOp::GateApply, m, vec![Op(1), Op(1)]),
         ];
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: [(m, 64), (64, 2 * half)]
                 .iter()
-                .map(|&(rows, cols)| SourceShape { rows, cols })
+                .map(|&(rows, cols)| SourceShape::lit(rows, cols))
                 .collect(),
             result: ops.len() - 1,
             exported: None,
@@ -1255,9 +1255,10 @@ mod tests {
             colour_zero: SourceBinding::EmbeddedHidden,
         };
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: [(1, 64), (64, 64), (1, 64)]
                 .iter()
-                .map(|&(rows, cols)| SourceShape { rows, cols })
+                .map(|&(rows, cols)| SourceShape::lit(rows, cols))
                 .collect(),
             result: 1,
             exported: None,

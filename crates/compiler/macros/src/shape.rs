@@ -91,6 +91,12 @@ pub fn eval_closed_dim(d: &Dim, bounds: &std::collections::BTreeMap<String, u64>
         Dim::Add(terms) => terms
             .iter()
             .try_fold(0u64, |acc, t| eval_closed_dim(t, bounds).map(|v| acc + v)),
+        Dim::CeilDiv(num, den) => {
+            let n = eval_closed_dim(num, bounds)?;
+            let d = eval_closed_dim(den, bounds)?;
+            n.checked_add(d.checked_sub(1)?)?.checked_div(d)
+        }
+        Dim::Min(a, b) => Some(eval_closed_dim(a, bounds)?.min(eval_closed_dim(b, bounds)?)),
         Dim::Div(num, den) | Dim::FloorDiv(num, den) => {
             let n = eval_closed_dim(num, bounds)?;
             let d = eval_closed_dim(den, bounds)?;

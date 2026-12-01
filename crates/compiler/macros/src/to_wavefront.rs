@@ -36,9 +36,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use scratchy_ir::model_facts::ModelFacts;
+use scratchy_subtile::extent::{DimId, Dims, Extent};
 use scratchy_subtile::handoff::{BundleTensor, Expansion, ExpansionId};
 use scratchy_subtile::lower::{
-    AffineInt4, ArchOp, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput, OpDesc,
+    AffineInt4, ArchOp, ColsDim, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput,
+    OpDesc,
 };
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
@@ -48,6 +50,7 @@ use scratchy_subtile::subtile_ir::{
 
 use crate::classified::{ExternKind, OpKind, UnrollIndex};
 use crate::config::ModelParams;
+use crate::dim::{Dim, Shape, canonical_mul};
 use crate::fuf::{Fuf, FufInput, FufNode, TileId};
 use crate::quantization::StorageFormat;
 use crate::shape::Inferred;
@@ -236,6 +239,10 @@ struct Builder<'a> {
     norm_gain_add_tiles: HashMap<usize, u32>,
     bounds: BTreeMap<String, u64>, // model bounds + num_tokens=1
     sources: Vec<SourceShape>,
+    /// The dims every source's and op's extents name.
+    dims: Dims,
+    /// The token count `m`, of its bound `num_tokens`.
+    tokens: Extent,
     bindings: Vec<SourceBinding>,
     ops: Vec<OpDesc>,
     /// FUF `(tile_id, slot)` → its producer in the wavefront graph.
@@ -277,8 +284,10 @@ struct Builder<'a> {
 struct Experts {
     experts: NumExperts,
     k: TopK,
-    inter: u32,
-    hidden: u32,
+    /// `k`, of its bound.
+    top_k: Extent,
+    inter: Extent,
+    hidden: Extent,
     weight: ExpertWeight,
     bundle: ExpertBundle,
     body: ExpertBody,
@@ -286,12 +295,28 @@ struct Experts {
 }
 
 impl<'a> Builder<'a> {
+    /// Push `op`, whose width is an operand's or the compiler's.
     fn push_op(&mut self, op: ArchOp, inputs: Vec<InputRef>) -> usize {
+        assert!(
+            !op.carries_cols(),
+            "{} carries its own width: push it with the dim of it",
+            op.name()
+        );
+        self.push_desc(op, inputs, ColsDim::Derived)
+    }
+
+    /// Push `op`, which carries its own width, `cols`.
+    fn push_own(&mut self, op: ArchOp, inputs: Vec<InputRef>, cols: DimId) -> usize {
+        self.push_desc(op, inputs, ColsDim::Of(cols))
+    }
+
+    fn push_desc(&mut self, op: ArchOp, inputs: Vec<InputRef>, cols: ColsDim) -> usize {
         let idx = self.ops.len();
         self.ops.push(OpDesc {
             op,
-            m: self.m,
+            m: self.tokens,
             inputs,
+            cols,
         });
         let guard = None;
         let expansion = self.expanding.map(|id| Expansion { id, guard });
@@ -310,9 +335,13 @@ impl<'a> Builder<'a> {
     }
 
     /// Each row's `k` highest-scoring experts, from the router's `logits`.
-    fn route_top_k(&mut self, logits: usize, k: TopK) -> usize {
+    fn route_top_k(&mut self, logits: usize, k: TopK, top_k: Extent) -> usize {
         let sorted = self.push(SubOp::RouteArgsort, &[logits]);
-        self.push(SubOp::RouteTopK { k }, &[sorted])
+        self.push_own(
+            SubOp::RouteTopK { k },
+            vec![InputRef::Op(sorted)],
+            top_k.dim(),
+        )
     }
 
     /// The expert half: the `(token, expert)` pairs of `x` sorted by expert, projected by
@@ -343,7 +372,10 @@ impl<'a> Builder<'a> {
             k,
             bundle,
         };
-        let pairs = self.push_op(sort, vec![x, InputRef::Op(indices)]);
+        let (inter, hidden) = (e.inter, e.hidden);
+        let pairs_of = |me: &mut Self, w: Extent| me.product(w, e.top_k).dim();
+        let (inter_pairs, hidden_pairs) = (pairs_of(self, inter), pairs_of(self, hidden));
+        let pairs = self.push_own(sort, vec![x, InputRef::Op(indices)], hidden_pairs);
         let rows = |r: usize, w: InputRef, s: InputRef| match weight {
             ExpertWeight::Affine(_) | ExpertWeight::Fp8Dynamic => {
                 vec![InputRef::Op(r), InputRef::Op(pairs), w, s]
@@ -353,27 +385,84 @@ impl<'a> Builder<'a> {
         let act = match e.body {
             ExpertBody::Gated(act) => {
                 let (gw, gs) = bank(ExpertProj::Gate);
-                let gate = self.push_op(matmul(ExpertProj::Gate, e.inter), rows(pairs, gw, gs));
+                let gate = matmul(ExpertProj::Gate, inter.len());
+                let gate = self.push_own(gate, rows(pairs, gw, gs), inter_pairs);
                 let (uw, us) = bank(ExpertProj::Up);
-                let up = self.push_op(matmul(ExpertProj::Up, e.inter), rows(pairs, uw, us));
+                let up = matmul(ExpertProj::Up, inter.len());
+                let up = self.push_own(up, rows(pairs, uw, us), inter_pairs);
                 self.push(SubOp::ExpertGatedAct { act }, &[gate, up])
             }
             ExpertBody::Ungated(act) => {
                 let (uw, us) = bank(ExpertProj::Up);
-                let up = self.push_op(matmul(ExpertProj::Up, e.inter), rows(pairs, uw, us));
+                let up = matmul(ExpertProj::Up, inter.len());
+                let up = self.push_own(up, rows(pairs, uw, us), inter_pairs);
                 self.push(SubOp::ExpertAct { act }, &[up])
             }
         };
         let (dw, ds) = bank(ExpertProj::Down);
-        let down = self.push_op(matmul(ExpertProj::Down, e.hidden), rows(act, dw, ds));
+        let down = matmul(ExpertProj::Down, hidden.len());
+        let down = self.push_own(down, rows(act, dw, ds), hidden_pairs);
         let tokens = self.push(SubOp::ExpertUnsort, &[down, pairs]);
-        let (hidden, shared) = (e.hidden, e.shared);
-        let sum = self.push(SubOp::ExpertCombine { hidden, shared }, &[tokens, scores]);
+        let combine = SubOp::ExpertCombine {
+            hidden: hidden.len(),
+            shared: e.shared,
+        };
+        let sum = self.push_own(
+            combine,
+            vec![InputRef::Op(tokens), InputRef::Op(scores)],
+            hidden.dim(),
+        );
         self.expanding = None;
         sum
     }
 
-    fn push_source(&mut self, rows: u32, cols: u32, binding: SourceBinding) -> usize {
+    /// The bound `key`'s extent: its value under the walk's bounds, of `Dim::Bound(key)`.
+    fn bound(&mut self, key: &str) -> Option<Extent> {
+        let n = *self.bounds.get(key)? as u32;
+        Some(self.dims.extent(Dim::Bound(key.to_string()), n))
+    }
+
+    /// `dim`'s extent under the walk's bounds.
+    fn extent(&mut self, dim: &Dim) -> Option<Extent> {
+        let n = crate::weight_vocab::eval_dim_with(dim, &self.bounds)? as u32;
+        Some(self.dims.extent(dim.clone(), n))
+    }
+
+    /// The extent `n` a typed fact or a config read states: of the first of `keys` the walk's
+    /// bounds give that value, else the literal — the number is then a fact of its own.
+    fn fact(&mut self, keys: &[&str], n: u32) -> Extent {
+        for key in keys {
+            if let Some(e) = self.bound(key).filter(|e| e.len() == n) {
+                return e;
+            }
+        }
+        Extent::lit(n)
+    }
+
+    /// The kv width `n` of `layer`'s cache: the extent its rotary writer's prefix source was
+    /// pushed at, else the fact's own.
+    fn kv_width(&mut self, layer: u64, n: u32) -> Extent {
+        match self.prefix.get(&(layer, n)) {
+            Some(&(pk, _)) => self.sources[pk].cols,
+            None => self.fact(&["kv_dim", "k_global_dim"], n),
+        }
+    }
+
+    /// The rope head dim `n`'s extent, stated to the graph as its [`DimFact::HeadDim`].
+    fn rope_head(&mut self, n: u32) -> Extent {
+        let e = self.fact(&["head_dim", "global_head_dim"], n);
+        self.dims
+            .state(scratchy_subtile::extent::DimFact::HeadDim, e);
+        e
+    }
+
+    /// `a · b`, the product's dim interned.
+    fn product(&mut self, a: Extent, b: Extent) -> Extent {
+        let dim = canonical_mul(vec![self.dims.dim(a.dim()), self.dims.dim(b.dim())]);
+        self.dims.extent(dim, a.len() * b.len())
+    }
+
+    fn push_source(&mut self, rows: Extent, cols: Extent, binding: SourceBinding) -> usize {
         let e = self.sources.len();
         self.sources.push(SourceShape { rows, cols });
         self.bindings.push(binding);
@@ -427,16 +516,20 @@ impl<'a> Builder<'a> {
                 tile,
                 what: "weight (no inferred shape)",
             })?;
-        let dims = eval_shape_with(shape, &self.bounds).ok_or(BridgeError::UnresolvedShape {
+        let unresolved = BridgeError::UnresolvedShape {
             tile,
             what: "weight shape has unresolved dim",
-        })?;
-        let (rows, cols) = match dims.as_slice() {
-            [n] => (1u32, *n as u32),
-            [r, c] => (*r as u32, *c as u32),
+        };
+        let shape: Shape = shape.clone();
+        let (rows, cols) = match shape.as_slice() {
+            [n] => (Some(Extent::lit(1)), self.extent(n)),
+            [r, c] => (self.extent(r), self.extent(c)),
             // Expert bundles are rank-3 `[experts, n, k]`; the tape
             // source is an opaque bundle — fold the leading dims.
-            [e, r, c] => ((*e * *r) as u32, *c as u32),
+            [e, r, c] => (
+                self.extent(&canonical_mul(vec![e.clone(), r.clone()])),
+                self.extent(c),
+            ),
             other => {
                 eprintln!("[to-wavefront] tile {} weight dims = {other:?}", tile.0);
                 return Err(BridgeError::UnresolvedShape {
@@ -444,6 +537,9 @@ impl<'a> Builder<'a> {
                     what: "weight rank not 1, 2 or 3",
                 });
             }
+        };
+        let (Some(rows), Some(cols)) = (rows, cols) else {
+            return Err(unresolved);
         };
         let e = self.push_source(rows, cols, SourceBinding::Weight { id, index });
         self.weight_src.insert((id, index), e);
@@ -466,19 +562,24 @@ impl<'a> Builder<'a> {
         self.resolve(tile, &inp)
     }
 
-    /// Output dims `(rows, cols)` of one tile slot, resolved to concrete
-    /// integers. Rank-1 shapes are treated as `[1, n]`.
-    fn out_cols(&self, tile: TileId, slot: usize, what: &'static str) -> Result<u32, BridgeError> {
+    /// The output width of one tile slot (its shape's last dim), resolved to a concrete
+    /// integer, with its dim. Rank-1 shapes are treated as `[1, n]`.
+    fn out_cols(
+        &mut self,
+        tile: TileId,
+        slot: usize,
+        what: &'static str,
+    ) -> Result<Extent, BridgeError> {
         let node = self.fuf.get(tile);
         let shape = node
             .outputs
             .get(slot)
             .ok_or(BridgeError::UnresolvedShape { tile, what })?;
-        let dims = eval_shape_with(shape, &self.bounds)
+        eval_shape_with(shape, &self.bounds).ok_or(BridgeError::UnresolvedShape { tile, what })?;
+        let last = shape
+            .last()
             .ok_or(BridgeError::UnresolvedShape { tile, what })?;
-        dims.last()
-            .copied()
-            .map(|c| c as u32)
+        self.extent(last)
             .ok_or(BridgeError::UnresolvedShape { tile, what })
     }
 
@@ -486,13 +587,13 @@ impl<'a> Builder<'a> {
     /// `cols` (`heads * head_dim`), memoized per width. The worker fills them by
     /// tiling the per-position rotary row across heads; the sendnn graph reads
     /// them whole (no in-graph `Concat`-tile, which crashes the partitioner).
-    fn cos_sin(&mut self, cols: u32, local: bool) -> (usize, usize) {
-        if let Some(cs) = self.cos_sin.get(&(cols, local)) {
+    fn cos_sin(&mut self, cols: Extent, local: bool) -> (usize, usize) {
+        if let Some(cs) = self.cos_sin.get(&(cols.len(), local)) {
             return *cs;
         }
-        let cos = self.push_source(self.m, cols, SourceBinding::Cos { local });
-        let sin = self.push_source(self.m, cols, SourceBinding::Sin { local });
-        self.cos_sin.insert((cols, local), (cos, sin));
+        let cos = self.push_source(self.tokens, cols, SourceBinding::Cos { local });
+        let sin = self.push_source(self.tokens, cols, SourceBinding::Sin { local });
+        self.cos_sin.insert((cols.len(), local), (cos, sin));
         (cos, sin)
     }
 
@@ -505,13 +606,15 @@ impl<'a> Builder<'a> {
     /// one layer's K and V caches share a width, and a second call from the SAME class finds its
     /// pair; a wrong pairing would be caught by the SubtileIR shape validator, which refuses a
     /// cache region wider than its source.
-    fn prefix_for(&mut self, layer: u64, kvdim: u32) -> (usize, usize) {
-        if let Some(pp) = self.prefix.get(&(layer, kvdim)) {
+    fn prefix_for(&mut self, layer: u64, kvdim: Extent) -> (usize, usize) {
+        if let Some(pp) = self.prefix.get(&(layer, kvdim.len())) {
             return *pp;
         }
-        let pk = self.push_source(self.pool_rows, kvdim, SourceBinding::PrefixK { layer });
-        let pv = self.push_source(self.pool_rows, kvdim, SourceBinding::PrefixV { layer });
-        self.prefix.insert((layer, kvdim), (pk, pv));
+        // The pool's rows are the bake's KV pool, a number of its own.
+        let rows = Extent::lit(self.pool_rows);
+        let pk = self.push_source(rows, kvdim, SourceBinding::PrefixK { layer });
+        let pv = self.push_source(rows, kvdim, SourceBinding::PrefixV { layer });
+        self.prefix.insert((layer, kvdim.len()), (pk, pv));
         (pk, pv)
     }
 }
@@ -812,9 +915,13 @@ pub fn lower_decode_to_wavefront(
     let attn = || attention.ok_or(BridgeError::NoAttentionFacts);
     // The latent rows a multi-head latent attention caches its KV as: the facts' own geometry.
     let latent = attention.and_then(|a| a.latent());
+    let mut dims = Dims::default();
+    let tokens = dims.extent(Dim::Bound("num_tokens".into()), m);
     let mut bx = Builder {
         fuf,
         model,
+        dims,
+        tokens,
         gain_offsets: HashMap::new(),
         norm_gain_add_tiles: HashMap::new(),
         inferred,
@@ -900,7 +1007,7 @@ pub fn lower_decode_to_wavefront(
             // tile's output is a read-only graph Source.
             OpKind::Embed => {
                 let cols = bx.out_cols(tile, 0, "embed output")?;
-                let e = bx.push_source(m, cols, SourceBinding::EmbeddedHidden);
+                let e = bx.push_source(bx.tokens, cols, SourceBinding::EmbeddedHidden);
                 bx.produced.insert((tile.0, 0), Producer::Ext(e));
             }
             // MmEmbedSplice is the multimodal placeholder splice the
@@ -992,7 +1099,8 @@ pub fn lower_decode_to_wavefront(
                     tile,
                     what: "reshape rows neither multiply nor divide num_tokens",
                 })?;
-                let idx = bx.push_op(SubOp::Reshape { rows, cols }, vec![x]);
+                let width = bx.out_cols(tile, 0, "reshape target cols")?;
+                let idx = bx.push_own(SubOp::Reshape { rows, cols }, vec![x], width.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1010,6 +1118,7 @@ pub fn lower_decode_to_wavefront(
                         what: "gemm n/k",
                     },
                 )?;
+                let n_extent = bx.out_cols(tile, 0, "gemm n")?;
                 let act = bx.input_at(tile, 0)?;
                 let w = bx.input_at(tile, 1)?;
                 let _ = k; // k is now derived from in0_cols at lower-time
@@ -1068,8 +1177,8 @@ pub fn lower_decode_to_wavefront(
                             }
                         };
                         let ws = bx.push_source(
-                            1,
-                            n,
+                            Extent::lit(1),
+                            n_extent,
                             SourceBinding::WeightScale {
                                 id: wid,
                                 index: widx,
@@ -1079,7 +1188,7 @@ pub fn lower_decode_to_wavefront(
                     }
                     _ => vec![act, w],
                 };
-                let idx = bx.push_op(SubOp::MatmulTile { n, weight }, inputs);
+                let idx = bx.push_own(SubOp::MatmulTile { n, weight }, inputs, n_extent.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1136,6 +1245,7 @@ pub fn lower_decode_to_wavefront(
                     scratchy_subtile::subtile_ir::RopeClass::Global
                 };
                 let head_dim = rope.head_dim(attention);
+                bx.rope_head(head_dim.get());
                 let (cos_q, sin_q) = bx.cos_sin(q_cols, local_rope);
                 let (cos_k, sin_k) = bx.cos_sin(k_cols, local_rope);
                 // E.12 — RopeAppend writes rotated K and V into the
@@ -1256,7 +1366,9 @@ pub fn lower_decode_to_wavefront(
                     }
                     let k = bx.input_at(tile, 1)?;
                     let v = bx.input_at(tile, 2)?;
-                    let idx = bx.push_op(SubOp::EncoderAttn { attention }, vec![q, k, v]);
+                    let width = bx.out_cols(tile, 0, "encoder attention cols")?;
+                    let op = SubOp::EncoderAttn { attention };
+                    let idx = bx.push_own(op, vec![q, k, v], width.dim());
                     bx.produced.insert((tile.0, 0), Producer::Op(idx));
                     result = Some(idx);
                     continue;
@@ -1288,7 +1400,8 @@ pub fn lower_decode_to_wavefront(
                 // The prefix cache at THIS layer's class width — a hybrid model's
                 // sliding and global layers have different kv widths, and the cache
                 // this attention reads is the one its own class's RopeAppend wrote.
-                let (pk, pv) = bx.prefix_for(layer, geom.kv_width());
+                let kv_width = bx.kv_width(layer, geom.kv_width());
+                let (pk, pv) = bx.prefix_for(layer, kv_width);
                 if let AttnMask::SlidingWindow { window } = mask {
                     // The k-rope for a sliding layer targets the LOCAL
                     // geometry class.
@@ -1303,7 +1416,9 @@ pub fn lower_decode_to_wavefront(
                 if let Some(s) = sinks {
                     attn_inputs.push(s);
                 }
-                let idx = bx.push_op(SubOp::attn_decode(attention, valid_len, mask), attn_inputs);
+                let width = bx.out_cols(tile, 0, "attention cols")?;
+                let op = SubOp::attn_decode(attention, valid_len, mask);
+                let idx = bx.push_own(op, attn_inputs, width.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1321,6 +1436,7 @@ pub fn lower_decode_to_wavefront(
                         }
                     )
                 });
+                bx.rope_head(head_dim.get());
                 let (cos_q, sin_q) = bx.cos_sin(q_cols, local_rope);
                 let idx = bx.push_op(
                     SubOp::rope_rotate(head_dim),
@@ -1358,10 +1474,13 @@ pub fn lower_decode_to_wavefront(
                 // The prefix cache at THIS layer's class width — a hybrid
                 // model's sliding and global layers have different kv widths,
                 // and the cache this attention reads is its own class's.
-                let (pk, pv) = bx.prefix_for(layer, geom.kv_width());
-                let idx = bx.push_op(
+                let kv_width = bx.kv_width(layer, geom.kv_width());
+                let (pk, pv) = bx.prefix_for(layer, kv_width);
+                let width = bx.out_cols(tile, 0, "shared attention cols")?;
+                let idx = bx.push_own(
                     SubOp::attn_decode(attention, bx.prefix_len, mask),
                     vec![q, InputRef::Ext(pk), InputRef::Ext(pv)],
+                    width.dim(),
                 );
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
@@ -1442,7 +1561,8 @@ pub fn lower_decode_to_wavefront(
                         op: node.op,
                         detail: "draft ring op without a layer-indexed norm",
                     })?;
-                let (cos, sin) = bx.cos_sin(head_dim.get(), false);
+                let rotary = bx.rope_head(head_dim.get());
+                let (cos, sin) = bx.cos_sin(rotary, false);
                 let norms = match node.op {
                     OpKind::DraftAttention => 1..3,
                     _ => 1..2,
@@ -1452,15 +1572,18 @@ pub fn lower_decode_to_wavefront(
                     inputs.push(bx.input_at(tile, i)?);
                 }
                 inputs.extend([InputRef::Ext(cos), InputRef::Ext(sin)]);
-                let op = match node.op {
-                    OpKind::DraftAttention => SubOp::DraftAttention {
-                        attention,
-                        layer,
-                        width: bx.out_cols(tile, 0, "draft attention cols")?,
-                    },
-                    _ => SubOp::DraftContextKv { attention, layer },
+                let idx = match node.op {
+                    OpKind::DraftAttention => {
+                        let width = bx.out_cols(tile, 0, "draft attention cols")?;
+                        let op = SubOp::DraftAttention {
+                            attention,
+                            layer,
+                            width: width.len(),
+                        };
+                        bx.push_own(op, inputs, width.dim())
+                    }
+                    _ => bx.push_op(SubOp::DraftContextKv { attention, layer }, inputs),
                 };
-                let idx = bx.push_op(op, inputs);
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1545,7 +1668,8 @@ pub fn lower_decode_to_wavefront(
                         _ => None,
                     })
                     .map(|(id, index)| {
-                        InputRef::Ext(bx.push_source(1, 1, SourceBinding::Weight { id, index }))
+                        let one = Extent::lit(1);
+                        InputRef::Ext(bx.push_source(one, one, SourceBinding::Weight { id, index }))
                     })
                     .ok_or(BridgeError::MalformedOp {
                         tile,
@@ -1620,6 +1744,12 @@ pub fn lower_decode_to_wavefront(
                     }
                 };
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
+                let count = bx.fact(&[count_key], num_experts);
+                let top_k = bx.fact(&["num_experts_per_tok"], top_k);
+                let inter = bx.fact(
+                    crate::bundles::expert_width(&bx.bounds).as_slice(),
+                    moe_inter,
+                );
                 // Qwen order: softmax over every expert, then top-k (renormalised when the
                 // config says so); Mixtral: top-k, then softmax over the chosen; GLM-4 /
                 // Nemotron-H: sigmoid+bias keys pick the top-k, the UNBIASED sigmoids gathered,
@@ -1631,7 +1761,8 @@ pub fn lower_decode_to_wavefront(
                     Routing::TopKThenSoftmax => (RouterBundle::Fused, ExpertBundle::Fused),
                 };
                 bx.expand();
-                let lg = bx.push_op(SubOp::RouterLogits { experts, router }, vec![x, w]);
+                let logits = SubOp::RouterLogits { experts, router };
+                let lg = bx.push_own(logits, vec![x, w], count.dim());
                 let shared = std::num::NonZeroU32::new(shared_inter)
                     .filter(|_| !matches!(router_flavor, Routing::TopKThenSoftmax));
                 let lg = match router_flavor {
@@ -1642,7 +1773,7 @@ pub fn lower_decode_to_wavefront(
                     ),
                     Routing::TopKThenSoftmax => lg,
                 };
-                let indices = bx.route_top_k(lg, k);
+                let indices = bx.route_top_k(lg, k, top_k);
                 let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
                 let scores = match (router_flavor, norm_topk) {
                     (Routing::SoftmaxThenTopK, true) => bx.push(SubOp::RouteRenorm, &[scores]),
@@ -1663,7 +1794,8 @@ pub fn lower_decode_to_wavefront(
                 let experts = Experts {
                     experts,
                     k,
-                    inter: moe_inter,
+                    top_k,
+                    inter,
                     hidden,
                     weight,
                     bundle,
@@ -1681,7 +1813,10 @@ pub fn lower_decode_to_wavefront(
             OpKind::GateSplit => {
                 let x = bx.input_at(tile, 0)?;
                 let cols = bx.out_cols(tile, 0, "gate_split q cols")?;
-                let idx = bx.push_op(SubOp::GateSplit { half_cols: cols }, vec![x]);
+                let op = SubOp::GateSplit {
+                    half_cols: cols.len(),
+                };
+                let idx = bx.push_own(op, vec![x], cols.dim());
                 // TWO outputs: slot 0 = q, slot 1 = gate.
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 bx.produced.insert((tile.0, 1), Producer::Op(idx));
@@ -1698,7 +1833,8 @@ pub fn lower_decode_to_wavefront(
                 let a = bx.input_at(tile, 0)?;
                 let b = bx.input_at(tile, 1)?;
                 let cols = bx.out_cols(tile, 0, "concat cols")?;
-                let idx = bx.push_op(SubOp::Concat { cols }, vec![a, b]);
+                let op = SubOp::Concat { cols: cols.len() };
+                let idx = bx.push_own(op, vec![a, b], cols.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1716,19 +1852,21 @@ pub fn lower_decode_to_wavefront(
                 let x = bx.input_at(tile, 0)?;
                 let latent = bx.out_cols(tile, 0, "mla_split latent cols")?;
                 let rope = bx.out_cols(tile, 1, "mla_split k_pe cols")?;
-                let a = bx.push_op(
+                let a = bx.push_own(
                     SubOp::SliceCols {
                         offset: 0,
-                        cols: latent,
+                        cols: latent.len(),
                     },
                     vec![x],
+                    latent.dim(),
                 );
-                let b = bx.push_op(
+                let b = bx.push_own(
                     SubOp::SliceCols {
-                        offset: latent,
-                        cols: rope,
+                        offset: latent.len(),
+                        cols: rope.len(),
                     },
                     vec![x],
+                    rope.dim(),
                 );
                 bx.produced.insert((tile.0, 0), Producer::Op(a));
                 bx.produced.insert((tile.0, 1), Producer::Op(b));
@@ -1792,20 +1930,22 @@ pub fn lower_decode_to_wavefront(
                 let op = SubOp::HeadMatmul {
                     heads: scratchy_ir::model_facts::QueryHeads::new(heads),
                     k,
-                    n,
+                    n: n.len(),
                     weight,
                 };
-                let idx = bx.push_op(op, vec![x, w]);
+                let idx = bx.push_own(op, vec![x, w], n.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
             OpKind::GatedDeltaNet | OpKind::Mamba2 => {
-                let (op, mut inputs) = if node.op == OpKind::Mamba2 {
+                let (op, mut inputs, cols) = if node.op == OpKind::Mamba2 {
                     let inner = bx.out_cols(tile, 0, "mamba2 d_inner")?;
-                    (SubOp::Mamba2 { inner }, vec![bx.input_at(tile, 0)?])
+                    let op = SubOp::Mamba2 { inner: inner.len() };
+                    (op, vec![bx.input_at(tile, 0)?], ColsDim::Of(inner.dim()))
                 } else {
                     let ins = (0..4).map(|i| bx.input_at(tile, i));
-                    (SubOp::GatedDeltaNet, ins.collect::<Result<Vec<_>, _>>()?)
+                    let ins = ins.collect::<Result<Vec<_>, _>>()?;
+                    (SubOp::GatedDeltaNet, ins, ColsDim::Derived)
                 };
                 let w = node
                     .inputs
@@ -1815,7 +1955,8 @@ pub fn lower_decode_to_wavefront(
                         _ => None,
                     })
                     .map(|(id, index)| {
-                        InputRef::Ext(bx.push_source(1, 1, SourceBinding::Weight { id, index }))
+                        let one = Extent::lit(1);
+                        InputRef::Ext(bx.push_source(one, one, SourceBinding::Weight { id, index }))
                     })
                     .ok_or(BridgeError::MalformedOp {
                         tile,
@@ -1823,7 +1964,7 @@ pub fn lower_decode_to_wavefront(
                         detail: "recurrent mixer without a weight bundle",
                     })?;
                 inputs.push(w);
-                let idx = bx.push_op(op, inputs);
+                let idx = bx.push_desc(op, inputs, cols);
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -1865,20 +2006,22 @@ pub fn lower_decode_to_wavefront(
                                   id: u32,
                                   index: Option<UnrollIndex>,
                                   tensor: BundleTensor,
-                                  rows: u32,
-                                  cols: u32| {
+                                  rows: Extent,
+                                  cols: Extent| {
                     bx.push_source(
                         rows,
                         cols,
                         SourceBinding::BundleTensor { id, index, tensor },
                     )
                 };
-                let router_src = |bx: &mut Builder, tensor: BundleTensor, rows: u32, cols: u32| {
-                    bundle_src(bx, rw.0, rw.1, tensor, rows, cols)
-                };
-                let expert_src = |bx: &mut Builder, tensor: BundleTensor, rows: u32, cols: u32| {
-                    bundle_src(bx, ew.0, ew.1, tensor, rows, cols)
-                };
+                let router_src =
+                    |bx: &mut Builder, tensor: BundleTensor, rows: Extent, cols: Extent| {
+                        bundle_src(bx, rw.0, rw.1, tensor, rows, cols)
+                    };
+                let expert_src =
+                    |bx: &mut Builder, tensor: BundleTensor, rows: Extent, cols: Extent| {
+                        bundle_src(bx, ew.0, ew.1, tensor, rows, cols)
+                    };
                 let b = &bx.bounds;
                 let num_experts = b
                     .get("num_experts")
@@ -1921,36 +2064,42 @@ pub fn lower_decode_to_wavefront(
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over
                 // `expert_in`.
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
+                let count = bx.fact(&["num_experts", "num_local_experts"], num_experts);
+                let top_k = bx.fact(&["num_experts_per_tok"], top_k);
+                let inter = bx.fact(&["moe_intermediate_size", "intermediate_size"], moe_inter);
                 let hidden = bx.out_cols(tile, 0, "gemma_moe output")?;
                 let gemma = RouterBundle::Gemma;
                 // The bundle's tensors as launch sources, in block order: the router's
                 // projection (FUF `[k=hidden, n=E]`), its two gains, then each expert
                 // projection's codes and per-channel scale (stacked on-disk extents
                 // `[E·out, in]` / `[E·out, 1]`).
-                let e_rows = num_experts;
+                let e_rows = count;
+                let one = Extent::lit(1);
                 let r_gate = router_src(&mut bx, BundleTensor::RouterGate, hidden, e_rows);
-                let r_scale = router_src(&mut bx, BundleTensor::RouterScale, 1, hidden);
+                let r_scale = router_src(&mut bx, BundleTensor::RouterScale, one, hidden);
                 let r_per_expert =
-                    router_src(&mut bx, BundleTensor::RouterPerExpertScale, 1, e_rows);
-                let w_src = |bx: &mut Builder, t: BundleTensor, out: u32, inp: u32| {
-                    expert_src(bx, t, e_rows * out, inp)
+                    router_src(&mut bx, BundleTensor::RouterPerExpertScale, one, e_rows);
+                let w_src = |bx: &mut Builder, t: BundleTensor, out: Extent, inp: Extent| {
+                    let rows = bx.product(e_rows, out);
+                    expert_src(bx, t, rows, inp)
                 };
-                let s_src = |bx: &mut Builder, t: BundleTensor, out: u32| {
-                    expert_src(bx, t, e_rows * out, 1)
+                let s_src = |bx: &mut Builder, t: BundleTensor, out: Extent| {
+                    let rows = bx.product(e_rows, out);
+                    expert_src(bx, t, rows, one)
                 };
                 // A dense bank binds no scale: its "scale" is its weight, which a dense
                 // `ExpertMatmul` never reads as an operand.
-                let gate_w = w_src(&mut bx, BundleTensor::ExpertGateW, moe_inter, hidden);
+                let gate_w = w_src(&mut bx, BundleTensor::ExpertGateW, inter, hidden);
                 let gate_s = match dense {
                     true => gate_w,
-                    false => s_src(&mut bx, BundleTensor::ExpertGateS, moe_inter),
+                    false => s_src(&mut bx, BundleTensor::ExpertGateS, inter),
                 };
-                let up_w = w_src(&mut bx, BundleTensor::ExpertUpW, moe_inter, hidden);
+                let up_w = w_src(&mut bx, BundleTensor::ExpertUpW, inter, hidden);
                 let up_s = match dense {
                     true => up_w,
-                    false => s_src(&mut bx, BundleTensor::ExpertUpS, moe_inter),
+                    false => s_src(&mut bx, BundleTensor::ExpertUpS, inter),
                 };
-                let down_w = w_src(&mut bx, BundleTensor::ExpertDownW, hidden, moe_inter);
+                let down_w = w_src(&mut bx, BundleTensor::ExpertDownW, hidden, inter);
                 let down_s = match dense {
                     true => down_w,
                     false => s_src(&mut bx, BundleTensor::ExpertDownS, hidden),
@@ -1962,10 +2111,14 @@ pub fn lower_decode_to_wavefront(
                     experts,
                     router: gemma,
                 };
-                let lg = bx.push_op(logits, vec![InputRef::Op(xr), InputRef::Ext(r_gate)]);
-                let indices = bx.route_top_k(lg, k);
+                let lg = bx.push_own(
+                    logits,
+                    vec![InputRef::Op(xr), InputRef::Ext(r_gate)],
+                    count.dim(),
+                );
+                let indices = bx.route_top_k(lg, k, top_k);
                 let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
-                let scale = (hidden as f32).powf(-0.5);
+                let scale = (hidden.len() as f32).powf(-0.5);
                 let scores = bx.push(SubOp::RouteScale { scale }, &[scores]);
                 let scores = bx.push(SubOp::RouteSoftmax, &[scores]);
                 let scale = SubOp::RouteExpertScale { router: gemma };
@@ -1974,7 +2127,8 @@ pub fn lower_decode_to_wavefront(
                 let experts = Experts {
                     experts,
                     k,
-                    inter: moe_inter,
+                    top_k,
+                    inter,
                     hidden,
                     weight: match (dense, fp8) {
                         (true, _) => ExpertWeight::Dense,
@@ -2010,7 +2164,8 @@ pub fn lower_decode_to_wavefront(
                         _ => None,
                     })
                     .map(|(id, index)| {
-                        InputRef::Ext(bx.push_source(1, 1, SourceBinding::Weight { id, index }))
+                        let one = Extent::lit(1);
+                        InputRef::Ext(bx.push_source(one, one, SourceBinding::Weight { id, index }))
                     })
                     .ok_or(BridgeError::MalformedOp {
                         tile,
@@ -2072,22 +2227,27 @@ pub fn lower_decode_to_wavefront(
                     });
                 }
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
+                let count = bx.fact(&["num_experts", "num_local_experts"], num_experts);
+                let top_k = bx.fact(&["num_experts_per_tok"], top_k);
+                let inter = bx.fact(&["moe_intermediate_size", "intermediate_size"], moe_inter);
                 let router = RouterBundle::GptOss;
                 bx.expand();
                 // gpt-oss order: linear router WITH bias → top-4 over the
                 // biased logits → the biased values read back as the gathered
                 // scores → softmax over the top-4 (no renorm) — the Mixtral
                 // arm's exact post-gather sequence.
-                let lg = bx.push_op(SubOp::RouterLogits { experts, router }, vec![x, w]);
+                let logits = SubOp::RouterLogits { experts, router };
+                let lg = bx.push_own(logits, vec![x, w], count.dim());
                 let lg = bx.push_op(SubOp::RouteBias { router }, vec![InputRef::Op(lg), w]);
-                let indices = bx.route_top_k(lg, k);
+                let indices = bx.route_top_k(lg, k, top_k);
                 let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
                 let scores = bx.push(SubOp::RouteSoftmax, &[scores]);
                 let hidden = bx.out_cols(tile, 0, "gptoss_moe output")?;
                 let experts = Experts {
                     experts,
                     k,
-                    inter: moe_inter,
+                    top_k,
+                    inter,
                     hidden,
                     weight: ExpertWeight::Affine(quant),
                     bundle: ExpertBundle::GptOss,
@@ -2170,7 +2330,11 @@ pub fn lower_decode_to_wavefront(
             OpKind::LoadRows(source) => {
                 // A synthesized source tile whose width the FUF already carries.
                 let width = bx.out_cols(tile, 0, "host-staged rows cols")?;
-                let idx = bx.push_op(SubOp::LoadRows { source, width }, vec![]);
+                let op = SubOp::LoadRows {
+                    source,
+                    width: width.len(),
+                };
+                let idx = bx.push_own(op, vec![], width.dim());
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -2333,6 +2497,7 @@ pub fn lower_decode_to_wavefront(
     LoweredDecode::new(
         LoweringInput {
             sources: bx.sources,
+            dims: bx.dims,
             ops: bx.ops,
             result,
             exported,

@@ -34,12 +34,9 @@ pub fn decoder(m: u32, soft_cap: bool) -> LoweredDecode {
     let mut input = attn_layer_input(m);
     let y = input.result;
     let (g_final, w_lm) = (input.sources.len(), input.sources.len() + 1);
-    input.sources.push(SourceShape { rows: 1, cols: H });
-    input.sources.push(SourceShape {
-        rows: H,
-        cols: VOCAB,
-    });
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    input.sources.push(SourceShape::lit(1, H));
+    input.sources.push(SourceShape::lit(H, VOCAB));
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     let norm = SubOp::RmsNorm {
         eps: EPS,
         gain: GainConvention::OnePlusScale,

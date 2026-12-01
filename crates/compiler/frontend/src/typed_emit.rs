@@ -104,6 +104,16 @@ pub fn dim_type(dim: &Dim, bounds: &mut BTreeSet<String>) -> Result<String, Stri
             dim_type(n, bounds)?,
             dim_type(d, bounds)?
         )),
+        Dim::CeilDiv(n, d) => Ok(format!(
+            "CeilDiv<{}, {}>",
+            dim_type(n, bounds)?,
+            dim_type(d, bounds)?
+        )),
+        Dim::Min(a, b) => Ok(format!(
+            "Min<{}, {}>",
+            dim_type(a, bounds)?,
+            dim_type(b, bounds)?
+        )),
     }
 }
 

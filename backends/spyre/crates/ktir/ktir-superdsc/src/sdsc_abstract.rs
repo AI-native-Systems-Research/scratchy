@@ -468,84 +468,108 @@ pub const PAGE_MASK_COLS: u32 = PagedKvPool::POOL_PAGE_SLOTS.get();
 /// Not the activation's physical packing (that is [`PhysM`]), not an output-column count, not a
 /// lane count. The constructors name the row quantities that actually flow into the emitters.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MatM(u32);
+pub struct MatM(crate::extent::Extent);
 
 impl MatM {
     /// The chunk's real query rows `mq` — one output row per query row. A batched decode's requests
     /// ride this same axis (the row KIND travels separately, as `QueryRows`). Takes the typed count,
     /// so a padded row count, a shared-buffer extent or a lane count cannot fill this row slot.
     pub const fn of_query_rows(mq: QueryRowCount) -> MatM {
-        MatM(mq.get())
+        MatM(crate::extent::Extent::lit(mq.get()))
+    }
+    /// A node's token rows as the producer declared them, with their dim.
+    pub const fn of_declared_rows(m: crate::extent::Extent) -> MatM {
+        MatM(m)
     }
     /// The stick-column rows of a stick-major tensor — its tall-narrow `[sticks · rows, lanes]`
     /// image, as [`RowCount::of_stick_column_rows`] states it (this reads that product, never
     /// restates it). RoPE's lane factor sweeps them all in one op: one `[lanes, lanes]` kernel
     /// serves every stick of every head and every row.
     pub const fn of_stick_column_rows(rows: RowCount) -> MatM {
-        MatM(rows.get())
+        MatM(rows.extent())
     }
     /// A node's token rows — the dense projections, the lm-head, the fp8 W8A8 chain.
     pub const fn of_token_rows(m: u32) -> MatM {
-        MatM(m)
+        MatM(crate::extent::Extent::lit(m))
     }
     pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// The extent, with its dim.
+    pub const fn extent(self) -> crate::extent::Extent {
         self.0
     }
 }
 
 /// OUTPUT COLUMNS OF THIS MATMUL — the `out` (N) stick extent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MatN(u32);
+pub struct MatN(crate::extent::Extent);
 
 impl MatN {
     /// The score block's kv window — the column count of one online-softmax block (one stick per
     /// fold sub-block by design). Takes the block's own typed width, so the score matmul's N and
     /// the reduce sweep that consumes it are one quantity by construction.
     pub const fn of_kv_window(width: BlockCols) -> MatN {
-        MatN(width.get())
+        MatN(crate::extent::Extent::lit(width.get()))
     }
     /// Exactly ONE stick of output columns — the identity-slab copies, whose write is deliberately
     /// one stick so the op has no plane term of its own to get wrong. The width is the machine's
     /// lane count, named by the zero-sized [`Lanes`] witness, so a row count — or any of the other
     /// three 64s — cannot stand in for it.
     pub const fn one_stick(lanes: Lanes) -> MatN {
-        MatN(lanes.n())
+        MatN(crate::extent::Extent::lit(lanes.n()))
+    }
+    /// A projection's output features as the producer declared them, with their dim.
+    pub const fn of_declared_features(n: crate::extent::Extent) -> MatN {
+        MatN(n)
     }
     /// A projection's output features — N of `A[m,k]·W[k,n]`.
     pub const fn of_out_features(n: u32) -> MatN {
-        MatN(n)
+        MatN(crate::extent::Extent::lit(n))
     }
     pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// The extent, with its dim.
+    pub const fn extent(self) -> crate::extent::Extent {
         self.0
     }
 }
 
 /// CONTRACTION EXTENT OF THIS MATMUL — the `in` (K) reduction stick extent.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct MatK(u32);
+pub struct MatK(crate::extent::Extent);
 
 impl MatK {
     /// One head's feature width — the score matmul contracts Q·Kᵀ over it. Takes the typed
     /// [`HeadWidth`], so the width is whole sticks by construction and no reader re-derives it.
     pub const fn of_head_dim(hd: HeadWidth) -> MatK {
-        MatK(hd.get())
+        MatK(crate::extent::Extent::lit(hd.get()))
     }
     /// The score block's kv window — the value matmul contracts probabilities·V over it. Takes the
     /// block's own typed width, same reason as [`MatN::of_kv_window`].
     pub const fn of_kv_window(width: BlockCols) -> MatK {
-        MatK(width.get())
+        MatK(crate::extent::Extent::lit(width.get()))
     }
     /// Exactly ONE stick of contraction — the identity-kernel slab copies, whose A-side read is
     /// deliberately one stick so the copy has no plane term of its own to get wrong. The width is
     /// the machine's lane count, named by the zero-sized [`Lanes`] witness.
     pub const fn one_stick(lanes: Lanes) -> MatK {
-        MatK(lanes.n())
+        MatK(crate::extent::Extent::lit(lanes.n()))
+    }
+    /// A projection's input features as the producer declared them, with their dim.
+    pub const fn of_declared_features(k: crate::extent::Extent) -> MatK {
+        MatK(k)
     }
     /// A projection's input features — K of `A[m,k]·W[k,n]` (or one K-split block of it).
     pub const fn of_in_features(k: u32) -> MatK {
-        MatK(k)
+        MatK(crate::extent::Extent::lit(k))
     }
     pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// The extent, with its dim.
+    pub const fn extent(self) -> crate::extent::Extent {
         self.0
     }
 }
@@ -1020,8 +1044,8 @@ pub fn dev_off(dims: &[usize], stick_idx: usize, idx: &[usize]) -> usize {
 /// `self.lanes()` so a device tensor is addressed at its OWN format's stick. This is what makes an fp8
 /// (128-stick, 1-byte) weight addressable in the SAME formula without touching the fp16 path — fp16 has
 /// `stk == STK`, so every existing address is byte-identical.
-pub fn dev_off_stk(dims: &[usize], stick_idx: usize, idx: &[usize], stk: usize) -> usize {
-    debug_assert_eq!(dims.len(), idx.len());
+pub const fn dev_off_stk(dims: &[usize], stick_idx: usize, idx: &[usize], stk: usize) -> usize {
+    debug_assert!(dims.len() == idx.len());
     if dims.len() == 2 && stick_idx == 1 {
         let a = dims[0];
         let (i, j) = (idx[0], idx[1]);
@@ -1029,8 +1053,10 @@ pub fn dev_off_stk(dims: &[usize], stick_idx: usize, idx: &[usize], stk: usize) 
     } else {
         // flat row-major (device [total/64,64] stores host elements in row-major order)
         let mut off = 0usize;
-        for d in 0..dims.len() {
+        let mut d = 0;
+        while d < dims.len() {
             off = off * dims[d] + idx[d];
+            d += 1;
         }
         off
     }
@@ -1150,7 +1176,7 @@ impl DeviceExtents {
 /// The physical stick residencies. `RowBlocked`/`Kernel` share the stick-block address formula (they
 /// differ only in which axis is `FreeM` vs `Reduction`/`FreeN`); `RowScalar` is the one-lane-per-row
 /// case; `Flat` is row-major (head-major tensors).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum StickKind {
     /// Activation / matmul-A / pointwise data: `[rows, feat]` stick-blocked, `rows` = FreeM (mb).
     RowBlocked,
@@ -1188,10 +1214,10 @@ pub(crate) enum Addressing {
 /// derives it from the SAME layout that drives `dev_off` (the per-core start). A divergent walk would
 /// require changing that `StickLayout`, which changes the start too. Serializes to the exact JSON array
 /// dxp reads (`[-1,-1]` for reconstruct, `[31,2048]` for pinned) — byte-identical to the old field.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub struct DeviceWalk(Walk);
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, Hash)]
 enum Walk {
     /// dxp reconstructs the stick-blocked (RowBlocked) device_size from N_/layoutDimOrder_/stickSize_.
     /// Serializes to `[-1; rank]`. `rank` is the tensor's dim count, taken from the extents `device_walk`
@@ -1199,7 +1225,7 @@ enum Walk {
     Reconstruct { rank: usize },
     /// A row-major (`Flat`/head-major, rows>1) start: the actual per-dim extents, pinned so the card walks
     /// row-major instead of being told to reconstruct a stick-block over a row-major buffer.
-    RowMajor(Vec<i64>),
+    RowMajor(std::borrow::Cow<'static, [i64]>),
     /// ⭐ THE PAGED (GATHERED) WALK — the ONE legal mix of `-1` and an actual extent.
     ///
     /// The doc above calls a mix illegal, and for a directly-addressed tensor it is. For a tensor
@@ -1221,8 +1247,66 @@ enum Walk {
         /// `(dim position, page)` for every paged dim — PLURAL, because paged attention pins two: a
         /// page granularity and a second axis at 1 (one entry per position along it). A single-pin
         /// form caps the gather at collapsing pages.
-        pins: Vec<(usize, crate::superdsc_opspec::PageExtent)>,
+        pins: std::borrow::Cow<'static, [(usize, crate::superdsc_opspec::PageExtent)]>,
     },
+}
+
+impl DeviceWalk {
+    /// A walk dxp rebuilds, over `rank` dims, re-stated as the constant it is.
+    pub const fn baked_reconstruct(rank: usize) -> DeviceWalk {
+        DeviceWalk(Walk::Reconstruct { rank })
+    }
+
+    /// A row-major walk pinned to `extents`, re-stated as the constant it is.
+    pub const fn baked_row_major(extents: &'static [i64]) -> DeviceWalk {
+        DeviceWalk(Walk::RowMajor(std::borrow::Cow::Borrowed(extents)))
+    }
+
+    /// A paged walk over `rank` dims pinned at `pins`, re-stated as the constant it is.
+    pub const fn baked_paged(
+        rank: usize,
+        pins: &'static [(usize, crate::superdsc_opspec::PageExtent)],
+    ) -> DeviceWalk {
+        DeviceWalk(Walk::Paged {
+            rank,
+            pins: std::borrow::Cow::Borrowed(pins),
+        })
+    }
+}
+
+impl crate::tape::Tokens for DeviceWalk {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        w.shared("DeviceWalk", out, |w, e| match &self.0 {
+            Walk::Reconstruct { rank } => {
+                crate::tape::put!(e, "DeviceWalk::baked_reconstruct({rank})");
+            }
+            Walk::RowMajor(ext) => {
+                e.push_str("DeviceWalk::baked_row_major(");
+                w.slice("i64", ext, e);
+                e.push(')');
+            }
+            Walk::Paged { rank, pins } => {
+                crate::tape::put!(e, "DeviceWalk::baked_paged({rank}, ");
+                w.slice("(usize, PageExtent)", pins, e);
+                e.push(')');
+            }
+        });
+    }
+}
+
+impl crate::tape::Tokens for StickLayout {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        crate::tape::put!(
+            out,
+            "StickLayout {{ rows: {}, cols: {}, df: ",
+            self.rows,
+            self.cols
+        );
+        self.df.tokens(w, out);
+        out.push_str(", kind: ");
+        self.kind.tokens(w, out);
+        out.push_str(" }");
+    }
 }
 
 impl serde::Serialize for DeviceWalk {
@@ -1254,6 +1338,22 @@ impl serde::Serialize for DeviceWalk {
 }
 
 impl DeviceWalk {
+    /// The walk as dxp reads it (`maxDimSizes_`): per dim in layout order, the pinned extent, or
+    /// `None` where it is `-1` and dxp rebuilds it. What dxp's `AllocateNode::getPageSize` walks.
+    pub fn pinned_extents(&self) -> Vec<Option<u64>> {
+        match &self.0 {
+            Walk::Reconstruct { rank } => vec![None; *rank],
+            Walk::RowMajor(ext) => ext.iter().map(|&e| u64::try_from(e).ok()).collect(),
+            Walk::Paged { rank, pins } => (0..*rank)
+                .map(|d| {
+                    pins.iter()
+                        .find(|(at, _)| *at == d)
+                        .map(|(_, page)| u64::from(page.get()))
+                })
+                .collect(),
+        }
+    }
+
     /// The same walk with its dims in another order: entry `i` of the result is entry `from[i]` of
     /// this one (a paged pin follows its dim). `from` is a [`DeviceOrder`]'s positions — a permutation
     /// of `0..n`, proven where the order was stated — so the one thing left to hold is that it orders
@@ -1270,13 +1370,16 @@ impl DeviceWalk {
         }
         Some(DeviceWalk(match &self.0 {
             Walk::Reconstruct { rank } => Walk::Reconstruct { rank: *rank },
-            Walk::RowMajor(ext) => Walk::RowMajor(from.iter().map(|&j| ext[j]).collect()),
+            Walk::RowMajor(ext) => {
+                Walk::RowMajor(from.iter().map(|&j| ext[j]).collect::<Vec<_>>().into())
+            }
             Walk::Paged { rank, pins } => Walk::Paged {
                 rank: *rank,
                 pins: pins
                     .iter()
                     .map(|&(d, page)| (from.iter().position(|&j| j == d).unwrap_or(d), page))
-                    .collect(),
+                    .collect::<Vec<_>>()
+                    .into(),
             },
         }))
     }
@@ -1315,7 +1418,7 @@ impl DeviceWalk {
         ok.then(|| {
             DeviceWalk(Walk::Paged {
                 rank,
-                pins: pins.to_vec(),
+                pins: pins.to_vec().into(),
             })
         })
     }
@@ -1326,7 +1429,7 @@ impl DeviceWalk {
 /// width. `dev_off` + the sweeps are METHODS: no call site passes its own `(dims, stick_idx)`, so two
 /// views of one tensor cannot compute different addresses. `m()` is a RUNTIME field (symbolic
 /// continuous-batching stays expressible; decode m==1 is the same code at m==1).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct StickLayout {
     pub rows: usize,
     pub cols: usize,
@@ -1345,7 +1448,7 @@ impl StickLayout {
         Self::row_blocked_df(m, feat, Df::Fp16)
     }
     /// [`row_blocked`](Self::row_blocked) with an EXPLICIT device format (the fp8/int8 activation path).
-    pub(crate) fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
+    pub(crate) const fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
         StickLayout {
             rows: m,
             cols: feat,
@@ -1387,7 +1490,7 @@ impl StickLayout {
     /// Stick width in elements — DERIVED from [`df`](Self::df) (`Df::elems_per_stick`: fp16→64,
     /// fp8/int8→128, fp32→32), the SINGLE source of truth. There is deliberately no stored `lanes`
     /// field, so a `StickLayout` whose stick width contradicts its format cannot be constructed.
-    pub fn lanes(&self) -> usize {
+    pub const fn lanes(&self) -> usize {
         self.df.elems_per_stick() as usize
     }
 
@@ -1395,7 +1498,7 @@ impl StickLayout {
     /// disagree. EXHAUSTIVE match (no `_` wildcard) on purpose: a new [`StickKind`] fails to compile here
     /// until it is explicitly classified, so it can never be silently mis-addressed. `RowScalar` is
     /// STICK-blocked (its scalar sits at `r*lanes`, the `c==0` stick-block address), NOT row-major.
-    pub(crate) fn addressing(&self) -> Addressing {
+    pub(crate) const fn addressing(&self) -> Addressing {
         match self.kind {
             StickKind::RowBlocked | StickKind::Kernel | StickKind::RowScalar => {
                 Addressing::StickBlocked
@@ -1408,7 +1511,7 @@ impl StickLayout {
     /// `dev_off_method_equals_free_fn`): routing a call site through the layout changes ZERO emitted
     /// bytes, it only removes the freedom to pass a wrong `stick_idx`/`dims`. Stick-blocked vs row-major
     /// comes from [`addressing`](Self::addressing) — the SAME source `device_walk`/`off_view` use.
-    pub fn dev_off(&self, r: usize, c: usize) -> usize {
+    pub const fn dev_off(&self, r: usize, c: usize) -> usize {
         let stick_idx = match self.addressing() {
             Addressing::RowMajor => usize::MAX, // any value != 1 ⇒ the free dev_off FLAT (row-major) branch
             Addressing::StickBlocked => 1,      // stick-blocked on the last re-tiled dim
@@ -1586,7 +1689,7 @@ impl StickLayout {
         let readings_differ = stick_extent > self.lanes() as i64;
         let pin = self.rows > 1 || (outer_rows > 1 && readings_differ);
         match self.addressing() {
-            Addressing::RowMajor if pin => DeviceWalk(Walk::RowMajor(extents.to_vec())),
+            Addressing::RowMajor if pin => DeviceWalk(Walk::RowMajor(extents.to_vec().into())),
             _ => DeviceWalk(Walk::Reconstruct {
                 rank: extents.len(),
             }),
@@ -1642,12 +1745,19 @@ impl StickLayout {
     /// `device_extent` came to be read when classifying a view and ignored when addressing it) is an
     /// `E0308`.
     pub(crate) fn off_view(&self, ext: &DeviceExtents, corner: &[usize]) -> usize {
-        let dims = ext.dims();
+        self.off_dims(ext.dims(), corner)
+    }
+
+    /// [`Self::off_view`] over the extents themselves — the `const fn` a core's start address
+    /// ([`crate::work_split::addr::CoreAddrLaw`]) folds its corner through.
+    pub(crate) const fn off_dims(&self, dims: &[usize], corner: &[usize]) -> usize {
         match self.addressing() {
             Addressing::RowMajor => {
                 let mut off = 0usize;
-                for d in 0..dims.len() {
+                let mut d = 0;
+                while d < dims.len() {
                     off = off * dims[d] + corner[d];
+                    d += 1;
                 }
                 off
             }
@@ -1667,12 +1777,14 @@ impl StickLayout {
             // 0, this is the `(corner[0], corner[1])` fold.
             Addressing::StickBlocked => {
                 let (mut col, mut inner) = (0usize, 1usize);
-                for (&c, &e) in corner.iter().zip(dims).skip(1) {
-                    col += c * inner;
-                    inner *= e;
+                let mut d = 1;
+                while d < corner.len() && d < dims.len() {
+                    col += corner[d] * inner;
+                    inner *= dims[d];
+                    d += 1;
                 }
                 dev_off_stk(
-                    &[*dims.first().unwrap_or(&self.rows), self.cols],
+                    &[if dims.is_empty() { self.rows } else { dims[0] }, self.cols],
                     1,
                     &[corner[0], col],
                     self.lanes(),
@@ -4206,17 +4318,17 @@ impl ElemCount {
 /// ([`Self::of_feature_cols`]). At hd=64/mq≤64 the block widths are all 64; the door records which
 /// one a slot really holds.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct BlockCols(u32);
+pub struct BlockCols(crate::extent::Extent);
 
 impl BlockCols {
     /// A stick-wide sweep: one prefix block, one new-block sub-block, or the one-stick running
     /// online-softmax state buffers.
     pub const fn of_one_stick(lanes: Lanes) -> BlockCols {
-        BlockCols(lanes.n())
+        BlockCols(crate::extent::Extent::lit(lanes.n()))
     }
     /// A residual-stream feature extent (hidden/intermediate columns) — outside the attention
-    /// row-and-width run.
-    pub const fn of_feature_cols(cols: u32) -> BlockCols {
+    /// row-and-width run — with the dim it is the value of.
+    pub const fn of_feature_cols(cols: crate::extent::Extent) -> BlockCols {
         BlockCols(cols)
     }
     /// One [`RowWindow`]'s score columns — the new-token block's sub-block sweep, quantity (3) of
@@ -4224,21 +4336,25 @@ impl BlockCols {
     /// new block). Demands the window's own witness ([`RowWindow::ROWS`]) by type — NOT the lane
     /// count it shares a value with, which no longer fits this slot.
     pub const fn of_row_window(rows: WindowRows) -> BlockCols {
-        BlockCols(rows.n())
+        BlockCols(crate::extent::Extent::lit(rows.n()))
     }
     /// One [`SlotWindow`]'s slots — the resident-prefix fold's per-pass score width, quantity (2):
     /// the reduce's one-stick column budget. Demands the window's own witness
     /// ([`SlotWindow::SLOTS`]) by type — NOT the lane count it shares a value with.
     pub const fn of_slot_window(slots: WindowSlots) -> BlockCols {
-        BlockCols(slots.n())
+        BlockCols(crate::extent::Extent::lit(slots.n()))
     }
     /// A whole split-KV CHUNK's slots — the one score/exp sweep of [`ChunkScratch`], `pages *
     /// POOL_PAGE_SLOTS` wide. Demands the scratch itself, so a chunk width cannot be confused with a 64-slot
     /// window or a page.
     pub const fn of_chunk(chunk: ChunkScratch) -> BlockCols {
-        BlockCols(chunk.slots())
+        BlockCols(crate::extent::Extent::lit(chunk.slots()))
     }
     pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// The extent, with the dim it is the value of.
+    pub const fn extent(self) -> crate::extent::Extent {
         self.0
     }
 }
@@ -4249,30 +4365,35 @@ impl BlockCols {
 /// the zero-fill remainder ([`Self::of_zero_pad_rows`]) or residual token rows ([`Self::of_token_rows`]).
 /// At nqh=32 the first equals `mq_pad` exactly up to mq=2 and separates at mq=4 — the first broken width.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct RowCount(u32);
+pub struct RowCount(crate::extent::Extent);
 
 impl RowCount {
     /// The real query rows — a per-head or per-tensor `mq`-row sweep.
     pub const fn of_query_rows(mq: QueryRowCount) -> RowCount {
-        RowCount(mq.get())
+        RowCount(crate::extent::Extent::lit(mq.get()))
     }
     /// A run of `sticks` whole stick columns of a `rows`-row tensor, read as the tall-narrow
     /// `[sticks · rows, stick]` tensor it IS in memory (stick-major: each stick column is `rows`
     /// contiguous sticks) — a block copy's one sweep.
     pub const fn of_stick_column_rows(sticks: u32, rows: u32) -> RowCount {
-        RowCount(sticks * rows)
+        RowCount(crate::extent::Extent::lit(sticks * rows))
     }
-    /// Residual-stream token rows — outside the attention row-and-width run.
-    pub const fn of_token_rows(rows: u32) -> RowCount {
+    /// Residual-stream token rows — outside the attention row-and-width run — with the dim they
+    /// are the value of.
+    pub const fn of_token_rows(rows: crate::extent::Extent) -> RowCount {
         RowCount(rows)
     }
     /// A head-major-collapsed view's rows — every head's row block stacked on the row axis
     /// (`heads*mq`; `heads` may be `nqh` OR `nkvh`, so this is not [`MaskRows`]). The RoPE
     /// collapse's sweep.
-    pub const fn of_head_major_rows(rows: u32) -> RowCount {
+    pub const fn of_head_major_rows(rows: crate::extent::Extent) -> RowCount {
         RowCount(rows)
     }
     pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+    /// The extent, with the dim it is the value of.
+    pub const fn extent(self) -> crate::extent::Extent {
         self.0
     }
 }

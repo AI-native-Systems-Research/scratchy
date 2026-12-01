@@ -252,6 +252,7 @@ fn two_pair_program() -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -308,17 +309,14 @@ fn emitted(
 fn index_run_base(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
-    let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let node = dsc
-        .scheduleTree_
-        .iter()
-        .find(|n| n.nodeType_ == "allocate" && n.indirectAllocType_ == "index_tensor")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    let node = op.dsc().placed().find(|n| {
+        n.nodeType_ == "allocate"
+            && matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Index { .. }
+            )
+    })?;
+    Some(node.base())
 }
 
 /// The `value_tensor` alloc's base address in a gathered descriptor — the
@@ -326,17 +324,14 @@ fn index_run_base(
 fn value_tensor_address(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
-    let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let node = dsc
-        .scheduleTree_
-        .iter()
-        .find(|n| n.nodeType_ == "allocate" && n.indirectAllocType_ == "value_tensor")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    let node = op.dsc().placed().find(|n| {
+        n.nodeType_ == "allocate"
+            && matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Value { .. }
+            )
+    })?;
+    Some(node.base())
 }
 
 /// The device address the `dsType_`-tagged operand of `op` starts at. The
@@ -346,17 +341,13 @@ fn alloc_address(
     tag: &str,
 ) -> Option<u64> {
     let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let idx = dsc.labeledDs_.iter().find(|ds| ds.dsType_ == tag)?.ldsIdx_;
-    let node = dsc
-        .scheduleTree_
-        .iter()
+    let dsc = dsc.dscs_.dsc();
+    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.dsType_.ds_type() == tag)?;
+    let node = op
+        .dsc()
+        .placed()
         .find(|n| n.ldsIdx_ == idx && n.nodeType_ == "allocate")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    Some(node.base())
 }
 
 /// Kᵀ (parameter 1) and V (parameter 2) under [`layout_for`]: seg3 + their
@@ -425,9 +416,10 @@ fn two_tables_through_one_ids_each_matmul_gathers_its_own() {
         .filter(|o| {
             o.dsc()
                 .dscs_
-                .first()
-                .and_then(|m| m.values().next())
-                .is_some_and(|d| d.computeOp_.iter().any(|c| c.opFuncName == "batchmatmul"))
+                .dsc()
+                .computeOp_
+                .iter()
+                .any(|c| c.opFuncName.to_string() == "batchmatmul")
         })
         .collect();
     assert_eq!(

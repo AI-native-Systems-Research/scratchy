@@ -1,33 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The symbolic dimension: a config bound, a literal, or a product or quotient of those, and the one
-//! canonical order products are written in. The vocabulary every shape in the compiler is spelled
-//! in, shared by the classifier, the weights manifest and the typed-Rust emit pass.
+//! The symbolic dimension's canonical order: products and sums written one way, and the derived
+//! dims' rules over config bounds. The [`Dim`] itself is `scratchy_tensors`', so the subtile IR
+//! that keeps each extent's dim names the same type the classifier and the emit pass spell.
 
-/// A dimension expression.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Dim {
-    /// Concrete integer literal.
-    Lit(u64),
-    /// Named bound — resolves to a config.json integer per-model.
-    Bound(String),
-    /// Product of subterms. Canonically flattened: no nested Mul.
-    Mul(Vec<Dim>),
-    /// Quotient: `numerator / denominator`. Surfaced today only by
-    /// DSL-authored reshape arithmetic (`num_tokens /
-    /// vision_merge_factor`), as the typed `Div<A, B>`. `eval_closed_dim` evaluates by
-    /// integer division (caller's responsibility to ensure the
-    /// dividend is exactly divisible at runtime — the merger
-    /// reshape's `total_l / spatial_merge_size**2` is always
-    /// exact).
-    Div(Box<Dim>, Box<Dim>),
-    /// Floor quotient: `numerator // denominator`, a remainder dropped — an arch.json `//`
-    /// (qwen2.5-vl pads its vision MLP to `(vision_intermediate_size + 7) // 8 * 8`). A [`Dim::Div`]
-    /// is exact; this one is the only quotient that may have a remainder.
-    FloorDiv(Box<Dim>, Box<Dim>),
-    /// Sum of terms: a packed projection's width, its parts side by side (`gdn_conv_dim`, a
-    /// Mamba-2 `in_proj`'s). Canonically flattened like `Mul`: no nested `Add`.
-    Add(Vec<Dim>),
-}
+pub use scratchy_tensors::dim::Dim;
 
 /// A tensor shape — an ordered sequence of dims.
 pub type Shape = Vec<Dim>;
@@ -84,6 +60,8 @@ fn dim_cmp(a: &Dim, b: &Dim) -> std::cmp::Ordering {
             Dim::Add(_) => 3,
             Dim::Div(_, _) => 4,
             Dim::FloorDiv(_, _) => 5,
+            Dim::CeilDiv(_, _) => 6,
+            Dim::Min(_, _) => 7,
         }
     }
     match rank(a).cmp(&rank(b)) {
@@ -93,9 +71,10 @@ fn dim_cmp(a: &Dim, b: &Dim) -> std::cmp::Ordering {
             (Dim::Mul(x), Dim::Mul(y)) | (Dim::Add(x), Dim::Add(y)) => x.len().cmp(&y.len()),
             // Div ordering is opaque (no internal order needed for
             // canonicalization; only one Div per merger reshape today).
-            (Dim::Div(_, _), Dim::Div(_, _)) | (Dim::FloorDiv(_, _), Dim::FloorDiv(_, _)) => {
-                Ordering::Equal
-            }
+            (Dim::Div(_, _), Dim::Div(_, _))
+            | (Dim::FloorDiv(_, _), Dim::FloorDiv(_, _))
+            | (Dim::CeilDiv(_, _), Dim::CeilDiv(_, _))
+            | (Dim::Min(_, _), Dim::Min(_, _)) => Ordering::Equal,
             _ => unreachable!(),
         },
         other => other,

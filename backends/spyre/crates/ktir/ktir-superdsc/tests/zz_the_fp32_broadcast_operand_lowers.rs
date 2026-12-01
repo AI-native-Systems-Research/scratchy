@@ -22,7 +22,7 @@
 //!     (any df — the broadcast mode addresses at the buffer base or the operand's own extent,
 //!     neither of which can place a window), and a format that is neither Fp16 nor Fp32.
 
-use ktir_superdsc::emit::lower_ktir_to_superdsc::{BcastAxis, Region, elementwise_df};
+use ktir_superdsc::emit::lower_ktir_to_superdsc::{BcastAxis, EwTile, Region, elementwise_df};
 use ktir_superdsc::ktir_node::Elementwise;
 use ktir_superdsc::superdsc_opspec::Df;
 
@@ -34,12 +34,12 @@ const COLS: u32 = 256;
 fn region(tid: u32, rows: u32, cols: u32, is_out: bool) -> Region {
     Region {
         tid,
-        v_rows: rows,
-        v_cols: cols,
+        v_rows: ktir_superdsc::extent::Extent::lit(rows),
+        v_cols: ktir_superdsc::extent::Extent::lit(cols),
         r_start: 0,
         c_start: 0,
-        r_len: rows,
-        c_len: cols,
+        r_len: ktir_superdsc::extent::Extent::lit(rows),
+        c_len: ktir_superdsc::extent::Extent::lit(cols),
         r_cover: (0, rows),
         c_cover: (0, cols),
         is_out,
@@ -61,7 +61,7 @@ fn lower_s690(
         Elementwise::Mul,
         &[dense, col, out],
         &[None, Some(BcastAxis::Col)],
-        df,
+        EwTile { df },
         &mut sym,
         None,
     )
@@ -185,7 +185,7 @@ fn the_fp32_per_row_output_is_still_refused() {
         Elementwise::Mul,
         &[dense, col, out],
         &[None, Some(BcastAxis::Col)],
-        Df::Fp32,
+        EwTile { df: Df::Fp32 },
         &mut sym,
         None,
     ) {
@@ -219,7 +219,7 @@ fn a_corner_on_a_broadcast_operand_is_refused_at_any_df() {
             Elementwise::Mul,
             &[dense, col, out],
             &[None, Some(BcastAxis::Col)],
-            df,
+            EwTile { df },
             &mut sym,
             None,
         ) {
@@ -249,7 +249,7 @@ fn a_format_that_is_neither_fp16_nor_fp32_is_refused() {
         Elementwise::Mul,
         &[dense, col, out],
         &[None, Some(BcastAxis::Col)],
-        Df::Fp8,
+        EwTile { df: Df::Fp8 },
         &mut sym,
         None,
     ) {

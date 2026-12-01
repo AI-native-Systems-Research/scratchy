@@ -16,7 +16,7 @@
 //! -s <sdsc>.json` → "Success!" EXIT 0. See memory `superdsc-emitter-design.md`.
 //!
 //! NAMED ITERATION DIMS (NOT generic c0/c1): the SuperDSC iteration space uses
-//! fixed slots `in_/out_/mb_/i_/j_/ki_/kj_/x_/x1_/y_/r_/c_/ij_/…` (-1 = unused).
+//! fixed slots `in_/out_/mb_/x_/y_/i_/j_/ij_` (-1 = unused).
 //! For a matmul A[mb,in] · W[in,out] → O[mb,out]: `in_`=K (reduction), `out_`=N,
 //! `mb_`=M, `x_`=tiling factor. Pointwise add over [mb,out] uses `i_`/`j_`/`ij_`.
 //!
@@ -69,7 +69,7 @@ pub use crate::lower_subtile_tape_to_ktir::{
 // the generated path must resolve through here. `KtirNode` is NOT re-exported: its only callers are in
 // this crate and they name the leaf directly.
 pub use ktir_superdsc::ktir_node::ActiveCap;
-use ktir_superdsc::superdsc_opspec::DataFormat;
+use ktir_superdsc::superdsc_opspec::{Component, DataFormat};
 use scratchy_subtile::subtile_ir::{RopeForm, SubOp, SubtileIR};
 use std::collections::BTreeMap;
 
@@ -86,14 +86,13 @@ pub use ktir_superdsc::superdsc_opspec::{Df, Fp8, Fp16, Fp32, SenInt8};
 // `stick_elems_for` / `dataformat_for` string-sniffers are DELETED — see `Df` in superdsc_opspec.
 
 // ⭐ THE WORK DIVISION LIVES IN `ktir_superdsc::work` — the card constants, `core_split`,
-// `CoreSplit`, `DeviceWidth`, `distribute_cores`, `core_to_wk_slice` and the matmul cost search.
+// `CoreSplit`, `DeviceWidth`, `distribute_cores` and the matmul cost search.
 // Re-exported so every in-file call site and every
 // `crate::lower_subtile_tape_to_superdsc::{core_split, …}` path in the tree resolves unchanged.
 pub use ktir_superdsc::work::{
     CORELETS_PER_CORE, CoreSplit, DeviceWidth, FP16_ELEMS_PER_STICK, MAX_SPAN_BYTES, MatmulSplit,
-    STICK_BYTES, bump_sticks_to_splittable, core_split, core_to_wk_slice, distribute_cores,
-    fp8_k_pad, matmul_cost_split, matmul_split_plan, row_footprint_bytes, row_stick_bytes,
-    stick_count,
+    STICK_BYTES, bump_sticks_to_splittable, core_split, distribute_cores, fp8_k_pad,
+    matmul_cost_split, matmul_split_plan, row_footprint_bytes, row_stick_bytes, stick_count,
 };
 
 // ⭐ THE DXP-GROUP DESCRIPTOR CEILING LIVES IN THE LEAF CRATE — in `sdsc_abstract`, beside the
@@ -138,10 +137,9 @@ pub use ktir_superdsc::sdsc_abstract::DxGroupCeiling;
 // `StickLayout`. So the crate owns the SuperDSC TYPE while `emit_sdsc` is still on this side
 // constructing it. Re-exported so every in-file and cross-crate path resolves unchanged.
 pub use ktir_superdsc::wire::{
-    AddrFold, AllocNode, ComputeAttrs, ComputeOp, Dsc, FoldFunc, FoldProp, IterSpace, LabeledDs,
-    LayoutInfo, MemOrg, MemPresence, SEGMENT_OFFSETS, SEGMENT_SIZE, SdscFolds, SdscOp, StageParam,
-    build_coordinates, core_dsc_schedule, gen_coord_info_value, hbm_seg_off, matmul_iter_space,
-    segment_base,
+    AddrFold, AllocNode, ComputeAttrs, ComputeOp, Dsc, FoldFunc, FoldProp, LabeledDs, LayoutInfo,
+    MemOrg, MemPresence, SEGMENT_OFFSETS, SEGMENT_SIZE, SdscFolds, SdscOp, build_coordinates,
+    hbm_seg_off, segment_base,
 };
 // `ex_unit` was in the list above and is GONE from the crate, not moved: a stringly `&str -> &str`
 // helper with no caller anywhere, a silent `_ => "sfp"` default, and an answer that CONTRADICTED the
@@ -611,13 +609,19 @@ pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // graph yet state the wrong per-request width the day a packed prefill arrives.
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> Result<Vec<f32>, SuperDscError> {
-    use crate::lower_subtile_tape_to_ktir::{NodeLowering, lower_one_node};
+    use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
     let mut registry = scalar_registry(ir);
     let rows_are_requests = paged_rows == scratchy_triton_splice::PagedRows::Batch;
+    let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
-        let NodeLowering::Ops(ops) =
-            lower_one_node::<T, F>(node, ir, ActiveCap::FULL, rows_are_requests, query_rows)
-        else {
+        let NodeLowering::Ops(ops) = lower_one_node::<T, F>(
+            node,
+            ir,
+            &folds,
+            ActiveCap::FULL,
+            rows_are_requests,
+            query_rows,
+        ) else {
             continue;
         };
         for k in ops.iter().filter_map(|e| e.ktir.as_ref()) {
@@ -749,7 +753,7 @@ pub fn kv_pools<F: RopeForm>(
         .into_iter()
         .map(|(tid, format)| crate::wiring::KvPool {
             tid,
-            cols: ir.tensors[tid as usize].cols,
+            cols: ir.tensors[tid as usize].cols.len(),
             format,
         })
         .collect())
@@ -910,9 +914,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // staging guard reads the WORKER's bytes); under-reserved aliases. Inert at every
         // 128-aligned k (granite, g8b, g12b — byte-identical placement).
         let rows = if fp8_weight_tids.contains(&tid) {
-            fp8_k_pad(s.rows).max(s.rows)
+            fp8_k_pad(s.rows.len()).max(s.rows.len())
         } else {
-            s.rows
+            s.rows.len()
         };
         // ⭐ THE GATE TABLE'S OWN RESERVATION — the convert's device sweep in THIS table's own
         // element width (NOT `row_footprint_bytes`: its fp16 pad bumps a one-stick sweep to
@@ -921,10 +925,10 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // words are the sweep's own padding.
         if Some(tid) == gate_tid {
             return rows as u64
-                * DeviceWidth::for_convert(s.cols).get() as u64
+                * DeviceWidth::for_convert(s.cols.len()).get() as u64
                 * df.word_length() as u64;
         }
-        rows as u64 * row_footprint_bytes(s.cols, df)
+        rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };
     // ── Liveness: first def (output of node i) and last use (input of node j). A
     //    source has no def (def = 0, live from the start); the result has no use
@@ -1125,36 +1129,38 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE TENSOR-PARALLEL RECEIVE WINDOW — placed iff the forward carries a collective, in the
     // weight segment's base region (bank 0) directly above the packed weights: `WINDOW_CUTS`
     // adjacent cuts, each one block per sending rank of the forward's world, each block
-    // `RecvWindow::block_bytes_for` its widest collective operand, one placement per block's tid
-    // (`WindowCut::block_tid`) — collective `k` lands in cut `WindowCut::of_collective(k)`.
+    // `RecvWindow::block_for` the forward's collective operands (`tp_plan::collective_operand`),
+    // one placement per block's tid (`WindowCut::block_tid`) — collective `k` lands in cut
+    // `WindowCut::of_collective(k)`.
     //
     // ⛔ UNIFORM BY CONSTRUCTION, NOT BY COORDINATION. Every bundle of a forward (prefix, rolled
     // body, suffix) is baked over THIS one layout, and `weight_segment_parity` holds every layout
     // of a session to one weight extent — so `(seg1, align128(extent), size)` is the same triple
-    // wherever a send is baked and wherever its consume reads. The size reads only the operand's
-    // COLUMNS and the target's row cap (`WINDOW_ROWS`), never this bundle's row count, which is
-    // what keeps a decode layout and every prefill rung's equal; and `consume_fragments` cuts at
-    // the same law, so no fragment can exceed it.
-    let widest_cols = ir
+    // wherever a send is baked and wherever its consume reads. The size reads only each operand's
+    // kind of rows and its COLUMNS, never this bundle's row count, which is what keeps a decode
+    // layout and every prefill rung's equal; and `consume_fragments` cuts at the same operands, so
+    // no fragment can exceed it.
+    //
+    // A collective in a world of one is a forward the analysis never mints (its identity at
+    // `W = 1`), so the window is placed for exactly the sharded worlds that carry collectives.
+    let operands = ir
         .nodes
         .iter()
         .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
-        .map(|n| n.inputs[0].region.cols.len)
-        .max();
-    // A collective in a world of one is a forward the analysis never mints (its identity at
-    // `W = 1`), so the window is placed for exactly the sharded worlds that carry collectives.
-    if let Some(widest_cols) =
-        widest_cols.filter(|_| <T as ktir_superdsc::collective::World>::SHARDED)
-    {
+        .filter(|_| <T as ktir_superdsc::collective::World>::SHARDED)
+        .map(|n| crate::tp_plan::collective_operand(n, ir));
+    let block = ktir_superdsc::collective::RecvWindow::<T>::block_for(operands).map_err(|widest| {
+        SuperDscError(format!(
+            "a collective's operand ({:?} rows, {} columns) is {} bytes a block — no receive \
+             window of a {}-rank world holds it",
+            widest.rows(),
+            widest.cols(),
+            widest.block_bytes(),
+            <T as ktir_superdsc::collective::World>::RANKS
+        ))
+    })?;
+    if let Some(block) = block {
         let w = SegRole::Weight.segment();
-        let block = ktir_superdsc::collective::RecvWindow::<T>::block_bytes_for(widest_cols)
-            .ok_or_else(|| {
-                SuperDscError(format!(
-                    "a collective's operand has {widest_cols} columns — no receive window of a \
-                     {}-rank world holds it",
-                    <T as ktir_superdsc::collective::World>::RANKS
-                ))
-            })?;
         let window = ktir_superdsc::collective::RecvWindow::<T>::new(align128(seg_bytes[w]), block)
             .ok_or_else(|| SuperDscError("an align128 offset is flit-aligned".to_string()))?;
         if window.end() > bundle::MAX_SEGMENT_BYTES {
@@ -1252,7 +1258,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // whatever garbage happened to be there.
     //
     // BUG #2 (found via a real pod HARD-FAIL, 2026-07-27): the fix for BUG #1 was placed INSIDE the
-    // `if let Some((nqh,nkvh,hd)) = ir.nodes.find_map(... n.output.region.rows.len > 1)` block right
+    // `if let Some((nqh,nkvh,hd)) = ir.nodes.find_map(... n.output.region.rows.len() > 1)` block right
     // above — an mq>1-ONLY guard (the batched-prefill selector/ones-reduce consts). Decode's tape only
     // ever has mq=1 AttnDecode nodes, so that ENTIRE enclosing block — including this placement — never
     // ran for decode's own bundle at all. Confirmed by the worker's own hard-fail: decode's baked
@@ -1341,7 +1347,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .nodes
             .iter()
             .filter_map(|n| match &n.op {
-                SubOp::AttnDecode { .. } => Some(n.output.region.rows.len as usize),
+                SubOp::AttnDecode { .. } => Some(n.output.region.rows.len() as usize),
                 _ => None,
             })
             .max()
@@ -1754,7 +1760,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .tensors
             .iter()
             .enumerate()
-            .map(|(tid, t)| (tid as u32, [t.rows, t.cols]))
+            .map(|(tid, t)| (tid as u32, [t.rows.len(), t.cols.len()]))
             .collect(),
     };
     // ⭐ THE CACHE IS ALLOCATED ROW-OUTERMOST, as spyre-inference's `allocate_pages` allocates it
@@ -2743,7 +2749,7 @@ pub fn staged_rope_rows<F: RopeForm>(
                 ));
             }
             let t = ir.tensors[tid as usize];
-            let (rows, cols) = (t.rows as usize, t.cols as usize);
+            let (rows, cols) = (t.rows.len() as usize, t.cols.len() as usize);
             let chd = kind.head_dim() as usize;
             let mut buf = vec![0.0f32; rows * cols];
             for r in 0..rows {
@@ -3029,7 +3035,7 @@ fn stage_synth_weights<F: RopeForm>(
             continue;
         }
         let t = ir.tensors[tid as usize];
-        let (rows, cols) = (t.rows as usize, t.cols as usize);
+        let (rows, cols) = (t.rows.len() as usize, t.cols.len() as usize);
         let n = rows * cols;
         let gemm = gemm_weights.contains(&tid);
         let shape = if gemm {
@@ -3153,7 +3159,19 @@ struct EmuReadback<'a> {
 
 /// Whether `op` reads across ranks — the nodes a rank's reference evaluates against its peer.
 fn is_collective<F: RopeForm>(op: &SubOp<F>) -> bool {
-    matches!(op, SubOp::AllReduce | SubOp::AllGather { .. })
+    collective_kind(op).is_some()
+}
+
+/// The collective `op` is, if it is one.
+fn collective_kind<F: RopeForm>(
+    op: &SubOp<F>,
+) -> Option<ktir_superdsc::collective::CollectiveKind> {
+    use ktir_superdsc::collective::CollectiveKind;
+    match op {
+        SubOp::AllReduce => Some(CollectiveKind::AllReduce),
+        SubOp::AllGather { .. } => Some(CollectiveKind::AllGather),
+        _ => None,
+    }
 }
 
 /// THE WORLD of a sharded gate, as one rank's reference reads it: which rank THIS one is and every
@@ -3229,11 +3247,13 @@ fn eval_attn_packed<F: RopeForm>(
     // graph's. Anything else an attention's Q / new-KV / output might name has no staging law
     // to view by — panic rather than silently misread (the rope eval's own precedent).
     let graph_framed = |r: &sir::TensorRegion| {
-        r.region.rows == sir::Range::new(0, g) && ir.tensors[r.tensor.index()].rows == g
+        r.region.rows.start == 0
+            && r.region.rows.len() == g
+            && ir.tensors[r.tensor.index()].rows.len() == g
     };
     let reslice = |r: &sir::TensorRegion, req: u32| sir::TensorRegion {
         region: sir::Region {
-            rows: sir::Range::new(req * w, w),
+            rows: sir::Range::new(req * w, scratchy_subtile::extent::Extent::lit(w)),
             cols: r.region.cols,
         },
         tensor: r.tensor,
@@ -3384,7 +3404,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
     let mut read_rows: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
     for n in &ir.nodes {
         for r in &n.inputs {
-            let end = r.region.rows.start + r.region.rows.len;
+            let end = r.region.rows.start + r.region.rows.len();
             let e = read_rows.entry(r.tensor.index()).or_insert(0);
             *e = (*e).max(end);
         }
@@ -3399,8 +3419,12 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
                 v.clone()
             } else {
                 let t = ir.tensors[id];
-                let rows = read_rows.get(&id).copied().unwrap_or(t.rows).min(t.rows);
-                let n = (rows as usize) * (t.cols as usize);
+                let rows = read_rows
+                    .get(&id)
+                    .copied()
+                    .unwrap_or(t.rows.len())
+                    .min(t.rows.len());
+                let n = (rows as usize) * (t.cols.len() as usize);
                 match rope_table_half.get(&(id as u32)) {
                     Some(&half) => (0..n)
                         .map(|j| dbg_synth_val(seed(id as u32), j % half))
@@ -3491,7 +3515,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
             if covering.is_some_and(|c| !c.contains(&(t as u64))) {
                 Vec::new()
             } else {
-                vec![0f32; (meta.rows * meta.cols) as usize]
+                vec![0f32; (meta.rows.len() * meta.cols.len()) as usize]
             }
         })
         .collect();
@@ -3542,7 +3566,7 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
             let w = r.tensor.index();
             let (rows, cols) = {
                 let t = ir.tensors[w];
-                (t.rows as usize, t.cols as usize)
+                (t.rows.len() as usize, t.cols.len() as usize)
             };
             if let Some(vals) = weights.materialize(w, rows, cols)
                 && saved_weights.iter().all(|(t, _)| *t != w)
@@ -3745,11 +3769,11 @@ fn region_slice(
     region: scratchy_subtile::subtile_ir::Region,
     shape: scratchy_subtile::subtile_ir::TensorShape,
 ) -> Vec<f32> {
-    let (r, c) = (region.rows.len as usize, region.cols.len as usize);
+    let (r, c) = (region.rows.len() as usize, region.cols.len() as usize);
     let mut out = Vec::with_capacity(r * c);
     for i in 0..r {
-        let base =
-            (region.rows.start as usize + i) * shape.cols as usize + region.cols.start as usize;
+        let base = (region.rows.start as usize + i) * shape.cols.len() as usize
+            + region.cols.start as usize;
         out.extend_from_slice(&full[base..base + c]);
     }
     out
@@ -3851,7 +3875,7 @@ fn teacher_forced_walk<F: RopeForm>(
             if t < nsrc || covering.is_some_and(|c| !c.contains(&(t as u64))) {
                 Vec::new()
             } else {
-                vec![0f32; (meta.rows * meta.cols) as usize]
+                vec![0f32; (meta.rows.len() * meta.cols.len()) as usize]
             }
         })
         .collect();
@@ -3917,7 +3941,7 @@ fn teacher_forced_walk<F: RopeForm>(
             let w = r.tensor.index();
             let (rows, cols) = {
                 let t = ir.tensors[w];
-                (t.rows as usize, t.cols as usize)
+                (t.rows.len() as usize, t.cols.len() as usize)
             };
             if let Some(vals) = weights.materialize(w, rows, cols)
                 && saved_weights.iter().all(|(t, _)| *t != w)
@@ -3981,7 +4005,7 @@ fn teacher_forced_walk<F: RopeForm>(
         // A readback shorter than the full tensor (a truncated dump row) has no
         // region-true slice to offer — skip the row and the overlay rather than
         // panic on the region math.
-        let full_len = shape.rows as usize * shape.cols as usize;
+        let full_len = shape.rows.len() as usize * shape.cols.len() as usize;
         if let Some(e) = emu.get(&tid)
             && e.len() == full_len
         {
@@ -4013,7 +4037,7 @@ fn teacher_forced_walk<F: RopeForm>(
                 // local read golden-draw-vs-emu-draw (measured: granite
                 // 1771-vs-12660 = 6.1485, llama 113360-vs-67129 = 0.4078,
                 // both exactly |g−e|/g).
-                let rcols = node.output.region.cols.len as usize;
+                let rcols = node.output.region.cols.len() as usize;
                 if lm_head_folded.contains(&tid)
                     && rcols > 0
                     && tf_out.len() % rcols == 0
@@ -4030,7 +4054,8 @@ fn teacher_forced_walk<F: RopeForm>(
                     // A folded tid's product is framed by its own tensor's rows: graph-row framed
                     // (the logits) holds request `r`'s answer at `answers[r]`; S-framed (the idx
                     // stick) at row `r`. Anything else is refused.
-                    let out_rows_declared = ir.tensors[node.output.tensor.index()].rows as usize;
+                    let out_rows_declared =
+                        ir.tensors[node.output.tensor.index()].rows.len() as usize;
                     let s_framed = out_rows_declared == requests as usize;
                     assert!(
                         s_framed || out_rows_declared == w as usize * requests as usize,
@@ -4065,7 +4090,7 @@ fn teacher_forced_walk<F: RopeForm>(
                     let pinned = scratchy_subtile::subtile_ir::Region {
                         rows: scratchy_subtile::subtile_ir::Range::new(
                             0,
-                            (e_sel.len() / rcols) as u32,
+                            scratchy_subtile::extent::Extent::lit((e_sel.len() / rcols) as u32),
                         ),
                         cols: node.output.region.cols,
                     };
@@ -4093,8 +4118,9 @@ fn teacher_forced_walk<F: RopeForm>(
                                 "a padded probe rides a prefill rung, which states the packed frame",
                             );
                             let g = w * reqs;
-                            let framed = ir.tensors[node.output.tensor.index()].rows == g
-                                && region.rows == scratchy_subtile::subtile_ir::Range::new(0, g);
+                            let framed = ir.tensors[node.output.tensor.index()].rows.len() == g
+                                && region.rows.start == 0
+                                && region.rows.len() == g;
                             if !framed || reqs == 1 {
                                 // The PREFIX law as it has always read (at one
                                 // request the framed law IS that prefix): the
@@ -4102,7 +4128,7 @@ fn teacher_forced_walk<F: RopeForm>(
                                 // grades the whole region, as it always has.
                                 let live = rz
                                     .saturating_sub(region.rows.start as usize)
-                                    .min(region.rows.len as usize);
+                                    .min(region.rows.len() as usize);
                                 let m = live * rcols;
                                 if m > 0 {
                                     (
@@ -4121,7 +4147,7 @@ fn teacher_forced_walk<F: RopeForm>(
                             } else {
                                 // The framed packed law: each request's first
                                 // `real` rows — its window's rows `r·w .. r·w+real`.
-                                let keep: Vec<usize> = (0..region.rows.len as usize)
+                                let keep: Vec<usize> = (0..region.rows.len() as usize)
                                     .filter(|l| l % (w as usize) < rz)
                                     .collect();
                                 let sel = |buf: &[f32]| -> Vec<f32> {
@@ -4236,8 +4262,8 @@ pub fn write_eval_golden<F: RopeForm>(
         order.push_str(&format!(
             "{{\"i\":{ni},\"tid\":{tid},\"op\":{:?},\"rows\":{},\"cols\":{},\"ins\":[{}]}}",
             oplabel,
-            ir.tensors[tid].rows,
-            ir.tensors[tid].cols,
+            ir.tensors[tid].rows.len(),
+            ir.tensors[tid].cols.len(),
             ins.join(",")
         ));
         if seen.insert(tid) {
@@ -4254,7 +4280,8 @@ pub fn write_eval_golden<F: RopeForm>(
         }
         shapes.push_str(&format!(
             "{{\"tid\":{id},\"rows\":{},\"cols\":{}}}",
-            t.rows, t.cols
+            t.rows.len(),
+            t.cols.len()
         ));
     }
     shapes.push(']');
@@ -4527,7 +4554,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 .filter_map(|n| match &n.op {
                     // The cached rows: the resident prefix of an attention with a step segment.
                     SubOp::AttnDecode { .. } if n.inputs.len() >= 5 => {
-                        Some(n.inputs[1].region.rows.len as usize)
+                        Some(n.inputs[1].region.rows.len() as usize)
                     }
                     _ => None,
                 })
@@ -4607,7 +4634,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     if pad.is_some() {
         let w = step_rows.width();
         for (tid, buf) in staged_rope.iter_mut() {
-            let cols = ir.tensors[*tid as usize].cols as usize;
+            let cols = ir.tensors[*tid as usize].cols.len() as usize;
             if cols == 0 || buf.len() % cols != 0 {
                 continue;
             }
@@ -4646,9 +4673,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // A pool's stimulus is its cached rows alone: the rows past them are no step's, and the
         // session's own allocation holds them at zero.
         let n = if pool_tids.contains(&tid) {
-            step_rows.start() * t.cols as usize
+            step_rows.start() * t.cols.len() as usize
         } else {
-            (t.rows as usize) * (t.cols as usize)
+            (t.rows.len() as usize) * (t.cols.len() as usize)
         };
         let mut vals = if scale_rows.contains(&tid) {
             vec![1.0; n]
@@ -4684,7 +4711,7 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     }
                 }
                 if !pool.is_empty() {
-                    let rows = pool.len() / t.cols as usize;
+                    let rows = pool.len() / t.cols.len() as usize;
                     if fp8_pool_tids.contains(&tid) {
                         // The float8 pool's stimulus as the pools hold it — the saturating e4m3
                         // encode (the quantize kernel's own clamp + cast, ONE law:
@@ -4695,10 +4722,10 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                             pool.iter()
                                 .map(|&v| scratchy_tensors::fp8::e4m3_saturating_encode(v))
                                 .collect(),
-                            vec![rows, t.cols as usize],
+                            vec![rows, t.cols.len() as usize],
                         ));
                     } else {
-                        sources.push((tid as u64, pool, vec![rows, t.cols as usize]));
+                        sources.push((tid as u64, pool, vec![rows, t.cols.len() as usize]));
                     }
                 }
             }
@@ -4709,9 +4736,9 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // The pad law's rows are the REQUEST's own (see the rope clamp above): global
                 // row `q` repeats ITS request's live row.
                 if pad.is_some() {
-                    let (cols, w) = (t.cols as usize, step_rows.width());
+                    let (cols, w) = (t.cols.len() as usize, step_rows.width());
                     if cols > 0 {
-                        for q in 0..(t.rows as usize) {
+                        for q in 0..(t.rows.len() as usize) {
                             let src = ((q / w) * w + step_rows.live(q % w)) * cols;
                             let dst = q * cols;
                             if dst != src && dst + cols <= vals.len() && src + cols <= vals.len() {
@@ -4720,7 +4747,11 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         }
                     }
                 }
-                sources.push((tid as u64, vals, vec![t.rows as usize, t.cols as usize]));
+                sources.push((
+                    tid as u64,
+                    vals,
+                    vec![t.rows.len() as usize, t.cols.len() as usize],
+                ));
             }
         }
     }
@@ -4927,7 +4958,7 @@ fn reslice_attn_prefix<F: RopeForm>(ir: &mut SubtileIR<F>, bound: u32) {
                 let r = &mut n.inputs[idx];
                 r.region.rows = scratchy_subtile::subtile_ir::Range::new(
                     r.region.rows.start,
-                    r.region.rows.len.min(bound),
+                    scratchy_subtile::extent::Extent::lit(r.region.rows.len().min(bound)),
                 );
             }
         }
@@ -5070,7 +5101,7 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             ) && n
                 .inputs
                 .get(1)
-                .is_some_and(|r| r.region.rows.len > rung.decode_context())
+                .is_some_and(|r| r.region.rows.len() > rung.decode_context())
         });
     // The original IR, kept for the continuation probe below — its re-slice bounds the
     // ORIGINAL region lens, so it must clone from the un-viewed graph, never this view.
@@ -5266,7 +5297,7 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .tensors
         .iter()
         .enumerate()
-        .map(|(i, t)| (i as u64, t.rows as usize * t.cols as usize))
+        .map(|(i, t)| (i as u64, t.rows.len() as usize * t.cols.len() as usize))
         .collect();
     // The gate's weights are SYNTHESIZED bytes (random draws, built tables, word rows) —
     // built, so owned; stated by wrapping at the boundary the session's provenance type
@@ -5787,17 +5818,17 @@ fn judge_gate_run<F: RopeForm>(
         .find(|n| matches!(n.op, SubOp::Sample { .. }))
         && let Some(&logits_in) = sample.inputs.first()
         && folded.contains(&(logits_in.tensor.index() as u64))
-        && ir.tensors[logits_in.tensor.index()].rows as usize == graph_rows
+        && ir.tensors[logits_in.tensor.index()].rows.len() as usize == graph_rows
     {
         let t = logits_in.tensor.index();
         let region = &logits_in.region;
-        let stride = ir.tensors[t].cols as usize;
+        let stride = ir.tensors[t].cols.len() as usize;
         assert_eq!(
             (
                 region.rows.start as usize,
-                region.rows.len as usize,
+                region.rows.len() as usize,
                 region.cols.start as usize,
-                region.cols.len as usize
+                region.cols.len() as usize
             ),
             (0, requests, 0, stride),
             "the folded Sample's input region is the stick's rows 0..S, full width"
@@ -5857,7 +5888,7 @@ fn judge_gate_run<F: RopeForm>(
             && g_full.len() / graph_rows <= e.len()
             // Only a graph-row-framed folded tid (rows `w·R`, the logits) takes the per-request
             // last-row compare; an S-framed one (the idx stick) is compared exactly below.
-            && ir.tensors[tid as usize].rows as usize == graph_rows;
+            && ir.tensors[tid as usize].rows.len() as usize == graph_rows;
         // A run staged at `real` rows is judged on each request's first `real` rows of a
         // graph-row-framed tensor, and the fold's answer rows at `real − 1`, never on pad rows.
         let owned: Option<(Vec<f32>, Vec<f32>)> = if tail_fold {
@@ -5876,7 +5907,7 @@ fn judge_gate_run<F: RopeForm>(
             Some((gs, es))
         } else if let (Some(rz), true) = (
             real_rows,
-            graph_rows > 1 && ir.tensors[tid as usize].rows as usize == graph_rows,
+            graph_rows > 1 && ir.tensors[tid as usize].rows.len() as usize == graph_rows,
         ) {
             let cols = g_full.len() / graph_rows;
             let mut gs = Vec::new();
@@ -6258,7 +6289,7 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         .tensors
         .iter()
         .enumerate()
-        .map(|(i, t)| (i as u64, t.rows as usize * t.cols as usize))
+        .map(|(i, t)| (i as u64, t.rows.len() as usize * t.cols.len() as usize))
         .collect();
     // ── Each rank's session: its played groups, cut before every consume ──
     let segments = |me: Rank<T>| -> Vec<Vec<bundle::LaunchGroup<'static, T>>> {
@@ -6337,29 +6368,26 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 && covering.is_none_or(|c| c.contains(&(n.output.tensor.index() as u64)))
         })
         .collect();
-    // ⭐ ONE EXCHANGE PER CONSUME: an all-gather is one, an all-reduce one per pairwise round
-    // (`lower_subtile_tape_to_ktir::all_reduce_consumes`), each opening its own segment. A step
-    // names its collective node and, for an all-reduce, its round; what it sends is the node's
-    // operand, or for a later round the running sum the round before wrote
-    // (`lower_subtile_tape_to_ktir::pairwise_operand`, the emitter's own law).
+    // ⭐ ONE EXCHANGE PER CONSUME — the kind's own exchanges (`CollectiveKind::exchanges`, the
+    // law the emitter lowers by): an all-gather one, an all-reduce one per pairwise round, each
+    // opening its own segment. A step names its collective node and its exchange; what it sends
+    // is the node's operand, or for a later round the running sum the round before wrote
+    // (`lower_subtile_tape_to_ktir::exchange_operand`, the emitter's own law).
     type Step<'n, F, T> = (
         &'n scratchy_subtile::subtile_ir::SubtileNode<F>,
-        Option<crate::bundle_code::collective::PairwiseRound<T>>,
+        crate::bundle_code::collective::Exchange<T>,
     );
     let steps: Vec<Step<'_, F, T>> = collective_nodes
         .iter()
-        .flat_map(|n| -> Vec<Step<'_, F, T>> {
-            match n.op {
-                SubOp::AllReduce => crate::bundle_code::collective::pairwise_rounds::<T>()
-                    .map(|round| (*n, Some(round)))
-                    .collect(),
-                _ => vec![(*n, None)],
-            }
+        .flat_map(|n| {
+            collective_kind(&n.op)
+                .into_iter()
+                .flat_map(|kind| kind.exchanges::<T>())
+                .map(move |exchange| (*n, exchange))
         })
         .collect();
-    let sent = |(n, round): Step<'_, F, T>| match round {
-        Some(round) => crate::lower_subtile_tape_to_ktir::pairwise_operand(n, round),
-        None => n.inputs[0],
+    let sent = |(n, exchange): Step<'_, F, T>| {
+        crate::lower_subtile_tape_to_ktir::exchange_operand(n, exchange)
     };
     if steps.len() + 1 != nseg {
         return Err(format!(
@@ -6435,7 +6463,7 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 let x = sent(steps[k]);
                 let tid = x.tensor.index();
                 let t = ir.tensors[tid];
-                let (rows, cols) = (t.rows as usize, t.cols as usize);
+                let (rows, cols) = (t.rows.len() as usize, t.cols.len() as usize);
                 let v = outs[p].get(&(tid as u64)).ok_or_else(|| {
                     format!(
                         "rank {p}'s operand t{tid} for consume {} was not read back",
@@ -6646,10 +6674,8 @@ struct ComparedVerdict {
 /// them. So the refusal writes them out before returning: every judged tensor's
 /// golden (`g_t{tid}.bin`) and emu (`e_t{tid}.bin`) values as LE f32, plus an
 /// `order.json` (the verdicts with their tolerances, the failure lines, the worst
-/// floors per class) that joins them, under the bake's own
-/// [`crate::superdsc_bake::StageRoot`] — where files are cheap and nothing
-/// outlives the build's temp dir. Best effort by necessity: a staging dir that
-/// cannot be written must not mask the refusal it was going to document, so an IO
+/// floors per class) that joins them, under the system temp dir. Best effort by
+/// necessity: a directory that cannot be written must not mask the refusal it was going to document, so an IO
 /// failure degrades to a note in the message, never a different error.
 #[cfg(feature = "spyre-emu")]
 fn write_refusal_dump(
@@ -6661,8 +6687,8 @@ fn write_refusal_dump(
     emu: &std::collections::HashMap<u64, Vec<f32>>,
     evidence: &RefusalEvidence<'_>,
 ) -> std::io::Result<std::path::PathBuf> {
-    let dir = crate::superdsc_bake::StageRoot::resolve()
-        .path()
+    let dir = std::env::temp_dir()
+        .join(format!("superdsc-{}", std::process::id()))
         .join("gate_refusal")
         .join(format!("{fp}_cap{cap}"));
     std::fs::create_dir_all(&dir)?;
@@ -6982,13 +7008,8 @@ pub fn group_ranges_cover_ok<T: ktir_superdsc::collective::Tp>(
 pub struct GroupSize(usize);
 
 impl GroupSize {
-    /// The largest partition the bake survives. `dxp_standalone` sizes its pool from
-    /// `hardware_concurrency()` (`dscglobal.h:56`), which reports the HOST's cores and ignores the
-    /// cgroup quota, and its thread count tracks the GROUP it is handed (MEASURED ~85 threads on a
-    /// 102-descriptor group against ~192 on a 300-descriptor one). Past the pod's ~3.1k–3.9k concurrent
-    /// thread ceiling, `COMPILE_WIDTH` children of a large group die with
-    /// `LLVM ERROR: pthread_create failed: Resource temporarily unavailable`. 2048 reaches it; 512 is
-    /// the largest value observed to bake.
+    /// The largest partition measured to bake. It was set by `dxp_standalone`'s per-process thread
+    /// limit; the in-process compile has no such limit, and nothing past 512 has been measured.
     const CEILING: usize = 512;
 
     /// The ONE value the emission uses. 128 is what an unset variable produced, so this is a pure
@@ -7003,8 +7024,7 @@ impl GroupSize {
         assert!(trips >= 1, "a launch group holds at least one trip");
         assert!(
             trips <= Self::CEILING,
-            "group size exceeds the measured dxp bake thread ceiling — the bake dies part-way with \
-             `pthread_create failed`, see GroupSize::CEILING"
+            "group size exceeds the largest partition measured to bake, see GroupSize::CEILING"
         );
         Self(trips)
     }
@@ -7043,41 +7063,14 @@ pub fn group_size() -> usize {
     // invalidated a cargo unit; the emitted bundle and the source went out of sync silently. See
     // `GroupSize`.
     //
-    // ⭐ DEFAULT = 128, DOWN FROM 512, AND THE REASON IS THE BAKE'S THREAD BUDGET — not runtime.
-    // `dxp_standalone` sizes its pool from `hardware_concurrency()` (`dscglobal.h:56`), which reports the
-    // HOST's cores and ignores the cgroup quota, and its thread count then tracks the GROUP it is handed:
-    // MEASURED ~85 threads on a 102-descriptor group against ~192 on a 300-descriptor one, saturating near
-    // `nproc`. The empirical ceiling on the build pod is ~3.1k-3.9k concurrent threads, so
-    // `COMPILE_WIDTH` children of a large group exceed it and dxp dies part-way with
-    // `LLVM ERROR: pthread_create failed: Resource temporarily unavailable`. Smaller groups mean fewer
-    // threads per child at the SAME `COMPILE_WIDTH` — the width stays at main's 32.
-    //
-    // ⛔ AND THE ENV CAP DOES NOT SUBSTITUTE FOR IT. `DT_PARALLEL_THREADS` is deeptools' only thread
-    // variable (`strings dxp_standalone`: `DT_DEEPRT_VERBOSE`, `DT_PARALLEL_THREADS`,
-    // `DT_PROG_CRITERIA_FILEPATH`) and it is inert here — MEASURED 88 threads with `=1` against 84
-    // without on one group, and 192 on a 300-descriptor group WITH it set. Nor does CPU affinity:
-    // libstdc++ implements `hardware_concurrency()` over `sysconf(_SC_NPROCESSORS_ONLN)`, which reports
-    // ONLINE cpus and ignores affinity, so neither `taskset` nor `sched_setaffinity` reaches the pool.
-    // Group size is the only lever that does.
+    // ⭐ DEFAULT = 128, DOWN FROM 512: chosen under `dxp_standalone`'s per-process thread limit, which
+    // the in-process compile does not have. The partition changes the artifacts, so it is a deliberate
+    // choice, not a tuning knob.
     //
     // ⭐ AND IT IS FREE AT RUNTIME. MEASURED on granite-3.1-8b fp8: neither TTFT nor ITL moves between
     // 512 and 128 — consistent with the recorded bs=1 result that a launch is essentially free, and with
     // the earlier 128-vs-512 comparison that found slow-mode ITL identical to within 0.1 ms.
     GroupSize::PRODUCTION.trips()
-}
-
-/// The FLAT (no-loop) `bundle.mlir` body for the all-time=1 case: one
-/// `sdscbundle.sdsc_execute` per op, addresses baked concrete in the json. Kept
-/// BYTE-IDENTICAL to the historical emission so the green single-shot tests do
-/// not change. `emit_bundle_mlir` delegates here when no op has time>1.
-pub fn bundle_mlir(sdsc_filenames: &[String]) -> String {
-    let mut body = String::new();
-    for f in sdsc_filenames {
-        body.push_str(&format!(
-            "    sdscbundle.sdsc_execute () {{sdsc_filename=\"{f}\"}}\n"
-        ));
-    }
-    format!("module {{\n  func.func @sdsc_bundle() {{\n{body}    return\n  }}\n}}\n")
 }
 
 /// Expand one [`EmittedOp`] into its CONCRETE per-trip [`SdscOp`]s. A time=1 op
@@ -7094,21 +7087,16 @@ pub fn concrete_trips<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> Vec
     (0..e.time)
         .map(|t| {
             let mut op = e.dsc().clone();
-            for dsc_map in op.dscs_.iter_mut() {
-                for dsc in dsc_map.values_mut() {
-                    for mut node in dsc.scheduleTree_.edit() {
-                        let ti = node.operand();
-                        let Some(stride) = e.affine_strides.get(ti).and_then(|m| m.get("out"))
-                        else {
-                            continue; // non-tiled tensor — base address unchanged.
-                        };
-                        let bump = t as i64 * *stride;
-                        for v in node.start_addrs().values_mut() {
-                            let base: i64 = v.parse().unwrap_or(0);
-                            *v = (base + bump).to_string();
-                        }
-                    }
-                }
+            for mut node in op.edit() {
+                let ti = node.operand();
+                let Some(stride) = e.affine_strides.get(ti).and_then(|m| m.get("out")) else {
+                    continue; // non-tiled tensor — base address unchanged.
+                };
+                let bump = t as i64 * *stride;
+                let base = node.start_base();
+                *base = base
+                    .checked_add_signed(bump)
+                    .expect("a trip's address is an address");
             }
             op
         })
@@ -7121,11 +7109,12 @@ pub fn concrete_trips<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> Vec
 /// symbols. A tiled op (time=N) contributes N consecutive flat executes (its
 /// pre-unrolled trips from [`concrete_trips`]); a time=1 op contributes one. The
 /// trip ordering is `ops` in order, trips `0..time` — IDENTICAL to [`write_bundle`]
-/// so `sdsc_{i}.json` names line up. Delegates to [`bundle_mlir`].
+/// so `sdsc_{i}.json` names line up. Delegates to [`dxp_frontend::input::bundle_mlir`].
+#[cfg(feature = "superdsc-dump")]
 pub fn emit_bundle_mlir<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>]) -> String {
     let total: usize = ops.iter().map(|e| e.time.max(1) as usize).sum();
     let filenames: Vec<String> = (0..total).map(|i| format!("sdsc_{i}.json")).collect();
-    bundle_mlir(&filenames)
+    dxp_frontend::input::bundle_mlir(&filenames)
 }
 
 /// Write a SuperDSC bundle directory: one `sdsc_{idx}.json` per op (serialized
@@ -7248,22 +7237,10 @@ pub fn has_fused_twin<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>]) ->
 fn primary_compute_op<T: ktir_superdsc::collective::Tp>(
     e: &EmittedOp<T>,
 ) -> Option<(&Dsc, &ComputeOp)> {
-    let dsc = e.dsc().dscs_.first()?.values().next()?;
+    let dsc = e.dsc().dscs_.dsc();
     let cop = dsc.computeOp_.first()?;
     Some((dsc, cop))
 }
-
-/// Every `opFuncName` the DDL's matmul family answers to (fp16/fp8/int8 × plain/batched — see the
-/// dtype-suffix match in this file's own `computeOp_` construction). A closed list, not a substring
-/// guess, so a future op named e.g. `"batchnormfwd"` is never mistaken for a matmul.
-const MATMUL_OP_FUNCS: &[&str] = &[
-    "matmul",
-    "matmulfp8",
-    "matmulint8",
-    "batchmatmul",
-    "batchmatmulfp8",
-    "batchmatmulint8",
-];
 
 /// FUSION CANDIDATES, measured from the real emitted tape (`SCRATCHY_SDSC_FUSION_SCAN=1`).
 /// For every adjacent `(ops[i], ops[i+1])` where `ops[i]` is a matmul,
@@ -7281,7 +7258,13 @@ fn print_fusion_candidates<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>
         let Some((_, a_cop)) = primary_compute_op(a) else {
             continue;
         };
-        if !MATMUL_OP_FUNCS.contains(&a_cop.opFuncName.as_str()) {
+        if !matches!(
+            a_cop.opFuncName.op(),
+            Some(
+                ktir_superdsc::superdsc_opspec::OpFunc::Matmul
+                    | ktir_superdsc::superdsc_opspec::OpFunc::BatchMatmul
+            )
+        ) {
             continue;
         }
         let Some((b_dsc, b_cop)) = primary_compute_op(b) else {
@@ -7312,7 +7295,12 @@ fn print_fusion_candidates<T: ktir_superdsc::collective::Tp>(ops: &[EmittedOp<T>
         n += 1;
         eprintln!(
             "[fusion-scan] {:>3}. {} (matmul:{}) -> {} ({}:{}) shares '{shared}', in_place={in_place}",
-            n, a.op_name, a_cop.opFuncName, b.op_name, b_cop.exUnit, b_cop.opFuncName,
+            n,
+            a.op_name,
+            a_cop.opFuncName,
+            b.op_name,
+            b_cop.exUnit.as_str(),
+            b_cop.opFuncName,
         );
         for extra in b_inputs.iter().filter(|&&x| x != shared) {
             // `labeledDs_`/`arg_bindings` are BOTH parallel to `op.args` (ldsIdx_ == position ==
@@ -7583,30 +7571,38 @@ pub fn lx_slot_ledger<T: ktir_superdsc::collective::Tp>(
 //  dxp's INPUT — the only files this emitter still writes, and they outlive one compile by nothing
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
-/// One launch group's dxp input, RENDERED but not yet anywhere.
+/// One launch group's compile input: its trips.
 ///
-/// dxp takes a DIRECTORY and requires one json per device op (merging a group's ops into one file is
-/// `DtException: Expected empty FoldManager when importing from json`), so these files must exist —
-/// but only between being written and being compiled. Rendering is separate from writing so ONE
-/// renderer serves both consumers: the bake queue's staging dir, and [`write_dxp_input`] for feeding
-/// dxp by hand.
+/// What the op tape records ([`crate::superdsc_bake::Tape::group`]) for dxp to compile
+/// (`dxp_frontend::input::compile`), and what [`write_dxp_input`] renders for feeding dxp by hand.
+/// Its identity is its trips: two groups of equal trips are one compile, and whether dxp's chunk
+/// explorer runs is the trips' own fact (each trip's `SdscOp::explore`, the emitter's;
+/// `ChunkExplore::of_group`).
 pub struct GroupInput {
     /// Launch order — the `group` of the [`bundle::OpEntry`] that names this program.
     pub group: u32,
-    /// `(file name, contents)`: one `sdsc_{i}.json` per trip, then `bundle.mlir` LAST.
-    ///
-    /// Last is not cosmetic — `bundle.mlir` completes the group, so writing it last is what makes the
-    /// directory safe to compile at exactly one point.
-    pub files: Vec<(String, String)>,
-    /// Total bytes, so the staging budget's reservation is exact rather than an estimate.
-    pub bytes: usize,
-    /// ⭐ CONTENT KEY over exactly what dxp will read, in read order — the bake queue's memo key and
-    /// the persistent cache's. Two groups with the same key compile to the same bytes. It covers
-    /// [`Self::explore`] too: the same json compiled with and without the explorer is different
-    /// output.
-    pub key: crate::dxp_cache::GroupDigest,
-    /// Whether dxp runs its chunk-parameter explorer on this group — decided by the group's own trips.
-    pub explore: crate::superdsc_bake::ChunkExplore,
+    /// The group's SDSCs, each under its op's name, in launch order.
+    pub trips: Vec<(String, SdscOp)>,
+}
+
+/// Every launch group's trips, in launch order: each op unrolled into its concrete trips (in `ops`
+/// order, then trip order), partitioned into groups exactly as [`render_dxp_input`] renders them and
+/// [`launch_index`] launches them (`trip_kinds_for` + `group_ranges` at `group_size()`). Each trip
+/// carries its op's name, which keys it in the rendered json.
+pub fn group_trips<T: ktir_superdsc::collective::Tp>(
+    ops: &[EmittedOp<T>],
+    fold: FoldGrouping,
+) -> Vec<Vec<(&str, SdscOp)>> {
+    let mut trips = ops.iter().flat_map(|e| {
+        concrete_trips(e)
+            .into_iter()
+            .map(move |t| (e.op_name.as_str(), t))
+    });
+    let (kinds, _owner) = trip_kinds_for(ops, fold);
+    group_ranges(&kinds, group_size())
+        .iter()
+        .map(|r| trips.by_ref().take(r.end - r.start).collect())
+        .collect()
 }
 
 /// Render every launch group's dxp input.
@@ -7626,94 +7622,124 @@ pub struct GroupInput {
 pub fn render_dxp_input<T: ktir_superdsc::collective::Tp>(
     ops: &[EmittedOp<T>],
     fold: FoldGrouping,
-) -> std::io::Result<Vec<GroupInput>> {
-    // Pre-unroll every op into its concrete trips, in `ops`-order then trip-order. The json is
-    // rendered per GROUP below, because the key's step index is the WITHIN-GROUP position.
-    let mut trips: Vec<(&str, SdscOp)> = Vec::new();
-    for e in ops {
-        for t in concrete_trips(e) {
-            trips.push((&e.op_name, t));
-        }
-    }
-    let (kinds, _owner) = trip_kinds_for(ops, fold);
-    let mut out = Vec::new();
-    for (gi, r) in group_ranges(&kinds, group_size()).iter().enumerate() {
-        // Top-level key carries the step index `{li}_{op_name}` (mirroring torch-spyre's
-        // `{idx}_{opfunc}`), which is what dxp's ModuleStitcher orders by — without an index:
-        // `DtException: expecting a valid entry in core schedule` (ModuleStitcher.cpp:216).
-        //
-        // ⭐ THE INDEX IS THE WITHIN-GROUP POSITION, NOT THE BUNDLE'S GLOBAL ONE. A group is dxp's
-        // whole compile unit (one directory per invocation), so the within-group order is the
-        // complete ordering information — MEASURED: renumbering a group's keys to 0-based compiles
-        // to BYTE-IDENTICAL `init_binary.bin`/`spyrecode.json` (group sizes 1/24/128/331, same
-        // pod, same compiler), and the full-bake binary-sha gate covers every group shape after.
-        //
-        // ⛔ AND THE GLOBAL INDEX WAS FORCING REDUNDANT COMPILES. It made the memo's content key
-        // differ for groups whose input was identical but sat at a different position in the
-        // bundle, so the rung ladder's repeated projections recompiled per position. MEASURED on
-        // gemma-4-26b-a4b-it-parity-tiny: 783 groups, 431 unique under the global index, 357 under
-        // the per-group one — 17% of the surviving compiles were position-shifted duplicates.
-        let mut group_json: Vec<String> = Vec::with_capacity(r.end - r.start);
-        for (li, (name, trip)) in (r.start..r.end).map(|ti| &trips[ti]).enumerate() {
-            let key = format!("{li}_{name}");
-            let one: BTreeMap<&str, &SdscOp> = BTreeMap::from([(key.as_str(), trip)]);
-            // COMPACT, not pretty. Nothing reads these by eye — dxp parses them — and a 12B model emits
-            // ~230k of them across the rung ladder. MEASURED on a real gemma-4 op: 32073 B pretty vs
-            // ~9.7 KB compact, so indentation was ~2/3 of every byte written and ~2/3 of the per-file time.
-            group_json.push(
-                serde_json::to_string(&one)
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
-            );
-        }
-        let explore =
-            crate::superdsc_bake::ChunkExplore::of_group((r.start..r.end).map(|ti| &trips[ti].1));
-        let mut files: Vec<(String, String)> = Vec::with_capacity(group_json.len() + 1);
-        let mut names: Vec<String> = Vec::with_capacity(group_json.len());
-        for (li, j) in group_json.into_iter().enumerate() {
-            let name = format!("sdsc_{li}.json");
-            files.push((name.clone(), j));
-            names.push(name);
-        }
-        files.push(("bundle.mlir".to_string(), bundle_mlir(&names)));
-        // ⭐ THE KEY HASHES THE COMPILER'S INPUT — every file of the group, names included, in the
-        // order dxp reads them. Hashing anything else would let two different inputs collide, and
-        // hashing the directory afterwards would re-read what we just wrote. SHA-256, because the
-        // key also names a compiled group on disk across builds ([`crate::dxp_cache`]).
-        //
-        // ⛔ AND THE EXPLORER SETTING IS COMPILER INPUT — the same json compiles to a different
-        // program with and without it, and it is no longer a process-wide setting the cache's
-        // `DxpIdentity` can see. So it enters the group's own digest, for EVERY group: a store
-        // written before the setting was per group holds explorer-off programs, and a `Run` group
-        // keyed as before would read one back and keep the regression on every warm build.
-        let key = crate::dxp_cache::GroupDigest::of_compile(&files, explore.digest_tag());
-        out.push(GroupInput {
+) -> Vec<GroupInput> {
+    // ⭐ THE INDEX IS THE WITHIN-GROUP POSITION, NOT THE BUNDLE'S GLOBAL ONE. A group is the whole
+    // compile unit, so the within-group order is the complete ordering information (the frontend
+    // keys each program `{li}_{op_name}` by it, dxp's ModuleStitcher order) — MEASURED: renumbering
+    // a group's keys to 0-based compiles to BYTE-IDENTICAL `init_binary.bin`/`spyrecode.json`
+    // (group sizes 1/24/128/331, same pod, same compiler). So groups of equal trips at different
+    // positions of their bundles are one tape group (MEASURED on gemma-4-26b-a4b-it-parity-tiny: 783
+    // groups, 357 distinct this way, 431 under the global index).
+    group_trips(ops, fold)
+        .into_iter()
+        .enumerate()
+        .map(|(gi, group)| GroupInput {
             group: gi as u32,
-            bytes: files.iter().map(|(_, c)| c.len()).sum(),
-            key,
-            explore,
-            files,
-        });
-    }
-    Ok(out)
+            trips: group
+                .into_iter()
+                .map(|(name, trip)| (name.to_owned(), trip))
+                .collect(),
+        })
+        .collect()
 }
 
-/// Write the rendered dxp input into `dir/group_{gi}/` — the ARTIFACT DUMP.
+/// Write each launch group's dxp input into `dir/group_{gi}/` — the ARTIFACT DUMP: dxp's scheduled
+/// boundary of the group, `scheduled.json` then `scheduled.mlir` ([`dxp_frontend::input::files`] at
+/// [`dxp_frontend::input::Boundary::Lowered`]).
 ///
-/// Not part of the build (the bake queue stages its own copy and reclaims it): this is for handing a
-/// bundle to `dxp_standalone --bundle -d <dir>` by hand, which is how a scheduler refusal gets
-/// diagnosed and how the on-card gate bundles are produced.
+/// Not part of the build (the bake compiles the trips itself): this is for handing a group to
+/// `dxp_standalone --resume <dir> -d <dir>` by hand, which is how a divergence from dxp's own
+/// codegen gets localized.
+#[cfg(feature = "superdsc-dump")]
 pub fn write_dxp_input<T: ktir_superdsc::collective::Tp>(
     dir: &std::path::Path,
     ops: &[EmittedOp<T>],
     fold: FoldGrouping,
 ) -> std::io::Result<()> {
-    write_rendered_dxp_input(dir, &render_dxp_input(ops, fold)?)
+    write_rendered_dxp_input(dir, &render_dxp_input(ops, fold))
 }
 
-/// Write ALREADY-RENDERED groups into `dir/group_{gi}/` — the write half of [`write_dxp_input`],
-/// split out because the bake has TWO consumers of one render: this artifact dump and the staging
-/// loop. Rendering twice doubled the serializer's share of every bake for a dump that is I/O-cheap
-/// (MEASURED on the bake pod: 0.05 ms per 10 KB file — the render, not the write, was the cost).
+/// Write, beside each group's rendered directory `dir/group_{gi}/` (the `1-split` boundary the bake
+/// compiles), what holds the Rust frontend and corelet split it was rendered with against dxp's own:
+/// `scratchy/`, the group's programs as scratchy wrote them (the bundle dxp's own frontend takes:
+/// `dxp_standalone --bundle -d scratchy --capture <cap>`), `frontend/`, the frontend's result before
+/// the split (for `--check-frontend`), `split/`, each program as the corelet split leaves it (for
+/// `--check-boundary 1-split`), and `steps.txt`, the group's steps in dxp's order, one file per line
+/// (what a tracker's `_step<n>` names).
+#[cfg(feature = "superdsc-dump")]
+fn write_frontend_check(
+    dir: &std::path::Path,
+    groups: &[Vec<(&str, SdscOp)>],
+) -> std::io::Result<()> {
+    type Chip = ktir_core::ddl_binds::Baked;
+    const CORELETS: usize = <Chip as ktir_core::ddl_binds::DeviceGen>::CORELETS as usize;
+    for (gi, group) in groups.iter().enumerate() {
+        let gdir = dir.join(format!("group_{gi}"));
+        let (scratchy, split) = (gdir.join("scratchy"), gdir.join("split"));
+        std::fs::create_dir_all(&scratchy)?;
+        std::fs::create_dir_all(&split)?;
+        let unsplit = gdir.join("frontend");
+        std::fs::create_dir_all(&unsplit)?;
+        let trips: Vec<(&str, &SdscOp)> = group.iter().map(|(name, trip)| (*name, trip)).collect();
+        for (name, contents) in
+            dxp_frontend::baked_input(&trips, dxp_frontend::input::Boundary::Frontend)
+        {
+            std::fs::write(unsplit.join(name), contents)?;
+        }
+        let programs = dxp_frontend::view::programs(group.iter().map(|(_, trip)| trip));
+        let frontend: dxp_frontend::Baked<'_, '_> = dxp_frontend::frontend(&programs);
+        let mut names = Vec::with_capacity(group.len());
+        for (program, (op_name, trip)) in programs.iter().zip(group) {
+            let file = dxp_frontend::input::FileName::Program(program.id);
+            let key = dxp_frontend::input::ProgramKey {
+                id: program.id,
+                op_name,
+            };
+            let as_written = dxp_frontend::input::ProgramFile { key, op: trip };
+            std::fs::write(
+                scratchy.join(file.to_string()),
+                serde_json::to_string(&as_written).map_err(std::io::Error::other)?,
+            )?;
+            let corelets = dxp_frontend::split::corelet_split::<Chip, CORELETS>(
+                &dxp_frontend::split::Shape::of_program(program),
+            );
+            std::fs::write(
+                split.join(file.to_string()),
+                dxp_frontend::gate::program::<Chip, CORELETS>(
+                    key,
+                    program,
+                    &frontend.conversions,
+                    corelets,
+                ),
+            )?;
+            names.push(file);
+        }
+        std::fs::write(
+            scratchy.join(dxp_frontend::input::FileName::Bundle.to_string()),
+            dxp_frontend::input::bundle_mlir(&names),
+        )?;
+        for c in &frontend.conversions {
+            std::fs::write(
+                split.join(dxp_frontend::input::FileName::Conversion(c.id()).to_string()),
+                dxp_frontend::gate::conversion::<Chip, CORELETS>(
+                    c,
+                    dxp_frontend::split::of_conversion::<Chip, CORELETS>(c),
+                ),
+            )?;
+        }
+        let steps: String = frontend
+            .steps
+            .iter()
+            .map(|step| format!("{}\n", dxp_frontend::input::step_file(step)))
+            .collect();
+        std::fs::write(gdir.join("steps.txt"), steps)?;
+    }
+    Ok(())
+}
+
+/// Write ALREADY-RENDERED groups' dxp input into `dir/group_{gi}/` — the write half of
+/// [`write_dxp_input`], for the emitter's artifact dump, which holds the bundle's render already.
+#[cfg(feature = "superdsc-dump")]
 pub fn write_rendered_dxp_input(
     dir: &std::path::Path,
     rendered: &[GroupInput],
@@ -7721,7 +7747,14 @@ pub fn write_rendered_dxp_input(
     for g in rendered {
         let gdir = dir.join(format!("group_{}", g.group));
         std::fs::create_dir_all(&gdir)?;
-        for (name, contents) in &g.files {
+        let trips: Vec<(&str, &SdscOp)> = g
+            .trips
+            .iter()
+            .map(|(name, trip)| (name.as_str(), trip))
+            .collect();
+        for (name, contents) in
+            dxp_frontend::baked_input(&trips, dxp_frontend::input::Boundary::Lowered)
+        {
             std::fs::write(gdir.join(name), contents)?;
         }
     }
@@ -7886,7 +7919,7 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         weight_bank_bytes: std::borrow::Cow::Owned(weight_bank_bytes.clone()),
         kv_bank_bytes: std::borrow::Cow::Owned(kv_bank_bytes.clone()),
         weight_tail: *weight_tail,
-        places: std::borrow::Cow::Owned(places),
+        places: bundle::Places::from(places),
         kernel_weights: std::borrow::Cow::Owned(
             kernel_weights
                 .iter()
@@ -7952,8 +7985,8 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
 /// One emitted bundle, awaiting the device code its groups are still being compiled into.
 ///
 /// ⛔ WHY THE TWO HALVES ARE SEPARATE. The bake queue is deliberately ASYNCHRONOUS — group N of this
-/// bundle compiles while the NEXT bundle is being written, which is what keeps `dxp_standalone` running
-/// `COMPILE_WIDTH` wide across bundle boundaries instead of winding down to one at each of them. So the
+/// bundle compiles while the NEXT bundle is being written, which is what keeps the compilers running
+/// [`crate::superdsc_bake::compile_width`] wide across bundle boundaries instead of winding down to one at each of them. So the
 /// metadata is finished here and the programs are collected by [`Self::into_code`], after the ONE drain
 /// at the end of the emit.
 pub struct EmittedBundle<T: ktir_superdsc::collective::Tp> {
@@ -7972,11 +8005,10 @@ pub enum PendingGroups<T: ktir_superdsc::collective::Tp> {
     /// no compiler to wait on, no id to look a device image up by. A constructed program is
     /// finished the moment it is constructed.
     Ready(Vec<bundle::LaunchGroup<'static, T>>),
-    /// `-Fspyre-hw`'s shape: each group's SuperDSC directory is staged and submitted
-    /// ([`ktir_groups_via_superdsc`]), and its `(KvShifts, GroupId)` is all `into_code` needs to
-    /// find the compiled artifact once `superdsc_bake::finish_global()` has drained the queue —
-    /// exactly the id `emit_bundle_inner` "used to" carry before this branch pivoted to KTIR.
-    Staged(Vec<(bundle::KvShifts<T>, crate::superdsc_bake::GroupId)>),
+    /// `-Fspyre-hw`'s shape: each group is on the op tape ([`ktir_groups_via_superdsc`]), and its
+    /// `(KvShifts, TapeGroupIx)` is all the emission needs: its compiled program is the models
+    /// crate's, which fills the glue's holes for it.
+    Staged(Vec<(bundle::KvShifts<T>, crate::superdsc_bake::TapeGroupIx)>),
 }
 
 /// Every `scf.for` in `body` (recursing through nested regions) as `(which, lower, upper, step)`,
@@ -8162,12 +8194,8 @@ pub fn emit_bundle<T: ktir_superdsc::collective::Tp>(
     }
     let b = {
         let _pc = crate::pc::Pc::start("inner");
-        emit_bundle_inner(ops, layout, fold, dump)?
+        emit_bundle_inner(fp.clone(), ops, layout, fold, dump)?
     };
-    debug_assert_eq!(
-        b.fp, fp,
-        "bundle_fp and emit_bundle_inner disagree on the fingerprint"
-    );
     if let Ok(mut c) = emitted::<T>().lock() {
         c.entry(fp.clone()).or_insert((b, None));
     }
@@ -8208,13 +8236,10 @@ fn bundle_fp<T: ktir_superdsc::collective::Tp>(
         Some(l) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            // ⭐ THE SERIALIZED LAYOUT, NOT A HAND-PICKED SUBSET — every field the bake writes into the
-            // fp's directory is a field two same-ops bundles can differ by, and a digest that listed
-            // them by hand would re-derive the serialization badly. `BundleLayout`'s interior-mutable
-            // fields are `#[serde(skip)]`, so this touches nothing the bake still holds open.
-            serde_json::to_vec(l)
-                .expect("a bundle layout serializes")
-                .hash(&mut h);
+            // ⭐ THE WHOLE PLAN, AS ITS TYPES — `BundleLayout`'s own `Hash`, whose exhaustive
+            // destructure names every field, so no field two same-ops bundles can differ by is left
+            // out.
+            l.hash(&mut h);
             format!("{base}l{:016x}", h.finish())
         }
         None => base,
@@ -8439,11 +8464,9 @@ fn emitting(fp: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
     std::sync::Arc::clone(gates.entry(fp.to_string()).or_default())
 }
 
-/// Take every emitted bundle, complete with its compiled device code — what the macro bakes.
-///
-/// Call ONCE, after `superdsc_bake::finish_global()` has drained the compilers.
+/// Take every emitted bundle — what the macro bakes, each launch with the tape group it runs.
 pub fn drain_emitted_bundles<T: ktir_superdsc::collective::Tp>()
--> Result<Vec<bundle::BundleCode<'static, T>>, String> {
+-> Result<Vec<TapedBundle<T>>, String> {
     let taken = match emitted::<T>().lock() {
         Ok(mut c) => std::mem::take(&mut *c),
         Err(_) => return Err("the emit collector was poisoned by a panic".to_string()),
@@ -8455,6 +8478,7 @@ pub fn drain_emitted_bundles<T: ktir_superdsc::collective::Tp>()
 }
 
 fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
+    fp: String,
     ops: &[EmittedOp<T>],
     layout: Option<&BundleLayout>,
     fold: FoldGrouping,
@@ -8475,7 +8499,6 @@ fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
         )));
     }
 
-    let fp = bundle_fp(ops, layout, fold);
     let kept: Vec<&EmittedOp<T>> = ops_for_grouping(ops, fold);
     let filtered: Vec<EmittedOp<T>>;
     let ops: &[EmittedOp<T>] = if kept.len() == ops.len() {
@@ -8512,57 +8535,41 @@ fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
 }
 
 impl<T: ktir_superdsc::collective::Tp> EmittedBundle<T> {
-    /// Collect this bundle's compiled programs and produce the value the macro bakes.
-    ///
-    /// Call AFTER `superdsc_bake::finish_global()`. A group the queue has no result for is an `Err`
-    /// naming it: after a successful drain that can only mean it was never submitted, and a bundle with
-    /// a hole in its launch sequence must not reach the binary.
+    /// The value the macro bakes, and per launch the tape group whose compiled program the glue's
+    /// holes name (`None` for a launch that carries its programs itself, the emulator's).
     pub fn into_code(
         self,
         reroll: Option<bundle::RerollMeta<'static>>,
-    ) -> Result<bundle::BundleCode<'static, T>, String> {
-        let groups = match self.groups {
-            PendingGroups::Ready(g) => g,
-            PendingGroups::Staged(staged) => {
-                let bake = crate::superdsc_bake::global();
-                let mut out = Vec::with_capacity(staged.len());
-                for (kv, id) in &staged {
-                    // `bake` is `None` on a `spyre-lower` build without `spyre-hw` (no device image
-                    // is compiled) — `ktir_groups_via_superdsc` staged/submitted nothing FOR that
-                    // same reason, so there is nothing to have lost here either. Empty
-                    // `init_binary` matches `ktir_groups`'s own plan-only default.
-                    let (init_binary, job_bin_ptr, correction) = match bake {
-                        None => (Vec::new(), 0, Vec::new()),
-                        Some(b) => {
-                            let compiled = b.compiled_group(id).ok_or_else(|| {
-                                format!(
-                                    "{id}: submitted for compilation but no compiled program \
-                                     came back — the bake queue drained without an error, so \
-                                     this group was never submitted"
-                                )
-                            })?;
-                            (
-                                compiled.init_binary.clone(),
-                                compiled.job_bin_ptr,
-                                compiled.correction.clone(),
-                            )
-                        }
-                    };
-                    out.push(bundle::LaunchGroup {
-                        kv: *kv,
-                        // The hw runtime never reads `programs` — it executes the compiled
-                        // `init_binary` below, not the KTIR that was lowered FROM. See
-                        // `bundle::LaunchGroup::programs`'s own doc: "on a card the device image
-                        // is compiled FROM these, and is their artifact rather than a second
-                        // source of truth."
-                        programs: std::borrow::Cow::Borrowed(&[]),
-                        init_binary: bundle::BakedImage::Raw(std::borrow::Cow::Owned(init_binary)),
-                        job_bin_ptr,
-                        correction: std::borrow::Cow::Owned(correction),
-                    });
-                }
-                out
+    ) -> Result<TapedBundle<T>, String> {
+        let (groups, taped) = match self.groups {
+            PendingGroups::Ready(g) => {
+                let n = g.len();
+                (g, vec![None; n])
             }
+            PendingGroups::Staged(staged) => staged
+                .into_iter()
+                .map(|(kv, ix)| {
+                    (
+                        bundle::LaunchGroup {
+                            kv,
+                            // The hw runtime never reads `programs` — it executes the compiled
+                            // image, not the KTIR that was lowered FROM. See
+                            // `bundle::LaunchGroup::programs`'s own doc: "on a card the device
+                            // image is compiled FROM these, and is their artifact rather than a
+                            // second source of truth."
+                            programs: std::borrow::Cow::Borrowed(&[]),
+                            // The image and `job_bin_ptr` are the compiled group's: holes in the
+                            // glue, filled from the tape group `ix` by the models crate.
+                            init_binary: bundle::BakedImage::Raw(std::borrow::Cow::Borrowed(&[])),
+                            job_bin_ptr: 0,
+                            // The Rust plan has no `ComputeOnHost` command, so no program carries
+                            // a correction.
+                            correction: std::borrow::Cow::Borrowed(&[]),
+                        },
+                        Some(ix),
+                    )
+                })
+                .unzip(),
         };
         // ⭐ EVERY SEND NAMES BAKED BYTES, OR THE BUNDLE DOES NOT BAKE. A consume's send reads its
         // operand's placement and lands at the receive window's; the loader reads them through this
@@ -8573,13 +8580,24 @@ impl<T: ktir_superdsc::collective::Tp> EmittedBundle<T> {
                 self.fp, u.group, u.why
             )
         })?;
-        Ok(bundle::BundleCode {
-            fp: std::borrow::Cow::Owned(self.fp),
-            layout: self.layout,
-            groups: std::borrow::Cow::Owned(groups),
-            reroll,
+        Ok(TapedBundle {
+            code: bundle::BundleCode {
+                fp: std::borrow::Cow::Owned(self.fp),
+                layout: self.layout,
+                groups: std::borrow::Cow::Owned(groups),
+                reroll,
+            },
+            taped,
         })
     }
+}
+
+/// A drained bundle: the value the macro bakes, and per launch group (in launch order) the tape
+/// group whose compiled program its `job_bin_ptr` and image are — `None` for a launch that carries
+/// its programs itself.
+pub struct TapedBundle<T: ktir_superdsc::collective::Tp> {
+    pub code: bundle::BundleCode<'static, T>,
+    pub taped: Vec<Option<crate::superdsc_bake::TapeGroupIx>>,
 }
 
 /// Deterministic content fingerprint of a SuperDSC bundle — its identity everywhere downstream, and
@@ -8630,11 +8648,9 @@ pub fn bundle_fingerprint_grouped<T: ktir_superdsc::collective::Tp>(
             k.func.hash(&mut h);
             k.bindings.hash(&mut h);
         }
-        if let Some(op) = e.op.as_ref() {
-            serde_json::to_vec(op)
-                .expect("a lowered descriptor serializes")
-                .hash(&mut h);
-        }
+        // The descriptor as the typed value it is: every program is a fact of its types, so the
+        // walk over them is the descriptor (no serialization between).
+        e.op.hash(&mut h);
     }
     format!("{:016x}", h.finish())
 }
@@ -8672,22 +8688,16 @@ fn tiled_trips_alias<T: ktir_superdsc::collective::Tp>(e: &EmittedOp<T>) -> bool
     for trip in &trips {
         let mut this_trip: std::collections::BTreeSet<(u32, u64)> =
             std::collections::BTreeSet::new();
-        for dsc_map in &trip.dscs_ {
-            for dsc in dsc_map.values() {
-                for node in &dsc.scheduleTree_ {
-                    if node.component_ != "hbm"
-                        || e.arg_bindings
-                            .get(node.ldsIdx_ as usize)
-                            .is_some_and(|b| b.is_input)
-                    {
-                        continue;
-                    }
-                    for v in node.startAddressCoreCorelet_.data_.values() {
-                        if let Ok(a) = v.parse::<u64>() {
-                            this_trip.insert((node.ldsIdx_, a));
-                        }
-                    }
-                }
+        for node in trip.placed() {
+            if node.component_ != Component::Hbm
+                || e.arg_bindings
+                    .get(node.ldsIdx_ as usize)
+                    .is_some_and(|b| b.is_input)
+            {
+                continue;
+            }
+            for a in node.per_core(trip.work) {
+                this_trip.insert((node.ldsIdx_, a));
             }
         }
         seen_by_trip.push(this_trip);
@@ -9170,7 +9180,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     fold: FoldGrouping,
     layout: Option<&BundleLayout>,
     dump: DumpRoot<'_>,
-) -> Result<Vec<(bundle::KvShifts<T>, crate::superdsc_bake::GroupId)>, SuperDscError> {
+) -> Result<Vec<(bundle::KvShifts<T>, crate::superdsc_bake::TapeGroupIx)>, SuperDscError> {
     // KTIR → SuperDSC, in memory. One symbol counter for the WHOLE bundle, exactly as the SubtileIR
     // walk threads it: a per-op restart would alias addresses across ops in one bundle.
     let mut sym_id_base: i64 = 0;
@@ -9326,16 +9336,11 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
             .map_err(SuperDscError)?;
     }
 
-    // ⭐ ONE RENDER, TWO CONSUMERS. `render_dxp_input` serialises every trip of the bundle, and it
-    // is the dearest per-op emitter cost after the mint: the artifact dump below and the staging
-    // loop below THAT each used to pay a FULL pass of it (the dump via `write_dxp_input`'s internal
-    // render), while the writes themselves are I/O-cheap — MEASURED on the bake pod: 0.05 ms per
-    // 10 KB file, so the serializer was effectively the whole cost. Both consumers take this one
-    // pass. A cardless host still pays it exactly once, for the dump, as it did before; a dxp host
-    // pays it once instead of twice.
+    // ⭐ ONE RENDER, TWO CONSUMERS: the bake queue and the artifact dump take this one pass over
+    // the bundle's trips.
     let rendered = {
         let _pc = crate::pc::Pc::start("render");
-        render_dxp_input(&sdsc_ops, fold).map_err(|e| SuperDscError(e.to_string()))?
+        render_dxp_input(&sdsc_ops, fold)
     };
 
     // ── THE BAKE BUDGET, PER GROUP (`BakeBudget::group_verdict`) ── the bake-side
@@ -9345,10 +9350,10 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     //    re-partitions over-ceiling gathered folds, and the granite-8b baseline's own largest
     //    group (4,204) sits AT the ceiling — so a group past it here is either a non-fold kind
     //    the split cannot touch or a split that stopped short, and the bake refuses instead of
-    //    compiling for hours behind a build that looks hung. One `sdsc_{li}.json` file per
-    //    trip; `bundle.mlir` is the +1 that is not a descriptor.
+    //    compiling for hours behind a build that looks hung. Counted in scratchy's programs, one
+    //    `sdsc_{li}.json` per trip ([`GroupInput::programs`]).
     for g in &rendered {
-        let descriptors = g.files.len() - 1;
+        let descriptors = g.trips.len();
         crate::superdsc_bake::BakeBudget::group_verdict(fp, g.group, descriptors)
             .map_err(SuperDscError)?;
     }
@@ -9383,11 +9388,25 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
     // and a diff of the two dirs came back "identical" no matter what the bake actually did.
     if let Some(dump) = dump.bundle_dir(fp) {
         let _pc = crate::pc::Pc::start("dump");
-        if let Err(e) = write_rendered_dxp_input(&dump, &rendered) {
-            eprintln!(
-                "  [superdsc-dump] {fp}: could not write {}: {e}",
-                dump.display()
-            );
+        // dxp's input boundaries, rendered by dxp itself: what makes the dump the one build of the front
+        // that links dxp (`superdsc-dump`).
+        #[cfg(feature = "superdsc-dump")]
+        {
+            if let Err(e) = write_rendered_dxp_input(&dump, &rendered) {
+                eprintln!(
+                    "  [superdsc-dump] {fp}: could not write {}: {e}",
+                    dump.display()
+                );
+            }
+            // ⭐ AND WHAT HOLDS THE RUST FRONTEND AGAINST dxp's OWN, beside each group: scratchy's
+            // programs as written (what dxp's own frontend takes, for a `--capture`), the corelet split's
+            // result, and the steps ([`write_frontend_check`]).
+            if let Err(e) = write_frontend_check(&dump, &group_trips(&sdsc_ops, fold)) {
+                eprintln!(
+                    "  [superdsc-dump] {fp}: could not write the frontend check under {}: {e}",
+                    dump.display()
+                );
+            }
         }
         // ⛔ THE IDENTITY GOES IN THE DUMP, BECAUSE THE LOG DOES NOT SURVIVE. cargo swallows a build
         // script's stderr on SUCCESS, so every `BUNDLE`/`GROUPS` line this file prints is visible only when
@@ -9482,25 +9501,11 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         let _pc = crate::pc::Pc::start("launch");
         launch_index(&sdsc_ops, fold)
     };
-    let mut groups: Vec<(bundle::KvShifts<T>, crate::superdsc_bake::GroupId)> = Vec::new();
+    let mut groups: Vec<(bundle::KvShifts<T>, crate::superdsc_bake::TapeGroupIx)> = Vec::new();
     let mut staged: u64 = 0;
-    // No dxp (a Mac / cardless `cargo check`) ⇒ nothing to stage, and nothing to stage it FOR. This
-    // is a CAPABILITY probe, not a behaviour flag.
-    if let Some(bake) = crate::superdsc_bake::global() {
-        // ⭐ THIS PASS'S OWN STAGING NAMESPACE, minted once for every group it stages: no other
-        // emit — another world's re-emit of this same fp, or a same-world double emit — ever
-        // stages into `e<n>` (the law, with the #1209 interleaving, is `EmitNs`'s own). The
-        // namespace is the RESULT'S IDENTITY too, not only the directory's: another world's
-        // re-emit compiles its OWN program for the same group, and an id keyed by fp and group
-        // alone filed both under one `results` entry — the #1209 identity race, silent once the
-        // namespace fix let both compiles succeed.
-        let ns = crate::superdsc_bake::EmitNs::mint();
-        for g in &rendered {
-            let id = crate::superdsc_bake::GroupId {
-                fp: fp.to_string(),
-                ns,
-                group: g.group,
-            };
+    // No card (a `spyre-lower` check) ⇒ no device image to compile, and no tape to write it on.
+    if let Some(tape) = crate::superdsc_bake::tape() {
+        for g in rendered {
             let kv = *shifts.get(g.group as usize).ok_or_else(|| {
                 SuperDscError(format!(
                     "{fp}: group {} has dxp input but no entry in the launch index ({} entries) — \
@@ -9509,33 +9514,10 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
                     shifts.len(),
                 ))
             })?;
-            // ⭐ ALREADY IN HAND — compiled earlier in this build, mid-compile for an identical group,
-            // or by a previous build of the same emission ([`crate::dxp_cache`]): the group never
-            // reaches the staging root, the budget, or a `dxp_standalone` child, and its program is
-            // filed under `id` by the same content law that lets the memo skip a twin.
-            if bake.adopt(&id, g.key) {
-                crate::pc::count("cachit", 1);
-                groups.push((kv, id));
-                continue;
-            }
-            {
-                let _pc = crate::pc::Pc::start("stage");
-                let gdir = bake.stage().group_dir(ns, fp, g.group as usize);
-                bake.reserve(g.bytes);
-                std::fs::create_dir_all(&gdir).map_err(|e| SuperDscError(e.to_string()))?;
-                for (name, contents) in &g.files {
-                    std::fs::write(gdir.join(name), contents)
-                        .map_err(|e| SuperDscError(e.to_string()))?;
-                }
-                bake.submit(crate::superdsc_bake::SealedGroup::of_rendered(
-                    gdir,
-                    id.clone(),
-                    g,
-                ))
-                .map_err(SuperDscError)?;
-            }
-            staged += g.bytes as u64;
-            groups.push((kv, id));
+            staged += g.trips.len() as u64;
+            // ⭐ ONE TAPE GROUP PER DISTINCT GROUP: an identical group (another rung's same
+            // projection, the fused twin) is the one already written, so it compiles once.
+            groups.push((kv, tape.group(g.trips)));
         }
     }
     crate::pc::bundle_line(fp, ops.len(), sdsc_ops.len(), staged);
@@ -9565,6 +9547,7 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
     active_cap: ActiveCap,
     rows_are_requests: bool,
     query_rows: scratchy_triton_splice::GraphExtent,
+    model: crate::superdsc_bake::ModelName<'_>,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
     crate::lower_subtile_tape_to_ktir::lower_subtile_tape_to_ktir(
         tape,
@@ -9573,6 +9556,7 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
         active_cap,
         rows_are_requests,
         query_rows,
+        model,
     )
 }
 
@@ -9588,6 +9572,7 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
 
 #[cfg(test)]
 mod tests {
+    use scratchy_subtile::extent::Dims;
     // `KernelTag` names a WEIGHT-tile stick layout, which only the SuperDSC assemblers take — and
     // after the retarget those assemblers are reached from tests alone, so the import belongs here
     // rather than in the lowering's own prelude.
@@ -9621,8 +9606,9 @@ mod tests {
     // rosters at once.
     use ktir_superdsc::emit::{emit_sdsc, rb, scaling_factor_const_fp32, sen169_bits};
     use ktir_superdsc::superdsc_opspec::{
-        ItDim, OpFunc, OpInfo, Scale, SdscFoldSet, StickExtent, WorkPlan,
+        ItDim, OpFunc, OpInfo, Role, Scale, SdscFoldSet, StickExtent, WorkPlan,
     };
+    use ktir_superdsc::wire::ConstantInfo;
 
     /// ⭐⭐⭐ THE PROBE'S WEIGHTS ARE FULL ROW RANK — the gate measures the EMULATOR's rounding
     /// floor, and a rank-deficient probe would measure its own. The old law
@@ -9857,15 +9843,15 @@ mod tests {
             OpInfo::ReduceScalingFp32((1.0f32 / 576.0).to_bits()),
             "fp32 reduce const must be raw IEEE f32 bits of 1/N"
         );
-        // The serialized const carries dataFormat_ = IEEE_FP32 and the 32-bit word.
-        // ⛔ #197 MOVED THE WORD INSIDE THE FOLD MANAGER: `data_` is now
-        // `fold_manager_const(bits, folds)` — an object whose value lands at
-        // `["[0, 0, 0]"][0]` as a DECIMAL STRING (the FoldManager deque dtype), not
-        // the bare array this test read before. The call site below missed that
-        // change (#197 updated the emitter, not this test), which is why this
-        // module had not compiled since.
+        // The serialized const carries dataFormat_ = IEEE_FP32 and the 32-bit word, whose value
+        // lands in its fold manager at `["[0, 0, 0]"][0]` as a DECIMAL STRING (the FoldManager
+        // deque dtype).
         let folds = SdscFoldSet::new(f32_spec.iter.cores_used());
-        let ci = scaling_factor_const_fp32((1.0f32 / 576.0).to_bits(), &folds);
+        let ci = ConstantInfo::new(
+            OpFunc::Mean,
+            scaling_factor_const_fp32((1.0f32 / 576.0).to_bits()),
+        );
+        let ci = serde_json::to_value(ci.written(folds)).expect("constants serialize");
         assert_eq!(ci["0"]["dataFormat_"], "IEEE_FP32");
         let got = ci["0"]["data_"]["data_"]["[0, 0, 0]"][0]
             .as_str()
@@ -9903,22 +9889,22 @@ mod tests {
         // The bmm case: out=384, mb=384 (outputs), in=64 (reduction).
         let dims = vec![
             ItDim {
-                name: "mb",
-                size: 384,
+                dim: ktir_superdsc::wire::Dim::Mb,
+                size: ktir_superdsc::extent::Extent::lit(384),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: 384,
+                dim: ktir_superdsc::wire::Dim::Out,
+                size: ktir_superdsc::extent::Extent::lit(384),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "in",
-                size: 64,
+                dim: ktir_superdsc::wire::Dim::In,
+                size: ktir_superdsc::extent::Extent::lit(64),
                 is_reduction: true,
                 is_stick: true,
                 df: Df::Fp16,
@@ -9928,7 +9914,7 @@ mod tests {
             &dims,
             <ktir_superdsc::device_gen::Gen1 as ktir_superdsc::device_gen::DeviceGen>::CORES,
         );
-        let cores: u32 = splits.values().product::<u32>().max(1);
+        let cores: u32 = splits.product();
         // Must use all 32 cores — the entire point (sengraph auto-split wastes 31).
         assert_eq!(
             cores, 32,
@@ -9954,9 +9940,9 @@ mod tests {
             SubOp, SubtileIR, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
         };
         let tensors = vec![
-            TensorShape { rows: 4, cols: 8 },  // t0 = activation source
-            TensorShape { rows: 8, cols: 16 }, // t1 = weight source
-            TensorShape { rows: 4, cols: 16 }, // t2 = result (logits)
+            TensorShape::lit(4, 8),  // t0 = activation source
+            TensorShape::lit(8, 16), // t1 = weight source
+            TensorShape::lit(4, 16), // t2 = result (logits)
         ];
         let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -9972,6 +9958,7 @@ mod tests {
             output: whole(2, &tensors),
         }];
         let ir: SubtileIR = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 2,
             nodes,
@@ -10080,19 +10067,17 @@ mod tests {
         // K=1, vocab 5 — the one-request lm-head shape the mint admits, the same fixture
         // `argmax_mint_lower` pins the splice seat with.
         let input = scratchy_subtile::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: 1, cols: 1 },
-                SourceShape { rows: 1, cols: 5 },
-            ],
-            ops: vec![OpDesc {
-                op: SubOp::MatmulTile {
+            sources: vec![SourceShape::lit(1, 1), SourceShape::lit(1, 5)],
+            ops: vec![OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 5,
                     weight: GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            }],
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            )],
             result: 0,
         };
         let nz = std::num::NonZeroU32::new(64).unwrap();
@@ -10187,19 +10172,17 @@ mod tests {
         // Four request rows over the K=1, vocab-5 lm-head shape the mint admits, so the
         // per-row stride is pinned by DIVISION at a batched row count, not by one row's total.
         let input = scratchy_subtile::lower::LoweringInput {
+            dims: Dims::default(),
             exported: None,
-            sources: vec![
-                SourceShape { rows: 4, cols: 1 },
-                SourceShape { rows: 1, cols: 5 },
-            ],
-            ops: vec![OpDesc {
-                op: SubOp::MatmulTile {
+            sources: vec![SourceShape::lit(4, 1), SourceShape::lit(1, 5)],
+            ops: vec![OpDesc::literal(
+                SubOp::MatmulTile {
                     n: 5,
                     weight: GemmWeight::Dense,
                 },
-                m: 4,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            }],
+                4,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            )],
             result: 0,
         };
         let nz = std::num::NonZeroU32::new(64).unwrap();
@@ -10294,9 +10277,9 @@ mod tests {
         assert!(!j.contains("hbmStartAddress_") && !j.contains("lxBufferSize_"));
         assert!(!j.contains("stickRepl_") && !j.contains("unpadN_"));
         // exUnit is pt (sealed from OpFunc), and the fold factors agree.
-        assert_eq!(sdsc.dscs_[0]["MatMul_0"].computeOp_[0].exUnit, "pt");
-        assert_eq!(sdsc.coreFoldProp_.factor_, 32);
-        assert_eq!(sdsc.coreletFoldProp_.factor_, 1);
+        assert_eq!(sdsc.dscs_["MatMul_0"].computeOp_[0].exUnit.as_str(), "pt");
+        assert_eq!(sdsc.core_fold().factor_, 32);
+        assert_eq!(sdsc.corelet_fold().factor_, 1);
     }
 
     #[test]
@@ -10354,18 +10337,17 @@ mod tests {
         // shape's layout, or produced a silently-wrong scale_ if the marker were dropped).
         let folds = SdscFoldSet::new(op.iter.cores_used());
         let sdsc = emit_sdsc("MatMul_0", &op, &folds, None).unwrap();
-        let labeled = &sdsc.dscs_[0]["MatMul_0"].labeledDs_;
+        let labeled = &sdsc.dscs_["MatMul_0"].labeledDs_;
         let mask_lds = labeled
-            .iter()
-            .find(|l| l.dsName_ == format!("Tensor{epi_idx}"))
-            .expect("mask labeledDs_ entry");
+            .get(epi_idx)
+            .expect("mask labeledDs_ entry (`Tensor<epi_idx>`)");
         // Wire `scale_` is parallel to the operand's own layout, so it is read the same way: -1 for a
         // broadcast dim, 1 for an active one. Two broadcast dims and one active, whatever the order.
         let wire = |d: &str| {
             view.layout
                 .iter()
                 .position(|&l| l == d)
-                .map(|i| mask_lds.scale_[i])
+                .map(|i| mask_lds.scale_[i].to_i64())
                 .expect("dim")
         };
         assert_eq!(wire("mb"), -1, "wire scale_ mb: {:?}", mask_lds.scale_);
@@ -10431,7 +10413,7 @@ mod tests {
         });
         let folds = SdscFoldSet::new(op.iter.cores_used());
         let sdsc = emit_sdsc("MatMul_0", &op, &folds, None).unwrap();
-        let ops = &sdsc.dscs_[0]["MatMul_0"].computeOp_;
+        let ops = &sdsc.dscs_["MatMul_0"].computeOp_;
         assert_eq!(
             ops.len(),
             2,
@@ -10439,31 +10421,40 @@ mod tests {
         );
 
         // computeOp_[0]: the matmul itself, UNCHANGED — no trace of the mask operand.
-        assert_eq!(ops[0].opFuncName, "batchmatmul");
-        assert_eq!(ops[0].inputLabeledDs, vec!["Tensor0-idx0", "Tensor1-idx1"]);
-        assert_eq!(ops[0].outputLabeledDs, vec!["Tensor3-idx3"]);
+        assert_eq!(ops[0].opFuncName.to_string(), "batchmatmul");
+        assert_eq!(
+            ops[0].inputLabeledDs[..],
+            [
+                ktir_superdsc::wire::LdsRef(0),
+                ktir_superdsc::wire::LdsRef(1)
+            ]
+        );
+        assert_eq!(ops[0].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
 
         // computeOp_[1]: the epilogue, reading+writing the MATMUL'S OWN output in place, plus the
         // mask as its second input — exactly the golden's `biasadd` shape.
-        assert_eq!(ops[1].exUnit, "sfp");
-        assert_eq!(ops[1].opFuncName, "stridedadd");
-        assert_eq!(ops[1].inputLabeledDs, vec!["Tensor3-idx3", "Tensor2-idx2"]);
-        assert_eq!(ops[1].outputLabeledDs, vec!["Tensor3-idx3"]);
+        assert_eq!(ops[1].exUnit.as_str(), "sfp");
+        assert_eq!(ops[1].opFuncName.to_string(), "stridedadd");
+        assert_eq!(
+            ops[1].inputLabeledDs[..],
+            [
+                ktir_superdsc::wire::LdsRef(3),
+                ktir_superdsc::wire::LdsRef(2)
+            ]
+        );
+        assert_eq!(ops[1].outputLabeledDs[..], [ktir_superdsc::wire::LdsRef(3)]);
 
         // The mask tensor still gets its OWN labeledDs_ entry (the on-card walk must address it), typed
         // OUTPUT to match `bmm.ddl`'s bias/resadd convention (same layout bucket as the real
         // output, not INPUT).
-        let labeled = &sdsc.dscs_[0]["MatMul_0"].labeledDs_;
+        let labeled = &sdsc.dscs_["MatMul_0"].labeledDs_;
         assert_eq!(
             labeled.len(),
             4,
             "activation, kernel, mask, output: {labeled:?}"
         );
-        let mask_lds = labeled
-            .iter()
-            .find(|l| l.dsName_ == "Tensor2")
-            .expect("mask labeledDs_ entry");
-        assert_eq!(mask_lds.dsType_, "OUTPUT");
+        let mask_lds = labeled.get(2).expect("mask labeledDs_ entry (`Tensor2`)");
+        assert_eq!(mask_lds.dsType_, Role::Output);
     }
 
     #[test]
@@ -10495,15 +10486,9 @@ mod tests {
         let (h, vocab) = (128u32, 256u32);
         let build = |m: u32| {
             let tensors = vec![
-                TensorShape { rows: m, cols: h }, // t0 = hidden (activation source)
-                TensorShape {
-                    rows: h,
-                    cols: vocab,
-                }, // t1 = lm_head weight source
-                TensorShape {
-                    rows: m,
-                    cols: vocab,
-                }, // t2 = logits (result)
+                TensorShape::lit(m, h),     // t0 = hidden (activation source)
+                TensorShape::lit(h, vocab), // t1 = lm_head weight source
+                TensorShape::lit(m, vocab), // t2 = logits (result)
             ];
             let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
                 tensor: TensorId::from_index(t),
@@ -10519,6 +10504,7 @@ mod tests {
                 output: whole(2, &tensors),
             };
             let ir: SubtileIR = SubtileIR {
+                dims: Dims::default(),
                 tensors,
                 num_sources: 2,
                 nodes: vec![node.clone()],
@@ -10542,6 +10528,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 graph,
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .map(|(ops, _)| ops.into_iter().map(|e| e.op_name).collect::<Vec<_>>())
         };
@@ -10707,10 +10694,10 @@ mod tests {
         let (m, k, n) = (1u32, 2112, 2816);
         let build = |weight: GemmWeight| -> SubtileIR {
             let tensors = vec![
-                TensorShape { rows: m, cols: k }, // t0 = activation
-                TensorShape { rows: k, cols: n }, // t1 = W
-                TensorShape { rows: 1, cols: n }, // t2 = w_scale (fp8 arity-3 only)
-                TensorShape { rows: m, cols: n }, // t3 = out
+                TensorShape::lit(m, k), // t0 = activation
+                TensorShape::lit(k, n), // t1 = W
+                TensorShape::lit(1, n), // t2 = w_scale (fp8 arity-3 only)
+                TensorShape::lit(m, n), // t3 = out
             ];
             let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
                 tensor: TensorId::from_index(t),
@@ -10727,6 +10714,7 @@ mod tests {
                 output: whole(3, &tensors),
             };
             SubtileIR {
+                dims: Dims::default(),
                 tensors,
                 num_sources: 3,
                 nodes: vec![node],
@@ -10796,13 +10784,13 @@ mod tests {
         // legal fp8 width and the test measures what it is named for.
         let (k, n) = (128u32, 128u32);
         let tensors = vec![
-            TensorShape { rows: 1, cols: k }, // t0 = activation (m=1 decode)
-            TensorShape { rows: k, cols: n }, // t1 = W1 (fp8)
-            TensorShape { rows: 1, cols: n }, // t2 = w_scale1
-            TensorShape { rows: k, cols: n }, // t3 = W2 (fp8)
-            TensorShape { rows: 1, cols: n }, // t4 = w_scale2
-            TensorShape { rows: 1, cols: n }, // t5 = out1
-            TensorShape { rows: 1, cols: n }, // t6 = out2
+            TensorShape::lit(1, k), // t0 = activation (m=1 decode)
+            TensorShape::lit(k, n), // t1 = W1 (fp8)
+            TensorShape::lit(1, n), // t2 = w_scale1
+            TensorShape::lit(k, n), // t3 = W2 (fp8)
+            TensorShape::lit(1, n), // t4 = w_scale2
+            TensorShape::lit(1, n), // t5 = out1
+            TensorShape::lit(1, n), // t6 = out2
         ];
         let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -10830,6 +10818,7 @@ mod tests {
             },
         ];
         let ir: SubtileIR = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 5, // t0 activation + t1..t4 (weights + w_scales)
             nodes,
@@ -10845,6 +10834,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
+            crate::superdsc_bake::ModelName("fixture"),
         )
         .expect("two-fp8-matmul lowering");
         let quantizes = ops
@@ -10934,6 +10924,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
+            crate::superdsc_bake::ModelName("fixture"),
         )
         .expect("the folded residual shape lowers");
 
@@ -11010,6 +11001,7 @@ mod tests {
             ActiveCap::FULL,
             false,
             one_request_of(&ir, 1),
+            crate::superdsc_bake::ModelName("fixture"),
         )
         .expect("the refused residual shape still lowers");
 
@@ -11082,12 +11074,12 @@ mod tests {
         // ⛔ SOURCES ARE `0..num_sources` — the caller-filled prefix, so the two weights sit at
         // t1/t2 and every produced tensor follows them.
         let tensors = vec![
-            TensorShape { rows: m, cols: k }, // t0 = x (activation source)
-            TensorShape { rows: k, cols: n }, // t1 = W (weight source)
-            TensorShape { rows: k, cols: n }, // t2 = W2 (the consumer's own weight)
-            TensorShape { rows: m, cols: n }, // t3 = x·W
-            TensorShape { rows: m, cols: n }, // t4 = (x·W)·s — folded away, or kept by the gate
-            TensorShape { rows: m, cols: n }, // t5 = the residual add's output
+            TensorShape::lit(m, k), // t0 = x (activation source)
+            TensorShape::lit(k, n), // t1 = W (weight source)
+            TensorShape::lit(k, n), // t2 = W2 (the consumer's own weight)
+            TensorShape::lit(m, n), // t3 = x·W
+            TensorShape::lit(m, n), // t4 = (x·W)·s — folded away, or kept by the gate
+            TensorShape::lit(m, n), // t5 = the residual add's output
         ];
         let whole = |t: usize| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -11120,6 +11112,7 @@ mod tests {
             },
         ];
         let ir = scratchy_subtile::subtile_ir::SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 3,
             nodes,
@@ -11135,9 +11128,6 @@ mod tests {
         // sdsc_bmm_autoBuffer.json: M=384, N=384, K=64, batch=16 → must use 32 cores.
         let s = matmul_cost_split(16, 384, 384, 64, 32);
         assert_eq!(s.cores(), 32, "matmul split must fill 32 cores: {s:?}");
-        // and the iteration space maps M→mb, N→out, K→in, batch→x.
-        let it = matmul_iter_space(384, 384, 64, 16);
-        assert_eq!((it.mb_, it.out_, it.in_, it.x_), (384, 384, 64, 16));
     }
 
     #[test]
@@ -11158,12 +11148,8 @@ mod tests {
         assert_eq!(emitted.time, 1, "bmm must NOT time-tile (fits LX)");
         let op = emitted.dsc();
         // numWkSlices product = 32 cores.
-        let prod: u32 = op.numWkSlicesPerDim_.values().product();
-        assert_eq!(
-            prod, 32,
-            "matmul must use 32 cores: {:?}",
-            op.numWkSlicesPerDim_
-        );
+        let prod: u32 = op.work.dims().map(|(_, s)| s).product();
+        assert_eq!(prod, 32, "matmul must use 32 cores: {:?}", op.work);
         // serializes to JSON with the mandatory trailing-underscore keys.
         let j = serde_json::to_string(op).expect("SuperDSC serializes");
         assert!(j.contains("\"coreFoldProp_\""), "coreFoldProp_ present");
@@ -11176,15 +11162,17 @@ mod tests {
             "time=1 op stays concrete-addr"
         );
         // per-core stage dims = full / split.
-        let dsc = &op.dscs_[0]["MatMul_0"];
-        assert_eq!(dsc.numCoresUsed_, 32);
-        assert_eq!(dsc.computeOp_[0].exUnit, "pt");
+        let dsc = &op.dscs_["MatMul_0"];
+        assert_eq!(op.work.cores(), 32);
+        assert_eq!(dsc.computeOp_[0].exUnit.as_str(), "pt");
     }
 
+    // dxp's bundle renderer: the dump's (`superdsc-dump`), which links deeptools-rs.
+    #[cfg(feature = "superdsc-dump")]
     #[test]
     fn bundle_mlir_emits_execute() {
         // The flat (all-time=1) bundle.mlir is byte-identical to the historical form.
-        let b = bundle_mlir(&["sdsc_0.json".to_string()]);
+        let b = dxp_frontend::input::bundle_mlir(&["sdsc_0.json".to_string()]);
         assert!(b.contains("func.func @sdsc_bundle()"));
         assert!(b.contains("sdscbundle.sdsc_execute () {sdsc_filename=\"sdsc_0.json\"}"));
         // A time=1 EmittedOp routes through emit_bundle_mlir → the SAME flat body.
@@ -11203,12 +11191,14 @@ mod tests {
         let via_emitted = emit_bundle_mlir(&[emitted]);
         assert_eq!(
             via_emitted,
-            bundle_mlir(&["sdsc_0.json".to_string()]),
+            dxp_frontend::input::bundle_mlir(&["sdsc_0.json".to_string()]),
             "an all-time=1 bundle.mlir must be byte-identical to the historical flat form"
         );
         assert!(!via_emitted.contains("scf.for"));
     }
 
+    // Renders through `emit_bundle_mlir`, the dump's (`superdsc-dump`), which links deeptools-rs.
+    #[cfg(feature = "superdsc-dump")]
     #[test]
     fn tiled_matmul_concrete_unrolls() {
         // A `y`-batched matmul keeps the frontend's LX-fit time trips, and the
@@ -11238,9 +11228,9 @@ mod tests {
             ktir_superdsc::collective::TpWorld<1>,
         >(
             "matmul_o7",
-            64,
-            16384,
-            2048,
+            ktir_superdsc::sdsc_abstract::MatM::of_token_rows(64),
+            ktir_superdsc::sdsc_abstract::MatN::of_out_features(16384),
+            ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
             2,
             &rb("a", 64, 2048),
             &Stk::<KernelTag>::kernel(2048, 16384, "w"),
@@ -11271,14 +11261,17 @@ mod tests {
         let n = emitted.time;
         assert!(n > 1, "this matmul must time-tile, got time={n}");
         // (ii) the divided per-time `out` shows up in N_ / ss_ (per-core out_per_time).
-        let dsc = &emitted.dsc().dscs_[0]["matmul_o7"];
         let split_out = emitted
             .dsc()
-            .numWkSlicesPerDim_
-            .get("out")
-            .copied()
+            .work
+            .slices(ktir_superdsc::wire::Dim::Out)
             .unwrap_or(1);
-        let per_core_out_per_time = (dsc.N_.out_ as u32) / split_out;
+        let per_core_out_per_time = emitted
+            .dsc()
+            .n()
+            .get(ktir_superdsc::wire::Dim::Out)
+            .expect("a matmul's out")
+            / split_out;
         assert_eq!(
             per_core_out_per_time % 64,
             0,
@@ -11340,13 +11333,13 @@ mod tests {
         // The fp8 split must therefore be COARSER (≤4), never the fp16 8. The `::<Fp8>` type
         // param — not a runtime flag — is what sources the 128 basis onto the dims.
         let dims_f16 = matmul_dims::<Fp16>(
-            1,
+            ktir_superdsc::extent::Extent::lit(1),
             &StickExtent::<Fp16>::new(512).unwrap(),
             &StickExtent::<Fp16>::new(256).unwrap(),
             1,
         );
         let dims_f8 = matmul_dims::<Fp8>(
-            1,
+            ktir_superdsc::extent::Extent::lit(1),
             &StickExtent::<Fp8>::new(512).unwrap(),
             &StickExtent::<Fp8>::new(256).unwrap(),
             1,
@@ -11359,8 +11352,8 @@ mod tests {
             &dims_f8,
             <ktir_superdsc::device_gen::Gen1 as ktir_superdsc::device_gen::DeviceGen>::CORES,
         );
-        let out16 = s_f16.get("out").copied().unwrap_or(1);
-        let out8 = s_f8.get("out").copied().unwrap_or(1);
+        let out16 = s_f16.of_dim(ktir_superdsc::wire::Dim::Out);
+        let out8 = s_f8.of_dim(ktir_superdsc::wire::Dim::Out);
         assert!(
             out16 <= 8,
             "fp16 out split bounded by 8 sticks, got {out16}"
@@ -11382,14 +11375,12 @@ mod tests {
         // A hand-crafted over-split of an fp8 stick dim (2 sticks, split 4 ways) must be a
         // typed `Err` at emit (WorkPlan::divide stick clause, stick_basis=128), NOT an
         // on-card DtException. The SAME split of a fp16 dim (more 64-sticks) is legal.
-        let over = |name: &'static str, _: u32| {
-            let mut m = std::collections::BTreeMap::new();
-            m.insert(name, 4u32);
-            m
+        let over = |dim: ktir_superdsc::wire::Dim, _: u32| {
+            ktir_superdsc::work_split::Splits::NONE.with(dim, 4)
         };
         let fp8_dim = vec![ItDim {
-            name: "out",
-            size: 256,
+            dim: ktir_superdsc::wire::Dim::Out,
+            size: ktir_superdsc::extent::Extent::lit(256),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp8,
@@ -11397,7 +11388,7 @@ mod tests {
         let err = WorkPlan::divide(
             &fp8_dim,
             ktir_superdsc::superdsc_opspec::CoreBudget::whole(),
-            |d, c| over(d[0].name, c),
+            |d, c| over(d[0].dim, c),
         );
         assert!(
             err.is_err(),
@@ -11405,8 +11396,8 @@ mod tests {
         );
         // fp16 256 = 4×64 sticks ⇒ split 4 ways is exactly 1 stick/core ⇒ Ok.
         let fp16_dim = vec![ItDim {
-            name: "out",
-            size: 256,
+            dim: ktir_superdsc::wire::Dim::Out,
+            size: ktir_superdsc::extent::Extent::lit(256),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
@@ -11414,7 +11405,7 @@ mod tests {
         let ok = WorkPlan::divide(
             &fp16_dim,
             ktir_superdsc::superdsc_opspec::CoreBudget::whole(),
-            |d, c| over(d[0].name, c),
+            |d, c| over(d[0].dim, c),
         );
         assert!(
             ok.is_ok(),
@@ -11429,7 +11420,7 @@ mod tests {
         // is the rung invariant — only fp8 emission changes.)
         for &n in &[64u32, 128, 256, 384, 512, 2048, 5504] {
             let dims = matmul_dims::<Fp16>(
-                1,
+                ktir_superdsc::extent::Extent::lit(1),
                 &StickExtent::<Fp16>::new(n).unwrap(),
                 &StickExtent::<Fp16>::new(64).unwrap(),
                 1,
@@ -11438,9 +11429,7 @@ mod tests {
                 &dims,
                 <ktir_superdsc::device_gen::Gen1 as ktir_superdsc::device_gen::DeviceGen>::CORES,
             )
-            .get("out")
-            .copied()
-            .unwrap_or(1);
+            .of_dim(ktir_superdsc::wire::Dim::Out);
             let expected = core_split(
                 stick_count(n),
                 <ktir_superdsc::device_gen::Gen1 as ktir_superdsc::device_gen::DeviceGen>::CORES,
@@ -11481,12 +11470,9 @@ mod tests {
         // One weight at 32 GiB — 2× the one-region cap, un-movable by the tail spill (no slot is
         // 16 GiB wide): 268,435,456 rows × 64 cols × 2 B = 34,359,738,368 B.
         let tensors = vec![
-            TensorShape {
-                rows: 268_435_456,
-                cols: 64,
-            }, // t0 = the over-cap weight (an unused source still packs)
-            TensorShape { rows: 1, cols: 64 }, // t1 = activation
-            TensorShape { rows: 1, cols: 64 }, // t2 = out
+            TensorShape::lit(268_435_456, 64), // t0 = the over-cap weight (an unused source still packs)
+            TensorShape::lit(1, 64),           // t1 = activation
+            TensorShape::lit(1, 64),           // t2 = out
         ];
         let whole = |t: usize, ts: &[TensorShape]| TensorRegion {
             tensor: TensorId::from_index(t),
@@ -11499,6 +11485,7 @@ mod tests {
             output: whole(2, &tensors),
         };
         let ir: SubtileIR = SubtileIR {
+            dims: Dims::default(),
             tensors,
             num_sources: 2,
             nodes: vec![node],
@@ -11682,6 +11669,7 @@ mod tests {
             mask: None,
             node_out_tid: None,
             answer_rows: None,
+            values: None,
             minted: Default::default(),
             lx_plan: Default::default(),
         }
@@ -11833,6 +11821,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_request_of(&ir, 1),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             // The card path's groups: one per `launch_index` entry, as `into_code` assembles them.

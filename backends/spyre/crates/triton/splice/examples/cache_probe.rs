@@ -3,6 +3,7 @@
 //! the compile memo — measured by wall time (first = compile, second = cache hit).
 use std::time::Instant;
 
+use scratchy_subtile::extent::Dims;
 use scratchy_subtile::subtile_ir::{
     GainConvention, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
 };
@@ -28,18 +29,9 @@ fn main() {
 
 fn probe_ir() -> SubtileIR<scratchy_subtile::subtile_ir::NeoX> {
     let tensors = vec![
-        TensorShape {
-            rows: 1,
-            cols: 2048,
-        },
-        TensorShape {
-            rows: 1,
-            cols: 2048,
-        },
-        TensorShape {
-            rows: 1,
-            cols: 2048,
-        },
+        TensorShape::lit(1, 2048),
+        TensorShape::lit(1, 2048),
+        TensorShape::lit(1, 2048),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -55,6 +47,7 @@ fn probe_ir() -> SubtileIR<scratchy_subtile::subtile_ir::NeoX> {
         output: whole(2),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],

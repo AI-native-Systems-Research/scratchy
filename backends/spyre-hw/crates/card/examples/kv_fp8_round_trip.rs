@@ -8,7 +8,7 @@
 //! ```
 //!
 //! Eight bundles, each a production program — the splice's own constructors, the ones chat's bake
-//! calls — lowered and placed as a one-kernel bundle and compiled by the bake's own dxp door:
+//! calls — lowered and placed as a one-kernel bundle and compiled by the bake's own compile:
 //!
 //! * `ref` — the device's own `qfp8ch` (the W8A8 activation quantizer's convert door) over a host
 //!   `[rows, 128]` fp16 pool image: an fp8 pool image no write path of ours made;
@@ -38,7 +38,6 @@ use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
 use ktir_superdsc::reserved_tids::{PAGED_INT32_ZERO_TID, RESERVED_TID_FLOOR};
 use ktir_superdsc::superdsc_opspec::{Df, Fp8, Fp16, StickExtent};
-use scratchy_target_spyre::superdsc_bake::{ChunkExplore, DxpTool};
 use scratchy_triton_splice::{
     AttnScale, BlockSize, ContextPages, HeadDim, HeadGeometry, HeadWidth, KvHeads,
     KvQuantizeGeometry, KvWriteGeometry, PagedAttnGeometry, PagedSequence, QueryHeads, RotDim,
@@ -156,16 +155,13 @@ fn f16_at(layout: &BundleLayout, tid: u32, vals: &[f32]) -> Result<Vec<u8>> {
     Ok(b)
 }
 
-/// The directory written (`write_dir` + `write_placements`, after the lowering, so the synthetics
-/// are in the segment sizes) and compiled in place by the bake's own dxp door.
-fn bake(dir: &Path, ops: &[EmittedOp<W1>], layout: &BundleLayout, dxp: &DxpTool) -> Result<()> {
+/// The directory written (`write_placements`, after the lowering, so the synthetics are in the
+/// segment sizes) and the trips compiled into it by the bake's own compile.
+fn bake(dir: &Path, ops: &[EmittedOp<W1>], layout: &BundleLayout) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
-    triton_ktir_superdsc::bake::write_dir(dir, ops)
-        .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
     triton_ktir_superdsc::bake::write_placements(dir, layout)
         .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
-    dxp.compile_dir(dir, ChunkExplore::of_group(ops.iter().map(|e| e.dsc())))
-        .map_err(|e| anyhow!("{}: {e}", dir.display()))
+    triton_ktir_superdsc::bake::compile(dir, ops).map_err(|e| anyhow!("{}: {e}", dir.display()))
 }
 
 /// A splice-minted program, placed by the one-kernel layout and lowered by the walk chat's bake runs.
@@ -271,7 +267,7 @@ fn run(dir: &Path, inputs: Vec<String>, outputs: Vec<String>) -> Result<()> {
 /// ⭐ PHASE 0 — the reference pool: the device's own `qfp8ch` over the pool image (the W8A8
 /// activation quantizer's convert door, `fq_afp8_op`'s call), its `[POOL_ROWS, HD]` fp8 output
 /// one stick a row — the row-outermost pool image itself.
-fn reference_pool(root: &Path, dxp: &DxpTool, which: u32) -> Result<Vec<u8>> {
+fn reference_pool(root: &Path, which: u32) -> Result<Vec<u8>> {
     let dir = root.join(format!("ref{which}"));
     let (src, dst) = (0u32, 1u32);
     let seg = SegRole::Activation.segment();
@@ -314,7 +310,7 @@ fn reference_pool(root: &Path, dxp: &DxpTool, which: u32) -> Result<Vec<u8>> {
         Some(&l),
     )
     .map_err(|e| anyhow!("{e}"))?;
-    bake(&dir, &[op], &l, dxp)?;
+    bake(&dir, &[op], &l)?;
     let x = put(&dir, "image.bin", &f16_bytes(&pool_image(which)))?;
     let pool = dir.join("pool.bin");
     run(
@@ -329,7 +325,7 @@ fn reference_pool(root: &Path, dxp: &DxpTool, which: u32) -> Result<Vec<u8>> {
 /// fp8 pools, as chat's bake runs it at a float8 cache: each pattern's `quantize_kv` (one bundle
 /// each, its float8 rows read back raw), then the write's scatter of those rows. The written pools'
 /// bytes.
-fn written_pools(root: &Path, dxp: &DxpTool) -> Result<(Vec<u8>, Vec<u8>)> {
+fn written_pools(root: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let rows = |which: u32| -> Vec<f32> {
         let mut x = vec![0f32; (T * NKVH * HD) as usize];
         for t in 0..T {
@@ -350,7 +346,7 @@ fn written_pools(root: &Path, dxp: &DxpTool) -> Result<(Vec<u8>, Vec<u8>)> {
         })
         .map_err(|e| anyhow!(e))?;
         let (layout, ops) = lowered(&node)?;
-        bake(&dir, &ops, &layout, dxp)?;
+        bake(&dir, &ops, &layout)?;
         let mut inputs = vec![
             format!("t0={}", put(&dir, "x.bin", &f16_bytes(&rows(which)))?),
             format!("stick:t0={T}"),
@@ -373,7 +369,7 @@ fn written_pools(root: &Path, dxp: &DxpTool) -> Result<(Vec<u8>, Vec<u8>)> {
     let (layout, ops) = lowered(&node)?;
     // Both pools are the write's outputs, read back (raw, below): `[key, value, k_rows, v_rows,
     // row_index]`.
-    bake(&dir, &ops, &layout, dxp)?;
+    bake(&dir, &ops, &layout)?;
     // spyre-inference's `kv_write_index`: head `h` of slot `t` of page 0 is row `h·BLOCK + t`, one
     // `[T]` index per head, one after another.
     let index: Vec<u32> = (0..NKVH)
@@ -541,18 +537,12 @@ fn main() -> Result<()> {
             .ok_or_else(|| anyhow!("usage: kv_fp8_round_trip <work-dir>"))?,
     );
     std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
-    let dxp = DxpTool::resolve().ok_or_else(|| {
-        anyhow!("no dxp_standalone: DEEPTOOLS_PATH must name the SDK's share dir")
-    })?;
     check_pattern()?;
     let mut failed: Vec<String> = Vec::new();
 
     // ── PHASE 0 and 1: the reference pools, the written pools, and the write's one check ──
-    let (ref_k, ref_v) = (
-        reference_pool(&root, &dxp, 0)?,
-        reference_pool(&root, &dxp, 1)?,
-    );
-    let (w_k, w_v) = written_pools(&root, &dxp)?;
+    let (ref_k, ref_v) = (reference_pool(&root, 0)?, reference_pool(&root, 1)?);
+    let (w_k, w_v) = written_pools(&root)?;
     let image = (POOL_ROWS * HD) as usize;
     for (pool, w, r) in [("K", &w_k, &ref_k), ("V", &w_v, &ref_v)] {
         let (w, r) = (&w[..image.min(w.len())], &r[..image.min(r.len())]);
@@ -601,8 +591,8 @@ fn main() -> Result<()> {
         let n8 = paged_attn_program::<Fp8>(geometry(seq, rows)).map_err(|e| anyhow!(e))?;
         let (l16, ops16) = lowered(&n16)?;
         let (l8, ops8) = lowered(&n8)?;
-        bake(&at("16"), &ops16, &l16, &dxp)?;
-        bake(&at("8"), &ops8, &l8, &dxp)?;
+        bake(&at("16"), &ops16, &l16)?;
+        bake(&at("8"), &ops8, &l8)?;
         let slots: Vec<u32> = if seq == PagedSequence::Decode {
             SLOTS.to_vec()
         } else {

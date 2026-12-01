@@ -152,7 +152,7 @@ fn py_float_repr(f: f64) -> String {
 /// Python's exactly -- `True`, not `true`; `None`, not `null`; and a float that is integral
 /// still prints a trailing `.0`.
 fn py_repr(v: &Val) -> Option<String> {
-    Some(match v {
+    Some(match &*v.plain() {
         Val::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         Val::Int(i) => i.to_string(),
         Val::Float(f) => py_float_repr(*f),
@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(mangle_type(&Type::Int(8, Signedness::Unsigned)), "u8");
         assert_eq!(mangle_type(&Type::ptr(Type::f16())), "Pfp16");
         assert_eq!(
-            mangle_type(&Type::Tensor(vec![64, 64], Rc::new(Type::f16()))),
+            mangle_type(&Type::Tensor(vec![64, 64].into(), Rc::new(Type::f16()))),
             "fp16S64_64S"
         );
     }
@@ -241,7 +241,7 @@ mod tests {
         assert_eq!(zeros_64, "triton.language.standard.zeros__Tc64_c64T_cfp16");
 
         // sum(input: tensor<64x64xf16>, axis=1, keep_dims=False, dtype=None)
-        let tensor = Type::Tensor(vec![64, 64], Rc::new(Type::f16()));
+        let tensor = Type::Tensor(vec![64, 64].into(), Rc::new(Type::f16()));
         let sum = mangle_fn(
             "triton.language.standard.sum",
             &[

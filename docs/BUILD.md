@@ -48,6 +48,44 @@ command names it: `-F snt1p0` on the CLI/worker/models crates, which forward it 
 `ktir-core` the way `tp-<W>` is forwarded, or `-F ktir-core/snt1p0` for the ktir and
 Triton crates that only depend on `ktir-core` itself.
 
+## Building spyre for a card
+
+A card build (`spyre-hw`) compiles two things this repository does not hold: the card
+runtime (senlib-rs's `flex-rs`) and the device compiler (deeptools-rs, a workspace inside
+senlib-rs). Both are IBM-internal. Every path between the repositories is relative and none
+names this checkout's own directory, so the layout is:
+
+```text
+<parent>/
+  <tree>/                  this repository, any name (a worktree, /work/scratchy-private, ...)
+    senlib-rs/             the senlib-rs checkout, INSIDE the tree (gitignored, never committed)
+      crates/flex-rs/
+      deeptools-rs/
+  senlib-rs-red/           card hosts only: the export-controlled values, BESIDE the tree
+```
+
+```bash
+# once per tree: senlib-rs inside it (a worktree of an existing clone works the same way)
+git clone <senlib-rs remote> senlib-rs        # or: git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs"
+# the card binary, from the card workspace, with red's values patched in for this one command
+cd backends/spyre-hw
+cargo build --release --config patches/oco.toml \
+  -Fspyre-hw,model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,snt1p0,tp/8
+./target/release/spyre chat RedHatAI/granite-3.1-8b-instruct-FP8-dynamic -q "..." --bench
+```
+
+- The checkouts must be real directories: cargo does not resolve symlinks, so a crate
+  reached through one is a second package and the build refuses ("package collision").
+- `patches/oco.toml` is a `paths` override onto `../../../senlib-rs-red` (relative to
+  `backends/spyre-hw`). Without it the build links senlib-rs's export-controlled stub and
+  fails loudly; an absent red checkout fails it the same way.
+- Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`); the
+  emulator and `spyre-lower` builds resolve senlib-rs but compile none of it. CI resolves
+  against `scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub (and
+  refuses to write over a real checkout).
+- On a pod the tree arrives by `oc rsync --delete` of a worktree, `senlib-rs/` included;
+  `senlib-rs-red` stays on the pod beside it.
+
 ## There is no default model, quant or drafter scope
 
 `scratchy-models`, `scratchy-quantizations` and `scratchy-spec` all ship

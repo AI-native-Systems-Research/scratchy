@@ -207,9 +207,9 @@ pub fn gather_copy_opspec(
             }
         }
     }
-    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df,
@@ -219,10 +219,10 @@ pub fn gather_copy_opspec(
     // pushed without the declaration that makes it an index.
     let tile_op = TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
-        vec![
-            dim("mb", rows, false),
-            dim("out", cols, true),
-            dim("y", 1, false),
+        &[
+            dim(crate::wire::Dim::Mb, rows, false),
+            dim(crate::wire::Dim::Out, cols, true),
+            dim(crate::wire::Dim::Y, 1, false),
         ],
         df,
     );
@@ -345,24 +345,24 @@ fn gather_copy_cores(
     // Positions of `mb` ONE INDEX ENTRY covers. The division is over ENTRIES, so no core owns a fraction
     // of one — see the note at the call site for what a fractional entry does to `skip_addr`.
     entry_page: u32,
-) -> std::collections::BTreeMap<&'static str, u32> {
-    let mut splits: std::collections::BTreeMap<&'static str, u32> = Default::default();
+) -> crate::work_split::Splits {
+    let mut splits = crate::work_split::Splits::NONE;
     if let Some(mb) = dims
         .iter()
-        .find(|d| d.name == "mb" && !d.is_reduction && !d.is_stick)
+        .find(|d| d.dim == crate::wire::Dim::Mb && !d.is_reduction && !d.is_stick)
         .filter(|_| entry_page > 0)
     {
         // The BASIS is the entry count, and the split of `mb` is that same number — so every core gets a
         // whole number of entries and `min(per_core, page)` is always the page. Past one index stick,
         // every core's run also lies within one stick of the table (`index_core_split`).
         let split = crate::work::index_core_split(
-            mb.size / entry_page,
+            mb.size.get() / entry_page,
             max_cores,
             crate::sdsc_abstract::CopyDims::ENTRIES_PER_OP,
         )
         .unwrap_or(1);
         if split > 1 {
-            splits.insert(mb.name, split);
+            splits = splits.with(mb.dim, split);
         }
     }
     splits
@@ -560,19 +560,19 @@ pub fn scatter_copy_opspec(
             cores = crate::device_gen::BUILD_CORES,
         ));
     }
-    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df,
     };
     let tile_op = TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
-        vec![
-            dim("mb", rows, false),
-            dim("out", cols, true),
-            dim("y", 1, false),
+        &[
+            dim(crate::wire::Dim::Mb, rows, false),
+            dim(crate::wire::Dim::Out, cols, true),
+            dim(crate::wire::Dim::Y, 1, false),
         ],
         df,
     );
@@ -674,9 +674,9 @@ pub fn page_gather_copy_opspec(
             cores = crate::device_gen::BUILD_CORES,
         ));
     }
-    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df,
@@ -689,10 +689,10 @@ pub fn page_gather_copy_opspec(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce {
             n_operands: ins.len() as u32 + 1,
         },
-        vec![
-            dim("mb", rows, false),
-            dim("out", cols, true),
-            dim("y", 1, false),
+        &[
+            dim(crate::wire::Dim::Mb, rows, false),
+            dim(crate::wire::Dim::Out, cols, true),
+            dim(crate::wire::Dim::Y, 1, false),
         ],
         df,
     );
@@ -948,9 +948,9 @@ pub fn index_select_opspec<L: LandingOp>(
         dst: page_dst,
     }: IndexSelectPage<L::In>,
 ) -> Result<OpSpec, String> {
-    let dim = |name: &'static str, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| crate::superdsc_opspec::ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: if is_stick {
@@ -960,10 +960,10 @@ pub fn index_select_opspec<L: LandingOp>(
         },
     };
     let dims = [
-        dim("mb", entries.get(), false),
-        dim("y", blocks.get(), false),
-        dim("x", rows.get(), false),
-        dim("out", cols.elems(), true),
+        dim(crate::wire::Dim::Mb, entries.get(), false),
+        dim(crate::wire::Dim::Y, blocks.get(), false),
+        dim(crate::wire::Dim::X, rows.get(), false),
+        dim(crate::wire::Dim::Out, cols.elems(), true),
     ];
     let plan = landing_plan(&dims)?;
     let layout = ["mb", "y", "x", "out"];
@@ -1045,25 +1045,32 @@ pub enum StickPermute {
 pub fn stick_permute_opspec(
     src: &str,
     dst: &str,
-    rows: u32,
-    sticks: u32,
+    rows: crate::extent::Extent,
+    sticks: crate::extent::Extent,
     df: Df,
     direction: StickPermute,
 ) -> Result<OpSpec, String> {
     use crate::emit::SprayOrder;
     let stick = df.elems_per_stick();
-    if rows == 0 || sticks < 2 {
+    if rows.get() == 0 || sticks.get() < 2 {
         return Err(format!(
-            "stick_permute('{src}' -> '{dst}'): {rows} row(s) of {sticks} stick(s) — a permute \
-             needs rows and at least two sticks a row, or the two frames are the same bytes"
+            "stick_permute('{src}' -> '{dst}'): {} row(s) of {} stick(s) — a permute needs rows \
+             and at least two sticks a row, or the two frames are the same bytes",
+            rows.get(),
+            sticks.get()
         ));
     }
     let (from, to) = match direction {
         StickPermute::StickToRow => (SprayOrder::Outer, SprayOrder::Inner),
         StickPermute::RowToStick => (SprayOrder::Inner, SprayOrder::Outer),
     };
-    let tile_op =
-        crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(rows, stick, sticks, 2, df);
+    let tile_op = crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(
+        rows,
+        crate::extent::Extent::lit(stick),
+        sticks,
+        2,
+        df,
+    );
     let tiled = tile_op
         .tile(
             crate::device_gen::whole(),
@@ -1107,8 +1114,8 @@ pub fn stick_permute_opspec(
 /// `src_elems` elements into the source and written from `dst_elems` into the destination.
 #[derive(Clone, Copy, Debug)]
 pub struct StickPermuteSpec {
-    pub rows: u32,
-    pub sticks: u32,
+    pub rows: crate::extent::Extent,
+    pub sticks: crate::extent::Extent,
     pub df: Df,
     pub direction: StickPermute,
     pub src_elems: u32,
@@ -1148,8 +1155,8 @@ pub fn assemble_stick_permute<T: crate::collective::Tp>(
 /// `dst_elems + r · dst_pitch` sticks into the destination.
 #[derive(Clone, Copy, Debug)]
 pub struct StickRuns {
-    pub runs: u32,
-    pub run_sticks: u32,
+    pub runs: crate::extent::Extent,
+    pub run_sticks: crate::extent::Extent,
     pub src_pitch: u32,
     pub dst_pitch: u32,
     pub src_elems: u32,
@@ -1171,15 +1178,21 @@ pub fn stick_runs_copy_opspec(src: &str, dst: &str, runs: StickRuns) -> Result<O
         dst_elems,
         df,
     } = runs;
-    if n == 0 || run_sticks == 0 || src_pitch < run_sticks || dst_pitch < run_sticks {
+    let (n_runs, sticks) = (n.get(), run_sticks.get());
+    if n_runs == 0 || sticks == 0 || src_pitch < sticks || dst_pitch < sticks {
         return Err(format!(
-            "stick_runs_copy('{src}' -> '{dst}'): {n} run(s) of {run_sticks} stick(s) at pitches \
+            "stick_runs_copy('{src}' -> '{dst}'): {n_runs} run(s) of {sticks} stick(s) at pitches \
              {src_pitch} and {dst_pitch} — a run is at least one stick, and a pitch at least a run"
         ));
     }
     let stick = df.elems_per_stick();
-    let tile_op =
-        crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(n, stick, run_sticks, 2, df);
+    let tile_op = crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(
+        n,
+        crate::extent::Extent::lit(stick),
+        run_sticks,
+        2,
+        df,
+    );
     let tiled = tile_op
         .tile(
             crate::device_gen::whole(),
@@ -1207,7 +1220,7 @@ pub fn stick_runs_copy_opspec(src: &str, dst: &str, runs: StickRuns) -> Result<O
             // A run's sticks are its innermost dim, in dxp's innermost-first order.
             .with_device_order(crate::emit::SprayOrder::Inner.device_layout())
             .map_err(|e| e.0)?;
-            let t = if pitch == run_sticks {
+            let t = if pitch == sticks {
                 t
             } else {
                 t.with_device_extent("y", pitch).map_err(|e| e.0)?
@@ -1314,9 +1327,9 @@ pub fn stick_bands_opspec(
     let lanes = df.elems_per_stick();
     let plane_cols = n * pitch_sticks * lanes;
     let tile_op = crate::emit::lower_ktir_to_superdsc::pointwise_tile_op_df(
-        rows,
-        band_sticks * lanes,
-        n,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(band_sticks * lanes),
+        crate::extent::Extent::lit(n),
         inputs.len() as u32 + 1,
         df,
     );
@@ -1422,8 +1435,8 @@ pub fn pointwise_opspec_from_tile(
     let rows = tile_op
         .dims
         .iter()
-        .find(|d| d.name == "mb")
-        .map(|d| d.size)
+        .find(|d| d.dim == crate::wire::Dim::Mb)
+        .map(|d| d.size.get())
         .unwrap_or(1);
     // The builder's own rank-2 decision (`stickmajor` below) — the division follows it.
     let stick_major = !head_major && rows > 1;
@@ -1508,13 +1521,13 @@ fn pointwise_opspec_from_tile_split<S>(
     out_view: OutView,
 ) -> Result<OpSpec, String>
 where
-    S: Fn(&[crate::superdsc_opspec::ItDim], u32) -> std::collections::BTreeMap<&'static str, u32>,
+    S: Fn(&[crate::superdsc_opspec::ItDim], u32) -> crate::work_split::Splits,
 {
     let rows = tile_op
         .dims
         .iter()
-        .find(|d| d.name == "mb")
-        .map(|d| d.size)
+        .find(|d| d.dim == crate::wire::Dim::Mb)
+        .map(|d| d.size.get())
         .unwrap_or(1);
     let tiled = tile_op
         .tile(division.budget, division.splitter, "out")
@@ -1673,7 +1686,11 @@ pub fn pointwise_broadcast_opspec_from_tile(
         // The TileOp must state the same count on its own `y` dim: the tiler's iteration space
         // and the operands' addressing read the same spray, so a disagreement is a caller that
         // built its TileOp from a different shape than its operands.
-        let tile_y = tile_op.dims.iter().find(|d| d.name == "y").map(|d| d.size);
+        let tile_y = tile_op
+            .dims
+            .iter()
+            .find(|d| d.dim == crate::wire::Dim::Y)
+            .map(|d| d.size.get());
         if tile_y != Some(y) {
             return Err(format!(
                 "{o_name}: the TileOp's `y` dim states {tile_y:?} but the y-broadcast operands \
@@ -1735,13 +1752,10 @@ pub fn pointwise_broadcast_opspec_from_tile(
     // (sticks first, then `mb`) is the wrong-byte division for the `[y, mb, out]` spray — it splits
     // `mb` under a `y` every core walks, which the card measured as row-mixing — so an op that
     // sprays takes this division or none.
-    let spray_rows = spray.map(|order| {
-        let [outer, inner, _] = order.layout();
-        [outer, inner]
-    });
+    let spray_rows = spray.map(|order| order.rows());
     let tiled = match (&division, spray_rows) {
         (CoreDivision::Gathered(g), None) => tile_op
-            .tile(crate::device_gen::whole(), |_, _| g.splits().clone(), "out")
+            .tile(crate::device_gen::whole(), |_, _| g.splits(), "out")
             .map_err(|e| e.0)?,
         (CoreDivision::Ew(EwDivision::Law), Some(rows)) => tile_op
             .tile(
@@ -2096,6 +2110,7 @@ mod stick_permute_tests {
     use super::*;
     use crate::place::act_name;
     use crate::sdsc_abstract::StickLayout;
+    use crate::wire::Dim;
 
     fn layout() -> BundleLayout {
         let l = BundleLayout::default();
@@ -2106,8 +2121,8 @@ mod stick_permute_tests {
 
     fn spec(direction: StickPermute) -> StickPermuteSpec {
         StickPermuteSpec {
-            rows: 32,
-            sticks: 2,
+            rows: crate::extent::Extent::lit(32),
+            sticks: crate::extent::Extent::lit(2),
             df: Df::Fp16,
             direction,
             src_elems: 0,
@@ -2178,30 +2193,36 @@ mod stick_permute_tests {
         let op = stick_permute_opspec(
             "Tensor0",
             "Tensor1",
-            21,
-            2,
+            crate::extent::Extent::lit(21),
+            crate::extent::Extent::lit(2),
             Df::Fp16,
             StickPermute::StickToRow,
         )
         .expect("the 21-row permute builds");
         let folds = crate::superdsc_opspec::SdscFoldSet::new(op.iter.cores_used());
         let sdsc = crate::emit::emit_sdsc("permute_o1", &op, &folds, None).expect("it emits");
-        let dsc = &sdsc.dscs_[0]["permute_o1"];
+        let dsc = &sdsc.dscs_["permute_o1"];
         let side = |i: usize| {
             let n = &dsc.scheduleTree_[i];
             (
-                n.layoutDimOrder_.clone(),
+                n.layoutDimOrder_.to_vec(),
                 serde_json::to_value(&n.maxDimSizes_).expect("the walk serializes"),
             )
         };
         assert_eq!(
             side(0),
-            (vec!["mb", "y", "out"], serde_json::json!([21, 2, 64])),
+            (
+                vec![Dim::Mb, Dim::Y, Dim::Out],
+                serde_json::json!([21, 2, 64])
+            ),
             "the stick-major source: rows innermost"
         );
         assert_eq!(
             side(1),
-            (vec!["y", "mb", "out"], serde_json::json!([2, 21, 64])),
+            (
+                vec![Dim::Y, Dim::Mb, Dim::Out],
+                serde_json::json!([2, 21, 64])
+            ),
             "the row-major scratch: sticks innermost"
         );
     }
@@ -2213,8 +2234,8 @@ mod stick_runs_tests {
 
     fn runs(src_pitch: u32, dst_pitch: u32) -> StickRuns {
         StickRuns {
-            runs: 32,
-            run_sticks: 64,
+            runs: crate::extent::Extent::lit(32),
+            run_sticks: crate::extent::Extent::lit(64),
             src_pitch,
             dst_pitch,
             src_elems: 64 * 64,
@@ -2383,8 +2404,16 @@ mod stick_bands_tests {
     #[test]
     fn a_core_owning_another_band_starts_at_its_band() {
         let op = half_multiply(1).expect("the band op builds");
-        assert_eq!(op.iter.split_of("out"), 2, "the band's two sticks");
-        assert_eq!(op.iter.split_of("y"), 2, "the bands split too");
+        assert_eq!(
+            op.iter.split_of(crate::wire::Dim::Out),
+            2,
+            "the band's two sticks"
+        );
+        assert_eq!(
+            op.iter.split_of(crate::wire::Dim::Y),
+            2,
+            "the bands split too"
+        );
         let folds = SdscFoldSet::new(op.iter.cores_used());
         let sdsc = crate::emit::emit_sdsc("band_o1", &op, &folds, None).expect("it emits");
         let v = serde_json::to_value(&sdsc).expect("the op serializes");

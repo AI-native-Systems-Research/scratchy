@@ -497,6 +497,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dxp-ddl"
+version = "0.1.0"
+
+[[package]]
+name = "dxp-frontend"
+version = "0.1.0"
+dependencies = [
+ "dxp-ddl",
+ "ktir-core",
+ "ktir-superdsc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "either"
 version = "1.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1003,6 +1018,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1067,6 +1091,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -1737,6 +1770,7 @@ name = "scratchy-target-spyre"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "dxp-frontend",
  "half",
  "inventory",
  "ktir-core",
@@ -1760,6 +1794,14 @@ dependencies = [
  "tempfile",
  "tracing",
  "triton-ktir-superdsc",
+]
+
+[[package]]
+name = "scratchy-target-spyre-bake"
+version = "0.1.0"
+dependencies = [
+ "dxp-frontend",
+ "ktir-superdsc",
 ]
 
 [[package]]
@@ -1788,6 +1830,7 @@ name = "scratchy-target-spyre-models"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mimalloc",
  "scratchy-core-model",
  "scratchy-forward-compiler",
  "scratchy-layers",
@@ -1797,7 +1840,105 @@ dependencies = [
  "scratchy-state-decoder-gdn",
  "scratchy-subtile",
  "scratchy-target-spyre",
+ "scratchy-target-spyre-bake",
  "scratchy-target-spyre-compiler",
+ "scratchy-target-spyre-tape",
+ "scratchy-target-spyre-tape-shard-0",
+ "scratchy-target-spyre-tape-shard-1",
+ "scratchy-target-spyre-tape-shard-2",
+ "scratchy-target-spyre-tape-shard-3",
+ "scratchy-target-spyre-tape-shard-4",
+ "scratchy-target-spyre-tape-shard-5",
+ "scratchy-target-spyre-tape-shard-6",
+ "scratchy-target-spyre-tape-shard-7",
+ "scratchy-tensors",
+ "sha2 0.11.1",
+ "zstd",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "mimalloc",
+ "scratchy-models",
+ "scratchy-models-build",
+ "scratchy-quantizations",
+ "scratchy-target-spyre",
+ "scratchy-target-spyre-compiler",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-0"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-1"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-2"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-3"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-4"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-5"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-6"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
+ "scratchy-tensors",
+]
+
+[[package]]
+name = "scratchy-target-spyre-tape-shard-7"
+version = "0.1.0"
+dependencies = [
+ "ktir-superdsc",
+ "scratchy-target-spyre-tape",
  "scratchy-tensors",
 ]
 
@@ -2251,11 +2392,13 @@ dependencies = [
 name = "triton-ktir-superdsc"
 version = "0.1.0"
 dependencies = [
+ "dxp-frontend",
  "ktir-core",
  "ktir-superdsc",
  "serde_json",
  "triton-frontend",
  "triton-ktir",
+ "triton-ktir-superdsc",
 ]
 
 [[package]]

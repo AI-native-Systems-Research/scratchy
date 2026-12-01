@@ -134,9 +134,9 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
     // form picks the LIVE splitter in the same breath as it will pick the walks below, so the
     // split policy and the declared order come from one value.
     matmul_opspec_split::<DF, _>(
-        m.get(),
-        n.get(),
-        k.get(),
+        m.extent(),
+        n.extent(),
+        k.extent(),
         MatmulRows::at_depth(batch.get(), phys_mb.map(PhysM::get)),
         a_name,
         w_name,
@@ -265,14 +265,11 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
             // the reduce branch) the division is byte-identical, and the multi-stick
             // geometries the guard refused now get the probe's own shape instead.
             let mb_split = crate::work::core_split(
-                op.iter.extent(MbAxis::NAME),
+                op.iter.extent(MbAxis::DIM),
                 crate::device_gen::BUILD_CORES,
             );
-            let mut mb_only = std::collections::BTreeMap::new();
-            if mb_split > 1 {
-                mb_only.insert(MbAxis::NAME, mb_split);
-            }
-            if op.iter.splits() != &mb_only {
+            let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, mb_split);
+            if op.iter.splits() != mb_only {
                 let dims = op.iter.dims().to_vec();
                 op.iter = crate::superdsc_opspec::WorkPlan::divide(
                     &dims,
@@ -419,9 +416,9 @@ impl MatmulRows {
 /// TensorArg assembly. `splitter` matches `WorkPlan::divide`'s: `(dims, max_cores) -> {name → >1 split}`.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_opspec_split<DF: DataFormat, S>(
-    m: u32,
-    n: u32,
-    k: u32,
+    m: crate::extent::Extent,
+    n: crate::extent::Extent,
+    k: crate::extent::Extent,
     // The batch with its form's row facts ([`MatmulRows`]), `None` when each tensor has exactly the
     // rows the op sweeps. Under the request-batch form the y-walk is head-outermost: one `y` step
     // is one head plane of `mb·in` elements, from the `mb` device extent, so a one-row-per-head
@@ -447,15 +444,16 @@ pub fn matmul_opspec_split<DF: DataFormat, S>(
     splitter: S,
 ) -> Result<OpSpec, String>
 where
-    S: Fn(&[crate::superdsc_opspec::ItDim], u32) -> std::collections::BTreeMap<&'static str, u32>,
+    S: Fn(&[crate::superdsc_opspec::ItDim], u32) -> crate::work_split::Splits,
 {
     // N and K are constructed as typed [`StickExtent<DF>`] — for `DF = Fp8` this is a
     // 128-multiple witness, so a non-128 fp8 extent is a Rust `Err` at emit, NEVER the
     // on-card `L3DlOpsScheduler:1070 multiple-of-stick` DtException. The `DF` also flows
     // into `matmul_dims`, stamping the stick dims with `DF::DF` so the work-division's
     // stick basis is the operand format's (fp8 ⇒ 128) by TYPE, not a hand-picked 64.
-    let n_ext = StickExtent::<DF>::new(n)?;
-    let k_ext = StickExtent::<DF>::new(k)?;
+    let n_ext = StickExtent::<DF>::of(n)?;
+    let k_ext = StickExtent::<DF>::of(k)?;
+    let (m_dim, m, n, k) = (m, m.get(), n.get(), k.get());
     let batch = batch_rows.batch();
     // ⛔⛔⛔ A `y`-BATCHED SHARED-KERNEL MATMUL CONTRACTS ONE STICK, OR IT IS REFUSED. MEASURED on
     // granite-3.1-8b (hd 128): with the score leg `y`-batched over `in = hd = 128`, two sticks, every
@@ -474,7 +472,7 @@ where
             k_ext.stick_count()
         ));
     }
-    let mut dims = matmul_dims::<DF>(m, &n_ext, &k_ext, batch);
+    let mut dims = matmul_dims::<DF>(m_dim, &n_ext, &k_ext, batch);
     // ⭐⭐⭐ THE REDUCTION'S STICK BASIS IS THE **OPERAND'S**, PER AXIS — and this line is the whole
     // difference between "N and K share one format" and what the machine actually does.
     //
@@ -497,7 +495,7 @@ where
     // not, so the claim no longer has to hold for the emission to be legal.
     if let Some(d) = dims
         .iter_mut()
-        .find(|d| d.name == super::walk::InAxis::NAME)
+        .find(|d| d.name() == super::walk::InAxis::NAME)
     {
         d.df = operand_df;
     }
@@ -508,7 +506,7 @@ where
     // `TileOp::resident_bytes` dispatches on (fp8 ⇒ its 1-byte operand path, unchanged).
     let tile_op = TileOp::new(
         crate::ir::island::tile_op::TileOpKind::Matmul,
-        dims.clone(),
+        &dims,
         operand_df,
     );
     // ── WHO STAGES THE OPERANDS THROUGH LX ──
@@ -775,7 +773,7 @@ fn batched_walk_args<R: RungRegime>(
     // kernel override enforces): the walk would describe less memory than the op reads.
     let input = match phys_mb.map(ActivationRows::get) {
         Some(phys) => {
-            let swept = plan.extent(MbAxis::NAME);
+            let swept = plan.extent(MbAxis::DIM);
             if phys < swept {
                 return Err(format!(
                     "matmul_opspec '{a_name}': phys_mb={phys} is SMALLER than the swept mb                          {swept}. device_extent declares a window into a LARGER allocation."
@@ -789,7 +787,7 @@ fn batched_walk_args<R: RungRegime>(
     };
     // The ACTIVATION's own pitch, when its placement declares one larger than the swept rows.
     let input = match pitches.map(|(a, _)| a) {
-        Some(a_pitch) if a_pitch > plan.extent(MbAxis::NAME) => input
+        Some(a_pitch) if a_pitch > plan.extent(MbAxis::DIM) => input
             .with_device_extent(MbAxis::NAME, a_pitch)
             .map_err(|e| e.0)?,
         _ => input,
@@ -799,7 +797,7 @@ fn batched_walk_args<R: RungRegime>(
     // against a pitch it never declared makes the two agree on paper while the emitted walk still
     // strides by the shared value.
     let output = match pitches.map(|(_, o)| o) {
-        Some(o_pitch) if o_pitch > plan.extent(MbAxis::NAME) => output
+        Some(o_pitch) if o_pitch > plan.extent(MbAxis::DIM) => output
             .with_device_extent(MbAxis::NAME, o_pitch)
             .map_err(|e| e.0)?,
         _ => output,
@@ -818,7 +816,7 @@ fn windows_are_not_crossed_inside_a_core(
     plan: &WorkPlan,
     args: &[AnyTensorArg],
 ) -> Result<(), String> {
-    let swept = plan.extent(MbAxis::NAME);
+    let swept = plan.extent(MbAxis::DIM);
     for a in args {
         let v = a.view();
         let Some(at) = v.layout.iter().position(|&d| d == MbAxis::NAME) else {
@@ -830,7 +828,7 @@ fn windows_are_not_crossed_inside_a_core(
         }
         if let Some(&outer) = v.layout[..at]
             .iter()
-            .find(|&&d| plan.per_core_extent(d) > 1)
+            .find(|&&d| plan.per_core_extent_of_name(d) > 1)
         {
             return Err(format!(
                 "matmul '{o_name}': operand '{}' states its `mb` as a window of a taller allocation \
@@ -840,7 +838,7 @@ fn windows_are_not_crossed_inside_a_core(
                  a core's first would land short. One '{outer}' step a core, or the operand's `mb` \
                  as a pitch (`backGapCore_`), card-proven first.",
                 v.name,
-                plan.per_core_extent(outer)
+                plan.per_core_extent_of_name(outer)
             ));
         }
     }
@@ -960,11 +958,11 @@ pub fn matmul_opspec_batched_off(
     let n_ext = StickExtent::<Fp16>::new(n)?;
     let k_ext = StickExtent::<Fp16>::new(k)?;
     // Attention bmm operands are fp16 (SEN169) — 64-lane sticks.
-    let dims = matmul_dims::<Fp16>(m, &n_ext, &k_ext, batch);
+    let dims = matmul_dims::<Fp16>(crate::extent::Extent::lit(m), &n_ext, &k_ext, batch);
     // LOWER to TileIR: same pattern as `matmul_opspec_split` — the batched-attention bmm's TileOp.
     let tile_op = TileOp::new(
         crate::ir::island::tile_op::TileOpKind::Matmul,
-        dims.clone(),
+        &dims,
         Df::Fp16,
     );
     let tiled = tile_op
@@ -1023,6 +1021,34 @@ pub fn matmul_opspec_batched_off(
     .with_time_tile(time_tile))
 }
 
+/// ⭐ A BATCHED CONTRACTION'S EXTENTS — `batch` contractions of `[m, k] × [k, n]`, each the number
+/// and the dim it is the value of. `n` and `k` are whole sticks.
+#[derive(Clone, Copy, Debug)]
+pub struct BatchDims {
+    pub batch: crate::extent::Extent,
+    pub m: crate::extent::Extent,
+    pub n: crate::extent::Extent,
+    pub k: crate::extent::Extent,
+}
+
+impl BatchDims {
+    /// The literal extents `batch`, `m`, `n`, `k`.
+    pub const fn lit(batch: u32, (m, n, k): (u32, u32, u32)) -> BatchDims {
+        use crate::extent::Extent;
+        BatchDims {
+            batch: Extent::lit(batch),
+            m: Extent::lit(m),
+            n: Extent::lit(n),
+            k: Extent::lit(k),
+        }
+    }
+
+    /// `(batch, m, n, k)`, the numbers.
+    pub const fn numbers(self) -> (u32, u32, u32, u32) {
+        (self.batch.get(), self.m.get(), self.n.get(), self.k.get())
+    }
+}
+
 /// ⭐⭐ torch-spyre's ALL-HEADS CONTRACTION — `[b, m, k] × [b, k, n] → [b, m, n]` as ONE `batchmatmul`
 /// over `N_ {x: b, mb: m, out: n, in: k}`, split `{x: b}`: core `x` contracts batch `x`'s `[m, k]`
 /// against its own `[k, n]` kernel. Its compiled decode trip states exactly this (its QKᵀ and P·V,
@@ -1041,13 +1067,13 @@ pub fn matmul_opspec_batched_off(
 /// another, batch `x`'s stick-major `[k, n]` at `x·k·n` (`['in','out','x']`, the reference's own
 /// kernel order).
 pub fn matmul_opspec_x_batched(
-    batch: u32,
-    (m, n, k): (u32, u32, u32),
+    dims: BatchDims,
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
     use crate::superdsc_opspec::{ItDim, ViewFrame};
-    let n_ext = StickExtent::<Fp16>::new(n)?;
-    let k_ext = StickExtent::<Fp16>::new(k)?;
+    let (batch, _, n, k) = dims.numbers();
+    StickExtent::<Fp16>::new(n)?;
+    StickExtent::<Fp16>::new(k)?;
     // One batch a core, or past the cores, as many consecutive batches a core as divide evenly
     // (a decode batch's `J · B · KV` blocks).
     let cores = crate::work::core_split(batch, crate::device_gen::BUILD_CORES);
@@ -1058,21 +1084,24 @@ pub fn matmul_opspec_x_batched(
             cores = crate::device_gen::BUILD_CORES
         ));
     }
-    let dim = |name: &'static str, size: u32, is_reduction: bool, is_stick: bool| ItDim {
-        name,
-        size,
-        is_reduction,
-        is_stick,
-        df: Df::Fp16,
-    };
+    let dim =
+        |dim: crate::wire::Dim, size: crate::extent::Extent, is_reduction: bool, is_stick: bool| {
+            ItDim {
+                dim,
+                size,
+                is_reduction,
+                is_stick,
+                df: Df::Fp16,
+            }
+        };
     let dims = [
-        dim("x", batch, false, false),
-        dim(MbAxis::NAME, m, false, false),
-        dim(OutAxis::NAME, n_ext.elems(), false, true),
-        dim(InAxis::NAME, k_ext.elems(), true, true),
+        dim(crate::wire::Dim::X, dims.batch, false, false),
+        dim(MbAxis::DIM, dims.m, false, false),
+        dim(OutAxis::DIM, dims.n, false, true),
+        dim(InAxis::DIM, dims.k, true, true),
     ];
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
-        std::collections::BTreeMap::from([("x", cores)])
+        crate::work_split::Splits::NONE.with(crate::wire::Dim::X, cores)
     })?;
     let active = [Scale::Active, Scale::Active, Scale::Active];
     let input = TensorArg::<3>::new(
@@ -1167,14 +1196,13 @@ impl BatchRows {
 /// [`crate::superdsc_opspec::ViewFrame::FoldedRows`]. The kernel is the batch's blocks one after another
 /// (`['in','out','x']`), as [`matmul_opspec_x_batched`]'s.
 pub fn matmul_opspec_rows_split(
-    batch: u32,
-    (m, n, k): (u32, u32, u32),
+    dims: BatchDims,
     chunks: u32,
     (a_rows, o_rows): (BatchRows, BatchRows),
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
     use crate::superdsc_opspec::ViewFrame;
-    let plan = rows_split_plan(batch, None, (m, n, k), chunks, o_name)?;
+    let plan = rows_split_plan(dims, None, chunks, o_name)?;
     let active = [Scale::Active, Scale::Active, Scale::Active];
     let rows = |is_input: bool,
                 name: &str,
@@ -1201,7 +1229,7 @@ pub fn matmul_opspec_rows_split(
     let kernel = rows_split_kernel(&plan, w_name)?;
     let output = rows(false, o_name, Role::Output, o_rows, OutAxis::NAME)?;
     OpSpec::new(
-        OpFunc::matmul(batch),
+        OpFunc::matmul(dims.batch.get()),
         plan,
         vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
         AnyTensorArg::R3(output),
@@ -1262,24 +1290,37 @@ impl GqaFold {
 /// head per kv head IS the groupless form, built by it, so a model without GQA bakes byte-identical.
 pub fn matmul_opspec_rows_split_grouped(
     fold: GqaFold,
-    (m, n, k): (u32, u32, u32),
+    (m, n, k): (
+        crate::extent::Extent,
+        crate::extent::Extent,
+        crate::extent::Extent,
+    ),
     chunks: u32,
     (a_name, w_name, o_name): (&str, &str, &str),
 ) -> Result<OpSpec, String> {
+    use crate::extent::Extent;
     use crate::superdsc_opspec::ViewFrame;
     if fold.group() == 1 {
         return matmul_opspec_rows_split(
-            fold.heads(),
-            (m, n, k),
+            BatchDims {
+                batch: Extent::lit(fold.heads()),
+                m,
+                n,
+                k,
+            },
             chunks,
             (BatchRows::Inner, BatchRows::Inner),
             (a_name, w_name, o_name),
         );
     }
     let plan = rows_split_plan(
-        fold.kv_heads(),
+        BatchDims {
+            batch: Extent::lit(fold.kv_heads()),
+            m,
+            n,
+            k,
+        },
         Some(fold.group()),
-        (m, n, k),
         chunks,
         o_name,
     )?;
@@ -1320,15 +1361,15 @@ pub fn matmul_opspec_rows_split_grouped(
 /// The row-split contraction's iteration space, `{x: batch, [y: group,] mb: m, out: n, in: k}`,
 /// split `{mb: chunks}` — the rows into 2 to [`crate::device_gen::BUILD_CORES`] whole chunks.
 fn rows_split_plan(
-    batch: u32,
+    dims: BatchDims,
     group: Option<u32>,
-    (m, n, k): (u32, u32, u32),
     chunks: u32,
     o_name: &str,
 ) -> Result<WorkPlan, String> {
     use crate::superdsc_opspec::ItDim;
-    let n_ext = StickExtent::<Fp16>::new(n)?;
-    let k_ext = StickExtent::<Fp16>::new(k)?;
+    let (batch, m, n, k) = dims.numbers();
+    StickExtent::<Fp16>::new(n)?;
+    StickExtent::<Fp16>::new(k)?;
     if batch == 0
         || chunks <= 1
         || chunks > crate::device_gen::BUILD_CORES
@@ -1340,23 +1381,27 @@ fn rows_split_plan(
             cores = crate::device_gen::BUILD_CORES
         ));
     }
-    let dim = |name: &'static str, size: u32, is_reduction: bool, is_stick: bool| ItDim {
-        name,
-        size,
-        is_reduction,
-        is_stick,
-        df: Df::Fp16,
-    };
-    let dims: Vec<ItDim> = std::iter::once(dim("x", batch, false, false))
-        .chain(group.map(|g| dim(YAxis::NAME, g, false, false)))
+    let dim =
+        |dim: crate::wire::Dim, size: crate::extent::Extent, is_reduction: bool, is_stick: bool| {
+            ItDim {
+                dim,
+                size,
+                is_reduction,
+                is_stick,
+                df: Df::Fp16,
+            }
+        };
+    let group = group.map(|g| dim(YAxis::DIM, crate::extent::Extent::lit(g), false, false));
+    let dims: Vec<ItDim> = std::iter::once(dim(crate::wire::Dim::X, dims.batch, false, false))
+        .chain(group)
         .chain([
-            dim(MbAxis::NAME, m, false, false),
-            dim(OutAxis::NAME, n_ext.elems(), false, true),
-            dim(InAxis::NAME, k_ext.elems(), true, true),
+            dim(MbAxis::DIM, dims.m, false, false),
+            dim(OutAxis::DIM, dims.n, false, true),
+            dim(InAxis::DIM, dims.k, true, true),
         ])
         .collect();
     WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
-        std::collections::BTreeMap::from([(MbAxis::NAME, chunks)])
+        crate::work_split::Splits::NONE.with(MbAxis::DIM, chunks)
     })
 }
 
@@ -1390,20 +1435,12 @@ mod x_batched_tests {
             "bmm_x", op, &folds, &mut sym, None,
         )
         .expect("the all-heads contraction emits");
-        let dsc = emitted.op.expect("a descriptor").dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc")
-            .clone();
-        dsc.scheduleTree_
-            .iter()
+        let sdsc = emitted.op.expect("a descriptor");
+        let work = sdsc.work;
+        sdsc.placed()
             .filter(|n| n.nodeType_ == "allocate")
             .map(|n| {
-                let at = |c: u32| -> u64 {
-                    n.startAddressCoreCorelet_.data_[&format!("[{c}, 0, 0]")]
-                        .parse()
-                        .expect("a decimal address")
-                };
+                let at = |c: u32| -> u64 { n.at(work, c) };
                 let order = serde_json::to_value(&n.layoutDimOrder_).expect("an order");
                 let order = order
                     .as_array()
@@ -1423,9 +1460,13 @@ mod x_batched_tests {
     /// states its order to dxp innermost-first, as the reference's compiled program does.
     #[test]
     fn the_all_heads_contraction_hands_each_core_its_kv_head() {
-        let op = matmul_opspec_x_batched(8, (4, 128, 64), ("q", "kt", "sc"))
+        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 128, 64)), ("q", "kt", "sc"))
             .expect("the 2b score leg builds");
-        assert_eq!(op.iter.splits().get("x"), Some(&8), "one kv head a core");
+        assert_eq!(
+            op.iter.split_of(crate::wire::Dim::X),
+            8,
+            "one kv head a core"
+        );
         assert_eq!(op.iter.cores_used().get(), 8);
         let ops = operands(&op);
         let step = |bytes: u64| (0..8).map(|c| c * bytes).collect::<Vec<u64>>();
@@ -1453,7 +1494,7 @@ mod x_batched_tests {
     /// the second a plane on) against kv head `x`'s `[128, 64]` V block, into its 4 rows of `[32, 64]`.
     #[test]
     fn the_value_contraction_reads_the_flat_probabilities() {
-        let op = matmul_opspec_x_batched(8, (4, 64, 128), ("p", "v", "pv"))
+        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 64, 128)), ("p", "v", "pv"))
             .expect("the 2b value leg builds");
         let ops = operands(&op);
         let step = |bytes: u64| (0..8).map(|c| c * bytes).collect::<Vec<u64>>();
@@ -1475,21 +1516,13 @@ mod rows_split_tests {
             "bmm_r", op, &folds, &mut sym, None,
         )
         .expect("the contraction emits");
-        let dsc = emitted.op.expect("a descriptor").dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc")
-            .clone();
+        let sdsc = emitted.op.expect("a descriptor");
+        let work = sdsc.work;
         let cores = op.iter.cores_used().get();
-        dsc.scheduleTree_
-            .iter()
+        sdsc.placed()
             .filter(|n| n.nodeType_ == "allocate")
             .map(|n| {
-                let at = |c: u32| -> u64 {
-                    n.startAddressCoreCorelet_.data_[&format!("[{c}, 0, 0]")]
-                        .parse()
-                        .expect("a decimal address")
-                };
+                let at = |c: u32| -> u64 { n.at(work, c) };
                 (
                     serde_json::to_value(&n.layoutDimOrder_).expect("an order"),
                     (0..cores).map(|c| at(c) - at(0)).collect(),
@@ -1505,17 +1538,16 @@ mod rows_split_tests {
     #[test]
     fn each_core_contracts_its_rows_of_every_head_against_the_shared_kernel() {
         let op = matmul_opspec_rows_split(
-            8,
-            (512, 128, 64),
+            BatchDims::lit(8, (512, 128, 64)),
             16,
             (BatchRows::Outer, BatchRows::Inner),
             ("q", "kt", "sc"),
         )
         .expect("the 2b prompt score leg builds");
-        assert_eq!(op.iter.splits().get("mb"), Some(&16));
+        assert_eq!(op.iter.split_of(crate::wire::Dim::Mb), 16);
         assert_eq!(
-            op.iter.splits().get("x"),
-            None,
+            op.iter.split_of(crate::wire::Dim::X),
+            1,
             "every kv head on every core"
         );
         let ops = operands(&op);
@@ -1540,8 +1572,7 @@ mod rows_split_tests {
     fn rows_that_do_not_divide_are_refused() {
         assert!(
             matmul_opspec_rows_split(
-                8,
-                (500, 128, 64),
+                BatchDims::lit(8, (500, 128, 64)),
                 16,
                 (BatchRows::Inner, BatchRows::Inner),
                 ("a", "w", "o"),
@@ -1560,13 +1591,19 @@ mod rows_split_tests {
     #[test]
     fn the_group_folds_into_the_flat_row_and_the_kernel_names_no_group_dim() {
         let fold = GqaFold::of(8, 2).expect("8 query heads over 2 kv heads are whole groups");
-        let op = matmul_opspec_rows_split_grouped(fold, (128, 128, 128), 8, ("q", "kt", "sc"))
-            .expect("the 8b prompt score leg at G=4 builds");
+        let lit = crate::extent::Extent::lit;
+        let op = matmul_opspec_rows_split_grouped(
+            fold,
+            (lit(128), lit(128), lit(128)),
+            8,
+            ("q", "kt", "sc"),
+        )
+        .expect("the 8b prompt score leg at G=4 builds");
         // The iteration space: 2 kv heads of a 4-head group, the rows as stated.
-        assert_eq!(op.iter.extent("x"), 2);
-        assert_eq!(op.iter.extent(YAxis::NAME), 4);
-        assert_eq!(op.iter.extent(MbAxis::NAME), 128);
-        assert_eq!(op.iter.split_of(MbAxis::NAME), 8);
+        assert_eq!(op.iter.extent(crate::wire::Dim::X), 2);
+        assert_eq!(op.iter.extent(YAxis::DIM), 4);
+        assert_eq!(op.iter.extent(MbAxis::DIM), 128);
+        assert_eq!(op.iter.split_of(MbAxis::DIM), 8);
         let ops = operands(&op);
         // The kernel: `['in','out','x']` — no group dim — at ONE start for every core.
         assert_eq!(ops[1], (serde_json::json!(["in", "out", "x"]), vec![0; 8]));

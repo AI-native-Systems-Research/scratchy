@@ -42,20 +42,50 @@ impl<T: ?Sized> Pinned<T> {
 /// `'static` of exactly the types that cannot be.
 #[derive(Default)]
 pub struct Arena {
-    strs: std::sync::Mutex<Vec<Pinned<str>>>,
-    strn: std::sync::Mutex<Vec<Pinned<[&'static str]>>>,
-    ssas: std::sync::Mutex<Vec<Pinned<[Ssa]>>>,
-    exprs: std::sync::Mutex<Vec<Pinned<AffineExpr<'static>>>>,
-    exprv: std::sync::Mutex<Vec<Pinned<[AffineExpr<'static>]>>>,
-    cons: std::sync::Mutex<Vec<Pinned<[Constraint<'static>]>>>,
-    ints: std::sync::Mutex<Vec<Pinned<[i64]>>>,
-    flts: std::sync::Mutex<Vec<Pinned<[f64]>>>,
-    maps: std::sync::Mutex<Vec<Pinned<[AffineMap<'static>]>>>,
-    args: std::sync::Mutex<Vec<Pinned<[Arg<'static>]>>>,
-    attrs: std::sync::Mutex<Vec<Pinned<[KeyedAttr<'static>]>>>,
-    ops: std::sync::Mutex<Vec<Pinned<[Operation<'static>]>>>,
-    regs: std::sync::Mutex<Vec<Pinned<[&'static [Operation<'static>]]>>>,
-    funs: std::sync::Mutex<Vec<Pinned<[IRFunction<'static>]>>>,
+    strs: Store<str>,
+    strn: Store<[&'static str]>,
+    ssas: Store<[Ssa]>,
+    exprs: Store<AffineExpr<'static>>,
+    exprv: Store<[AffineExpr<'static>]>,
+    cons: Store<[Constraint<'static>]>,
+    ints: Store<[i64]>,
+    flts: Store<[f64]>,
+    maps: Store<[AffineMap<'static>]>,
+    args: Store<[Arg<'static>]>,
+    attrs: Store<[KeyedAttr<'static>]>,
+    ops: Store<[Operation<'static>]>,
+    regs: Store<[&'static [Operation<'static>]]>,
+    funs: Store<[IRFunction<'static>]>,
+}
+
+/// How many ways each store is split: one part per thread keeping into it, for as many threads as
+/// a bake runs, so no two threads that keep at once wait on one lock.
+const STORE_PARTS: usize = 64;
+
+/// The part of every store this thread keeps into: threads are numbered as they first keep.
+fn store_part() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static PART: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % STORE_PARTS;
+    }
+    PART.with(|p| *p)
+}
+
+/// One element type's allocations, held for the arena's life: [`STORE_PARTS`] lists, each thread
+/// pushing to its own.
+struct Store<T: ?Sized>([std::sync::Mutex<Vec<Pinned<T>>>; STORE_PARTS]);
+
+impl<T: ?Sized> Default for Store<T> {
+    fn default() -> Self {
+        Store(std::array::from_fn(|_| std::sync::Mutex::new(Vec::new())))
+    }
+}
+
+impl<T: ?Sized> Store<T> {
+    /// Hold `pinned` for the arena's life.
+    fn keep(&self, pinned: Pinned<T>) {
+        self.0[store_part()].lock().expect(POISON).push(pinned);
+    }
 }
 
 /// The stores are only ever pushed to, and nothing between the `lock` and the `push` can panic, so a
@@ -83,7 +113,7 @@ macro_rules! keep {
     ($self:ident, $slot:ident, $v:expr) => {{
         let pinned = Pinned($v.into_boxed_slice());
         let ptr = pinned.addr();
-        $self.$slot.lock().expect(POISON).push(pinned);
+        $self.$slot.keep(pinned);
         // SAFETY: as above.
         unsafe { &*ptr }
     }};
@@ -92,7 +122,7 @@ macro_rules! keep {
         let ptr: *const [$from] = &*boxed;
         // SAFETY: as above.
         let pinned = Pinned(unsafe { std::mem::transmute::<Box<[$from]>, Box<[$to]>>(boxed) });
-        $self.$slot.lock().expect(POISON).push(pinned);
+        $self.$slot.keep(pinned);
         // SAFETY: as above.
         unsafe { &*ptr }
     }};
@@ -118,7 +148,7 @@ impl Arena {
     pub fn str(&self, s: String) -> &str {
         let pinned = Pinned(s.into_boxed_str());
         let ptr: *const str = pinned.addr();
-        self.strs.lock().expect(POISON).push(pinned);
+        self.strs.keep(pinned);
         // SAFETY: as `keep!`.
         unsafe { &*ptr }
     }
@@ -175,7 +205,7 @@ impl Arena {
         let pinned = Pinned(unsafe {
             std::mem::transmute::<Box<AffineExpr<'a>>, Box<AffineExpr<'static>>>(boxed)
         });
-        self.exprs.lock().expect(POISON).push(pinned);
+        self.exprs.keep(pinned);
         // SAFETY: as `keep!`.
         unsafe { &*ptr }
     }

@@ -24,11 +24,11 @@ use ktir_superdsc::superdsc_opspec::{Df, OpFunc};
 const ROWS: u32 = 8;
 
 fn rows(n: u32) -> RowCount {
-    RowCount::of_head_major_rows(n)
+    RowCount::of_head_major_rows(ktir_superdsc::extent::Extent::lit(n))
 }
 
 fn cols(n: u32) -> BlockCols {
-    BlockCols::of_feature_cols(n)
+    BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(n))
 }
 
 #[test]

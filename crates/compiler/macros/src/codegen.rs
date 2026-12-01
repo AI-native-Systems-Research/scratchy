@@ -4534,7 +4534,7 @@ impl ModelDims {
                 Dim::Bound(name) => out(name),
                 Dim::Lit(_) => {}
                 Dim::Mul(parts) | Dim::Add(parts) => parts.iter().for_each(|p| named(p, out)),
-                Dim::Div(n, d) | Dim::FloorDiv(n, d) => {
+                Dim::Div(n, d) | Dim::FloorDiv(n, d) | Dim::CeilDiv(n, d) | Dim::Min(n, d) => {
                     named(n, out);
                     named(d, out);
                 }
@@ -4559,7 +4559,47 @@ impl ModelDims {
     /// derived is declared, whether or not a handle names it (`vision_head_dim` as
     /// `vision_embed_dim / vision_num_heads`), so each derivation's law is a type of the model's.
     pub(crate) fn module(&self, model: &ModelParams) -> Result<TokenStream, String> {
-        let mut named = self.bounds.clone();
+        let dims = dim_markers(model, self.bounds.clone())?;
+        let handles = (self.handles.values())
+            .map(|TypedHandle { name, def, .. }| quote!(pub type #name = #def;));
+        let handles = (!self.handles.is_empty()).then(|| {
+            quote! {
+                /// The handle each typed field of `Weights` holds, by the field's name.
+                pub mod __handles {
+                    use super::__dims;
+                    #(#handles)*
+                }
+            }
+        });
+        let weights = self.weights_module();
+        Ok(quote! {
+            /// The model's dims, as types: each bound its weights' shapes name, with its number.
+            pub mod __dims {
+                #dims
+            }
+            #handles
+            #weights
+        })
+    }
+}
+
+/// Every bound `model`'s config states, as a dim marker with its number ([`dim_markers`]): the
+/// model's facts as types, for a stage that reads them before any handle names them.
+pub fn all_dim_markers(model: &ModelParams) -> Result<TokenStream, String> {
+    dim_markers(model, model.bounds.keys().cloned().collect())
+}
+
+/// The markers of `named` and of every bound the loader derived, each carrying `model`'s number for
+/// it — the body of a `__dims` module. A bound the loader derived (`ModelParams::derived`) is
+/// spelled as its derivation over the bounds it reads, each a marker too, so the derivation's law
+/// is the type's: `head_dim` derived as `hidden_size / num_attention_heads` is that exact quotient,
+/// which rustc refuses where the heads do not divide the width. A derivation the bound's value is no
+/// longer (a later step restated it) is not the bound's, and its number is stated instead.
+fn dim_markers(
+    model: &ModelParams,
+    mut named: std::collections::BTreeSet<String>,
+) -> Result<TokenStream, String> {
+    {
         named.extend(
             model
                 .derived
@@ -4602,32 +4642,16 @@ impl ModelDims {
             );
         }
         let markers = markers.into_values();
-        // A derivation names its reads as `__dims::<marker>`, as a handle does.
+        // A derivation names its reads as `__dims::<marker>`, as a handle does: the markers live
+        // in a module of that name.
         let reads = spelled.then(|| {
             quote!(
                 use super::__dims;
             )
         });
-        let handles = (self.handles.values())
-            .map(|TypedHandle { name, def, .. }| quote!(pub type #name = #def;));
-        let handles = (!self.handles.is_empty()).then(|| {
-            quote! {
-                /// The handle each typed field of `Weights` holds, by the field's name.
-                pub mod __handles {
-                    use super::__dims;
-                    #(#handles)*
-                }
-            }
-        });
-        let weights = self.weights_module();
         Ok(quote! {
-            /// The model's dims, as types: each bound its weights' shapes name, with its number.
-            pub mod __dims {
-                #reads
-                #(#markers)*
-            }
-            #handles
-            #weights
+            #reads
+            #(#markers)*
         })
     }
 }
@@ -4692,6 +4716,14 @@ pub fn dim_type<F: FnMut(&str) -> Result<TokenStream, String>>(
         Dim::FloorDiv(n, d) => {
             let (n, d) = (dim_type(n, bound)?, dim_type(d, bound)?);
             Ok(quote!(#w::FloorDiv<#n, #d>))
+        }
+        Dim::CeilDiv(n, d) => {
+            let (n, d) = (dim_type(n, bound)?, dim_type(d, bound)?);
+            Ok(quote!(#w::CeilDiv<#n, #d>))
+        }
+        Dim::Min(a, b) => {
+            let (a, b) = (dim_type(a, bound)?, dim_type(b, bound)?);
+            Ok(quote!(#w::Min<#a, #b>))
         }
     }
 }

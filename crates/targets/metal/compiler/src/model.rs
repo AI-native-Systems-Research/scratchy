@@ -112,7 +112,9 @@ fn computes_over_rows(shape: &[scratchy_forward_compiler_frontend::dim::Dim]) ->
             Dim::Bound(name) => name == "num_tokens" || name == "sk_bucket",
             Dim::Lit(_) => false,
             Dim::Mul(parts) | Dim::Add(parts) => parts.iter().any(names_rows),
-            Dim::Div(n, d) | Dim::FloorDiv(n, d) => names_rows(n) || names_rows(d),
+            Dim::Div(n, d) | Dim::FloorDiv(n, d) | Dim::CeilDiv(n, d) | Dim::Min(n, d) => {
+                names_rows(n) || names_rows(d)
+            }
         }
     }
     match shape {
@@ -480,7 +482,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                             // a shared canonical would bake one band's
                             // steps at the other's bucket.
                             let band = scratchy_target_metal::tape::quantized::QMV_MATVEC_BAND_ROWS;
-                            let mm = if od.m == m {
+                            let mm = if od.m.len() == m {
                                 if m == 1 {
                                     u32::MAX
                                 } else if m <= band {
@@ -489,7 +491,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                     u32::MAX - 2
                                 }
                             } else {
-                                od.m
+                                od.m.len()
                             };
                             format!("{:?}#{mm}#{:?};", od.op, od.inputs)
                         })

@@ -48,8 +48,8 @@ fn add(
     assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
         "add_test",
         "add",
-        RowCount::of_token_rows(rows),
-        BlockCols::of_feature_cols(cols),
+        RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(cols)),
         &[In::full(a).ew(), In::full(b).ew()],
         o,
         DevOff::ZERO,
@@ -177,8 +177,8 @@ fn a_broadcast_last_row_scalar_past_the_end_refuses() {
         assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
             "mul_test",
             "multiply",
-            RowCount::of_token_rows(rows),
-            BlockCols::of_feature_cols(2048),
+            RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+            BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(2048)),
             &[In::full(&a).ew(), b.ew()],
             &o,
             DevOff::ZERO,
@@ -218,8 +218,8 @@ fn a_sub_stick_lane_select_stays_legal() {
     let built = assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
         "mul_test",
         "multiply",
-        RowCount::of_token_rows(rows),
-        BlockCols::of_feature_cols(2048),
+        RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(2048)),
         &[
             In::full(&a).ew(),
             In::col_at(&col, DevOff::from_view_step(8)).ew(),
@@ -248,8 +248,8 @@ fn a_wider_per_row_broadcast_refuses() {
         assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
             "mul_test",
             "multiply",
-            RowCount::of_token_rows(rows),
-            BlockCols::of_feature_cols(2048),
+            RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+            BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(2048)),
             &[In::full(&a).ew(), In::col(&wide_col).ew()],
             &o,
             DevOff::ZERO,

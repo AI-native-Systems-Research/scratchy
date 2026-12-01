@@ -796,20 +796,20 @@ mod tests {
     fn types_print_the_way_mlir_prints_them() {
         assert_eq!(
             print_type(&IrType::Tensor {
-                dims: vec![64, 128],
+                dims: vec![64, 128].into(),
                 elem: DType::F16
             }),
             "tensor<64x128xf16>"
         );
         assert_eq!(
             print_type(&IrType::AccessTile {
-                dims: vec![128, 64]
+                dims: vec![128, 64].into()
             }),
             "!ktdp.access_tile<128x64xindex>"
         );
         assert_eq!(
             print_type(&IrType::MemRef {
-                dims: vec![512, 128],
+                dims: vec![512, 128].into(),
                 elem: DType::F16
             }),
             "memref<512x128xf16>"

@@ -30,12 +30,12 @@ const WIDE: u32 = 512;
 fn region(tid: u32, rows: u32, cols: u32, is_out: bool) -> Region {
     Region {
         tid,
-        v_rows: rows,
-        v_cols: cols,
+        v_rows: ktir_superdsc::extent::Extent::lit(rows),
+        v_cols: ktir_superdsc::extent::Extent::lit(cols),
         r_start: 0,
         c_start: 0,
-        r_len: rows,
-        c_len: cols,
+        r_len: ktir_superdsc::extent::Extent::lit(rows),
+        c_len: ktir_superdsc::extent::Extent::lit(cols),
         r_cover: (0, rows),
         c_cover: (0, cols),
         is_out,

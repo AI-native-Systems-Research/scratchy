@@ -15,7 +15,7 @@ use crate::superdsc_opspec::{CoreBudget, ItDim, WorkPlan};
 pub fn run_tiler(
     op: &TileOp,
     budget: CoreBudget,
-    splitter: impl Fn(&[ItDim], u32) -> std::collections::BTreeMap<&'static str, u32>,
+    splitter: impl Fn(&[ItDim], u32) -> crate::work_split::Splits,
     tiled_dim: &'static str,
 ) -> Result<TiledOp, crate::superdsc_error::SuperDscError> {
     WorkPlan::divide_and_time_tile_for_lx(&op.dims, budget, tiled_dim, splitter, |p, o| {

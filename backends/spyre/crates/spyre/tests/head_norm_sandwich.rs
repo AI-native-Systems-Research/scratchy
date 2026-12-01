@@ -35,6 +35,7 @@
 //! Reshape as the identity over the element sequence (exactly the law whose
 //! device-side cost this fusion deletes).
 
+use scratchy_subtile::extent::{Dims, Extent};
 use scratchy_subtile::subtile_ir::{
     EwKind, GainConvention, RowScale, SubOp, SubtileIR, SubtileId, SubtileNode, TensorId,
     TensorRegion, TensorShape,
@@ -97,41 +98,23 @@ fn sandwich_ir(
     // The full tensor list up front: gamma (when gained) sits at t1 between the
     // source `x` and the op outputs, so every later index accounts for it.
     let mut tensors = vec![
-        TensorShape {
-            rows: m,
-            cols: full,
-        }, // t0 x (source)
+        TensorShape::lit(m, full), // t0 x (source)
     ];
     if gained {
-        tensors.push(TensorShape { rows: 1, cols: d }); // t1 gamma (source)
+        tensors.push(TensorShape::lit(1, d)); // t1 gamma (source)
     }
     let num_sources = tensors.len() as u32;
     let t_split = tensors.len();
-    tensors.push(TensorShape {
-        rows: split_rows,
-        cols: d,
-    }); // split view
+    tensors.push(TensorShape::lit(split_rows, d)); // split view
     let t_norm = tensors.len();
-    tensors.push(TensorShape {
-        rows: split_rows,
-        cols: d,
-    }); // norm out
+    tensors.push(TensorShape::lit(split_rows, d)); // norm out
     let t_flat = tensors.len();
-    tensors.push(TensorShape {
-        rows: m,
-        cols: full,
-    }); // flatten out
+    tensors.push(TensorShape::lit(m, full)); // flatten out
     let t_sink = tensors.len();
-    tensors.push(TensorShape {
-        rows: m,
-        cols: full,
-    }); // sink out
+    tensors.push(TensorShape::lit(m, full)); // sink out
     let t_extra = if extra_consumer {
         let t = tensors.len();
-        tensors.push(TensorShape {
-            rows: split_rows,
-            cols: d,
-        });
+        tensors.push(TensorShape::lit(split_rows, d));
         t
     } else {
         usize::MAX
@@ -201,6 +184,7 @@ fn sandwich_ir(
         ));
     }
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources,
         nodes,
@@ -253,7 +237,7 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
             let srcs: Vec<Vec<f32>> = (0..ir.num_sources as usize)
                 .map(|id| {
                     let t = ir.tensors[id];
-                    synth(id, (t.rows * t.cols) as usize)
+                    synth(id, (t.rows.len() * t.cols.len()) as usize)
                 })
                 .collect();
             let refs: Vec<&[f32]> = srcs.iter().map(|v| v.as_slice()).collect();
@@ -277,6 +261,7 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
                     // One request of the graph's m rows — the S=1 prefill pair (no
                     // AttnDecode here; the pair still states what the graph is).
                     superdsc_pair_of_one_request(&ir, m),
+                    scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
                 )
                 .unwrap_or_else(|e| panic!("lower the sandwich (m={m}, H={heads}, D={d}): {e:?}"));
             let windowed: Vec<&str> = ops
@@ -312,7 +297,10 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
                             (
                                 id as u64,
                                 v.clone(),
-                                vec![ir.tensors[id].rows as usize, ir.tensors[id].cols as usize],
+                                vec![
+                                    ir.tensors[id].rows.len() as usize,
+                                    ir.tensors[id].cols.len() as usize,
+                                ],
                             )
                         })
                         .collect(),
@@ -348,18 +336,9 @@ fn windowed_rmsnorm_matches_the_unfused_sandwich() {
 fn a_whole_row_rmsnorm_never_enters_the_windowed_path() {
     let (m, hidden) = (7u32, 512u32);
     let tensors = vec![
-        TensorShape {
-            rows: m,
-            cols: hidden,
-        },
-        TensorShape {
-            rows: 1,
-            cols: hidden,
-        },
-        TensorShape {
-            rows: m,
-            cols: hidden,
-        },
+        TensorShape::lit(m, hidden),
+        TensorShape::lit(1, hidden),
+        TensorShape::lit(m, hidden),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -375,6 +354,7 @@ fn a_whole_row_rmsnorm_never_enters_the_windowed_path() {
         output: whole(2),
     };
     let ir: SubtileIR = SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -388,6 +368,7 @@ fn a_whole_row_rmsnorm_never_enters_the_windowed_path() {
         superdsc::ActiveCap::FULL,
         false,
         superdsc_pair_of_one_request(&ir, m),
+        scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
     )
     .expect("lower the granite-shaped norm");
     for e in &ops {
@@ -430,6 +411,7 @@ fn an_extra_consumer_of_the_split_refuses_the_fusion() {
                 superdsc::ActiveCap::FULL,
                 false,
                 superdsc_pair_of_one_request(&ir, m),
+                scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
             )
             .expect("lower the refused sandwich");
         // NO windowed program was minted...

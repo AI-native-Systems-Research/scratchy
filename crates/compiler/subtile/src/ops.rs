@@ -237,7 +237,7 @@ macro_rules! for_each_subop {
             // its shape — an arena activation, so not an expansion row (an expansion op's output is
             // a runtime store off the arena).
             KvQuantize [SubOp::KvQuantize { .. }] arity = (|n| n == 1), cols = [in0], rows = [in0],
-                gemm_w = [none], tp = [pointwise];
+                gemm_w = [none], tp = [encode];
             // The ops one construct expands to (a MoE block, a KV codec's steps, sampled rows) —
             // also generating `expansion_ops!()`, the pattern a target without them refuses by.
             @expansion
@@ -363,6 +363,31 @@ macro_rules! __out_cols_body {
     };
 }
 
+// ── Derived: output width's extent ──────────────────────────────────
+// The width's dim, by the same `cols` class: an operand's width is that operand's extent, a
+// width the compiler or the target fixes is a literal, and a width the op carries is the dim its
+// producer states beside it (`OpDesc::cols`).
+macro_rules! __out_cols_extent_body {
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [in0]) => {
+        $crate::extent::unstated($w(0), $stated, $name)
+    };
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [in1]) => {
+        $crate::extent::unstated($w(1), $stated, $name)
+    };
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [one]) => {
+        $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
+    };
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [stick]) => {
+        $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
+    };
+    ($w:ident, $n:ident, $stated:ident, $name:expr, [ustick]) => {
+        $crate::extent::unstated($crate::extent::Extent::lit($n), $stated, $name)
+    };
+    ($w:ident, $n:ident, $stated:ident, $name:expr, $cols:tt) => {
+        $crate::extent::stated($n, $stated, $name)
+    };
+}
+
 // ── Derived: output rows ────────────────────────────────────────────
 // The same shape of derivation as `out_cols`, over the `rows` class. The two classes:
 // - `[in0]` — the op preserves its operand 0's row count (the row scale a per-head Reshape
@@ -399,6 +424,39 @@ macro_rules! __out_rows_body {
     }};
 }
 
+macro_rules! __carries_cols_body {
+    ([in0]) => {
+        false
+    };
+    ([in1]) => {
+        false
+    };
+    ([one]) => {
+        false
+    };
+    ([stick]) => {
+        false
+    };
+    ([ustick]) => {
+        false
+    };
+    ($cols:tt) => {
+        true
+    };
+}
+
+macro_rules! __out_rows_extent_body {
+    ($w:ident, $m:ident, $dims:ident, [in0]) => {
+        $w(0)
+    };
+    ($w:ident, $m:ident, $dims:ident, [m]) => {
+        $m
+    };
+    ($w:ident, $m:ident, $dims:ident, [scale $f:ident]) => {
+        $dims.scaled($m, $f.mult(), $f.div())
+    };
+}
+
 // ── Derived: the gemm-weight operand ───────────────────────────────
 // One class pair: `[in k]` names operand k as the op's GEMM WEIGHT, `[none]` says it has none.
 // The arm's pattern is the row's own `$pat` — no field of the op keys the fact.
@@ -422,6 +480,9 @@ macro_rules! __tp_body {
     };
     ([pointwise]) => {
         $crate::tensor_parallel::TpRule::Pointwise
+    };
+    ([encode]) => {
+        $crate::tensor_parallel::TpRule::Encode
     };
     ([rowwise]) => {
         $crate::tensor_parallel::TpRule::Rowwise
@@ -510,6 +571,50 @@ macro_rules! __derive_registry {
                     $( __out_cols_pat!($kind, $pat, $cols) =>
                         __out_cols_body!(operand_cols, self, $cols), )*
                 }
+            }
+
+            /// The op's output width with its dim: [`Self::out_cols`]' number, its dim by the
+            /// row's `cols` class — operand `k`'s own extent for `[in k]`, a literal for a width
+            /// the compiler fixes (`[one]`, the sticks), and the producer's `stated` dim for a
+            /// width the op itself carries ([`Self::carries_cols`]).
+            pub fn out_cols_extent(
+                &self,
+                operand_cols: impl Fn(usize) -> $crate::extent::Extent,
+                stated: $crate::lower::ColsDim,
+            ) -> $crate::extent::Extent {
+                use $crate::subtile_ir::{EwKind, SubOp};
+                let n = self.out_cols(|k| operand_cols(k).len());
+                match self {
+                    $( $pat => __out_cols_extent_body!(operand_cols, n, stated, self.name(), $cols), )*
+                }
+            }
+
+            /// Whether the op carries its own output width (its `cols` class reads the op, not
+            /// an operand or a compiler constant), so its producer states the width's dim.
+            pub fn carries_cols(&self) -> bool {
+                use $crate::subtile_ir::{EwKind, SubOp};
+                match self {
+                    $( $pat => __carries_cols_body!($cols), )*
+                }
+            }
+
+            /// The op's output rows with their dim: [`Self::out_rows`]' number, operand 0's
+            /// extent for `[in0]`, the token count's for `[m]`, and Reshape's scale of the token
+            /// count for `[scale f]`, its dim interned into `dims`.
+            pub fn out_rows_extent(
+                &self,
+                m: $crate::extent::Extent,
+                operand_rows: impl Fn(usize) -> $crate::extent::Extent,
+                dims: &mut $crate::extent::Dims,
+            ) -> $crate::extent::Extent {
+                use $crate::subtile_ir::{EwKind, SubOp};
+                let n = self.out_rows(m.len(), |k| operand_rows(k).len());
+                let e = match self {
+                    $( __out_rows_pat!($kind, $pat, $rows) =>
+                        __out_rows_extent_body!(operand_rows, m, dims, $rows), )*
+                };
+                debug_assert_eq!(e.len(), n, "{}: the rows' extent is their number", self.name());
+                e
             }
 
             /// The op's output ROW count. `operand_rows(k)` yields the REGISTERED row count of

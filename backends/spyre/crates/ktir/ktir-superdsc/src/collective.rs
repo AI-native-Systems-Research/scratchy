@@ -221,9 +221,9 @@ impl WireBytes {
     }
 }
 
-/// The rows a receive window holds: the most rows any bundle of a forward hands a collective. The
-/// pool's prompt window (`PagedKvPool::PREFILL_CHUNK_SLOTS`) bounds every prefill chunk, and every
-/// decode batch is narrower (asserted below).
+/// The most token rows any bundle of a forward hands a collective. The pool's prompt window
+/// (`PagedKvPool::PREFILL_CHUNK_SLOTS`) bounds every prefill chunk, and every decode batch is
+/// narrower (asserted below).
 pub const WINDOW_ROWS: u32 = crate::sdsc_abstract::PagedKvPool::PREFILL_CHUNK_SLOTS as u32;
 
 const _: () = assert!(
@@ -231,6 +231,61 @@ const _: () = assert!(
     "a decode batch wider than the prompt window would hand a collective more rows than the \
      receive window holds"
 );
+
+/// The most answer rows any bundle of a forward hands a collective: one per request the step
+/// seats, and admission is bounded by the widest batch rung (`PagedKvPool::WIDEST_BATCH_RUNG`).
+pub const ANSWER_ROWS: u32 = crate::sdsc_abstract::PagedKvPool::WIDEST_BATCH_RUNG;
+
+/// ⭐ WHAT A COLLECTIVE'S OPERAND ROWS ARE, and so the most of them any bundle of a forward hands
+/// it — a bound of the kind, never a bundle's own row count, so every bundle of a forward sizes
+/// the same receive window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectiveRows {
+    /// One row per token of the step: at most [`WINDOW_ROWS`].
+    Tokens,
+    /// One row per request the step answers (the result projection's chain, which a prefill
+    /// chunk computes at its sampled rows only): at most [`ANSWER_ROWS`].
+    Answers,
+}
+
+impl CollectiveRows {
+    /// The most rows of this kind any bundle hands a collective.
+    pub const fn bound(self) -> u32 {
+        match self {
+            Self::Tokens => WINDOW_ROWS,
+            Self::Answers => ANSWER_ROWS,
+        }
+    }
+}
+
+/// ⭐ ONE COLLECTIVE'S OPERAND, AS THE WINDOW SEES IT: its kind of rows and its columns. Its block
+/// ([`Self::block_bytes`]) is the most bytes any bundle of the forward hands that collective.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CollectiveOperand {
+    rows: CollectiveRows,
+    cols: u32,
+}
+
+impl CollectiveOperand {
+    pub const fn new(rows: CollectiveRows, cols: u32) -> Self {
+        Self { rows, cols }
+    }
+
+    pub const fn rows(self) -> CollectiveRows {
+        self.rows
+    }
+
+    pub const fn cols(self) -> u32 {
+        self.cols
+    }
+
+    /// [`CollectiveRows::bound`] rows of the operand's columns, stick-rounded fp16.
+    pub const fn block_bytes(self) -> u64 {
+        self.cols.next_multiple_of(STICK_ELEMS) as u64
+            * <Fp16 as DataFormat>::WORD_LENGTH as u64
+            * self.rows.bound() as u64
+    }
+}
 
 /// How many disjoint cuts the receive window is ([`crate::reserved_tids::TP_WINDOW_CUTS`]).
 pub const WINDOW_CUTS: usize = crate::reserved_tids::TP_WINDOW_CUTS as usize;
@@ -367,8 +422,8 @@ impl<T: Tp> CutPayload<T> {
 ///
 /// It lives in the weight segment ([`WINDOW_SEGMENT`]), the one process-shared,
 /// placement-stable segment, above the packed weights: [`WINDOW_CUTS`] equal, adjacent cuts, each
-/// ONE BLOCK PER RANK of the world, each block [`RecvWindow::block_bytes_for`] the forward's widest
-/// collective operand — never one bundle's own need. Rank `s`'s fragment lands in block `s` on
+/// ONE BLOCK PER RANK of the world, each block [`RecvWindow::block_for`] the forward's collective
+/// operands — never one bundle's own need. Rank `s`'s fragment lands in block `s` on
 /// every card (a card's own block goes unused: its share is read from its own operand), through
 /// the block's run of fixed landing slots ([`RecvWindow::slots_from`]), one `XSEG` entry per slot
 /// per peer, each pointing at its slot.
@@ -450,19 +505,29 @@ impl<T: Tp> RecvWindow<T> {
         self.offset + self.size()
     }
 
-    /// ⭐ ONE BLOCK A FORWARD'S COLLECTIVES NEED: [`WINDOW_ROWS`] rows of its widest collective
-    /// operand (`widest_cols`, stick-rounded fp16). It reads only the operand's COLUMNS (the
-    /// forward's) and the row cap (the target's) — never a bundle's own row count — so every
-    /// bundle of one forward places the same window, as the link's `XSEG` entries and the shared
-    /// weight segment require. Any fragment of any collective of the forward fits a block whole, so
-    /// a collective is ONE fragment and its send is a run of messages ([`Payload::messages`]),
-    /// each landing in a slot of its own. `None` for no columns, or for a block wider than the
-    /// world's messages per cut — more slots than a rank's sid budget holds.
-    pub const fn block_bytes_for(widest_cols: u32) -> Option<Payload> {
-        let cols = widest_cols.next_multiple_of(STICK_ELEMS) as u64;
-        match Payload::new(cols * <Fp16 as DataFormat>::WORD_LENGTH as u64 * WINDOW_ROWS as u64) {
+    /// ⭐ ONE BLOCK A FORWARD'S COLLECTIVES NEED: the block of its widest collective operand
+    /// ([`CollectiveOperand::block_bytes`]). It reads only each operand's kind of rows and its
+    /// COLUMNS (the forward's) — never a bundle's own row count — so every bundle of one forward
+    /// places the same window, as the link's `XSEG` entries and the shared weight segment require.
+    /// Any fragment of any collective of the forward fits a block whole, so a collective is ONE
+    /// fragment and its send is a run of messages ([`Payload::messages`]), each landing in a slot
+    /// of its own. `None` for no columns, or for a block wider than the world's messages per cut —
+    /// more slots than a rank's sid budget holds.
+    pub const fn block_bytes_for(widest: CollectiveOperand) -> Option<Payload> {
+        match Payload::new(widest.block_bytes()) {
             Some(block) if block.message_count() <= T::MESSAGES_PER_CUT => Some(block),
             _ => None,
+        }
+    }
+
+    /// The block [`Self::block_bytes_for`] the widest of `operands`: `Ok(None)` for none (a
+    /// forward with no collective), `Err` naming the widest when no window of this world holds it.
+    pub fn block_for(
+        operands: impl IntoIterator<Item = CollectiveOperand>,
+    ) -> Result<Option<Payload>, CollectiveOperand> {
+        match operands.into_iter().max_by_key(|o| o.block_bytes()) {
+            None => Ok(None),
+            Some(widest) => Self::block_bytes_for(widest).map(Some).ok_or(widest),
         }
     }
 }
@@ -498,6 +563,47 @@ pub enum CollectiveKind {
     AllGather,
 }
 
+impl CollectiveKind {
+    /// ⭐ HOW MANY EXCHANGES ONE COLLECTIVE OF THIS KIND MAKES IN WORLD `T` — an all-reduce one per
+    /// pairwise round ([`World::PAIRWISE_ROUNDS`], none in a world of one), an all-gather one: its
+    /// every-peer exchange. [`Self::exchanges`] counts to it, so the lowering's exchanges ARE this
+    /// many.
+    pub const fn exchange_count<T: Tp>(self) -> u32 {
+        match self {
+            Self::AllReduce => T::PAIRWISE_ROUNDS,
+            Self::AllGather => 1,
+        }
+    }
+
+    /// ⭐⭐ THE CONSUME GROUPS ONE COLLECTIVE OF THIS KIND LOWERS TO IN WORLD `T` — one per (rank,
+    /// exchange), each its own launch group (a consume's programs fuse into one group, and no two
+    /// consumes share one). [`Self::consumes`] yields exactly these; the lowering emits by it and
+    /// the bake's budget (`superdsc_bake::WorldGroups`) holds every world's collective groups to
+    /// it. At `W = 8` an all-reduce is 8 × 3 = 24, an all-gather 8.
+    pub const fn consume_groups<T: Tp>(self) -> u32 {
+        T::RANKS * self.exchange_count::<T>()
+    }
+
+    /// Exchange `i` of a collective of this kind, `i < exchange_count::<T>()`.
+    const fn exchange<T: Tp>(self, i: u32) -> Exchange<T> {
+        match self {
+            Self::AllReduce => Exchange::Pairwise(PairwiseRound::baked(i)),
+            Self::AllGather => Exchange::EveryPeer,
+        }
+    }
+
+    /// One collective's exchanges, in the order every rank runs them.
+    pub fn exchanges<T: Tp>(self) -> impl Iterator<Item = Exchange<T>> {
+        (0..self.exchange_count::<T>()).map(move |i| self.exchange::<T>(i))
+    }
+
+    /// ⭐ EVERY CONSUME ONE COLLECTIVE OF THIS KIND LOWERS TO — (the rank it plays at, its
+    /// exchange), rank-major: [`Self::consume_groups`] of them by construction.
+    pub fn consumes<T: Tp>(self) -> impl Iterator<Item = (Rank<T>, Exchange<T>)> {
+        ranks::<T>().flat_map(move |me| self.exchanges::<T>().map(move |x| (me, x)))
+    }
+}
+
 /// ⭐ WHO A CONSUME'S SENDS GO TO AND WHOSE LANDINGS ITS WAITS COUNT — the consume's exchange.
 /// The CB pipeline (the bundle crate's `collective::group_steps`), the card's control blocks and
 /// the bake's emulator gate all read the peers off [`Exchange::peers`], so they cannot disagree.
@@ -514,6 +620,15 @@ pub enum Exchange<T: Tp> {
 }
 
 impl<T: Tp> Exchange<T> {
+    /// This exchange's place in its collective's order ([`CollectiveKind::exchanges`]): a pairwise
+    /// exchange its round, the every-peer exchange the one and only.
+    pub const fn index(self) -> u32 {
+        match self {
+            Self::EveryPeer => 0,
+            Self::Pairwise(round) => round.get(),
+        }
+    }
+
     /// The peers rank `me` sends to and waits on in this exchange, in rank order.
     pub fn peers(self, me: Rank<T>) -> impl Iterator<Item = Rank<T>> {
         let pairwise = match self {
@@ -610,6 +725,9 @@ pub enum FragmentRefusal {
     RaggedCols { cols: u32 },
     /// One stick column alone is wider than the cut's width.
     StickColumnPastWidth { rows: u32 },
+    /// The operand's block ([`CollectiveOperand::block_bytes`]) is more messages than one rank's
+    /// send into a cut may be ([`Tp::MESSAGES_PER_CUT`]): no window of the world holds it.
+    BlockPastWindow { operand: CollectiveOperand },
 }
 
 /// A `[rows, cols]` fp16 operand cut into fragments of whole stick columns, each at most `width`
@@ -674,6 +792,13 @@ impl<T: Tp> TpConsume<T> {
         self.plays_at == session
     }
 
+    /// ⭐ WHETHER THIS CONSUME OPENS ITS COLLECTIVE — rank 0's first exchange, which every
+    /// collective has exactly one of ([`CollectiveKind::consumes`]). Counting these counts the
+    /// collectives a world's launch groups carry.
+    pub fn opens(self) -> bool {
+        self.plays_at.get() == 0 && self.exchange.index() == 0
+    }
+
     /// The peers this consume's rank sends to and waits on.
     pub fn peers(self) -> impl Iterator<Item = Rank<T>> {
         self.exchange.peers(self.plays_at)
@@ -703,6 +828,60 @@ mod tests {
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
         check::<TpWorld<MAX_WORLD>>();
+    }
+
+    /// ⭐ THE CONSUME LAW, AT EVERY WORLD: an all-reduce is `W · log2(W)` consume groups, a gather
+    /// `W`, and `consumes` yields exactly that many, distinct, rank-major — an all-reduce's
+    /// exchanges its pairwise rounds in order — with exactly one opening its collective.
+    #[test]
+    fn a_collectives_consume_groups_are_its_worlds_law() {
+        fn check<T: Tp>(all_reduce: u32, all_gather: u32) {
+            assert_eq!(CollectiveKind::AllReduce.consume_groups::<T>(), all_reduce);
+            assert_eq!(CollectiveKind::AllGather.consume_groups::<T>(), all_gather);
+            assert_eq!(
+                CollectiveKind::AllReduce
+                    .exchanges::<T>()
+                    .collect::<Vec<_>>(),
+                pairwise_rounds::<T>()
+                    .map(Exchange::Pairwise)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                CollectiveKind::AllGather
+                    .exchanges::<T>()
+                    .collect::<Vec<_>>(),
+                [Exchange::EveryPeer]
+            );
+            for kind in [CollectiveKind::AllReduce, CollectiveKind::AllGather] {
+                let consumes: Vec<(Rank<T>, Exchange<T>)> = kind.consumes::<T>().collect();
+                assert_eq!(consumes.len() as u32, kind.consume_groups::<T>());
+                let distinct: std::collections::BTreeSet<(u32, u32)> =
+                    consumes.iter().map(|(r, x)| (r.get(), x.index())).collect();
+                assert_eq!(distinct.len(), consumes.len(), "{kind:?} at {}", T::RANKS);
+                let ranks_in_order: Vec<u32> = consumes.iter().map(|(r, _)| r.get()).collect();
+                assert!(ranks_in_order.is_sorted(), "rank-major");
+                let opening = consumes
+                    .iter()
+                    .filter(|(me, exchange)| {
+                        TpConsume {
+                            kind,
+                            operand: crate::place::PlaceId::Act(0),
+                            fragment: fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0],
+                            plays_at: *me,
+                            cut: WindowCut::of_collective(0),
+                            exchange: *exchange,
+                        }
+                        .opens()
+                    })
+                    .count();
+                let want = usize::from(kind.consume_groups::<T>() > 0);
+                assert_eq!(opening, want, "{kind:?} at {}", T::RANKS);
+            }
+        }
+        check::<TpWorld<1>>(0, 1);
+        check::<TpWorld<2>>(2, 2);
+        check::<TpWorld<4>>(8, 4);
+        check::<TpWorld<8>>(24, 8);
     }
 
     /// Every (rank, slot) of a world signals on a sid of its own, all within the card's — at every
@@ -768,7 +947,10 @@ mod tests {
         assert!(RecvWindow::<TpWorld<4>>::new(0, widest).is_some());
         let past = Payload::new(widest.get() + FLIT_BYTES).unwrap();
         assert!(RecvWindow::<TpWorld<4>>::new(0, past).is_none());
-        assert!(RecvWindow::<TpWorld<4>>::block_bytes_for(1 << 20).is_none());
+        let wide = CollectiveOperand::new(CollectiveRows::Tokens, 1 << 20);
+        assert!(RecvWindow::<TpWorld<4>>::block_bytes_for(wide).is_none());
+        assert_eq!(RecvWindow::<TpWorld<4>>::block_for([wide]), Err(wide));
+        assert_eq!(RecvWindow::<TpWorld<4>>::block_for([]), Ok(None));
     }
 
     #[test]

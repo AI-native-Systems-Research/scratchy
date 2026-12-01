@@ -52,8 +52,8 @@ fn pw_31x2048(division: EwDivision) -> emit::EmittedOp<ktir_superdsc::collective
         emit::PointwiseDivided {
             op_name: "pw",
             op_func: "multiply",
-            rows: RowCount::of_token_rows(rows),
-            cols: BlockCols::of_feature_cols(cols),
+            rows: RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+            cols: BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(cols)),
             inputs: &inputs,
             o: &out,
             out_offset: OutCorner::ZERO,
@@ -188,9 +188,7 @@ fn matmul_31x2048x2048_matches_torchspyre() {
         &mut sid,
         None,
         |_dims, _max_cores| {
-            let mut s = std::collections::BTreeMap::new();
-            s.insert("mb", 31u32);
-            s
+            ktir_superdsc::work_split::Splits::NONE.with(ktir_superdsc::wire::Dim::Mb, 31)
         },
     )
     .expect("explicit mb-split matmul must assemble");
@@ -592,9 +590,9 @@ fn decode_matmul_mb1_also_minus_one() {
     let mut sid = 0i64;
     let mm = superdsc::assemble_matmul_seeded(
         "dm",
-        1,
-        2048,
-        2048,
+        ktir_superdsc::sdsc_abstract::MatM::of_token_rows(1),
+        ktir_superdsc::sdsc_abstract::MatN::of_out_features(2048),
+        ktir_superdsc::sdsc_abstract::MatK::of_in_features(2048),
         1,
         &mm_a("a", 1, 2048),
         &mm_w("w", 2048, 2048),

@@ -22,19 +22,19 @@ use ktir_superdsc::work::{EwDivision, distribute_cores, distribute_cores_sticks_
 /// A BINARY op's declaration: `n_operands` = the two inputs plus the output, so its bytes are
 /// `3 · rows · cols · 2`.
 fn op(rows: u32, cols: u32) -> TileOp {
-    let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-        name,
-        size,
+    let dim = |dim: ktir_superdsc::wire::Dim, size: u32, is_stick: bool| ItDim {
+        dim,
+        size: ktir_superdsc::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
     };
     TileOp::new(
         TileOpKind::PointwiseOrReduce { n_operands: 3 },
-        vec![
-            dim("mb", rows, false),
-            dim("out", cols, true),
-            dim("y", 1, false),
+        &[
+            dim(ktir_superdsc::wire::Dim::Mb, rows, false),
+            dim(ktir_superdsc::wire::Dim::Out, cols, true),
+            dim(ktir_superdsc::wire::Dim::Y, 1, false),
         ],
         Df::Fp16,
     )

@@ -2422,10 +2422,7 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
     }
     // The bytes' own layout: a gemm weight's disk order is the transpose of its logical one.
     let (shape, shard) = if is_gemm {
-        let disk = SourceShape {
-            rows: cols,
-            cols: rows,
-        };
+        let disk = SourceShape::lit(cols, rows);
         match shard {
             SourceShard::Rows => (disk, SourceShard::Cols),
             SourceShard::Cols => (disk, SourceShard::Rows),
@@ -2436,7 +2433,7 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {
-        (SourceShape { rows, cols }, shard)
+        (SourceShape::lit(rows, cols), shard)
     };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         full: &[u8],
@@ -2519,10 +2516,7 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
     // The bytes' own layout: a gemm weight's disk order is the transpose of its logical
     // one — the same mapping the per-rank cut applies, rank-independent.
     let (shape, shard) = if is_gemm {
-        let disk = SourceShape {
-            rows: cols,
-            cols: rows,
-        };
+        let disk = SourceShape::lit(cols, rows);
         match shard {
             SourceShard::Rows => (disk, SourceShard::Cols),
             SourceShard::Cols => (disk, SourceShard::Rows),
@@ -2534,7 +2528,7 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {
-        (SourceShape { rows, cols }, shard)
+        (SourceShape::lit(rows, cols), shard)
     };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         full: &[u8],

@@ -6,7 +6,8 @@
 //!
 //! The program compiles as a binary of its own: the signature module (`typed_shapes.rs`, its
 //! `include!` of the build script's output replaced by this program's emitted module), the dim
-//! vocabulary (`dim.rs`) and the two ids the trace keys by. Running it prints the trace.
+//! vocabulary (the front end's `dim.rs`, the tensors crate's `Dim` in it) and the two ids the
+//! trace keys by. Running it prints the trace.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -137,6 +138,17 @@ fn standalone(emitted: &str) -> String {
     let read = |p: &str| std::fs::read_to_string(src.join(p)).expect(p);
     let include = "include!(concat!(env!(\"OUT_DIR\"), \"/typed_carriers.rs\"));";
     let signatures = read("src/typed_shapes.rs");
+    // The front end's vocabulary re-exports the `Dim` the tensors crate defines; the binary links
+    // neither crate, so the definition stands in for the re-export, its module docs dropped.
+    let reexport = "pub use scratchy_tensors::dim::Dim;";
+    let symbolic: String = (read("../../tensors/src/dim.rs").lines())
+        .filter(|l| !l.starts_with("//"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(
+        read("../frontend/src/dim.rs").contains(reexport),
+        "the front end's dim vocabulary re-exports the tensors crate's `Dim`"
+    );
     assert!(
         signatures.contains(include),
         "typed_shapes.rs includes the build script's output"
@@ -151,7 +163,7 @@ fn standalone(emitted: &str) -> String {
          }}\n\
          mod typed_shapes {{\n{signatures}\n}}\n\
          {MAIN}",
-        dim = read("../frontend/src/dim.rs"),
+        dim = read("../frontend/src/dim.rs").replace(reexport, &symbolic),
         signatures = signatures.replace(include, emitted),
     )
 }
@@ -169,6 +181,8 @@ fn dim(d: &dim::Dim) -> String {
         dim::Dim::Add(v) => format!("+({})", list(v)),
         dim::Dim::Div(a, b) => format!("/({},{})", dim(a), dim(b)),
         dim::Dim::FloorDiv(a, b) => format!("//({},{})", dim(a), dim(b)),
+        dim::Dim::CeilDiv(a, b) => format!("cdiv({},{})", dim(a), dim(b)),
+        dim::Dim::Min(a, b) => format!("min({},{})", dim(a), dim(b)),
     }
 }
 

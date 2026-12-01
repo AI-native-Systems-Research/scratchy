@@ -38,7 +38,8 @@
 #![allow(non_snake_case)]
 
 use crate::superdsc_error::SuperDscError;
-use std::collections::BTreeMap;
+use crate::wire::Dim;
+use crate::work_split::Splits;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 
@@ -109,7 +110,10 @@ pub struct KernelSpan(u64);
 impl KernelSpan {
     /// The span of the division the whole-dxp form would run.
     pub fn of_plan(plan: &WorkPlan) -> KernelSpan {
-        KernelSpan(plan.per_core_extent("out") as u64 * plan.extent("in") as u64)
+        KernelSpan(
+            plan.per_core_extent(crate::wire::Dim::Out) as u64
+                * plan.extent(crate::wire::Dim::In) as u64,
+        )
     }
 
     /// The span, in elements.
@@ -179,8 +183,8 @@ pub const LX_ALLOCATION_GRANULARITY_BYTES: u64 = 128;
 /// bundle sits in sticks `[12698, 14778]`, and stick 12698 is exactly this address.
 ///
 /// ⛔ IT IS A CONTRACT CONSTANT, NOT A PER-BUNDLE VALUE. Its inputs are the scratchpad size, the 64 KiB
-/// program reservation, the granularity and `DXP_LX_FRAC_AVAIL`. The bake removes that knob from every
-/// dxp child (`DxpTool::compile`), so dxp always runs at the default this constant is computed from.
+/// program reservation, the granularity and `DXP_LX_FRAC_AVAIL`'s default: the bake's compile is
+/// dxp's in Rust (`dxp_frontend`), whose frontend reserves the LX at that default and reads no knob.
 /// `FRONTEND_LX_END == 1_625_344` is pinned by `the_frontend_lx_end_is_dbos_reservation`, which
 /// recomputes it from dbo's own formula.
 pub const FRONTEND_LX_END: u64 = {
@@ -426,7 +430,7 @@ mod private {
 /// (`word_length_for` / `stick_elems_for` / `dataformat_for`): a missing or mistyped name suffix can
 /// no longer silently downgrade a tensor to fp16 (½-residency weight read as 2-byte, `matmulfp8` read
 /// as `matmul`) — the dtype is declared once, at the arg, and checked by the compiler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Df {
     /// SEN169_FP16 — the default storage/compute format (matmul PE + activations). 2-byte / 64-stick.
     Fp16,
@@ -446,6 +450,16 @@ pub enum Df {
 }
 
 impl Df {
+    /// Every format, in declaration order.
+    pub const ALL: [Df; 6] = [
+        Df::Fp16,
+        Df::Fp32,
+        Df::Fp8,
+        Df::SenInt8,
+        Df::Bf16,
+        Df::SenUint32,
+    ];
+
     /// Elements per 128-byte stick — from the type-level [`DataFormat`] impl (single source of truth).
     pub const fn elems_per_stick(self) -> u32 {
         match self {
@@ -481,6 +495,19 @@ impl Df {
     }
 }
 
+/// ⭐ EVERY FORMAT FILLS ONE FLIT EXACTLY: its word bytes times its elements per stick is the chip's
+/// `FLIT_BYTES` (the vendor's `getNumElemsInStick` quotient), so a stick's elements and an element's
+/// bytes are the format's two views of one fact.
+const _: () = {
+    let flit = <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES;
+    let mut i = 0;
+    while i < Df::ALL.len() {
+        let df = Df::ALL[i];
+        assert!(df.word_length() as u64 * df.elems_per_stick() as u64 == flit);
+        i += 1;
+    }
+};
+
 /// A stick-axis extent whose ONLY constructor succeeds iff `elems` is a whole
 /// multiple of `DF::ELEMS_PER_STICK` (witness (a)). Matmul N (output stick) and
 /// K (reduction stick) extents are wrapped in this, so a non-multiple-of-64 N/K
@@ -488,7 +515,7 @@ impl Df {
 /// an on-card DtException 1535 / L3DlOpsScheduler:1040).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StickExtent<DF: DataFormat> {
-    elems: u32,
+    elems: crate::extent::Extent,
     _df: PhantomData<DF>,
 }
 
@@ -496,6 +523,12 @@ impl<DF: DataFormat> StickExtent<DF> {
     /// Build a stick extent. `Err` iff `elems` is not a whole multiple of the
     /// stick — this is the (a) guard, surfaced at SubtileIR-lowering time.
     pub fn new(elems: u32) -> Result<Self, String> {
+        Self::of(crate::extent::Extent::lit(elems))
+    }
+
+    /// [`Self::new`] of an extent with its dim: `Err` on the same law, the dim kept.
+    pub fn of(extent: crate::extent::Extent) -> Result<Self, String> {
+        let elems = extent.get();
         if elems == 0 || !elems.is_multiple_of(DF::ELEMS_PER_STICK) {
             return Err(format!(
                 "stick extent {elems} is not a whole multiple of the {}-elem {} stick \
@@ -505,19 +538,24 @@ impl<DF: DataFormat> StickExtent<DF> {
             ));
         }
         Ok(StickExtent {
-            elems,
+            elems: extent,
             _df: PhantomData,
         })
     }
 
     /// Element extent.
     pub fn elems(&self) -> u32 {
+        self.elems.get()
+    }
+
+    /// The element extent, with its dim.
+    pub fn extent(&self) -> crate::extent::Extent {
         self.elems
     }
 
     /// Stick count = `elems / ELEMS_PER_STICK` (≥1 by the ctor invariant).
     pub fn stick_count(&self) -> u32 {
-        self.elems / DF::ELEMS_PER_STICK
+        self.elems.get() / DF::ELEMS_PER_STICK
     }
 }
 
@@ -815,14 +853,15 @@ impl Fp8W8A8Dequant {
 // (b)/(f) WorkPlan — sealed proof of the work-division. Sole minter of IterSym.
 // ───────────────────────────────────────────────────────────────────────────
 
-/// A named iteration dimension fed to the work-division. `is_stick` carries the
+/// An iteration dimension fed to the work-division. `is_stick` carries the
 /// stick count (already divided by the per-stick element count) so the split
 /// divides STICK COUNT, keeping per-core extents stick-aligned by arithmetic.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ItDim {
-    pub name: &'static str,
-    /// Element extent of the dim.
-    pub size: u32,
+    /// Which dim it is.
+    pub dim: crate::wire::Dim,
+    /// Element extent of the dim, and the dim it is the value of.
+    pub size: crate::extent::Extent,
     /// Reduction dim (matmul K): split last, ≤1 may carry a >1 split.
     pub is_reduction: bool,
     /// Stick (innermost device) axis: split basis is the stick COUNT, not elems.
@@ -834,6 +873,85 @@ pub struct ItDim {
     /// fp8 (128-lane) matmul that splits at the fp16 64-granularity is a Rust-surfaced
     /// error, NOT an on-card `DtException L3DlOpsScheduler:1040`. Non-stick dims ignore it.
     pub df: Df,
+}
+
+impl ItDim {
+    /// dxp's name for the dim.
+    pub const fn name(&self) -> &'static str {
+        self.dim.name()
+    }
+}
+
+/// ⭐ AN OP'S ITERATION DIMS, AS A VALUE — at most one of each [`Dim`], in the op's own order (the order
+/// its splitters break ties in), held in place: `Copy`, `const`-constructible, no heap. Reads as the
+/// `[ItDim]` it holds, and by dim ([`Self::get`]).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+pub struct OpDims {
+    dims: [ItDim; Dim::COUNT],
+    len: usize,
+}
+
+impl OpDims {
+    /// `dims`, in order. Each [`Dim`] at most once: a dim twice is not an iteration space, and a
+    /// `const` that states one fails to compile.
+    pub const fn of(dims: &[ItDim]) -> OpDims {
+        const UNUSED: ItDim = ItDim {
+            dim: Dim::In,
+            size: crate::extent::Extent::lit(0),
+            is_reduction: false,
+            is_stick: false,
+            df: Df::Fp16,
+        };
+        let mut out = [UNUSED; Dim::COUNT];
+        let mut seen = [false; Dim::COUNT];
+        let mut i = 0;
+        while i < dims.len() {
+            let d = dims[i].dim as usize;
+            assert!(!seen[d], "an op iterates each dim at most once");
+            seen[d] = true;
+            out[i] = dims[i];
+            i += 1;
+        }
+        OpDims {
+            dims: out,
+            len: dims.len(),
+        }
+    }
+
+    /// The dims, in the op's order.
+    pub const fn as_slice(&self) -> &[ItDim] {
+        self.dims.split_at(self.len).0
+    }
+
+    /// The op's `dim`, if it iterates one.
+    pub const fn get(&self, dim: Dim) -> Option<ItDim> {
+        let mut i = 0;
+        while i < self.len {
+            if self.dims[i].dim as usize == dim as usize {
+                return Some(self.dims[i]);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// The op's `dim`, to change in place.
+    pub fn get_mut(&mut self, dim: Dim) -> Option<&mut ItDim> {
+        self.dims[..self.len].iter_mut().find(|d| d.dim == dim)
+    }
+}
+
+impl std::ops::Deref for OpDims {
+    type Target = [ItDim];
+    fn deref(&self) -> &[ItDim] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for OpDims {
+    fn deref_mut(&mut self) -> &mut [ItDim] {
+        &mut self.dims[..self.len]
+    }
 }
 
 /// A core count no larger than its budget, with no public constructor — minted only by
@@ -856,7 +974,7 @@ impl CoresUsed {
 /// that hand product is the mq>1 conflation class this type removes.
 ///
 /// Constructors are NAMED for their provenance: the mixed-radix core decomposition
-/// (`core_to_wk_slice`) and the unsplit dim. Serializes as the bare integer, so
+/// ([`crate::work_split::WorkSplit::slice_of`]) and the unsplit dim. Serializes as the bare integer, so
 /// `coreIdToWkSlice_` is byte-identical on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SliceIndex(u32);
@@ -867,9 +985,27 @@ impl SliceIndex {
     pub const UNSPLIT: SliceIndex = SliceIndex(0);
 
     /// Minted by the mixed-radix decomposition of a core id over the split dims
-    /// (`core_to_wk_slice`): the `core_id % split` digit for one dim.
-    pub fn of_core_decomposition(digit: u32) -> SliceIndex {
+    /// ([`crate::work_split::WorkSplit::slice_of`]): the `core_id % split` digit for one dim.
+    pub const fn of_core_decomposition(digit: u32) -> SliceIndex {
         SliceIndex(digit)
+    }
+
+    /// The slice's number along its dim.
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    /// The number the slice indices `digits` make in mixed radix, each with the slice count of its
+    /// dim, the first the lowest digit: the inverse of [`crate::work_split::WorkSplit::slice_of`] over
+    /// those dims (dxp's `getCrossCoreReductionGroupInfo` numbers its groups and chains so).
+    pub fn mixed_radix(digits: impl IntoIterator<Item = (SliceIndex, u32)>) -> u32 {
+        let mut value = 0;
+        let mut radix = 1;
+        for (digit, count) in digits {
+            value += digit.0 * radix;
+            radix *= count;
+        }
+        value
     }
 }
 
@@ -969,9 +1105,9 @@ impl IterSym {
 #[derive(Clone, Debug)]
 pub struct WorkPlan {
     /// Ordered iteration dims (extent + stick flag), the iteration vocabulary.
-    dims: Vec<ItDim>,
-    /// dim name → split count (1 = unsplit). `product ≤` the budget by ctor.
-    splits: BTreeMap<&'static str, u32>,
+    dims: OpDims,
+    /// Each dim's split count (1 = unsplit). `product ≤` the budget by ctor.
+    splits: Splits,
     cores: CoresUsed,
 }
 
@@ -991,14 +1127,12 @@ impl WorkPlan {
     pub fn divide(
         dims: &[ItDim],
         budget: CoreBudget,
-        splitter: impl FnOnce(&[ItDim], u32) -> BTreeMap<&'static str, u32>,
+        splitter: impl FnOnce(&[ItDim], u32) -> Splits,
     ) -> Result<WorkPlan, String> {
         let cap = budget.get();
-        let mut splits = splitter(dims, cap);
-        // Normalise: drop 1-splits (they are the default).
-        splits.retain(|_, v| *v > 1);
+        let splits = splitter(dims, cap);
 
-        let product: u32 = splits.values().product::<u32>().max(1);
+        let product: u32 = splits.product();
         if product > cap {
             return Err(format!(
                 "work-division product {product} exceeds the {cap}-core budget \
@@ -1023,16 +1157,16 @@ impl WorkPlan {
         // proof every op's work division is minted from, so no emitter can route around this, and the
         // failure arrives at `cargo build` naming the dim, its stick count, the split and the remainder.
         for d in dims {
-            if let Some(&split) = splits.get(d.name)
-                && d.is_stick
-            {
+            let split = splits.of_dim(d.dim);
+            if split > 1 && d.is_stick {
                 let basis = stick_basis(d);
-                let sticks = d.size.div_ceil(basis);
+                let sticks = d.size.get().div_ceil(basis);
                 if split > sticks {
                     return Err(format!(
                         "stick dim '{}' (size {}, {sticks} stick(s)) split {split} ways \
                              leaves <1 stick/core (L3DlOpsScheduler:1040)",
-                        d.name, d.size
+                        d.name(),
+                        d.size.get()
                     ));
                 }
                 if sticks % split != 0 {
@@ -1043,9 +1177,9 @@ impl WorkPlan {
                              (DtException 'There must be at least one valid candidate', \
                              L3DlOpsScheduler:1375). Split the STICK COUNT, not the element count: the \
                              largest divisor of {sticks} that is ≤ the core budget.",
-                        d.name,
-                        d.size,
-                        d.size / split,
+                        d.name(),
+                        d.size.get(),
+                        d.size.get() / split,
                         sticks / split,
                         (sticks % split) * 100 / split
                     ));
@@ -1054,7 +1188,7 @@ impl WorkPlan {
         }
 
         Ok(WorkPlan {
-            dims: dims.to_vec(),
+            dims: OpDims::of(dims),
             splits,
             cores: CoresUsed(product),
         })
@@ -1080,8 +1214,8 @@ impl WorkPlan {
     /// their downstream `DeviceTileLayout` validation).
     pub fn replicate(dims: &[ItDim]) -> WorkPlan {
         WorkPlan {
-            dims: dims.to_vec(),
-            splits: BTreeMap::new(),
+            dims: OpDims::of(dims),
+            splits: Splits::NONE,
             cores: CoresUsed(crate::device_gen::BUILD_CORES),
         }
     }
@@ -1091,14 +1225,41 @@ impl WorkPlan {
         self.cores
     }
 
-    /// Split count for a named dim (1 = unsplit).
-    pub fn split_of(&self, name: &str) -> u32 {
-        *self.splits.get(name).unwrap_or(&1)
+    /// Split count of `dim` (1 = unsplit).
+    pub const fn split_of(&self, dim: Dim) -> u32 {
+        self.splits.of_dim(dim)
     }
 
-    /// The split map (name → >1 split), for `numWkSlicesPerDim_`/`coreIdToWkSlice_`.
-    pub fn splits(&self) -> &BTreeMap<&'static str, u32> {
-        &self.splits
+    /// The dim of the plan a layout names `name` (layouts still name their dims, the plan types
+    /// them); `None` for a name the plan has no dim of.
+    fn dim_named(&self, name: &str) -> Option<Dim> {
+        self.dims.iter().find(|d| d.name() == name).map(|d| d.dim)
+    }
+
+    /// [`Self::split_of`] of the dim a layout names `name` (1 for a dim the plan has not).
+    pub fn split_of_name(&self, name: &str) -> u32 {
+        self.dim_named(name).map_or(1, |d| self.split_of(d))
+    }
+
+    /// [`Self::extent`] of the dim a layout names `name` (1 for a dim the plan has not).
+    pub fn extent_of_name(&self, name: &str) -> u32 {
+        self.dim_named(name).map_or(1, |d| self.extent(d))
+    }
+
+    /// [`Self::per_core_extent`] of the dim a layout names `name` (1 for a dim the plan has not).
+    pub fn per_core_extent_of_name(&self, name: &str) -> u32 {
+        self.dim_named(name).map_or(1, |d| self.per_core_extent(d))
+    }
+
+    /// [`Self::corner_elems`] along the dim a layout names `name` (a dim the plan has not is one
+    /// element a core).
+    pub fn corner_elems_of_name(&self, name: &str, idx: SliceIndex) -> u32 {
+        idx.0 * self.per_core_extent_of_name(name)
+    }
+
+    /// Each dim's split, for `numWkSlicesPerDim_`/`coreIdToWkSlice_`.
+    pub const fn splits(&self) -> Splits {
+        self.splits
     }
 
     /// The iteration dims (the vocabulary), for `N_`/`ss_`/coordInfo extents.
@@ -1106,12 +1267,12 @@ impl WorkPlan {
         &self.dims
     }
 
-    /// Element extent of a named dim (≥1), looked up in the iteration space.
-    pub fn extent(&self, name: &str) -> u32 {
+    /// Element extent of `dim` (≥1), looked up in the iteration space.
+    pub fn extent(&self, dim: Dim) -> u32 {
         self.dims
             .iter()
-            .find(|d| d.name == name)
-            .map(|d| d.size)
+            .find(|d| d.dim == dim)
+            .map(|d| d.size.get())
             .unwrap_or(1)
             .max(1)
     }
@@ -1121,9 +1282,9 @@ impl WorkPlan {
     /// error in the builder, not reachable from user input).
     pub fn iter_sym(&self, name: &'static str) -> IterSym {
         assert!(
-            self.dims.iter().any(|d| d.name == name),
+            self.dims.iter().any(|d| d.name() == name),
             "IterSym('{name}') is not a dim of this WorkPlan {:?}",
-            self.dims.iter().map(|d| d.name).collect::<Vec<_>>()
+            self.dims.iter().map(|d| d.name()).collect::<Vec<_>>()
         );
         IterSym { name, _seal: () }
     }
@@ -1163,13 +1324,13 @@ impl WorkPlan {
     /// `None` when a pin names a dim this plan does not have, or does not divide it — the same refusal
     /// [`PageExtent::entries_in`] documents, surfaced as the caller's build error.
     pub fn of_index_entries(&self, pins: &[(&'static str, PageExtent)]) -> Option<WorkPlan> {
-        let mut dims = self.dims.clone();
-        let mut splits = self.splits.clone();
+        let mut dims = self.dims;
+        let mut splits = self.splits;
         for &(name, pin) in pins {
-            let d = dims.iter_mut().find(|d| d.name == name)?;
-            d.size = pin.entries_in(d.size)?;
+            let d = dims.iter_mut().find(|d| d.name() == name)?;
+            d.size = crate::extent::Extent::lit(pin.entries_in(d.size.get())?);
             // The index is the WHOLE table on every core — see the note above.
-            splits.remove(name);
+            splits = splits.with(d.dim, 1);
         }
         Some(WorkPlan {
             dims,
@@ -1178,10 +1339,10 @@ impl WorkPlan {
         })
     }
 
-    /// Per-core extent of a named dim = `extent / split` (≥1). The work-division
-    /// hands each core this much of `name`.
-    pub fn per_core_extent(&self, name: &str) -> u32 {
-        (self.extent(name) / self.split_of(name).max(1)).max(1)
+    /// Per-core extent of `dim` = `extent / split` (≥1). The work-division
+    /// hands each core this much of it.
+    pub fn per_core_extent(&self, dim: Dim) -> u32 {
+        crate::work_split::WorkSplit::per_core_extent(self.extent(dim), self.split_of(dim))
     }
 
     /// The element CORNER along `name` of the work-slice at `idx` — the typed
@@ -1189,8 +1350,8 @@ impl WorkPlan {
     /// `idx · per_core_extent(name)`, with both factors read from THIS plan. This is
     /// the sole consumer of a [`SliceIndex`], so a slice index can only ever be scaled
     /// by its own dim's per-core extent — never by a stride or another dim's extent.
-    pub fn corner_elems(&self, name: &str, idx: SliceIndex) -> u32 {
-        idx.0 * self.per_core_extent(name)
+    pub fn corner_elems(&self, dim: Dim, idx: SliceIndex) -> u32 {
+        idx.0 * self.per_core_extent(dim)
     }
 
     /// LX-fit TIME-TILING (the Rust port of torch-spyre's `coarse_tile`, reduced
@@ -1226,7 +1387,7 @@ impl WorkPlan {
     ) -> Result<Option<TimeTile>, crate::superdsc_error::SuperDscError> {
         use crate::superdsc_error::SuperDscError;
 
-        let per_core_out = self.per_core_extent(tiled_dim);
+        let per_core_out = self.per_core_extent_of_name(tiled_dim);
         // time=1 (no split): does the full per-core tile already fit?
         if resident_bytes_fn(self, per_core_out) <= USABLE_LX_BYTES {
             return Ok(None);
@@ -1240,7 +1401,7 @@ impl WorkPlan {
         let df = self
             .dims()
             .iter()
-            .find(|d| d.name == tiled_dim)
+            .find(|d| d.name() == tiled_dim)
             .map(|d| d.df)
             .unwrap_or(Df::Fp16);
         let stk = df.elems_per_stick();
@@ -1307,10 +1468,10 @@ impl WorkPlan {
             .map(|d| {
                 format!(
                     "{}={}/{}={}",
-                    d.name,
-                    d.size,
-                    self.split_of(d.name),
-                    self.per_core_extent(d.name)
+                    d.name(),
+                    d.size.get(),
+                    self.split_of(d.dim),
+                    self.per_core_extent(d.dim)
                 )
             })
             .collect::<Vec<_>>()
@@ -1349,7 +1510,7 @@ impl WorkPlan {
         dims: &[ItDim],
         budget: CoreBudget,
         tiled_dim: &'static str,
-        splitter: impl Fn(&[ItDim], u32) -> BTreeMap<&'static str, u32>,
+        splitter: impl Fn(&[ItDim], u32) -> Splits,
         resident_bytes_fn: impl Fn(&WorkPlan, u32) -> u64,
     ) -> Result<(WorkPlan, Option<TimeTile>), crate::superdsc_error::SuperDscError> {
         use crate::superdsc_error::SuperDscError;
@@ -1365,7 +1526,7 @@ impl WorkPlan {
         let Some(red) = dims.iter().find(|d| d.is_reduction && d.is_stick) else {
             return Err(refusal);
         };
-        let red_sticks = red.size / stick_basis(red).max(1);
+        let red_sticks = red.size.get() / stick_basis(red).max(1);
         let cap = budget.get();
         for r in 2..=red_sticks.min(cap) {
             if !red_sticks.is_multiple_of(r) {
@@ -1374,12 +1535,11 @@ impl WorkPlan {
             // Ask the cost model for its own best split of the cores the reduction does NOT take, then
             // pin the reduction to `r` (or to its own larger choice). Re-running the SAME splitter
             // under a smaller budget keeps the spatial shape the model's decision, not this pass's.
-            let mut splits = splitter(dims, (cap / r).max(1));
-            let own = splits.get(red.name).copied().unwrap_or(1);
-            splits.insert(red.name, own.max(r));
+            let splits = splitter(dims, (cap / r).max(1));
+            let splits = splits.with(red.dim, splits.of_dim(red.dim).max(r));
             // `divide` re-checks the core budget and the whole-stick-per-core law, so an illegal
             // candidate self-eliminates here rather than reaching dxp.
-            let Ok(cand) = WorkPlan::divide(dims, budget, |_, _| splits.clone()) else {
+            let Ok(cand) = WorkPlan::divide(dims, budget, |_, _| splits) else {
                 continue;
             };
             if let Ok(tt) = cand.time_tile_for_lx(&resident_bytes_fn, tiled_dim) {
@@ -1391,7 +1551,7 @@ impl WorkPlan {
              reduction (2..={}) and none of them fit either — this shape needs K-TIME accumulation, \
              not more K cores.",
             refusal.0,
-            red.name,
+            red.name(),
             red_sticks.min(cap)
         )))
     }
@@ -1490,7 +1650,7 @@ pub fn assert_df_stick_multiple(elems: u32, df: Df) -> Result<(), String> {
 /// `startAddr`/coordInfo/`coreFoldProp_`/`coreletFoldProp_` factor is copied
 /// from it, so all fold cardinalities are provably equal (witness (c) — converts
 /// foldInfrastructure.h:2775 'Different cardinality' into an unbuildable state).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SdscFoldSet {
     core_fold: u32,
     corelet_fold: u32,
@@ -1514,6 +1674,14 @@ impl SdscFoldSet {
     pub fn corelet_fold(&self) -> u32 {
         self.corelet_fold
     }
+    /// This set over `corelets` corelets per core: what dxp's corelet split makes of it
+    /// ([`crate::wire::SdscOp::written`]).
+    pub(crate) fn over_corelets(self, corelets: u32) -> Self {
+        SdscFoldSet {
+            corelet_fold: corelets,
+            ..self
+        }
+    }
     pub fn time_fold(&self) -> u32 {
         self.time_fold
     }
@@ -1526,7 +1694,7 @@ impl SdscFoldSet {
 /// `scale_` per device dim. SEALED enum (witness (d)): `Active(1)` |
 /// `RedNonStick(-1)` | `RedStick(-2)`. Never a free integer the caller could
 /// mis-set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Scale {
     /// Active dim — present in the output. JSON `1`.
     Active,
@@ -1563,7 +1731,7 @@ impl Scale {
 }
 
 /// Tensor role — drives the `(Role, OpFunc) → layout` const table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Input,
     Kernel,
@@ -1591,6 +1759,9 @@ pub enum Role {
     Index,
 }
 impl Role {
+    /// Every role.
+    pub const ALL: [Role; 4] = [Role::Input, Role::Kernel, Role::Output, Role::Index];
+
     pub fn ds_type(self) -> &'static str {
         match self {
             Role::Input => "INPUT",
@@ -1598,6 +1769,42 @@ impl Role {
             Role::Output => "OUTPUT",
             Role::Index => "KERNEL_IDX",
         }
+    }
+}
+
+/// Roles order as their [`Role::ds_type`] names do: the order `primaryDsInfo_`'s keys take.
+impl Ord for Role {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.ds_type().cmp(other.ds_type())
+    }
+}
+
+impl PartialOrd for Role {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The memory an allocation is resident in (an allocate node's `component_`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Component {
+    Hbm,
+    Lx,
+}
+
+impl Component {
+    /// dxp's name for the memory.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Component::Hbm => "hbm",
+            Component::Lx => "lx",
+        }
+    }
+}
+
+impl std::fmt::Display for Component {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
@@ -1625,8 +1832,12 @@ impl Allocation {
     pub fn is_core_local(self) -> bool {
         matches!(self, Allocation::LxCoreLocal)
     }
-    pub fn component(self) -> &'static str {
-        if self.is_lx() { "lx" } else { "hbm" }
+    pub fn component(self) -> Component {
+        if self.is_lx() {
+            Component::Lx
+        } else {
+            Component::Hbm
+        }
     }
 
     /// No LX view carries a pitch: dxp takes an LX gap only uniform across cores
@@ -1650,7 +1861,7 @@ impl Allocation {
 // ───────────────────────────────────────────────────────────────────────────
 
 /// The op function. SEALED enum — `exUnit` is derived solely from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OpFunc {
     Matmul,
     BatchMatmul,
@@ -1925,6 +2136,83 @@ impl ReductionBinding {
 }
 
 impl OpFunc {
+    /// The op function after this one in declaration order. Exhaustive, so a variant cannot be
+    /// added without its place in [`Self::ALL`], which is built from it.
+    const fn next(self) -> Option<OpFunc> {
+        match self {
+            OpFunc::Matmul => Some(OpFunc::BatchMatmul),
+            OpFunc::BatchMatmul => Some(OpFunc::Transpose),
+            OpFunc::Transpose => Some(OpFunc::Restickify),
+            OpFunc::Restickify => Some(OpFunc::Add),
+            OpFunc::Add => Some(OpFunc::Subtract),
+            OpFunc::Subtract => Some(OpFunc::Multiply),
+            OpFunc::Multiply => Some(OpFunc::RealDiv),
+            OpFunc::RealDiv => Some(OpFunc::Abs),
+            OpFunc::Abs => Some(OpFunc::Silu),
+            OpFunc::Silu => Some(OpFunc::Exp),
+            OpFunc::Exp => Some(OpFunc::Log),
+            OpFunc::Log => Some(OpFunc::Neg),
+            OpFunc::Neg => Some(OpFunc::Reciprocal),
+            OpFunc::Reciprocal => Some(OpFunc::Sqrt),
+            OpFunc::Sqrt => Some(OpFunc::Rsqrt),
+            OpFunc::Rsqrt => Some(OpFunc::Sigmoid),
+            OpFunc::Sigmoid => Some(OpFunc::Gelu),
+            OpFunc::Gelu => Some(OpFunc::Mish),
+            OpFunc::Mish => Some(OpFunc::Tanh),
+            OpFunc::Tanh => Some(OpFunc::Dl16ToFp32),
+            OpFunc::Dl16ToFp32 => Some(OpFunc::Fp32ToDl16),
+            OpFunc::Fp32ToDl16 => Some(OpFunc::Fp8ToDl16),
+            OpFunc::Fp8ToDl16 => Some(OpFunc::Fp32ToInt32),
+            OpFunc::Fp32ToInt32 => Some(OpFunc::Int32ToFp32),
+            OpFunc::Int32ToFp32 => Some(OpFunc::MulI32ToI32),
+            OpFunc::MulI32ToI32 => Some(OpFunc::AddI32ToI32),
+            OpFunc::AddI32ToI32 => Some(OpFunc::Sum),
+            OpFunc::Sum => Some(OpFunc::Max),
+            OpFunc::Max => Some(OpFunc::Mean),
+            OpFunc::Mean => Some(OpFunc::Exx2),
+            OpFunc::Exx2 => Some(OpFunc::Identity),
+            OpFunc::Identity => Some(OpFunc::Maximum),
+            OpFunc::Maximum => Some(OpFunc::Minimum),
+            OpFunc::Minimum => Some(OpFunc::Clip),
+            OpFunc::Clip => Some(OpFunc::Qfp8ch),
+            OpFunc::Qfp8ch => Some(OpFunc::QuantScalePerTokenFp8),
+            OpFunc::QuantScalePerTokenFp8 => Some(OpFunc::LesserThan),
+            OpFunc::LesserThan => Some(OpFunc::Equal),
+            OpFunc::Equal => Some(OpFunc::NotEqual),
+            OpFunc::NotEqual => Some(OpFunc::Where3),
+            OpFunc::Where3 => Some(OpFunc::TopKIndex),
+            OpFunc::TopKIndex => Some(OpFunc::TopKValue),
+            OpFunc::TopKValue => None,
+        }
+    }
+
+    /// How many op functions there are.
+    pub const COUNT: usize = {
+        let mut n = 1;
+        let mut op = OpFunc::Matmul;
+        while let Some(next) = op.next() {
+            op = next;
+            n += 1;
+        }
+        n
+    };
+
+    /// Every op function, in declaration order.
+    pub const ALL: [OpFunc; OpFunc::COUNT] = {
+        let mut all = [OpFunc::Matmul; OpFunc::COUNT];
+        let mut i = 1;
+        while i < OpFunc::COUNT {
+            all[i] = match all[i - 1].next() {
+                Some(next) => next,
+                None => unreachable!(),
+            };
+            i += 1;
+        }
+        all
+    };
+}
+
+impl OpFunc {
     /// `matmul` for a PLAIN 2-D matmul (batch==1); `batchmatmul` for a true batched matmul
     /// (batch>1, the attention bmm). PROVEN 2026-07-07 by diffing torch-spyre's OWN generate_sdsc:
     /// for a batch=1 mm the reference emits opFuncName "matmul" with 2-D tensors ([mb,in]/[in,out]/
@@ -2012,16 +2300,16 @@ impl OpFunc {
     /// The SOLE producer of [`ExUnit`] (witness #6): `pt` for matmul/bmm, `sfp`
     /// otherwise. It is impossible to put `sfp` on a matmul.
     pub fn ex_unit(self) -> ExUnit {
-        let s = match self {
+        let engine = match self {
             // ReStickifyOpHBM is an APE-engine relayout, but `APEOpHBM` is a DscType
             // op-NODE, not a SenComponents hardware unit — there is NO "ape" exUnit. The
             // dxp-validated golden sdsc_restickify.json emits exUnit "sfp" (dxp synthesizes
             // the multi-stage relayout dataflow from the dual-stick layout). So Restickify
             // falls through to the "sfp" default below.
-            OpFunc::Matmul | OpFunc::BatchMatmul | OpFunc::Transpose => "pt",
-            _ => "sfp",
+            OpFunc::Matmul | OpFunc::BatchMatmul | OpFunc::Transpose => Engine::Pt,
+            _ => Engine::Sfp,
         };
-        ExUnit(s)
+        ExUnit(engine)
     }
 
     /// ⭐ THE NAMED EXTERNAL CONSTANTS THIS OP FUNC REQUIRES — a const table, empty for every op but
@@ -2279,13 +2567,31 @@ impl OpFunc {
     }
 }
 
+/// The engine an op runs on: the PT array or the SFP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Engine {
+    Pt,
+    Sfp,
+}
+
 /// SEALED `exUnit` newtype — no public constructor; minted only by
-/// [`OpFunc::ex_unit`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ExUnit(&'static str);
+/// [`OpFunc::ex_unit`] (and, for a fused epilogue's own entry, [`ExUnit::FUSED_EPILOGUE`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExUnit(Engine);
 impl ExUnit {
-    pub fn as_str(&self) -> &'static str {
+    /// A fused epilogue's `computeOp_` entry: it runs on the SFP whatever its matmul runs on.
+    pub(crate) const FUSED_EPILOGUE: ExUnit = ExUnit(Engine::Sfp);
+
+    pub fn engine(self) -> Engine {
         self.0
+    }
+
+    /// dxp's name for the engine, the `exUnit` value.
+    pub fn as_str(&self) -> &'static str {
+        match self.0 {
+            Engine::Pt => "pt",
+            Engine::Sfp => "sfp",
+        }
     }
 }
 
@@ -2340,7 +2646,7 @@ pub enum ViewFrame {
 /// ⭐ A PAGE LANDING'S OWN FRAME — how many blocks, and the one block's stick-major `[rows, cols]` at
 /// the landing's format. Minted by the landing's one stamp (`landing_arg`); the address law and the
 /// declaration are both read off it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PageLanding {
     blocks: u32,
     block: crate::sdsc_abstract::StickLayout,
@@ -2363,7 +2669,7 @@ impl PageLanding {
 
     /// The element offset of row `row`, column `col` of block `block`: the blocks one after another,
     /// each stick-major ([`crate::sdsc_abstract::StickLayout::dev_off`]).
-    pub fn off(self, block: usize, row: usize, col: usize) -> usize {
+    pub const fn off(self, block: usize, row: usize, col: usize) -> usize {
         block * self.block.rows * self.block.cols + self.block.dev_off(row, col)
     }
 }
@@ -2438,25 +2744,28 @@ impl DeviceAxis {
 /// ([`TensorArg::with_pitch`]) read it from here, so the axis vocabulary cannot fork into
 /// per-file string literals. SEALED: the axes are the four markers below.
 pub trait WalkAxis: private::SealedAxis {
-    const NAME: &'static str;
+    /// The axis, as the wire's typed dim.
+    const DIM: crate::wire::Dim;
+    /// Its dxp spelling — the dim's own name, never a second literal.
+    const NAME: &'static str = Self::DIM.name();
 }
 
 /// M — the row / token / request axis (`mb`). Carried across the PT array rows.
 pub struct MbAxis;
 impl WalkAxis for MbAxis {
-    const NAME: &'static str = "mb";
+    const DIM: crate::wire::Dim = crate::wire::Dim::Mb;
 }
 
 /// The batch axis (`y`) — a GQA group's query head, or the request in the request-axis form.
 pub struct YAxis;
 impl WalkAxis for YAxis {
-    const NAME: &'static str = "y";
+    const DIM: crate::wire::Dim = crate::wire::Dim::Y;
 }
 
 /// K — the reduction stick axis (`in`).
 pub struct InAxis;
 impl WalkAxis for InAxis {
-    const NAME: &'static str = "in";
+    const DIM: crate::wire::Dim = crate::wire::Dim::In;
 }
 
 /// The output stick axis (`out`) — of a matmul (its N, the output columns) and of a pointwise view
@@ -2464,22 +2773,22 @@ impl WalkAxis for InAxis {
 /// marker, because both ops name that axis `out`.
 pub struct OutAxis;
 impl WalkAxis for OutAxis {
-    const NAME: &'static str = "out";
+    const DIM: crate::wire::Dim = crate::wire::Dim::Out;
 }
 
 /// The axis a [`Pitch`] is stated on and the key of [`crate::wire::BackGap`]: minted only from a
-/// marker ([`DimName::of`]), ordered by its wire spelling.
+/// marker ([`DimName::of`]), ordered as its dim is (by its wire spelling).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct DimName(&'static str);
+pub struct DimName(crate::wire::Dim);
 
 impl DimName {
-    /// The name the marker `A` states.
+    /// The axis the marker `A` states.
     pub fn of<A: WalkAxis>() -> DimName {
-        DimName(A::NAME)
+        DimName(A::DIM)
     }
 
-    /// The axis's wire spelling — read where the back gap serializes, and nowhere else.
-    pub(crate) fn wire(self) -> &'static str {
+    /// The axis, as the wire's dim — what the back gap is keyed by ([`crate::wire::BackGap`]).
+    pub fn dim(self) -> crate::wire::Dim {
         self.0
     }
 }
@@ -2879,7 +3188,7 @@ impl<const D: usize> TensorArg<D> {
         } else {
             PitchAxis::Rows
         };
-        let swept = plan.extent(dim);
+        let swept = plan.extent(A::DIM);
         let pitch = Pitch::past(DimName::of::<A>(), axis, swept, declared).map_err(|e| {
             SuperDscError(format!("TensorArg '{}': axis '{dim}': {}", self.name, e.0))
         })?;
@@ -3450,7 +3759,7 @@ pub struct EpilogueSpecs<'a> {
 /// string. A wrong opFuncName string is a runtime `DtException Unrecognized opFunc`, not a
 /// build error — this enum is what turns "which DDL aux op fires" back into a closed,
 /// compile-time-checked set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EpilogueOpFunc {
     /// `bmm.ddl`'s `stridedadd`: `sfp_output_lrf += operand` in place, SFP-resident, one PE/SFP-LRF
     /// register — the shape a full-tensor (never broadcast) second operand needs, per the DDL's own
@@ -3459,6 +3768,24 @@ pub enum EpilogueOpFunc {
 }
 
 impl EpilogueOpFunc {
+    /// The epilogue op function after this one in declaration order. Exhaustive, so a variant
+    /// cannot be added without its place in [`Self::ALL`].
+    const fn next(self) -> Option<EpilogueOpFunc> {
+        match self {
+            EpilogueOpFunc::StridedAdd => None,
+        }
+    }
+
+    /// Every epilogue op function, in declaration order.
+    pub const ALL: [EpilogueOpFunc; 1] = {
+        let all = [EpilogueOpFunc::StridedAdd];
+        assert!(
+            all[0].next().is_none(),
+            "every epilogue op function is listed"
+        );
+        all
+    };
+
     pub fn name(self) -> &'static str {
         match self {
             EpilogueOpFunc::StridedAdd => "stridedadd",
@@ -3563,7 +3890,7 @@ impl IndirectAccess {
 /// Both divide the pool's 4096-element block, so both can name a block base — but only the second
 /// makes an entry a plain BLOCK NUMBER. With the first, the entry is `64·block + column` and the index
 /// needs 64 entries per block, so a host that stages block numbers would address 64× short.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PageExtent(u32);
 
 impl PageExtent {
@@ -4682,8 +5009,8 @@ pub enum IndirectRole {
 /// `0xFFFE` = 65534 and so does this crate's own SFP table (`negInf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SamvCoordinateMask {
-    /// The reduced STICK dim's SDSC name (`"out"` for this crate's reduce family).
-    pub dim: &'static str,
+    /// The reduced STICK dim (`out` for this crate's reduce family).
+    pub dim: crate::wire::Dim,
     /// The LOGICAL (pre-padding) extent, in elements.
     pub valid: u32,
     /// The pad amount, in elements (`stick_padded − valid`). Always > 0 — the
@@ -5059,7 +5386,7 @@ impl OpSpec {
         // every op, and those are different guarantees.
         if pins
             .iter()
-            .any(|&(d, _)| !self.iter.dims().iter().any(|k| k.name == d))
+            .any(|&(d, _)| !self.iter.dims().iter().any(|k| k.name() == d))
         {
             return None;
         }
@@ -5174,8 +5501,8 @@ impl OpSpec {
         self.iter
             .dims()
             .iter()
-            .find(|d| d.name == YAxis::NAME)
-            .map(|d| d.name)
+            .find(|d| d.dim == crate::wire::Dim::Y)
+            .map(|d| d.name())
     }
 
     /// The number of time-tile trips (1 when not time-tiled). Drives the
@@ -5189,6 +5516,101 @@ impl OpSpec {
     /// when the op is not time-tiled (one trip, nothing divided). See [`DividedSticks`].
     pub fn time_divided(&self) -> Option<DividedSticks> {
         self.time_tile.map(|t| t.divided_sticks())
+    }
+}
+
+impl crate::tape::Tokens for ItDim {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        out.push_str("ItDim { dim: ");
+        self.dim.tokens(w, out);
+        out.push_str(", size: ");
+        self.size.tokens(w, out);
+        crate::tape::put!(
+            out,
+            ", is_reduction: {}, is_stick: {}, df: ",
+            self.is_reduction,
+            self.is_stick
+        );
+        self.df.tokens(w, out);
+        out.push_str(" }");
+    }
+}
+
+impl crate::tape::Tokens for OpDims {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        w.shared("OpDims", out, |w, e| {
+            e.push_str("OpDims::of(&[");
+            crate::tape::list(&self.dims[..self.len], w, e);
+            e.push_str("])");
+        });
+    }
+}
+
+impl SdscFoldSet {
+    /// The fold set a bake minted, re-stated as the constant it is.
+    pub const fn baked(core_fold: u32, corelet_fold: u32, time_fold: u32) -> SdscFoldSet {
+        SdscFoldSet {
+            core_fold,
+            corelet_fold,
+            time_fold,
+        }
+    }
+}
+
+impl crate::tape::Tokens for SdscFoldSet {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        w.shared("SdscFoldSet", out, |_, e| {
+            crate::tape::put!(
+                e,
+                "SdscFoldSet::baked({}, {}, {})",
+                self.core_fold,
+                self.corelet_fold,
+                self.time_fold
+            );
+        });
+    }
+}
+
+impl ExUnit {
+    /// The unit a bake minted, re-stated as the constant it is.
+    pub const fn baked(engine: Engine) -> ExUnit {
+        ExUnit(engine)
+    }
+}
+
+impl crate::tape::Tokens for ExUnit {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        out.push_str("ExUnit::baked(");
+        self.0.tokens(w, out);
+        out.push(')');
+    }
+}
+
+impl PageExtent {
+    /// The extent a bake minted, re-stated as the constant it is.
+    pub const fn baked(positions: u32) -> PageExtent {
+        PageExtent(positions)
+    }
+}
+
+impl crate::tape::Tokens for PageExtent {
+    fn tokens(&self, _: &mut crate::tape::TapeWriter, out: &mut String) {
+        crate::tape::put!(out, "PageExtent::baked({})", self.0);
+    }
+}
+
+impl PageLanding {
+    /// The landing a bake minted, re-stated as the constant it is.
+    pub const fn baked(blocks: u32, block: crate::sdsc_abstract::StickLayout) -> PageLanding {
+        PageLanding { blocks, block }
+    }
+}
+
+impl crate::tape::Tokens for PageLanding {
+    fn tokens(&self, w: &mut crate::tape::TapeWriter, out: &mut String) {
+        crate::tape::put!(out, "PageLanding::baked({}, ", self.blocks);
+        self.block.tokens(w, out);
+        out.push(')');
     }
 }
 
@@ -5212,6 +5634,24 @@ mod tests {
         assert_eq!(<Fp8 as DataFormat>::ELEMS_PER_STICK, 128);
         assert_eq!(<SenInt8 as DataFormat>::ELEMS_PER_STICK, 128);
         assert_eq!(<SenUint32 as DataFormat>::ELEMS_PER_STICK, 32);
+    }
+
+    /// Each format's word bytes, elements per stick and `dataFormat_`, as the vendor map states
+    /// them (BF16E: the fp16 geometry).
+    #[test]
+    fn each_format_is_its_word_its_stick_and_its_name() {
+        let rows = Df::ALL.map(|df| (df, df.word_length(), df.elems_per_stick(), df.dataformat()));
+        assert_eq!(
+            rows,
+            [
+                (Df::Fp16, 2, 64, "SEN169_FP16"),
+                (Df::Fp32, 4, 32, "IEEE_FP32"),
+                (Df::Fp8, 1, 128, "SEN143_FP8"),
+                (Df::SenInt8, 1, 128, "SENINT8"),
+                (Df::Bf16, 2, 64, "BF16E"),
+                (Df::SenUint32, 4, 32, "SENUINT32"),
+            ]
+        );
     }
 
     /// ⭐ THE FRONTEND's LX END IS dbo's OWN RESERVATION, recomputed from the formula's named inputs rather
@@ -5259,18 +5699,18 @@ mod tests {
     /// and at emission.
     #[test]
     fn the_census_of_broadcast_markers_holds_the_order_law() {
-        let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-            name,
-            size,
+        let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
             is_reduction: false,
             is_stick,
             df: Df::Fp16,
         };
         let plan3 = WorkPlan::divide(
             &[
-                dim("mb", 8, false),
-                dim("out", 64, true),
-                dim("y", 128, false),
+                dim(crate::wire::Dim::Mb, 8, false),
+                dim(crate::wire::Dim::Out, 64, true),
+                dim(crate::wire::Dim::Y, 128, false),
             ],
             crate::device_gen::whole(),
             crate::work::EwDivision::Law.splitter(),
@@ -5361,13 +5801,13 @@ mod tests {
         // a marked `x` the source's frame lacks, PLUS a stated device order.
         let plan4 = WorkPlan::divide(
             &[
-                dim("mb", 8, false),
-                dim("x", 4, false),
-                dim("y", 64, false),
-                dim("out", 128, true),
+                dim(crate::wire::Dim::Mb, 8, false),
+                dim(crate::wire::Dim::X, 4, false),
+                dim(crate::wire::Dim::Y, 64, false),
+                dim(crate::wire::Dim::Out, 128, true),
             ],
             crate::device_gen::whole(),
-            |_, _| std::collections::BTreeMap::new(),
+            |_, _| crate::work_split::Splits::NONE,
         )
         .expect("a rank-4 plan");
         let layout4 = ["mb", "x", "y", "out"];
@@ -5643,15 +6083,15 @@ mod tests {
     fn workplan_caps_cores_and_sticks() {
         let dims = [
             ItDim {
-                name: "mb",
-                size: 384,
+                dim: crate::wire::Dim::Mb,
+                size: crate::extent::Extent::lit(384),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: 384,
+                dim: crate::wire::Dim::Out,
+                size: crate::extent::Extent::lit(384),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
@@ -5662,7 +6102,10 @@ mod tests {
             &dims,
             crate::superdsc_opspec::CoreBudget::whole(),
             |_, _| {
-                BTreeMap::from([("mb", 16), ("out", 4)]) // 64 > 32
+                crate::work_split::Splits::of(&[
+                    (crate::wire::Dim::Mb, 16),
+                    (crate::wire::Dim::Out, 4),
+                ]) // 64 > 32
             },
         );
         assert!(bad.is_err());
@@ -5671,7 +6114,10 @@ mod tests {
             &dims,
             crate::superdsc_opspec::CoreBudget::whole(),
             |_, _| {
-                BTreeMap::from([("mb", 16), ("out", 2)]) // 32
+                crate::work_split::Splits::of(&[
+                    (crate::wire::Dim::Mb, 16),
+                    (crate::wire::Dim::Out, 2),
+                ]) // 32
             },
         )
         .unwrap();
@@ -5681,7 +6127,7 @@ mod tests {
             &dims,
             crate::superdsc_opspec::CoreBudget::whole(),
             |_, _| {
-                BTreeMap::from([("out", 7)]) // 384 = 6 sticks; 7 > 6
+                crate::work_split::Splits::of(&[(crate::wire::Dim::Out, 7)]) // 384 = 6 sticks; 7 > 6
             },
         );
         assert!(sub.is_err());
@@ -5710,7 +6156,12 @@ mod tests {
         WorkPlan::divide(
             &matmul_dims(m, n, k, batch),
             crate::superdsc_opspec::CoreBudget::whole(),
-            |_, _| BTreeMap::from([("mb", mb_split), ("out", out_split)]),
+            |_, _| {
+                crate::work_split::Splits::of(&[
+                    (crate::wire::Dim::Mb, mb_split),
+                    (crate::wire::Dim::Out, out_split),
+                ])
+            },
         )
         .unwrap()
     }
@@ -5720,36 +6171,36 @@ mod tests {
     fn matmul_dims(m: u32, n: u32, k: u32, batch: u32) -> [ItDim; 5] {
         [
             ItDim {
-                name: "mb",
-                size: m,
+                dim: crate::wire::Dim::Mb,
+                size: crate::extent::Extent::lit(m),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: n,
+                dim: crate::wire::Dim::Out,
+                size: crate::extent::Extent::lit(n),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "in",
-                size: k,
+                dim: crate::wire::Dim::In,
+                size: crate::extent::Extent::lit(k),
                 is_reduction: true,
                 is_stick: true,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "x",
-                size: batch,
+                dim: crate::wire::Dim::X,
+                size: crate::extent::Extent::lit(batch),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "y",
-                size: 1,
+                dim: crate::wire::Dim::Y,
+                size: crate::extent::Extent::lit(1),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
@@ -5761,9 +6212,9 @@ mod tests {
     /// batch/x factor. KERNEL `w` is NOT divided by the mb split (it dominates).
     /// `out_per_time` is the per-time slice of the per-core `out` extent.
     fn matmul_resident(plan: &WorkPlan, out_per_time: u32) -> u64 {
-        let per_core_mb = plan.per_core_extent("mb") as u64;
-        let k = plan.extent("in") as u64;
-        let batch = plan.extent("x") as u64;
+        let per_core_mb = plan.per_core_extent(crate::wire::Dim::Mb) as u64;
+        let k = plan.extent(crate::wire::Dim::In) as u64;
+        let batch = plan.extent(crate::wire::Dim::X) as u64;
         let opt = out_per_time as u64;
         let a = per_core_mb * k * batch * FP16_BYTES;
         let w = k * opt * batch * FP16_BYTES;
@@ -5780,7 +6231,7 @@ mod tests {
         //   o = 24*1024*2     = 49_152
         //   resident ≈ 4.34 MiB ≫ 1_677_721 → MUST time-tile.
         let plan = matmul_plan(384, 2048, 2048, 1, 16, 2);
-        assert_eq!(plan.per_core_extent("out"), 1024);
+        assert_eq!(plan.per_core_extent(crate::wire::Dim::Out), 1024);
         let tt = plan
             .time_tile_for_lx(matmul_resident, "out")
             .expect("ffn up-proj must tile, not Err")
@@ -5815,7 +6266,7 @@ mod tests {
         //   o = 24*192*16*2  = 147_456
         //   resident = 589_824 B (≈576 KiB) < 1_677_721 → time = 1 (None).
         let plan = matmul_plan(384, 384, 64, 16, 16, 2);
-        assert_eq!(plan.per_core_extent("out"), 192);
+        assert_eq!(plan.per_core_extent(crate::wire::Dim::Out), 192);
         let resident = matmul_resident(&plan, 192);
         assert_eq!(resident, 589_824, "bmm per-core resident incl. batch");
         assert!(resident < USABLE_LX_BYTES);
@@ -5847,9 +6298,12 @@ mod tests {
     /// per-core tile at all. [`matmul_resident`] above deliberately reads the FULL `in` extent (the
     /// "K is not divided" form the older tests were written against), so it cannot exercise the repair.
     fn matmul_resident_per_core_k(plan: &WorkPlan, out_per_time: u32) -> u64 {
-        let per_core_mb = plan.per_core_extent("mb") as u64;
-        let k = plan.per_core_extent("in") as u64;
-        let batch = plan.extent("x").max(plan.extent("y")).max(1) as u64;
+        let per_core_mb = plan.per_core_extent(crate::wire::Dim::Mb) as u64;
+        let k = plan.per_core_extent(crate::wire::Dim::In) as u64;
+        let batch = plan
+            .extent(crate::wire::Dim::X)
+            .max(plan.extent(crate::wire::Dim::Y))
+            .max(1) as u64;
         let opt = out_per_time as u64;
         per_core_mb * k * batch * FP16_BYTES
             + k * opt * batch * FP16_BYTES
@@ -5859,14 +6313,17 @@ mod tests {
     /// Give every core its own `out` stick-slice and never split `mb` — the live decode-batch policy,
     /// reduced to what these tests need. It HONOURS the core budget it is handed, which is what lets
     /// the repair trade cores away from it.
-    fn out_only_splitter(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str, u32> {
-        let out = dims.iter().find(|d| d.name == "out").map_or(1, |d| d.size);
+    fn out_only_splitter(dims: &[ItDim], max_cores: u32) -> crate::work_split::Splits {
+        let out = dims
+            .iter()
+            .find(|d| d.dim == crate::wire::Dim::Out)
+            .map_or(1, |d| d.size.get());
         let sticks = (out / 64).max(1);
         let mut s = max_cores.min(sticks).max(1);
         while s > 1 && !sticks.is_multiple_of(s) {
             s -= 1;
         }
-        BTreeMap::from([("out", s)])
+        crate::work_split::Splits::of(&[(crate::wire::Dim::Out, s)])
     }
 
     /// ⭐ granite-3.1-8b fp16 down_proj (k=12800, n=4096) at a TWO-ROW decode batch — the shape that
@@ -5885,7 +6342,7 @@ mod tests {
             out_only_splitter,
         )
         .unwrap();
-        assert_eq!(unrepaired.split_of("out"), 32);
+        assert_eq!(unrepaired.split_of(crate::wire::Dim::Out), 32);
         assert_eq!(
             matmul_resident_per_core_k(&unrepaired, 64),
             1_689_856,
@@ -5907,18 +6364,18 @@ mod tests {
         )
         .expect("the reduction-split repair must place the down_proj");
         assert_eq!(
-            plan.split_of("in"),
+            plan.split_of(crate::wire::Dim::In),
             2,
             "the SMALLEST reduction split that fits (6400 per core), not a bigger one"
         );
-        assert_eq!(plan.per_core_extent("in"), 6400);
+        assert_eq!(plan.per_core_extent(crate::wire::Dim::In), 6400);
         assert_eq!(
             plan.cores_used().get(),
             32,
             "the reduction cores come OUT of the out split — the card stays full"
         );
         let tt = tt.expect("a 6400-deep reduction still needs an out time-tile");
-        let out_per_time = plan.per_core_extent("out") / tt.count();
+        let out_per_time = plan.per_core_extent(crate::wire::Dim::Out) / tt.count();
         assert!(
             out_per_time.is_multiple_of(64),
             "whole fp16 sticks per trip"
@@ -5934,7 +6391,9 @@ mod tests {
     #[test]
     fn lx_repair_leaves_a_fitting_op_byte_identical() {
         let dims = matmul_dims(384, 384, 64, 16);
-        let fixed = |_: &[ItDim], _: u32| BTreeMap::from([("mb", 16u32), ("out", 2u32)]);
+        let fixed = |_: &[ItDim], _: u32| {
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 16), (crate::wire::Dim::Out, 2)])
+        };
         let (plan, tt) = WorkPlan::divide_and_time_tile_for_lx(
             &dims,
             crate::superdsc_opspec::CoreBudget::whole(),
@@ -5946,9 +6405,16 @@ mod tests {
         assert!(tt.is_none(), "it fitted in one trip before and still does");
         assert_eq!(
             plan.splits(),
-            &BTreeMap::from([("mb", 16u32), ("out", 2u32)])
+            crate::work_split::Splits::of(&[
+                (crate::wire::Dim::Mb, 16),
+                (crate::wire::Dim::Out, 2)
+            ])
         );
-        assert_eq!(plan.split_of("in"), 1, "no reduction split was introduced");
+        assert_eq!(
+            plan.split_of(crate::wire::Dim::In),
+            1,
+            "no reduction split was introduced"
+        );
     }
 
     /// NEGATIVE CONTROL: a shape whose OUTPUT tile alone busts LX (`per_core_mb · stick · 2` =
@@ -5958,7 +6424,7 @@ mod tests {
     #[test]
     fn lx_repair_still_refuses_a_shape_that_needs_k_time() {
         let dims = matmul_dims(16384, 4096, 4096, 1);
-        let fixed = |_: &[ItDim], _: u32| BTreeMap::new();
+        let fixed = |_: &[ItDim], _: u32| Splits::NONE;
         let e = WorkPlan::divide_and_time_tile_for_lx(
             &dims,
             crate::superdsc_opspec::CoreBudget::whole(),

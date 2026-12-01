@@ -15,6 +15,13 @@ edition = "2024"
 license.workspace = true
 publish = false
 
+[features]
+# dxp's DOOR (`bake`: `dxp_input`, `compile`, `write_dir`): the examples' and tests' route
+# from a kernel to dxp. The lowering reads this crate's layout alone, so the front's build graph
+# (scratchy-target-spyre, through the splice) carries no dxp edge; a consumer that drives dxp names
+# this feature.
+dxp = ["dep:dxp-frontend"]
+
 [dependencies]
 # Our KTIR, and `handoff::lower` which already produces their `IRFunction`.
 triton-ktir = { path = "../triton-ktir" }
@@ -24,6 +31,9 @@ triton-ktir = { path = "../triton-ktir" }
 # in their one true home. See backends/spyre/crates/triton/PROVENANCE.md.
 ktir-superdsc = { path = "../../ktir/ktir-superdsc" }
 ktir-core = { path = "../../ktir/ktir-core" }
+# dxp's frontend, in Rust: the directory the bake's dxp door compiles (`--from-l3`) is its
+# result, not scratchy's programs as written. Behind `dxp`.
+dxp-frontend = { workspace = true, optional = true }
 # ⭐ BECAUSE SUPERDSC IS A JSON FORMAT, and `dxp_standalone -d <dir>` reads it off disk. What
 # `emit_node` returns is `Vec<EmittedOp>`, whose `op: Option<SdscOp>` is `ktir-superdsc`'s own
 # `#[derive(Serialize)]` wire type — so the descriptors exist as values and the ONLY thing between
@@ -42,3 +52,7 @@ serde_json = "1"
 # began at `<config>.ttir.mlir`, which skips a bridge and then reports the chain as run --
 # exactly how a green result comes to cover a leg nobody drove.
 triton-frontend = { path = "../triton-frontend" }
+
+[dev-dependencies]
+# The examples and tests drive dxp's door: this crate with it.
+triton-ktir-superdsc = { path = ".", features = ["dxp"] }

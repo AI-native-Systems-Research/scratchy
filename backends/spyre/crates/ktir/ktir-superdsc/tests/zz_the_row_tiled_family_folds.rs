@@ -38,6 +38,7 @@ use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, Elementwise, KtirNode, Program};
 use ktir_superdsc::place::act_name;
 use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::wire::Dim;
 
 /// One binary-add program over parameters `a`, `b`, `out` — each viewed `[view.0, view.1]` —
 /// stating one load/add/store family per block in `blocks`.
@@ -168,6 +169,7 @@ fn add_family(view: (i64, i64), blocks: &[(i64, i64, i64, i64)]) -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -304,6 +306,7 @@ fn silu_family(view: (i64, i64), blocks: &[(i64, i64, i64, i64)]) -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -349,17 +352,6 @@ fn lowered(
     .map_err(|e| e.message)
 }
 
-/// The `dscs_[0]` entry of an emitted op — the descriptor the assertions read.
-fn dsc(
-    op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
-) -> &ktir_superdsc::wire::Dsc {
-    op.dsc()
-        .dscs_
-        .first()
-        .and_then(|m| m.values().next())
-        .expect("the add has a descriptor")
-}
-
 /// ⭐⭐⭐ THE POSITIVE: blocks that tile the view fold to ONE whole-view descriptor.
 ///
 /// Two `[32, 128]` blocks over a `[64, 128]` view — the row-blocked shape whose second block
@@ -385,10 +377,10 @@ fn row_blocks_that_tile_the_view_fold_into_one_whole_view_descriptor() {
         op.time, 1,
         "the fold emits no tiling of its own — time factor 1"
     );
-    let d = dsc(op);
+    let n = op.dsc().n();
     assert_eq!(
-        (d.N_.mb_, d.N_.out_),
-        (64, 128),
+        (n.get(Dim::Mb), n.get(Dim::Out)),
+        (Some(64), Some(128)),
         "the folded descriptor spans the WHOLE view — the leader's r_cover is the hull of every \
          block's store, and node_rows folds that into the row count. A descriptor cut to block \
          0's height would leave every later block's rows unwritten on the card"
@@ -471,10 +463,10 @@ fn a_column_chunked_pair_is_not_a_row_family() {
     for op in [op0, op1] {
         assert_eq!(op.op_name, "add_o403", "each op is the family's one add");
         assert_eq!(op.time, 1, "a per-op lowering emits no tiling of its own");
-        let d = dsc(op);
+        let n = op.dsc().n();
         assert_eq!(
-            (d.N_.mb_, d.N_.out_),
-            (64, 64),
+            (n.get(Dim::Mb), n.get(Dim::Out)),
+            (Some(64), Some(64)),
             "each op's iteration space is its OWN `[64, 64]` chunk — the view's 128 cols would \
              be the fold's one whole-view descriptor"
         );
@@ -488,23 +480,16 @@ fn a_column_chunked_pair_is_not_a_row_family() {
         op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
     ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>> {
         let mut out = std::collections::BTreeMap::new();
-        for n in &dsc(op).scheduleTree_ {
+        for n in op.dsc().placed() {
             if n.nodeType_ != "allocate" {
                 continue;
             }
             let cores = n
-                .startAddressCoreCorelet_
-                .data_
-                .iter()
-                .map(|(core, addr)| {
-                    (
-                        core.clone(),
-                        addr.parse::<u64>()
-                            .expect("an address is an integer string"),
-                    )
-                })
+                .per_core(op.dsc().work)
+                .enumerate()
+                .map(|(core, addr)| (format!("[{core}, 0, 0]"), addr))
                 .collect();
-            out.insert(n.name_.clone(), cores);
+            out.insert(n.name().to_string(), cores);
         }
         out
     }
@@ -557,10 +542,10 @@ fn row_blocks_of_a_bare_silu_fold_into_one_whole_view_descriptor() {
         op.time, 1,
         "the fold emits no tiling of its own — time factor 1"
     );
-    let d = dsc(op);
+    let n = op.dsc().n();
     assert_eq!(
-        (d.N_.mb_, d.N_.out_),
-        (64, 128),
+        (n.get(Dim::Mb), n.get(Dim::Out)),
+        (Some(64), Some(128)),
         "the folded descriptor spans the WHOLE view, exactly as the binary family's does"
     );
 }

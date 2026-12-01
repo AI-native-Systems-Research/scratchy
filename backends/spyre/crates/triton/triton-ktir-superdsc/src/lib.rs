@@ -54,9 +54,11 @@
 
 use ktir_core::arena::Arena;
 use ktir_superdsc::emit::{self, EmittedOp};
-use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
+use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program, ValueDims, ValueShapes};
 use ktir_superdsc::placement::BundleLayout;
 
+// dxp's door, behind `dxp`: the lowering reads `layout` alone, and carries no dxp edge.
+#[cfg(feature = "dxp")]
 pub mod bake;
 // THE FOURTEEN CONFIGURATIONS. `examples/bake_py` (the dxp bake) and `triton-numeric` (the
 // emulator's NUMERIC check) both need "what is `rope_q32`?" answered, and a configuration restated
@@ -90,31 +92,47 @@ pub fn node_for(m: &triton_ktir::ir::Module, program: Program) -> Result<KtirNod
     mint_node(lower_handoff(m)?, program)
 }
 
-/// One memoized compile's result, as ONE VALUE: the module every caller of the same key
-/// SHARES (a single `Arc`, never a per-caller copy of the module tree), and the key that
-/// memoized it. `Deref` to the module, so a `&CompiledKernel` reads as the `&Module`
+/// One memoized compile's result, as ONE VALUE: the compile every caller of the same key
+/// SHARES (a single `Arc`, never a per-caller copy of the module tree), with what is derived
+/// from its module once. `Deref` to the module, so a `&CompiledKernel` reads as the `&Module`
 /// every door takes.
 ///
-/// ⛔ THE PAIR IS BORN PAIRED — there is no constructor that takes a module and a key
-/// apart. The only mint is [`ModuleMemo::compile_under`], where the key names the cell
-/// and the module comes from that cell, so a `CompiledKernel` whose key did not produce
-/// its module cannot be written — and the cached door ([`node_for_compiled`]) takes
-/// exactly this type, so it cannot be HANDED one either.
+/// ⛔ THE ONLY MINT is [`ModuleMemo::compile_under`], where the key names the cell and the
+/// compile comes from that cell, so what a compile derives (its handoff, its value shapes) is
+/// held in the compile it is derived from, and the cached door ([`node_for_compiled`]) takes
+/// exactly this type.
 pub struct CompiledKernel {
-    module: std::sync::Arc<triton_ktir::ir::Module>,
-    key: Option<String>,
+    kernel: std::sync::Arc<Compiled>,
 }
 
 impl std::ops::Deref for CompiledKernel {
     type Target = triton_ktir::ir::Module;
     fn deref(&self) -> &Self::Target {
-        &self.module
+        &self.kernel.module
+    }
+}
+
+/// One compile: the module, its handoff ([`node_for_compiled`]) and its value shapes over the
+/// kernel's parameters ([`KernelShapes`]), each derived the first time a caller asks for it and
+/// shared by every caller after.
+struct Compiled {
+    module: triton_ktir::ir::Module,
+    handoff: std::sync::OnceLock<Result<ktir_core::ir::IRFunction<'static>, Error>>,
+    shapes: std::sync::OnceLock<Result<std::sync::Arc<KernelShapes>, Error>>,
+}
+
+impl Compiled {
+    fn of(module: triton_ktir::ir::Module) -> std::sync::Arc<Compiled> {
+        std::sync::Arc::new(Compiled {
+            module,
+            handoff: std::sync::OnceLock::new(),
+            shapes: std::sync::OnceLock::new(),
+        })
     }
 }
 
 /// One key's module: computed at most once, by whichever caller gets there first.
-type ModuleCell =
-    std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<triton_ktir::ir::Module>, String>>>;
+type ModuleCell = std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<Compiled>, String>>>;
 
 /// ⭐ ONE COMPILE PER KEY, EVER — the process-wide module memo, and THE ONLY MINT of
 /// [`CompiledKernel`].
@@ -126,51 +144,55 @@ type ModuleCell =
 /// a pure function of the key, so the second and later callers SHARE the first result:
 /// one `Arc`, handed to every caller, never a deep copy. Each key owns a `OnceLock` —
 /// the first caller computes, a concurrent caller for the SAME key waits on that one
-/// computation, callers for different keys never wait on each other (the map lock is
-/// held only to find or insert the cell) — and a failure is memoized like a success
-/// (the compile is pure, so a retry could only say the same thing). Shared by every
-/// thread of the emit, like the splice's own memos.
-pub struct ModuleMemo {
-    cells: std::sync::Mutex<std::collections::BTreeMap<String, ModuleCell>>,
+/// computation, callers for different keys never wait on each other (the map is read
+/// under a shared lock to find a cell, and written under an exclusive one only to insert
+/// one) — and a failure is memoized like a success (the compile is pure, so a retry could
+/// only say the same thing). Shared by every thread of the emit, like the splice's own
+/// memos. `K` is the caller's key: what names one compile, a type of its own.
+pub struct ModuleMemo<K> {
+    cells: std::sync::RwLock<std::collections::BTreeMap<K, ModuleCell>>,
 }
 
-impl Default for ModuleMemo {
+impl<K: Ord> Default for ModuleMemo<K> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ModuleMemo {
-    pub const fn new() -> ModuleMemo {
+impl<K: Ord> ModuleMemo<K> {
+    pub const fn new() -> ModuleMemo<K> {
         ModuleMemo {
-            cells: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            cells: std::sync::RwLock::new(std::collections::BTreeMap::new()),
         }
     }
 
-    /// The compile under `key`, computed once, RETURNED PAIRED WITH ITS OWN KEY: the key
-    /// names the cell, the module comes from that cell — the pairing is this function's
-    /// own body, so no caller can mismatch them. A `None` key (a spec the caller's key
-    /// cannot spell injectively) is never memoized: it compiles every time, still
-    /// paired, so the caller's type is one shape.
+    /// The compile under `key`, computed once: the key names the cell, the compile comes from
+    /// that cell. A `None` key (a spec the caller's key cannot spell injectively) is never
+    /// memoized: it compiles every time, into a compile of its own, so the caller's type is one
+    /// shape.
     pub fn compile_under(
         &self,
-        key: Option<String>,
+        key: Option<K>,
         compile: impl FnOnce() -> Result<triton_ktir::ir::Module, String>,
     ) -> Result<CompiledKernel, String> {
         let Some(key) = key else {
             return Ok(CompiledKernel {
-                module: std::sync::Arc::new(compile()?),
-                key: None,
+                kernel: Compiled::of(compile()?),
             });
         };
-        let cell = {
-            let mut cells = self.cells.lock().unwrap_or_else(|p| p.into_inner());
-            std::sync::Arc::clone(cells.entry(key.clone()).or_default())
-        };
-        match cell.get_or_init(|| compile().map(std::sync::Arc::new)) {
-            Ok(module) => Ok(CompiledKernel {
-                module: std::sync::Arc::clone(module),
-                key: Some(key),
+        let held = self
+            .cells
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&key)
+            .cloned();
+        let cell = held.unwrap_or_else(|| {
+            let mut cells = self.cells.write().unwrap_or_else(|p| p.into_inner());
+            std::sync::Arc::clone(cells.entry(key).or_default())
+        });
+        match cell.get_or_init(|| compile().map(Compiled::of)) {
+            Ok(kernel) => Ok(CompiledKernel {
+                kernel: std::sync::Arc::clone(kernel),
             }),
             Err(e) => Err(e.clone()),
         }
@@ -178,17 +200,16 @@ impl ModuleMemo {
 }
 
 /// The CACHED door: [`node_for`] over a [`CompiledKernel`], the handoff lowered once per
-/// compile-memo key.
+/// compile.
 ///
 /// A bake splices the SAME kernel many times over — once per layer, per rung, per world —
 /// and every one of those mints re-ran the whole handoff (`to_ktir_emit::lower` plus the
 /// `verify_defs` at its boundary) over an identical module (MEASURED on the tp/8 fp8
 /// bake, 2026-11-11: ~666% CPU / 40+ CPU-min / 17-25 GB RSS in the build script, the
 /// handoff and its arena interning high in the profile). The handoff is a pure function
-/// of the module, and the key is the compile memo's own — under it the compile is
-/// deterministic, so key equality IS module equality — so the lowered [`IRFunction`] is
-/// computed once per key and shared. A `None` key (the compile was never memoized)
-/// lowers uncached.
+/// of the module, so the lowered [`IRFunction`] is computed once per compile, held in it,
+/// and shared by every caller the memo hands that compile. A compile under a `None` key
+/// (never memoized) is its caller's alone, and so is its handoff.
 ///
 /// WHY CACHING THE `IRFunction` IS SOUND: every borrow in it comes from
 /// [`Arena::global()`], which is process-lived and append-only (it pins every string,
@@ -199,46 +220,117 @@ impl ModuleMemo {
 /// re-statements (name, bindings, mask, `node_out_tid`, `answer_rows`) are fields of
 /// the `KtirNode`, rebuilt per mint, never of the cached function.
 pub fn node_for_compiled(compiled: &CompiledKernel, program: Program) -> Result<KtirNode, Error> {
-    let func = match &compiled.key {
-        Some(key) => cached_handoff(&compiled.module, key)?,
-        None => lower_handoff(&compiled.module)?,
-    };
+    let func = compiled
+        .kernel
+        .handoff
+        .get_or_init(|| lower_handoff(&compiled.kernel.module))
+        .clone()?;
     mint_node(func, program)
 }
 
-/// The handoff itself, unstated above so the cache's key handling cannot interleave
-/// with the lowering.
+/// ⭐ THE PROGRAM'S VALUE SHAPES OVER THE CALLER'S DIMS — every value whose shape the kernel
+/// computed from its constexprs ([`triton_ktir::passes::to_ktir_emit::derived_shapes`]), each
+/// axis's arithmetic over the extent each kernel parameter is bound to: the binding `ints` holds
+/// under the parameter's name (a parameter bound to no extent is the literal it was compiled at).
+/// `params` names the kernel's parameters in its signature's order; it is read once per compile.
+///
+/// The compiled module's shapes are over the kernel's own parameters, so one table per compile
+/// ([`ModuleMemo`]) is right for every caller of the same numbers: it is built once, and each
+/// caller's values are that table and its own bindings ([`ValueDims`]). A parameter's extent is the
+/// binding it was compiled at, so its number is the one the shapes hold.
+pub fn value_dims(
+    compiled: &CompiledKernel,
+    params: impl FnOnce() -> Result<Box<[String]>, Error>,
+    ints: &[(&str, ktir_superdsc::extent::Extent)],
+) -> Result<ValueDims, Error> {
+    let shapes = compiled
+        .kernel
+        .shapes
+        .get_or_init(|| {
+            KernelShapes::of(&compiled.kernel.module, params()?).map(std::sync::Arc::new)
+        })
+        .clone()?;
+    let bound = shapes
+        .params
+        .iter()
+        .map(|p| ints.iter().find(|(n, _)| n == p).map(|(_, e)| *e))
+        .collect();
+    Ok(ValueDims::new(shapes, bound))
+}
+
+/// A compiled kernel's value shapes ([`ValueShapes`]): its parameters' names, in its signature's
+/// order, and each value the kernel computed from its constexprs, by SSA value, each axis's
+/// arithmetic over those parameters, every number of it a `u32`.
+struct KernelShapes {
+    params: Box<[String]>,
+    values: std::collections::HashMap<ktir_core::ir::Ssa, Box<[triton_frontend::ttir::Ext]>>,
+}
+
+impl KernelShapes {
+    fn of(module: &triton_ktir::ir::Module, params: Box<[String]>) -> Result<KernelShapes, Error> {
+        use triton_frontend::ttir::{Derive, Ext};
+        fn checked(e: &Ext) -> Result<(), Error> {
+            u32::try_from(e.get()).map_err(|_| Error {
+                stage: "value-dims",
+                message: format!("a shape extent {} is not a u32", e.get()),
+            })?;
+            match e.derive() {
+                None | Some(Derive::Param(_)) => Ok(()),
+                Some(Derive::Mul(a, b) | Derive::Div(a, b)) => checked(a).and(checked(b)),
+            }
+        }
+        let shapes =
+            triton_ktir::passes::to_ktir_emit::derived_shapes(module).map_err(|e| Error {
+                stage: "value-dims",
+                message: e.to_string(),
+            })?;
+        let values = shapes
+            .into_iter()
+            .map(|(v, s)| {
+                let axes: Box<[Ext]> = s.exts().collect();
+                axes.iter().try_for_each(checked)?;
+                Ok((v, axes))
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(KernelShapes { params, values })
+    }
+}
+
+impl ValueShapes for KernelShapes {
+    fn shape(
+        &self,
+        v: ktir_core::ir::Ssa,
+        params: &[Option<ktir_superdsc::extent::Extent>],
+    ) -> Option<Box<[ktir_superdsc::extent::Extent]>> {
+        use ktir_superdsc::extent::Extent;
+        use triton_frontend::ttir::{Derive, Ext};
+        fn resolve(e: &Ext, params: &[Option<Extent>]) -> Extent {
+            let n = u32::try_from(e.get())
+                .expect("every number of the table is a u32, checked as it was built");
+            match e.derive() {
+                None => Extent::lit(n),
+                Some(Derive::Param(ix)) => params
+                    .get(ix.0 as usize)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(Extent::lit(n)),
+                Some(Derive::Mul(a, b)) => resolve(a, params).times(resolve(b, params)),
+                Some(Derive::Div(a, b)) => resolve(a, params).per(resolve(b, params)),
+            }
+        }
+        self.values
+            .get(&v)
+            .map(|axes| axes.iter().map(|e| resolve(e, params)).collect())
+    }
+}
+
+/// The handoff itself, unstated above so the compile's cell cannot interleave with the
+/// lowering.
 fn lower_handoff(m: &triton_ktir::ir::Module) -> Result<ktir_core::ir::IRFunction<'static>, Error> {
     triton_ktir::passes::to_ktir_emit::lower(m, Arena::global()).map_err(|e| Error {
         stage: "handoff",
         message: e.to_string(),
     })
-}
-
-/// One key's handoff: computed at most once, by whichever caller gets there first — the
-/// splice's `MemoCell` law, restated for this crate's value.
-type HandoffCell =
-    std::sync::Arc<std::sync::OnceLock<Result<ktir_core::ir::IRFunction<'static>, Error>>>;
-
-/// ⭐ ONE HANDOFF PER KEY, EVER — the same memo law the splice's `compile_kernel` states:
-/// process-wide, shared by every thread, each key owning a `OnceLock` (the first caller
-/// computes, a concurrent caller for the same key waits on that one computation, and a
-/// failure is memoized like a success — the handoff is pure, so a retry could only say
-/// the same thing).
-fn cached_handoff(
-    m: &triton_ktir::ir::Module,
-    key: &str,
-) -> Result<ktir_core::ir::IRFunction<'static>, Error> {
-    static CELLS: std::sync::Mutex<std::collections::BTreeMap<String, HandoffCell>> =
-        std::sync::Mutex::new(std::collections::BTreeMap::new());
-    let cell = {
-        let mut cells = CELLS.lock().unwrap_or_else(|p| p.into_inner());
-        std::sync::Arc::clone(cells.entry(key.to_string()).or_default())
-    };
-    match cell.get_or_init(|| lower_handoff(m)) {
-        Ok(func) => Ok(*func),
-        Err(e) => Err(e.clone()),
-    }
 }
 
 /// The mint both doors share: positional `BufferId`s over the lowered function.
@@ -260,6 +352,7 @@ fn mint_node(
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     })
@@ -526,7 +619,7 @@ fn emit_regions<T: ktir_superdsc::collective::Tp>(
 /// `ri`'s angle, which is the silent-garbage case this enum exists to name.
 ///
 /// ⭐ THE CONSUMER SIDE AGREES INDEPENDENTLY: scratchy's own door
-/// (`ktir_superdsc_door.rs`, the rope arm) derives `heads = ins[0].r_len` — the x ACCESS TILE's row
+/// (`ktir_superdsc_door.rs`, the rope arm) derives `heads = ins[0].r_len.get()` — the x ACCESS TILE's row
 /// extent — and then `mq = v_rows / heads`. The tile's rows ARE the head axis, inside one token, or
 /// that derivation reads a token count as a head count.
 ///
@@ -594,7 +687,7 @@ pub fn drive_rope<T: ktir_superdsc::collective::Tp>(
     // dim (`Region`'s doc: "`KtirFunc::rope` views `x` as `[rows·heads, hd]`, so this states the
     // HEAD DIM directly") and `v_rows` is `mq · heads`. Without this a wrong `H` would silently
     // rescale every per-(row, head) offset.
-    if (out.v_rows, out.v_cols) != (mq * heads, head_dim) {
+    if (out.v_rows.get(), out.v_cols.get()) != (mq * heads, head_dim) {
         return Err(Error {
             stage: "geometry",
             message: format!(
@@ -602,8 +695,8 @@ pub fn drive_rope<T: ktir_superdsc::collective::Tp>(
                  {mq} token row(s) and {heads} head(s) makes it `[{}, {head_dim}]` — the geometry \
                  crossed does not belong to this program",
                 out.tid,
-                out.v_rows,
-                out.v_cols,
+                out.v_rows.get(),
+                out.v_cols.get(),
                 mq * heads,
             ),
         });
@@ -631,7 +724,7 @@ pub fn drive_rope<T: ktir_superdsc::collective::Tp>(
                  this would place every (row, head) block at another block's address and report \
                  success. THE KERNEL IS THE SIDE THAT CHANGES — a head-major nest in `rope_at` would \
                  also have to transpose the `[mq, heads·hd]` plane its attention consumer reads.",
-                out.v_rows,
+                out.v_rows.get(),
             ),
         });
     }
@@ -643,8 +736,9 @@ pub fn drive_rope<T: ktir_superdsc::collective::Tp>(
         sin: ins[2].name(),
         out: out.name(),
         t: out.tid,
-        mq,
-        total,
+        mq: ktir_superdsc::extent::Extent::lit(mq),
+        total: ktir_superdsc::extent::Extent::lit(total),
+        head: ktir_superdsc::extent::Extent::lit(head_dim),
         sym_id_base: &mut sym,
         layout,
     };
@@ -1114,10 +1208,10 @@ mod rope_from_the_fixture {
             4,
             "four parameters, or 1 and 2 are not cos and sin"
         );
-        r[1].v_rows = 256;
-        r[1].v_cols = 64;
-        r[2].v_rows = 256;
-        r[2].v_cols = 64;
+        r[1].v_rows = ktir_superdsc::extent::Extent::lit(256);
+        r[1].v_cols = ktir_superdsc::extent::Extent::lit(64);
+        r[2].v_rows = ktir_superdsc::extent::Extent::lit(256);
+        r[2].v_cols = ktir_superdsc::extent::Extent::lit(64);
         let l = layout::for_regions(&node, &r).expect("layout");
         // THE PREMISE, ASSERTED: the table really is bound at 32768 B, and the plane that reads it
         // really is wider. Without these the test could pass on any panic at all, which is how it

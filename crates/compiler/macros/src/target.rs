@@ -221,12 +221,12 @@ pub trait TargetEmitter: Sync {
     /// is the struct the target derives ([`TargetEmitter::weights_struct`]) or the shared one, and
     /// the program it bakes at the decode point ([`TargetEmitter::bake_model`]).
     fn model(&self, cx: &ModelCx<'_>) -> ModelEmission {
-        let decode_wp = (cx.workloads.iter().find(|w| w.num_tokens == 1))
-            .or_else(|| cx.workloads.iter().next())
-            .copied();
-        let decode_point = decode_wp.map(|wp| {
+        // The decode point's bounds, computed once: the struct reads them at the decode workload
+        // (or the first, where none decodes), the bake at the decode workload only.
+        let decode_wp = cx.workloads.iter().find(|w| w.num_tokens == 1);
+        let decode_point = decode_wp.or_else(|| cx.workloads.iter().next()).map(|wp| {
             (
-                crate::codegen::bounds_for_wp(cx.model, wp, cx.tp_world_size),
+                crate::codegen::bounds_for_wp(cx.model, *wp, cx.tp_world_size),
                 wp.num_tokens as u32,
             )
         });
@@ -242,15 +242,14 @@ pub trait TargetEmitter: Sync {
                 struct_of: &struct_of,
             })
             .unwrap_or_else(|| struct_of(None));
-        let decode_bounds = (cx.workloads.iter().find(|w| w.num_tokens == 1))
-            .map(|wp| crate::codegen::bounds_for_wp(cx.model, *wp, cx.tp_world_size));
+        let decode_bounds = decode_wp.and(decode_point.as_ref()).map(|(b, _)| b);
         let items = self.bake_model(&BakeCx {
             program: cx.program,
             model: cx.model,
             facts: cx.facts,
             fuf: cx.fuf,
             inferred: cx.inferred,
-            decode_bounds: decode_bounds.as_ref(),
+            decode_bounds,
             dump_dir: cx.dump_dir,
         });
         ModelEmission { weights, items }

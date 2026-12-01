@@ -214,15 +214,17 @@ fn build_base_memory_view(
         .with_result(base_idx, IrType::Index)
         .with_operands([base]);
 
+    // The view's shape is the descriptor's, with the arithmetic the kernel computed it by
+    // ([`Module::described`]), where the operands state it whole.
+    let dims: Shape = desc
+        .result()
+        .and_then(|d| module.described.get(&d))
+        .filter(|s| ***s == *shape)
+        .cloned()
+        .unwrap_or_else(|| shape.clone().into());
     let view = module.fresh_named(&base_hint);
     let view_op = Op::new(OpKind::KtdpConstructMemoryView)
-        .with_result(
-            view,
-            IrType::MemRef {
-                dims: shape.clone(),
-                elem,
-            },
-        )
+        .with_result(view, IrType::MemRef { dims, elem })
         .with_operands(std::iter::once(base_idx).chain(dyn_sizes.iter().copied()))
         .with_attr(AttrKey::Shape, Attr::IntList(static_sizes))
         .with_attr(AttrKey::Strides, Attr::IntList(strides))
@@ -408,7 +410,7 @@ fn convert_access_ops(module: &mut Module) -> Result<()> {
             .first()
             .and_then(|v| index.type_of(*v))
             .ok_or_else(|| Refusal::new(PASS, "descriptor operand has no type"))?;
-        let block_shape = desc_ty.dims().map(|d| d.to_vec()).unwrap_or_default();
+        let block_shape = desc_ty.shape().cloned().unwrap_or_default();
 
         let is_load = op.kind == OpKind::TtDescriptorLoad;
         // A store's operands are [desc, indices..., src]; a load's are
@@ -448,7 +450,7 @@ fn convert_access_ops(module: &mut Module) -> Result<()> {
             // The reduction is stated as the op that performs it: a `tensor.collapse_shape`
             // over the unit axes, whose target `to_ktir_emit` pins from the declared type.
             let declared = ty.dims().map(|d| d.to_vec()).unwrap_or_default();
-            if declared == block_shape {
+            if block_shape == declared {
                 replacement.push(
                     Op::new(OpKind::KtdpLoad)
                         .with_result(res, ty)
@@ -635,7 +637,7 @@ fn slab_access(
         .first()
         .and_then(|v| index.type_of(*v))
         .ok_or_else(|| Refusal::new(PASS, "descriptor operand has no type"))?;
-    let block_shape = desc_ty.dims().map(|d| d.to_vec()).unwrap_or_default();
+    let block_shape = desc_ty.shape().cloned().unwrap_or_default();
     if block_shape.get(dim).copied() != Some(1) {
         return Ok(None);
     }
@@ -715,7 +717,7 @@ fn slab_access(
             .with_result(
                 ids_view,
                 IrType::MemRef {
-                    dims: vec![n],
+                    dims: vec![n].into(),
                     elem,
                 },
             )
@@ -851,7 +853,7 @@ fn slab_access(
     // the reduction is stated as the op that performs it: a `tensor.collapse_shape` to the
     // load's declared type, whose target shape `to_ktir_emit` pins from that type.
     let declared = ty.dims().map(|d| d.to_vec()).unwrap_or_default();
-    if declared == block_shape {
+    if block_shape == declared {
         out.push(
             Op::new(OpKind::KtdpLoad)
                 .with_result(res, ty)
@@ -975,7 +977,7 @@ fn convert_scalar_reads(module: &mut Module) -> Result<()> {
                 .with_result(
                     view,
                     IrType::MemRef {
-                        dims: vec![n],
+                        dims: vec![n].into(),
                         elem,
                     },
                 )
@@ -1000,8 +1002,15 @@ fn convert_scalar_reads(module: &mut Module) -> Result<()> {
             }
             SlabOffset::Loop { value, .. } => value,
         };
-        let (casts, tile_op) =
-            build_direct_access_tile(module, &index, view, &[1], &[at], &[], &hint);
+        let (casts, tile_op) = build_direct_access_tile(
+            module,
+            &index,
+            view,
+            &Shape::from(vec![1]),
+            &[at],
+            &[],
+            &hint,
+        );
         let tile = tile_op.result().expect("the tile defines a value");
         out.extend(casts);
         out.push(tile_op);
@@ -1011,7 +1020,7 @@ fn convert_scalar_reads(module: &mut Module) -> Result<()> {
                 .with_result(
                     one,
                     IrType::Tensor {
-                        dims: vec![1],
+                        dims: vec![1].into(),
                         elem,
                     },
                 )
@@ -1189,16 +1198,18 @@ fn build_direct_access_tile(
     module: &mut Module,
     index: &DefIndex,
     view: Ssa,
-    block_shape: &[i64],
+    block_shape: &Shape,
     indices: &[Ssa],
     order: &[i64],
     hint: &str,
 ) -> (Vec<Op>, Op) {
     let rank = block_shape.len();
-    let mut tile_shape = block_shape.to_vec();
+    // The tile is the descriptor's block, with the arithmetic its kernel computed it by.
+    let mut tile_shape = block_shape.clone();
     let mut order_str = identity_map(rank);
     if !order.is_empty() {
-        tile_shape = order.iter().map(|d| block_shape[*d as usize]).collect();
+        let perm: Vec<usize> = order.iter().map(|d| *d as usize).collect();
+        tile_shape = block_shape.permuted(&perm);
         order_str = order_map(rank, order);
     }
 
@@ -1304,8 +1315,8 @@ fn fold_trans_into_access_tile_order(module: &mut Module) {
             let Some(Attr::IntList(order)) = trans.attr(&AttrKey::Order).cloned() else {
                 continue;
             };
-            let block_shape = match tile.result_type().and_then(|t| t.dims()) {
-                Some(d) => d.to_vec(),
+            let block_shape = match tile.result_type().and_then(|t| t.shape()) {
+                Some(d) => d.clone(),
                 None => continue,
             };
             let rank = block_shape.len();
@@ -1321,7 +1332,8 @@ fn fold_trans_into_access_tile_order(module: &mut Module) {
                 continue;
             }
 
-            let new_shape: Vec<i64> = order.iter().map(|d| block_shape[*d as usize]).collect();
+            let perm: Vec<usize> = order.iter().map(|d| *d as usize).collect();
+            let new_shape = block_shape.permuted(&perm);
             // The rewritten ops start from the MODULE's own tile and load (the index holds only
             // their heads, and these two are written back whole).
             let tile_path = find_path_of_result(module, tile_v).expect("the tile has a path");
@@ -1613,7 +1625,7 @@ fn convert_indirect(module: &mut Module) -> Result<()> {
                 format!("{spelling}'s moved block has no type to shape its tile"),
             )
         })?;
-        let result_shape = block_ty.dims().map(|d| d.to_vec()).unwrap_or_default();
+        let result_shape = block_ty.shape().cloned().unwrap_or_default();
         let (kinds, maps, space_set, space_order) =
             gather_subscripts(anchors.len(), &result_shape)?;
 

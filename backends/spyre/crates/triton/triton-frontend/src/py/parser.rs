@@ -523,15 +523,14 @@ impl<'s> Lexer<'s> {
                 // Decode UTF-8 as we go; the corpus is ASCII plus em-dashes in comments
                 // (comments never reach here) so this loop is byte-per-char in practice.
                 let start = self.at;
-                let ch = {
-                    let s = &self.src[self.at..];
-                    let s = std::str::from_utf8(s).map_err(|_| {
+                // The char at `at`: at most four bytes, never the rest of the source.
+                let ch = self.src[self.at..self.src.len().min(self.at + 4)]
+                    .utf8_chunks()
+                    .next()
+                    .and_then(|c| c.valid().chars().next())
+                    .ok_or_else(|| {
                         err_at("invalid UTF-8 in string literal", self.line, self.col)
                     })?;
-                    s.chars()
-                        .next()
-                        .expect("peek returned a byte, so a char exists")
-                };
                 for _ in 0..ch.len_utf8() {
                     self.bump();
                 }

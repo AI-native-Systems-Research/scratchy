@@ -249,15 +249,12 @@ pub fn wave_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::Dims;
     use crate::lower::OpDesc;
     use crate::subtile_ir::{EwKind, SubOp};
 
     fn op(inputs: Vec<InputRef>) -> OpDesc {
-        OpDesc {
-            op: SubOp::Elementwise(EwKind::Add),
-            m: 1,
-            inputs,
-        }
+        OpDesc::literal(SubOp::Elementwise(EwKind::Add), 1, inputs)
     }
 
     #[test]
@@ -267,6 +264,7 @@ mod tests {
         // ├─ 2  (reads 0)
         // └─ 3  (reads 1 and 2)
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: vec![],
             ops: vec![
                 op(vec![InputRef::Ext(0)]),
@@ -283,6 +281,7 @@ mod tests {
     #[test]
     fn chain_is_sequential() {
         let input = LoweringInput {
+            dims: Dims::default(),
             sources: vec![],
             ops: vec![
                 op(vec![InputRef::Ext(0)]),
@@ -312,6 +311,7 @@ mod tests {
         let n = ops.len();
         LoweredDecode::new(
             LoweringInput {
+                dims: Dims::default(),
                 sources: vec![],
                 result: n - 1,
                 exported: None,
@@ -327,11 +327,7 @@ mod tests {
     }
 
     fn mul(inputs: Vec<InputRef>) -> OpDesc {
-        OpDesc {
-            op: MUL,
-            m: 1,
-            inputs,
-        }
+        OpDesc::literal(MUL, 1, inputs)
     }
 
     /// The ops of `l` by their provenance tile.

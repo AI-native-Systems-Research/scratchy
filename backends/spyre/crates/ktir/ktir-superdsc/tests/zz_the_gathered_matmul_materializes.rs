@@ -283,6 +283,7 @@ fn paged_program(slot: GatheredSlot) -> KtirNode {
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     }
@@ -351,34 +352,27 @@ fn alloc_address(
     tag: &str,
 ) -> Option<u64> {
     let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let idx = dsc.labeledDs_.iter().find(|ds| ds.dsType_ == tag)?.ldsIdx_;
-    let node = dsc
-        .scheduleTree_
-        .iter()
+    let dsc = dsc.dscs_.dsc();
+    let (idx, _) = dsc.labeled().find(|(_, ds)| ds.dsType_.ds_type() == tag)?;
+    let node = op
+        .dsc()
+        .placed()
         .find(|n| n.ldsIdx_ == idx && n.nodeType_ == "allocate")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    Some(node.base())
 }
 
 /// The `value_tensor` alloc's base address in a gathered descriptor — the gather's SOURCE buffer.
 fn value_tensor_address(
     op: &ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>,
 ) -> Option<u64> {
-    let dsc = op.dsc();
-    let dsc = dsc.dscs_.first()?.values().next()?;
-    let node = dsc
-        .scheduleTree_
-        .iter()
-        .find(|n| n.nodeType_ == "allocate" && n.indirectAllocType_ == "value_tensor")?;
-    node.startAddressCoreCorelet_
-        .data_
-        .get("[0, 0, 0]")?
-        .parse()
-        .ok()
+    let node = op.dsc().placed().find(|n| {
+        n.nodeType_ == "allocate"
+            && matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Value { .. }
+            )
+    })?;
+    Some(node.base())
 }
 
 /// The table t202's device address under [`layout_for`]: `SEGMENT_OFFSETS[3] + 0x10000` (parameter
@@ -409,17 +403,12 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
     let (copy0, copy1, mm) = (&ops[0], &ops[1], &ops[2]);
     for copy in [copy0, copy1] {
         let dsc = copy.dsc();
-        let dsc = dsc
-            .dscs_
-            .first()
-            .and_then(|m| m.values().next())
-            .expect("each copy leg has a descriptor");
+        let dsc = dsc.dscs_.dsc();
         // The copy is the vendor's own gathered fixture shape: an `identity` opFunc with the
         // indirect-access index attached, and the value/index alloc pair.
-        let identity = dsc
-            .computeOp_
-            .iter()
-            .any(|c| c.opFuncName == "identity" && !c.indirectAccessIndexLabeledDs.is_empty());
+        let identity = dsc.computeOp_.iter().any(|c| {
+            c.opFuncName.to_string() == "identity" && !c.indirectAccessIndexLabeledDs.is_empty()
+        });
         assert!(
             identity,
             "each copy leg is an `identity` carrying the indirect-access index (the wrong-rows \
@@ -427,11 +416,16 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
             copy.op_name
         );
         let has_pair = dsc.scheduleTree_.iter().any(|n| {
-            n.indirectAllocType_ == "value_tensor" && n.relatedIndirectAccessAlloc_.is_some()
-        }) && dsc
-            .scheduleTree_
-            .iter()
-            .any(|n| n.indirectAllocType_ == "index_tensor");
+            matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Value { .. }
+            )
+        }) && dsc.scheduleTree_.iter().any(|n| {
+            matches!(
+                n.indirection,
+                ktir_superdsc::wire::Indirection::Index { .. }
+            )
+        });
         assert!(
             has_pair,
             "each copy leg's value/index alloc pair is the gather itself: {:?}",
@@ -446,17 +440,12 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
         );
     }
     // The contraction is a matmul.
-    let mm_dsc = mm
-        .dsc()
-        .dscs_
-        .first()
-        .and_then(|m| m.values().next())
-        .expect("the matmul has a descriptor");
+    let mm_dsc = mm.dsc().dscs_.dsc();
     assert!(
         mm_dsc
             .computeOp_
             .iter()
-            .any(|c| c.opFuncName == "batchmatmul"),
+            .any(|c| c.opFuncName.to_string() == "batchmatmul"),
         "the last op is the contraction: {:?}",
         mm.op_name
     );

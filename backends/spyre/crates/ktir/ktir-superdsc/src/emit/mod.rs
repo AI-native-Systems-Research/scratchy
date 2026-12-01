@@ -3,7 +3,7 @@
 //! [`SdscOp`], plus every `assemble_*` entry point the assemblers and the lowering call.
 //!
 //! ⭐ THE CONSUMER HALF OF THE PROVEN EMITTER, WITHOUT ITS PRODUCER HALF. Two contiguous ranges of
-//! the on-card-proven `lower_subtile_tape_to_superdsc` moved here verbatim: `pointwise_iter_space`
+//! the on-card-proven `lower_subtile_tape_to_superdsc` moved here verbatim: the pointwise assemblers
 //! through `op_func_from_str` (the pointwise/restickify/transpose assemblers, [`ArgBinding`],
 //! [`EmittedOp`], [`emit_sdsc`]/[`emit_sdsc_tiled`], `resolve_seg_base`, [`pw1`]/[`pw2`]) and
 //! [`bmm_site`] through [`check_pointwise_cols`] (the SFP constant table and the SEN169 encoder).
@@ -28,16 +28,18 @@ use crate::placement::{BundleLayout, SegRole, align128};
 use crate::sdsc_abstract::{FlatTag, KindTag, RowBlockedTag, StickKind, StickLayout, Stk};
 use crate::superdsc_error::SuperDscError;
 use crate::superdsc_opspec::{
-    Allocation, AnyTensorArg, ArgView, DataFormat, DeviceTileLayout, Df, Fp8, Fp16, Fp32,
-    IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, Role, Scale, SdscFoldSet, StickExtent,
-    TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
+    Allocation, AnyTensorArg, ArgView, Component, DataFormat, DeviceTileLayout, Df, ExUnit, Fp8,
+    Fp16, Fp32, IndirectRole, ItDim, MbAxis, OpFunc, OpInfo, OpSpec, Role, Scale, SdscFoldSet,
+    StickExtent, TensorArg, USABLE_LX_BYTES, WorkPlan, assert_df_stick_multiple,
 };
 use crate::wire::{
-    AllocNode, ComputeAttrs, ComputeOp, Dsc, FoldFunc, FoldProp, IterSpace, LabeledDs, LayoutInfo,
-    MemOrg, ScheduleTree, SdscFolds, SdscOp, StageParam, build_coordinates, core_dsc_schedule,
-    segment_base,
+    AllocName, AllocNode, ComputeAttrs, ComputeOp, ConcreteStart, ConstantInfo, Dim, Dsc,
+    IndexHolds, Indirection, LabeledDs, LayoutInfo, MemOrg, NamedConstant, NamedDsc, OpFuncName,
+    ScheduleTree, SdscOp, Stick, WireDf, build_coordinates, segment_base,
 };
-use crate::work::{FP16_ELEMS_PER_STICK, core_to_wk_slice, distribute_cores};
+use crate::work::{FP16_ELEMS_PER_STICK, distribute_cores};
+use crate::work_split::addr::{CoreAddrLaw, CoreStarts, CornerFrame, IndexStick};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 /// main's `lower_matmul_node` arity-3 branch — the W8A8 fp8 matmul descriptors, reached from the
@@ -116,7 +118,7 @@ pub(crate) fn view_stick_layout(
         &view
             .layout
             .iter()
-            .map(|&d| plan.extent(d) as usize)
+            .map(|&d| plan.extent_of_name(d) as usize)
             .collect::<Vec<_>>(),
         &view.declared_extents(),
         view.layout
@@ -165,24 +167,21 @@ pub(crate) fn view_stick_layout(
     crate::sdsc_abstract::StickLayout::for_view_df(&host_size_us, stick_idx, view.df)
 }
 
-fn per_core_addr(
+fn core_starts(
     seg_base: u64,
     view: &ArgView<'_>,
     // THE one device layout, handed in by `emit_sdsc` — NOT re-derived here — so the per-core START this
     // computes and the on-card WALK `build_coordinates` computes read the SAME `StickLayout` (task #11).
     sl: &crate::sdsc_abstract::StickLayout,
     plan: &WorkPlan,
-    wk_slice: &BTreeMap<String, BTreeMap<&'static str, crate::superdsc_opspec::SliceIndex>>,
     intra_base: u64,
-    cores: u32,
-) -> Result<Vec<u64>, SuperDscError> {
-    let cores = cores.max(1);
+) -> Result<CoreStarts, SuperDscError> {
     // ⭐ A CORE-LOCAL LX OPERAND STARTS AT ITS PIN ON EVERY CORE — no corner. Each core's scratchpad holds
     // only that core's own slice, and the op's coordinates (the same ones an HBM operand carries) say
     // which slice it is. The reference's softmax intermediates are exactly this: one LX start address
     // repeated on all 32 cores.
     if view.allocation.is_core_local() {
-        return Ok(vec![intra_base; cores as usize]);
+        return Ok(CoreStarts::new(intra_base, CoreAddrLaw::PINNED));
     }
     // LX residency is core-local: there is no HBM segment base to add, but the per-core slice
     // CORNER fold below still applies. A replicated producer ([`WorkPlan::replicate`]) walks the
@@ -248,7 +247,7 @@ fn per_core_addr(
     let extents = crate::sdsc_abstract::DeviceExtents::of_view(
         &layout
             .iter()
-            .map(|&d| plan.extent(d) as usize)
+            .map(|&d| plan.extent_of_name(d) as usize)
             .collect::<Vec<_>>(),
         &view.declared_extents(),
         layout
@@ -364,98 +363,65 @@ fn per_core_addr(
     // flat feat-groups); with `maxDimSizes_=-1` the card reconstructs RowBlocked and the flat start would
     // mis-address. Removed for byte-parity: RowBlocked start + `-1` reconstruction = the torch-spyre pair.
     let view_layout = *sl; // the ONE layout, not a re-derivation
-    let mut addrs = Vec::with_capacity(cores as usize);
-    // EVERY core 0..cores flows through the SAME corner → offset fold below — per-core
-    // addresses are enumerated one by one from each core's own slice indices, never
-    // extrapolated from a lower core's address.
-    for c in 0..cores {
-        let slice = wk_slice.get(&c.to_string());
-        // The logical CORNER (start index per layout dim) of core `c`'s work-slice. Only
-        // ACTIVE (reference `arg.scales[dim] > 0`), SPLIT dims move the corner; a
-        // reduction/broadcast dim or an unsplit dim is fully resident per core ⇒ its
-        // corner component stays 0 (so it adds no per-core offset — reference parity).
-        // Each component is the typed `(axis, slice-index)` product `WorkPlan::corner_elems`
-        // — a `SliceIndex` cannot be scaled by anything else.
-        let mut corner = vec![0usize; layout.len()];
-        for (li, &d) in layout.iter().enumerate() {
-            if view.scale.get(li).map(|s| s.to_i64()).unwrap_or(1) <= 0 {
-                continue;
-            }
-            if plan.split_of(d).max(1) <= 1 {
-                continue;
-            }
-            let idx = slice
-                .and_then(|m| m.get(d))
-                .copied()
-                .unwrap_or(crate::superdsc_opspec::SliceIndex::UNSPLIT);
-            corner[li] = plan.corner_elems(d, idx) as usize;
+    // EVERY core 0..cores reads the SAME corner → offset fold ([`CoreAddrLaw::offset`]) — per-core
+    // addresses are each core's own slice indices through it, never extrapolated from a lower core's
+    // address. The logical CORNER (start index per layout dim) of core `c`'s work-slice: only ACTIVE
+    // (reference `arg.scales[dim] > 0`), SPLIT dims move it; a reduction/broadcast dim or an unsplit
+    // dim is fully resident per core ⇒ its corner component stays 0 (so it adds no per-core offset —
+    // reference parity). Each component is the typed `(axis, slice-index)` product
+    // `WorkPlan::corner_elems`: the slice index times the dim's per-core extent.
+    let rank = layout.len();
+    let mut steps = [None; crate::work_split::addr::MAX_RANK];
+    for (li, &d) in layout.iter().enumerate() {
+        if view.scale.get(li).map(|s| s.to_i64()).unwrap_or(1) <= 0 {
+            continue;
         }
-        // fp8 W8A8 KERNEL: the weight is staged OUT-STICK-MAJOR packed [N/64, K/2, 2, 64] (see the
-        // RetileDescriptor), so the per-core corner's device offset must use THAT layout, not the flat
-        // 128-stick `for_view_df` model — else the address diverges from the staged bytes → garbage.
-        // The corner components enter by AXIS NAME (`Corner<InAxis>`/`Corner<OutAxis>`, positional over
-        // the rank-2 `[in, out]` kernel walk), so the pack's strides are attached to named axes.
-        let off_elems = if matches!(view.role, Role::Kernel) && matches!(view.df, Df::Fp8) {
-            use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk;
-            walk::fp8_kernel_stage_off(
-                walk::Corner::fp8_kernel_in(&corner),
-                walk::Corner::fp8_kernel_out(&corner),
-                walk::Fp8KernelKRows::of_device_extents(&host_size),
-            )
-        } else if view.frame == crate::superdsc_opspec::ViewFrame::FoldedRows {
-            folded_rows_off(view, &extents, &corner, view_layout.lanes()) as u64
-        } else if let crate::superdsc_opspec::ViewFrame::Landing(landing) = view.frame {
-            landing_off(view, &extents, &corner, landing)? as u64
-        } else {
-            view_layout.off_view(&extents, &corner) as u64
+        if plan.split_of_name(d).max(1) <= 1 {
+            continue;
+        }
+        steps[li] = Some((Dim::of_name(d)?, plan.per_core_extent_of_name(d)));
+    }
+    let mut ext = [0usize; crate::work_split::addr::MAX_RANK];
+    ext[..rank].copy_from_slice(extents.dims());
+    // fp8 W8A8 KERNEL: the weight is staged OUT-STICK-MAJOR packed [N/64, K/2, 2, 64] (see the
+    // RetileDescriptor), so the per-core corner's device offset must use THAT layout, not the flat
+    // 128-stick `for_view_df` model — else the address diverges from the staged bytes → garbage.
+    // The corner components enter by AXIS NAME (`Corner<InAxis>`/`Corner<OutAxis>`, positional over
+    // the rank-2 `[in, out]` kernel walk), so the pack's strides are attached to named axes.
+    let frame = if matches!(view.role, Role::Kernel) && matches!(view.df, Df::Fp8) {
+        use crate::ir::bridge::tiled_op_sdsc_op::matmul::walk;
+        CornerFrame::Fp8Kernel {
+            k_rows: walk::Fp8KernelKRows::of_device_extents(&host_size),
+        }
+    } else if view.frame == crate::superdsc_opspec::ViewFrame::FoldedRows {
+        CornerFrame::FoldedRows {
+            ext,
+            stick: view.layout.iter().position(|&d| d == view.stick),
+            lanes: view_layout.lanes(),
+        }
+    } else if let crate::superdsc_opspec::ViewFrame::Landing(landing) = view.frame {
+        // The landing stamp mints only the four-axis `[mb, y, x, out]` view.
+        let &[_, y_ext, _, _] = extents.dims() else {
+            return Err(SuperDscError(format!(
+                "'{}': a page landing view is `[mb, y, x, out]`, and this one states {:?}",
+                view.name, view.layout
+            )));
         };
-        // Byte width from the arg's typed dtype (`view.df`): `Df::Fp32` merge-partials are 4-byte, `Df::Fp8`/
-        // int8 1-byte, everything else fp16 2-byte. INERT for fp16 (Fp16::WORD_LENGTH); only fp32 tensors (the
-        // KSPLIT fp32-merge partials) address at 4 B. Gated by `fp32_tensor_byte_offset_is_4x_and_in_footprint`.
-        addrs.push(base + off_elems * view.df.word_length() as u64);
-    }
-    Ok(addrs)
-}
-
-/// A [`crate::superdsc_opspec::ViewFrame::Landing`] view's element offset of `corner` over its
-/// `[mb, y, x, out]` (the landing stamp's layout): block `mb·Y + y`, row `x`, column `out`
-/// ([`crate::superdsc_opspec::PageLanding::off`]). A landing view of any other rank is refused by
-/// name — the stamp mints only the four-axis view.
-fn landing_off(
-    view: &ArgView<'_>,
-    extents: &crate::sdsc_abstract::DeviceExtents,
-    corner: &[usize],
-    landing: crate::superdsc_opspec::PageLanding,
-) -> Result<usize, SuperDscError> {
-    let ([mb, y, x, out], [_, y_ext, _, _]) = (corner, extents.dims()) else {
-        return Err(SuperDscError(format!(
-            "'{}': a page landing view is `[mb, y, x, out]`, and this one states {:?}",
-            view.name, view.layout
-        )));
-    };
-    Ok(landing.off(mb * y_ext + y, *x, *out))
-}
-
-/// A [`crate::superdsc_opspec::ViewFrame::FoldedRows`] view's element offset of `corner`: its non-stick
-/// components folded, outermost first, into one row of the flat `[rows, stick]` tensor, and that
-/// row's stick-blocked address ([`crate::sdsc_abstract::dev_off_stk`]).
-fn folded_rows_off(
-    view: &ArgView<'_>,
-    extents: &crate::sdsc_abstract::DeviceExtents,
-    corner: &[usize],
-    lanes: usize,
-) -> usize {
-    let dims = extents.dims();
-    let stick_idx = view.layout.iter().position(|&d| d == view.stick);
-    let (mut row, mut rows) = (0usize, 1usize);
-    for (i, (&e, &c)) in dims.iter().zip(corner).enumerate() {
-        if Some(i) != stick_idx {
-            row = row * e + c;
-            rows *= e;
+        CornerFrame::Landing { landing, y_ext }
+    } else {
+        CornerFrame::Layout {
+            layout: view_layout,
+            ext,
         }
-    }
-    let (stick_ext, stick_corner) = stick_idx.map_or((lanes, 0), |i| (dims[i], corner[i]));
-    crate::sdsc_abstract::dev_off_stk(&[rows, stick_ext], 1, &[row, stick_corner], lanes)
+    };
+    // Byte width from the arg's typed dtype (`view.df`): `Df::Fp32` merge-partials are 4-byte, `Df::Fp8`/
+    // int8 1-byte, everything else fp16 2-byte. INERT for fp16 (Fp16::WORD_LENGTH); only fp32 tensors (the
+    // KSPLIT fp32-merge partials) address at 4 B. Gated by `fp32_tensor_byte_offset_is_4x_and_in_footprint`.
+    let word = view.df.word_length() as u64;
+    Ok(CoreStarts::new(
+        base,
+        CoreAddrLaw::of(rank, steps, frame, word),
+    ))
 }
 
 /// ⭐ AN INDEX OF SEVERAL STICKS — each core's start at the stick holding its own entries. dxp loads
@@ -463,25 +429,23 @@ fn folded_rows_off(
 /// entries at `(slice · per-core entries · 4) % 128` inside it (`L3DlOpsScheduler.cpp`'s IBR
 /// schedule), so a table past one stick is read right only if every core starts at its entries'
 /// stick: torch-spyre's compiled query gather (512 entries, `mb` split 16) starts core `c`'s index
-/// `128·c` bytes in. A one-stick table keeps one start for every core, and a core whose entries
-/// straddle two sticks cannot be read from one: refused.
-fn index_stick_starts(
+/// `128·c` bytes in. A one-stick table keeps one start for every core (`None`), and a core whose
+/// entries straddle two sticks cannot be read from one: refused.
+fn index_stick(
     op_name: &str,
-    mut starts: Vec<u64>,
     plan: &WorkPlan,
     pins: &[(&'static str, crate::superdsc_opspec::PageExtent)],
-    wk_slice: &BTreeMap<String, BTreeMap<&'static str, crate::superdsc_opspec::SliceIndex>>,
-) -> Result<Vec<u64>, SuperDscError> {
+) -> Result<Option<IndexStick>, SuperDscError> {
     let stick = u64::from(<crate::superdsc_opspec::SenUint32 as DataFormat>::ELEMS_PER_STICK);
     let entries = |positions: u32, page: crate::superdsc_opspec::PageExtent| {
         u64::from(positions / page.get().max(1))
     };
     let total: u64 = pins
         .iter()
-        .map(|&(d, page)| entries(plan.extent(d), page))
+        .map(|&(d, page)| entries(plan.extent_of_name(d), page))
         .product();
     if total <= stick {
-        return Ok(starts);
+        return Ok(None);
     }
     let &[(d, page)] = pins else {
         return Err(SuperDscError(format!(
@@ -490,7 +454,7 @@ fn index_stick_starts(
             pins.len()
         )));
     };
-    let per_core = entries(plan.per_core_extent(d), page);
+    let per_core = entries(plan.per_core_extent_of_name(d), page);
     if per_core == 0 || per_core > stick || !stick.is_multiple_of(per_core) {
         return Err(SuperDscError(format!(
             "op '{op_name}': {total} index entries, {per_core} a core — a core reads its entries \
@@ -498,28 +462,13 @@ fn index_stick_starts(
         )));
     }
     let word = u64::from(<crate::superdsc_opspec::SenUint32 as DataFormat>::WORD_LENGTH);
-    for (c, s) in starts.iter_mut().enumerate() {
-        let idx = wk_slice
-            .get(&c.to_string())
-            .and_then(|m| m.get(d))
-            .copied()
-            .unwrap_or(crate::superdsc_opspec::SliceIndex::UNSPLIT);
-        let first = entries(plan.corner_elems(d, idx), page);
-        *s += first / stick * stick * word;
-    }
-    Ok(starts)
-}
-
-/// The `N_` iteration space for a shape-preserving ELEMENTWISE op over
-/// `[rows, cols]`: mb=rows, out=cols, y=1 (the SAME named dims as a matmul
-/// OUTPUT — verified against the real `sdsc_silu.json`, which uses mb_/out_/y_,
-/// NOT i_/j_). `out` is the 64-fp16 stick (innermost) axis.
-pub fn pointwise_iter_space(rows: u32, cols: u32) -> IterSpace {
-    let mut it = IterSpace::empty();
-    it.mb_ = rows as i64;
-    it.out_ = cols as i64;
-    it.y_ = 1;
-    it
+    Ok(Some(IndexStick {
+        dim: Dim::of_name(d)?,
+        per_core: plan.per_core_extent_of_name(d),
+        page: page.get().max(1),
+        stick,
+        stick_bytes: stick * word,
+    }))
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -558,22 +507,22 @@ fn pointwise_opspec(
     let cols_ext = StickExtent::<Fp16>::new(cols)?;
     let dims = vec![
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: crate::wire::Dim::Mb,
+            size: crate::extent::Extent::lit(rows),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: cols_ext.elems(),
+            dim: crate::wire::Dim::Out,
+            size: crate::extent::Extent::lit(cols_ext.elems()),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
@@ -582,7 +531,7 @@ fn pointwise_opspec(
     let n_operands = (in_names.len() + 1) as u32;
     let tile_op = crate::ir::island::tile_op::TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands },
-        dims,
+        &dims,
         Df::Fp16,
     );
     pointwise_opspec_from_tile(&tile_op, op, in_names, o_name, head_major, layout)
@@ -614,6 +563,15 @@ pub enum SprayOrder {
 
 impl SprayOrder {
     /// The op's tensors' layout order, outermost first — this emitter's own address frame.
+    /// Its two row dims, outer first: the split [`crate::work::distribute_cores_layout_first`]
+    /// spends its cores along.
+    pub(crate) const fn rows(self) -> [Dim; 2] {
+        match self {
+            SprayOrder::Outer => [Dim::Y, Dim::Mb],
+            SprayOrder::Inner => [Dim::Mb, Dim::Y],
+        }
+    }
+
     pub(crate) const fn layout(self) -> [&'static str; 3] {
         match self {
             SprayOrder::Outer => ["y", "mb", "out"],
@@ -985,19 +943,19 @@ pub fn reduce_fits_untiled(rows: u32, cols: u32) -> bool {
     let Ok(stick) = StickExtent::<Fp16>::new(cols) else {
         return false;
     };
-    let dim = |name: &'static str, size: u32, is_reduction: bool, is_stick: bool| ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_reduction: bool, is_stick: bool| ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction,
         is_stick,
         df: Df::Fp16,
     };
     crate::ir::island::tile_op::TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
-        vec![
-            dim("mb", rows, false, false),
-            dim("out", stick.elems(), true, true),
-            dim("y", 1, false, false),
+        &[
+            dim(crate::wire::Dim::Mb, rows, false, false),
+            dim(crate::wire::Dim::Out, stick.elems(), true, true),
+            dim(crate::wire::Dim::Y, 1, false, false),
         ],
         Df::Fp16,
     )
@@ -1028,9 +986,9 @@ pub fn pointwise_untiled_slice_bytes_divided(
     division: crate::work::EwDivision,
 ) -> Option<u64> {
     let stick = StickExtent::<Fp16>::new(cols).ok()?;
-    let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-        name,
-        size,
+    let dim = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+        dim,
+        size: crate::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
@@ -1039,10 +997,10 @@ pub fn pointwise_untiled_slice_bytes_divided(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce {
             n_operands: n_inputs + 1,
         },
-        vec![
-            dim("mb", rows, false),
-            dim("out", stick.elems(), true),
-            dim("y", 1, false),
+        &[
+            dim(crate::wire::Dim::Mb, rows, false),
+            dim(crate::wire::Dim::Out, stick.elems(), true),
+            dim(crate::wire::Dim::Y, 1, false),
         ],
         Df::Fp16,
     );
@@ -1060,7 +1018,7 @@ pub fn pointwise_untiled_slice_bytes_divided(
             t.plan
                 .dims()
                 .iter()
-                .map(|d| u64::from(t.plan.per_core_extent(d.name)))
+                .map(|d| u64::from(t.plan.per_core_extent(d.dim)))
                 .product::<u64>()
                 * u64::from(Df::Fp16.word_length())
         })
@@ -1080,8 +1038,9 @@ pub fn pointwise_untiled_slice_bytes_divided(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pointwise_broadcast_opspec_df(
     op: OpFunc,
-    rows: u32,
-    cols: u32,
+    // The op's rows and columns, each with the dim it is the value of.
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     inputs: &[EwOperand<'_>],
     o_name: &str,
     out_offset: crate::addr::OutCorner,
@@ -1093,29 +1052,36 @@ pub(crate) fn pointwise_broadcast_opspec_df(
     // fp16 (default) keeps the proven 64-stick basis; Df::Fp32 (the torch-spyre fp32 rmsnorm) uses a
     // 32-elem/4-byte stick. The stick extent MUST be the ACTUAL dtype's (fp32 = 32-stick) — a per-row
     // scalar lane is cols=32, valid fp32 but NOT a 64-multiple, so an Fp16 extent would wrongly reject it.
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     let stick_elems = if matches!(df, Df::Fp32) {
         StickExtent::<Fp32>::new(cols)?.elems()
     } else {
         StickExtent::<Fp16>::new(cols)?.elems()
     };
+    // The width rounded to a whole stick of the op's own format is the target's number, not the dim's.
+    let out = if stick_elems == cols {
+        cols_e
+    } else {
+        crate::extent::Extent::lit(stick_elems)
+    };
     let dims = vec![
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: crate::wire::Dim::Mb,
+            size: rows_e,
             is_reduction: false,
             is_stick: false,
             df,
         },
         ItDim {
-            name: "out",
-            size: stick_elems,
+            dim: crate::wire::Dim::Out,
+            size: out,
             is_reduction: false,
             is_stick: true,
             df,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df,
@@ -1124,7 +1090,7 @@ pub(crate) fn pointwise_broadcast_opspec_df(
     let n_operands = (inputs.len() + 1) as u32;
     let tile_op = crate::ir::island::tile_op::TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands },
-        dims,
+        &dims,
         df,
     );
     pointwise_broadcast_opspec_from_tile(
@@ -1168,8 +1134,8 @@ fn sfp_rank1_opspec(
     // spyre's working one (the compiled programs are otherwise byte-identical — 6 bytes,
     // dim-name-derived). "mb"+hbm is the one combo torch-spyre never emits.
     let dims = vec![ItDim {
-        name: "out",
-        size: ext.elems(),
+        dim: crate::wire::Dim::Out,
+        size: crate::extent::Extent::lit(ext.elems()),
         is_reduction: false,
         is_stick: true,
         df: Df::Fp16,
@@ -1642,24 +1608,11 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     // moved. The tile is the program's statement of the axis NAMES the gather's pin resolves against
     // (which is why the caller passes a tile rather than `rows`/`cols`), so rebuilding one here would
     // be a second, unwitnessed declaration; overriding the one extent the cut changes is not.
-    let leg_tile = crate::ir::island::tile_op::TileOp::new(
-        tile_op.kind,
-        tile_op
-            .dims
-            .iter()
-            .map(|d| {
-                if d.name == "mb" {
-                    crate::superdsc_opspec::ItDim {
-                        size: leg_rows,
-                        ..*d
-                    }
-                } else {
-                    *d
-                }
-            })
-            .collect(),
-        tile_op.df,
-    );
+    let mut leg_dims = tile_op.dims;
+    if let Some(mb) = leg_dims.get_mut(crate::wire::Dim::Mb) {
+        mb.size = crate::extent::Extent::lit(leg_rows);
+    }
+    let leg_tile = crate::ir::island::tile_op::TileOp::new(tile_op.kind, &leg_dims, tile_op.df);
     // ⭐⭐⭐ THE LEG'S CORE SPLIT IS A `GatherSplit` — MINTED FROM THE LEG'S OWN FACTS, before any
     // operand is built. Only the entry axis (`mb`) may carry a split: dxp derives `skip_addr`
     // from the per-core extents of the unpinned dims, so a split elsewhere shrinks what one
@@ -1806,11 +1759,8 @@ fn one_gathered_leg<T: crate::collective::Tp>(
     if node_rows != leg_rows
         && let Some(dsc) = emitted.op.as_mut()
     {
-        for dsc_map in dsc.dscs_.iter_mut() {
-            for d in dsc_map.values_mut() {
-                set_iter_dim(&mut d.N_, entry_axis, node_rows);
-            }
-        }
+        let dsc = dsc.dscs_.dsc_mut();
+        dsc.space = dsc.space.resident(Dim::of_name(entry_axis)?, node_rows);
     }
     Ok(emitted)
 }
@@ -1973,19 +1923,19 @@ fn stick_plane(op: &OpSpec, v: &ArgView<'_>) -> Option<u32> {
     let mut lanes = (stick, stick);
     for (&d, &sc) in v.layout.iter().zip(v.scale.iter()) {
         if d == v.stick {
-            if !sc.is_active() || !plan.extent(d).is_multiple_of(stick) {
+            if !sc.is_active() || !plan.extent_of_name(d).is_multiple_of(stick) {
                 return None;
             }
-            if plan.per_core_extent(d) < plan.extent(d) {
-                lanes = (plan.extent(d), plan.per_core_extent(d));
+            if plan.per_core_extent_of_name(d) < plan.extent_of_name(d) {
+                lanes = (plan.extent_of_name(d), plan.per_core_extent_of_name(d));
             }
             continue;
         }
         if !sc.is_active() {
             return None;
         }
-        rows *= plan.extent(d);
-        per_core *= plan.per_core_extent(d);
+        rows *= plan.extent_of_name(d);
+        per_core *= plan.per_core_extent_of_name(d);
     }
     let plane = rows.checked_mul(lanes.0)?;
     (v.offset_elems > 0 && v.offset_elems.is_multiple_of(plane))
@@ -1994,7 +1944,7 @@ fn stick_plane(op: &OpSpec, v: &ArgView<'_>) -> Option<u32> {
 
 /// One core's slice of the tensor `v` names, in bytes, and where each core's slice starts in the
 /// tensor's device layout: the very per-core START an HBM operand of this view would carry
-/// (`per_core_addr` over `view_stick_layout`, at base 0). The signature the core-local read law
+/// (`core_starts` over `view_stick_layout`, at base 0). The signature the core-local read law
 /// compares ([`core_local_reads_agree`]) and the planner's probe logs ([`note_lx_touches`]).
 fn core_slices(op: &OpSpec, v: &ArgView<'_>) -> Result<(u64, Vec<u64>), SuperDscError> {
     let plan = &op.iter;
@@ -2006,7 +1956,7 @@ fn core_slices(op: &OpSpec, v: &ArgView<'_>) -> Result<(u64, Vec<u64>), SuperDsc
         .iter()
         .zip(v.scale.iter())
         .map(|(&d, &sc)| match sc.is_active() {
-            true => u64::from(plan.per_core_extent(d)),
+            true => u64::from(plan.per_core_extent_of_name(d)),
             _ if d == v.stick => u64::from(v.df.elems_per_stick()),
             _ => 1,
         })
@@ -2029,16 +1979,11 @@ fn core_slices(op: &OpSpec, v: &ArgView<'_>) -> Result<(u64, Vec<u64>), SuperDsc
         frame: v.frame,
         device_order: v.device_order,
     };
-    let dims: Vec<&'static str> = plan.dims().iter().map(|d| d.name).collect();
-    let corners = per_core_addr(
-        0,
-        &as_hbm,
-        &view_stick_layout(&as_hbm, plan),
-        plan,
-        &crate::work::core_to_wk_slice(plan, &dims),
-        0,
-        plan.cores_used().get(),
-    )?;
+    let starts = core_starts(0, &as_hbm, &view_stick_layout(&as_hbm, plan), plan, 0)?;
+    let work = crate::work_split::tape::work_of(plan)?;
+    let corners = (0..plan.cores_used().get().max(1))
+        .map(|c| starts.at(work, c))
+        .collect();
     Ok((slice_bytes, corners))
 }
 
@@ -2221,6 +2166,7 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
         out_offset,
         division,
     } = p;
+    let (rows_e, cols_e) = (rows.extent(), cols.extent());
     let rows = rows.get();
     let cols = cols.get();
     // ⭐ THE OUTPUT MINT — the output window `rows × stick-padded cols` at the corner, checked
@@ -2264,8 +2210,8 @@ fn assemble_pointwise_stated<T: crate::collective::Tp, O: KindTag>(
     }
     let mut op = pointwise_broadcast_opspec_df(
         func,
-        rows,
-        cols,
+        rows_e,
+        cols_e,
         inputs,
         o_name,
         out_offset,
@@ -2306,8 +2252,8 @@ pub fn assemble_pointwise_broadcast_df<T: crate::collective::Tp>(
     // rank-2). Consistent flat inside the island; only the x-read / out-write boundaries touch RowBlocked.
     let op = pointwise_broadcast_opspec_df(
         op_func_from_str(op_func),
-        rows,
-        cols,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
         inputs,
         o_name,
         crate::addr::OutCorner::ZERO,
@@ -2395,22 +2341,22 @@ fn slice_add_gate_opspec(rows: u32, half: u32, x: &str, o: &str) -> Result<OpSpe
     let half_ext = StickExtent::<Fp16>::new(half)?; // the op iterates over [m, half]
     let dims = vec![
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: crate::wire::Dim::Mb,
+            size: crate::extent::Extent::lit(rows),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: half_ext.elems(),
+            dim: crate::wire::Dim::Out,
+            size: crate::extent::Extent::lit(half_ext.elems()),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
@@ -2500,7 +2446,7 @@ pub fn materialized_bytes(v: &crate::superdsc_opspec::ArgView, iter: &WorkPlan) 
         .iter()
         .zip(v.scale.iter())
         .map(|(&d, &sc)| match sc.is_active() {
-            true => iter.extent(d) as u64,
+            true => iter.extent_of_name(d) as u64,
             _ if d == v.stick => v.df.elems_per_stick() as u64, // fp16/bf16: 64; fp32: 32; fp8/int8: 128
             _ => 1u64,
         })
@@ -2524,7 +2470,7 @@ pub fn declared_axis_block_steps(v: &crate::superdsc_opspec::ArgView, iter: &Wor
     let ext = crate::sdsc_abstract::DeviceExtents::of_view(
         &v.layout
             .iter()
-            .map(|&d| iter.extent(d) as usize)
+            .map(|&d| iter.extent_of_name(d) as usize)
             .collect::<Vec<_>>(),
         &v.declared_extents(),
         stick_idx,
@@ -2601,7 +2547,7 @@ pub fn touched_blocks(v: &crate::superdsc_opspec::ArgView, iter: &WorkPlan) -> T
         .iter()
         .enumerate()
         .map(|(i, &d)| match v.scale[i].is_active() {
-            true => iter.extent(d) as u64,
+            true => iter.extent_of_name(d) as u64,
             _ if d == v.stick => lanes,
             _ => 1,
         })
@@ -2713,22 +2659,17 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
         (0..self.time)
             .map(|t| {
                 let mut op = self.dsc().clone();
-                for dsc_map in op.dscs_.iter_mut() {
-                    for dsc in dsc_map.values_mut() {
-                        for mut node in dsc.scheduleTree_.edit() {
-                            let ti = node.operand();
-                            let Some(stride) =
-                                self.affine_strides.get(ti).and_then(|m| m.get("out"))
-                            else {
-                                continue; // non-tiled tensor — base address unchanged.
-                            };
-                            let bump = t as i64 * *stride;
-                            for v in node.start_addrs().values_mut() {
-                                let base: i64 = v.parse().unwrap_or(0);
-                                *v = (base + bump).to_string();
-                            }
-                        }
-                    }
+                for mut node in op.edit() {
+                    let ti = node.operand();
+                    let Some(stride) = self.affine_strides.get(ti).and_then(|m| m.get("out"))
+                    else {
+                        continue; // non-tiled tensor — base address unchanged.
+                    };
+                    let bump = t as i64 * *stride;
+                    let base = node.start_base();
+                    *base = base
+                        .checked_add_signed(bump)
+                        .expect("a trip's address is an address");
                 }
                 op
             })
@@ -2748,17 +2689,11 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             return e;
         };
         if let Some(op) = e.op.as_mut() {
-            for dsc_map in op.dscs_.iter_mut() {
-                for dsc in dsc_map.values_mut() {
-                    for mut node in dsc.scheduleTree_.edit().filter(|n| n.component() == "hbm") {
-                        for v in node.start_addrs().values_mut() {
-                            if let Ok(a) = v.parse::<u64>()
-                                && window.contains(&a)
-                            {
-                                *v = (a + bytes).to_string();
-                            }
-                        }
-                    }
+            for mut node in op.edit().filter(|n| n.component() == Component::Hbm) {
+                // Every core's start lies in its allocation, so in its base's segment.
+                let base = node.start_base();
+                if window.contains(base) {
+                    *base += bytes;
                 }
             }
         }
@@ -2820,19 +2755,16 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
         affine_strides: Vec<BTreeMap<&'static str, i64>>,
     ) -> EmittedOp<T> {
         if time > 1 {
-            for dsc_map in &op.dscs_ {
-                for dsc in dsc_map.values() {
-                    for (ti, strides) in affine_strides.iter().enumerate() {
-                        if strides.is_empty() {
-                            continue; // non-tiled / LX / INPUT tensor — OK.
-                        }
-                        assert!(
-                            dsc.scheduleTree_.iter().any(|n| n.ldsIdx_ as usize == ti),
-                            "EmittedOp {op_name}: tiled tensor {ti} has a non-empty stride but no \
-                             allocate node to bump per trip (TiledHasStrideAndNode witness)"
-                        );
-                    }
+            let dsc = op.dscs_.dsc();
+            for (ti, strides) in affine_strides.iter().enumerate() {
+                if strides.is_empty() {
+                    continue; // non-tiled / LX / INPUT tensor — OK.
                 }
+                assert!(
+                    dsc.scheduleTree_.iter().any(|n| n.ldsIdx_ as usize == ti),
+                    "EmittedOp {op_name}: tiled tensor {ti} has a non-empty stride but no \
+                     allocate node to bump per trip (TiledHasStrideAndNode witness)"
+                );
             }
         }
         let arg_bindings = spec_args
@@ -2973,33 +2905,19 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
     let time = tile.count();
     let tiled_dim = tile.dim().name();
     let views: Vec<ArgView<'_>> = op.args().iter().map(|a| a.view()).collect();
-    let cores = inner.numCoresUsed_.max(1);
+    let cores = inner.work.cores();
     let eps = Fp16::ELEMS_PER_STICK as i64;
-    let per_core_out = op.iter.per_core_extent(tiled_dim) as i64;
+    let per_core_out = op.iter.per_core_extent_of_name(tiled_dim) as i64;
     let out_per_time = per_core_out / time as i64;
 
     // ── 1. Divide the `out` extent by `time` in N_ / ss_ / el_ ──────────────
-    // N_ carries the per-core×time iteration extent for the tiled dim (the
-    // dataStageParam_ ss_/el_ then read per-core // split; we make BOTH reflect
-    // the per-time slice, matching compute_ops.py reading iteration_space AFTER
-    // coarse_tile divided it). The FULL `out` is `extent`; per-time full = full /
-    // time so the per-core stage = (full/time)/split = out_per_time.
-    let full_out = op.iter.extent(tiled_dim) as i64;
-    let per_time_full_out = full_out / time as i64;
-    for dsc_map in inner.dscs_.iter_mut() {
-        for dsc in dsc_map.values_mut() {
-            set_iter_dim_i(&mut dsc.N_, tiled_dim, per_time_full_out);
-            set_iter_dim_i(
-                &mut dsc.dataStageParam_.get_mut("0").unwrap().ss_,
-                tiled_dim,
-                out_per_time,
-            );
-            set_iter_dim_i(
-                &mut dsc.dataStageParam_.get_mut("0").unwrap().el_,
-                tiled_dim,
-                out_per_time,
-            );
-        }
+    // N_ carries the per-time extent of the tiled dim (full / time) and ss_/el_ the per-core one
+    // (per-core / time = out_per_time), matching compute_ops.py reading iteration_space AFTER
+    // coarse_tile divided it: both are the op space's, once it is time-tiled ([`OpSpace::n`],
+    // [`OpSpace::per_core`]).
+    {
+        let dsc = inner.dscs_.dsc_mut();
+        dsc.space = dsc.space.time_tiled(Dim::of_name(tiled_dim)?, time);
     }
 
     // ── 2. Per-tensor: device stride + divided coordInfo (CONCRETE-UNROLL) ──────
@@ -3120,7 +3038,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
                     .and_then(crate::superdsc_opspec::DeviceAxis::declared)
             });
             ov.map(|p| p as i64)
-                .unwrap_or_else(|| op.iter.extent(d) as i64)
+                .unwrap_or_else(|| op.iter.extent_of_name(d) as i64)
         };
         // Per-trip HBM advance in BYTES for time-tiled tensor `ti`. `v.df` word length handles fp32
         // merge-partials (4 B) vs fp16 (2 B).
@@ -3219,7 +3137,8 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         // trip's. Other axes keep their pitch.
         let trip_gap = match v.device_extent.get(oi).copied() {
             Some(crate::superdsc_opspec::DeviceAxis::Pitch(p)) => {
-                let trip = p.per_trip(per_time_full_out as u32).map_err(|e| {
+                let per_time_full_out = op.iter.extent_of_name(tiled_dim) / time;
+                let trip = p.per_trip(per_time_full_out).map_err(|e| {
                     SuperDscError(format!(
                         "{op_name}: tensor {ti} ('{}') time-tiles its pitched axis '{tiled_dim}': \
                          {}",
@@ -3235,14 +3154,16 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
             }
             _ => None,
         };
-        for dsc_map in inner.dscs_.iter_mut() {
-            for dsc in dsc_map.values_mut() {
-                if let Some(mut node) = dsc.scheduleTree_.edit().find(|n| n.operand() == ti) {
-                    node.divide_stick(out_per_time, eps);
-                    if let Some(gap) = &trip_gap {
-                        node.restate_back_gap(gap.clone());
-                    }
-                }
+        if let Some(mut node) = inner
+            .dscs_
+            .dsc_mut()
+            .scheduleTree_
+            .edit_shapes()
+            .find(|n| n.operand() == ti)
+        {
+            node.divide_stick(out_per_time, eps);
+            if let Some(gap) = trip_gap {
+                node.restate_back_gap(gap);
             }
         }
     }
@@ -3273,7 +3194,7 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
             .copied()
             .and_then(crate::superdsc_opspec::DeviceAxis::declared)
             .map(|p| p as i64)
-            .unwrap_or_else(|| op.iter.extent(tiled_dim) as i64);
+            .unwrap_or_else(|| op.iter.extent_of_name(tiled_dim) as i64);
         if phys > out_per_time && affine_strides[ti].get(tiled_dim).copied().unwrap_or(0) == 0 {
             return Err(SuperDscError(format!(
                 "{op_name}: operand {ti} ('{}') RANGES the tiled dim '{tiled_dim}' ({phys} \
@@ -3295,22 +3216,6 @@ fn rewrite_op_for_time_tile<T: crate::collective::Tp>(
         time,
         affine_strides,
     ))
-}
-
-/// Like [`set_iter_dim`] but takes an already-i64 value (for the divided
-/// per-time extents in the tiled rewrite).
-fn set_iter_dim_i(it: &mut IterSpace, name: &str, v: i64) {
-    match name {
-        "mb" => it.mb_ = v,
-        "out" => it.out_ = v,
-        "in" => it.in_ = v,
-        "x" => it.x_ = v,
-        "y" => it.y_ = v,
-        "i" => it.i_ = v,
-        "j" => it.j_ = v,
-        "ij" => it.ij_ = v,
-        _ => {}
-    }
 }
 
 /// Resolve one arg's HBM segment base + intra-segment byte offset. With a
@@ -3504,7 +3409,7 @@ pub fn emit_sdsc(
         && !v.allocation.is_core_local()
     {
         let replicated = op.iter.cores_used().get() == crate::device_gen::BUILD_CORES
-            && op.iter.splits().values().all(|&s| s == 1);
+            && op.iter.splits().is_none();
         if !replicated || op.time_tile().is_some() {
             return Err(SuperDscError(format!(
                 "op '{op_name}': its LX-resident output '{}' is produced by a non-replicated \
@@ -3537,82 +3442,70 @@ pub fn emit_sdsc(
         && views
             .iter()
             .any(|v| !matches!(v.role, Role::Output) && matches!(v.df, Df::Fp8));
-    let all_dims: Vec<&'static str> = op.iter.dims().iter().map(|d| d.name).collect();
-    // Per-core work-slice indices (core → {dim → slice_idx}), the same map fed to
-    // `coreIdToWkSlice_` — REAL per-core HBM addressing (#50) reads core c's slice
-    // index along each split dim from it.
-    let wk_slice = core_to_wk_slice(&op.iter, &all_dims);
+    // The op's split: `coreIdToWkSlice_`'s per-core slice indices are its `const fn`, and REAL
+    // per-core HBM addressing (#50) reads core c's slice index along each split dim from it.
+    let work = crate::work_split::tape::work_of(&op.iter)?;
 
-    // ── N_ : the full iteration space (dense slots, -1 = unused). ──
-    // Set ONLY the dims the op ACTUALLY has (op.iter.dims()). The old code blindly
+    // ── N_ : the full iteration space, and the per-core one, both of the op's space. ──
+    // ONLY the dims the op ACTUALLY has (op.iter.dims()). The old code blindly
     // set mb/out/in/x/y from op.iter.extent(), which returns 1 for an ABSENT dim →
     // a pointwise op ([mb,out,y]) got PHANTOM `in_:1, x_:1`. torch-spyre's REAL
     // emitted rsqrt SDSC (run via its own codegen, 2026-06-27) has N_={mb,out} with
     // NO in/x — the phantom unit dims are the divergence that makes dxp's SFP NR
     // refinement collapse to the seed (rsqrt→1/x). Matmul is unaffected: `in` is a
     // real matmul dim (set here), and x/i/j/ij come from the special-case below.
-    let mut n_space = IterSpace::empty();
-    for d in op.iter.dims() {
-        set_iter_dim(&mut n_space, d.name, op.iter.extent(d.name));
-    }
+    let space = crate::op_space::OpSpace::of(crate::superdsc_opspec::OpDims::of(op.iter.dims()));
     // matmul N_ = ONLY the real iteration dims {mb, out, in} — NO i_/j_/ij_/x_ — matching torch-spyre's
     // generate_sdsc exactly (dxp SYNTHESIZES the output-tile counts in its coarse_tile pass, which
     // maxDimSizes_=-1 now enables). Setting i_ explicitly (tried 1 and per_core_mb) had NO effect on-card
-    // — dxp ignores/overrides it; the real lever was maxDimSizes_=-1 (see the scheduleTree node). Leave
-    // i_/j_/ij_ at -1 ⇒ skip_serializing ⇒ absent.
+    // — dxp ignores/overrides it; the real lever was maxDimSizes_=-1 (see the scheduleTree node). The
+    // written space has no i_/j_/ij_ slot at all.
 
-    // ── dataStageParam_["0"] : per-core steady-state (= full // split). ──
+    // ── dataStageParam_.zero : per-core steady-state (= full // split). ──
     // EXACTLY ONE stage ("core"). dxp's SdscCoreletSplit.cpp:70 asserts the INPUT SDSC
     // has `data_stage_params.size() == 1` and SYNTHESIZES the 2nd ("chunk") stage +
     // the 2-corelet fold itself (the post-split form is what every dxp fixture shows).
     // Emitting a 2nd stage here is a BUILD-time DtException (guard-every-crash). The
     // SFP rsqrt→1/x bug is NOT the missing chunk stage — dxp adds it downstream.
-    let mut ss = IterSpace::empty();
-    ss.name_ = "core";
-    for d in op.iter.dims() {
-        let per_core = (d.size / op.iter.split_of(d.name).max(1)).max(1);
-        // ⭐ THE TOP-K PAIR'S OUT DIM STREAMS ONE SLOT PER DATASTAGE, not the whole
-        // per-core slice. Stating the slice (slots/ring — 8 at the 26b's slots=64,
-        // ring=8) makes the vendor DDC's minimum-datastage check refuse the WHOLE
-        // BUNDLE at bake: `allocAllMem(false)` → "Cannot allocate even the smallest
-        // size" (ddcv1.cpp:1351) — the pair's opaque-op register charge scales with
-        // the out unroll, and a slice-stated minimum prices the op past the
-        // post-reserveFrontendLx pool ([`crate::superdsc_opspec::VENDOR_LX_SCHED_BYTES`],
-        // 406,323 B). Card-mutation-proven at the 26b decode bundle (b6e29c0c9d27eadf,
-        // group_7/sdsc_56 = rtkix): mutating ONLY `ss_`/`el_` `out_` 8→1 compiles the
-        // same dsc clean; `N_`, `numWkSlicesPerDim`, `coreIdToWkSlice`, `coreIdToDsc`
-        // untouched. ONE is also the vendor fixtures' own per-core out geometry
-        // (slots=8, one slot per core — the only form the fixtures demonstrate), and
-        // the DDC maximizes the datastage upward itself once the min-check passes,
-        // so the work split, the landing bytes and every consumer are unchanged.
-        let staged = if op.op().is_topk_pair() && d.name == "out" {
-            1
-        } else {
-            per_core
-        };
-        set_iter_dim(&mut ss, d.name, staged);
-    }
-    let stage = StageParam {
-        ss_: ss.clone(),
-        el_: ss,
+    //
+    // ⭐ THE TOP-K PAIR'S OUT DIM STREAMS ONE SLOT PER DATASTAGE, not the whole
+    // per-core slice. Stating the slice (slots/ring — 8 at the 26b's slots=64,
+    // ring=8) makes the vendor DDC's minimum-datastage check refuse the WHOLE
+    // BUNDLE at bake: `allocAllMem(false)` → "Cannot allocate even the smallest
+    // size" (ddcv1.cpp:1351) — the pair's opaque-op register charge scales with
+    // the out unroll, and a slice-stated minimum prices the op past the
+    // post-reserveFrontendLx pool ([`crate::superdsc_opspec::VENDOR_LX_SCHED_BYTES`],
+    // 406,323 B). Card-mutation-proven at the 26b decode bundle (b6e29c0c9d27eadf,
+    // group_7/sdsc_56 = rtkix): mutating ONLY `ss_`/`el_` `out_` 8→1 compiles the
+    // same dsc clean; `N_`, `numWkSlicesPerDim`, `coreIdToWkSlice`, `coreIdToDsc`
+    // untouched. ONE is also the vendor fixtures' own per-core out geometry
+    // (slots=8, one slot per core — the only form the fixtures demonstrate), and
+    // the DDC maximizes the datastage upward itself once the min-check passes,
+    // so the work split, the landing bytes and every consumer are unchanged.
+    let space = if op.op().is_topk_pair() {
+        space.streaming_one(Dim::Out)
+    } else {
+        space
     };
 
     // ── labeledDs_ + primaryDsInfo_ (one entry per distinct Role). ──
     let mut labeled = Vec::with_capacity(views.len());
-    let mut primary: BTreeMap<&'static str, LayoutInfo> = BTreeMap::new();
-    let mut input_refs: Vec<String> = Vec::new();
-    let mut output_refs: Vec<String> = Vec::new();
-    for (i, v) in views.iter().enumerate() {
+    let mut primary = crate::wire::RoleLayouts::default();
+    let mut input_refs: Vec<crate::wire::LdsRef> = Vec::new();
+    let mut output_refs: Vec<crate::wire::LdsRef> = Vec::new();
+    for v in views.iter() {
         labeled.push(LabeledDs {
-            ldsIdx_: i as u32,
-            dsName_: format!("Tensor{i}"),
-            dsType_: v.role.ds_type(),
+            dsType_: v.role,
             // In the order this tensor's dims go to dxp (its proven `DeviceOrder`).
             scale_: match v.device_order {
-                Some(o) => o.positions.iter().map(|&j| v.scale[j].to_i64()).collect(),
-                None => v.scale.iter().map(|s| s.to_i64()).collect(),
+                Some(o) => o
+                    .positions
+                    .iter()
+                    .map(|&j| v.scale[j])
+                    .collect::<Vec<_>>()
+                    .into(),
+                None => v.scale.to_vec().into(),
             },
-            wordLength: v.df.word_length(),
             // Per-tensor dtype from the arg's typed `Df` (`v.df`, the SINGLE source of truth) — NOT a name
             // suffix. `Df::Fp32` → IEEE_FP32 (4-byte, the KSPLIT fp32-SFP-merge partials); `Df::Fp8` →
             // SEN143_FP8 (1-byte, the packed fp8 W8A8 path); `Df::Bf16` → BF16E; else SEN169_FP16. INERT for
@@ -3623,7 +3516,7 @@ pub fn emit_sdsc(
             // only `bmm_sen1p5.ddl` binds IEEE_FP32). NOTE: SEN169_FP16 is 1-6-9 (6-bit exp, bias 31) ⇒ max
             // finite ≈ 4.3e9, NOT 65504 (that is IEEE-fp16's 5-bit-exp max). Kani-proven
             // (`sen169_holds_attention_score_no_overflow`): a ~1e5 score is a NORMAL SEN169 value.
-            dataFormat_: v.df.dataformat(),
+            df: WireDf(v.df),
             // ⛔⛔⛔⛔⛔ A GATHER'S INDEX IS **HBM-ONLY** — no LX residency — and the scheduler refuses
             // the bake otherwise.
             //
@@ -3659,27 +3552,23 @@ pub fn emit_sdsc(
         // `out:128` fp8 kernel is "no suitable op mapping". The activation/output are single-stick (their
         // own `df`), so ONLY the fp8-matmul KERNEL takes this branch.
         let is_fp8_kernel = fp8_matmul && matches!(v.role, Role::Kernel);
-        primary.entry(v.role.ds_type()).or_insert_with(|| {
-            if is_transpose_out {
-                LayoutInfo {
-                    layoutDimOrder_: v.device_dims_order().to_vec(),
-                    stickDimOrder_: vec!["out", "mb"],
-                    stickSize_: vec![8, 8],
-                }
+        if !primary.contains_key(&v.role) {
+            let stick = if is_transpose_out {
+                Stick::TRANSPOSE_BLOCK
             } else if is_fp8_kernel {
-                LayoutInfo {
-                    layoutDimOrder_: v.device_dims_order().to_vec(),
-                    stickDimOrder_: vec!["in", "out"],
-                    stickSize_: vec![2, 64],
-                }
+                Stick::FP8_KERNEL
             } else {
+                // fp16/bf16: 64; fp32: 32; fp8/int8: 128
+                Stick::along(Dim::of_name(v.stick)?, v.df)
+            };
+            primary.insert_first(
+                v.role,
                 LayoutInfo {
-                    layoutDimOrder_: v.device_dims_order().to_vec(),
-                    stickDimOrder_: vec![v.stick],
-                    stickSize_: vec![v.df.elems_per_stick()], // fp16/bf16: 64; fp32: 32; fp8/int8: 128
-                }
-            }
-        });
+                    layoutDimOrder_: Dim::of_names(v.device_dims_order())?.into(),
+                    stick,
+                },
+            );
+        }
     }
     // computeOp_ wiring: `Tensor{i}-idx{i}`. The inputs are EXACTLY the ones the DDL template binds —
     // `OpSpec::bound_inputs`, the list `OpSpec::new` checked — and the output is the last arg. An
@@ -3689,15 +3578,15 @@ pub fn emit_sdsc(
     // `inputLabeledDs ["Tensor0-idx0"]`, `outputLabeledDs ["Tensor2-idx2"]`,
     // `indirectAccessIndexLabeledDs ["Tensor1-idx1"]`, the index in exactly one list.
     for i in op.bound_inputs() {
-        input_refs.push(format!("Tensor{i}-idx{i}"));
+        input_refs.push(crate::wire::LdsRef(i as u32));
     }
-    output_refs.push(format!("Tensor{out_idx}-idx{out_idx}"));
+    output_refs.push(crate::wire::LdsRef(out_idx as u32));
     // A reduction accumulator is BOTH an input AND the output (matches the reduce fixture: accum is
     // inputLabeledDs[1] and the sole outputLabeledDs) — when the op's DDL template binds it so, which
     // `OpSpec::new` decided over the operands the op was built with, and checked against the
     // template's arity there.
     if op.accum_is_input() {
-        input_refs.push(format!("Tensor{out_idx}-idx{out_idx}"));
+        input_refs.push(crate::wire::LdsRef(out_idx as u32));
     }
 
     // ⛔⛔⛔⛔⛔ A GATHER ON A `KERNEL`-BEARING OP IS REFUSED AT BUILD — EXCEPT THE ONE FORM THE CARD
@@ -3745,7 +3634,7 @@ pub fn emit_sdsc(
         }
         None => false,
     };
-    let kernel_bearing = primary.len() > 1 && primary.contains_key("KERNEL");
+    let kernel_bearing = primary.len() > 1 && primary.contains_key(&Role::Kernel);
     if op.indirect().is_some() && kernel_bearing && !token_plane {
         return Err(SuperDscError(format!(
             "op '{op_name}': a GATHER is declared on an op whose primaryDsInfo_ carries a KERNEL \
@@ -3761,6 +3650,12 @@ pub fn emit_sdsc(
             primary.keys().collect::<Vec<_>>()
         )));
     }
+    // The one admitted gathered-KERNEL shape schedules only with the explorer off.
+    let explore = if op.indirect().is_some() && kernel_bearing {
+        crate::wire::ChunkExplore::Skip
+    } else {
+        crate::wire::ChunkExplore::Run
+    };
 
     // ── scheduleTree_ : one AllocNode per distinct dataspace (deduped by name). ──
     // REAL per-core HBM addresses (#50): each arg lives in its OWN 16 GiB HBM
@@ -3773,10 +3668,9 @@ pub fn emit_sdsc(
     let mut out_addr_seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     // ONE NODE PER OPERAND — `ScheduleTree::of_operands` walks the op's own operand list, which
     // `OpSpec::new` made non-empty, and hands each node the tree's address mint.
-    let tree = ScheduleTree::of_operands(op, folds, |i, mint| {
+    let (tree, bases) = ScheduleTree::of_operands(op, folds, |i, mint| {
         let v = &views[i];
         let comp = v.allocation.component();
-        let name = format!("allocate-Tensor{i}_{comp}");
         // This operand's side of a gathered access, if the op declares one. Derived from the op's
         // single `Option`, never from a per-operand flag, so the index and value sides cannot
         // disagree about which pair they belong to.
@@ -3858,13 +3752,13 @@ pub fn emit_sdsc(
         // KERNEL predicate, exactly the `hasDimensionReuse` condition that gates dxp's own reuse-path
         // handling of the gather.
         if let Some(IndirectRole::Value { pins, .. }) = &indirect_role
-            && primary.contains_key("KERNEL")
+            && primary.contains_key(&Role::Kernel)
         {
             for &d in v.layout.iter() {
                 if pins.iter().any(|&(pd, _)| pd == d) {
                     continue;
                 }
-                let split = iter.split_of(d);
+                let split = iter.split_of_name(d);
                 if split > 1 {
                     return Err(SuperDscError(format!(
                         "op {op_name}: operand {i} ('{}') is the gathered VALUE tensor, and the \
@@ -3881,7 +3775,7 @@ pub fn emit_sdsc(
         // (build_coordinates) and the per-core START (per_core_addr). Neither derives its own, so the walk
         // and start cannot address the tensor differently — a divergence is not representable (task #11).
         let sl = view_stick_layout(v, iter);
-        let coordinates = build_coordinates(v, &sl, iter, fp8_matmul, op.is_reduction());
+        let coordinates = build_coordinates(v, &sl, iter, fp8_matmul, op.is_reduction())?;
         // SLICE read offset (intra-tensor): a sliced operand (RoPE's x[half:]) reads
         // from `seg_base + offset_elems·wordLength`. `per_core_addr` adds the per-core
         // work-slice offset on top of this intra-segment base.
@@ -3916,7 +3810,7 @@ pub fn emit_sdsc(
             let mut clamped = 1u64;
             for (li, &d) in v.layout.iter().enumerate() {
                 let ext = match v.scale.get(li).map(Scale::is_active) {
-                    Some(true) => iter.extent(d) as u64,
+                    Some(true) => iter.extent_of_name(d) as u64,
                     _ if d == v.stick => v.df.elems_per_stick() as u64,
                     _ => 1,
                 };
@@ -4009,48 +3903,46 @@ pub fn emit_sdsc(
                 l.declare_arrangement(v.name, arrangement)?;
             }
         }
-        let per_core = per_core_addr(seg_base, v, &sl, iter, &wk_slice, intra_base, cores)?;
+        let starts = core_starts(seg_base, v, &sl, iter, intra_base)?;
         // A gathered or scattered COPY's index past one stick (the token-plane matmul's gathered
         // kernel keeps its own probe-proven spelling, one start for every core).
-        let per_core = match &indirect_role {
+        let starts = match &indirect_role {
             Some(IndirectRole::Index { pins, .. }) if !kernel_bearing => {
-                index_stick_starts(op_name, per_core, &op.iter, pins, &wk_slice)?
+                match index_stick(op_name, &op.iter, pins)? {
+                    Some(ix) => starts.with_index(ix),
+                    None => starts,
+                }
             }
-            _ => per_core,
+            _ => starts,
         };
-        // No two cores of an OUTPUT tensor may share a byte address (aliased write) — EXCEPT a K-split
-        // matmul, where the `k` cores each contract a K-slice into a PARTIAL product that dxp
-        // PSUM-accumulates into the SHARED output tile (torch-spyre's reduction-dim split). That case is
-        // legitimate ONLY when a dim the op REDUCES — split, and absent from THIS output's layout (`in`
-        // for a matmul, whose output is `[mb,out]`) — is the one split. An `mb`/`out` shared output is
-        // still a real collision, so the guard stays for every non-reduction split.
+        // No two cores of an OUTPUT tensor may share a byte address (aliased write) — EXCEPT the cores
+        // of one cross-core reduction chain: a dim the op reduces, cut across cores
+        // ([`WorkSplit::reduces_across_cores_along`]) and not carried by this output, is one whose
+        // cores each hold a PARTIAL that dxp combines into the SHARED output (a K-split matmul's PSUM
+        // accumulation, torch-spyre's reduction-dim split). Every other shared output is a real
+        // collision, so the guard stays for every other split.
         //
-        // ⭐ AND A SEEDED REDUCE SPLIT ALONG THE AXIS IT REDUCES — the same law for the reduce family's
-        // own cross-core combine: `summeanmaxexx2.ddl` binds `genericpartialreduction` and rings each
-        // core's partial over its `core_to_core_communication(%reduce_dim…)` (FMAX for max, FMA16 for
-        // sum), the last core writing the row's result. The reduced dim is present in the accum's layout
-        // but COLLAPSED there (`Scale::RedStick`), so every core addresses the same accum stick — the
-        // shared output the ring writes. Admitted only for that exact shape AND only for an op whose
-        // template provably carries the combine (`OpFunc::template_combines_a_core_split_reduction`, a
-        // const table), never because "it is a reduce".
-        let collapsed_reduction_split = op.is_reduction()
-            && op.op().template_combines_a_core_split_reduction()
-            && op.iter.dims().iter().any(|d| {
-                d.is_reduction
-                    && op.iter.split_of(d.name) > 1
-                    && v.layout
+        // ⭐ A SEEDED REDUCE combines only where its template provably carries the combine
+        // (`OpFunc::template_combines_a_core_split_reduction`, a const table): `summeanmaxexx2.ddl`
+        // binds `genericpartialreduction` and rings each core's partial over its
+        // `core_to_core_communication(%reduce_dim…)` (FMAX for max, FMA16 for sum), the last core
+        // writing the row's result — never because "it is a reduce".
+        let reduction_split = (!op.op().reduction_binding().accum_is_input()
+            || op.op().template_combines_a_core_split_reduction())
+            && crate::wire::Dim::ALL.into_iter().any(|d| {
+                work.reduces_across_cores_along(d)
+                    && !v
+                        .layout
                         .iter()
-                        .position(|&l| l == d.name)
-                        .is_some_and(|li| v.scale.get(li).is_some_and(|s| s.is_stick_reduction()))
+                        .position(|&l| l == d.name())
+                        .is_some_and(|li| v.scale.get(li).is_some_and(|s| s.is_active()))
             });
-        let reduction_split =
-            (op.iter.split_of("in") > 1 && !v.layout.contains(&"in")) || collapsed_reduction_split;
         if matches!(v.role, Role::Output)
             && !v.is_input
             && !v.allocation.is_lx()
             && !reduction_split
         {
-            for &a in &per_core {
+            for a in (0..cores).map(|c| starts.at(work, c)) {
                 if !out_addr_seen.insert(a) {
                     return Err(SuperDscError(format!(
                         "op {op_name}: OUTPUT tensor {i} ('{}') emits a COLLIDING per-core HBM \
@@ -4061,116 +3953,119 @@ pub fn emit_sdsc(
                 }
             }
         }
-        let addr = mint.concrete(&per_core);
+        let (addr, base) = mint.concrete(starts);
         // The order dxp reads this view's dims in, innermost first, as positions in `v.layout` — set
         // only where it is not `v.layout`'s, and a proven permutation of it (`DeviceOrder`).
         let device_from = v.device_order;
-        Ok(AllocNode {
-            nodeType_: "allocate",
-            name_: name,
-            prev_: String::new(),
-            ldsIdx_: i as u32,
-            component_: comp,
-            // ⛔⛔⛔⛔⛔ A GATHERED VALUE TENSOR IS **NOT** SYMBOLIC — `Some(0)`, IBM's paged fixture's
-            // own value, and this was `Some(1)`.
-            //
-            // MEASURED ON THE CARD POD: with `Some(1)` and a concrete per-core address, dbo refuses the
-            // bake —
-            //   `dbo: DtException: Symbol operand does not exist: 34360262656,
-            //    VariableDefinition.cpp:303`
-            // — 34360262656 being the operand's real BYTE ADDRESS, read as a symbol id. `Some(1)` says
-            // "the start address in `startAddressCoreCorelet_.data_` is a symbol id, resolve it", and
-            // ours holds a concrete address (`AddrMint::concrete`, not `AddrMint::symbolic`). The two must
-            // agree, and the flag was set without the address ever changing.
-            //
-            // ⛔ AND THE FIX IS TO DROP THE FLAG, NOT TO MINT A SYMBOL, because the two vendor fixtures
-            // disagree and the PAGED one governs:
-            //   dxp/test/test_gather_1core/sdsc_1.json  value  isStartAddrSymbolic_ 1, data_ "-1"
-            //   dcg/.../test/sdsc_add_paged_l3lu.json   value  isStartAddrSymbolic_ 0, data_ "128000"
-            // The dxp file is a unit test OF THE SYMBOLIC PATH — its own `bundle.mlir` says so, and
-            // passes `%base_addr` with `symbol_ids=[-1]` to trigger it. IBM's paged attention, which is
-            // the case this emitter is reproducing, uses a CONCRETE base.
-            //
-            // ⭐ AND THAT SETTLES WHAT `base_addr` IS, which nothing else could: dxp's
-            // `addr = idx * skip_addr + base_addr` adds the index to the operand's OWN declared start,
-            // so the plane / kv-head / slot / feature terms the score leg bakes into its offset SURVIVE
-            // and the index supplies only the PAGE term. That is exactly the arithmetic
-            // `gather_entries_per_page` assumes.
-            isStartAddrSymbolic_: match &indirect_role {
-                Some(IndirectRole::Value { .. }) => Some(0),
-                None | Some(IndirectRole::Index { .. }) => None,
-            },
-            // torch-spyre emits the HOST dim order verbatim (`[mb, in]`, mb-outermost) even for a
-            // stick-major tensor — dxp applies `get_generic_stick_layout` INTERNALLY when it reconstructs
-            // the stick-blocked `device_size` from `-1`, so the mb-outermost label + `-1` already yields the
-            // stick-major walk (`element_torchspyre_parity`). Reordering here DIVERGES from the golden.
-            // A view that states its own device order (two row dims, read innermost-first by dxp) is
-            // the one exception, and states it on the view.
-            layoutDimOrder_: v.device_dims_order().to_vec(),
-            // ── The ON-CARD WALK, DERIVED from the SAME `sl` the per-core START uses (`StickLayout::
-            // max_dim_sizes`) so the two cannot disagree. Stick-blocked (`RowBlocked`/`Kernel`) ⇒ `-1` per
-            // dim (dxp reconstructs the RowBlocked device_size from N_/layoutDimOrder_/stickSize_ and
-            // coarse-tiles M — torch-spyre parity, _create_sdsc_tensors:491; the prior matmul→ACTUAL-extents
-            // left mb>1 rows partial on-card). A `Flat`/head-major start is row-major, NOT stick-blocked, so
-            // it pins the ACTUAL extents instead — forcing `-1` there told the card to walk RowBlocked over a
-            // row-major buffer (the producer-Flat / card-RowBlocked scramble). Decode (M=1) tiles trivially.
-            // ⛔⛔⛔ THE OPERAND'S OWN DEVICE EXTENTS, NOT THE OP'S ITERATION EXTENTS.
-            //
-            // `TensorArg::with_device_extent` means "this op ITERATES a window of a LARGER
-            // allocation, so derive strides from the allocation". The arrangement
-            // (`view_stick_layout`) honours it and the per-core START (`per_core_addr`) honours it —
-            // both through `DeviceExtents::of_view` — but this line built its own extent vector from
-            // `op.iter.extent`, so a declaration moved OUR addresses and NEVER REACHED THE CARD.
-            //
-            // For a pinned (`Flat`/row-major) walk `maxDimSizes_` IS the walk dxp reconstructs, so a
-            // windowed operand was walked at its ITERATION pitch. MEASURED: a head-batched
-            // accumulator op declaring `mb = mq*hd/lanes` still emitted `max=[nqh, mq, lanes]`, i.e.
-            // it strode `y` by `mq*lanes` where the token stream needs `mq*hd` — short by exactly the
-            // slab count, inert at `hd == one stick`, silently wrong above it.
-            //
-            // Same "declared extent read in one place and dropped in another" hole `DeviceExtents`
-            // exists to close; this was its third reader and it was missed. All three now derive from
-            // ONE call, so a declaration cannot be honoured for the address and ignored for the walk.
-            //
-            // `Span::Swept` with NO declaration reproduces `op.iter.extent(d)` exactly, and no
-            // operand in any shipped bundle declares one — so every existing bundle is byte-identical.
-            //
-            // A window's extent only, never a pitch's (`ArgView::window_extents`): `maxDimSizes_`
-            // is a size cap, never a stride (`dsc/dsc2.cpp:2806-2815`); a landing past the swept
-            // extent is moved by `backGapCore_` alone (`:2900-2926`), which a pitched axis carries
-            // (`crate::wire::BackGap`). A pinned walk is inert (card-measured byte-identical
-            // `init_binary`). So an operand that strides past its sweep states a pitch, or carries
-            // the stride in `N_` (the windowed matmul's kernel `in`, `assemble_matmul_windowed`,
-            // whose gap form awaits a card proof).
-            maxDimSizes_: {
-                let swept: Vec<usize> = v.layout.iter().map(|&d| iter.extent(d) as usize).collect();
-                let stick_pos = v
-                    .layout
+        Ok((
+            AllocNode {
+                nodeType_: "allocate",
+                ldsIdx_: i as u32,
+                component_: comp,
+                // ⛔⛔⛔⛔⛔ A GATHERED VALUE TENSOR IS **NOT** SYMBOLIC — `Some(0)`, IBM's paged fixture's
+                // own value, and this was `Some(1)`.
+                //
+                // MEASURED ON THE CARD POD: with `Some(1)` and a concrete per-core address, dbo refuses the
+                // bake —
+                //   `dbo: DtException: Symbol operand does not exist: 34360262656,
+                //    VariableDefinition.cpp:303`
+                // — 34360262656 being the operand's real BYTE ADDRESS, read as a symbol id. `Some(1)` says
+                // "the start address in `startAddressCoreCorelet_.data_` is a symbol id, resolve it", and
+                // ours holds a concrete address (`AddrMint::concrete`, not `AddrMint::symbolic`). The two must
+                // agree, and the flag was set without the address ever changing.
+                //
+                // ⛔ AND THE FIX IS TO DROP THE FLAG, NOT TO MINT A SYMBOL, because the two vendor fixtures
+                // disagree and the PAGED one governs:
+                //   dxp/test/test_gather_1core/sdsc_1.json  value  isStartAddrSymbolic_ 1, data_ "-1"
+                //   dcg/.../test/sdsc_add_paged_l3lu.json   value  isStartAddrSymbolic_ 0, data_ "128000"
+                // The dxp file is a unit test OF THE SYMBOLIC PATH — its own `bundle.mlir` says so, and
+                // passes `%base_addr` with `symbol_ids=[-1]` to trigger it. IBM's paged attention, which is
+                // the case this emitter is reproducing, uses a CONCRETE base.
+                //
+                // ⭐ AND THAT SETTLES WHAT `base_addr` IS, which nothing else could: dxp's
+                // `addr = idx * skip_addr + base_addr` adds the index to the operand's OWN declared start,
+                // so the plane / kv-head / slot / feature terms the score leg bakes into its offset SURVIVE
+                // and the index supplies only the PAGE term. That is exactly the arithmetic
+                // `gather_entries_per_page` assumes.
+                isStartAddrSymbolic_: match &indirect_role {
+                    Some(IndirectRole::Value { .. }) => Some(ConcreteStart),
+                    None | Some(IndirectRole::Index { .. }) => None,
+                },
+                // torch-spyre emits the HOST dim order verbatim (`[mb, in]`, mb-outermost) even for a
+                // stick-major tensor — dxp applies `get_generic_stick_layout` INTERNALLY when it reconstructs
+                // the stick-blocked `device_size` from `-1`, so the mb-outermost label + `-1` already yields the
+                // stick-major walk (`element_torchspyre_parity`). Reordering here DIVERGES from the golden.
+                // A view that states its own device order (two row dims, read innermost-first by dxp) is
+                // the one exception, and states it on the view.
+                layoutDimOrder_: Dim::of_names(v.device_dims_order())?.into(),
+                // ── The ON-CARD WALK, DERIVED from the SAME `sl` the per-core START uses (`StickLayout::
+                // max_dim_sizes`) so the two cannot disagree. Stick-blocked (`RowBlocked`/`Kernel`) ⇒ `-1` per
+                // dim (dxp reconstructs the RowBlocked device_size from N_/layoutDimOrder_/stickSize_ and
+                // coarse-tiles M — torch-spyre parity, _create_sdsc_tensors:491; the prior matmul→ACTUAL-extents
+                // left mb>1 rows partial on-card). A `Flat`/head-major start is row-major, NOT stick-blocked, so
+                // it pins the ACTUAL extents instead — forcing `-1` there told the card to walk RowBlocked over a
+                // row-major buffer (the producer-Flat / card-RowBlocked scramble). Decode (M=1) tiles trivially.
+                // ⛔⛔⛔ THE OPERAND'S OWN DEVICE EXTENTS, NOT THE OP'S ITERATION EXTENTS.
+                //
+                // `TensorArg::with_device_extent` means "this op ITERATES a window of a LARGER
+                // allocation, so derive strides from the allocation". The arrangement
+                // (`view_stick_layout`) honours it and the per-core START (`per_core_addr`) honours it —
+                // both through `DeviceExtents::of_view` — but this line built its own extent vector from
+                // `op.iter.extent`, so a declaration moved OUR addresses and NEVER REACHED THE CARD.
+                //
+                // For a pinned (`Flat`/row-major) walk `maxDimSizes_` IS the walk dxp reconstructs, so a
+                // windowed operand was walked at its ITERATION pitch. MEASURED: a head-batched
+                // accumulator op declaring `mb = mq*hd/lanes` still emitted `max=[nqh, mq, lanes]`, i.e.
+                // it strode `y` by `mq*lanes` where the token stream needs `mq*hd` — short by exactly the
+                // slab count, inert at `hd == one stick`, silently wrong above it.
+                //
+                // Same "declared extent read in one place and dropped in another" hole `DeviceExtents`
+                // exists to close; this was its third reader and it was missed. All three now derive from
+                // ONE call, so a declaration cannot be honoured for the address and ignored for the walk.
+                //
+                // `Span::Swept` with NO declaration reproduces `op.iter.extent(d)` exactly, and no
+                // operand in any shipped bundle declares one — so every existing bundle is byte-identical.
+                //
+                // A window's extent only, never a pitch's (`ArgView::window_extents`): `maxDimSizes_`
+                // is a size cap, never a stride (`dsc/dsc2.cpp:2806-2815`); a landing past the swept
+                // extent is moved by `backGapCore_` alone (`:2900-2926`), which a pitched axis carries
+                // (`crate::wire::BackGap`). A pinned walk is inert (card-measured byte-identical
+                // `init_binary`). So an operand that strides past its sweep states a pitch, or carries
+                // the stride in `N_` (the windowed matmul's kernel `in`, `assemble_matmul_windowed`,
+                // whose gap form awaits a card proof).
+                maxDimSizes_: {
+                    let swept: Vec<usize> = v
+                        .layout
+                        .iter()
+                        .map(|&d| iter.extent_of_name(d) as usize)
+                        .collect();
+                    let stick_pos = v
+                        .layout
+                        .iter()
+                        .position(|&d| d == v.stick)
+                        .unwrap_or(usize::MAX);
+                    let device: Vec<i64> = crate::sdsc_abstract::DeviceExtents::of_view(
+                        &swept,
+                        &v.window_extents(),
+                        stick_pos,
+                        &vec![true; v.layout.len()],
+                        crate::sdsc_abstract::Span::Swept,
+                    )
+                    .dims()
                     .iter()
-                    .position(|&d| d == v.stick)
-                    .unwrap_or(usize::MAX);
-                let device: Vec<i64> = crate::sdsc_abstract::DeviceExtents::of_view(
-                    &swept,
-                    &v.window_extents(),
-                    stick_pos,
-                    &vec![true; v.layout.len()],
-                    crate::sdsc_abstract::Span::Swept,
-                )
-                .dims()
-                .iter()
-                .map(|&e| e as i64)
-                .collect();
-                let walk = sl.device_walk(&device);
-                // Paged only on the gathered value side. Every pin was resolved against this operand's
-                // own layout above, so `paged_at` cannot be the thing that drops one.
-                let walk = if paged_dims.is_empty() {
-                    walk
-                } else {
-                    walk.clone().paged_at(&paged_dims).unwrap_or(walk)
-                };
-                // In the order `layoutDimOrder_` states the dims. The walk is built from this view's
-                // own extents, one per `layout` dim, so its rank is the order's.
-                match device_from {
+                    .map(|&e| e as i64)
+                    .collect();
+                    let walk = sl.device_walk(&device);
+                    // Paged only on the gathered value side. Every pin was resolved against this operand's
+                    // own layout above, so `paged_at` cannot be the thing that drops one.
+                    let walk = if paged_dims.is_empty() {
+                        walk
+                    } else {
+                        walk.clone().paged_at(&paged_dims).unwrap_or(walk)
+                    };
+                    // In the order `layoutDimOrder_` states the dims. The walk is built from this view's
+                    // own extents, one per `layout` dim, so its rank is the order's.
+                    match device_from {
                     None => walk,
                     Some(from) => walk.reordered(from).ok_or_else(|| {
                         SuperDscError(format!(
@@ -4179,69 +4074,70 @@ pub fn emit_sdsc(
                         ))
                     })?,
                 }
-            },
-            // ── INDIRECT (GATHERED) HBM ACCESS ──
-            // Reproduces `dxp/test/test_gather_1core/sdsc_1.json`, the vendor fixture that BAKES:
-            // the two nodes CROSS-LINK (each names the other) and the compute op names the index
-            // side. Driven by ONE `Option` on the op, so a half-declared pair — which lowers to a
-            // message-less `map::at` inside dxp — is unrepresentable rather than caught late.
-            //
-            // `None` (every op today) yields exactly the previous three values, so this is
-            // byte-identical for every shipped bundle. A test asserts that rather than trusting it.
-            indirectAllocType_: match &indirect_role {
-                None => "no_indirection",
-                Some(IndirectRole::Index { .. }) => "index_tensor",
-                Some(IndirectRole::Value { .. }) => "value_tensor",
-            },
-            relatedIndirectAccessAlloc_: indirect_role.as_ref().map(|r| {
-                // The partner's node name, built by the SAME `format!` as `name` above so the
+                },
+                // ── INDIRECT (GATHERED) HBM ACCESS ──
+                // Reproduces `dxp/test/test_gather_1core/sdsc_1.json`, the vendor fixture that BAKES:
+                // the two nodes CROSS-LINK (each names the other) and the compute op names the index
+                // side. Driven by ONE `Option` on the op, so a half-declared pair — which lowers to a
+                // message-less `map::at` inside dxp — is unrepresentable rather than caught late.
+                //
+                // `None` (every op today) yields exactly the previous three values, so this is
+                // byte-identical for every shipped bundle. A test asserts that rather than trusting it.
+                //
+                // Each side names its partner's node by the SAME [`AllocName`] as `name` above, so the
                 // cross-link cannot drift from the node it points at.
-                let partner = match r {
-                    IndirectRole::Index { value, .. } => value,
-                    IndirectRole::Value { index, .. } => index,
-                };
-                format!(
-                    "allocate-Tensor{partner}_{}",
-                    views[*partner].allocation.component()
-                )
-            }),
-            // Only the INDEX side carries a tensor type; the vendor's value node omits it.
-            //
-            // ⭐⭐⭐ AND THE SPELLING IS `"index"` ON EVERY PATH — the 2026-10-09 wall-#8 law. An
-            // `"address"`-typed index means the buffer ALREADY HOLDS page addresses and the value
-            // tensor's start is only a within-page offset (GatherBuffers.cpp:198-208 zeroes it after
-            // the vendor's own conversion: "the value tensor start address is the offset within a
-            // page, that we do not need"). Spelling `"address"` while the mint still writes RAW
-            // EXPERT IDS and the value start still carries the ABSOLUTE bank base is doubly wrong:
-            // dcc routes that start into the EAR-domain mutable constant modulo 2^31 sticks-domain
-            // wrap, and the EAR range is 2^21·128 B = 2^28 fp8 elements — so at 26b, gate/up chunk
-            // c10's base 17,460,359,424 (mod 2^31 = 280,490,240 > 268,435,456) refused with
-            // `MutableAddrSplitting.cpp:814 EAR overflow` (probe-pinned: start 17,229,672,704 and
-            // 4,400,000,000 bake; 17,460,359,424, 268,435,457 and 278,435,456 refuse; the KV gather
-            // — `"index"`-typed — is clean at the SAME 17,460,359,424). `"index"` instead engages the
-            // vendor's GatherIndexConversion: it builds an INT32IDXTOADDR sdsc per gather computing
-            // `base + e·skip` in the INTEGER domain (base = value start/256, skip = the per-plane
-            // stride — 704·256 B = exactly one expert's chunk plane for the chunk-major bank, so the
-            // chunk-major law needs NO extra emission), zeroes the value start, and flips the index
-            // type to ADDRESS itself (GatherBuffers.cpp:199) before the scheduler's reuse path reads
-            // it — `isIndexLds` (L3DlOpsScheduler.cpp:7614) passes on the CONVERTED descriptor. The
-            // earlier `"index"`-died-at-`:1517`/`:1535` finding was the pre-wall-2/3 mint form; at
-            // the current form the whole m>1 group bakes `RC=0` with the conversion ENGAGED
-            // (init_binary grows by 185,856 B over 128 gathered sdscs — the idx2addr programs). The
-            // fp32 mint must NOT compute the addresses itself: the base needs 26+ bits and fp32
-            // carries 24.
-            indexTensorType_: match &indirect_role {
-                Some(IndirectRole::Index { .. }) => Some("index"),
-                None | Some(IndirectRole::Value { .. }) => None,
+                //
+                // Only the INDEX side carries a tensor type; the vendor's value node omits it.
+                //
+                // ⭐⭐⭐ AND THE SPELLING IS `"index"` ON EVERY PATH — the 2026-10-09 wall-#8 law. An
+                // `"address"`-typed index means the buffer ALREADY HOLDS page addresses and the value
+                // tensor's start is only a within-page offset (GatherBuffers.cpp:198-208 zeroes it after
+                // the vendor's own conversion: "the value tensor start address is the offset within a
+                // page, that we do not need"). Spelling `"address"` while the mint still writes RAW
+                // EXPERT IDS and the value start still carries the ABSOLUTE bank base is doubly wrong:
+                // dcc routes that start into the EAR-domain mutable constant modulo 2^31 sticks-domain
+                // wrap, and the EAR range is 2^21·128 B = 2^28 fp8 elements — so at 26b, gate/up chunk
+                // c10's base 17,460,359,424 (mod 2^31 = 280,490,240 > 268,435,456) refused with
+                // `MutableAddrSplitting.cpp:814 EAR overflow` (probe-pinned: start 17,229,672,704 and
+                // 4,400,000,000 bake; 17,460,359,424, 268,435,457 and 278,435,456 refuse; the KV gather
+                // — `"index"`-typed — is clean at the SAME 17,460,359,424). `"index"` instead engages the
+                // vendor's GatherIndexConversion: it builds an INT32IDXTOADDR sdsc per gather computing
+                // `base + e·skip` in the INTEGER domain (base = value start/256, skip = the per-plane
+                // stride — 704·256 B = exactly one expert's chunk plane for the chunk-major bank, so the
+                // chunk-major law needs NO extra emission), zeroes the value start, and flips the index
+                // type to ADDRESS itself (GatherBuffers.cpp:199) before the scheduler's reuse path reads
+                // it — `isIndexLds` (L3DlOpsScheduler.cpp:7614) passes on the CONVERTED descriptor. The
+                // earlier `"index"`-died-at-`:1517`/`:1535` finding was the pre-wall-2/3 mint form; at
+                // the current form the whole m>1 group bakes `RC=0` with the conversion ENGAGED
+                // (init_binary grows by 185,856 B over 128 gathered sdscs — the idx2addr programs). The
+                // fp32 mint must NOT compute the addresses itself: the base needs 26+ bits and fp32
+                // carries 24.
+                indirection: {
+                    let partner = |at: usize| AllocName {
+                        operand: at as u32,
+                        component: views[at].allocation.component(),
+                    };
+                    match &indirect_role {
+                        None => Indirection::None,
+                        Some(IndirectRole::Index { value, .. }) => Indirection::Index {
+                            value: partner(*value),
+                            holds: IndexHolds::Indices,
+                        },
+                        Some(IndirectRole::Value { index, .. }) => Indirection::Value {
+                            index: partner(*index),
+                        },
+                    }
+                },
+                startAddressCoreCorelet_: addr,
+                // ⭐ A PITCHED AXIS's walk — the gap past the WHOLE swept extent, built once where the
+                // pitch was stated (`Pitch::past`) and READ here, never re-derived
+                // (`crate::wire::BackGap::of_hbm_view`). `None` on every view that states no pitch, so
+                // every such descriptor is byte-identical.
+                backGapCore_: crate::wire::BackGap::of_hbm_view(v),
+                coordinates_: coordinates,
             },
-            startAddressCoreCorelet_: addr,
-            // ⭐ A PITCHED AXIS's walk — the gap past the WHOLE swept extent, built once where the
-            // pitch was stated (`Pitch::past`) and READ here, never re-derived
-            // (`crate::wire::BackGap::of_hbm_view`). `None` on every view that states no pitch, so
-            // every such descriptor is byte-identical.
-            backGapCore_: crate::wire::BackGap::of_hbm_view(v),
-            coordinates_: coordinates,
-        })
+            base,
+        ))
     })?;
 
     // ⭐⭐⭐ AN OP FUNC WHOSE DDL READS NAMED EXTERNAL CONSTANTS SUPPLIES THEM HERE — `constantInfo_`,
@@ -4264,27 +4160,24 @@ pub fn emit_sdsc(
     //
     // ⛔ THE TABLE IS THE WHOLE CONDITION: `op_consts()` is empty for every other op func, so every
     // shipped descriptor is byte-identical.
-    let constant_info = if !op.op().op_consts().is_empty() {
-        // ⭐ THE SAME POST-2026-09 CONTRACT THE REDUCE ARMS BELOW WRITE: `data_` is a FoldManager
-        // OBJECT (`fold_manager_const`), one entry per named constant, NO `allocations_` (the
-        // validator's additionalProperties-style rejection killed that field). Each value is ONE
-        // SEN169 word — the DDL reads it per-element out of `dataFormat_`.
+    let mut constants = if !op.op().op_consts().is_empty() {
+        // One entry per named constant, written as the reduce arms' are ([`ConstantInfo::written`]).
+        // Each value is ONE SEN169 word — the DDL reads it per-element out of `dataFormat_`.
         named_sen169_consts(
             op.op()
                 .op_consts()
                 .iter()
                 .map(|&(cname, v)| (cname, sen169_bits(v))),
-            folds,
         )
     } else {
         match op.op_info() {
-            OpInfo::SfpConstTable => sfp_constant_table(folds),
-            OpInfo::ReduceScaling(packed) => scaling_factor_const(packed, folds),
-            OpInfo::ReduceScalingFp32(bits) => scaling_factor_const_fp32(bits, folds),
-            OpInfo::Exx2Scale(bits) => exx2_consts(bits, folds),
+            OpInfo::SfpConstTable => sfp_constant_table(),
+            OpInfo::ReduceScaling(packed) => scaling_factor_const(packed),
+            OpInfo::ReduceScalingFp32(bits) => scaling_factor_const_fp32(bits),
+            OpInfo::Exx2Scale(bits) => exx2_consts(bits),
             // A `clip`'s bounds are its own data, written exactly as a table's constants are.
-            OpInfo::Clip(bounds) => named_sen169_consts(bounds.named_words().into_iter(), folds),
-            OpInfo::None | OpInfo::FusedEpilogue { .. } => serde_json::json!({}),
+            OpInfo::Clip(bounds) => named_sen169_consts(bounds.named_words().into_iter()),
+            OpInfo::None | OpInfo::FusedEpilogue { .. } => Vec::new(),
         }
     };
     // ⭐ THE SAMV COORDINATE MASK (a padded reduce's identity-valued padding): when the op
@@ -4302,44 +4195,23 @@ pub fn emit_sdsc(
     // Both stay empty/-1 for every stick-aligned reduce, byte-identical to before this field
     // existed. The fixture's own `maskingConstId_: 8` counts ITS eight preceding constants;
     // ours is 1 — `scaling_factor` occupies "0".
-    let (constant_info, coordinate_masking, masking_const_id) = match op.coordinate_mask() {
-        None => (constant_info, BTreeMap::new(), -1),
-        Some(m) => {
-            let mut entries = constant_info.as_object().cloned().unwrap_or_default();
-            let idx = entries.len() as i64;
-            entries.insert(
-                idx.to_string(),
-                serde_json::json!({
-                    "dataFormat_": "SEN169_FP16",
-                    "name_": "samv-maskvalue",
-                    "data_": fold_manager_const(m.mask_bits, folds)
-                }),
-            );
-            let mut dims: BTreeMap<String, Vec<[i64; 2]>> = BTreeMap::new();
-            dims.insert(m.dim.to_string(), vec![[m.valid as i64, m.pad as i64]]);
-            (serde_json::Value::Object(entries), dims, idx)
+    let masking = op.coordinate_mask().map(|m| {
+        let constant = constants.len() as u32;
+        constants.push(NamedConstant {
+            name: "samv-maskvalue",
+            df: Df::Fp16,
+            word: m.mask_bits,
+        });
+        crate::wire::CoordinateMasking {
+            dim: m.dim,
+            valid: m.valid,
+            pad: m.pad,
+            constant,
         }
-    };
-    // torch-spyre's `generate_constant_info` returns the JSON *string* "{}" for the
-    // EMPTY case and a DICT only when populated. VERIFIED on the REAL frontend (compiled
-    // `torch.rsqrt` + `F.rms_norm`): rsqrt/add/mul → `"constantInfo_": "{}"` (a str), the
-    // `mean` op's scaling_factor → a dict. The empty OBJECT `{}` is FALSY in dxp's Python
-    // (`if constantInfo_:`), so the SFP constant-table / Newton-Raphson-refine setup is
-    // SKIPPED — transcendentals collapse to their seed (rsqrt→1/x, sqrt→identity): the
-    // 35×-magnitude rmsnorm bug, with the matmul (no SFP, no NR) unaffected. The truthy
-    // string "{}" makes dxp run the setup so the NR refinement executes on-card.
-    //
-    // ⛔ THE VENDOR TOPK PAIR IS THE EXCEPTION — BOTH its fixtures ship the falsy empty OBJECT,
-    // and falsy is CORRECT for it: `topk.ddl` reads no external constant (its negInf/negOne/one
-    // ride its own `ddl.define_constant` LRFs) and has no NR refinement to run, so the truthy
-    // string can only install a table the template never consumes. See
-    // [`OpFunc::is_topk_pair`] for the fixture citations.
-    let constant_info =
-        if !op.op().is_topk_pair() && constant_info.as_object().is_some_and(|o| o.is_empty()) {
-            serde_json::Value::String("{}".to_string())
-        } else {
-            constant_info
-        };
+    });
+    // With none, the empty form is the op's: the truthy string, or the top-k pair's falsy object
+    // ([`ConstantInfo`]).
+    let constant_info = ConstantInfo::new(op.op(), constants);
 
     // The fused epilogue's SECOND computeOp_ entry (when present): mirrors `sdsc_bmm_lxopt.json`'s
     // `MatMul_122` golden — it reads THIS op's own output plus the extra operand, and writes back
@@ -4347,16 +4219,16 @@ pub fn emit_sdsc(
     // entries share one `computeOp_` vec.
     let epilogue_compute_ops: Vec<ComputeOp> = match op.op_info() {
         OpInfo::FusedEpilogue { arg_idx, op_func } => {
-            let out_ref = format!("Tensor{out_idx}-idx{out_idx}");
-            let epi_ref = format!("Tensor{arg_idx}-idx{arg_idx}");
+            let out_ref = crate::wire::LdsRef(out_idx as u32);
+            let epi_ref = crate::wire::LdsRef(arg_idx as u32);
             vec![ComputeOp {
-                exUnit: "sfp",
-                opFuncName: op_func.name().to_string(),
+                exUnit: ExUnit::FUSED_EPILOGUE,
+                opFuncName: OpFuncName::of_epilogue(op_func),
                 // Matches the golden's biasadd entry exactly: plain fp16, regular fidelity — the
                 // epilogue's own operand is always fp16 (mask/bias/residual), independent of whatever
                 // dtype the matmul itself ran in.
                 attributes_: ComputeAttrs {
-                    dataFormat_: Fp16::NAME,
+                    df: Df::Fp16,
                     fidelity_: "regular",
                 },
                 // The golden's biasadd entry historically carried `"location": "invalid"`, mirrored
@@ -4366,51 +4238,37 @@ pub fn emit_sdsc(
                 // runs in the same loop nest as its matmul, so "Inner" — the same location every
                 // other computeOp in a bundle carries — is also the semantically right value.
                 location: "Inner",
-                inputLabeledDs: vec![out_ref.clone(), epi_ref],
-                interimLabeledDs: vec![],
-                outputLabeledDs: vec![out_ref],
-                indirectAccessIndexLabeledDs: vec![],
+                inputLabeledDs: vec![out_ref, epi_ref].into(),
+                interimLabeledDs: Cow::Borrowed(&[]),
+                outputLabeledDs: vec![out_ref].into(),
+                indirectAccessIndexLabeledDs: Cow::Borrowed(&[]),
             }]
         }
         _ => Vec::new(),
     };
 
-    let (core_fold, corelet_fold) = (tree.core_fold(), tree.corelet_fold());
     let dsc = Dsc {
-        numCoresUsed_: cores,
         numCoreletsUsed_: folds.corelet_fold(),
-        coreIdsUsed_: (0..cores).collect(),
-        N_: n_space,
-        coordinateMasking_: coordinate_masking,
-        maskingConstId_: masking_const_id,
-        dataStageParam_: BTreeMap::from([("0".to_string(), stage)]),
+        space,
+        masking,
         primaryDsInfo_: primary,
         scheduleTree_: tree,
-        labeledDs_: labeled,
+        labeledDs_: labeled.into(),
         constantInfo_: constant_info,
         computeOp_: {
             let mut ops = vec![ComputeOp {
-                exUnit: op.ex_unit().as_str(),
+                exUnit: op.ex_unit(),
                 // Dtype-suffixed matmul opFuncName per DDL bmm.ddl (batchmatmulfp8/int8, matmulfp8/int8): a
                 // quantized matmul's OPERANDS carry the dtype (fp8/int8 via each arg's typed `Df`; its OUTPUT is
                 // fp16, so read an operand, not the output). Same-dtype kernels only (the DDL pairs operands
                 // same-dtype). fp16 matmul + every non-matmul op keep the bare `OpFunc::name`.
-                opFuncName: {
-                    let base = op.op().name();
-                    if matches!(op.op(), OpFunc::Matmul | OpFunc::BatchMatmul) {
-                        match views
-                            .iter()
-                            .find(|v| !matches!(v.role, Role::Output))
-                            .map(|v| v.df)
-                        {
-                            Some(Df::Fp8) => format!("{base}fp8"),
-                            Some(Df::SenInt8) => format!("{base}int8"),
-                            _ => base.to_string(),
-                        }
-                    } else {
-                        base.to_string()
-                    }
-                },
+                opFuncName: OpFuncName::of_op(
+                    op.op(),
+                    views
+                        .iter()
+                        .find(|v| !matches!(v.role, Role::Output))
+                        .map(|v| v.df),
+                ),
                 // fidelity "regular" matches BOTH working fixtures (sdsc_silu.json + MatMul_49)
                 // — "high" is rejected by dxp. So fidelity is NOT the SFP rsqrt→1/x lever.
                 attributes_: ComputeAttrs {
@@ -4419,10 +4277,10 @@ pub fn emit_sdsc(
                     // bmm.ddl `%ptsum_fp`, but the `batchmatmulfp8` kernel is selected by this SEN143_FP8
                     // marker + the fp8 operand layouts; SEN169_FP16 here is "no suitable op mapping"). Else the
                     // dormant bf16 score path is BF16E, and every other op is SEN169_FP16 (byte-identical).
-                    dataFormat_: if fp8_matmul {
-                        <Fp8 as DataFormat>::NAME
+                    df: if fp8_matmul {
+                        Df::Fp8
                     } else if views.get(out_idx).is_some_and(|o| matches!(o.df, Df::Bf16)) {
-                        "BF16E"
+                        Df::Bf16
                     } else if matches!(
                         op.op(),
                         OpFunc::Fp32ToInt32
@@ -4452,7 +4310,7 @@ pub fn emit_sdsc(
                         // SENUINT32 and fall to the fp16 default — the exact
                         // no-suitable-op-mapping refusal — so these four state
                         // their marker themselves.
-                        Df::Fp32.dataformat()
+                        Df::Fp32
                     } else if views.first().is_some_and(|v| matches!(v.df, Df::Fp32)) {
                         // torch-spyre sets the computeOp data_format from args[0]
                         // (superdsc.py:882 `data_format=args[0].data_format`). The fp32 rmsnorm
@@ -4460,9 +4318,9 @@ pub fn emit_sdsc(
                         // reduce a MAC whose fp16→fp32 result conversion DD2 refuses at lowering
                         // ("Unsupported result precision conversion", ConstructFMAInstr /
                         // SentientToProgIR/Utils.cpp:34). fp16/fp8/bf16 ops are byte-identical.
-                        Df::Fp32.dataformat()
+                        Df::Fp32
                     } else {
-                        Fp16::NAME
+                        Df::Fp16
                     },
                     fidelity_: "regular",
                 },
@@ -4478,9 +4336,9 @@ pub fn emit_sdsc(
                 // predate the validator). The pair's ONE surviving divergence is
                 // `constantInfo_` ([`OpFunc::is_topk_pair`]) — and it has no NR refine for
                 // an explicit `auxLoopName` to suppress.
-                inputLabeledDs: input_refs,
-                interimLabeledDs: vec![],
-                outputLabeledDs: output_refs,
+                inputLabeledDs: input_refs.into(),
+                interimLabeledDs: Cow::Borrowed(&[]),
+                outputLabeledDs: output_refs.into(),
                 // ── THE THIRD FIELD OF THE GATHER: the op names the INDEX side ──
                 // Same `Tensor{i}-idx{i}` spelling the labeled-DS refs above are built with, and the
                 // same operand position the two allocate nodes cross-link through, so all three
@@ -4489,63 +4347,27 @@ pub fn emit_sdsc(
                 //
                 // Empty for every op that declares no gather, which is all of them today — so this
                 // is byte-identical for every shipped bundle.
-                indirectAccessIndexLabeledDs: op.indirect().map_or_else(Vec::new, |ia| {
-                    vec![format!("Tensor{}-idx{}", ia.index, ia.index)]
+                indirectAccessIndexLabeledDs: op.indirect().map_or(Cow::Borrowed(&[]), |ia| {
+                    vec![crate::wire::LdsRef(ia.index as u32)].into()
                 }),
             }];
             ops.extend(epilogue_compute_ops);
-            ops
+            ops.into()
         },
     };
 
     Ok(SdscOp {
-        sdscFoldProps_: vec![FoldProp {
-            factor_: folds.time_fold() as i64,
-            label_: "time",
-        }],
-        sdscFolds_: SdscFolds {
-            dim_prop_func: vec![FoldFunc::Affine {
-                alpha_: 1,
-                beta_: 0,
-            }],
-            dim_prop_attr: vec![FoldProp {
-                factor_: folds.time_fold() as i64,
-                label_: "time",
-            }],
-            data_: BTreeMap::from([("[0]".to_string(), "0".to_string())]),
-        },
-        // Off the tree its allocate nodes were minted from — one fold set for both.
-        coreFoldProp_: core_fold,
-        coreletFoldProp_: corelet_fold,
-        numCoresUsed_: cores,
-        // coreIdToDsc_ MUST span exactly the cores the op USES (`cores`), NOT a fixed
+        // `coreIdToDsc_` spans exactly the cores the op USES (`work.core_ids()`), NOT a fixed
         // core count — torch-spyre uses `range(num_cores)` (compute_ops.py:527). With
-        // every core listed, an op using <32 cores lists phantom cores 18..31 here while
+        // every core listed, an op using <32 cores lists phantom cores 18..31 there while
         // coreIdToDscSchedule (below) covers only 0..cores, so the multi-op stitcher
         // derives units for cores absent from the schedule → DtException "expecting a
-        // valid entry in core schedule" (ModuleStitcher.cpp:216). Keep them consistent.
-        coreIdToDsc_: (0..cores).map(|c| (c.to_string(), 0u32)).collect(),
-        numWkSlicesPerDim_: all_dims.iter().map(|&d| (d, op.iter.split_of(d))).collect(),
-        coreIdToWkSlice_: wk_slice,
-        coreIdToDscSchedule: core_dsc_schedule(cores),
-        dscs_: vec![BTreeMap::from([(op_name.to_string(), dsc)])],
+        // valid entry in core schedule" (ModuleStitcher.cpp:216). Both read `cores`.
+        work,
+        dscs_: NamedDsc::new(op_name.to_string(), dsc),
+        bases: bases.into(),
+        explore,
     })
-}
-
-/// Set one named iteration dim in the dense [`IterSpace`] by slot name.
-fn set_iter_dim(it: &mut IterSpace, name: &str, v: u32) {
-    let v = v as i64;
-    match name {
-        "mb" => it.mb_ = v,
-        "out" => it.out_ = v,
-        "in" => it.in_ = v,
-        "x" => it.x_ = v,
-        "y" => it.y_ = v,
-        "i" => it.i_ = v,
-        "j" => it.j_ = v,
-        "ij" => it.ij_ = v,
-        _ => {}
-    }
 }
 
 /// Mint a `RowBlocked` activation/output handle `[rows, cols]` for a matmul operand — the ONE runtime
@@ -4925,7 +4747,7 @@ pub fn lx_op_local_pair<T: crate::collective::Tp, O: KindTag>(
     let name =
         BundleLayout::claim_op_local(layout, scope, of, role, shape).map_err(SuperDscError)?;
     let pin = rb(&name, shape.rows(), shape.cols());
-    let rows = crate::sdsc_abstract::RowCount::of_token_rows(shape.rows());
+    let rows = shape.row_count();
     let written = assemble_pointwise_broadcast_off(
         &writer.op_name,
         writer.op_func,
@@ -5030,8 +4852,9 @@ pub(crate) fn convert_stick_df(op: OpFunc) -> Df {
 /// for its two DDL laws survives in this file's history.)
 fn convert_opspec(
     op: OpFunc,
-    rows: u32,
-    cols: u32,
+    // The convert's rows and columns, each with the dim it is the value of.
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     in_name: &str,
     o_name: &str,
     banded: bool,
@@ -5043,28 +4866,35 @@ fn convert_opspec(
     // core gets a 64-wide slab = HALF an fp8 stick → dxp `L3DlOpsScheduler:1070`. This df drives the
     // work-division stick basis; fp16→fp32 keeps 64 (fp16 wider than fp32's 32) ⇒ byte-identical.
     let stick_df = convert_stick_df(op);
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     // Validate `cols` against the WIDER stick (128 for the fp8 output), not just fp16's 64: an fp8
     // convert whose cols is a 64- but not 128-multiple is a typed `Err` here, never a sub-stick fault.
     assert_df_stick_multiple(cols, stick_df)?;
     let cols_ext = StickExtent::<Fp16>::new(cols)?;
+    // A width rounded to a whole stick is the target's number, not the dim's.
+    let out = if cols_ext.elems() == cols {
+        cols_e
+    } else {
+        crate::extent::Extent::lit(cols_ext.elems())
+    };
     let dims = vec![
         ItDim {
-            name: "mb",
-            size: rows,
+            dim: crate::wire::Dim::Mb,
+            size: rows_e,
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: cols_ext.elems(),
+            dim: crate::wire::Dim::Out,
+            size: out,
             is_reduction: false,
             is_stick: true,
             df: stick_df,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
@@ -5155,8 +4985,9 @@ fn convert_opspec(
 pub fn assemble_convert<T: crate::collective::Tp>(
     op_name: &str,
     op_func: &str,
-    rows: u32,
-    cols: u32,
+    // The convert's rows and columns, each with the dim it is the value of.
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     in_: &Stk<RowBlockedTag>,
     o: &Stk<RowBlockedTag>,
     sym_id_base: &mut i64,
@@ -5169,6 +5000,7 @@ pub fn assemble_convert<T: crate::collective::Tp>(
     // at its own df — the #731 law for this family (an op sweeping past its tensor is a defect in the
     // computation that produced the offset; it cannot compile). The output handle's df is the OUTPUT's
     // own (`rb_df`), so the placement door prices its bytes at one byte per fp8 element.
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     mint_full_window(
         &format!("{op_name}: operand '{}'", in_.name()),
         in_,
@@ -5193,8 +5025,8 @@ pub fn assemble_convert<T: crate::collective::Tp>(
     })?;
     let op = convert_opspec(
         op_func_from_str(op_func),
-        rows,
-        cols,
+        rows_e,
+        cols_e,
         in_.name(),
         o.name(),
         false,
@@ -5262,8 +5094,8 @@ pub fn assemble_convert_col<T: crate::collective::Tp>(
     })?;
     let mut op = convert_opspec(
         op_func_from_str(op_func),
-        rows,
-        cols,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
         in_.name(),
         o.name(),
         false,
@@ -5359,8 +5191,8 @@ pub fn assemble_convert_band<T: crate::collective::Tp>(
     let banded = in_w.is_some() || o_w.is_some();
     let mut op = convert_opspec(
         op_func_from_str(op_func),
-        rows,
-        cols,
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(cols),
         in_.name(),
         o.name(),
         banded,
@@ -5507,14 +5339,14 @@ const TRANSPOSE_BLOCK: u32 = 8;
 /// verbatim, pinned by `the_fixtures_own_shape_gets_the_fixtures_division` in
 /// [`mod transpose_tests`]. At a square `[128, 128]` (the padded token count the prefill-m>1 index
 /// mint transposes) it yields `{"out": 2, "mb": 16}`; at `[64, 64]`, `{"mb": 8}`.
-fn transpose_core_split(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str, u32> {
-    let dim = |name: &str| {
+fn transpose_core_split(dims: &[ItDim], max_cores: u32) -> crate::work_split::Splits {
+    let dim = |dim: crate::wire::Dim| {
         dims.iter()
-            .find(|d| d.name == name)
-            .unwrap_or_else(|| panic!("transpose_core_split: no '{name}' dim in {dims:?}"))
+            .find(|d| d.dim == dim)
+            .unwrap_or_else(|| panic!("transpose_core_split: no '{}' dim in {dims:?}", dim.name()))
     };
-    let sticks = dim("out").size / FP16_ELEMS_PER_STICK;
-    let blocks = dim("mb").size / TRANSPOSE_BLOCK;
+    let sticks = dim(crate::wire::Dim::Out).size.get() / FP16_ELEMS_PER_STICK;
+    let blocks = dim(crate::wire::Dim::Mb).size.get() / TRANSPOSE_BLOCK;
     // The divisors that respect the law, capped at the budget: ≤ 32 per axis, so the pair
     // enumeration is ≤ 1024 candidates at ANY extent — expansion-cheap.
     let out_divs: Vec<u32> = (1..=max_cores.min(sticks.max(1)))
@@ -5557,12 +5389,12 @@ fn transpose_core_split(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str
             }
         }
     }
-    let mut splits = BTreeMap::new();
+    let mut splits = crate::work_split::Splits::NONE;
     if best.1 > 1 {
-        splits.insert("mb", best.1);
+        splits = splits.with(crate::wire::Dim::Mb, best.1);
     }
     if best.0 > 1 {
-        splits.insert("out", best.0);
+        splits = splits.with(crate::wire::Dim::Out, best.0);
     }
     splits
 }
@@ -5572,22 +5404,22 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
     let mb_ext = StickExtent::<Fp16>::new(mb)?;
     let dims = vec![
         ItDim {
-            name: "mb",
-            size: mb_ext.elems(),
+            dim: crate::wire::Dim::Mb,
+            size: crate::extent::Extent::lit(mb_ext.elems()),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: out_ext.elems(),
+            dim: crate::wire::Dim::Out,
+            size: crate::extent::Extent::lit(out_ext.elems()),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "y",
-            size: 1,
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(1),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
@@ -5601,7 +5433,7 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
     // against the vendor golden (see `transpose_core_split`).
     let tile_op = crate::ir::island::tile_op::TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
-        dims.clone(),
+        &dims,
         Df::Fp16,
     );
     let tiled = tile_op
@@ -5625,7 +5457,10 @@ fn transpose_opspec(mb: u32, out: u32, in_name: &str, o_name: &str) -> Result<Op
     // refused — the golden's own, and every stick-multiple `mb` below 8 × the core count — bake. The guard
     // STAYS, stated over the built plan: a future splitter regression is a `cargo` error here,
     // never a descriptor whose cores collide.
-    let (per_mb, per_out) = (plan.per_core_extent("mb"), plan.per_core_extent("out"));
+    let (per_mb, per_out) = (
+        plan.per_core_extent(crate::wire::Dim::Mb),
+        plan.per_core_extent(crate::wire::Dim::Out),
+    );
     if !per_mb.is_multiple_of(TRANSPOSE_BLOCK) || !per_out.is_multiple_of(TRANSPOSE_BLOCK) {
         return Err(format!(
             "transpose [{}, {}]: the core division gives each core (mb {per_mb}, out {per_out}) but \
@@ -5759,7 +5594,7 @@ mod transpose_tests {
         op.op
             .as_ref()
             .expect("a transpose emits a descriptor")
-            .dscs_[0][name]
+            .dscs_[name]
             .clone()
     }
 
@@ -5779,17 +5614,15 @@ mod transpose_tests {
         let op = assemble_transpose("tr", MB, 128, "t1", "t2", &mut sid, None)
             .expect("the transpose builds");
         let d = dsc(&op, "tr");
-        let inp = &d.primaryDsInfo_["INPUT"];
-        let out = &d.primaryDsInfo_["OUTPUT"];
+        let inp = &d.primaryDsInfo_[&Role::Input];
+        let out = &d.primaryDsInfo_[&Role::Output];
         // Verbatim from the fixture's OUTPUT entry.
-        assert_eq!(out.stickDimOrder_, vec!["out", "mb"]);
-        assert_eq!(out.stickSize_, vec![8, 8]);
+        assert_eq!(out.stick.dims()[..], [(Dim::Out, 8), (Dim::Mb, 8)]);
         // Verbatim from the fixture's INPUT entry.
-        assert_eq!(inp.stickDimOrder_, vec!["out"]);
-        assert_eq!(inp.stickSize_, vec![64]);
+        assert_eq!(inp.stick.dims()[..], [(Dim::Out, 64)]);
         // The fixture states `["mb","out","y"]` for BOTH roles.
-        assert_eq!(inp.layoutDimOrder_, vec!["mb", "out", "y"]);
-        assert_eq!(out.layoutDimOrder_, vec!["mb", "out", "y"]);
+        assert_eq!(inp.layoutDimOrder_, vec![Dim::Mb, Dim::Out, Dim::Y]);
+        assert_eq!(out.layoutDimOrder_, vec![Dim::Mb, Dim::Out, Dim::Y]);
     }
 
     /// `exUnit "pt"` + `opFuncName "interslicetranspose_fp16"` — verbatim from the fixture's
@@ -5802,12 +5635,12 @@ mod transpose_tests {
             .expect("the transpose builds");
         let d = dsc(&op, "tr");
         let c = &d.computeOp_[0];
-        assert_eq!(c.opFuncName, "interslicetranspose_fp16");
-        assert_eq!(c.exUnit, "pt");
+        assert_eq!(c.opFuncName.to_string(), "interslicetranspose_fp16");
+        assert_eq!(c.exUnit.as_str(), "pt");
         // NOT fixture-backed: the golden's computeOp carries no `attributes_` at all. This is our
         // emitter's own field, which `ComputeOp`'s doc ties to torch-spyre's real frontend; it is
         // asserted as a regression pin on the fp16 marker, not as parity with the golden.
-        assert_eq!(c.attributes_.dataFormat_, "SEN169_FP16");
+        assert_eq!(c.attributes_.df, Df::Fp16);
     }
 
     /// The op's ITERATION SPACE is the fixture's, at the fixture's own extents: `out_ 3072`, `mb_ 384`,
@@ -5818,9 +5651,21 @@ mod transpose_tests {
     fn the_iteration_space_matches_the_fixture_at_the_fixture_extents() {
         let spec = transpose_opspec(384, 3072, "t1", "t2")
             .expect("the fixture's own shape bakes under the fixture-measured division");
-        assert_eq!(spec.iter.extent("mb"), 384, "the fixture's `mb_`");
-        assert_eq!(spec.iter.extent("out"), 3072, "the fixture's `out_`");
-        assert_eq!(spec.iter.extent("y"), 1, "the fixture's `y_`");
+        assert_eq!(
+            spec.iter.extent(crate::wire::Dim::Mb),
+            384,
+            "the fixture's `mb_`"
+        );
+        assert_eq!(
+            spec.iter.extent(crate::wire::Dim::Out),
+            3072,
+            "the fixture's `out_`"
+        );
+        assert_eq!(
+            spec.iter.extent(crate::wire::Dim::Y),
+            1,
+            "the fixture's `y_`"
+        );
     }
 
     /// ⭐ EXHAUSTIVE: a transpose declares exactly TWO tensors, one per role, and in that order. The
@@ -5835,13 +5680,13 @@ mod transpose_tests {
         let d = dsc(&op, "tr");
         assert_eq!(
             d.primaryDsInfo_.keys().copied().collect::<Vec<_>>(),
-            vec!["INPUT", "OUTPUT"],
+            vec![Role::Input, Role::Output],
             "exactly two roles, so the OUTPUT override is reached"
         );
         assert_eq!(d.labeledDs_.len(), 2, "one input tensor, one output tensor");
         assert_eq!(
             d.labeledDs_.iter().map(|l| l.dsType_).collect::<Vec<_>>(),
-            vec!["INPUT", "OUTPUT"]
+            vec![Role::Input, Role::Output]
         );
     }
 
@@ -5857,11 +5702,19 @@ mod transpose_tests {
             .expect("the fixture-measured division accepts the fixture's own shape");
         assert_eq!(
             spec.iter.splits(),
-            &BTreeMap::from([("mb", 4), ("out", 8)]),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 4), (crate::wire::Dim::Out, 8)]),
             "the fixture's `numWkSlicesPerDim_ {{\"out\": 8, \"mb\": 4}}`, verbatim"
         );
-        assert_eq!(spec.iter.per_core_extent("mb"), 96, "384 / 4");
-        assert_eq!(spec.iter.per_core_extent("out"), 384, "3072 / 8");
+        assert_eq!(
+            spec.iter.per_core_extent(crate::wire::Dim::Mb),
+            96,
+            "384 / 4"
+        );
+        assert_eq!(
+            spec.iter.per_core_extent(crate::wire::Dim::Out),
+            384,
+            "3072 / 8"
+        );
         assert_eq!(
             spec.iter.cores_used().get(),
             32,
@@ -5884,33 +5737,42 @@ mod transpose_tests {
             .expect("a [128,128] transpose is a whole-block division");
         assert_eq!(
             square_128.iter.splits(),
-            &BTreeMap::from([("mb", 16), ("out", 2)])
+            crate::work_split::Splits::of(&[
+                (crate::wire::Dim::Mb, 16),
+                (crate::wire::Dim::Out, 2)
+            ])
         );
         assert_eq!(
-            square_128.iter.per_core_extent("mb"),
+            square_128.iter.per_core_extent(crate::wire::Dim::Mb),
             8,
             "one whole 8-block"
         );
         assert_eq!(
-            square_128.iter.per_core_extent("out"),
+            square_128.iter.per_core_extent(crate::wire::Dim::Out),
             64,
             "one whole input stick"
         );
 
         let square_64 =
             transpose_opspec(64, 64, "t1", "t2").expect("one stick wide, one block tall");
-        assert_eq!(square_64.iter.splits(), &BTreeMap::from([("mb", 8)]));
-        assert_eq!(square_64.iter.per_core_extent("mb"), 8);
-        assert_eq!(square_64.iter.per_core_extent("out"), 64);
+        assert_eq!(
+            square_64.iter.splits(),
+            crate::work_split::Splits::of(&[(crate::wire::Dim::Mb, 8)])
+        );
+        assert_eq!(square_64.iter.per_core_extent(crate::wire::Dim::Mb), 8);
+        assert_eq!(square_64.iter.per_core_extent(crate::wire::Dim::Out), 64);
 
         let tie = transpose_opspec(256, 128, "t1", "t2").expect("both candidates are legal");
         assert_eq!(
             tie.iter.splits(),
-            &BTreeMap::from([("mb", 16), ("out", 2)]),
+            crate::work_split::Splits::of(&[
+                (crate::wire::Dim::Mb, 16),
+                (crate::wire::Dim::Out, 2)
+            ]),
             "the tie between (1, 32) and (2, 16) breaks to the larger out split"
         );
-        assert_eq!(tie.iter.per_core_extent("mb"), 16);
-        assert_eq!(tie.iter.per_core_extent("out"), 64);
+        assert_eq!(tie.iter.per_core_extent(crate::wire::Dim::Mb), 16);
+        assert_eq!(tie.iter.per_core_extent(crate::wire::Dim::Out), 64);
     }
 
     /// EVERY shape this builder ACCEPTS has whole-block per-core extents. This is the invariant, and it
@@ -5927,11 +5789,11 @@ mod transpose_tests {
                     continue;
                 };
                 accepted += 1;
-                for dim in ["mb", "out"] {
+                for dim in [Dim::Mb, Dim::Out] {
                     let per = spec.iter.per_core_extent(dim);
                     assert!(
                         per.is_multiple_of(8),
-                        "[{mb}, {out}] was accepted with per-core {dim} = {per}, which is not a whole \
+                        "[{mb}, {out}] was accepted with per-core {dim:?} = {per}, which is not a whole \
                          8-row/column block of the output's [8, 8] stick"
                     );
                 }
@@ -6049,6 +5911,7 @@ mod transpose_tests {
             mask: None,
             node_out_tid: None,
             answer_rows: None,
+            values: None,
             minted: Default::default(),
             lx_plan: Default::default(),
         }
@@ -6131,22 +5994,21 @@ mod transpose_tests {
         );
         let d = dsc(op, "transpose_o102");
         assert_eq!(
-            d.primaryDsInfo_["OUTPUT"].stickDimOrder_,
-            vec!["y"],
+            d.primaryDsInfo_[&Role::Output].stick.dims()[..],
+            [(Dim::Y, 64)],
             "the OUTPUT stick must be ONE dim — the only property the V3 translator's limit is a \
              function of",
         );
-        assert_eq!(d.primaryDsInfo_["OUTPUT"].stickSize_, vec![64]);
         assert_eq!(
             (
-                d.primaryDsInfo_["INPUT"].layoutDimOrder_.clone(),
-                d.primaryDsInfo_["OUTPUT"].layoutDimOrder_.clone(),
+                d.primaryDsInfo_[&Role::Input].layoutDimOrder_.to_vec(),
+                d.primaryDsInfo_[&Role::Output].layoutDimOrder_.to_vec(),
             ),
-            (vec!["y", "out"], vec!["out", "y"]),
+            (vec![Dim::Y, Dim::Out], vec![Dim::Out, Dim::Y]),
             "the two roles' dim orders must be SWAPPED — that swap IS the transposition, and equal \
              orders would be a re-stick that copies",
         );
-        assert_eq!(d.computeOp_[0].opFuncName, "ReStickifyOpHBM");
+        assert_eq!(d.computeOp_[0].opFuncName.to_string(), "ReStickifyOpHBM");
     }
 
     /// A column extent that is not a whole stick is refused at the entry point too, and the message
@@ -6211,8 +6073,11 @@ mod transpose_tests {
             panic!("a transpose is ONE descriptor, got {}", ops.len());
         };
         let d = dsc(op, "transpose_o102");
-        assert_eq!(d.primaryDsInfo_["OUTPUT"].stickDimOrder_, vec!["y"]);
-        assert_eq!(d.computeOp_[0].opFuncName, "ReStickifyOpHBM");
+        assert_eq!(
+            d.primaryDsInfo_[&Role::Output].stick.dims()[..],
+            [(Dim::Y, 64)]
+        );
+        assert_eq!(d.computeOp_[0].opFuncName.to_string(), "ReStickifyOpHBM");
     }
 
     // ── (iii) the byte-identity control ──────────────────────────────────────────────────────────
@@ -6238,22 +6103,22 @@ mod transpose_tests {
         let d = dsc(&op, "pw");
         assert_eq!(
             d.primaryDsInfo_.keys().copied().collect::<Vec<_>>(),
-            vec!["OUTPUT"],
+            vec![Role::Output],
             "a pointwise puts EVERY operand at Role::Output, so it shares the key the transpose \
              override is written under"
         );
-        let p = &d.primaryDsInfo_["OUTPUT"];
+        let p = &d.primaryDsInfo_[&Role::Output];
         assert_eq!(
-            p.stickDimOrder_,
-            vec!["out"],
+            p.stick.dims()[..],
+            [(Dim::Out, 64)],
             "still the plain single-stick layout — the 8x8 override is Transpose-only"
         );
-        assert_eq!(p.stickSize_, vec![64]);
         assert_eq!(
-            d.computeOp_[0].opFuncName, "add",
+            d.computeOp_[0].opFuncName.to_string(),
+            "add",
             "and it is still an add on the sfp unit"
         );
-        assert_eq!(d.computeOp_[0].exUnit, "sfp");
+        assert_eq!(d.computeOp_[0].exUnit.as_str(), "sfp");
     }
 }
 
@@ -6397,14 +6262,14 @@ pub struct TopKGeom {
 /// `mb`/`i` dims, because its `y` is already the multi-stick token axis those dims instanced.
 /// Pinned by `the_split_is_the_ring_first_then_token_sticks` in
 /// `tests/zz_the_topk_pair_matches_the_vendor_fixture.rs`.
-fn topk_core_split(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str, u32> {
-    let dim = |name: &str| {
+fn topk_core_split(dims: &[ItDim], max_cores: u32) -> crate::work_split::Splits {
+    let dim = |dim: crate::wire::Dim| {
         dims.iter()
-            .find(|d| d.name == name)
-            .unwrap_or_else(|| panic!("topk_core_split: no '{name}' dim in {dims:?}"))
+            .find(|d| d.dim == dim)
+            .unwrap_or_else(|| panic!("topk_core_split: no '{}' dim in {dims:?}", dim.name()))
     };
-    let slots = dim("out").size;
-    let sticks = dim("y").size / FP16_ELEMS_PER_STICK;
+    let slots = dim(crate::wire::Dim::Out).size.get();
+    let sticks = dim(crate::wire::Dim::Y).size.get() / FP16_ELEMS_PER_STICK;
     // (1) the ring: largest divisor of the slot count that is ≤ 8 (and inside the budget).
     let ring = (1..=max_cores.min(8))
         .filter(|d| slots.is_multiple_of(*d))
@@ -6417,12 +6282,12 @@ fn topk_core_split(dims: &[ItDim], max_cores: u32) -> BTreeMap<&'static str, u32
         .filter(|d| sticks.is_multiple_of(*d) && ring * d <= max_cores)
         .max()
         .unwrap_or(1);
-    let mut splits = BTreeMap::new();
+    let mut splits = crate::work_split::Splits::NONE;
     if y_split > 1 {
-        splits.insert("y", y_split);
+        splits = splits.with(crate::wire::Dim::Y, y_split);
     }
     if ring > 1 {
-        splits.insert("out", ring);
+        splits = splits.with(crate::wire::Dim::Out, ring);
     }
     splits
 }
@@ -6496,22 +6361,22 @@ fn topk_opspec(
     // tiler's reduction ladder knows the scan axis (and never proposes splitting it).
     let dims = vec![
         ItDim {
-            name: "in",
-            size: in_elems,
+            dim: crate::wire::Dim::In,
+            size: crate::extent::Extent::lit(in_elems),
             is_reduction: true,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
-            size: out_elems,
+            dim: crate::wire::Dim::Out,
+            size: crate::extent::Extent::lit(out_elems),
             is_reduction: false,
             is_stick: false,
             df: Df::Fp16,
         },
         ItDim {
-            name: "y",
-            size: y_ext.elems(),
+            dim: crate::wire::Dim::Y,
+            size: crate::extent::Extent::lit(y_ext.elems()),
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
@@ -6524,7 +6389,7 @@ fn topk_opspec(
     // scan law are both outside `distribute_cores`' vocabulary.
     let tile_op = crate::ir::island::tile_op::TileOp::new(
         crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
-        dims.clone(),
+        &dims,
         Df::Fp16,
     );
     let tiled = tile_op
@@ -6545,7 +6410,7 @@ fn topk_opspec(
     // refuse the bundle at bake with nothing local to blame ("Cannot allocate
     // even the smallest size", ddcv1.cpp:1351) — refuse it HERE, where the
     // geometry names itself.
-    let y_per_core = y_ext.elems() / plan.split_of("y").max(1);
+    let y_per_core = y_ext.elems() / plan.split_of(crate::wire::Dim::Y).max(1);
     let scan_bytes = 2 * in_elems as u64 * y_per_core as u64 * 2;
     if scan_bytes > crate::superdsc_opspec::VENDOR_LX_SCHED_BYTES {
         return Err(format!(
@@ -6636,8 +6501,8 @@ pub fn try_assemble_topk<T: crate::collective::Tp>(
 /// `datastageBasedElemOff` (true ONLY for ReStickify, ddcv1.cpp:3630) drives the element offsets from
 /// these per-operand datastage tilings, so the transpose is realized on-card. Emitted PER HEAD (offsets).
 fn restickify_kt_opspec_2d(
-    cap: u32,
-    hd: u32,
+    cap: crate::extent::Extent,
+    hd: crate::extent::Extent,
     in_name: &str,
     o_name: &str,
     in_off: u32,
@@ -6646,8 +6511,8 @@ fn restickify_kt_opspec_2d(
     // Both extents must be whole 64-sticks: cap is the OUTPUT stick, hd is the (padded) free dim —
     // and the free dim is NOT necessarily a head width here (the transpose door passes an arbitrary
     // producer-stated extent), so the check is the stick law, not the head law.
-    let _cap_ext = StickExtent::<Fp16>::new(cap)?;
-    let _hd_ext = StickExtent::<Fp16>::new(hd)?;
+    let _cap_ext = StickExtent::<Fp16>::new(cap.get())?;
+    let _hd_ext = StickExtent::<Fp16>::new(hd.get())?;
     // INPUT sticks on its LAST dim `hd` (dxp requires the stick on the last dim — a stick-on-dim0
     // crashed dxp with std::out_of_range map::at, on-card 2026-07-05). The stick-last input reads
     // `dev_off([cap,hd],1,·)`, which is EXACTLY the SLAB-MAJOR store the on-card cachewr now writes
@@ -6663,14 +6528,14 @@ fn restickify_kt_opspec_2d(
     // finds a valid stick-multiple candidate on each operand.
     let dims = vec![
         ItDim {
-            name: "y",
+            dim: crate::wire::Dim::Y,
             size: cap,
             is_reduction: false,
             is_stick: true,
             df: Df::Fp16,
         },
         ItDim {
-            name: "out",
+            dim: crate::wire::Dim::Out,
             size: hd,
             is_reduction: false,
             is_stick: true,
@@ -6776,8 +6641,8 @@ pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
     })?;
 
     let op = restickify_kt_opspec_2d(
-        slots.extent(),
-        feats.extent(),
+        crate::extent::Extent::lit(slots.extent()),
+        crate::extent::Extent::lit(feats.extent()),
         in_.name(),
         o.name(),
         in_off,
@@ -6825,8 +6690,8 @@ pub fn assemble_restickify_kt_2d<T: crate::collective::Tp>(
 /// offsets change only where each side's window sits, never the per-core tile, so the LX guard
 /// below is the SAME guard at every base.
 fn restickify_transpose_opspec_2d(
-    rows: u32,
-    cols: u32,
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     in_name: &str,
     o_name: &str,
     in_off: u32,
@@ -6834,7 +6699,8 @@ fn restickify_transpose_opspec_2d(
 ) -> Result<OpSpec, String> {
     // The Kᵀ builder IS this descriptor: `cap`→`y` is the row axis, `hd`→`out` the column axis, and
     // both stick laws are checked there. Sharing it means the two doors cannot drift apart.
-    let op = restickify_kt_opspec_2d(rows, cols, in_name, o_name, in_off, out_off)?;
+    let (rows, cols) = (rows_e.get(), cols_e.get());
+    let op = restickify_kt_opspec_2d(rows_e, cols_e, in_name, o_name, in_off, out_off)?;
     // ⛔⛔⛔ AND IT MUST FAIL CLOSED ON LX, BECAUSE THIS DOOR CANNOT TIME-TILE ITS WAY OUT.
     //
     // `transpose_opspec` reached `TileOp::tile`, which splits the `out` stick dim in TIME when the
@@ -6846,7 +6712,10 @@ fn restickify_transpose_opspec_2d(
     //
     // The resident set is the 1 input + 1 output per-core tile, which for a relayout are the same
     // extents on both sides (the swap is in the addressing, not the size).
-    let (per_y, per_out) = (op.iter.per_core_extent("y"), op.iter.per_core_extent("out"));
+    let (per_y, per_out) = (
+        op.iter.per_core_extent(crate::wire::Dim::Y),
+        op.iter.per_core_extent(crate::wire::Dim::Out),
+    );
     let resident = 2 * u64::from(per_y) * u64::from(per_out) * u64::from(Fp16::WORD_LENGTH);
     if resident > USABLE_LX_BYTES {
         return Err(format!(
@@ -6881,10 +6750,11 @@ pub(crate) fn restickify_batched_serves(batch: u32) -> bool {
 }
 
 pub(crate) fn restickify_transpose_opspec_batched(
-    batch: u32,
-    (rows, cols): (u32, u32),
+    batch_e: crate::extent::Extent,
+    (rows_e, cols_e): (crate::extent::Extent, crate::extent::Extent),
     (in_name, o_name): (&str, &str),
 ) -> Result<OpSpec, String> {
+    let (batch, rows, cols) = (batch_e.get(), rows_e.get(), cols_e.get());
     let _rows_ext = StickExtent::<Fp16>::new(rows)?;
     let _cols_ext = StickExtent::<Fp16>::new(cols)?;
     // One batch a core, or past the cores, as many consecutive batches a core as divide evenly.
@@ -6895,20 +6765,20 @@ pub(crate) fn restickify_transpose_opspec_batched(
             cores = crate::device_gen::BUILD_CORES
         ));
     }
-    let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-        name,
+    let dim = |dim: crate::wire::Dim, size: crate::extent::Extent, is_stick: bool| ItDim {
+        dim,
         size,
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
     };
     let dims = [
-        dim("mb", batch, false),
-        dim("y", rows, true),
-        dim("out", cols, true),
+        dim(crate::wire::Dim::Mb, batch_e, false),
+        dim(crate::wire::Dim::Y, rows_e, true),
+        dim(crate::wire::Dim::Out, cols_e, true),
     ];
     let plan = WorkPlan::divide(&dims, crate::device_gen::whole(), |_, _| {
-        BTreeMap::from([("mb", cores)])
+        crate::work_split::Splits::NONE.with(crate::wire::Dim::Mb, cores)
     })?;
     let resident = 2
         * u64::from(batch / cores)
@@ -6962,13 +6832,13 @@ pub(crate) fn restickify_transpose_opspec_batched(
 /// `batch` blocks' flat run.
 pub fn try_assemble_restickify_transpose_batched<T: crate::collective::Tp>(
     op_name: &str,
-    batch: u32,
-    (rows, cols): (u32, u32),
+    batch_e: crate::extent::Extent,
+    (rows_e, cols_e): (crate::extent::Extent, crate::extent::Extent),
     (in_, o): (&Stk<RowBlockedTag>, &Stk<RowBlockedTag>),
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, String> {
-    let run = batch * rows * cols;
+    let run = batch_e.get() * rows_e.get() * cols_e.get();
     mint_full_window(
         &format!("{op_name}: operand '{}'", in_.name()),
         in_,
@@ -6985,7 +6855,8 @@ pub fn try_assemble_restickify_transpose_batched<T: crate::collective::Tp>(
         run,
         layout,
     )?;
-    let op = restickify_transpose_opspec_batched(batch, (rows, cols), (in_.name(), o.name()))?;
+    let op =
+        restickify_transpose_opspec_batched(batch_e, (rows_e, cols_e), (in_.name(), o.name()))?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
@@ -7002,8 +6873,8 @@ pub fn try_assemble_restickify_transpose_batched<T: crate::collective::Tp>(
 /// overrun into the next tensor's bytes, and it refuses here instead.
 pub fn try_assemble_restickify_transpose_2d<T: crate::collective::Tp>(
     op_name: &str,
-    rows: u32,
-    cols: u32,
+    rows: crate::extent::Extent,
+    cols: crate::extent::Extent,
     in_: &Stk<RowBlockedTag>,
     o: &Stk<RowBlockedTag>,
     sym_id_base: &mut i64,
@@ -7057,13 +6928,14 @@ impl<'a> RestickifySide<'a> {
 /// `[cols, rows]` transpose, exactly as the whole-buffer form mints it.
 pub fn try_assemble_restickify_transpose_2d_at<T: crate::collective::Tp>(
     op_name: &str,
-    rows: u32,
-    cols: u32,
+    rows_e: crate::extent::Extent,
+    cols_e: crate::extent::Extent,
     in_: RestickifySide<'_>,
     o: RestickifySide<'_>,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<EmittedOp<T>, String> {
+    let (rows, cols) = (rows_e.get(), cols_e.get());
     mint_full_window(
         &format!("{op_name}: operand '{}'", in_.h.name()),
         in_.h,
@@ -7080,7 +6952,8 @@ pub fn try_assemble_restickify_transpose_2d_at<T: crate::collective::Tp>(
         rows,
         layout,
     )?;
-    let op = restickify_transpose_opspec_2d(rows, cols, in_.h.name(), o.h.name(), in_.off, o.off)?;
+    let op =
+        restickify_transpose_opspec_2d(rows_e, cols_e, in_.h.name(), o.h.name(), in_.off, o.off)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
@@ -7282,62 +7155,25 @@ pub fn sen169_bits(v: f32) -> u16 {
     sign | ((exp_field as u16) << 9) | (mant as u16 & 0x1FF)
 }
 
-/// ⭐ NAMED SEN169 EXTERNAL CONSTANTS — `constantInfo_` as `{"<i>": {dataFormat_, name_, data_}}`, one
-/// entry per name, in order, each value ONE SEN169 word: the one writer of an op func's table
-/// ([`OpFunc::op_consts`]) and of a `clip`'s bounds ([`crate::superdsc_opspec::ClipBounds`]).
-fn named_sen169_consts<'a>(
-    entries: impl Iterator<Item = (&'a str, u16)>,
-    folds: &SdscFoldSet,
-) -> serde_json::Value {
-    serde_json::Value::Object(
-        entries
-            .map(|(cname, word)| {
-                serde_json::json!({
-                    "dataFormat_": "SEN169_FP16",
-                    "name_": cname,
-                    "data_": fold_manager_const(u32::from(word), folds)
-                })
-            })
-            .enumerate()
-            .map(|(i, entry)| (i.to_string(), entry))
-            .collect(),
-    )
+/// ⭐ NAMED SEN169 EXTERNAL CONSTANTS — one per name, in order, each value ONE SEN169 word: the one
+/// writer of an op func's table ([`OpFunc::op_consts`]) and of a `clip`'s bounds
+/// ([`crate::superdsc_opspec::ClipBounds`]).
+fn named_sen169_consts(entries: impl Iterator<Item = (&'static str, u16)>) -> Vec<NamedConstant> {
+    entries
+        .map(|(name, word)| NamedConstant {
+            name,
+            df: Df::Fp16,
+            word: u32::from(word),
+        })
+        .collect()
 }
 
-/// `constantInfo_.data_` as the NEW (post-2026-09) dxp contract demands it: a FoldManager
-/// OBJECT, not a bare array. `sdscJsonValidate.cpp::validate_constant_info` admits only
-/// {name_, dataFormat_, data_} (additionalProperties-style rejection killed `allocations_`)
-/// and `validate_fold_manager` requires `data_` to be an object with `dim_prop_func` /
-/// `dim_prop_attr` arrays. `dsc2.cpp` imports it as `data_.importFromJson(data_, sdscFoldProps)`
-/// where the deque is the FULL fold space — `[coreFoldProp_, coreletFoldProp_, *sdscFoldProps_]`
-/// (dsc2.cpp:1012-1021) — so `dim_prop_attr` MUST have one entry per dim with factors matching
-/// the same sdsc's own fold props (importFromJson checks each `props[i]->getSize() == factor_`).
-/// The value lands at coordinate "[0, 0, 0]" and is a DECIMAL STRING inside a one-element
-/// array: the dtype is `FoldManager<std::vector<int64_t>>`, so the array imports element-wise,
-/// and json11's bare-number path truncates at int width (import_utils.h's own comment:
-/// 0xFF7FFFFF came back as -2147483648) — which the SFP table's u32 entries and any negative
-/// fp32 bit pattern would hit. Shape matches the golden `ddc/ddl_templates/test/sdsc_mean.json`
-/// (`"data_": {"[0, 0, 0]": ["65534"]}`).
-fn fold_manager_const(value: u32, folds: &SdscFoldSet) -> serde_json::Value {
-    serde_json::json!({
-        "dim_prop_func": [{"Const": {}}, {"Const": {}}, {"Const": {}}],
-        "dim_prop_attr": [
-            {"factor_": folds.core_fold() as i64, "label_": "core"},
-            {"factor_": folds.corelet_fold() as i64, "label_": "corelet"},
-            {"factor_": folds.time_fold() as i64, "label_": "time"}
-        ],
-        "data_": {"[0, 0, 0]": [value.to_string()]}
-    })
-}
-
-fn scaling_factor_const(packed: u32, folds: &SdscFoldSet) -> serde_json::Value {
-    serde_json::json!({
-        "0": {
-            "dataFormat_": "SEN169_FP16",
-            "name_": "scaling_factor",
-            "data_": fold_manager_const(packed, folds)
-        }
-    })
+fn scaling_factor_const(packed: u32) -> Vec<NamedConstant> {
+    vec![NamedConstant {
+        name: "scaling_factor",
+        df: Df::Fp16,
+        word: packed,
+    }]
 }
 
 /// The `exx2` reduce's TWO named external constants (`exx2scale` + `useZeroMean`), same
@@ -7352,19 +7188,19 @@ fn scaling_factor_const(packed: u32, folds: &SdscFoldSet) -> serde_json::Value {
 /// first card run of this chain with 1 produced degenerate output with a green bake — the
 /// exact silent-failure shape a table miss leaves behind. See
 /// [`crate::superdsc_opspec::OpInfo::Exx2Scale`].
-fn exx2_consts(bits: u32, folds: &SdscFoldSet) -> serde_json::Value {
-    serde_json::json!({
-        "0": {
-            "dataFormat_": "SEN169_FP16",
-            "name_": "exx2scale",
-            "data_": fold_manager_const(bits, folds)
+fn exx2_consts(bits: u32) -> Vec<NamedConstant> {
+    vec![
+        NamedConstant {
+            name: "exx2scale",
+            df: Df::Fp16,
+            word: bits,
         },
-        "1": {
-            "dataFormat_": "SEN169_FP16",
-            "name_": "useZeroMean",
-            "data_": fold_manager_const(0, folds)
-        }
-    })
+        NamedConstant {
+            name: "useZeroMean",
+            df: Df::Fp16,
+            word: 0,
+        },
+    ]
 }
 
 /// The `scaling_factor` external constant for an **fp32** reduce. Same shape as
@@ -7378,17 +7214,15 @@ fn exx2_consts(bits: u32, folds: &SdscFoldSet) -> serde_json::Value {
 /// this returns; the test stayed
 /// where it was so the roster did not move, and the crate boundary now sits between them. Its sibling
 /// [`sen169_bits`] is `pub` for the same reason.
-pub fn scaling_factor_const_fp32(bits: u32, folds: &SdscFoldSet) -> serde_json::Value {
-    serde_json::json!({
-        "0": {
-            "dataFormat_": "IEEE_FP32",
-            "name_": "scaling_factor",
-            "data_": fold_manager_const(bits, folds)
-        }
-    })
+pub fn scaling_factor_const_fp32(bits: u32) -> Vec<NamedConstant> {
+    vec![NamedConstant {
+        name: "scaling_factor",
+        df: Df::Fp32,
+        word: bits,
+    }]
 }
 
-fn sfp_constant_table(folds: &SdscFoldSet) -> serde_json::Value {
+fn sfp_constant_table() -> Vec<NamedConstant> {
     const ENTRIES: &[(&str, u32)] = &[
         ("dontSplatOutput", 0),
         ("negInf", 0xFFFE_FFFE),
@@ -7411,18 +7245,14 @@ fn sfp_constant_table(folds: &SdscFoldSet) -> serde_json::Value {
         ("mishConstVal4", 0x3CC6_3CC6),
         ("mishConstVal5", 0x54E3_54E3),
     ];
-    let mut map = serde_json::Map::new();
-    for (i, (name, val)) in ENTRIES.iter().enumerate() {
-        map.insert(
-            i.to_string(),
-            serde_json::json!({
-                "dataFormat_": "SEN169_FP16",
-                "name_": name,
-                "data_": fold_manager_const(*val, folds)
-            }),
-        );
-    }
-    serde_json::Value::Object(map)
+    ENTRIES
+        .iter()
+        .map(|&(name, word)| NamedConstant {
+            name,
+            df: Df::Fp16,
+            word,
+        })
+        .collect()
 }
 
 /// Guard: a pointwise op's stick (cols) axis must be 64-fp16-aligned, since
@@ -7507,11 +7337,11 @@ mod indirect_access_baseline {
     }
 
     fn dsc_of(sdsc: &SdscOp) -> &Dsc {
-        &sdsc.dscs_[0]["MatMul_0"]
+        &sdsc.dscs_["MatMul_0"]
     }
 
-    /// `indirectAllocType_` is the ONE field of the set that is not optional: a plain
-    /// `&'static str` with no `skip_serializing_if`, so it is present in EVERY alloc node of every
+    /// `indirectAllocType_` is the ONE key of the set that is not optional: every [`Indirection`]
+    /// writes it, so it is present in EVERY alloc node of every
     /// bundle already shipped, and its value is the whole of today's declaration. Pin the value and
     /// pin the count, so a change that flips one node of three cannot pass.
     #[test]
@@ -7530,9 +7360,10 @@ mod indirect_access_baseline {
 
         for n in nodes {
             assert_eq!(
-                n.indirectAllocType_, "no_indirection",
+                n.indirection,
+                Indirection::None,
                 "alloc node {} declares no indirection",
-                n.name_
+                n.name()
             );
         }
         // And in the bytes, once per node — no more, no fewer.
@@ -7556,24 +7387,24 @@ mod indirect_access_baseline {
         let (sdsc, json) = non_gather_sdsc();
         let dsc = dsc_of(&sdsc);
 
-        for n in &dsc.scheduleTree_ {
+        for n in dsc.scheduleTree_.iter() {
             assert_eq!(
-                n.relatedIndirectAccessAlloc_, None,
-                "{}: no cross-link partner",
-                n.name_
+                n.indirection,
+                Indirection::None,
+                "{}: no cross-link partner, not an index tensor",
+                n.name()
             );
-            assert_eq!(n.indexTensorType_, None, "{}: not an index tensor", n.name_);
-            // A time=1 concrete-address op: the symbolic-start path a gathered value tensor takes
-            // is not entered here either.
+            // Not a gathered value tensor, so no `isStartAddrSymbolic_` either.
             assert_eq!(
-                n.isStartAddrSymbolic_, None,
-                "{}: start address is concrete",
-                n.name_
+                n.isStartAddrSymbolic_,
+                None,
+                "{}: start address flag absent",
+                n.name()
             );
         }
 
         assert!(!dsc.computeOp_.is_empty(), "there is a compute op to check");
-        for c in &dsc.computeOp_ {
+        for c in dsc.computeOp_.iter() {
             assert!(
                 c.indirectAccessIndexLabeledDs.is_empty(),
                 "compute op '{}' names no index dataspace",
@@ -7600,18 +7431,35 @@ mod indirect_access_baseline {
 
     /// ⛔ THE NEGATIVE CONTROL for the assertions above. Four `!contains` checks on hand-typed field
     /// names pass just as happily when a name is misspelled or the field has been renamed away — the
-    /// test would then be asserting the absence of a string nothing was ever going to emit. So set
-    /// the same three fields on a REAL node taken from the emission above and show the keys appear:
-    /// the omission is `skip_serializing_if` doing its job, not the spelling failing to match.
+    /// test would then be asserting the absence of a string nothing was ever going to emit. So make
+    /// a REAL node taken from the emission above an index tensor with a value flag and show the keys
+    /// appear: the omission is the serializer doing its job, not the spelling failing to match.
     #[test]
     fn omission_is_the_serializer_not_the_spelling() {
         let (sdsc, _) = non_gather_sdsc();
-        let mut node = dsc_of(&sdsc).scheduleTree_[0].clone();
+        let tree = &dsc_of(&sdsc).scheduleTree_;
+        let starts = sdsc.placed_at(0).starts;
+        let mut node = tree[0].clone();
 
-        node.relatedIndirectAccessAlloc_ = Some("allocate-Tensor1_hbm".to_string());
-        node.indexTensorType_ = Some("index");
-        node.isStartAddrSymbolic_ = Some(1);
-        let set = serde_json::to_string(&node).expect("AllocNode serializes");
+        node.indirection = Indirection::Index {
+            value: AllocName {
+                operand: 1,
+                component: Component::Hbm,
+            },
+            holds: IndexHolds::Indices,
+        };
+        node.isStartAddrSymbolic_ = Some(ConcreteStart);
+        let set = serde_json::to_string(
+            &crate::wire::PlacedNode {
+                node: &node,
+                starts,
+            }
+            .written(sdsc.work),
+        )
+        .expect("AllocNode serializes");
+        assert!(set.contains("\"relatedIndirectAccessAlloc_\":\"allocate-Tensor1_hbm\""));
+        assert!(set.contains("\"indexTensorType_\":\"index\""));
+        assert!(set.contains("\"isStartAddrSymbolic_\":0"));
 
         for key in [
             "relatedIndirectAccessAlloc_",
@@ -7626,12 +7474,18 @@ mod indirect_access_baseline {
             );
         }
 
-        // Same node, fields back to None: the keys go away again. Present-vs-absent on ONE node,
-        // which is the property `skip_serializing_if` actually provides.
-        node.relatedIndirectAccessAlloc_ = None;
-        node.indexTensorType_ = None;
+        // Same node, back to no indirection: the keys go away again. Present-vs-absent on ONE
+        // node, which is the property the serializer provides.
+        node.indirection = Indirection::None;
         node.isStartAddrSymbolic_ = None;
-        let cleared = serde_json::to_string(&node).expect("AllocNode serializes");
+        let cleared = serde_json::to_string(
+            &crate::wire::PlacedNode {
+                node: &node,
+                starts,
+            }
+            .written(sdsc.work),
+        )
+        .expect("AllocNode serializes");
         for key in [
             "relatedIndirectAccessAlloc_",
             "indexTensorType_",
@@ -7716,16 +7570,20 @@ mod gather_cut {
     /// The `TileOp` `lower_ktir_to_superdsc::scalarmul_at` states for this node: `[mb, out, y]` with
     /// `out` the stick axis and two live operands (the `[1,1]` scale rides in the op).
     fn tile(rows: u32) -> TileOp {
-        let d = |name: &'static str, size: u32, is_stick: bool| ItDim {
-            name,
-            size,
+        let d = |dim: crate::wire::Dim, size: u32, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
             is_reduction: false,
             is_stick,
             df: Df::Fp16,
         };
         TileOp::new(
             TileOpKind::PointwiseOrReduce { n_operands: 2 },
-            vec![d("mb", rows, false), d("out", COLS, true), d("y", 1, false)],
+            &[
+                d(crate::wire::Dim::Mb, rows, false),
+                d(crate::wire::Dim::Out, COLS, true),
+                d(crate::wire::Dim::Y, 1, false),
+            ],
             Df::Fp16,
         )
     }
@@ -7764,31 +7622,15 @@ mod gather_cut {
         .expect("the cut emits")
     }
 
-    /// The `dscs_[0]` body of an emitted leg.
-    fn body(op: &EmittedOp<crate::collective::TpWorld<1>>) -> &crate::wire::Dsc {
-        op.op
-            .as_ref()
-            .expect("a gather leg carries a descriptor")
-            .dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc per leg")
-    }
-
     /// The per-core start addresses of operand `lds` of a leg, lowest first. Operand order is
     /// `[scale, table, index, output]` — the index is INSERTED before the output, so the output is 3.
     fn starts(op: &EmittedOp<crate::collective::TpWorld<1>>, lds: u32) -> Vec<u64> {
-        let node = body(op)
-            .scheduleTree_
-            .iter()
+        let node = op
+            .dsc()
+            .placed()
             .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
             .expect("an allocate node per operand");
-        let mut v: Vec<u64> = node
-            .startAddressCoreCorelet_
-            .data_
-            .values()
-            .map(|s| s.parse::<u64>().expect("a decimal address"))
-            .collect();
+        let mut v: Vec<u64> = node.per_core(op.dsc().work).collect();
         v.sort_unstable();
         v
     }
@@ -7832,32 +7674,38 @@ mod gather_cut {
     fn a_legs_residency_is_the_whole_tensor_and_its_work_division_is_its_own() {
         for (k, op) in legs(ROWS).iter().enumerate() {
             let dsc = op.op.as_ref().expect("a descriptor");
-            let d = body(op);
             assert_eq!(
-                d.N_.mb_, ROWS as i64,
+                dsc.n().get(Dim::Mb),
+                Some(ROWS),
                 "leg {k}: N_ carries the TENSOR's rows"
             );
-            assert_eq!(d.N_.out_, COLS as i64, "leg {k}: N_ `out` is untouched");
+            assert_eq!(
+                dsc.n().get(Dim::Out),
+                Some(COLS),
+                "leg {k}: N_ `out` is untouched"
+            );
             // The WORK is the leg's own: `cap` rows over `cap` cores, one row each.
             assert_eq!(
-                dsc.numWkSlicesPerDim_["mb"],
-                cap(),
+                dsc.work.slices(Dim::Mb),
+                Some(cap()),
                 "leg {k}: the leg's own row split"
             );
             assert_eq!(
-                d.dataStageParam_["0"].ss_.mb_, 1,
-                "leg {k}: one row per core"
-            );
-            assert_eq!(
-                d.dataStageParam_["0"].el_.mb_, 1,
+                dsc.per_core().get(Dim::Mb),
+                Some(1),
                 "leg {k}: one row per core"
             );
         }
         // ⛔ AND AN UNCUT OP IS UNTOUCHED, which is what keeps the m32 descriptor byte-identical: with
         // one stick there is no window, so `N_` is the plan's own extent exactly as before the cut.
         assert_eq!(
-            body(&legs(cap())[0]).N_.mb_,
-            cap() as i64,
+            legs(cap())[0]
+                .op
+                .as_ref()
+                .expect("a descriptor")
+                .n()
+                .get(Dim::Mb),
+            Some(cap()),
             "an uncut op's N_ is its own extent"
         );
     }
@@ -8017,8 +7865,15 @@ mod fp32toint32_convert_law {
     /// The convert at the MoE router's own geometry: the top-k output's `[m, W]` rows over the
     /// router's padded expert width (tiny26: m=2, E=8, W=64).
     fn op(rows: u32) -> OpSpec {
-        convert_opspec(OpFunc::Fp32ToInt32, rows, 64, "rt_topk", "moe_idx", false)
-            .expect("the convert emits")
+        convert_opspec(
+            OpFunc::Fp32ToInt32,
+            crate::extent::Extent::lit(rows),
+            crate::extent::Extent::lit(64),
+            "rt_topk",
+            "moe_idx",
+            false,
+        )
+        .expect("the convert emits")
     }
 
     /// The output arg (arg 1, the non-input) — the INDEX dataspace-to-be.
@@ -8110,7 +7965,15 @@ mod fp32toint32_convert_law {
     /// still emits stick-on-`out` and classifies stick-major at rows>1.
     #[test]
     fn the_staged_default_is_unchanged() {
-        let o = convert_opspec(OpFunc::Fp32ToInt32, 128, 128, "a", "b", false).expect("emits");
+        let o = convert_opspec(
+            OpFunc::Fp32ToInt32,
+            crate::extent::Extent::lit(128),
+            crate::extent::Extent::lit(128),
+            "a",
+            "b",
+            false,
+        )
+        .expect("emits");
         let out = out_arg(&o);
         assert_eq!(out.view().stick, "out");
         assert!(
@@ -8165,8 +8028,8 @@ mod time_tiled_broadcast_operand_is_address_stable {
         assemble_pointwise_broadcast_off(
             "tscdiv_t2326",
             "realdiv",
-            RowCount::of_token_rows(ROWS),
-            BlockCols::of_feature_cols(COLS),
+            RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
+            BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
             &[In::full(&x).ew(), In::scalar(&cap).ew()],
             &out,
             crate::addr::DevOff::ZERO,
@@ -8179,21 +8042,13 @@ mod time_tiled_broadcast_operand_is_address_stable {
     /// The first start address of operand `lds` in trip `t`, as `concrete_trips` expanded it.
     fn trip_start(e: &EmittedOp<crate::collective::TpWorld<1>>, t: usize, lds: u32) -> u64 {
         let trips = e.concrete_trips();
-        let node = trips.get(t).expect("a trip per time").dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc")
-            .scheduleTree_
-            .iter()
+        let node = trips
+            .get(t)
+            .expect("a trip per time")
+            .placed()
             .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
             .expect("an allocate node per operand");
-        node.startAddressCoreCorelet_
-            .data_
-            .values()
-            .next()
-            .expect("a per-core address")
-            .parse()
-            .expect("a decimal address")
+        node.base()
     }
 
     #[test]
@@ -8312,8 +8167,8 @@ mod time_tiled_mb_operand_advances_per_trip {
         assemble_pointwise_broadcast_off(
             "mbdiv_t2326",
             "realdiv",
-            RowCount::of_token_rows(ROWS),
-            BlockCols::of_feature_cols(COLS),
+            RowCount::of_token_rows(crate::extent::Extent::lit(ROWS)),
+            BlockCols::of_feature_cols(crate::extent::Extent::lit(COLS)),
             &[In::full(&x).ew(), In::mb(&gamma).ew()],
             &out,
             crate::addr::DevOff::ZERO,
@@ -8326,21 +8181,13 @@ mod time_tiled_mb_operand_advances_per_trip {
     /// The first start address of operand `lds` in trip `t`, as `concrete_trips` expanded it.
     fn trip_start(e: &EmittedOp<crate::collective::TpWorld<1>>, t: usize, lds: u32) -> u64 {
         let trips = e.concrete_trips();
-        let node = trips.get(t).expect("a trip per time").dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc")
-            .scheduleTree_
-            .iter()
+        let node = trips
+            .get(t)
+            .expect("a trip per time")
+            .placed()
             .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ == lds)
             .expect("an allocate node per operand");
-        node.startAddressCoreCorelet_
-            .data_
-            .values()
-            .next()
-            .expect("a per-core address")
-            .parse()
-            .expect("a decimal address")
+        node.base()
     }
 
     #[test]
@@ -8478,22 +8325,22 @@ mod time_tiled_segment_law {
         let cols = StickExtent::<Fp16>::new(COLS).expect("vocab-wide cols are a stick multiple");
         let dims = vec![
             ItDim {
-                name: "mb",
-                size: ROWS,
+                dim: crate::wire::Dim::Mb,
+                size: crate::extent::Extent::lit(ROWS),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "out",
-                size: cols.elems(),
+                dim: crate::wire::Dim::Out,
+                size: crate::extent::Extent::lit(cols.elems()),
                 is_reduction: false,
                 is_stick: true,
                 df: Df::Fp16,
             },
             ItDim {
-                name: "y",
-                size: 1,
+                dim: crate::wire::Dim::Y,
+                size: crate::extent::Extent::lit(1),
                 is_reduction: false,
                 is_stick: false,
                 df: Df::Fp16,
@@ -8729,6 +8576,7 @@ mod embed_row_gather_tests {
             mask: None,
             node_out_tid: None,
             answer_rows: None,
+            values: None,
             minted: Default::default(),
             lx_plan: Default::default(),
         }
@@ -8757,33 +8605,6 @@ mod embed_row_gather_tests {
             ),
             Err(e) => e.message,
         }
-    }
-
-    /// The SLAB-GATHER leg's per-core Dsc — the body the card schedules from, reached off the first
-    /// op of the chain (the names tests pin that ordering first). The `gather_cut` module's `body`
-    /// spelling, local to this module so the two never couple.
-    fn slab_body(ops: &[EmittedOp<crate::collective::TpWorld<1>>]) -> &crate::wire::Dsc {
-        ops[0]
-            .op
-            .as_ref()
-            .expect("the slab gather carries a descriptor")
-            .dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc per leg")
-    }
-
-    /// The ROW-GATHER leg's per-core Dsc — the same spelling as [`slab_body`], off the chain's
-    /// third op (the ramp-addressed leg the defect lived in).
-    fn row_body(ops: &[EmittedOp<crate::collective::TpWorld<1>>]) -> &crate::wire::Dsc {
-        ops[2]
-            .op
-            .as_ref()
-            .expect("the row gather carries a descriptor")
-            .dscs_[0]
-            .values()
-            .next()
-            .expect("one dsc per leg")
     }
 
     /// THE CONTROL: the legal geometry bakes, and it bakes the THREE LEGS IN CHAIN ORDER — the slab
@@ -8818,14 +8639,14 @@ mod embed_row_gather_tests {
             .as_ref()
             .expect("the slab gather carries a descriptor");
         assert_eq!(
-            slabg.numWkSlicesPerDim_.get("mb"),
-            Some(&1),
+            slabg.work.slices(Dim::Mb),
+            Some(1),
             "one live entry: the degenerate's `mb` does not split"
         );
-        assert_eq!(slabg.numCoresUsed_, 1, "one entry, one core");
+        assert_eq!(slabg.work.cores(), 1, "one entry, one core");
         assert_eq!(
-            slab_body(&ops).dataStageParam_["0"].ss_.mb_,
-            HIDDEN,
+            slabg.per_core().get(Dim::Mb).map(i64::from),
+            Some(HIDDEN),
             "the per-core `mb` is the whole hidden — the splat's own geometry"
         );
         // ⛔ THE ROW GATHER'S RAMP GEOMETRY, EXECUTED — the leg the defect lived in: at
@@ -8839,14 +8660,14 @@ mod embed_row_gather_tests {
             .as_ref()
             .expect("the row gather carries a descriptor");
         assert_eq!(
-            rowg.numWkSlicesPerDim_.get("mb"),
-            Some(&2),
+            rowg.work.slices(Dim::Mb),
+            Some(2),
             "the row gather's `mb` splits by its 2 one-stick entries (the flat read shows 1)"
         );
-        assert_eq!(rowg.numCoresUsed_, 2, "2 entries, one core each");
+        assert_eq!(rowg.work.cores(), 2, "2 entries, one core each");
         assert_eq!(
-            row_body(&ops).dataStageParam_["0"].ss_.mb_,
-            1,
+            rowg.per_core().get(Dim::Mb),
+            Some(1),
             "the per-core `mb` IS the page — one stick per entry"
         );
     }
@@ -8895,17 +8716,18 @@ mod embed_row_gather_tests {
             .as_ref()
             .expect("the slab gather carries a descriptor");
         assert_eq!(
-            slabg.numWkSlicesPerDim_.get("mb"),
-            Some(&4),
+            slabg.work.slices(Dim::Mb),
+            Some(4),
             "the slab gather's `mb` splits by its 4 live entries (the unsplit spelling shows 1)"
         );
         assert_eq!(
-            slabg.numCoresUsed_, 4,
+            slabg.work.cores(),
+            4,
             "4 entries, one core each — the gather's whole-entry division"
         );
         assert_eq!(
-            slab_body(&ops).dataStageParam_["0"].ss_.mb_,
-            512,
+            slabg.per_core().get(Dim::Mb),
+            Some(512),
             "the per-core `mb` IS the page — one 512-position entry per core"
         );
         // ⛔ THE ROW GATHER AT GRANITE'S OWN WIDTH — hidden 2048 runs hidden/64 = 32
@@ -8917,14 +8739,14 @@ mod embed_row_gather_tests {
             .as_ref()
             .expect("the row gather carries a descriptor");
         assert_eq!(
-            rowg.numWkSlicesPerDim_.get("mb"),
-            Some(&32),
+            rowg.work.slices(Dim::Mb),
+            Some(32),
             "the row gather's `mb` splits by its 32 one-stick entries (the flat read shows 1)"
         );
-        assert_eq!(rowg.numCoresUsed_, 32, "32 entries, one core each");
+        assert_eq!(rowg.work.cores(), 32, "32 entries, one core each");
         assert_eq!(
-            row_body(&ops).dataStageParam_["0"].ss_.mb_,
-            1,
+            rowg.per_core().get(Dim::Mb),
+            Some(1),
             "the per-core `mb` IS the page — one stick per entry"
         );
     }
@@ -9527,6 +9349,7 @@ mod chain_stage_tests {
             mask: None,
             node_out_tid: None,
             answer_rows: None,
+            values: None,
             minted: Default::default(),
             lx_plan: Default::default(),
         }

@@ -27,38 +27,37 @@ pub const GEMMA_MLP_FACTS: LoweringFacts = GEMMA4_FACTS;
 /// The block's ops as the macro emits them (`Gelu` and `Mul` apart, the residual add as
 /// `add(delta, residual)`), at `m` rows.
 pub fn gemma_mlp_input(m: u32) -> LoweringInput {
-    let matmul = |n, act, w| OpDesc {
-        op: SubOp::MatmulTile {
-            n,
-            weight: GemmWeight::Dense,
-        },
-        m,
-        inputs: vec![act, InputRef::Ext(w)],
+    let matmul = |n, act, w| {
+        OpDesc::literal(
+            SubOp::MatmulTile {
+                n,
+                weight: GemmWeight::Dense,
+            },
+            m,
+            vec![act, InputRef::Ext(w)],
+        )
     };
-    let ew = |kind, inputs| OpDesc {
-        op: SubOp::Elementwise(kind),
-        m,
-        inputs,
-    };
+    let ew = |kind, inputs| OpDesc::literal(SubOp::Elementwise(kind), m, inputs);
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: m, cols: H },
-            SourceShape { rows: 1, cols: H },
-            SourceShape { rows: H, cols: I },
-            SourceShape { rows: H, cols: I },
-            SourceShape { rows: I, cols: H },
+            SourceShape::lit(m, H),
+            SourceShape::lit(1, H),
+            SourceShape::lit(H, I),
+            SourceShape::lit(H, I),
+            SourceShape::lit(I, H),
         ],
         ops: vec![
             // 0: n = RmsNorm(x, g)
-            OpDesc {
-                op: SubOp::RmsNorm {
+            OpDesc::literal(
+                SubOp::RmsNorm {
                     eps: EPS,
                     gain: GainConvention::Scale,
                 },
                 m,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            },
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
             // 1: gate = n · Wg
             matmul(I, InputRef::Op(0), 2),
             // 2: up = n · Wu

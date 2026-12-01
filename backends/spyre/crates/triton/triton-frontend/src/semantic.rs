@@ -14,7 +14,8 @@
 
 use crate::target::Target;
 use crate::ttir::{
-    Attr, Block, F64Bits, FloatKind, Loc, Module, Op, Region, Signedness, Type, ValueId, ValueInfo,
+    Attr, Block, F64Bits, FloatKind, Loc, Module, Op, Region, Shape, Signedness, Type, ValueId,
+    ValueInfo,
 };
 use crate::{Error, Result};
 
@@ -27,6 +28,10 @@ pub enum Val {
     /// An SSA value in the module (scalar or tensor or descriptor).
     Ir(ValueId),
     Int(i128),
+    /// An integer computed from the kernel's `tl.constexpr` parameters: its number, and the
+    /// arithmetic it was computed by ([`Ext`](crate::ttir::Ext)). Every reading of it but a shape's
+    /// is its number's: an [`Val::Int`] of the same value.
+    Ext(crate::ttir::Ext),
     Float(f64),
     Bool(bool),
     Str(String),
@@ -69,6 +74,7 @@ impl Val {
     pub fn as_int(&self) -> Option<i128> {
         match self {
             Val::Int(v) => Some(*v),
+            Val::Ext(e) => Some(i128::from(e.get())),
             Val::Bool(b) => Some(*b as i128),
             _ => None,
         }
@@ -78,6 +84,7 @@ impl Val {
         match self {
             Val::Float(v) => Some(*v),
             Val::Int(v) => Some(*v as f64),
+            Val::Ext(e) => Some(e.get() as f64),
             Val::Bool(b) => Some(*b as i32 as f64),
             _ => None,
         }
@@ -86,14 +93,17 @@ impl Val {
     pub fn is_const(&self) -> bool {
         matches!(
             self,
-            Val::Int(_) | Val::Float(_) | Val::Bool(_) | Val::Str(_) | Val::None
+            Val::Int(_) | Val::Ext(_) | Val::Float(_) | Val::Bool(_) | Val::Str(_) | Val::None
         )
     }
 
     /// Triton's `numbers.Number` test in `binary_op_type_checking_impl`: a bool, int or
     /// float constant participates in promotion as a SCALAR. A string or None does not.
     pub fn is_number(&self) -> bool {
-        matches!(self, Val::Int(_) | Val::Float(_) | Val::Bool(_))
+        matches!(
+            self,
+            Val::Int(_) | Val::Ext(_) | Val::Float(_) | Val::Bool(_)
+        )
     }
 
     /// `_is_triton_value` (`code_generator.py:44`): whether this is a `base_value`, i.e.
@@ -128,10 +138,28 @@ impl Val {
         }
     }
 
+    /// The value with an [`Val::Ext`] read as the [`Val::Int`] of its number: what every reading
+    /// but a shape's takes.
+    pub fn plain(&self) -> std::borrow::Cow<'_, Val> {
+        match self {
+            Val::Ext(e) => std::borrow::Cow::Owned(Val::Int(i128::from(e.get()))),
+            other => std::borrow::Cow::Borrowed(other),
+        }
+    }
+
+    /// The integer as an extent: an [`Val::Ext`] as itself, an [`Val::Int`] (or a bool) as the
+    /// literal it is.
+    pub fn as_ext(&self) -> Option<crate::ttir::Ext> {
+        match self {
+            Val::Ext(e) => Some(e.clone()),
+            other => other.as_int().map(|n| crate::ttir::Ext::lit(n as i64)),
+        }
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self {
             Val::Ir(_) => "tensor",
-            Val::Int(_) => "int",
+            Val::Int(_) | Val::Ext(_) => "int",
             Val::Float(_) => "float",
             Val::Bool(_) => "bool",
             Val::Str(_) => "str",
@@ -299,7 +327,11 @@ impl Semantic {
 
     fn new_value(&mut self, ty: Type, loc: Loc) -> ValueId {
         let id = ValueId(self.module.values.len() as u32);
-        self.module.values.push(ValueInfo { ty, loc });
+        self.module.values.push(ValueInfo {
+            ty,
+            loc,
+            described: None,
+        });
         id
     }
 
@@ -393,7 +425,7 @@ impl Semantic {
     /// `arith.constant dense<1.000000e+00> : tensor<64x64xf16>` -- a second CONSTANT, not a
     /// `tt.splat`. The scalar constant is left dead. Emitting `tt.splat` here instead would
     /// differ from the oracle by one op name and one dead value.
-    pub fn splat(&mut self, v: ValueId, shape: &[i64]) -> Result<ValueId> {
+    pub fn splat(&mut self, v: ValueId, shape: &Shape) -> Result<ValueId> {
         let ty = self.ty(v);
         if ty.is_tensor() {
             return Err(Error::new(
@@ -405,7 +437,7 @@ impl Semantic {
         if shape.is_empty() {
             return Ok(v);
         }
-        let out = Type::Tensor(shape.to_vec(), std::rc::Rc::new(ty.clone()));
+        let out = Type::Tensor(shape.clone(), std::rc::Rc::new(ty.clone()));
         if let Some(attr) = self.constant_value_of(v) {
             return Ok(self.emit1(
                 "arith.constant",
@@ -444,7 +476,7 @@ impl Semantic {
 
     /// `to_tensor_type` (`semantic.py:129`): the dtype a Python literal takes on.
     pub fn literal_type(&self, v: &Val) -> Result<Type> {
-        Ok(match v {
+        Ok(match &*v.plain() {
             Val::Bool(_) => Type::i1(),
             Val::Int(x) => {
                 if (-(1i128 << 31)..(1i128 << 31)).contains(x) {
@@ -791,15 +823,15 @@ impl Semantic {
             // overflow check's i64 bounds as `tt.splat` where the oracle has
             // `arith.constant dense<2147483647> : tensor<64xi64>`.
             (true, false) => {
-                let nb = self.splat(b, ta.shape())?;
+                let nb = self.splat(b, &ta.shape_ext())?;
                 Ok((a, nb))
             }
             (false, true) => {
-                let na = self.splat(a, tb.shape())?;
+                let na = self.splat(a, &tb.shape_ext())?;
                 Ok((na, b))
             }
             (true, true) => {
-                let (sa, sb) = (ta.shape().to_vec(), tb.shape().to_vec());
+                let (sa, sb) = (ta.shape_ext(), tb.shape_ext());
                 if sa == sb {
                     return Ok((a, b));
                 }
@@ -820,11 +852,15 @@ impl Semantic {
                 let mut want = Vec::with_capacity(sa.len());
                 for i in 0..sa.len() {
                     if sa[i] == sb[i] {
-                        want.push(sa[i]);
+                        want.push(if sa.ext(i).derive().is_some() {
+                            sa.ext(i)
+                        } else {
+                            sb.ext(i)
+                        });
                     } else if sa[i] == 1 {
-                        want.push(sb[i]);
+                        want.push(sb.ext(i));
                     } else if sb[i] == 1 {
-                        want.push(sa[i]);
+                        want.push(sa.ext(i));
                     } else {
                         return Err(Error::new(
                             format!(
@@ -840,6 +876,7 @@ impl Semantic {
                         ));
                     }
                 }
+                let want = Shape::of(want);
                 let na = if sa == want {
                     a
                 } else {
@@ -860,7 +897,7 @@ impl Semantic {
     /// `expand_dims`: `tt.expand_dims` with an axis attribute.
     pub fn expand_dims(&mut self, v: ValueId, axis: i64) -> Result<ValueId> {
         let ty = self.ty(v);
-        let mut shape = ty.shape().to_vec();
+        let shape = ty.shape_ext();
         let ax = if axis < 0 {
             (shape.len() as i64 + 1 + axis) as usize
         } else {
@@ -876,8 +913,10 @@ impl Semantic {
                 0,
             ));
         }
-        shape.insert(ax, 1);
-        let out = Type::Tensor(shape, std::rc::Rc::new(ty.scalar().clone()));
+        let out = Type::Tensor(
+            shape.with_unit_at(ax),
+            std::rc::Rc::new(ty.scalar().clone()),
+        );
         Ok(self.emit1(
             "tt.expand_dims",
             &[v],
@@ -887,15 +926,15 @@ impl Semantic {
     }
 
     /// `broadcast_impl_shape`: grow a value to an explicit shape.
-    pub fn broadcast_to(&mut self, v: ValueId, shape: &[i64]) -> Result<ValueId> {
+    pub fn broadcast_to(&mut self, v: ValueId, shape: &Shape) -> Result<ValueId> {
         let ty = self.ty(v);
         if !ty.is_tensor() {
             return self.splat(v, shape);
         }
-        if ty.shape() == shape {
+        if ty.shape() == &shape[..] {
             return Ok(v);
         }
-        let out = Type::Tensor(shape.to_vec(), std::rc::Rc::new(ty.scalar().clone()));
+        let out = Type::Tensor(shape.clone(), std::rc::Rc::new(ty.scalar().clone()));
         Ok(self.emit1("tt.broadcast", &[v], out, &[]))
     }
 
@@ -1277,7 +1316,7 @@ impl Semantic {
                 0,
             ));
         }
-        let c = self.broadcast_to(c, ty.shape())?;
+        let c = self.broadcast_to(c, &ty.shape_ext())?;
         Ok(self.emit1("arith.select", &[c, l, r], ty, &[]))
     }
 
@@ -1361,13 +1400,16 @@ impl Semantic {
     }
 
     /// `tt.make_tensor_descriptor`. Returns the COMPOSITE descriptor value, since the shape
-    /// and stride values are part of it -- see [`Val::Desc`].
+    /// and stride values are part of it -- see [`Val::Desc`]. `described` is the shape the
+    /// `shape` operands are the numbers of, with the arithmetic the kernel computed it by
+    /// ([`ValueInfo::described`]); `None` where a shape operand is a runtime value.
     pub fn make_tensor_descriptor(
         &mut self,
         base: ValueId,
         shape: &[ValueId],
         strides: &[ValueId],
-        block_shape: &[i64],
+        block_shape: &Shape,
+        described: Option<Shape>,
     ) -> Result<Val> {
         let base_ty = self.ty(base);
         let elem = match &base_ty {
@@ -1386,8 +1428,9 @@ impl Semantic {
         let mut operands = vec![base];
         operands.extend_from_slice(shape);
         operands.extend_from_slice(strides);
-        let ty = Type::desc(block_shape, elem);
+        let ty = Type::TensorDesc(block_shape.clone(), std::rc::Rc::new(elem));
         let handle = self.emit1("tt.make_tensor_descriptor", &operands, ty, &[]);
+        self.module.values[handle.0 as usize].described = described;
         Ok(Val::Desc {
             handle,
             shape: shape.to_vec(),
@@ -1452,7 +1495,10 @@ impl Semantic {
         y_offset: ValueId,
     ) -> Result<ValueId> {
         let rows = self.indirect_rows(desc, x_offsets, Indirect::Gather)?;
-        let ty = Type::Tensor(vec![rows.count, rows.cols], std::rc::Rc::new(rows.elem));
+        let ty = Type::Tensor(
+            Shape::of([rows.count, rows.cols]),
+            std::rc::Rc::new(rows.elem),
+        );
         Ok(self.emit1(
             "tt.descriptor_gather",
             &[desc, x_offsets, y_offset],
@@ -1482,12 +1528,14 @@ impl Semantic {
     ) -> Result<()> {
         let rows = self.indirect_rows(desc, x_offsets, Indirect::Scatter)?;
         let vty = self.ty(value).clone();
-        if vty.shape() != [rows.count, rows.cols] || *vty.scalar() != rows.elem {
+        if vty.shape() != [rows.count.get(), rows.cols.get()] || *vty.scalar() != rows.elem {
             return Err(Error::new(
                 format!(
                     "`.scatter`'s value must be [{}, {}] x {} -- one row of the descriptor's \
                      block per index -- but it is {vty}",
-                    rows.count, rows.cols, rows.elem
+                    rows.count.get(),
+                    rows.cols.get(),
+                    rows.elem
                 ),
                 0,
                 0,
@@ -1606,8 +1654,8 @@ impl Semantic {
             ));
         }
         Ok(IndirectRows {
-            count: xshape[0],
-            cols: block[1],
+            count: self.ty(x_offsets).shape_ext().ext(0),
+            cols: block.ext(1),
             elem,
         })
     }
@@ -1643,7 +1691,7 @@ impl Semantic {
             ));
         }
         let vty = self.ty(value);
-        if vty.shape() != shape.as_slice() {
+        if vty.shape() != &shape[..] {
             return Err(Error::new(
                 format!(
                     "`.store` value shape [{}] does not match the descriptor block shape [{}]",
@@ -1763,10 +1811,11 @@ impl Semantic {
             ));
         }
         // The result's extents: `[M, N]`, prefixed by the shared batch dim in the rank-3 form.
+        let (ea, eb) = (ta.shape_ext(), tb.shape_ext());
         let want = if sa.len() == 3 {
-            vec![sa[0], sa[1], sb[2]]
+            Shape::of([ea.ext(0), ea.ext(1), eb.ext(2)])
         } else {
-            vec![sa[0], sb[1]]
+            Shape::of([ea.ext(0), eb.ext(1)])
         };
 
         // `out_dtype = tl.float32 if acc is None else acc.type.element_ty`
@@ -1815,7 +1864,7 @@ impl Semantic {
         let acc_id = match acc {
             Some(id) => {
                 let tacc = self.ty(id);
-                if tacc.shape() != want.as_slice() {
+                if tacc.shape() != &want[..] {
                     return Err(Error::new(
                         format!(
                             "tl.dot accumulator shape [{}] does not match the product shape [{}]",
@@ -1839,7 +1888,7 @@ impl Semantic {
     /// `tt.trans` with an explicit permutation.
     pub fn trans(&mut self, v: ValueId, order: &[i64]) -> Result<ValueId> {
         let ty = self.ty(v);
-        let shape = ty.shape();
+        let shape = ty.shape_ext();
         if order.len() != shape.len() {
             return Err(Error::new(
                 format!(
@@ -1851,8 +1900,8 @@ impl Semantic {
                 0,
             ));
         }
-        let new_shape: Vec<i64> = order.iter().map(|i| shape[*i as usize]).collect();
-        let out = Type::Tensor(new_shape, std::rc::Rc::new(ty.scalar().clone()));
+        let perm: Vec<usize> = order.iter().map(|i| *i as usize).collect();
+        let out = Type::Tensor(shape.permuted(&perm), std::rc::Rc::new(ty.scalar().clone()));
         let items: Vec<Attr> = order
             .iter()
             .map(|i| Attr::Int(*i as i128, Type::i32()))
@@ -1896,7 +1945,7 @@ impl Semantic {
     /// `tl.reshape(x, shape)` -> `tt.reshape` (`semantic.py`'s `reshape`, `can_reorder`
     /// false, so no `allow_reorder` attribute). The element count must be preserved, which
     /// is upstream's only check.
-    pub fn reshape(&mut self, v: ValueId, dst_shape: &[i64]) -> Result<ValueId> {
+    pub fn reshape(&mut self, v: ValueId, dst_shape: &Shape) -> Result<ValueId> {
         let ty = self.ty(v);
         let numel: i64 = ty.shape().iter().product();
         let want: i64 = dst_shape.iter().product();
@@ -1907,7 +1956,7 @@ impl Semantic {
                 0,
             ));
         }
-        let out = Type::Tensor(dst_shape.to_vec(), std::rc::Rc::new(ty.scalar().clone()));
+        let out = Type::Tensor(dst_shape.clone(), std::rc::Rc::new(ty.scalar().clone()));
         Ok(self.emit1("tt.reshape", &[v], out, &[]))
     }
 
@@ -2121,8 +2170,7 @@ impl Semantic {
                 0,
             ));
         }
-        let mut out: Vec<i64> = shape.to_vec();
-        out.remove(axis);
+        let out = ty.shape_ext().without(axis);
         Ok(if out.is_empty() {
             ty.scalar().clone()
         } else {
@@ -2177,8 +2225,8 @@ impl Indirect {
 /// The rows an indirect access moves: `count` (the index vector's length) of `cols` elements
 /// of `elem` (the descriptor block's width and element type).
 struct IndirectRows {
-    count: i64,
-    cols: i64,
+    count: crate::ttir::Ext,
+    cols: crate::ttir::Ext,
     elem: Type,
 }
 

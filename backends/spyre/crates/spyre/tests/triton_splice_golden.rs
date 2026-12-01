@@ -22,6 +22,7 @@
 //! Lives in `tests/` so it can name the splice (a dev-dependency) and the
 //! layout walk, without the crate's own feature gates.
 
+use scratchy_subtile::extent::{Dims, Extent};
 use std::collections::HashSet;
 
 #[cfg(feature = "spyre-emu")]
@@ -242,9 +243,9 @@ fn spliced_oneplus_rmsnorm_lowers_through_the_door() {
 /// (Scale for the plain gate, OnePlusScale for the convention's own).
 fn rmsnorm_ir(m: u32, c: u32, gain: GainConvention) -> SubtileIR {
     let tensors = vec![
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: 1, cols: c },
-        TensorShape { rows: m, cols: c },
+        TensorShape::lit(m, c),
+        TensorShape::lit(1, c),
+        TensorShape::lit(m, c),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -257,6 +258,7 @@ fn rmsnorm_ir(m: u32, c: u32, gain: GainConvention) -> SubtileIR {
         output: whole(2),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -326,9 +328,9 @@ fn spliced_silumul_lowers_through_the_door() {
 /// shape-driven and does not read the distinction, so the fixture pins both as sources.
 fn silumul_ir(m: u32, c: u32) -> SubtileIR {
     let tensors = vec![
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
+        TensorShape::lit(m, c),
+        TensorShape::lit(m, c),
+        TensorShape::lit(m, c),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -341,6 +343,7 @@ fn silumul_ir(m: u32, c: u32) -> SubtileIR {
         output: whole(2),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -361,11 +364,11 @@ fn silumul_ir(m: u32, c: u32) -> SubtileIR {
 fn a_column_chunked_silumul_splices_through_the_door() {
     // The CHUNK-1 shape, measured on the card: 12800-wide intermediate, second block.
     let ir = silumul_ir(1, 12800);
-    let chunk = Range::new(8192, 12800 - 8192);
+    let chunk = Range::new(8192, Extent::lit(12800 - 8192));
     let window = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
         region: Region {
-            rows: Range::new(0, 1),
+            rows: Range::new(0, Extent::lit(1)),
             cols: chunk,
         },
     };
@@ -533,9 +536,9 @@ fn spliced_elementwise_lowers_through_the_door() {
 fn elementwise_ir(m: u32, c: u32, kind: EwKind) -> SubtileIR {
     let unary = matches!(kind, EwKind::Silu | EwKind::Gelu);
     let tensors = vec![
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
+        TensorShape::lit(m, c),
+        TensorShape::lit(m, c),
+        TensorShape::lit(m, c),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -553,6 +556,7 @@ fn elementwise_ir(m: u32, c: u32, kind: EwKind) -> SubtileIR {
         output: whole(2),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -768,8 +772,8 @@ fn a_narrow_prefill_matmul_writes_the_width_its_readers_read() {
     );
     // The matmul (t0 · t1 → t2) and an elementwise reader of its output (t2 + t3 → t4).
     let mut ir = matmul_ir(m, k, n);
-    ir.tensors.push(TensorShape { rows: m, cols: n });
-    ir.tensors.push(TensorShape { rows: m, cols: n });
+    ir.tensors.push(TensorShape::lit(m, n));
+    ir.tensors.push(TensorShape::lit(m, n));
     let whole = |t: usize, s: &[TensorShape]| TensorRegion {
         tensor: TensorId::from_index(t),
         region: s[t].whole(),
@@ -1217,8 +1221,8 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
         let window = |t: usize| TensorRegion {
             tensor: TensorId::from_index(t),
             region: Region {
-                rows: Range::new(0, 1),
-                cols: Range::new(c_start, len),
+                rows: Range::new(0, Extent::lit(1)),
+                cols: Range::new(c_start, Extent::lit(len)),
             },
         };
         let mut chunked = ir.clone();
@@ -1259,10 +1263,7 @@ fn spliced_column_chunked_scalarmul_lowers_per_chunk() {
 
 /// `x * scale -> out` as a one-node [`SubtileIR`]. t0 = x source, t1 = result.
 fn scalarmul_ir(m: u32, c: u32, scale: f32) -> SubtileIR {
-    let tensors = vec![
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
-    ];
+    let tensors = vec![TensorShape::lit(m, c), TensorShape::lit(m, c)];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
         region: tensors[t].whole(),
@@ -1274,6 +1275,7 @@ fn scalarmul_ir(m: u32, c: u32, scale: f32) -> SubtileIR {
         output: whole(1),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 1,
         nodes: vec![node],
@@ -1839,10 +1841,10 @@ fn execute_fp8_program(
 /// t0 = x, t1 = W (on-disk `[n, k]`), t2 = wscale (`[1, n]`), t3 = result.
 fn matmul_fp8_ir(m: u32, k: u32, n: u32) -> SubtileIR {
     let tensors = vec![
-        TensorShape { rows: m, cols: k },
-        TensorShape { rows: n, cols: k },
-        TensorShape { rows: 1, cols: n },
-        TensorShape { rows: m, cols: n },
+        TensorShape::lit(m, k),
+        TensorShape::lit(n, k),
+        TensorShape::lit(1, n),
+        TensorShape::lit(m, n),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -1858,6 +1860,7 @@ fn matmul_fp8_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         output: whole(3),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 3,
         nodes: vec![node],
@@ -1870,9 +1873,9 @@ fn matmul_fp8_ir(m: u32, k: u32, n: u32) -> SubtileIR {
 /// the same fixture shape `superdsc_time_tile.rs`'s `single_matmul_ir` mints.
 fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
     let tensors = vec![
-        TensorShape { rows: m, cols: k },
-        TensorShape { rows: k, cols: n },
-        TensorShape { rows: m, cols: n },
+        TensorShape::lit(m, k),
+        TensorShape::lit(k, n),
+        TensorShape::lit(m, n),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -1888,6 +1891,7 @@ fn matmul_ir(m: u32, k: u32, n: u32) -> SubtileIR {
         output: whole(2),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 2,
         nodes: vec![node],
@@ -1991,10 +1995,7 @@ fn spliced_rope_lowers_through_the_door() {
 /// [`rope_ir`] at PRODUCTION'S node shape: the wide `[mq, heads·hd]` plane `to_wavefront` builds for a
 /// rope (`out_cols` = the rope's full width), so the splice reads `H = heads` and `MQ = mq`.
 fn rope_plane_ir(mq: u32, heads: u32, hd: u32) -> SubtileIR {
-    let plane = TensorShape {
-        rows: mq,
-        cols: heads * hd,
-    };
+    let plane = TensorShape::lit(mq, heads * hd);
     let tensors = vec![plane, plane, plane, plane];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -2010,6 +2011,7 @@ fn rope_plane_ir(mq: u32, heads: u32, hd: u32) -> SubtileIR {
         output: whole(3),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 3,
         nodes: vec![node],
@@ -2023,22 +2025,10 @@ fn rope_ir(mq: u32, heads: u32, hd: u32) -> SubtileIR {
     // t0 = x source (staged [mq*heads, hd], i.e. the [mq, heads*hd] plane reshaped),
     // t1 = cos source (head-tiled [mq*heads, hd]), t2 = sin, t3 = result.
     let tensors = vec![
-        TensorShape {
-            rows: tall,
-            cols: hd,
-        },
-        TensorShape {
-            rows: tall,
-            cols: hd,
-        },
-        TensorShape {
-            rows: tall,
-            cols: hd,
-        },
-        TensorShape {
-            rows: tall,
-            cols: hd,
-        },
+        TensorShape::lit(tall, hd),
+        TensorShape::lit(tall, hd),
+        TensorShape::lit(tall, hd),
+        TensorShape::lit(tall, hd),
     ];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
@@ -2054,6 +2044,7 @@ fn rope_ir(mq: u32, heads: u32, hd: u32) -> SubtileIR {
         output: whole(3),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 3,
         nodes: vec![node],
@@ -2427,35 +2418,14 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
     // off the view), new_k, new_v, cos, sin.
     let sources = |cache_rows: u32| {
         vec![
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: mq,
-                cols: q_width,
-            }, // 0: q
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: cache_rows,
-                cols: kv_width,
-            }, // 1: prefix_k
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: cache_rows,
-                cols: kv_width,
-            }, // 2: prefix_v
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: new_len,
-                cols: kv_width,
-            }, // 3: new_k
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: new_len,
-                cols: kv_width,
-            }, // 4: new_v
+            scratchy_subtile::subtile_ir::SourceShape::lit(mq, q_width), // 0: q
+            scratchy_subtile::subtile_ir::SourceShape::lit(cache_rows, kv_width), // 1: prefix_k
+            scratchy_subtile::subtile_ir::SourceShape::lit(cache_rows, kv_width), // 2: prefix_v
+            scratchy_subtile::subtile_ir::SourceShape::lit(new_len, kv_width), // 3: new_k
+            scratchy_subtile::subtile_ir::SourceShape::lit(new_len, kv_width), // 4: new_v
             // The K rotation's tables, at the rotated K's own rows and width.
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: new_len,
-                cols: kv_width,
-            }, // 5: cos
-            scratchy_subtile::subtile_ir::SourceShape {
-                rows: new_len,
-                cols: kv_width,
-            }, // 6: sin
+            scratchy_subtile::subtile_ir::SourceShape::lit(new_len, kv_width), // 5: cos
+            scratchy_subtile::subtile_ir::SourceShape::lit(new_len, kv_width), // 6: sin
         ]
     };
     // The attention op desc. The prefix region binding comes from `lower_region`'s own slice
@@ -2463,21 +2433,21 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
     // granite's geometry as the facts' `Attention` (uniform classes): the op carries only
     // its class, and every consumer reads the class's numbers off this one value.
     let attention = scratchy_subtile::fixtures::attention_at(nqh, nkvh, hd, scale);
-    let attn_op = scratchy_subtile::lower::OpDesc {
-        op: scratchy_subtile::subtile_ir::SubOp::attn_decode(
+    let attn_op = scratchy_subtile::lower::OpDesc::literal(
+        scratchy_subtile::subtile_ir::SubOp::attn_decode(
             attention,
             valid_len,
             scratchy_subtile::subtile_ir::AttnMask::Causal,
         ),
-        m: mq,
-        inputs: vec![
+        mq,
+        vec![
             scratchy_subtile::lower::InputRef::Ext(0),
             scratchy_subtile::lower::InputRef::Ext(1),
             scratchy_subtile::lower::InputRef::Ext(2),
             scratchy_subtile::lower::InputRef::Ext(3),
             scratchy_subtile::lower::InputRef::Ext(4),
         ],
-    };
+    );
     let nb = std::num::NonZeroU32::new(8192).expect("8192 != 0");
     if s.rope_appended {
         // The rope-appended cache: the K-side rope_append — rotate new_k and write it (with
@@ -2487,20 +2457,20 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
         // attention's prefix REGION to `valid_len - 1` (the door's masked-segment read is
         // `swept.min(tensor rows)`; the region's rows never bound it).
         let input = scratchy_subtile::lower::LoweringInput {
+            dims: Dims::default(),
             sources: sources(s.cap),
             ops: vec![
                 // 0: k' = rope_append(k, cos, sin, v, prefix_k, prefix_v)
-                scratchy_subtile::lower::OpDesc {
-                    op: scratchy_subtile::subtile_ir::SubOp::rope_append(
+                scratchy_subtile::lower::OpDesc::literal(
+                    scratchy_subtile::subtile_ir::SubOp::rope_append(
                         attention,
-                        // A uniform fixture: the base class states the same head dim.
                         scratchy_subtile::subtile_ir::RopeClass::Base,
                         0,
                         scratchy_subtile::subtile_ir::AttnMask::Causal,
                         scratchy_subtile::subtile_ir::RopeFormTag::NeoX,
                     ),
-                    m: new_len,
-                    inputs: vec![
+                    new_len,
+                    vec![
                         scratchy_subtile::lower::InputRef::Ext(3),
                         scratchy_subtile::lower::InputRef::Ext(5),
                         scratchy_subtile::lower::InputRef::Ext(6),
@@ -2508,7 +2478,7 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
                         scratchy_subtile::lower::InputRef::Ext(1),
                         scratchy_subtile::lower::InputRef::Ext(2),
                     ],
-                },
+                ),
                 // 1: attn = AttnDecode(q, prefix_k, prefix_v, new_k, new_v)
                 attn_op,
             ],
@@ -2520,6 +2490,7 @@ fn attn_ir(s: AttnShape, scale: f32) -> SubtileIR {
         // The pre-populated shape: no rope op in scope (the map stays empty and `lower_region`
         // binds PrePopulatedExt), the caches declared at the emulator's threaded extent.
         let input = scratchy_subtile::lower::LoweringInput {
+            dims: Dims::default(),
             sources: sources(PREPOP_ROWS),
             ops: vec![attn_op],
             result: 0,
@@ -2542,17 +2513,20 @@ fn attn_ir_fp8(s: AttnShape, scale: f32) -> SubtileIR {
     let (nqh, nkvh, hd) = s.geom;
     let (q_width, kv_width, mq) = (nqh * hd, nkvh * hd, s.mq);
     let new_len = if mq > 1 { mq } else { 1 };
-    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape { rows, cols };
+    let shape = |rows, cols| scratchy_subtile::subtile_ir::SourceShape::lit(rows, cols);
     let attention = scratchy_subtile::fixtures::attention_at(nqh, nkvh, hd, scale);
-    let quantize = |operand, x| OpDesc {
-        op: SubOp::KvQuantize {
-            operand,
-            scales: scratchy_ir::KvCacheScales::Unscaled,
-        },
-        m: new_len,
-        inputs: vec![x],
+    let quantize = |operand, x| {
+        OpDesc::literal(
+            SubOp::KvQuantize {
+                operand,
+                scales: scratchy_ir::KvCacheScales::Unscaled,
+            },
+            new_len,
+            vec![x],
+        )
     };
     let input = scratchy_subtile::lower::LoweringInput {
+        dims: Dims::default(),
         sources: vec![
             shape(mq, q_width),
             shape(s.cap, kv_width),
@@ -2563,21 +2537,21 @@ fn attn_ir_fp8(s: AttnShape, scale: f32) -> SubtileIR {
         ops: vec![
             quantize(KvOperand::K, Ext(3)),
             quantize(KvOperand::V, Ext(4)),
-            OpDesc {
-                op: SubOp::kv_append(
+            OpDesc::literal(
+                SubOp::kv_append(
                     attention,
                     scratchy_ir::model_facts::HeadDim::new(hd),
                     0,
                     AttnMask::Causal,
                 ),
-                m: new_len,
-                inputs: vec![Op(0), Op(1), Ext(1), Ext(2)],
-            },
-            OpDesc {
-                op: SubOp::attn_decode(attention, s.cap, AttnMask::Causal),
-                m: mq,
-                inputs: vec![Ext(0), Ext(1), Ext(2), Op(2), Ext(4)],
-            },
+                new_len,
+                vec![Op(0), Op(1), Ext(1), Ext(2)],
+            ),
+            OpDesc::literal(
+                SubOp::attn_decode(attention, s.cap, AttnMask::Causal),
+                mq,
+                vec![Ext(0), Ext(1), Ext(2), Op(2), Ext(4)],
+            ),
         ],
         result: 3,
         exported: None,
@@ -2756,7 +2730,7 @@ fn the_pools_page_count_moves_no_synthetic() {
             let caches = [attn.inputs[1].tensor.index(), attn.inputs[2].tensor.index()];
             // The pool's rows; the context (`valid_len`) stays the cache's own.
             for cache in caches {
-                ir.tensors[cache].rows = pages * slots;
+                ir.tensors[cache].rows = Extent::lit(pages * slots);
             }
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
@@ -3924,10 +3898,7 @@ fn rmsnorm_recognizers_agree_on_the_shipped_programs() {
 /// landing exists for.
 #[cfg(feature = "spyre-emu")]
 fn rmsnormunit_ir(m: u32, c: u32) -> SubtileIR {
-    let tensors = vec![
-        TensorShape { rows: m, cols: c },
-        TensorShape { rows: m, cols: c },
-    ];
+    let tensors = vec![TensorShape::lit(m, c), TensorShape::lit(m, c)];
     let whole = |t: usize| TensorRegion {
         tensor: TensorId::from_index(t),
         region: tensors[t].whole(),
@@ -3939,6 +3910,7 @@ fn rmsnormunit_ir(m: u32, c: u32) -> SubtileIR {
         output: whole(1),
     };
     SubtileIR {
+        dims: Dims::default(),
         tensors,
         num_sources: 1,
         nodes: vec![node],
@@ -4139,23 +4111,12 @@ fn the_tall_wide_hidden_rmsnorm_mean_splits_through_the_door() {
                 trips
                     .get(t)
                     .unwrap_or_else(|| panic!("a trip per time ({})", e.time))
-                    .dscs_[0]
-                    .values()
-                    .next()
-                    .expect("one dsc")
-                    .scheduleTree_
-                    .iter()
+                    .placed()
                     .find(|n| n.nodeType_ == "allocate" && n.ldsIdx_ as usize == ti)
                     .unwrap_or_else(|| {
                         panic!("op '{}': an allocate node per operand {ti}", e.op_name)
                     })
-                    .startAddressCoreCorelet_
-                    .data_
-                    .values()
-                    .next()
-                    .expect("a per-core address")
-                    .parse()
-                    .expect("a decimal address")
+                    .base()
             };
             let span = start(e.time as usize - 1) - start(0) + stride as u64;
             assert!(

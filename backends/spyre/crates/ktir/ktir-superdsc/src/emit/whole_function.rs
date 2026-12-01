@@ -1192,17 +1192,11 @@ fn gather_table_dims(f: &IRFunction<'static>, g: &Gather) -> Result<(u32, u32), 
 }
 
 /// `r`'s buffer read in the `[rows, cols]` frame of the same card bytes.
-fn reframed(r: Region, [rows, cols]: [u32; 2]) -> Region {
+fn reframed(r: Region, frame: [crate::extent::Extent; 2]) -> Region {
     Region {
-        v_rows: rows,
-        v_cols: cols,
-        r_start: 0,
-        c_start: 0,
-        r_len: rows,
-        c_len: cols,
-        r_cover: (0, rows),
-        c_cover: (0, cols),
-        ..r
+        is_fp8: r.is_fp8,
+        band: r.band,
+        ..Region::whole(r.tid, frame, r.is_out)
     }
 }
 
@@ -1215,8 +1209,8 @@ fn reframed(r: Region, [rows, cols]: [u32; 2]) -> Region {
 /// activation relayout — and threaded ([`head_geom`]) to every front that needs it.
 #[derive(Clone, Copy, Debug)]
 struct HeadGeometry {
-    heads: u32,
-    rows: u32,
+    heads: crate::extent::Extent,
+    rows: crate::extent::Extent,
 }
 
 /// ⭐ THE HEAD-MAJOR PAIR at `op` — a reshape/transpose pair between a stick-major `[B, A·W]` block
@@ -1236,10 +1230,17 @@ struct HeadGeometry {
 fn head_major_pair(
     f: &IRFunction<'static>,
     op: &ktir_core::ir::Operation<'static>,
-    from: &[i64],
-    to: &[i64],
-) -> Option<(Ssa, [u32; 2], u32, HeadGeometry)> {
+    from: &[crate::extent::Extent],
+    to: &[crate::extent::Extent],
+) -> Option<(
+    Ssa,
+    [crate::extent::Extent; 2],
+    crate::extent::Extent,
+    HeadGeometry,
+)> {
     let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
+    let per_stick = crate::extent::Extent::lit(crate::work::FP16_ELEMS_PER_STICK);
+    let n = |e: &crate::extent::Extent| i64::from(e.get());
     let res = op.result?;
     let deep = f.ops_deep();
     let sole_reader = |v: Ssa| {
@@ -1264,20 +1265,20 @@ fn head_major_pair(
             let ([b, aw], [b2, a, s]) = (from, to) else {
                 return None;
             };
-            if b != b2 || s % stick != 0 || a * s != *aw {
+            if b != b2 || n(s) % stick != 0 || n(a) * n(s) != n(aw) {
                 return None;
             }
             let t = sole_reader(res).filter(|o| perm_102(o))?;
-            if dims_of(t)? != [*a, *b, *s] {
+            if dims_of(t)? != [n(a), n(b), n(s)] {
                 return None;
             }
             Some((
                 t.result?,
-                [(a * b) as u32, *s as u32],
-                (s / stick) as u32,
+                [a.times(*b), *s],
+                s.per(per_stick),
                 HeadGeometry {
-                    heads: *a as u32,
-                    rows: *b as u32,
+                    heads: *a,
+                    rows: *b,
                 },
             ))
         }
@@ -1285,20 +1286,20 @@ fn head_major_pair(
             let [a, b, s] = from else {
                 return None;
             };
-            if s % stick != 0 || to != [*b, *a, *s] {
+            if n(s) % stick != 0 || nums(to) != [n(b), n(a), n(s)] {
                 return None;
             }
             let r = sole_reader(res).filter(|o| o.op_type == OpKind::TensorReshape)?;
-            if dims_of(r)? != [*b, a * s] {
+            if dims_of(r)? != [n(b), n(a) * n(s)] {
                 return None;
             }
             Some((
                 r.result?,
-                [*b as u32, (a * s) as u32],
-                (s / stick) as u32,
+                [*b, a.times(*s)],
+                s.per(per_stick),
                 HeadGeometry {
-                    heads: *a as u32,
-                    rows: *b as u32,
+                    heads: *a,
+                    rows: *b,
                 },
             ))
         }
@@ -1315,9 +1316,9 @@ fn head_major_pair(
 struct HeadMajorCopies<'a> {
     block: &'a Region,
     heads: &'a Region,
-    a: u32,
-    b: u32,
-    sticks: u32,
+    a: crate::extent::Extent,
+    b: crate::extent::Extent,
+    sticks: crate::extent::Extent,
 }
 
 impl<'a> HeadMajorCopies<'a> {
@@ -1330,21 +1331,27 @@ impl<'a> HeadMajorCopies<'a> {
         block: &'a Region,
         heads: &'a Region,
         geom: HeadGeometry,
-        sticks: u32,
+        sticks: crate::extent::Extent,
     ) -> Result<Self, Error> {
         let stick = crate::work::FP16_ELEMS_PER_STICK;
         let HeadGeometry { heads: a, rows: b } = geom;
-        if b == 0
-            || block.v_rows != b
-            || heads.v_rows != a * b
-            || block.v_cols != a * sticks * stick
-            || heads.v_cols != sticks * stick
+        let (a_n, b_n, s) = (a.get(), b.get(), sticks.get());
+        if b_n == 0
+            || block.v_rows.get() != b_n
+            || heads.v_rows.get() != a_n * b_n
+            || block.v_cols.get() != a_n * s * stick
+            || heads.v_cols.get() != s * stick
         {
             return err(format!(
                 "a head-major relayout between t{} `[{}, {}]` and t{} `[{}, {}]` over the pair's \
-                 own geometry ({a} heads of {b} rows, {sticks} sticks a head): a region's frame \
+                 own geometry ({a_n} heads of {b_n} rows, {s} sticks a head): a region's frame \
                  disagrees with the typed geometry",
-                block.tid, block.v_rows, block.v_cols, heads.tid, heads.v_rows, heads.v_cols,
+                block.tid,
+                block.v_rows.get(),
+                block.v_cols.get(),
+                heads.tid,
+                heads.v_rows.get(),
+                heads.v_cols.get(),
             ));
         }
         Ok(Self {
@@ -1387,13 +1394,18 @@ impl<'a> HeadMajorCopies<'a> {
             StickRuns, assemble_stick_runs_copy, stick_runs_chunks,
         };
         let stick = crate::work::FP16_ELEMS_PER_STICK;
-        let (a, b, n) = (self.a, self.b, self.sticks);
+        let (a, b, n) = (self.a.get(), self.b.get(), self.sticks.get());
         // ⛔ AT MOST ONE RUN A CORE — [`stick_runs_chunks`]'s own law, consumed here: past the
         // cores, the runs go out a core's worth an op, each op's runs one a core.
         let chunks = stick_runs_chunks(a);
         let mut ops = Vec::with_capacity((n * chunks.len() as u32) as usize);
         for s in 0..n {
             for (k, (first, count)) in chunks.iter().copied().enumerate() {
+                // A run a head: every head's when one op holds them all, a core's worth otherwise.
+                let runs = match chunks.len() {
+                    1 => self.a,
+                    _ => crate::extent::Extent::lit(count),
+                };
                 // Block side: run `a` at `a·S·B + s·B` sticks; head-major side: at `s·A·B + a·B`.
                 let (block_pitch, block_elems) = (n * b, s * b * stick + first * n * b * stick);
                 let (heads_pitch, heads_elems) = (b, s * a * b * stick + first * b * stick);
@@ -1402,8 +1414,8 @@ impl<'a> HeadMajorCopies<'a> {
                         self.block,
                         self.heads,
                         StickRuns {
-                            runs: count,
-                            run_sticks: b,
+                            runs,
+                            run_sticks: self.b,
                             src_pitch: block_pitch,
                             dst_pitch: heads_pitch,
                             src_elems: block_elems,
@@ -1416,8 +1428,8 @@ impl<'a> HeadMajorCopies<'a> {
                         self.heads,
                         self.block,
                         StickRuns {
-                            runs: count,
-                            run_sticks: b,
+                            runs,
+                            run_sticks: self.b,
                             src_pitch: heads_pitch,
                             dst_pitch: block_pitch,
                             src_elems: heads_elems,
@@ -1454,25 +1466,16 @@ mod head_major_copies_tests {
     use super::*;
 
     fn region(tid: u32, rows: u32, cols: u32) -> Region {
-        Region {
-            tid,
-            v_rows: rows,
-            v_cols: cols,
-            r_start: 0,
-            c_start: 0,
-            r_len: rows,
-            c_len: cols,
-            r_cover: (0, rows),
-            c_cover: (0, cols),
-            is_out: false,
-            is_fp8: false,
-            band: None,
-        }
+        use crate::extent::Extent;
+        Region::whole(tid, [Extent::lit(rows), Extent::lit(cols)], false)
     }
 
     /// gemma-4's attention at every rung: 16 heads of `W` rows, 4 sticks a head.
     fn geom() -> HeadGeometry {
-        HeadGeometry { heads: 16, rows: 7 }
+        HeadGeometry {
+            heads: crate::extent::Extent::lit(16),
+            rows: crate::extent::Extent::lit(7),
+        }
     }
 
     /// ⭐ THE TRUE RELAYOUT (gemma-4's attention at every rung, 16 heads of `W` rows, 4 sticks
@@ -1484,9 +1487,13 @@ mod head_major_copies_tests {
     #[test]
     fn the_block_frame_against_the_head_major_frame_is_the_true_relayout() {
         let (block, hm) = (region(1, 7, 16 * 4 * 64), region(2, 112, 256));
-        let copies = HeadMajorCopies::of(&block, &hm, geom(), 4)
+        let copies = HeadMajorCopies::of(&block, &hm, geom(), crate::extent::Extent::lit(4))
             .expect("the block frame against the head-major frame");
-        assert_eq!((copies.a, copies.b), (16, 7), "the pair's own geometry");
+        assert_eq!(
+            (copies.a.get(), copies.b.get()),
+            (16, 7),
+            "the pair's own geometry"
+        );
     }
 
     /// ⭐ THE NEAR-MISS (the rung-29 class): a source in NEITHER frame — the W²-producing
@@ -1495,7 +1502,7 @@ mod head_major_copies_tests {
     #[test]
     fn a_source_in_neither_frame_refuses() {
         let (bad, hm) = (region(1, 841, 256), region(2, 112, 256));
-        let err = match HeadMajorCopies::of(&bad, &hm, geom(), 4) {
+        let err = match HeadMajorCopies::of(&bad, &hm, geom(), crate::extent::Extent::lit(4)) {
             Ok(_) => panic!("841 rows is neither 7 block rows nor the 112 head-major rows"),
             Err(e) => e,
         };
@@ -1856,14 +1863,16 @@ enum Lowering {
     /// each over its batch's rows of the flat-frame A and output and its batch's own `[k, n]`
     /// kernel block. See [`super::lower_ktir_to_superdsc::batch_matmul`].
     BatchMatmul {
-        batch: u32,
+        /// The batch, with the dim the producer knows of it.
+        batch: crate::extent::Extent,
         activation: super::lower_ktir_to_superdsc::BatchFrame,
     },
     /// A rank-3 `linalg.transpose` `[b, r, c] → [b, c, r]` — one 2-D transpose per batch, whose
     /// output blocks are the `[k, n]` kernels a batched contraction reads, its input in `input`.
     /// See [`super::lower_ktir_to_superdsc::batch_transpose`].
     BatchTranspose {
-        batch: u32,
+        /// The batch, with the dim the producer knows of it.
+        batch: crate::extent::Extent,
         input: super::lower_ktir_to_superdsc::BatchFrame,
     },
 }
@@ -3154,8 +3163,8 @@ fn presented_flat(r: &Region, axis: BcastAxis) -> Result<Region, String> {
     // THE SOURCE VIEW'S OWN FRAME — the byte law is decided on the frame the mint reserved,
     // before any presentation field is touched.
     let frame = crate::sdsc_abstract::RegionFrame::stick_blocked(
-        r.v_rows as usize,
-        r.v_cols as usize,
+        r.v_rows.get() as usize,
+        r.v_cols.get() as usize,
         crate::superdsc_opspec::Df::Fp16,
     );
     let presented = match axis {
@@ -3165,10 +3174,10 @@ fn presented_flat(r: &Region, axis: BcastAxis) -> Result<Region, String> {
         // row-block apart (`elementwise_broadcast`'s strided row vector). No flat row presents
         // it. A ONE-stick view's row is one contiguous stick, which the flat row below presents.
         BcastAxis::Mb
-            if r.r_len == 1
+            if r.r_len.get() == 1
                 && r.c_start == 0
-                && r.c_len == r.v_cols
-                && r.v_cols > crate::superdsc_opspec::Df::Fp16.elems_per_stick() =>
+                && r.c_len.get() == r.v_cols.get()
+                && r.v_cols.get() > crate::superdsc_opspec::Df::Fp16.elems_per_stick() =>
         {
             return Ok(*r);
         }
@@ -3177,35 +3186,36 @@ fn presented_flat(r: &Region, axis: BcastAxis) -> Result<Region, String> {
         // is the identity, and this arm exists only because the match is exhaustive.
         BcastAxis::Y(_) => return Ok(*r),
     };
-    let view_numel = r.v_rows as u64 * r.v_cols as u64;
-    let window_numel = r.r_len as u64 * r.c_len as u64;
-    let start = r.r_start as u64 * r.v_cols as u64 + r.c_start as u64;
+    let view_numel = r.v_rows.get() as u64 * r.v_cols.get() as u64;
+    let start = r.r_start as u64 * r.v_cols.get() as u64 + r.c_start as u64;
     debug_assert_eq!(
         (presented.rows as u64, presented.cols as u64),
         match axis {
             BcastAxis::Col => (view_numel, 1),
             BcastAxis::Mb => (1, view_numel),
-            BcastAxis::Y(_) => (r.v_rows as u64, r.v_cols as u64),
+            BcastAxis::Y(_) => (r.v_rows.get() as u64, r.v_cols.get() as u64),
         },
         "the presented frame and the presented Region state the same shape"
     );
     let mut f = *r;
+    let one = crate::extent::Extent::lit(1);
+    let (view_e, window_e) = (r.v_rows.times(r.v_cols), r.r_len.times(r.c_len));
     match axis {
         BcastAxis::Col => {
-            f.v_rows = view_numel as u32;
-            f.v_cols = 1;
-            f.r_len = window_numel as u32;
-            f.c_len = 1;
+            f.v_rows = view_e;
+            f.v_cols = one;
+            f.r_len = window_e;
+            f.c_len = one;
             f.r_cover = (0, view_numel as u32);
             f.c_cover = (0, 1);
             f.r_start = start as u32;
             f.c_start = 0;
         }
         BcastAxis::Mb => {
-            f.v_rows = 1;
-            f.v_cols = view_numel as u32;
-            f.r_len = 1;
-            f.c_len = window_numel as u32;
+            f.v_rows = one;
+            f.v_cols = view_e;
+            f.r_len = one;
+            f.c_len = window_e;
             f.r_cover = (0, 1);
             f.c_cover = (0, view_numel as u32);
             f.r_start = 0;
@@ -3327,7 +3337,7 @@ pub fn region_for_operand(
 /// with the work division carrying the per-core term — the corner is REDUNDANT with the division,
 /// whatever the base. That is THE BAND CONTRACT, and it resolves the window as the BAND:
 /// `r_start = base`, `r_len = positions · stride` — not the tile's height; the lift is the point,
-/// `pointwise_rows`' windowed case and `matmul_oriented`'s `m = out.r_len` then sweep exactly the
+/// `pointwise_rows`' windowed case and `matmul_oriented`'s `m = out.r_len.get()` then sweep exactly the
 /// band — and `r_cover = (base, base + positions · stride)`, the statement `regions()` cannot
 /// make: its cover fold reads constants, so a uniform corner falls back to the whole view, which a
 /// band trip is not. The strict single-trip form (`base == 0`, `positions · stride == v_rows`) is
@@ -3365,12 +3375,13 @@ fn windowed_region(
 ) -> Result<Region, Error> {
     let f = &k.func;
     let consts = super::lower_ktir_to_superdsc::index_constants(f);
-    let Some((tr, tc)) = super::lower_ktir_to_superdsc::shape_2d(tile) else {
+    let Some([tr_e, tc_e]) = super::lower_ktir_to_superdsc::shape_2d_of(k, tile) else {
         return err(format!(
             "{}: the access tile states no 2-D `shape`, so its window is unknown",
             f.name
         ));
     };
+    let (tr, tc) = (tr_e.get(), tc_e.get());
     let uniform = super::lower_ktir_to_superdsc::uniform_corners(f, &consts);
     let (gx, gy, gz) = f.grid;
     let positions = (gx * gy * gz) as i64;
@@ -3384,9 +3395,9 @@ fn windowed_region(
             match consts.get(&corner).copied() {
                 Some(cs) => {
                     r.r_start = 0;
-                    r.r_len = tr;
+                    r.r_len = tr_e;
                     r.c_start = cs as u32;
-                    r.c_len = tc;
+                    r.c_len = tc_e;
                 }
                 None => {
                     let flush = uniform.get(&corner).is_some_and(|u| {
@@ -3394,7 +3405,7 @@ fn windowed_region(
                             && u.stride > 0
                             && u.stride as u32 == tc
                             && positions > 0
-                            && positions as u64 * u.stride as u64 == r.v_cols as u64
+                            && positions as u64 * u.stride as u64 == r.v_cols.get() as u64
                     });
                     if !flush {
                         return err(format!(
@@ -3429,18 +3440,18 @@ fn windowed_region(
     // the context's pages and its page reads land anywhere in the pool, whose rows its placement
     // states ([`BundleLayout::pool_rows`]), never the view.
     let tensor_rows = layout
-        .and_then(|l| l.pool_rows(r.tid, r.v_cols))
-        .unwrap_or(r.v_rows);
+        .and_then(|l| l.pool_rows(r.tid, r.v_cols.get()))
+        .unwrap_or(r.v_rows.get());
     // The row corner: a CONSTANT states one window at the tile's own height; the per-core
     // uniform states the BAND the launch's own tiles tile. Anything else names a window no
     // descriptor can carry.
     let window = match row.and_then(|s| consts.get(&s).copied()) {
-        Some(rs) => Some((rs as u32, tr)),
+        Some(rs) => Some((rs as u32, tr_e)),
         // ⭐ A TILE AS TALL AS ITS TENSOR SITS AT ROW 0 whatever its corner computes: any other
         // corner reads rows past the tensor. spyre-inference's prompt kernel under Triton's gather
         // floor reads its `[P, D]` query as the one tile at `query_row_index[0]` over the `[P, D]`
         // view.
-        None if tr == tensor_rows => Some((0, tr)),
+        None if tr == tensor_rows => Some((0, tr_e)),
         None => row.and_then(|s| {
             let u = uniform.get(&s)?;
             let band = positions.checked_mul(u.stride)?;
@@ -3448,8 +3459,11 @@ fn windowed_region(
                 && u.base >= 0
                 && u.stride as u32 == tr
                 && positions > 0
-                && u.base + band <= r.v_rows as i64)
-                .then_some((u.base as u32, band as u32))
+                && u.base + band <= r.v_rows.get() as i64)
+                .then_some((
+                    u.base as u32,
+                    tr_e.times(crate::extent::Extent::lit(positions as u32)),
+                ))
         }),
     };
     let (Some((rs, r_len)), Some(cs)) = (window, cs) else {
@@ -3466,7 +3480,8 @@ fn windowed_region(
     r.r_start = rs;
     r.c_start = cs;
     r.r_len = r_len;
-    r.c_len = tc;
+    r.c_len = tc_e;
+    let r_len = r_len.get();
     // THE BAND IS THE COVER the uniform arm states (see the doc); the constant arm keeps the
     // parameter walk's fold.
     if row.is_some_and(|s| !consts.contains_key(&s)) {
@@ -3490,9 +3505,9 @@ fn windowed_region(
 /// the band `[0, B)` — shape-identical to a whole-view read, invisible to the
 /// `r_cover != (0, v_rows)` test above — so the typed field is the one witness, and the
 /// mint must size to the band (`[B, ·]`) exactly as rope's mint sizes to `[1024, ·]`.
-fn band_rows_of(ins: &[Region], logical: u32) -> u32 {
+fn band_rows_of(ins: &[Region], logical: crate::extent::Extent) -> crate::extent::Extent {
     ins.iter()
-        .find(|x| x.r_cover != (0, x.v_rows) || x.band.is_some())
+        .find(|x| x.r_cover != (0, x.v_rows.get()) || x.band.is_some())
         .map_or(logical, |x| x.r_len)
 }
 
@@ -3533,7 +3548,7 @@ fn band_rows_of(ins: &[Region], logical: u32) -> u32 {
 fn at_own_extent(r: Region) -> Region {
     if r.band.is_none() {
         Region {
-            r_cover: (r.r_start, r.r_start.saturating_add(r.r_len)),
+            r_cover: (r.r_start, r.r_start.saturating_add(r.r_len.get())),
             ..r
         }
     } else {
@@ -3684,22 +3699,26 @@ fn swept_window_agrees(
 ) -> Result<(), Error> {
     for (i, a) in swept.iter().enumerate() {
         for b in swept.iter().skip(i + 1) {
-            if a.tid == b.tid && a.v_rows != b.v_rows {
+            if a.tid == b.tid && a.v_rows.get() != b.v_rows.get() {
                 return err(format!(
                     "{name}: `{kind:?}`'s swept operands state one window (rows [{}, {})) over \
                      DIFFERENT views ({} and {} rows) — the minted piece is the sweep the \
                      program states, and one value behind two views names two different tensors \
                      for one sweep",
-                    a.r_start, a.r_len, a.v_rows, b.v_rows
+                    a.r_start,
+                    a.r_len.get(),
+                    a.v_rows.get(),
+                    b.v_rows.get()
                 ));
             }
         }
     }
-    if dims[0] != first.r_len && law == FrameLaw::Pointwise {
+    if dims[0] != first.r_len.get() && law == FrameLaw::Pointwise {
         return err(format!(
             "{name}: `{kind:?}`'s result type states {} row(s) while its operands sweep {} — \
              the minted piece is the sweep the program states, and the two disagree",
-            dims[0], first.r_len
+            dims[0],
+            first.r_len.get()
         ));
     }
     Ok(())
@@ -4168,20 +4187,25 @@ fn row_tiled_family(
                     f.name, want.tid, want.tid, r.tid
                 ));
             }
-            if r.c_start != want.c_start || r.c_len != want.c_len {
+            if r.c_start != want.c_start || r.c_len.get() != want.c_len.get() {
                 return err(format!(
                     "{}: the row-block family over t{} reads input {pos} at two different column \
                      windows ([{}, {}] and [{}, {}]) — the blocks of one op share one column \
                      window, and unequal corners would address one block's columns at another's",
-                    f.name, want.tid, want.c_start, want.c_len, r.c_start, r.c_len
+                    f.name,
+                    want.tid,
+                    want.c_start,
+                    want.c_len.get(),
+                    r.c_start,
+                    r.c_len.get()
                 ));
             }
-            intervals.push((r.r_start, r.r_len));
+            intervals.push((r.r_start, r.r_len.get()));
         }
         check_partition(
             &format!("t{}", want.tid),
             &mut intervals,
-            want.v_rows,
+            want.v_rows.get(),
             "loads",
         )?;
     }
@@ -4206,7 +4230,7 @@ fn row_tiled_family(
                 f.name
             ));
         };
-        r.v_rows
+        r.v_rows.get()
     };
     let mut store_intervals: Vec<(u32, u32)> =
         members.iter().map(|(_, rs, rl)| (*rs, *rl)).collect();
@@ -4887,23 +4911,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name, c.arg.0
                 ));
             }
-            let frame = frames.frame_of(f, c.init, &dims)?;
+            let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
             let tid = mint_inter(k, layout, floor, c.arg);
-            layout.synth(crate::place::SynthId::Act(tid), &frame);
-            let r = Region {
-                tid,
-                v_rows: frame[0],
-                v_cols: frame[1],
-                r_start: 0,
-                c_start: 0,
-                r_len: frame[0],
-                c_len: frame[1],
-                r_cover: (0, frame[0]),
-                c_cover: (0, frame[1]),
-                is_out: false,
-                is_fp8: false,
-                band: None,
-            };
+            layout.synth(
+                crate::place::SynthId::Act(tid),
+                &frame.map(crate::extent::Extent::get),
+            );
+            let r = Region::whole(tid, frame, false);
             inter.insert(c.arg, r);
             inter.insert(c.result, r);
             yield_target.insert(c.yielded, (c.arg, r));
@@ -4998,7 +5012,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         };
                         let tid =
                             mint_scratch(k, layout, floor, c.result, Scratch::CarriedHandback);
-                        layout.synth(crate::place::SynthId::Act(tid), &[r.v_rows, r.v_cols]);
+                        layout.synth(
+                            crate::place::SynthId::Act(tid),
+                            &[r.v_rows.get(), r.v_cols.get()],
+                        );
                         let copy = Region { tid, ..r };
                         out.extend(super::lower_ktir_to_superdsc::elementwise(
                             f.name,
@@ -5099,6 +5116,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // ([`stated_dims`]), never read as an empty one: an unstated pair would pass the
             // moves-bytes gate below and claim the reframe preserved bytes nobody proved.
             let (mut from, to) = (stated_dims(f, src)?, stated_dims(f, res)?);
+            let (mut from_e, to_e) = (stated_exts(k, src)?, stated_exts(k, res)?);
             // A GATHER FROM A ROW-OUTERMOST BUFFER (the paged cache's allocation,
             // [`BundleLayout::allocate_row_outermost`]) is held as the page gather lands it —
             // one-stick sub-rows, its slabs' own row-major bytes — whatever shape the load states.
@@ -5114,6 +5132,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 && numel % stick == 0
             {
                 from = vec![numel / stick, stick];
+                let per_stick = crate::extent::Extent::lit(stick as u32);
+                from_e = vec![crate::extent::product(&from_e).per(per_stick), per_stick];
             }
             // ⭐ THE HEAD-MAJOR PAIR — a reshape of a stick-major `[B, A·S]` row block into
             // `[B, A, S]` read only by the `[1, 0, 2]` transpose into `[A, B, S]`: on the card the
@@ -5121,7 +5141,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // transpose's result is the source's own bytes in the `[A·B, S]` frame, and both lower
             // to nothing (spyre-inference's `q_rows.unsqueeze(0).transpose(1, 2).reshape(...)`).
             if !gathered_loads.contains_key(&src)
-                && let Some((t_res, frame, sticks, geom)) = head_major_pair(f, op, &from, &to)
+                && let Some((t_res, frame, sticks, geom)) = head_major_pair(f, op, &from_e, &to_e)
             {
                 let source = match region_for_operand(k, src, layout)?
                     .or_else(|| inter.get(&src).copied())
@@ -5145,9 +5165,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         head_geom = Some(geom);
                         r
                     }
-                    Some(layout) if sticks > 1 => {
+                    Some(layout) if sticks.get() > 1 => {
                         let tid = mint_inter(k, layout, floor, res);
-                        let dst = stick_major_region(tid, geom.heads * geom.rows, sticks, layout);
+                        let dst =
+                            stick_major_region(tid, geom.heads.times(geom.rows), sticks, layout);
                         out.extend(HeadMajorCopies::of(&source, &dst, geom, sticks)?.to_heads(
                             f.name,
                             sym_id_base,
@@ -5170,13 +5191,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // permute back, into the parameter the reshape's result is stored to when it is stored
             // whole, else into a minted buffer. Head rows several sticks wide (head dim 128) are
             // stick-major themselves, so they go row-major first ([`HeadRows`]).
-            let back = stick_major_split(&to, &from)
+            let back = stick_major_split(&to_e, &from_e)
                 .map(|split| (split, None))
-                .or_else(|| HeadRows::of(&to, &from).map(|h| ((h.rows, h.row_sticks), Some(h))));
+                .or_else(|| {
+                    HeadRows::of(&to_e, &from_e).map(|h| ((h.rows, h.row_sticks), Some(h)))
+                });
             if !gathered_loads.contains_key(&src)
                 && !same_card_bytes(&from, &to)
-                && let Some(((rows, sticks), head_rows)) = back
+                && let Some(((rows_e, sticks_e), head_rows)) = back
             {
+                let (rows, sticks) = (rows_e.get(), sticks_e.get());
                 let Some(layout) = layout else {
                     return err(format!(
                         "{}: a stick permute needs a `BundleLayout` to hold its result",
@@ -5210,7 +5234,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         };
                         match o {
                             Some(o)
-                                if (o.r_start, o.c_start, o.r_len, o.c_len)
+                                if (o.r_start, o.c_start, o.r_len.get(), o.c_len.get())
                                     == (0, 0, rows, sticks * stick as u32) =>
                             {
                                 Region { is_out: true, ..o }
@@ -5226,33 +5250,18 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             }
                         }
                     }
-                    None => {
-                        let tid = mint_inter(k, layout, floor, res);
-                        layout.synth(
-                            crate::place::SynthId::Act(tid),
-                            &[rows, sticks * stick as u32],
-                        );
-                        Region {
-                            tid,
-                            v_rows: rows,
-                            v_cols: sticks * stick as u32,
-                            r_start: 0,
-                            c_start: 0,
-                            r_len: rows,
-                            c_len: sticks * stick as u32,
-                            r_cover: (0, rows),
-                            c_cover: (0, sticks * stick as u32),
-                            is_out: true,
-                            is_fp8: false,
-                            band: None,
-                        }
-                    }
+                    None => stick_major_region(
+                        mint_inter(k, layout, floor, res),
+                        rows_e,
+                        sticks_e,
+                        layout,
+                    ),
                 };
                 let source = match head_rows {
                     Some(h) => {
                         let mid = row_major_region(
                             mint_scratch(k, layout, floor, res, Scratch::RelayoutMid),
-                            h.rows * h.row_sticks,
+                            h.rows.times(h.row_sticks),
                             layout,
                         );
                         out.push(permute(
@@ -5275,7 +5284,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name,
                     &source,
                     &dst,
-                    Permuted::whole((rows, sticks)),
+                    Permuted::whole((rows_e, sticks_e)),
                     crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                     sym_id_base,
                     Some(layout),
@@ -5295,8 +5304,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // minted row-major buffer, and the rows a scatter takes from there.
             if !gathered_loads.contains_key(&src)
                 && !same_card_bytes(&from, &to)
-                && let Some((rows, sticks)) = stick_major_split(&from, &to)
+                && let Some((rows_e, sticks_e)) = stick_major_split(&from_e, &to_e)
             {
+                let (rows, sticks) = (rows_e.get(), sticks_e.get());
                 let Some(layout) = layout else {
                     return err(format!(
                         "{}: a stick permute needs a `BundleLayout` to hold its result",
@@ -5340,11 +5350,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         match o {
                             Some(o)
                                 if (o.r_start, o.c_start) == (0, 0)
-                                    && (o.r_len, o.c_len) == (o.v_rows, o.v_cols)
-                                    && o.v_rows * o.v_cols == rows * sticks * stick
-                                    && (o.v_rows == 1 || o.v_cols == stick) =>
+                                    && (o.r_len.get(), o.c_len.get())
+                                        == (o.v_rows.get(), o.v_cols.get())
+                                    && o.v_rows.get() * o.v_cols.get() == rows * sticks * stick
+                                    && (o.v_rows.get() == 1 || o.v_cols.get() == stick) =>
                             {
-                                reframed(Region { is_out: true, ..o }, [rows * sticks, stick])
+                                reframed(
+                                    Region { is_out: true, ..o },
+                                    [rows_e.times(sticks_e), crate::extent::Extent::lit(stick)],
+                                )
                             }
                             _ => {
                                 return err(format!(
@@ -5358,15 +5372,17 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             }
                         }
                     }
-                    None => {
-                        row_major_region(mint_inter(k, layout, floor, res), rows * sticks, layout)
-                    }
+                    None => row_major_region(
+                        mint_inter(k, layout, floor, res),
+                        rows_e.times(sticks_e),
+                        layout,
+                    ),
                 };
                 out.push(permute(
                     f.name,
                     &source,
                     &dst,
-                    Permuted::whole((rows, sticks)),
+                    Permuted::whole((rows_e, sticks_e)),
                     crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
                     sym_id_base,
                     Some(layout),
@@ -5376,13 +5392,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         is_out: false,
                         ..dst
                     },
-                    flat_frame(&to),
+                    crate::extent::flat_frame(&to_e),
                 );
                 inter.insert(res, r);
                 if let Some(sc) = indirect_store_of(k, res)? {
                     out.extend(super::lower_ktir_to_superdsc::row_scatter(
                         f.name,
-                        &reframed(r, [sc.entries, sc.cols]),
+                        &reframed(r, lit_frame([sc.entries, sc.cols])),
                         sc,
                         sc.value_rows,
                         sym_id_base,
@@ -5397,7 +5413,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 .get(&src)
                 .is_some_and(|&gi| row_outermost(gi))
                 && !same_card_bytes(&from, &to)
-                && stick_major_split(&to, &from).is_some();
+                && stick_major_split(&to_e, &from_e).is_some();
             if !same_card_bytes(&from, &to)
                 && !page_to_sticks
                 && !gathered_loads
@@ -5423,25 +5439,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         let g = gathers[gi];
                         let (table_rows, cols) = gather_table_dims(f, &g)?;
                         let sticks = cols / crate::work::FP16_ELEMS_PER_STICK;
-                        let pair = head_major_pair(f, op, &from, &to);
+                        let pair = head_major_pair(f, op, &from_e, &to_e);
                         // The stick-major `[entries, cols]` the gathered rows land in.
                         let mint_rows = || {
                             let tid = mint_inter(k, layout, floor, src);
                             layout.synth(crate::place::SynthId::Act(tid), &[g.entries, cols]);
-                            Region {
-                                tid,
-                                v_rows: g.entries,
-                                v_cols: cols,
-                                r_start: 0,
-                                c_start: 0,
-                                r_len: g.entries,
-                                c_len: cols,
-                                r_cover: (0, g.entries),
-                                c_cover: (0, cols),
-                                is_out: true,
-                                is_fp8: false,
-                                band: None,
-                            }
+                            Region::whole(tid, lit_frame([g.entries, cols]), true)
                         };
                         // ⭐ THE ROWS IN ONE GATHER, as torch-spyre gathers a chunk's query rows (its
                         // compiled prefill's `sdsc_0`: every row's every head in one op, the value
@@ -5474,32 +5477,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         }
                         let own_sticks = own_cols / crate::work::FP16_ELEMS_PER_STICK;
                         let rows_major = if table_rows > 1 && sticks > 1 {
-                            let table = Region {
-                                tid: g.value_tid,
-                                v_rows: own_rows,
-                                v_cols: own_cols,
-                                r_start: 0,
-                                c_start: 0,
-                                r_len: own_rows,
-                                c_len: own_cols,
-                                r_cover: (0, own_rows),
-                                c_cover: (0, own_cols),
-                                is_out: false,
-                                is_fp8: false,
-                                band: None,
-                            };
+                            let table =
+                                Region::whole(g.value_tid, lit_frame([own_rows, own_cols]), false);
                             // One row in its own frame is already its elements in order — the
                             // row-major table, read in place.
                             let table_rows_major = if own_rows == 1 {
-                                Region {
-                                    v_rows: own_sticks,
-                                    v_cols: crate::work::FP16_ELEMS_PER_STICK,
-                                    r_len: own_sticks,
-                                    c_len: crate::work::FP16_ELEMS_PER_STICK,
-                                    r_cover: (0, own_sticks),
-                                    c_cover: (0, crate::work::FP16_ELEMS_PER_STICK),
-                                    ..table
-                                }
+                                reframed(
+                                    table,
+                                    lit_frame([own_sticks, crate::work::FP16_ELEMS_PER_STICK]),
+                                )
                             } else {
                                 let rows = row_major_region(
                                     mint_scratch(
@@ -5509,14 +5495,17 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                         src,
                                         Scratch::GatherTableRowMajor,
                                     ),
-                                    table_rows * sticks,
+                                    crate::extent::Extent::lit(table_rows * sticks),
                                     layout,
                                 );
                                 out.push(permute(
                                     f.name,
                                     &table,
                                     &rows,
-                                    Permuted::whole((own_rows, own_sticks)),
+                                    Permuted::whole((
+                                        crate::extent::Extent::lit(own_rows),
+                                        crate::extent::Extent::lit(own_sticks),
+                                    )),
                                     crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
                                     sym_id_base,
                                     Some(layout),
@@ -5525,7 +5514,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             };
                             let gathered = row_major_region(
                                 mint_scratch(k, layout, floor, src, Scratch::GatheredRowMajor),
-                                g.entries * sticks,
+                                crate::extent::Extent::lit(g.entries * sticks),
                                 layout,
                             );
                             // One gather a run of index entries — the runs the cores read a
@@ -5588,7 +5577,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                     f.name,
                                     &gathered,
                                     &r,
-                                    Permuted::whole((g.entries, sticks)),
+                                    Permuted::whole((
+                                        crate::extent::Extent::lit(g.entries),
+                                        crate::extent::Extent::lit(sticks),
+                                    )),
                                     crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                                     sym_id_base,
                                     Some(layout),
@@ -5632,12 +5624,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                     // Gathered row-major, a query row's heads ARE its per-head
                                     // rows `p·H + h`: one stick a head, that frame's own bytes;
                                     // wider, each head's row laid stick-major.
-                                    (Some(gathered), _) if sticks == 1 => gathered,
+                                    (Some(gathered), _) if sticks.get() == 1 => gathered,
                                     (Some(gathered), _) => {
                                         let tid = mint_inter(k, layout, floor, res);
                                         let dst = stick_major_region(
                                             tid,
-                                            block.rows * block.heads,
+                                            block.rows.times(block.heads),
                                             sticks,
                                             layout,
                                         );
@@ -5645,7 +5637,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                             f.name,
                                             &gathered,
                                             &dst,
-                                            Permuted::whole((block.rows * block.heads, sticks)),
+                                            Permuted::whole((block.rows.times(block.heads), sticks)),
                                             crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                                             sym_id_base,
                                             Some(layout),
@@ -5676,10 +5668,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                         ));
                                     }
                                 }
-                            } else if sticks > 1 {
+                            } else if sticks.get() > 1 {
                                 let tid = mint_inter(k, layout, floor, res);
-                                let dst =
-                                    stick_major_region(tid, geom.heads * geom.rows, sticks, layout);
+                                let dst = stick_major_region(
+                                    tid,
+                                    geom.heads.times(geom.rows),
+                                    sticks,
+                                    layout,
+                                );
                                 out.extend(
                                     HeadMajorCopies::of(&stick_rows()?, &dst, geom, sticks)?
                                         .to_heads(f.name, sym_id_base, layout)?,
@@ -5695,20 +5691,23 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             inter.insert(t_res, r2);
                             head_major_skip.insert(t_res);
                         } else if same_card_bytes(&from, &to) {
-                            inter.insert(res, reframed(stick_rows()?, flat_frame(&to)));
-                        } else if let Some((rows, sticks)) = stick_major_split(&from, &to) {
+                            inter.insert(
+                                res,
+                                reframed(stick_rows()?, crate::extent::flat_frame(&to_e)),
+                            );
+                        } else if let Some((rows_e, sticks_e)) = stick_major_split(&from_e, &to_e) {
                             // ⭐ THE GATHERED ROWS' ROW-MAJOR SPLIT — spyre-inference's
                             // `query.index_select(0, rep_row_ids).reshape(entries, KV, G, D)`: the
                             // gathered `[R, C·stick]` block lands stick-major, and the reshape
                             // reads its `R·C` sticks row by row, so the card permutes the sticks
                             // once into a row-major `[R·C, stick]` buffer.
                             let tid = mint_inter(k, layout, floor, res);
-                            let dst = row_major_region(tid, rows * sticks, layout);
+                            let dst = row_major_region(tid, rows_e.times(sticks_e), layout);
                             out.push(permute(
                                 f.name,
                                 &stick_rows()?,
                                 &dst,
-                                Permuted::whole((rows, sticks)),
+                                Permuted::whole((rows_e, sticks_e)),
                                 crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
                                 sym_id_base,
                                 Some(layout),
@@ -5720,21 +5719,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                         is_out: false,
                                         ..dst
                                     },
-                                    flat_frame(&to),
+                                    crate::extent::flat_frame(&to_e),
                                 ),
                             );
-                        } else if let Some((rows, sticks)) = stick_major_split(&to, &from) {
+                        } else if let Some((rows_e, sticks_e)) = stick_major_split(&to_e, &from_e) {
                             // ⭐ A GATHERED ROW READ IN A MULTI-STICK FRAME — one query row of
                             // heads two sticks wide (`[NQH·128]` read as `[KV, G, 128]`): its
                             // sticks run head by head, and the frame holds each head's sticks a
                             // row block apart, so the card permutes them once.
                             let tid = mint_inter(k, layout, floor, res);
-                            let dst = stick_major_region(tid, rows, sticks, layout);
+                            let dst = stick_major_region(tid, rows_e, sticks_e, layout);
                             out.push(permute(
                                 f.name,
                                 &stick_rows()?,
                                 &dst,
-                                Permuted::whole((rows, sticks)),
+                                Permuted::whole((rows_e, sticks_e)),
                                 crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                                 sym_id_base,
                                 Some(layout),
@@ -5746,7 +5745,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                     ..dst
                                 },
                             );
-                        } else if let Some(h) = HeadRows::of(&from, &to) {
+                        } else if let Some(h) = HeadRows::of(&from_e, &to_e) {
                             // ⭐ GATHERED ROWS OF MULTI-STICK HEADS, READ AS HEAD ROWS — a batch's
                             // query rows `[R, H·S·stick]` read as `[R·KV, G, S·stick]` at head dim
                             // 128: the row-major split puts each head row's `S` sticks together,
@@ -5754,7 +5753,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             // one-row arm above lands (and the batched dot reads a block of).
                             let mid = row_major_region(
                                 mint_scratch(k, layout, floor, res, Scratch::RelayoutMid),
-                                h.rows * h.row_sticks,
+                                h.rows.times(h.row_sticks),
                                 layout,
                             );
                             out.push(permute(
@@ -5911,22 +5910,27 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // The same bytes, in the frame the result is held in — the frame its consumers read
             // (a `[1, 2048]` gathered query row is the `[8, 4, 64]` batched dot's `[32, 64]`; a
             // per-row column stays one value per stick row, the frame pass's one table).
-            let [rr, rc] = frames.frame_of(f, res, &to)?;
+            let frame = frames.frame_of_exts(f, res, &to_e)?;
+            let [rr, rc] = frame.map(crate::extent::Extent::get);
             let whole = source.r_start == 0
                 && source.c_start == 0
-                && source.r_len == source.v_rows
-                && source.c_len == source.v_cols;
+                && source.r_len.get() == source.v_rows.get()
+                && source.c_len.get() == source.v_cols.get();
             let column = |[r, c]: [u32; 2]| c == 1 && r > 1;
-            if whole && column([source.v_rows, source.v_cols]) != column([rr, rc]) {
+            if whole && column([source.v_rows.get(), source.v_cols.get()]) != column([rr, rc]) {
                 return err(format!(
                     "{}: `{:?}` reads t{} `[{}, {}]` as `[{rr}, {rc}]` — a per-row column holds one \
                      value per stick row, and a dense frame packs a row's values into its sticks: \
                      different bytes",
-                    f.name, op.op_type, source.tid, source.v_rows, source.v_cols
+                    f.name,
+                    op.op_type,
+                    source.tid,
+                    source.v_rows.get(),
+                    source.v_cols.get()
                 ));
             }
-            let source = if whole && source.v_rows * source.v_cols == rr * rc {
-                reframed(source, [rr, rc])
+            let source = if whole && source.v_rows.get() * source.v_cols.get() == rr * rc {
+                reframed(source, frame)
             } else {
                 source
             };
@@ -5948,8 +5952,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     .map(<[i64]>::to_vec)
                     .unwrap_or_default()
             };
+            let exts = |v: Ssa| -> Vec<crate::extent::Extent> {
+                let d = dims(v);
+                match k.value_dims(v) {
+                    Some(e) if e.len() == d.len() => e.into_vec(),
+                    _ => lits(&d),
+                }
+            };
             if let Some((r_res, frame, sticks, geom)) =
-                head_major_pair(f, op, &dims(src), &dims(res))
+                head_major_pair(f, op, &exts(src), &exts(res))
             {
                 let Some(source) =
                     region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied())
@@ -5980,22 +5991,27 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 {
                     let stick = crate::work::FP16_ELEMS_PER_STICK;
                     let col_sticks = sc.cols / stick;
-                    if source.v_rows * sticks != sc.entries * col_sticks {
+                    if source.v_rows.get() * sticks.get() != sc.entries * col_sticks {
                         return err(format!(
                             "{}: query-row-major rows t{} `[{}, {}]` scattered as {} rows of {}",
-                            f.name, source.tid, source.v_rows, source.v_cols, sc.entries, sc.cols
+                            f.name,
+                            source.tid,
+                            source.v_rows.get(),
+                            source.v_cols.get(),
+                            sc.entries,
+                            sc.cols
                         ));
                     }
-                    let rows_major = if sticks == 1 {
+                    let rows_major = if sticks.get() == 1 {
                         source
                     } else {
                         let tid = mint_scratch(k, layout, floor, r_res, Scratch::HeadMajorBlocks);
-                        let mid = row_major_region(tid, source.v_rows * sticks, layout);
+                        let mid = row_major_region(tid, source.v_rows.times(sticks), layout);
                         out.push(permute(
                             f.name,
                             &source,
                             &mid,
-                            Permuted::whole((source.v_rows, sticks)),
+                            Permuted::whole((geom.heads.times(geom.rows), sticks)),
                             crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
                             sym_id_base,
                             Some(layout),
@@ -6005,30 +6021,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             ..mid
                         }
                     };
-                    let dest = Region {
-                        tid: sc.value_tid,
-                        v_rows: sc.value_rows,
-                        v_cols: sc.cols,
-                        r_start: 0,
-                        c_start: 0,
-                        r_len: sc.value_rows,
-                        c_len: sc.cols,
-                        r_cover: (0, sc.value_rows),
-                        c_cover: (0, sc.cols),
-                        is_out: false,
-                        is_fp8: false,
-                        band: None,
-                    };
+                    let dest =
+                        Region::whole(sc.value_tid, lit_frame([sc.value_rows, sc.cols]), false);
                     let dest_rows = row_major_region(
                         mint_scratch(k, layout, floor, r_res, Scratch::HeadMajorMid),
-                        sc.value_rows * col_sticks,
+                        crate::extent::Extent::lit(sc.value_rows * col_sticks),
                         layout,
                     );
                     out.push(permute(
                         f.name,
                         &dest,
                         &dest_rows,
-                        Permuted::whole((sc.value_rows, col_sticks)),
+                        Permuted::whole((
+                            crate::extent::Extent::lit(sc.value_rows),
+                            crate::extent::Extent::lit(col_sticks),
+                        )),
                         crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
                         sym_id_base,
                         Some(layout),
@@ -6079,7 +6086,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             is_out: true,
                             ..dest
                         },
-                        Permuted::whole((sc.value_rows, col_sticks)),
+                        Permuted::whole((
+                            crate::extent::Extent::lit(sc.value_rows),
+                            crate::extent::Extent::lit(col_sticks),
+                        )),
                         crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                         sym_id_base,
                         Some(layout),
@@ -6094,20 +6104,20 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         // The head-major source's rows are the geometry's own `heads · rows` —
                         // VALIDATED, never divided: a source whose frame disagrees with the
                         // pair's typed geometry refuses by name.
-                        if source.v_rows != geom.heads * geom.rows {
+                        if source.v_rows.get() != geom.heads.get() * geom.rows.get() {
                             return err(format!(
                                 "{}: the head-major source t{} `[{}, {}]` (window {} of cover \
                                  {:?}, band {:?}) over the pair's own geometry ({} heads of {} \
                                  rows): the source's frame disagrees with the typed geometry",
                                 f.name,
                                 source.tid,
-                                source.v_rows,
-                                source.v_cols,
-                                source.r_len,
+                                source.v_rows.get(),
+                                source.v_cols.get(),
+                                source.r_len.get(),
                                 source.r_cover,
                                 source.band,
-                                geom.heads,
-                                geom.rows
+                                geom.heads.get(),
+                                geom.rows.get()
                             ));
                         }
                         let block = HeadBlock::of(geom, sticks);
@@ -6117,13 +6127,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         out.extend(ops);
                         r
                     }
-                    Some(layout) if sticks > 1 => {
+                    Some(layout) if sticks.get() > 1 => {
                         let tid = mint_inter(k, layout, floor, r_res);
                         // The transpose half's own frame is the BLOCK side — `[rows,
                         // heads·sticks·stick]` — the frame its result is read in (the
                         // reshape half's frame is the head-major side; the two arms' frames
                         // are each the frame their OWN op's result is read in).
-                        let dst = stick_major_region(tid, geom.rows, geom.heads * sticks, layout);
+                        let dst =
+                            stick_major_region(tid, geom.rows, geom.heads.times(sticks), layout);
                         out.extend(HeadMajorCopies::of(&dst, &source, geom, sticks)?.to_block(
                             f.name,
                             sym_id_base,
@@ -6147,9 +6158,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         // The stored value's own stick-major frame on both sides — the pointwise
                         // identity every elementwise op of this tensor states.
                         let tile_op = super::lower_ktir_to_superdsc::pointwise_tile_op_df(
-                            r.v_rows,
-                            r.v_cols,
-                            1,
+                            crate::extent::Extent::lit(r.v_rows.get()),
+                            crate::extent::Extent::lit(r.v_cols.get()),
+                            crate::extent::Extent::lit(1),
                             2,
                             crate::superdsc_opspec::Df::Fp16,
                         );
@@ -6177,7 +6188,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 if let Some(sc) = indirect_store_of(k, r_res)? {
                     out.extend(super::lower_ktir_to_superdsc::row_scatter(
                         f.name,
-                        &reframed(r, [sc.entries, sc.cols]),
+                        &reframed(r, lit_frame([sc.entries, sc.cols])),
                         sc,
                         sc.value_rows,
                         sym_id_base,
@@ -6235,7 +6246,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 .result_type
                 .and_then(|t| t.dims())
                 .map_or(0, |d| d.iter().product());
-            let src_numel = i64::from(src.v_rows) * i64::from(src.c_len);
+            let src_numel = i64::from(src.v_rows.get()) * i64::from(src.c_len.get());
             let blocks = if result_numel > 0 && src_numel % result_numel == 0 {
                 (src_numel / result_numel) as u32
             } else {
@@ -6243,7 +6254,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             };
             // ONE block folds nothing: the result is the source's own bytes (a decode batch whose
             // chunk holds one block slot, `J = 1`), as a shape op that moves no byte names its source.
-            if blocks == 1 && src.r_len == src.v_rows {
+            if blocks == 1 && src.r_len.get() == src.v_rows.get() {
                 inter.insert(
                     res,
                     Region {
@@ -6253,16 +6264,23 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 );
                 continue;
             }
-            if blocks < 2 || !src.v_rows.is_multiple_of(blocks) || src.r_len != src.v_rows {
+            if blocks < 2
+                || !src.v_rows.get().is_multiple_of(blocks)
+                || src.r_len.get() != src.v_rows.get()
+            {
                 return err(format!(
                     "{}: a leading-axis reduction over {blocks} block(s) of t{}'s {} rows — the \
                      combine folds whole equal row blocks of a whole view",
-                    f.name, src.tid, src.v_rows
+                    f.name,
+                    src.tid,
+                    src.v_rows.get()
                 ));
             }
-            let rows = src.v_rows / blocks;
+            let lit = crate::extent::Extent::lit;
+            let rows_e = src.v_rows.per(lit(blocks));
+            let rows = rows_e.get();
             let stick = crate::work::FP16_ELEMS_PER_STICK;
-            let column = src.c_len == 1;
+            let column = src.c_len.get() == 1;
             // ⭐ THE FOLD HALVES INSTEAD OF WALKING, WHERE THE COMBINE REASSOCIATES EXACTLY.
             // `acc = w₀ ∘ w₁ ∘ … ∘ w_{J-1}` left to right is `J - 1` ops of one window each; folding
             // the first half against the second is `log₂ J` ops of HALF the windows each — the same
@@ -6282,7 +6300,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // port never bakes (`J = min(32 / seqs, blocks)` over power-of-two buckets is always one).
             let halving = matches!(kind, ReduceKind::Max) && blocks.is_power_of_two();
             let tid = mint_inter(k, layout, floor, res);
-            layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols]);
+            layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
             // ⛔ THE TREE'S WIDE LEVELS GET THEIR OWN BUFFER, NOT A TALLER RESULT. A level above the
             // last writes several windows, and the result buffer is ONE window — the shape every
             // consumer of this reduction reads. Widening it instead made the result present as its
@@ -6294,29 +6312,23 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // is this arm's alone.
             let wide = (halving && blocks > 2).then(|| {
                 let t = mint_scratch(k, layout, floor, data, Scratch::FoldTreeWide);
-                layout.synth(crate::place::SynthId::Act(t), &[src.v_rows / 2, src.v_cols]);
-                (t, src.v_rows / 2)
+                let half = src.v_rows.per(lit(2));
+                layout.synth(
+                    crate::place::SynthId::Act(t),
+                    &[half.get(), src.v_cols.get()],
+                );
+                (t, half)
             });
             let acc = Region {
-                tid,
-                v_rows: rows,
-                v_cols: src.v_cols,
-                r_start: 0,
-                c_start: 0,
-                r_len: rows,
                 c_len: src.c_len,
-                r_cover: (0, rows),
-                c_cover: (0, src.v_cols),
-                is_out: true,
-                is_fp8: false,
-                band: None,
+                ..Region::whole(tid, [rows_e, src.v_cols], true)
             };
             // A column's one-stick rows, as the dense arm combines them.
             let sticks = |r: Region| {
                 if column {
                     Region {
-                        v_cols: stick,
-                        c_len: stick,
+                        v_cols: lit(stick),
+                        c_len: lit(stick),
                         c_cover: (0, stick),
                         ..r
                     }
@@ -6327,7 +6339,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             let window = |j: u32| {
                 sticks(Region {
                     r_start: j * rows,
-                    r_len: rows,
+                    r_len: rows_e,
                     r_cover: (j * rows, (j + 1) * rows),
                     is_out: false,
                     ..src
@@ -6335,17 +6347,18 @@ fn lower_function_folded<T: crate::collective::Tp>(
             };
             // `w` consecutive windows of the view at `tid`, from window `first` — the halving fold's
             // operand, which spans many windows where [`window`] is exactly one.
-            let span = |tid: u32, v_rows: u32, first: u32, w: u32, is_out: bool| {
-                sticks(Region {
-                    tid,
-                    v_rows,
-                    r_start: first * rows,
-                    r_len: w * rows,
-                    r_cover: (first * rows, (first + w) * rows),
-                    is_out,
-                    ..src
-                })
-            };
+            let span =
+                |tid: u32, v_rows: crate::extent::Extent, first: u32, w: u32, is_out: bool| {
+                    sticks(Region {
+                        tid,
+                        v_rows,
+                        r_start: first * rows,
+                        r_len: rows_e.times(lit(w)),
+                        r_cover: (first * rows, (first + w) * rows),
+                        is_out,
+                        ..src
+                    })
+                };
             let combine = match kind {
                 ReduceKind::Max => Elementwise::Maximum,
                 ReduceKind::Sum => Elementwise::Add,
@@ -6355,7 +6368,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             let columns = if column {
                 1
             } else {
-                (src.c_len / stick).max(1)
+                (src.c_len.get() / stick).max(1)
             };
             let in_column = |r: Region, c: u32| {
                 if columns == 1 {
@@ -6364,7 +6377,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     let c_start = r.c_start + c * stick;
                     Region {
                         c_start,
-                        c_len: stick,
+                        c_len: lit(stick),
                         c_cover: (c_start, c_start + stick),
                         ..r
                     }
@@ -6383,7 +6396,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         (false, Some((t, r))) => (t, r),
                         // Unreachable: `from_src` is false only after a level wrote, and a level
                         // above the last is the only writer of anything but `acc`.
-                        (false, None) => (tid, rows),
+                        (false, None) => (tid, rows_e),
                     };
                     let lhs = span(from_tid, from_rows, 0, half, false);
                     let rhs = span(from_tid, from_rows, half, half, false);
@@ -6528,7 +6541,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     ));
                 };
                 Some(Lowering::BatchMatmul {
-                    batch,
+                    batch: rank3_batch_extent(k, op, batch),
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
                 })
             }
@@ -6552,7 +6565,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     }
                     _ => super::lower_ktir_to_superdsc::BatchFrame::Flat,
                 };
-                rank3_batch().map(|batch| Lowering::BatchTranspose { batch, input })
+                rank3_batch().map(|batch| Lowering::BatchTranspose {
+                    batch: rank3_batch_extent(k, op, batch),
+                    input,
+                })
             }
             _ => None,
         };
@@ -6901,11 +6917,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 bcast_flat[i] = false;
             }
             let degenerate = match axis {
-                BcastAxis::Col => r.c_len == 1,
+                BcastAxis::Col => r.c_len.get() == 1,
                 // One row of its view: the whole view at one row, or a one-row window of a taller
                 // one (the walk's mask tile, row `i` of the stack), which the emitter addresses at
                 // its own row.
-                BcastAxis::Mb => r.v_rows == 1 || r.r_len == 1,
+                BcastAxis::Mb => r.v_rows.get() == 1 || r.r_len.get() == 1,
                 // ⭐ THE ROW-SPLIT SOURCE IS A FULL TILE ON PURPOSE — the opposite of degenerate
                 // — so there is nothing to check in THIS frame. Its proof is the consumer's own
                 // want check (`elementwise_broadcast`: the source at `[rows/y, c_len]` against
@@ -6927,7 +6943,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                      and its extent says it is a full tile; the descriptor would address one {what} \
                      and spray it over the whole output, silently. These are two independent \
                      statements about the same operand and they disagree, so neither is believed.",
-                    f.name, op.op_type, r.tid, r.v_rows, r.c_len,
+                    f.name,
+                    op.op_type,
+                    r.tid,
+                    r.v_rows.get(),
+                    r.c_len.get(),
                 ));
             }
         }
@@ -6968,9 +6988,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 if bcast_axes[i].is_none()
                     && x.band.is_none()
                     && x.r_start == 0
-                    && x.r_cover == (0, x.v_rows)
-                    && x.v_rows == 1
-                    && out_cols == Some(x.c_len as i64)
+                    && x.r_cover == (0, x.v_rows.get())
+                    && x.v_rows.get() == 1
+                    && out_cols == Some(x.c_len.get() as i64)
                 {
                     bcast_axes[i] = Some(BcastAxis::Mb);
                 }
@@ -7184,18 +7204,25 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 return err(format!(
                     "{}: input {i} t{} `[{}, {}]` holds batch blocks one after another, which only \
                      a batched transpose's input or a batched contraction's kernel reads",
-                    f.name, x.tid, x.v_rows, x.v_cols
+                    f.name,
+                    x.tid,
+                    x.v_rows.get(),
+                    x.v_cols.get()
                 ));
             }
         }
         if let Lowering::BatchMatmul { .. } = program
             && let Some(w) = per_op.get(1)
-            && !(batch_blocks.contains_key(&w.tid) || w.c_len == crate::work::FP16_ELEMS_PER_STICK)
+            && !(batch_blocks.contains_key(&w.tid)
+                || w.c_len.get() == crate::work::FP16_ELEMS_PER_STICK)
         {
             return err(format!(
                 "{}: a batched contraction's kernel t{} is a `[{}, {}]` flat frame no batched \
                  transpose wrote — its batches' `[k, n]` blocks are not contiguous runs of it",
-                f.name, w.tid, w.v_rows, w.v_cols
+                f.name,
+                w.tid,
+                w.v_rows.get(),
+                w.v_cols.get()
             ));
         }
         // THIS OP'S OUTPUT: the parameter a `ktdp.store` writes from this op's result — directly, or
@@ -7346,7 +7373,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name, op.op_type
                 ));
             };
-            // ⭐⭐⭐ THE MINT ASKS THE FRAME TABLE — read through `Frames::frame_of`, the one derivation of
+            // ⭐⭐⭐ THE MINT ASKS THE FRAME TABLE — read through `Frames::frame_of_exts`, the one derivation of
             // whether this result is a column. A per-row scalar of a rank-N tile is a COLUMN: a reduction over a rank-N
             // tile's last axis writes one value per row of its `[rows, cols]` flat frame, i.e. the
             // `[rows, 1]` column `assemble_reduce_seeded` writes, whatever rank the program states
@@ -7358,7 +7385,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // table's world is now the only answer, at every rank: a rank-1 column provenance
             // (`linalg.reduce` over the trailing axis, kept through the rmsnorm chain) mints
             // `[rows, 1]` here exactly as the deleted provenance test did.
-            let dims: [u32; 2] = match op.result_type {
+            let dims_e: [crate::extent::Extent; 2] = match op.result_type {
                 Some(ktir_core::irtype::IrType::Tensor { dims, .. }) => {
                     // A RANK-1 (or RANK-0) ROW VALUE KEEPS THE MINT'S OWN REFUSAL — the provenance
                     // question ("did this value come from a row reduction?") is now the table's to
@@ -7382,7 +7409,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // address. The batched paged-decode kernel's score tiles and softmax states are
                     // all rank-3; without this arm every one of them was refused below as "states no
                     // 2-D tensor type". Rank 2 keeps its stated frame verbatim.
-                    frames.frame_of(f, res, dims)?
+                    frames.frame_of_exts(f, res, &stated_exts(k, res)?)?
                 }
                 _ => {
                     return err(format!(
@@ -7415,7 +7442,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 .filter(|(i, r)| bcast_axes.get(*i).is_none_or(Option::is_none) || r.band.is_some())
                 .map(|(_, r)| *r)
                 .collect();
-            let dims = [band_rows_of(&swept, dims[0]), dims[1]];
+            let dims_e = [band_rows_of(&swept, dims_e[0]), dims_e[1]];
+            let dims = dims_e.map(crate::extent::Extent::get);
             // ⭐⭐⭐⭐⭐ THE SWEPT-WINDOW LAW — an intermediate is minted at the PIECE its
             // producing op sweeps. The sizing is not stated here at all: [`at_own_extent`]
             // presents a pointwise op's windowed tiles at their own windows, so
@@ -7447,7 +7475,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     let first = swept[0];
                     if !swept
                         .iter()
-                        .all(|r| r.r_start == first.r_start && r.r_len == first.r_len)
+                        .all(|r| r.r_start == first.r_start && r.r_len.get() == first.r_len.get())
                     {
                         None
                     } else {
@@ -7468,10 +7496,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // there — once nothing later in the body reads the value the buffer still holds.
             let carried = yield_target.get(&res).copied();
             if let Some((arg, target)) = carried {
-                if [target.v_rows, target.v_cols] != dims {
+                if [target.v_rows.get(), target.v_cols.get()] != dims {
                     return err(format!(
                         "{}: the walk yields a `[{}, {}]` value into a carried `[{}, {}]` buffer",
-                        f.name, dims[0], dims[1], target.v_rows, target.v_cols
+                        f.name,
+                        dims[0],
+                        dims[1],
+                        target.v_rows.get(),
+                        target.v_cols.get()
                     ));
                 }
                 if last_read(arg).is_some_and(|last| last > oi) {
@@ -7513,7 +7545,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // move instead.
             //
             // The REGION stays LOGICAL in every case: it carries the program's stated extents,
-            // and the consuming op's own derivation reads them (the down matmul's `k = a.c_len`
+            // and the consuming op's own derivation reads them (the down matmul's `k = a.c_len.get()`
             // is BLOCK_N=64, matching its weight window). A corner-0 window narrower than the
             // buffer is address-correct in the stick-blocked packing — one row's stick-groups
             // sit `rows·lanes` apart regardless of the column count — so the pad columns the
@@ -7521,9 +7553,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // numerically inert.
             let dev_dims = match program {
                 // The producer's own rule, with `k` from the A operand's region (the same
-                // `k = a.c_len` the emitter itself reads; A is `per_op`'s first input).
+                // `k = a.c_len.get()` the emitter itself reads; A is `per_op`'s first input).
                 Lowering::Node(Program::Matmul) => {
-                    let k = per_op.first().map_or(dims[1], |a| a.c_len);
+                    let k = per_op.first().map_or(dims[1], |a| a.c_len.get());
                     // The SAME `for_matmul` the emitter's `n_dev` takes — one decision for the
                     // buffer this mint reserves and the width the emit writes, so they cannot
                     // disagree (issue 201 item 4). `windowed = true`: this is the whole-function
@@ -7572,18 +7604,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // view: the buffer is the value, and its rows are the rows the producing op
             // writes.
             let r = Region {
-                tid,
-                v_rows: dims[0],
-                v_cols: dims[1],
-                r_start: 0,
-                c_start: 0,
-                r_len: dims[0],
-                c_len: dims[1],
-                r_cover: (0, dims[0]),
-                c_cover: (0, dims[1]),
-                is_out: true,
-                is_fp8: false,
                 band,
+                ..Region::whole(tid, dims_e, true)
             };
             inter.insert(res, r);
             per_op.push(r);
@@ -7613,21 +7635,30 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         return err(format!(
                             "{}: a contraction of t{} `[{}, {}]` under the query-row-major plan, \
                              whose query rows were never laid out so",
-                            f.name, a.tid, a.v_rows, a.v_cols
+                            f.name,
+                            a.tid,
+                            a.v_rows.get(),
+                            a.v_cols.get()
                         ));
                     };
                     // The activation's rows are the geometry's own `heads · rows` — VALIDATED,
                     // never divided: an activation whose frame disagrees with the pair's typed
                     // geometry refuses by name.
-                    if a.v_rows != geom.heads * geom.rows {
+                    if a.v_rows.get() != geom.heads.get() * geom.rows.get() {
                         return err(format!(
                             "{}: a contraction of t{} `[{}, {}]` over the pair's own geometry \
                              ({} heads of {} rows): the activation's frame disagrees with the \
                              typed geometry",
-                            f.name, a.tid, a.v_rows, a.v_cols, geom.heads, geom.rows
+                            f.name,
+                            a.tid,
+                            a.v_rows.get(),
+                            a.v_cols.get(),
+                            geom.heads.get(),
+                            geom.rows.get()
                         ));
                     }
-                    let heads = geom.heads;
+                    let heads_e = geom.heads;
+                    let (heads, batch) = (heads_e.get(), batch.get());
                     let Some(fold) =
                         crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::GqaFold::of(
                             heads, batch,
@@ -7636,38 +7667,48 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         return err(format!(
                             "{}: {heads} query heads over a {batch}-batch kernel t{} `[{}, {}]` — \
                              each kv head serves a whole group of query heads",
-                            f.name, w.tid, w.v_rows, w.v_cols
+                            f.name,
+                            w.tid,
+                            w.v_rows.get(),
+                            w.v_cols.get()
                         ));
                     };
                     Lowering::BatchMatmul {
-                        batch: fold.heads(),
+                        batch: heads_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::HeadsInner { fold },
                     }
                 }
                 Lowering::BatchMatmul {
-                    batch,
+                    batch: batch_e,
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
-                } if batch > 1
+                } if batch_e.get() > 1
                     && !layout
                         .lx_division
                         .get()
-                        .is_some_and(|d| d.one_op_over(batch))
+                        .is_some_and(|d| d.one_op_over(batch_e.get()))
                     && per_op
                         .first()
-                        .is_some_and(|a| a.v_cols > crate::work::FP16_ELEMS_PER_STICK) =>
+                        .is_some_and(|a| a.v_cols.get() > crate::work::FP16_ELEMS_PER_STICK) =>
                 {
                     let a = per_op[0];
+                    let batch = batch_e.get();
                     let stick = crate::work::FP16_ELEMS_PER_STICK;
-                    if !a.v_rows.is_multiple_of(batch) || !a.v_cols.is_multiple_of(stick) {
+                    if !a.v_rows.get().is_multiple_of(batch)
+                        || !a.v_cols.get().is_multiple_of(stick)
+                    {
                         return err(format!(
                             "{}: a {batch}-batch contraction's activation t{} `[{}, {}]` is not \
                              whole batches of whole sticks",
-                            f.name, a.tid, a.v_rows, a.v_cols
+                            f.name,
+                            a.tid,
+                            a.v_rows.get(),
+                            a.v_cols.get()
                         ));
                     }
-                    let (m, sticks) = (a.v_rows / batch, a.v_cols / stick);
+                    let lit = crate::extent::Extent::lit;
+                    let (m, sticks) = (a.v_rows.per(batch_e), a.v_cols.per(lit(stick)));
                     let tid = mint_scratch(k, layout, floor, res, Scratch::BatchActivationBlocks);
-                    let blocks = stick_major_region(tid, m, batch * sticks, layout);
+                    let blocks = stick_major_region(tid, m, batch_e.times(sticks), layout);
                     // The relayout's geometry is the contraction's OWN frame — `batch` heads of
                     // `m` rows, both stated here (the program's batch, the activation's rows
                     // over it) — so the copies VALIDATE the regions against it instead of
@@ -7676,7 +7717,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         &blocks,
                         &a,
                         HeadGeometry {
-                            heads: batch,
+                            heads: batch_e,
                             rows: m,
                         },
                         sticks,
@@ -7705,9 +7746,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         is_out: false,
                         ..a
                     };
-                    batch_blocks.insert(tid, a.v_cols);
+                    batch_blocks.insert(tid, a.v_cols.get());
                     Lowering::BatchMatmul {
-                        batch,
+                        batch: batch_e,
                         activation: super::lower_ktir_to_superdsc::BatchFrame::Blocks,
                     }
                 }
@@ -7734,13 +7775,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
             )?;
             out.append(&mut emitted);
             if let Lowering::BatchTranspose { .. } = program {
-                batch_blocks.insert(r.tid, r.v_cols);
+                batch_blocks.insert(r.tid, r.v_cols.get());
             }
             // ⭐ AND WHERE THE PROGRAM STORES THE VALUE THROUGH AN INDEX, THE ROWS GO THERE NOW.
             if let Some(sc) = indirect_store_of(k, res)? {
                 out.extend(super::lower_ktir_to_superdsc::row_scatter(
                     f.name,
-                    &reframed(r, [sc.entries, sc.cols]),
+                    &reframed(r, lit_frame([sc.entries, sc.cols])),
                     sc,
                     sc.value_rows,
                     sym_id_base,
@@ -7790,16 +7831,20 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // same card bytes, framed as the op's operands are: a decode batch of one's `[1, KV, G, D]`
         // softmax output, stored as `out`'s `[1, KV·G·D]` row, is written `[KV·G, D]`, the frame
         // its `[KV·G, D]` operands share (an elementwise op's operands and output are one tile).
-        let frame = flat_frame(&op_dims);
+        let frame_e = crate::extent::flat_frame(&match op.result.filter(|_| through_shape) {
+            Some(r) => stated_exts(k, r)?,
+            None => lits(&op_dims),
+        });
+        let frame = frame_e.map(crate::extent::Extent::get);
         if through_shape
             && o.r_start == 0
             && o.c_start == 0
-            && o.r_len == o.v_rows
-            && o.c_len == o.v_cols
-            && frame != [o.v_rows, o.v_cols]
-            && frame[0] * frame[1] == o.v_rows * o.v_cols
+            && o.r_len.get() == o.v_rows.get()
+            && o.c_len.get() == o.v_cols.get()
+            && frame != [o.v_rows.get(), o.v_cols.get()]
+            && frame[0] * frame[1] == o.v_rows.get() * o.v_cols.get()
         {
-            o = reframed(o, frame);
+            o = reframed(o, frame_e);
         }
         per_op.push(o);
         // ⭐⭐⭐ A STORED RESULT IS STILL READABLE. The value this op writes to the store's
@@ -7851,20 +7896,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
     // The rows are a parameter's, so they move once the compute is done — which is program order
     // only while nothing the program reads is a destination they land in, so that is refused.
     let scattered = super::lower_ktir_to_superdsc::load_scatters(f.name, k, sym_id_base, layout)?;
-    for value_tid in super::lower_ktir_to_superdsc::scatters_of(k)?
-        .iter()
-        .map(|sc| sc.value_tid)
-    {
-        let read = gathers.iter().any(|g| g.value_tid == value_tid)
-            || f.ops_deep().iter().any(|o| {
-                o.op_type == OpKind::KtdpLoad
-                    && o.result.is_some_and(|v| {
-                        region_for_operand(k, v, layout)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|r| r.tid == value_tid)
-                    })
-            });
+    let scatters_of = super::lower_ktir_to_superdsc::scatters_of(k)?;
+    // Every buffer the program's loads read, found once for all the scatters checked against it.
+    let loaded: std::collections::HashSet<u32> = if scatters_of.is_empty() {
+        std::collections::HashSet::new()
+    } else {
+        f.ops_deep()
+            .iter()
+            .filter(|o| o.op_type == OpKind::KtdpLoad)
+            .filter_map(|o| o.result)
+            .filter_map(|v| region_for_operand(k, v, layout).ok().flatten())
+            .map(|r| r.tid)
+            .collect()
+    };
+    for value_tid in scatters_of.iter().map(|sc| sc.value_tid) {
+        let read = gathers.iter().any(|g| g.value_tid == value_tid) || loaded.contains(&value_tid);
         if read {
             return err(format!(
                 "{}: the program scatters rows into t{value_tid} and also reads it — the scatter \
@@ -7985,12 +8031,20 @@ fn stored_whole(
     else {
         return Ok(None);
     };
-    let whole = (o.r_start, o.c_start) == (0, 0) && (o.r_len, o.c_len) == (o.v_rows, o.v_cols);
-    if !whole || (o.v_rows, o.v_cols) != (held.v_rows, held.v_cols) {
+    let whole = (o.r_start, o.c_start) == (0, 0)
+        && (o.r_len.get(), o.c_len.get()) == (o.v_rows.get(), o.v_cols.get());
+    if !whole || (o.v_rows.get(), o.v_cols.get()) != (held.v_rows.get(), held.v_cols.get()) {
         return err(format!(
             "{}: a `[{}, {}]` value is stored to t{}'s `[{}, {}]` window at ({}, {}) — not the \
              whole parameter at the value's own extents",
-            f.name, held.v_rows, held.v_cols, o.tid, o.r_len, o.c_len, o.r_start, o.c_start
+            f.name,
+            held.v_rows.get(),
+            held.v_cols.get(),
+            o.tid,
+            o.r_len.get(),
+            o.c_len.get(),
+            o.r_start,
+            o.c_start
         ));
     }
     Ok(Some(Region { is_out: true, ..o }))
@@ -8084,7 +8138,7 @@ struct Frames {
 impl Frames {
     /// The world of `v` — the one answer the solve stated, refused by name when it stated none.
     /// ⭐ THE SPRAYED RESULT IS HELD IN NO WORLD ([`Frames::sprayed`]): a world asked of one is
-    /// the bake error naming the spray — the one predicate, stated here for [`frame_of`] too.
+    /// the bake error naming the spray — the one predicate, stated here for [`Frames::frame_of_exts`] too.
     /// After the solve that domain is STATED, not assumed: every value the program names is a
     /// node, and an unanchored class resolving [`UNSTATED_IS`] is a decision, not a gap — so no
     /// entry means the solve indexed no class for the value at all, and its lanes are a
@@ -8113,14 +8167,20 @@ impl Frames {
     }
 
     /// The `[rows, cols]` frame `v` is held in, at `dims` — the value's own stated shape, the same
-    /// dims its producer's result type states: the column's `[numel, 1]`, or the flat frame.
+    /// dims its producer's result type states: the column's `[numel, 1]` (its rows the product of
+    /// every axis), or the flat frame.
     /// ⭐ THE SPRAYED RESULT IS NOT HELD IN ANY FRAME — it is addressing, not data, and the
     /// consumer reads its SOURCE through the spray's mode. A frame asked of one is [`world_of`]'s
     /// refusal, inherited — never a silently-read row.
-    fn frame_of(&self, f: &IRFunction<'static>, v: Ssa, dims: &[i64]) -> Result<[u32; 2], Error> {
+    fn frame_of_exts(
+        &self,
+        f: &IRFunction<'static>,
+        v: Ssa,
+        dims: &[crate::extent::Extent],
+    ) -> Result<[crate::extent::Extent; 2], Error> {
         Ok(match self.world_of(f, v)? {
-            World::Column => [dims.iter().product::<i64>() as u32, 1],
-            World::Row => flat_frame(dims),
+            World::Column => [crate::extent::product(dims), crate::extent::Extent::lit(1)],
+            World::Row => crate::extent::flat_frame(dims),
         })
     }
 }
@@ -8455,7 +8515,7 @@ struct PerRowCheck<'a, 'o> {
 /// `Y` row-split over whole rows states a shape fact the chase already proved, not a frame.
 ///
 /// **THE SPRAYED RESULTS ARE NOT NODES** — a `linalg.broadcast` result is dense however its
-/// source is held; it is held in no world, and [`Frames::frame_of`] refuses one by name.
+/// source is held; it is held in no world, and [`Frames::frame_of_exts`] refuses one by name.
 ///
 /// **UNANCHORED IS NOT UNDETERMINED** — a class no absolute was stated for resolves the ONE
 /// row default. There is no second default and no third case.
@@ -8953,26 +9013,17 @@ fn splat_buffer(
             f.name
         ));
     };
-    let [rows, cols] = frames.frame_of(f, v, dims)?;
+    let frame = frames.frame_of_exts(
+        f,
+        v,
+        &k.value_dims(v).map_or_else(|| lits(dims), <[_]>::into_vec),
+    )?;
     let tid = mint_inter(k, layout, floor, v);
-    layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
-    Ok(Some((
-        Region {
-            tid,
-            v_rows: rows,
-            v_cols: cols,
-            r_start: 0,
-            c_start: 0,
-            r_len: rows,
-            c_len: cols,
-            r_cover: (0, rows),
-            c_cover: (0, cols),
-            is_out: true,
-            is_fp8: false,
-            band: None,
-        },
-        value,
-    )))
+    layout.synth(
+        crate::place::SynthId::Act(tid),
+        &frame.map(crate::extent::Extent::get),
+    );
+    Ok(Some((Region::whole(tid, frame, true), value)))
 }
 
 /// ⭐ THE INT32 ZERO a chained index's run is copied against
@@ -9192,20 +9243,7 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
                 crate::place::SynthId::Act(land_tid),
                 &[t_rows.get(), w.elems()],
             );
-            let land = Region {
-                tid: land_tid,
-                v_rows: t_rows.get(),
-                v_cols: w.elems(),
-                r_start: 0,
-                c_start: 0,
-                r_len: t_rows.get(),
-                c_len: w.elems(),
-                r_cover: (0, t_rows.get()),
-                c_cover: (0, w.elems()),
-                is_out: true,
-                is_fp8: false,
-                band: None,
-            };
+            let land = Region::whole(land_tid, lit_frame([t_rows.get(), w.elems()]), true);
             out.extend(P::fill::<T>(
                 PageFill {
                     k,
@@ -9217,7 +9255,12 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
                 sym_id_base,
             )?);
             let tid = mint_inter(k, layout, floor, reshape);
-            let dst = stick_major_region(tid, t_rows.get(), w.stick_count(), layout);
+            let dst = stick_major_region(
+                tid,
+                crate::extent::Extent::lit(t_rows.get()),
+                crate::extent::Extent::lit(w.stick_count()),
+                layout,
+            );
             out.push(permute(
                 f.name,
                 &Region {
@@ -9225,7 +9268,10 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
                     ..land
                 },
                 &dst,
-                Permuted::whole((t_rows.get(), w.stick_count())),
+                Permuted::whole((
+                    crate::extent::Extent::lit(t_rows.get()),
+                    crate::extent::Extent::lit(w.stick_count()),
+                )),
                 crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
                 sym_id_base,
                 Some(layout),
@@ -9246,7 +9292,12 @@ fn land_page<P: PageFormat, T: crate::collective::Tp>(
             let w = frame.width();
             let landing_rows = frame.landing_rows();
             let tid = mint_inter(k, layout, floor, reshape);
-            let dst = stick_major_region(tid, landing_rows, w.stick_count(), layout);
+            let dst = stick_major_region(
+                tid,
+                crate::extent::Extent::lit(landing_rows),
+                crate::extent::Extent::lit(w.stick_count()),
+                layout,
+            );
             out.extend(P::fill::<T>(
                 PageFill {
                     k,
@@ -9285,11 +9336,24 @@ fn wide_blocks(blocks: &std::collections::HashMap<u32, u32>, tid: u32) -> bool {
 
 /// A value's FLAT FRAME — every axis but the last folded into rows ([`shape_2d`]'s reading).
 fn flat_frame(dims: &[i64]) -> [u32; 2] {
-    match dims {
-        [] => [1, 1],
-        [c] => [1, *c as u32],
-        [lead @ .., c] => [lead.iter().product::<i64>() as u32, *c as u32],
-    }
+    crate::extent::flat_frame(&lits(dims)).map(crate::extent::Extent::get)
+}
+
+/// A `[rows, cols]` frame of numbers no producer dim states, as the literal extents they are.
+fn lit_frame(frame: [u32; 2]) -> [crate::extent::Extent; 2] {
+    frame.map(crate::extent::Extent::lit)
+}
+
+/// A shape's numbers as the literal extents they are.
+fn lits(dims: &[i64]) -> Vec<crate::extent::Extent> {
+    dims.iter()
+        .map(|&d| crate::extent::Extent::lit(d as u32))
+        .collect()
+}
+
+/// A shape's extents as the numbers they are.
+fn nums(dims: &[crate::extent::Extent]) -> Vec<i64> {
+    dims.iter().map(|e| i64::from(e.get())).collect()
 }
 
 /// ⭐ THE ROW-MAJOR SPLIT OF A STICK-MAJOR BLOCK — `(R, C)` when `stick_major`'s flat frame is
@@ -9299,14 +9363,22 @@ fn flat_frame(dims: &[i64]) -> [u32; 2] {
 /// (`[C][R][stick]` vs `[R][C][stick]`) — the pair a stick permute moves between. One row of the
 /// stick-major side is the same bytes in both frames, and no permute. (A head two sticks wide puts
 /// granite-3.1-8b's `[kv, group, 128]` on the stick-major side.)
-fn stick_major_split(stick_major: &[i64], row_major: &[i64]) -> Option<(u32, u32)> {
+fn stick_major_split(
+    stick_major: &[crate::extent::Extent],
+    row_major: &[crate::extent::Extent],
+) -> Option<(crate::extent::Extent, crate::extent::Extent)> {
     let stick = crate::work::FP16_ELEMS_PER_STICK;
-    let [rows, cols] = flat_frame(stick_major);
-    let sticks = cols / stick;
-    (cols.is_multiple_of(stick)
-        && rows >= 2
-        && sticks >= 2
-        && same_card_bytes(row_major, &[i64::from(rows * sticks), i64::from(stick)]))
+    let [rows, cols] = crate::extent::flat_frame(stick_major);
+    if !cols.get().is_multiple_of(stick) {
+        return None;
+    }
+    let sticks = cols.per(crate::extent::Extent::lit(stick));
+    (rows.get() >= 2
+        && sticks.get() >= 2
+        && same_card_bytes(
+            &nums(row_major),
+            &[i64::from(rows.get() * sticks.get()), i64::from(stick)],
+        ))
     .then_some((rows, sticks))
 }
 
@@ -9317,51 +9389,40 @@ fn stick_major_split(stick_major: &[i64], row_major: &[i64]) -> Option<(u32, u32
 /// `[N, S·stick]` — since an element moves across all three of the head, the stick and the row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HeadRows {
-    rows: u32,
-    row_sticks: u32,
-    head_rows: u32,
-    sticks: u32,
+    rows: crate::extent::Extent,
+    row_sticks: crate::extent::Extent,
+    head_rows: crate::extent::Extent,
+    sticks: crate::extent::Extent,
 }
 
 impl HeadRows {
-    fn of(stick_major: &[i64], heads: &[i64]) -> Option<Self> {
+    fn of(stick_major: &[crate::extent::Extent], heads: &[crate::extent::Extent]) -> Option<Self> {
         let stick = crate::work::FP16_ELEMS_PER_STICK;
-        let [rows, cols] = flat_frame(stick_major);
-        let [head_rows, width] = flat_frame(heads);
-        let (row_sticks, sticks) = (cols / stick, width / stick);
-        (rows >= 2
-            && cols.is_multiple_of(stick)
-            && width.is_multiple_of(stick)
-            && sticks >= 2
-            && head_rows.is_multiple_of(rows)
-            && head_rows * sticks == rows * row_sticks)
-            .then_some(Self {
-                rows,
-                row_sticks,
-                head_rows,
-                sticks,
-            })
+        let [rows, cols] = crate::extent::flat_frame(stick_major);
+        let [head_rows, width] = crate::extent::flat_frame(heads);
+        if !cols.get().is_multiple_of(stick) || !width.get().is_multiple_of(stick) {
+            return None;
+        }
+        let per_stick = crate::extent::Extent::lit(stick);
+        let (row_sticks, sticks) = (cols.per(per_stick), width.per(per_stick));
+        (rows.get() >= 2
+            && sticks.get() >= 2
+            && head_rows.get().is_multiple_of(rows.get())
+            && head_rows.get() * sticks.get() == rows.get() * row_sticks.get())
+        .then_some(Self {
+            rows,
+            row_sticks,
+            head_rows,
+            sticks,
+        })
     }
 }
 
 /// A minted row-major `[rows, stick]` buffer's region.
-fn row_major_region(tid: u32, rows: u32, layout: &BundleLayout) -> Region {
-    let stick = crate::work::FP16_ELEMS_PER_STICK;
-    layout.synth(crate::place::SynthId::Act(tid), &[rows, stick]);
-    Region {
-        tid,
-        v_rows: rows,
-        v_cols: stick,
-        r_start: 0,
-        c_start: 0,
-        r_len: rows,
-        c_len: stick,
-        r_cover: (0, rows),
-        c_cover: (0, stick),
-        is_out: true,
-        is_fp8: false,
-        band: None,
-    }
+fn row_major_region(tid: u32, rows: crate::extent::Extent, layout: &BundleLayout) -> Region {
+    let stick = crate::extent::Extent::lit(crate::work::FP16_ELEMS_PER_STICK);
+    layout.synth(crate::place::SynthId::Act(tid), &[rows.get(), stick.get()]);
+    Region::whole(tid, [rows, stick], true)
 }
 
 /// ⭐ THE `batch_blocks` INSERT LAW — a page-gather landing registers its block structure by its
@@ -9377,36 +9438,30 @@ fn block_landing_cols(cols: u32, stick: i64) -> Option<u32> {
 }
 
 /// A minted stick-major `[rows, sticks · stick]` buffer's region.
-fn stick_major_region(tid: u32, rows: u32, sticks: u32, layout: &BundleLayout) -> Region {
-    let cols = sticks * crate::work::FP16_ELEMS_PER_STICK;
-    layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
-    Region {
-        tid,
-        v_rows: rows,
-        v_cols: cols,
-        r_start: 0,
-        c_start: 0,
-        r_len: rows,
-        c_len: cols,
-        r_cover: (0, rows),
-        c_cover: (0, cols),
-        is_out: true,
-        is_fp8: false,
-        band: None,
-    }
+fn stick_major_region(
+    tid: u32,
+    rows: crate::extent::Extent,
+    sticks: crate::extent::Extent,
+    layout: &BundleLayout,
+) -> Region {
+    let cols = sticks.times(crate::extent::Extent::lit(
+        crate::work::FP16_ELEMS_PER_STICK,
+    ));
+    layout.synth(crate::place::SynthId::Act(tid), &[rows.get(), cols.get()]);
+    Region::whole(tid, [rows, cols], true)
 }
 
 /// What one stick permute moves: `rows` rows of `sticks` sticks — the whole buffers, or `Some(b)`:
 /// block `b` of buffers holding `[rows, sticks · stick]` blocks one after another.
 #[derive(Clone, Copy)]
 struct Permuted {
-    rows: u32,
-    sticks: u32,
+    rows: crate::extent::Extent,
+    sticks: crate::extent::Extent,
     block: Option<u32>,
 }
 
 impl Permuted {
-    fn whole((rows, sticks): (u32, u32)) -> Self {
+    fn whole((rows, sticks): (crate::extent::Extent, crate::extent::Extent)) -> Self {
         Self {
             rows,
             sticks,
@@ -9429,7 +9484,9 @@ fn permute<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<super::EmittedOp<T>, Error> {
-    let base = block.map_or(0, |b| b * rows * sticks * crate::work::FP16_ELEMS_PER_STICK);
+    let base = block.map_or(0, |b| {
+        b * rows.get() * sticks.get() * crate::work::FP16_ELEMS_PER_STICK
+    });
     let op_name = match block {
         None => format!("permute_o{}", dst.tid),
         Some(b) => format!("permute{b}_o{}", dst.tid),
@@ -9457,16 +9514,16 @@ fn permute<T: crate::collective::Tp>(
 /// A block of `rows` rows of `heads` heads, each head `sticks` sticks wide.
 #[derive(Clone, Copy, Debug)]
 struct HeadBlock {
-    rows: u32,
-    heads: u32,
-    sticks: u32,
+    rows: crate::extent::Extent,
+    heads: crate::extent::Extent,
+    sticks: crate::extent::Extent,
 }
 
 impl HeadBlock {
     /// ⭐ THE SOLE CONSTRUCTOR — the head structure's own typed geometry ([`HeadGeometry`],
     /// from [`head_major_pair`]), never a division of a region's row count: a value of this
     /// type carries the pair's facts as the pair stated them.
-    fn of(geom: HeadGeometry, sticks: u32) -> Self {
+    fn of(geom: HeadGeometry, sticks: crate::extent::Extent) -> Self {
         Self {
             rows: geom.rows,
             heads: geom.heads,
@@ -9496,10 +9553,10 @@ fn heads_inner_relayout<T: crate::collective::Tp>(
 ) -> Result<Vec<super::EmittedOp<T>>, Error> {
     use crate::ir::bridge::tiled_op_sdsc_op::StickPermute::{RowToStick, StickToRow};
     let (block, per_head) = (
-        Permuted::whole((rows, heads * sticks)),
-        Permuted::whole((rows * heads, sticks)),
+        Permuted::whole((rows, heads.times(sticks))),
+        Permuted::whole((rows.times(heads), sticks)),
     );
-    match (sticks, mid) {
+    match (sticks.get(), mid) {
         (1, _) => Ok(vec![permute(
             name,
             src,
@@ -9552,8 +9609,9 @@ fn heads_inner_relayout<T: crate::collective::Tp>(
             Ok(vec![first, second])
         }
         (_, None) => err(format!(
-            "{name}: heads {sticks} sticks wide go between their frames row-major, and no scratch \
-             holds them"
+            "{name}: heads {} sticks wide go between their frames row-major, and no scratch \
+             holds them",
+            sticks.get()
         )),
     }
 }
@@ -9579,15 +9637,20 @@ fn heads_inner_pair<T: crate::collective::Tp>(
     sym_id_base: &mut i64,
 ) -> Result<(Vec<super::EmittedOp<T>>, Region), Error> {
     let tid = mint_inter(m.k, m.layout, m.floor, key);
+    let HeadBlock {
+        rows,
+        heads,
+        sticks,
+    } = block;
     let dst = if into_heads {
-        stick_major_region(tid, block.rows * block.heads, block.sticks, m.layout)
+        stick_major_region(tid, rows.times(heads), sticks, m.layout)
     } else {
-        stick_major_region(tid, block.rows, block.heads * block.sticks, m.layout)
+        stick_major_region(tid, rows, heads.times(sticks), m.layout)
     };
-    let mid = (block.sticks > 1).then(|| {
+    let mid = (sticks.get() > 1).then(|| {
         row_major_region(
             mint_scratch(m.k, m.layout, m.floor, key, Scratch::RelayoutMid),
-            block.rows * block.heads * block.sticks,
+            rows.times(heads).times(sticks),
             m.layout,
         )
     });
@@ -9606,6 +9669,24 @@ fn heads_inner_pair<T: crate::collective::Tp>(
             ..dst
         },
     ))
+}
+
+/// [`stated_dims`] as extents: the shape the producer knows of `v` ([`KtirNode::value_dims`]), else
+/// the literals the program states.
+fn stated_exts(k: &KtirNode, v: Ssa) -> Result<Vec<crate::extent::Extent>, Error> {
+    match k.value_dims(v) {
+        Some(dims) => Ok(dims.into_vec()),
+        None => Ok(lits(&stated_dims(&k.func, v)?)),
+    }
+}
+
+/// The batch of a rank-3 result, `batch` its leading axis's number: that axis as the producer knows
+/// it ([`KtirNode::value_dims`]), else the number.
+fn rank3_batch_extent(k: &KtirNode, op: &Operation<'_>, batch: u32) -> crate::extent::Extent {
+    op.result
+        .and_then(|r| k.value_dims(r))
+        .and_then(|d| d.first().copied())
+        .unwrap_or(crate::extent::Extent::lit(batch))
 }
 
 /// The shape a value states for its own bytes — its defining op's result type (at any region
@@ -9905,8 +9986,7 @@ fn emit_one<T: crate::collective::Tp>(
         Lowering::RmsNorm(eps, ones) => {
             return super::lower_ktir_to_superdsc::rmsnorm_at(
                 name,
-                eps,
-                ones,
+                super::lower_ktir_to_superdsc::NormChain { eps, ones },
                 per_op,
                 sym_id_base,
                 layout,
@@ -10022,7 +10102,7 @@ fn emit_one<T: crate::collective::Tp>(
             e,
             per_op,
             bcast,
-            df,
+            super::lower_ktir_to_superdsc::EwTile { df },
             sym_id_base,
             layout,
         )?,
@@ -10173,29 +10253,17 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     // Rows: the indirect tile's own `Shape` — the program's statement of how many rows are
     // gathered, which `gather_of` read as `entries`. Cols: the head width the contraction itself
     // states — B's N, which is both the gather's per-row width and the matmul's output width.
-    let Some((rows, head)) = super::lower_ktir_to_superdsc::shape_2d(indirect) else {
+    let Some(frame) = super::lower_ktir_to_superdsc::shape_2d_of(k, indirect) else {
         return err(format!(
             "{}: the indirect access tile states no 2-D `shape`, so the gathered rows' footprint \
              is unknown and no intermediate can be sized for them",
             f.name
         ));
     };
+    let [rows, head] = frame.map(crate::extent::Extent::get);
     let tid = mint_inter(k, layout, *floor, gathered_result);
     layout.synth(crate::place::SynthId::Act(tid), &[rows, head]);
-    let r = Region {
-        tid,
-        v_rows: rows,
-        v_cols: head,
-        r_start: 0,
-        c_start: 0,
-        r_len: rows,
-        c_len: head,
-        r_cover: (0, rows),
-        c_cover: (0, head),
-        is_out: true,
-        is_fp8: false,
-        band: None,
-    };
+    let r = Region::whole(tid, frame, true);
     // ── (3) THE GATHERED IDENTITY COPY — the `test_gather_1core` shape, through the one body
     // that declares an index operand. One input (the table), `identity`, the intermediate as
     // output; `assemble_pointwise_broadcast_gather` owns the one-index-stick ceiling and the
@@ -10210,7 +10278,12 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     // builder reads name + kind only, so the dims are the mint's bound and nothing else.
     let x_h = super::rb(&table_name, rows, head);
     let inputs = [super::In::full(&x_h).ew()];
-    let tile_op = super::lower_ktir_to_superdsc::pointwise_tile_op(rows, head, 1, 2);
+    let tile_op = super::lower_ktir_to_superdsc::pointwise_tile_op(
+        crate::extent::Extent::lit(rows),
+        crate::extent::Extent::lit(head),
+        crate::extent::Extent::lit(1),
+        2,
+    );
     // ⭐ THE RUN — the program's stick-checked anchor plus the whole sticks these rows span
     // ([`StickRun::covering`]). The constructor's start half re-states `gathers_of`'s anchor
     // check at the door that builds the legs, so a mid-stick anchor has no path around it.
@@ -11046,12 +11119,12 @@ mod presented_flat_tests {
     fn reg(rows: u32, cols: u32) -> Region {
         Region {
             tid: 0,
-            v_rows: rows,
-            v_cols: cols,
+            v_rows: crate::extent::Extent::lit(rows),
+            v_cols: crate::extent::Extent::lit(cols),
             r_start: 0,
             c_start: 0,
-            r_len: rows,
-            c_len: cols,
+            r_len: crate::extent::Extent::lit(rows),
+            c_len: crate::extent::Extent::lit(cols),
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out: false,
@@ -11066,7 +11139,7 @@ mod presented_flat_tests {
     #[test]
     fn the_rank1_mint_presents_flat_col_as_the_identity() {
         let p = presented_flat(&reg(1024, 1), BcastAxis::Col).expect("the identity");
-        assert_eq!((p.v_rows, p.v_cols), (1024, 1));
+        assert_eq!((p.v_rows.get(), p.v_cols.get()), (1024, 1));
     }
 
     /// ⛔ THE MULTI-COLUMN MINT CANNOT BE PRESENTED `[numel, 1]` — the flat frame would read
@@ -11089,7 +11162,7 @@ mod presented_flat_tests {
     fn a_single_stick_source_presents_flat_mb() {
         let p =
             presented_flat(&reg(256, 4), BcastAxis::Mb).expect("cols <= one stick is contiguous");
-        assert_eq!((p.v_rows, p.v_cols), (1, 1024));
+        assert_eq!((p.v_rows.get(), p.v_cols.get()), (1, 1024));
     }
 
     /// ⛔ A MULTI-STICK SOURCE CANNOT — presenting `[1, numel]` interleaves the stick columns
@@ -11112,7 +11185,7 @@ mod presented_flat_tests {
             BcastAxis::Y(super::super::lower_ktir_to_superdsc::Spray::outer(4)),
         )
         .expect("the identity");
-        assert_eq!((p.v_rows, p.v_cols), (64, 4));
+        assert_eq!((p.v_rows.get(), p.v_cols.get()), (64, 4));
     }
 }
 
@@ -11125,12 +11198,12 @@ mod swept_window_law_tests {
     fn reg(rows: u32, cols: u32) -> Region {
         Region {
             tid: 0,
-            v_rows: rows,
-            v_cols: cols,
+            v_rows: crate::extent::Extent::lit(rows),
+            v_cols: crate::extent::Extent::lit(cols),
             r_start: 0,
             c_start: 0,
-            r_len: rows,
-            c_len: cols,
+            r_len: crate::extent::Extent::lit(rows),
+            c_len: crate::extent::Extent::lit(cols),
             r_cover: (0, rows),
             c_cover: (0, cols),
             is_out: false,
@@ -11149,7 +11222,7 @@ mod swept_window_law_tests {
         let swept = [reg(1024, 64)];
         let law = FrameLaw::of(
             Lowering::BatchTranspose {
-                batch: 8,
+                batch: crate::extent::Extent::lit(8),
                 input: super::super::lower_ktir_to_superdsc::BatchFrame::Flat,
             },
             false,
@@ -11207,12 +11280,12 @@ mod swept_window_law_tests {
     fn one_value_over_two_views_refuses_for_every_class() {
         let first = reg(64, 128);
         let other = Region {
-            v_rows: 32,
+            v_rows: crate::extent::Extent::lit(32),
             ..reg(64, 128)
         };
         let law = FrameLaw::of(
             Lowering::BatchTranspose {
-                batch: 8,
+                batch: crate::extent::Extent::lit(8),
                 input: super::super::lower_ktir_to_superdsc::BatchFrame::Flat,
             },
             false,
@@ -11244,8 +11317,8 @@ mod swept_window_law_tests {
         let piece = reg(42, 4096);
         let load = Region {
             tid: 5,
-            v_rows: 64,
-            r_len: 42,
+            v_rows: crate::extent::Extent::lit(64),
+            r_len: crate::extent::Extent::lit(42),
             r_cover: (0, 64),
             ..reg(42, 4096)
         };
@@ -12921,8 +12994,9 @@ mod frame_pass_tests {
         );
         assert_eq!(
             frames
-                .frame_of(&f, red, &[64])
-                .expect("the column presents"),
+                .frame_of_exts(&f, red, &lits(&[64]))
+                .expect("the column presents")
+                .map(crate::extent::Extent::get),
             [64, 1],
             "the column presents as [numel, 1]"
         );
@@ -13009,8 +13083,9 @@ mod frame_pass_tests {
         );
         assert_eq!(
             frames
-                .frame_of(&f, seed, &[64])
-                .expect("the column presents"),
+                .frame_of_exts(&f, seed, &lits(&[64]))
+                .expect("the column presents")
+                .map(crate::extent::Extent::get),
             [64, 1]
         );
     }
@@ -13065,7 +13140,7 @@ mod frame_pass_tests {
             "the refusal names the sprayed result: {}",
             e.message
         );
-        let Err(e) = frames.frame_of(&f, bc, &[64, 128]) else {
+        let Err(e) = frames.frame_of_exts(&f, bc, &lits(&[64, 128])) else {
             panic!("a broadcast result is held in no world of its own");
         };
         assert!(

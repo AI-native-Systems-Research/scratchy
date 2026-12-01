@@ -209,21 +209,14 @@ fn main() {
             if std::env::var("KTIR_ADDR_DUMP").is_ok() {
                 for e in &ops {
                     let Some(op) = &e.op else { continue };
-                    for m in &op.dscs_ {
-                        for dsc in m.values() {
-                            for n in &dsc.scheduleTree_ {
-                                let a: Vec<&str> = n
-                                    .startAddressCoreCorelet_
-                                    .data_
-                                    .values()
-                                    .map(|s| s.as_str())
-                                    .collect();
-                                println!(
-                                    "addr {:<22} {:<28} {:<4} {a:?}",
-                                    e.op_name, n.name_, n.component_
-                                );
-                            }
-                        }
+                    for n in op.placed() {
+                        let a: Vec<u64> = n.per_core(op.work).collect();
+                        println!(
+                            "addr {:<22} {:<28} {:<4} {a:?}",
+                            e.op_name,
+                            n.name().to_string(),
+                            n.component_.to_string()
+                        );
                     }
                 }
             }

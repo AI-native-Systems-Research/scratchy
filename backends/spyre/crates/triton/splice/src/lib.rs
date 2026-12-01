@@ -97,6 +97,7 @@ use ktir_core::arena::Arena;
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::ktir_node::{BufferId, Elementwise, KtirNode, Program};
 use ktir_superdsc::superdsc_opspec::Df;
+use scratchy_subtile::extent::Extent;
 use scratchy_subtile::lower::GemmWeight;
 use scratchy_subtile::subtile_ir::{
     AttnScaleSite, EwKind, GainConvention, SubOp, SubtileIR, SubtileNode,
@@ -546,8 +547,8 @@ pub fn is_prefill_lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
     // one-row tensor), while the prompt rows it folds over are still `mq`. Every other tail op, and
     // every projection of a tail that does not gather, has the same rows in and out.
     let rows = match &node.op {
-        SubOp::MatmulTile { .. } => node.inputs.first().map_or(0, |a| a.region.rows.len),
-        _ => node.output.region.rows.len,
+        SubOp::MatmulTile { .. } => node.inputs.first().map_or(0, |a| a.region.rows.len()),
+        _ => node.output.region.rows.len(),
     };
     feeds_the_tail_product
         && rows > 1
@@ -631,14 +632,14 @@ impl GraphExtent {
         for node in &ir.nodes {
             let spent = match &node.op {
                 SubOp::AttnDecode { .. } => {
-                    Some(("AttnDecode query rows", node.output.region.rows.len))
+                    Some(("AttnDecode query rows", node.output.region.rows.len()))
                 }
                 SubOp::MatmulTile { .. }
                     if is_prefill_lm_head_tail(node, ir, rows_are_requests) =>
                 {
                     node.inputs
                         .first()
-                        .map(|a| ("prefill lm-head tail activation rows", a.region.rows.len))
+                        .map(|a| ("prefill lm-head tail activation rows", a.region.rows.len()))
                 }
                 _ => None,
             };
@@ -786,7 +787,10 @@ fn node_at_tail_rows<F: scratchy_subtile::subtile_ir::RopeForm>(
         scratchy_subtile::subtile_ir::TensorRegion {
             tensor: tr.tensor,
             region: scratchy_subtile::subtile_ir::Region {
-                rows: scratchy_subtile::subtile_ir::Range::new(tr.region.rows.start, s),
+                rows: scratchy_subtile::subtile_ir::Range::new(
+                    tr.region.rows.start,
+                    Extent::lit(s),
+                ),
                 cols: tr.region.cols,
             },
         }
@@ -879,8 +883,8 @@ fn reads_whole<F: scratchy_subtile::subtile_ir::RopeForm>(
     };
     r.region.rows.start == 0
         && r.region.cols.start == 0
-        && r.region.rows.len == n.output.region.rows.len
-        && r.region.cols.len == n.output.region.cols.len
+        && r.region.rows.len() == n.output.region.rows.len()
+        && r.region.cols.len() == n.output.region.cols.len()
 }
 
 /// The node whose OUTPUT is `t`, if exactly one — the producer a chain-walk follows
@@ -963,8 +967,8 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     // elements and is NOT this fusion.
     if flatten.inputs.len() != 1
         || flatten.inputs[0].tensor != norm_out
-        || flatten.output.region.rows.len != src.region.rows.len
-        || *flat_cols != src.region.cols.len
+        || flatten.output.region.rows.len() != src.region.rows.len()
+        || *flat_cols != src.region.cols.len()
         || flatten.output.tensor == split_out
     {
         return None;
@@ -977,9 +981,9 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     let whole = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
         let s = &ir.tensors[tr.tensor.index()];
         tr.region.rows.start == 0
-            && tr.region.rows.len == s.rows
+            && tr.region.rows.len() == s.rows.len()
             && tr.region.cols.start == 0
-            && tr.region.cols.len == s.cols
+            && tr.region.cols.len() == s.cols.len()
     };
     if !whole(src) || !whole(&flatten.output) || gained && !whole(&norm.inputs[1]) {
         return None;
@@ -1042,7 +1046,7 @@ fn lower_sandwich_node<
     } = sandwich;
     let x_r = &split.inputs[0];
     let out_r = &flatten.output;
-    let (m, full) = (out_r.region.rows.len, out_r.region.cols.len);
+    let (m, full) = (out_r.region.rows.len(), out_r.region.cols.len());
     if *head_dim == 0 || full % head_dim != 0 {
         return Err(format!(
             "triton splice: rmsnorm_s{} (head-norm sandwich): the output t{} is [{m}, {full}] \
@@ -1255,7 +1259,7 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
     if matches!(node.op, SubOp::MatmulTile { .. })
         && is_prefill_lm_head_tail(node, ir, rows_are_requests)
     {
-        let rows = node.output.region.rows.len;
+        let rows = node.output.region.rows.len();
         return Err(format!(
             "triton splice: matmul_s{} is the prefill lm-head tail (vocab-wide, m={rows}, \
              rows not requests) — the fold is `lower_all`'s; call it, not the one-op \
@@ -1344,9 +1348,9 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             let whole = |tr: &scratchy_subtile::subtile_ir::TensorRegion, ir: &SubtileIR<F>| {
                 let s = &ir.tensors[tr.tensor.index()];
                 tr.region.rows.start == 0
-                    && tr.region.rows.len == s.rows
+                    && tr.region.rows.len() == s.rows.len()
                     && tr.region.cols.start == 0
-                    && tr.region.cols.len == s.cols
+                    && tr.region.cols.len() == s.cols.len()
             };
             if !whole(&node.output, ir) || node.inputs.iter().any(|tr| !whole(tr, ir)) {
                 return Err(format!(
@@ -1440,9 +1444,10 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
             node.inputs.len()
         ));
     }
-    let spec = kernel_spec(node, ir, file, entry)?;
+    let BoundSpec { spec, ints } = kernel_spec(node, ir, file, entry)?;
     let m = compile_kernel(src, &spec, &grid(node, ir)?)?;
-    let k = mint(node, &m, program, default_bindings(node))?;
+    let mut k = mint(node, &m, program, default_bindings(node))?;
+    k.values = Some(declared_values(src, &spec, &ints, &m)?);
     let name = format!("{}_s{}", program_stem(node, program), node.id.index());
     let mut e = EmittedOp::bare(name);
     e.ktir = Some(k);
@@ -1496,7 +1501,8 @@ fn lower_prefill_lm_head_fold<
     use scratchy_subtile::subtile_ir::Region as SubRegion;
 
     let a = &node.inputs[0];
-    let hidden = a.region.cols.len;
+    let hidden = a.region.cols.len();
+    let hidden_extent = a.region.cols.extent();
     // The fp16 stick — the one the door's lmlast arm checks.
     let stk = ktir_superdsc::sdsc_abstract::POOL_STICK;
     if !hidden.is_multiple_of(stk) {
@@ -1572,8 +1578,8 @@ fn lower_prefill_lm_head_fold<
         output: scratchy_subtile::subtile_ir::TensorRegion {
             tensor: scratchy_subtile::subtile_ir::TensorId::from_index(last_hidden as usize),
             region: SubRegion {
-                rows: scratchy_subtile::subtile_ir::Range::new(0, s),
-                cols: scratchy_subtile::subtile_ir::Range::new(0, hidden),
+                rows: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(s)),
+                cols: scratchy_subtile::subtile_ir::Range::new(0, hidden_extent),
             },
         },
     };
@@ -1605,7 +1611,10 @@ fn lower_prefill_lm_head_fold<
         scratchy_subtile::subtile_ir::TensorRegion {
             tensor: tr.tensor,
             region: SubRegion {
-                rows: scratchy_subtile::subtile_ir::Range::new(tr.region.rows.start, s),
+                rows: scratchy_subtile::subtile_ir::Range::new(
+                    tr.region.rows.start,
+                    Extent::lit(s),
+                ),
                 cols: tr.region.cols,
             },
         }
@@ -1613,8 +1622,8 @@ fn lower_prefill_lm_head_fold<
     at_ms.inputs[0] = scratchy_subtile::subtile_ir::TensorRegion {
         tensor: scratchy_subtile::subtile_ir::TensorId::from_index(last_hidden as usize),
         region: SubRegion {
-            rows: scratchy_subtile::subtile_ir::Range::new(0, s),
-            cols: scratchy_subtile::subtile_ir::Range::new(0, hidden),
+            rows: scratchy_subtile::subtile_ir::Range::new(0, Extent::lit(s)),
+            cols: scratchy_subtile::subtile_ir::Range::new(0, hidden_extent),
         },
     };
     if let Some(w) = at_ms.inputs.get_mut(1) {
@@ -1641,7 +1650,7 @@ pub fn lower_block_copy<
     name: &str,
 ) -> Result<EmittedOp<T>, String> {
     use ktir_superdsc::superdsc_opspec::{Fp16, StickExtent};
-    let rows = src.region.rows.len;
+    let rows = src.region.rows.len();
     // ⭐ THE WHOLE-STICK LAW, STATED ONCE: both widths are `StickExtent`s and the column is a
     // `ColWindow`, each refusing a sub-stick value at its own constructor, so the kernel and the
     // door are handed whole sticks and restate no check of their own.
@@ -1650,7 +1659,7 @@ pub fn lower_block_copy<
     };
     let c_src = whole(
         "source width",
-        StickExtent::<Fp16>::new(src.region.cols.len).map(|s| s.elems()),
+        StickExtent::<Fp16>::new(src.region.cols.len()).map(|s| s.elems()),
     )?;
     let c_dst = whole(
         "destination width",
@@ -2195,16 +2204,16 @@ fn pool_pages<F: scratchy_subtile::subtile_ir::RopeForm>(
 ) -> Result<std::num::NonZeroU32, String> {
     let t = &ir.tensors[cache.tensor.index()];
     let block = SchedulerBlockTokens::REFERENCE.get();
-    std::num::NonZeroU32::new(t.rows / block)
-        .filter(|_| t.cols == kv_width && t.rows.is_multiple_of(block))
+    std::num::NonZeroU32::new(t.rows.len() / block)
+        .filter(|_| t.cols.len() == kv_width && t.rows.len().is_multiple_of(block))
         .ok_or_else(|| {
             format!(
                 "triton splice: the {what} cache t{} is [{}, {}], which is not a whole number of \
                  {block}-slot pages at {kv_width} columns — the pool it is read as is \
                  [pages, nkvh, {block}, hd] over exactly those bytes",
                 cache.tensor.index(),
-                t.rows,
-                t.cols
+                t.rows.len(),
+                t.cols.len()
             )
         })
 }
@@ -2268,23 +2277,23 @@ fn whole<F: scratchy_subtile::subtile_ir::RopeForm>(
 ) -> Result<(), String> {
     let t = &ir.tensors[r.tensor.index()];
     let (rr, rc) = (&r.region.rows, &r.region.cols);
-    if t.rows != rows
-        || t.cols != cols
+    if t.rows.len() != rows
+        || t.cols.len() != cols
         || rr.start != 0
         || rc.start != 0
-        || rr.len != rows
-        || rc.len != cols
+        || rr.len() != rows
+        || rc.len() != cols
     {
         return Err(format!(
             "triton splice: the {what} t{} is [{}, {}] read at rows {}+{} cols {}+{}; the paged \
              kernels view it whole as [{rows}, {cols}]",
             r.tensor.index(),
-            t.rows,
-            t.cols,
+            t.rows.len(),
+            t.cols.len(),
             rr.start,
-            rr.len,
+            rr.len(),
             rc.start,
-            rc.len
+            rc.len()
         ));
     }
     Ok(())
@@ -2327,11 +2336,31 @@ pub fn walk_pages(
     active_cap: ktir_superdsc::ktir_node::ActiveCap,
     window: Option<std::num::NonZeroU32>,
 ) -> u32 {
+    walk_pages_at(
+        context_pages,
+        ktir_superdsc::extent::Extent::lit(mq),
+        per_request,
+        active_cap,
+        window,
+    )
+    .get()
+}
+
+/// [`walk_pages`] over the rows' extent: the blocks of the walk with the dim the query's rows are
+/// of where the cap sweeps none. The block, the cap, the window and the context are the rung's
+/// numbers, so they are literals of it.
+pub fn walk_pages_at(
+    context_pages: u32,
+    mq: ktir_superdsc::extent::Extent,
+    per_request: u32,
+    active_cap: ktir_superdsc::ktir_node::ActiveCap,
+    window: Option<std::num::NonZeroU32>,
+) -> ktir_superdsc::extent::Extent {
     let swept = active_cap.resolve(
         context_pages * SchedulerBlockTokens::REFERENCE.get(),
         ktir_superdsc::sdsc_abstract::POOL_STICK,
     );
-    walk_of_sweep(
+    walk_of_sweep_at(
         swept,
         mq,
         context_pages,
@@ -2352,12 +2381,39 @@ pub fn walk_of_sweep(
     window: Option<std::num::NonZeroU32>,
     block: u32,
 ) -> u32 {
-    let walked = if swept == 0 { mq } else { swept };
-    let mut blocks = walked.div_ceil(block);
+    walk_of_sweep_at(
+        swept,
+        ktir_superdsc::extent::Extent::lit(mq),
+        context_pages,
+        per_request,
+        window,
+        block,
+    )
+    .get()
+}
+
+/// [`walk_of_sweep`] over the rows' extent: `min(cdiv(walked, block), the window's bound, the
+/// context's pages)`, the walked rows the query's own where the sweep is none.
+pub fn walk_of_sweep_at(
+    swept: u32,
+    mq: ktir_superdsc::extent::Extent,
+    context_pages: u32,
+    per_request: u32,
+    window: Option<std::num::NonZeroU32>,
+    block: u32,
+) -> ktir_superdsc::extent::Extent {
+    let lit = ktir_superdsc::extent::Extent::lit;
+    let walked = if swept == 0 { mq } else { lit(swept) };
+    let mut blocks = walked.ceil_div(lit(block));
     if let Some(w) = window {
-        blocks = blocks.min(window_walk_blocks(context_pages, w, per_request, block));
+        blocks = blocks.min(lit(window_walk_blocks(
+            context_pages,
+            w,
+            per_request,
+            block,
+        )));
     }
-    blocks.min(context_pages)
+    blocks.min(lit(context_pages))
 }
 
 /// ⭐ THE WALK RUNGS — spyre-inference's `SpyreAttnBucketer` (`spyre_attn_bucketer.py`, 297fc48): its
@@ -2462,6 +2518,77 @@ mod window_walk_law {
 /// [`triton_ktir_superdsc::layout::allocate_paged_cache`], where the one-kernel layout lives.
 pub use triton_ktir_superdsc::layout::allocate_paged_cache;
 
+/// ⭐ WHAT AN ATTENTION'S CONSTEXPRS ARE THE VALUES OF — each from the graph's own extents: the
+/// query's rows (`NUM_TOKENS`, `NUM_SEQS` at one row a sequence, and one request's width when the
+/// rung holds one request), the head width the graph states (`HEAD_SIZE`), and the head counts as
+/// the query's and the cache's widths per head (`NUM_HEADS`, `NUM_KV_HEADS`, their quotient
+/// `NUM_QUERIES_PER_KV`). A head count needs the head width, so a graph that states none leaves the
+/// counts at the geometry's numbers. The scheduler's block (`BLOCK_SIZE`) is the compiler's constant,
+/// and the context's pages and the batch's chunking (`NUM_PAGES`, `BLOCKS_PER_CHUNK`, `NUM_CHUNKS`,
+/// `ROWS_PER_PAGE`) are a ceiling of the rung's context and a search, numbers of the rung. The
+/// walk's pages (`NUM_BLOCKS`) are the ceiling and minimum over the query's rows ([`walk_pages_at`]).
+///
+/// ⭐ EACH IS ITS CONSTEXPR'S BINDING. The kernel builders ([`paged_attn_kernel_of`],
+/// [`batched_decode_kernel_of`]) bind a constexpr this states AT this extent: the number the kernel
+/// compiles at is the extent's own, so a declaration and the program it declares cannot disagree.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttnExtents {
+    pub rows: Option<ktir_superdsc::extent::Extent>,
+    pub per_request: Option<ktir_superdsc::extent::Extent>,
+    pub head: Option<ktir_superdsc::extent::Extent>,
+    pub q_heads: Option<ktir_superdsc::extent::Extent>,
+    pub kv_heads: Option<ktir_superdsc::extent::Extent>,
+    /// `NUM_BLOCKS`, the pages the walk reads ([`walk_pages_at`]).
+    pub blocks: Option<ktir_superdsc::extent::Extent>,
+}
+
+impl AttnExtents {
+    /// One request's rows: the graph's rows when the rung holds one request, else the rung's
+    /// width, a number of the rung.
+    fn per_request_of(
+        rows: ktir_superdsc::extent::Extent,
+        query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+    ) -> ktir_superdsc::extent::Extent {
+        if query_rows.requests().get() == 1 {
+            rows
+        } else {
+            ktir_superdsc::extent::Extent::lit(query_rows.per_request().get())
+        }
+    }
+
+    /// No constexpr declared: every one bound at the geometry's number.
+    pub const NONE: AttnExtents = AttnExtents {
+        rows: None,
+        per_request: None,
+        head: None,
+        q_heads: None,
+        kv_heads: None,
+        blocks: None,
+    };
+
+    fn of<F: scratchy_subtile::subtile_ir::RopeForm>(
+        node: &SubtileNode<F>,
+        ir: &SubtileIR<F>,
+        hd: HeadWidth,
+        query_rows: ktir_superdsc::sdsc_abstract::QueryExtent,
+    ) -> AttnExtents {
+        let rows = declared_extent(node.output.region.rows.extent());
+        let head = ir
+            .dims
+            .fact(scratchy_subtile::extent::DimFact::HeadDim, hd.get())
+            .map(declared_extent);
+        let width = |i: usize| declared_extent(node.inputs[i].region.cols.extent());
+        AttnExtents {
+            rows: Some(rows),
+            per_request: (query_rows.requests().get() == 1).then_some(rows),
+            head,
+            q_heads: head.map(|h| width(0).per(h)),
+            kv_heads: head.map(|h| width(1).per(h)),
+            blocks: None,
+        }
+    }
+}
+
 /// THE ATTENTION SPLICE — compile spyre-inference's kernel for this node's rows (one sequence's:
 /// the decode kernel at one row, the prefill kernel past it; a decode batch's: the batched decode
 /// kernel) at its geometry and the rung's walk ([`walk_pages`]), and mint the `Program::PagedAttn`
@@ -2492,7 +2619,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     paged_rows: PagedRows,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     let batch = paged_rows == PagedRows::Batch;
-    let decode = !batch && node.output.region.rows.len == 1;
+    let decode = !batch && node.output.region.rows.len() == 1;
     // ⛔ EVERY FIELD NAMED, NO `..`: spyre-inference's kernels take a soft cap, a float8 cache and
     // the query's dtype. The cache's element type is the tape's (`attn_pool_format`), stated on the
     // pool pointers ([`pool_ptr`]) and widened in the kernel exactly where theirs is
@@ -2574,18 +2701,20 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // launch) keep the graph's row count, exactly as before. The window's span bound always reads
     // ONE request's width — a batch's sequences sweep their own windows, never each other's.
     let window = mask.window();
-    let blocks = if batch || decode {
-        walk_pages(
-            view.get(),
-            mq,
-            query_rows.per_request().get(),
-            active_cap,
-            window,
-        )
-    } else {
-        let w = query_rows.per_request().get();
-        walk_pages(view.get(), w, w, active_cap, window)
-    };
+    let rows_e = declared_extent(node.output.region.rows.extent());
+    let w = query_rows.per_request().get();
+    let blocks_e = walk_pages_at(
+        view.get(),
+        if batch || decode {
+            rows_e
+        } else {
+            AttnExtents::per_request_of(rows_e, query_rows)
+        },
+        w,
+        active_cap,
+        window,
+    );
+    let blocks = blocks_e.get();
     // The node's class (its [`AttnStepKey`] in the mint's list) picks its tids, so each attention
     // geometry reads its own page table, mask stack and write rows; the window family below is
     // class-aware too ([`paged_window_of_class`]).
@@ -2596,6 +2725,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     let format = attn_pool_format(ir, node)?;
     let t =
         |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
+    let dims = AttnExtents {
+        blocks: Some(blocks_e),
+        ..AttnExtents::of(node, ir, hd, query_rows)
+    };
     if batch {
         // ⛔ spyre-inference's ELIGIBILITY (`_batched_decode_preconditions_met`, `spyre_attn.py`
         // 297fc48): a chunk gathering as many pages as the pool holds faults their device
@@ -2617,8 +2750,9 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
                 pools.pages()
             ));
         }
-        let positional = batched_decode_at(
+        let positional = batched_decode_kernel_at(
             format,
+            dims,
             BatchedDecodeGeometry {
                 rows: TokenRows::new(query_rows.graph_rows().rows()),
                 heads: g,
@@ -2627,7 +2761,8 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
                 chunking,
                 scale: AttnScale::new(scale),
             },
-        )?;
+        )?
+        .program_declared()?;
         let k = rebind(
             positional,
             format!("attn_s{}", node.id.index()),
@@ -2646,8 +2781,9 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         e.ktir = Some(k);
         return Ok(vec![e]);
     }
-    let positional = paged_attn_at(
+    let positional = paged_attn_kernel_at(
         format,
+        dims,
         PagedAttnGeometry {
             seq: if decode {
                 PagedSequence::Decode
@@ -2663,7 +2799,8 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             blocks: WalkBlocks::new(positive(blocks, "the attention's walked pages")?),
             scale: AttnScale::new(scale),
         },
-    )?;
+    )?
+    .program_declared()?;
     // ⭐ THE WINDOW FAMILY — a prefill pair's capacity is how many one-sequence programs the one
     // compiled module is rebind to. Every OTHER arm is one window by its own pair: a batch's rows
     // are one request's one token each (`paged_rows == Batch`), so its capacity names QUERY ROWS a
@@ -2693,7 +2830,12 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     // KV, and the decode-only `kv_row_pool` stays the step's own (decode never packs). A new
     // activation-segment operand added here is a new table the host must stage per window — it
     // does not ride for free.
-    let KtirNode { func, program, .. } = positional;
+    let KtirNode {
+        func,
+        program,
+        values,
+        ..
+    } = positional;
     let mut out = Vec::with_capacity(windows as usize);
     for r in 0..windows {
         // ⭐ THE WINDOW FAMILY AT THE OP'S OWN CLASS — the query row index is the graph's own rows
@@ -2734,6 +2876,7 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
             mask: Some(window(WindowTable::Mask)),
             node_out_tid: None,
             answer_rows: None,
+            values: values.clone(),
             minted: Default::default(),
             lx_plan: Default::default(),
         };
@@ -2860,6 +3003,23 @@ pub fn kv_pool_formats<F: scratchy_subtile::subtile_ir::RopeForm>(
 
 /// The KV write's program at the pools' format — the one data→type door over [`KvPoolFormat`] for
 /// [`kv_write_program`].
+/// The KV write's program at the pools' format, its constexprs bound at `d` and each value's
+/// shape stated over them ([`PagedKernel::program_declared`]).
+fn kv_write_declared(
+    format: KvPoolFormat,
+    d: KvWriteExtents,
+    g: KvWriteGeometry,
+) -> Result<KtirNode, String> {
+    match format {
+        KvPoolFormat::Fp16 => {
+            kv_write_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(d, g)?.program_declared()
+        }
+        KvPoolFormat::Fp8(_) => {
+            kv_write_kernel_of::<ktir_superdsc::superdsc_opspec::Fp8>(d, g)?.program_declared()
+        }
+    }
+}
+
 pub fn kv_write_at(format: KvPoolFormat, g: KvWriteGeometry) -> Result<KtirNode, String> {
     match format {
         KvPoolFormat::Fp16 => kv_write_program::<ktir_superdsc::superdsc_opspec::Fp16>(g),
@@ -2871,12 +3031,22 @@ pub fn kv_write_at(format: KvPoolFormat, g: KvWriteGeometry) -> Result<KtirNode,
 
 /// The per-sequence attention's program at the pools' format ([`paged_attn_program`]).
 pub fn paged_attn_at(format: KvPoolFormat, g: PagedAttnGeometry) -> Result<KtirNode, String> {
+    paged_attn_kernel_at(format, AttnExtents::NONE, g)?.program()
+}
+
+/// The per-sequence attention's kernel at the pools' format, its constexprs bound at `dims`
+/// ([`paged_attn_kernel_of`]).
+pub fn paged_attn_kernel_at(
+    format: KvPoolFormat,
+    dims: AttnExtents,
+    g: PagedAttnGeometry,
+) -> Result<PagedKernel, String> {
     match format {
-        KvPoolFormat::Fp16 => paged_attn_program::<ktir_superdsc::superdsc_opspec::Fp16>(g),
+        KvPoolFormat::Fp16 => paged_attn_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(dims, g),
         // Unscaled: the softmax scale takes no `k_scale` and the output no `v_scale`, the reference's
         // `_read_scales` and `page_attn_decode.py:143-144` at a cache stored unscaled.
         KvPoolFormat::Fp8(scratchy_ir::KvCacheScales::Unscaled) => {
-            paged_attn_program::<ktir_superdsc::superdsc_opspec::Fp8>(g)
+            paged_attn_kernel_of::<ktir_superdsc::superdsc_opspec::Fp8>(dims, g)
         }
     }
 }
@@ -2886,10 +3056,22 @@ pub fn batched_decode_at(
     format: KvPoolFormat,
     g: BatchedDecodeGeometry,
 ) -> Result<KtirNode, String> {
+    batched_decode_kernel_at(format, AttnExtents::NONE, g)?.program()
+}
+
+/// The batched decode's kernel at the pools' format, its constexprs bound at `dims`
+/// ([`batched_decode_kernel_of`]).
+pub fn batched_decode_kernel_at(
+    format: KvPoolFormat,
+    dims: AttnExtents,
+    g: BatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
     match format {
-        KvPoolFormat::Fp16 => batched_decode_program::<ktir_superdsc::superdsc_opspec::Fp16>(g),
+        KvPoolFormat::Fp16 => {
+            batched_decode_kernel_of::<ktir_superdsc::superdsc_opspec::Fp16>(dims, g)
+        }
         KvPoolFormat::Fp8(scratchy_ir::KvCacheScales::Unscaled) => {
-            batched_decode_program::<ktir_superdsc::superdsc_opspec::Fp8>(g)
+            batched_decode_kernel_of::<ktir_superdsc::superdsc_opspec::Fp8>(dims, g)
         }
     }
 }
@@ -2919,6 +3101,18 @@ pub struct KvQuantizeGeometry {
 /// their one elementwise pass is: the program states no row corner, and the lowering's own work
 /// division splits the tensor across the cores, as it does every elementwise op's.
 pub fn kv_quantize_kernel(g: KvQuantizeGeometry) -> Result<PagedKernel, String> {
+    kv_quantize_kernel_of((None, None), g)
+}
+
+/// [`kv_quantize_kernel`] with `M` and `N` bound at `(rows, cols)`, the extents of the tensor's
+/// rows and columns (`None` binds the geometry's number).
+fn kv_quantize_kernel_of(
+    (rows, cols): (
+        Option<ktir_superdsc::extent::Extent>,
+        Option<ktir_superdsc::extent::Extent>,
+    ),
+    g: KvQuantizeGeometry,
+) -> Result<PagedKernel, String> {
     paged_kernel(
         quantize_kv_row(),
         vec![
@@ -2926,11 +3120,11 @@ pub fn kv_quantize_kernel(g: KvQuantizeGeometry) -> Result<PagedKernel, String> 
             ("desc_o", pool_ptr::<ktir_superdsc::superdsc_opspec::Fp8>()),
         ],
         vec![
-            ("M", int(g.rows.get())),
-            ("N", int(g.cols.elems())),
+            ("M", int_at(rows, g.rows.get())),
+            ("N", int_at(cols, g.cols.elems())),
             (
                 "FMAX",
-                Val::Float(f64::from(
+                Bound::Float(f64::from(
                     <ktir_superdsc::superdsc_opspec::Fp8 as FloatFormat>::FMAX,
                 )),
             ),
@@ -3002,7 +3196,7 @@ pub fn lower_kv_write<
         HeadWidth::of_whole_sticks(head_dim.get()),
         g.kv_heads().get(),
     );
-    let (rows, kv_width) = (key.region.rows.len, key.region.cols.len);
+    let (rows, kv_width) = (key.region.rows.len(), key.region.cols.len());
     if kv_width != nkvh * hd.get() {
         return Err(format!(
             "triton splice: {name} t{}: its {kv_width}-column K is not the class's {nkvh} whole \
@@ -3023,8 +3217,17 @@ pub fn lower_kv_write<
     // The write's view of the pools covers its reader's context ([`ContextPages::of_slots`]), as
     // the attention's does; its scatter lands a row wherever the index names it in the placed pool.
     let view = ContextPages::of_slots(written_context(node, ir)?);
-    let positional = kv_write_at(
+    let head = ir
+        .dims
+        .fact(scratchy_subtile::extent::DimFact::HeadDim, hd.get())
+        .map(declared_extent);
+    let positional = kv_write_declared(
         kv_pool_format(ir, node)?,
+        KvWriteExtents {
+            rows: Some(declared_extent(key.region.rows.extent())),
+            head,
+            kv_heads: head.map(|h| declared_extent(key.region.cols.extent()).per(h)),
+        },
         KvWriteGeometry {
             rows: TokenRows::new(positive(rows, "the KV write's token rows")?),
             nkvh: g.kv_heads(),
@@ -3132,6 +3335,8 @@ pub struct PagedKernel {
     pub src: &'static str,
     pub spec: KernelSpec,
     program: Program,
+    /// Each integer constexpr's binding: the extent whose number the spec holds for it.
+    ints: Vec<(&'static str, ktir_superdsc::extent::Extent)>,
 }
 
 impl PagedKernel {
@@ -3141,6 +3346,41 @@ impl PagedKernel {
         triton_ktir_superdsc::node_for_compiled(&module, self.program)
             .map_err(|e| format!("triton splice: node_for: {e}"))
     }
+
+    /// The program, with each value's shape the kernel computed from its constexprs stated over
+    /// their bindings ([`KtirNode::values`]): each kernel parameter, by its position in the
+    /// kernel's signature, at the extent it is bound to.
+    pub fn program_declared(&self) -> Result<KtirNode, String> {
+        let module = compile_kernel(self.src, &self.spec, &[1])?;
+        let mut node = triton_ktir_superdsc::node_for_compiled(&module, self.program)
+            .map_err(|e| format!("triton splice: node_for: {e}"))?;
+        node.values = Some(declared_values(self.src, &self.spec, &self.ints, &module)?);
+        Ok(node)
+    }
+}
+
+/// ⭐ EACH VALUE'S SHAPE A KERNEL COMPUTED FROM ITS CONSTEXPRS, OVER THEIR BINDINGS
+/// ([`KtirNode::values`]): each kernel parameter, by its position in the kernel's signature, at the
+/// extent it is bound to (`ints`), the module's derived shapes resolved over those.
+fn declared_values(
+    src: &str,
+    spec: &KernelSpec,
+    ints: &[(&'static str, ktir_superdsc::extent::Extent)],
+    module: &CompiledKernel,
+) -> Result<ktir_superdsc::ktir_node::ValueDims, String> {
+    let params = || {
+        let refused = |message| triton_ktir_superdsc::Error {
+            stage: "value-dims",
+            message,
+        };
+        let parsed = parse_py(src).map_err(|e| refused(format!("{}: {e}", spec.file)))?;
+        let kernel = parsed
+            .function(&spec.kernel)
+            .ok_or_else(|| refused(format!("{} states no `{}`", spec.file, spec.kernel)))?;
+        Ok(kernel.params.iter().map(|p| p.name.clone()).collect())
+    };
+    triton_ktir_superdsc::value_dims(module, params, ints)
+        .map_err(|e| format!("triton splice: {e}"))
 }
 
 /// A paged kernel's row compiled at `pointers` and `constexprs`: every constexpr is both a
@@ -3148,7 +3388,7 @@ impl PagedKernel {
 fn paged_kernel(
     row: TritonKernelRow,
     pointers: Vec<(&str, ArgSpec)>,
-    constexprs: Vec<(&str, Val)>,
+    constexprs: Vec<(&'static str, Bound)>,
 ) -> Result<PagedKernel, String> {
     let (src, file, entry, program) = match row {
         TritonKernelRow::Spliced {
@@ -3164,9 +3404,9 @@ fn paged_kernel(
     for (p, ty) in pointers {
         signature.insert(p.to_string(), ty);
     }
+    let mut ints = Vec::new();
     for (k, v) in constexprs {
-        signature.insert(k.to_string(), ArgSpec::Constexpr);
-        values.insert(k.to_string(), v);
+        bind(&mut signature, &mut values, &mut ints, k, v);
     }
     Ok(PagedKernel {
         src,
@@ -3177,7 +3417,14 @@ fn paged_kernel(
             file: file.to_string(),
         },
         program,
+        ints,
     })
+}
+
+/// A paged kernel's constexpr binding: an integer at the extent it is the value of, or a float.
+enum Bound {
+    Int(ktir_superdsc::extent::Extent),
+    Float(f64),
 }
 
 /// A fixed-type pointer parameter.
@@ -3185,9 +3432,14 @@ fn fixed(ty: &str) -> Result<ArgSpec, String> {
     ArgSpec::parse(ty).map_err(|e| e.to_string())
 }
 
-/// An integer constexpr.
-fn int(v: u32) -> Val {
-    Val::Int(i128::from(v))
+/// An integer constexpr, the literal it is.
+fn int(v: u32) -> Bound {
+    Bound::Int(ktir_superdsc::extent::Extent::lit(v))
+}
+
+/// An integer constexpr at `declared`, the extent it is the value of, else the literal `v`.
+fn int_at(declared: Option<ktir_superdsc::extent::Extent>, v: u32) -> Bound {
+    Bound::Int(declared.unwrap_or(ktir_superdsc::extent::Extent::lit(v)))
 }
 
 /// ⭐ THE PAGED KV WRITE'S GEOMETRY — what `reshape_and_cache_head_major` is compiled at: the token
@@ -3207,6 +3459,25 @@ pub struct KvWriteGeometry {
 /// ⭐ THE KV WRITE'S KERNEL — spyre-inference's `reshape_and_cache_head_major_kernel` at `g` with its
 /// pools held at format `P` (`[key, value, k_rows, v_rows, row_index]`).
 pub fn kv_write_kernel<P: DataFormat>(g: KvWriteGeometry) -> Result<PagedKernel, String> {
+    kv_write_kernel_of::<P>(KvWriteExtents::default(), g)
+}
+
+/// ⭐ THE KV WRITE'S EXTENTS — the graph's extent of each constexpr [`kv_write_kernel_of`] binds:
+/// `T` the token rows, `HEAD_SIZE` the graph's head dim, `NUM_KV_HEADS` the key's width per head.
+/// `None` binds the geometry's number. `NUM_ROWS` is the pool view's rows, the context's pages (a
+/// number of the rung) times the kv heads times the scheduler's block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvWriteExtents {
+    pub rows: Option<ktir_superdsc::extent::Extent>,
+    pub head: Option<ktir_superdsc::extent::Extent>,
+    pub kv_heads: Option<ktir_superdsc::extent::Extent>,
+}
+
+/// [`kv_write_kernel`] with the constexprs `d` states bound at their extents ([`KvWriteExtents`]).
+pub fn kv_write_kernel_of<P: DataFormat>(
+    d: KvWriteExtents,
+    g: KvWriteGeometry,
+) -> Result<PagedKernel, String> {
     let KvWriteGeometry {
         rows,
         nkvh,
@@ -3226,10 +3497,19 @@ pub fn kv_write_kernel<P: DataFormat>(g: KvWriteGeometry) -> Result<PagedKernel,
             ("row_index", fixed("*i32")?),
         ],
         vec![
-            ("T", int(rows.get())),
-            ("NUM_KV_HEADS", int(nkvh.get())),
-            ("HEAD_SIZE", int(hd.get())),
-            ("NUM_ROWS", int(pages.get() * nkvh.get() * block.get())),
+            ("T", int_at(d.rows, rows.get())),
+            ("NUM_KV_HEADS", int_at(d.kv_heads, nkvh.get())),
+            ("HEAD_SIZE", int_at(d.head, hd.get())),
+            (
+                "NUM_ROWS",
+                int_at(
+                    d.kv_heads.map(|h| {
+                        let lit = ktir_superdsc::extent::Extent::lit;
+                        lit(pages.get()).times(h).times(lit(block.get()))
+                    }),
+                    pages.get() * nkvh.get() * block.get(),
+                ),
+            ),
         ],
     )
 }
@@ -3271,6 +3551,14 @@ pub struct PagedAttnGeometry {
 /// pools held at format `P` (`[query, query_row_index, k_pages, v_pages, page_index_table,
 /// (kv_row_pool,) mask_stack, out]`).
 pub fn paged_attn_kernel<P: DataFormat>(g: PagedAttnGeometry) -> Result<PagedKernel, String> {
+    paged_attn_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`paged_attn_kernel`] with the constexprs `d` states bound at their extents ([`AttnExtents`]).
+pub fn paged_attn_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: PagedAttnGeometry,
+) -> Result<PagedKernel, String> {
     let PagedAttnGeometry {
         seq,
         rows,
@@ -3292,17 +3580,20 @@ pub fn paged_attn_kernel<P: DataFormat>(g: PagedAttnGeometry) -> Result<PagedKer
     }
     pointers.extend([("mask_stack", fixed("*fp16")?), ("out", fixed("*fp16")?)]);
     let mut constexprs = vec![
-        ("NUM_TOKENS", int(rows.get())),
-        ("NUM_HEADS", int(heads.q_heads().get())),
-        ("NUM_KV_HEADS", int(heads.kv_heads().get())),
+        ("NUM_TOKENS", int_at(d.rows, rows.get())),
+        ("NUM_HEADS", int_at(d.q_heads, heads.q_heads().get())),
+        ("NUM_KV_HEADS", int_at(d.kv_heads, heads.kv_heads().get())),
         (
             "HEAD_SIZE",
-            int(HeadWidth::of_whole_sticks(heads.head_dim().get()).get()),
+            int_at(
+                d.head,
+                HeadWidth::of_whole_sticks(heads.head_dim().get()).get(),
+            ),
         ),
         ("BLOCK_SIZE", int(block.get())),
         ("NUM_PAGES", int(pages.get())),
-        ("NUM_BLOCKS", int(blocks.get())),
-        ("SCALE", Val::Float(f64::from(scale.get()))),
+        ("NUM_BLOCKS", int_at(d.blocks, blocks.get())),
+        ("SCALE", Bound::Float(f64::from(scale.get()))),
     ];
     // ⭐ ONE REQUEST'S QUERY WIDTH, NOT THE GRAPH'S ROWS — the prefill kernel gathers `P` rows
     // through `query_row_index` (a per-request table) and scatters them back through the same rows,
@@ -3310,7 +3601,10 @@ pub fn paged_attn_kernel<P: DataFormat>(g: PagedAttnGeometry) -> Result<PagedKer
     let row = match seq {
         PagedSequence::Decode => attn_decode_row(),
         PagedSequence::Prefill { padded_query_len } => {
-            constexprs.push(("PADDED_QUERY_LEN", int(padded_query_len.get())));
+            constexprs.push((
+                "PADDED_QUERY_LEN",
+                int_at(d.per_request, padded_query_len.get()),
+            ));
             attn_row()
         }
     };
@@ -3346,6 +3640,15 @@ pub struct BatchedDecodeGeometry {
 pub fn batched_decode_kernel<P: DataFormat>(
     g: BatchedDecodeGeometry,
 ) -> Result<PagedKernel, String> {
+    batched_decode_kernel_of::<P>(AttnExtents::NONE, g)
+}
+
+/// [`batched_decode_kernel`] with the constexprs `d` states bound at their extents
+/// ([`AttnExtents`]): one query row a sequence, so `NUM_SEQS` is the rows.
+pub fn batched_decode_kernel_of<P: DataFormat>(
+    d: AttnExtents,
+    g: BatchedDecodeGeometry,
+) -> Result<PagedKernel, String> {
     let BatchedDecodeGeometry {
         rows,
         heads,
@@ -3366,20 +3669,29 @@ pub fn batched_decode_kernel<P: DataFormat>(
             ("out", fixed("*fp16")?),
         ],
         vec![
-            ("NUM_TOKENS", int(rows.get())),
-            ("NUM_SEQS", int(chunking.seqs)),
+            ("NUM_TOKENS", int_at(d.rows, rows.get())),
+            ("NUM_SEQS", int_at(d.rows, chunking.seqs)),
             ("BLOCKS_PER_CHUNK", int(chunking.blocks_per_chunk)),
             ("NUM_CHUNKS", int(chunking.num_chunks)),
-            ("NUM_KV_HEADS", int(heads.kv_heads().get())),
-            ("NUM_QUERIES_PER_KV", int(heads.gqa().get())),
+            ("NUM_KV_HEADS", int_at(d.kv_heads, heads.kv_heads().get())),
+            (
+                "NUM_QUERIES_PER_KV",
+                int_at(
+                    d.q_heads.zip(d.kv_heads).map(|(q, kv)| q.per(kv)),
+                    heads.gqa().get(),
+                ),
+            ),
             ("BLOCK_SIZE", int(block.get())),
             (
                 "HEAD_SIZE",
-                int(HeadWidth::of_whole_sticks(heads.head_dim().get()).get()),
+                int_at(
+                    d.head,
+                    HeadWidth::of_whole_sticks(heads.head_dim().get()).get(),
+                ),
             ),
             ("NUM_PAGES", int(pages.get())),
             ("ROWS_PER_PAGE", int(chunking.rows_per_page)),
-            ("SCALE", Val::Float(f64::from(scale.get()))),
+            ("SCALE", Bound::Float(f64::from(scale.get()))),
         ],
     )
 }
@@ -3398,7 +3710,12 @@ fn rebind(
     bindings: Vec<BufferId>,
     mask: Option<BufferId>,
 ) -> Result<KtirNode, String> {
-    let KtirNode { func, program, .. } = positional;
+    let KtirNode {
+        func,
+        program,
+        values,
+        ..
+    } = positional;
     if func.arguments.len() != bindings.len() {
         return Err(format!(
             "triton splice: {name} compiled to {} parameters but the node states {} bindings — \
@@ -3417,6 +3734,7 @@ fn rebind(
         mask,
         node_out_tid: None,
         answer_rows: None,
+        values,
         minted: Default::default(),
         lx_plan: Default::default(),
     })
@@ -3434,6 +3752,7 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
     signature: &mut HashMap<String, ArgSpec>,
     constexprs: &mut HashMap<String, Val>,
+    ints: &mut Vec<(&'static str, ktir_superdsc::extent::Extent)>,
     hd: HeadWidth,
 ) -> Result<(), String> {
     // total = the output's declared width (`heads * hd`), heads = total / hd, mq = the
@@ -3441,7 +3760,7 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // refusal (`total` not a whole number of `hd`-wide heads) is mirrored here as an
     // `Err`: the node is malformed, and no kernel can state it.
     let out = &node.output;
-    let total = out.region.cols.len;
+    let total = out.region.cols.len();
     if !total.is_multiple_of(hd.get()) {
         return Err(format!(
             "triton splice: rope t{}: {total} cols is not a whole number of \
@@ -3457,9 +3776,8 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
             ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
         );
     }
-    let mut ce = |k: &str, v: Val| -> Result<(), String> {
-        signature.insert(k.to_string(), ArgSpec::Constexpr);
-        constexprs.insert(k.to_string(), v);
+    let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+        bind(signature, constexprs, ints, k, v);
         Ok(())
     };
     // ⭐ THE ROW WINDOW, THE PER-ROW ROPE LAW. The real front end's
@@ -3478,17 +3796,17 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     // head-replicated cos/sin reinterpretation is same-bytes only at that
     // width).
     let x = &node.inputs[0];
-    let window = (x.region.rows.start, x.region.rows.len);
-    let y_rows = ir.tensors[x.tensor.index()].rows;
+    let window = (x.region.rows.start, x.region.rows.len());
+    let y_rows = ir.tensors[x.tensor.index()].rows.len();
     for (tr, role) in [
         (x, "the `x` view"),
         (&node.inputs[1], "the `cos` view"),
         (&node.inputs[2], "the `sin` view"),
         (out, "the `out` view"),
     ] {
-        let t_rows = ir.tensors[tr.tensor.index()].rows;
-        let shared = (tr.region.rows.start, tr.region.rows.len) == window;
-        let cols_whole = tr.region.cols.start == 0 && tr.region.cols.len == total;
+        let t_rows = ir.tensors[tr.tensor.index()].rows.len();
+        let shared = (tr.region.rows.start, tr.region.rows.len()) == window;
+        let cols_whole = tr.region.cols.start == 0 && tr.region.cols.len() == total;
         if !shared || !cols_whole || t_rows != y_rows {
             return Err(format!(
                 "triton splice: rope t{}: {role} states rows [{}, {}] × cols [{}, \
@@ -3498,23 +3816,31 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
                  single `Y_TOTAL` names all four views)",
                 out.tensor.index(),
                 tr.region.rows.start,
-                tr.region.rows.len,
+                tr.region.rows.len(),
                 tr.region.cols.start,
-                tr.region.cols.len,
-                ir.tensors[tr.tensor.index()].cols,
+                tr.region.cols.len(),
+                ir.tensors[tr.tensor.index()].cols.len(),
                 window.0,
                 window.1,
             ));
         }
     }
-    let (r_start, mq_rows) = (window.0 * heads, window.1);
-    let y_total = y_rows * heads;
-    ce("H", Val::Int(i128::from(heads)))?;
-    ce("MQ", Val::Int(i128::from(mq_rows)))?;
-    ce("HEAD_DIM", Val::Int(i128::from(hd.get())))?;
-    ce("HALF", Val::Int(i128::from(hd.get() / 2)))?;
-    ce("Y_TOTAL", Val::Int(i128::from(y_total)))?;
-    ce("R_START", Val::Int(i128::from(r_start)))?;
+    let lit = ktir_superdsc::extent::Extent::lit;
+    // The head dim the graph states for this width, and the heads every column of the output's
+    // holds: `total / hd`.
+    let hd_e = ir
+        .dims
+        .fact(scratchy_subtile::extent::DimFact::HeadDim, hd.get())
+        .map_or(lit(hd.get()), declared_extent);
+    let heads_e = declared_extent(out.region.cols.extent()).per(hd_e);
+    let r_start = window.0 * heads;
+    let y_total = declared_extent(ir.tensors[x.tensor.index()].rows).times(heads_e);
+    ce("H", Bound::Int(heads_e))?;
+    ce("MQ", Bound::Int(declared_extent(x.region.rows.extent())))?;
+    ce("HEAD_DIM", Bound::Int(hd_e))?;
+    ce("HALF", Bound::Int(hd_e.per(lit(2))))?;
+    ce("Y_TOTAL", Bound::Int(y_total))?;
+    ce("R_START", Bound::Int(lit(r_start)))?;
     // ⭐ WHICH SIN TABLE THE ROPE READS — where its rotate keeps the sign, the one derivation
     // (`RotateHalf::sin_table`, over `rope_p_entry`) the worker stages by: a rotate of stick moves
     // reads the SIGNED table, a lane factor's (its P carries the sign) the plain one.
@@ -3532,7 +3858,7 @@ fn rope_fwd<F: scratchy_subtile::subtile_ir::RopeForm>(
     })?;
     ce(
         "SIN_SIGNED",
-        Val::Int(i128::from(rotate.sin_table().is_signed())),
+        Bound::Int(lit(u32::from(rotate.sin_table().is_signed()))),
     )?;
     Ok(())
 }
@@ -3565,11 +3891,17 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
     ir: &SubtileIR<F>,
     file: &str,
     entry: &str,
-) -> Result<KernelSpec, String> {
+) -> Result<BoundSpec, String> {
     let out = &node.output;
-    let (m, c) = (out.region.rows.len, out.region.cols.len);
+    let (m, c) = (out.region.rows.len(), out.region.cols.len());
+    let (m_e, c_e) = (
+        declared_extent(out.region.rows.extent()),
+        declared_extent(out.region.cols.extent()),
+    );
+    let lit = ktir_superdsc::extent::Extent::lit;
     let mut signature: HashMap<String, ArgSpec> = HashMap::new();
     let mut constexprs: HashMap<String, Val> = HashMap::new();
+    let mut ints: Vec<(&'static str, ktir_superdsc::extent::Extent)> = Vec::new();
     match (&node.op, entry) {
         (SubOp::RmsNorm { eps, .. }, "rmsnorm_fwd") => {
             // The fixture's own parameter spellings: desc_x, desc_w, desc_o, then the
@@ -3582,14 +3914,13 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("D_MODEL", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(m)))?;
+            ce("M", Bound::Int(m_e))?;
+            ce("D_MODEL", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(m_e))?;
             // ⛔ THE EPSILON AND ITS RECIPROCAL ARE BIT-PINNED, AND THE DIRECTION
             // MATTERS. The consumer's eps lookup (`scale_slot`) matches the registry by
             // BITS, and the registry holds the tape's f32 eps. The Triton ladder's
@@ -3601,12 +3932,12 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // entry whose f16 image equals the program's eps), which is physically exact:
             // the worker binds ONE fp16 per registry slot (`SCALE_BYTES = 2`), so the
             // value the descriptor reads is the f16 image either way.
-            ce("EPS", Val::Float(f64::from(*eps)))?;
+            ce("EPS", Bound::Float(f64::from(*eps)))?;
             // `1.0 / D_MODEL` folded on the host, exactly as the fixture's own
             // `constexprs()` helper does — one multiply instead of a divide, and NOT a
             // registry scale (the consumer binds `1/cols` at the reserved
             // `RMS_INVCOLS_TID`, never through `scalarmul_scales`).
-            ce("INV_D", Val::Float(1.0 / f64::from(c)))?;
+            ce("INV_D", Bound::Float(1.0 / f64::from(c)))?;
         }
         // ⭐ THE (1 + w) FORM'S OWN SPEC — the same signature and constants as the Scale
         // arm, plus the offset itself. The value is the convention's own `offset()`
@@ -3627,19 +3958,18 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("D_MODEL", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(m)))?;
-            ce("EPS", Val::Float(f64::from(*eps)))?;
-            ce("INV_D", Val::Float(1.0 / f64::from(c)))?;
+            ce("M", Bound::Int(m_e))?;
+            ce("D_MODEL", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(m_e))?;
+            ce("EPS", Bound::Float(f64::from(*eps)))?;
+            ce("INV_D", Bound::Float(1.0 / f64::from(c)))?;
             ce(
                 "GAIN_OFFSET",
-                Val::Float(f64::from(GainConvention::OnePlusScale.offset())),
+                Bound::Float(f64::from(GainConvention::OnePlusScale.offset())),
             )?;
         }
         (
@@ -3652,16 +3982,15 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // A is [M, K] (m from the node's output rows, k from A's own columns); W is
             // the FUF convention's [K, N] region, n from the Linear's own stated width —
             // the tile keeps its Linear's `n` even when col-tiling split the output.
-            let k = node.inputs[0].region.cols.len;
+            let k = node.inputs[0].region.cols.len();
             for p in ["desc_a", "desc_w", "desc_o"] {
                 signature.insert(
                     p.to_string(),
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             // ONE tile, the whole region — `KtirFunc::matmul`'s own whole-region law
@@ -3679,17 +4008,24 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // spelling and the builder's logical one reach the same emit. The fp8 arm
             // stays LOGICAL: its door arm returns early through
             // `matmul_fp8_descriptors(m, k, n)` and is not pad-idempotent.
-            let n_dev = matmul_out_width(node, ir, m, *n, k);
-            let (m_total, _a_total, n_total, c_start) = matmul_window_of(node, ir, n_dev)?;
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("K", Val::Int(i128::from(k)))?;
-            ce("N", Val::Int(i128::from(n_dev)))?;
-            ce("BLOCK_M", Val::Int(i128::from(m)))?;
-            ce("BLOCK_K", Val::Int(i128::from(k)))?;
-            ce("BLOCK_N", Val::Int(i128::from(n_dev)))?;
-            ce("M_TOTAL", Val::Int(i128::from(m_total)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
+            let k_e = declared_extent(node.inputs[0].region.cols.extent());
+            // The width the readers address: the node's own columns, or the padded width
+            // (`matmul_out_width`), the device's.
+            let n_dev_width = matmul_out_width(node, ir, m, *n, k);
+            let n_dev = match n_dev_width {
+                n_dev if n_dev == c => c_e,
+                n_dev => lit(n_dev),
+            };
+            let (m_total, _a_total, n_total, c_start) = matmul_window_of(node, ir, n_dev_width)?;
+            ce("M", Bound::Int(m_e))?;
+            ce("K", Bound::Int(k_e))?;
+            ce("N", Bound::Int(n_dev))?;
+            ce("BLOCK_M", Bound::Int(m_e))?;
+            ce("BLOCK_K", Bound::Int(k_e))?;
+            ce("BLOCK_N", Bound::Int(n_dev))?;
+            ce("M_TOTAL", Bound::Int(m_total))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
         }
         (
             SubOp::MatmulTile {
@@ -3704,7 +4040,6 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // row. K from A's own columns, n from the Linear's stated width — the same
             // derivations the dense arm states, and the ones `KtirFunc::matmul_fp8`
             // states for the builder path.
-            let k = node.inputs[0].region.cols.len;
             signature.insert(
                 "desc_x".to_string(),
                 ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
@@ -3721,9 +4056,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 "desc_o".to_string(),
                 ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
             );
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             // ONE tile, the whole region — and the fp8 contract REFUSES anything else
@@ -3732,16 +4066,19 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // `M_TOTAL`/`N_TOTAL`/`C_START` are the dense arm's window law (see
             // there), with the fp8 arm's own write width — the LOGICAL `n`, its
             // door arm pads nothing.
+            let k_e = declared_extent(node.inputs[0].region.cols.extent());
             let (m_total, _, n_total, c_start) = matmul_window_of(node, ir, *n)?;
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("K", Val::Int(i128::from(k)))?;
-            ce("N", Val::Int(i128::from(*n)))?;
-            ce("BLOCK_M", Val::Int(i128::from(m)))?;
-            ce("BLOCK_K", Val::Int(i128::from(k)))?;
-            ce("BLOCK_N", Val::Int(i128::from(*n)))?;
-            ce("M_TOTAL", Val::Int(i128::from(m_total)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
+            // The Linear's width: the node's own columns when it spans all of them.
+            let n_e = if *n == c { c_e } else { lit(*n) };
+            ce("M", Bound::Int(m_e))?;
+            ce("K", Bound::Int(k_e))?;
+            ce("N", Bound::Int(n_e))?;
+            ce("BLOCK_M", Bound::Int(m_e))?;
+            ce("BLOCK_K", Bound::Int(k_e))?;
+            ce("BLOCK_N", Bound::Int(n_e))?;
+            ce("M_TOTAL", Bound::Int(m_total))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
         }
         (SubOp::SiluMul, "silumul_fwd") => {
             // The kernel's own parameter spellings: desc_g, desc_u, desc_o, then the
@@ -3752,9 +4089,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             // The whole region, one tile: `BLOCK_M = M` rows and `BLOCK_N = N` columns,
@@ -3766,15 +4102,15 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // states `N_TOTAL = N`, `C_START = 0`.
             let (n_total, c_start) = window_of(node, ir)?;
             let (block_m, n_blocks, tail_h) =
-                blocks_of(m, c, ktir_superdsc::superdsc_opspec::SILU_MUL_LIVE_TILES);
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(block_m)))?;
-            ce("BLOCK_N", Val::Int(i128::from(c)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
-            ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
-            ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
+                blocks_at(m_e, c, ktir_superdsc::superdsc_opspec::SILU_MUL_LIVE_TILES);
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(block_m))?;
+            ce("BLOCK_N", Bound::Int(c_e))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
+            ce("N_BLOCKS", Bound::Int(lit(n_blocks)))?;
+            ce("TAIL_H", Bound::Int(lit(tail_h)))?;
         }
         (SubOp::Elementwise(EwKind::Silu | EwKind::Gelu), "silu_fwd" | "gelu_fwd") => {
             for p in ["desc_x", "desc_o"] {
@@ -3783,22 +4119,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             let (n_total, c_start) = window_of(node, ir)?;
             let (block_m, n_blocks, tail_h) =
-                blocks_of(m, c, ktir_superdsc::superdsc_opspec::EW_SILU_LIVE_TILES);
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(block_m)))?;
-            ce("BLOCK_N", Val::Int(i128::from(c)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
-            ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
-            ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
+                blocks_at(m_e, c, ktir_superdsc::superdsc_opspec::EW_SILU_LIVE_TILES);
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(block_m))?;
+            ce("BLOCK_N", Bound::Int(c_e))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
+            ce("N_BLOCKS", Bound::Int(lit(n_blocks)))?;
+            ce("TAIL_H", Bound::Int(lit(tail_h)))?;
         }
         (SubOp::Elementwise(_), "add_fwd" | "mul_fwd" | "sub_fwd") => {
             // The kernel's own parameter spellings: desc_a, desc_b, desc_o for every
@@ -3812,22 +4147,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             let (n_total, c_start) = window_of(node, ir)?;
             let (block_m, n_blocks, tail_h) =
-                blocks_of(m, c, ktir_superdsc::superdsc_opspec::EW_BINARY_LIVE_TILES);
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(block_m)))?;
-            ce("BLOCK_N", Val::Int(i128::from(c)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
-            ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
-            ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
+                blocks_at(m_e, c, ktir_superdsc::superdsc_opspec::EW_BINARY_LIVE_TILES);
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(block_m))?;
+            ce("BLOCK_N", Bound::Int(c_e))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
+            ce("N_BLOCKS", Bound::Int(lit(n_blocks)))?;
+            ce("TAIL_H", Bound::Int(lit(tail_h)))?;
         }
         (SubOp::ScalarMul { scale }, "scalarmul_fwd") => {
             for p in ["desc_x", "desc_o"] {
@@ -3836,9 +4170,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             let (n_total, c_start) = window_of(node, ir)?;
@@ -3868,24 +4201,29 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // `for_output` width (the documented equality, for any matmul above the
             // util floor), so the widened view names the storage the placement
             // actually holds.
-            let c_dev = ktir_superdsc::work::DeviceWidth::for_pointwise(c).get();
-            let (block_m, n_blocks, tail_h) = blocks_of(m, c_dev, 3);
-            let n_total_dev = ktir_superdsc::work::DeviceWidth::for_pointwise(n_total).get();
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c_dev)))?;
-            ce("BLOCK_M", Val::Int(i128::from(block_m)))?;
-            ce("BLOCK_N", Val::Int(i128::from(c_dev)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total_dev)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
-            ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
-            ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
+            // A width the pad leaves as it is is the same width; a padded one is the device's.
+            let padded = |e: ktir_superdsc::extent::Extent| {
+                let dev = ktir_superdsc::work::DeviceWidth::for_pointwise(e.get()).get();
+                if dev == e.get() { e } else { lit(dev) }
+            };
+            let c_dev = padded(c_e);
+            let (block_m, n_blocks, tail_h) = blocks_at(m_e, c_dev.get(), 3);
+            let n_total_dev = padded(n_total);
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_dev))?;
+            ce("BLOCK_M", Bound::Int(block_m))?;
+            ce("BLOCK_N", Bound::Int(c_dev))?;
+            ce("N_TOTAL", Bound::Int(n_total_dev))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
+            ce("N_BLOCKS", Bound::Int(lit(n_blocks)))?;
+            ce("TAIL_H", Bound::Int(lit(tail_h)))?;
             // THE SCALE, from the node's own payload. The consumer reads it OFF THE
             // PROGRAM (`program_scalarmul_scale`: one splat feeding every `arith.mulf`)
             // and looks the value up in `BundleLayout::scalarmul_scales`, the registry
             // the tape-side layout pass fills FROM THIS SAME PAYLOAD — so stating it
             // here as the kernel's constexpr keeps the program and the registry slot in
             // agreement by construction.
-            ce("SCALE", Val::Float(f64::from(*scale)))?;
+            ce("SCALE", Bound::Float(f64::from(*scale)))?;
         }
         (SubOp::RopeRotate { head_dim, .. }, "rope_fwd") => {
             rope_fwd(
@@ -3893,6 +4231,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 ir,
                 &mut signature,
                 &mut constexprs,
+                &mut ints,
                 HeadWidth::of_whole_sticks(head_dim.get()),
             )?;
         }
@@ -3907,6 +4246,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 ir,
                 &mut signature,
                 &mut constexprs,
+                &mut ints,
                 HeadWidth::of_whole_sticks(rope.head_dim(*attention).get()),
             )?;
         }
@@ -3921,11 +4261,17 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             "quantize_kv_fwd",
         ) => {
             let cols = ktir_superdsc::superdsc_opspec::StickExtent::new(c)?;
-            return kv_quantize_kernel(KvQuantizeGeometry {
-                rows: TokenRows::new(positive(m, "the float8 quantize's rows")?),
-                cols,
-            })
-            .map(|k| k.spec);
+            return kv_quantize_kernel_of(
+                (Some(m_e), Some(c_e)),
+                KvQuantizeGeometry {
+                    rows: TokenRows::new(positive(m, "the float8 quantize's rows")?),
+                    cols,
+                },
+            )
+            .map(|k| BoundSpec {
+                spec: k.spec,
+                ints: k.ints,
+            });
         }
         (SubOp::TanhSoftCap { cap }, "tanhsoftcap_fwd") => {
             // The kernel's own parameter spellings: desc_x, desc_o, then the constexprs
@@ -3936,9 +4282,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
             // ⛔ THE CAP DIVIDES THE LOGITS — a non-positive cap makes `x / cap` a
@@ -3961,16 +4306,16 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             // operand, the result) over the VOCAB-wide logits, wider than any
             // activation — prefill rungs exceed the LX budget while decode (m=1)
             // never does.
-            let (block_m, n_blocks, tail_h) = blocks_of(m, c, 3);
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(block_m)))?;
-            ce("BLOCK_N", Val::Int(i128::from(c)))?;
-            ce("CAP", Val::Float(f64::from(*cap)))?;
-            ce("N_BLOCKS", Val::Int(i128::from(n_blocks)))?;
-            ce("TAIL_H", Val::Int(i128::from(tail_h)))?;
-            ce("N_TOTAL", Val::Int(i128::from(n_total)))?;
-            ce("C_START", Val::Int(i128::from(c_start)))?;
+            let (block_m, n_blocks, tail_h) = blocks_at(m_e, c, 3);
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(block_m))?;
+            ce("BLOCK_N", Bound::Int(c_e))?;
+            ce("CAP", Bound::Float(f64::from(*cap)))?;
+            ce("N_BLOCKS", Bound::Int(lit(n_blocks)))?;
+            ce("TAIL_H", Bound::Int(lit(tail_h)))?;
+            ce("N_TOTAL", Bound::Int(n_total))?;
+            ce("C_START", Bound::Int(lit(c_start)))?;
         }
         (SubOp::RmsNormUnit { eps }, "rmsnormunit_fwd") => {
             // The rmsnorm arm's constants minus the weight: desc_x, desc_o, then M /
@@ -3982,16 +4327,15 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("D_MODEL", Val::Int(i128::from(c)))?;
-            ce("BLOCK_M", Val::Int(i128::from(m)))?;
-            ce("EPS", Val::Float(f64::from(*eps)))?;
-            ce("INV_D", Val::Float(1.0 / f64::from(c)))?;
+            ce("M", Bound::Int(m_e))?;
+            ce("D_MODEL", Bound::Int(c_e))?;
+            ce("BLOCK_M", Bound::Int(m_e))?;
+            ce("EPS", Bound::Float(f64::from(*eps)))?;
+            ce("INV_D", Bound::Float(1.0 / f64::from(c)))?;
         }
         (SubOp::ScalarWeightMul, "scalarwmul_fwd") => {
             // desc_x, `w` (the `[1]` weight as a RUNTIME fp16 SCALAR — rung 3 of the
@@ -4014,21 +4358,20 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 "w".to_string(),
                 ArgSpec::parse("fp16").map_err(|e| e.to_string())?,
             );
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("M", Val::Int(i128::from(m)))?;
-            ce("N", Val::Int(i128::from(c)))?;
+            ce("M", Bound::Int(m_e))?;
+            ce("N", Bound::Int(c_e))?;
         }
         (SubOp::Reshape { .. }, "reshape_fwd") => {
             // The stick walk's own facts: both sides at their TRUE region extents
             // (the whole-tensor law is the region guard's), the element-count law,
             // and the stick law the walk's `// 64` arithmetic assumes.
             let src = &node.inputs[0];
-            let (r_in, c_in) = (src.region.rows.len, src.region.cols.len);
-            let (r_out, c_out) = (out.region.rows.len, out.region.cols.len);
+            let (r_in, c_in) = (src.region.rows.len(), src.region.cols.len());
+            let (r_out, c_out) = (out.region.rows.len(), out.region.cols.len());
             let elems_in = u64::from(r_in) * u64::from(c_in);
             let elems_out = u64::from(r_out) * u64::from(c_out);
             if elems_in != elems_out {
@@ -4056,18 +4399,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
                 );
             }
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("R_IN", Val::Int(i128::from(r_in)))?;
-            ce("C_IN", Val::Int(i128::from(c_in)))?;
-            ce("R_OUT", Val::Int(i128::from(r_out)))?;
-            ce("C_OUT", Val::Int(i128::from(c_out)))?;
-            ce("N_STICKS", Val::Int(i128::from(elems_in / u64::from(stk))))?;
+            let (r_in, c_in) = (
+                declared_extent(src.region.rows.extent()),
+                declared_extent(src.region.cols.extent()),
+            );
+            ce("R_IN", Bound::Int(r_in))?;
+            ce("C_IN", Bound::Int(c_in))?;
+            ce("R_OUT", Bound::Int(m_e))?;
+            ce("C_OUT", Bound::Int(c_e))?;
+            ce("N_STICKS", Bound::Int(r_in.times(c_in).per(lit(stk))))?;
         }
-        (SubOp::Sample { vocab, rows }, "sample_fwd") => {
+        (SubOp::Sample { vocab, rows: _ }, "sample_fwd") => {
             // The token draw's own facts, all derived from the node's vocab and
             // row count — never a model name: PAD_V is the power-of-two padded
             // row, STRICTLY above the vocab (the descriptor block's law and the
@@ -4147,19 +4493,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                 "idx_ptr".to_string(),
                 ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
             );
-            let mut ce = |k: &str, v: Val| -> Result<(), String> {
-                signature.insert(k.to_string(), ArgSpec::Constexpr);
-                constexprs.insert(k.to_string(), v);
+            let mut ce = |k: &'static str, v: Bound| -> Result<(), String> {
+                bind(&mut signature, &mut constexprs, &mut ints, k, v);
                 Ok(())
             };
-            ce("V", Val::Int(i128::from(*vocab)))?;
-            ce("PAD_V", Val::Int(i128::from(pad_v)))?;
-            ce("NB", Val::Int(i128::from(nb)))?;
+            // The logits window the sampler reads is minted at the rows it samples and the padded
+            // vocabulary (`subtile_ir`'s sample mint), so those two are its extents.
+            let logits = &node.inputs[0].region;
+            ce("V", Bound::Int(lit(*vocab)))?;
+            ce("PAD_V", Bound::Int(declared_extent(logits.cols.extent())))?;
+            ce("NB", Bound::Int(lit(nb)))?;
             ce(
                 "BLOCK",
-                Val::Int(i128::from(scratchy_subtile::subtile_ir::SAMPLE_BLOCK)),
+                Bound::Int(lit(scratchy_subtile::subtile_ir::SAMPLE_BLOCK)),
             )?;
-            ce("B", Val::Int(i128::from(*rows)))?;
+            ce("B", Bound::Int(declared_extent(logits.rows.extent())))?;
         }
         (op, entry) => {
             return Err(format!(
@@ -4168,12 +4516,42 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ));
         }
     }
-    Ok(KernelSpec {
-        kernel: entry.to_string(),
-        signature,
-        constexprs,
-        file: file.to_string(),
+    Ok(BoundSpec {
+        spec: KernelSpec {
+            kernel: entry.to_string(),
+            signature,
+            constexprs,
+            file: file.to_string(),
+        },
+        ints,
     })
+}
+
+/// A kernel's spec and each integer constexpr's binding: the extent whose number the spec holds
+/// for it ([`Bound::Int`]), so a value's shape the kernel computes from its constexprs is stated
+/// over the dims they are bound to ([`declared_values`]).
+struct BoundSpec {
+    spec: KernelSpec,
+    ints: Vec<(&'static str, ktir_superdsc::extent::Extent)>,
+}
+
+/// Bind constexpr `k`: a signature entry, the spec's number, and an integer's extent.
+fn bind(
+    signature: &mut HashMap<String, ArgSpec>,
+    constexprs: &mut HashMap<String, Val>,
+    ints: &mut Vec<(&'static str, ktir_superdsc::extent::Extent)>,
+    k: &'static str,
+    v: Bound,
+) {
+    signature.insert(k.to_string(), ArgSpec::Constexpr);
+    let v = match v {
+        Bound::Int(e) => {
+            ints.push((k, e));
+            Val::Int(i128::from(e.get()))
+        }
+        Bound::Float(f) => Val::Float(f),
+    };
+    constexprs.insert(k.to_string(), v);
 }
 
 /// The STORAGE-WINDOW FACTS a pointwise kernel states: the tensor's full column
@@ -4192,9 +4570,9 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
 fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
-) -> Result<(u32, u32), String> {
+) -> Result<(ktir_superdsc::extent::Extent, u32), String> {
     let out = &node.output;
-    let n_total = ir.tensors[out.tensor.index()].cols;
+    let n_total = ir.tensors[out.tensor.index()].cols.len();
     let (r, c_start) = (out.region.rows.start, out.region.cols.start);
     // The operands must window the SAME slice of the SAME storage — the builder's
     // own law (`load_region` per operand, one chunk per node).
@@ -4206,7 +4584,7 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
         let in_total = ir
             .tensors
             .get(tr.tensor.index())
-            .map_or(tr.region.cols.len, |s| s.cols);
+            .map_or(tr.region.cols.len(), |s| s.cols.len());
         if tr.region.rows.start != r || tr.region.cols.start != c_start || in_total != n_total {
             return Err(format!(
                 "triton splice: t{}'s operands disagree about the window (output [{r}, \
@@ -4219,7 +4597,10 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
             ));
         }
     }
-    Ok((n_total, c_start))
+    Ok((
+        declared_extent(ir.tensors[out.tensor.index()].cols),
+        c_start,
+    ))
 }
 
 /// The matmul's window facts in both axes, storage vs store: rows as the lm-head fold's m=S tail
@@ -4310,11 +4691,18 @@ fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     write_width: u32,
-) -> Result<(u32, u32, u32, u32), String> {
+) -> Result<
+    (
+        ktir_superdsc::extent::Extent,
+        u32,
+        ktir_superdsc::extent::Extent,
+        u32,
+    ),
+    String,
+> {
     let out = &node.output;
     let a = &node.inputs[0];
-    let out_total = ir.tensors[out.tensor.index()].rows;
-    let a_total = ir.tensors.get(a.tensor.index()).map(|s| s.rows);
+    let a_total = ir.tensors.get(a.tensor.index()).map(|s| s.rows.len());
     if out.region.rows.start != 0 || a.region.rows.start != 0 {
         return Err(format!(
             "triton splice: matmul t{} has a nonzero ROW corner (output row {}, activation \
@@ -4327,24 +4715,29 @@ fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
         ));
     }
     if let Some(a_rows) = a_total
-        && a.region.rows.len != a_rows
+        && a.region.rows.len() != a_rows
     {
         return Err(format!(
             "triton splice: matmul t{}: the activation region is [1, {}] of a [{}, {}] tensor — \
              only the lm-head fold's LAST_HIDDEN synthetic (beyond the graph) windows a matmul's \
              activation; a graph activation must be read whole",
             out.tensor.index(),
-            a.region.cols.len,
+            a.region.cols.len(),
             a_rows,
-            ir.tensors[a.tensor.index()].cols,
+            ir.tensors[a.tensor.index()].cols.len(),
         ));
     }
     // The column window: the kernel writes `write_width` columns (dense: `n_dev`, pad included;
     // fp8: logical `n`), so the descriptor is pitched at the larger of that and the tensor's own
     // columns, or every row past 0 lands on the wrong bytes (the lm-head's `[32, 512]` region of a
-    // `[32, 4096]` PAD_V tensor).
+    // `[32, 4096]` PAD_V tensor). The tensor's own columns keep the dim they are the value of; a
+    // wider write is the target's number.
     let out_cols = ir.tensors[out.tensor.index()].cols;
-    let n_total = write_width.max(out_cols);
+    let n_total = if write_width <= out_cols.len() {
+        declared_extent(out_cols)
+    } else {
+        ktir_superdsc::extent::Extent::lit(write_width)
+    };
     let c_start = out.region.cols.start;
     if !c_start.is_multiple_of(ktir_superdsc::work::FP16_ELEMS_PER_STICK) {
         return Err(format!(
@@ -4356,8 +4749,8 @@ fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
         ));
     }
     Ok((
-        out_total,
-        a_total.unwrap_or(a.region.rows.len),
+        declared_extent(ir.tensors[out.tensor.index()].rows),
+        a_total.unwrap_or(a.region.rows.len()),
         n_total,
         c_start,
     ))
@@ -4381,15 +4774,26 @@ fn matmul_window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// a wrong count here would block at a different height than the builder and diverge
 /// the door's windows.
 fn blocks_of(rows: u32, cols: u32, live: u32) -> (u32, u32, u32) {
+    let (blk, n_blocks, tail) = blocks_at(ktir_superdsc::extent::Extent::lit(rows), cols, live);
+    (blk.get(), n_blocks, tail)
+}
+
+/// [`blocks_of`] over the rows' extent: a region that fits is one tile of its own rows, a
+/// blocked one's block height the target's literal.
+fn blocks_at(
+    rows: ktir_superdsc::extent::Extent,
+    cols: u32,
+    live: u32,
+) -> (ktir_superdsc::extent::Extent, u32, u32) {
     let blk = ktir_superdsc::superdsc_opspec::rows_per_block(cols, live);
-    if blk >= rows {
+    if blk >= rows.get() {
         // The region FITS: one whole-region tile, the constants the one-tile form
         // always stated (and the builder's un-blocked arm still states).
         return (rows, 1, 0);
     }
-    let n_blocks = rows / blk;
-    let tail = rows % blk;
-    (blk, n_blocks, tail)
+    let n_blocks = rows.get() / blk;
+    let tail = rows.get() % blk;
+    (ktir_superdsc::extent::Extent::lit(blk), n_blocks, tail)
 }
 
 /// The launch grid. The builder's programs are `(gx, gy) = (1, 1)` for every pointwise
@@ -4448,12 +4852,15 @@ fn grid<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// `triton_ktir_superdsc::node_for_compiled`, so the KTIR handoff lowers each kernel
 /// ONCE, not once per node that splices it (the same layers-times-rungs law that
 /// motivated this memo).
-fn compile_kernel(src: &str, spec: &KernelSpec, grid: &[i64]) -> Result<CompiledKernel, String> {
+fn compile_kernel(
+    src: &'static str,
+    spec: &KernelSpec,
+    grid: &[i64],
+) -> Result<CompiledKernel, String> {
     /// The module memo: one compile per key, and the ONLY mint of the paired
-    /// [`CompiledKernel`] the doors take. The key is [`memo_key`]'s canonical `String`,
-    /// so it needs no `Hash`/`Ord` on `ArgSpec`/`Val` and is deterministic in
-    /// construction.
-    static CACHE: triton_ktir_superdsc::ModuleMemo = triton_ktir_superdsc::ModuleMemo::new();
+    /// [`CompiledKernel`] the doors take, keyed by [`memo_key`]'s [`CompileKey`].
+    static CACHE: triton_ktir_superdsc::ModuleMemo<CompileKey> =
+        triton_ktir_superdsc::ModuleMemo::new();
     CACHE.compile_under(memo_key(src, spec, grid), || {
         compile_kernel_uncached(src, spec, grid)
     })
@@ -4464,11 +4871,12 @@ fn compile_kernel(src: &str, spec: &KernelSpec, grid: &[i64]) -> Result<Compiled
 /// It was `thread_local!`, which made a second thread compile what the first already had, so the
 /// emit could not lower nodes in parallel without paying each kernel once per thread. Each key owns a
 /// `OnceLock`: the first caller computes, a concurrent caller for the SAME key waits on that one
-/// computation, and callers for different keys never wait on each other (the map lock is held only
-/// to find or insert the cell). A failure is memoized like a success — the compile is a pure function
-/// of the key, so a retry could only say the same thing.
+/// computation, and callers for different keys never wait on each other (the map is read under a
+/// shared lock to find a cell, and written under an exclusive one only to insert one). A failure is
+/// memoized like a success — the compile is a pure function of the key, so a retry could only say
+/// the same thing.
 struct Memo<T> {
-    cells: std::sync::Mutex<std::collections::BTreeMap<String, MemoCell<T>>>,
+    cells: std::sync::RwLock<std::collections::BTreeMap<String, MemoCell<T>>>,
 }
 
 /// One key's result: computed at most once, by whichever caller gets there first. The value is
@@ -4480,7 +4888,7 @@ type MemoCell<T> = std::sync::Arc<std::sync::OnceLock<Result<std::sync::Arc<T>, 
 impl<T> Memo<T> {
     const fn new() -> Memo<T> {
         Memo {
-            cells: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            cells: std::sync::RwLock::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -4489,16 +4897,22 @@ impl<T> Memo<T> {
     /// fresh result is still wrapped so the caller's type is one shape.
     fn get_or_compute(
         &self,
-        key: Option<String>,
+        key: Option<&str>,
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<std::sync::Arc<T>, String> {
         let Some(key) = key else {
             return f().map(std::sync::Arc::new);
         };
-        let cell = {
-            let mut cells = self.cells.lock().unwrap_or_else(|p| p.into_inner());
-            std::sync::Arc::clone(cells.entry(key).or_default())
-        };
+        let held = self
+            .cells
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned();
+        let cell = held.unwrap_or_else(|| {
+            let mut cells = self.cells.write().unwrap_or_else(|p| p.into_inner());
+            std::sync::Arc::clone(cells.entry(key.to_string()).or_default())
+        });
         match cell.get_or_init(|| f().map(std::sync::Arc::new)) {
             Ok(value) => Ok(std::sync::Arc::clone(value)),
             Err(e) => Err(e.clone()),
@@ -4506,79 +4920,139 @@ impl<T> Memo<T> {
     }
 }
 
-/// THE CANONICAL KEY of one (source, spec, grid) compile — `None` for a spec this key cannot
-/// spell injectively, which sits it out of every memo keyed on it.
-fn memo_key(src: &str, spec: &KernelSpec, grid: &[i64]) -> Option<String> {
-    use std::collections::BTreeMap;
-    // ⛔ THE SOURCE TEXT IS PART OF THE KEY, not the file path: `read_kernel` re-reads
-    // the `.py` from disk on every call and the bake runs inside ONE build-script
-    // process, so a same-named file edited between two `lower` calls in one expansion
-    // (a test that rewrites a fixture) must not be served the first text's module.
-    let mut key = String::with_capacity(src.len() + 256);
-    key.push_str(spec.file.as_str());
-    key.push('\0');
-    key.push_str(spec.kernel.as_str());
-    key.push('\0');
-    let mut params: BTreeMap<&str, String> = BTreeMap::new();
+/// ⭐ THE KEY OF ONE (source, spec, grid) COMPILE — every field the compile reads, as a type.
+///
+/// ⛔ THE SOURCE TEXT IS PART OF THE KEY, not the file path: a same-named file of another text
+/// must never be served the first text's module. The text is held by the static it is
+/// ([`KernelSource`]), never copied.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct CompileKey {
+    file: String,
+    kernel: String,
+    /// Each parameter and how it is passed, by name.
+    params: Vec<(String, ParamKey)>,
+    /// Each constexpr's value, by name.
+    constexprs: Vec<(String, ConstKey)>,
+    grid: Box<[i64]>,
+    /// Last: compared only once every other field is equal.
+    src: KernelSource,
+}
+
+/// How a parameter is passed, as a [`CompileKey`] holds it.
+///
+/// ⛔ THE FULL TYPE, NOT JUST THE DISCRIMINANT: a `*fp16` and a `*fp8` parameter of one kernel
+/// name are different programs, and keying on the pointer alone would serve one for the other.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ParamKey {
+    Constexpr,
+    Ptr(DtypeKey),
+    Scalar(DtypeKey),
+}
+
+/// A signature's dtype (what [`triton_frontend::codegen::parse_dtype`] spells), as a
+/// [`CompileKey`] holds it.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum DtypeKey {
+    Int(u32, triton_frontend::ttir::Signedness),
+    Float(triton_frontend::ttir::FloatKind),
+}
+
+impl DtypeKey {
+    /// `t`'s key, `None` for a type no signature spells.
+    fn of(t: &triton_frontend::ttir::Type) -> Option<Self> {
+        match *t {
+            triton_frontend::ttir::Type::Int(bits, sign) => Some(DtypeKey::Int(bits, sign)),
+            triton_frontend::ttir::Type::Float(kind) => Some(DtypeKey::Float(kind)),
+            _ => None,
+        }
+    }
+}
+
+/// A constexpr's value, as a [`CompileKey`] holds it. An extent is its number, as every reading
+/// of it but a shape's is. A float is its BITS: -0.0 and 0.0 compile identically but
+/// `f64::to_bits` distinguishes them, and distinguishing is the safe direction for a cache key.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ConstKey {
+    Int(i128),
+    Float(u64),
+    Bool(bool),
+    Str(String),
+    None,
+}
+
+/// A kernel's source text, borrowed from the static that holds it. Two are one text when they
+/// are one static, or when their texts are equal.
+#[derive(Clone, Copy)]
+struct KernelSource(&'static str);
+
+impl PartialEq for KernelSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for KernelSource {}
+
+impl PartialOrd for KernelSource {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for KernelSource {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if std::ptr::eq(self.0, other.0) {
+            std::cmp::Ordering::Equal
+        } else {
+            self.0.cmp(other.0)
+        }
+    }
+}
+
+/// THE KEY of one (source, spec, grid) compile — `None` for a spec this key cannot hold, which
+/// sits it out of every memo keyed on it.
+fn memo_key(src: &'static str, spec: &KernelSpec, grid: &[i64]) -> Option<CompileKey> {
+    // ⛔ A VARIANT THE KEY CANNOT HOLD SITS THE WHOLE SPEC OUT of the memo: a parameter of a
+    // type no signature spells, and a constexpr `Dtype`/`Seq`/`Ir`/`Desc`/`Slice`, carry
+    // payloads this key does not hold, so two specs differing only inside one would share a key
+    // and the second would be served the first's module. No row binds them today; a row that
+    // ever does pays a full compile per call (correct, just unmemoized) rather than risking a
+    // wrong hit.
+    let mut params: Vec<(String, ParamKey)> = Vec::with_capacity(spec.signature.len());
     for (name, arg) in &spec.signature {
-        params.insert(
-            name.as_str(),
-            match arg {
-                ArgSpec::Constexpr => "constexpr".to_string(),
-                // ⛔ THE FULL TYPE, NOT JUST THE DISCRIMINANT: a `*fp16` and a `*fp8`
-                // parameter of one kernel name are different programs, and keying on
-                // "ptr" alone would serve one for the other. The debug spelling is
-                // injective for `Type` (a plain enum of plain payloads).
-                ArgSpec::Ptr(t) => format!("ptr:{t:?}"),
-                ArgSpec::Scalar(t) => format!("scalar:{t:?}"),
-            },
-        );
+        let kind = match arg {
+            ArgSpec::Constexpr => ParamKey::Constexpr,
+            ArgSpec::Ptr(t) => ParamKey::Ptr(DtypeKey::of(t)?),
+            ArgSpec::Scalar(t) => ParamKey::Scalar(DtypeKey::of(t)?),
+        };
+        params.push((name.clone(), kind));
     }
-    for (name, kind) in &params {
-        key.push_str(name);
-        key.push('\u{1}');
-        key.push_str(kind);
-        key.push('\u{1}');
-    }
-    key.push('\0');
-    // ⛔ EVERY CONSTEXPR VALUE, CANONICALLY ORDERED — a HashMap iteration order must
-    // never leak into the key, or two identical specs could miss. `Val::Float` is keyed
-    // by its BITS: -0.0 and 0.0 compile identically but `f64::to_bits` distinguishes
-    // them, and distinguishing is the safe direction for a cache key.
-    // ⛔ AND A VARIANT WITH NO INJECTIVE SPELLING SITS THE WHOLE SPEC OUT of the memo:
-    // `Dtype`/`Seq`/`Ir`/`Desc`/`Slice` carry payloads this key does not spell, so two
-    // specs differing only inside one would share a key and the second would be served
-    // the first's module. No row binds them today; a row that ever does pays a full
-    // compile per call (correct, just unmemoized) rather than risking a wrong hit.
-    let mut memo_eligible = true;
-    let mut cvals: BTreeMap<&str, String> = BTreeMap::new();
+    params.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut constexprs: Vec<(String, ConstKey)> = Vec::with_capacity(spec.constexprs.len());
     for (name, v) in &spec.constexprs {
-        let s = match v {
-            Val::Int(i) => format!("i{i}"),
-            Val::Float(f) => format!("f{}", f.to_bits()),
-            Val::Bool(b) => format!("b{b}"),
-            Val::Str(s) => format!("s{s}"),
-            Val::None => "none".to_string(),
+        let v = match v {
+            Val::Int(i) => ConstKey::Int(*i),
+            Val::Ext(e) => ConstKey::Int(i128::from(e.get())),
+            Val::Float(f) => ConstKey::Float(f.to_bits()),
+            Val::Bool(b) => ConstKey::Bool(*b),
+            Val::Str(s) => ConstKey::Str(s.clone()),
+            Val::None => ConstKey::None,
             Val::Dtype(_) | Val::Seq(_) | Val::Ir(_) | Val::Desc { .. } | Val::Slice => {
-                memo_eligible = false;
-                continue;
+                return None;
             }
         };
-        cvals.insert(name.as_str(), s);
+        constexprs.push((name.clone(), v));
     }
-    for (name, v) in &cvals {
-        key.push_str(name);
-        key.push('\u{1}');
-        key.push_str(v);
-        key.push('\u{1}');
-    }
-    key.push('\0');
-    for g in grid {
-        key.push_str(&format!("g{g}\u{1}"));
-    }
-    key.push('\0');
-    key.push_str(src);
-    memo_eligible.then_some(key)
+    // Every constexpr, canonically ordered: a HashMap's iteration order never reaches the key.
+    constexprs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Some(CompileKey {
+        file: spec.file.clone(),
+        kernel: spec.kernel.clone(),
+        params,
+        constexprs,
+        grid: grid.into(),
+        src: KernelSource(src),
+    })
 }
 
 /// The compile itself, unstated above so the memo's key construction cannot interleave
@@ -4630,7 +5104,7 @@ fn default_bindings<F: scratchy_subtile::subtile_ir::RopeForm>(
 /// caller frames it with its own file name.
 fn parse_py(src: &str) -> Result<std::sync::Arc<triton_frontend::py::ast::PyModule>, String> {
     static CACHE: Memo<triton_frontend::py::ast::PyModule> = Memo::new();
-    CACHE.get_or_compute(Some(src.to_string()), || {
+    CACHE.get_or_compute(Some(src), || {
         triton_frontend::py::parser::parse(src).map_err(|e| e.to_string())
     })
 }
@@ -4731,7 +5205,7 @@ pub fn operand_dfs<F: scratchy_subtile::subtile_ir::RopeForm>(
     else {
         return Ok(None);
     };
-    let spec = kernel_spec(node, ir, file, entry)?;
+    let spec = kernel_spec(node, ir, file, entry)?.spec;
     let module = parse_py(src).map_err(|e| format!("triton splice: {file}: {e}"))?;
     let f = module
         .function(entry)
@@ -4873,9 +5347,19 @@ fn mint<F: scratchy_subtile::subtile_ir::RopeForm>(
         mask: None,
         node_out_tid: None,
         answer_rows: None,
+        values: None,
         minted: Default::default(),
         lx_plan: Default::default(),
     })
+}
+
+/// `e` as the door's extent: a literal as itself, a graph dim named by its row of the graph's
+/// `Dims` — the producer's numbering, which the bake renumbers by its model's dims table.
+fn declared_extent(e: Extent) -> ktir_superdsc::extent::Extent {
+    match e.dim().row() {
+        Some(row) => ktir_superdsc::extent::Extent::named(e.len(), row),
+        None => ktir_superdsc::extent::Extent::lit(e.len()),
+    }
 }
 
 /// The program stem the builder's naming law uses for this node (`rmsnorm_s{id}`,
@@ -7681,7 +8165,8 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
     v = tl.reshape(v_desc.load([tl.load(v_index), 0]), [4, 64, 128])
     rows.store([0, 0], STORED)
 "#;
-        let src = SRC.replace("STORED", stored);
+        // A kernel's source is a static: this variant is made one for the process's life.
+        let src: &'static str = SRC.replace("STORED", stored).leak();
         let mut signature = HashMap::new();
         let mut constexprs = HashMap::new();
         for (p, ty) in [
@@ -7701,7 +8186,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
             constexprs,
             file: "two_pages.py".to_string(),
         };
-        let module = compile_kernel(&src, &spec, &[1]).expect("the kernel compiles");
+        let module = compile_kernel(src, &spec, &[1]).expect("the kernel compiles");
         let node =
             triton_ktir_superdsc::node_for(&module, Program::PagedAttn).expect("the program mints");
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the program places");
@@ -7747,7 +8232,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
     /// card's lowering against its one-kernel layout. The spec is the write's ONE builder's
     /// ([`kv_write_kernel`]); only the source may be a variant.
     fn kv_write_lowered<DF: ktir_superdsc::superdsc_opspec::FloatFormat>(
-        src: &str,
+        src: &'static str,
         t: i128,
         nkvh: i128,
         hd: i128,
@@ -8026,10 +8511,8 @@ mod kv_pool_formats {
             .map(|e| {
                 let op =
                     e.op.as_ref()
-                        .and_then(|o| o.dscs_.first())
-                        .and_then(|m| m.values().next())
-                        .and_then(|d| d.computeOp_.first())
-                        .map(|c| c.opFuncName.clone());
+                        .and_then(|o| o.dscs_.dsc().computeOp_.first())
+                        .map(|c| c.opFuncName.to_string());
                 let kind = e
                     .op_name
                     .trim_end_matches(|c: char| c.is_ascii_digit())

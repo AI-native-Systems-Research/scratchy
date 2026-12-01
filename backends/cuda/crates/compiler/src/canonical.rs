@@ -1537,7 +1537,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
         colouring: &plan.colouring,
         folds: &plan.folds,
         facts: plan.facts,
-        tokens: embedded_hidden(&plan).ok().map(|h| h.rows),
+        tokens: embedded_hidden(&plan).ok().map(|h| h.rows.len()),
         offsets: match &arena {
             Ok(a) => Ok(a.offsets.as_slice()),
             Err(e) => Err(*e),
@@ -1576,7 +1576,7 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
                 tokens.offset,
                 WeightIx(e as u32),
                 ArenaOffset(arena.offsets[0]),
-                (hidden.rows, hidden.cols, vocab),
+                (hidden.rows.len(), hidden.cols.len(), vocab),
             )?;
             steps.insert(0, step);
             Some((e, tokens, vocab, hidden))
@@ -1635,14 +1635,15 @@ pub fn lower_plan(plan: CudaPlan) -> Result<CudaCanonical, CanonicalRefusal> {
                     Some(&bytes) => Ok(bytes),
                     None => {
                         let shape = plan.graph.tensors[t];
-                        elements_bytes(shape.rows, shape.cols).ok_or(ArenaRefusal::TooLarge)
+                        elements_bytes(shape.rows.len(), shape.cols.len())
+                            .ok_or(ArenaRefusal::TooLarge)
                     }
                 }
             }
             // The embedded hidden's source holds the embedding table the head gathers from.
             SourceBinding::EmbeddedHidden => match head {
                 Some((e, _, vocab, hidden)) if e == t => {
-                    elements_bytes(vocab, hidden.cols).ok_or(ArenaRefusal::TooLarge)
+                    elements_bytes(vocab, hidden.cols.len()).ok_or(ArenaRefusal::TooLarge)
                 }
                 _ => Ok(0),
             },
@@ -2096,7 +2097,7 @@ fn kv_cache(plan: &CudaPlan) -> Result<Option<KvPool>, KvCacheRefusal> {
     let mut k_layers = BTreeMap::new();
     let mut v_layers = BTreeMap::new();
     for (t, binding) in plan.lowered.bindings().iter().enumerate() {
-        let cols = plan.graph.tensors[t].cols;
+        let cols = plan.graph.tensors[t].cols.len();
         match *binding {
             SourceBinding::PrefixK { layer } => {
                 k_layers.insert(layer, cols);
@@ -2162,7 +2163,7 @@ fn kv_cache_of_classes(
     let mut k_layers = BTreeMap::new();
     let mut v_layers = BTreeMap::new();
     for (t, binding) in plan.lowered.bindings().iter().enumerate() {
-        let cols = plan.graph.tensors[t].cols;
+        let cols = plan.graph.tensors[t].cols.len();
         match *binding {
             SourceBinding::PrefixK { layer } => {
                 k_layers.insert(layer, cols);
@@ -2436,7 +2437,8 @@ fn gdn_layers(plan: &CudaPlan) -> Vec<u32> {
 /// geometry is refused by its lowering (`GdnPool`).
 fn gdn_scratch_bytes(plan: &CudaPlan, rows: u32) -> Option<Result<(u64, GdnWidths), ArenaRefusal>> {
     let first = gdn_steps(plan).next()?;
-    let cols = |k: usize| (first.node.inputs.get(k)).map_or(0, |r| plan.graph.shape(r.tensor).cols);
+    let cols =
+        |k: usize| (first.node.inputs.get(k)).map_or(0, |r| plan.graph.shape(r.tensor).cols.len());
     let geometry = GdnWidths {
         conv_dim: cols(0),
         value_dim: cols(1),
@@ -2493,7 +2495,7 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
     let bytes = (0..plan.colouring.count().get())
         .map(|i| {
             let (rows, cols) = match colours.get(&i) {
-                Some(&Colour::ZERO) => (hidden.rows, hidden.cols),
+                Some(&Colour::ZERO) => (hidden.rows.len(), hidden.cols.len()),
                 Some(&c) => plan
                     .colouring
                     .shape_of(c)
@@ -2521,8 +2523,8 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
         class
             .filter(|_| bound)
             .map(|(_, g)| {
-                let bytes =
-                    elements_bytes(hidden.rows, g.rot_dim().get()).ok_or(ArenaRefusal::TooLarge)?;
+                let bytes = elements_bytes(hidden.rows.len(), g.rot_dim().get())
+                    .ok_or(ArenaRefusal::TooLarge)?;
                 Ok(ArenaSpan {
                     offset: ArenaOffset(place(bytes)?),
                     bytes,
@@ -2545,12 +2547,12 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
             };
             Ok(KvRegions {
                 block_table: region(u64::from(CUDA_MAX_BLOCKS_PER_SEQ))?,
-                slot_mapping: region(u64::from(hidden.rows))?,
+                slot_mapping: region(u64::from(hidden.rows.len()))?,
                 sequence: region(2)?,
             })
         })
         .transpose()?;
-    let gdn = gdn_scratch_bytes(plan, hidden.rows)
+    let gdn = gdn_scratch_bytes(plan, hidden.rows.len())
         .map(|sized| {
             let (scratch, geometry) = sized?;
             Ok(GdnRegions {
@@ -2567,11 +2569,11 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
         })
         .transpose()?;
     let moe = moe_geometry(plan)
-        .map(|g| moe_scratch(hidden.rows, g, &mut place))
+        .map(|g| moe_scratch(hidden.rows.len(), g, &mut place))
         .transpose()?;
     let tokens = (plan.facts.embed_vocab())
         .map(|_| {
-            let bytes = u64::from(hidden.rows) * TOKEN_ID_BYTES;
+            let bytes = u64::from(hidden.rows.len()) * TOKEN_ID_BYTES;
             Ok(ArenaSpan {
                 offset: ArenaOffset(place(bytes)?),
                 bytes,
@@ -2579,7 +2581,7 @@ fn arena_layout(plan: &CudaPlan) -> Result<Arena, ArenaRefusal> {
         })
         .transpose()?;
     Ok(Arena {
-        bucket_m: hidden.rows,
+        bucket_m: hidden.rows.len(),
         bytes,
         offsets,
         rotary,

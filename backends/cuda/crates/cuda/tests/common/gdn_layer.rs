@@ -72,13 +72,14 @@ pub const BUNDLE: u32 = 6;
 /// The layer's ops at `m` rows (the module's table), over the module's sources.
 pub fn gdn_layer_input(m: u32) -> LoweringInput {
     use InputRef::{Ext, Op};
-    let shape = |rows, cols| SourceShape { rows, cols };
+    let shape = |rows, cols| SourceShape::lit(rows, cols);
     let matmul = |n| SubOp::MatmulTile {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, H),

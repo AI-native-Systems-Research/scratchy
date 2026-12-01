@@ -114,6 +114,8 @@
 
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::emit::{assemble_restickify_kt_2d, try_assemble_transpose};
+use ktir_superdsc::superdsc_opspec::Role;
+use ktir_superdsc::wire::Dim;
 
 /// The shapes, and why each one is in the list.
 ///
@@ -141,10 +143,12 @@ fn output_stick(
         .op
         .as_ref()
         .expect("a relayout carries a SuperDSC descriptor");
-    let one = dsc.dscs_.first().expect("one dsc");
-    let body = one.values().next().expect("one op in the dsc");
-    let out = body.primaryDsInfo_.get("OUTPUT").expect("an OUTPUT layout");
-    (out.stickDimOrder_.clone(), out.stickSize_.clone())
+    let body = dsc.dscs_.dsc();
+    let out = body
+        .primaryDsInfo_
+        .get(&Role::Output)
+        .expect("an OUTPUT layout");
+    out.stick.dims().iter().map(|&(d, n)| (d.name(), n)).unzip()
 }
 
 /// ⛔ THE TRANSPOSE DOOR CARRIES THE TWO-DIM BLOCK STICK WHEREVER IT EMITS AT ALL, and that — not the
@@ -189,8 +193,8 @@ fn every_transpose_shape_carries_the_two_dim_block_stick_that_dxp_refuses() {
             .expect("a transpose carries a SuperDSC descriptor");
         let (order, sizes) = output_stick(&op);
         println!(
-            "BAKED    {label:16} [mb {mb}, out {out}]  numWkSlicesPerDim_={:?}  OUTPUT stick {order:?} {sizes:?}",
-            dsc.numWkSlicesPerDim_,
+            "BAKED    {label:16} [mb {mb}, out {out}]  work={:?}  OUTPUT stick {order:?} {sizes:?}",
+            dsc.work,
         );
         assert_eq!(
             (order.as_slice(), sizes.as_slice()),
@@ -269,8 +273,8 @@ fn the_restickify_door_carries_a_one_dim_output_stick_for_the_same_relayout() {
         .expect("a restickify carries a SuperDSC descriptor");
     let (order, sizes) = output_stick(&op);
     println!(
-        "BAKED    restickify_kt    [slots 64, feats 64]  numWkSlicesPerDim_={:?}  OUTPUT stick {order:?} {sizes:?}",
-        dsc.numWkSlicesPerDim_,
+        "BAKED    restickify_kt    [slots 64, feats 64]  work={:?}  OUTPUT stick {order:?} {sizes:?}",
+        dsc.work,
     );
     assert_eq!(
         (order.len(), sizes.as_slice()),
@@ -306,8 +310,8 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
         let mut sid = -1i64;
         let op = ktir_superdsc::emit::try_assemble_restickify_transpose_2d(
             "tr",
-            mb,
-            out,
+            ktir_superdsc::extent::Extent::lit(mb),
+            ktir_superdsc::extent::Extent::lit(out),
             // TRUE whole-buffer handles — the mint bounds the flat `[mb, out]`/`[out, mb]` runs
             // against exactly these.
             &ktir_superdsc::emit::rb("t_in", mb, out),
@@ -326,16 +330,19 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
             .op
             .as_ref()
             .expect("a relayout carries a SuperDSC descriptor");
-        let body = dsc.dscs_[0].values().next().expect("one op in the dsc");
+        let body = dsc.dscs_.dsc();
         let (inp, outp) = (
-            &body.primaryDsInfo_["INPUT"],
-            &body.primaryDsInfo_["OUTPUT"],
+            &body.primaryDsInfo_[&Role::Input],
+            &body.primaryDsInfo_[&Role::Output],
         );
         let (order, sizes) = output_stick(&op);
         println!(
-            "REROUTED {label:16} [mb {mb}, out {out}]  numWkSlicesPerDim_={:?}  \
+            "REROUTED {label:16} [mb {mb}, out {out}]  work={:?}  \
              INPUT {:?} stick {:?}  OUTPUT {:?} stick {order:?} {sizes:?}",
-            dsc.numWkSlicesPerDim_, inp.layoutDimOrder_, inp.stickDimOrder_, outp.layoutDimOrder_,
+            dsc.work,
+            inp.layoutDimOrder_,
+            inp.stick.dims(),
+            outp.layoutDimOrder_,
         );
         assert_eq!(
             order.len(),
@@ -345,17 +352,17 @@ fn the_rerouted_ktir_door_transposes_with_a_one_dim_output_stick_at_every_shape(
              transpose door could not be translated at the default RCUDD1A arch",
         );
         assert_eq!(
-            (
-                inp.layoutDimOrder_.as_slice(),
-                outp.layoutDimOrder_.as_slice()
-            ),
-            (["y", "out"].as_slice(), ["out", "y"].as_slice()),
+            (&inp.layoutDimOrder_[..], &outp.layoutDimOrder_[..]),
+            ([Dim::Y, Dim::Out].as_slice(), [Dim::Out, Dim::Y].as_slice()),
             "{label} [mb {mb}, out {out}]: the two roles' dim orders must be SWAPPED — that swap IS \
              the transposition",
         );
         assert_eq!(
-            (inp.stickDimOrder_.as_slice(), order.as_slice()),
-            (["out"].as_slice(), ["y"].as_slice()),
+            (
+                inp.stick.dims().iter().map(|&(d, _)| d).collect::<Vec<_>>(),
+                order.as_slice()
+            ),
+            (vec![Dim::Out], ["y"].as_slice()),
             "{label} [mb {mb}, out {out}]: the INPUT sticks on `out` (the feature axis, its LAST dim — \
              the slab-major read a rank-2 pointwise producer writes) and the OUTPUT on `y` (the slot \
              axis, ITS last dim — the residency `StickLayout::kernel` reads). Either one moving \
@@ -384,8 +391,8 @@ fn an_over_lx_transpose_is_refused_and_the_half_size_control_is_accepted() {
         ktir_superdsc::collective::TpWorld<1>,
     >(
         "big",
-        4096,
-        4096,
+        ktir_superdsc::extent::Extent::lit(4096),
+        ktir_superdsc::extent::Extent::lit(4096),
         &ktir_superdsc::emit::rb("t_in", 4096, 4096),
         &ktir_superdsc::emit::rb("t_out", 4096, 4096),
         &mut sid,
@@ -407,8 +414,8 @@ fn an_over_lx_transpose_is_refused_and_the_half_size_control_is_accepted() {
     let mut sid = -1i64;
     let op = ktir_superdsc::emit::try_assemble_restickify_transpose_2d(
         "ctl",
-        4096,
-        2048,
+        ktir_superdsc::extent::Extent::lit(4096),
+        ktir_superdsc::extent::Extent::lit(2048),
         &ktir_superdsc::emit::rb("t_in", 4096, 2048),
         &ktir_superdsc::emit::rb("t_out", 2048, 4096),
         &mut sid,
@@ -417,8 +424,8 @@ fn an_over_lx_transpose_is_refused_and_the_half_size_control_is_accepted() {
     .expect("the half-width control fits LX and must still be emitted");
     let (order, _) = output_stick(&op);
     println!(
-        "ACCEPTED [4096, 2048] control: numWkSlicesPerDim_={:?}  OUTPUT stick {order:?}",
-        op.op.as_ref().expect("a descriptor").numWkSlicesPerDim_,
+        "ACCEPTED [4096, 2048] control: work={:?}  OUTPUT stick {order:?}",
+        op.op.as_ref().expect("a descriptor").work,
     );
     assert_eq!(
         order.len(),

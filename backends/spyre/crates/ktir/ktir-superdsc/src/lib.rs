@@ -50,6 +50,9 @@ pub mod addr;
 /// TENSOR PARALLELISM'S BAKED VALUES — the world, the rank, the p2p payload and its stick-column
 /// fragments, the receive window, the sids, and the consume marker an [`emit::EmittedOp`] carries.
 pub mod collective;
+/// ⭐ ONE DIM OF A TENSOR'S COORDINATE AS A TYPED VALUE — its core fold and element arrangement,
+/// each a `const fn` of the dim's per-core extent, split, stick width and stick-group stride.
+pub mod coord;
 /// THE DEVICE GENERATION — the card facts a lowering reads (`CORES`, `BYTES_PER_CORE`,
 /// `UTIL_FLOOR_CORES`), per generation, read through the one name `Baked`.
 pub mod device_gen;
@@ -67,6 +70,7 @@ pub mod element_arrangement;
 /// and `ir::bridge::tiled_op_sdsc_op::attn` — which its doc always said could not — now really
 /// cannot.
 pub mod emit;
+pub mod extent;
 /// THE TileIR PIPELINE — the assemblers' INPUT type (`TileOp`/`TileOpKind`/`TiledOp`) and the tiler
 /// between them, plus the span-overflow refusal. Came in as an audit correction: the extraction filed
 /// the lowering's input as `KtirNode`, but every assembler under it takes a `&TileOp`.
@@ -75,6 +79,9 @@ pub mod ir;
 /// the decode-ladder rung `ActiveCap`. What a KTIR producer hands in, as opposed to the device facts
 /// or the caller's own plan.
 pub mod ktir_node;
+/// ⭐ AN OP'S ITERATION SPACE AS ONE TYPED VALUE — its dims and what its split does not decide, and
+/// its whole space (`N_`) and per-core space (`ss_`/`el_`) as `const fn`s of it and its split.
+pub mod op_space;
 /// OPERAND IDENTITY — [`place::PlaceId`] and the [`place::SynthRole`] vocabulary of every
 /// intermediate this lowering invents, plus the ONE site that spells an operand.
 pub mod place;
@@ -108,5 +115,11 @@ pub mod union_find;
 pub mod wire;
 /// THE WORK DIVISION — the card constants plus every function that decides how one op's iteration
 /// space is cut across cores (`core_split`, `CoreSplit`, `DeviceWidth`, `distribute_cores`,
-/// `core_to_wk_slice`, the matmul cost search).
+/// the matmul cost search).
 pub mod work;
+/// ⭐ AN OP'S CORE SPLIT AS ONE TYPED VALUE — its cores and its slices per dim, and every fact of
+/// them (each core's slice of each dim, the core ids, a core's extent) as a `const fn`.
+pub mod work_split;
+
+/// ⭐ The op tape: every program the device compile reads, as a typed `static`.
+pub mod tape;

@@ -63,9 +63,10 @@ pub fn attn_gate_input(m: u32) -> LoweringInput {
         n,
         weight: GemmWeight::Dense,
     };
-    let op = |op, inputs| OpDesc { op, m, inputs };
-    let shape = |rows, cols| SourceShape { rows, cols };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
+    let shape = |rows, cols| SourceShape::lit(rows, cols);
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
             shape(m, H),

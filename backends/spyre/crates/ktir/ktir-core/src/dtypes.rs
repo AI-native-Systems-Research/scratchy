@@ -10,24 +10,26 @@
 
 use std::fmt;
 
-/// A KTIR element type. Closed set mirroring `SUPPORTED_DTYPES`.
-///
-/// Note `index` lowers to `I32` and `i1` to `Bool`, exactly as the Python
-/// `SUPPORTED_DTYPES` table maps them onto NumPy dtypes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub enum DType {
-    F16,
-    F32,
-    Bool, // i1
-    I32,  // also: si32, index
-    I64,  // also: si64
-    /// `float8_e4m3fn` — 1 sign / 4 exponent (bias 7) / 3 mantissa.
+crate::with_variant_names! {
+    /// A KTIR element type. Closed set mirroring `SUPPORTED_DTYPES`.
     ///
-    /// The AIU's W8A8 weight is this, kept PACKED one byte per element: it IS the device format,
-    /// not a compressed form of something else, so a view over it states `Fp8E4m3` and the tile it
-    /// loads widens on read. e4m3fn has no infinities — the only NaN is `S.1111.111`, and the other
-    /// `1111` exponents are normal numbers up to 448.
-    Fp8E4m3,
+    /// Note `index` lowers to `I32` and `i1` to `Bool`, exactly as the Python
+    /// `SUPPORTED_DTYPES` table maps them onto NumPy dtypes.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+    pub enum DType {
+        F16,
+        F32,
+        Bool, // i1
+        I32,  // also: si32, index
+        I64,  // also: si64
+        /// `float8_e4m3fn` — 1 sign / 4 exponent (bias 7) / 3 mantissa.
+        ///
+        /// The AIU's W8A8 weight is this, kept PACKED one byte per element: it IS the device format,
+        /// not a compressed form of something else, so a view over it states `Fp8E4m3` and the tile it
+        /// loads widens on read. e4m3fn has no infinities — the only NaN is `S.1111.111`, and the other
+        /// `1111` exponents are normal numbers up to 448.
+        Fp8E4m3,
+    }
 }
 
 impl DType {

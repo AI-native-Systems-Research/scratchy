@@ -144,7 +144,7 @@ pub fn cheapest_split_clearing_span(
     span_at_split: impl Fn(u32) -> u64,
 ) -> Result<u32, String> {
     let stick_elems = dim.df.elems_per_stick();
-    let mut candidates = split_candidates_for_dim(dim.size, dim.is_stick, stick_elems);
+    let mut candidates = split_candidates_for_dim(dim.size.get(), dim.is_stick, stick_elems);
     candidates.sort_unstable_by_key(|&split| combo_cost(split));
 
     let mut best_span = u64::MAX;
@@ -159,8 +159,8 @@ pub fn cheapest_split_clearing_span(
         "span-overflow: no legal split of dim '{}' (size {}) brings its physical span under \
          {MAX_SPAN_BYTES} B ({:.2} MB) — best achieved was {best_span} B ({:.2} MB) at the \
          largest legal split (<= {MAX_AUTO_TILE_SPLIT_COUNT})",
-        dim.name,
-        dim.size,
+        dim.name(),
+        dim.size.get(),
         MAX_SPAN_BYTES as f64 / (1024.0 * 1024.0),
         best_span as f64 / (1024.0 * 1024.0),
     ))
@@ -197,8 +197,8 @@ mod tests {
     #[test]
     fn cheapest_split_picks_smallest_that_clears() {
         let dim = ItDim {
-            name: "mb",
-            size: 8,
+            dim: crate::wire::Dim::Mb,
+            size: crate::extent::Extent::lit(8),
             is_reduction: false,
             is_stick: false,
             df: crate::superdsc_opspec::Df::Fp16,

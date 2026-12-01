@@ -18,6 +18,7 @@
 //! * THE PROGRAM IS SMALL. A `[512, 2048]` copy is a few dozen KTIR ops, not ~200K (313 MB of
 //!   build-script memory per such program, measured).
 
+use scratchy_subtile::extent::Extent;
 use scratchy_subtile::subtile_ir::{
     Range, Region, SubOp, SubtileId, SubtileNode, TensorId, TensorRegion,
 };
@@ -43,8 +44,8 @@ fn copy(
     let tr = |t: usize, c0: u32, w: u32| TensorRegion {
         tensor: TensorId::from_index(t),
         region: Region {
-            rows: Range::new(0, rows),
-            cols: Range::new(c0, w),
+            rows: Range::new(0, Extent::lit(rows)),
+            cols: Range::new(c0, Extent::lit(w)),
         },
     };
     let node: SubtileNode = SubtileNode {
@@ -114,8 +115,8 @@ fn a_sub_stick_width_or_column_is_refused_naming_which() {
         let tr = |t: usize, c0: u32, w: u32| TensorRegion {
             tensor: TensorId::from_index(t),
             region: Region {
-                rows: Range::new(0, rows),
-                cols: Range::new(c0, w),
+                rows: Range::new(0, Extent::lit(rows)),
+                cols: Range::new(c0, Extent::lit(w)),
             },
         };
         let node: SubtileNode = SubtileNode {

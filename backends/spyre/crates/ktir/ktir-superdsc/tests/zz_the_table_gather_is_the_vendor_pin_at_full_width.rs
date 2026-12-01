@@ -44,10 +44,10 @@ const COLS: u32 = 4096;
 /// file is the counter-case to is a NUMBER here rather than a remark.
 const COLS_STICKS: u32 = COLS / 64;
 
-fn dim(name: &'static str, size: u32, is_stick: bool) -> ItDim {
+fn dim(dim: ktir_superdsc::wire::Dim, size: u32, is_stick: bool) -> ItDim {
     ItDim {
-        name,
-        size,
+        dim,
+        size: ktir_superdsc::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
@@ -58,10 +58,10 @@ fn tile(rows: u32, cols: u32) -> TileOp {
     // The scalar rides as an operand, so three live tensors: scalar, table, output.
     TileOp::new(
         TileOpKind::PointwiseOrReduce { n_operands: 3 },
-        vec![
-            dim("mb", rows, false),
-            dim("out", cols, true),
-            dim("y", 1, false),
+        &[
+            dim(ktir_superdsc::wire::Dim::Mb, rows, false),
+            dim(ktir_superdsc::wire::Dim::Out, cols, true),
+            dim(ktir_superdsc::wire::Dim::Y, 1, false),
         ],
         Df::Fp16,
     )
@@ -328,14 +328,15 @@ fn a_one_row_lookup_is_the_vendors_own_one_core_gather() {
         .as_ref()
         .expect("a gathered pointwise has a descriptor");
     assert_eq!(
-        op.numCoresUsed_, 1,
+        op.work.cores(),
+        1,
         "one entry runs on one core — the other 31 idle, never filled by a split"
     );
     assert!(
-        op.numWkSlicesPerDim_.values().all(|&s| s == 1),
+        op.work.dims().all(|(_, s)| s == 1),
         "`out` is never the filler: whole, all {COLS_STICKS} sticks, and `mb`'s one entry unsplit — \
          every dim's split is 1. Got {:?}",
-        op.numWkSlicesPerDim_
+        op.work
     );
 }
 

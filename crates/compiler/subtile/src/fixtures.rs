@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 
+use crate::extent::Dims;
 use crate::handoff::{LoweredDecode, SourceBinding};
 use crate::kv_codec::CodecGuard::{Codec, CodecDecode, CodecNotDecode, UnlessCodecDecode};
 use crate::kv_codec::{After, Before, CodecAround, Guarded, KvCodecFacts};
@@ -61,15 +62,16 @@ pub fn one_layer_input() -> LoweringInput {
 pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput {
     let head_dim = HeadDim::new(hd);
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: 1, cols: h },  // 0  x
-            SourceShape { rows: 1, cols: h },  // 1  rms_w0
-            SourceShape { rows: h, cols: h },  // 2  q_w   [K=h, N=q_dim=h]
-            SourceShape { rows: h, cols: kv }, // 3  k_w   [K=h, N=kv_dim]
-            SourceShape { rows: h, cols: kv }, // 4  v_w   [K=h, N=kv_dim]
-            SourceShape { rows: 1, cols: hd }, // 5  cos
-            SourceShape { rows: 1, cols: hd }, // 6  sin
+            SourceShape::lit(1, h),  // 0  x
+            SourceShape::lit(1, h),  // 1  rms_w0
+            SourceShape::lit(h, h),  // 2  q_w   [K=h, N=q_dim=h]
+            SourceShape::lit(h, kv), // 3  k_w   [K=h, N=kv_dim]
+            SourceShape::lit(h, kv), // 4  v_w   [K=h, N=kv_dim]
+            SourceShape::lit(1, hd), // 5  cos
+            SourceShape::lit(1, hd), // 6  sin
             // UN-RIGGED KV cache: CAPACITY 8 rows, but only valid_len=2
             // positions are valid (row 0 = prefix, row dp=1 = new RopeAppend
             // write); rows 2..8 are uninitialized and MUST be length-masked
@@ -77,13 +79,13 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
             // co-sized to valid_len (2) — that co-sizing was the rigging that
             // hid the missing AttnDecode length mask (the cache TENSOR row
             // count silently bounded the softmax).
-            SourceShape { rows: 8, cols: kv }, // 7  prefix_k cache [cap=8, kv]
-            SourceShape { rows: 8, cols: kv }, // 8  prefix_v cache [cap=8, kv]
-            SourceShape { rows: h, cols: h },  // 9  o_w   [K=q_dim=h, N=h]
-            SourceShape { rows: 1, cols: h },  // 10 rms_w1
-            SourceShape { rows: h, cols: i },  // 11 gate_w [K=h, N=i]
-            SourceShape { rows: h, cols: i },  // 12 up_w   [K=h, N=i]
-            SourceShape { rows: i, cols: h },  // 13 down_w [K=i, N=h]
+            SourceShape::lit(8, kv), // 7  prefix_k cache [cap=8, kv]
+            SourceShape::lit(8, kv), // 8  prefix_v cache [cap=8, kv]
+            SourceShape::lit(h, h),  // 9  o_w   [K=q_dim=h, N=h]
+            SourceShape::lit(1, h),  // 10 rms_w1
+            SourceShape::lit(h, i),  // 11 gate_w [K=h, N=i]
+            SourceShape::lit(h, i),  // 12 up_w   [K=h, N=i]
+            SourceShape::lit(i, h),  // 13 down_w [K=i, N=h]
         ],
         // Production-faithful arity-5 decode layer (matches
         // to_wavefront.rs OpKind::{RopeAppend,Attention}): q/k/v all
@@ -94,61 +96,59 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
         // (prefix_k tensor) to AttnDecode's KvCacheProducer witness.
         ops: vec![
             // 0: x_norm = rmsnorm(x, rms_w0)
-            OpDesc {
-                op: SubOp::RmsNorm {
+            OpDesc::literal(
+                SubOp::RmsNorm {
                     eps: 1e-5,
                     gain: GainConvention::Scale,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            },
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
             // 1: q = x_norm @ q_w   [1, q_dim=h]
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: h,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(2)],
-            },
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(2)],
+            ),
             // 2: k = x_norm @ k_w   [1, kv_dim]
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: kv,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(3)],
-            },
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(3)],
+            ),
             // 3: v = x_norm @ v_w   [1, kv_dim]
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: kv,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(4)],
-            },
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(4)],
+            ),
             // 4: q' = rope(q)
-            OpDesc {
-                op: SubOp::rope_rotate(head_dim),
-                m: 1,
-                inputs: vec![InputRef::Op(1), InputRef::Ext(5), InputRef::Ext(6)],
-            },
+            OpDesc::literal(
+                SubOp::rope_rotate(head_dim),
+                1,
+                vec![InputRef::Op(1), InputRef::Ext(5), InputRef::Ext(6)],
+            ),
             // 5: k' = rope_append(k, cos, sin, v, prefix_k, prefix_v)
             //    (rotate K + write rotated K / un-roped V to layer 0 cache)
-            OpDesc {
-                op: SubOp::rope_append(
+            OpDesc::literal(
+                SubOp::rope_append(
                     one_layer_attention(h, kv, hd),
-                    // A uniform fixture: both classes state the same head dim, so the
-                    // rope class is the base either way.
                     RopeClass::Base,
                     0,
                     AttnMask::Causal,
                     RopeFormTag::NeoX,
                 ),
-                m: 1,
-                inputs: vec![
+                1,
+                vec![
                     InputRef::Op(2),
                     InputRef::Ext(5),
                     InputRef::Ext(6),
@@ -156,86 +156,79 @@ pub fn one_layer_input_shaped(h: u32, kv: u32, i: u32, hd: u32) -> LoweringInput
                     InputRef::Ext(7),
                     InputRef::Ext(8),
                 ],
-            },
+            ),
             // 6: attn = AttnDecode(q', prefix_k, prefix_v, new_k, v)
             //    Llama-3.2-1B GQA: 32 q-heads, 8 kv-heads, head_dim=64.
-            OpDesc {
-                // Llama-3.2-1B GQA: 32 q-heads, 8 kv-heads. valid_len 2: decode_position=1 →
-                // 1 prefix row + 1 new = 2 valid positions. Decoupled from the cache TENSOR
-                // capacity (sources 7,8 may be sized larger).
-                op: SubOp::attn_decode(one_layer_attention(h, kv, hd), 2, AttnMask::Causal),
-                m: 1,
-                inputs: vec![
+            OpDesc::literal(
+                SubOp::attn_decode(one_layer_attention(h, kv, hd), 2, AttnMask::Causal),
+                1,
+                vec![
                     InputRef::Op(4),
                     InputRef::Ext(7),
                     InputRef::Ext(8),
                     InputRef::Op(5),
                     InputRef::Op(3),
                 ],
-            },
+            ),
             // 7: o = attn @ o_w
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: h,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(6), InputRef::Ext(9)],
-            },
+                1,
+                vec![InputRef::Op(6), InputRef::Ext(9)],
+            ),
             // 8: res1 = x + o
-            OpDesc {
-                op: SubOp::Elementwise(EwKind::Add),
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Op(7)],
-            },
+            OpDesc::literal(
+                SubOp::Elementwise(EwKind::Add),
+                1,
+                vec![InputRef::Ext(0), InputRef::Op(7)],
+            ),
             // 9: x_norm2 = rmsnorm(res1, rms_w1)
-            OpDesc {
-                op: SubOp::RmsNorm {
+            OpDesc::literal(
+                SubOp::RmsNorm {
                     eps: 1e-5,
                     gain: GainConvention::Scale,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(8), InputRef::Ext(10)],
-            },
+                1,
+                vec![InputRef::Op(8), InputRef::Ext(10)],
+            ),
             // 10: gate = x_norm2 @ gate_w
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: i,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(9), InputRef::Ext(11)],
-            },
+                1,
+                vec![InputRef::Op(9), InputRef::Ext(11)],
+            ),
             // 11: up = x_norm2 @ up_w
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: i,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(9), InputRef::Ext(12)],
-            },
+                1,
+                vec![InputRef::Op(9), InputRef::Ext(12)],
+            ),
             // 12: mlp = silu(gate) * up
-            OpDesc {
-                op: SubOp::SiluMul,
-                m: 1,
-                inputs: vec![InputRef::Op(10), InputRef::Op(11)],
-            },
+            OpDesc::literal(SubOp::SiluMul, 1, vec![InputRef::Op(10), InputRef::Op(11)]),
             // 13: down = mlp @ down_w
-            OpDesc {
-                op: SubOp::MatmulTile {
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: h,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(12), InputRef::Ext(13)],
-            },
+                1,
+                vec![InputRef::Op(12), InputRef::Ext(13)],
+            ),
             // 14: res2 = x + down
-            OpDesc {
-                op: SubOp::Elementwise(EwKind::Add),
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Op(13)],
-            },
+            OpDesc::literal(
+                SubOp::Elementwise(EwKind::Add),
+                1,
+                vec![InputRef::Ext(0), InputRef::Op(13)],
+            ),
         ],
         result: 14,
     }
@@ -319,44 +312,43 @@ pub fn hybrid_attention(base_hd: u32, global_hd: u32) -> Attention {
 /// so it lowers on a target whose rotary kernels want a full-width table the attention fixture's
 /// `[1, hd]` one is not.
 pub fn mlp_sublayer(h: u32, i: u32) -> LoweringInput {
-    let gemm = |n: u32, act: usize, w: usize| OpDesc {
-        op: SubOp::MatmulTile {
-            n,
-            weight: crate::lower::GemmWeight::Dense,
-        },
-        m: 1,
-        inputs: vec![InputRef::Op(act), InputRef::Ext(w)],
+    let gemm = |n: u32, act: usize, w: usize| {
+        OpDesc::literal(
+            SubOp::MatmulTile {
+                n,
+                weight: crate::lower::GemmWeight::Dense,
+            },
+            1,
+            vec![InputRef::Op(act), InputRef::Ext(w)],
+        )
     };
     LoweringInput {
+        dims: Dims::default(),
         sources: vec![
-            SourceShape { rows: 1, cols: h },
-            SourceShape { rows: 1, cols: h },
-            SourceShape { rows: h, cols: i },
-            SourceShape { rows: h, cols: i },
-            SourceShape { rows: i, cols: h },
+            SourceShape::lit(1, h),
+            SourceShape::lit(1, h),
+            SourceShape::lit(h, i),
+            SourceShape::lit(h, i),
+            SourceShape::lit(i, h),
         ],
         ops: vec![
-            OpDesc {
-                op: SubOp::RmsNorm {
+            OpDesc::literal(
+                SubOp::RmsNorm {
                     eps: 1e-5,
                     gain: GainConvention::Scale,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            },
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
             gemm(i, 0, 2),
             gemm(i, 0, 3),
-            OpDesc {
-                op: SubOp::SiluMul,
-                m: 1,
-                inputs: vec![InputRef::Op(1), InputRef::Op(2)],
-            },
+            OpDesc::literal(SubOp::SiluMul, 1, vec![InputRef::Op(1), InputRef::Op(2)]),
             gemm(h, 3, 4),
-            OpDesc {
-                op: SubOp::Elementwise(EwKind::Add),
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Op(4)],
-            },
+            OpDesc::literal(
+                SubOp::Elementwise(EwKind::Add),
+                1,
+                vec![InputRef::Ext(0), InputRef::Op(4)],
+            ),
         ],
         result: 5,
         exported: None,
@@ -371,28 +363,29 @@ pub fn mlp_sublayer(h: u32, i: u32) -> LoweringInput {
 /// the host — needs the halves gathered.
 pub fn vocab_projection(h: u32, v: u32) -> LoweringInput {
     LoweringInput {
+        dims: Dims::default(),
         sources: vec![
-            SourceShape { rows: 1, cols: h },
-            SourceShape { rows: 1, cols: h },
-            SourceShape { rows: h, cols: v },
+            SourceShape::lit(1, h),
+            SourceShape::lit(1, h),
+            SourceShape::lit(h, v),
         ],
         ops: vec![
-            OpDesc {
-                op: SubOp::RmsNorm {
+            OpDesc::literal(
+                SubOp::RmsNorm {
                     eps: 1e-5,
                     gain: GainConvention::Scale,
                 },
-                m: 1,
-                inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-            },
-            OpDesc {
-                op: SubOp::MatmulTile {
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
+            OpDesc::literal(
+                SubOp::MatmulTile {
                     n: v,
                     weight: crate::lower::GemmWeight::Dense,
                 },
-                m: 1,
-                inputs: vec![InputRef::Op(0), InputRef::Ext(2)],
-            },
+                1,
+                vec![InputRef::Op(0), InputRef::Ext(2)],
+            ),
         ],
         result: 1,
         exported: None,
@@ -413,10 +406,10 @@ pub fn vocab_projection(h: u32, v: u32) -> LoweringInput {
 /// `L=0`, else the previous layer's residual add (`base_op - 1`).
 pub fn mlp_chain_distinct_m(n: u32, h: u32, m: u32) -> LoweringInput {
     assert!(n >= 1, "mlp_chain_distinct_m needs at least one layer");
-    let mut sources = vec![SourceShape { rows: m, cols: h }]; // 0: x [m, h]
+    let mut sources = vec![SourceShape::lit(m, h)]; // 0: x [m, h]
     for _ in 0..n {
-        sources.push(SourceShape { rows: 1, cols: h }); // rms_w_L [1, h]
-        sources.push(SourceShape { rows: h, cols: h }); // w_L     [K=h, N=h]
+        sources.push(SourceShape::lit(1, h)); // rms_w_L [1, h]
+        sources.push(SourceShape::lit(h, h)); // w_L     [K=h, N=h]
     }
     let ops_per_layer = 3usize;
     let mut ops: Vec<OpDesc> = Vec::with_capacity(n as usize * ops_per_layer);
@@ -433,31 +426,32 @@ pub fn mlp_chain_distinct_m(n: u32, h: u32, m: u32) -> LoweringInput {
             }
         };
         // norm = rmsnorm(x_in, rms_w_L)
-        ops.push(OpDesc {
-            op: SubOp::RmsNorm {
+        ops.push(OpDesc::literal(
+            SubOp::RmsNorm {
                 eps: 1e-5,
                 gain: GainConvention::Scale,
             },
             m,
-            inputs: vec![x_in(), InputRef::Ext(rms_w)],
-        });
+            vec![x_in(), InputRef::Ext(rms_w)],
+        ));
         // y = norm @ w_L   [m, h]
-        ops.push(OpDesc {
-            op: SubOp::MatmulTile {
+        ops.push(OpDesc::literal(
+            SubOp::MatmulTile {
                 n: h,
                 weight: crate::lower::GemmWeight::Dense,
             },
             m,
-            inputs: vec![InputRef::Op(base_op), InputRef::Ext(w)],
-        });
+            vec![InputRef::Op(base_op), InputRef::Ext(w)],
+        ));
         // res = x_in + y
-        ops.push(OpDesc {
-            op: SubOp::Elementwise(EwKind::Add),
+        ops.push(OpDesc::literal(
+            SubOp::Elementwise(EwKind::Add),
             m,
-            inputs: vec![x_in(), InputRef::Op(base_op + 1)],
-        });
+            vec![x_in(), InputRef::Op(base_op + 1)],
+        ));
     }
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources,
         ops,
@@ -503,10 +497,12 @@ pub fn n_layer_input(n: u32) -> LoweringInput {
                 op: op.op,
                 m: op.m,
                 inputs,
+                cols: op.cols,
             });
         }
     }
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: base.sources,
         ops,
@@ -583,10 +579,12 @@ pub fn n_layer_input_distinct(n: u32) -> LoweringInput {
                 op: op.op,
                 m: op.m,
                 inputs,
+                cols: op.cols,
             });
         }
     }
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources,
         ops,
@@ -612,19 +610,20 @@ pub fn n_layer_input_distinct(n: u32) -> LoweringInput {
 pub fn rmsnorm_only_input() -> LoweringInput {
     let h = 2048u32;
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: 1, cols: h }, // 0  x
-            SourceShape { rows: 1, cols: h }, // 1  rms_w
+            SourceShape::lit(1, h), // 0  x
+            SourceShape::lit(1, h), // 1  rms_w
         ],
-        ops: vec![OpDesc {
-            op: SubOp::RmsNorm {
+        ops: vec![OpDesc::literal(
+            SubOp::RmsNorm {
                 eps: 1e-5,
                 gain: GainConvention::Scale,
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     }
 }
@@ -635,16 +634,17 @@ pub fn rmsnorm_only_input() -> LoweringInput {
 pub fn add_only_input() -> LoweringInput {
     let h = 2048u32;
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: 1, cols: h }, // 0  a
-            SourceShape { rows: 1, cols: h }, // 1  b
+            SourceShape::lit(1, h), // 0  a
+            SourceShape::lit(1, h), // 1  b
         ],
-        ops: vec![OpDesc {
-            op: SubOp::Elementwise(EwKind::Add),
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+        ops: vec![OpDesc::literal(
+            SubOp::Elementwise(EwKind::Add),
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     }
 }
@@ -656,22 +656,17 @@ pub fn add_only_input() -> LoweringInput {
 pub fn silu_mul_only_input() -> LoweringInput {
     let intermediate = 8192u32;
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape {
-                rows: 1,
-                cols: intermediate,
-            }, // 0  gate
-            SourceShape {
-                rows: 1,
-                cols: intermediate,
-            }, // 1  up
+            SourceShape::lit(1, intermediate), // 0  gate
+            SourceShape::lit(1, intermediate), // 1  up
         ],
-        ops: vec![OpDesc {
-            op: SubOp::SiluMul,
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+        ops: vec![OpDesc::literal(
+            SubOp::SiluMul,
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     }
 }
@@ -684,23 +679,18 @@ pub fn rope_rotate_only_input() -> LoweringInput {
     let num_heads = 32u32;
     let cols = num_heads * head_dim;
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: 1, cols }, // 0  x
-            SourceShape {
-                rows: 1,
-                cols: head_dim,
-            }, // 1  cos
-            SourceShape {
-                rows: 1,
-                cols: head_dim,
-            }, // 2  sin
+            SourceShape::lit(1, cols),     // 0  x
+            SourceShape::lit(1, head_dim), // 1  cos
+            SourceShape::lit(1, head_dim), // 2  sin
         ],
-        ops: vec![OpDesc {
-            op: SubOp::rope_rotate(HeadDim::new(head_dim)),
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
-        }],
+        ops: vec![OpDesc::literal(
+            SubOp::rope_rotate(HeadDim::new(head_dim)),
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1), InputRef::Ext(2)],
+        )],
         result: 0,
     }
 }
@@ -713,19 +703,20 @@ pub fn gemm_m1_only_input() -> LoweringInput {
     let k = 2048u32;
     let n = 2048u32;
     LoweringInput {
+        dims: Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: 1, cols: k }, // 0  x
-            SourceShape { rows: n, cols: k }, // 1  w
+            SourceShape::lit(1, k), // 0  x
+            SourceShape::lit(n, k), // 1  w
         ],
-        ops: vec![OpDesc {
-            op: SubOp::MatmulTile {
+        ops: vec![OpDesc::literal(
+            SubOp::MatmulTile {
                 n,
                 weight: crate::lower::GemmWeight::Dense,
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     }
 }
@@ -814,7 +805,7 @@ pub fn buf_byte_sizes(input: &LoweringInput) -> Vec<usize> {
     let mut out = Vec::with_capacity(n_sources + input.ops.len());
 
     for s in &input.sources {
-        out.push((s.rows as usize) * (s.cols as usize) * 2);
+        out.push((s.rows.len() as usize) * (s.cols.len() as usize) * 2);
     }
 
     let shape_for = |r: InputRef,
@@ -822,14 +813,14 @@ pub fn buf_byte_sizes(input: &LoweringInput) -> Vec<usize> {
                      srcs: &[crate::subtile_ir::SourceShape]|
      -> (u32, u32) {
         match r {
-            InputRef::Ext(e) => (srcs[e].rows, srcs[e].cols),
+            InputRef::Ext(e) => (srcs[e].rows.len(), srcs[e].cols.len()),
             InputRef::Op(j) => op_shapes[j],
         }
     };
 
     let mut op_shapes: Vec<(u32, u32)> = Vec::with_capacity(input.ops.len());
     for desc in &input.ops {
-        let m = desc.m;
+        let m = desc.m.len();
         // Output width comes from THE op registry (`crate::ops`), not
         // from a copy of its rules kept here: this match used to
         // enumerate every op a second time, and the two sites could

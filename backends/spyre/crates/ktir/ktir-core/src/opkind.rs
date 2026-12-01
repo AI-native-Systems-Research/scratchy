@@ -8,239 +8,241 @@
 //! optimizer's pattern matches and the lowering all compare variants, so a typo is a compile
 //! error and the set of ops the interpreter can execute is the set this enum declares.
 
-/// Every operation this tree names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum OpKind {
-    /// `arith.absf`
-    ArithAbsf,
-    /// `arith.addf`
-    ArithAddf,
-    /// `arith.addi`
-    ArithAddi,
-    /// `arith.andi`
-    ArithAndi,
-    /// `arith.bitcast`
-    ArithBitcast,
-    /// `arith.ceildivsi`
-    ArithCeildivsi,
-    /// `arith.ceildivui`
-    ArithCeildivui,
-    /// `arith.cmpf`
-    ArithCmpf,
-    /// `arith.cmpi`
-    ArithCmpi,
-    /// `arith.constant`
-    ArithConstant,
-    /// `arith.convertf`
-    ArithConvertf,
-    /// `arith.divf`
-    ArithDivf,
-    /// `arith.divsi`
-    ArithDivsi,
-    /// `arith.divui`
-    ArithDivui,
-    /// `arith.extf`
-    ArithExtf,
-    /// `arith.extsi`
-    ArithExtsi,
-    /// `arith.extui`
-    ArithExtui,
-    /// `arith.floordivsi`
-    ArithFloordivsi,
-    /// `arith.fptosi`
-    ArithFptosi,
-    /// `arith.fptoui`
-    ArithFptoui,
-    /// `arith.index_cast`
-    ArithIndexCast,
-    /// `arith.index_castui`
-    ArithIndexCastui,
-    /// `arith.maxf`
-    ArithMaxf,
-    /// `arith.maximumf`
-    ArithMaximumf,
-    /// `arith.maxnumf`
-    ArithMaxnumf,
-    /// `arith.maxsi`
-    ArithMaxsi,
-    /// `arith.maxui`
-    ArithMaxui,
-    /// `arith.minf`
-    ArithMinf,
-    /// `arith.minimumf`
-    ArithMinimumf,
-    /// `arith.minnumf`
-    ArithMinnumf,
-    /// `arith.minsi`
-    ArithMinsi,
-    /// `arith.minui`
-    ArithMinui,
-    /// `arith.mulf`
-    ArithMulf,
-    /// `arith.muli`
-    ArithMuli,
-    /// `arith.negf`
-    ArithNegf,
-    /// `arith.ori`
-    ArithOri,
-    /// `arith.remf`
-    ArithRemf,
-    /// `arith.remsi`
-    ArithRemsi,
-    /// `arith.remui`
-    ArithRemui,
-    /// `arith.select`
-    ArithSelect,
-    /// `arith.shli`
-    ArithShli,
-    /// `arith.shrsi`
-    ArithShrsi,
-    /// `arith.shrui`
-    ArithShrui,
-    /// `arith.sitofp`
-    ArithSitofp,
-    /// `arith.subf`
-    ArithSubf,
-    /// `arith.subi`
-    ArithSubi,
-    /// `arith.truncf`
-    ArithTruncf,
-    /// `arith.trunci`
-    ArithTrunci,
-    /// `arith.uitofp`
-    ArithUitofp,
-    /// `arith.xori`
-    ArithXori,
-    /// `func.return`
-    FuncReturn,
-    /// `ktdp.allgather`
-    KtdpAllgather,
-    /// `ktdp.construct_access_tile`
-    KtdpConstructAccessTile,
-    /// `ktdp.construct_distributed_memory_view`
-    KtdpConstructDistributedMemoryView,
-    /// `ktdp.construct_indirect_access_tile`
-    KtdpConstructIndirectAccessTile,
-    /// `ktdp.construct_memory_view`
-    KtdpConstructMemoryView,
-    /// `ktdp.coreid`
-    KtdpCoreid,
-    /// `ktdp.get_compute_tile_id`
-    KtdpGetComputeTileId,
-    /// `ktdp.inter_tile_produce`
-    KtdpInterTileProduce,
-    /// `ktdp.inter_tile_reduce`
-    KtdpInterTileReduce,
-    /// `ktdp.load`
-    KtdpLoad,
-    /// `ktdp.not_yet`
-    KtdpNotYet,
-    /// `ktdp.reduce`
-    KtdpReduce,
-    /// `ktdp.store`
-    KtdpStore,
-    /// `ktdp.yield_partial`
-    KtdpYieldPartial,
-    /// `ktdp.yield_reduced`
-    KtdpYieldReduced,
-    /// `linalg.add`
-    LinalgAdd,
-    /// `linalg.batch_matmul`
-    LinalgBatchMatmul,
-    /// `linalg.broadcast`
-    LinalgBroadcast,
-    /// `linalg.div`
-    LinalgDiv,
-    /// `linalg.fill`
-    LinalgFill,
-    /// `linalg.generic`
-    LinalgGeneric,
-    /// `linalg.index`
-    LinalgIndex,
-    /// `linalg.matmul`
-    LinalgMatmul,
-    /// `linalg.max`
-    LinalgMax,
-    /// `linalg.min`
-    LinalgMin,
-    /// `linalg.mul`
-    LinalgMul,
-    /// `linalg.reduce`
-    LinalgReduce,
-    /// `linalg.sub`
-    LinalgSub,
-    /// `linalg.transpose`
-    LinalgTranspose,
-    /// `linalg.yield`
-    LinalgYield,
-    /// `math.absf`
-    MathAbsf,
-    /// `math.absi`
-    MathAbsi,
-    /// `math.ceil`
-    MathCeil,
-    /// `math.cos`
-    MathCos,
-    /// `math.erf`
-    MathErf,
-    /// `math.exp`
-    MathExp,
-    /// `math.floor`
-    MathFloor,
-    /// `math.fma`
-    MathFma,
-    /// `math.log`
-    MathLog,
-    /// `math.log1p`
-    MathLog1p,
-    /// `math.log2`
-    MathLog2,
-    /// `math.powf`
-    MathPowf,
-    /// `math.rsqrt`
-    MathRsqrt,
-    /// `math.sin`
-    MathSin,
-    /// `math.sqrt`
-    MathSqrt,
-    /// `math.tanh`
-    MathTanh,
-    /// `region.bb0_args`
-    RegionBb0Args,
-    /// `scf.for`
-    ScfFor,
-    /// `scf.forall`
-    ScfForall,
-    /// `scf.if`
-    ScfIf,
-    /// `scf.parallel`
-    ScfParallel,
-    /// `scf.while`
-    ScfWhile,
-    /// `scf.yield`
-    ScfYield,
-    /// `tensor.collapse_shape`
-    TensorCollapseShape,
-    /// `tensor.empty`
-    TensorEmpty,
-    /// `tensor.expand_shape`
-    TensorExpandShape,
-    /// `tensor.extract`
-    TensorExtract,
-    /// `tensor.extract_slice`
-    TensorExtractSlice,
-    /// `tensor.from_elements`
-    TensorFromElements,
-    /// `tensor.generate`
-    TensorGenerate,
-    /// `tensor.insert_slice`
-    TensorInsertSlice,
-    /// `tensor.reshape`
-    TensorReshape,
-    /// `tensor.splat`
-    TensorSplat,
-    /// `tensor.yield`
-    TensorYield,
+crate::with_variant_names! {
+    /// Every operation this tree names.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+    pub enum OpKind {
+        /// `arith.absf`
+        ArithAbsf,
+        /// `arith.addf`
+        ArithAddf,
+        /// `arith.addi`
+        ArithAddi,
+        /// `arith.andi`
+        ArithAndi,
+        /// `arith.bitcast`
+        ArithBitcast,
+        /// `arith.ceildivsi`
+        ArithCeildivsi,
+        /// `arith.ceildivui`
+        ArithCeildivui,
+        /// `arith.cmpf`
+        ArithCmpf,
+        /// `arith.cmpi`
+        ArithCmpi,
+        /// `arith.constant`
+        ArithConstant,
+        /// `arith.convertf`
+        ArithConvertf,
+        /// `arith.divf`
+        ArithDivf,
+        /// `arith.divsi`
+        ArithDivsi,
+        /// `arith.divui`
+        ArithDivui,
+        /// `arith.extf`
+        ArithExtf,
+        /// `arith.extsi`
+        ArithExtsi,
+        /// `arith.extui`
+        ArithExtui,
+        /// `arith.floordivsi`
+        ArithFloordivsi,
+        /// `arith.fptosi`
+        ArithFptosi,
+        /// `arith.fptoui`
+        ArithFptoui,
+        /// `arith.index_cast`
+        ArithIndexCast,
+        /// `arith.index_castui`
+        ArithIndexCastui,
+        /// `arith.maxf`
+        ArithMaxf,
+        /// `arith.maximumf`
+        ArithMaximumf,
+        /// `arith.maxnumf`
+        ArithMaxnumf,
+        /// `arith.maxsi`
+        ArithMaxsi,
+        /// `arith.maxui`
+        ArithMaxui,
+        /// `arith.minf`
+        ArithMinf,
+        /// `arith.minimumf`
+        ArithMinimumf,
+        /// `arith.minnumf`
+        ArithMinnumf,
+        /// `arith.minsi`
+        ArithMinsi,
+        /// `arith.minui`
+        ArithMinui,
+        /// `arith.mulf`
+        ArithMulf,
+        /// `arith.muli`
+        ArithMuli,
+        /// `arith.negf`
+        ArithNegf,
+        /// `arith.ori`
+        ArithOri,
+        /// `arith.remf`
+        ArithRemf,
+        /// `arith.remsi`
+        ArithRemsi,
+        /// `arith.remui`
+        ArithRemui,
+        /// `arith.select`
+        ArithSelect,
+        /// `arith.shli`
+        ArithShli,
+        /// `arith.shrsi`
+        ArithShrsi,
+        /// `arith.shrui`
+        ArithShrui,
+        /// `arith.sitofp`
+        ArithSitofp,
+        /// `arith.subf`
+        ArithSubf,
+        /// `arith.subi`
+        ArithSubi,
+        /// `arith.truncf`
+        ArithTruncf,
+        /// `arith.trunci`
+        ArithTrunci,
+        /// `arith.uitofp`
+        ArithUitofp,
+        /// `arith.xori`
+        ArithXori,
+        /// `func.return`
+        FuncReturn,
+        /// `ktdp.allgather`
+        KtdpAllgather,
+        /// `ktdp.construct_access_tile`
+        KtdpConstructAccessTile,
+        /// `ktdp.construct_distributed_memory_view`
+        KtdpConstructDistributedMemoryView,
+        /// `ktdp.construct_indirect_access_tile`
+        KtdpConstructIndirectAccessTile,
+        /// `ktdp.construct_memory_view`
+        KtdpConstructMemoryView,
+        /// `ktdp.coreid`
+        KtdpCoreid,
+        /// `ktdp.get_compute_tile_id`
+        KtdpGetComputeTileId,
+        /// `ktdp.inter_tile_produce`
+        KtdpInterTileProduce,
+        /// `ktdp.inter_tile_reduce`
+        KtdpInterTileReduce,
+        /// `ktdp.load`
+        KtdpLoad,
+        /// `ktdp.not_yet`
+        KtdpNotYet,
+        /// `ktdp.reduce`
+        KtdpReduce,
+        /// `ktdp.store`
+        KtdpStore,
+        /// `ktdp.yield_partial`
+        KtdpYieldPartial,
+        /// `ktdp.yield_reduced`
+        KtdpYieldReduced,
+        /// `linalg.add`
+        LinalgAdd,
+        /// `linalg.batch_matmul`
+        LinalgBatchMatmul,
+        /// `linalg.broadcast`
+        LinalgBroadcast,
+        /// `linalg.div`
+        LinalgDiv,
+        /// `linalg.fill`
+        LinalgFill,
+        /// `linalg.generic`
+        LinalgGeneric,
+        /// `linalg.index`
+        LinalgIndex,
+        /// `linalg.matmul`
+        LinalgMatmul,
+        /// `linalg.max`
+        LinalgMax,
+        /// `linalg.min`
+        LinalgMin,
+        /// `linalg.mul`
+        LinalgMul,
+        /// `linalg.reduce`
+        LinalgReduce,
+        /// `linalg.sub`
+        LinalgSub,
+        /// `linalg.transpose`
+        LinalgTranspose,
+        /// `linalg.yield`
+        LinalgYield,
+        /// `math.absf`
+        MathAbsf,
+        /// `math.absi`
+        MathAbsi,
+        /// `math.ceil`
+        MathCeil,
+        /// `math.cos`
+        MathCos,
+        /// `math.erf`
+        MathErf,
+        /// `math.exp`
+        MathExp,
+        /// `math.floor`
+        MathFloor,
+        /// `math.fma`
+        MathFma,
+        /// `math.log`
+        MathLog,
+        /// `math.log1p`
+        MathLog1p,
+        /// `math.log2`
+        MathLog2,
+        /// `math.powf`
+        MathPowf,
+        /// `math.rsqrt`
+        MathRsqrt,
+        /// `math.sin`
+        MathSin,
+        /// `math.sqrt`
+        MathSqrt,
+        /// `math.tanh`
+        MathTanh,
+        /// `region.bb0_args`
+        RegionBb0Args,
+        /// `scf.for`
+        ScfFor,
+        /// `scf.forall`
+        ScfForall,
+        /// `scf.if`
+        ScfIf,
+        /// `scf.parallel`
+        ScfParallel,
+        /// `scf.while`
+        ScfWhile,
+        /// `scf.yield`
+        ScfYield,
+        /// `tensor.collapse_shape`
+        TensorCollapseShape,
+        /// `tensor.empty`
+        TensorEmpty,
+        /// `tensor.expand_shape`
+        TensorExpandShape,
+        /// `tensor.extract`
+        TensorExtract,
+        /// `tensor.extract_slice`
+        TensorExtractSlice,
+        /// `tensor.from_elements`
+        TensorFromElements,
+        /// `tensor.generate`
+        TensorGenerate,
+        /// `tensor.insert_slice`
+        TensorInsertSlice,
+        /// `tensor.reshape`
+        TensorReshape,
+        /// `tensor.splat`
+        TensorSplat,
+        /// `tensor.yield`
+        TensorYield,
+    }
 }
 
 /// What an operation states about its result's frame — the law the frame solve

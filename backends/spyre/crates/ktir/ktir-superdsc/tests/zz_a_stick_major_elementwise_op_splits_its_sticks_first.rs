@@ -17,24 +17,24 @@
 use ktir_superdsc::emit::{In, assemble_pointwise_broadcast_off};
 use ktir_superdsc::sdsc_abstract::{BlockCols, RowBlockedTag, RowCount, StickLayout, Stk};
 use ktir_superdsc::superdsc_opspec::{Df, ItDim, WorkPlan};
-use ktir_superdsc::work::{
-    EwDivision, core_to_wk_slice, distribute_cores, distribute_cores_sticks_first,
-};
+use ktir_superdsc::wire::Dim;
+use ktir_superdsc::work::{EwDivision, distribute_cores, distribute_cores_sticks_first};
+use ktir_superdsc::work_split::WorkSplit;
 
 const STICK: u32 = 64;
 
 fn dims(rows: u32, cols: u32) -> Vec<ItDim> {
-    let dim = |name: &'static str, size: u32, is_stick: bool| ItDim {
-        name,
-        size,
+    let dim = |dim: ktir_superdsc::wire::Dim, size: u32, is_stick: bool| ItDim {
+        dim,
+        size: ktir_superdsc::extent::Extent::lit(size),
         is_reduction: false,
         is_stick,
         df: Df::Fp16,
     };
     vec![
-        dim("mb", rows, false),
-        dim("out", cols, true),
-        dim("y", 1, false),
+        dim(ktir_superdsc::wire::Dim::Mb, rows, false),
+        dim(ktir_superdsc::wire::Dim::Out, cols, true),
+        dim(ktir_superdsc::wire::Dim::Y, 1, false),
     ]
 }
 
@@ -49,7 +49,7 @@ fn grid() -> impl Iterator<Item = (u32, u32)> {
 ///   * is a valid `WorkPlan` (the sealed proof: product ≤ 32, every core a whole number of sticks);
 ///   * splits only `mb` and `out`, and gives each split dim an even division;
 ///   * covers every element of the `[rows, cols]` tensor EXACTLY ONCE — the cores' work-slice corners,
-///     read through the same `core_to_wk_slice` the emitter writes `coreIdToWkSlice_` from, tile it;
+///     read through the same `WorkSplit` the emitter writes `coreIdToWkSlice_` from, tile it;
 ///   * uses AT LEAST AS MANY cores as the rows-first plan.
 #[test]
 fn the_sticks_first_plan_tiles_every_shape_on_at_least_as_many_cores() {
@@ -83,8 +83,15 @@ fn the_sticks_first_plan_tiles_every_shape_on_at_least_as_many_cores() {
         if cores > rows_first.cores_used().get() {
             wider += 1;
         }
-        assert_eq!(plan.split_of("y"), 1, "[{rows}, {cols}]: y split");
-        let (sm, so) = (plan.split_of("mb"), plan.split_of("out"));
+        assert_eq!(
+            plan.split_of(ktir_superdsc::wire::Dim::Y),
+            1,
+            "[{rows}, {cols}]: y split"
+        );
+        let (sm, so) = (
+            plan.split_of(ktir_superdsc::wire::Dim::Mb),
+            plan.split_of(ktir_superdsc::wire::Dim::Out),
+        );
         assert_eq!(rows % sm, 0, "[{rows}, {cols}]: mb split {sm}");
         assert_eq!(
             (cols / STICK) % so,
@@ -93,17 +100,18 @@ fn the_sticks_first_plan_tiles_every_shape_on_at_least_as_many_cores() {
         );
         assert_eq!(sm * so, cores, "[{rows}, {cols}]: splits vs cores");
         // Exact cover: each core's (mb, out) corner block, at its per-core extents.
-        let (pm, po) = (plan.per_core_extent("mb"), plan.per_core_extent("out"));
+        let (pm, po) = (
+            plan.per_core_extent(ktir_superdsc::wire::Dim::Mb),
+            plan.per_core_extent(ktir_superdsc::wire::Dim::Out),
+        );
         assert_eq!(pm * sm, rows);
         assert_eq!(po * so, cols);
-        let slices = core_to_wk_slice(&plan, &["mb", "out", "y"]);
-        assert_eq!(slices.len() as u32, cores);
+        let work = WorkSplit::of_plan(&plan);
+        assert_eq!(work.core_ids().len() as u32, cores);
         let mut seen = std::collections::BTreeSet::new();
-        for s in slices.values() {
-            let key = (
-                serde_json::to_value(s["mb"]).unwrap().as_u64().unwrap(),
-                serde_json::to_value(s["out"]).unwrap().as_u64().unwrap(),
-            );
+        for &c in work.core_ids() {
+            let slice = |d| u64::from(work.slice_of(c, d).expect("a slice").get());
+            let key = (slice(Dim::Mb), slice(Dim::Out));
             assert!(
                 key.0 < sm as u64 && key.1 < so as u64,
                 "[{rows}, {cols}]: slice {key:?}"
@@ -153,7 +161,10 @@ fn the_measured_shapes_split_their_sticks_first() {
             distribute_cores_sticks_first,
         )
         .unwrap();
-        (p.split_of("mb"), p.split_of("out"))
+        (
+            p.split_of(ktir_superdsc::wire::Dim::Mb),
+            p.split_of(ktir_superdsc::wire::Dim::Out),
+        )
     };
     // granite-2b's MLP intermediate (mulsilu / silu), 128 sticks: out:32.
     assert_eq!(split(256, 8192), (1, 32));
@@ -176,7 +187,10 @@ fn the_measured_shapes_split_their_sticks_first() {
     )
     .unwrap();
     assert_eq!(
-        (rows_first.split_of("mb"), rows_first.split_of("out")),
+        (
+            rows_first.split_of(ktir_superdsc::wire::Dim::Mb),
+            rows_first.split_of(ktir_superdsc::wire::Dim::Out)
+        ),
         (32, 1)
     );
 }
@@ -221,8 +235,8 @@ fn emitted_split(rows: u32, cols: u32, full_cols: u32, c_start: u32) -> (u64, u6
     let op = assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
         "mul",
         "multiply",
-        RowCount::of_token_rows(rows),
-        BlockCols::of_feature_cols(cols),
+        RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(cols)),
         &[In::full(&a).ew(), In::full(&b).ew()],
         &o,
         ktir_superdsc::addr::col_of(rows, full_cols, c_start, Df::Fp16),
@@ -257,8 +271,8 @@ fn emitted_window_split(
     let op = assemble_pointwise_broadcast_off::<ktir_superdsc::collective::TpWorld<1>, _>(
         "mul",
         "multiply",
-        RowCount::of_token_rows(rows),
-        BlockCols::of_feature_cols(cols),
+        RowCount::of_token_rows(ktir_superdsc::extent::Extent::lit(rows)),
+        BlockCols::of_feature_cols(ktir_superdsc::extent::Extent::lit(cols)),
         &[In::col_window(&a, w).ew(), In::col_window(&b, w).ew()],
         &o,
         w,

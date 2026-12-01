@@ -30,14 +30,12 @@ pub fn embed_scale() -> f32 {
 
 /// The chain's ops at `m` rows.
 pub fn gemma_rows_input(m: u32) -> LoweringInput {
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     use InputRef::{Ext, Op};
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
-        sources: vec![
-            SourceShape { rows: m, cols: H },
-            SourceShape { rows: 1, cols: 1 },
-        ],
+        sources: vec![SourceShape::lit(m, H), SourceShape::lit(1, 1)],
         ops: vec![
             op(
                 SubOp::ScalarMul {

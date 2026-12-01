@@ -225,7 +225,7 @@ pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, Synth
 pub use ktir_superdsc::placement::{KvBank, WeightTail};
 
 /// One tensor's baked placement inside its segment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Placement {
     /// Which tensor this places.
     pub id: PlaceId,
@@ -257,12 +257,102 @@ pub struct Placement {
     pub is_logits: bool,
 }
 
+/// A row of a placement-row list: which [`Placement`] an entry of a bundle's [`Places`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PlaceRow(pub u32);
+
+/// ⭐ A BUNDLE'S PLACEMENTS: a table of [`PlaceRow`]s into a list of distinct [`Placement`]s.
+///
+/// The rungs of a ladder share most of their placements, so a baked emission states each distinct
+/// placement once, in one row list, and each bundle's table names its rows (MEASURED at 4fb7d26b8:
+/// granite-2b's tables held 103,714 placements, 33,129 of them distinct). A layout built at run
+/// time owns its rows and names them in order ([`From<Vec<Placement>>`]).
+#[derive(Clone, Default)]
+pub struct Places<'a> {
+    rows: Cow<'a, [Placement]>,
+    table: Cow<'a, [PlaceRow]>,
+}
+
+/// A baked placement table: its rows of one baked row list, proven in range once, by the `static`
+/// it initialises — however many bundles name it.
+#[derive(Debug)]
+pub struct PlaceTable<'a> {
+    rows: &'a [Placement],
+    table: &'a [PlaceRow],
+}
+
+impl<'a> PlaceTable<'a> {
+    /// A table over a row list. A `const fn`, so the static it initialises refuses, at build, a
+    /// table naming a row the list does not have.
+    pub const fn baked(rows: &'a [Placement], table: &'a [PlaceRow]) -> Self {
+        let mut i = 0;
+        while i < table.len() {
+            assert!(
+                (table[i].0 as usize) < rows.len(),
+                "a placement table names a row past its row list"
+            );
+            i += 1;
+        }
+        PlaceTable { rows, table }
+    }
+}
+
+impl<'a> Places<'a> {
+    /// A bundle's placements: a baked table.
+    pub const fn baked(table: &'a PlaceTable<'a>) -> Self {
+        Places {
+            rows: Cow::Borrowed(table.rows),
+            table: Cow::Borrowed(table.table),
+        }
+    }
+
+    /// Every placement, in the table's order.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &Placement> + Clone + '_ {
+        let rows: &[Placement] = &self.rows;
+        self.table.iter().map(move |r| &rows[r.0 as usize])
+    }
+
+    /// How many placements the table names.
+    pub fn len(&self) -> usize {
+        self.table.len()
+    }
+
+    /// Whether the table names none.
+    pub fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+}
+
+impl From<Vec<Placement>> for Places<'_> {
+    fn from(rows: Vec<Placement>) -> Self {
+        let table = (0..rows.len() as u32).map(PlaceRow).collect();
+        Places {
+            rows: Cow::Owned(rows),
+            table: Cow::Owned(table),
+        }
+    }
+}
+
+/// Two tables are equal when they name equal placements in the same order, however their rows are
+/// stored.
+impl PartialEq for Places<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
+}
+
+impl std::fmt::Debug for Places<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
 /// A matmul KERNEL weight's device-tile walk — the PT array reads the device TILE layout
 /// (`[out/64, in, 64]`), not the row-major flat bytes, so staging re-tiles through this.
 ///
 /// Derived solely from the emitter's `DeviceTileLayout` witness, which is also what the per-core
 /// address is derived from, so the staging walk and the baked address cannot disagree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelWeight<'a> {
     /// The tensor this describes.
     pub id: PlaceId,
@@ -285,7 +375,7 @@ pub struct KernelWeight<'a> {
 /// [`KernelWeight`] the way [`WeightTail`] is, so the boot does no analysis. The law itself
 /// lives in `scratchy-target-spyre`'s `RetileWalk::arm` (the walker's own statement over the
 /// paired axes); the bake reads it once and this carries the result to the runtime.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum WalkArm<'a> {
     /// A mixed-radix permutation: the host offsets are exactly `0..total` in the carried
     /// order's order — one linear host scan, device offsets carried incrementally. The order
@@ -324,7 +414,7 @@ pub struct BundleLayout<'a> {
     /// [`WeightTail`] for why this is a field.
     pub weight_tail: WeightTail,
     /// Every placed tensor, in a deterministic order.
-    pub places: Cow<'a, [Placement]>,
+    pub places: Places<'a>,
     /// The matmul kernel weights that must be staged tiled.
     pub kernel_weights: Cow<'a, [KernelWeight<'a>]>,
     /// Distinct ScalarMul scale VALUES, in a stable order. Index `i` ↔ the reserved const tid
@@ -1079,7 +1169,7 @@ pub struct RegisteredBundle {
 inventory::collect!(RegisteredBundle);
 
 /// Every bundle of world `T` the binary carries.
-fn registered<T: collective::Tp>() -> impl Iterator<Item = &'static BundleCode<'static, T>> {
+pub fn registered<T: collective::Tp>() -> impl Iterator<Item = &'static BundleCode<'static, T>> {
     inventory::iter::<RegisteredBundle>
         .into_iter()
         .filter_map(|r| r.code.downcast_ref::<BundleCode<'static, T>>())
@@ -1455,7 +1545,7 @@ mod tests {
     fn a_layout_answers_by_identity_and_a_synthetic_is_not_its_source() {
         let l = BundleLayout {
             segment_bytes: [10, 20, 30, 40, 50, 60, 70],
-            places: Cow::Owned(vec![
+            places: Places::from(vec![
                 Placement {
                     id: PlaceId::Act(788),
                     segment: 4,

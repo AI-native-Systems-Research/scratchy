@@ -23,7 +23,6 @@ pub use ktir_core as ktir;
 /// rather than on where the types happen to live.
 pub use scratchy_spyre_bundle as bundle_code;
 /// dxp's compiled groups, kept across builds under a key that names the compiler as well as the input.
-pub mod dxp_cache;
 /// Where a launched op reads and writes KV: the shim launch loop's per-op, per-page offset
 /// arithmetic, lifted out of C++. No SDK dependency and no feature gate — it is arithmetic, so it
 /// builds and is tested on any host, including one with no Spyre toolchain.

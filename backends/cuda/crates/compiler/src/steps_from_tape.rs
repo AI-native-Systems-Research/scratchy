@@ -796,10 +796,11 @@ fn gemm(
             .graph
             .shape(node.output.tensor)
             .rows
+            .len()
             .min(GEMM_BF16_TILE.0),
-        false => cx.graph.shape(node.output.tensor).rows,
+        false => cx.graph.shape(node.output.tensor).rows.len(),
     };
-    let k = cx.graph.shape(wt.tensor).rows;
+    let k = cx.graph.shape(wt.tensor).rows.len();
     let kernel = match weight {
         GemmWeight::Dense => gemm_kernel(m, n, k),
         GemmWeight::Fp8Dynamic => gemm_fp8_kernel(m, n, k),
@@ -861,16 +862,17 @@ fn rms_norm(
         _ => return Err(operand(s, 1, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, RMS_NORM_BF16_COLS)?;
     if !(eps.is_finite() && eps > 0.0) {
         return Err(CanonicalRefusal::NormEps { step, eps });
     }
     let gain = cx.graph.shape(g.tensor);
-    if (gain.rows, gain.cols) != (1, cols) {
+    if (gain.rows.len(), gain.cols.len()) != (1, cols) {
         return Err(CanonicalRefusal::GainShape {
             step,
-            rows: gain.rows,
-            cols: gain.cols,
+            rows: gain.rows.len(),
+            cols: gain.cols.len(),
             want: cols,
         });
     }
@@ -901,6 +903,7 @@ fn add(cx: &StepCx<'_>, s: &TapeStep<'_>) -> Result<AddBf16, CanonicalRefusal> {
         _ => return Err(operand(s, 1, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, ADD_BF16_COLS)?;
     same_shape(cx, s, 0, a, rows, cols)?;
     same_shape(cx, s, 1, b, rows, cols)?;
@@ -947,6 +950,7 @@ fn gated_mul(
         _ => return Err(operand(act, 0, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, SILU_MUL_BF16_COLS)?;
     same_shape(cx, act, 0, silu_in, rows, cols)?;
     same_shape(cx, s, 1, up, rows, cols)?;
@@ -982,7 +986,7 @@ fn view(cx: &StepCx<'_>, s: &TapeStep<'_>) -> Result<(), CanonicalRefusal> {
         Some(ComputeInput::External { .. }) => return Err(refuse(ViewRefusal::OfASource)),
         None => return Err(operand(s, 0, OperandRefusal::Missing)),
     };
-    let count = |t: TensorShape| u64::from(t.rows) * u64::from(t.cols);
+    let count = |t: TensorShape| u64::from(t.rows.len()) * u64::from(t.cols.len());
     let (i, o) = (
         cx.graph.shape(input.tensor),
         cx.graph.shape(s.node.output.tensor),
@@ -1023,6 +1027,7 @@ fn rope(cx: &StepCx<'_>, s: &TapeStep<'_>, head_dim: u32) -> Result<RopeBf16, Ca
         })?;
     let rot_dim = g.rot_dim().get();
     let TensorShape { rows, cols } = cx.graph.shape(node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     rope_shape(rows, cols, head_dim, rot_dim, cx.tokens).map_err(|rule| {
         CanonicalRefusal::RopeShape {
             step,
@@ -1229,6 +1234,7 @@ fn rope_append(
         _ => return Err(operand(s, 5, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     rope_shape(rows, cols, head_dim, rot_dim, cx.tokens).map_err(|rule| {
         CanonicalRefusal::RopeShape {
             step,
@@ -1277,7 +1283,7 @@ fn rope_append(
 
 /// The rows of `s`'s output.
 fn rows_of(cx: &StepCx<'_>, s: &TapeStep<'_>) -> u32 {
-    cx.graph.shape(s.node.output.tensor).rows
+    cx.graph.shape(s.node.output.tensor).rows.len()
 }
 
 /// Refuse a window that is not a non-zero multiple of [`ATTN_WINDOW_MULTIPLE`] keys: the
@@ -1324,7 +1330,7 @@ fn attention_step(
 ) -> Result<CudaStep, CanonicalRefusal> {
     let (step, node) = (s.step, s.node);
     let op = node.op.name();
-    let rows = cx.graph.shape(node.output.tensor).rows;
+    let rows = cx.graph.shape(node.output.tensor).rows.len();
     let head_dim = geom.head_dim().get();
     let (class, g, _) = attn_class(cx, mask).ok_or(CanonicalRefusal::SlidingWindow { step, op })?;
     let q = match node.inputs.as_slice() {
@@ -1511,7 +1517,12 @@ fn gated_delta_net(
         rows,
         cols: out_cols,
     } = shape(&node.output);
-    let (conv_dim, value_dim, nv) = (shape(qkv).cols, shape(z).cols, shape(a).cols);
+    let (rows, out_cols) = (rows.len(), out_cols.len());
+    let (conv_dim, value_dim, nv) = (
+        shape(qkv).cols.len(),
+        shape(z).cols.len(),
+        shape(a).cols.len(),
+    );
     let (nk, head_k, conv_kernel) = (
         facts.k_heads().get(),
         facts.k_dim().get(),
@@ -1538,7 +1549,7 @@ fn gated_delta_net(
         return Err(refuse(GdnShapeRule::Widths { conv_dim, want }));
     }
     // The scratch is sized at the bucket's rows, so the op's rows must be those too.
-    let operand_rows = [qkv, z, a, b].map(|r| shape(r).rows);
+    let operand_rows = [qkv, z, a, b].map(|r| shape(r).rows.len());
     if operand_rows.iter().any(|&r| r != rows) || cx.tokens.is_some_and(|t| t != rows) {
         return Err(refuse(GdnShapeRule::RowsDisagree));
     }
@@ -1606,7 +1617,7 @@ fn gate_split(
     let [qg] = node.inputs.as_slice() else {
         return Err(operand(s, 0, OperandRefusal::Missing));
     };
-    let rows = cx.graph.shape(node.output.tensor).rows;
+    let rows = cx.graph.shape(node.output.tensor).rows.len();
     gate_shape(rows, half_cols, head_dim).map_err(|rule| CanonicalRefusal::GateShape {
         step,
         rows,
@@ -1645,6 +1656,7 @@ fn gate_apply(
         _ => return Err(operand(s, 1, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, GATE_APPLY_BF16_COLS)?;
     same_shape(cx, s, 0, a, rows, cols)?;
     same_shape(cx, s, 1, g, rows, cols)?;
@@ -1686,6 +1698,7 @@ fn unary_row(
         [_, ..] => return Err(operand(s, 1, OperandRefusal::Extra)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, multiple)?;
     same_shape(cx, s, 0, x, rows, cols)?;
     whole_tensors(cx, s, &[(0, x)])?;
@@ -1781,6 +1794,7 @@ fn layer_scale(cx: &StepCx<'_>, s: &TapeStep<'_>) -> Result<LayerScaleBf16, Cano
         [_, _, ..] => return Err(operand(s, 2, OperandRefusal::Extra)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, SCALE_BF16_COLS)?;
     same_shape(cx, s, 0, x, rows, cols)?;
     same_shape(cx, s, 1, w, 1, 1)?;
@@ -1919,7 +1933,7 @@ fn moe_counts(
     if (experts, top_k) != (moe.experts, moe.top_k) {
         return Err(moe_refusal(s, MoeShapeRule::Geometry));
     }
-    let rows = cx.graph.shape(s.node.output.tensor).rows;
+    let rows = cx.graph.shape(s.node.output.tensor).rows.len();
     if cx.tokens != Some(rows) {
         return Err(moe_refusal(s, MoeShapeRule::Rows));
     }
@@ -1988,7 +2002,8 @@ fn router_logits(
     let moe = moe_tape(cx, s)?;
     moe_counts(cx, s, &moe, (experts, moe.top_k))?;
     let TensorShape { rows: m, cols } = cx.graph.shape(node.output.tensor);
-    let hidden = cx.graph.shape(x.tensor).cols;
+    let (m, cols) = (m.len(), cols.len());
+    let hidden = cx.graph.shape(x.tensor).cols.len();
     if cols != experts || hidden != moe.hidden {
         return Err(moe_refusal(s, MoeShapeRule::Geometry));
     }
@@ -2150,6 +2165,7 @@ fn router_norm(
         .router_norm
         .ok_or(moe_refusal(s, MoeShapeRule::Geometry))?;
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     if cx.tokens != Some(rows) {
         return Err(moe_refusal(s, MoeShapeRule::Rows));
     }
@@ -2434,6 +2450,7 @@ fn expert_combine(
     let moe = moe_tape(cx, s)?;
     let m = cx.tokens.unwrap_or(0);
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     if (rows, cols) != (m, hidden) || hidden != moe.hidden {
         return Err(moe_refusal(s, MoeShapeRule::Geometry));
     }
@@ -2459,6 +2476,7 @@ fn gate_scale(cx: &StepCx<'_>, s: &TapeStep<'_>) -> Result<GateScaleBf16, Canoni
         _ => return Err(operand(s, 2, OperandRefusal::Missing)),
     };
     let TensorShape { rows, cols } = cx.graph.shape(s.node.output.tensor);
+    let (rows, cols) = (rows.len(), cols.len());
     row_shape(s, rows, cols, GATE_SCALE_BF16_COLS)?;
     same_shape(cx, s, 0, r, rows, cols)?;
     same_shape(cx, s, 1, sh, rows, cols)?;
@@ -2807,15 +2825,15 @@ fn same_shape(
     cols: u32,
 ) -> Result<(), CanonicalRefusal> {
     let got = cx.graph.shape(r.tensor);
-    if (got.rows, got.cols) == (rows, cols) {
+    if (got.rows.len(), got.cols.len()) == (rows, cols) {
         return Ok(());
     }
     Err(CanonicalRefusal::OperandShape {
         step: s.step,
         op: s.node.op.name(),
         operand: k,
-        rows: got.rows,
-        cols: got.cols,
+        rows: got.rows.len(),
+        cols: got.cols.len(),
         want_rows: rows,
         want_cols: cols,
     })

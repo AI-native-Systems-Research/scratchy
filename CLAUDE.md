@@ -65,8 +65,10 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 - Spyre is two workspaces of its own, each with its own `Cargo.lock` and
   `target/` and its crates under `crates/`, reaching the shared crates by path
   into the root's `crates/`:
-  - `backends/spyre` — everything CI builds and tests: the lowering, the bake,
-    the compiled models, the KTIR emulator, the Triton front end.
+  - `backends/spyre` — everything CI builds and tests: the lowering, the compiled
+    models, the KTIR emulator, the Triton front end. Its one exception is the bake
+    (`scratchy-target-spyre-bake`), which links the device compiler (below) and is
+    compiled by `spyre-hw` builds alone.
   - `backends/spyre-hw` — what runs on a card (its runtime, senlib-rs's flex-rs),
     the worker and the `spyre` CLI. It depends on `backends/spyre`, never the
     reverse, and may depend on what CI cannot reach. Build `spyre` from there:
@@ -75,16 +77,27 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
     host). Every spyre build names its chip (`snt1p0`, Spyre generation 1): ktir-core's
     `compile_error!` refuses a build that names none — the ktir/triton crates that
     only depend on ktir-core name it as `ktir-core/snt1p0`.
-    **The seam**: the card workspace resolves `flex-rs` by path into a sibling
-    senlib-rs checkout (IBM-internal git) — the tree, the senlib-rs checkout and,
-    on a card host, senlib-rs-red sit as siblings under one parent. Even a
-    missing-optional-dep build (the emulator) refuses to resolve without the
-    sibling; CI runs against a synthesized manifest-only stub
+    **The seam**: the card workspace resolves `flex-rs` by path into the senlib-rs
+    checkout (IBM-internal git) INSIDE the tree, at `senlib-rs/` (gitignored, never
+    committed; a worktree gets its own, e.g. `git -C ~/git/senlib-rs worktree add
+    <tree>/senlib-rs`). Every path is relative and none names the tree's own
+    directory. Even a missing-optional-dep build (the emulator) refuses to resolve
+    without it; CI runs against a synthesized manifest-only stub
     (`scripts/ci-senlib-stub.sh`) — enough to resolve, hollow to compile — and the
     checks that must compile flex-rs live in `scripts/spyre-hw-card-gate.sh`,
     run on a card host. A card host's link-bearing build applies red's
     export-controlled values per-invocation: `cargo --config patches/oco.toml …`
-    from `backends/spyre-hw`.
+    from `backends/spyre-hw`, a relative `paths` override onto senlib-rs-red, which
+    sits BESIDE the tree (export-controlled, so never inside a tree the pods are
+    synced from). **A card build, end to end** ([`docs/BUILD.md`](docs/BUILD.md#building-spyre-for-a-card)):
+    ```bash
+    git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs"   # once per tree (or a clone)
+    cd backends/spyre-hw && cargo build --release --config patches/oco.toml \
+      -Fspyre-hw,model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,snt1p0,tp/8
+    ```
+    A pod gets the tree, `senlib-rs/` included, by `oc rsync --delete` of a worktree;
+    its `senlib-rs-red` stays beside it. Compare a gemma-4 decode number only at
+    matched sampling (`--temperature 0`): its own top-k/top-p has no card leg.
 - CUDA is one workspace of its own, `backends/cuda` (its crates under `crates/`,
   its kernels under `kernels/` with ThunderKittens vendored at
   `kernels/thunderkittens/`), building the `cuda` CLI. It builds FP8 models only:
@@ -94,6 +107,23 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
   it needs CUDA 12.8+ `nvcc` on `PATH`, and its tests an H100. CI never builds
   that feature, so the H100 run (`backends/cuda/scripts`) is its only gate.
   Without `nvcc` the workspace builds anywhere. See [`backends/cuda/README.md`](backends/cuda/README.md).
+- The Spyre device compiler, **deeptools-rs** (dxp's scheduling half and codegen in Rust, run
+  in-process by the bake), is IBM-derived, so it lives in the senlib-rs repository (IBM-internal
+  git) as a workspace of its own, `deeptools-rs/`, so it arrives with the tree's `senlib-rs/`
+  checkout: `backends/spyre` reaches the compiler at `../../senlib-rs/deeptools-rs`, and the
+  compiler reaches this tree's `ktir-core`/`ktir-superdsc` at `../../../../backends/spyre/crates/ktir`
+  — both paths inside the one tree, real directories (cargo does not resolve symlinks: a crate
+  reached through one is a second package and the build refuses). Which builds need it:
+  `spyre-hw` (the bake), the `spyre` crate's `superdsc-dump` (and the tests that write dxp's
+  input), `triton-ktir-superdsc`'s `dxp`, and the card crate's examples. CI resolves against
+  `scripts/ci-senlib-stub.sh`'s manifest-only stub and compiles none of them; the bake's
+  byte-identity check (`bake_artifacts`) runs with the real checkout.
+  It obeys the same law as the rest of scratchy: **scratchy specializes the compiler for one
+  model**, so every input of the device compiler (template facts, shapes, stage sizes, trip
+  counts, strides, addresses) is a compile-time constant. Those facts enter where IR is built (the
+  DDL generator, DSC→DataflowIR, translate) as consts / const generics and leave as literal
+  constants, never as arithmetic on known values; a generic pass or fold run that only
+  rediscovers them is deleted once its input type proves it has nothing to fold.
 - Multimodal (vision arches + the `image`/`scratchy-vision` decode stack) is
   opt-in via the `multimodal` feature — a plain `chat`-only build never
   compiles image/png/zune-jpeg/etc., and a scope naming a vision arch needs it.
@@ -110,8 +140,8 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 `cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct
 --exclude scratchy-target-metal --exclude scratchy-target-metal-cli --exclude scratchy-target-metal-compiler
 --exclude scratchy-target-metal-models --exclude scratchy-target-metal-worker
--- -D warnings` at the root, then the same `--workspace` clippy (no excludes) in
-`backends/spyre`, and in `backends/spyre-hw` the resolvable surface (the `spyre`
+-- -D warnings` at the root, then the same `--workspace` clippy in `backends/spyre`
+(excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
 binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
 stub; the card workspace's flex-rs-compiling checks
 (`scripts/spyre-hw-card-gate.sh`) gate on a card host. It also lints
@@ -144,7 +174,8 @@ docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work \
       --exclude scratchy-target-metal-models \
       --exclude scratchy-target-metal-worker -- -D warnings &&
     cd backends/spyre &&
-    cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 -- -D warnings &&
+    cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
+      --exclude scratchy-target-spyre-bake -- -D warnings &&
     cd ../spyre-hw &&
     cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli --all-targets \
       --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings'

@@ -267,13 +267,15 @@ fn rope<T: ktir_superdsc::collective::Tp>(
     // the door itself; the row-base extension (an `R_START`-scaled base per buffer) is the
     // 2b worklist item. A whole-region rope states `R_START = 0` and passes untouched.
     for (x, role) in [(&ins[0], "the `x` view"), (&out, "the `out` view")] {
-        if x.r_cover != (0, x.v_rows) {
+        if x.r_cover != (0, x.v_rows.get()) {
             return err(format!(
                 "{name}: {role} covers rows [{}, {}) of {} — a per-row rope window. `RopeAt` \
                  addresses the buffer base, so lowering a windowed rope would shift every \
                  position by the window's corner. The row-base extension is the 2b worklist \
                  item; until it lands, only whole-tensor ropes lower through this door",
-                x.r_cover.0, x.r_cover.1, x.v_rows,
+                x.r_cover.0,
+                x.r_cover.1,
+                x.v_rows.get(),
             ));
         }
     }
@@ -283,13 +285,16 @@ fn rope<T: ktir_superdsc::collective::Tp>(
     // program stops growing with the chunk. Every other rope loops over the POSITIONS and views `x`
     // tall, `[rows·heads, hd]` — the arm below. A tall view is one head dim wide, i.e. exactly twice
     // its tile; a plane view of two or more heads is wider than that.
-    if ins[0].c_len > 0 && ins[0].v_cols > 2 * ins[0].c_len {
-        let hd = 2 * ins[0].c_len;
-        if !ins[0].v_cols.is_multiple_of(hd) || ins[0].r_len != ins[0].v_rows {
+    if ins[0].c_len.get() > 0 && ins[0].v_cols.get() > 2 * ins[0].c_len.get() {
+        let hd = 2 * ins[0].c_len.get();
+        if !ins[0].v_cols.get().is_multiple_of(hd) || ins[0].r_len.get() != ins[0].v_rows.get() {
             return err(format!(
                 "{name}: the `x` view states `[{}, {}]` and its first tile `[{}, {}]` — a per-head \
                  rope tiles every row of a plane a whole number of heads wide, half a head at a time",
-                ins[0].v_rows, ins[0].v_cols, ins[0].r_len, ins[0].c_len,
+                ins[0].v_rows.get(),
+                ins[0].v_cols.get(),
+                ins[0].r_len.get(),
+                ins[0].c_len.get(),
             ));
         }
         return rope_at_geometry(
@@ -297,7 +302,7 @@ fn rope<T: ktir_superdsc::collective::Tp>(
             &ins,
             &out,
             RopePlane {
-                hd,
+                hd: ins[0].c_len.times(ktir_superdsc::extent::Extent::lit(2)),
                 mq: ins[0].v_rows,
                 total: ins[0].v_cols,
             },
@@ -306,7 +311,7 @@ fn rope<T: ktir_superdsc::collective::Tp>(
         );
     }
     // The rope program views `x` as `[rows·heads, hd]`, so the view's COLUMN extent is the head dim.
-    let hd = ins[0].v_cols;
+    let hd = ins[0].v_cols.get();
     // ⭐⭐⭐ ROWS AND WIDTH, BOTH READ OFF THE PROGRAM — AND THE READING IS THE TILE, NOT A VIEW.
     // The rope program views `x` as `[rows·heads, hd]` and takes one access tile
     // `(ri·heads, 0, heads, half)` per position, so the ACCESS TILE's row extent IS `heads` — the
@@ -321,36 +326,39 @@ fn rope<T: ktir_superdsc::collective::Tp>(
     // count made granite-3.1-8b's `[2, 4096]` rope output into `[1, 8192]`, which the arrangement
     // authority caught as a same-tensor layout conflict on t729. The half-width is `c_len` here, so
     // `hd == 2 · c_len` is checked below rather than assumed.
-    let heads = ins[0].r_len;
+    let heads = ins[0].r_len.get();
     if heads == 0 || hd == 0 {
         return err(format!(
             "{name}: the `x` view states `[{}, {hd}]` and its access tile {heads} row(s) — a rope \
              needs a nonzero head dim and at least one head",
-            ins[0].v_rows,
+            ins[0].v_rows.get(),
         ));
     }
-    if ins[0].v_rows % heads != 0 {
+    if ins[0].v_rows.get() % heads != 0 {
         return err(format!(
             "{name}: the `x` view states {} row(s) over an access tile of {heads} head(s), which does \
              not divide — the rope program views `x` as `rows·heads` by `hd`, so the head count must \
              tile its rows exactly",
-            ins[0].v_rows,
+            ins[0].v_rows.get(),
         ));
     }
-    if ins[0].c_len * 2 != hd {
+    if ins[0].c_len.get() * 2 != hd {
         return err(format!(
             "{name}: the `x` access tile takes {} column(s) of a {hd}-wide view — a rope rotates \
              half-width slices, so the window must be exactly `hd / 2`",
-            ins[0].c_len,
+            ins[0].c_len.get(),
         ));
     }
-    let mq = ins[0].v_rows / heads;
-    let total = heads * hd;
+    let (hd_e, heads_e) = (ins[0].v_cols, ins[0].r_len);
     rope_at_geometry(
         name,
         &ins,
         &out,
-        RopePlane { hd, mq, total },
+        RopePlane {
+            hd: hd_e,
+            mq: ins[0].v_rows.per(heads_e),
+            total: heads_e.times(hd_e),
+        },
         sym_id_base,
         layout,
     )
@@ -361,9 +369,9 @@ fn rope<T: ktir_superdsc::collective::Tp>(
 /// one function of these three numbers.
 #[derive(Clone, Copy)]
 struct RopePlane {
-    hd: u32,
-    mq: u32,
-    total: u32,
+    hd: ktir_superdsc::extent::Extent,
+    mq: ktir_superdsc::extent::Extent,
+    total: ktir_superdsc::extent::Extent,
 }
 
 /// The rope's lowering once its [`RopePlane`] is read.
@@ -375,7 +383,12 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let RopePlane { hd, mq, total } = plane;
+    let RopePlane {
+        hd: head,
+        mq,
+        total,
+    } = plane;
+    let hd = head.get();
     // ⭐⭐ THE ONE PLACE THE HEAD DIM STOPS BEING A VALUE, the same door `lower_one_node` crossed for
     // the SubtileIR path: the arms are every head dim the workspace's model configs declare, and a
     // head dim with no arm is a loud bake error answered by a `config.json`.
@@ -399,6 +412,7 @@ fn rope_at_geometry<T: ktir_superdsc::collective::Tp>(
                 t: out.tid,
                 mq,
                 total,
+                head,
                 sym_id_base,
                 layout,
             },

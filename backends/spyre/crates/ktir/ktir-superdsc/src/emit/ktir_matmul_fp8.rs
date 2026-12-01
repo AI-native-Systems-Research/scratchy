@@ -18,6 +18,7 @@ use super::{
     assemble_pointwise_broadcast_off, bmm_site, emit_sdsc_tiled, op_func_from_str, pw1, pw2, rb,
     rb_df, rbo,
 };
+use crate::extent::Extent;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
     assemble_reduce_off, assemble_reduce_seeded, reduce_opspec, win_reduce_accum, win_reduce_data,
 };
@@ -123,8 +124,9 @@ impl QuantizedActivations {
 /// dense law verbatim (`cl_reach = k_pad = fp8_k_pad(k)`, one tail window, one convert).
 pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     facts: &Fp8Facts,
-    m: u32,
-    k: u32,
+    // The activation's rows and columns, each with the dim it is the value of.
+    m_e: Extent,
+    k_e: Extent,
     pairs: u32,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -137,6 +139,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // (attn.rs), itself a multi-row MAX reduce. ONE formula for any row count (m==1 decode or m>1
     // prefill), matching torch-spyre exactly — mirrors rmsnorm's unification (no scratchy-only approx,
     // no diagnostic-sweep scaffolding left in the live path).
+    let (m, k) = (m_e.get(), k_e.get());
     if pairs == 0 || !k.is_multiple_of(pairs) {
         return Err(SuperDscError(format!(
             "fp8 quantize t{}: the K axis is {k} lanes over {pairs} pairs — the per-pair tail law \
@@ -170,8 +173,8 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // covers the overhang. At `pairs == 1` this is `k_pad` itself (the dense law).
     let cl_reach = (pairs - 1) * inn + inn_pad;
     let ops = {
-        let m_rows = crate::sdsc_abstract::RowCount::of_token_rows(m);
-        let k_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(k);
+        let m_rows = crate::sdsc_abstract::RowCount::of_token_rows(m_e);
+        let k_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(k_e);
         let scale_cols =
             crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16);
         // ⭐ THE NAMES COME FROM THE KTIR'S OWN PARAMETERS — `args[i]` → `wiring::act_name(tid)`, the
@@ -305,7 +308,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             )
             .map_err(|e| SuperDscError(format!("fq_qspt_op: {e}")))?;
             let qspt_time = single.time();
-            if qspt_time == 1 || single.iter.split_of("out") > 1 {
+            if qspt_time == 1 || single.iter.split_of(crate::wire::Dim::Out) > 1 {
                 // Non-tiled (every existing geometry: decode m=1, granite fp8 prefill, the 12b's
                 // split rungs) — the single fused reduce, byte-identical to the pre-partials
                 // emission. (A reduction-core split is left to this path too: the partials+combine
@@ -313,8 +316,8 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 ops.push(assemble_reduce_seeded(
                     &opn("fq_qspt_op"),
                     "quantscalepertokenfp8",
-                    m,
-                    k,
+                    m_e,
+                    k_e,
                     &a_h,
                     &ascale_h,
                     sym_id_base,
@@ -366,7 +369,9 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                         &op_name,
                         "quantscalepertokenfp8",
                         m_rows,
-                        crate::sdsc_abstract::BlockCols::of_feature_cols(k_part),
+                        crate::sdsc_abstract::BlockCols::of_feature_cols(
+                            crate::extent::Extent::lit(k_part),
+                        ),
                         // The data window is the j-th `[m, k/time]` slab — `col_of`'s whole-block
                         // shift (k/time is a whole 64-stick, the TimeTile invariant), minted
                         // against the activation's own `[m, k]` handle.
@@ -375,7 +380,9 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                             &a_h,
                             crate::addr::col_of(m, k, j * k_part, Df::Fp16),
                             m_rows,
-                            crate::sdsc_abstract::BlockCols::of_feature_cols(k_part),
+                            crate::sdsc_abstract::BlockCols::of_feature_cols(
+                                crate::extent::Extent::lit(k_part),
+                            ),
                             Df::Fp16,
                             &format!("{op_name}: activation"),
                         )
@@ -534,8 +541,9 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 ops.push(assemble_convert(
                     &opn("fq_afp8_op"),
                     "qfp8ch",
-                    m,
-                    k_pad,
+                    m_e,
+                    // The width padded to a whole fp8 stick is the target's number, not the dim's.
+                    if k_pad == k { k_e } else { Extent::lit(k_pad) },
                     &rb(&cl, m, k_pad),
                     &rb_df(&afp8, m, k_pad, Df::Fp8),
                     sym_id_base,
@@ -596,25 +604,38 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     Ok(ops)
 }
 
+/// The extents of a dense fp8 W8A8 matmul: its rows, its contraction depth and its columns, each
+/// with the dim it is the value of.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Fp8Dims {
+    pub m: Extent,
+    pub k: Extent,
+    pub n: Extent,
+}
+
 /// ⭐⭐⭐ THE PROVEN fp8 W8A8 MATMUL DESCRIPTORS, dense form — the quantize chain (via
 /// [`fp8_quantize_descriptors`] at `pairs == 1`, the dense law verbatim) plus the dense
 /// body: `matmulfp8` binding the WHOLE packed weight as one `[k_pad, n]` view, then the
 /// two dequant legs. The signature is the pre-split one — every caller and test stands.
 pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     facts: &Fp8Facts,
-    m: u32,
-    k: u32,
-    n: u32,
+    dims: Fp8Dims,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
     quantized: &mut QuantizedActivations,
 ) -> Result<Vec<EmittedOp<T>>, SuperDscError> {
-    let mut ops = fp8_quantize_descriptors(facts, m, k, 1, sym_id_base, layout, quantized)?;
+    let Fp8Dims {
+        m: m_e,
+        k: k_e,
+        n: n_e,
+    } = dims;
+    let (m, k, n) = (m_e.get(), k_e.get(), n_e.get());
+    let mut ops = fp8_quantize_descriptors(facts, m_e, k_e, 1, sym_id_base, layout, quantized)?;
     let stk = Fp16::ELEMS_PER_STICK; // 64
     // ⭐ THE 26b K-PAD (dense form) — the contraction width the packed weight was staged at.
     let k_pad = crate::work::fp8_k_pad(k);
-    let m_rows = crate::sdsc_abstract::RowCount::of_token_rows(m);
-    let n_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(n);
+    let m_rows = crate::sdsc_abstract::RowCount::of_token_rows(m_e);
+    let n_cols = crate::sdsc_abstract::BlockCols::of_feature_cols(n_e);
     let out = crate::place::act_name(facts.out_tid);
     use SynthRole as R;
     let a_id = PlaceId::Act(facts.a_tid);
@@ -651,14 +672,18 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
         // available early enough to reach the work-division and time-tiling decision (both run
         // inside the opspec builder); the `set_df` loop below is what they ARE on the wire.
         let mut spec = crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off_operands::<Fp16>(
-            crate::sdsc_abstract::MatM::of_token_rows(m),
-            crate::sdsc_abstract::MatN::of_out_features(n),
+            crate::sdsc_abstract::MatM::of_declared_rows(m_e),
+            crate::sdsc_abstract::MatN::of_declared_features(n_e),
             // ⭐ `k_pad`, NOT `k`: the packed fp8 weight is staged with `fp8_k_pad` K rows
             // (the retile + the worker's staging both take it from the same rule), so the
             // contraction's K must match the staged weight or the tile walks past the
             // buffer. The activation operand is `[m, k_pad]` — the quantize chain's own
             // widened tail. No-op at every 128-aligned k.
-            crate::sdsc_abstract::MatK::of_in_features(k_pad),
+            if k_pad == k {
+                crate::sdsc_abstract::MatK::of_declared_features(k_e)
+            } else {
+                crate::sdsc_abstract::MatK::of_in_features(k_pad)
+            },
             crate::sdsc_abstract::MatY::unbatched(),
             crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
                 bmm_site::TapeLoweringSite::witness(),
@@ -788,29 +813,61 @@ mod tests {
             ops.iter().filter(|o| o.op_name.ends_with("fq_mm")).count()
         };
         let mut q = QuantizedActivations::default();
-        let first = matmul_fp8_descriptors(&facts(), m, k, n, &mut 0, Some(&l), &mut q)
-            .expect("the first matmul emits");
+        let first = matmul_fp8_descriptors(
+            &facts(),
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
+            &mut 0,
+            Some(&l),
+            &mut q,
+        )
+        .expect("the first matmul emits");
         assert_eq!(
             (chain(&first), mms(&first)),
             (2, 1),
             "the first matmul quantizes t7"
         );
-        let second = matmul_fp8_descriptors(&facts(), m, k, n, &mut 0, Some(&l), &mut q)
-            .expect("the second matmul emits");
+        let second = matmul_fp8_descriptors(
+            &facts(),
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
+            &mut 0,
+            Some(&l),
+            &mut q,
+        )
+        .expect("the second matmul emits");
         assert_eq!(
             (chain(&second), mms(&second)),
             (0, 1),
             "the second matmul on t7 reuses its quantize and keeps its own matmul"
         );
         q.written(7);
-        let after = matmul_fp8_descriptors(&facts(), m, k, n, &mut 0, Some(&l), &mut q)
-            .expect("the matmul after the write emits");
+        let after = matmul_fp8_descriptors(
+            &facts(),
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
+            &mut 0,
+            Some(&l),
+            &mut q,
+        )
+        .expect("the matmul after the write emits");
         assert_eq!(chain(&after), 2, "a written t7 is quantized again");
         let refused = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            2,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(2),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut q,
@@ -845,9 +902,11 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -895,8 +954,8 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
+            Extent::lit(m),
+            Extent::lit(k),
             1,
             &mut 0,
             Some(&l),
@@ -940,9 +999,11 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -994,9 +1055,11 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1046,9 +1109,11 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1083,9 +1148,11 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
-            n,
+            Fp8Dims {
+                m: Extent::lit(m),
+                k: Extent::lit(k),
+                n: Extent::lit(n),
+            },
             &mut 0,
             Some(&l),
             &mut quantized,
@@ -1107,21 +1174,10 @@ mod tests {
         needle: &str,
         want_input: bool,
     ) -> u64 {
-        let dsc = op.dsc();
-        for dsc_map in dsc.dscs_.iter() {
-            for dsc in dsc_map.values() {
-                for node in dsc.scheduleTree_.iter() {
-                    let binding = &op.arg_bindings[node.ldsIdx_ as usize];
-                    if binding.is_input == want_input && binding.buffer.contains(needle) {
-                        let v = node
-                            .startAddressCoreCorelet_
-                            .data_
-                            .values()
-                            .next()
-                            .expect("a start address");
-                        return v.parse().expect("addresses are numeric");
-                    }
-                }
+        for node in op.dsc().placed() {
+            let binding = &op.arg_bindings[node.ldsIdx_ as usize];
+            if binding.is_input == want_input && binding.buffer.contains(needle) {
+                return node.base();
             }
         }
         panic!("{}: no {} AllocNode", op.op_name, needle);
@@ -1153,8 +1209,16 @@ mod tests {
         let (k_pad, cl_reach) = (pairs * inn_pad, (pairs - 1) * inn + inn_pad);
         let l = fp8_layout(m, k, n);
         let mut quantized = QuantizedActivations::default();
-        let ops = fp8_quantize_descriptors(&facts(), m, k, pairs, &mut 0, Some(&l), &mut quantized)
-            .expect("the per-pair tail emits at the 26b DOWN geometry");
+        let ops = fp8_quantize_descriptors(
+            &facts(),
+            Extent::lit(m),
+            Extent::lit(k),
+            pairs,
+            &mut 0,
+            Some(&l),
+            &mut quantized,
+        )
+        .expect("the per-pair tail emits at the 26b DOWN geometry");
         // EIGHT converts, named per pair.
         let first = ops
             .iter()
@@ -1256,8 +1320,8 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            m,
-            k,
+            Extent::lit(m),
+            Extent::lit(k),
             pairs,
             &mut 0,
             Some(&l),
@@ -1307,8 +1371,8 @@ mod tests {
         let mut quantized = QuantizedActivations::default();
         let e = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            1,
-            9,
+            Extent::lit(1),
+            Extent::lit(9),
             2,
             &mut 0,
             Some(&l),
@@ -1330,9 +1394,16 @@ mod tests {
         let (k_pad, cl_reach) = (pairs * inn_pad, (pairs - 1) * inn + inn_pad);
         let l2 = fp8_layout(m, k, 128);
         let mut quantized2 = QuantizedActivations::default();
-        let ops2 =
-            fp8_quantize_descriptors(&facts(), m, k, pairs, &mut 0, Some(&l2), &mut quantized2)
-                .expect("the half-stick tail emits at m>1 — the per-slot §4.5 arms");
+        let ops2 = fp8_quantize_descriptors(
+            &facts(),
+            Extent::lit(m),
+            Extent::lit(k),
+            pairs,
+            &mut 0,
+            Some(&l2),
+            &mut quantized2,
+        )
+        .expect("the half-stick tail emits at m>1 — the per-slot §4.5 arms");
         assert_eq!(
             ops2.iter()
                 .filter(|o| o.op_name.ends_with("fq_afp8_op"))
@@ -1429,8 +1500,8 @@ mod tests {
         let mut quantized3 = QuantizedActivations::default();
         let ops = fp8_quantize_descriptors::<crate::collective::TpWorld<1>>(
             &facts(),
-            2,
-            2048,
+            Extent::lit(2),
+            Extent::lit(2048),
             2,
             &mut 0,
             Some(&l3),

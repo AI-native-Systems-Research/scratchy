@@ -12,6 +12,9 @@
 /backends/cuda/target/
 **/*.rs.bk
 /bench_results/
+# The senlib-rs checkout (IBM-internal; deeptools-rs inside it), cloned here by every tree that
+# builds the card path or the bake — never committed (see backends/spyre-hw/Cargo.toml's seam).
+/senlib-rs/
 # Session debris under .claude/ never enters the repo (#916 committed 149 files of it);
 # the project skills are the tracked exception.
 .claude/*

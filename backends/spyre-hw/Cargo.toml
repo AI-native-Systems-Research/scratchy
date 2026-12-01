@@ -52,14 +52,15 @@ scratchy-target-spyre-worker = { path = "crates/worker" }
 # senlib driver. Nothing flex-rs lives in this repository. The senlib crates it needs
 # (chip/host/driver/boot) resolve transitively within senlib-rs's own workspace.
 #
-# LAYOUT CONTRACT (Linux only — senlib-host is): this tree and the senlib-rs checkout sit as
-# siblings under one parent directory; `../../../senlib-rs` from here reaches it. An absent
-# checkout fails the build loudly by path — never a fallback. senlib-rs-red joins it as a
-# third sibling only on the card host, where `patches/oco.toml` names it.
+# LAYOUT CONTRACT (Linux only — senlib-host is): the senlib-rs checkout sits INSIDE this tree,
+# at its root as `senlib-rs/` (gitignored, never committed); `../../senlib-rs` from here reaches
+# it, whatever this checkout is called. An absent checkout fails the build loudly by path —
+# never a fallback. senlib-rs-red sits BESIDE this tree, only on the card host, where
+# `patches/oco.toml` names it.
 #
 # `snt1p0`: the spyre hardware generation this workspace states its facts for. NO DEFAULT is
 # possible — senlib-rs's law: a build that names no generation does not compile.
-flex-rs = { path = "../../../senlib-rs/crates/flex-rs", features = ["snt1p0"] }
+flex-rs = { path = "../../senlib-rs/crates/flex-rs", features = ["snt1p0"] }
 
 # RED, TRANSITIONAL (user ruling, 2026-11-13): the export-controlled data compiles in FROM
 # SOURCE — on the card host, through `patches/oco.toml` (this directory), the per-invocation

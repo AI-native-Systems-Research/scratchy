@@ -30,7 +30,9 @@ use crate::py::ast::{
 use crate::py::census::{self, CallTarget};
 use crate::semantic::{Bitwise, CmpOp, Semantic, Val};
 use crate::target::Target;
-use crate::ttir::{FloatKind, Func, Loc, Module, Signedness, Type, Visibility};
+use crate::ttir::{
+    Ext, FloatKind, Func, Loc, Module, ParamIx, Shape, Signedness, Type, Visibility,
+};
 use crate::{Error, Result};
 
 /// How one kernel parameter is passed.
@@ -153,6 +155,7 @@ pub fn compile_ast(module: &PyModule, spec: &KernelSpec, target: Target) -> Resu
         generated: std::collections::HashSet::new(),
         return_sites: Vec::new(),
         fn_ret_types: HashMap::new(),
+        materialized: HashMap::new(),
     };
     cg.visit_kernel(f)?;
     Ok(cg.sem.module)
@@ -221,6 +224,11 @@ struct CodeGen<'a> {
     /// Result types of already-generated symbols, so a second call needs no regeneration --
     /// Triton's `self.function_ret_types`.
     fn_ret_types: HashMap<String, Vec<Type>>,
+    /// ⭐ THE EXTENT A MATERIALIZED NUMBER IS — a `Val::Ext` assigned to a name becomes an IR
+    /// constant ([`CodeGen::sanitize_value`], Triton's own rule), and a descriptor's `shape=` that
+    /// names it (`width = H * HEAD_DIM`) is still that arithmetic over the kernel's constexprs. By
+    /// the constant's value id; read only where a descriptor records its shape.
+    materialized: HashMap<crate::ttir::ValueId, crate::ttir::Ext>,
 }
 
 /// A `return` recorded by `visit_Return`, to be turned into a terminator by
@@ -280,7 +288,7 @@ impl<'a> CodeGen<'a> {
         // compile-time value.
         let mut arg_types = Vec::new();
         let mut block_args = Vec::new();
-        for p in &f.params {
+        for (ix, p) in f.params.iter().enumerate() {
             let spec = self.spec.signature.get(&p.name).ok_or_else(|| {
                 Error::new(
                     format!(
@@ -304,7 +312,17 @@ impl<'a> CodeGen<'a> {
                             p.pos.col,
                         )
                     })?;
-                    self.scope.insert(&p.name, v.clone());
+                    // ⭐ AN INTEGER PARAMETER IS BOUND AS ITSELF: its number, and that it is this
+                    // parameter's, so every shape computed from it keeps the arithmetic it was
+                    // computed by.
+                    let v = match v {
+                        Val::Int(n) => i64::try_from(*n).map_or_else(
+                            |_| v.clone(),
+                            |n| Val::Ext(Ext::param(n, ParamIx(ix as u32))),
+                        ),
+                        other => other.clone(),
+                    };
+                    self.scope.insert(&p.name, v);
                 }
                 ArgSpec::Ptr(elem) => {
                     let ty = Type::ptr(elem.clone());
@@ -535,7 +553,7 @@ impl<'a> CodeGen<'a> {
                 pos,
             } => {
                 let cond = self.at(*pos, |me| me.visit_expr(test))?;
-                let taken = match &cond {
+                let taken = match &*cond.plain() {
                     Val::Bool(b) => *b,
                     Val::Int(i) => *i != 0,
                     Val::Ir(_) => {
@@ -968,8 +986,11 @@ impl<'a> CodeGen<'a> {
     /// A `dtype`, a tuple, and `None` pass through untouched.
     fn sanitize_value(&mut self, v: Val, pos: Pos) -> Result<Val> {
         match &v {
-            Val::Int(_) | Val::Float(_) | Val::Bool(_) => {
+            Val::Int(_) | Val::Ext(_) | Val::Float(_) | Val::Bool(_) => {
                 let id = self.sem.to_tensor(&v).map_err(|e| Self::located(e, pos))?;
+                if let Val::Ext(e) = &v {
+                    self.materialized.insert(id, e.clone());
+                }
                 Ok(Val::Ir(id))
             }
             Val::Str(s) => Err(Error::new(
@@ -1264,7 +1285,7 @@ impl<'a> CodeGen<'a> {
 
     fn unary(&mut self, op: UnaryOpKind, v: Val, pos: Pos) -> Result<Val> {
         match op {
-            UnaryOpKind::USub => match &v {
+            UnaryOpKind::USub => match &*v.plain() {
                 Val::Int(x) => Ok(Val::Int(-x)),
                 Val::Float(x) => Ok(Val::Float(-x)),
                 Val::Ir(id) => self
@@ -1279,7 +1300,7 @@ impl<'a> CodeGen<'a> {
                 )),
             },
             UnaryOpKind::UAdd => Ok(v),
-            UnaryOpKind::Not => match &v {
+            UnaryOpKind::Not => match &*v.plain() {
                 Val::Bool(b) => Ok(Val::Bool(!b)),
                 Val::Int(x) => Ok(Val::Bool(*x == 0)),
                 other => Err(Error::new(
@@ -1357,7 +1378,7 @@ impl<'a> CodeGen<'a> {
     }
 
     fn subscript(&mut self, base: Val, idx: Val, pos: Pos) -> Result<Val> {
-        match (&base, &idx) {
+        match (&base, &*idx.plain()) {
             // A sequence index: `SHAPE[0]`.
             (Val::Seq(items), Val::Int(i)) => {
                 let n = items.len() as i128;
@@ -1643,7 +1664,7 @@ impl<'a> CodeGen<'a> {
 
     /// A `shape` argument that must be compile-time constant, as `_shape_check_impl`
     /// requires.
-    fn const_shape(&mut self, v: &Option<Val>, who: &str, pos: Pos) -> Result<Vec<i64>> {
+    fn const_shape(&mut self, v: &Option<Val>, who: &str, pos: Pos) -> Result<Shape> {
         let items = match v {
             Some(Val::Seq(items)) => items.clone(),
             Some(other) => {
@@ -1666,11 +1687,11 @@ impl<'a> CodeGen<'a> {
         };
         let mut out = Vec::with_capacity(items.len());
         for it in &items {
-            match it.as_int() {
-                Some(n) if n > 0 => out.push(n as i64),
+            match it.as_ext() {
+                Some(n) if n.get() > 0 => out.push(n),
                 Some(n) => {
                     return Err(Error::new(
-                        format!("{who}'s shape entries must be positive, got {n}"),
+                        format!("{who}'s shape entries must be positive, got {}", n.get()),
                         pos.line,
                         pos.col,
                     ));
@@ -1687,13 +1708,13 @@ impl<'a> CodeGen<'a> {
                 }
             }
         }
-        Ok(out)
+        Ok(Shape::of(out))
     }
 
     /// `semantic.full` (`semantic.py:622`): `splat(make_scalar(value, dtype), shape)`.
     fn full(
         &mut self,
-        shape: &[i64],
+        shape: &Shape,
         value: &Val,
         dtype: Type,
         pos: Pos,
@@ -1958,7 +1979,7 @@ impl<'a> CodeGen<'a> {
     /// `handle_returns` appends.
     fn call_std_zeros(
         &mut self,
-        shape: &[i64],
+        shape: &Shape,
         dtype: Type,
         pos: Pos,
     ) -> Result<crate::ttir::ValueId> {
@@ -1970,7 +1991,7 @@ impl<'a> CodeGen<'a> {
                 .ok_or_else(|| Error::new("tl.zeros dtype is not manglable", pos.line, pos.col))?,
         ];
         let symbol = crate::mangle::mangle_fn("triton.language.standard.zeros", &arg_mangles);
-        let ret_ty = Type::Tensor(shape.to_vec(), std::rc::Rc::new(dtype.clone()));
+        let ret_ty = Type::Tensor(shape.clone(), std::rc::Rc::new(dtype.clone()));
 
         if !self.generated.contains(&symbol) {
             self.generate_std_zeros(&symbol, shape, dtype, &ret_ty)?;
@@ -2319,7 +2340,7 @@ impl<'a> CodeGen<'a> {
     fn generate_std_zeros(
         &mut self,
         symbol: &str,
-        shape: &[i64],
+        shape: &Shape,
         dtype: Type,
         ret_ty: &Type,
     ) -> Result<()> {
@@ -2499,7 +2520,7 @@ impl<'a> CodeGen<'a> {
             }
             "static_assert" => {
                 let cond = get(0, "cond");
-                let truthy = match &cond {
+                let truthy = match cond.as_ref().map(|c| c.plain()).as_deref() {
                     Some(Val::Bool(b)) => *b,
                     Some(Val::Int(i)) => *i != 0,
                     other => {
@@ -2924,8 +2945,8 @@ impl<'a> CodeGen<'a> {
         // The last block dimension must be at least 16 bytes (`semantic.py:1863`).
         let mut block_shape = Vec::with_capacity(ndim);
         for b in &block {
-            match b.as_int() {
-                Some(v) => block_shape.push(v as i64),
+            match b.as_ext() {
+                Some(v) => block_shape.push(v),
                 None => {
                     return Err(Error::new(
                         "tl.make_tensor_descriptor's block_shape must be compile-time \
@@ -2978,14 +2999,43 @@ impl<'a> CodeGen<'a> {
         for s in &strides {
             stride_ids.push(self.make_scalar(s, Type::i64(), pos)?);
         }
+        let described = shape
+            .iter()
+            .map(|v| match v {
+                Val::Ir(id) => self.materialized.get(id).cloned(),
+                other => other.as_ext(),
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Shape::of);
         self.sem
-            .make_tensor_descriptor(base, &shape_ids, &stride_ids, &block_shape)
+            .make_tensor_descriptor(
+                base,
+                &shape_ids,
+                &stride_ids,
+                &Shape::of(block_shape),
+                described,
+            )
             .map_err(|e| Self::located(e, pos))
     }
 }
 
 /// Compile-time arithmetic on two literals.
 fn fold_binary(op: BinOpKind, l: &Val, r: &Val) -> Option<Val> {
+    // A product or exact floor quotient over a parameter keeps the arithmetic it is; every other
+    // operator, and arithmetic over literals alone, is the number's.
+    if matches!(l, Val::Ext(_)) || matches!(r, Val::Ext(_)) {
+        if let (Some(a), Some(b)) = (l.as_ext(), r.as_ext())
+            && matches!(l, Val::Int(_) | Val::Ext(_))
+            && matches!(r, Val::Int(_) | Val::Ext(_))
+        {
+            match op {
+                BinOpKind::Mult => return Some(Val::Ext(a.times(&b))),
+                BinOpKind::FloorDiv if b.get() != 0 => return Some(Val::Ext(a.floor_div(&b))),
+                _ => {}
+            }
+        }
+        return fold_binary(op, &l.plain(), &r.plain());
+    }
     // Integer-only operators.
     if let (Some(a), Some(b)) = (l.as_int(), r.as_int())
         && matches!(l, Val::Int(_) | Val::Bool(_))
@@ -3050,7 +3100,7 @@ fn fold_compare(op: CmpKind, l: &Val, r: &Val) -> Option<Val> {
 
 /// Whether two non-IR values are the same compile-time constant.
 fn same_const(a: &Val, b: &Val) -> bool {
-    match (a, b) {
+    match (&*a.plain(), &*b.plain()) {
         (Val::Int(x), Val::Int(y)) => x == y,
         (Val::Float(x), Val::Float(y)) => x == y,
         (Val::Bool(x), Val::Bool(y)) => x == y,

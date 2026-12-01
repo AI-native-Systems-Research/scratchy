@@ -40,8 +40,8 @@ fn main() {
     // cheapest_split_clearing_span: an artificially inflated span (mimicking a genuine
     // overflow) that only clears once mb is split 4-way.
     let dim = ItDim {
-        name: "mb",
-        size: 8,
+        dim: ktir_superdsc::wire::Dim::Mb,
+        size: ktir_superdsc::extent::Extent::lit(8),
         is_reduction: false,
         is_stick: false,
         df: Df::Fp16,
@@ -54,8 +54,8 @@ fn main() {
 
     // The genuine-overflow-with-no-fix case: even the largest legal split still overflows.
     let unsplittable = ItDim {
-        name: "mb",
-        size: 7,
+        dim: ktir_superdsc::wire::Dim::Mb,
+        size: ktir_superdsc::extent::Extent::lit(7),
         is_reduction: false,
         is_stick: false,
         df: Df::Fp16,

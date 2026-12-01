@@ -762,9 +762,9 @@ impl<'a> Ops<'a> {
             slot: at.iter().map(|&p| steps[p].writes).collect(),
             args,
             cols: (0..at.len())
-                .map(|j| graph.shape(graph.op_output[j]).cols)
+                .map(|j| graph.shape(graph.op_output[j]).cols.len())
                 .collect(),
-            rows: lowered.input.ops.iter().map(|o| o.m).collect(),
+            rows: lowered.input.ops.iter().map(|o| o.m.len()).collect(),
         })
     }
 
@@ -1855,6 +1855,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extent::{Dims, Extent};
     use crate::fixtures::{
         INT8_SHAPED_CODEC, front_end_lowered, one_layer_attention, one_layer_input_shaped,
     };
@@ -2054,7 +2055,7 @@ mod tests {
     }
 
     fn op(op: ArchOp, m: u32, inputs: Vec<InputRef>) -> OpDesc {
-        OpDesc { op, m, inputs }
+        OpDesc::literal(op, m, inputs)
     }
 
     fn norm(inputs: Vec<InputRef>) -> OpDesc {
@@ -2083,9 +2084,10 @@ mod tests {
         let op_expansion = vec![None; ops.len()];
         let lowered = LoweredDecode::new(
             LoweringInput {
+                dims: Dims::default(),
                 sources: sources
                     .iter()
-                    .map(|&(rows, cols)| SourceShape { rows, cols })
+                    .map(|&(rows, cols)| SourceShape::lit(rows, cols))
                     .collect(),
                 result: ops.len() - 1,
                 exported: None,
@@ -3202,7 +3204,7 @@ mod tests {
     #[test]
     fn a_kv_writer_folds_its_own_codec_encodes_into_its_command() {
         let mut input = one_layer_input_shaped(256, 64, 512, 64);
-        input.ops.iter_mut().for_each(|od| od.m = 1);
+        input.ops.iter_mut().for_each(|od| od.m = Extent::lit(1));
         let lowered = front_end_lowered(input);
         let mut l = expand_kv_codec(&lowered, &INT8_SHAPED_CODEC).expect("expands");
         let at = |name| l.input.ops.iter().position(|od| od.op.name() == name);
@@ -3275,10 +3277,10 @@ mod tests {
         };
         let coded = |m: u32| {
             let mut input = one_layer_input_shaped(256, 64, 512, 64);
-            input.ops.iter_mut().for_each(|od| od.m = m);
+            input.ops.iter_mut().for_each(|od| od.m = Extent::lit(m));
             // The activation and its rotary rows: one per token.
             for x in [0, 5, 6] {
-                input.sources[x].rows = m;
+                input.sources[x].rows = Extent::lit(m);
             }
             expand_kv_codec(&front_end_lowered(input), &INT8_SHAPED_CODEC).expect("expands")
         };

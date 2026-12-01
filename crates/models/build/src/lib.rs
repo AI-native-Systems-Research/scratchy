@@ -110,8 +110,35 @@ pub struct ModelsBuild<'a> {
 pub struct Built {
     /// The emitted arch modules (`<mod>`), sorted.
     pub arches: Vec<String>,
+    /// The compiled model variants (`<mod>::<variant>`, the paths the `compiled_model` cfg names),
+    /// sorted.
+    pub variants: Vec<String>,
     /// `inspect`'s findings, each as `<mod>::<finding>`, sorted.
     pub inspected: Vec<String>,
+    /// Every `cfg` the build set on the crate it built for (`cargo::rustc-cfg=<cfg>`), in the order
+    /// it set them: what a crate whose own build script did not run the build, but compiles its
+    /// output, sets for itself ([`Built::publish_cfgs`]).
+    pub cfgs: Vec<String>,
+}
+
+impl Built {
+    /// Set this build's `cfg`s (and declare their names, [`declare_cfgs`]) on the crate whose
+    /// build script calls this — the crate that compiles the build's output.
+    pub fn publish_cfgs(cfgs: &[&str]) {
+        declare_cfgs();
+        for cfg in cfgs {
+            println!("cargo::rustc-cfg={cfg}");
+        }
+    }
+}
+
+/// The `cfg` names a models build sets, declared to rustc's cfg check. Their values are open: any
+/// target, model, arch names itself.
+pub fn declare_cfgs() {
+    println!("cargo::rustc-check-cfg=cfg(scratchy_target, values(any()))");
+    println!("cargo::rustc-check-cfg=cfg(compiled_model, values(any()))");
+    println!("cargo::rustc-check-cfg=cfg(compiled_arch, values(any()))");
+    println!("cargo::rustc-check-cfg=cfg(selected_model, values(any()))");
 }
 
 /// The emitted code roots its own items at `crate::` (each arch used to be its
@@ -231,7 +258,7 @@ fn emit_arch(
     configs_dir: &Path,
     mod_name: &str,
     scope: &Scope,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     println!("cargo:rerun-if-changed={}", dsl_path.display());
     // Watch the dir itself (its mtime bumps on add/remove) plus each file.
     println!("cargo:rerun-if-changed={}", configs_dir.display());
@@ -254,11 +281,8 @@ fn emit_arch(
             }
             CarrierError::Arch(source) => panic!("forward pipeline ({mod_name}): {source}"),
         });
-    // Each compiled variant as `cfg(compiled_model = "<arch>::<variant>")`, so code naming one
-    // (a test pinning one model) gates on exactly that module existing.
-    for variant in compiled_variants(&tokens, mod_name) {
-        println!("cargo::rustc-cfg=compiled_model=\"{variant}\"");
-    }
+    // The compiled variants, each a `cfg(compiled_model = ..)` of the build's (`build`).
+    let variants = compiled_variants(&tokens, mod_name);
     // Re-root the emit under `pub mod <mod>` (see reroot_crate).
     let tokens = reroot_crate(tokens, mod_name, build.emitter.shared_root_modules());
     let found = ((build.inspect)(&tokens).into_iter())
@@ -267,7 +291,7 @@ fn emit_arch(
     let mut rendered = String::with_capacity(1 << 20);
     render_tokens(tokens, &mut rendered);
     write_if_changed(&build.out_dir.join(format!("{mod_name}.rs")), &rendered);
-    found
+    (variants, found)
 }
 
 /// Run the build: every selected arch through the pipeline with the build's emitter, then the
@@ -277,14 +301,8 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
     let root = &build.metadata.root;
     // The target the emitted code is compiled for, as the cfg it gates its target's own items on.
     // Its values are open: any target names itself.
-    println!("cargo::rustc-check-cfg=cfg(scratchy_target, values(any()))");
-    println!("cargo::rustc-check-cfg=cfg(compiled_model, values(any()))");
-    println!("cargo::rustc-check-cfg=cfg(compiled_arch, values(any()))");
-    println!("cargo::rustc-check-cfg=cfg(selected_model, values(any()))");
-    println!(
-        "cargo::rustc-cfg=scratchy_target=\"{}\"",
-        build.emitter.name()
-    );
+    declare_cfgs();
+    let mut cfgs = vec![format!("scratchy_target=\"{}\"", build.emitter.name())];
     println!("cargo:rerun-if-env-changed=HF_TOKEN");
     // A head that prefills at its target's chunk width must have every rung its target has, or a
     // chunk at a rung it lacks panics at runtime: refuse the build instead, before any expansion.
@@ -308,20 +326,24 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
 
     // Emit arches in parallel. compile_carrier is itself rayon-parallel over models, so this is
     // nested (arch × model) work-stealing across all cores.
-    let mut inspected: Vec<String> = arches
+    let (variants, inspected): (Vec<Vec<String>>, Vec<Vec<String>>) = arches
         .par_iter()
-        .flat_map(|(dsl_path, mod_name, configs_dir)| {
+        .map(|(dsl_path, mod_name, configs_dir)| {
             emit_arch(build, dsl_path, configs_dir, mod_name, &scope)
         })
-        .collect();
+        .unzip();
+    // Each compiled variant as `cfg(compiled_model = "<arch>::<variant>")`, so code naming one
+    // (a test pinning one model) gates on exactly that module existing.
+    cfgs.extend((variants.iter().flatten()).map(|variant| format!("compiled_model=\"{variant}\"")));
+    let mut variants: Vec<String> = variants.into_iter().flatten().collect();
+    variants.sort();
+    let mut inspected: Vec<String> = inspected.into_iter().flatten().collect();
     inspected.sort();
     let mut mods: Vec<String> = arches.iter().map(|(_, m, _)| m.clone()).collect();
     mods.sort();
     // Each emitted arch as `cfg(compiled_arch = "<mod>")`, for a crate that declares the arch
     // modules itself (beside items of its own) rather than including `modules.rs`.
-    for m in &mods {
-        println!("cargo::rustc-cfg=compiled_arch=\"{m}\"");
-    }
+    cfgs.extend(mods.iter().map(|m| format!("compiled_arch=\"{m}\"")));
     // Each model the scope selects as `cfg(selected_model = "<arch>/<stem>")` (its config's
     // place under `configs/`), whatever variants of it compiled: what a test of a model's
     // emission gates on, so that every variant missing fails it rather than skips it.
@@ -329,7 +351,7 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
         let stem = config.file_stem().and_then(|s| s.to_str());
         let arch = (config.parent().and_then(Path::file_name)).and_then(|a| a.to_str());
         if let (Some(arch), Some(stem)) = (arch, stem) {
-            println!("cargo::rustc-cfg=selected_model=\"{arch}/{stem}\"");
+            cfgs.push(format!("selected_model=\"{arch}/{stem}\""));
         }
     }
     let modules: String = (mods.iter())
@@ -347,9 +369,14 @@ pub fn build(build: &ModelsBuild<'_>) -> Built {
              (or `model/<arch>` / `model/all` for a wider scope)."
         );
     }
+    for cfg in &cfgs {
+        println!("cargo::rustc-cfg={cfg}");
+    }
     Built {
         arches: mods,
+        variants,
         inspected,
+        cfgs,
     }
 }
 

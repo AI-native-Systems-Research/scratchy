@@ -5,9 +5,9 @@
 //! The analysis (`scratchy_subtile::tensor_parallel`) is target-neutral and decides where every
 //! collective goes. Spyre contributes one fact to it — the column granule it can split at
 //! ([`SPYRE_SPLIT_GRANULE`], one fp16 stick) — and reads back the sharded forward: each collective
-//! becomes consume launches over stick-column fragments of its operand ([`consume_fragments`]), and
-//! each sender's block of the receive window is as wide as the widest of them
-//! ([`TpBake::window_block`]). Nothing here decides a placement.
+//! becomes consume launches over stick-column fragments of its operand ([`consume_fragments`]), each
+//! operand minted once ([`collective_operand`]), and each sender's block of the receive window is
+//! as wide as the widest of them ([`RecvWindow::block_for`]). Nothing here decides a placement.
 //!
 //! ⭐ THE WORLD IS THE TYPE `T` — one world, named once by the build's `tp/N`, for the analysis that
 //! sharded the forward and for every bundle that runs it. Nothing here reads a world back.
@@ -17,8 +17,9 @@ use scratchy_subtile::lower::LoweringInput;
 use scratchy_subtile::tensor_parallel::{self, ShardRefusal, ShardedForward, SplitGranule};
 
 use crate::bundle_code::collective::{
-    Fragment, FragmentRefusal, Payload, RecvWindow, Tp, fragments,
+    CollectiveOperand, CollectiveRows, Fragment, FragmentRefusal, RecvWindow, Tp, fragments,
 };
+use scratchy_subtile::subtile_ir::{RopeForm, SubtileIR, SubtileNode};
 
 /// The narrowest column block spyre splits a tensor at: one fp16 stick. A per-rank extent that is
 /// not whole sticks is not a layout the device's tiles can address, so the analysis replicates such
@@ -26,65 +27,53 @@ use crate::bundle_code::collective::{
 pub const SPYRE_SPLIT_GRANULE: SplitGranule =
     SplitGranule::of::<{ <Fp16 as DataFormat>::ELEMS_PER_STICK }>();
 
-/// ⭐ THE ONE CUT OF A COLLECTIVE'S OPERAND — the consume launches the emitter mints for a
-/// `[rows, cols]` operand, and the fragments the window is sized over, are this function's output
-/// and nothing else's, so no fragment can be wider than the window it lands in.
+/// ⭐ THE ONE MINT OF A COLLECTIVE'S OPERAND — its kind of rows and its columns. A collective on
+/// the result projection's chain to the draw ([`scratchy_triton_splice::lm_head_tail`]: a split
+/// vocabulary's all-gather) carries ANSWER rows — the rung's requests at decode, the sampled rows
+/// a prefill chunk's folded tail computes; every other collective carries TOKEN rows. The window
+/// layout and every consume's cut read this, so the two cannot disagree on a block.
+pub fn collective_operand<F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+) -> CollectiveOperand {
+    let rows = if scratchy_triton_splice::lm_head_tail(ir).is_some_and(|t| t.contains(&node.id)) {
+        CollectiveRows::Answers
+    } else {
+        CollectiveRows::Tokens
+    };
+    CollectiveOperand::new(rows, node.inputs[0].region.cols.len())
+}
+
+/// ⭐ THE ONE CUT OF A COLLECTIVE'S OPERAND — the consume launches the emitter mints for `rows` rows
+/// of `operand`, cut at the operand's own block, which the window's block is at least as wide as
+/// ([`RecvWindow::block_for`]), so no fragment can be wider than the window it lands in.
 ///
-/// ⛔ CUT AT ONE WINDOW BLOCK (`RecvWindow::block_bytes_for` — `WINDOW_ROWS` rows of the operand),
-/// never at the wire: a send moves any payload as its run of messages (`Payload::messages`), but
-/// two fragments of one collective cannot share its cut — the peer's next fragment can land while
+/// ⛔ CUT AT ONE BLOCK (`CollectiveOperand::block_bytes` — the most rows of its kind), never at
+/// the wire: a send moves any payload as its run of messages (`Payload::messages`), but two
+/// fragments of one collective cannot share its cut — the peer's next fragment can land while
 /// this rank still consumes the last (a wdone says "landed", never "read"). Every operand a bundle
-/// hands a collective has at most `WINDOW_ROWS` rows, so the cut is always ONE fragment.
-pub fn consume_fragments<T: Tp>(rows: u32, cols: u32) -> Result<Vec<Fragment>, FragmentRefusal> {
-    match RecvWindow::<T>::block_bytes_for(cols) {
-        Some(block) => fragments(rows, cols, block),
-        None => Err(FragmentRefusal::RaggedCols { cols }),
+/// hands a collective has at most its kind's rows, so the cut is always ONE fragment.
+pub fn consume_fragments<T: Tp>(
+    operand: CollectiveOperand,
+    rows: u32,
+) -> Result<Vec<Fragment>, FragmentRefusal> {
+    match RecvWindow::<T>::block_bytes_for(operand) {
+        Some(block) => fragments(rows, operand.cols(), block),
+        None if operand.cols() == 0 => Err(FragmentRefusal::RaggedCols { cols: 0 }),
+        None => Err(FragmentRefusal::BlockPastWindow { operand }),
     }
 }
 
-/// Why a tensor-parallel bake cannot be planned.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TpBakeRefusal {
-    Shard(ShardRefusal),
-    Fragment {
-        collective: usize,
-        why: FragmentRefusal,
-    },
-}
-
-/// A forward sharded for world `T`, with the receive window its collectives need.
+/// A forward sharded for world `T`.
 #[derive(Clone, Debug)]
 pub struct TpBake<T: Tp> {
     pub sharded: ShardedForward<T>,
-    /// One sender's block of the receive window the forward's collectives need —
-    /// [`RecvWindow::block_bytes_for`] its widest collective operand, the block the layout places
-    /// one of per (cut, sender). `None` exactly when the forward has no collective (a world of one).
-    pub window_block: Option<Payload>,
 }
 
-/// Shard `input` for world `T` and size the receive window its collectives need.
-pub fn tp_bake<T: Tp>(input: &LoweringInput) -> Result<TpBake<T>, TpBakeRefusal> {
+/// Shard `input` for world `T` at spyre's split granule.
+pub fn tp_bake<T: Tp>(input: &LoweringInput) -> Result<TpBake<T>, ShardRefusal> {
     let () = T::CHECKED;
-    let sharded = tensor_parallel::shard::<T>(input, SPYRE_SPLIT_GRANULE, &[])
-        .map_err(TpBakeRefusal::Shard)?;
-    let shapes = tensor_parallel::op_shapes(&sharded.local);
-    let mut widest_cols: Option<u32> = None;
-    for (collective, c) in sharded.collectives.iter().enumerate() {
-        let (rows, cols) = match c.reads {
-            scratchy_subtile::lower::InputRef::Op(r) => shapes[r],
-            scratchy_subtile::lower::InputRef::Ext(e) => {
-                let s = sharded.local.sources[e];
-                (s.rows, s.cols)
-            }
-        };
-        consume_fragments::<T>(rows, cols)
-            .map_err(|why| TpBakeRefusal::Fragment { collective, why })?;
-        widest_cols = Some(widest_cols.map_or(cols, |w| w.max(cols)));
-    }
-    Ok(TpBake {
-        sharded,
-        window_block: widest_cols.and_then(RecvWindow::<T>::block_bytes_for),
-    })
+    tensor_parallel::shard::<T>(input, SPYRE_SPLIT_GRANULE, &[]).map(|sharded| TpBake { sharded })
 }
 
 #[cfg(test)]
@@ -124,27 +113,76 @@ mod tests {
     fn one_rank_needs_no_window() {
         let b = tp_bake::<TpWorld<1>>(&one_layer_input()).unwrap();
         assert!(b.sharded.collectives.is_empty());
-        assert!(b.window_block.is_none());
     }
 
-    /// Any world on the decode layer: each all-reduce sends one rank's `[1, hidden]` fp16 partial
-    /// in one fragment, and a window block holds `WINDOW_ROWS` such rows — the widest prompt
-    /// chunk's operand, so the decode bundle and every prefill rung place the same window.
+    /// Any world on the decode layer: each all-reduce carries TOKEN rows, sends one rank's
+    /// `[1, hidden]` fp16 partial in one fragment, and its block holds `WINDOW_ROWS` such rows —
+    /// the widest prompt chunk's operand, so the decode bundle and every prefill rung place the
+    /// same window.
     #[test]
     fn a_world_sizes_its_window_blocks_to_the_widest_chunk_of_hidden_rows() {
         use crate::bundle_code::collective::WINDOW_ROWS;
+        use scratchy_subtile::subtile_ir::{SubOp, lower_region};
         fn check<T: Tp>() {
             let b = tp_bake::<T>(&one_layer_input()).unwrap();
             assert_eq!(b.sharded.collectives.len(), 2, "world {}", T::RANKS);
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
+            let operands: Vec<CollectiveOperand> = (ir.nodes.iter())
+                .filter(|n| matches!(n.op, SubOp::AllReduce))
+                .map(|n| collective_operand(n, &ir))
+                .collect();
+            assert_eq!(operands.len(), 2);
+            assert!(operands.iter().all(|o| o.rows() == CollectiveRows::Tokens));
             let hidden_bytes = 2048 * u64::from(<Fp16 as DataFormat>::WORD_LENGTH);
             assert_eq!(
-                b.window_block.unwrap().get(),
+                RecvWindow::<T>::block_for(operands.iter().copied())
+                    .unwrap()
+                    .unwrap()
+                    .get(),
                 hidden_bytes * u64::from(WINDOW_ROWS)
             );
-            assert_eq!(consume_fragments::<T>(1, 2048).unwrap().len(), 1);
-            assert_eq!(consume_fragments::<T>(WINDOW_ROWS, 2048).unwrap().len(), 1);
+            assert_eq!(consume_fragments::<T>(operands[0], 1).unwrap().len(), 1);
+            assert_eq!(consume_fragments::<T>(operands[0], WINDOW_ROWS).unwrap().len(), 1);
         }
         at_every_world!(check);
+    }
+
+    /// ⭐ A SPLIT VOCABULARY'S GATHER CARRIES ANSWER ROWS: the result projection's all-gather is
+    /// minted `Answers`, so its block is `ANSWER_ROWS` rows of a rank's vocabulary columns — a
+    /// 262,144-wide vocabulary's gather fits one block at tp4 and tp8, where `WINDOW_ROWS` token
+    /// rows of it would pass every world's sid budget.
+    #[test]
+    fn a_split_vocabulary_gather_is_sized_by_its_answer_rows() {
+        use crate::bundle_code::collective::ANSWER_ROWS;
+        use scratchy_subtile::fixtures::vocab_projection;
+        use scratchy_subtile::subtile_ir::{SubOp, lower_region};
+        fn check<T: Tp>() {
+            let v = 262_144u32;
+            let b = tp_bake::<T>(&vocab_projection(2048, v)).unwrap();
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
+            let gather = (ir.nodes.iter())
+                .find(|n| matches!(n.op, SubOp::AllGather { .. }))
+                .unwrap();
+            let operand = collective_operand(gather, &ir);
+            assert_eq!(operand.rows(), CollectiveRows::Answers);
+            assert_eq!(operand.cols(), v / T::RANKS);
+            let block = RecvWindow::<T>::block_for([operand]).unwrap().unwrap();
+            assert_eq!(
+                block.get(),
+                u64::from(v / T::RANKS)
+                    * u64::from(<Fp16 as DataFormat>::WORD_LENGTH)
+                    * u64::from(ANSWER_ROWS)
+            );
+            assert_eq!(consume_fragments::<T>(operand, ANSWER_ROWS).unwrap().len(), 1);
+            let as_tokens = CollectiveOperand::new(CollectiveRows::Tokens, operand.cols());
+            assert!(RecvWindow::<T>::block_bytes_for(as_tokens).is_none());
+            assert_eq!(
+                consume_fragments::<T>(as_tokens, 1),
+                Err(FragmentRefusal::BlockPastWindow { operand: as_tokens })
+            );
+        }
+        check::<TpWorld<4>>();
+        check::<TpWorld<8>>();
     }
 
     /// ⭐ THE EMISSION, END TO END ON THE HOST, AT EVERY WORLD: the analysis's decode layer,
@@ -156,7 +194,7 @@ mod tests {
     /// Each (rank, round) consume is its own launch group.
     #[test]
     fn an_all_reduce_lowers_to_one_consume_group_per_rank_and_round_naming_its_sends() {
-        use crate::lower_subtile_tape_to_ktir::{NodeLowering, lower_one_node};
+        use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
         use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, launch_index};
         use ktir_superdsc::collective::{CollectiveKind, Exchange, WindowCut, pairwise_rounds};
         use ktir_superdsc::ktir_node::ActiveCap;
@@ -170,11 +208,13 @@ mod tests {
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let mut ops = Vec::new();
             let mut nodes = Vec::new();
+            let folds = WeightFolds::of(&ir);
             for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::AllReduce)) {
                 nodes.push(node);
                 match lower_one_node::<T, _>(
                     node,
                     &ir,
+                    &folds,
                     ActiveCap::FULL,
                     false,
                     one_row_one_request(&ir),
@@ -214,7 +254,8 @@ mod tests {
                 );
                 assert_eq!(
                     c.fragment,
-                    consume_fragments::<T>(1, 2048).unwrap()[0],
+                    consume_fragments::<T>(CollectiveOperand::new(CollectiveRows::Tokens, 2048), 1)
+                        .unwrap()[0],
                     "the whole partial"
                 );
                 assert_eq!(
@@ -274,14 +315,15 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let shifts = launch_index(&ops, FoldGrouping::Split);
             let consume_groups: Vec<_> = shifts.iter().filter_map(|s| s.tp).collect();
             assert_eq!(
                 consume_groups.len(),
-                (T::RANKS * T::PAIRWISE_ROUNDS) as usize,
-                "one launch group per (rank, round) consume"
+                ktir_superdsc::collective::CollectiveKind::AllReduce.consume_groups::<T>() as usize,
+                "one launch group per (rank, round) consume — the world's law"
             );
             let mut ranks: Vec<u32> = consume_groups.iter().map(|c| c.plays_at.get()).collect();
             ranks.sort_unstable();
@@ -321,6 +363,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let shifts = launch_index(&ops, FoldGrouping::Split);
@@ -403,7 +446,7 @@ mod tests {
     fn rank_group_cores<T: Tp>(ops: &[ktir_superdsc::emit::EmittedOp<T>], rank: u32) -> Vec<u64> {
         ops.iter()
             .filter(|e| e.tp_consume.is_some_and(|c| c.plays_at.get() == rank))
-            .filter_map(|e| e.op.as_ref().map(|d| u64::from(d.numCoresUsed_)))
+            .filter_map(|e| e.op.as_ref().map(|d| u64::from(d.work.cores())))
             .collect()
     }
 
@@ -419,14 +462,11 @@ mod tests {
             .filter(|e| e.tp_consume.is_some_and(|c| c.plays_at.get() == rank))
             .map(|e| e.shallow_copy())
             .collect();
-        let rendered = render_dxp_input(&group, FoldGrouping::Split).unwrap();
+        let rendered = render_dxp_input(&group, FoldGrouping::Split);
         let mut out = Vec::new();
         for g in &rendered {
-            for (name, body) in &g.files {
-                if !name.ends_with(".json") {
-                    continue;
-                }
-                let v: serde_json::Value = serde_json::from_str(body).unwrap();
+            for (_, trip) in &g.trips {
+                let v = serde_json::to_value(trip).unwrap();
                 let mut firsts = Vec::new();
                 if each {
                     collect_starts(&v, &mut firsts);
@@ -463,6 +503,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let cut = ops.iter().find_map(|e| e.tp_consume).unwrap().cut;
@@ -552,6 +593,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let at = |tid: u32| {
@@ -618,6 +660,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let partial = ir
@@ -683,6 +726,7 @@ mod tests {
                 ActiveCap::FULL,
                 false,
                 one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
             )
             .unwrap();
             let groups = ktir_groups(&ops, FoldGrouping::Split, None).unwrap();
@@ -704,6 +748,88 @@ mod tests {
                     "rank {} sends to and waits on every peer once",
                     id.get()
                 );
+            }
+        }
+        at_every_world!(check);
+    }
+
+    /// ⭐ THE BAKE'S BUDGET COUNTS WHAT THE LOWERING EMITS, AT EVERY WORLD: one all-reduce and one
+    /// gather, lowered through the KTIR path to the launch groups a bake inventories, counted by
+    /// the budget's own [`WorldGroups`](crate::superdsc_bake::WorldGroups) — one collective of the
+    /// kind, exactly its law's consume groups, a verdict that passes; and one consume group short
+    /// of the law is refused naming the world, the kind and both counts.
+    #[test]
+    fn the_budget_counts_each_collectives_consume_groups_by_its_worlds_law() {
+        use crate::lower_subtile_tape_to_ktir::lower_graph_to_ktir;
+        use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, ktir_groups};
+        use crate::superdsc_bake::{BakeBudget, CollectiveGroups, WorldGroups};
+        use ktir_superdsc::collective::CollectiveKind;
+        use ktir_superdsc::ktir_node::ActiveCap;
+        use scratchy_subtile::fixtures::{mlp_sublayer, vocab_projection};
+        use scratchy_subtile::subtile_ir::lower_region;
+
+        fn groups_of<T: Tp>(
+            input: &LoweringInput,
+            weights: &[u32],
+        ) -> Vec<crate::bundle_code::LaunchGroup<'static, T>> {
+            let b = tp_bake::<T>(input).unwrap();
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
+            let weight_ids: std::collections::HashSet<u32> = weights.iter().copied().collect();
+            let (ops, _) = lower_graph_to_ktir::<T, _>(
+                &ir,
+                &weight_ids,
+                ActiveCap::FULL,
+                false,
+                one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
+            )
+            .unwrap();
+            ktir_groups(&ops, FoldGrouping::Split, None).unwrap()
+        }
+
+        fn check<T: Tp>() {
+            for (kind, groups) in [
+                (
+                    CollectiveKind::AllReduce,
+                    groups_of::<T>(&mlp_sublayer(2048, 8192), &[2, 3, 4]),
+                ),
+                (
+                    CollectiveKind::AllGather,
+                    groups_of::<T>(&vocab_projection(2048, 8192), &[2]),
+                ),
+            ] {
+                let mut counted = WorldGroups::<T>::default();
+                groups.iter().for_each(|g| counted.count(g));
+                let law = kind.consume_groups::<T>() as usize;
+                assert_eq!(
+                    counted.of(kind),
+                    CollectiveGroups {
+                        collectives: 1,
+                        groups: law
+                    },
+                    "world {}: one {kind:?}, its law's consume groups",
+                    T::RANKS
+                );
+                assert_eq!(counted.collective(), law, "no other kind's consume");
+                assert_eq!(counted.total(), groups.len());
+                assert_eq!(BakeBudget::world_verdict("fixture", 1, &counted), Ok(()));
+
+                // One consume group short — the last rank's last exchange dropped.
+                let mut short = WorldGroups::<T>::default();
+                let last = groups.iter().rposition(|g| g.kv.tp.is_some()).unwrap();
+                groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != last)
+                    .for_each(|(_, g)| short.count(g));
+                let refusal = BakeBudget::world_verdict("fixture", 1, &short).unwrap_err();
+                let named = format!(
+                    "the {}-rank world's 1 {kind:?} collective(s) lowered to {} consume \
+                     group(s), where the world's law is {law} per collective ({law} total)",
+                    T::RANKS,
+                    law - 1
+                );
+                assert!(refusal.contains(&named), "{refusal}");
             }
         }
         at_every_world!(check);
@@ -754,8 +880,8 @@ mod tests {
             let first = layout.placements[&blocks[0]];
             assert_eq!(first.segment, SegRole::Weight.segment());
             assert_eq!(first.offset % 128, 0);
-            let planned = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
-            assert_eq!(Some(first.size), planned.window_block.map(|b| b.get()));
+            let hidden = CollectiveOperand::new(CollectiveRows::Tokens, 2048);
+            assert_eq!(first.size, hidden.block_bytes(), "the down projection's all-reduce");
             for (i, tid) in blocks.iter().enumerate() {
                 let p = layout.placements[tid];
                 assert_eq!((p.segment, p.bank, p.size), (first.segment, 0, first.size));

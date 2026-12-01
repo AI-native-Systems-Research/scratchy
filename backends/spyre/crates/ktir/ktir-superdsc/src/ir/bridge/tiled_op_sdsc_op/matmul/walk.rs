@@ -432,7 +432,7 @@ pub(crate) struct Corner<A: WalkAxis> {
 
 impl<A: WalkAxis> Corner<A> {
     /// The corner component, for the offset fold.
-    pub(crate) fn elems(&self) -> u64 {
+    pub(crate) const fn elems(&self) -> u64 {
         self.elems
     }
 }
@@ -442,7 +442,7 @@ impl Corner<InAxis> {
     /// [`Walk2::kernel_shared`] walk `[in, out]`. POSITIONAL — the corner slice itself
     /// does not carry axis names, so this constructor is where "index 0 IS `in`" is
     /// asserted (valid for every constructible fp8 matmul kernel, which is 2-D W8A8).
-    pub(crate) fn fp8_kernel_in(corner: &[usize]) -> Corner<InAxis> {
+    pub(crate) const fn fp8_kernel_in(corner: &[usize]) -> Corner<InAxis> {
         Corner {
             elems: corner[0] as u64,
             _axis: PhantomData,
@@ -453,7 +453,7 @@ impl Corner<InAxis> {
 impl Corner<OutAxis> {
     /// The fp8 W8A8 KERNEL's `out` (N-column) corner: layout position 1 of the rank-2
     /// [`Walk2::kernel_shared`] walk `[in, out]`. POSITIONAL — see [`Corner::fp8_kernel_in`].
-    pub(crate) fn fp8_kernel_out(corner: &[usize]) -> Corner<OutAxis> {
+    pub(crate) const fn fp8_kernel_out(corner: &[usize]) -> Corner<OutAxis> {
         Corner {
             elems: corner[1] as u64,
             _axis: PhantomData,
@@ -464,11 +464,23 @@ impl Corner<OutAxis> {
 /// The `in` (K) EXTENT of the fp8 W8A8 kernel's device shape — the row count of its
 /// staged `[N/64, K/2, 2, 64]` pack. Positional like the corners: device extent index 0
 /// of the rank-2 `[in, out]` kernel walk.
-pub(crate) struct Fp8KernelKRows(u64);
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct Fp8KernelKRows(u64);
+
+impl crate::tape::Tokens for Fp8KernelKRows {
+    fn tokens(&self, _: &mut crate::tape::TapeWriter, out: &mut String) {
+        crate::tape::put!(out, "Fp8KernelKRows::baked({})", self.0);
+    }
+}
 
 impl Fp8KernelKRows {
+    /// The rows a bake minted, re-stated as the constant they are.
+    pub const fn baked(rows: u64) -> Fp8KernelKRows {
+        Fp8KernelKRows(rows)
+    }
+
     /// Extent index 0 of the fp8 kernel's device-extent vector (`[in, out]` order).
-    pub(crate) fn of_device_extents(host_size: &[u64]) -> Fp8KernelKRows {
+    pub(crate) const fn of_device_extents(host_size: &[u64]) -> Fp8KernelKRows {
         Fp8KernelKRows(host_size[0])
     }
 }
@@ -480,7 +492,7 @@ impl Fp8KernelKRows {
 /// (`i = 0`, `n = c·perN`, `perN % 64 == 0`) this is `c·perN·K` — per-core-contiguous.
 /// Every stride here is NAMED by its parameter's axis type; the bare-`corner[_]`
 /// arithmetic this replaces carried the same numbers with no axis attached.
-pub(crate) fn fp8_kernel_stage_off(
+pub(crate) const fn fp8_kernel_stage_off(
     i: Corner<InAxis>,
     n: Corner<OutAxis>,
     k: Fp8KernelKRows,

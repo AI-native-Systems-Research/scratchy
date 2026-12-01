@@ -47,7 +47,7 @@ pub fn gemma_moe_input(m: u32) -> LoweringInput {
         ExpertBundle::SwitchGlu,
     );
     let gemma = RouterBundle::Gemma;
-    let op = |op, inputs| OpDesc { op, m, inputs };
+    let op = |op, inputs| OpDesc::literal(op, m, inputs);
     let expert = |proj, n, inputs| {
         op(
             SubOp::ExpertMatmul {
@@ -62,30 +62,16 @@ pub fn gemma_moe_input(m: u32) -> LoweringInput {
     };
     use InputRef::{Ext, Op};
     LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
         sources: vec![
-            SourceShape { rows: m, cols: H },
-            SourceShape { rows: 1, cols: H },
-            SourceShape {
-                rows: H,
-                cols: EXPERTS,
-            },
-            SourceShape {
-                rows: 1,
-                cols: EXPERTS,
-            },
-            SourceShape {
-                rows: EXPERTS * I,
-                cols: H,
-            },
-            SourceShape {
-                rows: EXPERTS * I,
-                cols: H,
-            },
-            SourceShape {
-                rows: EXPERTS * H,
-                cols: I,
-            },
+            SourceShape::lit(m, H),
+            SourceShape::lit(1, H),
+            SourceShape::lit(H, EXPERTS),
+            SourceShape::lit(1, EXPERTS),
+            SourceShape::lit(EXPERTS * I, H),
+            SourceShape::lit(EXPERTS * I, H),
+            SourceShape::lit(EXPERTS * H, I),
         ],
         ops: vec![
             op(

@@ -400,20 +400,20 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // never counts as tensor arity.
         // An int32 `[1,1]` view (a one-block walk's page table, read at its one entry) is an
         // index, not a launcher-bound fp16 scalar: it keeps its stick.
-        let is_bound_scale = reg.v_rows == 1 && reg.v_cols == 1 && df == Df::Fp16;
+        let is_bound_scale = reg.v_rows.get() == 1 && reg.v_cols.get() == 1 && df == Df::Fp16;
         // ⭐⭐⭐ β FIRST, BEFORE THE BOUND-SCALE ARM — a `[1,1]` parameter a convert sweeps
         // (the sampler's gate at the b1 rung) is NOT a launcher-bound fp16 const: the door
         // addresses it at the 64-element device width, so the 2-B `SCALE_BYTES` placement is
         // the measured over-run (256 B against 2 B). Every OTHER `[1,1]` parameter keeps the
         // bound-scale size — its readers are broadcasts, granule-guarded at one 128-B read.
         let size = if let Some(&scale) = chained.get(&reg.tid) {
-            let words = reg.v_rows as u64 * reg.v_cols as u64;
+            let words = reg.v_rows.get() as u64 * reg.v_cols.get() as u64;
             words.div_ceil(scale as u64)
                 * ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS as u64
                 * df.word_length() as u64
         } else if convert_swept.contains(&reg.tid) {
-            reg.v_rows as u64
-                * DeviceWidth::for_convert(reg.v_cols).get() as u64
+            reg.v_rows.get() as u64
+                * DeviceWidth::for_convert(reg.v_cols.get()).get() as u64
                 * df.word_length() as u64
         } else if is_bound_scale {
             SCALE_BYTES
@@ -422,12 +422,12 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
             // dxp's entry bound (head dim 128) is gathered in pieces through its index doubled by
             // `addi32toi32`, which reads `INDEX_RUN_WORDS` words — within a walk trip's card pitch
             // where the bake places the table (`PagedStep::card_placements`), and here as wide.
-            synth_footprint_bytes(&[reg.v_rows, reg.v_cols], df).max(
+            synth_footprint_bytes(&[reg.v_rows.get(), reg.v_cols.get()], df).max(
                 u64::from(ktir_superdsc::emit::lower_ktir_to_superdsc::INDEX_RUN_WORDS)
                     * df.word_length() as u64,
             )
         } else {
-            synth_footprint_bytes(&[reg.v_rows, reg.v_cols], df)
+            synth_footprint_bytes(&[reg.v_rows.get(), reg.v_cols.get()], df)
         };
         // ⭐ THE ROLE IS THE TENSOR'S LIFECYCLE, AND EVERY ONE OF THESE IS BOUND BY THE LAUNCH: the
         // host binds an address per parameter per launch, which is what `SegRole::Activation` ("per-
@@ -535,7 +535,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
                  that writes nothing is a malformed program, not a placement to invent."
             ),
         })?;
-        let hd = out.v_cols;
+        let hd = out.v_cols.get();
         if hd == 0 {
             return Err(Error {
                 stage: "layout",
@@ -543,7 +543,8 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
                     "{name}: the output t{} states a `[{}, 0]` view, so its head dim is zero and P \
                      would be a zero-byte placement — which `resolve_seg_base`'s synth arm records \
                      the device reads as `1 << 27` flits = 16 GiB.",
-                    out.tid, out.v_rows,
+                    out.tid,
+                    out.v_rows.get(),
                 ),
             });
         }
@@ -1379,6 +1380,7 @@ mod tests {
             mask: None,
             node_out_tid: None,
             answer_rows: None,
+            values: None,
             minted: Default::default(),
             lx_plan: Default::default(),
         };

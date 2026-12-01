@@ -938,19 +938,25 @@ impl Parser {
                 .ok_or_else(|| err(lineno, format!("cannot read tensor type `{t}`")))?;
             let d = DType::from_spelling(&elem)
                 .ok_or_else(|| err(lineno, format!("unmodelled element type `{elem}` in `{t}`")))?;
-            return Ok(IrType::Tensor { dims, elem: d });
+            return Ok(IrType::Tensor {
+                dims: dims.into(),
+                elem: d,
+            });
         }
         if let Some(inner) = t.strip_prefix("memref<") {
             let (dims, elem) = parse_shaped(inner)
                 .ok_or_else(|| err(lineno, format!("cannot read memref type `{t}`")))?;
             let d = DType::from_spelling(&elem)
                 .ok_or_else(|| err(lineno, format!("unmodelled element type `{elem}` in `{t}`")))?;
-            return Ok(IrType::MemRef { dims, elem: d });
+            return Ok(IrType::MemRef {
+                dims: dims.into(),
+                elem: d,
+            });
         }
         if let Some(inner) = t.strip_prefix("!ktdp.access_tile<") {
             let (dims, _elem) = parse_shaped(inner)
                 .ok_or_else(|| err(lineno, format!("cannot read access_tile type `{t}`")))?;
-            return Ok(IrType::AccessTile { dims });
+            return Ok(IrType::AccessTile { dims: dims.into() });
         }
         // THE ABBREVIATED FORM. `ktdp.load %t : <64x128xindex> -> ...` and
         // `tt.make_tensor_descriptor ... : <f16>, <64x128xf16>` both print a type with
@@ -962,13 +968,16 @@ impl Parser {
             && let Some((dims, elem)) = parse_shaped(inner)
         {
             if elem == "index" {
-                return Ok(IrType::AccessTile { dims });
+                return Ok(IrType::AccessTile { dims: dims.into() });
             }
             if let Some(d) = DType::from_spelling(&elem) {
                 return Ok(if dims.is_empty() {
                     IrType::Ptr { elem: d }
                 } else {
-                    IrType::TensorDesc { dims, elem: d }
+                    IrType::TensorDesc {
+                        dims: dims.into(),
+                        elem: d,
+                    }
                 });
             }
         }
@@ -983,7 +992,10 @@ impl Parser {
                 .ok_or_else(|| err(lineno, format!("cannot read tensordesc type `{t}`")))?;
             let d = DType::from_spelling(&elem)
                 .ok_or_else(|| err(lineno, format!("unmodelled element type `{elem}`")))?;
-            return Ok(IrType::TensorDesc { dims, elem: d });
+            return Ok(IrType::TensorDesc {
+                dims: dims.into(),
+                elem: d,
+            });
         }
         Ok(IrType::Verbatim(t.to_string()))
     }
@@ -1476,7 +1488,7 @@ module {
         assert_eq!(
             red.result_types,
             vec![IrType::Tensor {
-                dims: vec![64],
+                dims: vec![64].into(),
                 elem: DType::F16
             }]
         );
