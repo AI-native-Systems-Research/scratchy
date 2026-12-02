@@ -25,8 +25,10 @@ What to know before you trust a card number or chase one. Each item has gone wro
   weight segment (seg1) begins at. Measured on granite-3.1-8b (#1429 7353653314, 7355662907,
   7356066470, 7356396703):
   - **An even 4 KiB page costs decode 1.2–1.7%.** At tp/4 that is 38.48–38.57 vs 38.01–38.16 ms a
-    token; at tp/1, 132.2 vs 130.0. #1511 makes every owned weight region begin on an odd page
-    (`DeviceGen::WEIGHT_STAGGER_BYTES`, `SegmentHold::weight_window`).
+    token; at tp/1, 132.2 vs 130.0. One matmul alone shows it too (~1.4%, MB1, #1429 7358488056),
+    so it is the card's. #1511 makes every owned weight region begin on an odd page
+    (`DeviceGen::WEIGHT_STAGGER_BYTES`, `SegmentHold::weight_window`), and #1518 makes every weight
+    tensor begin on one (`bundle::WEIGHT_TENSOR_ALIGN_BYTES`): gemma-4-12b decode −0.6%.
   - **Inside the odd pages, a further ~0.1–0.3% depends on the model's own weight layout**: granite
     and gemma order the residues differently, and no model-free measurement predicts either. It is
     not a lever. Never pin a residue fit to the models you measured; a placement rule must be the
@@ -41,6 +43,12 @@ What to know before you trust a card number or chase one. Each item has gone wro
   over main's tapes.
 - Ruled out, so don't re-measure it: the KV pool's size and its banks' placement don't move decode
   (pool 64–96 units, flat to 0.1 ms; #1429 7350113925…7350126472).
+- Tried and dropped, so don't retry it:
+  - **Allocating the decode owner before the anchor ("decode-first")** steadies decode but moves
+    the lottery onto prefill. TTFT spiked in 3 of 8 runs and cold prefill rose 12.6 ms
+    (#1429 7360784257).
+  - **Pinning a base residue**, a constant fit to the models measured (#1513, closed).
+  - **Staggering a weight's stick columns**, which streams no faster (MB2).
 
 ## 2. A comparison is only as good as its conditions
 
