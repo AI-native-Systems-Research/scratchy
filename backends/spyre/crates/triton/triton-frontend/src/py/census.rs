@@ -51,6 +51,9 @@ pub const TL_FUNCTIONS: &[&str] = &[
     // `amax(|x|)` (`moe.py`). The floating `math.absf` arm only.
     "abs",
     "arange",
+    // Not in the five-fixture census: the gathered MoE's `x.expand(tokens, top_k, ...)`
+    // (`moe.py`), a one-row tile grown over the slot axis. `tt.broadcast`.
+    "broadcast_to",
     "dot",
     "exp",
     // Not in the five-fixture census: the sampler's [1] -> [1, 1] seam (`argmax_first_max.py`).

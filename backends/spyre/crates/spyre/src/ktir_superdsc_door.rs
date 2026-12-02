@@ -88,10 +88,11 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
     // The name is still the program's identity for the emulator (which keys functions by it) and for
     // the descriptor suffixes, so it is READ — but nothing is parsed out of it.
     let name = k.func.name;
-    // ⭐ A PROGRAM THAT WALKS reads its windows at trip 0 (`loop_fold::flatten`), which the walk
-    // itself does — the top-level `regions` reading below stops at the loop. Whatever it computes:
-    // the loop is the program's shape, not its kind.
-    if ktir_superdsc::emit::loop_fold::walks(k) {
+    // ⭐ A PROGRAM THE SCRATCHPAD PLAN DIVIDES (`lx_plan::planned`: it walks, or it has a batched
+    // contraction) lowers through the plan's walk — a walk reads its windows at trip 0
+    // (`loop_fold::flatten`), which the walk itself does, and the top-level `regions` reading below
+    // stops at the loop. Whatever it computes: the shape is the program's, not its kind.
+    if ktir_superdsc::emit::lx_plan::planned(k) {
         return lower_walk(k, layout, sym_id_base, quantized);
     }
     let r = regions(k)?;

@@ -2642,6 +2642,16 @@ impl<'a> CodeGen<'a> {
                     .map(Val::Ir)
                     .map_err(|e| Self::located(e, pos))
             }
+            // `tl.broadcast_to(input, shape)` -> `tt.broadcast` (upstream `semantic.broadcast_impl_shape`):
+            // a unit dim grown to `shape`'s extent, the gathered MoE's `x.expand(top_k, ...)`.
+            "broadcast_to" => {
+                let x = self.ir_arg(&get(0, "input"), "tl.broadcast_to", pos)?;
+                let shape = self.const_shape(&get(1, "shape"), "tl.broadcast_to", pos)?;
+                self.sem
+                    .broadcast_to(x, &shape)
+                    .map(Val::Ir)
+                    .map_err(|e| Self::located(e, pos))
+            }
             // `tl.expand_dims(input, axis)` -> `tt.expand_dims` (the axis attribute). The
             // unit-dim insertion a reduced [1] needs before a unit-dim broadcast can meet
             // the tile domain -- see `census::TL_FUNCTIONS`'s entry for the construct's

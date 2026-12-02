@@ -274,24 +274,38 @@ fn moe_form(
     build(name, "spyre/moe", kernel, &sig, &constexprs)
 }
 
-/// `moe_gathered` at two tokens, its slots one stick; its scratch is the routed ids, weights and
-/// activations.
+/// `moe_gathered` at two tokens, its slots and entries one stick each; its constants, then its
+/// scratch (`kernels/moe.py`'s contract).
 pub fn moe() -> Case {
     moe_form(
         "moe",
         "moe_gathered",
-        &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")],
+        &[
+            ("lanes", "*fp16"),
+            ("slots", "*fp16"),
+            ("spread_cr", "*fp16"),
+            ("entry_off_cr", "*fp16"),
+            ("spread_rc", "*fp16"),
+            ("entry_off_rc", "*fp16"),
+            ("slot_eye", "*fp16"),
+            ("slot_rows", "*i32"),
+            ("chunk_rows", "*i32"),
+            ("ids", "*fp16"),
+            ("wts", "*fp16"),
+            ("entries", "*i32"),
+            ("acts", "*fp16"),
+        ],
         2,
-        &[("SLOTS", 64)],
+        &[("SLOTS", 64), ("ENT", 64)],
     )
 }
 
-/// `moe_persistent` at four tokens; its scratch is every expert's activations.
+/// `moe_persistent` at four tokens; its constant, then every expert's activations.
 pub fn moe_persistent() -> Case {
     moe_form(
         "moe_persistent",
         "moe_persistent",
-        &[("act", "*fp16")],
+        &[("lanes", "*fp16"), ("act", "*fp16")],
         4,
         &[],
     )

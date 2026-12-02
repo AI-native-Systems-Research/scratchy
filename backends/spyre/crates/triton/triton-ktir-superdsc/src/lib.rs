@@ -838,17 +838,20 @@ pub fn emit_whole<T: ktir_superdsc::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let mut sym = 0i64;
-    ktir_superdsc::emit::whole_function::lower_function(
-        node,
-        layout,
-        &mut sym,
-        None,
-        &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
-    )
-    .map_err(|e| Error {
-        stage: "whole-function",
-        message: format!("{e:?}"),
-    })
+    let quantized = &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
+    // A program the scratchpad plan divides lowers through its walk, as the card door lowers it.
+    if ktir_superdsc::emit::lx_plan::planned(node) {
+        return ktir_superdsc::emit::whole_function::lower_walk(node, layout, &mut sym, quantized)
+            .map_err(|e| Error {
+                stage: "whole-function",
+                message: format!("{e:?}"),
+            });
+    }
+    ktir_superdsc::emit::whole_function::lower_function(node, layout, &mut sym, None, quantized)
+        .map_err(|e| Error {
+            stage: "whole-function",
+            message: format!("{e:?}"),
+        })
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════

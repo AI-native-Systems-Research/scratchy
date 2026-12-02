@@ -35,6 +35,8 @@ const CHUNKS: usize = 2;
 const S: usize = H / CHUNKS;
 /// The gathered kernel's slot tile: `TOP_K` in whole 64-lane sticks.
 const SLOTS: usize = TOP_K.div_ceil(64) * 64;
+/// The gathered kernel's entry tile: `TOP_K * CHUNKS` in whole 64-lane sticks.
+const ENT: usize = (TOP_K * CHUNKS).div_ceil(64) * 64;
 
 /// The operands both kernels share, in order.
 const SHARED: &[(&str, &str)] = &[
@@ -46,11 +48,25 @@ const SHARED: &[(&str, &str)] = &[
     ("out", "*fp16"),
 ];
 
-/// `moe_gathered`'s scratch.
-const GATHERED_SCRATCH: &[(&str, &str)] = &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")];
+/// `moe_gathered`'s constants, then its scratch.
+const GATHERED_EXTRA: &[(&str, &str)] = &[
+    ("lanes", "*fp16"),
+    ("slots", "*fp16"),
+    ("spread_cr", "*fp16"),
+    ("entry_off_cr", "*fp16"),
+    ("spread_rc", "*fp16"),
+    ("entry_off_rc", "*fp16"),
+    ("slot_eye", "*fp16"),
+    ("slot_rows", "*i32"),
+    ("chunk_rows", "*i32"),
+    ("ids", "*fp16"),
+    ("wts", "*fp16"),
+    ("entries", "*i32"),
+    ("acts", "*fp16"),
+];
 
-/// `moe_persistent`'s scratch.
-const PERSISTENT_SCRATCH: &[(&str, &str)] = &[("act", "*fp16")];
+/// `moe_persistent`'s constant, then its scratch.
+const PERSISTENT_EXTRA: &[(&str, &str)] = &[("lanes", "*fp16"), ("act", "*fp16")];
 
 /// `kernel`'s spec: the shared operands then `scratch`, the shared constexprs then `extra`.
 fn spec(
@@ -254,16 +270,59 @@ fn reference(x: &Inputs, gathered: bool, shift: bool) -> Vec<f64> {
     out
 }
 
-/// Run `f` on `x` with `scratch` (each its shape and dtype) after the shared operands.
-fn execute(
-    f: &IRFunction<'static>,
-    x: &Inputs,
-    scratch: Vec<(Vec<usize>, DType)>,
-) -> HashMap<usize, Vec<f64>> {
-    use ktir_emulator::latency::HardwareConfig;
-    let f16b = |v: &[f64]| {
-        ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+fn f16b(v: &[f64]) -> Vec<u8> {
+    ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+}
+
+/// One bound parameter after the shared operands: a constant's values, or scratch (zeros).
+enum Extra {
+    Const(Vec<f64>, Vec<usize>),
+    ConstI32(Vec<i32>, Vec<usize>),
+    Scratch(Vec<usize>, DType),
+}
+
+/// The kernels' constant inputs (`kernels/moe.py`'s module doc), each `(values, shape)`.
+fn lanes() -> Extra {
+    Extra::Const((1..=E).map(|e| e as f64).collect(), vec![1, E])
+}
+
+fn gathered_consts(tokens: usize) -> [Extra; 9] {
+    let rc = TOP_K * CHUNKS;
+    let slots = (0..SLOTS).map(|j| j as f64).collect();
+    // A `[rows, ENT]` table: `value(r)` at `[row(r), r]` for every entry `r`, else 0.
+    let table = |rows: usize, at: &dyn Fn(usize) -> (usize, f64)| {
+        let mut t = vec![0.0; rows * ENT];
+        for r in 0..rc {
+            let (row, v) = at(r);
+            t[row * ENT + r] = v;
+        }
+        Extra::Const(t, vec![rows, ENT])
     };
+    let mut eye = vec![0.0; rc * SLOTS];
+    for r in 0..rc {
+        eye[r * SLOTS + r / CHUNKS] = 1.0;
+    }
+    [
+        lanes(),
+        Extra::Const(slots, vec![1, SLOTS]),
+        table(SLOTS, &|r| (r % TOP_K, CHUNKS as f64)),
+        table(1, &|r| (0, (r / TOP_K) as f64)),
+        table(SLOTS, &|r| (r / CHUNKS, CHUNKS as f64)),
+        table(1, &|r| (0, (r % CHUNKS) as f64)),
+        Extra::Const(eye, vec![rc, SLOTS]),
+        Extra::ConstI32((0..rc).map(|r| (r / CHUNKS) as i32).collect(), vec![rc]),
+        Extra::ConstI32(
+            (0..tokens * rc)
+                .map(|i| ((i / rc) * CHUNKS + (i % rc) / TOP_K) as i32)
+                .collect(),
+            vec![tokens * rc],
+        ),
+    ]
+}
+
+/// Run `f` on `x` with `extra` bound after the shared operands.
+fn execute(f: &IRFunction<'static>, x: &Inputs, extra: Vec<Extra>) -> HashMap<usize, Vec<f64>> {
+    use ktir_emulator::latency::HardwareConfig;
     let t = x.tokens;
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&x.x), vec![t, H], DType::F16),
@@ -273,10 +332,20 @@ fn execute(
         (f16b(&x.down), vec![E * CHUNKS, I, S], DType::F16),
         (f16b(&vec![0.0; t * H]), vec![t, H], DType::F16),
     ];
-    for (shape, dtype) in scratch {
-        let n: usize = shape.iter().product();
-        let width = if dtype == DType::I32 { 4 } else { 2 };
-        bound.push((vec![0u8; n * width], shape, dtype));
+    for e in extra {
+        bound.push(match e {
+            Extra::Const(v, shape) => (f16b(&v), shape, DType::F16),
+            Extra::ConstI32(v, shape) => (
+                v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                shape,
+                DType::I32,
+            ),
+            Extra::Scratch(shape, dtype) => {
+                let n: usize = shape.iter().product();
+                let width = if dtype == DType::I32 { 4 } else { 2 };
+                (vec![0u8; n * width], shape, dtype)
+            }
+        });
     }
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     assert_eq!(
@@ -339,23 +408,22 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
     const TOKENS: usize = 2;
     let f = lowered(&spec(
         "moe_gathered",
-        GATHERED_SCRATCH,
+        GATHERED_EXTRA,
         TOKENS,
-        &[("SLOTS", SLOTS)],
+        &[("SLOTS", SLOTS), ("ENT", ENT)],
     ));
     let x = inputs(TOKENS);
-    let read = execute(
-        &f,
-        &x,
-        vec![
-            (vec![TOKENS, SLOTS], DType::I32),
-            (vec![TOKENS, SLOTS], DType::F16),
-            (vec![TOKENS * TOP_K, I], DType::F16),
-        ],
-    );
+    let mut extra: Vec<Extra> = gathered_consts(TOKENS).into_iter().collect();
+    extra.extend([
+        Extra::Scratch(vec![TOKENS, SLOTS], DType::F16),
+        Extra::Scratch(vec![TOKENS, SLOTS], DType::F16),
+        Extra::Scratch(vec![TOKENS, 2 * ENT], DType::I32),
+        Extra::Scratch(vec![TOP_K, I], DType::F16),
+    ]);
+    let read = execute(&f, &x, extra);
     // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be
     // the reference's top-k.
-    let got_ids: Vec<usize> = read[&6]
+    let got_ids: Vec<usize> = read[&15]
         .chunks(SLOTS)
         .flat_map(|row| row[..TOP_K].iter().map(|&v| v as usize))
         .collect();
@@ -367,8 +435,12 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
 #[test]
 fn the_executed_persistent_kernel_computes_the_references_persistent_moe() {
     const TOKENS: usize = 4;
-    let f = lowered(&spec("moe_persistent", PERSISTENT_SCRATCH, TOKENS, &[]));
+    let f = lowered(&spec("moe_persistent", PERSISTENT_EXTRA, TOKENS, &[]));
     let x = inputs(TOKENS);
-    let read = execute(&f, &x, vec![(vec![E * TOKENS, I], DType::F16)]);
+    let read = execute(
+        &f,
+        &x,
+        vec![lanes(), Extra::Scratch(vec![E * TOKENS, I], DType::F16)],
+    );
     compare("moe_persistent", &x, &read[&5], false);
 }

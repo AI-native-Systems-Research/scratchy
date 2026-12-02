@@ -191,6 +191,12 @@ fn main() {
         {
             refused!("cache", e);
         }
+        // The MoE kernel's expert pools are allocated row-outermost, as spyre-inference stages them.
+        if program == Program::Moe
+            && let Err(e) = triton_ktir_superdsc::layout::allocate_expert_pools(&node, &layout)
+        {
+            refused!("pools", e);
+        }
         match triton_ktir_superdsc::emit_whole::<ktir_superdsc::collective::TpWorld<1>>(
             &node,
             Some(&layout),

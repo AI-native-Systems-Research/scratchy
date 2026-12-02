@@ -6018,11 +6018,30 @@ mod production_ktir_dump {
         for (kernel, scratch, tokens, extra) in [
             (
                 "moe_gathered",
-                &[("ids", "*i32"), ("wts", "*fp16"), ("act", "*fp16")][..],
+                &[
+                    ("lanes", "*fp16"),
+                    ("slots", "*fp16"),
+                    ("spread_cr", "*fp16"),
+                    ("entry_off_cr", "*fp16"),
+                    ("spread_rc", "*fp16"),
+                    ("entry_off_rc", "*fp16"),
+                    ("slot_eye", "*fp16"),
+                    ("slot_rows", "*i32"),
+                    ("chunk_rows", "*i32"),
+                    ("ids", "*fp16"),
+                    ("wts", "*fp16"),
+                    ("entries", "*i32"),
+                    ("acts", "*fp16"),
+                ][..],
                 2,
-                &[("SLOTS", Val::Int(64))][..],
+                &[("SLOTS", Val::Int(64)), ("ENT", Val::Int(64))][..],
             ),
-            ("moe_persistent", &[("act", "*fp16")][..], 4, &[][..]),
+            (
+                "moe_persistent",
+                &[("lanes", "*fp16"), ("act", "*fp16")][..],
+                4,
+                &[][..],
+            ),
         ] {
             let ptrs: Vec<(&str, &str)> = [
                 ("x", "*fp16"),

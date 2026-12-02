@@ -97,16 +97,19 @@ def cases():
     consts = {"TOKENS": "constexpr", "H": "constexpr", "I": "constexpr", "E": "constexpr",
               "TOP_K": "constexpr", "CHUNKS": "constexpr"}
     geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2}
+    gathered = {n: "*fp16" for n in ("lanes", "slots", "spread_cr", "entry_off_cr", "spread_rc",
+                                     "entry_off_rc", "slot_eye")}
+    gathered.update({"slot_rows": "*i32", "chunk_rows": "*i32", "ids": "*fp16", "wts": "*fp16",
+                     "entries": "*i32", "acts": "*fp16"})
     out.append(dict(
         name="moe", fn=moe.moe_gathered,
-        signature={**shared, "ids": "*i32", "wts": "*fp16", "act": "*fp16", **consts,
-                   "SLOTS": "constexpr"},
-        constexprs={"TOKENS": 2, **geometry, "SLOTS": 64},
+        signature={**shared, **gathered, **consts, "SLOTS": "constexpr", "ENT": "constexpr"},
+        constexprs={"TOKENS": 2, **geometry, "SLOTS": 64, "ENT": 64},
         grid=(1,),
     ))
     out.append(dict(
         name="moe_persistent", fn=moe.moe_persistent,
-        signature={**shared, "act": "*fp16", **consts},
+        signature={**shared, "lanes": "*fp16", "act": "*fp16", **consts},
         constexprs={"TOKENS": 4, **geometry},
         grid=(1,),
     ))

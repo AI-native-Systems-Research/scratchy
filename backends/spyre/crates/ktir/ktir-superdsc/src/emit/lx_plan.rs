@@ -125,17 +125,25 @@ pub(crate) fn plan<T: crate::collective::Tp>(
     // order would otherwise find a key an earlier probe recorded under a tid this probe has since
     // handed to a different value, and address the two as one tensor.
     let initial = record();
+    let mut own_refusal: Option<Error> = None;
     for groups in std::iter::once(None).chain(candidates.map(Some)) {
         *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = initial.clone();
         let copy = layout.clone();
         copy.lx_division.set(groups);
         *copy.lx_probe.borrow_mut() = Some(Vec::new());
         // A division the program cannot take — a form that refuses its shape — is no candidate, as
-        // torch-spyre's search drops an illegal split; the ops' own division must lower.
+        // torch-spyre's search drops an illegal split. The ops' own division is one candidate among
+        // them: a program whose batched contraction only fits one batch a core (a gathered MoE's
+        // expert entries, a megabyte each) lowers under that division and no other. Its refusal is
+        // the plan's only when no division lowers.
         let ops = match probe(&copy) {
             Ok(ops) => ops,
-            Err(_) if groups.is_some() => continue,
-            Err(e) => return Err(e),
+            Err(e) => {
+                if groups.is_none() {
+                    own_refusal = Some(e);
+                }
+                continue;
+            }
         };
         let touches = copy.lx_probe.borrow_mut().take().unwrap_or_default();
         let life = lifetimes(ops.iter().map(|e| {
@@ -169,7 +177,11 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             best = Some((in_hbm, groups, chosen, record()));
         }
     }
-    let (_, groups, chosen, minted_under) = best.unwrap_or_default();
+    let (_, groups, chosen, minted_under) = match (best, own_refusal) {
+        (Some(best), _) => best,
+        (None, Some(e)) => return Err(e),
+        (None, None) => Default::default(),
+    };
     // The real lowering mints as the chosen division's probe did, so the record it replays is that
     // probe's, whichever candidate ran last.
     *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = minted_under;
@@ -198,6 +210,15 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         pinned,
     });
     Ok(())
+}
+
+/// ⭐ WHETHER THE SCRATCHPAD PLAN DIVIDES `node` — the one statement every dispatcher reads. A program
+/// that walks is planned (its trips' intermediates and carries are what the plan keeps in LX), and
+/// so is a straight-line one with a batched contraction: torch-spyre's search divides every
+/// compiled kernel, and a contraction whose kernels fit a core only one batch a core (a gathered
+/// MoE's expert entries) lowers under the plan's batch division and under no other.
+pub fn planned(node: &KtirNode) -> bool {
+    super::loop_fold::walks(node) || !batch_groups(node).is_empty()
 }
 
 /// The batches of `node`'s batched contractions — `linalg.batch_matmul`'s `[b, m, n]` leading extent,

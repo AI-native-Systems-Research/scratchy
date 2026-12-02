@@ -100,6 +100,31 @@ fn registry_at_trip0(
 /// Calls [`regions`] itself so the driver needs nothing but the node. A `regions` failure is
 /// reported under the SAME stage label [`crate::emit_node`] uses for it, so adding a layout does not
 /// move where a program that never had a readable parameter list is refused.
+/// Where `kernels/moe.py` takes its expert pools: `gate`, `up` and `down` are parameters 2, 3 and 4
+/// of both its forms, the positions the splice binds the model's pools at.
+const EXPERT_POOL_PARAMS: [usize; 3] = [2, 3, 4];
+
+/// ⭐ THE EXPERT POOLS' ALLOCATION IN A ONE-KERNEL BUNDLE — spyre-inference's
+/// `_to_spyre_expert_weight(kernel_order=True)`: each pool is allocated row-outermost, so one entry
+/// (a row) is one contiguous run, and a gather of the entries a step routes to is one copy each —
+/// the bytes a batched contraction reads as its kernels. A model bundle's pools are placed where the
+/// bake places them.
+pub fn allocate_expert_pools(node: &KtirNode, layout: &BundleLayout) -> Result<(), String> {
+    for i in EXPERT_POOL_PARAMS {
+        let Some(b) = node.bindings.get(i) else {
+            return Err(format!(
+                "{}: the MoE kernel binds {} buffers, so no expert pool at parameter {i}",
+                node.func.name,
+                node.bindings.len()
+            ));
+        };
+        layout
+            .allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(b.get())
+            .map_err(|e| e.0)?;
+    }
+    Ok(())
+}
+
 /// Where spyre-inference's paged kernels take the KV cache: `k_pages`/`v_pages` (the write's
 /// `k_rows`/`v_rows`) are parameters 2 and 3 of every one, the positions the splice's `lower_attn`
 /// and `lower_kv_write` bind the model's cache at.
