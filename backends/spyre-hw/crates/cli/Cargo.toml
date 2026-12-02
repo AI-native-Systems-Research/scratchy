@@ -29,6 +29,10 @@ spyre-hw = [
   "scratchy-target-spyre-models/spyre-hw",
   # `spyre bundle run`: the card's executor, directly.
   "dep:scratchy-target-spyre-card",
+  # `spyre card info`: flex-rs's card placement and PCIe root reads, and a subscriber for the
+  # log lines flex-rs states a probed card's open and close in.
+  "dep:flex-rs",
+  "dep:tracing-subscriber",
   # THE CARD'S KV CACHE IS FLOAT8 BY DEFAULT: every model whose KV heads are whole float8 sticks
   # stores it as float8 e4m3; `kv/dense` named keeps every model's 16-bit cache.
   "kv/fp8",
@@ -50,6 +54,11 @@ alloc-census = ["spyre-hw", "scratchy-target-spyre-worker/alloc-census", "flex-r
 name = "spyre"
 path = "src/main.rs"
 
+# `spyre card info`'s card-free half (sysfs, the topology file, the report), a library so every
+# build compiles it and its tests run without a card.
+[lib]
+path = "src/lib.rs"
+
 [dependencies]
 # The shared commands (`scratchy_cli::run`), with model-name completion.
 scratchy-cli = { workspace = true, features = ["model"] }
@@ -57,12 +66,20 @@ scratchy-cli = { workspace = true, features = ["model"] }
 scratchy-target-spyre-worker = { workspace = true }
 # The compiled models, named here only so a card binary turns on their device compile.
 scratchy-target-spyre-models = { path = "../../../spyre/crates/models" }
+# `card info`'s "largest world" is one of the worlds a build can name (`WORLDS`), read from here.
+scratchy-tp-world = { path = "../../../../crates/core/tp-world" }
 # `spyre bundle run` ONLY: launching a bundle this binary did not bake needs the card's executor
 # directly. Reachable only under `spyre-hw`.
 scratchy-target-spyre-card = { path = "../card", optional = true }
 # THE ZERO-ALLOC PROOF INSTRUMENT (`alloc-census` feature): main.rs registers flex-rs's
 # census allocator as this binary's global allocator, which needs the crate named here.
+# `spyre card info` (`spyre-hw`) reads each card's NUMA placement and PCIe root through it.
 flex-rs = { workspace = true, optional = true }
+# `spyre card info --probe` (`spyre-hw`): flex-rs's own log lines for a probed card, on stderr.
+tracing-subscriber = { workspace = true, optional = true }
+# `spyre card info`'s topology file and `--json` report.
+serde = { workspace = true }
+serde_json = { workspace = true }
 # THE MODEL SCOPE, for CLI feature reachability: `--features model/<stem>` selects through
 # scratchy-models' own features, as `scr`'s `model` alias does (the same package, so the same
 # features). `quant` and `tp` likewise: `--features quant/<preset>`, `--features tp/<W>`.
