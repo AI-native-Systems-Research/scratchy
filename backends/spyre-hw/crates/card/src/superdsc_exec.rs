@@ -3174,10 +3174,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
             // at the same page-rounded extent its host shadow is, so the boot send's
             // rounded prefix walks inside it (a raw-sized region stops the walk one page
-            // short; `DevAddr::alloc`'s own granularity is not this law). The weights begin on an
-            // odd page ([`alloc_weight_region`]).
+            // short; `DevAddr::alloc`'s own granularity is not this law). A segment that holds
+            // weights (`WeightTail::holds_weights`: the weight segment and a spilled tail's slot)
+            // begins on an odd page ([`alloc_weight_region`]).
             let bytes = self.segment_bytes[i];
-            let region = if i == SEG_WEIGHT.get() {
+            let region = if self.code.layout.weight_tail.holds_weights(i) {
                 alloc_weight_region(self.card, hold, bytes)
             } else {
                 DevAddr::alloc(

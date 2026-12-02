@@ -156,6 +156,15 @@ pub const fn page_cover(bytes: u64) -> u64 {
 pub const WEIGHT_STAGGER_BYTES: u64 =
     <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_STAGGER_BYTES;
 
+/// ⭐ WHERE A RESIDENT WEIGHT TENSOR BEGINS INSIDE ITS WEIGHT REGION — a whole number of
+/// [`WEIGHT_STAGGER_BYTES`] page pairs in. The region itself begins on an odd stagger page
+/// ([`SegmentHold::weight_window`]), so every weight tensor of every model begins on an odd page.
+/// The base alone is not enough: a tensor packed a sub-page or an odd number of pages into the
+/// region begins on an even page from an odd base (41% of gemma-4-12b tp/4's weight bytes, #1429
+/// 7358847637), and the device streams weights ~1.4% slower from an even page (one matmul, no
+/// model, MB1, 7358488056).
+pub const WEIGHT_TENSOR_ALIGN_BYTES: u64 = 2 * WEIGHT_STAGGER_BYTES;
+
 /// A weight region's bytes inside its allocation ([`SegmentHold::weight_window`]): `skip` bytes in,
 /// `size` long.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

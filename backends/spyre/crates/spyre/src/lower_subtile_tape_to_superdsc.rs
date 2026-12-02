@@ -986,12 +986,18 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ── Pack WEIGHTS (seg1) + ACTIVATIONS (seg0) + LOGITS (seg4): all simultaneously
     //    live within their role (weights resident the whole program; the single
     //    logits row lives to the end), so dense contiguous packing by tensor id. ──
+    // ⭐ A WEIGHT BEGINS ON AN ODD PAGE: every weight region begins on one (`weight_window`), and a
+    // weight tensor begins a whole number of page pairs into its region
+    // (`bundle::WEIGHT_TENSOR_ALIGN_BYTES`), so every weight tensor of every model begins on one.
     let pack = |tid: u32,
                 role: SegRole,
                 seg_bytes: &mut [u64; 7],
                 place: &mut std::collections::BTreeMap<u32, TensorPlacement>| {
         let seg = role.segment();
-        let off = seg_bytes[seg];
+        let off = match role {
+            SegRole::Weight => seg_bytes[seg].next_multiple_of(bundle::WEIGHT_TENSOR_ALIGN_BYTES),
+            _ => seg_bytes[seg],
+        };
         let sz = nbytes(tid);
         place.insert(
             tid,
@@ -1908,7 +1914,9 @@ fn spill_weight_tail(
         // intermediates pack above it. That is deliberate and load-bearing: the runtime hands each
         // borrowing session a COPY of `[0, tail_len)` of this segment (the slot cannot be aliased),
         // and one image is only portable to a bundle of a different extent if the tail starts at 0.
-        let off = align128(seg_bytes[spill]);
+        // A spilled weight is a weight: it begins a whole number of page pairs into its slot, as in
+        // the weight segment (`bundle::WEIGHT_TENSOR_ALIGN_BYTES`), so the first still sits at 0.
+        let off = seg_bytes[spill].next_multiple_of(bundle::WEIGHT_TENSOR_ALIGN_BYTES);
         let p = placements.get_mut(&tid).expect("tid came from this map");
         p.segment = spill;
         p.offset = off;

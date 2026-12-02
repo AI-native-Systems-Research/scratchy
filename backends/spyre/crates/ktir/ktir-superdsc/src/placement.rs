@@ -129,6 +129,17 @@ pub enum WeightTail {
     Spilled { segment: u32, bytes: u64 },
 }
 
+impl WeightTail {
+    /// ⭐ WHETHER SEGMENT `seg` HOLDS WEIGHTS — the weight segment, and the slot a spilled tail moved
+    /// to. The one statement of which regions are weight regions: the bake's residency charges them
+    /// as weight regions and the card allocates them as weight regions (their weights begin on an
+    /// odd page).
+    pub fn holds_weights(self, seg: usize) -> bool {
+        seg == SegRole::Weight.segment()
+            || matches!(self, WeightTail::Spilled { segment, .. } if segment as usize == seg)
+    }
+}
+
 // ⛔⛔⛔ THERE IS NO `MAX_PAGES_PER_REQUEST` AND NO `MAX_FOLD_PASSES`, AND THE GUARD THAT TIED THEM
 // TO THE ROW CONST IS GONE WITH ALL THREE.
 //
