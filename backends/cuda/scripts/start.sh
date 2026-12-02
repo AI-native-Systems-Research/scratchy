@@ -1,5 +1,6 @@
 #!/bin/bash
 # usage: start.sh SCENARIO ENGINE MODEL [REP]
+#        start.sh record DIR...   (rebuild each pod logs DIR's start-*.json from its saved files)
 #   SCENARIO s1 (the engine's image, weights on disk: downloaded first, outside the clock) | s2
 #            (the engine's image, weights downloaded, inside the clock) | s3 (installed from source
 #            or PyPI in a minimal CUDA pod, weights downloaded in the pod)
@@ -28,6 +29,64 @@ SD=$(cd "$(dirname "$0")" && pwd)
 SCEN=$1; ENGINE=$2; MODEL=$3; REP=${4:-1}
 k(){ kubectl ${KUBE_CONTEXT:+--context "$KUBE_CONTEXT"} -n "$NAMESPACE" "$@"; }
 notrun(){ echo "NOT RUN: $*"; exit 2; }
+# ── the record: Kubernetes' times (1 s resolution) and the pod's own stamps. One rule for a run that
+# just ended and for `start.sh record DIR...`: it reads only the pod's saved pod.json, events.json and
+# phases.txt (the scenario, engine, model and repetition from the pod's name; the image and the
+# checkpoint from its spec), so a record can be rebuilt with no kubectl. ──
+record() {
+  local d=$1 pod scen engine model rep
+  [ -s "$d/pod.json" ] && [ -f "$d/events.json" ] && [ -f "$d/phases.txt" ] ||
+    { echo "NOT RECORDED: $d lacks pod.json, events.json or phases.txt"; return 1; }
+  pod=$(jq -r .metadata.name "$d/pod.json")
+  IFS=- read -r scen engine model rep <<<"${pod#scratchy-cuda-start-}"
+  jq -n --arg scenario "$scen" --arg engine "$engine" --arg model "$model" --argjson rep "${rep#r}" --arg pod "$pod" \
+    --slurpfile podjson "$d/pod.json" --slurpfile events "$d/events.json" --rawfile phases "$d/phases.txt" '
+  def t: sub("\\.[0-9]+"; "") | sub("(?<z>[+-][0-9]{2}:[0-9]{2}|Z)$"; "Z") | fromdateiso8601;
+  ($podjson[0]) as $p
+  | ($p.spec.containers | map(select(.name == "engine")) | first) as $engine_c
+  | ($engine_c.env // [] | map({key: .name, value: .value}) | from_entries) as $env
+  | ($p.metadata.creationTimestamp | t) as $created
+  | ($p.status.conditions // [] | map(select(.type == "PodScheduled")) | first | .lastTransitionTime | t?) as $scheduled
+  | ($events[0].items // [] | map({reason, message, at: ((.eventTime // .firstTimestamp // .lastTimestamp) | t?), container: .involvedObject.fieldPath})) as $ev
+  | ($phases | split("\n") | map(select(test("^[a-z_]+ [0-9.]+$")) | split(" ") | {key: .[0], value: (.[1] | tonumber)}) | from_entries) as $ph
+  | ($ev | map(select(.reason == "Pulling" and (.container // "" | test("engine")))) | first | .at) as $pulling
+  | ($ev | map(select(.reason == "Pulled" and (.container // "" | test("engine")))) | first) as $pulled
+  | {scenario: $scenario, engine: $engine, model: $model, rep: $rep, pod: $pod, image: $engine_c.image, checkpoint: "\($env.REPO)@\($env.REV)",
+     created_s: $created, scheduled_s: $scheduled, node: $p.spec.nodeName,
+     image_cached: (($pulled.message // "") | test("already present")),
+     pulled_message: $pulled.message,
+     stamps: $ph, events: $ev,
+     answer: {http_200: ($phases | test("HTTP 200")), paris: ($phases | test("PARIS yes")), failed: ($phases | test("FAILED"))},
+     phases: {
+       schedule: (if $scheduled then $scheduled - $created else null end),
+       # An image already on the node pulls in no time: 0, with image_cached saying so.
+       pull: (if $pulling and $pulled.at then $pulled.at - $pulling
+              elif (($pulled.message // "") | test("already present")) then 0 else null end),
+       install: (if $ph.install_done then $ph.install_done - $ph.install_start else null end),
+       weights: (if $ph.weights_done then $ph.weights_done - $ph.weights_start else null end),
+       server_init: (if $ph.server_ready then $ph.server_ready - $ph.server_start else null end),
+       first_answer: (if $ph.france_back then $ph.france_back - $ph.france_sent else null end)},
+     wall_s: (if $ph.france_back then $ph.france_back - $created else null end),
+     scheduling_over_60s: (if $scheduled then ($scheduled - $created) > 60 else null end)}
+  # The start time. s1 (weights on disk): schedule + pull + server init + first answer, the download
+  # before it recorded as its own phase and left out. s2, s3: the wall clock, creation to answer.
+  | .clock = (if $scenario == "s1" then "schedule + pull + server_init + first_answer (the download is outside)" else "creation to answer" end)
+  | .total_s = (if $scenario == "s1" then
+        (if ([.phases.schedule, .phases.pull, .phases.server_init, .phases.first_answer] | all(. != null))
+         then .phases.schedule + .phases.pull + .phases.server_init + .phases.first_answer else null end)
+      else .wall_s end)
+  # What no phase covers on the wall clock (the container start after the pull, the downloader'"'"'s
+  # own setup, the gaps between stamps), so a sum of phases never passes for the wall clock unseen.
+  | .unaccounted_s = (if .wall_s then .wall_s - ([.phases[] | numbers] | add) else null end)' \
+    > "$d/start-$scen-$engine-$model.json" || { echo "could not assemble the record: $d"; return 1; }
+}
+# `start.sh record DIR...`: rebuild each DIR's start-*.json from its saved files.
+if [ "$1" = record ]; then
+  shift
+  [ $# -gt 0 ] || notrun "record needs a pod's logs directory"
+  for d in "$@"; do record "$d" || exit 1; done
+  exit 0
+fi
 case "$SCEN" in s1|s2|s3) ;; *) notrun "SCENARIO must be s1, s2 or s3";; esac
 case "$ENGINE" in scratchy|vllm) ;; *) notrun "ENGINE must be scratchy or vllm";; esac
 # The pins e2e.sh serves (the checkpoint, its revision, the scratchy model feature and the pin
@@ -217,43 +276,6 @@ for f in phases.txt france.txt server.log install.log download.log; do
 done
 [ "$SCEN" != s3 ] && k logs $POD -c weights > $out/init-weights.log 2>&1
 
-# ── the record: Kubernetes' times (1 s resolution) and the pod's own stamps ──
-jq -n --arg scenario $SCEN --arg engine $ENGINE --arg model $MODEL --argjson rep $REP --arg pod $POD \
-  --arg image "$IMAGE" --arg checkpoint "$REPO@$REV" \
-  --slurpfile podjson $out/pod.json --slurpfile events $out/events.json --rawfile phases $out/phases.txt '
-  def t: sub("\\.[0-9]+"; "") | sub("(?<z>[+-][0-9]{2}:[0-9]{2}|Z)$"; "Z") | fromdateiso8601;
-  ($podjson[0]) as $p
-  | ($p.metadata.creationTimestamp | t) as $created
-  | ($p.status.conditions // [] | map(select(.type == "PodScheduled")) | first | .lastTransitionTime | t?) as $scheduled
-  | ($events[0].items // [] | map({reason, message, at: ((.eventTime // .firstTimestamp // .lastTimestamp) | t?), container: .involvedObject.fieldPath})) as $ev
-  | ($phases | split("\n") | map(select(test("^[a-z_]+ [0-9.]+$")) | split(" ") | {key: .[0], value: (.[1] | tonumber)}) | from_entries) as $ph
-  | ($ev | map(select(.reason == "Pulling" and (.container // "" | test("engine")))) | first | .at) as $pulling
-  | ($ev | map(select(.reason == "Pulled" and (.container // "" | test("engine")))) | first) as $pulled
-  | {scenario: $scenario, engine: $engine, model: $model, rep: $rep, pod: $pod, image: $image, checkpoint: $checkpoint,
-     created_s: $created, scheduled_s: $scheduled, node: $p.spec.nodeName,
-     image_cached: (($pulled.message // "") | test("already present")),
-     pulled_message: $pulled.message,
-     stamps: $ph, events: $ev,
-     answer: {http_200: ($phases | test("HTTP 200")), paris: ($phases | test("PARIS yes")), failed: ($phases | test("FAILED"))},
-     phases: {
-       schedule: (if $scheduled then $scheduled - $created else null end),
-       pull: (if $pulling and $pulled.at then $pulled.at - $pulling else null end),
-       install: (if $ph.install_done then $ph.install_done - $ph.install_start else null end),
-       weights: (if $ph.weights_done then $ph.weights_done - $ph.weights_start else null end),
-       server_init: (if $ph.server_ready then $ph.server_ready - $ph.server_start else null end),
-       first_answer: (if $ph.france_back then $ph.france_back - $ph.france_sent else null end)},
-     wall_s: (if $ph.france_back then $ph.france_back - $created else null end),
-     scheduling_over_60s: (if $scheduled then ($scheduled - $created) > 60 else null end)}
-  # The start time. s1 (weights on disk): schedule + pull + server init + first answer, the download
-  # before it recorded as its own phase and left out. s2, s3: the wall clock, creation to answer.
-  | .clock = (if $scenario == "s1" then "schedule + pull + server_init + first_answer (the download is outside)" else "creation to answer" end)
-  | .total_s = (if $scenario == "s1" then
-        (if ([.phases.schedule, .phases.pull, .phases.server_init, .phases.first_answer] | all(. != null))
-         then .phases.schedule + .phases.pull + .phases.server_init + .phases.first_answer else null end)
-      else .wall_s end)
-  # What no phase covers on the wall clock (the container start after the pull, the downloader'"'"'s
-  # own setup, the gaps between stamps), so a sum of phases never passes for the wall clock unseen.
-  | .unaccounted_s = (if .wall_s then .wall_s - ([.phases[] | numbers] | add) else null end)' \
-  > $out/start-$SCEN-$ENGINE-$MODEL.json || { echo "could not assemble the record"; exit 1; }
+record $out || exit 1
 jq -c '{pod, total_s, wall_s, phases, image_cached, answer, scheduling_over_60s}' $out/start-$SCEN-$ENGINE-$MODEL.json
 echo START_DONE $POD
