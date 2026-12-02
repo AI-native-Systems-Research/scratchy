@@ -67,11 +67,13 @@ names this checkout's own directory, so the layout is:
 ```bash
 # the card build, one command (installs senlib-rs into the tree if the tree lacks
 # it — a detached worktree of ~/git/senlib-rs, or a clone; card hosts also need
-# senlib-rs-red beside the tree, see below):
-cd backends/spyre-hw && ./build.sh
-# the same build once the tree has its senlib-rs — the alias the workspace's
-# .cargo/config.toml defines (the canonical scope, the oco route, stated once):
-cargo card
+# senlib-rs-red beside the tree, see below). The scope is required, never
+# defaulted — the crates' own law:
+cd backends/spyre-hw && ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
+# the same build once the tree has its senlib-rs — `cargo card`, the alias the
+# workspace's .cargo/config.toml defines, carries the invariants (the oco route,
+# spyre-hw, the chip, release) and the scope is appended, always named:
+cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
 # by hand, or for the senlib-rs branch a scratchy PR names (a worktree of an
 # existing clone works the same way):
 git clone git@github.ibm.com:cloud-computer/senlib-rs.git senlib-rs

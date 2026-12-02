@@ -1,32 +1,40 @@
 #!/usr/bin/env bash
-# The card build on a fresh clone, one command: ./build.sh, from this
-# directory, on a card host. It puts the one thing a fresh clone lacks in
-# place — the senlib-rs checkout INSIDE the tree (IBM-internal, gitignored,
-# never committed), without which every cargo command here dies on
-# `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml` — and then runs
-# the build itself, `cargo card` (the alias this workspace's
-# .cargo/config.toml defines; the command lives there, stated once).
+# The card build on a fresh clone, one command: ./build.sh <scope>, from this
+# directory, on a card host — e.g.
 #
-# The checkout is a worktree of ~/git/senlib-rs when that clone is at hand —
-# detached at origin/main after a fetch, never whatever the clone happens to
-# have checked out, and the commit it landed on is printed so a mismatch is
-# visible — a fresh clone of the URL docs/BUILD.md names otherwise. A checkout
-# already in the tree is left alone; to move it to the senlib-rs branch a
-# scratchy PR names, `git -C ../../senlib-rs` it yourself. senlib-rs-red
+#   ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
+#
+# The scope is REQUIRED, never defaulted: the same law the crates hold (no
+# default model/quant/tp; zero models is a build-time panic). It is passed
+# straight to `cargo card`, the alias this workspace's .cargo/config.toml
+# defines — the card build's invariants (the oco route, spyre-hw, the chip,
+# release), stated once, with the scope appended.
+#
+# The script first puts the one thing a fresh clone lacks in place — the
+# senlib-rs checkout INSIDE the tree (IBM-internal, gitignored, never
+# committed), without which every cargo command here dies on
+# `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml`. The checkout is a
+# worktree of ~/git/senlib-rs when that clone is at hand — detached at
+# origin/main after a fetch, never whatever the clone happens to have checked
+# out, and the commit it landed on is printed so a mismatch is visible — a
+# fresh clone of the URL docs/BUILD.md names otherwise. A checkout already in
+# the tree is left alone; to move it to the senlib-rs branch a scratchy PR
+# names, `git -C ../../senlib-rs` it yourself. senlib-rs-red
 # (export-controlled, BESIDE the tree, card hosts only) is not this script's
 # to supply: `cargo card` fails loudly without it.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-# No arguments, deliberately: this script is the canonical build and nothing
-# else. Another scope is said to cargo directly (the alias's header in
-# .cargo/config.toml shows the line) — an argument swallowed here would
-# silently build the default instead of what was asked, so it is a refusal.
-if [ $# -gt 0 ]; then
-    echo "usage: ./build.sh   (no arguments — the canonical card build, \`cargo card\`)" >&2
-    echo "another scope: cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,<features>" >&2
+usage() {
+    echo "usage: ./build.sh <model,quant,tp features>" >&2
+    echo "  e.g. ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8" >&2
+    echo "  the scope is required — never defaulted (the crates' own law: zero models panics)" >&2
+}
+if [ $# -ne 1 ]; then
+    usage
     exit 1
 fi
+scope=$1
 
 # On the dev pods the toolchain sits in ~/.cargo/bin, off the default PATH.
 command -v cargo >/dev/null 2>&1 || export PATH="$HOME/.cargo/bin:$PATH"
@@ -69,4 +77,4 @@ else
     echo "senlib-rs: present, no readable git metadata (an rsynced checkout)"
 fi
 
-exec cargo card
+exec cargo card --features "$scope"

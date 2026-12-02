@@ -91,12 +91,14 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
     sits BESIDE the tree (export-controlled, so never inside a tree the pods are
     synced from). **A card build, end to end** ([`docs/BUILD.md`](docs/BUILD.md#building-spyre-for-a-card)):
     ```bash
-    cd backends/spyre-hw && ./build.sh   # installs senlib-rs into the tree if absent, then cargo card
+    cd backends/spyre-hw && ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
+    #   ^ installs senlib-rs into the tree if absent, then cargo card --features <scope>
     ```
     `cargo card` — the alias `backends/spyre-hw/.cargo/config.toml` defines — is the
-    same build on its own once the tree has its `senlib-rs/`: the canonical scope,
-    the oco route, stated once, in the alias (never the manifest, which would make
-    every resolution demand red).
+    same build on its own once the tree has its `senlib-rs/`: the alias carries the
+    invariants (the oco route, `spyre-hw`, the chip, release — never the manifest,
+    which would make every resolution demand red) and the model/quant/tp scope is
+    appended, always named, never defaulted.
     A pod gets the tree, `senlib-rs/` included, by `oc rsync --delete` of a worktree;
     its `senlib-rs-red` stays beside it. Compare a gemma-4 decode number only at
     matched sampling (`--temperature 0`): its own top-k/top-p has no card leg.
