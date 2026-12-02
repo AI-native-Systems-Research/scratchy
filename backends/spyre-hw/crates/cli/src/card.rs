@@ -19,7 +19,7 @@ use scratchy_target_spyre_card::inspect::{self, ProbeStep};
 use scratchy_target_spyre_card::runtime::{CardTable, EnumeratedCard};
 use scratchy_target_spyre_cli::card_info::bdf::Bdf;
 use scratchy_target_spyre_cli::card_info::report::{
-    CardReport, Fact, Health, HostReport, Numa, Probe, ProbeLog, Root, deployment_env,
+    CardReport, Fact, Health, HostReport, Numa, Paint, Probe, ProbeLog, Root, deployment_env,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{self, PciFacts, VfioHolders};
 use scratchy_target_spyre_cli::card_info::topo::{self, TopoFile};
@@ -58,6 +58,31 @@ pub struct InfoArgs {
     /// The device plugin's topology file (`AIU_TOPO_FILE` is the deployment's own name for it).
     #[arg(long, value_name = "PATH", env = "AIU_TOPO_FILE", default_value = topo::DEFAULT_PATH)]
     pub topo: PathBuf,
+
+    /// Colour the tables: `auto` colours only when stdout is a terminal. JSON is never coloured.
+    #[arg(long, value_enum, default_value_t = ColorChoice::Auto)]
+    pub color: ColorChoice,
+}
+
+/// `--color`.
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+impl ColorChoice {
+    /// The paint for a table written to stdout.
+    fn paint(self) -> Paint {
+        use std::io::IsTerminal as _;
+        match self {
+            ColorChoice::Always => Paint::Ansi,
+            ColorChoice::Never => Paint::Plain,
+            ColorChoice::Auto if std::io::stdout().is_terminal() => Paint::Ansi,
+            ColorChoice::Auto => Paint::Plain,
+        }
+    }
 }
 
 pub fn run(command: CardCommand) -> Result<()> {
@@ -124,7 +149,7 @@ fn info(args: &InfoArgs) -> Result<()> {
         report.write_json(std::io::stdout().lock())?;
         println!();
     } else {
-        print!("{}", report.table());
+        print!("{}", report.table(args.color.paint()));
     }
     if !report.unhealthy.is_empty() {
         let names: Vec<String> = report.unhealthy.iter().map(|b| b.to_string()).collect();

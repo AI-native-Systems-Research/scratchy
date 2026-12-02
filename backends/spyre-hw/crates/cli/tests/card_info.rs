@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use scratchy_target_spyre_cli::card_info::bdf::Bdf;
 use scratchy_target_spyre_cli::card_info::report::{
-    CardReport, Fact, Health, HostReport, Numa, ProbeEnd, ProbeLog, ProbeStage, Root, Verdict,
-    deployment_env,
+    CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
+    Verdict, deployment_env,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{
     DecodeFault, Holder, IommuGroup, PciFacts, PciId, VfioHolders, kernel_release,
@@ -401,7 +401,7 @@ fn the_report_joins_the_plugins_facts_for_these_cards_only() {
 #[test]
 fn the_table_states_every_card_and_the_summary() {
     let report = host("report_table");
-    let table = report.table();
+    let table = report.table(Paint::Plain);
     let line = |bus: &str| {
         table
             .lines()
@@ -430,6 +430,60 @@ fn the_table_states_every_card_and_the_summary() {
         root.split_whitespace().collect::<Vec<_>>(),
         ["pci0000:10", "15", "12", "11", "14", "13", "15", "12", "2"]
     );
+}
+
+#[test]
+fn the_painted_table_is_the_plain_table_in_colour() {
+    let report = host("report_paint");
+    let plain = report.table(Paint::Plain);
+    let painted = report.table(Paint::Ansi);
+    assert!(
+        !plain.contains('\x1b'),
+        "the plain table carries no escape codes"
+    );
+    // Stripping every SGR sequence leaves the plain table byte for byte: the colour changes no
+    // text and no column width.
+    let mut stripped = String::new();
+    let mut chars = painted.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            stripped.push(c);
+        }
+    }
+    assert_eq!(stripped, plain);
+    let row = painted
+        .lines()
+        .find(|l| l.contains("0000:11:00.0"))
+        .expect("the BAR0-unassigned card's row");
+    assert!(row.contains("\x1b[1;31mUNHEALTHY\x1b[0m"), "{row:?}");
+    assert!(row.contains("\x1b[1;31munassigned\x1b[0m"), "{row:?}");
+    let ok = painted
+        .lines()
+        .find(|l| l.contains("0000:32:00.0"))
+        .unwrap();
+    assert!(ok.contains("\x1b[32mok\x1b[0m"), "{ok:?}");
+    // Cards under one root share its colour; the roots table paints that root the same.
+    let sgr_before = |line: &str, text: &str| {
+        let at = line.find(text).unwrap();
+        let start = line[..at].rfind('\x1b').unwrap();
+        line[start..at].to_string()
+    };
+    let card_row = |bdf: &str| painted.lines().find(|l| l.contains(bdf)).unwrap();
+    let a = sgr_before(card_row("0000:11:00.0"), "0000:11:00.0");
+    let b = sgr_before(card_row("0000:14:00.0"), "0000:14:00.0");
+    assert_eq!(a, b, "11 and 14 sit under pci0000:10");
+    // The roots table's row is the one line that BEGINS with the root's colour and name.
+    let root_row = painted
+        .lines()
+        .find(|l| l.starts_with(&format!("{a}pci0000:10")))
+        .expect("the roots table paints pci0000:10 in its cards' colour");
+    assert_eq!(sgr_before(root_row, "pci0000:10"), a);
 }
 
 #[test]
@@ -483,7 +537,7 @@ fn an_unreadable_topology_file_is_reported_not_fatal() {
         Vec::new(),
     );
     assert!(report.topology.file.known().is_none());
-    let table = report.table();
+    let table = report.table(Paint::Plain);
     assert!(table.contains("topology unread ("), "{table}");
     assert_eq!(report.largest_world_on_one_root, 0);
 }

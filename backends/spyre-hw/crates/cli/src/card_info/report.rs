@@ -211,6 +211,19 @@ pub enum Verdict {
     Unread,
 }
 
+impl Verdict {
+    /// How the verdict reads on a terminal — the one place a verdict gets its colour.
+    pub const fn style(self) -> Style {
+        match self {
+            Verdict::Ok => Style::Good,
+            Verdict::Unhealthy => Style::Bad,
+            Verdict::InUse => Style::Warn,
+            Verdict::Idle => Style::Plain,
+            Verdict::Unread => Style::Dim,
+        }
+    }
+}
+
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -502,8 +515,15 @@ impl HostReport {
     }
 
     /// The report as tables for a person.
-    pub fn table(&self) -> String {
+    /// The human report: plain, or with ANSI colour (`paint`). Both carry the same text.
+    pub fn table(&self, paint: Paint) -> String {
         let mut out = String::new();
+        let title = |t: &str| paint.span(Style::Head, t);
+        // Each root's colour is its position in `self.roots`, so every table agrees on it.
+        let root_style = |root: Option<&Root>| {
+            root.and_then(|r| self.roots.iter().position(|g| &g.root == r))
+                .map(Style::Root)
+        };
         let shorts = |cards: &[Bdf]| {
             if cards.is_empty() {
                 "-".to_string()
@@ -606,12 +626,34 @@ impl HostReport {
                     .and_then(|m| m.memory.as_ref())
                     .and_then(|m| m.size.clone())),
             ]);
+            let verdict = card.health.verdict();
+            cards.style_last(2, verdict.style());
+            if let Some(style) = root_style(card.root.known()) {
+                cards.style_last(1, style);
+                cards.style_last(3, style);
+            }
+            // The register that IS the fault reads red; a sound register stays plain.
+            match &card.health {
+                Health::NoDecode {
+                    fault: DecodeFault::MemoryDecodeOff,
+                } => cards.style_last(9, Style::Bad),
+                Health::NoDecode {
+                    fault: DecodeFault::Bar0Unassigned,
+                } => cards.style_last(10, Style::Bad),
+                _ => {}
+            }
         }
-        let _ = write!(out, "\n{}", cards.render());
+        let _ = write!(out, "\n{}", cards.render(paint));
 
-        let _ = writeln!(out, "\nhealth");
+        let _ = writeln!(out, "\n{}", title("health"));
         for card in &self.cards {
-            let _ = writeln!(out, "  {}  {}", card.bdf.short(), card.health.detail());
+            let style = card.health.verdict().style();
+            let _ = writeln!(
+                out,
+                "  {}  {}",
+                card.bdf.short(),
+                paint.span(style, &card.health.detail())
+            );
         }
 
         let mut peers = Table::new(&["CARD", "TIER 0", "TIER 1", "TIER 2"]);
@@ -634,31 +676,88 @@ impl HostReport {
         }
         let _ = write!(
             out,
-            "\npeers among these cards (topology file)\n{}",
-            peers.render()
+            "\n{}\n{}",
+            title("peers among these cards (topology file)"),
+            peers.render(paint)
         );
 
         let mut roots = Table::new(&["ROOT", "CARDS", "USABLE", "LARGEST TP WORLD"]);
-        for group in &self.roots {
+        for (i, group) in self.roots.iter().enumerate() {
             roots.row(vec![
                 group.root.to_string(),
                 shorts(&group.cards),
                 shorts(&group.usable),
                 group.largest_world.to_string(),
             ]);
+            roots.style_last(0, Style::Root(i));
         }
-        let _ = write!(out, "\nroots\n{}", roots.render());
+        let _ = write!(out, "\n{}\n{}", title("roots"), roots.render(paint));
         let _ = writeln!(
             out,
             "\nlargest tp world on one root: {} · unhealthy: {}",
-            self.largest_world_on_one_root,
+            paint.span(Style::Head, &self.largest_world_on_one_root.to_string()),
             if self.unhealthy.is_empty() {
-                "none".to_string()
+                paint.span(Style::Good, "none")
             } else {
-                shorts(&self.unhealthy)
+                paint.span(Style::Bad, &shorts(&self.unhealthy))
             }
         );
         out
+    }
+}
+
+/// How a span of the table reads on a terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Style {
+    Plain,
+    /// A column header or a section title.
+    Head,
+    /// A card that passed its probe.
+    Good,
+    /// A card known bad, and the fact that makes it so.
+    Bad,
+    /// A card a process holds.
+    Warn,
+    /// A fact that did not read.
+    Dim,
+    /// The `i`-th PCIe root of the report, in [`HostReport::roots`] order: cards under one root
+    /// share a colour. The palette leaves out red, green and yellow, which carry health.
+    Root(usize),
+}
+
+/// The root colours, cycled when a host has more roots than this.
+const ROOT_SGR: [&str; 6] = ["36", "35", "34", "96", "95", "94"];
+
+impl Style {
+    /// The SGR parameters of the style; `None` for plain text.
+    const fn sgr(self) -> Option<&'static str> {
+        match self {
+            Style::Plain => None,
+            Style::Head => Some("1"),
+            Style::Good => Some("32"),
+            Style::Bad => Some("1;31"),
+            Style::Warn => Some("33"),
+            Style::Dim => Some("2"),
+            Style::Root(i) => Some(ROOT_SGR[i % ROOT_SGR.len()]),
+        }
+    }
+}
+
+/// Whether the table is written with ANSI colour. Widths are always measured on the plain text,
+/// so a painted table lines up exactly as the plain one does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paint {
+    Plain,
+    Ansi,
+}
+
+impl Paint {
+    /// `text` in `style`.
+    fn span(self, style: Style, text: &str) -> String {
+        match (self, style.sgr()) {
+            (Paint::Ansi, Some(sgr)) => format!("\x1b[{sgr}m{text}\x1b[0m"),
+            _ => text.to_string(),
+        }
     }
 }
 
@@ -672,39 +771,80 @@ fn mib(bytes: u64) -> String {
     format!("{} MiB", bytes >> 20)
 }
 
+/// One table cell: its text and how it reads on a terminal.
+struct Cell {
+    text: String,
+    style: Style,
+}
+
+impl From<String> for Cell {
+    fn from(text: String) -> Self {
+        Cell {
+            text,
+            style: Style::Plain,
+        }
+    }
+}
+
 /// Left-aligned columns, each as wide as its widest cell, two spaces apart.
 struct Table {
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Cell>>,
 }
 
 impl Table {
     fn new(header: &[&str]) -> Self {
         Table {
-            rows: vec![header.iter().map(|h| h.to_string()).collect()],
+            rows: vec![
+                header
+                    .iter()
+                    .map(|h| Cell {
+                        text: h.to_string(),
+                        style: Style::Head,
+                    })
+                    .collect(),
+            ],
         }
     }
 
     fn row(&mut self, cells: Vec<String>) {
-        self.rows.push(cells);
+        self.rows.push(cells.into_iter().map(Cell::from).collect());
     }
 
-    fn render(&self) -> String {
+    /// Restyle cell `column` of the row just added.
+    fn style_last(&mut self, column: usize, style: Style) {
+        if let Some(cell) = self.rows.last_mut().and_then(|r| r.get_mut(column)) {
+            cell.style = style;
+        }
+    }
+
+    fn render(&self, paint: Paint) -> String {
         let columns = self.rows[0].len();
         let widths: Vec<usize> = (0..columns)
             .map(|c| {
                 self.rows
                     .iter()
-                    .map(|r| r.get(c).map_or(0, |s| s.chars().count()))
+                    .map(|r| r.get(c).map_or(0, |s| s.text.chars().count()))
                     .max()
                     .unwrap_or(0)
             })
             .collect();
         let mut out = String::new();
         for row in &self.rows {
+            // Pad on the plain text, then paint, so the escape codes never count as width; the
+            // last cell is left unpadded, as the plain table trims its line.
+            let last = row.len().saturating_sub(1);
             let line: Vec<String> = row
                 .iter()
                 .zip(&widths)
-                .map(|(cell, w)| format!("{cell:<w$}"))
+                .enumerate()
+                .map(|(i, (cell, w))| {
+                    let pad = if i == last {
+                        0
+                    } else {
+                        w.saturating_sub(cell.text.chars().count())
+                    };
+                    format!("{}{}", paint.span(cell.style, &cell.text), " ".repeat(pad))
+                })
                 .collect();
             let _ = writeln!(out, "{}", line.join("  ").trim_end());
         }
