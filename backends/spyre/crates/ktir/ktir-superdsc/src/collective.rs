@@ -952,12 +952,18 @@ mod tests {
         };
         for p in ranks::<W>() {
             let f = consume.send_fragment(p);
-            assert_eq!((f.first_col(), f.cols(), f.rows()), (p.get() * 1024, 1024, 512));
+            assert_eq!(
+                (f.first_col(), f.cols(), f.rows()),
+                (p.get() * 1024, 1024, 512)
+            );
             assert_eq!(f.byte_offset(), u64::from(p.get()) * (1 << 20));
             assert_eq!(f.bytes().message_count(), 1, "one message each");
         }
         // Every other exchange sends the one fragment the consume carries.
-        for exchange in [Exchange::EveryPeer, Exchange::Pairwise(PairwiseRound::baked(0))] {
+        for exchange in [
+            Exchange::EveryPeer,
+            Exchange::Pairwise(PairwiseRound::baked(0)),
+        ] {
             let other = TpConsume {
                 exchange,
                 ..consume

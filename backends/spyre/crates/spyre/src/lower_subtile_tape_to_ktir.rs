@@ -645,10 +645,12 @@ fn window_cut<F: RopeForm>(
         .nodes
         .iter()
         .take_while(|n| n.id != node.id)
-        .filter(|n| matches!(
-            n.op,
-            SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
-        ))
+        .filter(|n| {
+            matches!(
+                n.op,
+                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+            )
+        })
         .count();
     ktir_superdsc::collective::WindowCut::of_collective(k)
 }
@@ -985,11 +987,7 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 let region = if s.get() == me.get() {
                     node.output
                 } else {
-                    whole_block(
-                        TensorId::from_index(cut.block_tid(s) as usize),
-                        rows,
-                        lc,
-                    )
+                    whole_block(TensorId::from_index(cut.block_tid(s) as usize), rows, lc)
                 };
                 (region, s)
             })
@@ -2880,10 +2878,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             .nodes
             .iter()
             .take_while(|n| Some(n.id) != first_suffix_node)
-            .filter(|n| matches!(
-                n.op,
-                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
-            ))
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+                )
+            })
             .count();
         assert!(
             ktir_superdsc::collective::WindowCut::of_collective(before_suffix)
