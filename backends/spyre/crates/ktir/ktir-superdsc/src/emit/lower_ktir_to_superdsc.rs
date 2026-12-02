@@ -6921,7 +6921,8 @@ pub fn transpose<T: crate::collective::Tp>(
 //
 // THE FINDING THIS COMMENT IS THE PERMANENT RECORD OF: the chained head's out replaces the
 // EmbeddedHidden source, and the emission reads the m>1 residual stream rank-2 STICK-MAJOR
-// (`spyre_forward.rs:228-235`: "element (r,c) lands at (c/64)*(mq*64) + r*64 + (c%64)"), so at
+// (the spyre crate's `forward_tape.rs` `stick_scatter`: "element (r,c) lands at
+// `(c/64)*(rows*64) + r*64 + (c%64)`"), so at
 // width > 1 sub-row j of request r must sit at flat stick `j·W + r` — the requests INTERLEAVED
 // per column block. The per-request row gather lands REQUEST-MAJOR bytes instead (one
 // contiguous dest window per entry — the gather's own law, `gather_copy_opspec`), which is the
