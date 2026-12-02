@@ -1151,10 +1151,14 @@ impl MetalWorker {
             ) {
                 Ok(()) => true,
                 Err(GpuFault::OutOfMemory(_)) => false,
+                // Any other fault of the probe (one discarded in GPU recovery, say) still says
+                // the device did not run it cleanly at this size: read it as not kept.
                 Err(GpuFault::Other(e)) => {
-                    return Err(ExecutorError::WorkerInit(format!(
-                        "asking the device whether it keeps {maps} bytes resident: {e}"
-                    )));
+                    tracing::warn!(
+                        "ScratchyWorker(metal): asking the device whether it keeps {maps} bytes \
+                         resident: {e}; read as not kept"
+                    );
+                    false
                 }
             };
             tracing::debug!(
