@@ -1498,11 +1498,27 @@ impl MlaTileUnit {
         }
     }
 
-    /// The query blocks of a threadgroup (slot 18).
+    /// The query blocks of a threadgroup (slot 18). The simdgroup MMA's one block's queries fit
+    /// its threadgroup memory beside a step's scores, so its warps read them from there.
+    /// Hand-tuned: measured on GLM-4.7-Flash's geometry on an M3 Pro, 2048 queries' rows over as
+    /// many cached, 16-row pages: one block 24.6 ms a layer, two (their queries read from device
+    /// memory) 29.7.
     const fn blocks(self) -> u32 {
         match self {
-            Self::Simdgroup => 2,
+            Self::Simdgroup => 1,
             Self::Matrix => 4,
+        }
+    }
+
+    /// The most cached rows a warp scores a step (slot 17): a page group, at most a page. The
+    /// simdgroup MMA's two fragments' rows keep a step's scores beside its staged queries in
+    /// threadgroup memory. Hand-tuned: measured on GLM-4.7-Flash's geometry on an M3 Pro, 2048
+    /// queries' rows over as many cached, 32-row pages: 16 rows 24.0 ms a layer, 32 rows (its
+    /// queries read from device memory) 29.5. The matrix unit's are hand-picked, not swept.
+    const fn keys(self) -> u32 {
+        match self {
+            Self::Simdgroup => 2 * self.fragment(),
+            Self::Matrix => 32,
         }
     }
 
@@ -1526,10 +1542,6 @@ const MLA_TILE_WARP_LANES: u32 = 64;
 /// The P @ V ops of a matrix-unit tiled MLA attention's warp, each [`MlaTileUnit::slice`] lanes
 /// of its output. Hand-picked, not swept.
 const MLA_TILE_MATRIX_OPS: u32 = 4;
-
-/// The most cached rows a tiled MLA attention's warp scores a step: a page group, at most a
-/// page.
-const MLA_TILE_KEYS: u32 = 32;
 
 /// How a tiled MLA attention (a prefill-shaped bucket's) spreads a threadgroup's queries over its
 /// warps: its unit's blocks of queries, each `latent / warp_lanes` warps, a warp the output's
@@ -1558,7 +1570,7 @@ impl MlaAttendTiles {
         let fragment = unit.fragment();
         let op = unit.op_lanes();
         let warp_lanes = unit.warp_lanes(latent);
-        let keys = block_size.min(MLA_TILE_KEYS);
+        let keys = block_size.min(unit.keys());
         let warps = unit.blocks() * latent / warp_lanes.max(1);
         let shaped = warp_lanes.is_multiple_of(op)
             && latent.is_multiple_of(warp_lanes)
