@@ -116,6 +116,12 @@
 # whole-run energy counts both runs. Without it a rerun measures, and overwrites, every cell. The JSON records it. --resume refuses a
 # directory whose cells were loaded the other way (stacked against --open-loop): the two name their
 # cells alike.
+# A --full run times its default rivals for a model only where something that decides their
+# numbers changed since the newest run of this Mac on the site branch that timed them for it: the
+# rival's version or pin, the model's checkpoint, what the rival serves, or the cells and tasks the
+# page compares. Otherwise it prints that it reuses that run's numbers, records it per model
+# (rivals_reused), and the page shows them beside this run's, dated. Offline, open loop, or with
+# no site data to read, it times them; --retime-rivals always does, as does naming them in --engines.
 # --open-loop times the cells open loop, on a Poisson schedule at fixed rates, instead of stacked
 # users (docs/BENCHMARKING.md): each dataset workload at fractions of scratchy's own 1-user rate,
 # and the grid above 1 user at scratchy's 1-user rate at each shape. Off by default: every cell
@@ -283,6 +289,7 @@ FAIL_FAST=0
 RESUME=0
 OPEN_LOOP=0             # --open-loop: Poisson arrivals at fixed rates, not stacked users
 PARITY_GIVEN=0          # --parity: force the mlx-lm parity gate in a scratchy-only run
+RETIME_RIVALS=0         # --retime-rivals: a full run times its rivals even where nothing changed
 OUT_DIR=""
 KV_CACHE_DTYPE=""
 EVICT=""                 # --exec picks purge on macOS by itself
@@ -465,6 +472,7 @@ while [[ $# -gt 0 ]]; do
         --resume)            RESUME=1; shift ;;
         --open-loop)         OPEN_LOOP=1; shift ;;
         --parity)            PARITY_GIVEN=1; shift ;;
+        --retime-rivals)     RETIME_RIVALS=1; shift ;;
         --full)              shift ;;   # read before the defaults above
         --out-dir)           OUT_DIR="$2"; shift 2 ;;
         -h|--help)           awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; exit 0 ;;
@@ -667,6 +675,24 @@ engine_version() { # key
                         || "${SPLASH_BIN}" --version | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 ;;
     esac 2>/dev/null || true
 }
+# The MLX runtime under an engine python runs (oMLX, mlx-lm): its mlx, mlx-metal and mlx-lm move
+# with a pip upgrade under the same engine version, and decide its kernels' speed.
+engine_runtime() { # key
+    local -a py
+    case "$1" in
+        omlx|omlx_tq) read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')" ;;
+        mlx_lm)       py=("${MLX_PYTHON}") ;;
+        *)            return 0 ;;
+    esac
+    [[ "${py[${#py[@]}-1]##*/}" == python* ]] || return 0
+    "${py[@]}" -c 'import importlib.metadata as m
+def v(p):
+    try:
+        return f"{p}={m.version(p)}"
+    except m.PackageNotFoundError:
+        return None
+print(",".join(x for x in map(v, ("mlx", "mlx-metal", "mlx-lm")) if x))' 2>/dev/null || true
+}
 pin_for() { # label -> its pinned version, or nothing; always succeeds (set -e). Any case.
     local p
     for p in ${PINS[@]+"${PINS[@]}"}; do
@@ -711,6 +737,20 @@ if (( ${#pin_problems[@]} )); then
     echo "running unpinned (recorded in the JSON)" >&2
 fi
 
+# ---- rivals already timed (rival_reused) ---------------------------------------------
+# Never on doubt: offline, open loop (whose rival cells are rates of this run's own scratchy), or
+# with no site data, every rival is timed.
+REUSE_RIVALS=0; SITE_REF=""; REUSE_OFF=""
+if (( FULL && ! ENGINES_GIVEN && ! LEGACY_NO )) && [[ -n "${ENGINES_ON}" ]]; then
+    REUSE_RIVALS=1
+    up="$(git -C "${ROOT}" remote -v | awk '/AI-native-Systems-Research\/scratchy(\.git)? \(fetch\)/ {print $1; exit}')"
+    if (( RETIME_RIVALS )); then REUSE_OFF="--retime-rivals"
+    elif (( OPEN_LOOP )); then REUSE_OFF="--open-loop"
+    elif (( OFFLINE )); then REUSE_OFF="--offline"
+    elif [[ -n "${up}" ]] && git -C "${ROOT}" fetch -q "${up}" site 2>/dev/null; then SITE_REF="${up}/site"
+    else REUSE_OFF="the site branch could not be fetched"; fi
+fi
+
 echo "machine : ${chip}"
 echo "models  : ${#MODELS[@]}"
 echo "rungs   : ${SCENARIOS}"
@@ -729,6 +769,11 @@ for row in "${ENGINE_ROWS[@]}"; do
         printf '%-10s: \n%-10s  skipped (not installed, or not selected; --engines all runs every one)\n' "${label}" ""
     fi
 done
+if (( REUSE_RIVALS )) && [[ -n "${SITE_REF}" ]]; then
+    echo "rivals  : timed where changed since the newest run of ${slug} on ${SITE_REF}; --retime-rivals times all"
+elif (( REUSE_RIVALS )); then
+    echo "rivals  : all timed (${REUSE_OFF})"
+fi
 (( SCALING )) && echo "scaling : ${SCALE_AXES}"
 echo "output  : ${JSON}"
 
@@ -736,19 +781,21 @@ echo "output  : ${JSON}"
 # Launches actually discarded before COLD: the harness always primes once, and
 # run_ladder's throwaway call adds the rest (so 2 rounds up to 3).
 PRIME_LAUNCHES=$(( PRIME > 2 ? PRIME : (PRIME > 1 ? 3 : 1) ))
-# One line per engine for the JSON: key|label|installed|version|pin.
-ENGINE_INFO="scratchy|scratchy|1|${V_scratchy}|$(pin_for scratchy)"
+# One line per engine for the JSON: key|label|installed|version|pin|runtime.
+ENGINE_INFO="scratchy|scratchy|1|${V_scratchy}|$(pin_for scratchy)|"
 for row in "${ENGINE_ROWS[@]}"; do
     IFS='|' read -r key label binvar <<<"${row}"
     v="V_${key}"
     pl="${label}"; [[ "${key}" == omlx_tq ]] && pl=oMLX
-    ENGINE_INFO+=$'\n'"${key}|${label}|$(engine_on "${key}" "${binvar}" && echo 1 || echo 0)|${!v:-}|$(pin_for "${pl}")"
+    on=0; engine_on "${key}" "${binvar}" && on=1
+    rt=; (( on )) && rt="$(engine_runtime "${key}")"
+    ENGINE_INFO+=$'\n'"${key}|${label}|${on}|${!v:-}|$(pin_for "${pl}")|${rt}"
 done
 PIN_PROBLEMS="$(printf '%s\n' ${pin_problems[@]+"${pin_problems[@]}"})"
 CLASS_TABLE="$(printf '%s\n' "${CLASSES[@]}")"
 export ENGINE_INFO PIN_PROBLEMS UNPINNED CLASS_TABLE LARGE_GB MODELS_GIVEN
 TASK_MAX_PROMPT=$(tr ',' '\n' <<<"${SCALE_GRID_INPUT}" | sort -n | tail -1)
-export WORKLOADS WORKLOADS_SCRATCHY TASK_MAX_PROMPT TASK_MIN_PROMPTS OPEN_LOOP TASK_RATE_STEPS GRID_DATASET GRID_LOAD ACCURACY_TASKS SHAREGPT_URL
+export WORKLOADS WORKLOADS_SCRATCHY TASK_MAX_PROMPT TASK_MIN_PROMPTS OPEN_LOOP TASK_RATE_STEPS GRID_DATASET GRID_LOAD ACCURACY_TASKS SHAREGPT_URL TASK_TEMPLATE_KWARGS
 export STARTED_UTC PERCENTILES PRIME_LAUNCHES INPUT_LEN OUTPUT_LEN WARM_REQUESTS SCENARIOS SCALING SCALE_AXES SCALE_CONC SCALE_INPUT SCALE_OUTPUT SCALE_GRID_INPUT \
        SCALE_GRID_OUTPUT SCALE_GRID_CONC SCALE_GRID_USERS_OUTPUT SCALE_BASE_INPUT SCALE_BASE_OUTPUT SCALE_BASE_CONC SCALE_NUM_PROMPTS SCALE_ROUNDS SCALE_REPEATS \
        MLX_PYTHON OLLAMA_BIN KV_CACHE_DTYPE SERVE_ARGS CELL_TIMEOUT_S CELL_HANG_TOK_S RESUME MODELS_FULL
@@ -830,6 +877,8 @@ json.dump({
                  "workloads": [w for w in e["WORKLOADS"].split(",") if w] if "tasks" in e["SCALE_AXES"] else None,
                  "workloads_scratchy": [w for w in e["WORKLOADS_SCRATCHY"].split(",") if w] if "tasks" in e["SCALE_AXES"] else None,
                  "task_max_prompt": int(e["TASK_MAX_PROMPT"]) if "tasks" in e["SCALE_AXES"] else None,
+                 # The chat-template kwargs every engine's task requests carry (thinking off).
+                 "task_template_kwargs": e["TASK_TEMPLATE_KWARGS"],
                  "task_min_prompts": int(e["TASK_MIN_PROMPTS"]),
                  # Whether the cells ran open loop (--open-loop) or stacked (the default).
                  "open_loop": e["OPEN_LOOP"] == "1",
@@ -852,7 +901,7 @@ json.dump({
                  "concurrency_is": "offered (--max-concurrency), not the effective decode batch"},
              "comparison": {row.split("|")[0]: row.split("|")[2] == "1"
                             for row in e["ENGINE_INFO"].splitlines()[1:]},
-             "engines": [dict(zip(("key", "label", "installed", "version", "pin"), row.split("|")))
+             "engines": [dict(zip(("key", "label", "installed", "version", "pin", "runtime"), row.split("|")))
                          | {"installed": row.split("|")[2] == "1"}
                          for row in e["ENGINE_INFO"].splitlines()],
              "engine_versions": {row.split("|")[0]: row.split("|")[3] or None
@@ -1671,10 +1720,87 @@ print(next((m["digest"] for m in json.load(sys.stdin)["models"] if m["name"]==t)
     [[ "${key}" == omlx_tq && -n "${name}" ]] && omlx_turboquant "${name}"
     [[ -n "${name}" ]] && echo "${name}"
 }
+# Whether a full run can leave this rival out for this model: the newest run of this Mac on the
+# site branch that timed it for this model ran the same version and pin of it, on the same
+# checkpoint, served it the same files, and measured the cells and tasks the page compares the same
+# way (the fields its borrowing matches). Prints one line either way; on a reuse, records that run's
+# time in reused-<key>-<stem>, which the model's JSON keeps (rivals_reused).
+rival_reused() { # key label model
+    (( REUSE_RIVALS )) || return 1
+    [[ -n "${SITE_REF}" ]] || { echo "--- $2: timing ${stem}: ${REUSE_OFF}"; return 1; }
+    local v="V_$1" pl="$2"; [[ "$1" == omlx_tq ]] && pl=oMLX
+    python3 - "${ROOT}" "${SITE_REF}" "data/metal/${slug}/" "${JSON}" "${stem}" "${id}" "$1" "$2" "$3" \
+        "${!v:-}" "$(pin_for "${pl}")" "${RAW}/reused-$1-${stem}" "$(engine_runtime "$1")" <<'PY' || return 1
+import gzip, json, subprocess, sys
+root, ref, folder, js, stem, mid, key, label, served, version, pin, out, runtime = sys.argv[1:14]
+SAME = ("axes", "grid_input", "grid_conc", "grid_users_output", "grid_output", "base", "workloads",
+        "task_max_prompt", "task_min_prompts", "min_rounds_per_cell", "accuracy_tasks", "task_sample",
+        "grid_dataset", "sharegpt", "task_template_kwargs")
+# The Mac's own state that decides an engine's speed: its OS (Metal's driver and shader compiler),
+# its GPU wired limit and its power source.
+MACHINE = ("macos", "gpu_wired_limit_mb", "power")
+def snapshot(repo):
+    """The revision of a repo's files in the local Hugging Face cache, as the run records it."""
+    import os
+    hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
+    ref = os.path.join(hub, "models--" + repo.split(":", 1)[0].replace("/", "--"), "refs", "main")
+    return open(ref).read().strip() if os.path.exists(ref) else None
+def bench_code(sha):
+    """Whether the bench client that measured that run (crates/benches/src) differs from the one
+    this run builds, uncommitted edits included."""
+    run = lambda *a: subprocess.run(["git", "-C", root, *a], capture_output=True).returncode
+    if not sha or run("cat-file", "-e", f"{sha}^{{commit}}"):
+        return "unknown"
+    return "changed" if run("diff", "--quiet", sha, "--", "crates/benches/src") else None
+def git(*a):
+    return subprocess.run(["git", "-C", root, *a], capture_output=True, check=True).stdout
+def timing(why):
+    print(f"--- {label}: timing {stem}: {why}")
+    sys.exit(1)
+# An engine on MLX whose runtime could not be read is timed: an unknown runtime matches nothing.
+if key in ("omlx", "omlx_tq", "mlx_lm") and not runtime:
+    timing("its MLX runtime could not be read")
+try:
+    runs = [json.loads(gzip.decompress(git("show", f"{ref}:{p}")))
+            for p in git("ls-tree", "--name-only", ref, folder).decode().split() if p.endswith(".json.gz")]
+    timed = [(r, m) for r in runs for m in r["models"] if m["stem"] == stem
+             and any(m.get(f"{f}_{key}") for f in ("cache_ladder", "scaling", "tasks"))]
+    if not timed:
+        timing(f"no run of this Mac on {ref} timed it")
+    r, m = max(timed, key=lambda t: t[0]["generated_utc"])
+    run = json.load(open(js))
+    now, then = run["config"], r["config"]
+    eng = next((e for e in then.get("engines") or [] if e["key"] == key), {})
+    old, new = then.get("scaling") or {}, now.get("scaling") or {}
+    changed = [f"{what} {a} -> {b}" for what, a, b in [
+        ("version", eng.get("version"), version), ("pin", eng.get("pin"), pin),
+        ("runtime", eng.get("runtime"), runtime or None),
+        *((f, r["machine"].get(f), run["machine"].get(f)) for f in MACHINE),
+        ("checkpoint", m.get("model_id"), mid),
+        ("checkpoint revision", (m.get("model_files") or {}).get("revision"), snapshot(mid)),
+        ("served revision", (((m.get("engine_models") or {}).get(key) or {}).get("files") or {}).get("revision"),
+         snapshot(served)),
+        ("bench code since " + (r.get("repo") or {}).get("sha", "?")[:9], None, bench_code((r.get("repo") or {}).get("sha"))),
+        ("served", ((m.get("engine_models") or {}).get(key) or {}).get("model"), served),
+        ("scenarios", then.get("scenarios"), now.get("scenarios")),
+        *((f, old.get(f), new.get(f)) for f in SAME)] if a != b]
+except Exception as e:
+    timing(f"could not read the runs on {ref} ({e})")
+day = r["generated_utc"][:10]
+if changed:
+    timing(f"{'; '.join(changed)} (since {day})")
+open(out, "w").write(r["generated_utc"] + "\n")
+print(f"--- {label}: reusing {day}'s numbers for {stem} (same version, runtime, checkpoint, tasks and Mac state)")
+PY
+    # --resume keeps an earlier attempt's cells; a reused rival has none of this run's.
+    rm -f "${RAW}/scale-$1-${stem}".*.json
+}
+
 run_engine() { # key label
     local key="$1" label="$2" model name ax par ctx
     model="$("${key}_model" "${stem}" "${id}")"
     [[ -n "${model}" ]] || { echo "--- ${label}: nothing to serve for ${stem}, skipped"; return 0; }
+    rival_reused "${key}" "${label}" "${model}" && return 0
     echo "--- ${label}: ${model}"
     if ! name="$(engine_prepare "${key}" "${label}" "${model}")"; then
         if [[ -f "${RAW}/declined-${key}-${stem}" ]]; then
@@ -1850,6 +1976,7 @@ PY
     # engine's included: a decline is this run's finding, not a sticky one.
     # --resume keeps the scaling cells, the ones it is there to keep (run_cell).
     rm -f "${RAW}"/exec*-"${stem}".json "${RAW}/serve-${stem}.json" "${RAW}"/served-*-"${stem}" "${RAW}"/declined-*-"${stem}" \
+        "${RAW}"/reused-*-"${stem}" \
         "${RAW}/serve-${stem}.log"
     (( RESUME )) || rm -f "${RAW}"/scale*-"${stem}".*.json
     cell_model=""; cell_tok=""
@@ -2278,6 +2405,10 @@ d["models"].append({
     "engine_models": served,
     # null = no engine declined; else per engine key, why it refused the model.
     "engine_declined": declined or None,
+    # null = every selected rival was timed; else per engine key, when the site's run whose
+    # numbers this run reuses for it ran (rival_reused).
+    "rivals_reused": {k: open(os.path.join(raw, f"reused-{k}-{stem}")).read().strip()
+                      for k in keys if os.path.exists(os.path.join(raw, f"reused-{k}-{stem}"))} or None,
     # The shape this model ran at, when a limit made it differ from config.scaling.
     "scaling_limits": None if (env["BASE_CONC"] == env["SCALE_BASE_CONC"] and env["CONC_LIST"] == env["SCALE_CONC"])
                       else {"base_conc": int(env["BASE_CONC"]),
