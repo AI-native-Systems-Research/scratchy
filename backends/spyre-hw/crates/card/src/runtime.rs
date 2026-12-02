@@ -920,10 +920,12 @@ impl fmt::Display for AllocError {
             Self::Directive(e) => write!(f, "{e}"),
             Self::Context(e) => write!(f, "{e}"),
             Self::Allocator(e) => write!(f, "{e}"),
-            Self::NotOneChunk { chunks } => write!(
-                f,
-                "a bound allocation came back as {chunks} chunk(s), not one"
-            ),
+            Self::NotOneChunk { chunks } => {
+                write!(
+                    f,
+                    "a bound allocation came back as {chunks} chunk(s), not one"
+                )
+            }
         }
     }
 }
