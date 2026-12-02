@@ -99,10 +99,11 @@ def cases():
     # The router's temperature is gemma-4's `H ** -0.5`.
     geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2,
                 "LOGIT_SCALE": 128 ** -0.5}
-    gathered = {n: "*fp16" for n in ("lanes", "slots", "spread_cr", "entry_off_cr", "spread_rc",
-                                     "entry_off_rc", "slot_eye")}
-    gathered.update({"slot_rows": "*i32", "chunk_rows": "*i32", "ids": "*fp16", "wts": "*fp16",
-                     "entries": "*i32", "acts": "*fp16", "xc": "*fp16"})
+    gathered = {n: "*fp16" for n in ("lanes", "slots", "spread_g", "mask_g", "off_g", "spread_d",
+                                     "mask_d", "off_d", "eye_w")}
+    gathered.update({"x_rows": "*i32", "act_rows": "*i32", "tok_rows": "*i32", "ids": "*fp16",
+                     "wts": "*fp16",
+                     "ent_g": "*i32", "ent_d": "*i32", "acts": "*fp16", "xc": "*fp16"})
     out.append(dict(
         name="moe", fn=moe.moe_gathered,
         signature={**shared, **gathered, **consts, "SLOTS": "constexpr", "ENT": "constexpr"},

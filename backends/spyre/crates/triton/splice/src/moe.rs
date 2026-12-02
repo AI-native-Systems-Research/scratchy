@@ -12,12 +12,16 @@ use std::num::NonZeroU32;
 /// Elements in one stick — the width every table row and scratch row is padded to.
 pub const STICK: u32 = 64;
 
+/// Int32 elements in one stick — the alignment of each chunk's block of gather indices.
+pub const INT32_STICK: u32 = 32;
+
 /// The card's core count — the most cores a gathered entry list spreads over.
 pub const CORES: u32 = 32;
 
-/// The tokens the gathered form binds in one launch: its walk routes one token, gathers that
-/// token's entries and stores its output row — the reference's `_gathered` at one token.
-pub const GATHERED_TOKENS: NonZeroU32 = NonZeroU32::MIN;
+/// The most tokens the gathered form binds in one launch — spyre-inference's
+/// `SPYRE_MOE_GATHERED_MAX_TOKENS`: every token's entries are gathered at once, so its tables
+/// and its gathers grow with the token count.
+pub const GATHERED_TOKENS: NonZeroU32 = NonZeroU32::new(8).expect("8 is non-zero");
 
 /// ⭐ THE CHUNK LAW — spyre-inference's `_derive_moe_chunks`: the fewest stick-legal chunks of the
 /// hidden axis whose `top_k · chunks` entries spread over the most cores. A core holds
@@ -96,37 +100,48 @@ pub struct MoeScratch {
     pub shape: [usize; 2],
 }
 
-/// Which of the nine tables ([`MoeGathered::tables`]), in the kernel's parameter order — a name,
+/// Which of the tables ([`MoeGathered::tables`]), in the kernel's parameter order — a name,
 /// so reading a table by it cannot miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoeTableIx {
     Lanes,
     Slots,
-    SpreadCr,
-    EntryOffCr,
-    SpreadRc,
-    EntryOffRc,
-    SlotEye,
-    SlotRows,
-    ChunkRows,
+    SpreadG,
+    MaskG,
+    OffG,
+    SpreadD,
+    MaskD,
+    OffD,
+    EyeW,
+    XRows,
+    ActRows,
+    TokRows,
 }
 
+/// How many constant tables the gathered form takes.
+pub const TABLES: usize = 12;
+/// How many scratch buffers it round-trips through.
+pub const SCRATCH: usize = 6;
+
 impl MoeTableIx {
-    /// The nine, in the kernel's parameter order.
-    pub const ALL: [MoeTableIx; 9] = [
+    /// The tables, in the kernel's parameter order.
+    pub const ALL: [MoeTableIx; TABLES] = [
         MoeTableIx::Lanes,
         MoeTableIx::Slots,
-        MoeTableIx::SpreadCr,
-        MoeTableIx::EntryOffCr,
-        MoeTableIx::SpreadRc,
-        MoeTableIx::EntryOffRc,
-        MoeTableIx::SlotEye,
-        MoeTableIx::SlotRows,
-        MoeTableIx::ChunkRows,
+        MoeTableIx::SpreadG,
+        MoeTableIx::MaskG,
+        MoeTableIx::OffG,
+        MoeTableIx::SpreadD,
+        MoeTableIx::MaskD,
+        MoeTableIx::OffD,
+        MoeTableIx::EyeW,
+        MoeTableIx::XRows,
+        MoeTableIx::ActRows,
+        MoeTableIx::TokRows,
     ];
 
     /// The table it names among `tables`.
-    pub fn of(self, tables: &[MoeTable; 9]) -> &MoeTable {
+    pub fn of(self, tables: &[MoeTable; TABLES]) -> &MoeTable {
         &tables[self as usize]
     }
 }
@@ -178,9 +193,19 @@ impl MoeGathered {
         whole_sticks(self.top_k.get())
     }
 
-    /// `ENT`: the `top_k · chunks` entries in whole sticks.
+    /// `KT`: one chunk's (token, slot) entries.
+    pub fn chunk_entries(&self) -> u32 {
+        self.tokens.get() * self.top_k.get()
+    }
+
+    /// `KTP`: a chunk's block of the entry rows, its entries in whole int32 sticks.
+    pub fn chunk_block(&self) -> u32 {
+        self.chunk_entries().div_ceil(INT32_STICK) * INT32_STICK
+    }
+
+    /// `ENT`: every chunk's block, in whole f16 sticks.
     pub fn ent(&self) -> u32 {
-        whole_sticks(self.top_k.get() * self.chunks().get())
+        whole_sticks(self.chunks().get() * self.chunk_block())
     }
 
     /// The kernel's constexprs, by name, in its signature's order.
@@ -199,30 +224,54 @@ impl MoeGathered {
         ]
     }
 
-    /// The nine constant tables, in the kernel's parameter order (the module doc of
-    /// `kernels/moe.py`): the one-based expert lanes, the slot offsets, the two entry orders'
-    /// spread and offset tables (entry `r` of the (chunk, row) order is slot `r % TOP_K`'s chunk
-    /// `r / TOP_K`; of the (row, chunk) order slot `r / CHUNKS`'s chunk `r % CHUNKS`), the
-    /// entries' slot one-hot, and the two gather indices (each (row, chunk) entry's slot; each
-    /// (chunk, row) entry's row of `x`'s chunks).
-    pub fn tables(&self) -> [MoeTable; 9] {
+    /// Gate's and up's entry for chunk `c`'s (token `t`, slot `j`): its block, in (token, slot)
+    /// order.
+    pub fn gate_entry(&self, c: usize, t: usize, j: usize) -> usize {
+        c * self.chunk_block() as usize + t * self.top_k.get() as usize + j
+    }
+
+    /// Down's entry for chunk `c`'s (slot `j`, token `t`): its block, in (slot, token) order.
+    pub fn down_entry(&self, c: usize, j: usize, t: usize) -> usize {
+        c * self.chunk_block() as usize + j * self.tokens.get() as usize + t
+    }
+
+    /// The twelve constant tables, in the kernel's parameter order (the module doc of
+    /// `kernels/moe.py`): the one-based expert lanes, the slot numbers, each entry order's spread,
+    /// token mask and chunk offsets, the down entries' slot one-hot, and the three gather indices (a gate entry's row of `x`; a down entry's activation row and token).
+    pub fn tables(&self) -> [MoeTable; TABLES] {
         let (e, k, c) = (
             self.experts.get() as usize,
             self.top_k.get() as usize,
             self.chunks().get() as usize,
         );
-        let (slots, ent, t) = (
+        let (slots, ent, t, kt, ktp) = (
             self.slots() as usize,
             self.ent() as usize,
             self.tokens.get() as usize,
+            self.chunk_entries() as usize,
+            self.chunk_block() as usize,
         );
-        let rc = k * c;
-        // A `[rows, ENT]` table: `value(r)` at `[row(r), r]` for every entry `r`, else 0.
-        let table = |name, rows: usize, at: &dyn Fn(usize) -> (usize, f32)| {
+        // Every (token, slot, chunk), with its entry in `order`.
+        let each = |order: &dyn Fn(usize, usize, usize) -> usize| {
+            let mut v = Vec::with_capacity(kt * c);
+            for tt in 0..t {
+                for j in 0..k {
+                    for cc in 0..c {
+                        v.push((tt, j, cc, order(tt, j, cc)));
+                    }
+                }
+            }
+            v
+        };
+        let gate = each(&|tt, j, cc| self.gate_entry(cc, tt, j));
+        let down = each(&|tt, j, cc| self.down_entry(cc, j, tt));
+        // A `[rows, ENT]` f16 table: `at(t, j, c)` placed at `(row, entry)`.
+        let table = |name, rows: usize, es: &[(usize, usize, usize, usize)],
+                     at: &dyn Fn(usize, usize, usize) -> (usize, f32)| {
             let mut v = vec![0.0; rows * ent];
-            for r in 0..rc {
-                let (row, x) = at(r);
-                v[row * ent + r] = x;
+            for &(tt, j, cc, x) in es {
+                let (row, val) = at(tt, j, cc);
+                v[row * ent + x] = val;
             }
             MoeTable {
                 name,
@@ -230,9 +279,37 @@ impl MoeGathered {
                 shape: [rows, ent],
             }
         };
-        let mut eye = vec![0.0; rc * slots];
-        for r in 0..rc {
-            eye[r * slots + r / c] = 1.0;
+        // A `[1, KTP]` int32 index, one chunk's block: `at(t, j)` at each of chunk 0's entries
+        // (every chunk's block orders its entries alike).
+        let index = |name, es: &[(usize, usize, usize, usize)],
+                     at: &dyn Fn(usize, usize) -> usize| {
+            let mut v = vec![0i32; ktp];
+            for &(tt, j, _, x) in es.iter().filter(|(_, _, cc, _)| *cc == 0) {
+                v[x] = at(tt, j) as i32;
+            }
+            MoeTable {
+                name,
+                values: MoeTableValues::I32(v),
+                shape: [1, ktp],
+            }
+        };
+        // A `[1, ENT]` int32 index over every chunk's block: `at(t, j, c)` at each entry.
+        let chunked_index = |name, es: &[(usize, usize, usize, usize)],
+                             at: &dyn Fn(usize, usize, usize) -> usize| {
+            let mut v = vec![0i32; ent];
+            for &(tt, j, cc, x) in es {
+                v[x] = at(tt, j, cc) as i32;
+            }
+            MoeTable {
+                name,
+                values: MoeTableValues::I32(v),
+                shape: [1, ent],
+            }
+        };
+        // A chunk's down entries, each 1 at its slot.
+        let mut eye = vec![0.0; kt * slots];
+        for &(_, j, _, x) in down.iter().filter(|(_, _, cc, _)| *cc == 0) {
+            eye[x * slots + j] = 1.0;
         }
         let cf = c as f32;
         [
@@ -243,72 +320,58 @@ impl MoeGathered {
             },
             MoeTable {
                 name: "slots",
-                values: MoeTableValues::F16((0..slots).map(|j| j as f32).collect()),
-                shape: [1, slots],
-            },
-            table("spread_cr", slots, &|r| (r % k, cf)),
-            table("entry_off_cr", 1, &|r| (0, (r / k) as f32)),
-            table("spread_rc", slots, &|r| (r / c, cf)),
-            table("entry_off_rc", 1, &|r| (0, (r % c) as f32)),
-            MoeTable {
-                name: "slot_eye",
-                values: MoeTableValues::F16(eye),
-                shape: [rc, slots],
-            },
-            MoeTable {
-                name: "slot_rows",
-                values: MoeTableValues::I32((0..rc).map(|r| (r / c) as i32).collect()),
-                shape: [1, rc],
-            },
-            MoeTable {
-                name: "chunk_rows",
-                values: MoeTableValues::I32(
-                    (0..t * rc)
-                        .map(|i| ((i / rc) * c + (i % rc) / k) as i32)
-                        .collect(),
+                values: MoeTableValues::F16(
+                    (0..t).flat_map(|_| (0..slots).map(|j| j as f32)).collect(),
                 ),
-                shape: [1, t * rc],
+                shape: [t, slots],
             },
+            table("spread_g", slots, &gate, &|_, j, _| (j, cf)),
+            table("mask_g", t, &gate, &|tt, _, _| (tt, 1.0)),
+            table("off_g", t, &gate, &|tt, _, cc| (tt, cc as f32)),
+            table("spread_d", slots, &down, &|_, j, _| (j, cf)),
+            table("mask_d", t, &down, &|tt, _, _| (tt, 1.0)),
+            table("off_d", t, &down, &|tt, _, cc| (tt, cc as f32)),
+            MoeTable {
+                name: "eye_w",
+                values: MoeTableValues::F16(eye),
+                shape: [kt, slots],
+            },
+            chunked_index("x_rows", &gate, &|tt, _, cc| tt * c + cc),
+            index("act_rows", &down, &|tt, j| tt * k + j),
+            index("tok_rows", &down, &|tt, _| tt),
         ]
     }
 
-    /// The five scratch buffers, in the kernel's parameter order after the tables: the routed
-    /// ids and weights, both entry orders' int32 indices, the activations, and `x`'s rows cut
+    /// The six scratch buffers, in the kernel's parameter order after the tables: the routed
+    /// ids and weights, each entry order's int32 indices, the activations, and `x`'s rows cut
     /// into chunks.
-    pub fn scratch(&self) -> [MoeScratch; 5] {
-        let (t, slots, ent) = (
+    pub fn scratch(&self) -> [MoeScratch; SCRATCH] {
+        let (t, k, slots, ent) = (
             self.tokens.get() as usize,
+            self.top_k.get() as usize,
             self.slots() as usize,
             self.ent() as usize,
         );
         let c = self.chunks().get() as usize;
         let s = self.hidden() as usize / c;
+        let f16 = |name, shape| MoeScratch {
+            name,
+            int32: false,
+            shape,
+        };
+        let i32 = |name, shape| MoeScratch {
+            name,
+            int32: true,
+            shape,
+        };
         [
-            MoeScratch {
-                name: "ids",
-                int32: false,
-                shape: [t, slots],
-            },
-            MoeScratch {
-                name: "wts",
-                int32: false,
-                shape: [t, slots],
-            },
-            MoeScratch {
-                name: "entries",
-                int32: true,
-                shape: [t, 2 * ent],
-            },
-            MoeScratch {
-                name: "acts",
-                int32: false,
-                shape: [self.top_k.get() as usize, self.inter.get() as usize],
-            },
-            MoeScratch {
-                name: "xc",
-                int32: false,
-                shape: [t * c, s],
-            },
+            f16("ids", [t, slots]),
+            // A row for each of the `KT` entries the kernel's weight gather reads through.
+            f16("wts", [t * k, slots]),
+            i32("ent_g", [1, ent]),
+            i32("ent_d", [1, ent]),
+            f16("acts", [t * k, self.inter.get() as usize]),
+            f16("xc", [t * c, s]),
         ]
     }
 }
@@ -385,10 +448,10 @@ use scratchy_subtile::subtile_ir::{
 
 /// Where a minted MoE node's tables begin among its inputs: past the tape's operands.
 pub const TABLES_AT: usize = MoeOperand::COUNT;
-/// Where its scratch begins: past the nine tables.
-pub const SCRATCH_AT: usize = TABLES_AT + 9;
+/// Where its scratch begins: past the tables.
+pub const SCRATCH_AT: usize = TABLES_AT + TABLES;
 /// How many inputs a minted MoE node reads.
-pub const MINTED_INPUTS: usize = SCRATCH_AT + 5;
+pub const MINTED_INPUTS: usize = SCRATCH_AT + SCRATCH;
 
 impl MoeGathered {
     /// The geometry `node` (a [`SubOp::Moe`]) binds the kernel at: its rows, its input's
@@ -441,7 +504,7 @@ impl MoeGathered {
 }
 
 /// ⭐ THE MoE MINT — every [`SubOp::Moe`] node of `graph` reads, past the tape's operands, its
-/// geometry's nine constant tables and five scratch buffers ([`TABLES_AT`], [`SCRATCH_AT`]),
+/// geometry's constant tables and scratch buffers ([`TABLES_AT`], [`SCRATCH_AT`]),
 /// appended once per geometry as graph sources: every MoE layer of one geometry shares one set
 /// (a layer's launch writes the scratch before it reads it, and the tables never change). A graph
 /// with no MoE node is unchanged.
@@ -498,34 +561,55 @@ mod tests {
     #[test]
     fn the_spread_tables_compute_the_references_slice_indices() {
         let g = MoeGathered {
-            tokens: nz(1),
+            tokens: nz(3),
             hidden_sticks: nz(44),
             inter: nz(704),
             experts: nz(128),
             top_k: nz(8),
             logit_scale: 2816f32.powf(-0.5),
         };
-        let [_, _, spread, off, spread_rc, off_rc, ..] = g.tables();
-        let (k, c, ent, slots) = (8usize, 4usize, g.ent() as usize, g.slots() as usize);
-        let ids = [28usize, 55, 80, 1, 88, 113, 20, 122];
+        let [_, _, spread_g, mask_g, off_g, spread_d, mask_d, off_d, ..] = g.tables();
+        let (t, k, c) = (3usize, 8usize, 4usize);
+        let (ent, slots) = (g.ent() as usize, g.slots() as usize);
+        // Every lane of the tile: a block's lanes past its entries come out 0.
+        let r = ent;
+        let ids: [[usize; 8]; 3] = [
+            [28, 55, 80, 1, 88, 113, 20, 122],
+            [3, 4, 5, 6, 7, 8, 9, 10],
+            [127, 0, 64, 32, 16, 8, 2, 1],
+        ];
         let f16 = |t: &MoeTable| match &t.values {
             MoeTableValues::F16(v) => v.clone(),
             MoeTableValues::I32(_) => panic!("an f16 table"),
         };
-        let entries = |spread: &MoeTable, off: &MoeTable| -> Vec<usize> {
-            let (s, o) = (f16(spread), f16(off));
-            (0..k * c)
-                .map(|r| {
-                    let dot: f32 = (0..slots.min(k))
-                        .map(|j| ids[j] as f32 * s[j * ent + r])
+        // The kernel's `_entries`: each token's row of `ids · spread · mask + off`, summed down
+        // the tokens.
+        let entries = |spread: &MoeTable, mask: &MoeTable, off: &MoeTable| -> Vec<usize> {
+            let (s, m, o) = (f16(spread), f16(mask), f16(off));
+            (0..r)
+                .map(|x| {
+                    let v: f32 = (0..t)
+                        .map(|tt| {
+                            let dot: f32 =
+                                (0..slots.min(k)).map(|j| ids[tt][j] as f32 * s[j * ent + x]).sum();
+                            dot * m[tt * ent + x] + o[tt * ent + x]
+                        })
                         .sum();
-                    (dot + o[r]) as usize
+                    v as usize
                 })
                 .collect()
         };
-        let cr: Vec<usize> = (0..k * c).map(|r| ids[r % k] * c + r / k).collect();
-        let rc: Vec<usize> = (0..k * c).map(|r| ids[r / c] * c + r % c).collect();
-        assert_eq!(entries(&spread, &off), cr);
-        assert_eq!(entries(&spread_rc, &off_rc), rc);
+        let mut want_g = vec![0; r];
+        let mut want_d = vec![0; r];
+        for tt in 0..t {
+            for j in 0..k {
+                for cc in 0..c {
+                    want_g[g.gate_entry(cc, tt, j)] = ids[tt][j] * c + cc;
+                    want_d[g.down_entry(cc, j, tt)] = ids[tt][j] * c + cc;
+                }
+            }
+        }
+        assert_eq!(entries(&spread_g, &mask_g, &off_g), want_g);
+        assert_eq!(entries(&spread_d, &mask_d, &off_d), want_d);
     }
 }

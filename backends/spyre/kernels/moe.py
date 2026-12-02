@@ -30,25 +30,29 @@ index, so every index these programs compare against is a staged constant:
 
 * `lanes` `[1, E]`, each expert's ONE-BASED lane number `e + 1` (both forms).
 
-The gathered form's, every one a function of the geometry alone. Its `RC = TOP_K * CHUNKS`
-entries are held in a tile `ENT` wide (`RC` in whole sticks), in two orders: gate and up read them
-in (chunk, row) order, entry `r = c * TOP_K + j` chunk `c` of slot `j`; down in their own (row,
-chunk) order, entry `r = j * CHUNKS + c`:
+The gathered form's, every one a function of the geometry alone. All `TOKENS` tokens' entries are
+gathered at once, a chunk of the hidden axis at a time: each chunk's `KT = TOKENS * TOP_K`
+entries are one block of a tile `ENT` wide, the block `KTP` lanes (`KT` in whole int32 sticks),
+block `c` at lane `c * KTP`. Gate and up read a chunk's entries in (token, slot) order, entry
+`g = c * KTP + t * TOP_K + j`; down in (slot, token) order, entry `d = c * KTP + j * TOKENS + t`,
+so its sum over the slots runs down a leading axis:
 
-* `slots` `[1, SLOTS]`, each slot's number `j`;
-* `spread_cr` `[SLOTS, ENT]`, `CHUNKS` at `[r % TOP_K, r]`, and `entry_off_cr` `[1, ENT]`,
-  `r // TOP_K` — their `expert_fp32 * chunk_scale + chunk_offsets` over the (chunk, row) entries;
-* `spread_rc`, `entry_off_rc` — the same over the (row, chunk) entries: `CHUNKS` at
-  `[r // CHUNKS, r]`, and `r % CHUNKS`;
-* `slot_eye` `[RC, SLOTS]`, 1 at `[r, r // CHUNKS]` — the (row, chunk) entry's slot weight, read
-  off a token's row;
-* `slot_rows` `[RC]` int32, `r // CHUNKS` — the (row, chunk) entry's slot, the activation row their
-  `act_rep` expands it from;
-* `chunk_rows` `[TOKENS * RC]` int32, `t * CHUNKS + r // TOP_K` at `t * RC + r` — token `t`'s
-  (chunk, row) entry's row of `x` read as `[TOKENS * CHUNKS, H / CHUNKS]` chunks, the one their
-  `inputs` expands it from.
+* `slots` `[TOKENS, SLOTS]`, each slot's number `j` on every token's row (so each round's one-hot
+  is whole-height, never a computed row broadcast down the tokens);
+* `spread_g` `[SLOTS, ENT]`, `CHUNKS` at `[j, g]`; `mask_g` `[TOKENS, ENT]`, 1 at `[t, g]`; and
+  `off_g` `[TOKENS, ENT]`, `c` at `[t, g]` — their `expert_fp32 * chunk_scale + chunk_offsets`, each
+  token's entries on its own row, summed down the tokens;
+* `spread_d`, `mask_d`, `off_d` — the same over the (slot, token) entries;
+* `eye_w` `[KT, SLOTS]`, 1 at `[j * TOKENS + t, j]` — a down entry's slot, its weight's lane of
+  its token's row of the routed weights;
+* `x_rows` `[1, ENT]` int32, `t * CHUNKS + c` at `g` — a gate entry's row of `x` read as
+  `[TOKENS * CHUNKS, H / CHUNKS]` chunks, the one their `inputs` expands it from;
+* `act_rows` `[1, KTP]` int32, `t * TOP_K + j` at `j * TOKENS + t` — a down entry's activation
+  row, the one their `act_rep` expands it from;
+* `tok_rows` `[1, KTP]` int32, `t` at `j * TOKENS + t` — a down entry's token, its row of the
+  routed weights.
 
-Every entry past `RC` is 0 in each of them.
+Every lane past a block's entries is 0 in each of them.
 
 Where Triton spells a torch op differently, the spelling is Triton's and the op is theirs:
 
@@ -63,11 +67,12 @@ Where Triton spells a torch op differently, the spelling is Triton's and the op 
   value broadcast across a row or column is a reduce's result with its unit dim inserted or a load
   one row high.
 * The card reduces a rank-3 tile over its leading axis, so each sum is stated over axis 0: gate
-  and up sum the (chunk, row) entries over the chunks; down's parts are the (row, chunk) entries,
-  so the weighted sum (`(expert_out * weights[..., None]).sum(dim=1)`) is over the slots.
+  and up sum the (chunk, token, slot) entries over the chunks; down's parts are the (slot, token,
+  chunk) entries, so the weighted sum (`(expert_out * weights[..., None]).sum(dim=1)`) is over
+  the slots, and the entries themselves are summed down the tokens.
 * Their `.expand` of a tensor across a new axis is a row gather — the device's replication is a
-  copy: the inputs are `x`'s chunks gathered at `chunk_rows`, the activations' rows, each
-  repeated per chunk, the stored activations gathered at `slot_rows`.
+  copy: the inputs are `x`'s chunk rows gathered at `x_rows`, the stored activations at
+  `act_rows`, the routed weights' rows at `tok_rows`.
 
 Every loop is `tl.static_range`: every address is a trace-time constant but the gathered entries,
 which are an index tensor read back through memory (the paged kernels' gather).
@@ -130,36 +135,54 @@ def _mask_taken(p, sel, TOKENS: tl.constexpr, E: tl.constexpr):
 
 
 @triton.jit
+def _entries(idsf, spread, mask, off, buf, TOKENS: tl.constexpr, SLOTS: tl.constexpr,
+             ENT: tl.constexpr):
+    """`entries = (expert_fp32[:, None, :] * chunk_scale + chunk_offsets)`;
+    `slice_index = entries.amax(-1).to(torch.int32)`, for every token at once: each token's
+    entries on its own row of a `[TOKENS, ENT]` tile (the spread, kept on the token's own row by
+    its mask, plus its chunk offsets), summed down the tokens into the one row of every entry and
+    stored to `buf`, whose blocks the gathers read back as their index."""
+    e = tl.dot(idsf, _whole(spread, SLOTS, ENT), tl.zeros([TOKENS, ENT], dtype=tl.float16))
+    e = e * _whole(mask, TOKENS, ENT) + _whole(off, TOKENS, ENT)
+    e = tl.sum(tl.reshape(e, [TOKENS, 1, ENT]), 0).to(tl.float16)
+    tl.make_tensor_descriptor(buf, shape=[1, ENT], strides=[ENT, 1],
+                              block_shape=[1, ENT]).store([0, 0], e.to(tl.float32).to(tl.int32))
+
+
+@triton.jit
 def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
-                 lanes, slots, spread_cr, entry_off_cr, spread_rc, entry_off_rc, slot_eye,  #
-                 slot_rows, chunk_rows,  #
-                 ids, wts, entries, acts, xc,  #
+                 lanes, slots, spread_g, mask_g, off_g, spread_d, mask_d, off_d, eye_w,  #
+                 x_rows, act_rows, tok_rows,  #
+                 ids, wts, ent_g, ent_d, acts, xc,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                  E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
                  SLOTS: tl.constexpr, ENT: tl.constexpr, LOGIT_SCALE: tl.constexpr):
-    """`_moe_gathered`, one token at a time (`_gathered_tokens`).
+    """`_moe_gathered` over `TOKENS` tokens at once (their `_gathered_tokens`, a token at a time).
 
     THE SPLICE'S OWN CONTRACT:
 
     * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`, `expert_scale`;
-      the constants `lanes`, `slots`, `spread_cr`, `entry_off_cr`, `spread_rc`, `entry_off_rc`,
-      `slot_eye`, `slot_rows`, `chunk_rows` (the module doc); then the scratch the program
-      round-trips through memory: `ids` `[TOKENS, SLOTS]` (the routed ids), `wts`
-      `[TOKENS, SLOTS]` (their weights), `entries` `[TOKENS, 2 * ENT]` int32 (their
-      `slice_index`, in each of the two entry orders), `acts` `[TOP_K, I]` (their `activated`),
+      the constants `lanes`, `slots`, `spread_g`, `mask_g`, `off_g`, `spread_d`, `mask_d`, `off_d`,
+      `eye_w`, `x_rows`, `act_rows`, `tok_rows` (the module doc); then the scratch the program round-trips
+      through memory: `ids` `[TOKENS, SLOTS]` (the routed ids), `wts` `[TOKENS * TOP_K, SLOTS]`
+      (their weights, a token's at its row), `ent_g`, `ent_d` `[1, ENT]` int32 (their
+      `slice_index` in each entry order), `acts` `[TOKENS * TOP_K, I]` (their `activated`), and
       `xc` `[TOKENS * CHUNKS, S]` (`x`'s rows cut into the chunks the entries contract over).
     * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`; `SLOTS` (`TOP_K` in whole sticks),
-      `ENT` (`TOP_K * CHUNKS` in whole sticks); `LOGIT_SCALE`.
+      `ENT` (`CHUNKS` blocks of `TOKENS * TOP_K` entries, each block in whole int32 sticks, the
+      whole in whole f16 sticks); `LOGIT_SCALE`.
     * GRID: `[1]`.
     """
     S: tl.constexpr = H // CHUNKS
-    RC: tl.constexpr = TOP_K * CHUNKS
+    # One chunk's (token, slot) entries, and their block of the entry rows in whole int32 sticks.
+    KT: tl.constexpr = TOKENS * TOP_K
+    KTP: tl.constexpr = (KT + 31) // 32 * 32
 
     # ── `weights, raw_indices = _routing_weights(router_logits, top_k, "full_softmax", ...)` ──
     probs = _probs(router_logits, TOKENS, E, LOGIT_SCALE)
     ln = _whole(lanes, 1, E)
     es = _whole(expert_scale, 1, E)
-    koffs = _whole(slots, 1, SLOTS)
+    koffs = _whole(slots, TOKENS, SLOTS)
     vals = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
     picks = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
     scales = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
@@ -178,36 +201,25 @@ def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
     weights = tl.fdiv(vals, tl.sum(vals, 1).to(tl.float16)[:, None]) * scales
     tl.make_tensor_descriptor(ids, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
                               block_shape=[TOKENS, SLOTS]).store([0, 0], idsf)
-    tl.make_tensor_descriptor(wts, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
+    # `wts` holds a row for each of the `KT` entries its gather below reads through (one stick wide,
+    # so its rows are its bytes in order); each token's routed weights are its first rows.
+    tl.make_tensor_descriptor(wts, shape=[KT, SLOTS], strides=[SLOTS, 1],
                               block_shape=[TOKENS, SLOTS]).store([0, 0], weights)
 
-    spread_cr_t = _whole(spread_cr, SLOTS, ENT)
-    eoff_cr = _whole(entry_off_cr, 1, ENT)
-    spread_rc_t = _whole(spread_rc, SLOTS, ENT)
-    eoff_rc = _whole(entry_off_rc, 1, ENT)
-    eye = _whole(slot_eye, RC, SLOTS)
-    rep = tl.make_tensor_descriptor(slot_rows, shape=[RC], strides=[1], block_shape=[RC]).load([0])
-    acts_all = tl.make_tensor_descriptor(acts, shape=[TOP_K, I], strides=[I, 1],
-                                         block_shape=[TOP_K, I])
-    acts_rows = tl.make_tensor_descriptor(acts, shape=[TOP_K, I], strides=[I, 1],
+    _entries(idsf, spread_g, mask_g, off_g, ent_g, TOKENS, SLOTS, ENT)
+    _entries(idsf, spread_d, mask_d, off_d, ent_d, TOKENS, SLOTS, ENT)
+    # A chunk's entries, one stick-aligned block of `ent_g` / `ent_d` each.
+    g_rows = tl.make_tensor_descriptor(ent_g, shape=[ENT], strides=[1], block_shape=[KT])
+    d_rows = tl.make_tensor_descriptor(ent_d, shape=[ENT], strides=[1], block_shape=[KT])
+    acts_all = tl.make_tensor_descriptor(acts, shape=[KT, I], strides=[I, 1],
+                                         block_shape=[KT, I])
+    acts_rows = tl.make_tensor_descriptor(acts, shape=[KT, I], strides=[I, 1],
                                           block_shape=[1, I])
-    id_row = tl.make_tensor_descriptor(ids, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
+    w_rows = tl.make_tensor_descriptor(wts, shape=[KT, SLOTS], strides=[SLOTS, 1],
                                        block_shape=[1, SLOTS])
-    w_row = tl.make_tensor_descriptor(wts, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
-                                      block_shape=[1, SLOTS])
-    ent_row = tl.make_tensor_descriptor(entries, shape=[TOKENS, 2 * ENT], strides=[2 * ENT, 1],
-                                        block_shape=[1, ENT])
-    ent_vec = tl.make_tensor_descriptor(entries, shape=[TOKENS * 2 * ENT], strides=[1],
-                                        block_shape=[RC])
-    gate_rows = tl.make_tensor_descriptor(gate, shape=[E * CHUNKS, S * I], strides=[S * I, 1],
-                                          block_shape=[1, S * I])
-    up_rows = tl.make_tensor_descriptor(up, shape=[E * CHUNKS, S * I], strides=[S * I, 1],
-                                        block_shape=[1, S * I])
-    down_rows = tl.make_tensor_descriptor(down, shape=[E * CHUNKS, I * S], strides=[I * S, 1],
-                                          block_shape=[1, I * S])
-    # `x.reshape(tokens, 1, chunks, slice_rows)`: `x` is read at its own `[TOKENS, H]` shape and
-    # cut into its chunks in the program, so the chunk rows the gather below reads are a buffer
-    # this program laid out — never a second view of a buffer its producer laid out.
+    # `x.reshape(tokens, 1, chunks, slice_rows)`: `x` read at its own `[TOKENS, H]` shape and cut
+    # into its chunks in the program, so the chunk rows the gathers read are a buffer this program
+    # laid out — never a second view of a buffer its producer laid out.
     x_all = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
                                       block_shape=[TOKENS, H]).load([0, 0])
     tl.make_tensor_descriptor(xc, shape=[TOKENS * CHUNKS, S], strides=[S, 1],
@@ -215,49 +227,53 @@ def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
                                   [0, 0], tl.reshape(x_all, [TOKENS * CHUNKS, S]))
     x_chunks = tl.make_tensor_descriptor(xc, shape=[TOKENS * CHUNKS, S], strides=[S, 1],
                                          block_shape=[1, S])
-    xr = tl.make_tensor_descriptor(chunk_rows, shape=[TOKENS * RC], strides=[1],
-                                   block_shape=[RC])
-    out_row = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
-                                        block_shape=[1, H])
+    xr_rows = tl.make_tensor_descriptor(x_rows, shape=[ENT], strides=[1], block_shape=[KT])
+    out_cols = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
+                                         block_shape=[TOKENS, S])
+    gate_rows = tl.make_tensor_descriptor(gate, shape=[E * CHUNKS, S * I], strides=[S * I, 1],
+                                          block_shape=[1, S * I])
+    up_rows = tl.make_tensor_descriptor(up, shape=[E * CHUNKS, S * I], strides=[S * I, 1],
+                                        block_shape=[1, S * I])
+    down_rows = tl.make_tensor_descriptor(down, shape=[E * CHUNKS, I * S], strides=[I * S, 1],
+                                          block_shape=[1, I * S])
+    # `inputs = x.reshape(tokens, 1, chunks, slice_rows).expand(tokens, top_k, chunks, ...)`, a
+    # chunk at a time: each (token, slot) entry's chunk row of `x`.
+    # `gate_out = torch.bmm(inputs, gate[slice_index])`, summed over the chunks
+    # (`.reshape(rows, chunks, 1, inter).sum(dim=1)`); `up_out` the same. Each gathered kernel is
+    # read by its one dot: an entry is a megabyte, one a core, and the plan keeps one live in a
+    # core's LX at a time.
+    gate_out = tl.zeros([KT, I], dtype=tl.float16)
+    up_out = tl.zeros([KT, I], dtype=tl.float16)
+    for c in tl.static_range(0, CHUNKS):
+        inputs = tl.reshape(x_chunks.gather(xr_rows.load([c * KTP]), 0), [KT, 1, S])
+        rows = g_rows.load([c * KTP])
+        g = tl.reshape(gate_rows.gather(rows, 0), [KT, S, I])
+        gate_out = gate_out + tl.reshape(
+            tl.dot(inputs, g, tl.zeros([KT, 1, I], dtype=tl.float16)), [KT, I])
+        u = tl.reshape(up_rows.gather(rows, 0), [KT, S, I])
+        up_out = up_out + tl.reshape(
+            tl.dot(inputs, u, tl.zeros([KT, 1, I], dtype=tl.float16)), [KT, I])
 
-    for t in tl.static_range(0, TOKENS):
-        # `entries = (expert_fp32[:, None, :] * chunk_scale + chunk_offsets)`;
-        # `slice_index = entries.amax(-1).to(torch.int32)`.
-        ent = tl.dot(id_row.load([t, 0]), spread_cr_t, eoff_cr)
-        ent_row.store([t, 0], ent.to(tl.float32).to(tl.int32))
-        rows = ent_vec.load([t * 2 * ENT])
+    # `activated = _activation(gate_out, up_out, "gelu_tanh")`, a row per (token, slot);
+    # `act_rep = activated[:, None].expand(rows, chunks, 1, inter)`, at each (slot, token) entry.
+    acts_all.store([0, 0], _gelu_tanh(gate_out, KT, I) * up_out)
+    ar = tl.make_tensor_descriptor(act_rows, shape=[KTP], strides=[1], block_shape=[KT]).load([0])
+    act_rep = tl.reshape(acts_rows.gather(ar, 0), [KT, 1, I])
 
-        # `inputs = x.reshape(tokens, 1, chunks, slice_rows).expand(tokens, top_k, chunks, ...)`:
-        # the (chunk, row) entry `r`'s row of `x`'s chunks, `t * CHUNKS + r // TOP_K`.
-        inputs = tl.reshape(x_chunks.gather(xr.load([t * RC]), 0), [RC, 1, S])
+    # Each (slot, token) entry's routed weight: its token's row of `wts` (a row gather) at its slot
+    # (`eye_w`'s one-hot), summed over the slots.
+    tr = tl.make_tensor_descriptor(tok_rows, shape=[KTP], strides=[1], block_shape=[KT]).load([0])
+    w = tl.sum(w_rows.gather(tr, 0) * _whole(eye_w, KT, SLOTS), 1).to(tl.float16)[:, None]
 
-        # `gate_out = torch.bmm(inputs, gate[slice_index])`, summed over the chunks
-        # (`.reshape(rows, chunks, 1, inter).sum(dim=1)`); `up_out` the same.
-        # Each gathered kernel is read by its one dot before the next is gathered: an entry is a
-        # megabyte, one a core, and the plan keeps one live in a core's LX at a time.
-        g = tl.reshape(gate_rows.gather(rows, 0), [RC, S, I])
-        gate_out = tl.dot(inputs, g, tl.zeros([RC, 1, I], dtype=tl.float16))
-        u = tl.reshape(up_rows.gather(rows, 0), [RC, S, I])
-        up_out = tl.dot(inputs, u, tl.zeros([RC, 1, I], dtype=tl.float16))
-        gate_out = tl.sum(tl.reshape(gate_out, [CHUNKS, TOP_K, I]), 0).to(tl.float16)
-        up_out = tl.sum(tl.reshape(up_out, [CHUNKS, TOP_K, I]), 0).to(tl.float16)
-
-        # `activated = _activation(gate_out, up_out, "gelu_tanh")`;
-        # `act_rep = activated[:, None].expand(rows, chunks, 1, inter)`, in their (row, chunk)
-        # order, as the down entries are.
-        acts_all.store([0, 0], _gelu_tanh(gate_out, TOP_K, I) * up_out)
-        act_rep = tl.reshape(acts_rows.gather(rep, 0), [RC, 1, I])
-
-        # `parts = torch.bmm(act_rep, down[slice_index])`, entry `j * CHUNKS + c` chunk `c` of the
-        # hidden axis for slot `j`; `expert_out = parts.reshape(tokens, top_k, hidden)`;
-        # `(expert_out * weights[..., None]).sum(dim=1)`.
-        down_ent = tl.dot(id_row.load([t, 0]), spread_rc_t, eoff_rc)
-        ent_row.store([t, ENT], down_ent.to(tl.float32).to(tl.int32))
-        d = tl.reshape(down_rows.gather(ent_vec.load([t * 2 * ENT + ENT]), 0), [RC, I, S])
-        parts = tl.reshape(tl.dot(act_rep, d, tl.zeros([RC, 1, S], dtype=tl.float16)), [RC, S])
-        w = tl.sum(eye * w_row.load([t, 0]), 1).to(tl.float16)[:, None]
-        o = tl.sum(tl.reshape(parts * w, [TOP_K, CHUNKS, S]), 0).to(tl.float16)
-        out_row.store([t, 0], tl.reshape(o, [1, H]))
+    # `parts = torch.bmm(act_rep, down[slice_index])`, a chunk of the hidden axis at a time;
+    # `(expert_out * weights[..., None]).sum(dim=1)`: each entry at its routed weight, summed over
+    # the slots — the entries run (slot, token), so the slots are the leading axis, leaving the
+    # chunk's `[TOKENS, S]` columns of `out`.
+    for c in tl.static_range(0, CHUNKS):
+        d = tl.reshape(down_rows.gather(d_rows.load([c * KTP]), 0), [KT, I, S])
+        parts = tl.reshape(tl.dot(act_rep, d, tl.zeros([KT, 1, S], dtype=tl.float16)), [KT, S])
+        o = tl.sum(tl.reshape(parts * w, [TOP_K, TOKENS, S]), 0).to(tl.float16)
+        out_cols.store([0, c * S], o)
 
 
 @triton.jit

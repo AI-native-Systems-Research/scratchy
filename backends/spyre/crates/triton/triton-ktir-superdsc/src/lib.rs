@@ -1554,14 +1554,15 @@ mod moe_arrangements {
     use triton_frontend::target::Target;
     use triton_frontend::{codegen, opt};
 
-    /// `moe_gathered` at the 26B decode geometry, its nine constant tables (parameters 7..=15)
-    /// the bake's to stage: the router's widen → softmax → narrow composes to the identity, so
-    /// its lane tables stay standard, and the entry tables a dot carries into a widen whose
-    /// entries are stored come out in the widen's inverse, so the stored entries are standard.
+    /// `moe_gathered` at the 26B prompt chunk's geometry, its twelve constant tables (parameters
+    /// 7..=18) the bake's to stage: the router's widen → softmax → narrow composes to the
+    /// identity, so its lane tables stay standard, and each entry order's spread, mask and offsets
+    /// — a dot, a mask and an add carried down the tokens into a widen whose entries are stored —
+    /// come out in the widen's inverse, so the stored entries are standard.
     #[test]
     fn the_gathered_moe_stages_its_entry_tables_in_the_widens_inverse() {
         let (kspec, grid, program) =
-            cases::case("moe_gathered_decode").expect("the case table states the configuration");
+            cases::case("moe_gathered_prompt").expect("the case table states the configuration");
         let src = std::fs::read_to_string(&kspec.file).expect("read the kernel");
         let mut tt = codegen::compile(&src, &kspec, Target::spyre()).expect("codegen");
         opt::make_ttir(&mut tt).expect("make_ttir");
@@ -1569,13 +1570,13 @@ mod moe_arrangements {
         triton_ktir::make_ktir(&mut m, &grid).expect("make_ktir");
         triton_ktir::passes::to_ktir::run(&mut m, &grid).expect("to_ktir");
         let node = node_for(&m, program).expect("the MoE node");
-        let tables: std::collections::BTreeSet<u32> = (7..=15).collect();
+        let tables: std::collections::BTreeSet<u32> = (7..=18).collect();
         let solved = ktir_superdsc::emit::whole_function::staggered_sources::<
             ktir_core::ddl_binds::Baked,
         >(&node, &tables)
         .expect("the MoE kernel's arrangements solve");
-        // spread_cr, entry_off_cr, spread_rc, entry_off_rc.
-        let want: std::collections::BTreeMap<u32, ElementArrangement> = (9..=12)
+        // spread_g, mask_g, off_g, spread_d, mask_d, off_d.
+        let want: std::collections::BTreeMap<u32, ElementArrangement> = (9..=14)
             .map(|t| (t, ElementArrangement::Fp32ToDl16))
             .collect();
         assert_eq!(solved, want);

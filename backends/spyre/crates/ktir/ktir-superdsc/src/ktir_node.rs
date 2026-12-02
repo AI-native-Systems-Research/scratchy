@@ -835,6 +835,10 @@ pub enum Scratch {
     /// see one value — the exact silent-aliasing shape this enum exists to close. No existing key
     /// changes: this variant is minted by one site that had no key of its own.
     GatherLanding,
+    /// ⭐ A REFRAMING RESHAPE'S ROW-MAJOR MIDDLE — a value moved between two stick-major frames
+    /// whose element addresses differ (`emit::whole_function`'s reframe arm): its row-major bytes,
+    /// the same in both frames. Its own variant, minted by one site that had no key of its own.
+    ReframeRowMajor,
 }
 
 impl Clone for KtirNode {

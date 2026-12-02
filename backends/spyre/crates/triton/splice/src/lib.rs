@@ -2921,7 +2921,7 @@ fn moe_row() -> TritonKernelRow {
 
 /// ⭐ THE MoE SPLICE — compile `kernels/moe.py`'s gathered form at the node's geometry
 /// ([`moe::MoeGathered`]) and bind it in the kernel's parameter order: `[x, router_logits, gate,
-/// up, down, out, expert_scale]`, then the nine tables and five scratch buffers the MoE mint
+/// up, down, out, expert_scale]`, then the tables and scratch buffers the MoE mint
 /// appended ([`moe::mint_moe`]). The router's projection stays the plain matmul it is: the
 /// kernel's boundary is the reference's, `x` and the router's logits in.
 ///
@@ -6142,16 +6142,20 @@ mod production_ktir_dump {
                 &[
                     ("lanes", "*fp16"),
                     ("slots", "*fp16"),
-                    ("spread_cr", "*fp16"),
-                    ("entry_off_cr", "*fp16"),
-                    ("spread_rc", "*fp16"),
-                    ("entry_off_rc", "*fp16"),
-                    ("slot_eye", "*fp16"),
-                    ("slot_rows", "*i32"),
-                    ("chunk_rows", "*i32"),
+                    ("spread_g", "*fp16"),
+                    ("mask_g", "*fp16"),
+                    ("off_g", "*fp16"),
+                    ("spread_d", "*fp16"),
+                    ("mask_d", "*fp16"),
+                    ("off_d", "*fp16"),
+                    ("eye_w", "*fp16"),
+                    ("x_rows", "*i32"),
+                    ("act_rows", "*i32"),
+                    ("tok_rows", "*i32"),
                     ("ids", "*fp16"),
                     ("wts", "*fp16"),
-                    ("entries", "*i32"),
+                    ("ent_g", "*i32"),
+                    ("ent_d", "*i32"),
                     ("acts", "*fp16"),
                     ("xc", "*fp16"),
                 ][..],

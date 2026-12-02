@@ -86,6 +86,9 @@ pub const ALL: &[&str] = &[
     // gemma-4-26b-a4b's widths: hidden 2816 in the chunk law's 4 chunks, inter 704, 128 experts,
     // top-8.
     "moe_gathered_decode",
+    // ⭐ THE GATHERED MoE over a seven-token prompt chunk at the same widths: every token's entries
+    // gathered at once.
+    "moe_gathered_prompt",
     // ⭐ THE PERSISTENT MoE over a 64-token prompt chunk, at the same widths: one walk trip an
     // expert.
     "moe_persistent_prompt",
@@ -145,6 +148,59 @@ pub fn kernel_spec(
             .to_string(),
         ..spec(kernel_file, kernel, ptrs, ces)
     }
+}
+
+/// `moe_gathered` at gemma-4-26b-a4b's widths over `tokens` tokens: hidden 2816 in the chunk
+/// law's 4 chunks, inter 704, 128 experts, top-8 — `tokens · 32` entries over the 32 cores.
+fn moe_gathered_case(tokens: i128) -> (KernelSpec, Vec<i64>, Program) {
+    // Each of the 4 chunks' `tokens · 8` entries in a block of whole int32 sticks.
+    let entries = 4 * ((tokens * 8) as u32).div_ceil(32) * 32;
+    (
+        kernel_spec(
+            "moe",
+            "moe_gathered",
+            &[
+                ("x", "*fp16"),
+                ("router_logits", "*fp16"),
+                ("gate", "*fp16"),
+                ("up", "*fp16"),
+                ("down", "*fp16"),
+                ("out", "*fp16"),
+                ("expert_scale", "*fp16"),
+                ("lanes", "*fp16"),
+                ("slots", "*fp16"),
+                ("spread_g", "*fp16"),
+                ("mask_g", "*fp16"),
+                ("off_g", "*fp16"),
+                ("spread_d", "*fp16"),
+                ("mask_d", "*fp16"),
+                ("off_d", "*fp16"),
+                ("eye_w", "*fp16"),
+                ("x_rows", "*i32"),
+                ("act_rows", "*i32"),
+                ("tok_rows", "*i32"),
+                ("ids", "*fp16"),
+                ("wts", "*fp16"),
+                ("ent_g", "*i32"),
+                ("ent_d", "*i32"),
+                ("acts", "*fp16"),
+                ("xc", "*fp16"),
+            ],
+            &[
+                ("TOKENS", Val::Int(tokens)),
+                ("H", Val::Int(2816)),
+                ("I", Val::Int(704)),
+                ("E", Val::Int(128)),
+                ("TOP_K", Val::Int(8)),
+                ("CHUNKS", Val::Int(4)),
+                ("SLOTS", Val::Int(64)),
+                ("ENT", Val::Int(i128::from(entries.div_ceil(64) * 64))),
+                ("LOGIT_SCALE", Val::Float(2816f64.powf(-0.5))),
+            ],
+        ),
+        vec![1],
+        Program::Moe,
+    )
 }
 
 /// One configuration: which `.py`, which kernel, the constexprs, the grid, and the node kind.
@@ -681,48 +737,9 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
         ),
         // `_derive_moe_chunks(2816, 8, 64, 32)` = 4: 44 sticks, and 4 chunks × top-8 = 32 entries
         // spread over the 32 cores.
-        "moe_gathered_decode" => (
-            kernel_spec(
-                "moe",
-                "moe_gathered",
-                &[
-                    ("x", "*fp16"),
-                    ("router_logits", "*fp16"),
-                    ("gate", "*fp16"),
-                    ("up", "*fp16"),
-                    ("down", "*fp16"),
-                    ("out", "*fp16"),
-                    ("expert_scale", "*fp16"),
-                    ("lanes", "*fp16"),
-                    ("slots", "*fp16"),
-                    ("spread_cr", "*fp16"),
-                    ("entry_off_cr", "*fp16"),
-                    ("spread_rc", "*fp16"),
-                    ("entry_off_rc", "*fp16"),
-                    ("slot_eye", "*fp16"),
-                    ("slot_rows", "*i32"),
-                    ("chunk_rows", "*i32"),
-                    ("ids", "*fp16"),
-                    ("wts", "*fp16"),
-                    ("entries", "*i32"),
-                    ("acts", "*fp16"),
-                    ("xc", "*fp16"),
-                ],
-                &[
-                    ("TOKENS", Val::Int(1)),
-                    ("H", Val::Int(2816)),
-                    ("I", Val::Int(704)),
-                    ("E", Val::Int(128)),
-                    ("TOP_K", Val::Int(8)),
-                    ("CHUNKS", Val::Int(4)),
-                    ("SLOTS", Val::Int(64)),
-                    ("ENT", Val::Int(64)),
-                    ("LOGIT_SCALE", Val::Float(2816f64.powf(-0.5))),
-                ],
-            ),
-            vec![1],
-            Program::Moe,
-        ),
+        "moe_gathered_decode" => moe_gathered_case(1),
+        // The prompt ladder's narrowest rung: seven tokens' entries gathered at once.
+        "moe_gathered_prompt" => moe_gathered_case(7),
         "moe_persistent_prompt" => (
             kernel_spec(
                 "moe",
@@ -1300,7 +1317,7 @@ mod tests {
         }
         assert_eq!(
             super::ALL.len(),
-            27,
+            28,
             "a configuration was added or removed: update ALL (and the module title) deliberately"
         );
     }

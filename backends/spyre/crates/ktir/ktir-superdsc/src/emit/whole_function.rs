@@ -5575,6 +5575,79 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 }
                 continue;
             }
+            // ⭐ A RESHAPE BETWEEN TWO STICK-MAJOR FRAMES WHOSE ADDRESSES DIFFER — `[T, H]` read as
+            // `[T·C, S]`, whole sticks on both sides: the two frames' ROW-MAJOR bytes are the same, so
+            // the relayout is the stick permute into a row-major middle and the inverse permute out of
+            // it into the result's frame, its parameter's when the program stores it whole.
+            if !gathered_loads.contains_key(&src)
+                && !same_card_bytes(&from, &to)
+                && let (Some((f_rows, f_sticks)), Some((t_rows, t_sticks))) =
+                    (whole_sticks(&from_e), whole_sticks(&to_e))
+            {
+                let Some(layout) = layout else {
+                    return err(format!(
+                        "{}: a reframing reshape needs a `BundleLayout` to hold its middle",
+                        f.name
+                    ));
+                };
+                let Some(source) =
+                    region_for_operand(k, src, Some(layout))?.or_else(|| inter.get(&src).copied())
+                else {
+                    return err(format!(
+                        "{}: `{:?}` reframes a value this walk holds no buffer for",
+                        f.name, op.op_type
+                    ));
+                };
+                let mid = row_major_region(
+                    mint_scratch(k, layout, floor, res, Scratch::ReframeRowMajor),
+                    f_rows.times(f_sticks),
+                    layout,
+                );
+                out.push(permute(
+                    f.name,
+                    &source,
+                    &mid,
+                    Permuted::whole((f_rows, f_sticks)),
+                    crate::ir::bridge::tiled_op_sdsc_op::StickPermute::StickToRow,
+                    sym_id_base,
+                    Some(layout),
+                )?);
+                let frame = [t_rows, t_sticks.times(crate::extent::Extent::lit(
+                    crate::work::FP16_ELEMS_PER_STICK,
+                ))];
+                let held = Region::whole(0, frame, true);
+                let dst = match stored_whole(k, res, held, Some(layout))? {
+                    Some(o) => o,
+                    None => {
+                        let tid = mint_inter(k, layout, floor, res);
+                        layout.synth(
+                            crate::place::SynthId::Act(tid),
+                            &[frame[0].get(), frame[1].get()],
+                        );
+                        Region::whole(tid, frame, true)
+                    }
+                };
+                out.push(permute(
+                    f.name,
+                    &Region {
+                        is_out: false,
+                        ..reframed(mid, [t_rows.times(t_sticks), mid.v_cols])
+                    },
+                    &dst,
+                    Permuted::whole((t_rows, t_sticks)),
+                    crate::ir::bridge::tiled_op_sdsc_op::StickPermute::RowToStick,
+                    sym_id_base,
+                    Some(layout),
+                )?);
+                inter.insert(
+                    res,
+                    Region {
+                        is_out: false,
+                        ..dst
+                    },
+                );
+                continue;
+            }
             // A row-outermost page lands as one-stick rows; read in a multi-stick frame, it is permuted
             // after the landing (below).
             let page_to_sticks = gathered_loads
@@ -6467,8 +6540,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // odd window per level, and the pairing that handles it is a second law for a shape this
             // port never bakes (`J = min(32 / seqs, blocks)` over power-of-two buckets is always one).
             let halving = matches!(kind, ReduceKind::Max) && blocks.is_power_of_two();
-            let tid = mint_inter(k, layout, floor, res);
-            layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
+            // ⭐ A STORED RESULT IS WRITTEN WHERE IT IS STORED — the store's own window of its
+            // parameter (a column window of a wider output, one chunk of it), when that window is
+            // the result's own `[rows, cols]`: the last combine writes it, as every arm's producing
+            // op writes the parameter its store names. Otherwise the result is an intermediate.
+            let stored = stored_window(k, res, Some(layout))?.filter(|o| {
+                (o.r_len.get(), o.c_len.get()) == (rows, src.c_len.get()) && o.r_start == 0
+            });
+            let tid = match stored {
+                Some(o) => o.tid,
+                None => {
+                    let tid = mint_inter(k, layout, floor, res);
+                    layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
+                    tid
+                }
+            };
             // ⛔ THE TREE'S WIDE LEVELS GET THEIR OWN BUFFER, NOT A TALLER RESULT. A level above the
             // last writes several windows, and the result buffer is ONE window — the shape every
             // consumer of this reduction reads. Widening it instead made the result present as its
@@ -6487,9 +6573,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 );
                 (t, half)
             });
-            let acc = Region {
-                c_len: src.c_len,
-                ..Region::whole(tid, [rows_e, src.v_cols], true)
+            let acc = match stored {
+                Some(o) => Region { is_out: true, ..o },
+                None => Region {
+                    c_len: src.c_len,
+                    ..Region::whole(tid, [rows_e, src.v_cols], true)
+                },
             };
             // A column's one-stick rows, as the dense arm combines them.
             let sticks = |r: Region| {
@@ -7232,8 +7321,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // way and this is it: a KERNEL-less gathered copy writing a minted intermediate, the matmul
         // reading the intermediate as plain-B. See [`gathered_matmul_materializes`], which states the
         // whole argument and does the work.
+        // ⭐ AND A POINTWISE OP's GATHERED OPERAND, through the same copy: the op then reads the
+        // copied rows where they lie, as every pointwise op reads its operands.
+        let reader = match program {
+            Lowering::Node(Program::Matmul) => Some(GatheredReader::Contraction),
+            Lowering::Node(Program::Elementwise(_)) => Some(GatheredReader::Pointwise),
+            _ => None,
+        };
         let gathered_b = if let Some((g, _ti, gi)) = op_gather
-            && matches!(program, Lowering::Node(Program::Matmul))
+            && let Some(reader) = reader
         {
             gathered_matmul_materializes(
                 k,
@@ -7247,6 +7343,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 g,
                 gi,
                 &in_values,
+                reader,
             )?
         } else {
             false
@@ -7290,7 +7387,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             };
             let mut r = *r;
             r.is_out = false;
-            per_op[1] = r;
+            per_op[gi] = r;
             per_op.truncate(n_in);
         }
 
@@ -8169,14 +8266,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
     Ok(out)
 }
 
-/// The parameter window a value is stored to whole by a direct `ktdp.store`, when that window holds
-/// exactly `value`'s stick-major bytes: the same extents at corner 0, a whole parameter. `None` for a
-/// value no direct store reads; a store to any other window is refused by name, since this value's
-/// bytes are not that window's.
-fn stored_whole(
+/// The parameter window a direct `ktdp.store` writes `value` to — the store's own tile over the
+/// parameter's view (a whole parameter, or a window of it). `None` for a value no direct store
+/// reads.
+fn stored_window(
     k: &KtirNode,
     value: Ssa,
-    held: Region,
     layout: Option<&BundleLayout>,
 ) -> Result<Option<Region>, Error> {
     let f = &k.func;
@@ -8193,10 +8288,23 @@ fn stored_whole(
     }) else {
         return Ok(None);
     };
-    let Some(o) = region_of_view_operand(k, tile, 0)?
+    region_of_view_operand(k, tile, 0)?
         .map(|o| windowed_region(k, o, tile, layout))
-        .transpose()?
-    else {
+        .transpose()
+}
+
+/// The parameter window a value is stored to whole by a direct `ktdp.store`, when that window holds
+/// exactly `value`'s stick-major bytes: the same extents at corner 0, a whole parameter. `None` for a
+/// value no direct store reads; a store to any other window is refused by name, since this value's
+/// bytes are not that window's.
+fn stored_whole(
+    k: &KtirNode,
+    value: Ssa,
+    held: Region,
+    layout: Option<&BundleLayout>,
+) -> Result<Option<Region>, Error> {
+    let f = &k.func;
+    let Some(o) = stored_window(k, value, layout)? else {
         return Ok(None);
     };
     let whole = (o.r_start, o.c_start) == (0, 0)
@@ -9598,6 +9706,20 @@ impl HeadRows {
 }
 
 /// A minted row-major `[rows, stick]` buffer's region.
+/// A rank-2 frame of whole sticks, as `(rows, sticks)`: `None` for any other rank or a width of
+/// partial sticks.
+fn whole_sticks(
+    frame: &[crate::extent::Extent],
+) -> Option<(crate::extent::Extent, crate::extent::Extent)> {
+    let stick = crate::work::FP16_ELEMS_PER_STICK;
+    let [rows, cols] = frame else {
+        return None;
+    };
+    cols.get()
+        .is_multiple_of(stick)
+        .then(|| (*rows, cols.per(crate::extent::Extent::lit(stick))))
+}
+
 fn row_major_region(tid: u32, rows: crate::extent::Extent, layout: &BundleLayout) -> Region {
     let stick = crate::extent::Extent::lit(crate::work::FP16_ELEMS_PER_STICK);
     layout.synth(crate::place::SynthId::Act(tid), &[rows.get(), stick.get()]);
@@ -10354,6 +10476,13 @@ struct GatherEmit<'a, T: crate::collective::Tp> {
     inter: &'a mut std::collections::HashMap<Ssa, Region>,
 }
 
+/// What reads a materialized gather: a contraction (its B alone) or a pointwise op (any operand).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatheredReader {
+    Contraction,
+    Pointwise,
+}
+
 fn gathered_matmul_materializes<T: crate::collective::Tp>(
     k: &KtirNode,
     layout: Option<&BundleLayout>,
@@ -10361,6 +10490,7 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     g: Gather,
     gathered_input: usize,
     in_values: &[Ssa],
+    reader: GatheredReader,
 ) -> Result<bool, Error> {
     let GatherEmit {
         sym_id_base,
@@ -10369,13 +10499,15 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
         inter,
     } = emit;
     let f = &k.func;
-    // ⛔ THE GATHERED OPERAND MUST BE THE MATMUL'S **B** (input 1) — rung 4's own rule, unchanged
+    // ⛔ A CONTRACTION'S GATHERED OPERAND MUST BE ITS **B** (input 1) — rung 4's own rule, unchanged
     // by the multi-tile reading. A gather feeding **A** is not this exception's shape: the
     // materialization below mints a `[k, n]` intermediate for a contraction's B leg, and an
     // A-side gather (a row-gathered activation) is a different program the walk's own fail-closed
     // refusal owns. Returning `false` here hands it back to that refusal, whose message names the
-    // arch reason — the control in `zz_the_gathered_matmul_materializes` pins this exact path.
-    if gathered_input != 1 {
+    // arch reason — the control in `zz_the_gathered_matmul_materializes` pins this exact path. A
+    // POINTWISE op reads every operand lane for lane where its rows lie, so the copy serves any of
+    // its operands: the gathered rows, copied out, ARE that operand's rows.
+    if reader == GatheredReader::Contraction && gathered_input != 1 {
         return Ok(false);
     }
     // ⛔ AND B MUST BE THE GATHERED **LOAD**, proven by identity: the matmul's gathered input IS the

@@ -35,8 +35,19 @@ const CHUNKS: usize = 2;
 const S: usize = H / CHUNKS;
 /// The gathered kernel's slot tile: `TOP_K` in whole 64-lane sticks.
 const SLOTS: usize = TOP_K.div_ceil(64) * 64;
-/// The gathered kernel's entry tile: `TOP_K * CHUNKS` in whole 64-lane sticks.
-const ENT: usize = (TOP_K * CHUNKS).div_ceil(64) * 64;
+
+/// The gathered kernel's geometry at `tokens` tokens — the splice's one statement of its tables,
+/// scratch and constexprs, read here rather than restated.
+fn gathered(tokens: usize) -> scratchy_triton_splice::moe::MoeGathered {
+    scratchy_triton_splice::moe::MoeGathered::of_literals(
+        tokens as u32,
+        (H / 64) as u32,
+        I as u32,
+        E as u32,
+        TOP_K as u32,
+        logit_scale() as f32,
+    )
+}
 
 /// The operands both kernels share, in order.
 const SHARED: &[(&str, &str)] = &[
@@ -54,23 +65,15 @@ fn logit_scale() -> f64 {
     (H as f64).powf(-0.5)
 }
 
-/// `moe_gathered`'s constants, then its scratch.
-const GATHERED_EXTRA: &[(&str, &str)] = &[
-    ("lanes", "*fp16"),
-    ("slots", "*fp16"),
-    ("spread_cr", "*fp16"),
-    ("entry_off_cr", "*fp16"),
-    ("spread_rc", "*fp16"),
-    ("entry_off_rc", "*fp16"),
-    ("slot_eye", "*fp16"),
-    ("slot_rows", "*i32"),
-    ("chunk_rows", "*i32"),
-    ("ids", "*fp16"),
-    ("wts", "*fp16"),
-    ("entries", "*i32"),
-    ("acts", "*fp16"),
-    ("xc", "*fp16"),
-];
+/// `moe_gathered`'s constants, then its scratch, by the splice's own names.
+fn gathered_extra(g: &scratchy_triton_splice::moe::MoeGathered) -> Vec<(&'static str, &'static str)> {
+    use scratchy_triton_splice::moe::MoeTableValues;
+    let ty = |int32: bool| if int32 { "*i32" } else { "*fp16" };
+    (g.tables().iter())
+        .map(|t| (t.name, ty(matches!(t.values, MoeTableValues::I32(_)))))
+        .chain(g.scratch().iter().map(|s| (s.name, ty(s.int32))))
+        .collect()
+}
 
 /// `moe_persistent`'s constants, then its scratch.
 const PERSISTENT_EXTRA: &[(&str, &str)] = &[
@@ -310,38 +313,25 @@ fn lanes() -> Extra {
     Extra::Const((1..=E).map(|e| e as f64).collect(), vec![1, E])
 }
 
-fn gathered_consts(tokens: usize) -> [Extra; 9] {
-    let rc = TOP_K * CHUNKS;
-    let slots = (0..SLOTS).map(|j| j as f64).collect();
-    // A `[rows, ENT]` table: `value(r)` at `[row(r), r]` for every entry `r`, else 0.
-    let table = |rows: usize, at: &dyn Fn(usize) -> (usize, f64)| {
-        let mut t = vec![0.0; rows * ENT];
-        for r in 0..rc {
-            let (row, v) = at(r);
-            t[row * ENT + r] = v;
-        }
-        Extra::Const(t, vec![rows, ENT])
-    };
-    let mut eye = vec![0.0; rc * SLOTS];
-    for r in 0..rc {
-        eye[r * SLOTS + r / CHUNKS] = 1.0;
-    }
-    [
-        lanes(),
-        Extra::Const(slots, vec![1, SLOTS]),
-        table(SLOTS, &|r| (r % TOP_K, CHUNKS as f64)),
-        table(1, &|r| (0, (r / TOP_K) as f64)),
-        table(SLOTS, &|r| (r / CHUNKS, CHUNKS as f64)),
-        table(1, &|r| (0, (r % CHUNKS) as f64)),
-        Extra::Const(eye, vec![rc, SLOTS]),
-        Extra::ConstI32((0..rc).map(|r| (r / CHUNKS) as i32).collect(), vec![rc]),
-        Extra::ConstI32(
-            (0..tokens * rc)
-                .map(|i| ((i / rc) * CHUNKS + (i % rc) / TOP_K) as i32)
-                .collect(),
-            vec![tokens * rc],
-        ),
-    ]
+/// The gathered kernel's bound parameters past the shared operands: the splice's tables (an
+/// index table bound 1-D, as the kernel reads it), then its scratch (zeros).
+fn gathered_extras(g: &scratchy_triton_splice::moe::MoeGathered) -> Vec<Extra> {
+    use scratchy_triton_splice::moe::MoeTableValues;
+    (g.tables().into_iter())
+        .map(|t| match t.values {
+            MoeTableValues::F16(v) => Extra::Const(
+                v.into_iter().map(f64::from).collect(),
+                t.shape.to_vec(),
+            ),
+            MoeTableValues::I32(v) => Extra::ConstI32(v, vec![t.shape[0] * t.shape[1]]),
+        })
+        .chain(g.scratch().into_iter().map(|s| {
+            Extra::Scratch(
+                s.shape.to_vec(),
+                if s.int32 { DType::I32 } else { DType::F16 },
+            )
+        }))
+        .collect()
 }
 
 /// Run `f` on `x` with `extra` bound after the shared operands.
@@ -430,26 +420,21 @@ fn compare(name: &str, x: &Inputs, got: &[f64], gathered: bool) {
 
 #[test]
 fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
-    const TOKENS: usize = 2;
+    const TOKENS: usize = 3;
+    let g = gathered(TOKENS);
+    assert_eq!(g.chunks().get() as usize, CHUNKS, "the chunk law's count at this geometry");
     let f = lowered(&spec(
         "moe_gathered",
-        GATHERED_EXTRA,
+        &gathered_extra(&g),
         TOKENS,
-        &[("SLOTS", SLOTS), ("ENT", ENT)],
+        &[("SLOTS", SLOTS), ("ENT", g.ent() as usize)],
     ));
     let x = inputs(TOKENS);
-    let mut extra: Vec<Extra> = gathered_consts(TOKENS).into_iter().collect();
-    extra.extend([
-        Extra::Scratch(vec![TOKENS, SLOTS], DType::F16),
-        Extra::Scratch(vec![TOKENS, SLOTS], DType::F16),
-        Extra::Scratch(vec![TOKENS, 2 * ENT], DType::I32),
-        Extra::Scratch(vec![TOP_K, I], DType::F16),
-        Extra::Scratch(vec![TOKENS * CHUNKS, H / CHUNKS], DType::F16),
-    ]);
-    let read = execute(&f, &x, extra);
+    let read = execute(&f, &x, gathered_extras(&g));
     // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be
-    // the reference's top-k.
-    let got_ids: Vec<usize> = read[&16]
+    // the reference's top-k. `ids` is the first scratch, past the shared operands and tables.
+    let ids_at = SHARED.len() + scratchy_triton_splice::moe::TABLES;
+    let got_ids: Vec<usize> = read[&ids_at]
         .chunks(SLOTS)
         .flat_map(|row| row[..TOP_K].iter().map(|&v| v as usize))
         .collect();
