@@ -12,7 +12,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLHeap, MTLResourceOptions};
 
-use crate::residency::{MetalResidencySet, Pinned};
+use crate::residency::MetalResidencySet;
 use crate::sparse_kv::{KvMapper, MapRange, PAGE, map_step};
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
@@ -32,13 +32,15 @@ struct Mapped {
     heaps: Vec<Arc<StepHeap>>,
 }
 
-/// One step's heap, wired for as long as any buffer it backs lives.
+/// One step's heap, kept for as long as any buffer it backs lives. Its pages are resident through
+/// the buffers they back, which the worker pins; the heap itself stays out of the wired set, where
+/// the GPU driver would count its bytes a second time.
 struct StepHeap {
-    _heap: Pinned<ProtocolObject<dyn MTLHeap>>,
+    _heap: Retained<ProtocolObject<dyn MTLHeap>>,
 }
 
 // SAFETY: a Metal heap is safe to share across threads, and nothing reads it through this handle:
-// it only keeps the heap, and its residency pin, alive.
+// it only keeps the heap alive.
 unsafe impl Send for StepHeap {}
 unsafe impl Sync for StepHeap {}
 
