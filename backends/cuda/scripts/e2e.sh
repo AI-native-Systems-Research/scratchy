@@ -6,12 +6,21 @@
 #   2. both SHAs' CLI built in two worktrees of one clone, each its own target dir;
 #   3. per run (A1, B1, A2, B2) a fresh server: `bench serve` 128x128 and 2048x128 (2 warm-ups,
 #      then 10 requests), and at the first run of each SHA the 5 coherence prompts (coh.py scr);
-#   4. vLLM in the same pod: its 5 coherence prompts with top-2 logprobs (the D2 reference);
+#   4. vLLM in the same pod, twice, a fresh server each (--no-enable-prefix-caching): its 5
+#      coherence prompts with top-2 logprobs (the D2 reference, run 1), and the same cells as
+#      scratchy's; then a second vLLM server per run with its default batching for the
+#      concurrency cells;
 #   5. report.py: /results/ab.md (TTFT and TPOT per SHA and run, the means, the delta, the drift;
 #      D2 per SHA against vLLM, and each SHA's first differing token against the baseline's, when
 #      drive.sh was given BASELINE_COHERENCE); then the gate that A's and B's tokens are identical.
 # Every tool by absolute path or on PATH for the subprocesses; GPU hygiene before every server start
 # and after every kill; `stop` on every failure; MODEL_DONE at the end.
+# Around every server, both engines: GPU memory every 200 ms (/results/mem-<tag>.csv, its peak in
+# mem-<tag>.json) and its start and ready times (server-<tag>.json). On every server the France cell
+# (france-<tag>.json); at concurrency 4 and 16, 128 in / 128 out, 10 x c requests (conc-<tag>-c<c>.json)
+# on scratchy's B runs (it queues them at --max-num-seqs 1) and on vLLM's batching server. The built
+# binaries are kept as /results/cuda-<side> beside binary-<side>.json (sha256, size). Every timing is
+# a JSON file in /results; the bench client writes its own.
 set -o pipefail
 mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
@@ -37,6 +46,68 @@ gpu_clean() {
 gpu_wait_clean() { local i; for i in $(seq 1 12); do gpu_clean "$1 (try $i)" && return 0; sleep 5; done; stop "GPU busy: $1"; }
 waitready() { local i; for i in $(seq 1 $1); do curl -s -o /dev/null http://127.0.0.1:8000/v1/models && return 0; kill -0 $2 2>/dev/null || return 1; sleep 5; done; return 1; }
 kill_server() { kill $1 2>/dev/null; wait $1 2>/dev/null; gpu_wait_clean "after killing $2"; }
+# The clock every timing below reads: bash's own, no fork per stamp.
+[ -n "$EPOCHREALTIME" ] || stop "bash 5 (EPOCHREALTIME) is needed for the timings"
+# GPU memory used (MiB) every 200 ms, from before a server starts to after it is killed.
+mem_start() { MEMTAG=$1; nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 200 >/results/mem-$1.csv 2>/logs/mem-$1.err & MEMP=$!; }
+mem_stop() {
+  local peak n
+  kill $MEMP 2>/dev/null; wait $MEMP 2>/dev/null
+  peak=$(tr -d ' ' </results/mem-$MEMTAG.csv | grep -E '^[0-9]+$' | sort -n | tail -1); n=$(grep -c . /results/mem-$MEMTAG.csv)
+  jq -n --arg tag "$MEMTAG" --argjson peak "${peak:-null}" --argjson n "${n:-0}" \
+    '{tag: $tag, interval_ms: 200, samples: $n, peak_mib: $peak}' >/results/mem-$MEMTAG.json
+}
+# A server's start (process launched) and ready (GET /v1/models answers) times.
+server_json() {
+  jq -n --arg tag "$1" --arg engine "$2" --argjson start "$3" --argjson ready "$4" \
+    '{tag: $tag, engine: $engine, start_s: $start, ready_s: $ready, init_s: ($ready - $start)}' >/results/server-$1.json
+}
+# The France cell: "What is the capital of France?" through /v1/chat/completions (each server's own
+# chat template), streamed, temperature 0 sent explicitly, max_tokens 32, 10 requests one after
+# another. Each SSE line is stamped as it arrives; TTFT is from the request to the first chunk that
+# carries generated text (content, or a reasoning field), e2e to the end of the stream.
+france() {
+  local tag=$1 model body i t0 t1 line code raw=/work/france-$1.raw out=/work/france-$1.jsonl
+  model=$(curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[0].id')
+  body=$(jq -cn --arg m "$model" '{model: $m, messages: [{role: "user", content: "What is the capital of France?"}], temperature: 0, max_tokens: 32, stream: true}')
+  : >$out
+  for i in $(seq 1 10); do
+    : >$raw; code=""
+    t0=$EPOCHREALTIME
+    while IFS= read -r line; do
+      line=${line%$'\r'}
+      case $line in
+        "data: [DONE]") ;;
+        "data: "*) printf '%s\t%s\n' "$EPOCHREALTIME" "${line#data: }" >>$raw ;;
+        HTTP_CODE=*) code=${line#HTTP_CODE=} ;;
+      esac
+    done < <(curl -sN --max-time 120 -H 'Content-Type: application/json' -d "$body" -w '\nHTTP_CODE=%{http_code}\n' http://127.0.0.1:8000/v1/chat/completions)
+    t1=$EPOCHREALTIME
+    jq -Rs --argjson i $i --argjson t0 $t0 --argjson t1 $t1 --arg code "$code" '
+      def text(d): (d.choices[0].delta.content // "");
+      def think(d): (d.choices[0].delta.reasoning_content // d.choices[0].delta.reasoning // "");
+      [split("\n")[] | select(length > 0) | capture("^(?<t>[^\t]+)\t(?<j>.*)$") | {t: (.t | tonumber), d: (.j | fromjson? // {})}] as $ev
+      | ($ev | map(select((text(.d) + think(.d)) != "")) | first) as $f
+      | {request: $i, http: $code, sent_s: $t0, done_s: $t1,
+         ttft_ms: (if $f then ($f.t - $t0) * 1000 else null end), e2e_ms: (($t1 - $t0) * 1000),
+         content: ($ev | map(text(.d)) | add // ""), reasoning: ($ev | map(think(.d)) | add // ""), chunks: ($ev | length)}
+      | .paris = ((.content + .reasoning) | test("Paris"))' $raw >>$out
+  done
+  jq -s --arg tag "$tag" --arg model "$model" '{tag: $tag, model: $model, prompt: "What is the capital of France?",
+      temperature: 0, max_tokens: 32, requests: ., mean_ttft_ms: (map(.ttft_ms) | add / length), all_paris: all(.paris)}' \
+    $out >/results/france-$tag.json
+  echo "FRANCE $tag mean_ttft_ms=$(jq -r '.mean_ttft_ms' /results/france-$tag.json) all_paris=$(jq -r '.all_paris' /results/france-$tag.json)" | tee -a /logs/exits.txt
+}
+# Concurrency 4 and 16: 128 in / 128 out, 2 warm-ups then 10 x c requests, through the same client.
+# $1 the client binary, $2 the tag; a failed cell is a warning, not a stop.
+conc_cells() {
+  local c A
+  for c in 4 16; do
+    A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency $c --request-rate inf --seed 0 --temperature 0 --input-len 128 --output-len 128"
+    run warm-$2-c$c $1 $A --num-prompts 2 || echo "WARN warm-up $2 c=$c failed" | tee -a /logs/exits.txt
+    run conc-$2-c$c $1 $A --num-prompts $((10 * c)) --save-result --result-dir /results --result-filename conc-$2-c$c.json || echo "WARN cell $2 c=$c failed" | tee -a /logs/exits.txt
+  done
+}
 
 # ── setup ───────────────────────────────────────────────────────────
 run apt sh -c 'apt-get update -qq && apt-get install -y -qq git curl jq pkg-config libssl-dev ca-certificates build-essential python3 python3-venv python3-pip binutils' || stop apt
@@ -83,6 +154,13 @@ for side in a b; do
   bin=BIN_$side
   ldd ${!bin} > /results/ldd-$side.txt 2>&1
   run ldd-$side sh -c "cat /results/ldd-$side.txt; ! grep -i -E 'cublas|cudnn' /results/ldd-$side.txt" || stop "the $side binary links cuBLAS or cuDNN"
+  # The binary the runtime image is built from (Dockerfile), with its digest and size.
+  cp ${!bin} /results/cuda-$side
+  sha=SHA_${side^^}
+  jq -n --arg side $side --arg commit "${!sha}" --arg stem $STEM --arg sha256 "$(sha256sum /results/cuda-$side | cut -d' ' -f1)" \
+    --argjson size "$(stat -c %s /results/cuda-$side)" \
+    '{side: $side, commit: $commit, model: $stem, features: "nvcc,serve,bench,model/\($stem),quant/fp8-dynamic-per-channel", sha256: $sha256, size_bytes: $size}' \
+    >/results/binary-$side.json
 done
 cd /work
 SFLAGS="--port 8000 --max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8"
@@ -92,9 +170,12 @@ CELLS="128:128 2048:128"
 for rs in a:1 b:1 a:2 b:2; do
   side=${rs%%:*}; rn=${rs##*:}; tag=$side-r$rn; bin=BIN_$side; dev=DEV_$side; SCR=${!bin}
   gpu_clean "before serve $tag" || gpu_wait_clean "before serve $tag"
+  mem_start scr-$tag
+  t_start=$EPOCHREALTIME
   $SCR serve $CK ${!dev} $SFLAGS >/logs/serve-$tag.log 2>&1 &
   SP=$!
-  waitready 360 $SP || { tail -40 /logs/serve-$tag.log | tee -a /logs/exits.txt; kill $SP 2>/dev/null; stop "serve $tag did not come up"; }
+  waitready 360 $SP || { tail -40 /logs/serve-$tag.log | tee -a /logs/exits.txt; kill $SP 2>/dev/null; mem_stop; stop "serve $tag did not come up"; }
+  server_json scr-$tag scratchy $t_start $EPOCHREALTIME
   echo "$(date +%T) serve $tag up" | tee -a /logs/exits.txt
   for c in $CELLS; do
     cin=${c%%:*}; cout=${c##*:}
@@ -114,26 +195,63 @@ for rs in a:1 b:1 a:2 b:2; do
       run coh-chat-scr-$side python3 -I /work/coh.py scr-chat $CK /results/coherence-chat-scr-$side.json
     fi
   fi
+  france scr-$tag
+  # The page's commit (B) also takes the concurrency cells, queued at --max-num-seqs 1.
+  [ $side = b ] && conc_cells $SCR scr-$tag
   kill_server $SP $tag
+  mem_stop
 done
 
-# ── 3. vLLM in the same pod: the D2 reference ───────────────────────
+# ── 3. vLLM in the same pod, twice, each a fresh server: the D2 reference and its speed ─────
+# Same flags as scratchy, prefix caching off (scratchy has none on): the latency cells, the France
+# cell and, at run 1, the coherence. Then, per run, a second server with vLLM's default batching
+# (no --max-num-seqs 1) for the concurrency cells only. The client is scratchy's, as for scratchy.
 wait $VPIP
 grep -q "EXIT vllm-pip 0" /logs/exits.txt || stop "vllm pip install"
 /opt/vllm/bin/pip list 2>/dev/null | grep -i -E '^(vllm|torch|transformers) ' > /results/vllm-versions.txt
-gpu_clean "before vllm" || gpu_wait_clean "before vllm"
-PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $SFLAGS --max-model-len 8192 >/logs/vllm-serve.log 2>&1 &
-VP=$!
-waitready 480 $VP || { tail -40 /logs/vllm-serve.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; stop "vllm did not come up"; }
-echo "vllm up" | tee -a /logs/exits.txt
-run coh-vllm /opt/vllm/bin/python -I /work/coh.py vllm $CK /results/coherence-vllm.json || { kill_server $VP vllm; stop "vllm coherence"; }
-if [ $MODEL = gemma ]; then
-  # Report-only, as scratchy's: vLLM's prompt ids, and its chat-templated coherence (the reference).
-  run pids-vllm /opt/vllm/bin/python -I /work/pids.py vllm ref /results/prompt-ids-vllm-ref.json
-  grep -h "^PROMPT_IDS" /logs/pids-vllm.log | tee -a /logs/exits.txt
-  run coh-chat-vllm /opt/vllm/bin/python -I /work/coh.py vllm-chat $CK /results/coherence-chat-vllm.json
-fi
-kill_server $VP vllm
+bin=BIN_b; CLIENT=${!bin}
+VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
+for rn in 1 2; do
+  tag=vllm-r$rn
+  gpu_clean "before $tag" || gpu_wait_clean "before $tag"
+  mem_start $tag
+  t_start=$EPOCHREALTIME
+  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $SFLAGS $VFLAGS >/logs/vllm-serve-r$rn.log 2>&1 &
+  VP=$!
+  waitready 480 $VP || { tail -40 /logs/vllm-serve-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
+  server_json $tag vllm $t_start $EPOCHREALTIME
+  echo "$tag up" | tee -a /logs/exits.txt
+  if [ $rn = 1 ]; then
+    run coh-vllm /opt/vllm/bin/python -I /work/coh.py vllm $CK /results/coherence-vllm.json || { kill_server $VP vllm; mem_stop; stop "vllm coherence"; }
+    if [ $MODEL = gemma ]; then
+      # Report-only, as scratchy's: vLLM's prompt ids, and its chat-templated coherence (the reference).
+      run pids-vllm /opt/vllm/bin/python -I /work/pids.py vllm ref /results/prompt-ids-vllm-ref.json
+      grep -h "^PROMPT_IDS" /logs/pids-vllm.log | tee -a /logs/exits.txt
+      run coh-chat-vllm /opt/vllm/bin/python -I /work/coh.py vllm-chat $CK /results/coherence-chat-vllm.json
+    fi
+  fi
+  for c in $CELLS; do
+    cin=${c%%:*}; cout=${c##*:}
+    A="bench serve --base-url http://127.0.0.1:8000 --tokenizer $CK --dataset-name random --ignore-eos --max-concurrency 1 --request-rate inf --seed 0 --temperature 0 --input-len $cin --output-len $cout"
+    run warm-$tag-$cin-$cout $CLIENT $A --num-prompts 2 || echo "WARN $tag warm-up $cin x $cout failed" | tee -a /logs/exits.txt
+    run cell-$tag-$cin-$cout $CLIENT $A --num-prompts 10 --save-result --result-dir /results --result-filename $tag-$cin-$cout.json || echo "WARN $tag cell $cin x $cout failed" | tee -a /logs/exits.txt
+  done
+  france $tag
+  kill_server $VP $tag
+  mem_stop
+  # vLLM's default batching, for the concurrency cells only.
+  tag=vllm-batch-r$rn
+  gpu_clean "before $tag" || gpu_wait_clean "before $tag"
+  mem_start $tag
+  t_start=$EPOCHREALTIME
+  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK ${SFLAGS/--max-num-seqs 1 /} $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
+  VP=$!
+  waitready 480 $VP || { tail -40 /logs/vllm-serve-batch-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
+  server_json $tag vllm $t_start $EPOCHREALTIME
+  conc_cells $CLIENT $tag
+  kill_server $VP $tag
+  mem_stop
+done
 
 if [ $MODEL = gemma ]; then
   # The chat-templated coherence per side against vLLM's (report-only).
