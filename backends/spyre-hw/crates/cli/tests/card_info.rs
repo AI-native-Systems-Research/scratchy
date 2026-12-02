@@ -97,6 +97,21 @@ fn bdf(bus: &str) -> Bdf {
     format!("0000:{bus}:00.0").parse().unwrap()
 }
 
+/// `bdf`'s row of the cards table: the line whose first field is the card's index and that names
+/// the card. The header lines name cards too (the deployment's `AIU_WORLD_RANK_*`), so a line that
+/// merely contains the address is not the row.
+fn card_row<'t>(table: &'t str, bdf: &str) -> &'t str {
+    table
+        .lines()
+        .find(|l| {
+            l.split_whitespace()
+                .next()
+                .is_some_and(|f| f.chars().all(|c| c.is_ascii_digit()))
+                && l.contains(bdf)
+        })
+        .unwrap_or_else(|| panic!("no row for {bdf} in\n{table}"))
+}
+
 /// IOMMU group `n`, minted the one way a group is: from the `/dev/vfio/<n>` path naming it.
 fn group(n: u32) -> IommuGroup {
     IommuGroup::of_vfio_path(Path::new(&format!("/dev/vfio/{n}"))).unwrap()
@@ -411,13 +426,7 @@ fn the_report_joins_the_plugins_facts_for_these_cards_only() {
 fn the_table_states_every_card_and_the_summary() {
     let report = host("report_table");
     let table = report.table(Paint::Plain);
-    let line = |bus: &str| {
-        table
-            .lines()
-            .find(|l| l.contains(&format!("0000:{bus}:00.0")))
-            .unwrap_or_else(|| panic!("no row for {bus} in\n{table}"))
-            .to_string()
-    };
+    let line = |bus: &str| card_row(&table, &format!("0000:{bus}:00.0")).to_string();
     assert!(line("11").contains("UNHEALTHY") && line("11").contains("unassigned"));
     assert!(line("14").contains("UNHEALTHY") && line("14").contains("0x0000"));
     assert!(line("13").contains("UNHEALTHY"));
@@ -466,16 +475,10 @@ fn the_painted_table_is_the_plain_table_in_colour() {
         }
     }
     assert_eq!(stripped, plain);
-    let row = painted
-        .lines()
-        .find(|l| l.contains("0000:11:00.0"))
-        .expect("the BAR0-unassigned card's row");
+    let row = card_row(&painted, "0000:11:00.0");
     assert!(row.contains("\x1b[1;31mUNHEALTHY\x1b[0m"), "{row:?}");
     assert!(row.contains("\x1b[1;31munassigned\x1b[0m"), "{row:?}");
-    let ok = painted
-        .lines()
-        .find(|l| l.contains("0000:32:00.0"))
-        .unwrap();
+    let ok = card_row(&painted, "0000:32:00.0");
     assert!(ok.contains("\x1b[32mok\x1b[0m"), "{ok:?}");
     // Cards under one root share its colour; the roots table paints that root the same.
     let sgr_before = |line: &str, text: &str| {
@@ -483,9 +486,8 @@ fn the_painted_table_is_the_plain_table_in_colour() {
         let start = line[..at].rfind('\x1b').unwrap();
         line[start..at].to_string()
     };
-    let card_row = |bdf: &str| painted.lines().find(|l| l.contains(bdf)).unwrap();
-    let a = sgr_before(card_row("0000:11:00.0"), "0000:11:00.0");
-    let b = sgr_before(card_row("0000:14:00.0"), "0000:14:00.0");
+    let a = sgr_before(card_row(&painted, "0000:11:00.0"), "0000:11:00.0");
+    let b = sgr_before(card_row(&painted, "0000:14:00.0"), "0000:14:00.0");
     assert_eq!(a, b, "11 and 14 sit under pci0000:10");
     // The roots table's row is the one line that BEGINS with the root's colour and name.
     let root_row = painted
