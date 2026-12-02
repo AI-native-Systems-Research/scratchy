@@ -2141,23 +2141,11 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
         walk,
         tp,
     } = kv;
-    // A collective's consume: its kind, the operand it sends, and the fragment — re-minted through
+    // A collective's consume: the operand it sends, and the fragment — re-minted through
     // `Fragment::baked`, a `const fn`, so the static this lands in re-proves the fragment's law.
     let tp = match tp {
         None => quote! { ::core::option::Option::None },
         Some(c) => {
-            use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::CollectiveKind as K;
-            let kind = match c.kind {
-                K::AllReduce => {
-                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllReduce }
-                }
-                K::AllGather => {
-                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllGather }
-                }
-                K::ReduceScatter => {
-                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::ReduceScatter }
-                }
-            };
             let operand = place_id_tokens(&c.operand);
             let [first, sticks, rows] = [
                 c.fragment.first_stick(),
@@ -2174,16 +2162,27 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             // The window cut, re-minted through the const fn that refuses a cut the window
             // does not have.
             let cut = proc_macro2::Literal::u32_unsuffixed(c.cut.index() as u32);
-            // The exchange: every peer, or a pairwise round re-minted through
-            // `PairwiseRound::baked`, the const fn that refuses a round past the world's.
+            // The exchange: every peer, a pairwise round re-minted through `PairwiseRound::baked`
+            // (the const fn that refuses a round past the world's), or a scatter re-minted through
+            // its block's parts — rank 0's block, the same `Fragment::baked` law as the consume's
+            // own fragment.
             let exchange = {
                 use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::Exchange as X;
                 match c.exchange {
                     X::EveryPeer => {
                         quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::EveryPeer }
                     }
-                    X::Scatter => {
-                        quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::Scatter }
+                    X::Scatter { block } => {
+                        let [b_first, b_sticks, b_rows] =
+                            [block.first_stick(), block.sticks(), block.rows()]
+                                .map(proc_macro2::Literal::u32_unsuffixed);
+                        quote! {
+                            ::scratchy_target_spyre::bundle_code::collective::Exchange::Scatter {
+                                block: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
+                                    #b_first, #b_sticks, #b_rows,
+                                ),
+                            }
+                        }
                     }
                     X::Pairwise(round) => {
                         let r = proc_macro2::Literal::u32_unsuffixed(round.get());
@@ -2197,7 +2196,6 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             };
             quote! {
                 ::core::option::Option::Some(::scratchy_target_spyre::bundle_code::collective::TpConsume {
-                    kind: #kind,
                     operand: #operand,
                     fragment: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
                         #first, #sticks, #rows,

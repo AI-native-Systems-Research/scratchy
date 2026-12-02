@@ -6390,24 +6390,52 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 && covering.is_none_or(|c| c.contains(&(n.output.tensor.index() as u64)))
         })
         .collect();
-    // ⭐ ONE EXCHANGE PER CONSUME — the kind's own exchanges (`CollectiveKind::exchanges`, the
-    // law the emitter lowers by): an all-gather one, an all-reduce one per pairwise round, each
-    // opening its own segment. A step names its collective node and its exchange; what it sends
-    // is the node's operand, or for a later round the running sum the round before wrote
-    // (`lower_subtile_tape_to_ktir::exchange_operand`, the emitter's own law).
+    // ⭐ ONE EXCHANGE PER CONSUME — the law the lowering emits by: an all-gather one, an
+    // all-reduce one per pairwise round, a reduce-scatter its one scatter, each opening its own
+    // segment. A step names its collective node and its exchange; what it sends is the node's
+    // operand, or for a later round the running sum the round before wrote
+    // (`lower_subtile_tape_to_ktir::exchange_operand`, the emitter's own law). A scatter's
+    // exchange is the operand's own — rank 0's block, a fact the node does not carry — so it is
+    // read off the baked consume that opens its segment.
     type Step<'n, F, T> = (
         &'n scratchy_subtile::subtile_ir::SubtileNode<F>,
         crate::bundle_code::collective::Exchange<T>,
     );
-    let steps: Vec<Step<'_, F, T>> = collective_nodes
-        .iter()
-        .flat_map(|n| {
-            collective_kind(&n.op)
-                .into_iter()
-                .flat_map(|kind| kind.exchanges::<T>())
-                .map(move |exchange| (*n, exchange))
-        })
-        .collect();
+    let mut steps: Vec<Step<'_, F, T>> = Vec::new();
+    // Each step's consume opens the segment after the last: segment 0 runs before any
+    // collective, and every step opens exactly one segment.
+    let mut next_seg = 1usize;
+    for n in &collective_nodes {
+        match &n.op {
+            SubOp::AllReduce => {
+                for round in crate::bundle_code::collective::pairwise_rounds::<T>() {
+                    steps.push((
+                        *n,
+                        crate::bundle_code::collective::Exchange::Pairwise(round),
+                    ));
+                    next_seg += 1;
+                }
+            }
+            SubOp::AllGather { .. } => {
+                steps.push((*n, crate::bundle_code::collective::Exchange::EveryPeer));
+                next_seg += 1;
+            }
+            SubOp::ReduceScatter { .. } => {
+                let exchange = segs[0]
+                    .get(next_seg)
+                    .and_then(|s| s.first())
+                    .and_then(|g| g.kv.tp)
+                    .map(|c| c.exchange)
+                    .ok_or_else(|| {
+                        format!("segment {next_seg} does not open with a reduce-scatter consume")
+                    })?;
+                steps.push((*n, exchange));
+                next_seg += 1;
+            }
+            // `collective_nodes` holds only the ops `is_collective` passes.
+            _ => unreachable!("a collective node that is no collective"),
+        }
+    }
     let sent = |(n, exchange): Step<'_, F, T>| {
         crate::lower_subtile_tape_to_ktir::exchange_operand(n, exchange)
     };
@@ -11872,7 +11900,7 @@ mod tests {
                 let me = consume.plays_at;
                 let operand = layout.placements[&consume.operand.tid()];
                 let block = layout.placements[&consume.cut.block_tid(me)];
-                let bytes = match consume.kind {
+                let bytes = match consume.exchange.kind() {
                     // A scatter's peers tile inside its operand: one peer's block per message.
                     CollectiveKind::ReduceScatter => consume.send_fragment(me).bytes(),
                     CollectiveKind::AllGather => consume.fragment.bytes(),
@@ -11890,7 +11918,7 @@ mod tests {
                     },
                     "rank {}'s {} send",
                     me.get(),
-                    match consume.kind {
+                    match consume.exchange.kind() {
                         CollectiveKind::ReduceScatter => "scatter",
                         CollectiveKind::AllGather => "gather",
                         CollectiveKind::AllReduce => "reduce",
@@ -11902,7 +11930,8 @@ mod tests {
                 sends
                     .iter()
                     .filter(|s| {
-                        groups[s.group].kv.tp.unwrap().kind == CollectiveKind::ReduceScatter
+                        groups[s.group].kv.tp.unwrap().exchange.kind()
+                            == CollectiveKind::ReduceScatter
                     })
                     .count(),
                 <T as World>::RANKS as usize
@@ -11911,7 +11940,7 @@ mod tests {
                 let consume = groups[s.group].kv.tp.unwrap();
                 assert_eq!(
                     consume.cut,
-                    match consume.kind {
+                    match consume.exchange.kind() {
                         CollectiveKind::ReduceScatter => WindowCut::of_collective(0),
                         CollectiveKind::AllGather => WindowCut::of_collective(1),
                         CollectiveKind::AllReduce => WindowCut::of_collective(0),

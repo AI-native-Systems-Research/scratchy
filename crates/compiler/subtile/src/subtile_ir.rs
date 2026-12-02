@@ -1705,11 +1705,15 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// WHOLE width the gather restores. `W` is the forward's world type.
     AllGather { cols: u32 },
     /// The sum over every rank of a PARTIAL value, SCATTERED by columns: rank `r` holds column
-    /// block `r` of the sum — `[rows, cols]`, where `cols · W` is the operand's width. The sums
-    /// are the all-reduce's own, in the same rank order, so `AllGather(ReduceScatter(x))` is the
-    /// all-reduce of `x` bit for bit. `inputs` = `[x]`; the operand is rank-local (`Partial`), the
-    /// output column-split. `W` is the forward's world type.
-    ReduceScatter { cols: u32 },
+    /// block `r` of the sum — `[rows, cols]`, ONE RANK'S EVEN COLUMN BLOCK
+    /// ([`crate::tensor_parallel::ColBlock`], minted only by its `split`), so `cols · W` is the
+    /// operand's width by the type's own law. The sums are the all-reduce's own, in the same
+    /// rank order, so `AllGather(ReduceScatter(x))` is the all-reduce of `x` bit for bit.
+    /// `inputs` = `[x]`; the operand is rank-local (`Partial`), the output column-split. `W` is
+    /// the forward's world type.
+    ReduceScatter {
+        cols: crate::tensor_parallel::ColBlock,
+    },
 
     // ── A MoE block, op by op (see `NumExperts`) ──────────────────
     /// The router's own pre-norm: `rmsnorm(x, router.scale)`. `inputs` = `[x, router]`.

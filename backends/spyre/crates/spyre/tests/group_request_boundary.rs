@@ -14,7 +14,7 @@
 //! * a consume is ONE launch per consume (each group of a chunked run would get its own send and a
 //!   wait for a peer send that never comes).
 
-use ktir_superdsc::collective::{CollectiveKind, TpConsume, TpWorld, WindowCut, ranks};
+use ktir_superdsc::collective::{TpConsume, TpWorld, WindowCut, ranks};
 use ktir_superdsc::place::PlaceId;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc::{
     GroupKind, Trip, group_ranges, group_ranges_cover_ok,
@@ -29,7 +29,6 @@ fn pure() -> Trip<W1> {
 
 fn consume(stick: u32) -> TpConsume<W1> {
     TpConsume {
-        kind: CollectiveKind::AllReduce,
         operand: PlaceId::Act(7),
         fragment: ktir_superdsc::collective::Fragment::baked(stick, 1, 64),
         plays_at: ranks::<W1>().next().unwrap(),

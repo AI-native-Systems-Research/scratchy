@@ -262,14 +262,11 @@ mod tests {
                     nodes[k].output.tensor
                 };
                 assert_eq!(
-                    (c.kind, c.operand, c.exchange),
-                    (
-                        CollectiveKind::AllReduce,
-                        PlaceId::Act(sent.index() as u32),
-                        Exchange::Pairwise(round)
-                    ),
+                    (c.operand, c.exchange),
+                    (PlaceId::Act(sent.index() as u32), Exchange::Pairwise(round)),
                     "round 0 sends the partial, later rounds the running sum"
                 );
+                assert_eq!(c.exchange.kind(), CollectiveKind::AllReduce);
                 assert_eq!(
                     c.cut,
                     WindowCut::of_collective(k),
@@ -388,7 +385,7 @@ mod tests {
                     .iter()
                     .filter(|e| {
                         e.tp_consume.is_some_and(|c| {
-                            c.kind == CollectiveKind::ReduceScatter && c.plays_at == me
+                            c.exchange.kind() == CollectiveKind::ReduceScatter && c.plays_at == me
                         })
                     })
                     .collect();
@@ -401,11 +398,13 @@ mod tests {
                 for e in &mine {
                     let c = e.tp_consume.unwrap();
                     assert_eq!(
-                        (c.kind, c.operand, c.exchange, c.cut),
+                        (c.exchange.kind(), c.operand, c.exchange, c.cut),
                         (
                             CollectiveKind::ReduceScatter,
                             PlaceId::Act(partial),
-                            Exchange::Scatter,
+                            Exchange::Scatter {
+                                block: fragment(2048 / T::RANKS)
+                            },
                             cut
                         ),
                         "rank {}'s one scatter consume names the partial, at cut 0",
@@ -427,23 +426,14 @@ mod tests {
                     std::collections::BTreeSet::from([partial, scattered]),
                     "the copy reads the operand and writes the output"
                 );
-                // The tree: level 0's items are the partials — the output (holding `q_me`) at
-                // `me`'s position, every peer's window block at its own; each level pairs the
-                // previous one's, a non-final sum into a window block of its pair (the member
-                // that is not `me`'s own leg), the final into the output.
-                let mut items: Vec<(u32, u32)> = (0..T::RANKS)
-                    .map(|s| (if s == me.get() { scattered } else { block(s) }, s))
-                    .collect();
+                // The tree's programs, level by level: level `l` pairs the level before's items
+                // — `W / 2^(l+1)` adds, the last level's one writing the output — each named
+                // for its level and its pair.
                 let mut at = 1usize;
-                let mut level = 0u32;
-                while items.len() > 1 {
-                    let final_level = items.len() == 2;
-                    let mut next = Vec::with_capacity(items.len() / 2);
-                    for i in 0..items.len() / 2 {
-                        let (a, b) = (items[2 * i], items[2 * i + 1]);
-                        let e = mine[at];
+                for level in 0..n.trailing_zeros() {
+                    for i in 0..(n >> (level + 1)) {
                         assert_eq!(
-                            e.op_name,
+                            mine[at].op_name,
                             format!(
                                 "tpscatter_s{}_r{}_l{}_{}",
                                 scatter.id.index(),
@@ -452,32 +442,37 @@ mod tests {
                                 i
                             )
                         );
-                        let target = if a.1 == me.get() { b } else { a };
-                        let out_tid = if final_level {
-                            scattered
-                        } else {
-                            block(target.1)
-                        };
-                        assert_eq!(
-                            set_of(e),
-                            [a.0, b.0, out_tid]
-                                .into_iter()
-                                .collect::<std::collections::BTreeSet<_>>(),
-                            "world {n}: rank {} level {level} pair {i} reads its pair and writes {}",
-                            me.get(),
-                            if final_level {
-                                "the output"
-                            } else {
-                                "its pair's block"
-                            }
-                        );
-                        next.push((out_tid, target.1));
                         at += 1;
                     }
-                    items = next;
-                    level += 1;
                 }
                 assert_eq!(at, mine.len(), "the tree's programs, level by level");
+                // ⭐ THE PAIRING, STATED LITERALLY AT W = 4 — not recomputed from the law the
+                // lowering runs: level 0 pairs the partials `(q0, q1)` and `(q2, q3)`, level 1
+                // the two sums, the final writing the output. `q_me` is the output (the copy
+                // wrote it); every other `q_s` is rank `s`'s landing; a pair's sum lands in the
+                // block of the pair's member that is not `me`'s own leg — the other member's for
+                // `me`'s own pair, the first's for every other.
+                if T::RANKS == 4 {
+                    let (o, w) = (scattered, block);
+                    let literal: [([u32; 2], u32); 3] = match me.get() {
+                        0 => [([o, w(1)], w(1)), ([w(2), w(3)], w(2)), ([w(1), w(2)], o)],
+                        1 => [([w(0), o], w(0)), ([w(2), w(3)], w(2)), ([w(0), w(2)], o)],
+                        2 => [([w(0), w(1)], w(0)), ([o, w(3)], w(3)), ([w(0), w(3)], o)],
+                        _ => [([w(0), w(1)], w(0)), ([w(2), o], w(2)), ([w(0), w(2)], o)],
+                    };
+                    for (row, e) in literal.iter().zip(&mine[1..]) {
+                        let (reads, write) = row;
+                        let mut want: std::collections::BTreeSet<u32> =
+                            reads.iter().copied().collect();
+                        want.insert(*write);
+                        assert_eq!(
+                            set_of(e),
+                            want,
+                            "rank {}'s literal tree: reads {reads:?}, writes {write}",
+                            me.get()
+                        );
+                    }
+                }
                 // `me`'s own block: nothing lands in it and nothing reads it — `q_me` comes from
                 // the operand, and no pair's target is `me`'s own leg.
                 for e in &mine {
@@ -493,7 +488,7 @@ mod tests {
                     .iter()
                     .filter(|e| {
                         e.tp_consume.is_some_and(|c| {
-                            c.kind == CollectiveKind::AllGather && c.plays_at == me
+                            c.exchange.kind() == CollectiveKind::AllGather && c.plays_at == me
                         })
                     })
                     .collect();
@@ -501,7 +496,7 @@ mod tests {
                 for (s, e) in gathered.iter().enumerate() {
                     let c = e.tp_consume.unwrap();
                     assert_eq!(
-                        (c.kind, c.operand, c.cut),
+                        (c.exchange.kind(), c.operand, c.cut),
                         (CollectiveKind::AllGather, PlaceId::Act(scattered), next_cut),
                         "the gather reads the scatter's output at the next cut"
                     );
@@ -632,7 +627,11 @@ mod tests {
             let shifts = launch_index(&ops, FoldGrouping::Split);
             let consumes: Vec<_> = shifts.iter().filter_map(|s| s.tp).collect();
             assert_eq!(consumes.len(), n, "one consume group per rank");
-            assert!(consumes.iter().all(|c| c.kind == CollectiveKind::AllGather));
+            assert!(
+                consumes
+                    .iter()
+                    .all(|c| c.exchange.kind() == CollectiveKind::AllGather)
+            );
             let groups: Vec<crate::bundle_code::LaunchGroup<'static, T>> = shifts
                 .iter()
                 .map(|kv| crate::bundle_code::LaunchGroup {
@@ -748,7 +747,8 @@ mod tests {
     /// (`SEGMENT_OFFSETS[segment]` plus the offset, the emitter's own segment law), once per core the
     /// reading descriptor runs on; the rank's OWN block, and every peer that is no round's partner,
     /// are never read. (Compiled by hand with `dxp_standalone` through the `dump_tp_consume_sdsc`
-    /// example. The reduce-scatter path has its own audit below.)
+    /// example. The reduce-scatter path has its own audit below,
+    /// [`each_scatter_consume_reads_each_peers_block_at_its_typed_placement`].)
     #[test]
     fn each_consume_reads_its_partners_blocks_at_their_typed_placement() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
@@ -833,6 +833,77 @@ mod tests {
         at_every_world!(check);
     }
 
+    /// ⭐ THE REDUCE-SCATTER'S STATIC AUDIT, AT EVERY WORLD — the all-reduce's audit's companion
+    /// (above), at a width that splits: every peer's block the scatter's consume sums — `q_s`,
+    /// rank `s`'s partial of `me`'s own column block — is addressed, in the very input dxp
+    /// compiles, at its TYPED placement (`SEGMENT_OFFSETS[segment]` plus the offset, the emitter's
+    /// own segment law), from its first byte; and the rank's OWN block is never addressed at all:
+    /// `q_me` comes from the operand, and no pair's sum lands in `me`'s own leg.
+    #[test]
+    fn each_scatter_consume_reads_each_peers_block_at_its_typed_placement() {
+        use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
+        use ktir_superdsc::collective::CollectiveKind;
+        use ktir_superdsc::ktir_node::ActiveCap;
+        use ktir_superdsc::wire::SEGMENT_OFFSETS;
+        use scratchy_subtile::fixtures::mlp_sublayer;
+        use scratchy_subtile::subtile_ir::lower_region;
+
+        fn check<T: Tp>() {
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
+            let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
+            let (ops, layout) = lower_graph_to_superdsc::<T, _>(
+                &ir,
+                &weight_ids,
+                ActiveCap::FULL,
+                false,
+                one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
+            )
+            .unwrap();
+            let cut = ops
+                .iter()
+                .filter_map(|e| e.tp_consume)
+                .find(|c| c.exchange.kind() == CollectiveKind::ReduceScatter)
+                .unwrap()
+                .cut;
+            let at = |tid: u32| {
+                let p = layout.placements[&tid];
+                SEGMENT_OFFSETS[p.segment] + p.offset
+            };
+            for me in ranks::<T>() {
+                let starts: Vec<u64> = rank_group_starts(&ops, me.get(), true)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                assert!(
+                    !starts.is_empty(),
+                    "rank {}'s consume states no address",
+                    me.get()
+                );
+                for s in ranks::<T>() {
+                    let want = at(cut.block_tid(s));
+                    let addressed = starts.contains(&want);
+                    assert_eq!(
+                        addressed,
+                        s != me,
+                        "world {}: rank {} {} rank {}'s block at its typed placement — every \
+                         peer's summed, the rank's own never addressed",
+                        T::RANKS,
+                        me.get(),
+                        if addressed {
+                            "addresses"
+                        } else {
+                            "does not address"
+                        },
+                        s.get()
+                    );
+                }
+            }
+        }
+        at_every_world!(check);
+    }
+
     /// ⭐ THE GATHER'S STATIC AUDIT, AT EVERY WORLD: in the input dxp compiles, rank `me`'s consume
     /// group writes EVERY rank's block at the output's columns `s · lc` — its own from its operand,
     /// each peer's from the first byte of that peer's window block — every address at its typed
@@ -907,7 +978,7 @@ mod tests {
     /// partial, as one fragment from its first byte, all of it — and every rank's consume, in the
     /// very input dxp compiles, reads that partial at the SAME typed placement. So the bytes a rank's
     /// sends take from its card are the bytes its own consume adds. (The reduce-scatter path has its
-    /// own audit below.)
+    /// own audit below, [`the_scatter_sends_move_each_peers_own_block`].)
     #[test]
     fn the_sends_move_the_partial_the_consume_reads() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
@@ -959,6 +1030,92 @@ mod tests {
                 assert!(
                     firsts.contains(&at_partial),
                     "world {}: rank {}'s consume reads its partial at its typed placement",
+                    T::RANKS,
+                    me.get()
+                );
+            }
+        }
+        at_every_world!(check);
+    }
+
+    /// ⭐ THE SCATTER'S SEND'S STATIC AUDIT, AT EVERY WORLD — the all-reduce's audit's companion
+    /// (above), at a width that splits: the F-sends move each peer's OWN column block of the
+    /// operand — peer `p`'s `[rows, lc]` at column `p · lc`, `p · lc · 2` bytes into the operand's
+    /// typed placement — and the consume's own copy reads `q_me`, `me`'s block of the same
+    /// operand, at that same placement. So the bytes a rank's sends take from its card are the
+    /// bytes its peers' consumes sum, and its own consume sums the bytes its peers send it.
+    #[test]
+    fn the_scatter_sends_move_each_peers_own_block() {
+        use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
+        use ktir_superdsc::collective::CollectiveKind;
+        use ktir_superdsc::ktir_node::ActiveCap;
+        use ktir_superdsc::wire::SEGMENT_OFFSETS;
+        use scratchy_subtile::fixtures::mlp_sublayer;
+        use scratchy_subtile::subtile_ir::{SubOp, lower_region};
+
+        fn check<T: Tp>() {
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
+            let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
+            let (ops, layout) = lower_graph_to_superdsc::<T, _>(
+                &ir,
+                &weight_ids,
+                ActiveCap::FULL,
+                false,
+                one_row_one_request(&ir),
+                crate::superdsc_bake::ModelName("fixture"),
+            )
+            .unwrap();
+            let partial = ir
+                .nodes
+                .iter()
+                .find(|n| matches!(n.op, SubOp::ReduceScatter { .. }))
+                .unwrap()
+                .inputs[0]
+                .tensor
+                .index() as u32;
+            let p = layout.placements[&partial];
+            let at_partial = SEGMENT_OFFSETS[p.segment] + p.offset;
+            let lc = 2048 / T::RANKS;
+            for me in ranks::<T>() {
+                let c = ops
+                    .iter()
+                    .filter_map(|e| e.tp_consume)
+                    .find(|c| {
+                        c.exchange.kind() == CollectiveKind::ReduceScatter && c.plays_at == me
+                    })
+                    .unwrap();
+                assert_eq!(c.operand, ktir_superdsc::place::PlaceId::Act(partial));
+                assert_eq!(
+                    c.fragment.byte_offset(),
+                    0,
+                    "the consume covers the whole partial"
+                );
+                assert_eq!(c.fragment.bytes().get(), p.size, "the whole partial");
+                for peer in ranks::<T>() {
+                    let f = c.send_fragment(peer);
+                    assert_eq!(
+                        (f.first_col(), f.cols(), f.rows()),
+                        (peer.get() * lc, lc, 1),
+                        "world {}: rank {}'s send to {} moves {}'s own column block",
+                        T::RANKS,
+                        me.get(),
+                        peer.get(),
+                        peer.get()
+                    );
+                    assert_eq!(f.byte_offset(), u64::from(peer.get() * lc) * 2);
+                    assert_eq!(f.bytes().get(), u64::from(lc) * 2, "one block of one row");
+                }
+                // The consume's own copy reads `q_me` — `me`'s block of the operand — at its
+                // typed placement: the sends and the sums read the same bytes.
+                let firsts: Vec<u64> = rank_group_starts(&ops, me.get(), false)
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                assert!(
+                    firsts.contains(&(at_partial + u64::from(me.get() * lc) * 2)),
+                    "world {}: rank {}'s copy reads its own block of the operand at its typed \
+                     placement",
                     T::RANKS,
                     me.get()
                 );

@@ -17,10 +17,10 @@
 //!
 //! Each op's rule maps its operands' placements to its output's, and DEMANDS a placement where
 //! it cannot take what it was given. A demand that is not met is exactly where a collective
-//! goes: `Partial → Split(cols)` is a [`SubOp::ReduceScatter`], and `Partial → Whole` is that
-//! reduce-scatter plus an [`SubOp::AllGather`] when the operand's width splits — else an
-//! [`SubOp::AllReduce`]. `Split(cols) → Whole` alone is the [`SubOp::AllGather`]. A
-//! `Whole → Split` move needs no collective, so it never appears.
+//! goes: a reduce-scatter takes a partial value to its column blocks; the analysis weaves one
+//! only on the way to `Whole`, paired with its all-gather (`Partial → Whole` is that pair when
+//! the operand's width splits — else an [`SubOp::AllReduce`]). `Split(cols) → Whole` alone is
+//! the [`SubOp::AllGather`]. A `Whole → Split` move needs no collective, so it never appears.
 //!
 //! # Why this produces Megatron without being told
 //!
@@ -208,6 +208,27 @@ pub fn split_block<T: World>(extent: u32, granule: SplitGranule) -> Option<NonZe
     NonZeroU32::new(block).filter(|b| b.get() < extent)
 }
 
+/// ⭐ ONE RANK'S EVEN COLUMN BLOCK — `W` equal blocks of whole granules covering a width. Minted
+/// only by [`ColBlock::split`], the even-split law stated once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColBlock(NonZeroU32);
+
+impl ColBlock {
+    /// The even-split law: `extent` splits into `T::RANKS` blocks of `granule` whole granules
+    /// each, and this is one rank's block of them. `None` when it does not split.
+    pub fn split<T: World>(extent: u32, granule: SplitGranule) -> Option<Self> {
+        if !extent.is_multiple_of(T::RANKS * granule.get()) {
+            return None;
+        }
+        NonZeroU32::new(extent / T::RANKS).map(Self)
+    }
+
+    /// One rank's block, in columns.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// Which collective a [`CollectiveSite`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CollectiveKind {
@@ -279,7 +300,7 @@ struct Weave<'a, T: World> {
     input: &'a LoweringInput,
     /// The world the forward is sharded for — every split count is `T::RANKS`.
     world: core::marker::PhantomData<T>,
-    granule: u32,
+    granule: SplitGranule,
     /// Global `(rows, cols)` of every input op's output.
     shape: Vec<(u32, u32)>,
     /// The same, with each extent's dim.
@@ -347,7 +368,7 @@ impl<T: World> Weave<'_, T> {
 
     /// Whether `extent` splits into `W` blocks that are each a whole number of granules.
     fn splits(&self, extent: u32) -> bool {
-        extent.is_multiple_of(T::RANKS * self.granule)
+        ColBlock::split::<T>(extent, self.granule).is_some()
     }
 
     /// Whether source `e` can be loaded as `want` — unset, or already that.
@@ -377,7 +398,7 @@ impl<T: World> Weave<'_, T> {
         if self.result_projection != Some(i) {
             return None;
         }
-        let block = split_block::<T>(n, SplitGranule(NonZeroU32::new(self.granule)?))?;
+        let block = split_block::<T>(n, self.granule)?;
         Some((
             block.get(),
             SourceShard::ColBlocks { block },
@@ -396,41 +417,47 @@ impl<T: World> Weave<'_, T> {
                 if let Some(k) = self.whole_of_src[e] {
                     return Ok(InputRef::Op(k));
                 }
-                // ⭐ A PARTIAL VALUE'S WHOLE FORM: the width splits — a reduce-scatter leaves every
-                // rank its column block of the sum, and the gather restores the whole; else an
-                // all-reduce (the module's lattice).
+                // ⭐ A PARTIAL VALUE'S WHOLE FORM: the one spelling, [`Self::settle_partial`].
                 let (rows, cols) = (self.input.sources[e].rows, self.input.sources[e].cols);
-                let at = if self.splits(cols.len()) {
-                    let rs_cols = ColsDim::Of(self.dims.quotient(cols, T::RANKS).dim());
-                    let rs = self.weave(
-                        SubOp::ReduceScatter {
-                            cols: cols.len() / T::RANKS,
-                        },
-                        CollectiveKind::ReduceScatter,
-                        r,
-                        rows,
-                        rs_cols,
-                    );
-                    self.weave(
-                        SubOp::AllGather { cols: cols.len() },
-                        CollectiveKind::AllGather,
-                        InputRef::Op(rs),
-                        rows,
-                        ColsDim::Of(cols.dim()),
-                    )
-                } else {
-                    self.weave(
-                        SubOp::AllReduce,
-                        CollectiveKind::AllReduce,
-                        r,
-                        rows,
-                        ColsDim::Derived,
-                    )
-                };
+                let at = self.settle_partial(r, rows, cols);
                 self.whole_of_src[e] = Some(at);
                 Ok(InputRef::Op(at))
             }
             InputRef::Ext(_) => Ok(r),
+        }
+    }
+
+    /// ⭐ A PARTIAL VALUE SETTLED TO ITS WHOLE FORM — the one spelling of the lattice's law: the
+    /// width splits ([`ColBlock::split`], the even-split law stated once) — a reduce-scatter
+    /// leaves every rank its column block of the sum, and the all-gather restores the whole
+    /// (`AllGather` of the scatter is the all-reduce bit for bit — the same sums, the same rank
+    /// order); else an all-reduce. Returns the op holding the whole value.
+    fn settle_partial(&mut self, reads: InputRef, m: Extent, cols: Extent) -> usize {
+        match ColBlock::split::<T>(cols.len(), self.granule) {
+            Some(block) => {
+                let rs_cols = ColsDim::Of(self.dims.quotient(cols, T::RANKS).dim());
+                let rs = self.weave(
+                    SubOp::ReduceScatter { cols: block },
+                    CollectiveKind::ReduceScatter,
+                    reads,
+                    m,
+                    rs_cols,
+                );
+                self.weave(
+                    SubOp::AllGather { cols: cols.len() },
+                    CollectiveKind::AllGather,
+                    InputRef::Op(rs),
+                    m,
+                    ColsDim::Of(cols.dim()),
+                )
+            }
+            None => self.weave(
+                SubOp::AllReduce,
+                CollectiveKind::AllReduce,
+                reads,
+                m,
+                ColsDim::Derived,
+            ),
         }
     }
 
@@ -468,41 +495,18 @@ impl<T: World> Weave<'_, T> {
         if let Some(k) = self.whole_of[j] {
             return Ok(k);
         }
-        // ⭐ A PARTIAL VALUE'S WHOLE FORM: the width splits — a reduce-scatter leaves every rank
-        // its column block of the sum, and the gather restores the whole (`AllGather` of the
-        // scatter is the all-reduce bit for bit — the same sums, the same rank order); else an
-        // all-reduce (the module's lattice).
-        if self.place[j] == Placement::Partial && self.splits(self.shape[j].1) {
-            let m = self.input.ops[j].m;
-            let rs_cols = ColsDim::Of(self.dims.quotient(self.extent[j].1, T::RANKS).dim());
-            let rs = self.weave(
-                SubOp::ReduceScatter {
-                    cols: self.shape[j].1 / T::RANKS,
-                },
-                CollectiveKind::ReduceScatter,
-                InputRef::Op(self.op_map[j]),
-                m,
-                rs_cols,
-            );
-            let ag = self.weave(
-                SubOp::AllGather {
-                    cols: self.shape[j].1,
-                },
-                CollectiveKind::AllGather,
-                InputRef::Op(rs),
-                m,
-                ColsDim::Of(self.extent[j].1.dim()),
-            );
-            self.whole_of[j] = Some(ag);
-            return Ok(ag);
-        }
         let (kind, op, cols) = match self.place[j] {
             Placement::Whole => return Ok(self.op_map[j]),
-            Placement::Partial => (
-                CollectiveKind::AllReduce,
-                SubOp::AllReduce,
-                ColsDim::Derived,
-            ),
+            // ⭐ A PARTIAL VALUE'S WHOLE FORM: the one spelling, [`Self::settle_partial`].
+            Placement::Partial => {
+                let at = self.settle_partial(
+                    InputRef::Op(self.op_map[j]),
+                    self.input.ops[j].m,
+                    self.extent[j].1,
+                );
+                self.whole_of[j] = Some(at);
+                return Ok(at);
+            }
             Placement::Split(Axis::Cols) => (
                 CollectiveKind::AllGather,
                 SubOp::AllGather {
@@ -1108,7 +1112,7 @@ pub fn shard<T: World>(
     let mut wv = Weave::<T> {
         input,
         world: core::marker::PhantomData,
-        granule: granule.get(),
+        granule,
         shape,
         extent,
         dims,
@@ -1568,8 +1572,8 @@ pub fn eval_collective<F: RopeForm>(
 /// write the same bytes on every rank; [`eval_ranks`] reads this law.
 ///
 /// # Panics
-/// On a node that is not a collective, a reduce-scatter whose operand's width is not `W` blocks
-/// of its stated `cols`, or a tree over a world that is not a power of two ([`pairwise_tree`]).
+/// On a node that is not a collective, or a tree over a world that is not a power of two
+/// ([`pairwise_tree`]).
 pub fn eval_collective_ranks<F: RopeForm>(
     node: &crate::subtile_ir::SubtileNode<F>,
     graph: &SubtileIR<F>,
@@ -1585,12 +1589,12 @@ pub fn eval_collective_ranks<F: RopeForm>(
                 .iter()
                 .map(|b| gather(&node.inputs[0], graph, b))
                 .collect();
-            let (rows, whole, lc) = (parts[0].1 as usize, parts[0].2 as usize, cols as usize);
-            assert_eq!(
-                whole,
-                lc * ranks.len(),
-                "a reduce-scatter of {whole} columns into {} blocks of {lc}",
-                ranks.len()
+            // The blocks are the op's own `ColBlock` — the even-split law the type carries, so
+            // the host reference states no width check of its own.
+            let (rows, whole, lc) = (
+                parts[0].1 as usize,
+                parts[0].2 as usize,
+                cols.get() as usize,
             );
             let sums = pairwise_tree(parts.into_iter().map(|p| p.0).collect());
             sums.into_iter()
@@ -1910,7 +1914,7 @@ mod tests {
     /// world.
     fn a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit<T: World>() {
         let (rows, cols) = (4u32, 4096u32);
-        let lc = cols / T::RANKS;
+        let lc = ColBlock::split::<T>(cols, SplitGranule::of::<64>()).unwrap();
         let input = |ops: Vec<OpDesc>, result: usize| LoweringInput {
             sources: vec![SourceShape::lit(rows, cols)],
             dims: Dims::default(),
