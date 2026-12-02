@@ -1023,6 +1023,11 @@ fn tokenizer_semantic_mismatch_check(
 /// budget here. The goal is to catch obvious misconfigurations (e.g.
 /// 7B + 3B target+draft on a 24 GiB machine) before model load.
 ///
+/// It runs before the model loads, so before a backend can probe what its device keeps
+/// resident: the working set it reads is the backend's recommended one, never below the budget
+/// the worker settles on. So this check only catches what fails at that bound; the worker sizes
+/// from its own budget after loading, and refuses what does not fit it.
+///
 /// Asserts that `target_weights + draft_weights` stays under
 /// `working_set * gpu_memory_utilization * 0.6`, reserving ~40% for KV
 /// cache, activations, and other working-set overhead. Backend-agnostic:

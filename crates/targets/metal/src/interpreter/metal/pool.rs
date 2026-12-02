@@ -1950,6 +1950,11 @@ pub(crate) fn commit_options(
                     e.domain()
                 );
                 let out_of_memory = out_of_memory(&e);
+                // Only out-of-memory is expected (the startup probe asks for it); any other
+                // fault prints now, whether or not anyone waits on this command buffer.
+                if !out_of_memory {
+                    eprintln!("[scratchy-target-metal] GPU COMMIT ERROR: {msg}");
+                }
                 err_slot.deliver(Delivered::Err(match out_of_memory {
                     true => super::GpuFault::OutOfMemory(msg),
                     false => super::GpuFault::Other(msg),

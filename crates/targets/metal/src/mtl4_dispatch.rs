@@ -420,7 +420,7 @@ pub fn holds_beside(
     bytes: usize,
 ) -> Result<(), GpuFault> {
     let Some(batch) = Mtl4DispatchBatch::begin(device) else {
-        return Ok(());
+        return Err(GpuFault::Other("could not begin a dispatch batch".into()));
     };
     let wired = MetalResidencySet::new(device);
     let refused = |e: String| GpuFault::OutOfMemory(format!("mapping {bytes} bytes: {e}"));

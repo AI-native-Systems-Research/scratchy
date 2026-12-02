@@ -1144,15 +1144,16 @@ impl MetalWorker {
                 )?,
             };
             let started = std::time::Instant::now();
-            let held = match scratchy_target_metal::mtl4_dispatch::holds_beside(
-                &dev.device,
-                &sets,
-                maps,
-            ) {
+            let ask =
+                || scratchy_target_metal::mtl4_dispatch::holds_beside(&dev.device, &sets, maps);
+            // A fault other than out-of-memory (one discarded in GPU recovery, say) may be
+            // transient: ask once more; a second one reads as not kept.
+            let held = match ask().or_else(|f| match f {
+                GpuFault::Other(_) => ask(),
+                oom => Err(oom),
+            }) {
                 Ok(()) => true,
                 Err(GpuFault::OutOfMemory(_)) => false,
-                // Any other fault of the probe (one discarded in GPU recovery, say) still says
-                // the device did not run it cleanly at this size: read it as not kept.
                 Err(GpuFault::Other(e)) => {
                     tracing::warn!(
                         "ScratchyWorker(metal): asking the device whether it keeps {maps} bytes \
