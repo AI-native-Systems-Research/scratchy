@@ -5,9 +5,11 @@
 //! collectives are. This module is how a spyre bundle EXECUTES them, entirely in the compute
 //! stream: each collective's consume is a launch group of its own, preceded by p2p sends of this
 //! rank's operand into its exchange's peers' receive windows and a wait on the write-done counters
-//! their sends increment ([`Exchange`]): every peer for an all-gather, one partner per round for an
-//! all-reduce (spyre-comms' `AllReduce_PairwisePow2`, `log2(W)` consume groups per all-reduce). No
-//! host step sits between a producer, its collective and its consumer.
+//! their sends increment ([`Exchange`]): every peer for an all-gather, every peer for a
+//! reduce-scatter (its send to peer `p` moving `p`'s column block of the operand,
+//! [`TpConsume::send_fragment`]), one partner per round for an all-reduce (spyre-comms'
+//! `AllReduce_PairwisePow2`, `log2(W)` consume groups per all-reduce). No host step sits between
+//! a producer, its collective and its consumer.
 //!
 //! ⭐ ONE PROTOCOL FOR EVERY WORLD. Nothing here names a world size: a world of `W` ranks is the
 //! same law over `W` senders. Every receive window holds one block per SENDING rank, at the
@@ -561,17 +563,21 @@ pub enum CollectiveKind {
     AllReduce,
     /// The consume places every rank's block at that rank's columns.
     AllGather,
+    /// The consumes sum every rank's partial in the pairwise tree and each rank keeps its own
+    /// column block of the sum ([`Exchange::Scatter`]): the first half of an all-reduce whose
+    /// operand's width splits, the all-gather after it the second.
+    ReduceScatter,
 }
 
 impl CollectiveKind {
     /// ⭐ HOW MANY EXCHANGES ONE COLLECTIVE OF THIS KIND MAKES IN WORLD `T` — an all-reduce one per
     /// pairwise round ([`World::PAIRWISE_ROUNDS`], none in a world of one), an all-gather one: its
-    /// every-peer exchange. [`Self::exchanges`] counts to it, so the lowering's exchanges ARE this
-    /// many.
+    /// every-peer exchange, a reduce-scatter one: its scatter. [`Self::exchanges`] counts to it,
+    /// so the lowering's exchanges ARE this many.
     pub const fn exchange_count<T: Tp>(self) -> u32 {
         match self {
             Self::AllReduce => T::PAIRWISE_ROUNDS,
-            Self::AllGather => 1,
+            Self::AllGather | Self::ReduceScatter => 1,
         }
     }
 
@@ -589,6 +595,10 @@ impl CollectiveKind {
         match self {
             Self::AllReduce => Exchange::Pairwise(PairwiseRound::baked(i)),
             Self::AllGather => Exchange::EveryPeer,
+            Self::ReduceScatter => {
+                let _ = i;
+                Exchange::Scatter
+            }
         }
     }
 
@@ -617,14 +627,19 @@ pub enum Exchange<T: Tp> {
     /// every round of one all-reduce, so each round's message lands in its own sender's block of
     /// the collective's cut.
     Pairwise(PairwiseRound<T>),
+    /// ⭐ A SCATTER — every peer, once: the send to peer `p` moves `p`'s column block of this
+    /// rank's operand ([`TpConsume::send_fragment`]), and every peer's awaited. The landing is
+    /// every exchange's own law, unchanged by which block a send moves: the sender's own block of
+    /// the collective's cut, from its start (the reduce-scatter's one exchange).
+    Scatter,
 }
 
 impl<T: Tp> Exchange<T> {
     /// This exchange's place in its collective's order ([`CollectiveKind::exchanges`]): a pairwise
-    /// exchange its round, the every-peer exchange the one and only.
+    /// exchange its round, the every-peer exchange and the scatter the one and only.
     pub const fn index(self) -> u32 {
         match self {
-            Self::EveryPeer => 0,
+            Self::EveryPeer | Self::Scatter => 0,
             Self::Pairwise(round) => round.get(),
         }
     }
@@ -632,7 +647,7 @@ impl<T: Tp> Exchange<T> {
     /// The peers rank `me` sends to and waits on in this exchange, in rank order.
     pub fn peers(self, me: Rank<T>) -> impl Iterator<Item = Rank<T>> {
         let pairwise = match self {
-            Self::EveryPeer => None,
+            Self::EveryPeer | Self::Scatter => None,
             Self::Pairwise(round) => Some(me.partner(round)),
         };
         me.peers()
@@ -787,6 +802,25 @@ pub struct TpConsume<T: Tp> {
 }
 
 impl<T: Tp> TpConsume<T> {
+    /// ⭐ WHAT THIS RANK SENDS TO `peer` — the fragment the send to `peer` moves, read from the
+    /// same operand placement. Every exchange but a scatter sends the one fragment the consume
+    /// carries ([`Self::fragment`]): an all-gather's every peer gets this rank's block, a pairwise
+    /// round's partner its running sum. A scatter's every peer gets ITS OWN column block of the
+    /// operand — the even-split law: the operand's columns are `W` equal whole-stick blocks (the
+    /// analysis's `splits` gate splits a width only at whole sticks, so every block is a contiguous
+    /// transfer), peer `p`'s carrying `sticks / W` sticks from stick `p · sticks / W` — equal-sized
+    /// messages, so a run's landing slots and its wait enumerate peer-agnostically. The LANDING is
+    /// unchanged by which block a send moves: the sender's own block of the cut, from its start.
+    pub const fn send_fragment(self, peer: Rank<T>) -> Fragment {
+        match self.exchange {
+            Exchange::Scatter => {
+                let per = self.fragment.sticks() / T::RANKS;
+                Fragment::baked(peer.get() * per, per, self.fragment.rows())
+            }
+            Exchange::EveryPeer | Exchange::Pairwise(_) => self.fragment,
+        }
+    }
+
     /// Whether the session running as `session` launches this consume.
     pub fn launches_on(self, session: Rank<T>) -> bool {
         self.plays_at == session
@@ -831,13 +865,18 @@ mod tests {
     }
 
     /// ⭐ THE CONSUME LAW, AT EVERY WORLD: an all-reduce is `W · log2(W)` consume groups, a gather
-    /// `W`, and `consumes` yields exactly that many, distinct, rank-major — an all-reduce's
-    /// exchanges its pairwise rounds in order — with exactly one opening its collective.
+    /// `W`, a reduce-scatter `W`, and `consumes` yields exactly that many, distinct, rank-major —
+    /// an all-reduce's exchanges its pairwise rounds in order — with exactly one opening its
+    /// collective.
     #[test]
     fn a_collectives_consume_groups_are_its_worlds_law() {
         fn check<T: Tp>(all_reduce: u32, all_gather: u32) {
             assert_eq!(CollectiveKind::AllReduce.consume_groups::<T>(), all_reduce);
             assert_eq!(CollectiveKind::AllGather.consume_groups::<T>(), all_gather);
+            assert_eq!(
+                CollectiveKind::ReduceScatter.consume_groups::<T>(),
+                T::RANKS
+            );
             assert_eq!(
                 CollectiveKind::AllReduce
                     .exchanges::<T>()
@@ -852,7 +891,17 @@ mod tests {
                     .collect::<Vec<_>>(),
                 [Exchange::EveryPeer]
             );
-            for kind in [CollectiveKind::AllReduce, CollectiveKind::AllGather] {
+            assert_eq!(
+                CollectiveKind::ReduceScatter
+                    .exchanges::<T>()
+                    .collect::<Vec<_>>(),
+                [Exchange::Scatter]
+            );
+            for kind in [
+                CollectiveKind::AllReduce,
+                CollectiveKind::AllGather,
+                CollectiveKind::ReduceScatter,
+            ] {
                 let consumes: Vec<(Rank<T>, Exchange<T>)> = kind.consumes::<T>().collect();
                 assert_eq!(consumes.len() as u32, kind.consume_groups::<T>());
                 let distinct: std::collections::BTreeSet<(u32, u32)> =
@@ -882,6 +931,41 @@ mod tests {
         check::<TpWorld<2>>(2, 2);
         check::<TpWorld<4>>(8, 4);
         check::<TpWorld<8>>(24, 8);
+    }
+
+    /// ⭐ A SCATTER'S SENDS ARE THE PEERS' OWN BLOCKS: over a `[512, 4096]` operand at `W = 4`,
+    /// every peer's fragment is the operand's `[512, 1024]` block at that peer's columns — one
+    /// equal message each, `peer · 1 MiB` into the operand's placement — while every other
+    /// exchange sends the one fragment the consume carries.
+    #[test]
+    fn a_scatters_sends_are_the_peers_own_blocks() {
+        type W = TpWorld<4>;
+        let operand = fragments(512, 4096, Payload::from(WireBytes::CAP)).unwrap();
+        assert_eq!(operand.len(), 1);
+        let consume = TpConsume {
+            kind: CollectiveKind::ReduceScatter,
+            operand: crate::place::PlaceId::Act(0),
+            fragment: operand[0],
+            plays_at: Rank::<W>::of::<0>(),
+            cut: WindowCut::of_collective(0),
+            exchange: Exchange::Scatter,
+        };
+        for p in ranks::<W>() {
+            let f = consume.send_fragment(p);
+            assert_eq!((f.first_col(), f.cols(), f.rows()), (p.get() * 1024, 1024, 512));
+            assert_eq!(f.byte_offset(), u64::from(p.get()) * (1 << 20));
+            assert_eq!(f.bytes().message_count(), 1, "one message each");
+        }
+        // Every other exchange sends the one fragment the consume carries.
+        for exchange in [Exchange::EveryPeer, Exchange::Pairwise(PairwiseRound::baked(0))] {
+            let other = TpConsume {
+                exchange,
+                ..consume
+            };
+            for p in ranks::<W>() {
+                assert_eq!(other.send_fragment(p), other.fragment);
+            }
+        }
     }
 
     /// Every (rank, slot) of a world signals on a sid of its own, all within the card's — at every

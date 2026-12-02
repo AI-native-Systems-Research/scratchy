@@ -1152,7 +1152,12 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let operands = ir
         .nodes
         .iter()
-        .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
+        .filter(|n| {
+            matches!(
+                n.op,
+                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+            )
+        })
         .filter(|_| <T as ktir_superdsc::collective::World>::SHARDED)
         .map(|n| crate::tp_plan::collective_operand(n, ir));
     let block =
@@ -3180,6 +3185,7 @@ fn collective_kind<F: RopeForm>(
     match op {
         SubOp::AllReduce => Some(CollectiveKind::AllReduce),
         SubOp::AllGather { .. } => Some(CollectiveKind::AllGather),
+        SubOp::ReduceScatter { .. } => Some(CollectiveKind::ReduceScatter),
         _ => None,
     }
 }
@@ -3214,7 +3220,13 @@ impl GatePeer<'_> {
                 }
             })
             .collect();
-        scratchy_subtile::tensor_parallel::eval_collective(node, ir, &ranks)
+        // THIS RANK'S bytes of the collective — the same value everywhere for an all-reduce or
+        // an all-gather, its own column block for a reduce-scatter
+        // (`tensor_parallel::eval_collective_ranks`'s law).
+        scratchy_subtile::tensor_parallel::eval_collective_ranks(node, ir, &ranks)
+            .into_iter()
+            .nth(self.rank as usize)
+            .expect("the peer's rank is one of the ranks it read")
     }
 }
 
@@ -6480,8 +6492,11 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         k + 1
                     )
                 })?;
-                // The fragment's columns are the operand REGION's (`send_fragment` cuts the region).
-                let f = c.fragment;
+                // The fragment's columns are the operand REGION's (`send_fragment` cuts the
+                // region) — and it is the block THIS RECEIVER is sent: a scatter's every peer
+                // lands the receiver's own column block of its operand, not one payload for all
+                // (`TpConsume::send_fragment`); every other exchange's one fragment.
+                let f = c.send_fragment(mine.plays_at);
                 let (r0, fr) = (x.region.rows.start as usize, f.rows() as usize);
                 let (c0, fc) = (
                     (x.region.cols.start + f.first_col()) as usize,
@@ -11807,14 +11822,18 @@ mod tests {
         );
     }
 
-    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world: each
-    /// (rank, pairwise round) consume sends its round's operand — the partial in round 0, the running
-    /// sum after — at its own placement into THAT RANK'S block of the window, the very bytes its
-    /// round's partner's consume reads for it, and a layout that lost the window refuses by name, the
+    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world: the
+    /// splitting width's forward is a reduce-scatter and its gather, one consume (and its send) per
+    /// (collective, rank). The scatter's send reads the partial — one peer's block of it per peer
+    /// (`TpConsume::send_fragment`, all peers equal-sized) — at the operand's placement into the
+    /// SENDER'S OWN block of the window, cut 0; the gather's send reads the scatter's output whole,
+    /// into the sender's own block of cut 1. A layout that lost the window refuses by name, the
     /// bake's gate.
     #[test]
     fn a_baked_send_reads_the_partial_into_its_senders_block() {
-        use crate::bundle_code::collective::{Rank, Tp, TpWorld, World};
+        use crate::bundle_code::collective::{
+            CollectiveKind, Rank, Tp, TpWorld, World, WindowCut,
+        };
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
         use crate::tp_plan::tp_bake;
         use ktir_superdsc::ktir_node::ActiveCap;
@@ -11847,24 +11866,57 @@ mod tests {
             let sends = bundle::collective::sends(&baked, &groups).unwrap();
             assert_eq!(
                 sends.len(),
-                (<T as World>::RANKS * <T as World>::PAIRWISE_ROUNDS) as usize,
-                "one all-reduce, one consume (and its send) per (rank, round)"
+                2 * <T as World>::RANKS as usize,
+                "a reduce-scatter and its gather, one consume (and its send) per (collective, rank)"
             );
             for s in &sends {
                 let consume = groups[s.group].kv.tp.unwrap();
                 let me = consume.plays_at;
-                let partial = layout.placements[&consume.operand.tid()];
+                let operand = layout.placements[&consume.operand.tid()];
                 let block = layout.placements[&consume.cut.block_tid(me)];
-                assert_eq!(consume.cut, bundle::collective::WindowCut::of_collective(0));
+                let bytes = match consume.kind {
+                    // A scatter's peers tile inside its operand: one peer's block per message.
+                    CollectiveKind::ReduceScatter => consume.send_fragment(me).bytes(),
+                    CollectiveKind::AllGather => consume.fragment.bytes(),
+                    CollectiveKind::AllReduce => consume.fragment.bytes(),
+                };
                 assert_eq!(
                     s.send,
                     bundle::collective::TpSend {
-                        source_segment: partial.segment as u8,
-                        source_offset: partial.offset,
+                        consume,
+                        source_segment: operand.segment as u8,
+                        source_offset: operand.offset,
                         window_offset: block.offset,
-                        bytes: bundle::collective::CutPayload::new(consume.fragment.bytes())
-                            .unwrap(),
+                        bytes: bundle::collective::CutPayload::new(bytes).unwrap(),
                         cut: consume.cut,
+                    },
+                    "rank {}'s {} send",
+                    me.get(),
+                    match consume.kind {
+                        CollectiveKind::ReduceScatter => "scatter",
+                        CollectiveKind::AllGather => "gather",
+                        CollectiveKind::AllReduce => "reduce",
+                    }
+                );
+            }
+            // The scatter's W sends at cut 0, the gather's W at cut 1 — the two-cut law's own order.
+            assert_eq!(
+                sends
+                    .iter()
+                    .filter(|s| {
+                        groups[s.group].kv.tp.unwrap().kind == CollectiveKind::ReduceScatter
+                    })
+                    .count(),
+                <T as World>::RANKS as usize
+            );
+            for s in &sends {
+                let consume = groups[s.group].kv.tp.unwrap();
+                assert_eq!(
+                    consume.cut,
+                    match consume.kind {
+                        CollectiveKind::ReduceScatter => WindowCut::of_collective(0),
+                        CollectiveKind::AllGather => WindowCut::of_collective(1),
+                        CollectiveKind::AllReduce => WindowCut::of_collective(0),
                     }
                 );
             }

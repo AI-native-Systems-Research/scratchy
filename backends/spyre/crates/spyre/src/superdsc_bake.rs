@@ -931,9 +931,10 @@ impl BakeBudget {
     ///   lever the budget guards, the same in every world.
     /// - COLLECTIVE groups, per kind: EXACTLY the kind's law over the collectives the world
     ///   carries ([`CollectiveKind::consume_groups`], the law the lowering emits by). A world of
-    ///   `W` ranks lowers an all-reduce to `W · log2(W)` consume groups and a gather to `W`, so
-    ///   tp-8's collectives are 3× tp-4's per all-reduce by law, not by growth — and any group
-    ///   past (or short of) the law is a lowering that split or dropped a consume.
+    ///   `W` ranks lowers an all-reduce to `W · log2(W)` consume groups, a gather to `W`, and a
+    ///   reduce-scatter to `W`, so tp-8's collectives are 3× tp-4's per all-reduce by law, not
+    ///   by growth — and any group past (or short of) the law is a lowering that split or
+    ///   dropped a consume.
     pub fn world_verdict<T: Tp>(
         model: &str,
         layers: usize,
@@ -953,7 +954,11 @@ impl BakeBudget {
                 T::RANKS,
             ));
         }
-        for kind in [CollectiveKind::AllReduce, CollectiveKind::AllGather] {
+        for kind in [
+            CollectiveKind::AllReduce,
+            CollectiveKind::AllGather,
+            CollectiveKind::ReduceScatter,
+        ] {
             let CollectiveGroups {
                 collectives,
                 groups: found,
@@ -1040,6 +1045,7 @@ pub struct WorldGroups<T: Tp> {
     pub compute: usize,
     all_reduce: CollectiveGroups,
     all_gather: CollectiveGroups,
+    reduce_scatter: CollectiveGroups,
     world: std::marker::PhantomData<T>,
 }
 
@@ -1049,6 +1055,7 @@ impl<T: Tp> Default for WorldGroups<T> {
             compute: 0,
             all_reduce: CollectiveGroups::default(),
             all_gather: CollectiveGroups::default(),
+            reduce_scatter: CollectiveGroups::default(),
             world: std::marker::PhantomData,
         }
     }
@@ -1072,6 +1079,7 @@ impl<T: Tp> WorldGroups<T> {
         match kind {
             CollectiveKind::AllReduce => self.all_reduce,
             CollectiveKind::AllGather => self.all_gather,
+            CollectiveKind::ReduceScatter => self.reduce_scatter,
         }
     }
 
@@ -1079,12 +1087,13 @@ impl<T: Tp> WorldGroups<T> {
         match kind {
             CollectiveKind::AllReduce => &mut self.all_reduce,
             CollectiveKind::AllGather => &mut self.all_gather,
+            CollectiveKind::ReduceScatter => &mut self.reduce_scatter,
         }
     }
 
     /// Every consume group, of every kind.
     pub fn collective(&self) -> usize {
-        self.all_reduce.groups + self.all_gather.groups
+        self.all_reduce.groups + self.all_gather.groups + self.reduce_scatter.groups
     }
 
     /// Every launch group.

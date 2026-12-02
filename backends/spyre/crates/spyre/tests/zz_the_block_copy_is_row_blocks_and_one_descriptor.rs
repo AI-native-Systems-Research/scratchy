@@ -57,6 +57,7 @@ fn copy(
     scratchy_triton_splice::lower_block_copy::<W, _>(
         &node,
         tr(11, 0, c_src),
+        c_src,
         tr(12, off, c_src),
         c_dst,
         &format!("bc{i}"),
@@ -128,6 +129,7 @@ fn a_sub_stick_width_or_column_is_refused_naming_which() {
         match scratchy_triton_splice::lower_block_copy::<W, _>(
             &node,
             tr(11, 0, c_src),
+            c_src,
             tr(12, off, c_src),
             c_dst,
             "bc",
