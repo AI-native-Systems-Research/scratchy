@@ -568,6 +568,37 @@ fn indirect_tile_anchor(
             f.name
         ));
     }
+    // ⛔ EVERY DIRECT DIM STARTS AT ITS VIEW'S CORNER. A gather's copies read each gathered row
+    // from the table's first column — [`Gather`] carries no column corner — so a tile that states
+    // one (`desc.gather(rows, c)` at `c ≠ 0`) would read the right rows' wrong columns from a
+    // clean bake. Refused by name until a gather carries its corner.
+    for (dim, (kind, sub)) in kinds.iter().zip(subs.iter()).enumerate() {
+        if *kind == "indirect" {
+            continue;
+        }
+        let corner = match sub.exprs.first() {
+            Some(AffineExpr::Dim(j)) if *j == dim => Some(0),
+            Some(AffineExpr::Add(a, b)) => match (a, b) {
+                (AffineExpr::Sym(i), AffineExpr::Dim(j))
+                | (AffineExpr::Dim(j), AffineExpr::Sym(i))
+                    if *j == dim && *i < vars.len() =>
+                {
+                    consts.get(&vars[*i]).copied()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if corner != Some(0) {
+            return err(format!(
+                "{}: the indirect access tile reads dim {dim} from corner {corner:?} — a gather's \
+                 copies read every gathered row from its first column, so a gather at a column \
+                 corner would read the right rows' wrong columns. Gather whole rows, or rows of a \
+                 buffer laid out at the corner.",
+                f.name
+            ));
+        }
+    }
     Ok(anchor as u32)
 }
 

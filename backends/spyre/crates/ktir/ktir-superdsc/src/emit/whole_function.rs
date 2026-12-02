@@ -6620,13 +6620,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 ReduceKind::Max => Elementwise::Maximum,
                 ReduceKind::Sum => Elementwise::Add,
             };
-            // ⭐ A ROW BLOCK SEVERAL STICKS WIDE (head dim 128) combines one stick column at a time: a
-            // window at a row corner is addressable only inside one column plane of its view.
-            let columns = if column {
-                1
-            } else {
-                (src.c_len.get() / stick).max(1)
-            };
+            // ⭐ A ROW BLOCK OF ANY WIDTH COMBINES WHOLE: a band at a row corner is a stick-major
+            // window of its parent at every width, addressed through the parent's row count as its
+            // `mb` pitch (`band_corner`, card-measured bit-exact on multi-stick bands), so each
+            // combine is one op over the block's whole width, never one per stick column.
+            let columns = 1;
             let in_column = |r: Region, c: u32| {
                 if columns == 1 {
                     r

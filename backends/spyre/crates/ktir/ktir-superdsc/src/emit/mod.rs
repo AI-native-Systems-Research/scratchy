@@ -1921,7 +1921,7 @@ fn stick_plane(op: &OpSpec, v: &ArgView<'_>) -> Option<u32> {
     let stick = v.df.elems_per_stick();
     let (mut rows, mut per_core) = (1u32, 1u32);
     let mut lanes = (stick, stick);
-    for (&d, &sc) in v.layout.iter().zip(v.scale.iter()) {
+    for (i, (&d, &sc)) in v.layout.iter().zip(v.scale.iter()).enumerate() {
         if d == v.stick {
             if !sc.is_active() || !plan.extent_of_name(d).is_multiple_of(stick) {
                 return None;
@@ -1932,6 +1932,16 @@ fn stick_plane(op: &OpSpec, v: &ArgView<'_>) -> Option<u32> {
             continue;
         }
         if !sc.is_active() {
+            return None;
+        }
+        // ⛔ A PLANE SPANS ITS TENSOR'S OWN ROWS. A row dim addressing a taller allocation than
+        // the op sweeps (a row band of a taller parent, its rows stated as a window or a pitch)
+        // is a part of each plane, which no core's slice holds at its pin.
+        if v.device_extent
+            .get(i)
+            .and_then(|a| a.declared())
+            .is_some_and(|p| p > plan.extent_of_name(d))
+        {
             return None;
         }
         rows *= plan.extent_of_name(d);
