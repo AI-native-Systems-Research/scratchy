@@ -12,15 +12,16 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLHeap, MTLResourceOptions};
 
-use crate::residency::MetalResidencySet;
+use crate::residency::{MetalResidencySet, Pinned};
 use crate::sparse_kv::{KvMapper, MapRange, PAGE, map_step};
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 
 /// One placement-sparse buffer and how far it is mapped. Every worker binding it holds the same
-/// one, so a guest that reaches further than its host maps for both.
+/// one, so a guest that reaches further than its host maps for both. It is pinned in the wired set
+/// it was made with, so its mapped pages are resident whoever maps them.
 pub struct SparseBuffer {
-    buffer: Buffer,
+    buffer: Pinned,
     mapped: Mutex<Mapped>,
 }
 
@@ -33,8 +34,8 @@ struct Mapped {
 }
 
 /// One step's heap, kept for as long as any buffer it backs lives. Its pages are resident through
-/// the buffers they back, which the worker pins; the heap itself stays out of the wired set, where
-/// the GPU driver would count its bytes a second time.
+/// the buffers they back, each pinned when it is made; the heap itself stays out of the wired set,
+/// where the GPU driver would count its bytes a second time.
 struct StepHeap {
     _heap: Retained<ProtocolObject<dyn MTLHeap>>,
 }
@@ -46,8 +47,12 @@ unsafe impl Sync for StepHeap {}
 
 impl SparseBuffer {
     /// A buffer of `bytes`, rounded up to whole tiles, that takes no memory until [`reach`] maps
-    /// it. Private: the host never reads it.
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>, bytes: u64) -> Result<Arc<Self>, String> {
+    /// it, pinned in `residency`. Private: the host never reads it.
+    pub fn new(
+        device: &ProtocolObject<dyn MTLDevice>,
+        residency: &MetalResidencySet,
+        bytes: u64,
+    ) -> Result<Arc<Self>, String> {
         let tile = crate::sparse_kv::sparse_tile(device)?.get();
         let len = usize::try_from(bytes.max(1))
             .map_err(|_| format!("sparse buffer of {bytes} bytes"))?
@@ -59,7 +64,7 @@ impl SparseBuffer {
         };
         let buffer = buffer.ok_or_else(|| format!("sparse buffer of {len} bytes returned nil"))?;
         Ok(Arc::new(Self {
-            buffer,
+            buffer: residency.pin(buffer),
             mapped: Mutex::default(),
         }))
     }
@@ -91,7 +96,7 @@ unsafe impl Send for SparseBuffer {}
 unsafe impl Sync for SparseBuffer {}
 
 /// Map each buffer through its `bytes` (up to its length, in whole tiles) where it is not yet: one
-/// heap for all a call adds, on `mapper`, wired in `residency` and zeroed — as a buffer allocated in
+/// heap for all a call adds, on `mapper`, resident through each buffer's pin and zeroed — as a buffer allocated in
 /// full reads — in place when this returns. A buffer named twice is mapped through the larger.
 /// Whether it mapped anything.
 pub fn reach(
@@ -158,9 +163,8 @@ mod tests {
         let tile = crate::sparse_kv::sparse_tile(&device)
             .expect("a sparse tile")
             .get();
-        let a = SparseBuffer::new(&device, 4 * tile as u64).expect("a");
-        let b = SparseBuffer::new(&device, 2 * tile as u64 + 1).expect("b");
-        let _pins = [a.buffer().clone(), b.buffer().clone()].map(|x| residency.pin(x));
+        let a = SparseBuffer::new(&device, &residency, 4 * tile as u64).expect("a");
+        let b = SparseBuffer::new(&device, &residency, 2 * tile as u64 + 1).expect("b");
         assert_eq!(
             (a.buffer().length(), b.buffer().length()),
             (4 * tile, 3 * tile)

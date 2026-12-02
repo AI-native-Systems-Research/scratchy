@@ -809,7 +809,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
         // whole on the first forward, whatever its bucket.
         let plan = plan.filter(|_| residency.is_some());
         let make = |bytes: u64, mode, sparse: bool, what| match sparse {
-            true => SparseBuffer::new(&device, bytes)
+            true => SparseBuffer::new(&device, residency.expect("a sparse plan has a set"), bytes)
                 .map(Activation::Sparse)
                 .map_err(|_| WorkerError::BufferAlloc { what, bytes }),
             false => alloc(bytes, mode, what).map(Activation::Full),
