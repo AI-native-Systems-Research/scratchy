@@ -5453,6 +5453,7 @@ pub(crate) fn dump_wavefront_mega(
         >(
                 &lowered,
                 scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                scratchy_target_spyre::tp_plan::SPYRE_DECODE_SETTLE,
                 &chained_row_gathers(&lowered, model, true),
             )
             .unwrap_or_else(|e| {
@@ -5649,6 +5650,7 @@ pub(crate) fn dump_wavefront_mega(
                                     >(
                                         &lwd_b,
                                         scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        scratchy_target_spyre::tp_plan::SPYRE_DECODE_SETTLE,
                                         &chained_row_gathers(&lwd_b, model, true),
                                     )
                                     .unwrap_or_else(|e| {
@@ -5829,6 +5831,7 @@ pub(crate) fn dump_wavefront_mega(
                             >(
                                     &lwd_p,
                                     scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                    scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                     &[],
                                 )
                                 .unwrap_or_else(|e| {
@@ -5948,6 +5951,7 @@ pub(crate) fn dump_wavefront_mega(
                             >(
                                     &lwd_p,
                                     scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                    scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                     &[],
                                 )
                                 .unwrap_or_else(|e| {
@@ -6023,6 +6027,7 @@ pub(crate) fn dump_wavefront_mega(
                                     >(
                                         &lwd_p,
                                         scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                         &[],
                                     )
                                     .unwrap_or_else(|e| {

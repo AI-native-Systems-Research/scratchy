@@ -3,8 +3,10 @@
 //! bake-time collective facts derived from its OUTPUT.
 //!
 //! The analysis (`scratchy_subtile::tensor_parallel`) is target-neutral and decides where every
-//! collective goes. Spyre contributes one fact to it — the column granule it can split at
-//! ([`SPYRE_SPLIT_GRANULE`], one fp16 stick) — and reads back the sharded forward: each collective
+//! collective goes. Spyre contributes two facts to it — the column granule it can split at
+//! ([`SPYRE_SPLIT_GRANULE`], one fp16 stick), and how a forward's partials settle
+//! ([`SPYRE_DECODE_SETTLE`] at decode, [`SPYRE_PREFILL_SETTLE`] at prefill) — and reads back the
+//! sharded forward: each collective
 //! becomes consume launches over stick-column fragments of its operand ([`consume_fragments`]), each
 //! operand minted once ([`collective_operand`]), and each sender's block of the receive window is
 //! as wide as the widest of them ([`RecvWindow::block_for`]). Nothing here decides a placement.
@@ -14,7 +16,9 @@
 
 use ktir_superdsc::superdsc_opspec::{DataFormat, Fp16};
 use scratchy_subtile::lower::LoweringInput;
-use scratchy_subtile::tensor_parallel::{self, ShardRefusal, ShardedForward, SplitGranule};
+use scratchy_subtile::tensor_parallel::{
+    self, PartialSettle, ShardRefusal, ShardedForward, SplitGranule,
+};
 
 use crate::bundle_code::collective::{
     CollectiveOperand, CollectiveRows, Fragment, FragmentRefusal, RecvWindow, Tp, fragments,
@@ -26,6 +30,16 @@ use scratchy_subtile::subtile_ir::{RopeForm, SubtileIR, SubtileNode};
 /// an op instead of splitting it.
 pub const SPYRE_SPLIT_GRANULE: SplitGranule =
     SplitGranule::of::<{ <Fp16 as DataFormat>::ELEMS_PER_STICK }>();
+
+/// ⭐ A SPYRE DECODE FORWARD SETTLES BY ALL-REDUCE; A PREFILL CHUNK BY SCATTER AND GATHER. Every
+/// message is its own send CB (`RunPlace::ALONE`), and an every-peer exchange sends W − 1 per
+/// collective: at W = 4 a site's transport is 8 CBs against the all-reduce's 4, and its consume
+/// 8 programs against 2. A decode forward's partial is its requests' rows, a few KB, where those
+/// fixed costs are the whole cost (granite-3.1-8b tp/4 r1: +0.36 ms a token, #1429 7338544354).
+/// A prefill chunk's is its tokens' rows, where the bytes the scatter saves win (−146 µs a layer
+/// per chunk, same run).
+pub const SPYRE_DECODE_SETTLE: PartialSettle = PartialSettle::AllReduce;
+pub const SPYRE_PREFILL_SETTLE: PartialSettle = PartialSettle::ScatterGather;
 
 /// ⭐ THE ONE MINT OF A COLLECTIVE'S OPERAND — its kind of rows and its columns. A collective on
 /// the result projection's chain to the draw ([`scratchy_triton_splice::lm_head_tail`]: a split
@@ -70,10 +84,14 @@ pub struct TpBake<T: Tp> {
     pub sharded: ShardedForward<T>,
 }
 
-/// Shard `input` for world `T` at spyre's split granule.
-pub fn tp_bake<T: Tp>(input: &LoweringInput) -> Result<TpBake<T>, ShardRefusal> {
+/// Shard `input` for world `T` at spyre's split granule, settling partials as `settle` states.
+pub fn tp_bake<T: Tp>(
+    input: &LoweringInput,
+    settle: PartialSettle,
+) -> Result<TpBake<T>, ShardRefusal> {
     let () = T::CHECKED;
-    tensor_parallel::shard::<T>(input, SPYRE_SPLIT_GRANULE, &[]).map(|sharded| TpBake { sharded })
+    tensor_parallel::shard::<T>(input, SPYRE_SPLIT_GRANULE, settle, &[])
+        .map(|sharded| TpBake { sharded })
 }
 
 #[cfg(test)]
@@ -111,55 +129,63 @@ mod tests {
     /// One rank: no collective, no window — the tp=1 identity at the plan's level.
     #[test]
     fn one_rank_needs_no_window() {
-        let b = tp_bake::<TpWorld<1>>(&one_layer_input()).unwrap();
+        let b = tp_bake::<TpWorld<1>>(&one_layer_input(), SPYRE_DECODE_SETTLE).unwrap();
         assert!(b.sharded.collectives.is_empty());
     }
 
-    /// Any world on the decode layer: each collective carries TOKEN rows — the two all-reduces the
-    /// layer's partials wove are a reduce-scatter and its gather each, the scatter's operand the
-    /// full-width partial the all-reduce carried — and the window's block holds `WINDOW_ROWS` rows
-    /// of the WIDEST of them (the scatter's, unchanged from the all-reduce it replaces; the
-    /// gathers after scatters are narrower), so the decode bundle and every prefill rung place the
-    /// same window.
+    /// Any world on the decode layer, under BOTH settles: each collective carries TOKEN rows —
+    /// the layer's two partials weave two all-reduces at the decode settle, a reduce-scatter and
+    /// its gather each at the prefill settle, the scatter's operand the full-width partial the
+    /// all-reduce carried — and the window's block holds `WINDOW_ROWS` rows of the WIDEST of them
+    /// (the all-reduce's operand, unchanged by the settle; the gathers after scatters are
+    /// narrower), so the decode bundle and every prefill rung place the same window.
     #[test]
     fn a_world_sizes_its_window_blocks_to_the_widest_chunk_of_hidden_rows() {
         use crate::bundle_code::collective::WINDOW_ROWS;
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&one_layer_input()).unwrap();
-            assert_eq!(
-                b.sharded.collectives.len(),
-                4,
-                "world {}: two partials, each a reduce-scatter and its gather",
-                T::RANKS
-            );
-            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
-            let operands: Vec<CollectiveOperand> = (ir.nodes.iter())
-                .filter(|n| {
-                    matches!(
-                        n.op,
-                        SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
-                    )
-                })
-                .map(|n| collective_operand(n, &ir))
-                .collect();
-            assert_eq!(operands.len(), 4);
-            assert!(operands.iter().all(|o| o.rows() == CollectiveRows::Tokens));
-            let hidden_bytes = 2048 * u64::from(<Fp16 as DataFormat>::WORD_LENGTH);
-            assert_eq!(
-                RecvWindow::<T>::block_for(operands.iter().copied())
-                    .unwrap()
-                    .unwrap()
-                    .get(),
-                hidden_bytes * u64::from(WINDOW_ROWS)
-            );
-            assert_eq!(consume_fragments::<T>(operands[0], 1).unwrap().len(), 1);
-            assert_eq!(
-                consume_fragments::<T>(operands[0], WINDOW_ROWS)
-                    .unwrap()
-                    .len(),
-                1
-            );
+            for (settle, sites) in [
+                (SPYRE_DECODE_SETTLE, 2usize),
+                (SPYRE_PREFILL_SETTLE, 4usize),
+            ] {
+                let b = tp_bake::<T>(&one_layer_input(), settle).unwrap();
+                assert_eq!(
+                    b.sharded.collectives.len(),
+                    sites,
+                    "world {}: two partials, {:?} weaving {sites} collectives",
+                    T::RANKS,
+                    settle
+                );
+                let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
+                let operands: Vec<CollectiveOperand> = (ir.nodes.iter())
+                    .filter(|n| {
+                        matches!(
+                            n.op,
+                            SubOp::AllReduce
+                                | SubOp::AllGather { .. }
+                                | SubOp::ReduceScatter { .. }
+                        )
+                    })
+                    .map(|n| collective_operand(n, &ir))
+                    .collect();
+                assert_eq!(operands.len(), sites);
+                assert!(operands.iter().all(|o| o.rows() == CollectiveRows::Tokens));
+                let hidden_bytes = 2048 * u64::from(<Fp16 as DataFormat>::WORD_LENGTH);
+                assert_eq!(
+                    RecvWindow::<T>::block_for(operands.iter().copied())
+                        .unwrap()
+                        .unwrap()
+                        .get(),
+                    hidden_bytes * u64::from(WINDOW_ROWS)
+                );
+                assert_eq!(consume_fragments::<T>(operands[0], 1).unwrap().len(), 1);
+                assert_eq!(
+                    consume_fragments::<T>(operands[0], WINDOW_ROWS)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
         }
         at_every_world!(check);
     }
@@ -175,7 +201,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
         fn check<T: Tp>() {
             let v = 262_144u32;
-            let b = tp_bake::<T>(&vocab_projection(2048, v)).unwrap();
+            let b = tp_bake::<T>(&vocab_projection(2048, v), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
             let gather = (ir.nodes.iter())
                 .find(|n| matches!(n.op, SubOp::AllGather { .. }))
@@ -227,7 +253,7 @@ mod tests {
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
             let rounds = T::PAIRWISE_ROUNDS as usize;
-            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192), SPYRE_DECODE_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let mut ops = Vec::new();
             let mut nodes = Vec::new();
@@ -335,7 +361,7 @@ mod tests {
 
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let folds = WeightFolds::of(&ir);
             let mut ops = Vec::new();
@@ -556,7 +582,7 @@ mod tests {
         use scratchy_subtile::tensor_parallel::CollectiveKind as Shared;
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let kinds: Vec<Shared> = b.sharded.collectives.iter().map(|c| c.kind).collect();
             assert_eq!(
                 kinds,
@@ -610,7 +636,7 @@ mod tests {
 
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
-            let b = tp_bake::<T>(&vocab_projection(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&vocab_projection(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let kinds: Vec<Shared> = b.sharded.collectives.iter().map(|c| c.kind).collect();
             assert_eq!(kinds, vec![Shared::AllGather], "the result is gathered");
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
@@ -758,7 +784,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::lower_region;
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192), SPYRE_DECODE_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -849,7 +875,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::lower_region;
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -919,7 +945,7 @@ mod tests {
         fn check<T: Tp>() {
             let v = 8192u64;
             let lc = v / u64::from(T::RANKS);
-            let b = tp_bake::<T>(&vocab_projection(2048, v as u32)).unwrap();
+            let b = tp_bake::<T>(&vocab_projection(2048, v as u32), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -988,7 +1014,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192), SPYRE_DECODE_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -1054,7 +1080,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -1140,7 +1166,7 @@ mod tests {
 
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
-            let b = tp_bake::<T>(&vocab_projection(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&vocab_projection(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32].into_iter().collect();
             let (ops, _) = lower_graph_to_ktir::<T, _>(
@@ -1195,8 +1221,9 @@ mod tests {
         fn groups_of<T: Tp>(
             input: &LoweringInput,
             weights: &[u32],
+            settle: PartialSettle,
         ) -> Vec<crate::bundle_code::LaunchGroup<'static, T>> {
-            let b = tp_bake::<T>(input).unwrap();
+            let b = tp_bake::<T>(input, settle).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = weights.iter().copied().collect();
             let (ops, _) = lower_graph_to_ktir::<T, _>(
@@ -1215,11 +1242,11 @@ mod tests {
             for (kind, groups) in [
                 (
                     CollectiveKind::AllReduce,
-                    groups_of::<T>(&mlp_sublayer(2112, 8192), &[2, 3, 4]),
+                    groups_of::<T>(&mlp_sublayer(2112, 8192), &[2, 3, 4], SPYRE_DECODE_SETTLE),
                 ),
                 (
                     CollectiveKind::AllGather,
-                    groups_of::<T>(&vocab_projection(2048, 8192), &[2]),
+                    groups_of::<T>(&vocab_projection(2048, 8192), &[2], SPYRE_PREFILL_SETTLE),
                 ),
             ] {
                 let mut counted = WorldGroups::<T>::default();
@@ -1259,7 +1286,8 @@ mod tests {
             // The splitting width: ONE reduce-scatter and the gather after it, each one collective
             // of its kind at its own law — and the short refusal names the kind whose group was
             // dropped (the gather's last rank, the launch order's last consume).
-            let groups = groups_of::<T>(&mlp_sublayer(2048, 8192), &[2, 3, 4]);
+            let groups =
+                groups_of::<T>(&mlp_sublayer(2048, 8192), &[2, 3, 4], SPYRE_PREFILL_SETTLE);
             let mut counted = WorldGroups::<T>::default();
             groups.iter().for_each(|g| counted.count(g));
             let scatter_law = CollectiveKind::ReduceScatter.consume_groups::<T>() as usize;
@@ -1330,7 +1358,7 @@ mod tests {
             weight_ids: &std::collections::HashSet<u32>,
         ) -> ktir_superdsc::placement::BundleLayout {
             let nb = std::num::NonZeroU32::new(128).unwrap();
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE).unwrap();
             let ir = lower_region(&b.sharded.local, nb);
             compute_bundle_layout::<T, _>(
                 &ir,
