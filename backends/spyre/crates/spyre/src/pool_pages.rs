@@ -283,7 +283,7 @@ pub fn session_residency<'a>(
         .map(|(seg, extent)| match (seg == kv_seg, role.holds(seg)) {
             // The pool this session allocates is its pages, charged per page below.
             (true, SegmentHold::Allocated) => 0,
-            (_, hold) if seg == weight_seg => hold.weight_region_bytes(extent),
+            (_, hold) if ceiling.weight_tail.holds_weights(seg) => hold.weight_region_bytes(extent),
             (_, hold) => hold.alloc_bytes(extent),
         })
         .sum::<u64>()
