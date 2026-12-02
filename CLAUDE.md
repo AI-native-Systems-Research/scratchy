@@ -102,6 +102,9 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
     A pod gets the tree, `senlib-rs/` included, by `oc rsync --delete` of a worktree;
     its `senlib-rs-red` stays beside it. Compare a gemma-4 decode number only at
     matched sampling (`--temperature 0`): its own top-k/top-p has no card leg.
+    Before trusting or chasing any card number, read
+    [`backends/spyre-hw/CLAUDE.md`](backends/spyre-hw/CLAUDE.md): decode moves with
+    where the weights land, and most A/B mistakes there have already been made.
 - CUDA is one workspace of its own, `backends/cuda` (its crates under `crates/`,
   its kernels under `kernels/` with ThunderKittens vendored at
   `kernels/thunderkittens/`), building the `cuda` CLI. It builds FP8 models only:
