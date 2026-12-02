@@ -103,7 +103,7 @@ pub const TABLES: &[Table] = &[
     Table { tid: 17, operand: 11, dtype: DType::I32, shape: [1, 1], staggered: false, fnv1a: 0xcdac72f81f5733d8 },
     Table { tid: 18, operand: 12, dtype: DType::I32, shape: [1, 1], staggered: false, fnv1a: 0xde6bfa115ddd9a86 },
     Table { tid: 19, operand: 13, dtype: DType::I32, shape: [1, 1], staggered: false, fnv1a: 0x447bfb7f98e6154a },
-    Table { tid: 20, operand: 14, dtype: DType::F32, shape: [1, 65536], staggered: false, fnv1a: 0x27a069fc1aabf708 },
+    Table { tid: 20, operand: 14, dtype: DType::F32, shape: [1, 65536], staggered: true, fnv1a: 0x27a069fc1aabf708 },
     Table { tid: 21, operand: 15, dtype: DType::F32, shape: [1, 1], staggered: false, fnv1a: 0x4b724b7f9c5c3664 },
     Table { tid: 22, operand: 16, dtype: DType::F32, shape: [1, 1], staggered: false, fnv1a: 0x70542b7088dada4f },
     Table { tid: 23, operand: 17, dtype: DType::F32, shape: [1, 1], staggered: false, fnv1a: 0x4d25767f9dce13f5 },

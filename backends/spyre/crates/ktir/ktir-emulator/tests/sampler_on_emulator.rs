@@ -17,7 +17,7 @@ use ktir_emulator::dtypes::DType;
 use ktir_emulator::interpreter::Arg;
 use ktir_emulator::ktir_optimizer::fusion::{Binding, NodeSpec, ProgramSpec};
 use ktir_emulator::program::Session;
-use ktir_superdsc::element_arrangement::dl16tofp32_stagger;
+use ktir_superdsc::element_arrangement::{ElementArrangement, arrange};
 
 #[rustfmt::skip]
 #[path = "fixtures/sampler_granite/minted.rs"]
@@ -122,7 +122,7 @@ fn staged_table(
         .iter()
         .map(|w| f32::from_le_bytes(*w))
         .collect();
-    dl16tofp32_stagger(&words)
+    arrange(&words, ElementArrangement::Dl16ToFp32)
         .iter()
         .flat_map(|w| w.to_le_bytes())
         .collect()

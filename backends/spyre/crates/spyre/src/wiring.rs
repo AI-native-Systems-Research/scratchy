@@ -25,8 +25,30 @@ use crate::lower_subtile_tape_to_superdsc::{
     FP16_ELEMS_PER_STICK, row_footprint_bytes, row_stick_bytes,
 };
 pub use ktir_superdsc::element_arrangement::{
-    DL16TOFP32_PERMUTATION, ElementArrangement, dl16tofp32_stagger,
+    DL16TOFP32_PERMUTATION, ElementArrangement, arrange,
 };
+
+/// A table's bytes, of elements `dt`, staged in `arrangement` ([`arrange`] over whole elements —
+/// the device permutes element positions, whatever their width).
+pub fn arrange_bytes(
+    bytes: &[u8],
+    dt: scratchy_tensors::DType,
+    arrangement: ElementArrangement,
+) -> Vec<u8> {
+    use scratchy_tensors::DType;
+    fn by<const N: usize>(bytes: &[u8], a: ElementArrangement) -> Vec<u8> {
+        let (elems, tail) = bytes.as_chunks::<N>();
+        (arrange(elems, a).into_iter().flatten())
+            .chain(tail.iter().copied())
+            .collect()
+    }
+    match dt {
+        DType::U8 | DType::Fp8E4m3 => by::<1>(bytes, arrangement),
+        DType::F16 | DType::BF16 => by::<2>(bytes, arrangement),
+        DType::F32 | DType::U32 | DType::I32 => by::<4>(bytes, arrangement),
+        DType::I64 => by::<8>(bytes, arrangement),
+    }
+}
 use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 use ktir_superdsc::superdsc_opspec::Df;
 use scratchy_tensors::GpuTensor;
@@ -1469,23 +1491,7 @@ impl LoadConst {
                     .into_iter()
                     .nth((operand - 1) as usize)
                     .expect("the mint emits operand 1..=20 — the registry's own row");
-                let bytes = match (dt, arrangement) {
-                    // The stagger is an f32-word-stream fact; an f16 table never carries it.
-                    (scratchy_tensors::DType::F32, ElementArrangement::Dl16ToFp32) => {
-                        let words: Vec<f32> = bytes
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|p| f32::from_le_bytes(*p))
-                            .collect();
-                        dl16tofp32_stagger(&words)
-                            .into_iter()
-                            .flat_map(|w| w.to_le_bytes())
-                            .collect()
-                    }
-                    _ => bytes,
-                };
-                (bytes, dt, shape)
+                (arrange_bytes(&bytes, dt, arrangement), dt, shape)
             }
             // The fill reads the kind's own `hidden` — the ramp's entry
             // count, the mint's own statement — never re-derived here.
@@ -1556,11 +1562,11 @@ impl LoadConst {
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
         };
         if self.is_uniform_col() {
-            if matches!(arrangement, ElementArrangement::Dl16ToFp32) {
+            if arrangement != ElementArrangement::Standard {
                 panic!(
                     "the sampler's uniform col table (operand {operand}) carries the \
-                     Dl16ToFp32 stagger — a `[rows, 1]` table has no lane stream to permute; \
-                     the propagation marked a table the mint knows is per-row"
+                     {arrangement:?} arrangement — a `[rows, 1]` table has no lane stream to \
+                     permute; the solve marked a table the mint knows is per-row"
                 );
             }
             let stride = col_row_stride_bytes(dt);

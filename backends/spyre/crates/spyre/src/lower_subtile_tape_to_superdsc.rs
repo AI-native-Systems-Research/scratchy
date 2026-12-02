@@ -10059,6 +10059,72 @@ mod tests {
     /// Pinned from both sides of the mint, plus the one-derivation law: the stamp's resident
     /// list IS [`load_consts_of_ir`]'s, the same derivation the wiring's `load_consts` reads,
     /// so the layout's list and the wiring's cannot disagree.
+    /// ⭐ THE SAMPLER'S ARRANGEMENTS ARE THE SOLVE'S, at granite's vocabulary: its pointwise
+    /// island reads the widened logits, so the tables it reads lane for lane beside them are
+    /// staged in the widen's rotation, and every other table is standard.
+    ///
+    /// The lane table (operand 14) is among them: the noise it seeds is narrowed (`u.to(f16)`,
+    /// the narrow's `ror^-1`) and widened back (`ror`) before it meets the widened logits, so
+    /// the noise keeps the lane table's arrangement and the table must carry the logits'. The
+    /// forward propagation this solve replaced read the narrow as standard and staged it
+    /// standard, pairing each lane's logit with another lane's noise.
+    #[test]
+    fn the_samplers_tables_are_staged_in_the_solved_arrangements() {
+        use ktir_superdsc::element_arrangement::ElementArrangement;
+        use scratchy_subtile::lower::{GemmWeight, InputRef, OpDesc};
+        use scratchy_subtile::subtile_ir::{
+            SampleRows, SourceShape, SubOp, lower_region, mint_sample,
+        };
+        const VOCAB: u32 = 49155;
+        let input = scratchy_subtile::lower::LoweringInput {
+            dims: Dims::default(),
+            exported: None,
+            sources: vec![SourceShape::lit(1, 1), SourceShape::lit(1, VOCAB)],
+            ops: vec![OpDesc::literal(
+                SubOp::MatmulTile {
+                    n: VOCAB,
+                    weight: GemmWeight::Dense,
+                },
+                1,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            )],
+            result: 0,
+        };
+        let mut minted = lower_region(&input, std::num::NonZeroU32::new(64).unwrap());
+        mint_sample(&mut minted, SampleRows::All);
+        let staggered = crate::lower_subtile_tape_to_ktir::staggered_of_ir::<
+            ktir_superdsc::collective::TpWorld<1>,
+            _,
+        >(&minted, one_request_of(&minted, 1))
+        .expect("the sampler's arrangements solve");
+        let consts = crate::lower_subtile_tape_to_ktir::load_consts_of_ir(&minted, &staggered)
+            .expect("the load-const list derives");
+        let by_operand: Vec<(u8, ElementArrangement)> = (consts.iter())
+            .map(|(_, kind)| match *kind {
+                crate::wiring::LoadConst::SampleTable {
+                    operand,
+                    arrangement,
+                    ..
+                } => (operand, arrangement),
+                other => panic!("the sampler binds only its own tables, got {other:?}"),
+            })
+            .collect();
+        let want: Vec<(u8, ElementArrangement)> = (1..=20)
+            .map(|o| {
+                let staggered = matches!(o, 1..=4 | 7..=9 | 14);
+                (
+                    o,
+                    if staggered {
+                        ElementArrangement::Dl16ToFp32
+                    } else {
+                        ElementArrangement::Standard
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(by_operand, want);
+    }
+
     #[test]
     fn the_bundle_states_its_own_source_facts_across_the_mint() {
         use scratchy_subtile::lower::{GemmWeight, InputRef, OpDesc};

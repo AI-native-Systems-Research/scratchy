@@ -1836,6 +1836,8 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         Vec<(u32, ktir_superdsc::element_arrangement::ElementArrangement)>,
     );
     let folds = WeightFolds::of(ir);
+    // The tables the bake stages itself — the only parameters the arrangement solve may permute.
+    let restageable = restageable_of_ir(ir)?;
     let per_node: Vec<Result<Vec<WiredProgram>, SuperDscError>> = {
         use rayon::prelude::*;
         ir.nodes
@@ -1873,7 +1875,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     // staged wrong on the card.
                     let staggered = ktir_superdsc::emit::whole_function::staggered_sources::<
                         ktir_core::ddl_binds::Baked,
-                    >(&k)
+                    >(&k, &restageable)
                     .map_err(|e| SuperDscError(e.message))?
                     .into_iter()
                     .collect::<Vec<_>>();
@@ -2092,6 +2094,9 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 ///
 /// A second minted node of one kind is a build error, not a last-write-wins:
 /// two scans would stage two sticks and the worker could read either.
+///
+/// [`restageable_of_ir`] reads the same list's ids, for the arrangement solve that decides the
+/// arrangements this list then carries.
 pub fn load_consts_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
     staggered: &std::collections::BTreeMap<
@@ -2228,6 +2233,17 @@ pub fn load_consts_of_ir<F: RopeForm>(
     Ok(consts)
 }
 
+/// The ids of the tables a graph's bake stages itself ([`load_consts_of_ir`]'s) — the buffers the
+/// arrangement solve may stage permuted. Every other parameter is an activation, a weight or a
+/// round-trip its producer writes standard.
+pub fn restageable_of_ir<F: RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Result<std::collections::BTreeSet<u32>, SuperDscError> {
+    Ok((load_consts_of_ir(ir, &Default::default())?.into_iter())
+        .map(|(tid, _)| tid)
+        .collect())
+}
+
 /// ⭐ THE CHAINED HEAD'S STICK FACT — the two persistent `[1, CHAIN_IDX_BLOCK]`
 /// SENUINT32 sources the ChainStage WRITES each step and the EmbedRowGather
 /// READS the next, read off the minted node's own inputs (inputs 1 and 2,
@@ -2314,6 +2330,7 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 > {
     let mut out = std::collections::BTreeMap::new();
     let folds = WeightFolds::of(ir);
+    let restageable = restageable_of_ir(ir)?;
     for node in ir
         .nodes
         .iter()
@@ -2328,8 +2345,11 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         for e in ops {
             let Some(k) = e.ktir else { continue };
             out.extend(
-                ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&k)
-                    .map_err(|e| SuperDscError(e.message))?,
+                ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(
+                    &k,
+                    &restageable,
+                )
+                .map_err(|e| SuperDscError(e.message))?,
             );
         }
     }

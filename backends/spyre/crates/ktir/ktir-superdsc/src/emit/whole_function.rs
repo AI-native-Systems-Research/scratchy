@@ -4328,46 +4328,63 @@ pub(super) fn mint_floor(k: &KtirNode) -> u32 {
         .map_or(0, |m| m + 1)
 }
 
-/// ⭐⭐⭐ THE ARRANGEMENT PROPAGATION — which of a node's PARAMETERS the bake must stage in a
-/// STAGGERED arrangement, decided ENTIRELY at bake time off the TARGET-ABI CONST TABLE.
+/// ⭐⭐⭐ THE ARRANGEMENT SOLVE — which of a node's PARAMETERS the bake must stage in a permuted
+/// arrangement, decided ENTIRELY at bake time off the TARGET-ABI CONST TABLE.
 ///
-/// The `dl16tofp32` widen writes its output lane-permuted when both operands are standard (the
-/// measured stagger — see [`crate::element_arrangement`]). That is a fact about the OPCODE, so
-/// it is stated as a row of the device-facts table
-/// ([`ktir_core::ddl_binds::DEVICE_OPS`], via [`ktir_core::ddl_binds::output_arrangement`])
-/// and THIS pass takes the table as input: a convert's output carries whatever arrangement its
-/// row states, a POINTWISE op propagates the stagger to every same-width operand and its output
-/// (the device reads operand buffers lane-for-lane, so a standard-staged operand of a staggered
-/// op would be read permuted — the mixing refusal below), and a REDUCTION ends it (the stagger
-/// permutes within 64-element blocks; a reduction over the multiset is order-free). A
-/// `[m, 1]` broadcast (`Col`) is order-free the same way — one scalar per row. Everything the
-/// pass decides is a BUILD-TIME fact: the marked parameters' staged bytes are emitted already
-/// permuted ([`crate::wiring`]'s builders are pure in the arrangement), and the runtime only
-/// indexes. The worker decides NOTHING.
+/// The `dl16tofp32` widen and the `fp32todl16` narrow write their outputs lane-permuted (the
+/// measured staggers — see [`crate::element_arrangement`]). Those are facts about the OPCODES,
+/// stated as rows of the device-facts table ([`ktir_core::ddl_binds::DEVICE_OPS`], via
+/// [`ktir_core::ddl_binds::output_arrangement`]), and THIS pass takes the table as input. A
+/// REDUCTION over the lanes is order-free (the stagger permutes within 64-element blocks; a
+/// reduction over the multiset is order-free), and a `[m, 1]` broadcast (`Col`) is order-free
+/// the same way — one scalar per row. Everything the pass decides is a BUILD-TIME fact: the
+/// marked parameters' staged bytes are emitted already permuted ([`crate::wiring`]'s builders
+/// are pure in the arrangement), and the runtime only indexes. The worker decides NOTHING.
 ///
-/// ⛔ TWO REFUSALS, BOTH BY NAME, both `cargo build` failures at expansion — the typed guard the
-/// arrangement cannot reach as a handle kind:
-///
-/// * a staggered value meeting a COMPUTED standard one where order matters (pointwise over a
-///   full-width operand that is neither staggered nor a parameter the bake can restage);
-/// * a staggered value reaching a `ktdp.store` — the host read-back channel is standard-order,
-///   so a stored stagger is a permuted answer by construction, refused here rather than read.
+/// ⛔ ONE REFUSAL, BY NAME, a `cargo build` failure at expansion: a program whose equations no
+/// staging satisfies — a permuted value meeting a computed standard one where order matters, or
+/// reaching a store, a gather index or a parameter the bake does not stage.
 ///
 /// Returns the marked parameters: buffer tid → the arrangement to stage. Parameters the pass
 /// never marks stay [`ElementArrangement::Standard`], and the map is EMPTY for every program
-/// with no staggered convert — a decoder layer changes nothing.
+/// with no permuting convert — a decoder layer changes nothing.
 /// Generic over the generation `G` — the BAKE names it once at its entry
 /// (`staggered_sources::<Baked>` in `lower_subtile_tape_to_ktir`); this
 /// pass never chooses a generation itself.
+///
+/// ⭐ THE SOLVE. An arrangement is a power of the rotation ([`ElementArrangement`]), so every fact
+/// above is an equation over the four powers: a convert's output is its operand's arrangement
+/// composed with the convert's row ([`ElementArrangement::then`] — the widen's `ror` and the
+/// narrow's `ror^-1` compose to the identity); a lane-for-lane op's operands and output are equal;
+/// a matmul's output columns are its right operand's and its accumulator's (the contraction pairs
+/// the left operand's lanes with the right's rows, so the left operand is standard); a store, a
+/// gather index and every parameter the bake cannot restage are standard. The equations are solved
+/// together, so an arrangement a table needs can be decided by a reader it reaches only through a
+/// convert (the MoE router's entry tables, staged so the widen of their dot writes standard
+/// entries). A table no equation reaches is staged in whichever power stages the fewest tables
+/// permuted. An unsatisfiable system is a build error naming the op where it closed.
+///
+/// `restageable` names the parameters the bake stages itself (the load-const tables): the only
+/// buffers that may come out permuted.
 pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
     k: &KtirNode,
+    restageable: &std::collections::BTreeSet<u32>,
 ) -> Result<std::collections::BTreeMap<u32, crate::element_arrangement::ElementArrangement>, Error>
 {
     use crate::element_arrangement::ElementArrangement;
     let f = &k.func;
-    let mut arr: std::collections::HashMap<Ssa, ElementArrangement> =
-        std::collections::HashMap::new();
-    let mut marked = std::collections::BTreeMap::new();
+    let mut solve = ArrangementSolve::default();
+    // The element shape of a value: its defining op's result type.
+    let dims_of = |v: Ssa| {
+        f.operations
+            .iter()
+            .find(|o| o.result == Some(v))
+            .and_then(|o| o.result_type)
+            .and_then(|t| match t {
+                ktir_core::irtype::IrType::Tensor { dims, .. } => Some(dims),
+                _ => None,
+            })
+    };
     // The same chain analyses the walk reads, so the propagation and the lowering cannot
     // disagree about which op is which — the classification below is the walk's own, verbatim.
     let silus = program_silu_mul_chains(f)?;
@@ -4383,9 +4400,72 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
     // walk — so the carries here are the for's own `IterArgs`/`ResultNames`/yield, which the
     // solve joins by itself.
     let frames = assign_frames(f, None)?;
+    // An operand's (SOURCE, ORDER-FREENESS). The ruling's semantics are a SHAPE fact, not a
+    // spelling fact: an operand that supplies ONE SCALAR PER OUTPUT ROW is order-free — a `Col`
+    // broadcast chain, or a value the frame pass holds columnar — while a dense operand, an
+    // `Mb`/`Y` spray and a `[1, ·]` row are read LANE FOR LANE, so the consumer's arrangement is
+    // the operand's. Read off the broadcast chain when the program spells one (the chain's source
+    // is what the consumer binds); otherwise off the ONE frame assignment.
+    let resolved = |v: Ssa| -> Result<(Ssa, bool), Error> {
+        match bcasts.get(&v) {
+            Some(b) => Ok((b.src, b.axis == BcastAxis::Col)),
+            None => Ok((v, frames.world_of(f, v)? == World::Column)),
+        }
+    };
+    let at = |op: &Operation| format!("{}: `{:?}`", f.name, op.op_type);
 
     for op in f.operations.iter() {
+        match op.op_type {
+            // A LOAD READS ITS PARAMETER'S ARRANGEMENT, and a parameter the bake does not stage
+            // itself (an activation, a weight, a scratch round-trip) is standard.
+            OpKind::KtdpLoad => {
+                if let Some(r) = op.result
+                    && let Some(tid) = loaded_param(k, op)
+                {
+                    let param = ArrKey::Param(tid);
+                    solve.relate(ArrKey::Value(r), param, ElementArrangement::Standard, &at(op))?;
+                    if !restageable.contains(&tid) {
+                        solve.relate(param, ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+                    }
+                }
+                continue;
+            }
+            // A STORE WRITES STANDARD: the host read-back channel, and every later reader of the
+            // buffer, read standard order.
+            OpKind::KtdpStore => {
+                if let Some(&v) = op.operands.first() {
+                    solve.relate(ArrKey::Value(v), ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+                }
+                continue;
+            }
+            // A GATHER'S INDEX IS READ IN ORDER: entry `i` names row `i`.
+            OpKind::KtdpConstructIndirectAccessTile => {
+                for &v in op.operands.iter() {
+                    if dims_of(v).is_some() {
+                        solve.relate(ArrKey::Value(v), ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
         if is_plumbing(op.op_type) {
+            // INTEGER DATA IS LANE FOR LANE: a tensor-valued integer op (the sampler's hash over
+            // its lane table) writes each lane from its operands' same lane. Its addressing kin
+            // compute scalars, which carry no lane stream.
+            if let Some(r) = op.result
+                && dims_of(r).is_some()
+            {
+                for &v in op.operands.iter() {
+                    if dims_of(v).is_none() {
+                        continue;
+                    }
+                    let (src, order_free) = resolved(v)?;
+                    if !order_free {
+                        solve.relate(ArrKey::Value(src), ArrKey::Value(r), ElementArrangement::Standard, &at(op))?;
+                    }
+                }
+            }
             continue;
         }
         // ⭐ A FLOAT8 PAGE'S WIDEN IS NEVER A TABLE VALUE — a float8 page's `gather → reshape →
@@ -4406,6 +4486,9 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             .iter()
             .any(|&v| elem_of(v) == Some(DType::Fp8E4m3))
         {
+            if let Some(r) = op.result {
+                solve.relate(ArrKey::Value(r), ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+            }
             continue;
         }
         if op.result.is_some_and(|r| {
@@ -4463,8 +4546,31 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             .or(convert.map(Lowering::Convert))
             .or_else(|| program_of(op.op_type).map(Lowering::Node))
         else {
-            // An op the walk cannot lower is the walk's own by-name refusal — the bake fails
-            // there with the richer message, so the propagation has nothing to say about it.
+            // ⭐ A RESHAPE KEEPS ITS LANES when both sides' rows are whole 64-element blocks: the
+            // flat element stream is unchanged, and so is every block of it. Any other op the
+            // classification does not name (a reshape across a block, a gather's rows) reads and
+            // writes standard — the walk refuses what it cannot lower, by name, after this.
+            let Some(r) = op.result else { continue };
+            let whole_blocks = |v: Ssa| dims_of(v).and_then(|d| d.last()).is_some_and(|n| n % 64 == 0);
+            let reshape = matches!(
+                op.op_type,
+                OpKind::TensorReshape | OpKind::TensorExpandShape | OpKind::TensorCollapseShape
+            );
+            for &v in op.operands.iter() {
+                if dims_of(v).is_none() {
+                    continue;
+                }
+                let (src, order_free) = resolved(v)?;
+                if order_free {
+                    continue;
+                }
+                if reshape && whole_blocks(src) && whole_blocks(r) {
+                    solve.relate(ArrKey::Value(src), ArrKey::Value(r), ElementArrangement::Standard, &at(op))?;
+                } else {
+                    solve.relate(ArrKey::Value(src), ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+                    solve.relate(ArrKey::Value(r), ArrKey::Standard, ElementArrangement::Standard, &at(op))?;
+                }
+            }
             continue;
         };
         let n_in = match program {
@@ -4513,145 +4619,207 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 op.operands.iter().copied().take(n_in).collect()
             }
         };
-        // One input's (SOURCE, ORDER-FREENESS). The ruling's semantics are a SHAPE fact, not a
-        // spelling fact: an operand that supplies ONE SCALAR PER OUTPUT ROW is order-free — a
-        // `Col` broadcast chain, or a value the frame pass holds columnar — while a dense
-        // operand, an `Mb`/`Y` spray and a `[1, ·]` row are read LANE FOR LANE, so the
-        // consumer's arrangement is the operand's. Read off the broadcast chain when the
-        // program spells one (the chain's source is what the consumer binds); otherwise off the
-        // ONE frame assignment, whose load arm is the same degenerate-column read this
-        // classifier used to re-derive here.
-        let resolved = |v: Ssa| -> Result<(Ssa, bool), Error> {
-            match bcasts.get(&v) {
-                Some(b) => Ok((b.src, b.axis == BcastAxis::Col)),
-                None => Ok((v, frames.world_of(f, v)? == World::Column)),
-            }
+        let Some(out) = op.result.map(ArrKey::Value) else {
+            continue;
         };
-        // `arr` is mutated inside the marking loop below, so this is a fn taking the map rather
-        // than a closure borrowing it.
-        fn staggered(arr: &std::collections::HashMap<Ssa, ElementArrangement>, v: Ssa) -> bool {
-            arr.get(&v) == Some(&ElementArrangement::Dl16ToFp32)
-        }
-        let out_arr = match program {
-            // A REDUCTION IS ORDER-FREE: the stagger permutes within 64-element blocks and the
-            // reduction's answer is a function of the multiset, so the stagger ends here.
-            Lowering::Reduce(_) => ElementArrangement::Standard,
-            // THE ONLY PLACE AN ARRANGEMENT IS DECIDED: the convert's own const-table
-            // row — one row per op by construction (the table is an array keyed by the
-            // op, pinned at its length), so there is no absent row to guess a default
-            // for and nothing to refuse here.
-            Lowering::Convert(kind) => {
-                ktir_core::ddl_binds::output_arrangement::<G>(kind.device_op())
+        let site = at(op);
+        // `v` read lane for lane at `out`'s arrangement composed with `shift` — an order-free
+        // operand (one scalar per row) is read at every lane alike and states nothing.
+        let lane_for_lane = |solve: &mut ArrangementSolve,
+                             v: Ssa,
+                             shift: ElementArrangement|
+         -> Result<(), Error> {
+            let (src, order_free) = resolved(v)?;
+            if order_free {
+                return Ok(());
             }
-            // POINTWISE — the stagger propagates through it, and every same-width operand that
-            // is read lane-for-lane must agree with the output's arrangement.
+            solve.relate(out, ArrKey::Value(src), shift, &site)
+        };
+        let standard = ElementArrangement::Standard;
+        match program {
+            // A REDUCTION OVER THE LANES IS ORDER-FREE: its answer is a function of the multiset,
+            // one scalar per row, so it carries no lane stream. A reduction over a LEADING axis
+            // keeps the lanes, each output lane the sum of the same lane down the rows.
+            Lowering::Reduce(_) => {
+                let rank = raw_in.first().and_then(|&v| dims_of(v)).map_or(0, <[i64]>::len);
+                let over_lanes = op.attributes.iter().any(|(k, v)| {
+                    matches!((k, v), (AttrKey::Dimensions, Attr::IntList(d))
+                        if d.contains(&(rank as i64 - 1)))
+                });
+                if !over_lanes {
+                    for &v in &raw_in {
+                        lane_for_lane(&mut solve, v, standard)?;
+                    }
+                }
+            }
+            // A CONVERT WRITES ITS OPERAND'S ARRANGEMENT COMPOSED WITH ITS OWN ROW — the
+            // device-facts table's, one row per op by construction.
+            Lowering::Convert(kind) => {
+                let row = ktir_core::ddl_binds::output_arrangement::<G>(kind.device_op());
+                for &v in &raw_in {
+                    lane_for_lane(&mut solve, v, row)?;
+                }
+            }
+            // LANE FOR LANE: every operand read at its output's lane.
             Lowering::Silu
             | Lowering::ScalarMul(_)
             | Lowering::BoundScalarMul(_)
             | Lowering::RmsNorm(..)
             | Lowering::RmsNormUnit(_)
             | Lowering::Node(Program::Elementwise(_)) => {
-                let mut out = ElementArrangement::Standard;
-                for v in &raw_in {
-                    let (src, order_free) = resolved(*v)?;
-                    if !order_free && staggered(&arr, src) {
-                        out = ElementArrangement::Dl16ToFp32;
-                    }
+                for &v in &raw_in {
+                    lane_for_lane(&mut solve, v, standard)?;
                 }
-                if out == ElementArrangement::Dl16ToFp32 {
-                    for v in &raw_in {
-                        let (src, order_free) = resolved(*v)?;
-                        if order_free || staggered(&arr, src) {
-                            continue;
-                        }
-                        // A standard full-width operand of a staggered op would be READ
-                        // permuted. It must be a PARAMETER the bake can restage — anything
-                        // this function computed is the mixing refusal.
-                        match region_for_operand(k, src, None)? {
-                            Some(r) => {
-                                marked.insert(r.tid, ElementArrangement::Dl16ToFp32);
-                                // ⭐ AND THE VALUE CARRIES IT FROM NOW ON: a marked parameter is
-                                // staged staggered, so every LATER consumer reads it in the
-                                // arrangement — the sampler's `selG = (gramp == jG)` reads the
-                                // same `gramp` the marking op did, and its output must come out
-                                // staggered or the one-hot chain mixes arrangements two ops
-                                // later. Without this, the second read sees a standard value and
-                                // the mixing refusal fires on a program the device computes
-                                // consistently.
-                                arr.insert(src, ElementArrangement::Dl16ToFp32);
-                            }
-                            None => {
-                                return err(format!(
-                                    "{}: a standard value this function computed meets a \
-                                     staggered one at `{:?}` — the pointwise lane order is the \
-                                     stagger's, so the standard operand would be read permuted. \
-                                     Stage the operand through the arrangement (a parameter the \
-                                     bake can restage) or reduce before the mix",
-                                    f.name, op.op_type
-                                ));
-                            }
-                        }
-                    }
-                }
-                out
             }
-            // EVERY OTHER PROGRAM — matmul, transpose, the fused attention kinds — addresses its
-            // operands in an order of its own, so a staggered input has no staging that is
-            // correct. Refused by name rather than lowered as the nearest arrangement.
+            // A MATMUL'S OUTPUT COLUMNS ARE ITS RIGHT OPERAND'S AND ITS ACCUMULATOR'S, and its
+            // left operand's lanes are contracted against the right operand's ROWS, which carry
+            // no arrangement — so the left operand is standard.
+            Lowering::Node(Program::Matmul) => {
+                if let Some(&a) = raw_in.first() {
+                    let (src, order_free) = resolved(a)?;
+                    if !order_free {
+                        solve.relate(ArrKey::Value(src), ArrKey::Standard, standard, &site)?;
+                    }
+                }
+                for &v in raw_in.iter().skip(1).chain(op.operands.iter().skip(2)) {
+                    lane_for_lane(&mut solve, v, standard)?;
+                }
+            }
+            // EVERY OTHER PROGRAM — transpose, the fused attention kinds — addresses its operands
+            // in an order of its own, so it reads and writes standard.
             _ => {
-                for v in &raw_in {
-                    let (src, order_free) = resolved(*v)?;
-                    if !order_free && staggered(&arr, src) {
-                        return err(format!(
-                            "{}: a staggered value reaches `{:?}`, whose addressing is not \
-                             lane-for-lane pointwise — there is no arrangement to stage the \
-                             operand in. Reduce before the op, or keep the stagger inside the \
-                             pointwise island",
-                            f.name, op.op_type
-                        ));
+                for &v in &raw_in {
+                    let (src, order_free) = resolved(v)?;
+                    if !order_free {
+                        solve.relate(ArrKey::Value(src), ArrKey::Standard, standard, &site)?;
                     }
                 }
-                ElementArrangement::Standard
-            }
-        };
-        // ⛔ A CONVERT'S OWN STAGGERED INPUT is a composition of two arrangements the table
-        // does not state — refused before the output's row is applied.
-        let convert_input_staggered = match (program, raw_in.first()) {
-            (Lowering::Convert(_), Some(&v)) => {
-                let (src, _) = resolved(v)?;
-                staggered(&arr, src)
-            }
-            _ => false,
-        };
-        if convert_input_staggered {
-            return err(format!(
-                "{}: a staggered value enters a dtype-convert — the composition of the \
-                 stagger with the convert's own output arrangement is not a fact the \
-                 const table states, so it is refused rather than guessed. Reduce \
-                 before the convert",
-                f.name
-            ));
-        }
-        if let Some(r) = op.result {
-            arr.insert(r, out_arr);
-            // ⛔ AND A STAGGERED VALUE NEVER REACHES A STORE: the host read-back channel is
-            // standard-order, so a stored stagger is a permuted answer by construction.
-            if out_arr == ElementArrangement::Dl16ToFp32
-                && f.operations.iter().any(|s| {
-                    s.op_type == OpKind::KtdpStore && s.operands.first().copied() == Some(r)
-                })
-            {
-                return err(format!(
-                    "{}: a staggered value is stored — the host read-back channel reads \
-                     standard order, so the store would answer permuted. Reduce before the \
-                     store (the arrangement ends at a reduction)",
-                    f.name
-                ));
+                solve.relate(out, ArrKey::Standard, standard, &site)?;
             }
         }
     }
-    Ok(marked)
+    Ok(solve.tables(restageable))
 }
+
+/// The buffer a `ktdp.load` reads: its tile's view (operand 0 of a direct or a gathered tile —
+/// the data view, never a gather's index) names the parameter whose binding is the buffer. Only
+/// WHICH buffer, never the window: the arrangement is the whole buffer's, whatever tile reads it.
+fn loaded_param(k: &KtirNode, load: &Operation<'_>) -> Option<u32> {
+    let f = &k.func;
+    let def = |v: Option<Ssa>, kinds: &[OpKind]| {
+        f.operations
+            .iter()
+            .find(|o| o.result == v && kinds.contains(&o.op_type))
+    };
+    let tile = def(
+        load.operands.first().copied(),
+        &[
+            OpKind::KtdpConstructAccessTile,
+            OpKind::KtdpConstructIndirectAccessTile,
+        ],
+    )?;
+    let view = def(
+        tile.operands.first().copied(),
+        &[OpKind::KtdpConstructMemoryView],
+    )?;
+    let ptr = view.operands.first().copied()?;
+    let idx = f.arguments.iter().position(|(a, _)| *a == ptr)?;
+    k.bindings.get(idx).map(|b| b.get())
+}
+
+/// One unknown of the arrangement solve: the standard anchor, a value, or a parameter's buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ArrKey {
+    Standard,
+    Value(Ssa),
+    Param(u32),
+}
+
+/// The arrangement equations of one program, as a union-find over [`ArrKey`]s weighted by the
+/// rotation group: each key's entry is its parent and the arrangement composing the parent's into
+/// the key's, so `arr(key) = arr(root).then(offset)`. The standard anchor is always a root.
+#[derive(Default)]
+struct ArrangementSolve {
+    parent: std::collections::HashMap<ArrKey, (ArrKey, crate::element_arrangement::ElementArrangement)>,
+}
+
+impl ArrangementSolve {
+    /// `key`'s root and the arrangement composing the root's into `key`'s.
+    fn find(&mut self, key: ArrKey) -> (ArrKey, crate::element_arrangement::ElementArrangement) {
+        use crate::element_arrangement::ElementArrangement;
+        let Some(&(up, off)) = self.parent.get(&key) else {
+            return (key, ElementArrangement::Standard);
+        };
+        let (root, up_off) = self.find(up);
+        let off = up_off.then(off);
+        self.parent.insert(key, (root, off));
+        (root, off)
+    }
+
+    /// State `arr(a) = arr(b).then(shift)`; a system the statement contradicts is refused, naming
+    /// `site`.
+    fn relate(
+        &mut self,
+        a: ArrKey,
+        b: ArrKey,
+        shift: crate::element_arrangement::ElementArrangement,
+        site: &str,
+    ) -> Result<(), Error> {
+        let ((ra, oa), (rb, ob)) = (self.find(a), self.find(b));
+        // arr(ra)·oa = arr(rb)·ob·shift, so arr(ra) = arr(rb)·(ob·shift·oa⁻¹).
+        let link = ob.then(shift).then(oa.inverse());
+        if ra == rb {
+            if link != crate::element_arrangement::ElementArrangement::Standard {
+                return err(format!(
+                    "{site}: the arrangement solve closes inconsistently — {a:?} must be \
+                     {b:?} composed with {shift:?}, but the program already states them \
+                     {link:?} apart; no staging of its tables satisfies every reader"
+                ));
+            }
+            return Ok(());
+        }
+        if ra == ArrKey::Standard {
+            self.parent.insert(rb, (ra, link.inverse()));
+        } else {
+            self.parent.insert(ra, (rb, link));
+        }
+        Ok(())
+    }
+
+    /// Each restageable parameter's solved arrangement, the non-standard ones alone. A parameter
+    /// no equation anchors shares its arrangement with its component, which takes the power that
+    /// leaves the fewest of its tables permuted (the lowest such power on a tie).
+    fn tables(
+        mut self,
+        restageable: &std::collections::BTreeSet<u32>,
+    ) -> std::collections::BTreeMap<u32, crate::element_arrangement::ElementArrangement> {
+        use crate::element_arrangement::ElementArrangement;
+        // A parameter this program never reads is its own root, and stages standard.
+        let solved: Vec<(u32, ArrKey, ElementArrangement)> = (restageable.iter())
+            .map(|&t| {
+                let (root, off) = self.find(ArrKey::Param(t));
+                (t, root, off)
+            })
+            .collect();
+        let gauge = |root: ArrKey| -> ElementArrangement {
+            if root == ArrKey::Standard {
+                return ElementArrangement::Standard;
+            }
+            (ElementArrangement::ALL.into_iter())
+                .min_by_key(|g| {
+                    (solved.iter())
+                        .filter(|(_, r, off)| *r == root && g.then(*off) != ElementArrangement::Standard)
+                        .count()
+                })
+                .expect("four arrangements")
+        };
+        (solved.iter())
+            .map(|&(t, root, off)| (t, gauge(root).then(off)))
+            .filter(|(_, a)| *a != ElementArrangement::Standard)
+            .collect()
+    }
+}
+
 
 ///
 /// `quantized` is the bundle's fp8 activation-quantize set ([`QuantizedActivations`]): an fp8 matmul

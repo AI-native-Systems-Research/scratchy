@@ -407,6 +407,14 @@ fn ladder_lits(
 /// shared by the wiring static (`emit_superdsc_wiring`) and every decode
 /// batch rung's OWN consts in the manifest (`decode_rung_lits`), so the two
 /// can never disagree about how a kind is spelled.
+/// An arrangement as the tokens naming it — by rotation, so every power has exactly one spelling.
+fn arrangement_tokens(a: scratchy_target_spyre::wiring::ElementArrangement) -> proc_macro2::TokenStream {
+    let k = proc_macro2::Literal::u8_unsuffixed(a.rotation());
+    quote! {
+        ::scratchy_target_spyre::wiring::ElementArrangement::of_rotation(#k)
+    }
+}
+
 fn load_const_entry_tokens(
     entry: &(u32, scratchy_target_spyre::wiring::LoadConst),
 ) -> proc_macro2::TokenStream {
@@ -422,18 +430,7 @@ fn load_const_entry_tokens(
             let vocab = proc_macro2::Literal::u32_unsuffixed(vocab);
             let rows = proc_macro2::Literal::u32_unsuffixed(rows);
             let operand = proc_macro2::Literal::u8_unsuffixed(operand);
-            let arrangement = match arrangement {
-                scratchy_target_spyre::wiring::ElementArrangement::Standard => {
-                    quote! {
-                        ::scratchy_target_spyre::wiring::ElementArrangement::Standard
-                    }
-                }
-                scratchy_target_spyre::wiring::ElementArrangement::Dl16ToFp32 => {
-                    quote! {
-                        ::scratchy_target_spyre::wiring::ElementArrangement::Dl16ToFp32
-                    }
-                }
-            };
+            let arrangement = arrangement_tokens(arrangement);
             quote! {
                 ::scratchy_target_spyre::wiring::LoadConst::SampleTable {
                     vocab: #vocab,

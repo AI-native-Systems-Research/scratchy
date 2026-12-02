@@ -613,8 +613,8 @@ fn extf(
     // kernel takes; the arrangement comes from the table the bake reads.
     //
     // ⭐ WHICH runs permute is a MODE, not a set (auditor ruling 2026-10-27):
-    // the bake maps the pair 1:1 to `dl16tofp32` and refuses a staggered input
-    // entering any convert, so every f16→f32 extf of a bake-accepted program
+    // the bake maps the pair 1:1 to `dl16tofp32`, which permutes positions
+    // whatever they hold, so every f16→f32 extf of a bake-accepted program
     // staggers UNCONDITIONALLY — the only fact needed is whether this run is a
     // card-modeling fused segment (`ConvertModel::Card`, armed solely by the
     // pinned comm-scheduler entry) or anything else (a raw IRFunction, the
@@ -625,11 +625,10 @@ fn extf(
     match v {
         Value::Tile(t) => {
             let data = t.as_f32().to_vec();
-            let data = if env.convert_model.widen_staggers(Some(t.dtype), to) {
-                ktir_superdsc::element_arrangement::dl16tofp32_stagger(&data)
-            } else {
-                data
-            };
+            let data = ktir_superdsc::element_arrangement::arrange(
+                &data,
+                env.convert_model.convert_arrangement(Some(t.dtype), to),
+            );
             Ok(Some(Value::Tile(Tile::compute(data, DType::F32, t.shape))))
         }
         Value::Scalar(s) => {
@@ -645,7 +644,7 @@ fn extf(
 fn truncf(
     op: &Operation,
     ctx: &mut CoreContext,
-    _env: &ExecutionEnv,
+    env: &ExecutionEnv,
 ) -> Result<Option<Value>, String> {
     // Narrow float (e.g. f32 -> f16). Round element values through the RESULT's format:
     // f16 by default, e4m3 when the result is typed `f8E4M3FN` — the MoE kernel's activation
@@ -664,6 +663,12 @@ fn truncf(
     match v {
         Value::Tile(t) => {
             let data: Vec<f32> = t.as_f32().iter().map(|&x| round(x)).collect();
+            // The card's f32→f16 IS `fp32todl16`, whose row states its output arrangement (the
+            // widen's inverse) — the same table the bake's solve reads.
+            let data = ktir_superdsc::element_arrangement::arrange(
+                &data,
+                env.convert_model.convert_arrangement(Some(t.dtype), Some(dtype)),
+            );
             Ok(Some(Value::Tile(Tile::compute(data, dtype, t.shape))))
         }
         Value::Scalar(s) => {

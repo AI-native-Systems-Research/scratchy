@@ -2858,6 +2858,7 @@ impl MapLowering<'_, '_> {
         site: MapSite<'_>,
         depth: usize,
     ) -> Result<String, String> {
+        self.refuse_arranged_narrow(op)?;
         let staggered = self.staggered_operand_site(op, site)?;
         let operand_site = staggered.as_ref().map_or(site, StaggeredSite::site);
         compose_compute_expr(op, &mut |i: usize| -> Result<String, String> {
@@ -2867,6 +2868,34 @@ impl MapLowering<'_, '_> {
                 .ok_or_else(|| format!("metal: {:?} missing operand {i}", op.op_type))?;
             self.value(name, operand_site, depth)
         })
+    }
+
+    /// ⛔ A NARROW THAT PERMUTES KEEPS ITS WINDOW ON THE INTERPRETER. Under
+    /// [`ConvertModel::Card`] the interpreter's `arith.truncf` f32→f16 writes its
+    /// table row's arrangement ([`ConvertModel::convert_arrangement`]); a map kernel
+    /// gathers only the widen's source lane, so a narrow whose answer is permuted
+    /// is `Err` here rather than read at its own site (correctness over fusion).
+    fn refuse_arranged_narrow(&self, op: &Operation) -> Result<(), String> {
+        if op.op_type != OpKind::ArithTruncf || self.model != ConvertModel::Card {
+            return Ok(());
+        }
+        let from = (op.operands.first())
+            .and_then(|v| self.defs.get(v))
+            .and_then(|d| d.result_type)
+            .and_then(|t| t.elem());
+        let to = op.result_type.and_then(|t| t.elem());
+        // An untyped operand is undecidable here, as the widen's is.
+        if from.is_none()
+            || self.model.convert_arrangement(from, to)
+                != ktir_core::ddl_binds::ElementArrangement::Standard
+        {
+            return Err(
+                "metal: a card narrow writes a permuted arrangement the map kernel does not \
+                 gather — window stays on interpreter"
+                    .to_string(),
+            );
+        }
+        Ok(())
     }
 
     /// The site a staggered widen reads its operand at, or `None` when `op` is not

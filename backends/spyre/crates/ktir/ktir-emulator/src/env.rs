@@ -68,15 +68,13 @@ impl GridExecutor {
 /// oracle's IEEE relabel, or the card's lane-permuted `dl16tofp32`.
 ///
 /// The choice needs no per-convert set, by the bake's own laws: the bake maps
-/// (ArithExtf, F16→F32) 1:1 to `dl16tofp32`
-/// (`ktir_superdsc`'s `convert_kind_of`), whose const-table row states the
-/// output is lane-permuted; the bake REFUSES a staggered input entering any
-/// convert, so in every bake-accepted program every `dl16tofp32`'s operand IS
-/// standard; and the bake refuses a staggered value reaching a store or meeting
-/// a computed standard one. So on the card EVERY f16→f32 extf of a baked
-/// program staggers, unconditionally, and nothing compared is ever staggered —
-/// the set is "all of them" for a baked program and "none" for a raw
-/// IRFunction. The only fact the emulator needs is WHICH KIND of program is
+/// (ArithExtf, F16→F32) 1:1 to `dl16tofp32` and (ArithTruncf, F32→F16) to
+/// `fp32todl16` (`ktir_superdsc`'s `convert_kind_of`), whose const-table rows
+/// state each output's lane permutation, and a device op permutes positions
+/// whatever its operand holds — so on the card EVERY such convert of a baked
+/// program permutes, unconditionally, and the bake's arrangement solve stages
+/// every table its readers need permuted. The set is "all of them" for a baked
+/// program and "none" for a raw IRFunction. The only fact the emulator needs is WHICH KIND of program is
 /// running, and the entry points state it: [`ConvertModel::Card`] is armed only
 /// by the pinned comm-scheduler entry (the resident's fused segments of baked
 /// bundles); every other run — the direct-dispatch paths and a raw IRFunction
@@ -117,12 +115,39 @@ impl ConvertModel {
         from: Option<DType>,
         to: Option<DType>,
     ) -> bool {
-        self == ConvertModel::Card
-            && from == Some(DType::F16)
-            && to == Some(DType::F32)
-            && ktir_core::ddl_binds::output_arrangement::<G>(
-                ktir_core::ddl_binds::DeviceOp::Dl16ToFp32,
-            ) == ktir_core::ddl_binds::ElementArrangement::Dl16ToFp32
+        from == Some(DType::F16)
+            && self.convert_arrangement_for_generation::<G>(from, to)
+                == ktir_core::ddl_binds::ElementArrangement::Dl16ToFp32
+    }
+
+    /// The arrangement a `from` → `to` float convert writes under this model: the card's f16→f32
+    /// (`dl16tofp32`) and f32→f16 (`fp32todl16`) — the pairs the bake maps 1:1 to those device
+    /// ops — write their table rows' arrangement; every other convert, and every convert under
+    /// [`ConvertModel::Ieee`], permutes nothing.
+    pub fn convert_arrangement(
+        self,
+        from: Option<DType>,
+        to: Option<DType>,
+    ) -> ktir_core::ddl_binds::ElementArrangement {
+        self.convert_arrangement_for_generation::<ktir_core::ddl_binds::Baked>(from, to)
+    }
+
+    /// [`Self::convert_arrangement`], generic over the generation `G`.
+    pub fn convert_arrangement_for_generation<G: ktir_core::ddl_binds::DeviceGen>(
+        self,
+        from: Option<DType>,
+        to: Option<DType>,
+    ) -> ktir_core::ddl_binds::ElementArrangement {
+        use ktir_core::ddl_binds::{DeviceOp, ElementArrangement, output_arrangement};
+        match (self, from, to) {
+            (ConvertModel::Card, Some(DType::F16), Some(DType::F32)) => {
+                output_arrangement::<G>(DeviceOp::Dl16ToFp32)
+            }
+            (ConvertModel::Card, Some(DType::F32), Some(DType::F16)) => {
+                output_arrangement::<G>(DeviceOp::Fp32ToDl16)
+            }
+            _ => ElementArrangement::Standard,
+        }
     }
 }
 

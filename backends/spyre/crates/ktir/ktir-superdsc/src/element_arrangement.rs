@@ -51,29 +51,34 @@ pub const DL16TOFP32_PERMUTATION: [u8; 64] =
 // [`ktir_core::ddl_binds::output_arrangement`] is the ONE lookup. The shared propagation takes
 // that table as INPUT; it never decides an arrangement by logic of its own
 // (the in-place-kernels/write-bindings law: target facts are const tables, never scattered
-// match arms). The `fp32todl16` inverse stagger IS measured — shift −1 (convert-probe on the
-// card, 2026-11-07, element-exact at [256,2048] and [1,2048]) — but main's table stated NO
-// row for it, so the propagation stages it Standard; the row keeps main's behavior with the
-// measured fact in its citation, and moving the arrangement field is the Z4 solve's PR, where
-// the staging over the measured stagger lands with it.
+// match arms). The `fp32todl16` inverse stagger is measured — shift −1 (convert-probe on the
+// card, 2026-11-07, element-exact at [256,2048] and [1,2048]) — and its row states it; the
+// arrangements are the four powers of the rotation, so the solve composes a widen and a narrow
+// to the identity and stages a table in whichever power its readers need.
 
-/// Stage a logical-order f32 word stream into its [`ElementArrangement::Dl16ToFp32`] buffer
-/// order: lane `i` of each 64-word block is written at `DL16TOFP32_PERMUTATION[i]`. The ONE
-/// staging derivation — the baked load-const tables ([`crate::wiring::LoadConst::build`]) and
-/// the worker's per-step noise bind both call here, so the two legs cannot stage differently.
+/// Stage a logical-order element stream into its buffer order under `arrangement`: lane `i` of
+/// each 64-element block is written at the arrangement's position
+/// ([`ktir_core::ddl_binds::arrangement_permutation`], the baked generation's). The ONE staging
+/// derivation — the baked load-const tables ([`crate::wiring::LoadConst::build`]), the worker's
+/// per-step binds and the emulator's card converts all call here, so no two legs can stage
+/// differently. Element-blind: the device permutes positions, so a table of any width stages the
+/// same way.
 ///
-/// Block-wise over the FLAT word sequence, the same blocking the device permutes by; a stream
+/// Block-wise over the FLAT element sequence, the same blocking the device permutes by; a stream
 /// whose length is not a 64 multiple keeps its tail verbatim (the tail is past every whole
-/// block, and every buffer this tree stages staggered is a whole-block `[·, PAD_V]` row).
-pub fn dl16tofp32_stagger(words: &[f32]) -> Vec<f32> {
-    let mut out = words.to_vec();
+/// block, and every buffer this tree stages arranged is a whole-block row).
+pub fn arrange<T: Copy>(elems: &[T], arrangement: ElementArrangement) -> Vec<T> {
+    let table = ktir_core::ddl_binds::arrangement_permutation::<ktir_core::ddl_binds::Baked>(
+        arrangement,
+    );
+    let mut out = elems.to_vec();
     // `as_chunks_mut` (the const-sized whole-block split, remainder last): every block is a
-    // `[f32; 64]` by construction, so the permutation needs no runtime width check.
+    // `[T; 64]` by construction, so the permutation needs no runtime width check.
     let (blocks, _) = out.as_chunks_mut::<64>();
     for block in blocks {
         let logical = *block;
-        for (i, word) in logical.iter().enumerate() {
-            block[DL16TOFP32_PERMUTATION[i] as usize] = *word;
+        for (i, elem) in logical.iter().enumerate() {
+            block[table[i] as usize] = *elem;
         }
     }
     out
@@ -117,7 +122,7 @@ mod tests {
     #[test]
     fn the_staging_writes_lane_i_at_the_baked_index() {
         let logical: Vec<f32> = (0..128).map(|i| i as f32).collect();
-        let staged = dl16tofp32_stagger(&logical);
+        let staged = arrange(&logical, ElementArrangement::Dl16ToFp32);
         for block in 0..2 {
             for i in 0..64 {
                 assert_eq!(

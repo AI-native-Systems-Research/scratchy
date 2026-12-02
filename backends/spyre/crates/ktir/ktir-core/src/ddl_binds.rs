@@ -90,14 +90,83 @@ pub enum DdlDf {
 /// rotation of the 4-bit group index. The permutation itself (and the
 /// staging over it) stays in `ktir-superdsc`'s `element_arrangement`, which
 /// re-exports this enum.
+///
+/// ⭐ THE ARRANGEMENTS ARE A GROUP — the four powers of the group-index
+/// rotation `ror` (a 1-bit rotation of a 4-bit index has order 4): the
+/// arrangement `ror^k` puts logical lane `4g + r` at buffer position
+/// `4·ror^k(g) + r`. A device op permutes buffer POSITIONS, blind to what a
+/// position holds, so an op whose row states `ror^s` turns an operand
+/// arranged `ror^k` into an output arranged `ror^(k+s)` ([`Self::then`]); the
+/// `fp32todl16` narrow's measured `ror^-1` ([`Self::Fp32ToDl16`]) undoes the
+/// widen's `ror`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ElementArrangement {
-    /// Logical lane `i` at buffer position `i` — every buffer the card's ops
-    /// address unless a table row says otherwise.
+    /// Logical lane `i` at buffer position `i` (`ror^0`) — every buffer the
+    /// card's ops address unless a table row says otherwise.
     Standard,
     /// Logical lane `4g + r` at buffer position `4·ror(g) + r` within each
-    /// 64-element block — the measured `dl16tofp32` output stagger.
+    /// 64-element block (`ror^1`) — the measured `dl16tofp32` output stagger.
     Dl16ToFp32,
+    /// `ror^2` — two widens' staggers composed.
+    Ror2,
+    /// `ror^3 = ror^-1` — the measured `fp32todl16` output stagger, the
+    /// widen's inverse.
+    Fp32ToDl16,
+}
+
+impl ElementArrangement {
+    /// The four arrangements, by rotation count.
+    pub const ALL: [ElementArrangement; 4] = [
+        ElementArrangement::Standard,
+        ElementArrangement::Dl16ToFp32,
+        ElementArrangement::Ror2,
+        ElementArrangement::Fp32ToDl16,
+    ];
+
+    /// The rotation count `k` of `ror^k`.
+    pub const fn rotation(self) -> u8 {
+        match self {
+            ElementArrangement::Standard => 0,
+            ElementArrangement::Dl16ToFp32 => 1,
+            ElementArrangement::Ror2 => 2,
+            ElementArrangement::Fp32ToDl16 => 3,
+        }
+    }
+
+    /// `ror^k`, `k` taken mod 4.
+    pub const fn of_rotation(k: u8) -> Self {
+        Self::ALL[(k % 4) as usize]
+    }
+
+    /// The arrangement an op stating `op` writes from an operand arranged `self`.
+    pub const fn then(self, op: ElementArrangement) -> Self {
+        Self::of_rotation(self.rotation() + op.rotation())
+    }
+
+    /// The arrangement that composes with `self` to [`Self::Standard`].
+    pub const fn inverse(self) -> Self {
+        Self::of_rotation(4 - self.rotation())
+    }
+}
+
+/// `a`'s 64-lane permutation on generation `G`: entry `i` is the buffer position logical lane `i`
+/// of a block occupies in a buffer arranged `a` — `G`'s own `dl16tofp32` row
+/// ([`DeviceGen::DL16TOFP32_PERMUTATION`], `ror^1`) applied `a.rotation()` times, so every power
+/// is read off the one measured table, never re-derived from the rotation.
+pub const fn arrangement_permutation<G: DeviceGen>(a: ElementArrangement) -> [u8; 64] {
+    let mut table = [0u8; 64];
+    let mut lane = 0;
+    while lane < 64 {
+        let mut position = lane;
+        let mut k = 0;
+        while k < a.rotation() {
+            position = G::DL16TOFP32_PERMUTATION[position] as usize;
+            k += 1;
+        }
+        table[lane] = position as u8;
+        lane += 1;
+    }
+    table
 }
 
 /// The device family an op is asked in — the layout half of the table's
@@ -793,12 +862,10 @@ impl DeviceGen for Gen1 {
         //    the card measurement because the DDL does not state it. The
         //    NARROW-BACK (`fp32todl16`) is ALSO MEASURED — the inverse stagger,
         //    shift −1 (convert-probe on the card, 2026-11-07: element-exact at
-        //    [256,2048] and [1,2048], legs 1 and 2) — but main's arrangement
-        //    table stated NO row for it, so the propagation stages it Standard;
-        //    this row keeps main's behavior (Standard) with the measured fact
-        //    recorded in its citation, and moving the arrangement field to the
-        //    measured inverse stagger is the Z4 solve's own PR, where the
-        //    staging over it lands with it.
+        //    [256,2048] and [1,2048], legs 1 and 2) — and its row states it, so
+        //    the arrangement solve composes the pair to the identity (the MoE
+        //    router's widen → softmax → narrow, routed exactly on the card
+        //    2026-12-02 with its lane table staged standard).
         DeviceOpRow {
             op: DeviceOp::Dl16ToFp32,
             dfs: &[DdlDf::Fp16, DdlDf::Fp32],
@@ -813,15 +880,12 @@ impl DeviceGen for Gen1 {
             op: DeviceOp::Fp32ToDl16,
             dfs: &[DdlDf::Fp16, DdlDf::Fp32],
             admitted: &[DdlDf::Fp16, DdlDf::Fp32],
-            arrangement: ElementArrangement::Standard,
+            arrangement: ElementArrangement::Fp32ToDl16,
             citation: "quantization_double_pad.ddl:59 fp32todl16 — a \
                    TYPELESS bind ([]) states no type list; the dtypes are \
                    the CARD's (convert-probe, 2026-11-07: fp32 in / fp16 \
                    out, element-exact at [256,2048] and [1,2048]). The \
-                   inverse stagger MEASURED — shift −1, \
-                   convert-probe 2026-11-07, element-exact at [256,2048] and \
-                   [1,2048]; main stages it Standard, so this row keeps main's \
-                   behavior, and moving it is the Z4 solve's PR",
+                   inverse stagger MEASURED there — shift −1",
         },
         DeviceOpRow {
             op: DeviceOp::Fp8ToDl16,
@@ -1224,19 +1288,39 @@ mod tests {
         }
     }
 
-    /// The dl16 stagger row: the widen's output is the measured permuted
-    /// arrangement; the narrow-back's is not (yet) — main's behavior, kept
-    /// until the Z4 solve's own PR moves it (see the row's citation).
+    /// The dl16 stagger rows: the widen's output is the measured `ror`, the
+    /// narrow-back's the measured `ror^-1` — so the pair composes to the
+    /// identity, and the composed powers are the one table applied again.
     #[test]
-    fn the_dl16_stagger_row_is_the_widen_alone() {
+    fn the_dl16_stagger_rows_are_a_rotation_and_its_inverse() {
+        let widen = output_arrangement::<Gen1>(DeviceOp::Dl16ToFp32);
+        let narrow = output_arrangement::<Gen1>(DeviceOp::Fp32ToDl16);
+        assert_eq!(widen, ElementArrangement::Dl16ToFp32);
+        assert_eq!(narrow, ElementArrangement::Fp32ToDl16);
+        assert_eq!(widen.then(narrow), ElementArrangement::Standard);
+        assert_eq!(narrow, widen.inverse());
+        for a in ElementArrangement::ALL {
+            assert_eq!(ElementArrangement::of_rotation(a.rotation()), a);
+            assert_eq!(a.then(a.inverse()), ElementArrangement::Standard);
+        }
+        // ror^1 is the measured table itself; ror^4 = ror^0 is the identity.
         assert_eq!(
-            output_arrangement::<Gen1>(DeviceOp::Dl16ToFp32),
-            ElementArrangement::Dl16ToFp32
+            arrangement_permutation::<Gen1>(ElementArrangement::Dl16ToFp32),
+            Gen1::DL16TOFP32_PERMUTATION
         );
+        let identity: Vec<u8> = (0..64).collect();
         assert_eq!(
-            output_arrangement::<Gen1>(DeviceOp::Fp32ToDl16),
-            ElementArrangement::Standard
+            arrangement_permutation::<Gen1>(ElementArrangement::Standard).to_vec(),
+            identity
         );
+        // The narrow undoes the widen lane for lane.
+        let (w, n) = (
+            arrangement_permutation::<Gen1>(widen),
+            arrangement_permutation::<Gen1>(narrow),
+        );
+        for lane in 0..64 {
+            assert_eq!(n[w[lane] as usize] as usize, lane);
+        }
     }
 
     /// THE MoE ROW: the max reduce is bound at BOTH formats (the fp16 and
