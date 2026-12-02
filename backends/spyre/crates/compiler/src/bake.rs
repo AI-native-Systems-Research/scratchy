@@ -5622,6 +5622,15 @@ pub(crate) fn dump_wavefront_mega(
         // its cuts against them (`refuse_if_staged_cut_apart`), and the prefill ladder's own
         // per-width lowering is also called `lowered`.
         let decode_bindings = lowered.bindings();
+        // ⭐ THE WIDEST ROWS EVERY OP'S KERNEL BINDS — the narrowest of the tape's ops' row bounds
+        // (`scratchy_triton_splice::rows_bound`): no rung of either ladder is wider. A bound of one
+        // row bakes no batch rung and no prefill rung — requests run one at a time, and the prompt
+        // runs through the decode bundle a token a step.
+        let kernel_rows = (lowered.input.ops.iter())
+            .filter_map(|od| scratchy_triton_splice::rows_bound(&od.op))
+            .map(std::num::NonZeroU32::get)
+            .min()
+            .unwrap_or(u32::MAX);
         // ── DECODE BATCH LADDER (superdsc) ────────────────────────────────────────────────────────
         // A decode step runs one token of each RUNNING request, and how many that is changes step to
         // step — the scheduler decides it. A SuperDSC bundle is a static-shape graph, so the emitter
@@ -5661,6 +5670,7 @@ pub(crate) fn dump_wavefront_mega(
             ktir_superdsc::sdsc_abstract::PagedKvPool::BATCH_RUNGS
                 .into_iter()
                 .rev()
+                .filter(|&seqs| seqs <= kernel_rows)
                 .collect()
         } else {
             Vec::new()
@@ -5776,14 +5786,7 @@ pub(crate) fn dump_wavefront_mega(
         //
         // The EMU bakes ONE width instead (no `spyre-lower`): the LX-derived width from
         // the model's own fp8 gemms (`emu_prefill_lx_width`, module level).
-        // ⭐ AND NO WIDER THAN EVERY OP'S KERNEL BINDS — the narrowest of the tape's ops' row bounds
-        // (`scratchy_triton_splice::rows_bound`). A bound of one row bakes no prefill rung: the
-        // prompt runs through the decode bundle a token a step.
-        let kernel_rows = (lowered.input.ops.iter())
-            .filter_map(|od| scratchy_triton_splice::rows_bound(&od.op))
-            .map(std::num::NonZeroU32::get)
-            .min()
-            .unwrap_or(u32::MAX);
+        // ⭐ AND NO WIDER THAN EVERY OP'S KERNEL BINDS (`kernel_rows`, above).
         let prefill_m: u32 = if cfg!(feature = "spyre-lower") {
             admitted_ceiling
         } else {
