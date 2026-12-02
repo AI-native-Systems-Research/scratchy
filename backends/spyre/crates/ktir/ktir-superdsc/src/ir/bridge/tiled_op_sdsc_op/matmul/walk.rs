@@ -10,7 +10,7 @@
 //!
 //! So "which stride does `mb` get" is decided by nothing but the ORDER of two string
 //! literals — a quantity with no name and no type, and the recorded mq>1 defect class
-//! (attn.rs, "the two are SWAPPED"): `[mb, y, in]` assigns mb the batch BLOCK `y·in`
+//! ("the two are SWAPPED"): `[mb, y, in]` assigns mb the batch BLOCK `y·in`
 //! while the physical head-major operand's row pitch is `in`, numerically equal exactly
 //! at `mb == 1`. Every matmul walk axis has a NAME ([`WalkAxis`], stated once in
 //! [`crate::superdsc_opspec`], where an operand's pitch reads it too), and this module gives

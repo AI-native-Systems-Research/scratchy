@@ -78,7 +78,7 @@ ktir_core::with_variant_names! {
         /// `a - b`. `OpFunc::Subtract`, dxp `"sub"`.
         Sub,
         // ── UNARY (`OpFunc` + `op_func_from_str` arm already existed for every one) ──
-        /// `e^x`. Live on card already via the attention softmax (`attn.rs`).
+        /// `e^x`. Live on card already via the attention softmax (`whole_function.rs`).
         Exp,
         /// `ln(x)`. The card's own `log` opFunc (`OpFuncs::LOG_FWD`, `arch_enums.cpp`) —
         /// the on-card Gumbel noise's `g = -log(-log(u))` (front-b-noise, auditor order
@@ -107,9 +107,9 @@ ktir_core::with_variant_names! {
         /// `x·tanh(ln(1 + e^x))`.
         Mish,
         // ── BINARY ──
-        /// `a / b`. Live on card already via the attention rescale (`attn.rs`).
+        /// `a / b`. Live on card already via the attention rescale (`whole_function.rs`).
         RealDiv,
-        /// `max(a, b)`. Live on card already via the attention running max (`attn.rs`) and the fp8
+        /// `max(a, b)`. Live on card already via the attention running max (`whole_function.rs`) and the fp8
         /// quantiser's clamp (`ktir_matmul_fp8.rs`).
         Maximum,
         /// `min(a, b)`. Live on card already via the fp8 quantiser's clamp (`ktir_matmul_fp8.rs`).
@@ -183,9 +183,8 @@ impl Elementwise {
 /// refused by name rather than silently lowered as the nearest one — arrive only as a stated kind. And the
 /// label is currently UNCHECKED: `elementwise` emits its op-func string from the kind alone and never
 /// inspects the ops, so a mislabelled program lowers to the wrong descriptor silently. The crate already
-/// has the antidote pattern three times over (`program_rmsnorm_eps`, `program_scalarmul_scale`,
-/// `program_score_scale`, the last of which `attn_at` uses to PROVE a caller's value matches the
-/// program's). Applying it here — deriving the kind and refusing a disagreement — is the outstanding work,
+/// has the antidote pattern twice over (`program_rmsnorm_eps`, `program_scalarmul_scale`). Applying it
+/// here — deriving the kind and refusing a disagreement — is the outstanding work,
 /// and until then a producer that could state the fact from its own ops is being asked to classify by hand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Program {
@@ -438,7 +437,7 @@ pub enum Program {
     /// `gamma` row `[1, D]` shared across heads, the flatten's output `t_out`);
     /// TWO in the unit form (no gamma). Which form a program is — and the head
     /// count, width and gain convention — is derived at the door from the
-    /// program's own views, the same way [`Program::Attn`]'s geometry is: `x`
+    /// program's own views: `x`
     /// states `[m, H·D]`, `gamma` states `[1, D]` (or is absent), the output
     /// states `[m, H·D]` and its first access tile is one head's window
     /// `[m, D]`.

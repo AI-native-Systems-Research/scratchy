@@ -2226,12 +2226,12 @@ pub(crate) fn pointwise_tile_op_df(
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  THE PORTED BODIES. Each one is main's, verbatim below its door.
 //
-//  ⭐ EACH IS `pub`, AND THAT IS THE PUBLIC API. The name-keyed dispatch that used to call them is
-//  `scratchy-target-spyre`'s `lower_ktir_to_superdsc::lower`, because two of them ([`attn_at`],
-//  [`rope_at`]) are reached through a model-geometry const door whose match arms are generated from
-//  the CONSUMER's model inventory. A third-party producer picks the body for its node kind and
-//  crosses that door itself — the extraction's two recorded decisions ("the public API takes the
-//  node kind explicitly", and "the caller crosses the geometry door"), made real.
+//  ⭐ EACH IS `pub`, AND THAT IS THE PUBLIC API. The dispatch that calls them is the spyre crate's
+//  `ktir_superdsc_door::lower`; [`rope_at`] is reached through a model-geometry const door whose
+//  match arms are generated from the CONSUMER's model inventory. A third-party producer picks the
+//  body for its node kind and crosses that door itself — the extraction's two recorded decisions
+//  ("the public API takes the node kind explicitly", and "the caller crosses the geometry door"),
+//  made real.
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
 /// THE POINTWISE TABLE: an [`Elementwise`] kind's dxp op-func key and its arity.
@@ -2994,8 +2994,8 @@ fn band_corner(name: &str, rows: u32, x: &Region, df: Df) -> Result<crate::addr:
 ///
 /// The seeded path above refuses `cols=1` because `assemble_pointwise` emits no `coordinateMasking_`
 /// and a one-column output is not a whole stick. But the hardware-proven attention body HAS this
-/// class and lowers it at ONE STICK WIDE, not one column: `attn.rs`'s `newm`/`corrsubt`/`corr`/
-/// `lcorr`/`ladd` all state `BlockCols::of_one_stick(Lanes::FP16)`, the value rides in LANE 0 and
+/// class and lowers it at ONE STICK WIDE, not one column: the softmax chain's `newm`/`corrsubt`/`corr`/
+/// `lcorr`/`ladd` synth roles (`place.rs`) all state `BlockCols::of_one_stick(Lanes::FP16)`, the value rides in LANE 0 and
 /// lanes 1..63 are never read (every consumer reads the buffer through `In::col`, the one-stick
 /// broadcast mode, or a reduce accumulator that keeps the same lane-0 law). That is proven emission
 /// on card, not a new shape being invented here.
@@ -3301,7 +3301,7 @@ pub fn int_binary<T: crate::collective::Tp>(
 /// `In::col_at(&rinv, …)` for the per-row `1/rms` (element 8, the first element of the exx2
 /// output's E[x²] half-stick — same RedStick
 /// broadcast, one-element view step in) and `In::mb(&gamma)` for the `[1, cols]` gain, and
-/// `attn.rs`'s softmax reads `In::col(&hm(run_m))` for the per-row max. So the softmax a KTIR producer
+/// the attention softmax reads `In::col(&hm(run_m))` for the per-row max. So the softmax a KTIR producer
 /// spells longhand lowers to the operand modes the fused body was already proving on card.
 ///
 /// ⭐ THE OPERAND'S BUFFER IS ALREADY STICK-WIDE, which is what makes a `[m, 1]` region addressable
@@ -3534,7 +3534,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     }
     // ⭐ A `[rows, 1]` OUTPUT IS THE PER-ROW CHAIN at one stick, the same law the dense arm routes
     // through [`elementwise_per_row`]: the value rides in lane 0 of a one-stick output, which is the
-    // width `attn.rs`'s own `lcorr`/`ladd` emissions state. A broadcast OPERAND of a per-row op is
+    // width the softmax chain's own `lcorr`/`ladd` emissions state. A broadcast OPERAND of a per-row op is
     // still an operand mode (a spray is addressing, not width), so only the width is folded here.
     // The Y mode's width is the frame's `out` — the ONE stick the split law allows — which is the
     // same pad-up a `[rows, 1]` output takes: the mint's footprint already reserved it. The fold is
@@ -4963,7 +4963,7 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
 /// the epsilon is the splat operand of the `arith.addf` that feeds the one `math.sqrt`. The same body
 /// also splats `0.0` (the reduce seed), `1.0` (the reciprocal's numerator) and the reciprocal row
 /// count, so picking a float out by value would be a convention rather than a reading — the same
-/// discipline [`program_score_scale`] follows.
+/// discipline `program_scalarmul_scale` follows.
 ///
 /// `f32_splat` emits `arith.constant` (scalar) then `tensor.splat`, so the value is one hop behind the
 /// operand.
@@ -6247,8 +6247,7 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
 /// the 64-element SEN169_FP16 stick". That is not a builder limitation to route around — the dxp
 /// scheduler refuses a sub-stick tile (`L3DlOpsScheduler:1040`), and the on-card ReStickify that was
 /// asked for that shape anyway wrote the SECOND Kᵀ stick wrong, which is what garbled decode past 64
-/// tokens (`ir/bridge/tiled_op_sdsc_op/attn.rs`'s "ONE restickify PER SUB-BLOCK" note, and the
-/// reverted "LX-tile block" commit behind it).
+/// tokens (the reverted "LX-tile block" commit behind it).
 ///
 /// So a mis-aligned extent is a LOUD REFUSAL naming the extent, the 64 rule and the alternative the
 /// shipped attention actually uses — pad the row count to a stick multiple and loop whole 64×64 tiles

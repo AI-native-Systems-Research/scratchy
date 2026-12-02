@@ -13,12 +13,11 @@
 //! stay.
 //!
 //! ⛔ [`bmm_site::TapeLoweringSite::witness`] IS `pub(in crate::emit)`, AND THAT IS WHY THIS IS A
-//! DIRECTORY MODULE. Its doc has always claimed "the attention emitter cannot mint one"; while the
-//! emitter and `attn.rs` shared one crate that was FALSE — a `pub(crate)` mint is callable from
-//! `ir::bridge::tiled_op_sdsc_op::attn`. `crate::emit` is an ancestor of both real callers
-//! ([`lower_ktir_to_superdsc`] and [`ktir_matmul_fp8`]) and NOT of the attention emitter, so the
-//! seal is finally the visibility it always claimed to be. Checked by negative control: a probe that
-//! calls `witness()` from `attn.rs` fails with `E0624`, and compiled under the old `pub(crate)`.
+//! DIRECTORY MODULE: a mint is reachable only from `crate::emit`'s descendants — never from the
+//! bridge — and the only hands that take one are the real callers
+//! ([`lower_ktir_to_superdsc`] and [`ktir_matmul_fp8`]). The attention walk ([`whole_function`],
+//! also an `emit` descendant) mints none; that is a fact about its code, not something the seal
+//! enforces.
 
 use crate::ir::bridge::tiled_op_sdsc_op::{
     pointwise_broadcast_opspec_from_tile, pointwise_opspec_from_tile,
@@ -5301,7 +5300,7 @@ pub fn assemble_pointwise_seeded<T: crate::collective::Tp>(
 ///
 /// ⚖️ 64, THOUGH THE `[8,8]` BLOCK ALONE WOULD ADMIT ANY MULTIPLE OF 8 — RECORDED, NOT APPLIED. The
 /// only `mb` this tree has evidence for is a whole 64-fp16 stick: the shipped attention pads its row
-/// count to a stick multiple and loops whole 64×64 tiles (`attn.rs`'s per-sub-block single-stick Kᵀ),
+/// count to a stick multiple and loops whole 64×64 tiles (the attention walk's per-sub-block single-stick Kᵀ),
 /// and every other extent in this emitter is a 64-stick. Whether `mb ∈ {8, 16, 24, 32, 40, 48, 56}`
 /// bakes is answerable only against the golden `sdsc_interslicetranspose.json`, which is NOT in this
 /// repo. Until it is, the guard is the extent we have evidence for, and widening it needs that fixture

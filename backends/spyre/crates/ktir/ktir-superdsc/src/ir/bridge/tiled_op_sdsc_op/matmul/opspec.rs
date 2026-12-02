@@ -129,7 +129,7 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
     operand_df: Df,
     phys_mb: Option<PhysM>,
 ) -> Result<OpSpec, String> {
-    // The floor of the typed run: `matmul_opspec_split` is the raw-extent seam the Kani tower also
+    // The floor of the typed run: `matmul_opspec_split` is the raw-extent seam the typed run
     // drives, so the quantities give up their names here — after the slots have been filled. The
     // form picks the LIVE splitter in the same breath as it will pick the walks below, so the
     // split policy and the declared order come from one value.
@@ -410,9 +410,9 @@ impl MatmulRows {
     }
 }
 
-/// [`matmul_opspec_off`] with an INJECTABLE work-division `splitter` — the SEAM the Kani-verified tower
-/// (`scratchy-sdsc`) drives: it passes a `CoreSplit`-derived splitter so the emitted SDSC uses the PROVEN
-/// 32-core partition (disjoint+covering, #50-free by proof), while this fn keeps owning the ABI OpSpec /
+/// [`matmul_opspec_off`] with an INJECTABLE work-division `splitter` — the raw-extent seam the typed
+/// run drives from below: the form passes its splitter so the split policy and the declared order
+/// come from one value, while this fn keeps owning the ABI OpSpec /
 /// TensorArg assembly. `splitter` matches `WorkPlan::divide`'s: `(dims, max_cores) -> {name → >1 split}`.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_opspec_split<DF: DataFormat, S>(
@@ -920,7 +920,7 @@ impl BatchDims {
 /// trip's elementwise ops do and every intermediate can stay in that core's LX.
 ///
 /// ⛔ ITS KERNEL IS CORE-LOCAL LX, AS THE REFERENCE'S IS. A 3-D per-batch kernel read from HBM with a
-/// distinct start per core FAULTED on the card ([`matmul_opspec_batched_off`]'s doc); the reference never
+/// distinct start per core FAULTED on the card; the reference never
 /// patches its kernel per core because each core's block is already in its own LX. The caller refuses
 /// the form unless the scratchpad plan put the kernel there.
 ///
@@ -1051,8 +1051,7 @@ impl BatchRows {
 /// `c` contracts rows `c·m/chunks..` of every batch against every batch's kernel. The reference's
 /// compiled prompt trip divides its QKᵀ and P·V this way (split on its prompt rows alone,
 /// `numWkSlicesPerDim_ {y: 16}`), so its kernels — Kᵀ and V — are read from HBM at ONE start by every
-/// core, never patched per core (the per-core 3-D HBM kernel is the form that faulted,
-/// [`matmul_opspec_batched_off`]'s doc).
+/// core, never patched per core (the per-core 3-D HBM kernel is the form that faulted).
 ///
 /// The activation and the output each state where the batch sits in their rows ([`BatchRows`]); the
 /// reference's own QKᵀ reads its query head-major and writes its scores kv-innermost, so the two may

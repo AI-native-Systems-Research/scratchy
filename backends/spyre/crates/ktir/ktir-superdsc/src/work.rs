@@ -173,9 +173,8 @@ pub const fn stick_count(elems: u32) -> u32 {
 }
 
 /// The core split of one op's `[rows, cols]` output: `row_cores × stick_cores`, each core owning a
-/// contiguous row-chunk × stick-chunk. CANONICAL here (subtile) so the emitter and the Kani-verifying tower
-/// (`scratchy-sdsc`, which RE-EXPORTS this + proves it disjoint+covering) share ONE definition — no
-/// duplicate brain. Output dims are split largest-first (rows vs stick-count), each by `core_split`; a
+/// contiguous row-chunk × stick-chunk. CANONICAL here (subtile) so every consumer reads ONE
+/// definition — no duplicate brain. Output dims are split largest-first (rows vs stick-count), each by `core_split`; a
 /// reduction dim is never split. `row_cores * stick_cores ≤` the generation's cores. (Was ported from `distribute_cores`,
 /// which the pointwise/reduce ops already use — so making matmul use THIS makes the whole emit one split.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

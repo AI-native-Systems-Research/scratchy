@@ -136,7 +136,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // (decompositions.py:966) takes `scale` as an input computed by the CALLER via native `torch.abs` +
     // `torch.ops.aten.amax` (confirmed via grep — no L2-norm substitute anywhere in torch-spyre); the
     // `#33` belief that reduce-MAX "seeds 0 for rows>1" was disproved by the stable-softmax `block_max`
-    // (attn.rs), itself a multi-row MAX reduce. ONE formula for any row count (m==1 decode or m>1
+    // (this file), itself a multi-row MAX reduce. ONE formula for any row count (m==1 decode or m>1
     // prefill), matching torch-spyre exactly — mirrors rmsnorm's unification (no scratchy-only approx,
     // no diagnostic-sweep scaffolding left in the live path).
     let (m, k) = (m_e.get(), k_e.get());
@@ -331,7 +331,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 // row sits at `g·m·64`, so a whole-slice shift is exactly `j` blocks of the reduce's
                 // own `[m, k/time]` slab (block-aligned, which is what keeps `reduce_opspec_off` on
                 // the stick-major rank-2 path — a flat rank-3 read of a RowBlocked buffer scrambles
-                // at rows>1 && cols>64). Partial 0 seeds `ascale` itself (attn's bmax→run_m
+                // at rows>1 && cols>64). Partial 0 seeds `ascale` itself (the bmax→run_m
                 // precedent: no copy op for the only-ever-first slot); partials 1..time each land in
                 // their OWN `[m,64]` synth, so no two reduces share an output byte — the aliasing
                 // the bake guard refuses is unrepresentable here, not merely avoided. Each partial

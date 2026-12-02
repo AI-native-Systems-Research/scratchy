@@ -173,8 +173,8 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     //
     // ⭐ AND THE REFUSAL IS ABOUT THE **BODY THAT WILL RUN**, WHICH IS WHY IT IS GATED ON
     // [`is_per_program_node`]. The reserved constants below are named by the per-`Program` entry
-    // points — `attn_at`'s `ATTN_MASK_TID`/`IDENTITY_TID`/`kct_resident_tid(k)` are that hand-written
-    // body's device state, and it is the body that looks them up. The WHOLE-FUNCTION door never
+    // points — a rope's rotate-matrix class is that hand-written
+    // body's device state, and it is the body that looks it up. The WHOLE-FUNCTION door never
     // calls it: it walks the function's own ops, every operand of which is a parameter or an
     // in-function value, so nothing in that emission can reach a name this module did not place.
     //
@@ -863,20 +863,19 @@ fn convert_swept_tids(node: &KtirNode) -> std::collections::BTreeSet<u32> {
 /// `None` when it names none.
 ///
 /// ⛔ READ OFF THE BODIES, one by one. A rope whose rotate has a lane factor names its class's P
-/// table (the rotate matrix) and `attn_at` names `ATTN_MASK_TID`, `ATTN_CAUSAL_TID`, `IDENTITY_TID` and
-/// `kct_resident_tid(k_id)`. None of those is a buffer a Triton kernel declares. Every other body
-/// names only its parameters and its own declared synthetics.
+/// table (the rotate matrix). None of that is a buffer a Triton kernel declares. Every other body
+/// names only its parameters and its own declared synthetics — attention's pools, page table and
+/// mask stack are all tensor PARAMETERS the host binds, each at the extent its own view states
+/// (three at the paged step's reserved tids, but as parameters: no body names one).
 ///
 /// ⭐ THE LINE IS NOT "IS IT A PARAMETER", IT IS "DOES THE PROGRAM STATE ITS EXTENT" — and that is
 /// what moved `Rope` off this list. The footprint guard compares an access against `p.size`, so a
 /// placement whose size this module invented converts the one check that catches an over-run into a
 /// rubber stamp; a placement whose size the PROGRAM states keeps it. Rope's P is `[hd, hd]` and `hd`
 /// is the rope output view's own column count (see [`for_regions`]'s P placement), so it is read.
-/// Attention's are not, and none of them is close: `ATTN_MASK_TID` is `[nqh·mq, cap]` over a prefix
-/// CAPACITY the worker chooses per step, `ATTN_CAUSAL_TID` the same, `IDENTITY_TID` is `[hd, hd]` at
-/// the head dim of a GQA geometry that reaches `attn_at` as a const generic and not as a view, and
-/// `kct_resident_tid` is resident scratch whose extent is the K cache's. So `Attn` stays refused BY
-/// NAME, which is the whole point of this function: `resolve_seg_base` PANICS on a name in neither
+/// Attention's mask extents are not stated by any view — `[nqh·mq, cap]` over a prefix CAPACITY the
+/// worker chooses per step — so the table states none for `Program::PagedAttn`, which is the whole
+/// point of this function: `resolve_seg_base` PANICS on a name in neither
 /// `ids` nor the synth map, so the choice is a diagnostic here or a build crash there.
 /// Does this function go through the PER-`Program` door, or the whole-function walk?
 ///
@@ -1155,8 +1154,8 @@ fn scales_for_program_shape(p: Program, f: &IRFunction<'static>) -> Result<Vec<f
 /// epsilon landed on slot 0 and nothing reads a later slot — but only by accident of the order the
 /// ttir emitted its constants in, which is not a property anything should depend on.
 ///
-/// ⭐⭐⭐ AND IT CALLS THEIR READERS RATHER THAN RESTATING THEM. `program_rmsnorm_eps`,
-/// `program_scalarmul_scale` and `program_score_scale` were private, so the first version of this
+/// ⭐⭐⭐ AND IT CALLS THEIR READERS RATHER THAN RESTATING THEM. `program_rmsnorm_eps` and
+/// `program_scalarmul_scale` were private, so the first version of this
 /// function reproduced all three structurally — two matchers for one fact, and the copy on this side
 /// is the one that would go stale unnoticed. They are `pub` now, so the registry is populated by the
 /// SAME function the body looks its value up with: agreement is not something to maintain, it is the
@@ -1205,7 +1204,7 @@ fn scales_for(
         Program::TanhSoftCap => L::program_tanhsoftcap_cap(f).into_iter().collect(),
         // ⭐ EMPTY, AND THAT IS THE ANSWER FOR THESE. None of these bodies calls `scale_slot` or
         // indexes `scalarmul_scales` — grep over the file: the only readers are `rmsnorm`,
-        // `scalarmul`, `attn_at` and `scale_idx_of` (which only recognises a RESERVED tid among the
+        // `scalarmul` and `scale_idx_of` (which only recognises a RESERVED tid among the
         // parameters and finds none when the registry is empty). A value registered for them would
         // occupy a slot nothing asks for.
         Program::Elementwise(_)

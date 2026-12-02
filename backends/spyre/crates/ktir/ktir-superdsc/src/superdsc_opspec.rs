@@ -5248,8 +5248,8 @@ impl OpSpec {
     /// exists depends on `batch > 1` (`matmul_dims`'s own "NO y at batch==1" rule), a fact this
     /// `OpSpec`'s own `self.iter` ALREADY carries authoritatively — asking the CALLER to separately
     /// recompute "is this op batched" to decide whether "y" is safe to name is exactly the bug this
-    /// method shipped once already (attn.rs's pmask fusion forgot the check on its first landing;
-    /// `set_scale_for_dim`'s panic caught a SECOND version of the same mistake immediately after).
+    /// method shipped once already (`set_scale_for_dim`'s panic caught a SECOND version of the
+    /// same mistake immediately after).
     /// Folding the presence check into the one place that already knows the answer turns "two
     /// computations that must agree" into "one computation, asked once" — this flag can no longer
     /// disagree with `matmul_dims` about whether "y" exists, because it asks the same `self.iter`.

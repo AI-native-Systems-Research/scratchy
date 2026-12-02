@@ -980,7 +980,7 @@ pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
 ///   whole-stick run at the full per-trip width, and a sub-stick width's tail pad rides the
 ///   LAST slice as its raw remainder — masked by the reduce's own coordinate mask, the same law
 ///   the single-shot padded reduce lives by. Slice 0 seeds the CALLER's accum
-///   (attn's bmax→run_m law: no copy op for the only-ever-first slot); slices 1..time each land
+///   (the bmax→run_m law: no copy op for the only-ever-first slot); slices 1..time each land
 ///   in their OWN `[rows, stick]` synth under the reduce's place
 ///   ([`crate::place::SynthRole::ReducePartial`]), so no two reduces share an output byte — the
 ///   alias is unrepresentable, not avoided. Each slice is single-shot BY CONSTRUCTION: its

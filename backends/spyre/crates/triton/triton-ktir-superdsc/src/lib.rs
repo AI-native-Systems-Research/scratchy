@@ -13,7 +13,7 @@
 //!                                              |
 //!                                              +--> KtirNode { func, program, bindings, ... }
 //!                                                        |
-//!                                                        +--> emit::{rmsnorm, attn_at, ...}
+//!                                                        +--> emit::{rmsnorm, rope_at, ...}
 //! ```
 //!
 //! # THE FIVE FIELDS, AND WHICH ARE HARD
@@ -569,7 +569,7 @@ fn emit_regions<T: ktir_superdsc::collective::Tp>(
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  THE MODEL-GEOMETRY CONST DOOR
 //
-//  `rope_at::<HD>` and `attn_at::<NQH, NKVH, HD>` are const-generic because the head geometry
+//  `rope_at::<HD>` is const-generic because the head geometry
 //  parameterises the DEVICE layout — GQA grouping, slabs, head strides — so a branch on it is a
 //  branch on a const the compiler can hold onto (`rope_at`'s own doc: "the collapsed RoPE form and
 //  the slab RoPE form become TWO INSTANTIATIONS rather than two arms of one function"). A runtime
@@ -768,17 +768,17 @@ pub fn drive_rope<T: ktir_superdsc::collective::Tp>(
 }
 
 // ⛔ `drive_attn` IS DELETED (2026-09-29). It was the pattern-match door: read `H`/`GQA`/
-// `HEAD_DIM` off a `Program::Attn` kernel's constexprs, pick the matching
-// `attn_at::<NQH, NKVH, HD>` instantiation, and emit scratchy's prebuilt attention fragment
+// `HEAD_DIM` off an attention kernel's constexprs, pick the matching
+// prebuilt attention instantiation, and emit scratchy's prebuilt attention fragment
 // assembly — substituting a hand-rolled implementation for the given Triton code. Attention
 // goes through the whole-function door (`bake_py` `KTIR_WHOLE=1`): the compiled fixture's ops,
-// lowered one at a time. `attn_at` itself stays in the vendored `ktir-superdsc` crate (scratchy
-// still uses it); it is simply no longer reachable from our layer. Do not re-add this door.
+// lowered one at a time. No prebuilt attention-fragment entry point exists in `ktir-superdsc`;
+// there is nothing to reach from our layer. Do not re-add this door.
 
 /// THE HANDED-OFF FUNCTION AS THEIR MATCHERS READ IT, one line per op.
 ///
 /// An instrument, not part of the compile path. Their structural readings (`program_rmsnorm_eps`,
-/// `program_score_scale`, …) walk `func.operations` / `ops_deep()` looking for exact op-kind chains,
+/// `program_scalarmul_scale`, …) walk `func.operations` / `ops_deep()` looking for exact op-kind chains,
 /// so when one refuses the only way to see WHY is to read the same list it read. `Debug` on
 /// `IRFunction` prints the arena's whole graph and is unusable for that.
 pub fn dump(node: &KtirNode) -> String {

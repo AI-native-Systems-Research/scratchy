@@ -11,9 +11,10 @@
 //! ⛔ THAT ARM SET IS THE CONSUMER'S MODEL INVENTORY, SO A LEAF CRATE MUST NOT OWN IT. It cannot be
 //! received as data either — the whole point is that the values become `const` parameters, i.e. a
 //! MONOMORPHISATION site. So the crate exposes
-//! [`attn_at`](ktir_superdsc::emit::lower_ktir_to_superdsc::attn_at)`::<NQH, NKVH, HD>` and
-//! [`rope_at`](ktir_superdsc::emit::lower_ktir_to_superdsc::rope_at)`::<HD>` as public generic entry
-//! points and THE CALLER CROSSES THE DOOR. A third-party KTIR producer instantiates them from its
+//! [`rope_at`](ktir_superdsc::emit::lower_ktir_to_superdsc::rope_at)`::<HD>` as its public generic
+//! entry point and THE CALLER CROSSES THE DOOR; attention states its geometry in the program the
+//! walk reads (`Program::PagedAttn` routes to `lower_function`). A third-party KTIR producer
+//! instantiates the entry points from its
 //! own configs; every build-time refusal here (a geometry with no arm is a loud bake error citing
 //! `geometry_sources()`) is unchanged.
 //!
@@ -193,7 +194,7 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         Program::BlockCopy => lower_function(k, layout, sym_id_base, None, quantized),
         Program::Rope => rope(name, &r, sym_id_base, layout),
         // ⭐ NO DOOR TO CROSS. A transpose's descriptor is parameterised by the two extents its own
-        // program states and by nothing about the model, so the arm is the body — unlike `rope`/`attn`
+        // program states and by nothing about the model, so the arm is the body — unlike `rope`
         // above, whose head geometry has to become const generics on this side.
         Program::Transpose => lk::transpose(name, &r, sym_id_base, layout),
     }

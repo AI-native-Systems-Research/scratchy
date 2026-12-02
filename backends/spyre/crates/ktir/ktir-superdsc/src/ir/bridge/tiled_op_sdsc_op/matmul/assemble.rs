@@ -315,7 +315,7 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
     )
     .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
     // ⛔ THE KERNEL'S OWN `in` EXTENT, and a phys SMALLER than the swept k is a mis-declaration
-    // (the same rule `matmul_opspec_batched_off` states): a window never covers more than its
+    // (the same rule the batched form states): a window never covers more than its
     // allocation. Refused here rather than emitting a descriptor whose declared span exceeds the
     // footprint the placement reserved.
     if w_in_phys < k.get() {

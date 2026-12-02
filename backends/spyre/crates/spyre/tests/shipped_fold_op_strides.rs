@@ -2,7 +2,7 @@
 //! WHAT THE SHIPPED FOLD OP ADDRESSES — calibrating the stride model against an op that is KNOWN
 //! CORRECT on the card.
 //!
-//! Two attempts at collapsing the prefix fold were built on `attn.rs`'s claim that the batched score
+//! Two attempts at collapsing the prefix fold were built on the claim that the batched score
 //! leg's `y`-stride is `mb*in = gqa*mq*hd`, and both corrupted the output. A probe of the per-core
 //! addresses then said the per-`y` step is 64 — one stick row. Those cannot both describe reality,
 //! because the op in this file is EXACTLY the one a coherent bs=8 decode runs today.
@@ -202,7 +202,7 @@ fn print_what_the_shipped_fold_score_op_addresses() {
     );
 
     // ⭐ THE CALIBRATION. `mb` (the request) steps ONE ROW; `y` (the head) steps `mb_extent` ROWS.
-    // That is `attn.rs`'s "y-stride = mb*out", and it is what makes the shipped row order `h*mq + r`.
+    // That is the "y-stride = mb*out" law, and it is what makes the shipped row order `h*mq + r`.
     let qs = PerCore::of(&e, "sc_shipped", 0, GQA, MQ);
     let sc = PerCore::of(&e, "sc_shipped", 2, GQA, MQ);
     for pc in [&qs, &sc] {

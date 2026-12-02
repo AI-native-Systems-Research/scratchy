@@ -129,7 +129,7 @@ pub struct SiluMulChain {
 ///   out(N)]` with `rows = k_in`, and `matmul` declares exactly that (`Stk::kernel(k, n_dev, ..)`) for
 ///   BOTH forms. `PagedKvPool::v_write_off`'s doc states the same thing for the hardware-proven attention —
 ///   "the V cache … the VALUE bmm reads as a `[cap, hd]` KERNEL sticked on `hd` (`out`) … the kernel is
-///   `[k=cap, n=hd]`" — and `attn.rs`'s value leg contracts the V cache WHERE IT LIES, no relayout, at
+///   `[k=cap, n=hd]`" — and the attention value leg contracts the V cache WHERE IT LIES, no relayout, at
 ///   41 tok/s. `p @ V` IS this contraction. Its twin `kt_write_off` is the other half of the
 ///   argument: the score leg's kernel is `[hd, cap]`, in-rows again, which is why the K cache is
 ///   written already-transposed rather than transposed on the way in.
@@ -7140,7 +7140,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
         //
         // ⭐ THE DEVICE EVIDENCE IS THE SHIPPED ATTENTION, AND IT IS THIS EXACT CONTRACTION.
         // `sdsc_abstract::PagedKvPool::v_write_off`: "the V cache … the VALUE bmm reads as a `[cap, hd]`
-        // KERNEL sticked on `hd` (`out`) … the kernel is `[k=cap, n=hd]`", and `attn.rs`'s value leg
+        // KERNEL sticked on `hd` (`out`) … the kernel is `[k=cap, n=hd]`", and the attention value leg
         // declares `Stk::kernel(v_stride, hd)` — the V cache contracted in place, no relayout, granite
         // fp8 at 41 tok/s. `p @ V` is `tl.dot(p, v)`. Its twin `kt_write_off` completes the
         // argument from the other side: the SCORE leg's kernel is `[hd, cap]`, in-rows again, which is

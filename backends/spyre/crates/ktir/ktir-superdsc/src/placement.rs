@@ -539,11 +539,10 @@ pub struct LxAlloc {
     /// Sum of the op-local slot footprints reserved so far — the [`lx_window_fits`] term the
     /// allocator guard and the `lx_form` witness both read (one number, two consults).
     pub op_local_bytes: u64,
-    /// The probability-part pins the chunk form mints BESIDE its gathers — the other
-    /// core-local term of the `lx_form` witness's budget, recorded at the chunk's admission
-    /// ([`BundleLayout::note_chunk_prob_pin_bytes`]) so the baked artifact carries it to the
-    /// host's own `chunk_gather_index_table` read. RECORDED, not bumped: the mint itself bumps
-    /// `next`; this is the number the ADMISSION budgeted, noted so the two arms cannot drift.
+    /// The recorded probability-part term of the `lx_form` witness's budget — the pins a chunk
+    /// form would mint beside its gathers. The writer that would set it does not exist on this
+    /// path (construction leaves it `0`); the field stays because the baked bundle's wire format
+    /// carries it to the host's own `chunk_gather_index_table` read.
     pub prob_pin_bytes: u64,
     /// The shared slot's start address per footprint class (bytes) — one slot per class,
     /// every op-local pin of that class resolving to the same address ([`LxAlloc::next_down`]).

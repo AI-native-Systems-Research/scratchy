@@ -31,10 +31,11 @@
 #![allow(non_snake_case)]
 
 pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
-// Re-exports: external crates reference these matmul-family functions directly through this
-// module's path (`scratchy-forward-compiler-macro`'s codegen: `superdsc::assemble_matmul`;
-// `scratchy-sdsc`'s emit.rs: `mono::assemble_matmul_split`) — keep those paths resolving after
-// the matmul family's real home moved to `ir::bridge::tiled_op_sdsc_op::matmul`.
+// Re-exports: this crate's own tests reference these matmul-family functions directly through
+// this module's path (`tests/element_torchspyre_parity.rs`: `superdsc::assemble_matmul_split`;
+// `tests/chunk_explore_is_the_groups.rs` and others: `superdsc::assemble_matmul`) — keep those
+// paths resolving after the matmul family's real home moved to
+// `ir::bridge::tiled_op_sdsc_op::matmul`.
 //
 // `assemble_matmul_seeded` / `assemble_matmul_off` moved from the private `use` above to this
 // `pub use` (2026-07-28): tests/element_torchspyre_parity.rs calls both through this module path,
@@ -1250,7 +1251,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // becomes matmul(kh[mqu,hd], I[hd,hd]) = kh, replacing the mqu·nqh·2 SlotSolo copies.
     //
     // BUG #1 (found via a real pod trace, 20cf993a): `assemble_attn`'s GQA new_k/new_v replication
-    // (ir::bridge::tiled_op_sdsc_op::attn.rs, `attn_krep{h}`/`attn_vrep{h}`) references this SAME
+    // (`attn_krep{h}`/`attn_vrep{h}`) references this SAME
     // `ident` tensor UNCONDITIONALLY — every model with attention, every mq, no env-var check at
     // all (the on-card multi-row plain copy is proven broken, so this IS the copy mechanism, not
     // an optional #3 optimization for it). But this placement was gated ONLY on the opt-in
@@ -6770,8 +6771,8 @@ pub enum GroupKind<T: ktir_superdsc::collective::Tp> {
     /// property of the kind and must stay in ONE place; a gathered fold's passes communicate through a
     /// scratch they rewrite, an ungathered fold's do not, and that is the whole difference.
     PageFold { gathered: bool },
-    /// A GATHERED read outside any fold — the split-KV chunk's copies (`attn.rs`'s
-    /// `assemble_attn_chunk`), which pull every resident page through the index ONCE per launch.
+    /// A GATHERED read outside any fold — the split-KV chunk's copies, which pull every resident
+    /// page through the index ONCE per launch.
     /// Consecutive `Gathered` trips FUSE, but never with anything else: the group's `KvShifts::gathered`
     /// is what zeroes its KV page shift (the entries are absolute) and what tells the host this body
     /// needs its index staged, so a `Pure` op swept in would lose its page base, and a copy swept into
@@ -6843,7 +6844,7 @@ impl<T: ktir_superdsc::collective::Tp> GroupKind<T> {
     ///
     /// What stood here claimed two things, and both were false. It said gating on the gather "would put
     /// the decision in a second place (the trip carries no gather bit, so it would have to be threaded)":
-    /// [`EmittedOp::kv_gathered`] already exists, `attn.rs` already sets it from the same `gather` the
+    /// [`EmittedOp::kv_gathered`] already exists, the walk already sets it from the same `gather` the
     /// fold's own [`GatheredFold`] is built from, and [`launch_index`] already reads it one function
     /// away — so the bit was never absent, and carrying it in the KIND keeps the rule in exactly the one
     /// place that comment wanted. It also said "the ungathered fold loses nothing by it: fewer groups is
@@ -7417,7 +7418,7 @@ pub fn launch_index<T: ktir_superdsc::collective::Tp>(
             );
         }
     }
-    // FUSION CANDIDATES, MEASURED, not guessed from reading `attn.rs`. Every prior candidate list
+    // FUSION CANDIDATES, MEASURED, not guessed. Every prior candidate list
     // came from reading model-arch source; this walks the ACTUAL emitted
     // tape for whatever model/config is baking, generic across architectures (no attention-specific or
     // granite-specific logic below) — a `(matmul, next-op)` pair is a candidate iff they share a buffer
@@ -10362,7 +10363,7 @@ mod tests {
         // must be a genuine no-op, never a panic — `matmul_dims` omits "y" entirely at batch==1, and
         // `batch_dim_name()` reporting `None` there is exactly what lets `attach_fused_epilogue` skip
         // marking it instead of reaching for a dim that does not exist (the caller-side bug class
-        // this mechanism replaces: attn.rs no longer computes "is this op batched" itself to decide
+        // this mechanism replaces: nothing re-computes "is this op batched" itself to decide
         // whether "y" is safe to name).
         let mut op = matmul_opspec(384, 384, 64, 1, "Tensor0", "Tensor1", "Tensor2").unwrap();
         assert_eq!(

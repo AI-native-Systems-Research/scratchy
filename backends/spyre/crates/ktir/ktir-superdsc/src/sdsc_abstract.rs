@@ -1079,11 +1079,9 @@ pub fn row_major_is_stick_major(rows: usize, cols: usize) -> bool {
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  SYSTOLIC LAYOUT vocabulary — the typed core that makes "wrong layout" unexpressible. `StickLayout`
-//  OWNS `dev_off` (delegates to the free fn above, byte-identical — Kani `dev_off_method_equals_free_fn`
-//  in scratchy-sdsc's `systolic_ir`). Lives HERE (next to `dev_off`) so the live emitter — which cannot
-//  depend on the `scratchy-sdsc` tower (circular) — routes its device addresses through it; the tower's
-//  `SystolicIR` graph pass RE-USES these types. The pool's `kt_write_off`/`v_write_off` are the
-//  live call sites migrated onto it.
+//  OWNS `dev_off` (delegates to the free fn above, byte-identical). Lives HERE (next to `dev_off`)
+//  so the live emitter routes its device addresses through it. The pool's `kt_write_off`/`v_write_off`
+//  are the live call sites migrated onto it.
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
 /// HOW MUCH of a dim one tensor view's address spans, when the view does not range over that dim.
@@ -2310,8 +2308,8 @@ impl Staged {
 }
 
 // ── The typed tensor handle `Stk<K>` — a producer/consumer KIND mismatch is a `cargo build` error ──
-// Lives HERE (with `StickLayout`) so the LIVE emitter can thread typed handles; the scratchy-sdsc tower
-// re-exports it. A leaf helper that requires kind `K'` accepts only `&Stk<K'>`, so a wrong-kind handoff
+// Lives HERE (with `StickLayout`) so the LIVE emitter can thread typed handles. A leaf helper that
+// requires kind `K'` accepts only `&Stk<K'>`, so a wrong-kind handoff
 // (e.g. addressing the K/V cache as a non-`Kernel`) does not type-check.
 
 mod sealed {
@@ -4202,7 +4200,7 @@ impl PerRequestRows {
 /// and the ONE quantity the worker's intermediate-segment rebase stride derives from
 /// (`fold_plan::SessionKv::int_rep_stride_bytes`, set via `set_int_stride`).
 ///
-/// ⛔ THE MIRROR THIS CLOSES. The emitter chose the regime (`attn.rs`, `BlockRows`) and the worker
+/// ⛔ THE MIRROR THIS CLOSES. The emitter chose the regime ([`FoldRowRegime`], below) and the worker
 /// hand-mirrored the consequence as `const FOLD_IS_PER_REQUEST: bool = false` — two constants, two
 /// crates, no tie — and the worker's comment argued its value from the wrong premise ("the fold
 /// really is COLLAPSED, tested on card"). Collapse (`fold_plan::collapsed`: a request axis on the
@@ -4862,7 +4860,7 @@ impl SeqPos {
 ///
 /// ⭐ WHICH FORM IS THE BUNDLE'S DECISION, NOT THIS FUNCTION'S. Under `PerPage` a fold pass is one PAGE
 /// and reads EVERY request's copy of that page: the score kernel carries a request axis
-/// (`matmul_opspec_batched_off` with `y = mq`) over the gathered scratch, so row `h*mq + r` of the pass
+/// (`MatmulRows::Batched` with `y = mq`) over the gathered scratch, so row `h*mq + r` of the pass
 /// reads request `r`'s own Kᵀ block and needs the validity of request `r`'s own history — not of
 /// whichever request the pass belonged to. So a block describes the whole batch and there is one per
 /// page, where `PerRowPage` has one per `(request, page)` with `(mq-1)/mq` of every block spent on −∞
@@ -5389,7 +5387,7 @@ const _: () = {
 // = **64**, and the failing configuration (`width 4 x 8 pages` = 32) is WELL INSIDE it.
 //
 // So the mask is EXONERATED, the law was mine and wrong, and the guard blocked the failing case only by
-// coincidence. `1_638_400` came from an `attn.rs` comment about a DIFFERENT (prefill) bundle — the same
+// coincidence. `1_638_400` came from a comment about a DIFFERENT (prefill) bundle — the same
 // wrong-bundle reading that made me call the mask hypothesis "refuted" hours earlier, now inverted.
 //
 // ⛔ NOT REPLACED BY A CORRECTED CONSTANT, because the real `cap` is a PER-RUNG BAKE FACT (16384 here) read
@@ -5440,7 +5438,7 @@ const _: () = assert!(
 /// group past this ceiling is a build error (the oversized-group guard in
 /// `lower_subtile_tape_to_superdsc::ktir_groups_via_superdsc`), not a multi-hour dxp that looks
 /// like a hang — and the emitter pre-empts it by splitting an over-ceiling gathered fold into
-/// self-contained window chunks (see `attn.rs`'s chunk sweep).
+/// self-contained window chunks.
 pub struct DxGroupCeiling;
 
 impl DxGroupCeiling {
@@ -6022,7 +6020,8 @@ impl PagedKvPool {
     /// Kᵀ's `[hd][POOL_PAGE_SLOTS]` block and V's `[POOL_PAGE_SLOTS][hd]` block hold the same elements in a
     /// different order, so they are the same size.
     ///
-    /// It is also exactly what the kernel dataspaces already declare. `matmul_opspec_batched_off` lays
+    /// It is also exactly what the kernel dataspaces already declare. The batched matmul form
+    /// (`MatmulRows::Batched`) lays
     /// a kernel out `[y, in, out]` and steps `y` by `in * out`, and the score kernel is declared
     /// `[hd, POOL_PAGE_SLOTS]` while the value kernel is `[POOL_PAGE_SLOTS, hd]` — so a truthful declaration of
     /// the block's own physical extent produces this stride and no override lies about anything.
@@ -7618,7 +7617,7 @@ impl ChunkScratch {
     ///     from [`crate::placement::LX_PIN_BASE`] up to [`crate::superdsc_opspec::FRONTEND_LX_END`]),
     ///     TOGETHER WITH the op-local pin slots the rung already placed above the window's top
     ///     (`op_local_bytes`) and the probability-part pins the form mints beside its gathers
-    ///     (`prob_pin_bytes`, summed by [`crate::ir::bridge::tiled_op_sdsc_op::attn::chunk_prob_pins`])
+    ///     (`prob_pin_bytes`, the recorded probability-part term — `0` while no form mints any)
     ///     — one budget, [`crate::placement::lx_window_fits`], the same function the allocator's own
     ///     guard asserts. At granite-8b that refuses the 48-, 56- and 64-page rungs (1.5–2 MiB of
     ///     pins), which keep the HBM scratch. The 12-page rung has neither a whole V part nor whole
