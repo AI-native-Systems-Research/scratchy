@@ -8,7 +8,7 @@
 #      then 10 requests), and at the first run of each SHA the 5 coherence prompts (coh.py scr);
 #   4. vLLM in the same pod, twice, a fresh server each (--no-enable-prefix-caching): its 5
 #      coherence prompts with top-2 logprobs (the D2 reference, run 1), and the same cells as
-#      scratchy's; then a second vLLM server per run with its default batching for the
+#      scratchy's; then a second vLLM server per run that batches (up to 64 sequences) for the
 #      concurrency cells;
 #   5. report.py: /results/ab.md (TTFT and TPOT per SHA and run, the means, the delta, the drift;
 #      D2 per SHA against vLLM, and each SHA's first differing token against the baseline's, when
@@ -204,7 +204,7 @@ done
 
 # ── 3. vLLM in the same pod, twice, each a fresh server: the D2 reference and its speed ─────
 # Same flags as scratchy, prefix caching off (scratchy has none on): the latency cells, the France
-# cell and, at run 1, the coherence. Then, per run, a second server with vLLM's default batching
+# cell and, at run 1, the coherence. Then, per run, a second server that batches (up to 64 sequences)
 # (no --max-num-seqs 1) for the concurrency cells only. The client is scratchy's, as for scratchy.
 wait $VPIP
 grep -q "EXIT vllm-pip 0" /logs/exits.txt || stop "vllm pip install"
@@ -239,12 +239,15 @@ for rn in 1 2; do
   france $tag
   kill_server $VP $tag
   mem_stop
-  # vLLM's default batching, for the concurrency cells only.
+  # vLLM batching up to 64 sequences, for the concurrency cells only.
   tag=vllm-batch-r$rn
   gpu_clean "before $tag" || gpu_wait_clean "before $tag"
   mem_start $tag
   t_start=$EPOCHREALTIME
-  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK ${SFLAGS/--max-num-seqs 1 /} $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
+  # --max-num-seqs 64, not vLLM 0.31's default of 1024: a hybrid model's Mamba-style state can't
+  # hold 1024 sequences (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the
+  # concurrency-16 cell.
+  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK ${SFLAGS/--max-num-seqs 1/--max-num-seqs 64} $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
   VP=$!
   waitready 480 $VP || { tail -40 /logs/vllm-serve-batch-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
   server_json $tag vllm $t_start $EPOCHREALTIME
