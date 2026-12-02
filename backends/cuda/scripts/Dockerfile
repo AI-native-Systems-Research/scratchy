@@ -7,6 +7,6 @@
 # quant/fp8-dynamic-per-channel`; its sha256 and size are in binary-b.json). From a directory
 # holding it, renamed to `cuda`:
 #   docker build --platform linux/amd64 -f backends/cuda/scripts/Dockerfile \
-#     -t quay.io/diego_castan/scratchy-cuda:<sha8>-<model> <dir>
+#     -t "$SCRATCHY_IMAGE_REPO:<sha8>-<stem>" <dir>        # the tag start.sh and images.sh read
 FROM --platform=linux/amd64 nvidia/cuda:12.9.1-base-ubuntu22.04
 COPY cuda /usr/local/bin/cuda

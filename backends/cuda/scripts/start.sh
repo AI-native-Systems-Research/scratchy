@@ -16,12 +16,13 @@
 #
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT, WORKDIR, the pod template's fields
 # (NODE_SELECTOR_KEY, NODE_SELECTOR_VALUE, TOLERATION_KEY, TOLERATION_VALUE, HF_SECRET), and:
-#   SCRATCHY_IMAGE  the scratchy image for MODEL (s1, s2; Dockerfile); default the one pushed for
-#                   MODEL (models.sh's scratchy_image: quay.io/diego_castan/scratchy-cuda:2d1bfa12-<stem>)
+#   SHA             the full commit every scratchy run times: s3 builds it, and s1 and s2 pull its
+#                   image, models.sh's scratchy_image (SCRATCHY_IMAGE_REPO:<sha8>-<stem>)
+#   SCRATCHY_IMAGE_REPO  where that image was pushed (s1, s2 scratchy), e.g. quay.io/<you>/scratchy-cuda
 #   VLLM_IMAGE      default vllm/vllm-openai:v0.31.0;   VLLM_VERSION (s3) default 0.31.0
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
 #                   nvidia/cuda:12.9.1-devel-ubuntu22.04
-#   REPO_URL, SHA   the repository and full commit s3 builds scratchy from
+#   REPO_URL        the repository s3 clones scratchy from
 #   DRY_RUN=1       render the pod and print it through `kubectl --dry-run=client -o yaml`; create
 #                   nothing
 set -o pipefail
@@ -52,6 +53,7 @@ record() {
   | ($ev | map(select(.reason == "Pulling" and (.container // "" | test("engine")))) | first | .at) as $pulling
   | ($ev | map(select(.reason == "Pulled" and (.container // "" | test("engine")))) | first) as $pulled
   | {scenario: $scenario, engine: $engine, model: $model, rep: $rep, pod: $pod, image: $engine_c.image, checkpoint: "\($env.REPO)@\($env.REV)",
+     commit: (if $engine == "scratchy" and ($env.SHA // "") != "" then $env.SHA else null end),
      created_s: $created, scheduled_s: $scheduled, node: $p.spec.nodeName,
      image_cached: (($pulled.message // "") | test("already present")),
      pulled_message: $pulled.message,
@@ -108,12 +110,18 @@ export HF_SECRET=${HF_SECRET:-hf-token}
 POD=scratchy-cuda-start-$SCEN-$ENGINE-$MODEL-r$REP
 
 # ── the engine's image, where its weights are, and how it serves ──
+if [ "$ENGINE" = scratchy ]; then
+  [[ $SHA =~ ^[0-9a-f]{40}$ ]] || notrun "SHA must be the full commit for every scratchy run"
+  case "$SCEN" in
+    s3) [ -n "$REPO_URL" ] || notrun "REPO_URL must be set for s3 scratchy" ;;
+    *) [ -n "$SCRATCHY_IMAGE_REPO" ] || notrun "SCRATCHY_IMAGE_REPO must be set for $SCEN scratchy" ;;
+  esac
+fi
 case "$SCEN:$ENGINE" in
-  s1:scratchy|s2:scratchy) IMAGE=${SCRATCHY_IMAGE:-$(scratchy_image)} ;;
+  s1:scratchy|s2:scratchy) IMAGE=$(scratchy_image) ;;
   s1:vllm|s2:vllm) IMAGE=$VLLM_IMAGE ;;
   s3:*) IMAGE=$CUDA_DEVEL_IMAGE ;;
 esac
-[ "$SCEN:$ENGINE" = s3:scratchy ] && { [ -n "$REPO_URL" ] && [ -n "$SHA" ] || notrun "REPO_URL and SHA must be set for s3 scratchy"; }
 CK=/ck/$MODEL
 case "$ENGINE" in
   scratchy) SERVE="cuda serve $CK $SFLAGS" ;;

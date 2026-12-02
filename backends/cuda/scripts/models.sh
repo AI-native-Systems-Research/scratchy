@@ -26,5 +26,7 @@ export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
 # (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
 export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
 
-# scratchy's runtime image for STEM (Dockerfile), the one pushed for the page's commit.
-scratchy_image() { echo "quay.io/diego_castan/scratchy-cuda:2d1bfa12-$STEM"; }
+# scratchy's runtime image for STEM (Dockerfile): the one pushed for the commit being measured, SHA,
+# to the repository SCRATCHY_IMAGE_REPO (e.g. quay.io/<you>/scratchy-cuda). Both come from the run,
+# so every scratchy start run and image size is of the commit it names.
+scratchy_image() { echo "$SCRATCHY_IMAGE_REPO:${SHA:0:8}-$STEM"; }

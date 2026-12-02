@@ -16,11 +16,11 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `TOLERATION_KEY`, `TOLERATION_VALUE` | the pool's `NoSchedule` taint | `nvidia.com/gpu`, `present` (GKE) |
 | `HF_SECRET` | a Kubernetes Secret holding a Hugging Face token under the key `token` (optional: the pinned checkpoints are public) | `hf-token` |
 | `REPO_URL` | the git repository the pod clones | required |
-| `SHA` (`kernels.sh`), `SHA_A`, `SHA_B` (`e2e.sh`) | full commit SHAs | required |
+| `SHA` (`kernels.sh`; `start.sh` for every scratchy run; `images.sh`), `SHA_A`, `SHA_B` (`e2e.sh`) | full commit SHAs | required |
 | `BASE` (`kernels.sh`) | a second SHA whose GPU suite is compared with `SHA`'s | none |
 | `FETCH_REFS` | branches to fetch first, when a SHA is not otherwise fetchable | none |
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
-| `SCRATCHY_IMAGE` (`start.sh` s1, s2) | the scratchy runtime image for the model (`Dockerfile`) | `quay.io/diego_castan/scratchy-cuda:2d1bfa12-<stem>` (`models.sh`) |
+| `SCRATCHY_IMAGE_REPO` (`start.sh` s1, s2 scratchy; `images.sh`) | where the scratchy runtime images (`Dockerfile`) were pushed, e.g. `quay.io/<you>/scratchy-cuda`; each model's image is `<repo>:<sha8>-<stem>` at `SHA` (`models.sh`'s `scratchy_image`) | required |
 | `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION` (`start.sh` s3, `e2e.sh`) | vLLM's image, and the version pip installs | `vllm/vllm-openai:v0.31.0`, `0.31.0` |
 | `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:12.9.1-devel-ubuntu22.04` |
 | `DRY_RUN` (`start.sh`) | `1`: render the pod and print it through `kubectl --dry-run=client -o yaml`, creating nothing | unset |
@@ -30,7 +30,7 @@ A token is never written to a file: the pod reads it from the Secret, as `HF_TOK
 `models.sh` states once what every script serves: each model's pinned checkpoint, revision,
 scratchy model feature and pin file (`model_pins`), both engines' server flags (`SFLAGS`, vLLM's
 `VFLAGS`, and `VBATCH_SFLAGS` for vLLM's batching server), and scratchy's runtime image
-(`scratchy_image`). `chain.sh` and `start.sh` source it on the driver; `drive.sh` copies it into
+(`scratchy_image`). `chain.sh`, `start.sh` and `images.sh` source it on the driver; `drive.sh` copies it into
 the pod, where `e2e.sh` sources it as `/work/models.sh`.
 
 ## The order
@@ -38,7 +38,8 @@ the pod, where `e2e.sh` sources it as `/work/models.sh`.
 ```bash
 NAMESPACE=… REPO_URL=… SHA=… BASE=… ./drive.sh scratchy-cuda-k kernels.sh -
 NAMESPACE=… REPO_URL=… SHA_A=… SHA_B=… ./chain.sh
-NAMESPACE=… SCRATCHY_IMAGE=… ./start.sh s1 scratchy 27b 1    # and vllm, s2, s3 (REPO_URL, SHA)
+NAMESPACE=… SHA=… SCRATCHY_IMAGE_REPO=… ./start.sh s1 scratchy 27b 1    # and vllm, s2, s3 (REPO_URL)
+SHA=… SCRATCHY_IMAGE_REPO=… ./images.sh
 ```
 
 1. `kernels.sh`, the GPU suite at `SHA`: the build, the ThunderKittens source check, ptxas over
@@ -78,13 +79,19 @@ NAMESPACE=… SCRATCHY_IMAGE=… ./start.sh s1 scratchy 27b 1    # and vllm, s2,
    pod's entry script stamps each phase (`date -u +%s.%N`) and talks HTTP through bash's
    `/dev/tcp`, so neither image needs curl. `start.sh` writes `logs/<pod>/start-<scenario>-<engine>-
    <model>.json`: the pod's `creationTimestamp`, its `PodScheduled` time, its events (the engine
-   image's pull, and whether it was already present), the stamps, the phases (schedule, pull,
-   install, weights, server init, first answer), the start time, the wall clock, what no phase
-   covers, whether the answer was HTTP 200 and held "Paris", and whether scheduling took over 60 s
-   (a node being added: run it again).
+   image's pull, and whether it was already present: `image_cached`), scratchy's `commit`, the
+   stamps, the phases (schedule, pull, install, weights, server init, first answer), the start
+   time, the wall clock, what no phase covers, whether the answer was HTTP 200 and held "Paris",
+   and whether scheduling took over 60 s (a node being added: run it again). A start time compares
+   at one pull state only: the site pairs a cold pull with a cold one and a cached with a cached,
+   so a run whose pull state the other engine lacks needs that engine run again until it has it.
 
 `Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:12.9.1-base-ubuntu22.04`
 plus `COPY cuda`, amd64, one image per model (the model is fixed when the binary is compiled).
+Each is pushed as `$SCRATCHY_IMAGE_REPO:<sha8>-<stem>`, the tag `start.sh` pulls for that commit.
+`images.sh` reads every model's scratchy image and vLLM's image from the registry and writes
+`logs/images-<sha8>.json`: the linux/amd64 manifest's layers summed, per model, in the form the site's
+`cuda-import --images` reads, with each image's digest and exact bytes beside it.
 
 Either SHA may predate `backends/cuda`: both scripts build the CUDA crates from the root workspace
 then.
