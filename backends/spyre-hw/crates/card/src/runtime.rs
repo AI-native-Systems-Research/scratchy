@@ -910,6 +910,8 @@ pub enum AllocError {
     Context(RuntimeContextError),
     /// `FlexAllocator::allocate` refused the size.
     Allocator(FlexAllocatorError),
+    /// A `Bind` placement came back as other than the one chunk it is.
+    NotOneChunk { chunks: usize },
 }
 
 impl fmt::Display for AllocError {
@@ -918,6 +920,12 @@ impl fmt::Display for AllocError {
             Self::Directive(e) => write!(f, "{e}"),
             Self::Context(e) => write!(f, "{e}"),
             Self::Allocator(e) => write!(f, "{e}"),
+            Self::NotOneChunk { chunks } => {
+                write!(
+                    f,
+                    "a bound allocation came back as {chunks} chunk(s), not one"
+                )
+            }
         }
     }
 }
@@ -1900,6 +1908,27 @@ impl DevAddr {
             .allocate(nbytes, &directive)
             .map(|a| DevAddr(Arc::new(a)))
             .map_err(|e| HwError::Alloc(AllocError::Allocator(e)))
+    }
+
+    /// [`Self::alloc`] as the ONE chunk a `Bind` placement is — its region, offset, size and domain,
+    /// which a window inside it ([`Self::from_chunk`]) is cut from. The region is never freed.
+    pub fn alloc_bound<T: ktir_superdsc::collective::Tp>(
+        card: &CardRuntime<'_, T>,
+        nbytes: ByteSize,
+        kind: MemoryType,
+    ) -> Result<Chunk0, HwError> {
+        let whole = Self::alloc(card, nbytes, kind)?;
+        match whole.0.chunks() {
+            [c] => Ok(Chunk0 {
+                region: c.addr.region_id,
+                offset: c.addr.offset,
+                size: c.size,
+                domain: c.domain_id,
+            }),
+            chunks => Err(HwError::Alloc(AllocError::NotOneChunk {
+                chunks: chunks.len(),
+            })),
+        }
     }
 
     /// A new single-chunk address naming the window (region, offset, size, domain) — the shifted

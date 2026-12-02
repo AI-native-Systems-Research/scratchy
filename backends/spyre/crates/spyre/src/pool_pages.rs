@@ -271,25 +271,26 @@ pub fn session_residency<'a>(
     pools: &[crate::wiring::KvPool],
     steps: &[crate::wiring::PagedStep],
 ) -> Residency {
-    let kv_seg = SegRole::Kv.segment();
+    let (kv_seg, weight_seg) = (SegRole::Kv.segment(), SegRole::Weight.segment());
     let extents = crate::lower_subtile_tape_to_superdsc::session_segment_bytes(
         ceiling.segment_extents(),
         rungs.into_iter().map(BundleLayout::segment_extents),
     );
-    let banks = role.holds(SegRole::Weight.segment());
+    let banks = role.holds(weight_seg);
     let mut fixed: u64 = extents
         .into_iter()
         .enumerate()
         .map(|(seg, extent)| match (seg == kv_seg, role.holds(seg)) {
             // The pool this session allocates is its pages, charged per page below.
             (true, SegmentHold::Allocated) => 0,
+            (_, hold) if seg == weight_seg => hold.weight_region_bytes(extent),
             (_, hold) => hold.alloc_bytes(extent),
         })
         .sum::<u64>()
         + ceiling
             .weight_bank_bytes
             .iter()
-            .map(|&bank| banks.alloc_bytes(bank))
+            .map(|&bank| banks.weight_region_bytes(bank))
             .sum::<u64>();
     let mut page: u64 = match role.holds(kv_seg) {
         SegmentHold::Allocated => pools_page_bytes(pools).get(),
@@ -487,6 +488,7 @@ mod tests {
     #[test]
     fn session_residency_charges_the_kv_segment_per_page() {
         let a = |e: u64| SegmentHold::Allocated.alloc_bytes(e);
+        let w = |e: u64| SegmentHold::Allocated.weight_region_bytes(e);
         let run = crate::wiring::KV_ROW_POOL_PAGE_BYTES;
         let grow = crate::bundle_code::HOST_PAGE_BYTES;
         // seg0 intermediate, seg1 weights, seg2 KV, seg3 activations.
@@ -501,7 +503,7 @@ mod tests {
             &[fp16(512), fp16(512)],
             &[step(2, 1)],
         );
-        let unread = a(8192) + a(200) + a(400) + 3 * a(0);
+        let unread = a(8192) + w(200) + a(400) + 3 * a(0);
         assert_eq!(reading.fixed().get(), unread - 2 * run + grow);
         assert_eq!(reading.page().get(), 2 * fp16(512).page_bytes() + run);
         let not_reading = session_residency(
@@ -528,6 +530,7 @@ mod tests {
     #[test]
     fn session_residency_charges_the_declared_synthetics() {
         let a = |e: u64| SegmentHold::Allocated.alloc_bytes(e);
+        let w = |e: u64| SegmentHold::Allocated.weight_region_bytes(e);
         let layout = BundleLayout {
             segment_bytes: [8192, 200, 3072, 400, 0, 0, 0],
             synth: std::cell::RefCell::new(ktir_superdsc::placement::SynthAlloc::new(8192)),
@@ -537,12 +540,12 @@ mod tests {
             session_residency(SessionRole::Owner, &layout, [], &[fp16(512)], &[])
                 .fixed()
                 .get(),
-            a(8192) + a(200) + a(400) + 3 * a(0)
+            a(8192) + w(200) + a(400) + 3 * a(0)
         );
         layout.synth(ktir_superdsc::place::SynthId::Act(900), &[4, 64]);
         assert_eq!(layout.segment_extents(), [8704, 200, 3072, 400, 0, 0, 0]);
         let reading = session_residency(SessionRole::Owner, &layout, [], &[fp16(512)], &[]);
-        assert_eq!(reading.fixed().get(), a(8704) + a(200) + a(400) + 3 * a(0));
+        assert_eq!(reading.fixed().get(), a(8704) + w(200) + a(400) + 3 * a(0));
         assert_eq!(reading.page().get(), fp16(512).page_bytes());
     }
 
@@ -550,6 +553,7 @@ mod tests {
     #[test]
     fn session_residency_charges_the_widest_layout_the_session_launches() {
         let a = |e: u64| SegmentHold::Allocated.alloc_bytes(e);
+        let w = |e: u64| SegmentHold::Allocated.weight_region_bytes(e);
         let ceiling = BundleLayout {
             segment_bytes: [8192, 200, 3072, 400, 0, 0, 0],
             ..BundleLayout::default()
@@ -561,7 +565,7 @@ mod tests {
         let r = session_residency(SessionRole::Owner, &ceiling, [&rung], &[fp16(512)], &[]);
         assert_eq!(
             r.fixed().get(),
-            a(12288) + a(200) + a(400) + a(0) + a(0) + a(4096)
+            a(12288) + w(200) + a(400) + a(0) + a(0) + a(4096)
         );
         assert_eq!(r.page().get(), fp16(512).page_bytes());
     }
@@ -573,6 +577,7 @@ mod tests {
     #[test]
     fn the_owner_pays_the_resident_bytes_and_every_session_its_own() {
         let a = |e: u64| SegmentHold::Allocated.alloc_bytes(e);
+        let w = |e: u64| SegmentHold::Allocated.weight_region_bytes(e);
         let ph = SegmentHold::Borrowed.alloc_bytes(0);
         let run = crate::wiring::KV_ROW_POOL_PAGE_BYTES;
         let grow = crate::bundle_code::HOST_PAGE_BYTES;
@@ -590,7 +595,7 @@ mod tests {
         let b = session_residency(SessionRole::Borrower, &batch, [], &cols, &[step(2, 2)]);
         assert_eq!(
             o.fixed().get(),
-            a(8192) + a(weights) + a(400) + a(256) + a(256) + a(0) + a(bank) - 2 * run + grow
+            a(8192) + w(weights) + a(400) + a(256) + a(256) + a(0) + w(bank) - 2 * run + grow
         );
         assert_eq!(o.page().get(), pool_page + run);
         assert_eq!(

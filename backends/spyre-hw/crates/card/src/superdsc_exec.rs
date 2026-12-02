@@ -29,8 +29,8 @@ use tracing::{debug, info};
 
 use crate::cb_plan;
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, ComputeWireBatch, DevAddr, H2dPin, HwError,
-    PeerLink, ReadPeek, ReadSignal, Stream,
+    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
+    HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
@@ -148,6 +148,29 @@ fn pages_of(len: usize) -> usize {
 /// nobody's to read.
 fn staging_extent(bytes: u64) -> u64 {
     pages_of(bytes.max(128) as usize) as u64
+}
+
+/// ⭐ A WEIGHT REGION ON THE CARD — the weight segment or an extra weight bank, `bytes` logical bytes
+/// held as `hold`: allocated `SegmentHold::weight_region_bytes` (the bytes the bake's residency
+/// charges) and addressed as `SegmentHold::weight_window` of that allocation, so an owned region's
+/// weights begin on an odd stagger page whatever the sessions allocated ahead of it left the
+/// allocator's cursor at.
+fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
+    card: &CardRuntime<'_, T>,
+    hold: scratchy_spyre_bundle::SegmentHold,
+    bytes: u64,
+) -> Result<DevAddr, HwError> {
+    let bound = DevAddr::alloc_bound(
+        card,
+        ByteSize(hold.weight_region_bytes(bytes)),
+        MemoryType::Tensor,
+    )?;
+    let window = hold.weight_window(bytes, bound.offset.0);
+    Ok(DevAddr::from_chunk(Chunk0 {
+        offset: ByteOffset(bound.offset.0 + window.skip),
+        size: ByteSize(window.size),
+        ..bound
+    }))
 }
 
 /// Why a host shadow buffer could not be made: the kernel's errno, by stage.
@@ -3148,18 +3171,23 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             } else {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
-            let bytes = hold.alloc_bytes(self.segment_bytes[i]);
             // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
             // at the same page-rounded extent its host shadow is, so the boot send's
             // rounded prefix walks inside it (a raw-sized region stops the walk one page
-            // short; `DevAddr::alloc`'s own granularity is not this law).
-            self.seg_addr[i] = Some(
+            // short; `DevAddr::alloc`'s own granularity is not this law). The weights begin on an
+            // odd page ([`alloc_weight_region`]).
+            let bytes = self.segment_bytes[i];
+            let region = if i == SEG_WEIGHT.get() {
+                alloc_weight_region(self.card, hold, bytes)
+            } else {
                 DevAddr::alloc(
                     self.card,
-                    ByteSize(staging_extent(bytes)),
+                    ByteSize(staging_extent(hold.alloc_bytes(bytes))),
                     MemoryType::Tensor,
                 )
-                .map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
+            };
+            self.seg_addr[i] = Some(
+                region.map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
             );
         }
         // ⭐ AND ONE REGION PER EXTRA WEIGHT BANK, immediately after the weight segment's own —
@@ -3177,21 +3205,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             } else {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
-            let bytes = hold.alloc_bytes(self.weight_bank_bytes[b]);
-            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above.
-            self.weight_bank_addr[b] = Some(
-                DevAddr::alloc(
-                    self.card,
-                    ByteSize(staging_extent(bytes)),
-                    MemoryType::Tensor,
-                )
-                .map_err(|e| {
+            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above — and a
+            // bank begins on an odd page, as bank 0 does ([`alloc_weight_region`]).
+            let bytes = self.weight_bank_bytes[b];
+            self.weight_bank_addr[b] =
+                Some(alloc_weight_region(self.card, hold, bytes).map_err(|e| {
                     anyhow!(
                         "prepare: weight bank {} alloc of {bytes} B failed: {e}",
                         b + 1
                     )
-                })?,
-            );
+                })?);
         }
         // ⭐ AND ONE REGION PER LAYER PAST BANK 0 — each layer's KV pools are their own allocation
         // (`place_kv_pools`). A borrowing session takes the owner's regions at
