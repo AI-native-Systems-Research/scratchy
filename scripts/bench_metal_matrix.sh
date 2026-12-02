@@ -794,7 +794,7 @@ PIN_PROBLEMS="$(printf '%s\n' ${pin_problems[@]+"${pin_problems[@]}"})"
 CLASS_TABLE="$(printf '%s\n' "${CLASSES[@]}")"
 export ENGINE_INFO PIN_PROBLEMS UNPINNED CLASS_TABLE LARGE_GB MODELS_GIVEN
 TASK_MAX_PROMPT=$(tr ',' '\n' <<<"${SCALE_GRID_INPUT}" | sort -n | tail -1)
-export WORKLOADS WORKLOADS_SCRATCHY TASK_MAX_PROMPT TASK_MIN_PROMPTS OPEN_LOOP TASK_RATE_STEPS GRID_DATASET GRID_LOAD ACCURACY_TASKS SHAREGPT_URL
+export WORKLOADS WORKLOADS_SCRATCHY TASK_MAX_PROMPT TASK_MIN_PROMPTS OPEN_LOOP TASK_RATE_STEPS GRID_DATASET GRID_LOAD ACCURACY_TASKS SHAREGPT_URL TASK_TEMPLATE_KWARGS
 export STARTED_UTC PERCENTILES PRIME_LAUNCHES INPUT_LEN OUTPUT_LEN WARM_REQUESTS SCENARIOS SCALING SCALE_AXES SCALE_CONC SCALE_INPUT SCALE_OUTPUT SCALE_GRID_INPUT \
        SCALE_GRID_OUTPUT SCALE_GRID_CONC SCALE_GRID_USERS_OUTPUT SCALE_BASE_INPUT SCALE_BASE_OUTPUT SCALE_BASE_CONC SCALE_NUM_PROMPTS SCALE_ROUNDS SCALE_REPEATS \
        MLX_PYTHON OLLAMA_BIN KV_CACHE_DTYPE SERVE_ARGS CELL_TIMEOUT_S CELL_HANG_TOK_S RESUME MODELS_FULL
@@ -876,6 +876,8 @@ json.dump({
                  "workloads": [w for w in e["WORKLOADS"].split(",") if w] if "tasks" in e["SCALE_AXES"] else None,
                  "workloads_scratchy": [w for w in e["WORKLOADS_SCRATCHY"].split(",") if w] if "tasks" in e["SCALE_AXES"] else None,
                  "task_max_prompt": int(e["TASK_MAX_PROMPT"]) if "tasks" in e["SCALE_AXES"] else None,
+                 # The chat-template kwargs every engine's task requests carry (thinking off).
+                 "task_template_kwargs": e["TASK_TEMPLATE_KWARGS"],
                  "task_min_prompts": int(e["TASK_MIN_PROMPTS"]),
                  # Whether the cells ran open loop (--open-loop) or stacked (the default).
                  "open_loop": e["OPEN_LOOP"] == "1",
@@ -1732,10 +1734,22 @@ import gzip, json, subprocess, sys
 root, ref, folder, js, stem, mid, key, label, served, version, pin, out, runtime = sys.argv[1:14]
 SAME = ("axes", "grid_input", "grid_conc", "grid_users_output", "grid_output", "base", "workloads",
         "task_max_prompt", "task_min_prompts", "min_rounds_per_cell", "accuracy_tasks", "task_sample",
-        "grid_dataset", "sharegpt")
+        "grid_dataset", "sharegpt", "task_template_kwargs")
 # The Mac's own state that decides an engine's speed: its OS (Metal's driver and shader compiler),
 # its GPU wired limit and its power source.
 MACHINE = ("macos", "gpu_wired_limit_mb", "power")
+def snapshot(repo):
+    """The revision of a repo's files in the local Hugging Face cache, as the run records it."""
+    import os
+    hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
+    ref = os.path.join(hub, "models--" + repo.split(":", 1)[0].replace("/", "--"), "refs", "main")
+    return open(ref).read().strip() if os.path.exists(ref) else None
+def bench_code(sha):
+    """Whether the bench client that measured that run (crates/benches/src) differs from this one's."""
+    run = lambda *a: subprocess.run(["git", "-C", root, *a], capture_output=True).returncode
+    if not sha or run("cat-file", "-e", f"{sha}^{{commit}}"):
+        return "unknown"
+    return "changed" if run("diff", "--quiet", sha, "HEAD", "--", "crates/benches/src") else None
 def git(*a):
     return subprocess.run(["git", "-C", root, *a], capture_output=True, check=True).stdout
 def timing(why):
@@ -1758,6 +1772,10 @@ try:
         ("runtime", eng.get("runtime"), runtime or None),
         *((f, r["machine"].get(f), run["machine"].get(f)) for f in MACHINE),
         ("checkpoint", m.get("model_id"), mid),
+        ("checkpoint revision", (m.get("model_files") or {}).get("revision"), snapshot(mid)),
+        ("served revision", (((m.get("engine_models") or {}).get(key) or {}).get("files") or {}).get("revision"),
+         snapshot(served)),
+        ("bench code since " + (r.get("repo") or {}).get("sha", "?")[:9], None, bench_code((r.get("repo") or {}).get("sha"))),
         ("served", ((m.get("engine_models") or {}).get(key) or {}).get("model"), served),
         ("scenarios", then.get("scenarios"), now.get("scenarios")),
         *((f, old.get(f), new.get(f)) for f in SAME)] if a != b]
