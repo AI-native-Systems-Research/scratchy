@@ -17,9 +17,9 @@
 //!
 //! Each op's rule maps its operands' placements to its output's, and DEMANDS a placement where
 //! it cannot take what it was given. A demand that is not met is exactly where a collective
-//! goes: a reduce-scatter takes a partial value to its column blocks; the analysis weaves one
-//! only on the way to `Whole`, paired with its all-gather (`Partial → Whole` is that pair when
-//! the operand's width splits — else an [`SubOp::AllReduce`]). `Split(cols) → Whole` alone is
+//! goes: a partial value is settled to its whole form by the target's [`PartialSettle`] — a
+//! reduce-scatter and its all-gather when the settle says so and the operand's width splits,
+//! else an [`SubOp::AllReduce`] — woven only on the way to `Whole`. `Split(cols) → Whole` alone is
 //! the [`SubOp::AllGather`]. A `Whole → Split` move needs no collective, so it never appears.
 //!
 //! # Why this produces Megatron without being told
@@ -30,7 +30,7 @@
 //! split through; head-local ops carry it when it falls on head boundaries. So q/k/v and
 //! gate/up come out N-split, attention and the MLP activation run on local heads and channels,
 //! o/down come out K-split, and the first consumer that needs the whole value — the residual add
-//! — gets the all-reduce. The vocabulary projection N-splits and the forward's result demands a
+//! — gets the settle. The vocabulary projection N-splits and the forward's result demands a
 //! whole value, so the lm head gets the all-gather.
 //!
 //! # The padded block
@@ -94,6 +94,18 @@ impl SplitGranule {
     pub const fn get(self) -> u32 {
         self.0.get()
     }
+}
+
+/// ⭐ HOW A FORWARD MAKES A PARTIAL VALUE WHOLE — a target's input to the analysis, like
+/// [`SplitGranule`]: the all-reduce moves the fewest messages, the scatter and its gather the
+/// fewest bytes, and which one wins is the target's economics at the forward's rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartialSettle {
+    /// One all-reduce: log2(W) pairwise rounds of the whole value.
+    AllReduce,
+    /// A reduce-scatter and its all-gather when the width splits into W column blocks
+    /// ([`ColBlock::split`]); the all-reduce when it doesn't.
+    ScatterGather,
 }
 
 /// An op's sharding rule — one registry column ([`SubOp::tp_rule`]). See [`crate::ops`] for the
@@ -301,6 +313,7 @@ struct Weave<'a, T: World> {
     /// The world the forward is sharded for — every split count is `T::RANKS`.
     world: core::marker::PhantomData<T>,
     granule: SplitGranule,
+    settle: PartialSettle,
     /// Global `(rows, cols)` of every input op's output.
     shape: Vec<(u32, u32)>,
     /// The same, with each extent's dim.
@@ -427,14 +440,15 @@ impl<T: World> Weave<'_, T> {
         }
     }
 
-    /// ⭐ A PARTIAL VALUE SETTLED TO ITS WHOLE FORM — the one spelling of the lattice's law: the
-    /// width splits ([`ColBlock::split`], the even-split law stated once) — a reduce-scatter
-    /// leaves every rank its column block of the sum, and the all-gather restores the whole
-    /// (`AllGather` of the scatter is the all-reduce bit for bit — the same sums, the same rank
-    /// order); else an all-reduce. Returns the op holding the whole value.
+    /// ⭐ A PARTIAL VALUE SETTLED TO ITS WHOLE FORM — the one spelling of the lattice's law, read
+    /// off the target's [`PartialSettle`]: `ScatterGather` and a width that splits
+    /// ([`ColBlock::split`], the even-split law stated once) — a reduce-scatter leaves every rank
+    /// its column block of the sum, and the all-gather restores the whole (`AllGather` of the
+    /// scatter is the all-reduce bit for bit — the same sums, the same rank order); otherwise an
+    /// all-reduce. Returns the op holding the whole value.
     fn settle_partial(&mut self, reads: InputRef, m: Extent, cols: Extent) -> usize {
-        match ColBlock::split::<T>(cols.len(), self.granule) {
-            Some(block) => {
+        match (self.settle, ColBlock::split::<T>(cols.len(), self.granule)) {
+            (PartialSettle::ScatterGather, Some(block)) => {
                 let rs_cols = ColsDim::Of(self.dims.quotient(cols, T::RANKS).dim());
                 let rs = self.weave(
                     SubOp::ReduceScatter { cols: block },
@@ -451,7 +465,7 @@ impl<T: World> Weave<'_, T> {
                     ColsDim::Of(cols.dim()),
                 )
             }
-            None => self.weave(
+            _ => self.weave(
                 SubOp::AllReduce,
                 CollectiveKind::AllReduce,
                 reads,
@@ -1097,11 +1111,13 @@ fn result_projection(input: &LoweringInput) -> Option<usize> {
 }
 
 /// Weave tensor parallelism into `input`: the forward every rank of world `T` runs, each source's
-/// slice law, and every collective the dataflow demands. `gathers` are the sources the front end
-/// states as gathered rows ([`RowGather`]). See the module docs.
+/// slice law, and every collective the dataflow demands. `settle` is the target's economics input
+/// ([`PartialSettle`]); `gathers` are the sources the front end states as gathered rows
+/// ([`RowGather`]). See the module docs.
 pub fn shard<T: World>(
     input: &LoweringInput,
     granule: SplitGranule,
+    settle: PartialSettle,
     gathers: &[RowGather],
 ) -> Result<ShardedForward<T>, ShardRefusal> {
     let () = T::NONEMPTY;
@@ -1113,6 +1129,7 @@ pub fn shard<T: World>(
         input,
         world: core::marker::PhantomData,
         granule,
+        settle,
         shape,
         extent,
         dims,
@@ -1243,9 +1260,10 @@ pub fn shard<T: World>(
 pub fn shard_lowered<T: World, E: crate::handoff::EmbedState>(
     lowered: &crate::handoff::LoweredDecode<E>,
     granule: SplitGranule,
+    settle: PartialSettle,
     gathers: &[RowGather],
 ) -> Result<(crate::handoff::LoweredDecode<E>, ShardedForward<T>), ShardRefusal> {
-    let sharded = shard::<T>(&lowered.input, granule, gathers)?;
+    let sharded = shard::<T>(&lowered.input, granule, settle, gathers)?;
     let n_local = sharded.local.ops.len();
     let at = |i: usize| sharded.op_map[i];
     let mut op_tiles = vec![None; n_local];
@@ -1696,7 +1714,13 @@ mod tests {
     #[test]
     fn one_rank_is_the_identity() {
         let input = one_layer_input();
-        let sf = shard::<TpWorld<1>>(&input, SplitGranule::of::<64>(), &[]).unwrap();
+        let sf = shard::<TpWorld<1>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[],
+        )
+        .unwrap();
         assert!(sf.collectives.is_empty());
         assert!(sf.sources.iter().all(|s| *s == SourceShard::Whole));
         assert_eq!(sf.local.ops.len(), input.ops.len());
@@ -1706,12 +1730,24 @@ mod tests {
     /// ⭐ MEGATRON, DERIVED. Nothing told the analysis which projection is which: q/k/v and
     /// gate/up come out column-split, o/down row-split, the KV caches head-split, the norms
     /// replicated — and exactly ONE settling per sublayer lands on each residual add's partial
-    /// operand: a reduce-scatter (the width splits) and the gather after it, which the lattice
-    /// makes of every all-reduce whose operand's width splits.
+    /// operand, spelled by the settle: a reduce-scatter (the width splits) and the gather after
+    /// it under [`PartialSettle::ScatterGather`], one all-reduce under
+    /// [`PartialSettle::AllReduce`].
     #[test]
     fn a_decode_layer_shards_as_megatron_from_the_dataflow_alone() {
+        megatron_from_the_dataflow_alone::<TpWorld<4>>(PartialSettle::ScatterGather);
+    }
+
+    /// The same layer under the all-reduce settle: main's decode weave, one all-reduce per
+    /// sublayer's partial.
+    #[test]
+    fn a_decode_layer_shards_as_megatron_by_all_reduce() {
+        megatron_from_the_dataflow_alone::<TpWorld<4>>(PartialSettle::AllReduce);
+    }
+
+    fn megatron_from_the_dataflow_alone<T: World>(settle: PartialSettle) {
         let input = one_layer_input();
-        let sf = shard::<TpWorld<4>>(&input, SplitGranule::of::<64>(), &[]).unwrap();
+        let sf = shard::<T>(&input, SplitGranule::of::<64>(), settle, &[]).unwrap();
         use SourceShard::*;
         // Sources: x, rms0, q, k, v, cos, sin, kc, vc, o, rms1, gate, up, down.
         assert_eq!(
@@ -1721,17 +1757,18 @@ mod tests {
                 Rows
             ]
         );
-        assert_eq!(
-            kinds(&sf),
-            vec![
+        let expected = match settle {
+            PartialSettle::ScatterGather => vec![
                 CollectiveKind::ReduceScatter,
                 CollectiveKind::AllGather,
                 CollectiveKind::ReduceScatter,
                 CollectiveKind::AllGather,
-            ]
-        );
-        // Each reduce-scatter reads a K-split projection; the gather after it restores the whole
-        // and feeds the residual add.
+            ],
+            PartialSettle::AllReduce => vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+        };
+        assert_eq!(kinds(&sf), expected);
+        // Each settling reads a K-split projection; under `ScatterGather` the gather after the
+        // scatter reads the scatter; whatever whole form the settle made feeds the residual add.
         for c in &sf.collectives {
             let InputRef::Op(reads) = c.reads else {
                 panic!("a collective reading a source in a forward that gathers no row")
@@ -1752,26 +1789,65 @@ mod tests {
                     );
                 }
                 CollectiveKind::AllReduce => {
-                    panic!("an all-reduce remains at a width that splits: {c:?}")
+                    assert!(
+                        matches!(sf.local.ops[reads].op, SubOp::MatmulTile { .. }),
+                        "an all-reduce at {} reading a non-projection",
+                        c.op
+                    );
                 }
             }
         }
+        let whole_form = |c: &CollectiveSite| match c.kind {
+            CollectiveKind::AllGather => c.op,
+            CollectiveKind::ReduceScatter => c.op + 1,
+            CollectiveKind::AllReduce => c.op,
+        };
         for c in &sf.collectives {
-            if c.kind != CollectiveKind::AllGather {
+            if c.kind == CollectiveKind::ReduceScatter {
                 continue;
             }
             let feeds_add = sf.local.ops.iter().any(|o| {
                 matches!(o.op, SubOp::Elementwise(crate::subtile_ir::EwKind::Add))
-                    && o.inputs.contains(&InputRef::Op(c.op))
+                    && o.inputs.contains(&InputRef::Op(whole_form(c)))
             });
-            assert!(feeds_add, "a gather at {} that no residual add reads", c.op);
+            assert!(feeds_add, "a settle at {} that no residual add reads", c.op);
         }
         assert_eq!(sf.placements[input.result], Placement::Whole);
     }
 
-    /// A tensor-parallel forward computes the same function: every rank's result equals the
-    /// unsharded forward's, to f32 reassociation — and every rank's result is BIT-IDENTICAL to
-    /// every other's, because the all-reduce sums the same pairwise tree everywhere.
+    /// ⭐ THE SETTLE IS THE TARGET'S INPUT, NOT THE FORWARD'S. The same splitting MLP partial —
+    /// the down projection's output, summed over the K the world split — weaves ONE all-reduce
+    /// under [`PartialSettle::AllReduce`] and a reduce-scatter and its all-gather under
+    /// [`PartialSettle::ScatterGather`], and nothing else about the sharding moves: the sources
+    /// cut the same, the placements land the same, the forward is the unsharded one either way.
+    #[test]
+    fn the_same_partial_settles_as_the_target_states() {
+        let input = crate::fixtures::mlp_sublayer(2048, 8192);
+        let sf = shard::<TpWorld<4>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(kinds(&sf), vec![CollectiveKind::AllReduce]);
+        let sf = shard::<TpWorld<4>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            kinds(&sf),
+            vec![CollectiveKind::ReduceScatter, CollectiveKind::AllGather]
+        );
+        sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// A tensor-parallel forward computes the same function, under every settle: every rank's
+    /// result equals the unsharded forward's, to f32 reassociation — and every rank's result is
+    /// BIT-IDENTICAL to every other's, because the settle sums the same pairwise tree everywhere.
     fn sharded_equals_unsharded<T: World>() {
         let input = one_layer_input();
         let full = sources_of(&input);
@@ -1781,32 +1857,34 @@ mod tests {
             let bufs = eval_dag(&g, &refs);
             bufs[g.result.index()].clone()
         };
-        let sf = shard::<T>(&input, SplitGranule::of::<64>(), &[]).unwrap();
-        let g = lower_region(&sf.local, NB);
-        let per_rank = |r: Rank<T>| -> Vec<Vec<f32>> {
-            full.iter()
-                .zip(&input.sources)
-                .zip(&sf.sources)
-                .map(|((buf, shape), shard)| slice_source(buf, *shape, *shard, r))
-                .collect()
-        };
-        let bufs = eval_ranks(&g, crate::subtile_ir::AttnScaleSite::InKernel, per_rank);
-        assert_eq!(bufs.len() as u32, T::RANKS);
-        let first = &bufs[0][g.result.index()];
-        assert_eq!(first.len(), reference.len());
-        for (r, b) in bufs.iter().enumerate() {
-            assert_eq!(
-                &b[g.result.index()],
-                first,
-                "rank {r}'s whole result differs from rank 0's"
-            );
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            let sf = shard::<T>(&input, SplitGranule::of::<64>(), settle, &[]).unwrap();
+            let g = lower_region(&sf.local, NB);
+            let per_rank = |r: Rank<T>| -> Vec<Vec<f32>> {
+                full.iter()
+                    .zip(&input.sources)
+                    .zip(&sf.sources)
+                    .map(|((buf, shape), shard)| slice_source(buf, *shape, *shard, r))
+                    .collect()
+            };
+            let bufs = eval_ranks(&g, crate::subtile_ir::AttnScaleSite::InKernel, per_rank);
+            assert_eq!(bufs.len() as u32, T::RANKS);
+            let first = &bufs[0][g.result.index()];
+            assert_eq!(first.len(), reference.len());
+            for (r, b) in bufs.iter().enumerate() {
+                assert_eq!(
+                    &b[g.result.index()],
+                    first,
+                    "rank {r}'s whole result differs from rank 0's"
+                );
+            }
+            let worst = first
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1e-4, "{settle:?}: sharded result off by {worst}");
         }
-        let worst = first
-            .iter()
-            .zip(&reference)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(worst < 1e-4, "sharded result off by {worst}");
     }
 
     #[test]
@@ -1831,7 +1909,13 @@ mod tests {
     #[test]
     fn an_unsplittable_attention_is_replicated_not_refused() {
         let input = one_layer_input();
-        let sf = shard::<TpWorld<16>>(&input, SplitGranule::of::<1>(), &[]).unwrap();
+        let sf = shard::<TpWorld<16>>(
+            &input,
+            SplitGranule::of::<1>(),
+            PartialSettle::ScatterGather,
+            &[],
+        )
+        .unwrap();
         assert!(kinds(&sf).contains(&CollectiveKind::AllGather));
         sharded_equals_unsharded_at::<TpWorld<16>>(&input, SplitGranule::of::<1>());
     }
@@ -1841,23 +1925,25 @@ mod tests {
         let gr = lower_region(input, NB);
         let refs: Vec<&[f32]> = full.iter().map(|v| v.as_slice()).collect();
         let reference = eval_dag(&gr, &refs)[gr.result.index()].clone();
-        let sf = shard::<T>(input, g, &[]).unwrap();
-        let gl = lower_region(&sf.local, NB);
-        let per_rank = |r: Rank<T>| -> Vec<Vec<f32>> {
-            full.iter()
-                .zip(&input.sources)
-                .zip(&sf.sources)
-                .map(|((buf, shape), shard)| slice_source(buf, *shape, *shard, r))
-                .collect()
-        };
-        let got = &eval_ranks(&gl, crate::subtile_ir::AttnScaleSite::InKernel, per_rank)[0]
-            [gl.result.index()];
-        let worst = got
-            .iter()
-            .zip(&reference)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        assert!(worst < 1e-4, "sharded result off by {worst}");
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            let sf = shard::<T>(input, g, settle, &[]).unwrap();
+            let gl = lower_region(&sf.local, NB);
+            let per_rank = |r: Rank<T>| -> Vec<Vec<f32>> {
+                full.iter()
+                    .zip(&input.sources)
+                    .zip(&sf.sources)
+                    .map(|((buf, shape), shard)| slice_source(buf, *shape, *shard, r))
+                    .collect()
+            };
+            let got = &eval_ranks(&gl, crate::subtile_ir::AttnScaleSite::InKernel, per_rank)[0]
+                [gl.result.index()];
+            let worst = got
+                .iter()
+                .zip(&reference)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(worst < 1e-4, "{settle:?}: sharded result off by {worst}");
+        }
     }
 
     /// The handoff's op-parallel facts follow their ops: at one rank the handoff comes back as it
@@ -1867,28 +1953,36 @@ mod tests {
     fn the_handoff_facts_follow_their_ops() {
         use crate::fixtures::front_end_lowered;
         let lowered = front_end_lowered(one_layer_input());
-        let (one, _) =
-            shard_lowered::<TpWorld<1>, _>(&lowered, SplitGranule::of::<64>(), &[]).unwrap();
+        let (one, _) = shard_lowered::<TpWorld<1>, _>(
+            &lowered,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[],
+        )
+        .unwrap();
         assert_eq!(format!("{one:?}"), format!("{lowered:?}"));
 
-        let (two, sf) =
-            shard_lowered::<TpWorld<2>, _>(&lowered, SplitGranule::of::<64>(), &[]).unwrap();
-        assert_eq!(two.op_tiles.len(), two.input.ops.len());
-        assert_eq!(two.op_expansion.len(), two.input.ops.len());
-        for (i, &k) in sf.op_map.iter().enumerate() {
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            let (two, sf) =
+                shard_lowered::<TpWorld<2>, _>(&lowered, SplitGranule::of::<64>(), settle, &[])
+                    .unwrap();
+            assert_eq!(two.op_tiles.len(), two.input.ops.len());
+            assert_eq!(two.op_expansion.len(), two.input.ops.len());
+            for (i, &k) in sf.op_map.iter().enumerate() {
+                assert_eq!(
+                    two.op_tiles[k], lowered.op_tiles[i],
+                    "op {i}'s tile moved to {k}"
+                );
+            }
+            for c in &sf.collectives {
+                assert_eq!(two.op_tiles[c.op], None);
+                assert_eq!(two.op_expansion[c.op], None);
+            }
             assert_eq!(
-                two.op_tiles[k], lowered.op_tiles[i],
-                "op {i}'s tile moved to {k}"
+                two.norm_gain_add_tiles.get(&sf.op_map[0]),
+                lowered.norm_gain_add_tiles.get(&0)
             );
         }
-        for c in &sf.collectives {
-            assert_eq!(two.op_tiles[c.op], None);
-            assert_eq!(two.op_expansion[c.op], None);
-        }
-        assert_eq!(
-            two.norm_gain_add_tiles.get(&sf.op_map[0]),
-            lowered.norm_gain_add_tiles.get(&0)
-        );
     }
 
     /// A front end that states a collective is refused: placement is the analysis's alone.
@@ -1903,7 +1997,12 @@ mod tests {
         ));
         input.result = last + 1;
         assert!(matches!(
-            shard::<TpWorld<2>>(&input, SplitGranule::of::<64>(), &[]),
+            shard::<TpWorld<2>>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::ScatterGather,
+                &[]
+            ),
             Err(ShardRefusal::StatedCollective { .. })
         ));
     }
@@ -2036,22 +2135,45 @@ mod tests {
     /// columns, for both readers.
     #[test]
     fn a_row_gathered_from_a_split_table_is_reduced_where_it_is_first_read_whole() {
-        type W = TpWorld<2>;
+        row_gathered_from_a_split_table::<TpWorld<2>>(PartialSettle::ScatterGather);
+    }
+
+    /// The same gathered row under the all-reduce settle: its one reduction is an all-reduce; the
+    /// result's own gather restores a SPLIT value, not a partial one, so the settle never moves
+    /// it — and the forward is still the unsharded one.
+    #[test]
+    fn a_row_gathered_from_a_split_table_settles_by_all_reduce() {
+        row_gathered_from_a_split_table::<TpWorld<2>>(PartialSettle::AllReduce);
+    }
+
+    fn row_gathered_from_a_split_table<W: World>(settle: PartialSettle) {
         let (input, gather) = tied_head_input(1024);
-        let sf = shard::<W>(&input, SplitGranule::of::<64>(), &[gather]).unwrap();
+        let sf = shard::<W>(&input, SplitGranule::of::<64>(), settle, &[gather]).unwrap();
         assert_eq!(sf.gathered, vec![gather]);
         assert_eq!(sf.sources[gather.row], SourceShard::Partial);
         assert_eq!(sf.sources[gather.table], SourceShard::Cols);
-        let first = sf.collectives[0];
-        assert_eq!(
-            (first.kind, first.reads),
-            (CollectiveKind::ReduceScatter, InputRef::Ext(gather.row))
-        );
-        let after = sf.collectives[1];
-        assert_eq!(
-            (after.kind, after.reads),
-            (CollectiveKind::AllGather, InputRef::Op(first.op))
-        );
+        match settle {
+            PartialSettle::ScatterGather => {
+                let first = sf.collectives[0];
+                assert_eq!(
+                    (first.kind, first.reads),
+                    (CollectiveKind::ReduceScatter, InputRef::Ext(gather.row))
+                );
+                let after = sf.collectives[1];
+                assert_eq!(
+                    (after.kind, after.reads),
+                    (CollectiveKind::AllGather, InputRef::Op(first.op))
+                );
+            }
+            PartialSettle::AllReduce => {
+                let only = sf
+                    .collectives
+                    .iter()
+                    .find(|c| c.reads == InputRef::Ext(gather.row))
+                    .expect("the row is reduced once");
+                assert_eq!(only.kind, CollectiveKind::AllReduce);
+            }
+        }
         let last = sf.collectives.last().unwrap();
         assert_eq!(last.kind, CollectiveKind::AllGather);
         assert_eq!(sf.local.result, last.op);
@@ -2108,7 +2230,13 @@ mod tests {
     #[test]
     fn one_rank_ignores_a_stated_gather() {
         let (input, gather) = tied_head_input(1024);
-        let sf = shard::<TpWorld<1>>(&input, SplitGranule::of::<64>(), &[gather]).unwrap();
+        let sf = shard::<TpWorld<1>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[gather],
+        )
+        .unwrap();
         assert!(sf.gathered.is_empty() && sf.collectives.is_empty());
         assert_eq!(format!("{:?}", sf.local), format!("{input:?}"));
     }
@@ -2118,7 +2246,13 @@ mod tests {
     fn a_row_gathered_from_a_whole_table_stays_whole() {
         // One 64-column granule covers the whole vocabulary: no block law splits it.
         let (input, gather) = tied_head_input(64);
-        let sf = shard::<TpWorld<2>>(&input, SplitGranule::of::<64>(), &[gather]).unwrap();
+        let sf = shard::<TpWorld<2>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[gather],
+        )
+        .unwrap();
         assert!(sf.gathered.is_empty());
         assert_eq!(sf.sources[gather.row], SourceShard::Whole);
         assert!(
@@ -2135,7 +2269,13 @@ mod tests {
         // Source 3 is the k projection `[256, 128]`; source 5 is `cos`, `[1, 64]`.
         let bad = RowGather { row: 5, table: 3 };
         assert_eq!(
-            shard::<TpWorld<2>>(&input, SplitGranule::of::<64>(), &[bad]).unwrap_err(),
+            shard::<TpWorld<2>>(
+                &input,
+                SplitGranule::of::<64>(),
+                PartialSettle::ScatterGather,
+                &[bad]
+            )
+            .unwrap_err(),
             ShardRefusal::MalformedGather { gather: bad }
         );
     }
@@ -2154,7 +2294,13 @@ mod tests {
         };
         type W = TpWorld<2>;
         let (input, gather) = tied_head_input(vocab);
-        let sf = shard::<W>(&input, SplitGranule::of::<64>(), &[gather]).unwrap();
+        let sf = shard::<W>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[gather],
+        )
+        .unwrap();
         let mut g = lower_region(&sf.local, NB);
         let whole = |t: TensorId, s: TensorShape| TensorRegion {
             tensor: t,
@@ -2283,7 +2429,7 @@ mod tests {
         type W = TpWorld<2>;
         let (input, gather) = tied_head_input(1000);
         let g = SplitGranule::of::<64>();
-        let sf = shard::<W>(&input, g, &[]).unwrap();
+        let sf = shard::<W>(&input, g, PartialSettle::ScatterGather, &[]).unwrap();
         let block = NonZeroU32::new(512).unwrap();
         assert_eq!(split_block::<W>(1000, g), Some(block));
         assert_eq!(sf.sources[gather.table], SourceShard::ColBlocks { block });
@@ -2304,7 +2450,7 @@ mod tests {
         type W = TpWorld<2>;
         let input = crate::fixtures::one_layer_input_shaped(256, 128, 500, 64);
         let g = SplitGranule::of::<64>();
-        let sf = shard::<W>(&input, g, &[]).unwrap();
+        let sf = shard::<W>(&input, g, PartialSettle::ScatterGather, &[]).unwrap();
         // Sources 11 and 12 are gate and up.
         assert_eq!(sf.sources[11], SourceShard::Whole);
         assert_eq!(sf.sources[12], SourceShard::Whole);
@@ -2483,7 +2629,13 @@ mod tests {
     }
 
     fn encoding_gathers_its_activation<T: World>(input: &LoweringInput) {
-        let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
+        let sf = shard::<T>(
+            input,
+            SplitGranule::of::<64>(),
+            PartialSettle::ScatterGather,
+            &[],
+        )
+        .unwrap();
         assert_eq!(sf.placements[1], Placement::Split(Axis::Cols));
         assert_eq!(kinds(&sf), vec![CollectiveKind::AllGather]);
         assert_eq!(sf.collectives[0].reads, InputRef::Op(sf.op_map[0]));
@@ -2544,21 +2696,22 @@ mod tests {
         let input = per_head_v_norm_input();
         // At tp4 a rank holds 2 of the 8 KV heads; at tp8 exactly one, so a norm wider than a
         // head could not keep the split there.
-        fn placed<T: World>(input: &LoweringInput) {
-            let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
-            // The two partial sites, each settled by a scatter and its gather (the 2048-wide
-            // hidden splits into whole sticks at tp4 and tp8) — and no gather of V.
-            assert_eq!(
-                kinds(&sf),
-                vec![
+        fn placed<T: World>(input: &LoweringInput, settle: PartialSettle) {
+            let sf = shard::<T>(input, SplitGranule::of::<64>(), settle, &[]).unwrap();
+            // The two partial sites (the 2048-wide hidden splits into whole sticks at tp4 and
+            // tp8) — and no gather of V — each settled as the target says.
+            let expected = match settle {
+                PartialSettle::ScatterGather => vec![
                     CollectiveKind::ReduceScatter,
                     CollectiveKind::AllGather,
                     CollectiveKind::ReduceScatter,
                     CollectiveKind::AllGather,
                 ],
-                "tp{}",
-                T::RANKS
-            );
+                PartialSettle::AllReduce => {
+                    vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce]
+                }
+            };
+            assert_eq!(kinds(&sf), expected, "tp{}", T::RANKS);
             // V, its flatten, the rope append and the attention stay column-split.
             for i in [3, 6, 8, 9] {
                 assert_eq!(
@@ -2578,8 +2731,10 @@ mod tests {
                 );
             }
         }
-        placed::<TpWorld<4>>(&input);
-        placed::<TpWorld<8>>(&input);
+        for settle in [PartialSettle::ScatterGather, PartialSettle::AllReduce] {
+            placed::<TpWorld<4>>(&input, settle);
+            placed::<TpWorld<8>>(&input, settle);
+        }
         sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());

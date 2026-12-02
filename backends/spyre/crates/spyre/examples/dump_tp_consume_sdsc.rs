@@ -24,7 +24,7 @@ use scratchy_subtile::subtile_ir::lower_region;
 use scratchy_target_spyre::bundle_code::collective::{Rank, TpWorld};
 use scratchy_target_spyre::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc::{FoldGrouping, write_dxp_input};
-use scratchy_target_spyre::tp_plan::tp_bake;
+use scratchy_target_spyre::tp_plan::{SPYRE_PREFILL_SETTLE, tp_bake};
 
 /// The world the consumes are dumped for — any `TpWorld<N>`: the protocol is the same law at every
 /// width.
@@ -48,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nth(1)
         .map(std::path::PathBuf::from)
         .ok_or("usage: dump_tp_consume_sdsc <output dir>")?;
-    let bake = tp_bake::<W>(&mlp_sublayer(2048, 8192))
+    let bake = tp_bake::<W>(&mlp_sublayer(2048, 8192), SPYRE_PREFILL_SETTLE)
         .map_err(|e| format!("the sharded sublayer does not shard: {e:?}"))?;
     let ir = lower_region(&bake.sharded.local, NonZeroU32::new(128).ok_or("128 != 0")?);
     // The sublayer's gemm weights: gate, up, down.
@@ -92,8 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // And the ALL-GATHER's consumes — one group per rank, from a sharded vocabulary projection.
-    let gather = tp_bake::<W>(&scratchy_subtile::fixtures::vocab_projection(2048, 8192))
-        .map_err(|e| format!("the sharded projection does not shard: {e:?}"))?;
+    let gather = tp_bake::<W>(
+        &scratchy_subtile::fixtures::vocab_projection(2048, 8192),
+        SPYRE_PREFILL_SETTLE,
+    )
+    .map_err(|e| format!("the sharded projection does not shard: {e:?}"))?;
     let ir = lower_region(
         &gather.sharded.local,
         NonZeroU32::new(128).ok_or("128 != 0")?,

@@ -11841,24 +11841,26 @@ mod tests {
         );
     }
 
-    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world: the
-    /// splitting width's forward is a reduce-scatter and its gather, one consume (and its send) per
-    /// (collective, rank). The scatter's send reads the partial — one peer's block of it per peer
-    /// (`TpConsume::send_fragment`, all peers equal-sized) — at the operand's placement into the
-    /// SENDER'S OWN block of the window, cut 0; the gather's send reads the scatter's output whole,
-    /// into the sender's own block of cut 1. A layout that lost the window refuses by name, the
-    /// bake's gate.
+    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world and
+    /// under BOTH settles: one consume (and its send) per (collective, rank). At the prefill settle
+    /// the splitting width's forward is a reduce-scatter and its gather — the scatter's send reads
+    /// the partial, one peer's block of it per peer (`TpConsume::send_fragment`, all peers
+    /// equal-sized), at the operand's placement into the SENDER'S OWN block of the window, cut 0;
+    /// the gather's send reads the scatter's output whole, into the sender's own block of cut 1.
+    /// At the decode settle it is one all-reduce — the send reads the partial whole into the
+    /// sender's own block of cut 0. A layout that lost the window refuses by name, the bake's gate.
     #[test]
     fn a_baked_send_reads_the_partial_into_its_senders_block() {
         use crate::bundle_code::collective::{CollectiveKind, Rank, Tp, TpWorld, WindowCut, World};
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
-        use crate::tp_plan::tp_bake;
+        use crate::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_PREFILL_SETTLE, tp_bake};
         use ktir_superdsc::ktir_node::ActiveCap;
         use scratchy_subtile::fixtures::mlp_sublayer;
         use scratchy_subtile::subtile_ir::lower_region;
+        use scratchy_subtile::tensor_parallel::PartialSettle;
 
-        fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+        fn check<T: Tp>(settle: PartialSettle) {
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), settle).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -11881,10 +11883,17 @@ mod tests {
                     .collect();
             let baked = bake_layout(&layout);
             let sends = bundle::collective::sends(&baked, &groups).unwrap();
+            let expected = match settle {
+                PartialSettle::ScatterGather => 2 * <T as World>::RANKS as usize,
+                // The all-reduce's sends follow its pairwise rounds: one per (rank, round).
+                PartialSettle::AllReduce => {
+                    <T as World>::RANKS as usize * T::PAIRWISE_ROUNDS as usize
+                }
+            };
             assert_eq!(
                 sends.len(),
-                2 * <T as World>::RANKS as usize,
-                "a reduce-scatter and its gather, one consume (and its send) per (collective, rank)"
+                expected,
+                "one consume (and its send) per (collective, rank) at {settle:?}"
             );
             for s in &sends {
                 let consume = groups[s.group].kv.tp.unwrap();
@@ -11916,16 +11925,20 @@ mod tests {
                     }
                 );
             }
-            // The scatter's W sends at cut 0, the gather's W at cut 1 — the two-cut law's own order.
+            // The scatter's W sends at cut 0, the gather's W at cut 1 — the two-cut law's own
+            // order; at the decode settle the all-reduce's W sends all sit at cut 0.
+            let scatters = sends
+                .iter()
+                .filter(|s| {
+                    groups[s.group].kv.tp.unwrap().exchange.kind() == CollectiveKind::ReduceScatter
+                })
+                .count();
             assert_eq!(
-                sends
-                    .iter()
-                    .filter(|s| {
-                        groups[s.group].kv.tp.unwrap().exchange.kind()
-                            == CollectiveKind::ReduceScatter
-                    })
-                    .count(),
-                <T as World>::RANKS as usize
+                scatters,
+                match settle {
+                    PartialSettle::ScatterGather => <T as World>::RANKS as usize,
+                    PartialSettle::AllReduce => 0,
+                }
             );
             for s in &sends {
                 let consume = groups[s.group].kv.tp.unwrap();
@@ -11958,9 +11971,11 @@ mod tests {
                 })
             );
         }
-        check::<TpWorld<2>>();
-        check::<TpWorld<4>>();
-        check::<TpWorld<8>>();
+        for settle in [SPYRE_PREFILL_SETTLE, SPYRE_DECODE_SETTLE] {
+            check::<TpWorld<2>>(settle);
+            check::<TpWorld<4>>(settle);
+            check::<TpWorld<8>>(settle);
+        }
     }
 
     /// ⛔ THE REFUSAL ITSELF: a layout whose synthetics collide with a real placement is a BUILD
