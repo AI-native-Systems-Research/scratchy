@@ -27,9 +27,10 @@ What to know before you trust a card number or chase one. Each item has gone wro
   - **An even 4 KiB page costs decode 1.2–1.7%.** At tp/4 that is 38.48–38.57 vs 38.01–38.16 ms a
     token; at tp/1, 132.2 vs 130.0. #1511 makes every owned weight region begin on an odd page
     (`DeviceGen::WEIGHT_STAGGER_BYTES`, `SegmentHold::weight_window`).
-  - **Inside the odd pages, the base's residue mod 64 KiB moves decode ~0.3%** (0.13 ms at tp/4,
-    0.4 ms at tp/1, the same order at both widths). Residues 0x1000 and 0xD000 are fast; 0x7000
-    and 0xB000 are slow.
+  - **Inside the odd pages, a further ~0.1–0.3% depends on the model's own weight layout**: granite
+    and gemma order the residues differently, and no model-free measurement predicts either. It is
+    not a lever. Never pin a residue fit to the models you measured; a placement rule must be the
+    device's fact or derived from the tape.
 - The base is wherever the sessions prepared before the decode owner left the allocator's cursor.
   The batched-prefill anchor is prepared first (`worker/src/spyre_load.rs`, the anchor note), so
   **any change to the anchor's bundle can move decode**, even with byte-identical decode bundles.
