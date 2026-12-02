@@ -43,6 +43,8 @@ members = [
     "crates/triton/triton-ktir",
     "crates/triton/triton-numeric",
     "crates/triton/triton-ktir-superdsc",
+    # Triton kernels as typed Rust: rustc type-checks each kernel's op laws.
+    "crates/triton/triton-typed",
     # The splice: a SubtileTape node whose KTIR comes from a Triton kernel, not the Rust builder.
     # A leaf between the tape types and the ladder, so scratchy-target-spyre hooks it in without a
     # second copy of the lowering.
