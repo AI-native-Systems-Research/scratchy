@@ -960,7 +960,9 @@ impl DeviceGen for Gen1 {
     ///   spread (0x1D000, 0x11000, 0x1000, 0xD000); the tie is broken toward 0x1D000, the residue the
     ///   allocator gave granite's main layout, so placing by it moves no layout already there;
     /// - a build whose weights the allocator had placed 0.5 ms slower decodes at the fastest build's
-    ///   speed once its base sits at this residue (38.07–38.09 against 38.06–38.12, 7356545215).
+    ///   speed once its base sits at this residue (38.07–38.09 against 38.06–38.12, 7356545215);
+    /// - the period is 128 KiB, not 64: the same build at 0xD000, this residue's 64 KiB twin, reads
+    ///   +0.04–0.06 ms over it in every one of four interleaved rounds (7357539647).
     const WEIGHT_BASE_PERIOD_BYTES: u64 = 128 * 1024;
     const WEIGHT_BASE_RESIDUE_BYTES: u64 = 0x1D000;
 
