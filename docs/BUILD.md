@@ -65,15 +65,22 @@ names this checkout's own directory, so the layout is:
 ```
 
 ```bash
-# once per tree: senlib-rs inside it (a worktree of an existing clone works the same way);
-# use the senlib-rs branch that matches this tree's (a scratchy PR names the senlib-rs PR it needs)
+# the card build, one command (installs senlib-rs into the tree if the tree lacks
+# it — a detached worktree of ~/git/senlib-rs, or a clone; card hosts also need
+# senlib-rs-red beside the tree, see below). The scope is required, never
+# defaulted — the crates' own law:
+cd backends/spyre-hw && ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
+# the same build once the tree has its senlib-rs — `cargo card`, the alias the
+# workspace's .cargo/config.toml defines, carries the invariants (the oco route,
+# spyre-hw, the chip, release) and the scope is appended, always named:
+cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
+# by hand, or for the senlib-rs branch a scratchy PR names (a worktree of an
+# existing clone works the same way):
 git clone git@github.ibm.com:cloud-computer/senlib-rs.git senlib-rs
 #   or: git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs" <branch>
 # card hosts only: senlib-rs-red beside the tree (see below for where it comes from)
-# the card binary, from the card workspace, with red's values patched in for this one command
-cd backends/spyre-hw
-cargo build --release --config patches/oco.toml \
-  -Fspyre-hw,model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,snt1p0,tp/8
+# another scope, said to cargo directly, with red's values patched in for this one command:
+cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,model/granite-3.1-2b-instruct
 ./target/release/spyre chat RedHatAI/granite-3.1-8b-instruct-FP8-dynamic -q "..." --bench
 ```
 

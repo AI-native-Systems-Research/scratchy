@@ -72,6 +72,9 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-ca
 # route, like every link-bearing build.
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
-DEEPTOOLS_PATH=/opt/ibm/spyre/deeptools/share \
-LD_LIBRARY_PATH="/opt/ibm/spyre/senlib/lib:/opt/ibm/spyre/runtime/lib:/opt/ibm/spyre/deeptools/lib:/opt/ibm/spyre/spyre-comms/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    target/release/examples/cards_all_gather alone2
+# The card-host env, stated once for the two scripts that run bakes — this gate
+# and backends/spyre-hw/build.sh (scripts/spyre-card-env.sh). Through $root, the
+# absolute path computed before this script's own `cd`: a relative dirname-$0
+# would resolve under backends/spyre-hw after it and find nothing.
+. "$root/scripts/spyre-card-env.sh"
+target/release/examples/cards_all_gather alone2
