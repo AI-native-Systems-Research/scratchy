@@ -706,6 +706,7 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
                     ("wts", "*fp16"),
                     ("entries", "*i32"),
                     ("acts", "*fp16"),
+                    ("xc", "*fp16"),
                 ],
                 &[
                     ("TOKENS", Val::Int(1)),

@@ -133,7 +133,7 @@ def _mask_taken(p, sel, TOKENS: tl.constexpr, E: tl.constexpr):
 def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
                  lanes, slots, spread_cr, entry_off_cr, spread_rc, entry_off_rc, slot_eye,  #
                  slot_rows, chunk_rows,  #
-                 ids, wts, entries, acts,  #
+                 ids, wts, entries, acts, xc,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                  E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
                  SLOTS: tl.constexpr, ENT: tl.constexpr, LOGIT_SCALE: tl.constexpr):
@@ -146,7 +146,8 @@ def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
       `slot_eye`, `slot_rows`, `chunk_rows` (the module doc); then the scratch the program
       round-trips through memory: `ids` `[TOKENS, SLOTS]` (the routed ids), `wts`
       `[TOKENS, SLOTS]` (their weights), `entries` `[TOKENS, 2 * ENT]` int32 (their
-      `slice_index`, in each of the two entry orders), `acts` `[TOP_K, I]` (their `activated`).
+      `slice_index`, in each of the two entry orders), `acts` `[TOP_K, I]` (their `activated`),
+      `xc` `[TOKENS * CHUNKS, S]` (`x`'s rows cut into the chunks the entries contract over).
     * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`; `SLOTS` (`TOP_K` in whole sticks),
       `ENT` (`TOP_K * CHUNKS` in whole sticks); `LOGIT_SCALE`.
     * GRID: `[1]`.
@@ -204,7 +205,15 @@ def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
                                         block_shape=[1, S * I])
     down_rows = tl.make_tensor_descriptor(down, shape=[E * CHUNKS, I * S], strides=[I * S, 1],
                                           block_shape=[1, I * S])
-    x_chunks = tl.make_tensor_descriptor(x, shape=[TOKENS * CHUNKS, S], strides=[S, 1],
+    # `x.reshape(tokens, 1, chunks, slice_rows)`: `x` is read at its own `[TOKENS, H]` shape and
+    # cut into its chunks in the program, so the chunk rows the gather below reads are a buffer
+    # this program laid out — never a second view of a buffer its producer laid out.
+    x_all = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
+                                      block_shape=[TOKENS, H]).load([0, 0])
+    tl.make_tensor_descriptor(xc, shape=[TOKENS * CHUNKS, S], strides=[S, 1],
+                              block_shape=[TOKENS * CHUNKS, S]).store(
+                                  [0, 0], tl.reshape(x_all, [TOKENS * CHUNKS, S]))
+    x_chunks = tl.make_tensor_descriptor(xc, shape=[TOKENS * CHUNKS, S], strides=[S, 1],
                                          block_shape=[1, S])
     xr = tl.make_tensor_descriptor(chunk_rows, shape=[TOKENS * RC], strides=[1],
                                    block_shape=[RC])

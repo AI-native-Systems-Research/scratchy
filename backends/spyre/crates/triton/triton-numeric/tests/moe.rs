@@ -69,6 +69,7 @@ const GATHERED_EXTRA: &[(&str, &str)] = &[
     ("wts", "*fp16"),
     ("entries", "*i32"),
     ("acts", "*fp16"),
+    ("xc", "*fp16"),
 ];
 
 /// `moe_persistent`'s constants, then its scratch.
@@ -443,6 +444,7 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
         Extra::Scratch(vec![TOKENS, SLOTS], DType::F16),
         Extra::Scratch(vec![TOKENS, 2 * ENT], DType::I32),
         Extra::Scratch(vec![TOP_K, I], DType::F16),
+        Extra::Scratch(vec![TOKENS * CHUNKS, H / CHUNKS], DType::F16),
     ]);
     let read = execute(&f, &x, extra);
     // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be

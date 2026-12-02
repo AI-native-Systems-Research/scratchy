@@ -300,6 +300,7 @@ pub fn moe() -> Case {
             ("wts", "*fp16"),
             ("entries", "*i32"),
             ("acts", "*fp16"),
+            ("xc", "*fp16"),
         ],
         2,
         &[("SLOTS", 64), ("ENT", 64)],

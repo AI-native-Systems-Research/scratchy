@@ -6037,6 +6037,7 @@ mod production_ktir_dump {
                     ("wts", "*fp16"),
                     ("entries", "*i32"),
                     ("acts", "*fp16"),
+                    ("xc", "*fp16"),
                 ][..],
                 2,
                 &[("SLOTS", Val::Int(64)), ("ENT", Val::Int(64))][..],

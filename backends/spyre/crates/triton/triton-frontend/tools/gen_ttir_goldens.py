@@ -102,7 +102,7 @@ def cases():
     gathered = {n: "*fp16" for n in ("lanes", "slots", "spread_cr", "entry_off_cr", "spread_rc",
                                      "entry_off_rc", "slot_eye")}
     gathered.update({"slot_rows": "*i32", "chunk_rows": "*i32", "ids": "*fp16", "wts": "*fp16",
-                     "entries": "*i32", "acts": "*fp16"})
+                     "entries": "*i32", "acts": "*fp16", "xc": "*fp16"})
     out.append(dict(
         name="moe", fn=moe.moe_gathered,
         signature={**shared, **gathered, **consts, "SLOTS": "constexpr", "ENT": "constexpr"},
