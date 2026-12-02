@@ -1741,6 +1741,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             {
                 tids.push(chain.replaces);
             }
+            // ⭐ THE MoE SCRATCH — written by the kernel before it reads it, so the host has no
+            // filler for it, exactly like a prefix-KV page.
+            tids.extend(crate::lower_subtile_tape_to_ktir::moe_scratch_of_ir(ir));
             tids.sort_unstable();
             tids.dedup();
             // ⛔ EVERY STAMPED ID IS A SOURCE OF THIS GRAPH. The runtime's completeness check
@@ -1774,6 +1777,15 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             scratchy_triton_splice::KvPoolFormat::Fp8(_) => {
                 layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp8>(tid)?
             }
+        }
+    }
+    // ⭐ THE EXPERT BANKS ARE ALLOCATED ROW-OUTERMOST, as spyre-inference's MoE stacks are: the
+    // gathered kernel reads one expert chunk an entry, a whole row of its pool.
+    for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
+        use scratchy_subtile::subtile_ir::{ExpertProj, MoeOperand};
+        for proj in [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down] {
+            let tid = node.inputs[MoeOperand::bank(proj).0].tensor.index() as u32;
+            layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(tid)?;
         }
     }
     Ok(layout)
@@ -2292,6 +2304,14 @@ pub(crate) fn per_layer_output_twins<F: RopeForm>(
 /// `External` arm downstream extends this map, it does not rebuild it.
 /// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, which now
 /// lives in [`crate::lower_subtile_tape_to_ktir`]. Same visibility widening `lower_one_node` took.
+/// ⭐ WHETHER A BODY INPUT'S PER-LAYER TABLE NAMES A PER-LAYER TENSOR: one entry per layer of its
+/// loop, and not one tensor at every layer. A tensor every layer reads (the MoE kernel's tables
+/// and scratch, shared by every layer of every class) is loop-invariant: every launch reads it at
+/// one address, so no launch shifts it and it belongs to no class's per-layer set.
+pub(crate) fn layer_varying(per_layer: &[scratchy_subtile::subtile_ir::TensorId], iters: u32) -> bool {
+    per_layer.len() as u32 == iters && per_layer.windows(2).any(|w| w[0] != w[1])
+}
+
 pub(crate) fn per_layer_external_tids(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
 ) -> Vec<std::collections::BTreeMap<u32, Vec<u32>>> {
@@ -2351,7 +2371,7 @@ pub(crate) fn per_layer_external_tids(
                         per_layer: pl,
                         ..
                     } = ci
-                        && pl.len() as u32 == *iters
+                        && layer_varying(pl, *iters)
                     {
                         out[li]
                             .entry(tensor.index() as u32)

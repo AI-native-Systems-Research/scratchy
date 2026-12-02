@@ -1464,7 +1464,18 @@ pub enum LoadConst {
         block: u32,
         operand: u8,
     },
+    /// One of the gathered MoE kernel's nine constant tables, at the geometry the MoE mint bound
+    /// it at. Bytes from [`MoeGathered::tables`] — the kernel's one statement of them — staged in
+    /// `arrangement`, the bake's solve ([`ElementArrangement`]): the entry tables a dot carries
+    /// into a widen are staged in the widen's inverse.
+    MoeTable {
+        geometry: MoeGathered,
+        table: MoeTableIx,
+        arrangement: ElementArrangement,
+    },
 }
+
+pub use scratchy_triton_splice::moe::{MoeGathered, MoeTableIx};
 
 impl LoadConst {
     /// The const's bytes, true dtype, and `[rows, cols]` shape — ONE
@@ -1509,6 +1520,28 @@ impl LoadConst {
                         .expect("the mint emits operand 1..=2 — the registry's own row");
                 (bytes, dt, shape)
             }
+            LoadConst::MoeTable {
+                geometry,
+                table,
+                arrangement,
+            } => {
+                use scratchy_triton_splice::moe::MoeTableValues;
+                let tables = geometry.tables();
+                let t = table.of(&tables);
+                let (bytes, dt): (Vec<u8>, scratchy_tensors::DType) = match &t.values {
+                    MoeTableValues::F16(v) => (
+                        v.iter()
+                            .flat_map(|&x| half::f16::from_f32(x).to_le_bytes())
+                            .collect(),
+                        scratchy_tensors::DType::F16,
+                    ),
+                    MoeTableValues::I32(v) => (
+                        v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                        scratchy_tensors::DType::I32,
+                    ),
+                };
+                (arrange_bytes(&bytes, dt, arrangement), dt, t.shape)
+            }
         }
     }
 
@@ -1524,7 +1557,9 @@ impl LoadConst {
             }
             // The chain's decompose tables are whole-row multi-stick ramps —
             // never the seeds' one-word-per-row class.
-            LoadConst::ChainStageTable { .. } => false,
+            // The chain's decompose ramps and the MoE kernel's tables are whole tables — never
+            // the seeds' one-word-per-row class.
+            LoadConst::ChainStageTable { .. } | LoadConst::MoeTable { .. } => false,
         }
     }
 
@@ -1559,7 +1594,9 @@ impl LoadConst {
                 arrangement,
                 ..
             } => (rows, operand, arrangement),
-            LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
+            LoadConst::ChainStageTable { .. } | LoadConst::MoeTable { .. } => {
+                return (bytes, dt, shape);
+            }
         };
         if self.is_uniform_col() {
             if arrangement != ElementArrangement::Standard {

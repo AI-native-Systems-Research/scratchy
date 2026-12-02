@@ -735,6 +735,9 @@ macro_rules! nonzero_count {
             pub const fn get(self) -> u32 {
                 self.0.get()
             }
+            pub const fn nonzero(self) -> std::num::NonZeroU32 {
+                self.0
+            }
         }
     )*};
 }
@@ -2280,6 +2283,34 @@ pub enum SampleRows {
     },
 }
 
+/// Append `shapes` to `graph`'s sources, after the ones it has: every op-output tensor id moves up
+/// past them, so sources stay `[0, num_sources)` and op outputs above. The appended sources' ids.
+/// The ONE renumbering every mint that adds sources reads.
+pub fn append_sources<F: RopeForm>(
+    graph: &mut SubtileIR<F>,
+    shapes: impl IntoIterator<Item = TensorShape>,
+) -> std::ops::Range<u32> {
+    let shapes: Vec<TensorShape> = shapes.into_iter().collect();
+    let shift = shapes.len() as u32;
+    let n_src = graph.num_sources;
+    let bump = |t: &mut TensorId| {
+        if t.0 >= n_src {
+            t.0 += shift;
+        }
+    };
+    for node in &mut graph.nodes {
+        for inp in &mut node.inputs {
+            bump(&mut inp.tensor);
+        }
+        bump(&mut node.output.tensor);
+    }
+    graph.op_output.iter_mut().for_each(bump);
+    bump(&mut graph.result);
+    graph.tensors.splice(n_src as usize..n_src as usize, shapes);
+    graph.num_sources += shift;
+    n_src..graph.num_sources
+}
+
 /// Append the token draw to a graph — every rung's own row count, the solo m=1
 /// decode rung, every batched rung, and every prefill rung alike: five per-row
 /// per-step staged sources (the seed quadruple's four `[rows, 1]` i32 word
@@ -2497,34 +2528,10 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Extent::lit(1),
         },
     ];
-    let shift = tables.len() as u32;
-    let n_src = graph.num_sources;
-    // 1) Renumber every op-output tid up by `shift`, so the insert below
-    //    leaves sources at [0, num_sources+shift) and op outputs above them.
-    let bump = |tr: &mut TensorRegion| {
-        if tr.tensor.0 >= n_src {
-            tr.tensor.0 += shift;
-        }
-    };
-    for node in &mut graph.nodes {
-        for inp in &mut node.inputs {
-            bump(inp);
-        }
-        bump(&mut node.output);
-    }
-    for t in &mut graph.op_output {
-        if t.0 >= n_src {
-            t.0 += shift;
-        }
-    }
-    if graph.result.0 >= n_src {
-        graph.result.0 += shift;
-    }
-    // 2) Insert the twenty-five sources and widen the RESULT TAIL CHAIN to
-    //    the padded width — the whole chain, per the mint's own law above. The
-    //    ROWS are untouched: the rung keeps its own row count.
-    graph.tensors.splice(n_src as usize..n_src as usize, tables);
-    graph.num_sources += shift;
+    // 1) Append the twenty-five sources (every op output renumbered past them), then widen the
+    //    RESULT TAIL CHAIN to the padded width — the whole chain, per the mint's own law above.
+    //    The ROWS are untouched: the rung keeps its own row count.
+    let n_src = append_sources(graph, tables).start;
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
         core::array::from_fn(|k| TensorId(n_src + k as u32));
     let invt = TensorId(n_src + SAMPLE_SEED_WORDS);

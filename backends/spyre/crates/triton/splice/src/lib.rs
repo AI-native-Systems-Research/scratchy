@@ -93,6 +93,8 @@
 
 use std::collections::HashMap;
 
+pub mod moe;
+
 use ktir_core::arena::Arena;
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::ktir_node::{BufferId, Elementwise, KtirNode, Program};
@@ -384,11 +386,10 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
         | SubOp::ExpertMatmul { .. } => TritonKernelRow::Refused(
             "the MoE lowers only from kernels/moe.py through KTIR — no per-op MoE row exists",
         ),
-        // ⛔ THE ONE-NODE MoE BLOCK is no per-op row: the splice binds the node whole to
-        // `kernels/moe.py`, as it binds an attention to its kernel.
-        SubOp::Moe { .. } => {
-            TritonKernelRow::Refused("the MoE node is bound by the splice to kernels/moe.py")
-        }
+        // THE ONE-NODE MoE BLOCK — [`lower_moe`] is the entry, binding the node whole to
+        // `kernels/moe.py` as [`lower_attn`] binds an attention; this row exists so `row()` stays
+        // exhaustive, and names the kernel the entry compiles.
+        SubOp::Moe { .. } => moe_row(),
         // ⛔ A COLLECTIVE IS NOT ONE KERNEL. It is a control-block sequence in the compute
         // stream — p2p sends to the peers' receive windows, a write-done wait, then the
         // consume — and its only kernel (the consume's add) is the `Add` row's. The spyre
@@ -2890,6 +2891,121 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
         out.push(e);
     }
     Ok(out)
+}
+
+/// ⭐ THE WIDEST ROWS AN OP'S KERNEL BINDS IN ONE LAUNCH — `None` for every kernel that binds any
+/// row count the graph states. The gathered MoE form binds one token: its walk routes, gathers
+/// and stores one token's entries at a time ([`moe::GATHERED_TOKENS`]). The bake's prefill width
+/// is the narrowest of its graph's ops' bounds.
+pub fn rows_bound<
+    F: scratchy_subtile::subtile_ir::RopeForm,
+    S: scratchy_subtile::subtile_ir::OpStage,
+>(
+    op: &SubOp<F, S>,
+) -> Option<std::num::NonZeroU32> {
+    match op {
+        SubOp::Moe { .. } => Some(moe::GATHERED_TOKENS),
+        _ => None,
+    }
+}
+
+/// The MoE kernel's row: `kernels/moe.py`'s gathered form.
+fn moe_row() -> TritonKernelRow {
+    TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/moe.py"),
+        file: "moe.py",
+        entry: "moe_gathered",
+        program: Program::Moe,
+    }
+}
+
+/// ⭐ THE MoE SPLICE — compile `kernels/moe.py`'s gathered form at the node's geometry
+/// ([`moe::MoeGathered`]) and bind it in the kernel's parameter order: `[x, router_logits, gate,
+/// up, down, out, expert_scale]`, then the nine tables and five scratch buffers the MoE mint
+/// appended ([`moe::mint_moe`]). The router's projection stays the plain matmul it is: the
+/// kernel's boundary is the reference's, `x` and the router's logits in.
+///
+/// The kernel reads 16-bit experts: a bank of another weight scheme is refused by name.
+pub fn lower_moe<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+) -> Result<EmittedOp<T>, String> {
+    use scratchy_subtile::subtile_ir::{ExpertProj, MoeOperand};
+    let SubOp::Moe { experts, .. } = &node.op else {
+        return Err("triton splice: lower_moe called on a node that is not a Moe".to_string());
+    };
+    let name = format!("moe_s{}", node.id.index());
+    if experts.bank.weight != scratchy_subtile::lower::ExpertWeight::Dense {
+        return Err(format!(
+            "triton splice: {name}: kernels/moe.py reads 16-bit experts; this bank's weights are \
+             {:?}",
+            experts.bank.weight
+        ));
+    }
+    if node.inputs.len() != moe::MINTED_INPUTS {
+        return Err(format!(
+            "triton splice: {name} reads {} inputs, not the {} the MoE mint states — the graph \
+             was not minted",
+            node.inputs.len(),
+            moe::MINTED_INPUTS
+        ));
+    }
+    let g = moe::MoeGathered::of_node(node, ir)?;
+    let f16 = fixed("*fp16")?;
+    let i32 = fixed("*i32")?;
+    let ty = |int32: bool| if int32 { i32.clone() } else { f16.clone() };
+    let mut pointers: Vec<(&str, ArgSpec)> = [
+        "x",
+        "router_logits",
+        "gate",
+        "up",
+        "down",
+        "out",
+        "expert_scale",
+    ]
+    .into_iter()
+    .map(|p| (p, f16.clone()))
+    .collect();
+    pointers.extend(g.tables().iter().map(|t| {
+        (
+            t.name,
+            ty(matches!(t.values, moe::MoeTableValues::I32(_))),
+        )
+    }));
+    pointers.extend(g.scratch().iter().map(|s| (s.name, ty(s.int32))));
+    let constexprs = g
+        .constexprs()
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                k,
+                match v {
+                    moe::ConstexprValue::Int(n) => int(n),
+                    moe::ConstexprValue::Float(f) => Bound::Float(f64::from(f)),
+                },
+            )
+        })
+        .collect();
+    let positional = paged_kernel(moe_row(), pointers, constexprs)?.program_declared()?;
+    let t = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
+        BufferId::new(tr.tensor.index() as u32)
+    };
+    let at = |k: usize| t(&node.inputs[k]);
+    let weight = |proj| at(MoeOperand::bank(proj).0);
+    let mut bindings = vec![
+        at(MoeOperand::X),
+        at(MoeOperand::LOGITS),
+        weight(ExpertProj::Gate),
+        weight(ExpertProj::Up),
+        weight(ExpertProj::Down),
+        t(&node.output),
+        at(MoeOperand::EXPERT_SCALE),
+    ];
+    bindings.extend(node.inputs[moe::TABLES_AT..].iter().map(t));
+    let k = rebind(positional, name.clone(), bindings, None)?;
+    let mut e = EmittedOp::bare(name);
+    e.ktir = Some(k);
+    Ok(e)
 }
 
 /// ⭐ A KV POOL'S ELEMENT FORMAT, AS THE TAPE STATES IT — one answer per KV writer, read by every

@@ -295,7 +295,9 @@ macro_rules! for_each_subop {
             // The whole block past its router's logits, one node (`MoeOperand`). Its bank's
             // tensors are the kernel's operands, staged by the kernel's own binding, never by a
             // per-op gemm retile; a target without that kernel expands it to the chain above.
-            Moe [SubOp::Moe { .. }] arity = (|n| n == $crate::subtile_ir::MoeOperand::COUNT),
+            // The tape states its `MoeOperand::COUNT` operands first; a target whose kernel binds
+            // more (its constant tables, its scratch) appends them after, at its own mint.
+            Moe [SubOp::Moe { .. }] arity = (|n| n >= $crate::subtile_ir::MoeOperand::COUNT),
                 cols = [bank experts hidden], rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];

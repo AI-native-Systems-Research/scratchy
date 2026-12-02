@@ -107,12 +107,11 @@ impl BundleTensor {
     }
 
     /// Whether this tensor is a GEMM's weight operand — the fact that decides its staged
-    /// shape's orientation (a gemm weight is `[n, k]` on disk; a gain or scale is not).
+    /// shape's orientation (a gemm weight is `[n, k]` on disk; a gain or scale is not). The
+    /// router's projection is the plain matmul it is; an expert bank is the MoE kernel's pool,
+    /// staged in the kernel's own order, never as a gemm weight.
     pub const fn is_gemm_operand(self) -> bool {
-        matches!(
-            self,
-            Self::RouterGate | Self::ExpertGateW | Self::ExpertUpW | Self::ExpertDownW
-        )
+        matches!(self, Self::RouterGate)
     }
 }
 

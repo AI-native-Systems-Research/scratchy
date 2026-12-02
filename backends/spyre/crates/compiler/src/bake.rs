@@ -462,6 +462,27 @@ fn load_const_entry_tokens(
                 }
             }
         }
+        scratchy_target_spyre::wiring::LoadConst::MoeTable {
+            geometry: g,
+            table,
+            arrangement,
+        } => {
+            let u = |n: std::num::NonZeroU32| proc_macro2::Literal::u32_unsuffixed(n.get());
+            let (tokens, hidden_sticks, inter, experts, top_k) =
+                (u(g.tokens), u(g.hidden_sticks), u(g.inter), u(g.experts), u(g.top_k));
+            let logit_scale = proc_macro2::Literal::f32_suffixed(g.logit_scale);
+            let table = quote::format_ident!("{table:?}");
+            let arrangement = arrangement_tokens(arrangement);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::MoeTable {
+                    geometry: ::scratchy_target_spyre::wiring::MoeGathered::of_literals(
+                        #tokens, #hidden_sticks, #inter, #experts, #top_k, #logit_scale,
+                    ),
+                    table: ::scratchy_target_spyre::wiring::MoeTableIx::#table,
+                    arrangement: #arrangement,
+                }
+            }
+        }
     };
     quote! { (#tid, #kind) }
 }
@@ -891,6 +912,11 @@ fn emit_superdsc_wiring(
                 if let Some((s_src, l_src)) = chain_sticks
                     && (s_src == id || l_src == id)
                 {
+                    continue;
+                }
+                // ⭐ THE MoE SCRATCH'S ARM — device-written: the kernel stores each buffer before
+                // it reads it, so no host fill exists to miss.
+                if gk.moe_scratch.contains(&id) {
                     continue;
                 }
                 fail.push(format!(
@@ -3854,6 +3880,12 @@ pub(crate) fn dump_wavefront_mega(
                 });
                 let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
+                // ⭐ THE MoE KERNEL'S CONTRACT — every MoE node reads its geometry's constant
+                // tables and scratch, appended as the graph's sources (`kernels/moe.py`'s own
+                // statement of them); the splice binds the node to the kernel over them. A
+                // graph with no MoE node is unchanged.
+                scratchy_triton_splice::moe::mint_moe(&mut krg)
+                    .unwrap_or_else(|e| panic!("[spyre] {base}: the MoE mint refused — {e}"));
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
                 // pad (`sample_pad_vocab`), so the gather's stride-`pad` walk and the
@@ -3994,9 +4026,10 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
+                // ⛔ A GRAPH THE VALIDATOR REJECTS IS A BUILD ERROR, never a bundle silently not
+                // emitted: a skipped bundle compiles a model with no spyre wiring at all.
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
-                    eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
-                    return None;
+                    panic!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
                 }
                 // WEIGHT IDS for the fold pass: the sengraph source tensor id `t{i}` is a
                 // model WEIGHT iff `lwd.bindings()[i]` is `SourceBinding::Weight` (the
@@ -5717,11 +5750,20 @@ pub(crate) fn dump_wavefront_mega(
         //
         // The EMU bakes ONE width instead (no `spyre-lower`): the LX-derived width from
         // the model's own fp8 gemms (`emu_prefill_lx_width`, module level).
+        // ⭐ AND NO WIDER THAN EVERY OP'S KERNEL BINDS — the narrowest of the tape's ops' row bounds
+        // (`scratchy_triton_splice::rows_bound`). A bound of one row bakes no prefill rung: the
+        // prompt runs through the decode bundle a token a step.
+        let kernel_rows = (lowered.input.ops.iter())
+            .filter_map(|od| scratchy_triton_splice::rows_bound(&od.op))
+            .map(std::num::NonZeroU32::get)
+            .min()
+            .unwrap_or(u32::MAX);
         let prefill_m: u32 = if cfg!(feature = "spyre-lower") {
             admitted_ceiling
         } else {
             emu_prefill_lx_width(fuf, model, prefix_len.get())
-        };
+        }
+        .min(kernel_rows);
         // ── PREFILL WIDTH LADDER: bake EVERY rung up to the ceiling, ascending ──
         // The ladder is what actually lowered, so a rung the model cannot fit (the LX
         // budget scales with mq x intermediate) shortens the ladder instead of failing

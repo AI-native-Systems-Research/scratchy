@@ -1020,11 +1020,12 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         | SubOp::ExpertMatmul { .. } => {
             Unhandled("the MoE lowers only from kernels/moe.py through KTIR".to_string())
         }
-        // ⛔ THE ONE-NODE MoE BLOCK has no per-op card path either: the splice binds the node
-        // whole to `kernels/moe.py`, as it binds an attention to its kernel.
-        SubOp::Moe { .. } => {
-            Unhandled("the MoE node is bound by the splice to kernels/moe.py".to_string())
-        }
+        // ⭐ THE ONE-NODE MoE BLOCK: the splice binds the node whole to `kernels/moe.py`, as it
+        // binds an attention to its kernel.
+        SubOp::Moe { .. } => match scratchy_triton_splice::lower_moe::<T, F>(node, ir) {
+            Ok(e) => Ops(vec![e]),
+            Err(reason) => Unhandled(reason),
+        },
         SubOp::KvEncode { .. }
         | SubOp::KvStage { .. }
         | SubOp::AttnPackedKv
@@ -1511,6 +1512,10 @@ pub struct BundleWiring {
     /// device's own ChainStage writes) and once per block in the block
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
+    /// ⭐ THE MoE KERNEL'S SCRATCH — sources its programs write before they read them
+    /// ([`moe_scratch_of_ir`], the one derivation the bundle's resident stamp reads too), so the
+    /// host fills none of them.
+    pub moe_scratch: std::collections::BTreeSet<u32>,
 }
 
 /// One program's parameter order: `args[i]` is the tensor the i-th parameter addresses.
@@ -2075,6 +2080,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
+        moe_scratch: moe_scratch_of_ir(ir),
     })
 }
 
@@ -2228,9 +2234,51 @@ pub fn load_consts_of_ir<F: RopeForm>(
                 .collect()
         }
     };
+    // ⭐ THE MoE KERNEL'S TABLES — the nine every MoE node reads past the tape's operands, one set
+    // per geometry the MoE mint appended (`scratchy_triton_splice::moe::mint_moe`), shared by the
+    // geometry's every layer: each table once, at the geometry its nodes bind.
+    let mut moe: std::collections::BTreeMap<u32, crate::wiring::LoadConst> = Default::default();
+    for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
+        use scratchy_triton_splice::moe::{MoeGathered, MoeTableIx, SCRATCH_AT, TABLES_AT};
+        let geometry = MoeGathered::of_node(node, ir).map_err(SuperDscError)?;
+        let tables = node.inputs.get(TABLES_AT..SCRATCH_AT).ok_or_else(|| {
+            SuperDscError(format!(
+                "load_consts_of_ir: MoE t{} reads {} inputs — the graph was not minted",
+                node.output.tensor.index(),
+                node.inputs.len()
+            ))
+        })?;
+        for (table, tr) in MoeTableIx::ALL.into_iter().zip(tables) {
+            let tid = tr.tensor.index() as u32;
+            moe.insert(
+                tid,
+                crate::wiring::LoadConst::MoeTable {
+                    geometry,
+                    table,
+                    arrangement: staggered.get(&tid).copied().unwrap_or(
+                        ktir_superdsc::element_arrangement::ElementArrangement::Standard,
+                    ),
+                },
+            );
+        }
+    }
     let mut consts = sample;
     consts.extend(chain);
+    consts.extend(moe);
     Ok(consts)
+}
+
+/// The scratch buffers a graph's MoE nodes round-trip through (`scratchy_triton_splice::moe`'s
+/// [`SCRATCH_AT`](scratchy_triton_splice::moe::SCRATCH_AT) inputs): sources the kernel writes
+/// before it reads them, so the host fills none of them.
+pub fn moe_scratch_of_ir<F: RopeForm>(ir: &SubtileIR<F>) -> std::collections::BTreeSet<u32> {
+    (ir.nodes.iter())
+        .filter(|n| matches!(n.op, SubOp::Moe { .. }))
+        .flat_map(|n| {
+            (n.inputs.iter().skip(scratchy_triton_splice::moe::SCRATCH_AT))
+                .map(|tr| tr.tensor.index() as u32)
+        })
+        .collect()
 }
 
 /// The ids of the tables a graph's bake stages itself ([`load_consts_of_ir`]'s) — the buffers the
@@ -2306,19 +2354,20 @@ fn chain_block_cols<F: RopeForm>(gather: &SubtileNode<F>, ir: &SubtileIR<F>) -> 
     ir.shape(gather.inputs[2].tensor).cols.len()
 }
 
-/// ⭐ THE ARRANGEMENT FACTS OFF THE MINTED `Sample` NODE ALONE — the gate-side
-/// twin of the merged map [`graph_wiring`] collects from its own walk. The
-/// two agree BY CONSTRUCTION on every graph that builds: `graph_wiring`
-/// REFUSES a mark on any parameter outside the sampler's own staged set (the
-/// load-const tables — the only stagers that carry an
-/// arrangement), so a graph that wires has NO mark outside the Sample node,
-/// and lowering that one node here states the same map the wiring baked. The
-/// bake's numeric gate calls this so its staged bytes are the worker's bytes.
+/// ⭐ THE ARRANGEMENT FACTS OFF THE NODES THAT READ LOAD-CONST TABLES ALONE —
+/// the minted `Sample` node and the MoE nodes — the gate-side twin of the
+/// merged map [`graph_wiring`] collects from its own walk. The two agree BY
+/// CONSTRUCTION on every graph that builds: `graph_wiring` REFUSES a mark on
+/// any parameter outside the load-const tables (the only stagers that carry an
+/// arrangement), so a graph that wires has NO mark outside the nodes reading
+/// them, and lowering those nodes here states the same map the wiring baked.
+/// The bake's numeric gate calls this so its staged bytes are the worker's
+/// bytes.
 ///
-/// ⛔ ONLY THE SAMPLE NODE IS LOWERED, deliberately: the gate runs per bundle
+/// ⛔ ONLY THOSE NODES ARE LOWERED, deliberately: the gate runs per bundle
 /// during the bake, and re-lowering the whole graph per gate run would double
-/// the build's expensive half. The kernel memo is process-wide, so the
-/// sample kernel itself compiles once.
+/// the build's expensive half. The kernel memo is process-wide, so each
+/// kernel compiles once.
 pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     // The graph's query extents, minted by the bake — threaded to the node walk, never
@@ -2334,7 +2383,7 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     for node in ir
         .nodes
         .iter()
-        .filter(|n| matches!(n.op, SubOp::Sample { .. }))
+        .filter(|n| matches!(n.op, SubOp::Sample { .. } | SubOp::Moe { .. }))
     {
         let ops = match lower_one_node::<T, F>(node, ir, &folds, ActiveCap::FULL, false, query_rows)
         {
@@ -3007,7 +3056,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                             ..
                         } = ci
                             && iters > 1
-                            && pl.len() as u32 == iters
+                            && crate::lower_subtile_tape_to_superdsc::layer_varying(pl, iters)
                         {
                             body_representatives[bi].push(tensor.index() as u32);
                             per_layer
@@ -3538,9 +3587,17 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             if body_of_tid(*t0) != Some(body as usize) {
                 continue;
             }
+            let Some(tj) = tids.get(iter as usize) else {
+                return Err(SuperDscError(format!(
+                    "reroll-superdsc: body {body} launches layer {iter}, but per-layer t{t0}'s \
+                     table holds {} layer(s) — t{t0} is a representative of body {body} whose \
+                     table is another class's",
+                    tids.len()
+                )));
+            };
             let (Some(p0), Some(pj)) = (
                 bundle_layout.placements.get(t0),
-                bundle_layout.placements.get(&tids[iter as usize]),
+                bundle_layout.placements.get(tj),
             ) else {
                 continue;
             };
