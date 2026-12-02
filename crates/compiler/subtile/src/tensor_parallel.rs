@@ -136,6 +136,23 @@ pub enum Axis {
     /// The head count rides along because only a view back over the same `heads` turns this
     /// into a column split again.
     HeadRows { heads: NonZeroU32 },
+    /// ⭐ FEWER HEAD BLOCKS THAN RANKS: the columns are `blocks` equal blocks of whole heads, each
+    /// held by `W / blocks` consecutive ranks — rank `r` holds block `r · blocks / W`. A kv
+    /// projection whose heads number fewer than the world takes it, so each rank holds the kv head
+    /// its query block reads ([`scratchy_ir::model_facts::HeadGeometry::rank_local`]). No
+    /// collective makes it whole: its readers are head-local ([`ShardRefusal::SharedEscape`]).
+    SharedCols { blocks: NonZeroU32 },
+    /// [`Self::SharedCols`] through a per-head view: `heads` per token, rank `r` holding head block
+    /// `r · blocks / W` of every token.
+    SharedHeadRows {
+        heads: NonZeroU32,
+        blocks: NonZeroU32,
+    },
+}
+
+/// The block of `blocks` shared column (or row) blocks rank `r` of a `w`-rank world holds.
+fn shared_block(r: usize, w: usize, blocks: usize) -> usize {
+    r * blocks / w
 }
 
 /// Where a value lives across the group.
@@ -172,16 +189,15 @@ pub enum SourceShard {
     /// (r+1)·block)` OF EACH GROUP, zeros past the group's height — [`Self::RowBlocks`] applied
     /// to every group at once: an expert bank's per-expert row block.
     GroupRowBlocks { groups: NonZeroU32, block: NonZeroU32 },
+    /// Rank `r` loads column block `r · blocks / W` of `blocks` equal blocks — a kv projection
+    /// whose heads are fewer than the ranks ([`Axis::SharedCols`]), and its kv caches.
+    SharedCols { blocks: NonZeroU32 },
+    /// Rank `r` loads row block `r · blocks / W` of `blocks` equal blocks — a [`Self::SharedCols`]
+    /// weight's per-channel scale, and its gemm weight's transposed (on-disk) form.
+    SharedRows { blocks: NonZeroU32 },
 }
 
 impl SourceShard {
-    fn of_split(axis: Axis) -> Self {
-        match axis {
-            Axis::Cols => Self::Cols,
-            Axis::HeadRows { heads } => Self::HeadRows { heads },
-        }
-    }
-
     /// The source's per-rank shape: a split axis the quotient of the whole one by the world,
     /// interned into `dims`, and a padded block the block law's own number.
     pub fn local_shape<T: World>(self, s: SourceShape, dims: &mut Dims) -> SourceShape {
@@ -206,6 +222,14 @@ impl SourceShard {
             },
             Self::GroupRowBlocks { groups, block } => SourceShape {
                 rows: Extent::lit(groups.get() * block.get()),
+                cols: s.cols,
+            },
+            Self::SharedCols { blocks } => SourceShape {
+                rows: s.rows,
+                cols: dims.quotient(s.cols, blocks.get()),
+            },
+            Self::SharedRows { blocks } => SourceShape {
+                rows: dims.quotient(s.rows, blocks.get()),
                 cols: s.cols,
             },
         }
@@ -259,6 +283,11 @@ pub enum ShardRefusal {
     /// through its view. Gathering it would need a strided all-gather no target lowers, and no
     /// arch states this shape.
     HeadRowsEscape { op: usize },
+    /// A shared head-block split ([`Axis::SharedCols`]) reaches a consumer that needs the whole
+    /// value: its ranks hold duplicate blocks, so no gather makes it whole. The analysis takes the
+    /// split only for a value whose readers are head-local, so this is a forward whose head
+    /// structure the pre-pass misread.
+    SharedEscape { op: usize },
     /// A [`RowGather`] whose sources are not a `[m, k]` row over a `[k, n]` table, or whose row
     /// is gathered twice.
     MalformedGather { gather: RowGather },
@@ -311,6 +340,74 @@ struct Weave<'a, T: World> {
     /// The vocabulary projection computing the forward's result, when it ends with one: the one
     /// contraction whose N-split may pad.
     result_projection: Option<usize>,
+    /// Per input op: how its head-local readers read its columns ([`head_widths`]).
+    head_width: Vec<Option<HeadRead>>,
+}
+
+/// How a value's head-local readers read it: one head's width, and whether every such reader's
+/// attention splits across the world (`rank_local`) — a value whose reader is replicated takes no
+/// split, since its reader would only gather it back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeadRead {
+    width: u32,
+    splits: bool,
+}
+
+/// ⭐ HOW EACH VALUE IS READ HEAD BY HEAD — per op output, the width of one head when a head-local
+/// op reads it (rotary, a kv writer, attention) and whether that reader splits, carried back
+/// through the channel-local and row-wise ops and the per-head views between: the whole heads a
+/// contraction producing it must split on ([`Weave::n_split`]). A forward pass alone decides a
+/// projection's split before any of its readers, and a block that cuts a head is read by none of
+/// them.
+fn head_widths<T: World>(input: &LoweringInput, shape: &[(u32, u32)]) -> Vec<Option<HeadRead>> {
+    let n = input.ops.len();
+    let mut hw: Vec<Option<HeadRead>> = vec![None; n];
+    for c in (0..n).rev() {
+        let desc = &input.ops[c];
+        let at = |width: u32, splits: bool| Some(HeadRead { width, splits });
+        for (k, r) in desc.inputs.iter().enumerate() {
+            let InputRef::Op(j) = *r else { continue };
+            let d = match desc.op {
+                // A rotary's own split is its reader's: it carries operand 0 through.
+                SubOp::RopeRotate { head_dim, .. } if k == 0 => {
+                    at(head_dim.get(), hw[c].is_none_or(|h| h.splits))
+                }
+                SubOp::RopeAppend {
+                    attention, rope, ..
+                } if k == 0 || k == 3 => at(
+                    rope.head_dim(attention).get(),
+                    attention.rank_local::<T>().is_some(),
+                ),
+                SubOp::KvAppend {
+                    attention,
+                    head_dim,
+                    ..
+                } if k < 2 => at(head_dim.get(), attention.rank_local::<T>().is_some()),
+                SubOp::AttnDecode {
+                    attention, mask, ..
+                } if k < 5 => at(
+                    attention.class(mask.class()).head_dim().get(),
+                    attention.rank_local::<T>().is_some(),
+                ),
+                SubOp::Reshape { .. } if k == 0 => hw[c],
+                _ => match desc.op.tp_rule() {
+                    TpRule::Linear | TpRule::Pointwise | TpRule::Encode | TpRule::Rowwise
+                        if shape[j] == shape[c] =>
+                    {
+                        hw[c]
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(d) = d {
+                hw[j] = Some(hw[j].map_or(d, |h| HeadRead {
+                    width: h.width.max(d.width),
+                    splits: h.splits && d.splits,
+                }));
+            }
+        }
+    }
+    hw
 }
 
 /// What one op's rule decided: the local op to emit, its output placement, its operands, and
@@ -376,6 +473,12 @@ impl<T: World> Weave<'_, T> {
             SourceShard::GroupRowBlocks { groups, .. } => {
                 self.input.sources[e].rows.len().is_multiple_of(groups.get())
             }
+            SourceShard::SharedCols { blocks } => {
+                self.input.sources[e].cols.len().is_multiple_of(blocks.get())
+            }
+            SourceShard::SharedRows { blocks } => {
+                self.input.sources[e].rows.len().is_multiple_of(blocks.get())
+            }
         };
         fits && self.src[e].is_none_or(|s| s == want)
     }
@@ -384,13 +487,39 @@ impl<T: World> Weave<'_, T> {
     /// weight's and a per-channel scale's slice laws (`(cols law, rows law)`). Even everywhere; the
     /// padded block ([`split_block`]) only for the result's projection.
     fn n_split(&self, i: usize, n: u32) -> Option<(u32, SourceShard, SourceShard)> {
+        // ⭐ A VALUE READ HEAD BY HEAD SPLITS ON WHOLE HEADS ([`head_widths`]): `W` blocks when its
+        // heads divide by the world, `heads` shared blocks when the world divides by its heads
+        // (each rank the head its query block reads), and not at all otherwise — a block that cuts
+        // a head is read by no head-local op.
+        if let Some(HeadRead { width: hd, splits }) = self.head_width[i]
+            && n.is_multiple_of(hd)
+        {
+            // Its readers are replicated: split it and they would only gather it back.
+            if !splits {
+                return None;
+            }
+            let heads = n / hd;
+            if !heads.is_multiple_of(T::RANKS) {
+                let blocks = NonZeroU32::new(heads).filter(|_| T::RANKS.is_multiple_of(heads))?;
+                return Some((
+                    hd,
+                    SourceShard::SharedCols { blocks },
+                    SourceShard::SharedRows { blocks },
+                ));
+            }
+        }
         if self.splits(n) {
             return Some((n / T::RANKS, SourceShard::Cols, SourceShard::Rows));
         }
-        if self.result_projection != Some(i) {
-            return None;
-        }
-        let block = split_block::<T>(n, SplitGranule(NonZeroU32::new(self.granule)?))?;
+        // ⭐ AN UNEVEN WIDTH PADS ([`split_block`]), wherever it is: its padded columns are read by
+        // no op as a value — the ops that carry a padded split compute on its zeros, the gather
+        // that makes it whole crops them ([`SubOp::AllGather`]'s `cols` is the real width), and a
+        // contraction over it reads them against its weight's zero rows ([`SourceShard::RowBlocks`],
+        // the K-split arm of [`Self::contract`]), so they add nothing.
+        // Every rank's block holds real columns, or it is no split: a rank of padding alone is a
+        // block the gather that makes the value whole has nothing to take from.
+        let block = split_block::<T>(n, SplitGranule(NonZeroU32::new(self.granule)?))
+            .filter(|b| n.div_ceil(b.get()) == T::RANKS)?;
         Some((
             block.get(),
             SourceShard::ColBlocks { block },
@@ -470,6 +599,9 @@ impl<T: World> Weave<'_, T> {
             ),
             Placement::Split(Axis::HeadRows { .. }) => {
                 return Err(ShardRefusal::HeadRowsEscape { op: j });
+            }
+            Placement::Split(Axis::SharedCols { .. } | Axis::SharedHeadRows { .. }) => {
+                return Err(ShardRefusal::SharedEscape { op: j });
             }
         };
         if let Some(k) = self.whole_of[j] {
@@ -733,6 +865,31 @@ impl<T: World> Weave<'_, T> {
                     adopt,
                 })
             }
+            // A PADDED reduced axis: each rank contracts its padded K block against the weight's
+            // same rows, zeros past the real height, so the padded columns add nothing — the
+            // result is partial.
+            Placement::Split(Axis::Cols)
+                if act_padded
+                    && let Some(block) = NonZeroU32::new(self.granule)
+                        .and_then(|g| split_block::<T>(k, SplitGranule(g)))
+                    && self.can_adopt(we, SourceShard::RowBlocks { block })
+                    && group_ok(block.get())
+                    && scale.is_none_or(|s| match s {
+                        InputRef::Ext(se) => self.can_adopt(se, SourceShard::Whole),
+                        InputRef::Op(_) => false,
+                    }) =>
+            {
+                let mut adopt = vec![(we, SourceShard::RowBlocks { block })];
+                if let Some(InputRef::Ext(se)) = scale {
+                    adopt.push((se, SourceShard::Whole));
+                }
+                Ok(Decision {
+                    op: desc.op,
+                    out: Placement::Partial,
+                    inputs: desc.inputs.iter().map(|r| self.as_is(*r)).collect(),
+                    adopt,
+                })
+            }
             // Split rows contract independently against the whole weight.
             Placement::Split(Axis::HeadRows { heads })
                 if self
@@ -761,9 +918,17 @@ impl<T: World> Weave<'_, T> {
                 if let Some((local_n, cols_law, _)) = n_split {
                     let mut adopt = vec![(we, cols_law)];
                     adopt.extend(scale_shard);
+                    // The output's columns split as the weight's do: `W` blocks, or the shared
+                    // head blocks of a value whose heads are fewer than the ranks.
+                    let out = match cols_law {
+                        SourceShard::SharedCols { blocks } => {
+                            Placement::Split(Axis::SharedCols { blocks })
+                        }
+                        _ => Placement::Split(Axis::Cols),
+                    };
                     Ok(Decision {
                         op: SubOp::MatmulTile { n: local_n, weight },
-                        out: Placement::Split(Axis::Cols),
+                        out,
                         inputs,
                         adopt,
                     })
@@ -859,10 +1024,18 @@ impl<T: World> Weave<'_, T> {
                     Placement::Split(Axis::Cols) if cols == 1 => {
                         Follow::Adopts(e, SourceShard::Whole)
                     }
-                    Placement::Split(axis @ Axis::HeadRows { .. }) if rows == out.0 => {
-                        Follow::Adopts(e, SourceShard::of_split(axis))
+                    Placement::Split(Axis::HeadRows { heads }) if rows == out.0 => {
+                        Follow::Adopts(e, SourceShard::HeadRows { heads })
                     }
-                    Placement::Split(Axis::HeadRows { .. }) if rows == 1 => {
+                    Placement::Split(Axis::SharedCols { blocks }) if cols == out.1 => {
+                        Follow::Adopts(e, SourceShard::SharedCols { blocks })
+                    }
+                    Placement::Split(Axis::HeadRows { .. } | Axis::SharedHeadRows { .. })
+                        if rows == 1 =>
+                    {
+                        Follow::Adopts(e, SourceShard::Whole)
+                    }
+                    Placement::Split(Axis::SharedCols { .. }) if cols == 1 => {
                         Follow::Adopts(e, SourceShard::Whole)
                     }
                     Placement::Split(_) => Follow::Blocks,
@@ -877,7 +1050,7 @@ impl<T: World> Weave<'_, T> {
             Some(InputRef::Op(j)) => self.place[*j],
             _ => Placement::Whole,
         };
-        if let Placement::Split(axis @ Axis::HeadRows { .. }) = p {
+        if let Placement::Split(axis @ (Axis::HeadRows { .. } | Axis::SharedHeadRows { .. })) = p {
             let rest: Vec<(usize, SourceShard)> = self.ext_whole_except(i, &[0]);
             if rest.iter().all(|(e, s)| self.can_adopt(*e, *s)) {
                 return Ok(Decision {
@@ -1005,20 +1178,53 @@ impl<T: World> Weave<'_, T> {
                 }
                 _ => return self.replicate(i),
             };
-        let head_split = |me: &Self, r: InputRef| -> bool {
-            match r {
+        // ⭐ ONE PLACEMENT PER ROLE. Attention's query (operand 0) splits its heads `W` ways; its
+        // kv operands take ONE placement between them — `W` column blocks, or the shared head
+        // blocks of kv heads fewer than the ranks ([`Axis::SharedCols`]), read off the first kv
+        // operand an op computed. Every other head-local op carries operand 0's placement through.
+        let attention = matches!(desc.op, SubOp::AttnDecode { .. });
+        let placed = |k: usize| match desc.inputs.get(k) {
+            Some(InputRef::Op(j)) => Some(self.place[*j]),
+            _ => None,
+        };
+        let kv_place = if attention {
+            split.iter().skip(1).find_map(|&k| placed(k))
+        } else {
+            placed(0)
+        }
+        .unwrap_or(Placement::Split(Axis::Cols));
+        // A placement's source law and the blocks it cuts the columns into.
+        let law = |p: Placement| match p {
+            Placement::Split(Axis::Cols) => Some((SourceShard::Cols, T::RANKS)),
+            Placement::Split(Axis::SharedCols { blocks }) => {
+                Some((SourceShard::SharedCols { blocks }, blocks.get()))
+            }
+            _ => None,
+        };
+        let role = |k: usize| {
+            if attention && k == 0 {
+                Placement::Split(Axis::Cols)
+            } else {
+                kv_place
+            }
+        };
+        let head_split = |me: &Self, k: usize| -> bool {
+            let p = role(k);
+            let Some((shard, parts)) = law(p) else {
+                return false;
+            };
+            match desc.inputs[k] {
                 InputRef::Op(j) => {
-                    me.place[j] == Placement::Split(Axis::Cols)
+                    me.place[j] == p
                         && !me.padded[j]
-                        && (me.shape[j].1 / T::RANKS).is_multiple_of(hd)
+                        && (me.shape[j].1 / parts).is_multiple_of(hd)
                 }
                 InputRef::Ext(e) => {
-                    me.can_adopt(e, SourceShard::Cols)
-                        && (me.src_shape(e).1 / T::RANKS).is_multiple_of(hd)
+                    me.can_adopt(e, shard) && (me.src_shape(e).1 / parts).is_multiple_of(hd)
                 }
             }
         };
-        if !split.iter().all(|k| head_split(self, desc.inputs[*k])) {
+        if !split.iter().all(|k| head_split(self, *k)) {
             return self.replicate(i);
         }
         let mut adopt: Vec<(usize, SourceShard)> = sinks.into_iter().collect();
@@ -1027,10 +1233,9 @@ impl<T: World> Weave<'_, T> {
             if sinks.is_some_and(|(se, _)| se == e) {
                 continue;
             }
-            let shard = if split.contains(&k) {
-                SourceShard::Cols
-            } else {
-                SourceShard::Whole
+            let shard = match (split.contains(&k), law(role(k))) {
+                (true, Some((shard, _))) => shard,
+                _ => SourceShard::Whole,
             };
             adopt.push((e, shard));
         }
@@ -1039,7 +1244,7 @@ impl<T: World> Weave<'_, T> {
         }
         Ok(Decision {
             op,
-            out: Placement::Split(Axis::Cols),
+            out: role(0),
             inputs: desc.inputs.iter().map(|r| self.as_is(*r)).collect(),
             adopt,
         })
@@ -1076,6 +1281,25 @@ impl<T: World> Weave<'_, T> {
                 if one.get() == 1 && cols == heads.get() * in_cols =>
             {
                 Some((local(rows, cols / w), Placement::Split(Axis::Cols)))
+            }
+            // A shared head-block split views the same way, its `blocks` standing for the world.
+            (Placement::Split(Axis::SharedCols { blocks }), RowScale::Times(heads))
+                if in_cols == heads.get() * cols && heads.get().is_multiple_of(blocks.get()) =>
+            {
+                NonZeroU32::new(heads.get() / blocks).map(|lh| {
+                    (
+                        local(RowScale::Times(lh), cols),
+                        Placement::Split(Axis::SharedHeadRows { heads, blocks }),
+                    )
+                })
+            }
+            (Placement::Split(Axis::SharedHeadRows { heads, blocks }), RowScale::Times(one))
+                if one.get() == 1 && cols == heads.get() * in_cols =>
+            {
+                Some((
+                    local(rows, cols / blocks),
+                    Placement::Split(Axis::SharedCols { blocks }),
+                ))
             }
             _ => None,
         };
@@ -1175,6 +1399,7 @@ pub fn shard<T: World>(
         collectives: Vec::new(),
         padded: Vec::with_capacity(n),
         result_projection: result_projection(input),
+        head_width: head_widths::<T>(input, &op_shapes(input)),
     };
     // ⭐ THE GATHER'S RULE, DECIDED BEFORE ITS ROW IS READ. A row is read by the forward's first
     // ops, its table by the vocabulary projection at the end; the row's placement is the table's
@@ -1457,6 +1682,18 @@ pub fn slice_source<E: SliceElement, T: World>(
                 })
                 .collect()
         }
+        SourceShard::SharedCols { blocks } => {
+            let lc = cols / blocks.get() as usize;
+            let c0 = shared_block(r, w, blocks.get() as usize) * lc;
+            (0..rows)
+                .flat_map(|i| full[i * cols + c0..i * cols + c0 + lc].iter().copied())
+                .collect()
+        }
+        SourceShard::SharedRows { blocks } => {
+            let lr = rows / blocks.get() as usize;
+            let r0 = shared_block(r, w, blocks.get() as usize) * lr;
+            full[r0 * cols..(r0 + lr) * cols].to_vec()
+        }
     }
 }
 
@@ -1567,6 +1804,27 @@ pub fn slice_source_all_ranks<E: SliceElement, T: World>(
                     }
                     v.resize(v.len() + (b - real) * cols, E::ZERO);
                 }
+            }
+        }
+        // One row at a time, each rank its shared column block.
+        SourceShard::SharedCols { blocks } => {
+            let lc = cols / blocks.get() as usize;
+            out.iter_mut()
+                .for_each(|v| *v = Vec::with_capacity(rows * lc));
+            for i in 0..rows {
+                let row = &full[i * cols..(i + 1) * cols];
+                for (r, v) in out.iter_mut().enumerate() {
+                    let c0 = shared_block(r, w, blocks.get() as usize) * lc;
+                    v.extend_from_slice(&row[c0..c0 + lc]);
+                }
+            }
+        }
+        // Each rank its shared row block: one range of the source.
+        SourceShard::SharedRows { blocks } => {
+            let lr = rows / blocks.get() as usize * cols;
+            for (r, v) in out.iter_mut().enumerate() {
+                let r0 = shared_block(r, w, blocks.get() as usize);
+                *v = full[r0 * lr..(r0 + 1) * lr].to_vec();
             }
         }
     }
@@ -1828,12 +2086,31 @@ mod tests {
         sharded_equals_unsharded::<TpWorld<8>>();
     }
 
-    /// Sixteen ranks cannot split 8 kv heads: attention is replicated instead (its q/k/v
-    /// gathered), and the forward is still the unsharded one. An unsplittable op costs
+    /// Sixteen ranks over 8 kv heads SHARE them: each pair of ranks holds the one kv head its query
+    /// heads read ([`Axis::SharedCols`]) — the k/v projections and the caches cut into 8 shared
+    /// blocks — so attention stays head-local with no gather, and the forward is the unsharded one.
+    #[test]
+    fn kv_heads_fewer_than_the_ranks_are_shared_not_gathered() {
+        let input = one_layer_input();
+        let sf = shard::<TpWorld<16>>(&input, SplitGranule::of::<1>(), &[]).unwrap();
+        assert!(!kinds(&sf).contains(&CollectiveKind::AllGather), "no gather");
+        let shared = SourceShard::SharedCols {
+            blocks: NonZeroU32::new(8).expect("8"),
+        };
+        // Sources 3, 4 are the k/v weights and 7, 8 their caches.
+        for s in [3, 4, 7, 8] {
+            assert_eq!(sf.sources[s], shared, "source {s}");
+        }
+        assert_eq!(sf.sources[2], SourceShard::Cols, "the query heads split 16 ways");
+        sharded_equals_unsharded_at::<TpWorld<16>>(&input, SplitGranule::of::<1>());
+    }
+
+    /// Twenty-four query heads over sixteen ranks do not split: attention is replicated instead
+    /// (its q/k/v gathered), and the forward is still the unsharded one. An unsplittable op costs
     /// collectives, never correctness.
     #[test]
     fn an_unsplittable_attention_is_replicated_not_refused() {
-        let input = one_layer_input();
+        let input = crate::fixtures::one_layer_input_shaped(24 * 64, 512, 8192, 64);
         let sf = shard::<TpWorld<16>>(&input, SplitGranule::of::<1>(), &[]).unwrap();
         assert!(kinds(&sf).contains(&CollectiveKind::AllGather));
         sharded_equals_unsharded_at::<TpWorld<16>>(&input, SplitGranule::of::<1>());
@@ -2320,22 +2597,22 @@ mod tests {
         );
     }
 
-    /// Padding is the result's alone: an MLP 500 wide does not split into whole granules, and
-    /// its gate and up projections stay whole — a padded column there would be read as a value
-    /// by the activation and the down projection.
+    /// An MLP 500 wide does not split into whole granules: it PADS. Gate and up take the padded
+    /// block of their columns (256 a rank, the last 12 zero), the activation carries the padded
+    /// split, and down contracts each rank's padded block against its weight's same rows — zeros
+    /// past the real height — so the padded columns add nothing, and the forward is the
+    /// unsharded one.
     #[test]
-    fn an_uneven_width_inside_the_forward_is_replicated_not_padded() {
+    fn an_uneven_width_inside_the_forward_pads_and_contracts_its_padding_away() {
         type W = TpWorld<2>;
         let input = crate::fixtures::one_layer_input_shaped(256, 128, 500, 64);
         let g = SplitGranule::of::<64>();
         let sf = shard::<W>(&input, g, &[]).unwrap();
-        // Sources 11 and 12 are gate and up.
-        assert_eq!(sf.sources[11], SourceShard::Whole);
-        assert_eq!(sf.sources[12], SourceShard::Whole);
-        assert!(sf.sources.iter().all(|s| !matches!(
-            s,
-            SourceShard::ColBlocks { .. } | SourceShard::RowBlocks { .. }
-        )));
+        let block = NonZeroU32::new(256).expect("256");
+        // Sources 11 and 12 are gate and up, 13 down.
+        assert_eq!(sf.sources[11], SourceShard::ColBlocks { block });
+        assert_eq!(sf.sources[12], SourceShard::ColBlocks { block });
+        assert_eq!(sf.sources[13], SourceShard::RowBlocks { block });
         sharded_equals_unsharded_at::<W>(&input, g);
     }
 

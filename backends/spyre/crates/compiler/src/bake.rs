@@ -6767,6 +6767,28 @@ pub(crate) fn dump_wavefront_mega(
                                 }
                             }
                         }
+                        S::SharedCols { blocks } | S::SharedRows { blocks } => {
+                            let b = proc_macro2::Literal::u32_unsuffixed(blocks.get());
+                            let blocks = quote! {
+                                match ::core::num::NonZeroU32::new(#b) {
+                                    ::core::option::Option::Some(n) => n,
+                                    ::core::option::Option::None => panic!("zero blocks"),
+                                }
+                            };
+                            if matches!(s, S::SharedCols { .. }) {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::SharedCols {
+                                        blocks: #blocks,
+                                    }
+                                }
+                            } else {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::SharedRows {
+                                        blocks: #blocks,
+                                    }
+                                }
+                            }
+                        }
                     });
                     let tp_pool_lit = baked_pool_tokens(tp_pool);
                     vec![quote! {

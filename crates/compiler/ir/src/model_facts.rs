@@ -283,19 +283,32 @@ impl HeadGeometry {
     pub const fn kv_width(self) -> u32 {
         self.kv_width
     }
-    /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query and the kv heads
-    /// each split `T::RANKS` ways, every per-head fact (head dim, rot window, page) unchanged. `None`
-    /// when either head count does not divide by the world, or when the shares would break the GQA
-    /// law — a rank's query heads must read exactly that rank's kv heads, so the group size is kept.
+    /// ONE TENSOR-PARALLEL RANK'S SHARE of this geometry for world `T`: the query heads split
+    /// `T::RANKS` ways, the kv heads too — or, fewer kv heads than ranks, one kv head a rank, shared
+    /// by the `T::RANKS / kv` ranks of its query group — every per-head fact (head dim, rot window,
+    /// page) unchanged. `None` when the query heads do not divide by the world, when neither the kv
+    /// heads nor the world divides the other, or when the shares would break the GQA law — a rank's
+    /// query heads must read exactly that rank's kv heads.
     /// The world is the type, never a number: the shard pass that asks is generic over the same `T`.
     pub const fn rank_local<T: scratchy_tp_world::World>(self) -> Option<Self> {
         let () = T::NONEMPTY;
         let world = T::RANKS;
         let (q, kv) = (self.q_heads.get(), self.kv_heads.get());
-        if !q.is_multiple_of(world) || !kv.is_multiple_of(world) {
+        if !q.is_multiple_of(world) {
             return None;
         }
-        let (lq, lkv) = (q / world, kv / world);
+        // ⭐ FEWER KV HEADS THAN RANKS SHARE THEM: when the world is a whole number of kv heads'
+        // groups, `world / kv` consecutive ranks hold one kv head each — rank `r` the head its
+        // query block reads (`r · kv / world`), since a kv head's query group spans exactly those
+        // ranks' query blocks. Otherwise the kv heads split as the query heads do.
+        let lkv = if kv.is_multiple_of(world) {
+            kv / world
+        } else if world.is_multiple_of(kv) {
+            1
+        } else {
+            return None;
+        };
+        let lq = q / world;
         if !lq.is_multiple_of(lkv) {
             return None;
         }

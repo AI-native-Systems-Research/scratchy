@@ -2507,6 +2507,8 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
         SourceShard::GroupRowBlocks { groups, .. } => rows.is_multiple_of(groups.get()),
+        SourceShard::SharedCols { blocks } => cols.is_multiple_of(blocks.get()),
+        SourceShard::SharedRows { blocks } => rows.is_multiple_of(blocks.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2528,6 +2530,8 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
             SourceShard::GroupRowBlocks { .. } => return Err(SliceRefusal::GroupSplitGemm { id }),
+            SourceShard::SharedCols { blocks } => (disk, SourceShard::SharedRows { blocks }),
+            SourceShard::SharedRows { blocks } => (disk, SourceShard::SharedCols { blocks }),
         }
     } else {
         (SourceShape::lit(rows, cols), shard)
@@ -2599,6 +2603,8 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
         SourceShard::GroupRowBlocks { groups, .. } => rows.is_multiple_of(groups.get()),
+        SourceShard::SharedCols { blocks } => cols.is_multiple_of(blocks.get()),
+        SourceShard::SharedRows { blocks } => rows.is_multiple_of(blocks.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2625,6 +2631,8 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
             SourceShard::GroupRowBlocks { .. } => return Err(SliceRefusal::GroupSplitGemm { id }),
+            SourceShard::SharedCols { blocks } => (disk, SourceShard::SharedRows { blocks }),
+            SourceShard::SharedRows { blocks } => (disk, SourceShard::SharedCols { blocks }),
         }
     } else {
         (SourceShape::lit(rows, cols), shard)
