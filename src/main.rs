@@ -5,6 +5,7 @@
 //!   /book/              docs/*.md + CONTRIBUTING.md, rendered client-side by zero-md
 //!   /metal.html         Metal benchmark runs from data/metal/<machine>/, gzipped JSON
 //!   /spyre.html         Spyre A/B sweeps from data/spyre/, gzipped JSON
+//!   /cuda.html          CUDA runs against vLLM on an H100 from data/cuda/, gzipped JSON
 //!
 //! The site lives on the repo's `site` branch, apart from main, and is built
 //! from a main checkout with this branch checked out at its `site/`: the docs
@@ -22,12 +23,15 @@
 //!   cargo run --release --manifest-path site/Cargo.toml -- serve   render, serve on
 //!       http://localhost:8000/, and re-render (pages reload) on every change;
 //!       `--port N` picks another port, `--no-open` skips opening a browser
+//!   cargo run --release --manifest-path site/Cargo.toml -- cuda-import …  write a CUDA run's
+//!       data file from its results folders (src/cuda/import.rs)
 
 mod archs;
 mod book;
 mod carbon;
 mod charts;
 mod chrome;
+mod cuda;
 mod datafile;
 mod highlight;
 mod landing;
@@ -131,6 +135,7 @@ fn build(site: &Site) -> Result<(), String> {
     println!("{}", archs::build(site, &assets)?);
     println!("{}", metal::build(site, &assets)?);
     println!("{}", spyre::build(site, &assets)?);
+    println!("{}", cuda::build(site, &assets)?);
 
     let broken = book::broken_links(site)?;
     if !broken.is_empty() {
@@ -151,14 +156,21 @@ enum Command {
     Build,
     /// Render, serve, and re-render on every change.
     Serve { port: u16, open: bool },
+    /// Write a CUDA run's data file from its results folders.
+    CudaImport(cuda::import::Import),
 }
 
-const USAGE: &str = "usage: scratchy-site [serve [--port N] [--no-open]]";
+const USAGE: &str = "usage: scratchy-site [serve [--port N] [--no-open]]\n       \
+                     scratchy-site cuda-import <spec> <out dir> [--carried <source>] [--start <file or dir>]... \
+                     [--images <file>] <model>=<dir>...";
 
 fn parse(args: &[String]) -> Result<Command, String> {
     let Some((first, rest)) = args.split_first() else {
         return Ok(Command::Build);
     };
+    if first == "cuda-import" {
+        return cuda::import::args(rest).map(Command::CudaImport);
+    }
     if first != "serve" {
         return Err(USAGE.to_string());
     }
@@ -193,6 +205,9 @@ fn main() -> ExitCode {
     let run = parse(&args).and_then(|cmd| match cmd {
         Command::Build => build(&site),
         Command::Serve { port, open } => serve::run(&site, port, open),
+        Command::CudaImport(import) => cuda::import::write(&import).map(|p| {
+            println!("cuda run written: {}", p.display());
+        }),
     });
     match run {
         Ok(()) => ExitCode::SUCCESS,
