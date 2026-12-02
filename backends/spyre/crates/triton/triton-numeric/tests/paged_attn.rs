@@ -738,17 +738,19 @@ fn a_decode_batch_under_the_gather_floor_matches_spyre_inference() {
 }
 
 /// ⭐ A TRIP OF FOUR PAGES — two kv heads reach the gather floor at four pages a trip
-/// (`trip_blocks`), so the prompt walk gathers `[J · KV]` head-pages a trip and settles its softmax
+/// (`TripWalk`), so the prompt walk gathers its `[KV · J]` head-pages a trip and settles its softmax
 /// state once a trip. Held to an f64 softmax over the same keys; a table with two pages swapped
 /// misses it.
 #[test]
 fn a_trip_of_four_pages_matches_the_page_walk() {
     let (p, nqh, kv, hd, block, pages, nb) = (16usize, 8usize, 2usize, 128usize, 128usize, 9, 8);
     let g = nqh / kv;
-    let j = scratchy_triton_splice::trip_blocks(
+    let j = scratchy_triton_splice::TripWalk::of(
+        p as u32,
         WalkBlocks::new(nz(nb as u32)),
         KvHeads::new(kv as u32),
-    ) as usize;
+    )
+    .blocks() as usize;
     assert_eq!(j, 4, "two kv heads reach the floor at four pages a trip");
     let shape = AttnShape {
         padded_query_len: p as i128,

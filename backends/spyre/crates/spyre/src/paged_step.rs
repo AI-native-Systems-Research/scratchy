@@ -283,15 +283,10 @@ fn reach(window: Option<std::num::NonZeroU32>, pos: usize) -> std::ops::RangeInc
     reach_start(window, pos)..=pos
 }
 
-/// The page index table: `[walk, INT32_ELEMS_PER_STICK]` int32, row `i` holding the walk's block
-/// `i`'s page at column 0 — `table[:, 0] = block_table[s, anchor..anchor + walk]`, the block
-/// table's own zeros past the request's blocks. A causal walk anchors at block 0, so its rows
-/// are the blocks from 0 as they always were.
-///
-/// ⭐ A WALK OF `J > 1` BLOCKS A TRIP ([`PagedStep::trip_blocks`]) gathers each trip's head-pages
-/// in one op instead: `[trips, nkvh · J]`, trip `i`'s entry `h · J + j` the folded cache's row
-/// `page(anchor + i·J + j) · nkvh + h` — kv head `h` of the trip's block `j`, so a head's `J` pages
-/// are its run of the gather ([`page_table_shape`]).
+/// The page index table: the walk's blocks from the anchor — `block_table[s, anchor..anchor +
+/// walk]`, the block table's own zeros (the null page) past the request's blocks — in the step's
+/// [`PageTableForm`]. A causal walk anchors at block 0, so its rows are the blocks from 0 as they
+/// always were.
 pub fn page_table(
     step: &PagedStep,
     blocks: &[PoolPage],
@@ -299,33 +294,90 @@ pub fn page_table(
 ) -> Result<Vec<i32>, PagedStepError> {
     check(step, blocks, rows)?;
     let anchor = first_active(step, rows);
-    let j = step.trip_blocks() as usize;
-    if j > 1 {
-        let nkvh = step.nkvh().get() as usize;
-        let page = |b: usize| blocks.get(anchor + b).map_or(0, |p| p.get() as usize);
-        return Ok((0..step.trips() as usize)
-            .flat_map(|i| (0..nkvh).flat_map(move |h| (0..j).map(move |jj| (i * j + jj, h))))
-            .map(|(b, h)| (page(b) * nkvh + h) as i32)
-            .collect());
-    }
-    let mut t = vec![0i32; step.walk.get() as usize * INT32_ELEMS_PER_STICK];
-    for (i, &page) in blocks
-        .iter()
-        .skip(anchor)
-        .take(step.walk.get() as usize)
-        .enumerate()
-    {
-        t[i * INT32_ELEMS_PER_STICK] = page.get() as i32;
-    }
-    Ok(t)
+    Ok(PageTableForm::of(step).rows(|b| blocks.get(anchor + b).map_or(0, |p| p.get())))
 }
 
-/// The page index table's logical shape ([`page_table`]): `[walk, INT32_ELEMS_PER_STICK]`, or
-/// `[trips, nkvh · J]` for a walk of `J > 1` blocks a trip.
-pub fn page_table_shape(step: &PagedStep) -> [usize; 2] {
-    match step.trip_blocks() as usize {
-        1 => [step.walk.get() as usize, INT32_ELEMS_PER_STICK],
-        j => [step.trips() as usize, step.nkvh().get() as usize * j],
+/// ⭐ THE PAGE INDEX TABLE'S FORM — minted once from the step's walk in trips
+/// ([`PagedStep::trip_walk`]): the one statement of the table's rows, its shape and its card bytes,
+/// which every stager reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTableForm {
+    /// One block a trip — spyre-inference's own `[walk, INT32_ELEMS_PER_STICK]`, row `i` holding
+    /// block `i`'s page at column 0, held on the card one word a trip.
+    Block { walk: WalkBlocks },
+    /// Several blocks a trip: `[trips, nkvh · blocks]`, trip `i`'s entry `h · blocks + j` the folded
+    /// cache's row `page(i · blocks + j) · nkvh + h` — kv head `h` of the trip's block `j`, so a
+    /// head's pages are its run of the trip's one gather — held on the card a row a trip.
+    Trip {
+        walk: scratchy_triton_splice::TripWalk,
+        nkvh: crate::wiring::KvHeads,
+    },
+}
+
+impl PageTableForm {
+    /// The step's form.
+    pub const fn of(step: &PagedStep) -> PageTableForm {
+        let walk = step.trip_walk();
+        if walk.blocks() == 1 {
+            PageTableForm::Block { walk: step.walk }
+        } else {
+            PageTableForm::Trip {
+                walk,
+                nkvh: step.nkvh(),
+            }
+        }
+    }
+
+    /// The logical table's `[rows, cols]`.
+    pub const fn shape(self) -> [usize; 2] {
+        match self {
+            PageTableForm::Block { walk } => [walk.get() as usize, INT32_ELEMS_PER_STICK],
+            PageTableForm::Trip { walk, nkvh } => [
+                walk.trips() as usize,
+                nkvh.get() as usize * walk.blocks() as usize,
+            ],
+        }
+    }
+
+    /// The logical table over the walk's blocks, `page(b)` block `b`'s page (the null page, 0, past
+    /// a request's own — every block of an empty window's).
+    fn rows(self, page: impl Fn(usize) -> u32) -> Vec<i32> {
+        match self {
+            PageTableForm::Block { walk } => {
+                let mut t = vec![0i32; walk.get() as usize * INT32_ELEMS_PER_STICK];
+                for b in 0..walk.get() as usize {
+                    t[b * INT32_ELEMS_PER_STICK] = page(b) as i32;
+                }
+                t
+            }
+            PageTableForm::Trip { walk, nkvh } => {
+                let (j, kv) = (walk.blocks() as usize, nkvh.get() as usize);
+                (0..walk.trips() as usize)
+                    .flat_map(|i| (0..kv).flat_map(move |h| (0..j).map(move |jj| (i * j + jj, h))))
+                    .map(|(b, h)| (page(b) as usize * kv + h) as i32)
+                    .collect()
+            }
+        }
+    }
+
+    /// The card's bytes of the logical table `logical`, a trip's row `step` B from the last.
+    fn card(self, logical: &[u8], step: usize) -> Vec<u8> {
+        match self {
+            // ONE WORD PER TRIP — the logical row's first word (its page id, little-endian).
+            PageTableForm::Block { walk } => {
+                let walk = walk.get() as usize;
+                let mut card = vec![0u8; walk * step];
+                for i in 0..walk {
+                    let src = i * INT32_ELEMS_PER_STICK * 4;
+                    if src + 4 <= logical.len() {
+                        card[i * step..i * step + 4].copy_from_slice(&logical[src..src + 4]);
+                    }
+                }
+                card
+            }
+            // The whole `[nkvh · blocks]` row of gather entries, as a decode batch's chunk ids.
+            PageTableForm::Trip { .. } => pitched(logical, self.shape()[1] * 4, step),
+        }
     }
 }
 
@@ -342,7 +394,7 @@ fn mask_stack_of(step: &PagedStep, q: usize, rows: &StepRows) -> Vec<f32> {
 
 /// One request's mask stack as its law: line `i · q + r` is row `r`'s tile of trip `i`, column `c`
 /// at `kv = anchor · page_slots + i · slots + c`, `slots` the trip's keys (its
-/// [`PagedStep::trip_blocks`] pages side by side): 0 where `window_start(pos(r)) ≤ kv ≤ pos(r)`,
+/// [`PagedStep::trip_walk`] pages side by side): 0 where `window_start(pos(r)) ≤ kv ≤ pos(r)`,
 /// [`MASKED`] elsewhere; `rows: None` (an empty packed slot) attends nothing.
 ///
 /// Stated as each line's ATTENDED RUN ([`Self::attended`]) — the one law the gate's f32 stack
@@ -365,11 +417,11 @@ pub struct CausalStack {
 impl CausalStack {
     /// The stack `step` walks for `q` rows of one request (`None`: an empty window's).
     pub fn of(step: &PagedStep, q: usize, rows: Option<StepRows>) -> CausalStack {
-        let page_slots = step.page_slots as usize;
+        let (page_slots, trip) = (step.page_slots as usize, step.trip_walk());
         CausalStack {
-            walk: step.trips() as usize,
+            walk: trip.trips() as usize,
             q,
-            slots: step.trip_blocks() as usize * page_slots,
+            slots: trip.blocks() as usize * page_slots,
             window: step.window,
             first_key: rows.as_ref().map_or(0, |rows| first_active(step, rows)) * page_slots,
             rows,
@@ -522,10 +574,11 @@ pub fn step_sources(
     reqs: &[RequestStep<'_>],
 ) -> Result<StepSources, PagedStepError> {
     let (stacks, int32) = step_tables(step, reqs)?;
-    // `[trips · w, trip_blocks · page_slots]`: a trip's tiles side by side ([`CausalStack`]).
+    // `[trips · w, trip blocks · page_slots]`: a trip's tiles side by side ([`CausalStack`]).
+    let trip = step.trip_walk();
     let shape = vec![
-        step.trips() as usize * step.extent.per_request().get() as usize,
-        step.trip_blocks() as usize * step.page_slots as usize,
+        trip.trips() as usize * step.extent.per_request().get() as usize,
+        trip.blocks() as usize * step.page_slots as usize,
     ];
     let masks = stacks
         .into_iter()
@@ -559,7 +612,7 @@ fn step_tables(
             .map_err(|e| PagedStepError(format!("request {r}: {}", e.0)))?;
     }
     let nkvh = step.nkvh().get() as usize;
-    let table_shape = page_table_shape(step);
+    let form = PageTableForm::of(step);
     // ⭐ THE WINDOW FAMILY — one window per request the rung packs, window `r`'s three tables
     // at its own tids, each exactly the one-request size.
     let mut masks = Vec::with_capacity(cap);
@@ -569,16 +622,10 @@ fn step_tables(
             scratchy_triton_splice::paged_window_of_class(step.class.index(), r as u32, table)
         };
         // THE PAGE INDEX TABLE — request `r`'s page ids, one trip's a row; an empty window's
-        // rows stay zero — page 0, the null page (its folded rows `h` at a trip of several).
+        // blocks are all page 0, the null page.
         let table = match reqs.get(r) {
             Some(req) => page_table(step, req.blocks, &req.rows)?,
-            None if step.trip_blocks() > 1 => {
-                let j = step.trip_blocks() as usize;
-                (0..table_shape[0])
-                    .flat_map(|_| (0..nkvh).flat_map(move |h| std::iter::repeat_n(h as i32, j)))
-                    .collect()
-            }
-            None => vec![0i32; table_shape[0] * table_shape[1]],
+            None => form.rows(|_| 0),
         };
         // THE MASK STACK — request `r`'s stack over its own rows, or the fully-masked tile of
         // an empty window.
@@ -588,7 +635,7 @@ fn step_tables(
         // request's last real one).
         let query = QueryRowIndex::of_request(step, r as u32).words();
         use scratchy_triton_splice::WindowTable as W;
-        int32.push((tid(W::PageTable), le_words(table), table_shape.to_vec()));
+        int32.push((tid(W::PageTable), le_words(table), form.shape().to_vec()));
         int32.push((tid(W::QueryRows), le_words(query), vec![w]));
         masks.push((tid(W::Mask), mask));
     }
@@ -881,17 +928,17 @@ pub struct RequestStep<'a> {
     pub rows: StepRows,
 }
 
-/// [`step_sources`] on the card: page tables pitched one word per trip at the card's walk step,
-/// each mask stack as its law ([`CardMask::Causal`], written by the card in its own fp16), word
-/// tables verbatim. The pool statics (`kv_row_pool`, the int32 zero) are staged once at load
-/// ([`card_statics`]), never per step.
+/// [`step_sources`] on the card: page tables a trip's row at the card's walk step
+/// ([`PageTableForm`]), each mask stack as its law ([`CardMask::Causal`], written by the card in its
+/// own fp16), word tables verbatim. The pool statics (`kv_row_pool`, the int32 zero) are staged once
+/// at load ([`card_statics`]), never per step.
 pub fn card_step_sources(
     step: &SequenceStep,
     reqs: &[RequestStep<'_>],
 ) -> Result<CardSources, PagedStepError> {
     let (stacks, logical_int32) = step_tables(step, reqs)?;
-    let (walk, cap) = (
-        step.walk.get() as usize,
+    let (form, cap) = (
+        PageTableForm::of(step),
         step.extent.requests().get() as usize,
     );
     let trip = step.card_walk_step() as usize;
@@ -912,21 +959,7 @@ pub fn card_step_sources(
             if !page_tables.contains(&tid) {
                 return (tid, bytes);
             }
-            // ⭐ A TRIP OF SEVERAL BLOCKS reads its whole `[nkvh · J]` row of gather entries: the
-            // row at trip `i`'s stride, as a decode batch's chunk ids are.
-            if step.trip_blocks() > 1 {
-                return (tid, pitched(&bytes, page_table_shape(step)[1] * 4, trip));
-            }
-            // ⭐ ONE WORD PER TRIP — the logical row's first word (its page id, little-endian)
-            // at trip `i`'s stride; the card holds the table one block per trip.
-            let mut card = vec![0u8; walk * trip];
-            for i in 0..walk {
-                let src = i * INT32_ELEMS_PER_STICK * 4;
-                if src + 4 <= bytes.len() {
-                    card[i * trip..i * trip + 4].copy_from_slice(&bytes[src..src + 4]);
-                }
-            }
-            (tid, card)
+            (tid, form.card(&bytes, trip))
         })
         .collect();
     // THE MASK STACKS — each window's law, which each card writes in its own fp16 (`CardTable`):
@@ -1378,7 +1411,7 @@ mod tests {
             walk: wb(3),
             ..step()
         };
-        assert_eq!(s.trip_blocks(), 1);
+        assert_eq!(s.trip_walk().blocks(), 1);
         s
     }
 
@@ -1433,8 +1466,8 @@ mod tests {
     #[test]
     fn a_trip_of_four_blocks_stages_its_head_pages_and_side_by_side_tiles() {
         let s = step();
-        assert_eq!((s.trip_blocks(), s.trips()), (4, 1));
-        assert_eq!(page_table_shape(&s), [1, 8]);
+        assert_eq!((s.trip_walk().blocks(), s.trip_walk().trips()), (4, 1));
+        assert_eq!(PageTableForm::of(&s).shape(), [1, 8]);
         let rows = StepRows::new(3, 5, 2).unwrap();
         let blocks = pages(&[2, 0]);
         assert_eq!(
@@ -1516,7 +1549,7 @@ mod tests {
             window: Some(nz32(6)),
             ..step()
         };
-        assert_eq!(t.trip_blocks(), 4);
+        assert_eq!(t.trip_walk().blocks(), 4);
         assert_eq!(
             page_table(&t, &blocks, &rows).unwrap(),
             vec![2, 4, 6, 0, 3, 5, 7, 1]
@@ -1611,8 +1644,8 @@ mod tests {
         assert_eq!(
             sa,
             &[
-                s.trips() as usize * 3,
-                (s.trip_blocks() * s.page_slots) as usize
+                s.trip_walk().trips() as usize * 3,
+                (s.trip_walk().blocks() * s.page_slots) as usize
             ],
             "one window's rows, the walk's trips, a trip's tiles side by side"
         );
@@ -1998,10 +2031,10 @@ mod tests {
             }],
         )
         .unwrap();
-        // A trip's tile is its pages' tiles side by side: `[trips · rows, trip_blocks · slots]`.
+        // A trip's tile is its pages' tiles side by side: `[trips · rows, trip blocks · slots]`.
         let (n, w) = (
-            (s.trips() * s.rows()) as usize,
-            (s.trip_blocks() * s.page_slots) as usize,
+            (s.trip_walk().trips() * s.rows()) as usize,
+            (s.trip_walk().blocks() * s.page_slots) as usize,
         );
         let mask = card.masks[0].1.card_values();
         assert_eq!(mask.len(), logical.len());

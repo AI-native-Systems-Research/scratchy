@@ -2433,18 +2433,51 @@ pub fn walk_buckets(pages: u32) -> Vec<u32> {
     buckets
 }
 
-/// ⭐ THE BLOCKS ONE PROMPT-WALK TRIP READS — `GATHER_FLOOR / kv_heads` pages, so a trip gathers the
-/// gather floor's head-pages (`J · kv_heads = 8`): the tile one page is at eight kv heads, at every
-/// width. The trip is spyre-inference's one-chunk batched walk (`batched_decode_head_major.py`,
-/// `reduce_chunk`) over those pages, its softmax state and output rescale paid once a trip instead of
-/// once a page. One page when the kv heads already reach the floor, and when the walk does not
-/// divide into whole trips (a gather under the floor has no addressing): the page-at-a-time walk.
-pub const fn trip_blocks(walk: WalkBlocks, nkvh: KvHeads) -> u32 {
-    let (floor, kv) = (BatchChunking::GATHER_FLOOR, nkvh.get());
-    if kv >= floor || !floor.is_multiple_of(kv) || !walk.get().is_multiple_of(floor / kv) {
-        return 1;
+/// ⭐ A PER-SEQUENCE WALK IN TRIPS — its blocks `trips · blocks`, a trip the `blocks` the prefill
+/// kernel's `TRIP_BLOCKS` names. Minted only by [`Self::of`]: `GATHER_FLOOR / kv_heads` blocks a
+/// trip, so a prompt trip gathers the gather floor's head-pages (`J · kv_heads = 8`), the tile one
+/// page is at eight kv heads, at every width. The trip's pages sit side by side and the page body
+/// runs over them, its softmax state and output rescale paid once a trip instead of once a page.
+/// One block a trip when the walk is the decode kernel's (one query row), when the kv heads already
+/// reach the floor, and when the walk does not divide into whole trips (a gather under the floor has
+/// no addressing): the page-at-a-time walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripWalk {
+    blocks: std::num::NonZeroU32,
+    trips: std::num::NonZeroU32,
+}
+
+impl TripWalk {
+    /// The law, for a walk of `walk` blocks over `nkvh` kv heads at `rows` query rows a request.
+    pub const fn of(rows: u32, walk: WalkBlocks, nkvh: KvHeads) -> TripWalk {
+        let (floor, kv) = (BatchChunking::GATHER_FLOOR, nkvh.get());
+        let page_at_a_time = TripWalk {
+            blocks: std::num::NonZeroU32::MIN,
+            trips: walk.nonzero(),
+        };
+        if rows == 1 || kv >= floor || !floor.is_multiple_of(kv) {
+            return page_at_a_time;
+        }
+        match (
+            std::num::NonZeroU32::new(floor / kv),
+            std::num::NonZeroU32::new(walk.get() / (floor / kv)),
+        ) {
+            (Some(blocks), Some(trips)) if walk.get().is_multiple_of(blocks.get()) => {
+                TripWalk { blocks, trips }
+            }
+            _ => page_at_a_time,
+        }
     }
-    floor / kv
+
+    /// The blocks one trip reads: the kernel's `TRIP_BLOCKS`.
+    pub const fn blocks(self) -> u32 {
+        self.blocks.get()
+    }
+
+    /// The trips the walk relaunches its body.
+    pub const fn trips(self) -> u32 {
+        self.trips.get()
+    }
 }
 
 /// ⭐ THE CHUNK LADDER — the fine rungs ONE family walks by: a solo (one-request) prompt chunk of
@@ -3619,7 +3652,8 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
                 "PADDED_QUERY_LEN",
                 int_at(d.per_request, padded_query_len.get()),
             ));
-            constexprs.push(("TRIP_BLOCKS", int(trip_blocks(blocks, heads.kv_heads()))));
+            let trip = TripWalk::of(padded_query_len.get(), blocks, heads.kv_heads());
+            constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
             attn_row()
         }
     };
@@ -6564,7 +6598,7 @@ mod walk_on_the_card {
         .expect("the walk mints")
     }
 
-    /// ⭐ A PROMPT TRIP OF FOUR PAGES ([`trip_blocks`]) — at tp/4's two kv heads, a 512-row chunk
+    /// ⭐ A PROMPT TRIP OF FOUR PAGES ([`TripWalk`]) — at tp/4's two kv heads, a 512-row chunk
     /// walks its pages four at a time: each kv head's four pages gathered in one op, their Kᵀ side
     /// by side (the batched transpose's blocks, no byte moved) and their V merged by stick runs, so
     /// the trip is today's page body over 512 keys — its softmax state and output rescale paid once

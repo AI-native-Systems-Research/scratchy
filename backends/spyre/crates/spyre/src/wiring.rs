@@ -948,25 +948,21 @@ impl PagedStep {
         rows as u64 * Df::Fp16.elems_per_stick() as u64 * 2
     }
 
-    /// ⭐ THE BLOCKS ONE TRIP OF THE PROMPT WALK READS — `scratchy_triton_splice::trip_blocks` at the
-    /// step's walk and kv heads, the prefill kernel's own `TRIP_BLOCKS`. One for the decode kernels
-    /// (one row a request, or a decode batch), whose trips are their own.
-    pub const fn trip_blocks(self) -> u32 {
-        if self.batch().is_some() || self.extent.per_request().get() == 1 {
-            return 1;
-        }
-        scratchy_triton_splice::trip_blocks(self.walk, self.nkvh())
-    }
-
-    /// The trips the walk relaunches its body: its blocks, [`Self::trip_blocks`] a trip.
-    pub const fn trips(self) -> u32 {
-        self.walk.get() / self.trip_blocks()
+    /// ⭐ THE WALK IN TRIPS — the splice's one law ([`scratchy_triton_splice::TripWalk::of`]) at the
+    /// step's query rows a request, walk and kv heads: the prefill kernel's own `TRIP_BLOCKS` and the
+    /// trips its body relaunches. A decode batch walks one row a sequence.
+    pub const fn trip_walk(self) -> scratchy_triton_splice::TripWalk {
+        let rows = match self.paged_rows {
+            crate::paged_step::PagedRows::Sequence => self.extent.per_request().get(),
+            crate::paged_step::PagedRows::Batch => 1,
+        };
+        scratchy_triton_splice::TripWalk::of(rows, self.walk, self.nkvh())
     }
 
     /// ⭐ ONE WINDOW'S PAGE TABLE ON THE CARD, in bytes — one row per walked block, each at the
     /// walk's card step ([`Self::card_walk_step`]). The ONE size both the placement
     /// ([`Self::card_placements`]) and the card stager (`paged_step::card_step_sources`) read. A
-    /// walk of several blocks a trip ([`Self::trip_blocks`]) stages one row a trip, a prefix of it:
+    /// walk of several blocks a trip ([`Self::trip_walk`]) stages one row a trip, a prefix of it:
     /// the placement holds the pool's whole walk, and a shorter one may take a trip a block.
     pub const fn card_window_table_bytes(self) -> usize {
         self.walk.get() as usize * self.card_walk_step() as usize

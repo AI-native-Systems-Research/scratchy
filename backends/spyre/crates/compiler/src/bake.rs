@@ -3234,7 +3234,7 @@ impl<T: ktir_superdsc::collective::Tp> PooledSession for Declared<T> {
                     );
                 };
                 let staged = step.at_walk(staged);
-                if (staged.trips(), staged.card_walk_step())
+                if (staged.trip_walk().trips(), staged.card_walk_step())
                     != (emitted.trips, u64::from(emitted.step_bytes))
                 {
                     panic!(
@@ -3244,7 +3244,7 @@ impl<T: ktir_superdsc::collective::Tp> PooledSession for Declared<T> {
                          them",
                         self.base,
                         step.class,
-                        staged.trips(),
+                        staged.trip_walk().trips(),
                         staged.card_walk_step(),
                         emitted.trips,
                         emitted.step_bytes

@@ -18,7 +18,7 @@ theirs, in their order:
 The walk is `walk_tiles` at `SPYRE_ATTN_FOR_EACH_TILE=1` (their default): ONE block body over
 `num_blocks` trips, the carry seeded `(-inf, 0, 0)`.
 
-⭐ A TRIP OF `TRIP_BLOCKS` PAGES (`scratchy_triton_splice::trip_blocks`: the gather floor's eight
+⭐ A TRIP OF `TRIP_BLOCKS` PAGES (`scratchy_triton_splice::TripWalk`: the gather floor's eight
 head-pages, `8 / num_kv_heads` pages, when they divide the walk). Their block body over the trip's
 pages side by side — `TRIP_BLOCKS * block_size` keys — so the running max, sum and output rescale
 are paid once a trip, not once a page; the online softmax is the same law over wider tiles. Its

@@ -544,11 +544,7 @@ fn rmsnorm_chain_from(
     };
     consumed.push(root_v);
     let deep = f.ops_deep();
-    let sole_reader = |v: Ssa| -> Option<&ktir_core::ir::Operation<'static>> {
-        let mut it = deep.iter().copied().filter(|o| o.operands.contains(&v));
-        let first = it.next()?;
-        it.next().is_none().then_some(first)
-    };
+    let sole_reader = |v: Ssa| sole_reader_in(&deep, v);
     // The rank walk is OPTIONAL in shape but its ops are consumed when present: a producer that
     // broadcasts `r` to `[rows, cols]` states expand/collapse/broadcast, and one that keeps it rank-2
     // states none of them.
@@ -1243,14 +1239,7 @@ fn head_major_pair(
     let n = |e: &crate::extent::Extent| i64::from(e.get());
     let res = op.result?;
     let deep = f.ops_deep();
-    let sole_reader = |v: Ssa| {
-        let mut rs = deep
-            .iter()
-            .copied()
-            .filter(move |o| o.operands.contains(&v));
-        let first = rs.next();
-        if rs.next().is_some() { None } else { first }
-    };
+    let sole_reader = |v: Ssa| sole_reader_in(&deep, v);
     let perm_102 = |o: &ktir_core::ir::Operation<'static>| {
         o.op_type == OpKind::LinalgTranspose
             && o.attributes.iter().any(|(k, v)| {
@@ -1317,10 +1306,9 @@ struct SideBySide {
     last: Ssa,
 }
 
-/// The sole reader of `v` in `f`, when it has exactly one.
-fn sole_reader_of<'f>(f: &'f IRFunction<'static>, v: Ssa) -> Option<&'f Operation<'static>> {
-    let deep = f.ops_deep();
-    let mut readers = deep.into_iter().filter(|o| o.operands.contains(&v));
+/// The sole reader of `v` among a function's ops (`f.ops_deep()`), when it has exactly one.
+fn sole_reader_in<'f>(deep: &[&'f Operation<'static>], v: Ssa) -> Option<&'f Operation<'static>> {
+    let mut readers = deep.iter().copied().filter(|o| o.operands.contains(&v));
     let first = readers.next()?;
     readers.next().is_none().then_some(first)
 }
@@ -1348,7 +1336,8 @@ fn blocks_side_by_side(
     if *cc != i64::from(c) || c2 != cc || r2 != r || b * j != *bj || *j < 2 || cc % stick != 0 {
         return None;
     }
-    let t = sole_reader_of(f, res)?;
+    let deep = f.ops_deep();
+    let t = sole_reader_in(&deep, res)?;
     let perm = t.attributes.iter().find_map(|(k, v)| match (k, v) {
         (AttrKey::Permutation, Attr::IntList(p)) => Some(*p),
         _ => None,
@@ -1360,7 +1349,7 @@ fn blocks_side_by_side(
     if dims(t_res)? != [*b, *r, *j, *cc] {
         return None;
     }
-    let last = sole_reader_of(f, t_res)?;
+    let last = sole_reader_in(&deep, t_res)?;
     let last_res = last.result?;
     if last.op_type != OpKind::TensorReshape || dims(last_res)? != [*b, *r, j * cc] {
         return None;
