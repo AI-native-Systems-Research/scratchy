@@ -6612,6 +6612,40 @@ mod walk_on_the_card {
         }
     }
 
+    /// ⭐ ONE TRIP OF FOUR PAGES — a first 512-row chunk's walk is its own four pages, one trip, and
+    /// a short chunk's too: the walk states no loop to relaunch, and the trip lowers straight-line
+    /// and writes the output.
+    #[test]
+    fn a_one_trip_walk_of_four_pages_lowers_straight_line() {
+        for mq in [512u32, 64, 7] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(mq, 4, 128, 2, 64);
+            let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
+            allocate_paged_cache(&node, &layout).expect("the cache allocates");
+            let mut sym = 0i64;
+            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                ktir_superdsc::collective::TpWorld<1>,
+            >(
+                &node,
+                Some(&layout),
+                &mut sym,
+                &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+            )
+            .unwrap_or_else(|e| panic!("mq={mq}: the one-trip walk lowers: {}", e.message));
+            assert!(
+                ops.iter().all(|e| e.walk.is_none()),
+                "mq={mq}: one trip relaunches nothing"
+            );
+            let out = ktir_superdsc::place::act_name((node.bindings.len() - 1) as u32);
+            assert!(
+                ops.iter().any(|e| e
+                    .arg_bindings
+                    .iter()
+                    .any(|a| !a.is_input && a.buffer == out)),
+                "mq={mq}: some op writes the stored output {out}"
+            );
+        }
+    }
+
     /// ⭐ A PROMPT CHUNK UNDER TRITON'S SCATTER FLOOR WRITES ITS OUTPUT. Under 8 query rows the
     /// prefill kernel stores its attention as the tile at the first row the index names
     /// (`out_tile.store([first, 0], attn)`), not by a scatter; the lowering must still write `out`.

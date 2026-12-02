@@ -522,9 +522,10 @@ pub fn step_sources(
     reqs: &[RequestStep<'_>],
 ) -> Result<StepSources, PagedStepError> {
     let (stacks, int32) = step_tables(step, reqs)?;
+    // `[trips · w, trip_blocks · page_slots]`: a trip's tiles side by side ([`CausalStack`]).
     let shape = vec![
-        step.walk.get() as usize * step.extent.per_request().get() as usize,
-        step.page_slots as usize,
+        step.trips() as usize * step.extent.per_request().get() as usize,
+        step.trip_blocks() as usize * step.page_slots as usize,
     ];
     let masks = stacks
         .into_iter()
@@ -1370,22 +1371,34 @@ mod tests {
         assert!(batch_sources(&bat(s), &[BatchSeq { blocks: &a, pos: 8 }]).is_err());
     }
 
-    /// A 3-row chunk at positions 5, 6 and a pad row repeating 6, over blocks `[2, 0]`.
+    /// The fixture at a walk of three blocks — one block a trip (three is no whole number of the
+    /// fixture's four-page trips), the page walk spyre-inference's own tables state.
+    fn page_walk_step() -> PagedStep {
+        let s = PagedStep {
+            walk: wb(3),
+            ..step()
+        };
+        assert_eq!(s.trip_blocks(), 1);
+        s
+    }
+
+    /// A 3-row chunk at positions 5, 6 and a pad row repeating 6, over blocks `[2, 0]`, walking a
+    /// block a trip.
     #[test]
     fn the_tables_follow_spyre_inference_s_laws() {
-        let s = step();
+        let s = page_walk_step();
         let rows = StepRows::new(3, 5, 2).unwrap();
         let blocks = pages(&[2, 0]);
         let pt = page_table(&s, &blocks, &rows).unwrap();
         assert_eq!(
             pt.len(),
-            4 * INT32_ELEMS_PER_STICK,
+            3 * INT32_ELEMS_PER_STICK,
             "one int32 stick per walked block"
         );
         let col0: Vec<i32> = pt.iter().step_by(INT32_ELEMS_PER_STICK).copied().collect();
         assert_eq!(
             col0,
-            vec![2, 0, 0, 0],
+            vec![2, 0, 0],
             "the blocks, then the block table's zeros"
         );
         assert!(
@@ -1401,7 +1414,7 @@ mod tests {
             vec![1, 2, 2, 5, 6, 6]
         );
         let m = mask_stack(&s, &rows);
-        assert_eq!(m.len(), 4 * 3 * 4, "walk · rows tiles of page_slots");
+        assert_eq!(m.len(), 3 * 3 * 4, "walk · rows tiles of page_slots");
         // Row 0 (position 5) attends positions 0..=5: block 0 whole, block 1 slots 0..=1.
         assert_eq!(&m[0..4], &[0.0; 4]);
         assert_eq!(&m[12..16], &[0.0, 0.0, MASKED, MASKED]);
@@ -1413,6 +1426,47 @@ mod tests {
         assert_eq!(kv_row_pool(&s), (0..8).collect::<Vec<i32>>());
     }
 
+    /// ⭐ THE SAME CHUNK OVER A TRIP OF FOUR BLOCKS — the fixture's four-block walk at its two kv
+    /// heads is one trip of the gather floor's eight head-pages: the page table one row a trip of
+    /// folded rows, kv head `h`'s pages `page · 2 + h` one after another (the null page's rows past
+    /// the request's blocks), and the mask stack's lines the trip's four tiles side by side.
+    #[test]
+    fn a_trip_of_four_blocks_stages_its_head_pages_and_side_by_side_tiles() {
+        let s = step();
+        assert_eq!((s.trip_blocks(), s.trips()), (4, 1));
+        assert_eq!(page_table_shape(&s), [1, 8]);
+        let rows = StepRows::new(3, 5, 2).unwrap();
+        let blocks = pages(&[2, 0]);
+        assert_eq!(
+            page_table(&s, &blocks, &rows).unwrap(),
+            vec![4, 0, 0, 0, 5, 1, 1, 1],
+            "kv head 0's four pages, then kv head 1's"
+        );
+        let m = mask_stack(&s, &rows);
+        assert_eq!(
+            m.len(),
+            3 * 16,
+            "one trip's rows, four tiles of page_slots wide"
+        );
+        // Row 0 (position 5) attends keys 0..=5 of the trip's sixteen.
+        assert_eq!(&m[0..6], &[0.0; 6]);
+        assert!(m[6..16].iter().all(|&v| v == MASKED));
+        // The pad row (2) is position 6.
+        assert_eq!(&m[32..39], &[0.0; 7]);
+        assert!(m[39..48].iter().all(|&v| v == MASKED));
+        // The trip's stack holds the page walk's tiles, side by side.
+        let paged = mask_stack(&page_walk_step(), &rows);
+        for r in 0..3 {
+            for b in 0..3 {
+                assert_eq!(
+                    &m[r * 16 + b * 4..r * 16 + b * 4 + 4],
+                    &paged[(b * 3 + r) * 4..(b * 3 + r) * 4 + 4],
+                    "row {r}, block {b}"
+                );
+            }
+        }
+    }
+
     /// A windowed step stages the reference's active window: W 6 over 4-slot pages, rows at 9, 10,
     /// 11. The earliest query reaches from 4 (block 1); the page table names the anchored blocks
     /// and each tile is keyed by absolute positions.
@@ -1420,7 +1474,7 @@ mod tests {
     fn a_windowed_step_stages_the_reference_s_active_window() {
         let s = PagedStep {
             window: Some(nz32(6)),
-            ..step()
+            ..page_walk_step()
         };
         let rows = StepRows::new(3, 9, 3).unwrap();
         let blocks = pages(&[0, 1, 2, 3]);
@@ -1430,11 +1484,10 @@ mod tests {
             "the earliest query reaches from 4"
         );
         assert_eq!(s.span(&rows), 8, "end 12 less the anchor's 4 positions");
-        // The table names the walk's own blocks — 1, 2, 3 — then the block table's zero past
-        // the request's four.
+        // The table names the walk's own blocks — 1, 2, 3.
         let pt = page_table(&s, &blocks, &rows).unwrap();
         let col0: Vec<i32> = pt.iter().step_by(INT32_ELEMS_PER_STICK).copied().collect();
-        assert_eq!(col0, vec![1, 2, 3, 0]);
+        assert_eq!(col0, vec![1, 2, 3]);
         // The stack: trip i covers the absolute positions (1 + i)·4 + c. Row 0 (position 9)
         // attends [4, 9], row 1 (position 10) [5, 10], row 2 (position 11) [6, 11].
         let m = mask_stack(&s, &rows);
@@ -1456,6 +1509,33 @@ mod tests {
             m[24..].iter().all(|&v| v == MASKED),
             "trips past the window are fully masked"
         );
+        // ⭐ The same window over a trip of four blocks: the anchored blocks 1, 2, 3 and the block
+        // table's zero past the request's four, kv head by kv head; one trip's keys from the
+        // anchor's position 4, sixteen wide.
+        let t = PagedStep {
+            window: Some(nz32(6)),
+            ..step()
+        };
+        assert_eq!(t.trip_blocks(), 4);
+        assert_eq!(
+            page_table(&t, &blocks, &rows).unwrap(),
+            vec![2, 4, 6, 0, 3, 5, 7, 1]
+        );
+        let m = mask_stack(&t, &rows);
+        let line = |lo: usize, hi: usize| -> Vec<f32> {
+            (0..16)
+                .map(|c| {
+                    if (lo..=hi).contains(&(4 + c)) {
+                        0.0
+                    } else {
+                        MASKED
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(&m[0..16], line(4, 9).as_slice(), "row 0: [4, 9]");
+        assert_eq!(&m[16..32], line(5, 10).as_slice(), "row 1: [5, 10]");
+        assert_eq!(&m[32..48], line(6, 11).as_slice(), "row 2: [6, 11]");
     }
 
     /// A WINDOW THAT COVERS THE SEQUENCE IS CAUSAL — the earliest query's reach opens at or
@@ -1528,7 +1608,14 @@ mod tests {
         assert_eq!(tbl(&src, wt(0, W::QueryRows)), (0..3).collect::<Vec<i32>>());
         assert_eq!(tbl(&src, wt(1, W::QueryRows)), (3..6).collect::<Vec<i32>>());
         let (ma, sa) = mask_at(&src, wt(0, W::Mask));
-        assert_eq!(sa, &[4 * 3, 4], "one window's rows, the walk's trips");
+        assert_eq!(
+            sa,
+            &[
+                s.trips() as usize * 3,
+                (s.trip_blocks() * s.page_slots) as usize
+            ],
+            "one window's rows, the walk's trips, a trip's tiles side by side"
+        );
         assert_eq!(ma, mask_stack_of(&s, 3, &ra).as_slice());
         assert_eq!(
             mask_at(&src, wt(1, W::Mask)).0,
@@ -1574,10 +1661,36 @@ mod tests {
             view: crate::wiring::ContextPages::new(nz32(8)),
             pages: pool(8),
             extent: pair(3, 2),
-            ..step()
+            ..page_walk_step()
         };
         let a = pages(&[2, 3]);
         let ra = StepRows::new(3, 5, 2).unwrap();
+        // ⭐ At a trip of four blocks the empty window's one trip row is the null page's folded
+        // rows, kv head by kv head, and its one trip tile fully masked.
+        let trip =
+            step_sources(&seq(PagedStep { walk: wb(4), ..s }), &[req(&a, ra)]).expect("stages");
+        let empty = |src: &StepSources, table: W| {
+            let tid = scratchy_triton_splice::paged_window_of_class(
+                crate::wiring::AttnClass::FIRST.index(),
+                1,
+                table,
+            );
+            (
+                src.int32
+                    .iter()
+                    .find(|(t, ..)| *t == tid)
+                    .map(|(_, b, _)| ints(b)),
+                src.masks.iter().find(|(t, ..)| *t == tid).cloned(),
+            )
+        };
+        assert_eq!(
+            empty(&trip, W::PageTable).0,
+            Some(vec![0, 0, 0, 0, 1, 1, 1, 1])
+        );
+        let (_, mask) = empty(&trip, W::Mask);
+        let (.., m, shape) = mask.expect("staged");
+        assert_eq!(shape, vec![3, 16]);
+        assert!(m.iter().all(|&v| v == MASKED));
         let src = step_sources(&seq(s), &[req(&a, ra)]).expect("stages");
         let wt = |r: u32, table: W| {
             scratchy_triton_splice::paged_window_of_class(
@@ -1595,14 +1708,14 @@ mod tests {
                     .1,
             )
         };
-        assert_eq!(tbl(wt(1, W::PageTable)), vec![0; 4 * INT32_ELEMS_PER_STICK]);
+        assert_eq!(tbl(wt(1, W::PageTable)), vec![0; 3 * INT32_ELEMS_PER_STICK]);
         assert_eq!(tbl(wt(1, W::QueryRows)), (3..6).collect::<Vec<i32>>());
         let (.., m, shape) = src
             .masks
             .iter()
             .find(|(t, ..)| *t == wt(1, W::Mask))
             .expect("staged");
-        assert_eq!(shape, &[4 * 3, 4]);
+        assert_eq!(shape, &[3 * 3, 4]);
         assert!(
             m.iter().all(|&v| v == MASKED),
             "the empty window is fully masked"
@@ -1811,7 +1924,7 @@ mod tests {
     /// the bytes one trip moves the mask tile — and nothing else of the step moves.
     #[test]
     fn the_card_holds_the_page_table_one_block_per_trip() {
-        let s = step();
+        let s = page_walk_step();
         let rows = StepRows::new(3, 5, 2).unwrap();
         let blocks = pages(&[2, 3]);
         let card = card_step_sources(
@@ -1828,11 +1941,27 @@ mod tests {
         assert_eq!(table.len(), s.walk.get() as usize * pitch / 4);
         for (i, &v) in table.iter().enumerate() {
             let want = match i * 4 % pitch {
-                0 => [2, 3, 0, 0][i * 4 / pitch],
+                0 => [2, 3, 0][i * 4 / pitch],
                 _ => 0,
             };
             assert_eq!(v, want, "word {i}");
         }
+        // ⭐ A trip of four blocks holds its whole row of gather entries at the trip's pitch —
+        // the same `rows · 128` B, the step the trip's tile moves.
+        let t = step();
+        let trip = card_step_sources(
+            &seq(t),
+            &[RequestStep {
+                blocks: &blocks,
+                rows,
+            }],
+        )
+        .unwrap();
+        assert_eq!(t.card_walk_step() as usize, pitch);
+        let row = ints(trip.words(t.page_table()).unwrap());
+        assert_eq!(row.len(), pitch / 4, "one trip");
+        assert_eq!(&row[..8], &[4, 6, 0, 0, 5, 7, 1, 1]);
+        assert!(row[8..].iter().all(|&v| v == 0));
         assert_eq!(
             ints(card.words(s.write_rows()).unwrap()),
             write_rows(&s, &blocks, &rows).unwrap()
@@ -1869,7 +1998,11 @@ mod tests {
             }],
         )
         .unwrap();
-        let (n, w) = ((s.walk.get() * s.rows()) as usize, s.page_slots as usize);
+        // A trip's tile is its pages' tiles side by side: `[trips · rows, trip_blocks · slots]`.
+        let (n, w) = (
+            (s.trips() * s.rows()) as usize,
+            (s.trip_blocks() * s.page_slots) as usize,
+        );
         let mask = card.masks[0].1.card_values();
         assert_eq!(mask.len(), logical.len());
         for r in 0..n {
@@ -1894,7 +2027,7 @@ mod tests {
         let got = card_batch_sources(&bat(b), &seqs).unwrap().masks[0]
             .1
             .card_values();
-        let n = shape[0];
+        let (n, w) = (shape[0], shape[1]);
         for r in 0..n {
             for c in 0..w {
                 assert_eq!(
@@ -2109,10 +2242,10 @@ mod tests {
     /// graph's rows — every row naming its OWN request's cache slot.
     #[test]
     fn a_packed_step_stages_each_request_at_its_own_window() {
-        // Two requests of 3 rows over a 6-row graph, the pool and walk of `step()`.
+        // Two requests of 3 rows over a 6-row graph, the pool of `step()` walked a block a trip.
         let s = PagedStep {
             extent: pair(3, 2),
-            ..step()
+            ..page_walk_step()
         };
         let (trip, slots, nkvh) = (s.card_walk_step() as usize, 4, 2);
         assert_eq!(trip, 3 * 128);
@@ -2139,8 +2272,8 @@ mod tests {
         // own blocks.
         for (r, blocks) in [(0u32, &a[..]), (1, &b[..])] {
             let table = ints(card.words(wtid(r, W::PageTable)).unwrap());
-            assert_eq!(table.len(), 4 * trip / 4, "window {r}'s table");
-            for i in 0..4 {
+            assert_eq!(table.len(), 3 * trip / 4, "window {r}'s table");
+            for i in 0..3 {
                 let want = blocks.get(i).copied().unwrap_or(PoolPage::NULL).get() as i32;
                 assert_eq!(table[i * trip / 4], want, "request {r} block {i}");
             }
@@ -2155,7 +2288,7 @@ mod tests {
                 .find(|(t, _)| *t == wtid(r, W::Mask))
                 .map(|(_, m)| m.card_values())
                 .unwrap();
-            assert_eq!(got.len(), 4 * 3 * slots, "window {r}'s stack");
+            assert_eq!(got.len(), 3 * 3 * slots, "window {r}'s stack");
             assert_eq!(&got[..], &want[..], "request {r}");
         }
         // THE WRITE ROWS — packed `[nkvh · 6]`, head-major: request `r`'s row `j` from its own
@@ -2196,12 +2329,12 @@ mod tests {
         for r in 0..2u32 {
             assert_eq!(
                 size(wtid(r, W::PageTable)),
-                4 * 3 * 128,
+                3 * 3 * 128,
                 "window {r}'s page table"
             );
             assert_eq!(
                 size(wtid(r, W::Mask)),
-                (4 * 3 * 4 * 2) as u64,
+                (3 * 3 * 4 * 2) as u64,
                 "window {r}'s mask"
             );
             assert_eq!(size(wtid(r, W::QueryRows)), 128, "window {r}'s query rows");
@@ -2231,7 +2364,7 @@ mod tests {
     fn an_empty_slot_is_no_request_s() {
         let s = PagedStep {
             extent: pair(3, 2),
-            ..step()
+            ..page_walk_step()
         };
         let trip = s.card_walk_step() as usize;
         let wtid = |r: u32, table: W| ktir_superdsc::reserved_tids::paged_window_tid(r, table);
@@ -2247,8 +2380,8 @@ mod tests {
         .unwrap();
         // The empty window's page table rows are zero — page 0, the null page.
         let table = ints(card.words(wtid(1, W::PageTable)).unwrap());
-        assert_eq!(table.len(), 4 * trip / 4);
-        for i in 0..4 {
+        assert_eq!(table.len(), 3 * trip / 4);
+        for i in 0..3 {
             assert_eq!(table[i * trip / 4], 0, "empty window block {i}");
         }
         // Its mask stack is fully `MASKED` — the finite all-masked tile.
@@ -2258,7 +2391,7 @@ mod tests {
             .find(|(t, _)| *t == wtid(1, W::Mask))
             .map(|(_, m)| m.card_values())
             .unwrap();
-        assert_eq!(empty_mask.len(), 4 * 3 * 4);
+        assert_eq!(empty_mask.len(), 3 * 3 * 4);
         assert!(
             empty_mask.iter().all(|&v| v == MASKED),
             "the empty window's stack is fully masked"
@@ -2276,7 +2409,7 @@ mod tests {
         // have always staged at (window 0's ARE the step's sentinels).
         let one = PagedStep {
             extent: pair(3, 1),
-            ..step()
+            ..s
         };
         let solo = card_step_sources(
             &seq(one),
