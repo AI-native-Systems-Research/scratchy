@@ -2154,6 +2154,9 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
                 K::AllGather => {
                     quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllGather }
                 }
+                K::ReduceScatter => {
+                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::ReduceScatter }
+                }
             };
             let operand = place_id_tokens(&c.operand);
             let [first, sticks, rows] = [
@@ -2178,6 +2181,9 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
                 match c.exchange {
                     X::EveryPeer => {
                         quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::EveryPeer }
+                    }
+                    X::Scatter => {
+                        quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::Scatter }
                     }
                     X::Pairwise(round) => {
                         let r = proc_macro2::Literal::u32_unsuffixed(round.get());
@@ -5454,15 +5460,21 @@ pub(crate) fn dump_wavefront_mega(
             .unwrap_or_else(|e| {
                 panic!("[spyre-tp] {stem}: the {TP_WORLD}-rank forward is malformed — {e:?}")
             });
-            let gathers = sf
-                .collectives
-                .iter()
-                .filter(|c| c.kind == scratchy_subtile::tensor_parallel::CollectiveKind::AllGather)
-                .count();
+            let count =
+                |k: scratchy_subtile::tensor_parallel::CollectiveKind| {
+                    sf.collectives
+                        .iter()
+                        .filter(|c| c.kind == k)
+                        .count()
+                };
+            let (gathers, scatters) = (
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::AllGather),
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::ReduceScatter),
+            );
             eprintln!(
-                "[spyre-tp] {stem}: tp={TP_WORLD} — {} ops, {} all-reduce(s), {gathers} all-gather(s)",
+                "[spyre-tp] {stem}: tp={TP_WORLD} — {} ops, {} all-reduce(s), {gathers} all-gather(s), {scatters} reduce-scatter(s)",
                 tp_lwd.input.ops.len(),
-                sf.collectives.len() - gathers,
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::AllReduce),
             );
             // ⭐ THE COLLECTIVE LEDGER — every site the analysis wove, with the op whose output it
             // reads and the weights that op contracts, by their generated field names: what an
