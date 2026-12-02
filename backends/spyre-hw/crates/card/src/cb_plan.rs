@@ -267,12 +267,13 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
     for step in group_steps(index, consume) {
         match step {
             // ⭐ THE CUT: a send is its messages (`TpSend::messages`), one F-send each, to peer
-            // `to`, signalling this rank's sid for each slot.
+            // `to` — reading `to`'s own fragment of the operand (`TpConsume::send_fragment`) —
+            // signalling this rank's sid for each slot.
             CbStep::Send { to, .. } => {
                 let (Some(BoundCollective { send, me }), Some(l)) = (bound, launch.as_ref()) else {
                     bail!("group {index} sends with no binding or after its launch");
                 };
-                for m in send.messages() {
+                for m in send.messages(to) {
                     out.push(BatchedCb::Send(RdmaSend {
                         sid: Sid::of(me, m.slot).get(),
                         dest_tid: base_addr_entry(to),
@@ -310,7 +311,10 @@ pub(crate) fn site_cbs<T: ktir_superdsc::collective::Tp>(
                 if consume.peers().next() != Some(from) {
                     continue;
                 }
-                for m in send.messages() {
+                // Any peer's messages enumerate the slots — every peer's fragment is the same
+                // size (the even-split law on `TpConsume::send_fragment`) — and `from` is the
+                // exchange's first peer here.
+                for m in send.messages(from) {
                     out.push(BatchedCb::Wait {
                         sids: consume.peers().map(|p| Sid::of(p, m.slot).get()).collect(),
                     });
@@ -516,6 +520,7 @@ mod tests {
             let cut = WindowCut::of_collective(1);
             for me in ranks::<T>() {
                 let send = TpSend {
+                    consume: consume(me),
                     source_segment: 3,
                     source_offset: 4096,
                     window_offset: 1 << 20,
@@ -580,7 +585,12 @@ mod tests {
             let slot = LandingSlot::of(cut, 0).unwrap();
             for me in ranks::<T>() {
                 for round in pairwise_rounds::<T>() {
+                    let c = TpConsume {
+                        exchange: Exchange::Pairwise(round),
+                        ..consume(me)
+                    };
                     let send = TpSend {
+                        consume: c,
                         source_segment: 3,
                         source_offset: 4096,
                         window_offset: 1 << 20,
@@ -590,10 +600,7 @@ mod tests {
                     let cbs = site_cbs(
                         SiteTp {
                             index: 5,
-                            consume: Some(TpConsume {
-                                exchange: Exchange::Pairwise(round),
-                                ..consume(me)
-                            }),
+                            consume: Some(c),
                             bound: Some(BoundCollective { send, me }),
                         },
                         launch(),
@@ -631,6 +638,7 @@ mod tests {
         let cap = WireBytes::CAP.get();
         let cut = WindowCut::of_collective(0);
         let send = TpSend {
+            consume: consume(me),
             source_segment: 0,
             source_offset: 0,
             window_offset: 1 << 20,

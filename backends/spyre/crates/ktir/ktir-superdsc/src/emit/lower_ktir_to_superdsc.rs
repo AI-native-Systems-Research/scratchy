@@ -5771,16 +5771,18 @@ pub fn lmlast<T: crate::collective::Tp>(
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-/// A BLOCK COPY — `dst[:, off .. off + C_SRC] = src` for a whole `[R, C_SRC]` source and an
-/// `[R, C_DST]` destination: an all-gather consume's leg, placing one rank's block at its columns.
+/// A BLOCK COPY — `dst[:, off .. off + C_SRC] = src[:, src_off .. src_off + C_SRC]` for a column
+/// block of an `[R, C_SRC_TOTAL]` source and an `[R, C_DST]` destination: a collective consume's
+/// leg, placing one rank's block at its columns (a reduce-scatter's own leg reads its block out of
+/// a wider operand, so the source carries its own window, symmetric with the destination's).
 ///
 /// ⭐ ONE OP, AND WHY ONE IS RIGHT HERE WHEN [`lmlast`] NEEDS `hidden/64`. Stick-major, a run of
-/// whole stick columns is contiguous at BOTH ends: the source's `C_SRC/64` stick columns are its
-/// whole buffer, and the destination's stick columns `off/64 ..` start at `rc_of(R, C_DST, 0, off)`
-/// = `(off/64)·R·64` and run on unbroken. Read as the tall-narrow `[(C_SRC/64)·R, 64]` tensor both
-/// runs physically are, the copy is ONE identity over a row range — the one coordInfo form fp16
-/// represents. `lmlast` extracts one ROW of many, whose sticks are strided by `mq`, which is what
-/// costs it one op per stick.
+/// whole stick columns is contiguous at BOTH ends: the source's `C_SRC/64` stick columns start at
+/// `rc_of(R, C_SRC_TOTAL, 0, src_off)` = `(src_off/64)·R·64` and run on unbroken, and the
+/// destination's stick columns `off/64 ..` start at `rc_of(R, C_DST, 0, off)` and run on unbroken.
+/// Read as the tall-narrow `[(C_SRC/64)·R, 64]` tensor both runs physically are, the copy is ONE
+/// identity over a row range — the one coordInfo form fp16 represents. `lmlast` extracts one ROW of
+/// many, whose sticks are strided by `mq`, which is what costs it one op per stick.
 pub fn block_copy<T: crate::collective::Tp>(
     name: &str,
     r: &[Region],
@@ -5802,14 +5804,14 @@ pub fn block_copy<T: crate::collective::Tp>(
         ));
     };
     let rows = src.v_rows.get();
-    // The source is read WHOLE from its corner, the destination at row 0 and a stick-aligned column:
-    // anything else is not a run of whole stick columns at either end, and no single row range of a
-    // tall-narrow view names it.
-    if src.r_start != 0 || src.c_start != 0 || out.r_start != 0 {
+    // The source is read at row 0 and a stick-aligned column, the destination at row 0 and a
+    // stick-aligned column: anything else is not a run of whole stick columns at either end, and
+    // no single row range of a tall-narrow view names it.
+    if src.r_start != 0 || out.r_start != 0 {
         return err(format!(
-            "{name}: reads t{} from [{}, {}] and writes t{} from row {} — a block copy moves a WHOLE \
-             source into a column block of the destination",
-            src.tid, src.r_start, src.c_start, out.tid, out.r_start
+            "{name}: reads t{} from row {} and writes t{} from row {} — a block copy moves a \
+             column block of the source into a column block of the destination, every row",
+            src.tid, src.r_start, out.tid, out.r_start
         ));
     }
     if out.v_rows.get() != rows {
@@ -5829,16 +5831,30 @@ pub fn block_copy<T: crate::collective::Tp>(
     };
     let c_src = whole(
         "source width",
+        StickExtent::<Fp16>::new(src.c_len.get()).map(|s| s.elems()),
+    )?;
+    let c_src_total = whole(
+        "source storage width",
         StickExtent::<Fp16>::new(src.v_cols.get()).map(|s| s.elems()),
     )?;
     let c_dst = whole(
         "destination width",
         StickExtent::<Fp16>::new(out.v_cols.get()).map(|s| s.elems()),
     )?;
+    let src_off = whole(
+        "source column",
+        crate::addr::col_window_of(rows, c_src_total, src.c_start, Df::Fp16).map(|w| w.column()),
+    )?;
     let off = whole(
         "destination column",
         crate::addr::col_window_of(rows, c_dst, out.c_start, Df::Fp16).map(|w| w.column()),
     )?;
+    if src_off + c_src > c_src_total {
+        return err(format!(
+            "{name}: the source block [{src_off}, {}) runs past the source's {c_src_total} columns",
+            src_off + c_src
+        ));
+    }
     if off + c_src > c_dst {
         return err(format!(
             "{name}: the block [{off}, {}) runs past the destination's {c_dst} columns",
@@ -5846,14 +5862,18 @@ pub fn block_copy<T: crate::collective::Tp>(
         ));
     }
     let sticks = c_src / Fp16::ELEMS_PER_STICK;
-    let src_name = rb(&src.name(), rows, c_src);
+    let src_name = rb(&src.name(), rows, c_src_total);
     let dst = rb(&out.name(), rows, c_dst);
     Ok(vec![assemble_pointwise_broadcast_off(
         name,
         "identity",
         crate::sdsc_abstract::RowCount::of_stick_column_rows(sticks, rows),
         crate::sdsc_abstract::BlockCols::of_one_stick(crate::sdsc_abstract::Lanes::FP16),
-        &[In::sliced(&src_name, crate::addr::rc_of(rows, c_src, 0, 0, Df::Fp16)).ew()],
+        &[In::sliced(
+            &src_name,
+            crate::addr::rc_of(rows, c_src_total, 0, src_off, Df::Fp16),
+        )
+        .ew()],
         &dst,
         crate::addr::rc_of(rows, c_dst, 0, off, Df::Fp16),
         sym_id_base,

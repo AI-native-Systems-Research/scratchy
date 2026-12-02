@@ -17,8 +17,10 @@
 //!
 //! Each op's rule maps its operands' placements to its output's, and DEMANDS a placement where
 //! it cannot take what it was given. A demand that is not met is exactly where a collective
-//! goes: `Partial → Whole` is an [`SubOp::AllReduce`], `Split(cols) → Whole` an
-//! [`SubOp::AllGather`]. A `Whole → Split` move needs no collective, so it never appears.
+//! goes: `Partial → Split(cols)` is a [`SubOp::ReduceScatter`], and `Partial → Whole` is that
+//! reduce-scatter plus an [`SubOp::AllGather`] when the operand's width splits — else an
+//! [`SubOp::AllReduce`]. `Split(cols) → Whole` alone is the [`SubOp::AllGather`]. A
+//! `Whole → Split` move needs no collective, so it never appears.
 //!
 //! # Why this produces Megatron without being told
 //!
@@ -211,6 +213,9 @@ pub fn split_block<T: World>(extent: u32, granule: SplitGranule) -> Option<NonZe
 pub enum CollectiveKind {
     AllReduce,
     AllGather,
+    /// The sum over every rank of a PARTIAL value, scattered by columns: rank `r` holds column
+    /// block `r` of the sum. The first half of an all-reduce whose operand's width splits.
+    ReduceScatter,
 }
 
 /// One collective the analysis wove in: the local op it is, and the value it reads — a local op's
@@ -391,13 +396,37 @@ impl<T: World> Weave<'_, T> {
                 if let Some(k) = self.whole_of_src[e] {
                     return Ok(InputRef::Op(k));
                 }
-                let at = self.weave(
-                    SubOp::AllReduce,
-                    CollectiveKind::AllReduce,
-                    r,
-                    self.input.sources[e].rows,
-                    ColsDim::Derived,
-                );
+                // ⭐ A PARTIAL VALUE'S WHOLE FORM: the width splits — a reduce-scatter leaves every
+                // rank its column block of the sum, and the gather restores the whole; else an
+                // all-reduce (the module's lattice).
+                let (rows, cols) = (self.input.sources[e].rows, self.input.sources[e].cols);
+                let at = if self.splits(cols.len()) {
+                    let rs_cols = ColsDim::Of(self.dims.quotient(cols, T::RANKS).dim());
+                    let rs = self.weave(
+                        SubOp::ReduceScatter {
+                            cols: cols.len() / T::RANKS,
+                        },
+                        CollectiveKind::ReduceScatter,
+                        r,
+                        rows,
+                        rs_cols,
+                    );
+                    self.weave(
+                        SubOp::AllGather { cols: cols.len() },
+                        CollectiveKind::AllGather,
+                        InputRef::Op(rs),
+                        rows,
+                        ColsDim::Of(cols.dim()),
+                    )
+                } else {
+                    self.weave(
+                        SubOp::AllReduce,
+                        CollectiveKind::AllReduce,
+                        r,
+                        rows,
+                        ColsDim::Derived,
+                    )
+                };
                 self.whole_of_src[e] = Some(at);
                 Ok(InputRef::Op(at))
             }
@@ -436,6 +465,37 @@ impl<T: World> Weave<'_, T> {
         if self.place[j] != Placement::Whole && self.input.ops[j].op.tp_rule() == TpRule::Encode {
             return self.encode_whole(j);
         }
+        if let Some(k) = self.whole_of[j] {
+            return Ok(k);
+        }
+        // ⭐ A PARTIAL VALUE'S WHOLE FORM: the width splits — a reduce-scatter leaves every rank
+        // its column block of the sum, and the gather restores the whole (`AllGather` of the
+        // scatter is the all-reduce bit for bit — the same sums, the same rank order); else an
+        // all-reduce (the module's lattice).
+        if self.place[j] == Placement::Partial && self.splits(self.shape[j].1) {
+            let m = self.input.ops[j].m;
+            let rs_cols = ColsDim::Of(self.dims.quotient(self.extent[j].1, T::RANKS).dim());
+            let rs = self.weave(
+                SubOp::ReduceScatter {
+                    cols: self.shape[j].1 / T::RANKS,
+                },
+                CollectiveKind::ReduceScatter,
+                InputRef::Op(self.op_map[j]),
+                m,
+                rs_cols,
+            );
+            let ag = self.weave(
+                SubOp::AllGather {
+                    cols: self.shape[j].1,
+                },
+                CollectiveKind::AllGather,
+                InputRef::Op(rs),
+                m,
+                ColsDim::Of(self.extent[j].1.dim()),
+            );
+            self.whole_of[j] = Some(ag);
+            return Ok(ag);
+        }
         let (kind, op, cols) = match self.place[j] {
             Placement::Whole => return Ok(self.op_map[j]),
             Placement::Partial => (
@@ -454,9 +514,6 @@ impl<T: World> Weave<'_, T> {
                 return Err(ShardRefusal::HeadRowsEscape { op: j });
             }
         };
-        if let Some(k) = self.whole_of[j] {
-            return Ok(k);
-        }
         let reads = InputRef::Op(self.op_map[j]);
         let at = self.weave(op, kind, reads, self.input.ops[j].m, cols);
         self.whole_of[j] = Some(at);
@@ -1427,13 +1484,37 @@ pub fn slice_source_all_ranks<E: SliceElement, T: World>(
     out
 }
 
-/// ⭐ WHAT A COLLECTIVE MEANS — its value on every rank, given every rank's buffers in ABSOLUTE
-/// RANK ORDER (`ranks[r]` is rank `r`'s). An [`SubOp::AllReduce`] is the PAIRWISE TREE sum of its
-/// operand (spyre-comms' `AllReduce_PairwisePow2`): in round `i` every rank adds its partner's
-/// running sum ([`scratchy_tp_world::pairwise_partner`]) to its own, so after `log2(W)` rounds every
-/// rank holds the same tree, `((x0 + x1) + (x2 + x3)) + …`; an [`SubOp::AllGather`] concatenates
-/// their column blocks in rank order. The one law [`eval_ranks`] and any lockstep reference over a
-/// rank's own buffers read.
+/// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's
+/// running sum ([`scratchy_tp_world::pairwise_partner`]) to its own, so after `log2(W)` rounds
+/// every rank holds the same tree, `((x0 + x1) + (x2 + x3)) + …` (spyre-comms'
+/// `AllReduce_PairwisePow2`). The ONE statement of the reduction order: the all-reduce and the
+/// reduce-scatter both consume it, so their sums are the same bits.
+fn pairwise_tree(mut sums: Vec<Vec<f32>>) -> Vec<Vec<f32>> {
+    let w = sums.len() as u32;
+    assert!(
+        w.is_power_of_two(),
+        "a pairwise all-reduce over {w} ranks: a power-of-two world"
+    );
+    for round in 0..w.trailing_zeros() {
+        sums = (0..w)
+            .map(|r| {
+                let partner = scratchy_tp_world::pairwise_partner(r, round);
+                sums[r as usize]
+                    .iter()
+                    .zip(&sums[partner as usize])
+                    .map(|(mine, theirs)| *mine + *theirs)
+                    .collect()
+            })
+            .collect();
+    }
+    sums
+}
+
+/// ⭐ WHAT A COLLECTIVE MEANS — its value, given every rank's buffers in ABSOLUTE RANK ORDER
+/// (`ranks[r]` is rank `r`'s). An [`SubOp::AllReduce`] is the PAIRWISE TREE sum of its operand
+/// ([`pairwise_tree`]); an [`SubOp::AllGather`] concatenates their column blocks in rank order.
+/// Both write the same bytes on every rank — the one value this returns. The one law
+/// [`eval_ranks`] and any lockstep reference over a rank's own buffers read.
 ///
 /// # Panics
 /// On a node that is not a collective, or an all-reduce over a world that is not a power of two
@@ -1445,30 +1526,13 @@ pub fn eval_collective<F: RopeForm>(
 ) -> Vec<f32> {
     use crate::subtile_ir::gather;
     match node.op {
-        SubOp::AllReduce => {
-            let mut sums: Vec<Vec<f32>> = ranks
+        SubOp::AllReduce => pairwise_tree(
+            ranks
                 .iter()
                 .map(|b| gather(&node.inputs[0], graph, b).0)
-                .collect();
-            let w = sums.len() as u32;
-            assert!(
-                w.is_power_of_two(),
-                "a pairwise all-reduce over {w} ranks: a power-of-two world"
-            );
-            for round in 0..w.trailing_zeros() {
-                sums = (0..w)
-                    .map(|r| {
-                        let partner = scratchy_tp_world::pairwise_partner(r, round);
-                        sums[r as usize]
-                            .iter()
-                            .zip(&sums[partner as usize])
-                            .map(|(mine, theirs)| *mine + *theirs)
-                            .collect()
-                    })
-                    .collect();
-            }
-            sums.swap_remove(0)
-        }
+                .collect(),
+        )
+        .swap_remove(0),
         SubOp::AllGather { cols } => {
             let parts: Vec<(Vec<f32>, u32, u32)> = ranks
                 .iter()
@@ -1496,19 +1560,72 @@ pub fn eval_collective<F: RopeForm>(
     }
 }
 
+/// ⭐ A COLLECTIVE'S BYTES ON EVERY RANK — one `Vec` per rank, in ABSOLUTE RANK ORDER (`ranks[r]`
+/// is rank `r`'s). The all-reduce and the all-gather write the same bytes everywhere: their one
+/// value ([`eval_collective`]), `W` times. The reduce-scatter does not: rank `r` holds column
+/// block `r` of the pairwise-tree sum — exactly the all-reduce's own rounds over the FULL
+/// operand ([`pairwise_tree`]), then sliced at the rank's block. No collective is assumed to
+/// write the same bytes on every rank; [`eval_ranks`] reads this law.
+///
+/// # Panics
+/// On a node that is not a collective, a reduce-scatter whose operand's width is not `W` blocks
+/// of its stated `cols`, or a tree over a world that is not a power of two ([`pairwise_tree`]).
+pub fn eval_collective_ranks<F: RopeForm>(
+    node: &crate::subtile_ir::SubtileNode<F>,
+    graph: &SubtileIR<F>,
+    ranks: &[&[Vec<f32>]],
+) -> Vec<Vec<f32>> {
+    use crate::subtile_ir::gather;
+    match node.op {
+        SubOp::AllReduce | SubOp::AllGather { .. } => {
+            vec![eval_collective(node, graph, ranks); ranks.len()]
+        }
+        SubOp::ReduceScatter { cols } => {
+            let parts: Vec<(Vec<f32>, u32, u32)> = ranks
+                .iter()
+                .map(|b| gather(&node.inputs[0], graph, b))
+                .collect();
+            let (rows, whole, lc) = (
+                parts[0].1 as usize,
+                parts[0].2 as usize,
+                cols as usize,
+            );
+            assert_eq!(
+                whole,
+                lc * ranks.len(),
+                "a reduce-scatter of {whole} columns into {} blocks of {lc}",
+                ranks.len()
+            );
+            let sums = pairwise_tree(parts.into_iter().map(|p| p.0).collect());
+            sums.into_iter()
+                .enumerate()
+                .map(|(r, sum)| {
+                    let origin = r * lc;
+                    (0..rows)
+                        .flat_map(|i| sum[i * whole + origin..i * whole + origin + lc].to_vec())
+                        .collect()
+                })
+                .collect()
+        }
+        _ => panic!("{} is not a collective", node.op.name()),
+    }
+}
+
 /// Evaluate a sharded forward's local graph on every rank IN LOCKSTEP — the host reference for
 /// what the collectives mean. `sources(r)` is rank `r`'s source buffers (already sliced). Every
 /// non-collective node runs per rank through [`crate::subtile_ir::eval_node`]; an
 /// [`SubOp::AllReduce`] sums its operand over ranks as the pairwise tree and an
-/// [`SubOp::AllGather`] concatenates column blocks in rank order ([`eval_collective`]), and both
-/// write the same bytes to every rank. Returns every rank's buffers, `[rank]`.
+/// [`SubOp::AllGather`] concatenates column blocks in rank order ([`eval_collective`]), both
+/// writing the same bytes on every rank, and a [`SubOp::ReduceScatter`] leaves rank `r` its
+/// column block `r` of the tree sum ([`eval_collective_ranks`]) — a collective writes what it
+/// writes on each rank, never one value assumed everywhere. Returns every rank's buffers,
+/// `[rank]`.
 pub fn eval_ranks<F: RopeForm, T: World>(
     graph: &SubtileIR<F>,
     scale_site: crate::subtile_ir::AttnScaleSite,
     sources: impl Fn(Rank<T>) -> Vec<Vec<f32>>,
 ) -> Vec<Vec<Vec<f32>>> {
     use crate::subtile_ir::{eval_node, scatter};
-    let w = T::RANKS as usize;
     let mut bufs: Vec<Vec<Vec<f32>>> = ranks::<T>()
         .map(|r| {
             let srcs = sources(r);
@@ -1526,9 +1643,9 @@ pub fn eval_ranks<F: RopeForm, T: World>(
     for node in &graph.nodes {
         let shape: TensorShape = graph.shape(node.output.tensor);
         let outs: Vec<Vec<f32>> = match node.op {
-            SubOp::AllReduce | SubOp::AllGather { .. } => {
+            SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. } => {
                 let ranks: Vec<&[Vec<f32>]> = bufs.iter().map(|b| b.as_slice()).collect();
-                vec![eval_collective(node, graph, &ranks); w]
+                eval_collective_ranks(node, graph, &ranks)
             }
             _ => bufs
                 .iter()
@@ -1588,8 +1705,9 @@ mod tests {
 
     /// ⭐ MEGATRON, DERIVED. Nothing told the analysis which projection is which: q/k/v and
     /// gate/up come out column-split, o/down row-split, the KV caches head-split, the norms
-    /// replicated — and exactly ONE collective per sublayer, an all-reduce, lands on each
-    /// residual add's partial operand.
+    /// replicated — and exactly ONE settling per sublayer lands on each residual add's partial
+    /// operand: a reduce-scatter (the width splits) and the gather after it, which the lattice
+    /// makes of every all-reduce whose operand's width splits.
     #[test]
     fn a_decode_layer_shards_as_megatron_from_the_dataflow_alone() {
         let input = one_layer_input();
@@ -1605,21 +1723,50 @@ mod tests {
         );
         assert_eq!(
             kinds(&sf),
-            vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce]
+            vec![
+                CollectiveKind::ReduceScatter,
+                CollectiveKind::AllGather,
+                CollectiveKind::ReduceScatter,
+                CollectiveKind::AllGather,
+            ]
         );
-        // Each all-reduce reads a K-split projection and feeds a residual add.
+        // Each reduce-scatter reads a K-split projection; the gather after it restores the whole
+        // and feeds the residual add.
         for c in &sf.collectives {
             let InputRef::Op(reads) = c.reads else {
-                panic!("an all-reduce reading a source in a forward that gathers no row")
+                panic!("a collective reading a source in a forward that gathers no row")
             };
-            assert!(matches!(sf.local.ops[reads].op, SubOp::MatmulTile { .. }));
+            match c.kind {
+                CollectiveKind::ReduceScatter => {
+                    assert!(
+                        matches!(sf.local.ops[reads].op, SubOp::MatmulTile { .. }),
+                        "a reduce-scatter at {} reading a non-projection",
+                        c.op
+                    );
+                }
+                CollectiveKind::AllGather => {
+                    assert!(
+                        matches!(sf.local.ops[reads].op, SubOp::ReduceScatter { .. }),
+                        "a gather at {} not reading the reduce-scatter before it",
+                        c.op
+                    );
+                }
+                CollectiveKind::AllReduce => {
+                    panic!("an all-reduce remains at a width that splits: {c:?}")
+                }
+            }
+        }
+        for c in &sf.collectives {
+            if c.kind != CollectiveKind::AllGather {
+                continue;
+            }
             let feeds_add = sf.local.ops.iter().any(|o| {
                 matches!(o.op, SubOp::Elementwise(crate::subtile_ir::EwKind::Add))
                     && o.inputs.contains(&InputRef::Op(c.op))
             });
             assert!(
                 feeds_add,
-                "an all-reduce at {} that no residual add reads",
+                "a gather at {} that no residual add reads",
                 c.op
             );
         }
@@ -1765,6 +1912,94 @@ mod tests {
         ));
     }
 
+    /// ⭐ THE LATTICE'S BIT LAW: an all-gather of a reduce-scatter IS the all-reduce, bit for
+    /// bit — the same pairwise tree over the FULL operand ([`pairwise_tree`]), the same rank
+    /// order, the gather restoring exactly what the scatter split. Random partials, every typed
+    /// world.
+    fn a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit<T: World>() {
+        let (rows, cols) = (4u32, 4096u32);
+        let lc = cols / T::RANKS;
+        let input = |ops: Vec<OpDesc>, result: usize| LoweringInput {
+            sources: vec![SourceShape::lit(rows, cols)],
+            dims: Dims::default(),
+            ops,
+            result,
+            exported: None,
+        };
+        let ar = lower_region(
+            &input(
+                vec![OpDesc::literal(
+                    SubOp::AllReduce,
+                    rows,
+                    vec![InputRef::Ext(0)],
+                )],
+                0,
+            ),
+            NB,
+        );
+        let rsag = lower_region(
+            &input(
+                vec![
+                    OpDesc::literal(
+                        SubOp::ReduceScatter { cols: lc },
+                        rows,
+                        vec![InputRef::Ext(0)],
+                    ),
+                    OpDesc::literal(
+                        SubOp::AllGather { cols },
+                        rows,
+                        vec![InputRef::Op(0)],
+                    ),
+                ],
+                1,
+            ),
+            NB,
+        );
+        let partials = |r: Rank<T>| -> Vec<Vec<f32>> {
+            vec![fill(
+                (rows * cols) as usize,
+                0x5EEDu32.wrapping_add(101 * r.get()),
+            )]
+        };
+        let ar_out = eval_ranks(&ar, crate::subtile_ir::AttnScaleSite::InKernel, partials);
+        let rsag_out = eval_ranks(&rsag, crate::subtile_ir::AttnScaleSite::InKernel, partials);
+        let (a, b) = (
+            &ar_out[0][ar.result.index()],
+            &rsag_out[0][rsag.result.index()],
+        );
+        assert_eq!(a.len(), (rows * cols) as usize);
+        assert_eq!(a.len(), b.len());
+        let differing = a
+            .iter()
+            .zip(b)
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(differing, 0, "AG(RS(x)) is not AR(x) bit for bit");
+        for r in 1..T::RANKS as usize {
+            assert_eq!(&ar_out[r][ar.result.index()], a, "the AR differs across ranks");
+            assert_eq!(
+                &rsag_out[r][rsag.result.index()],
+                b,
+                "the AG(RS(x)) differs across ranks"
+            );
+        }
+    }
+
+    #[test]
+    fn two_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
+        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<2>>();
+    }
+
+    #[test]
+    fn four_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
+        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<4>>();
+    }
+
+    #[test]
+    fn eight_ranks_reduce_scatter_then_all_gather_is_the_all_reduce() {
+        a_reduce_scatter_then_all_gather_is_the_all_reduce_bit_for_bit::<TpWorld<8>>();
+    }
+
     /// The tied-embedding decode step: a decode layer under a final norm and a vocabulary
     /// projection whose table is also where the layer's input row came from — `x` (source 0) is
     /// stated as gathered from the table's columns.
@@ -1800,8 +2035,9 @@ mod tests {
     /// ⭐ A GATHER IS A CONTRACTION. With the vocabulary table split by columns, the row gathered
     /// out of it is a partial sum — the owner's column, zero on every other rank — and the
     /// analysis reduces it exactly where the forward first reads it whole, as it reduces a
-    /// K-split projection: one all-reduce of the input row, the projection's all-gather at the
-    /// result, and the table cut ONCE, by columns, for both readers.
+    /// K-split projection: the row's width splits, so a reduce-scatter of the input row and the
+    /// gather after it, the projection's all-gather at the result, and the table cut ONCE, by
+    /// columns, for both readers.
     #[test]
     fn a_row_gathered_from_a_split_table_is_reduced_where_it_is_first_read_whole() {
         type W = TpWorld<2>;
@@ -1813,7 +2049,12 @@ mod tests {
         let first = sf.collectives[0];
         assert_eq!(
             (first.kind, first.reads),
-            (CollectiveKind::AllReduce, InputRef::Ext(gather.row))
+            (CollectiveKind::ReduceScatter, InputRef::Ext(gather.row))
+        );
+        let after = sf.collectives[1];
+        assert_eq!(
+            (after.kind, after.reads),
+            (CollectiveKind::AllGather, InputRef::Op(first.op))
         );
         let last = sf.collectives.last().unwrap();
         assert_eq!(last.kind, CollectiveKind::AllGather);
@@ -1905,8 +2146,8 @@ mod tests {
 
     /// ⭐ THE CHAINED HEAD OVER THE SPLIT TABLE, END TO END. The two-rank forward is lowered and
     /// the chain minted onto it exactly as onto a one-rank decode: the gather reads this rank's
-    /// column block of the table (the projection's own), the analysis's all-reduce is its rows'
-    /// one reader, and the block the mint reports is the rank's columns. Each rank then stages its
+    /// column block of the table (the projection's own), the analysis's reduce-scatter is its
+    /// rows' one reader, and the block the mint reports is the rank's columns. Each rank then stages its
     /// own block's decompose — the token's slab and lane on its owner, the sentinel's zero row on
     /// the other rank — and both ranks' logits are the unsharded forward's with the token's row
     /// staged by the host.
@@ -1958,12 +2199,12 @@ mod tests {
             .nodes
             .iter()
             .filter(|n| n.inputs.iter().any(|i| i.tensor == rows))
-            .map(|n| matches!(n.op, SubOp::AllReduce))
+            .map(|n| matches!(n.op, SubOp::ReduceScatter { .. }))
             .collect();
         assert_eq!(
             readers,
             vec![true],
-            "the gathered rows' one reader is the analysis's all-reduce"
+            "the gathered rows' one reader is the analysis's reduce-scatter"
         );
 
         // The reference: the one-rank forward with the token's column staged as its row.

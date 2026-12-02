@@ -206,6 +206,8 @@ macro_rules! for_each_subop {
                 gemm_w = [none], tp = [collective];
             AllGather [SubOp::AllGather { .. }] arity = (|n| n == 1), cols = [field cols],
                 rows = [in0], gemm_w = [none], tp = [collective];
+            ReduceScatter [SubOp::ReduceScatter { .. }] arity = (|n| n == 1), cols = [field cols],
+                rows = [in0], gemm_w = [none], tp = [collective];
             // The token draw: one `[rows, PAD_V]` logits block, its four
             // per-row `[rows, 1]` seed word tables and per-row temperature
             // reciprocals, plus the twenty staged tables (functions of the

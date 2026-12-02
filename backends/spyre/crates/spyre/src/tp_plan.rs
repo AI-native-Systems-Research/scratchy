@@ -115,9 +115,11 @@ mod tests {
         assert!(b.sharded.collectives.is_empty());
     }
 
-    /// Any world on the decode layer: each all-reduce carries TOKEN rows, sends one rank's
-    /// `[1, hidden]` fp16 partial in one fragment, and its block holds `WINDOW_ROWS` such rows —
-    /// the widest prompt chunk's operand, so the decode bundle and every prefill rung place the
+    /// Any world on the decode layer: each collective carries TOKEN rows — the two all-reduces the
+    /// layer's partials wove are a reduce-scatter and its gather each, the scatter's operand the
+    /// full-width partial the all-reduce carried — and the window's block holds `WINDOW_ROWS` rows
+    /// of the WIDEST of them (the scatter's, unchanged from the all-reduce it replaces; the
+    /// gathers after scatters are narrower), so the decode bundle and every prefill rung place the
     /// same window.
     #[test]
     fn a_world_sizes_its_window_blocks_to_the_widest_chunk_of_hidden_rows() {
@@ -125,13 +127,23 @@ mod tests {
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
         fn check<T: Tp>() {
             let b = tp_bake::<T>(&one_layer_input()).unwrap();
-            assert_eq!(b.sharded.collectives.len(), 2, "world {}", T::RANKS);
+            assert_eq!(
+                b.sharded.collectives.len(),
+                4,
+                "world {}: two partials, each a reduce-scatter and its gather",
+                T::RANKS
+            );
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(1).unwrap());
             let operands: Vec<CollectiveOperand> = (ir.nodes.iter())
-                .filter(|n| matches!(n.op, SubOp::AllReduce))
+                .filter(|n| {
+                    matches!(
+                        n.op,
+                        SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+                    )
+                })
                 .map(|n| collective_operand(n, &ir))
                 .collect();
-            assert_eq!(operands.len(), 2);
+            assert_eq!(operands.len(), 4);
             assert!(operands.iter().all(|o| o.rows() == CollectiveRows::Tokens));
             let hidden_bytes = 2048 * u64::from(<Fp16 as DataFormat>::WORD_LENGTH);
             assert_eq!(
@@ -193,13 +205,15 @@ mod tests {
         check::<TpWorld<8>>();
     }
 
-    /// ⭐ THE EMISSION, END TO END ON THE HOST, AT EVERY WORLD: the analysis's decode layer,
-    /// lowered to SubtileIR, through the producer's own node lowering and the launch index. Each
-    /// all-reduce becomes, PER RANK, `log2(W)` device programs — spyre-comms' pairwise rounds, one
-    /// add each — each carrying its round's consume marker that plays at that rank. Round 0 sends
-    /// and adds the partial; every later round the output the round before wrote. Its sends are no
-    /// program at all: F-send control blocks the CB pipeline issues from what the consume names.
-    /// Each (rank, round) consume is its own launch group.
+    /// ⭐ THE EMISSION, END TO END ON THE HOST, AT EVERY WORLD: an MLP sublayer whose hidden width
+    /// does NOT split (2112 columns: a whole number of sticks, never a multiple of `W` sticks),
+    /// lowered to SubtileIR, through the producer's own node lowering and the launch index. Its
+    /// all-reduce stays an all-reduce, and becomes, PER RANK, `log2(W)` device programs —
+    /// spyre-comms' pairwise rounds, one add each — each carrying its round's consume marker that
+    /// plays at that rank. Round 0 sends and adds the partial; every later round the output the
+    /// round before wrote. Its sends are no program at all: F-send control blocks the CB pipeline
+    /// issues from what the consume names. Each (rank, round) consume is its own launch group.
+    /// (A width that splits lowers to the reduce-scatter and its gather — the test below.)
     #[test]
     fn an_all_reduce_lowers_to_one_consume_group_per_rank_and_round_naming_its_sends() {
         use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
@@ -207,12 +221,13 @@ mod tests {
         use ktir_superdsc::collective::{CollectiveKind, Exchange, WindowCut, pairwise_rounds};
         use ktir_superdsc::ktir_node::ActiveCap;
         use ktir_superdsc::place::PlaceId;
+        use scratchy_subtile::fixtures::mlp_sublayer;
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
 
         fn check<T: Tp>() {
             let n = T::RANKS as usize;
             let rounds = T::PAIRWISE_ROUNDS as usize;
-            let b = tp_bake::<T>(&one_layer_input()).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let mut ops = Vec::new();
             let mut nodes = Vec::new();
@@ -262,7 +277,7 @@ mod tests {
                 );
                 assert_eq!(
                     c.fragment,
-                    consume_fragments::<T>(CollectiveOperand::new(CollectiveRows::Tokens, 2048), 1)
+                    consume_fragments::<T>(CollectiveOperand::new(CollectiveRows::Tokens, 2112), 1)
                         .unwrap()[0],
                     "the whole partial"
                 );
@@ -302,19 +317,250 @@ mod tests {
         at_every_world!(check);
     }
 
+    /// ⭐ THE REDUCE-SCATTER'S EMISSION, END TO END ON THE HOST, AT EVERY WORLD: the splitting
+    /// width's all-reduce is a reduce-scatter and the gather after it. PER RANK, the scatter's
+    /// consume group is ONE block copy — the operand's own column block `me` into the output, the
+    /// `q_me` leg the pair holding `me` reads — then `W − 1` binary `Add`s, the pairwise tree level
+    /// by level, each non-final sum into a window block of its pair, the final one writing the
+    /// output; every program carries the rank's ONE consume. The gather after it is `W` block
+    /// copies per rank, a consume of its own at the NEXT cut (the scatter is collective `k`, the
+    /// gather `k + 1`). The sends are no program at all: F-send control blocks the CB pipeline
+    /// issues from what the consume names.
+    #[test]
+    fn a_reduce_scatter_lowers_to_one_copy_and_w_minus_1_adds_per_rank() {
+        use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
+        use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, launch_index};
+        use ktir_superdsc::collective::{CollectiveKind, Exchange, WindowCut};
+        use ktir_superdsc::ktir_node::ActiveCap;
+        use ktir_superdsc::place::PlaceId;
+        use scratchy_subtile::fixtures::mlp_sublayer;
+        use scratchy_subtile::subtile_ir::{SubOp, lower_region};
+
+        fn check<T: Tp>() {
+            let n = T::RANKS as usize;
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
+            let folds = WeightFolds::of(&ir);
+            let mut ops = Vec::new();
+            let mut scatter = None;
+            let mut gather = None;
+            for node in ir.nodes.iter().filter(|n| {
+                matches!(n.op, SubOp::ReduceScatter { .. } | SubOp::AllGather { .. })
+            }) {
+                match node.op {
+                    SubOp::ReduceScatter { .. } => scatter = Some(node),
+                    _ => gather = Some(node),
+                }
+                match lower_one_node::<T, _>(
+                    node,
+                    &ir,
+                    &folds,
+                    ActiveCap::FULL,
+                    false,
+                    one_row_one_request(&ir),
+                ) {
+                    NodeLowering::Ops(v) => ops.extend(v),
+                    NodeLowering::Unhandled(why) => panic!("the collective did not lower: {why}"),
+                    NodeLowering::HostRouted(k) => panic!("the collective was host-routed: {k}"),
+                }
+            }
+            let (scatter, gather) = (scatter.expect("a scatter"), gather.expect("its gather"));
+            let partial = scatter.inputs[0].tensor.index() as u32;
+            let scattered = scatter.output.tensor.index() as u32;
+            let whole = gather.output.tensor.index() as u32;
+            assert_eq!(
+                scatter.output.tensor, gather.inputs[0].tensor,
+                "the gather restores what the scatter left"
+            );
+            let fragment =
+                |cols: u32| {
+                    consume_fragments::<T>(
+                        CollectiveOperand::new(CollectiveRows::Tokens, cols),
+                        1,
+                    )
+                    .unwrap()[0]
+                };
+            let cut = WindowCut::of_collective(0);
+            let next_cut = WindowCut::of_collective(1);
+            let block =
+                |r: u32| cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(r));
+            // ⭐ PER RANK: the scatter's copy and tree, then the gather's copies — names, consumes,
+            // and exactly the bindings each program's operands state.
+            for me in ranks::<T>() {
+                let mine: Vec<_> = ops
+                    .iter()
+                    .filter(|e| {
+                        e.tp_consume
+                            .is_some_and(|c| c.kind == CollectiveKind::ReduceScatter
+                                && c.plays_at == me)
+                    })
+                    .collect();
+                assert_eq!(
+                    mine.len(),
+                    1 + (n - 1),
+                    "world {n}: rank {}'s scatter is one copy and W−1 adds",
+                    me.get()
+                );
+                for e in &mine {
+                    let c = e.tp_consume.unwrap();
+                    assert_eq!(
+                        (c.kind, c.operand, c.exchange, c.cut),
+                        (
+                            CollectiveKind::ReduceScatter,
+                            PlaceId::Act(partial),
+                            Exchange::Scatter,
+                            cut
+                        ),
+                        "rank {}'s one scatter consume names the partial, at cut 0",
+                        me.get()
+                    );
+                    assert_eq!(
+                        c.fragment,
+                        fragment(2048),
+                        "the whole partial — the sends slice their peer's block out of it"
+                    );
+                }
+                // The copy: `q_me`, the operand's block `me`, into the output.
+                assert_eq!(
+                    mine[0].op_name,
+                    format!("tpscatter_s{}_r{}_q", scatter.id.index(), me.get())
+                );
+                assert_eq!(
+                    set_of(mine[0]),
+                    std::collections::BTreeSet::from([partial, scattered]),
+                    "the copy reads the operand and writes the output"
+                );
+                // The tree: level 0's items are the partials — the output (holding `q_me`) at
+                // `me`'s position, every peer's window block at its own; each level pairs the
+                // previous one's, a non-final sum into a window block of its pair (the member
+                // that is not `me`'s own leg), the final into the output.
+                let mut items: Vec<(u32, u32)> = (0..T::RANKS)
+                    .map(|s| (if s == me.get() { scattered } else { block(s) }, s))
+                    .collect();
+                let mut at = 1usize;
+                let mut level = 0u32;
+                while items.len() > 1 {
+                    let final_level = items.len() == 2;
+                    let mut next = Vec::with_capacity(items.len() / 2);
+                    for i in 0..items.len() / 2 {
+                        let (a, b) = (items[2 * i], items[2 * i + 1]);
+                        let e = mine[at];
+                        assert_eq!(
+                            e.op_name,
+                            format!(
+                                "tpscatter_s{}_r{}_l{}_{}",
+                                scatter.id.index(),
+                                me.get(),
+                                level,
+                                i
+                            )
+                        );
+                        let target = if a.1 == me.get() { b } else { a };
+                        let out_tid = if final_level { scattered } else { block(target.1) };
+                        assert_eq!(
+                            set_of(e),
+                            [a.0, b.0, out_tid].into_iter().collect::<std::collections::BTreeSet<_>>(),
+                            "world {n}: rank {} level {level} pair {i} reads its pair and writes {}",
+                            me.get(),
+                            if final_level { "the output" } else { "its pair's block" }
+                        );
+                        next.push((out_tid, target.1));
+                        at += 1;
+                    }
+                    items = next;
+                    level += 1;
+                }
+                assert_eq!(at, mine.len(), "the tree's programs, level by level");
+                // `me`'s own block: nothing lands in it and nothing reads it — `q_me` comes from
+                // the operand, and no pair's target is `me`'s own leg.
+                for e in &mine {
+                    assert!(
+                        !set_of(e).contains(&block(me.get())),
+                        "rank {}'s own block is never addressed",
+                        me.get()
+                    );
+                }
+                // The gather: `W` copies per rank, the next cut, every rank's block to its
+                // columns.
+                let gathered: Vec<_> = ops
+                    .iter()
+                    .filter(|e| {
+                        e.tp_consume
+                            .is_some_and(|c| c.kind == CollectiveKind::AllGather
+                                && c.plays_at == me)
+                    })
+                    .collect();
+                assert_eq!(gathered.len(), n, "world {n}: the gather's W copies");
+                for (s, e) in gathered.iter().enumerate() {
+                    let c = e.tp_consume.unwrap();
+                    assert_eq!(
+                        (c.kind, c.operand, c.cut),
+                        (CollectiveKind::AllGather, PlaceId::Act(scattered), next_cut),
+                        "the gather reads the scatter's output at the next cut"
+                    );
+                    assert_eq!(c.fragment, fragment(2048 / T::RANKS));
+                    assert_eq!(
+                        e.op_name,
+                        format!("tpgather_s{}_r{}_b{}", gather.id.index(), me.get(), s)
+                    );
+                    let src = if s == me.get() as usize {
+                        scattered
+                    } else {
+                        // The gather's peers land in ITS cut — the next one.
+                        next_cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(
+                            s as u32,
+                        ))
+                    };
+                    assert_eq!(
+                        set_of(e),
+                        [src, whole].into_iter().collect::<std::collections::BTreeSet<_>>()
+                    );
+                }
+            }
+            let shifts = launch_index(&ops, FoldGrouping::Split);
+            assert_eq!(
+                shifts.len(),
+                2 * n,
+                "one launch group per (collective, rank)"
+            );
+        }
+
+        /// The tids one program binds.
+        fn set_of<T: Tp>(e: &ktir_superdsc::emit::EmittedOp<T>) -> std::collections::BTreeSet<u32> {
+            e.ktir
+                .as_ref()
+                .expect("a program")
+                .bindings
+                .iter()
+                .map(|b| b.get())
+                .collect()
+        }
+
+        at_every_world!(check);
+    }
+
     /// ⭐ THROUGH THE DOOR, AS A BAKE LOWERS IT: the consume marker survives the SuperDSC door, and
-    /// the launch index makes ONE group per (collective, rank, round) whose shifts carry the marker.
+    /// the launch index makes ONE group per (collective, rank) whose shifts carry the marker — the
+    /// splitting width's reduce-scatter (one consume per rank, its one scatter exchange) and the
+    /// gather after it (one per rank, its one every-peer exchange), each at its own cut.
     #[test]
     fn the_consume_survives_the_door_as_one_group_per_rank() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
         use crate::lower_subtile_tape_to_superdsc::{FoldGrouping, launch_index};
+        use ktir_superdsc::collective::CollectiveKind;
         use ktir_superdsc::ktir_node::ActiveCap;
         use scratchy_subtile::fixtures::mlp_sublayer;
         use scratchy_subtile::subtile_ir::lower_region;
+        use scratchy_subtile::tensor_parallel::CollectiveKind as Shared;
 
         fn check<T: Tp>() {
             let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
-            assert_eq!(b.sharded.collectives.len(), 1, "one all-reduce, after down");
+            let kinds: Vec<Shared> = b.sharded.collectives.iter().map(|c| c.kind).collect();
+            assert_eq!(
+                kinds,
+                vec![Shared::ReduceScatter, Shared::AllGather],
+                "the splitting width's all-reduce is a reduce-scatter and its gather"
+            );
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, _layout) = lower_graph_to_superdsc::<T, _>(
@@ -330,16 +576,18 @@ mod tests {
             let consume_groups: Vec<_> = shifts.iter().filter_map(|s| s.tp).collect();
             assert_eq!(
                 consume_groups.len(),
-                ktir_superdsc::collective::CollectiveKind::AllReduce.consume_groups::<T>() as usize,
-                "one launch group per (rank, round) consume — the world's law"
+                CollectiveKind::ReduceScatter.consume_groups::<T>() as usize
+                    + CollectiveKind::AllGather.consume_groups::<T>() as usize,
+                "one launch group per (collective, rank) consume — each kind's law"
             );
             let mut ranks: Vec<u32> = consume_groups.iter().map(|c| c.plays_at.get()).collect();
             ranks.sort_unstable();
             assert_eq!(
                 ranks,
                 (0..T::RANKS)
-                    .flat_map(|r| std::iter::repeat_n(r, T::PAIRWISE_ROUNDS as usize))
-                    .collect::<Vec<_>>()
+                    .flat_map(|r| std::iter::repeat_n(r, 2))
+                    .collect::<Vec<_>>(),
+                "each rank plays the scatter's consume and the gather's"
             );
         }
         at_every_world!(check);
@@ -487,12 +735,13 @@ mod tests {
         out
     }
 
-    /// ⭐ THE STATIC AUDIT (#1007 §5), AT EVERY WORLD: every partner's block a rank's round consumes
+    /// ⭐ THE STATIC AUDIT (#1007 §5), AT EVERY WORLD — the ALL-REDUCE path, at a width that does
+    /// not split: every partner's block a rank's round consumes
     /// read is addressed, in the very input dxp compiles, at its TYPED placement
     /// (`SEGMENT_OFFSETS[segment]` plus the offset, the emitter's own segment law), once per core the
     /// reading descriptor runs on; the rank's OWN block, and every peer that is no round's partner,
     /// are never read. (Compiled by hand with `dxp_standalone` through the `dump_tp_consume_sdsc`
-    /// example.)
+    /// example. The reduce-scatter path has its own audit below.)
     #[test]
     fn each_consume_reads_its_partners_blocks_at_their_typed_placement() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
@@ -502,7 +751,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::lower_region;
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -646,10 +895,12 @@ mod tests {
         at_every_world!(check);
     }
 
-    /// ⭐ THE SEND'S STATIC AUDIT, AT EVERY WORLD: the F-sends move what the consume names — the
+    /// ⭐ THE SEND'S STATIC AUDIT, AT EVERY WORLD — the ALL-REDUCE path, at a width that does not
+    /// split: the F-sends move what the consume names — the
     /// partial, as one fragment from its first byte, all of it — and every rank's consume, in the
     /// very input dxp compiles, reads that partial at the SAME typed placement. So the bytes a rank's
-    /// sends take from its card are the bytes its own consume adds.
+    /// sends take from its card are the bytes its own consume adds. (The reduce-scatter path has its
+    /// own audit below.)
     #[test]
     fn the_sends_move_the_partial_the_consume_reads() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
@@ -659,7 +910,7 @@ mod tests {
         use scratchy_subtile::subtile_ir::{SubOp, lower_region};
 
         fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+            let b = tp_bake::<T>(&mlp_sublayer(2112, 8192)).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -761,11 +1012,12 @@ mod tests {
         at_every_world!(check);
     }
 
-    /// ⭐ THE BAKE'S BUDGET COUNTS WHAT THE LOWERING EMITS, AT EVERY WORLD: one all-reduce and one
-    /// gather, lowered through the KTIR path to the launch groups a bake inventories, counted by
-    /// the budget's own [`WorldGroups`](crate::superdsc_bake::WorldGroups) — one collective of the
-    /// kind, exactly its law's consume groups, a verdict that passes; and one consume group short
-    /// of the law is refused naming the world, the kind and both counts.
+    /// ⭐ THE BAKE'S BUDGET COUNTS WHAT THE LOWERING EMITS, AT EVERY WORLD: one all-reduce (at a
+    /// width that does not split), one gather, and the splitting width's reduce-scatter with the
+    /// gather after it, lowered through the KTIR path to the launch groups a bake inventories,
+    /// counted by the budget's own [`WorldGroups`](crate::superdsc_bake::WorldGroups) — one
+    /// collective of the kind, exactly its law's consume groups, a verdict that passes; and one
+    /// consume group short of the law is refused naming the world, the kind and both counts.
     #[test]
     fn the_budget_counts_each_collectives_consume_groups_by_its_worlds_law() {
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_ktir;
@@ -799,7 +1051,7 @@ mod tests {
             for (kind, groups) in [
                 (
                     CollectiveKind::AllReduce,
-                    groups_of::<T>(&mlp_sublayer(2048, 8192), &[2, 3, 4]),
+                    groups_of::<T>(&mlp_sublayer(2112, 8192), &[2, 3, 4]),
                 ),
                 (
                     CollectiveKind::AllGather,
@@ -839,6 +1091,58 @@ mod tests {
                 );
                 assert!(refusal.contains(&named), "{refusal}");
             }
+
+            // The splitting width: ONE reduce-scatter and the gather after it, each one collective
+            // of its kind at its own law — and the short refusal names the kind whose group was
+            // dropped (the gather's last rank, the launch order's last consume).
+            let groups = groups_of::<T>(&mlp_sublayer(2048, 8192), &[2, 3, 4]);
+            let mut counted = WorldGroups::<T>::default();
+            groups.iter().for_each(|g| counted.count(g));
+            let scatter_law = CollectiveKind::ReduceScatter.consume_groups::<T>() as usize;
+            let gather_law = CollectiveKind::AllGather.consume_groups::<T>() as usize;
+            assert_eq!(
+                counted.of(CollectiveKind::ReduceScatter),
+                CollectiveGroups {
+                    collectives: 1,
+                    groups: scatter_law
+                },
+                "world {}: one reduce-scatter, its law's consume groups",
+                T::RANKS
+            );
+            assert_eq!(
+                counted.of(CollectiveKind::AllGather),
+                CollectiveGroups {
+                    collectives: 1,
+                    groups: gather_law
+                },
+                "world {}: the scatter's gather, its law's consume groups",
+                T::RANKS
+            );
+            assert_eq!(
+                counted.collective(),
+                scatter_law + gather_law,
+                "no other kind's consume"
+            );
+            assert_eq!(counted.total(), groups.len());
+            assert_eq!(BakeBudget::world_verdict("fixture", 1, &counted), Ok(()));
+            let mut short = WorldGroups::<T>::default();
+            let last = groups.iter().rposition(|g| g.kv.tp.is_some()).unwrap();
+            groups
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != last)
+                .for_each(|(_, g)| short.count(g));
+            let refusal = BakeBudget::world_verdict("fixture", 1, &short).unwrap_err();
+            let named = format!(
+                "the {}-rank world's 1 {:?} collective(s) lowered to {} consume \
+                 group(s), where the world's law is {} per collective ({} total)",
+                T::RANKS,
+                CollectiveKind::AllGather,
+                gather_law - 1,
+                gather_law,
+                gather_law
+            );
+            assert!(refusal.contains(&named), "{refusal}");
         }
         at_every_world!(check);
     }
