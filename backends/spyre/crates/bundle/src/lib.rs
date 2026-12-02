@@ -152,7 +152,8 @@ pub const fn page_cover(bytes: u64) -> u64 {
 
 /// ⭐ WHERE A RESIDENT WEIGHT REGION BEGINS — the generation's own facts
 /// (`<Baked as DeviceGen>::WEIGHT_BASE_PERIOD_BYTES` and `WEIGHT_BASE_RESIDUE_BYTES`): the weights
-/// begin at an address that is [`WEIGHT_BASE_RESIDUE_BYTES`] modulo [`WEIGHT_BASE_PERIOD_BYTES`].
+/// begin at an address that is [`WEIGHT_BASE_RESIDUE_BYTES`] modulo [`WEIGHT_BASE_PERIOD_BYTES`],
+/// held there so nothing allocated ahead of them moves where decode streams them from.
 pub const WEIGHT_BASE_PERIOD_BYTES: u64 =
     <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_BASE_PERIOD_BYTES;
 /// See [`WEIGHT_BASE_PERIOD_BYTES`].
