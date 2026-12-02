@@ -197,7 +197,12 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 7] = [
+    let pipeline: [(&'static str, Pass); 8] = [
+        // FIRST: every later pass reads a gather's indices from memory, so a computed index is
+        // given its index buffer before any of them runs.
+        ("make_ktir:spill_gather_indices", |m, _| {
+            passes::spill_gather_indices::run(m)
+        }),
         ("make_ktir:dot_to_linalg", |m, _| {
             passes::dot_to_linalg::run(m)
         }),
