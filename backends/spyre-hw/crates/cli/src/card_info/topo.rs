@@ -171,7 +171,10 @@ mod tests {
     #[test]
     fn parses_the_header_and_the_devices() {
         let topo = TopoFile::parse(SMALL).unwrap();
-        assert_eq!(topo.version.map(|v| v.to_string()).as_deref(), Some("2.0"));
+        assert_eq!(
+            topo.version.as_ref().map(|v| v.to_string()).as_deref(),
+            Some("2.0")
+        );
         assert_eq!(topo.devices.len(), 3);
         let meta = topo.metadata(bdf("0000:11:00.0")).unwrap();
         assert_eq!(meta.boot_version, Some(1));
