@@ -6,8 +6,7 @@
 //!     translation, so they stay in the live emitter and are imported by name, same pattern as
 //!     `distribute_cores` for the other families.
 //!   - [`opspec`] — the PRIMITIVE (one `TileOp`/tiling call in, one `OpSpec` out, no internal
-//!     decomposition) opspec builders: `matmul_opspec`, `matmul_opspec_off`, `matmul_opspec_split`,
-//!     `matmul_opspec_batched`.
+//!     decomposition) opspec builders: `matmul_opspec`, `matmul_opspec_off`, `matmul_opspec_split`.
 //!   - [`assemble`] — the `assemble_matmul*` wrappers (opspec + `emit_sdsc_tiled`).
 //!   - [`walk`] — the NAMED walk axes (`MbAxis`/`YAxis`/`InAxis`/`OutAxis`), the sealed
 //!     [`walk::Walk2`]/[`walk::Walk3`] declared-walk constructors, each named for the stride
@@ -20,17 +19,13 @@ pub mod opspec;
 pub(crate) mod walk;
 
 pub use assemble::{
-    RowsOperand, RowsShape, assemble_matmul, assemble_matmul_batched_off,
-    assemble_matmul_batched_seeded, assemble_matmul_off, assemble_matmul_off_maybe_epilogue,
-    assemble_matmul_off_phys_m, assemble_matmul_off_phys_m_maybe_epilogue,
-    assemble_matmul_off_phys_m_with_epilogue, assemble_matmul_off_phys_m_with_epilogue_gathered,
-    assemble_matmul_off_with_epilogue, assemble_matmul_placed, assemble_matmul_rows,
-    assemble_matmul_seeded, assemble_matmul_split, assemble_matmul_windowed,
-    try_assemble_matmul_seeded,
+    RowsOperand, RowsShape, assemble_matmul, assemble_matmul_off, assemble_matmul_off_phys_m,
+    assemble_matmul_placed, assemble_matmul_rows, assemble_matmul_seeded, assemble_matmul_split,
+    assemble_matmul_windowed, try_assemble_matmul_seeded,
 };
 pub use opspec::{
-    matmul_opspec, matmul_opspec_batched, matmul_opspec_batched_off, matmul_opspec_off,
-    matmul_opspec_off_operands, matmul_opspec_off_operands_phys,
-    matmul_opspec_off_operands_phys_gathered, matmul_opspec_split,
+    matmul_opspec, matmul_opspec_off, matmul_opspec_off_operands,
+    matmul_opspec_off_operands_phys, matmul_opspec_off_operands_phys_gathered,
+    matmul_opspec_split,
 };
 pub use walk::SharedKernelBmmForm;

@@ -4912,15 +4912,6 @@ pub fn scalarmul<T: crate::collective::Tp>(
     scalarmul_at(name, scale, gather_of(k)?, r, sym_id_base, layout)
 }
 
-/// The `[rows, cols]` of the FIRST window the program takes of one parameter's buffer — its access
-/// tile's own `Shape`, which is stated whatever its corner is made of.
-/// PUBLIC for the door: the geometry mint reads a program's head dim here, the same way rope's
-/// head dim is read — the door (`ktir_superdsc_door::attn`) mints `ModelAttnGeometry` off the
-/// program's own views because a hybrid model's bundle carries more than one.
-pub fn param_first_tile(f: &IRFunction<'static>, ptr: &Ssa) -> Option<(u32, u32)> {
-    param_tiles(f, ptr).find_map(shape_2d)
-}
-
 /// Every `ktdp.construct_access_tile` over any view of one parameter, in program order.
 fn param_tiles<'f>(
     f: &'f IRFunction<'static>,
@@ -5240,65 +5231,6 @@ pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
         }
     }
     found.map(|v| v as f32)
-}
-
-/// ⭐ `pub` FOR THE SAME REASON AS [`program_rmsnorm_eps`]: the caller builds the registry this
-/// value is looked up in, by bits, so it must be able to read the same value rather than restate the
-/// reading.
-pub fn program_score_scale(f: &IRFunction<'static>) -> Option<f32> {
-    let const_of: std::collections::HashMap<Ssa, f64> = f
-        .operations
-        .iter()
-        .filter(|o| o.op_type == OpKind::ArithConstant)
-        .filter_map(|o| {
-            let v = o.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-                (AttrKey::Value, Attr::Float(x)) => Some(*x),
-                _ => None,
-            })?;
-            Some((o.result?, v))
-        })
-        .collect();
-    // `tensor.splat` result -> the scalar it splatted, when that scalar is a float constant.
-    let splat_of: std::collections::HashMap<Ssa, f64> = f
-        .operations
-        .iter()
-        .filter(|o| o.op_type == OpKind::TensorSplat)
-        .filter_map(|o| Some((o.result?, *const_of.get(o.operands.first()?)?)))
-        .collect();
-    let is_matmul: std::collections::HashSet<Ssa> = f
-        .operations
-        .iter()
-        .filter(|o| o.op_type == OpKind::LinalgMatmul)
-        .filter_map(|o| o.result)
-        .collect();
-    // A multiply by a splatted constant: its result -> the constant.
-    let scaled_by: std::collections::HashMap<Ssa, f64> = f
-        .operations
-        .iter()
-        .filter(|o| o.op_type == OpKind::ArithMulf)
-        .filter_map(|o| Some((o.result?, *splat_of.get(o.operands.get(1)?)?)))
-        .collect();
-    // The SCORES scaled, `(q · kᵀ) * s`: the multiply's left operand is the score matmul.
-    let on_scores = f
-        .operations
-        .iter()
-        .filter(|o| o.op_type == OpKind::ArithMulf)
-        .find_map(|o| {
-            let l = o.operands.first()?;
-            if !is_matmul.contains(l) {
-                return None;
-            }
-            Some(*scaled_by.get(&o.result?)? as f32)
-        });
-    // ⭐ OR THE QUERY scaled before the score matmul, `(q * s) · kᵀ` — torch-spyre's spelling
-    // (decompositions.py:2175 scales Q once, outside its KV loop). `(q·s)·kᵀ = (q·kᵀ)·s`, so it is
-    // the same multiplier, read where a matmul takes its LEFT operand from such a multiply.
-    on_scores.or_else(|| {
-        f.operations
-            .iter()
-            .filter(|o| o.op_type == OpKind::LinalgMatmul)
-            .find_map(|o| Some(*scaled_by.get(o.operands.first()?)? as f32))
-    })
 }
 
 /// The CAP a [`Program::TanhSoftCap`](crate::ktir_node::Program::TanhSoftCap)
@@ -5867,37 +5799,6 @@ pub fn block_copy<T: crate::collective::Tp>(
 /// tiles — `m`/`n` are the stored output tile's extents and `k` the activation tile's width, which is
 /// exactly what `node_to_tile_ops`' MatmulTile arm read (`a.region.cols.len` / `output.region.*`).
 ///
-/// ⭐ ARITY IS THE PRECISION, and the fp8 half of main's body is already ported: three tensor inputs
-/// (activation, packed fp8 weight, the checkpoint's per-column `w_scale`) is W8A8 and goes to
-/// [`super::ktir_matmul_fp8`], which IS main's arity-3 branch unchanged.
-/// ⭐ UNCHANGED FOR EVERY EXISTING CALLER, deliberately. `backends/spyre`'s own
-/// `ktir_superdsc_door` is the caller that states the head-major fact; its weights are transpose-B
-/// by construction (main's `[k, n]` SubtileIR region viewed as `[n, k]`) — which is exactly the
-/// reading the guard inside hardcoded before the orientation became a parameter. So this delegates
-/// at `TransposeB` and preserves today's behaviour byte-for-byte; only a producer that CAN prove
-/// the orientation is asked to.
-pub fn matmul<T: crate::collective::Tp>(
-    name: &str,
-    r: &[Region],
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-    quantized: &mut super::ktir_matmul_fp8::QuantizedActivations,
-    headmajor: Option<HeadmajorOproj>,
-) -> Result<Vec<EmittedOp<T>>, Error> {
-    matmul_oriented(
-        name,
-        r,
-        sym_id_base,
-        layout,
-        quantized,
-        MatmulProof {
-            b: super::whole_function::BOrient::TransposeB,
-            origin: OperandOrigin::Staged,
-            headmajor,
-        },
-    )
-}
-
 /// WHO THE OPERANDS OF THIS MATMUL CALL ARE — the typed discriminator the spurious-pad drop in
 /// [`matmul_oriented`] reads (issue 201 item 7: a bool cannot say why).
 pub enum OperandOrigin {

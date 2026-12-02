@@ -33,11 +33,11 @@ pub mod reduce;
 pub mod rmsnorm;
 
 pub use matmul::{
-    RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul, assemble_matmul_batched_off,
-    assemble_matmul_batched_seeded, assemble_matmul_off, assemble_matmul_off_phys_m,
-    assemble_matmul_placed, assemble_matmul_rows, assemble_matmul_seeded, assemble_matmul_split,
-    assemble_matmul_windowed, matmul_opspec, matmul_opspec_batched, matmul_opspec_batched_off,
-    matmul_opspec_off, matmul_opspec_off_operands, matmul_opspec_split, try_assemble_matmul_seeded,
+    RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul, assemble_matmul_off,
+    assemble_matmul_off_phys_m, assemble_matmul_placed, assemble_matmul_rows,
+    assemble_matmul_seeded, assemble_matmul_split, assemble_matmul_windowed, matmul_opspec,
+    matmul_opspec_off, matmul_opspec_off_operands, matmul_opspec_split,
+    try_assemble_matmul_seeded,
 };
 pub use pointwise::{
     BandAt, GatheredWords, IndexSelectPage, LandingOp, PageGatherRows, ScatterCopySpec, StickBands,
@@ -49,9 +49,9 @@ pub use pointwise::{
     scatter_copy_opspec, stick_bands_opspec, stick_permute_opspec, stick_runs_chunks,
 };
 pub use reduce::{
-    ReduceDivided, ReduceDivision, ReduceOffSpec, ReduceSplit, ScalingExtent, assemble_reduce,
-    assemble_reduce_df, assemble_reduce_off, assemble_reduce_off_divided, assemble_reduce_seeded,
-    assemble_reduce_split, reduce_opspec, reduce_opspec_df, reduce_opspec_off,
-    reduce_opspec_off_divided, win_reduce_accum, win_reduce_data,
+    ReduceDivision, ReduceOffSpec, ReduceSplit, ScalingExtent, assemble_reduce,
+    assemble_reduce_df, assemble_reduce_off, assemble_reduce_seeded, assemble_reduce_split,
+    reduce_opspec, reduce_opspec_df, reduce_opspec_off, reduce_opspec_off_divided,
+    win_reduce_accum, win_reduce_data,
 };
 pub use rmsnorm::{assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap};

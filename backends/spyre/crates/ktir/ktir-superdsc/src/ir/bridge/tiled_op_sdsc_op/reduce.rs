@@ -956,56 +956,6 @@ pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     })
 }
 
-/// The parameter list of [`assemble_reduce_off_divided`], carried as a struct (the `PointwiseDivided`
-/// shape). Every field but `division` is [`assemble_reduce_off`]'s, with the same contract.
-pub struct ReduceDivided<'a, D: KindTag, A: KindTag> {
-    pub op_name: &'a str,
-    pub op_func: &'static str,
-    pub rows: crate::sdsc_abstract::RowCount,
-    pub cols: crate::sdsc_abstract::BlockCols,
-    pub data: Win<'a, D>,
-    pub accum: Win<'a, A>,
-    pub df: Df,
-    /// How the cores are spent. [`ReduceDivision::Rows`] is [`assemble_reduce_off`] byte for byte.
-    pub division: ReduceDivision,
-}
-
-/// [`assemble_reduce_off`] under a STATED [`ReduceDivision`] — the decode batch chunk's row max and row
-/// sum take [`ReduceDivision::ReducedAxis`] (`attn`'s `ChunkBufs::red_division_of` says why).
-pub fn assemble_reduce_off_divided<T: crate::collective::Tp, D: KindTag, A: KindTag>(
-    r: ReduceDivided<'_, D, A>,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let ReduceDivided {
-        op_name,
-        op_func,
-        rows,
-        cols,
-        data,
-        accum,
-        df,
-        division,
-    } = r;
-    let op = reduce_opspec_off_divided(ReduceOffSpec {
-        op: op_func_from_str(op_func),
-        rows: rows.get(),
-        cols: cols.get(),
-        data,
-        accum,
-        df,
-        division,
-        scaling: ScalingExtent::whole(cols.get()),
-    })
-    .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
-    })?;
-    let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
-    })
-}
-
 /// ⭐⭐⭐⭐⭐ THE LONG-REDUCE SPLIT — the ONE law for a seeded row reduce too long for one
 /// on-core LX pass.
 ///

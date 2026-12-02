@@ -65,34 +65,6 @@ impl SharedKernelBmmForm {
         }
     }
 
-    /// ⭐⭐⭐⭐⭐ THE SCORE LEG'S DOOR when its contraction is SLAB-SPLIT — the head-OUTERMOST order,
-    /// because it is the only one whose `y` stride depends on the operand's pitch at all.
-    ///
-    /// ⛔ `BatchInnerMq1Proven` DERIVES `y` = `in`, FULL STOP. Its order is `[mb, y, in]`, so `mb` sits
-    /// OUTSIDE `y` and contributes nothing: with a one-stick `in` the walk strides `y` by 64 whatever
-    /// pitch the operand declares. That is the build-time refusal "strides `y` by 64 elems
-    /// (derived=64, in=64), but adjacent heads are 128 elems apart" — the pitch was right and the ORDER
-    /// could not use it.
-    ///
-    /// `[y, mb, in]` derives `mb_dev * in`, so with each operand at its own pitch
-    /// ([`crate::sdsc_abstract::BatchStrides`]):
-    ///   qs (token stream) pitch `mq*nslab` ⇒ `mq*nslab*stick` = `mq*hd`    — its real head stride ✓
-    ///   sc (head-major)   pitch `mq`       ⇒ `mq*stick`                    — its real head stride ✓
-    ///
-    /// At one slab the split degenerates and this door returns the proven form, so every hd=64 bundle
-    /// keeps the on-hardware-proven walk byte-for-byte.
-    pub fn of_score_leg(
-        rows_are_requests: bool,
-        mq: QueryRowCount,
-        slabs: crate::addr::Slabs,
-    ) -> Self {
-        if slabs.get() > 1 {
-            SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
-        } else {
-            Self::of_attn_rows(rows_are_requests, mq)
-        }
-    }
-
     /// ⭐⭐⭐⭐⭐ THE KV CACHE WRITE'S DOOR — the plane walk, head-OUTERMOST at EVERY head dim, and no
     /// witness to charge because there is nothing here for a caller to choose.
     ///
@@ -101,8 +73,7 @@ impl SharedKernelBmmForm {
     /// the pool. `[mb, y, in]` cannot express either: `mb` sits outside `y`, so the walk strides `y` by
     /// exactly `in` (64) whatever pitch an operand declares. So the batch-inner order is not an
     /// alternative for this site at any width — including `mq == 1`, where every OTHER site's proven
-    /// form is the batch-inner one. That asymmetry is why this is its own door rather than a call to
-    /// [`Self::of_score_leg`] (which degenerates at one slab).
+    /// form is the batch-inner one. That asymmetry is why this is its own door.
     pub fn of_kv_cache_write() -> Self {
         SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
     }
@@ -392,17 +363,6 @@ impl Walk3<YAxis, MbAxis, InAxis> {
     /// strides when pinned (see [`Walk3::input_batch_inner_mq1_proven`]) and is reachable
     /// only through the proven regime.
     pub(crate) fn input_head_outermost() -> Self {
-        Walk3 {
-            _order: PhantomData,
-        }
-    }
-}
-
-impl Walk3<YAxis, InAxis, OutAxis> {
-    /// The per-batch 3-D KERNEL walk `[y, in, out]`, stick `out` — `y` carries the head,
-    /// striding one `in·out` block per batch (each head its OWN K/V; the whole difference
-    /// from [`Walk2::kernel_shared`]).
-    pub(crate) fn kernel_per_head() -> Self {
         Walk3 {
             _order: PhantomData,
         }

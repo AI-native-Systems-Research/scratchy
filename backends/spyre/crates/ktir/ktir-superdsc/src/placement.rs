@@ -1409,20 +1409,9 @@ impl BundleLayout {
         self.lx_core_local_bytes() + self.lx_op_local_slot_bytes()
     }
 
-    /// Record the probability-part pins the chunk form mints beside its gathers
-    /// ([`crate::ir::bridge::tiled_op_sdsc_op::attn::chunk_prob_pins`]) — the second core-local
-    /// term of the `lx_form` witness's budget, summed with the gather pins at the chunk's
-    /// admission. Noted so the baked artifact carries the term to the host's own
-    /// `chunk_gather_index_table` read — the bake/host agreement law: the host must refuse
-    /// exactly what the bake refused. REPLACEMENT, not a sum: one bundle mints one attention
-    /// op's probability parts, so re-emitting the same chunk (the declare pass, then the real
-    /// one) notes the same number.
-    pub fn note_chunk_prob_pin_bytes(&self, bytes: u64) {
-        self.lx.borrow_mut().prob_pin_bytes = bytes;
-    }
-
-    /// The recorded probability-part term ([`Self::note_chunk_prob_pin_bytes`]) — `0` for a
-    /// bundle whose chunk form mints none.
+    /// The recorded probability-part term — `0` for a bundle whose chunk form mints none.
+    /// The writer that would set it does not exist on this path; the field stays because the
+    /// baked bundle's wire format carries it.
     pub fn lx_prob_pin_bytes(&self) -> u64 {
         self.lx.borrow().prob_pin_bytes
     }

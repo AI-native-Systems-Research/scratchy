@@ -666,11 +666,6 @@ impl MatY {
     pub(crate) const fn batch_strides(self) -> Option<BatchStrides> {
         self.1
     }
-    /// `y` walks attention HEADS, each with its own K/V slice — the true per-batch bmm
-    /// (`matmul_opspec_batched`'s contract).
-    pub(crate) const fn of_heads(heads: u32) -> MatY {
-        MatY(heads, None)
-    }
     /// The untyped wrapper boundary (`matmul_opspec` / `assemble_matmul*`): the caller's own batch
     /// count, passed through unexamined. Callers inside the typed run use a meaning-bearing
     /// constructor instead.
