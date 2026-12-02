@@ -6683,8 +6683,6 @@ fn lower_function_folded<T: crate::collective::Tp>(
             bound_scale,
             scalar_binary,
         ) {
-            // The two tensors the rmsnorm recogniser proved, walked back through the rank plumbing to
-            // values a `Region` exists for.
             (Some(c), ..) => match c.gain {
                 // The two tensors the recogniser proved, walked back through the rank
                 // plumbing to values a `Region` exists for.
@@ -10317,13 +10315,6 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     Ok(true)
 }
 
-/// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.
-///
-/// `swiglu_mlp.py` produces the chain that MATCHES, so the shipped configurations only ever prove the
-/// accepting path. The refusals are the part that keeps a near-miss from being lowered as
-/// `OpFunc::Silu` — a well-formed descriptor computing a different function — so they are the part
-/// that has to be tested deliberately. Each case below is one link of the chain broken, and the
-/// MATCHING chain is the control that keeps a broken builder from passing them all vacuously.
 /// THE BROADCAST RECOGNISER'S FAIL-CLOSED HALF, and every refusal has a control that isolates it.
 ///
 /// ⭐⭐⭐ A TEST SET THAT ONLY ACCEPTS IS SATISFIED BY A PREDICATE THAT ACCEPTS EVERYTHING. This door
@@ -11663,6 +11654,13 @@ mod matmul_orientation_tests {
     }
 }
 
+/// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.
+///
+/// `swiglu_mlp.py` produces the chain that MATCHES, so the shipped configurations only ever prove the
+/// accepting path. The refusals are the part that keeps a near-miss from being lowered as
+/// `OpFunc::Silu` — a well-formed descriptor computing a different function — so they are the part
+/// that has to be tested deliberately. Each case below is one link of the chain broken, and the
+/// MATCHING chain is the control that keeps a broken builder from passing them all vacuously.
 #[cfg(test)]
 mod silu_chain_tests {
     use super::*;
