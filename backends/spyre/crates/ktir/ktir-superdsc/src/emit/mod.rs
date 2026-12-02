@@ -2719,7 +2719,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
         }
     }
 
-    /// A by-value copy, for building a trimmed op list (see `ops_for_grouping`). `EmittedOp` is not
+    /// A by-value copy, for building a trimmed op list (`tp_plan`'s per-consume splits). `EmittedOp` is not
     /// `Clone` by design — copies of a baked op are almost always a mistake — so this is explicit.
     pub fn shallow_copy(&self) -> EmittedOp<T> {
         EmittedOp {

@@ -7185,17 +7185,9 @@ pub enum FoldGrouping {
 // since a session carries ONE intermediate stride.
 
 /// Trip kinds under a fold grouping: `Fused` folds the per-page fold back into the ordinary work so
-/// it merges with the neighbouring run. THE one place the two variants differ.
-/// The ops a bundle variant actually contains — every op, under either grouping: the `Fused`
-/// difference is made in the TRIP KINDS ([`trip_kinds_for`] reclassifies a per-page fold as
-/// `Pure`), never by dropping ops.
-pub fn ops_for_grouping<T: ktir_superdsc::collective::Tp>(
-    ops: &[EmittedOp<T>],
-    _fold: FoldGrouping,
-) -> Vec<&EmittedOp<T>> {
-    ops.iter().collect()
-}
-
+/// it merges with the neighbouring run. THE one place the two variants differ: the ops a bundle
+/// variant contains are the SAME under either grouping — the `Fused` difference is made here in
+/// the TRIP KINDS (a per-page fold is reclassified as `Pure`), never by dropping ops.
 fn trip_kinds_for<T: ktir_superdsc::collective::Tp>(
     ops: &[EmittedOp<T>],
     fold: FoldGrouping,
@@ -8212,8 +8204,9 @@ pub fn emit_bundle<T: ktir_superdsc::collective::Tp>(
 /// fused variant.
 ///
 /// ⛔ THE FUSED TWIN'S NAME KEYS OFF THE UNFILTERED OPS. The runtime finds a body's fused twin as
-/// `<split fp>f`, so the base hash must be the split body's, computed before `ops_for_grouping` drops
-/// anything. Hashing the trimmed list is what made the twin unfindable.
+/// `<split fp>f`, so the base hash must be the split body's — the ops are the SAME under either
+/// grouping (see [`trip_kinds_for`]), so no trimmed list ever enters a fingerprint. Hashing a
+/// trimmed list is what made the twin unfindable.
 ///
 /// ⛔⛔⛔ AND IT DIGESTS THE LAYOUT, BECAUSE THE OPS CANNOT. Two rungs can lower to BIT-IDENTICAL ops
 /// while their layouts differ: a packed prefill's seam bundles (embed, lm-head) are the same programs a
@@ -8500,16 +8493,6 @@ fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
             e.op_name, e.time
         )));
     }
-
-    let kept: Vec<&EmittedOp<T>> = ops_for_grouping(ops, fold);
-    let filtered: Vec<EmittedOp<T>>;
-    let ops: &[EmittedOp<T>] = if kept.len() == ops.len() {
-        ops
-    } else {
-        // Rebuild the trimmed list by value only when something was actually dropped.
-        filtered = kept.into_iter().map(EmittedOp::shallow_copy).collect();
-        &filtered
-    };
 
     // ⭐ ONE SHARED KTIR, TWO CONSUMERS. `-Fspyre-emu` runs the group's own programs directly, so
     // the group IS the result — nothing is staged and nothing is submitted. `-Fspyre-lower` (and so
