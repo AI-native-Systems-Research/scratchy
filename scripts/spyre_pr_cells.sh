@@ -399,8 +399,8 @@ DEST="$OUT/$PR.json.gz"
 [ -e "$DEST" ] && { echo "REFUSING: $DEST already exists — never overwrite a landed entry" >&2; exit 65; }
 
 # ---- the pod env (verbatim, from the legs) ------------------------------------
-# The card-host env, stated once for every card-side script (scripts/spyre-card-env.sh).
-. "$(dirname "$0")/spyre-card-env.sh"
+export LD_LIBRARY_PATH=/opt/ibm/spyre/senlib/lib:/opt/ibm/spyre/runtime/lib:/opt/ibm/spyre/deeptools/lib
+export DEEPTOOLS_PATH=/opt/ibm/spyre/deeptools/share
 export HF_HOME=/work/.cache/huggingface
 
 WORK="$(mktemp -d "$OUT/.pr$PR.XXXXXX")"

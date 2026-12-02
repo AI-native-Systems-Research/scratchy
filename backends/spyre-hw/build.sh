@@ -18,25 +18,55 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# No arguments, deliberately: this script is the canonical build and nothing
+# else. Another scope is said to cargo directly (the alias's header in
+# .cargo/config.toml shows the line) — an argument swallowed here would
+# silently build the default instead of what was asked, so it is a refusal.
+if [ $# -gt 0 ]; then
+    echo "usage: ./build.sh   (no arguments — the canonical card build, \`cargo card\`)" >&2
+    echo "another scope: cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,<features>" >&2
+    exit 1
+fi
+
 # On the dev pods the toolchain sits in ~/.cargo/bin, off the default PATH.
 command -v cargo >/dev/null 2>&1 || export PATH="$HOME/.cargo/bin:$PATH"
 
-# The card-host env, stated once for every card-side script: the Spyre library
-# path prepended to whatever the shell holds (a conda/CUDA/MKL path must never
-# mask the deeptools loader path — the bake opens the dxp store by loader
-# identity, and a bake without it opens it under a different identity and
-# wipes it) and the deeptools share path.
+# The card-host env, stated once for this script and the card gate
+# (scripts/spyre-card-env.sh): the Spyre library path prepended to whatever
+# the shell holds (a conda/CUDA/MKL path must never mask the deeptools loader
+# path — the bake opens the dxp store by loader identity, and a bake without
+# it opens it under a different identity and wipes it) and the deeptools
+# share path.
 . ../../scripts/spyre-card-env.sh
 
 senlib="$(cd ../.. && pwd)/senlib-rs"
-if [ ! -d "$senlib" ]; then
-    if [ -d "$HOME/git/senlib-rs/.git" ]; then
-        git -C "$HOME/git/senlib-rs" fetch origin
-        git -C "$HOME/git/senlib-rs" worktree add --detach "$senlib" origin/main
-    else
-        git clone git@github.ibm.com:cloud-computer/senlib-rs.git "$senlib"
+if [ -d "$senlib" ]; then
+    # The CI stub (scripts/ci-senlib-stub.sh's synthesized bytes) resolves but
+    # compiles nothing, and a build against it dies in cargo's bare
+    # unresolved-import errors — the exact cryptic failure this script exists
+    # to prevent. Refuse it by name; the realness test is the stub script's
+    # own: git metadata (a clone, a worktree's .git file, an rsynced worktree)
+    # or a flex-rs with source.
+    if [ ! -e "$senlib/.git" ] && [ ! -s "$senlib/crates/flex-rs/src/lib.rs" ]; then
+        echo "refusing: $senlib is the CI stub (scripts/ci-senlib-stub.sh's bytes), not a checkout." >&2
+        echo "it is synthesized and safe to delete; this script installs the real one in its place:" >&2
+        echo "  rm -rf $senlib" >&2
+        exit 1
     fi
+elif [ -d "$HOME/git/senlib-rs/.git" ]; then
+    git -C "$HOME/git/senlib-rs" fetch origin
+    git -C "$HOME/git/senlib-rs" worktree add --detach "$senlib" origin/main
+else
+    git clone git@github.ibm.com:cloud-computer/senlib-rs.git "$senlib"
 fi
-echo "senlib-rs: $(git -C "$senlib" log -1 --oneline)"
+# The commit the tree got, when the checkout can name one. An rsynced pod
+# checkout carries a .git file whose gitdir pointer is dead off its syncing
+# machine — no commit to read, and that is reported, not papered over: a pod
+# tree's provenance is the tree it was rsynced from.
+if git -C "$senlib" rev-parse --verify HEAD >/dev/null 2>&1; then
+    echo "senlib-rs: $(git -C "$senlib" log -1 --oneline)"
+else
+    echo "senlib-rs: present, no readable git metadata (an rsynced checkout)"
+fi
 
 exec cargo card
