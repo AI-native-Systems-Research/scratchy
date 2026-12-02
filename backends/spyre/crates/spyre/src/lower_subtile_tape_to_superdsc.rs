@@ -1250,8 +1250,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // row-major identity (single stick) ⇒ NO RetileDescriptor (like the all-ones). The mq>1 cachewr
     // becomes matmul(kh[mqu,hd], I[hd,hd]) = kh, replacing the mqu·nqh·2 SlotSolo copies.
     //
-    // BUG #1 (found via a real pod trace, 20cf993a): `assemble_attn`'s GQA new_k/new_v replication
-    // (`attn_krep{h}`/`attn_vrep{h}`) references this SAME
+    // BUG #1 (found via a real pod trace, 20cf993a): the walk's GQA new_k/new_v replication
+    // (place.rs's `SynthRole::NewKRep`/`NewVRep`, wire `newkrep{h}`/`newvrep{h}`) references this SAME
     // `ident` tensor UNCONDITIONALLY — every model with attention, every mq, no env-var check at
     // all (the on-card multi-row plain copy is proven broken, so this IS the copy mechanism, not
     // an optional #3 optimization for it). But this placement was gated ONLY on the opt-in
@@ -1266,7 +1266,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ran for decode's own bundle at all. Confirmed by the worker's own hard-fail: decode's baked
     // bundle_layout.json genuinely never had IDENTITY_TID, exactly as this predicts. Moved OUTSIDE that
     // mq>1 guard so it runs for ANY AttnDecode node regardless of mq, matching the consumer's real,
-    // unconditional need (assemble_attn_head references `ident` at every mq, decode included).
+    // unconditional need (the replication references `ident` at every mq, decode included).
     // ⭐⭐ ONE IDENTITY PER DISTINCT ATTENTION HEAD DIM, NOT ONE AT THE MAX. The max-fold this
     // replaced sized the placement at the widest `AttnDecode` head dim while the VALUE was staged at
     // the base head dim — so on gemma-4 tiny-allglobal a `[64,64]` identity sat in a `[128,128]`
