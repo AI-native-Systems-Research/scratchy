@@ -105,6 +105,12 @@ fn refuse_if_staged_cut_apart(
 /// for it.
 type BakeTape = scratchy_subtile::handoff::LoweredDecode<scratchy_subtile::handoff::EmbedRow>;
 
+/// ⭐ THE DENSE EXPERT BANKS THIS TARGET HAS A KERNEL FOR — `kernels/moe.py` takes a MoE's 16-bit
+/// expert pools, so a dense bank lowers (`ExpertWeight::Dense`). Stated once; every bridge call
+/// of this crate passes it.
+pub(crate) const DENSE_EXPERTS: scratchy_forward_compiler_macro::to_wavefront::DenseExperts =
+    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Lower;
+
 /// The bridge's tape as a spyre bake's ([`BakeTape`]): a decoder gathers an embed row, and a tape
 /// that gathers none is no decoder this bake serves — a build error naming the model.
 ///
@@ -124,6 +130,10 @@ fn bake_tape(
              a decoder, whose host gather lands in its one EmbeddedHidden source"
         )
     });
+    // ⭐ A MoE ROUTER IS ITS PLAIN OPS HERE: the splice binds the `Moe` node to `kernels/moe.py`,
+    // whose boundary is the router's logits, so the router's pre-norm and projection lower as the
+    // rmsnorm and the dense matmul they are (the shared statement of that identity).
+    let tape = scratchy_subtile::moe_expand::router_as_plain_ops(&tape);
     match kv_codec {
         scratchy_ir::KvCodec::Dense => tape,
         scratchy_ir::KvCodec::Fp8E4m3(scales) => {
@@ -3458,7 +3468,7 @@ pub(crate) fn dump_wavefront_mega(
                 scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(cap),
             ),
             SOLO_DECODE_ROWS,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            DENSE_EXPERTS,
         )
     };
     let first = lower_at(prefix_len);
@@ -5609,7 +5619,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 seqs,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                DENSE_EXPERTS,
             ) {
                 Ok(lwd_b) => {
                     let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
@@ -5764,7 +5774,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 pl,
-                to_wavefront::DenseExperts::Refuse,
+                DENSE_EXPERTS,
             );
             match lowered {
                 Ok(lwd_p) => {
@@ -5911,7 +5921,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 m,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                DENSE_EXPERTS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
@@ -5985,7 +5995,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 w * s,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                DENSE_EXPERTS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());

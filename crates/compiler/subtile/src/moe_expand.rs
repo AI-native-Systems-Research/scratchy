@@ -254,6 +254,42 @@ pub fn expand_moe<E: EmbedState>(l: &LoweredDecode<E>) -> LoweredDecode<E> {
     )
 }
 
+/// ⭐ A ROUTER'S PRE-NORM AND ITS PROJECTION ARE THE PLAIN OPS THEY ARE — for a target that
+/// realizes a MoE node as one kernel taking the router's logits (the reference's boundary), so
+/// the router reaches it as its own ops: `RouterNorm { eps }` is `rmsnorm(x, router.scale)`, an
+/// `RmsNorm` at the scale convention (the gain is the router's learned scale itself, as every
+/// target's router norm reads it), and `RouterLogits { experts }` is the dense matmul `x ·
+/// W_router`, its width the expert count. The op list keeps its indices; every other fact of the
+/// tape is carried as it is.
+pub fn router_as_plain_ops<E: EmbedState>(l: &LoweredDecode<E>) -> LoweredDecode<E> {
+    let ops = (l.input.ops.iter())
+        .map(|od| {
+            let op = match od.op {
+                SubOp::RouterNorm { eps, .. } => SubOp::RmsNorm {
+                    eps,
+                    gain: crate::subtile_ir::GainConvention::Scale,
+                },
+                SubOp::RouterLogits { experts, .. } => SubOp::MatmulTile {
+                    n: experts.get(),
+                    weight: crate::lower::GemmWeight::Dense,
+                },
+                op => op,
+            };
+            OpDesc { op, ..od.clone() }
+        })
+        .collect();
+    l.with_ops(
+        LoweringInput {
+            ops,
+            ..l.input.clone()
+        },
+        l.op_tiles.clone(),
+        l.norm_gain_add_tiles.clone(),
+        l.op_expansion.clone(),
+        l.unnamed_reads.clone(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
