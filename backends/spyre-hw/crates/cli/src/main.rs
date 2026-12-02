@@ -2,14 +2,17 @@
 // Copyright contributors to the vLLM project
 
 //! `spyre` — the scratchy CLI on IBM Spyre: the shared commands (`scratchy_cli`), served through
-//! the spyre worker, plus the card's own `spyre bundle run`.
+//! the spyre worker, plus the card's own `spyre bundle run` and `spyre card info`.
 //!
 //! Usage:
 //!   spyre serve --model <path-or-hf-id>
 //!   spyre chat -m <path-or-hf-id> -q "..."
+//!   spyre card info [--probe] [--json]
 
 #[cfg(feature = "spyre-hw")]
 mod bundle;
+#[cfg(feature = "spyre-hw")]
+mod card;
 
 // Anchor the spyre worker crate into the link: the engine serves through the `WorkerFactory`
 // registry and never names a concrete worker, so without this reference the linker may drop the
@@ -64,6 +67,10 @@ enum Command {
     /// produced one unrunnable.
     #[cfg(feature = "spyre-hw")]
     Bundle(bundle::BundleCommand),
+    /// The host's Spyre cards: `spyre card info` reports each one's identity, PCIe topology,
+    /// health and versions.
+    #[cfg(feature = "spyre-hw")]
+    Card(card::CardCommand),
 }
 
 #[tokio::main]
@@ -75,6 +82,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Shared(command) => scratchy_cli::run::<SpyreCli>(*command).await,
         #[cfg(feature = "spyre-hw")]
         Command::Bundle(command) => bundle::run(command),
+        #[cfg(feature = "spyre-hw")]
+        Command::Card(command) => card::run(command),
     };
     // A run a termination signal ended exits as the signal's default action would have
     // (128 + SIGINT), not as a failure.

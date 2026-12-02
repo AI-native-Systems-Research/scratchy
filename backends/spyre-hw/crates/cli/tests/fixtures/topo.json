@@ -1,0 +1,119 @@
+{
+    "devices": {
+        "0000:11:00.0": {
+            "class_id": "ProcessingAccelerator",
+            "cpu affinity": "36 37 38 39 ",
+            "is_pf": true,
+            "linkspeed": "63.02 GB/s",
+            "metadata": {
+                "Boot Version": 1,
+                "Device": "0000:11:00.0",
+                "Memory": {"Boostable": false, "Make": "Example", "Size": "1.0 GB", "Speed": "1.0 Mbps"},
+                "MfgSN": "EXAMPLE-MFG-11",
+                "Other": {},
+                "SerialID": "EXAMPLE-11"
+            },
+            "nic_peers": {"peers_0": null, "peers_1": null, "peers_2": null},
+            "numanode": 1,
+            "nvme_peers": {"peers_0": null, "peers_1": null, "peers_2": {"0000:2a:00.0": 100}},
+            "peers": {
+                "peers_0": {"0000:12:00.0": 4, "0000:13:00.0": 4, "0000:14:00.0": 4, "0000:15:00.0": 4, "0000:16:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            },
+            "protocol": {"0000:12:00.0": ["P2PDMA", "HDMA"], "0000:31:00.0": ["HDMA"]},
+            "revision": 2,
+            "spyre_vf_peers": {"peers_0": null, "peers_1": null, "peers_2": null}
+        },
+        "0000:12:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": {"Boot Version": 1, "Memory": {"Make": "Example", "Size": "1.0 GB"}, "SerialID": "EXAMPLE-12"},
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:11:00.0": 4, "0000:13:00.0": 4, "0000:14:00.0": 4, "0000:15:00.0": 4, "0000:16:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:13:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": {"Boot Version": 1, "Memory": {"Make": "Example", "Size": "1.0 GB"}, "SerialID": "EXAMPLE-13"},
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:11:00.0": 4, "0000:12:00.0": 4, "0000:14:00.0": 4, "0000:15:00.0": 4, "0000:16:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:14:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": null,
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:11:00.0": 4, "0000:12:00.0": 4, "0000:13:00.0": 4, "0000:15:00.0": 4, "0000:16:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:15:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": {"Boot Version": 1, "Memory": {"Make": "Example", "Size": "1.0 GB"}, "SerialID": "EXAMPLE-15"},
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:11:00.0": 4, "0000:12:00.0": 4, "0000:13:00.0": 4, "0000:14:00.0": 4, "0000:16:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:16:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": null,
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:11:00.0": 4, "0000:12:00.0": 4, "0000:13:00.0": 4, "0000:14:00.0": 4, "0000:15:00.0": 4},
+                "peers_1": {"0000:31:00.0": 14, "0000:32:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:31:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": {"Boot Version": 1, "Memory": {"Make": "Example", "Size": "1.0 GB"}, "SerialID": "EXAMPLE-31"},
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:32:00.0": 4},
+                "peers_1": {"0000:11:00.0": 14, "0000:12:00.0": 14, "0000:13:00.0": 14, "0000:14:00.0": 14, "0000:15:00.0": 14, "0000:16:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:32:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": {"Boot Version": 1, "Memory": {"Make": "Example", "Size": "1.0 GB"}, "SerialID": "EXAMPLE-32"},
+            "numanode": 1,
+            "peers": {
+                "peers_0": {"0000:31:00.0": 4},
+                "peers_1": {"0000:11:00.0": 14, "0000:12:00.0": 14, "0000:13:00.0": 14, "0000:14:00.0": 14, "0000:15:00.0": 14, "0000:16:00.0": 14},
+                "peers_2": {"0000:58:00.0": 100}
+            }
+        },
+        "0000:58:00.0": {
+            "linkspeed": "63.02 GB/s",
+            "metadata": null,
+            "numanode": 0,
+            "peers": {
+                "peers_0": null,
+                "peers_1": null,
+                "peers_2": {"0000:11:00.0": 100, "0000:12:00.0": 100, "0000:13:00.0": 100, "0000:14:00.0": 100, "0000:15:00.0": 100, "0000:16:00.0": 100, "0000:31:00.0": 100, "0000:32:00.0": 100}
+            }
+        }
+    },
+    "nic_devices": null,
+    "nic_num_devices": 0,
+    "num_devices": 9,
+    "nvme_devices": null,
+    "nvme_num_devices": 0,
+    "server": "device-plugin-example",
+    "spyre_vf_devices": null,
+    "spyre_vf_num_devices": 0,
+    "timestamp": "Thu Jan  1 00:00:00 2026",
+    "version": 2.0
+}

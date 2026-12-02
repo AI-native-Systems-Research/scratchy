@@ -18,6 +18,8 @@ pub(crate) mod cb_plan;
 /// proof instrument, framed around the serving loop's collected decode steps.
 #[cfg(feature = "alloc-census")]
 pub mod census;
+/// One card opened alone and exercised once — the probe behind `spyre card info --probe`.
+pub mod inspect;
 /// The typed card surface over flex-rs: streams, device addresses, launches, and the card's
 /// memory capacity — `Arc<RuntimeContext>`-backed handles, no C ABI. It links the SDK via
 /// flex-rs's cxx-shim.

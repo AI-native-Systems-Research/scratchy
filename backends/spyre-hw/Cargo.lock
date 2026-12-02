@@ -2580,7 +2580,10 @@ dependencies = [
  "scratchy-target-spyre-models",
  "scratchy-target-spyre-worker",
  "scratchy-tp",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing-subscriber",
 ]
 
 [[package]]

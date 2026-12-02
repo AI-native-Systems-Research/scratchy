@@ -38,7 +38,7 @@ const _: () = {
 };
 
 use scratchy_target_spyre::bundle_code::collective::{
-    PerRank, Rank, RecvWindow, Sid, WINDOW_SEGMENT,
+    PerRank, Rank, RecvWindow, Sid, TpWorld, WINDOW_SEGMENT,
 };
 
 use flex_rs::address::{Chunk, CompositeAddress, LogicalAddress, RegionId};
@@ -562,10 +562,23 @@ impl std::error::Error for HwError {}
 /// order — what every TP build has run on. A different subset is a second, typed source; never an
 /// environment variable.
 ///
-/// ⭐ DISTINCT BY CONSTRUCTION: [`Self::claim`] is the only constructor and refuses a repeated
-/// address, so no two ranks hold one card and nothing downstream checks it again.
+/// The second source, typed: [`WorldCards::one`] — a world of ONE card, named by its table
+/// entry (`spyre card info --probe` opens each idle card on its own).
+///
+/// ⭐ DISTINCT BY CONSTRUCTION: [`Self::claim`] refuses a repeated address, and a world of one
+/// has no second rank to repeat it, so no two ranks hold one card and nothing downstream checks
+/// it again.
 #[derive(Debug)]
 pub struct WorldCards<T: ktir_superdsc::collective::Tp>(PerRank<T, WorldCard<T>>);
+
+impl WorldCards<TpWorld<1>> {
+    /// The world of one on `card` — any card of the host's table, not only its first.
+    pub fn one(card: EnumeratedCard) -> Self {
+        WorldCards(PerRank::from_fn(|_| {
+            WorldCard(card.clone(), std::marker::PhantomData)
+        }))
+    }
+}
 
 /// One rank's card of a [`WorldCards`] — only a claim mints one, so a card opened as a rank's is a
 /// card its world claimed.
