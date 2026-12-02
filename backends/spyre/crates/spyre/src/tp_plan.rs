@@ -344,9 +344,11 @@ mod tests {
             let mut ops = Vec::new();
             let mut scatter = None;
             let mut gather = None;
-            for node in ir.nodes.iter().filter(|n| {
-                matches!(n.op, SubOp::ReduceScatter { .. } | SubOp::AllGather { .. })
-            }) {
+            for node in ir
+                .nodes
+                .iter()
+                .filter(|n| matches!(n.op, SubOp::ReduceScatter { .. } | SubOp::AllGather { .. }))
+            {
                 match node.op {
                     SubOp::ReduceScatter { .. } => scatter = Some(node),
                     _ => gather = Some(node),
@@ -372,27 +374,22 @@ mod tests {
                 scatter.output.tensor, gather.inputs[0].tensor,
                 "the gather restores what the scatter left"
             );
-            let fragment =
-                |cols: u32| {
-                    consume_fragments::<T>(
-                        CollectiveOperand::new(CollectiveRows::Tokens, cols),
-                        1,
-                    )
+            let fragment = |cols: u32| {
+                consume_fragments::<T>(CollectiveOperand::new(CollectiveRows::Tokens, cols), 1)
                     .unwrap()[0]
-                };
+            };
             let cut = WindowCut::of_collective(0);
             let next_cut = WindowCut::of_collective(1);
-            let block =
-                |r: u32| cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(r));
+            let block = |r: u32| cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(r));
             // ⭐ PER RANK: the scatter's copy and tree, then the gather's copies — names, consumes,
             // and exactly the bindings each program's operands state.
             for me in ranks::<T>() {
                 let mine: Vec<_> = ops
                     .iter()
                     .filter(|e| {
-                        e.tp_consume
-                            .is_some_and(|c| c.kind == CollectiveKind::ReduceScatter
-                                && c.plays_at == me)
+                        e.tp_consume.is_some_and(|c| {
+                            c.kind == CollectiveKind::ReduceScatter && c.plays_at == me
+                        })
                     })
                     .collect();
                 assert_eq!(
@@ -456,13 +453,23 @@ mod tests {
                             )
                         );
                         let target = if a.1 == me.get() { b } else { a };
-                        let out_tid = if final_level { scattered } else { block(target.1) };
+                        let out_tid = if final_level {
+                            scattered
+                        } else {
+                            block(target.1)
+                        };
                         assert_eq!(
                             set_of(e),
-                            [a.0, b.0, out_tid].into_iter().collect::<std::collections::BTreeSet<_>>(),
+                            [a.0, b.0, out_tid]
+                                .into_iter()
+                                .collect::<std::collections::BTreeSet<_>>(),
                             "world {n}: rank {} level {level} pair {i} reads its pair and writes {}",
                             me.get(),
-                            if final_level { "the output" } else { "its pair's block" }
+                            if final_level {
+                                "the output"
+                            } else {
+                                "its pair's block"
+                            }
                         );
                         next.push((out_tid, target.1));
                         at += 1;
@@ -485,9 +492,9 @@ mod tests {
                 let gathered: Vec<_> = ops
                     .iter()
                     .filter(|e| {
-                        e.tp_consume
-                            .is_some_and(|c| c.kind == CollectiveKind::AllGather
-                                && c.plays_at == me)
+                        e.tp_consume.is_some_and(|c| {
+                            c.kind == CollectiveKind::AllGather && c.plays_at == me
+                        })
                     })
                     .collect();
                 assert_eq!(gathered.len(), n, "world {n}: the gather's W copies");
@@ -507,13 +514,13 @@ mod tests {
                         scattered
                     } else {
                         // The gather's peers land in ITS cut — the next one.
-                        next_cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(
-                            s as u32,
-                        ))
+                        next_cut.block_tid(ktir_superdsc::collective::Rank::<T>::baked(s as u32))
                     };
                     assert_eq!(
                         set_of(e),
-                        [src, whole].into_iter().collect::<std::collections::BTreeSet<_>>()
+                        [src, whole]
+                            .into_iter()
+                            .collect::<std::collections::BTreeSet<_>>()
                     );
                 }
             }

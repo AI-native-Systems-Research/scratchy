@@ -11822,9 +11822,7 @@ mod tests {
     /// bake's gate.
     #[test]
     fn a_baked_send_reads_the_partial_into_its_senders_block() {
-        use crate::bundle_code::collective::{
-            CollectiveKind, Rank, Tp, TpWorld, World, WindowCut,
-        };
+        use crate::bundle_code::collective::{CollectiveKind, Rank, Tp, TpWorld, WindowCut, World};
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
         use crate::tp_plan::tp_bake;
         use ktir_superdsc::ktir_node::ActiveCap;
