@@ -72,6 +72,9 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-ca
 # route, like every link-bearing build.
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
-# The card-host env, stated once for every card-side script (scripts/spyre-card-env.sh).
-. "$(dirname "$0")/spyre-card-env.sh"
+# The card-host env, stated once for the two scripts that run bakes — this gate
+# and backends/spyre-hw/build.sh (scripts/spyre-card-env.sh). Through $root, the
+# absolute path computed before this script's own `cd`: a relative dirname-$0
+# would resolve under backends/spyre-hw after it and find nothing.
+. "$root/scripts/spyre-card-env.sh"
 target/release/examples/cards_all_gather alone2
