@@ -436,10 +436,12 @@ pub trait DeviceGen {
     const NUM_SEGMENTS: usize;
     /// The bytes one segment may hold.
     const MAX_SEGMENT_BYTES: u64;
-    /// The device page a resident weight region's base staggers by: the weights stream fastest when
-    /// their base is an ODD multiple of this page, and a region begins on whichever of its first two
-    /// such pages is odd (`scratchy_spyre_bundle::WeightWindow`).
-    const WEIGHT_STAGGER_BYTES: u64;
+    /// The period of the address a resident weight region's base is placed at: it begins at
+    /// [`Self::WEIGHT_BASE_RESIDUE_BYTES`] modulo this (`scratchy_spyre_bundle::WeightWindow`).
+    const WEIGHT_BASE_PERIOD_BYTES: u64;
+    /// The residue, modulo [`Self::WEIGHT_BASE_PERIOD_BYTES`], a resident weight region's base is
+    /// placed at: the address the weights stream fastest from.
+    const WEIGHT_BASE_RESIDUE_BYTES: u64;
     /// The tensor memory this card holds for the program's buffers, in
     /// bytes — the LPDDR left after the program regions are reserved. The
     /// ceiling a budget over the card's tensors is spent from, carried as
@@ -947,12 +949,19 @@ impl DeviceGen for Gen1 {
     /// `MAX_REGION_BYTES`, which the target crate pins equal.
     const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-    /// WEIGHT STAGGER = 4 KiB, address bit 12: MEASURED on the card, granite-3.1-8b tp/4, the same
-    /// weights and programs with the weight segment's base walked one 4 KiB page at a time through
-    /// 32 KiB (scratchy #1429 7353653314) — decode ran 38.48–38.57 ms a token at every base with bit
-    /// 12 clear and 38.01–38.16 at every base with it set, two rounds agreeing to 0.03 ms. No vendor
-    /// source states it; the measurement is its citation.
-    const WEIGHT_STAGGER_BYTES: u64 = 4096;
+    /// WEIGHT BASE = 0x1D000 modulo 128 KiB. MEASURED on the card with granite-3.1-8b's weights, the
+    /// weight segment's base walked through every 4 KiB page of 128 KiB with the same weights and
+    /// programs (scratchy #1429). No vendor source states it; the measurements are its citation, and
+    /// the residue is a hand-placed constant, named as one:
+    /// - address bit 12 clear costs decode 1.2–1.7% — 38.48–38.57 against 38.01–38.16 ms a token at
+    ///   tp/4 (7353653314), 132.2 against 130.0 at tp/1 (7355662907);
+    /// - among bases with it set, the residue modulo 128 KiB moves decode ~0.3%, in the same order
+    ///   at both widths; 0x1D000 is among the fastest at both (38.06 ms at tp/4, 130.00 at tp/1 —
+    ///   7356066470, 7356396703);
+    /// - a build whose weights the allocator had placed 0.5 ms slower decodes at the fastest build's
+    ///   speed once its base sits at this residue (38.07–38.09 against 38.06–38.12, 7356545215).
+    const WEIGHT_BASE_PERIOD_BYTES: u64 = 128 * 1024;
+    const WEIGHT_BASE_RESIDUE_BYTES: u64 = 0x1D000;
 
     /// TENSOR MEMORY = 96 GiB, as flex-rs carves snt1p0's 112 GiB of LPDDR:
     /// [`Gen1::LPDDR_REGIONS`] regions of `Self::MAX_SEGMENT_BYTES` (16 GiB), of

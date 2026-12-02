@@ -153,7 +153,7 @@ fn staging_extent(bytes: u64) -> u64 {
 /// ⭐ A WEIGHT REGION ON THE CARD — the weight segment or an extra weight bank, `bytes` logical bytes
 /// held as `hold`: allocated `SegmentHold::weight_region_bytes` (the bytes the bake's residency
 /// charges) and addressed as `SegmentHold::weight_window` of that allocation, so an owned region's
-/// weights begin on an odd stagger page whatever the sessions allocated ahead of it left the
+/// weights begin at the generation's residue whatever the sessions allocated ahead of it left the
 /// allocator's cursor at.
 fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
     card: &CardRuntime<'_, T>,
@@ -3175,7 +3175,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // at the same page-rounded extent its host shadow is, so the boot send's
             // rounded prefix walks inside it (a raw-sized region stops the walk one page
             // short; `DevAddr::alloc`'s own granularity is not this law). The weights begin on an
-            // odd page ([`alloc_weight_region`]).
+            // the generation's residue ([`alloc_weight_region`]).
             let bytes = self.segment_bytes[i];
             let region = if i == SEG_WEIGHT.get() {
                 alloc_weight_region(self.card, hold, bytes)
@@ -3206,7 +3206,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
             // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above — and a
-            // bank begins on an odd page, as bank 0 does ([`alloc_weight_region`]).
+            // bank begins at the generation's residue, as bank 0 does ([`alloc_weight_region`]).
             let bytes = self.weight_bank_bytes[b];
             self.weight_bank_addr[b] =
                 Some(alloc_weight_region(self.card, hold, bytes).map_err(|e| {
