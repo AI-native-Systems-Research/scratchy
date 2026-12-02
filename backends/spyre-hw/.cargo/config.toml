@@ -1,0 +1,16 @@
+# The card build, as a cargo command: `cargo card` (from this directory) is the
+# canonical build — granite-3.1-8b fp8, tp/8, the oco route patched in. An alias
+# and not the workspace manifest because the oco patch must stay per-invocation
+# (patches/oco.toml's own ruling): in the manifest, every resolution of this
+# workspace — CI's stub legs, the emulator, a plain `cargo metadata` — would
+# demand the export-controlled red checkout. An alias fires only when typed.
+#
+# It demands two things this repository does not hold, and fails loudly without
+# them: the senlib-rs checkout INSIDE the tree (build.sh puts it there on a
+# fresh clone; without it every cargo command here dies on
+# `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml`) and senlib-rs-red
+# BESIDE the tree (card hosts only — see docs/BUILD.md). For another scope, say
+# it to cargo directly: `cargo build --release --config patches/oco.toml
+# -Fspyre-hw,snt1p0,<model,quant,tp features>`.
+[alias]
+card = "build --release --config patches/oco.toml --features spyre-hw,snt1p0,model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8"
