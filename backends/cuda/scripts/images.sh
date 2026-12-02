@@ -7,8 +7,8 @@
 # `vllm_compressed_mb` (MB = 1,000,000 bytes), plus `_source` (how, which the page prints) and
 # `_images` (each image's digest and exact bytes), which the importer skips.
 #
-# Environment (README.md): SHA (the full commit), SCRATCHY_IMAGE_REPO, VLLM_IMAGE (default
-# vllm/vllm-openai:v0.31.0), WORKDIR (default: the current directory). Needs docker buildx and jq;
+# Environment (README.md): SHA (the full commit), SCRATCHY_IMAGE_REPO, VLLM_IMAGE (models.sh's
+# default), WORKDIR (default: the current directory). Needs docker buildx and jq;
 # it only reads manifests, so public images need no login.
 set -euo pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
@@ -16,7 +16,6 @@ SD=$(cd "$(dirname "$0")" && pwd)
 . "$SD/models.sh"
 [[ ${SHA:-} =~ ^[0-9a-f]{40}$ ]] || { echo "NOT RUN: SHA must be the full commit"; exit 2; }
 [ -n "${SCRATCHY_IMAGE_REPO:-}" ] || { echo "NOT RUN: set SCRATCHY_IMAGE_REPO"; exit 2; }
-VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v0.31.0}
 WORKDIR=${WORKDIR:-$PWD}
 
 # `<ref without tag>@<digest> <bytes>` of REF's linux/amd64 manifest. An index lists one manifest
@@ -38,8 +37,8 @@ amd64() {
 }
 
 v=$(amd64 "$VLLM_IMAGE"); vref=${v% *}; vbytes=${v##* }
-out=$(jq -n --arg date "$(date -u +%F)" --arg repo "$SCRATCHY_IMAGE_REPO" --arg sha8 "${SHA:0:8}" --arg vllm "$VLLM_IMAGE" \
-  '{_source: "\($date), by backends/cuda/scripts/images.sh: the linux/amd64 manifest'"'"'s layer sizes summed (docker buildx imagetools inspect --raw), what a node pulls. scratchy: \($repo):\($sha8)-<model>; vLLM: \($vllm). MB = 1,000,000 bytes.", _images: {}}')
+out=$(jq -n --arg date "$(date -u +%F)" --arg scratchy "$(STEM='<model>' scratchy_image)" --arg vllm "$VLLM_IMAGE" \
+  '{_source: "\($date), by backends/cuda/scripts/images.sh: the linux/amd64 manifest'"'"'s layer sizes summed (docker buildx imagetools inspect --raw), what a node pulls. scratchy: \($scratchy); vLLM: \($vllm). MB = 1,000,000 bytes.", _images: {}}')
 for tag in $MODELS; do
   model_pins "$tag"
   s=$(amd64 "$(scratchy_image)"); sref=${s% *}; sbytes=${s##* }

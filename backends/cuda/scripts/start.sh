@@ -19,7 +19,7 @@
 #   SHA             the full commit every scratchy run times: s3 builds it, and s1 and s2 pull its
 #                   image, models.sh's scratchy_image (SCRATCHY_IMAGE_REPO:<sha8>-<stem>)
 #   SCRATCHY_IMAGE_REPO  where that image was pushed (s1, s2 scratchy), e.g. quay.io/<you>/scratchy-cuda
-#   VLLM_IMAGE      default vllm/vllm-openai:v0.31.0;   VLLM_VERSION (s3) default 0.31.0
+#   VLLM_VERSION (s3), VLLM_IMAGE (s1, s2)  default models.sh's
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
 #                   nvidia/cuda:12.9.1-devel-ubuntu22.04
 #   REPO_URL        the repository s3 clones scratchy from
@@ -98,8 +98,6 @@ case "$ENGINE" in scratchy|vllm) ;; *) notrun "ENGINE must be scratchy or vllm";
 model_pins "$MODEL" || notrun "MODEL must be 27b, 35b or gemma"
 : "${NAMESPACE:?set NAMESPACE}"
 WORKDIR=${WORKDIR:-$PWD}
-VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v0.31.0}
-VLLM_VERSION=${VLLM_VERSION:-0.31.0}
 DOWNLOADER_IMAGE=${DOWNLOADER_IMAGE:-python:3.12-slim}
 CUDA_DEVEL_IMAGE=${CUDA_DEVEL_IMAGE:-nvidia/cuda:12.9.1-devel-ubuntu22.04}
 export NODE_SELECTOR_KEY=${NODE_SELECTOR_KEY:-cloud.google.com/gke-accelerator}
@@ -128,6 +126,14 @@ case "$ENGINE" in
   vllm) SERVE="vllm serve $CK $SFLAGS $VFLAGS" ;;
 esac
 WANT=$(grep -v '^[[:space:]]*$' "$SD/pins/$PIN.txt" | sort | tr '\n' ' ')
+# The pinned checkpoint, downloaded into $CK by the `hf` tool $1 (its log at $2), and its
+# safetensors checked against the pin. Shipped into the pod (s3's entry script, s1's and s2's
+# downloader) with `declare -f`, as is models.sh's france_body.
+fetch() {
+  "$1" download "$REPO" --revision "$REV" --local-dir "$CK" > "$2" 2>&1 || return 1
+  got=$(sha256sum "$CK"/*.safetensors | cut -d' ' -f1 | sort | tr '\n' ' ')
+  [ "$got" = "$WANT" ] || { echo "sha mismatch" >> "$2"; return 1; }
+}
 
 # ── the entry script, run as the container starts: every phase is a `<name> <epoch>` line in
 # /results/phases.txt. HTTP goes through bash's /dev/tcp: neither engine's image is assumed to
@@ -146,12 +152,6 @@ http() {
   cat <&3; exec 3<&- 3>&-
 }
 fail() { echo "FAILED $1" >> /results/phases.txt; echo START_DONE >> /results/phases.txt; sleep 14400; exit 1; }
-# The pinned checkpoint, downloaded by the `hf` tool, and its safetensors checked against the pin.
-fetch() {
-  "$1" download "$REPO" --revision "$REV" --local-dir "$CK" > /results/download.log 2>&1 || return 1
-  got=$(sha256sum "$CK"/*.safetensors | cut -d' ' -f1 | sort | tr '\n' ' ')
-  [ "$got" = "$WANT" ]
-}
 EOS
 read -r -d '' TAIL <<'EOS'
 stamp server_start
@@ -162,7 +162,7 @@ until http GET /v1/models 2>/dev/null | head -1 | grep -q ' 200'; do
   sleep 0.2
 done
 stamp server_ready
-BODY="{\"model\":\"$CK\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"}],\"temperature\":0,\"max_tokens\":32}"
+BODY=$(france_body "$CK")
 stamp france_sent
 http POST /v1/chat/completions "$BODY" > /results/france.txt 2>&1
 stamp france_back
@@ -180,11 +180,11 @@ export DEBIAN_FRONTEND=noninteractive PATH=/root/.cargo/bin:$PATH
 { apt-get update -qq && apt-get install -y -qq git curl ca-certificates build-essential pkg-config libssl-dev python3-venv &&
   curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal &&
   git clone "$REPO_URL" /root/pr && git -C /root/pr checkout --detach "$SHA" && git -C /root/pr submodule update --init --recursive &&
-  cd /root/pr/backends/cuda && cargo build --release --locked --features "nvcc,serve,model/$STEM,quant/fp8-dynamic-per-channel"; } > /results/install.log 2>&1 || fail install
+  cd /root/pr/backends/cuda && cargo build --release --locked --features "$FEATURES"; } > /results/install.log 2>&1 || fail install
 export PATH=/root/pr/backends/cuda/target/release:$PATH
 stamp install_done
 stamp weights_start
-{ python3 -m venv /opt/hf && /opt/hf/bin/pip install -q huggingface_hub; } > /results/hfpip.log 2>&1 && fetch /opt/hf/bin/hf || fail weights
+{ python3 -m venv /opt/hf && /opt/hf/bin/pip install -q huggingface_hub; } > /results/hfpip.log 2>&1 && fetch /opt/hf/bin/hf /results/download.log || fail weights
 stamp weights_done' ;;
   s3:vllm) BODY_SCRIPT='stamp container_start
 stamp install_start
@@ -194,21 +194,21 @@ export DEBIAN_FRONTEND=noninteractive
 export PATH=/opt/vllm/bin:$PATH
 stamp install_done
 stamp weights_start
-/opt/vllm/bin/pip install -q huggingface_hub > /results/hfpip.log 2>&1 && fetch /opt/vllm/bin/hf || fail weights
+/opt/vllm/bin/pip install -q huggingface_hub > /results/hfpip.log 2>&1 && fetch /opt/vllm/bin/hf /results/download.log || fail weights
 stamp weights_done' ;;
 esac
-ENTRY="$COMMON
+ENTRY="$(declare -f fetch france_body)
+$COMMON
 $BODY_SCRIPT
 $TAIL"
 # s1's and s2's shared downloader: the same init container for both engines, so the engine's image stays the
 # engine. It stamps its own phases into the volume, which the engine's entry script copies.
-INIT_SCRIPT='set -o pipefail
+INIT_SCRIPT="$(declare -f fetch)"'
+set -o pipefail
 s() { echo "$1 $(date -u +%s.%N)" >> /ck/.phases; }
 s weights_start
 pip install -q huggingface_hub > /ck/.hfpip.log 2>&1 || exit 1
-hf download "$REPO" --revision "$REV" --local-dir "$CK" > /ck/.download.log 2>&1 || exit 1
-got=$(sha256sum "$CK"/*.safetensors | cut -d" " -f1 | sort | tr "\n" " ")
-[ "$got" = "$WANT" ] || { echo "sha mismatch" >> /ck/.download.log; exit 1; }
+fetch hf /ck/.download.log || exit 1
 s weights_done'
 
 # ── render: pod-template.yml with drive.sh's substitutions, then the container's command, its
@@ -237,6 +237,8 @@ $1- name: SHA
 $1  value: "$SHA"
 $1- name: VLLM_VERSION
 $1  value: "$VLLM_VERSION"
+$1- name: FEATURES
+$1  value: "$(scratchy_features)"
 EOF
 }
 {

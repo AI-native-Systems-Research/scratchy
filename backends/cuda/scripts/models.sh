@@ -26,6 +26,17 @@ export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
 # (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
 export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
 
+# vLLM's version, the one pip installs (e2e.sh, start.sh s3), and its image at that version.
+export VLLM_VERSION=${VLLM_VERSION:-0.31.0}
+export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
+
+# scratchy's Cargo features for STEM, the binary e2e.sh builds (and the image ships) and s3 builds.
+scratchy_features() { echo "nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel"; }
+
+# The France request every server answers (e2e.sh's cell, start.sh's first answer): one user turn,
+# greedy, at most 32 tokens; $1 the model id. printf, not jq: start.sh ships it into images without jq.
+france_body() { printf '{"model":"%s","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32}' "$1"; }
+
 # scratchy's runtime image for STEM (Dockerfile): the one pushed for the commit being measured, SHA,
 # to the repository SCRATCHY_IMAGE_REPO (e.g. quay.io/<you>/scratchy-cuda). Both come from the run,
 # so every scratchy start run and image size is of the commit it names.

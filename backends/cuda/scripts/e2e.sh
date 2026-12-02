@@ -30,7 +30,7 @@ stop() { echo "STOP: $1" | tee -a /logs/exits.txt; cp /logs/gpu-hygiene.txt /res
 [ -f /work/models.sh ] || stop "no /work/models.sh (drive.sh copies it in)"
 . /work/models.sh
 model_pins "$MODEL" || stop "MODEL must be 27b, 35b or gemma"
-TAG=$MODEL; CK=/ck/$TAG; VLLM_VERSION=${VLLM_VERSION:-0.31.0}
+TAG=$MODEL; CK=/ck/$TAG
 export SHA_A SHA_B MODEL
 export PATH=/usr/local/cuda/bin:/root/.cargo/bin:/opt/hf/bin:$PATH CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
 run() { local name=$1 t0 rc; shift; t0=$(date +%s); "$@" >/logs/$name.log 2>&1; rc=$?; echo "EXIT $name $rc WALL=$(( $(date +%s)-t0 ))s" | tee -a /logs/exits.txt; return $rc; }
@@ -67,7 +67,7 @@ server_json() {
 france() {
   local tag=$1 model body i t0 t1 line code raw=/work/france-$1.raw out=/work/france-$1.jsonl
   model=$(curl -s http://127.0.0.1:8000/v1/models | jq -r '.data[0].id')
-  body=$(jq -cn --arg m "$model" '{model: $m, messages: [{role: "user", content: "What is the capital of France?"}], temperature: 0, max_tokens: 32, stream: true}')
+  body=$(france_body "$model" | jq -c '.stream = true')
   : >$out
   for i in $(seq 1 10); do
     : >$raw; code=""
@@ -91,8 +91,8 @@ france() {
          content: ($ev | map(text(.d)) | add // ""), reasoning: ($ev | map(think(.d)) | add // ""), chunks: ($ev | length)}
       | .paris = ((.content + .reasoning) | test("Paris"))' $raw >>$out
   done
-  jq -s --arg tag "$tag" --arg model "$model" '{tag: $tag, model: $model, prompt: "What is the capital of France?",
-      temperature: 0, max_tokens: 32, requests: ., mean_ttft_ms: (map(.ttft_ms) | add / length), all_paris: all(.paris)}' \
+  jq -s --arg tag "$tag" --arg model "$model" --argjson req "$body" '{tag: $tag, model: $model, prompt: $req.messages[0].content,
+      temperature: $req.temperature, max_tokens: $req.max_tokens, requests: ., mean_ttft_ms: (map(.ttft_ms) | add / length), all_paris: all(.paris)}' \
     $out >/results/france-$tag.json
   echo "FRANCE $tag mean_ttft_ms=$(jq -r '.mean_ttft_ms' /results/france-$tag.json) all_paris=$(jq -r '.all_paris' /results/france-$tag.json)" | tee -a /logs/exits.txt
 }
@@ -142,11 +142,11 @@ done
 for side in a b; do
   if [ -f /root/$side/backends/cuda/Cargo.toml ]; then
     cd /root/$side/backends/cuda
-    run build-$side cargo build --release --features nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel || stop "cuda build ($side)"
+    run build-$side cargo build --release --features "$(scratchy_features)" || stop "cuda build ($side)"
     eval "BIN_$side=/root/$side/backends/cuda/target/release/cuda; DEV_$side="
   else
     cd /root/$side
-    run build-$side cargo build --release -p scratchy-cli --features nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel || stop "scr build ($side)"
+    run build-$side cargo build --release -p scratchy-cli --features "$(scratchy_features)" || stop "scr build ($side)"
     eval "BIN_$side=/root/$side/target/release/scr; DEV_$side='--device cuda'"
   fi
   bin=BIN_$side
@@ -155,9 +155,9 @@ for side in a b; do
   # The binary the runtime image is built from (Dockerfile), with its digest and size.
   cp ${!bin} /results/cuda-$side
   sha=SHA_${side^^}
-  jq -n --arg side $side --arg commit "${!sha}" --arg stem $STEM --arg sha256 "$(sha256sum /results/cuda-$side | cut -d' ' -f1)" \
+  jq -n --arg side $side --arg commit "${!sha}" --arg stem $STEM --arg features "$(scratchy_features)" --arg sha256 "$(sha256sum /results/cuda-$side | cut -d' ' -f1)" \
     --argjson size "$(stat -c %s /results/cuda-$side)" \
-    '{side: $side, commit: $commit, model: $stem, features: "nvcc,serve,bench,model/\($stem),quant/fp8-dynamic-per-channel", sha256: $sha256, size_bytes: $size}' \
+    '{side: $side, commit: $commit, model: $stem, features: $features, sha256: $sha256, size_bytes: $size}' \
     >/results/binary-$side.json
 done
 cd /work

@@ -21,7 +21,7 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `FETCH_REFS` | branches to fetch first, when a SHA is not otherwise fetchable | none |
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
 | `SCRATCHY_IMAGE_REPO` (`start.sh` s1, s2 scratchy; `images.sh`) | where the scratchy runtime images (`Dockerfile`) were pushed, e.g. `quay.io/<you>/scratchy-cuda`; each model's image is `<repo>:<sha8>-<stem>` at `SHA` (`models.sh`'s `scratchy_image`) | required |
-| `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION` (`start.sh` s3, `e2e.sh`) | vLLM's image, and the version pip installs | `vllm/vllm-openai:v0.31.0`, `0.31.0` |
+| `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION` (`start.sh` s3, `e2e.sh`) | vLLM's image, and the version pip installs | `models.sh`'s: `vllm/vllm-openai:v<VLLM_VERSION>`, `0.31.0` |
 | `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:12.9.1-devel-ubuntu22.04` |
 | `DRY_RUN` (`start.sh`) | `1`: render the pod and print it through `kubectl --dry-run=client -o yaml`, creating nothing | unset |
 
