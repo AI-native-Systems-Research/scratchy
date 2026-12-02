@@ -2793,19 +2793,48 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             Instr::Compute { node, .. } => Some(*node),
             _ => None,
         });
-        let before_suffix = ir
+        let head: Vec<_> = ir
             .nodes
             .iter()
             .take_while(|n| Some(n.id) != first_suffix_node)
+            .collect();
+        let collectives: Vec<_> = head
+            .iter()
             .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
-            .count();
-        assert!(
-            ktir_superdsc::collective::WindowCut::of_collective(before_suffix)
-                == ktir_superdsc::collective::WindowCut::of_collective(0),
-            "a forward stopped before its suffix carries {before_suffix} collective(s) — not a \
-             whole number of receive-window cut cycles, so the next forward's first send would \
-             land in the cut its last collective is still read from"
-        );
+            .collect();
+        let before_suffix = collectives.len();
+        if ktir_superdsc::collective::WindowCut::of_collective(before_suffix)
+            != ktir_superdsc::collective::WindowCut::of_collective(0)
+        {
+            // Each collective by the op whose output it moves and the op that reads what it
+            // moved, so a refusal names where the cycle breaks.
+            let fed: Vec<String> = collectives
+                .iter()
+                .map(|c| {
+                    let from = c.inputs[0].tensor;
+                    let writer = head
+                        .iter()
+                        .take_while(|n| n.id != c.id)
+                        .filter(|n| n.output.tensor == from)
+                        .last()
+                        .map_or("a source", |n| n.op.name());
+                    let to = c.output.tensor;
+                    let reader = head
+                        .iter()
+                        .skip_while(|n| n.id != c.id)
+                        .skip(1)
+                        .find(|n| n.inputs.iter().any(|r| r.tensor == to))
+                        .map_or("the suffix", |n| n.op.name());
+                    format!("{writer}->{}->{reader}", c.op.name())
+                })
+                .collect();
+            panic!(
+                "a forward stopped before its suffix carries {before_suffix} collective(s) — not \
+                 a whole number of receive-window cut cycles, so the next forward's first send \
+                 would land in the cut its last collective is still read from. In order: {}",
+                fed.join(" ")
+            );
+        }
     }
     // ⛔ `iters` per body, from the loop bounds — NOT the count of instrs in the range.
     debug_assert_eq!(loops.len(), per_layer_ext.len()); // one map per sibling loop, by construction
