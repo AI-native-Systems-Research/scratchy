@@ -1600,7 +1600,10 @@ impl SpyreWorker {
                 // Dropping `Loaded` drops the span: every card is stopped through the vendor's
                 // bounded-drain door and the completion threads join, never die with the
                 // process.
-                let (mut serve_span, built) = bring_up
+                let scratchy_target_spyre_card::runtime::SpanBuild {
+                    built,
+                    span: mut serve_span,
+                } = bring_up
                     .join()
                     .map_err(|_| werr("the card bring-up thread panicked"))?
                     .map_err(werr)?;

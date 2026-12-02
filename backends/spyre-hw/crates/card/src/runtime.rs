@@ -745,14 +745,14 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
             "the serve-span host returns the build result before it parks, or dies with \
                      the worker — neither leaves the channel silently empty",
         );
-        (
-            ServeSpan {
+        SpanBuild {
+            built,
+            span: ServeSpan {
                 release: Some(release_tx),
                 host: Some(host),
                 runtimes: None,
             },
-            built,
-        )
+        }
     }
 
     /// One line naming every rank's card — the world's card set, for the log.
@@ -778,12 +778,22 @@ fn open_card(index: u32, pci: &str) -> Result<flex_rs::card::Card, BringUpError>
     flex_rs::card::Card::open(pci).map_err(BringUpError::Open)
 }
 
-/// The pair [`WorldCards::build_on_serve_span`] returns: the span hosting every card's
-/// completion threads, and the world's runtimes (or the first rank's build failure, named).
-pub type SpanBuild<T> = (
-    ServeSpan<T>,
-    Result<PerRank<T, CardRuntime<'static, T>>, String>,
-);
+/// The pair [`WorldCards::build_on_serve_span`] returns: the world's runtimes (or the first
+/// rank's build failure, named) and the span hosting every card's completion threads.
+///
+/// ⭐ THE DROP-ORDER LAW IS THE FIELD ORDER. Fields drop in declaration order, so `built` —
+/// the runtimes whose schedulers feed the completion threads — drops BEFORE `span`, whose
+/// [`Drop`] joins the hosting thread and with it the scope those threads run on. A pair dropped
+/// unopened (a load step that fails between the bring-up's spawn and its join) therefore
+/// stops its completion threads before it waits for them. As a tuple with the span first, that
+/// path joined a scope whose response thread still held a live scheduler: the process parked
+/// forever and the failing step's error was never reported.
+pub struct SpanBuild<T: ktir_superdsc::collective::Tp> {
+    /// The world's runtimes — declared FIRST, so they drop first (the law above).
+    pub built: Result<PerRank<T, CardRuntime<'static, T>>, String>,
+    /// The serve span — declared LAST, so its join runs after `built` has dropped.
+    pub span: ServeSpan<T>,
+}
 
 /// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's completion
 /// threads. A worker driven by the shared engine (`Box<dyn Worker>`, held for the process) has
