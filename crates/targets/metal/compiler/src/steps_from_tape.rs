@@ -136,6 +136,10 @@ pub enum Refused {
     /// float8 model at build), so a metal tape carries no KvQuantize node by construction — one that
     /// does is a wiring bug named here.
     Fp8KvCache,
+    /// The one-node MoE block: metal expands every one to its op chain before its tape
+    /// (`metal_canonical`, `moe_expand::expand_moe`), so a metal tape carries no Moe node by
+    /// construction — one that does is a wiring bug named here.
+    UnexpandedMoe,
     /// A device-side chain mint's cross-step pair — metal's pick never left the host, so
     /// there is no metal lowering to write; a node here is a wiring bug (a chain-minted
     /// graph handed to the metal tape), never a missing kernel.
@@ -2700,6 +2704,9 @@ impl Recording<'_> {
             }
             L::KvQuantize { .. } => {
                 return Err(self.no(i, Refused::Fp8KvCache));
+            }
+            L::Moe { .. } => {
+                return Err(self.no(i, Refused::UnexpandedMoe));
             }
             // The minted token draw is a device-sampler op; metal keeps the host pick. Reached
             // only by a wiring bug (a minted graph handed to the metal tape), and the refusal

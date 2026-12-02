@@ -1020,6 +1020,11 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         | SubOp::ExpertMatmul { .. } => {
             Unhandled("the MoE lowers only from kernels/moe.py through KTIR".to_string())
         }
+        // ⛔ THE ONE-NODE MoE BLOCK has no per-op card path either: the splice binds the node
+        // whole to `kernels/moe.py`, as it binds an attention to its kernel.
+        SubOp::Moe { .. } => {
+            Unhandled("the MoE node is bound by the splice to kernels/moe.py".to_string())
+        }
         SubOp::KvEncode { .. }
         | SubOp::KvStage { .. }
         | SubOp::AttnPackedKv

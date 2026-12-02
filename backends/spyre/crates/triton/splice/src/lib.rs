@@ -384,6 +384,11 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
         | SubOp::ExpertMatmul { .. } => TritonKernelRow::Refused(
             "the MoE lowers only from kernels/moe.py through KTIR — no per-op MoE row exists",
         ),
+        // ⛔ THE ONE-NODE MoE BLOCK is no per-op row: the splice binds the node whole to
+        // `kernels/moe.py`, as it binds an attention to its kernel.
+        SubOp::Moe { .. } => {
+            TritonKernelRow::Refused("the MoE node is bound by the splice to kernels/moe.py")
+        }
         // ⛔ A COLLECTIVE IS NOT ONE KERNEL. It is a control-block sequence in the compute
         // stream — p2p sends to the peers' receive windows, a write-done wait, then the
         // consume — and its only kernel (the consume's add) is the `Add` row's. The spyre

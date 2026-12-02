@@ -128,6 +128,10 @@ pub fn cuda_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRule
         | L::EmbedRowGather { .. }
         | L::ChainStage { .. }
         | L::KvQuantize { .. } => FRESH,
+        // The one-node MoE block (CUDA expands it to its chain before its tape, `cuda_handoff`,
+        // so never colours one): its sum is its chain's ExpertCombine's, a fresh buffer read
+        // across its operands.
+        L::Moe { .. } => FRESH.reads_across(),
         // The collectives (tensor parallelism's; CUDA runs one rank, so the analysis inserts none
         // here): each writes the whole value into a buffer of its own, metal's row.
         L::AllReduce | L::AllGather { .. } => FRESH,

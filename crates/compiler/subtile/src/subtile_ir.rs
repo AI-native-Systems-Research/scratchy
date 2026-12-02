@@ -837,6 +837,145 @@ impl ExpertBundle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SharedExpertBound(pub Option<std::num::NonZeroU32>);
 
+/// The widths of a bank's `(token, expert)` pair rows, laid out `[m, k·w]`: `top_k · inter` (each
+/// pair's gate and up projections) and `top_k · hidden` (the sorted input, each pair's down
+/// projection). Minted only by [`MoeExperts::new`], so a bank's pair widths are its own top-k
+/// times its own widths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpertPairs {
+    pub inter: crate::extent::Extent,
+    pub hidden: crate::extent::Extent,
+}
+
+/// The expert half of a MoE block, which every router shares: `experts` experts of `inter` wide
+/// bodies over a `hidden` wide row, each token routed to `k` of them, stored as `weight` in
+/// `bundle`'s tensors.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoeBank {
+    pub experts: NumExperts,
+    pub k: TopK,
+    /// `k`, of its bound.
+    pub top_k: crate::extent::Extent,
+    pub inter: crate::extent::Extent,
+    pub hidden: crate::extent::Extent,
+    pub weight: crate::lower::ExpertWeight,
+    pub bundle: ExpertBundle,
+    pub body: ExpertBody,
+    pub shared: SharedExpertBound,
+}
+
+/// A [`MoeBank`] with its pair widths ([`ExpertPairs`]), which only [`Self::new`] mints.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoeExperts {
+    pub bank: MoeBank,
+    pairs: ExpertPairs,
+}
+
+impl MoeExperts {
+    /// `bank`, its pair widths `top_k · inter` then `top_k · hidden` minted by `product` (the
+    /// producer's own product of two extents, which interns the product's dim).
+    pub fn new(
+        bank: MoeBank,
+        mut product: impl FnMut(crate::extent::Extent, crate::extent::Extent) -> crate::extent::Extent,
+    ) -> Self {
+        let pairs = ExpertPairs {
+            inter: product(bank.inter, bank.top_k),
+            hidden: product(bank.hidden, bank.top_k),
+        };
+        Self { bank, pairs }
+    }
+
+    /// The bank's pair-row widths.
+    pub const fn pairs(&self) -> ExpertPairs {
+        self.pairs
+    }
+
+    /// The bank's re-roll class: its geometry, its body, and its down projection's class — the
+    /// class [`SubOp::ExpertMatmul`] states for a bank's storage, `storage`-masked or not.
+    fn class_key(&self, storage: bool, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let b = &self.bank;
+        (b.experts, b.k, b.top_k.len(), b.inter.len(), b.hidden.len()).hash(h);
+        (b.body, b.shared).hash(h);
+        let down: crate::lower::ArchOp = SubOp::ExpertMatmul {
+            proj: ExpertProj::Down,
+            n: b.hidden.len(),
+            k: b.k,
+            weight: b.weight,
+            bundle: b.bundle,
+        };
+        match storage {
+            true => down.reroll_class_key(h),
+            false => down.reroll_shape_key(h),
+        }
+    }
+}
+
+/// How a MoE node routes each token: the transform from its router's logits to the `k` experts
+/// it picks and the scores their outputs are summed by.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoeRoute {
+    /// The `k` highest raw logits pick the experts; their logits times `logit_scale`, a softmax
+    /// over the `k`, each score then times its expert's learned scale (read from `router`'s
+    /// bundle).
+    SoftmaxOfTopK {
+        logit_scale: f32,
+        router: RouterBundle,
+    },
+}
+
+impl MoeRoute {
+    fn class_key(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        match self {
+            Self::SoftmaxOfTopK {
+                logit_scale,
+                router,
+            } => (logit_scale.to_bits(), router).hash(h),
+        }
+    }
+}
+
+/// A [`SubOp::Moe`]'s operands, by role: the positions are stated here once.
+pub struct MoeOperand;
+
+impl MoeOperand {
+    /// The expert input `x`.
+    pub const X: usize = 0;
+    /// The router's logits, `[m, experts]`.
+    pub const LOGITS: usize = 1;
+    /// The per-expert scale source.
+    pub const EXPERT_SCALE: usize = 2;
+    /// The bank's `proj` weight and scale sources (a dense bank's scale is its weight).
+    pub const fn bank(proj: ExpertProj) -> (usize, usize) {
+        match proj {
+            ExpertProj::Gate => (3, 4),
+            ExpertProj::Up => (5, 6),
+            ExpertProj::Down => (7, 8),
+        }
+    }
+    /// How many operands the node reads.
+    pub const COUNT: usize = 9;
+
+    /// The node's operands, each at its position above: `bank` gives each projection's weight and
+    /// scale sources.
+    pub fn inputs(
+        x: crate::lower::InputRef,
+        logits: crate::lower::InputRef,
+        expert_scale: crate::lower::InputRef,
+        bank: impl Fn(ExpertProj) -> (crate::lower::InputRef, crate::lower::InputRef),
+    ) -> Vec<crate::lower::InputRef> {
+        let mut inputs = vec![x; Self::COUNT];
+        inputs[Self::LOGITS] = logits;
+        inputs[Self::EXPERT_SCALE] = expert_scale;
+        for proj in [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down] {
+            let (w, s) = Self::bank(proj);
+            (inputs[w], inputs[s]) = bank(proj);
+        }
+        inputs
+    }
+}
+
 // ── The KV codec vocabulary ────────────────────────────────────────
 //
 // A KV codec stores a layer's cache compressed: each writer's new K and V are encoded into a
@@ -962,6 +1101,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | L::ExpertAct { .. }
             | L::ExpertUnsort
             | L::ExpertCombine { .. }
+            | L::Moe { .. }
             | L::KvEncode { .. }
             | L::KvStage { .. }
             | L::AttnPackedKv
@@ -1014,6 +1154,11 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             } => {
                 std::mem::discriminant(self).hash(h);
                 (proj, n, k, bundle).hash(h);
+            }
+            SubOp::Moe { experts, route } => {
+                std::mem::discriminant(self).hash(h);
+                experts.class_key(false, h);
+                route.class_key(h);
             }
             // Everything else carries no storage: its shape IS its class.
             _ => self.reroll_class_key(h),
@@ -1127,6 +1272,11 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::ExpertGatedAct { act } => act.hash(h),
             SubOp::ExpertAct { act } => act.hash(h),
             SubOp::ExpertCombine { hidden, shared } => (hidden, shared).hash(h),
+            // The per-layer expert storage is class, as the bank's matmuls state it.
+            SubOp::Moe { experts, route } => {
+                experts.class_key(true, h);
+                route.class_key(h);
+            }
             SubOp::KvEncode { operand } | SubOp::KvStage { operand } => operand.hash(h),
             // Two scale facts are two programs.
             SubOp::KvQuantize { operand, scales } => (operand, scales).hash(h),
@@ -1760,6 +1910,16 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     ExpertCombine {
         hidden: u32,
         shared: SharedExpertBound,
+    },
+    /// A MoE block past its router's logits, as ONE node: `route` picks each token's experts off
+    /// its logits and scores them, the `experts`' bank projects each `(token, expert)` pair, and
+    /// each token's pairs are summed by their scores, `[m, hidden]`. `inputs` = `[x, logits,
+    /// expert_scale, gate_w, gate_s, up_w, up_s, down_w, down_s]` ([`MoeOperand`]); a dense bank's
+    /// scale is its weight. A target that realizes it as one kernel binds it; every other target
+    /// expands it to the op chain above it (`crate::moe_expand`).
+    Moe {
+        experts: MoeExperts,
+        route: MoeRoute,
     },
 
     // ── A KV codec, step by step (see `KvOperand`) ────────────────
@@ -5041,6 +5201,7 @@ pub fn lower_region(
             SubOp::ExpertAct { act } => SubOp::ExpertAct { act },
             SubOp::ExpertUnsort => SubOp::ExpertUnsort,
             SubOp::ExpertCombine { hidden, shared } => SubOp::ExpertCombine { hidden, shared },
+            SubOp::Moe { experts, route } => SubOp::Moe { experts, route },
             SubOp::KvEncode { operand } => SubOp::KvEncode { operand },
             SubOp::KvStage { operand } => SubOp::KvStage { operand },
             SubOp::KvQuantize { operand, scales } => SubOp::KvQuantize { operand, scales },

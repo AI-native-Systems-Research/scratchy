@@ -10004,7 +10004,10 @@ mod fingerprint_tests {
                     params: &model,
                     facts: &facts,
                 };
+                // The bank as a chain-lowering target reads it: Gemma's block is one node until
+                // its expansion.
                 lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, experts)
+                    .map(|l| scratchy_subtile::moe_expand::expand_moe(&l))
             };
             let lowered = lower(DenseExperts::Lower).expect("the fp8 model lowers");
             let banks: Vec<_> = (lowered.input.ops.iter())
@@ -10033,6 +10036,123 @@ mod fingerprint_tests {
                 arch == "qwen3-5-moe",
                 "{stem}: Refuse's path"
             );
+        }
+    }
+
+    /// Gemma 4's MoE block reaches every target as its router's pre-norm and logits, then ONE
+    /// `SubOp::Moe` node, all in the block's construct. A target that lowers the chain expands
+    /// each node (`moe_expand::expand_moe`) to exactly the chain, op by op and in the same
+    /// construct; and the node binds its router's and its experts' bundles as the chain does.
+    #[test]
+    fn a_gemma_moe_block_is_one_node_that_expands_to_its_chain() {
+        use crate::to_wavefront::{
+            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
+        };
+        use crate::weight_bindings::{EmbedStorage, Families, MlpPacking, WeightAbi, from_tape};
+        use scratchy_subtile::handoff::{ExpansionId, LoweredDecode};
+        use scratchy_subtile::moe_expand::expand_moe;
+        const NODE: [&str; 3] = ["RouterNorm", "RouterLogits", "Moe"];
+        const CHAIN: [&str; 15] = [
+            "RouterNorm",
+            "RouterLogits",
+            "RouteArgsort",
+            "RouteTopK",
+            "RouteGatherScores",
+            "RouteScale",
+            "RouteSoftmax",
+            "RouteExpertScale",
+            "ExpertSort",
+            "ExpertMatmul",
+            "ExpertMatmul",
+            "ExpertGatedAct",
+            "ExpertMatmul",
+            "ExpertUnsort",
+            "ExpertCombine",
+        ];
+        // Each construct's ops, by name, in order.
+        let constructs = |l: &LoweredDecode| {
+            let mut by: BTreeMap<ExpansionId, Vec<&'static str>> = BTreeMap::new();
+            for (od, e) in l.input.ops.iter().zip(&l.op_expansion) {
+                if let Some(e) = e {
+                    by.entry(e.id).or_default().push(od.op.name());
+                }
+            }
+            by
+        };
+        let prefix = KvPool::at_context(PrefixCapacity::new(
+            std::num::NonZeroU32::new(8192).unwrap(),
+        ));
+        let arch = "gemma4-moe";
+        let stem = "gemma-4-26b-a4b-it-parity-tiny";
+        let ast = crate::draft_capture::insert(&dsl_of(arch));
+        for preset in [
+            None,
+            Some("mlx-affine-b4-g64"),
+            Some("fp8-dynamic-per-channel"),
+        ] {
+            let model = match preset {
+                None => config_of(arch, stem),
+                Some(p) => variant_of(arch, stem, p).expect("the declared preset loads"),
+            };
+            let (program, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
+            let facts = fill_canonical_params(
+                &model,
+                1,
+                None,
+                None,
+                &KvCacheLayers::of(&fuf),
+                None,
+                crate::target::KvStore::Dense,
+            )
+            .0;
+            let bridge = crate::to_wavefront::BridgeModel {
+                params: &model,
+                facts: &facts,
+            };
+            for (m, experts) in [(1, DenseExperts::Lower), (3, DenseExperts::Refuse)] {
+                let wp = crate::workload::WorkloadPoint {
+                    num_tokens: m,
+                    sk_bucket: 256,
+                };
+                let bounds = bounds_for_wp(&model, wp, 1);
+                let at = format!("{stem} {preset:?} m={m} {experts:?}");
+                let node = lower_decode_to_wavefront(
+                    &fuf, &inferred, &bounds, &bridge, prefix, m as u32, experts,
+                )
+                .unwrap_or_else(|e| panic!("{at}: {e}"));
+                let blocks = constructs(&node);
+                assert!(!blocks.is_empty(), "{at}: no MoE block");
+                assert!(
+                    blocks.values().all(|ops| ops[..] == NODE),
+                    "{at}: {blocks:?}"
+                );
+                let chain = expand_moe(&node);
+                let expanded = constructs(&chain);
+                assert_eq!(
+                    expanded.keys().collect::<Vec<_>>(),
+                    blocks.keys().collect::<Vec<_>>(),
+                    "{at}: the chains keep their nodes' constructs"
+                );
+                assert!(
+                    expanded.values().all(|ops| ops[..] == CHAIN),
+                    "{at}: {expanded:?}"
+                );
+                assert!(
+                    (chain.input.ops.iter()).all(|od| od.op.name() != "Moe"),
+                    "{at}: a node survived its expansion"
+                );
+                let weights = |l: &LoweredDecode| {
+                    let abi = WeightAbi {
+                        mlp: MlpPacking::Split,
+                        embed: EmbedStorage::Dense,
+                    };
+                    let families = Families::of(l, &program);
+                    let w = from_tape(l, &program, &families, abi)
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    format!("{:?}", w.kind_of_field)
+                };
+                assert_eq!(weights(&node), weights(&chain), "{at}: the node's bindings");
+            }
         }
     }
 

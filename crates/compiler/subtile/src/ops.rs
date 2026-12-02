@@ -34,6 +34,8 @@
 //!   - `[nz f]` — the op's own non-zero count field `f` (`.get()`);
 //!   - `[pairs in0 k]` / `[pairs f k]` — `(token, expert)` pair rows laid out `[m, k·w]`, `w` the
 //!     width of operand 0 or of the op's field `f`, `k` the op's top-k field;
+//!   - `[bank f w]` — output width is the width `w` of the expert bank the op's field `f` holds
+//!     (`f.bank.w`, a [`crate::subtile_ir::MoeBank`] extent);
 //!   - `[q_width_masked attention mask]` — the query width of the attention class the op's
 //!     mask names (the class off the op's own `attention` facts);
 //!   - `[q_width_base attention]` — the query width of the op's base attention class.
@@ -290,6 +292,11 @@ macro_rules! for_each_subop {
                 gemm_w = [none], tp = [whole];
             ExpertCombine [SubOp::ExpertCombine { .. }] arity = (|n| n == 2), cols = [field hidden],
                 rows = [in0], gemm_w = [none], tp = [whole];
+            // The whole block past its router's logits, one node (`MoeOperand`). Its bank's
+            // tensors are the kernel's operands, staged by the kernel's own binding, never by a
+            // per-op gemm retile; a target without that kernel expands it to the chain above.
+            Moe [SubOp::Moe { .. }] arity = (|n| n == $crate::subtile_ir::MoeOperand::COUNT),
+                cols = [bank experts hidden], rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
@@ -322,6 +329,9 @@ macro_rules! __out_cols_pat {
     };
     ($kind:ident, $pat:pat, [pairs $f:ident $k:ident]) => {
         $crate::subtile_ir::SubOp::$kind { $f, $k, .. }
+    };
+    ($kind:ident, $pat:pat, [bank $f:ident $w:ident]) => {
+        $crate::subtile_ir::SubOp::$kind { $f, .. }
     };
     ($kind:ident, $pat:pat, $cols:tt) => {
         $pat
@@ -360,6 +370,9 @@ macro_rules! __out_cols_body {
     };
     ($w:ident, $s:expr, [pairs $f:ident $k:ident]) => {
         *$f * $k.get()
+    };
+    ($w:ident, $s:expr, [bank $f:ident $w2:ident]) => {
+        $f.bank.$w2.len()
     };
 }
 

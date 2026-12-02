@@ -29,6 +29,17 @@ const CUDA_CONTEXT: PrefixCapacity = PrefixCapacity::new(
         .expect("a block table holds tokens"),
 );
 
+/// ⭐ THE MODEL AS CUDA TAKES IT: the shared handoff at [`CUDA_CONTEXT`], every bucket's MoE nodes
+/// expanded to their op chain (`moe_expand::expand_moe`) — CUDA has no one-kernel MoE, it lowers
+/// the chain op by op. Every CUDA consumer of the handoff reads it from here.
+fn cuda_handoff(cx: &ModelCx<'_>) -> TargetModelInput {
+    let mut input = cx.handoff(CUDA_CONTEXT);
+    for bucket in &mut input.buckets {
+        bucket.lowered = scratchy_subtile::moe_expand::expand_moe(&bucket.lowered);
+    }
+    input
+}
+
 /// The CUDA target's emitter: the shared weights struct, and beside it the model's lowered tapes
 /// ([`emit::emit_model`]). The worker loads the weights itself through each model's
 /// `CUDA_WEIGHTS`, so the canonical `load` refuses, and the facade is the shared layers crate over
@@ -69,7 +80,7 @@ impl TargetEmitter for Cuda {
     fn model(&self, cx: &ModelCx<'_>) -> ModelEmission {
         ModelEmission {
             weights: cx.struct_of(None),
-            items: emit_handoff(&cx.handoff(CUDA_CONTEXT)),
+            items: emit_handoff(&cuda_handoff(cx)),
         }
     }
 }
@@ -109,7 +120,7 @@ impl TargetEmitter for Recording {
     }
 
     fn model(&self, cx: &ModelCx<'_>) -> ModelEmission {
-        let input = cx.handoff(CUDA_CONTEXT);
+        let input = cuda_handoff(cx);
         (self.0.lock().unwrap_or_else(|e| e.into_inner())).push(input.clone());
         ModelEmission {
             weights: cx.struct_of(None),

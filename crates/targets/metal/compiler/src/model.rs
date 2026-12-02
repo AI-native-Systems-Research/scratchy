@@ -405,6 +405,29 @@ fn metal_vocab_suffix(
     })
 }
 
+/// ⭐ THE SHARED FRONT END'S CANONICAL AS METAL TAKES IT, at `bounds` and `m` rows: the bridge's
+/// tape over metal's KV pool, a dense expert bank refused (metal's expert kernels are affine-only),
+/// and every MoE node expanded to its op chain (`moe_expand::expand_moe`) — metal has no one-kernel
+/// MoE, it lowers the chain op by op. Every metal consumer of the canonical reads it from here.
+fn metal_canonical(
+    fuf: &scratchy_forward_compiler_macro::fuf::Fuf,
+    inferred: &scratchy_forward_compiler_macro::shape::Inferred,
+    bounds: &BTreeMap<String, u64>,
+    bridge_model: &scratchy_forward_compiler_macro::to_wavefront::BridgeModel<'_>,
+    m: u32,
+) -> Result<
+    scratchy_subtile::handoff::LoweredDecode,
+    scratchy_forward_compiler_macro::to_wavefront::BridgeError,
+> {
+    use scratchy_forward_compiler_macro::to_wavefront as tw;
+    let pool = tw::KvPool::at_context(tw::PrefixCapacity::new(
+        std::num::NonZeroU32::new(8192).unwrap(),
+    ));
+    let experts = tw::DenseExperts::Refuse;
+    let l = tw::lower_decode_to_wavefront(fuf, inferred, bounds, bridge_model, pool, m, experts)?;
+    Ok(scratchy_subtile::moe_expand::expand_moe(&l))
+}
+
 /// One canonical model's emission on metal.
 pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
     let ModelCx {
@@ -444,18 +467,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         let mut bucket_canonical = Vec::with_capacity(bucket_points.len());
         for wp in &bucket_points {
             let bounds = bounds_for_wp(model, *wp, tp_world_size);
-            let fp = match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
+            let fp = match metal_canonical(
                 fuf,
                 inferred,
                 &bounds,
                 &bridge_model,
-                scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
-                    scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
-                        std::num::NonZeroU32::new(8192).unwrap(),
-                    ),
-                ),
                 wp.num_tokens as u32,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
             ) {
                 Ok(l) => {
                     let m = wp.num_tokens as u32;
@@ -724,20 +741,7 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
         use scratchy_target_metal::tape::step as st;
         let (m, stem) = (canonical.num_tokens, &model.source_stem);
         let bounds = bounds_for_wp(model, *canonical, tp_world_size);
-        let prefix = scratchy_forward_compiler_macro::to_wavefront::KvPool::at_context(
-            scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(
-                std::num::NonZeroU32::new(8192).unwrap(),
-            ),
-        );
-        let l = match scratchy_forward_compiler_macro::to_wavefront::lower_decode_to_wavefront(
-            fuf,
-            inferred,
-            &bounds,
-            &bridge_model,
-            prefix,
-            m as u32,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
-        ) {
+        let l = match metal_canonical(fuf, inferred, &bounds, &bridge_model, m as u32) {
             Ok(l) => l,
             // METAL HAS NO KERNEL (dense MoE) is not a front-end gap: the canonical gets no steps,
             // so the bake bakes NO variants and the pool refuses at load. Anything else has no

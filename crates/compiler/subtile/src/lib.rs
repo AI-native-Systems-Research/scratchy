@@ -41,6 +41,8 @@ pub mod subtile_ir;
 pub mod handoff;
 /// A target's KV codec steps, inserted around its coded KV writers and attentions.
 pub mod kv_codec;
+/// The MoE block's op chain, stated once: pushed by a front end, or expanded from a MoE node.
+pub mod moe_expand;
 /// The paged KV cache's layout, `[num_blocks, num_kv_heads, block_size, head_dim]`, and its strides.
 pub mod paged_kv_layout;
 /// A target's sampled rows, inserted around the result matmul of a multi-row canonical.

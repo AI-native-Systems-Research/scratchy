@@ -36,16 +36,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use scratchy_ir::model_facts::ModelFacts;
-use scratchy_subtile::extent::{DimId, Dims, Extent};
+use scratchy_subtile::extent::{Dims, Extent};
 use scratchy_subtile::handoff::{BundleTensor, Expansion, ExpansionId};
 use scratchy_subtile::lower::{
     AffineInt4, ArchOp, ColsDim, ExpertQuant, ExpertWeight, GemmWeight, InputRef, LoweringInput,
     OpDesc,
 };
+use scratchy_subtile::moe_expand::{self, OpSink, route_top_k};
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
-    GatedAct, NumExperts, RopeFormTag, RouterBundle, RowScale, SharedExpertBound, SourceShape,
-    SubOp, TopK,
+    GatedAct, MoeBank, MoeExperts, MoeOperand, MoeRoute, NumExperts, RopeFormTag, RouterBundle,
+    RowScale, SharedExpertBound, SourceShape, SubOp, TopK,
 };
 
 use crate::classified::{ExternKind, OpKind, UnrollIndex};
@@ -280,36 +281,7 @@ struct Builder<'a> {
     expansions: u32,
 }
 
-/// The expert half of a MoE block, which every router shares.
-struct Experts {
-    experts: NumExperts,
-    k: TopK,
-    /// `k`, of its bound.
-    top_k: Extent,
-    inter: Extent,
-    hidden: Extent,
-    weight: ExpertWeight,
-    bundle: ExpertBundle,
-    body: ExpertBody,
-    shared: SharedExpertBound,
-}
-
-impl<'a> Builder<'a> {
-    /// Push `op`, whose width is an operand's or the compiler's.
-    fn push_op(&mut self, op: ArchOp, inputs: Vec<InputRef>) -> usize {
-        assert!(
-            !op.carries_cols(),
-            "{} carries its own width: push it with the dim of it",
-            op.name()
-        );
-        self.push_desc(op, inputs, ColsDim::Derived)
-    }
-
-    /// Push `op`, which carries its own width, `cols`.
-    fn push_own(&mut self, op: ArchOp, inputs: Vec<InputRef>, cols: DimId) -> usize {
-        self.push_desc(op, inputs, ColsDim::Of(cols))
-    }
-
+impl OpSink for Builder<'_> {
     fn push_desc(&mut self, op: ArchOp, inputs: Vec<InputRef>, cols: ColsDim) -> usize {
         let idx = self.ops.len();
         self.ops.push(OpDesc {
@@ -323,95 +295,31 @@ impl<'a> Builder<'a> {
         self.op_expansion.push(expansion);
         idx
     }
+}
 
-    fn push(&mut self, op: ArchOp, inputs: &[usize]) -> usize {
-        self.push_op(op, inputs.iter().map(|&i| InputRef::Op(i)).collect())
-    }
-
+impl<'a> Builder<'a> {
     /// Open the next construct's expansion: every op pushed until it closes shares its id.
     fn expand(&mut self) {
         self.expanding = Some(ExpansionId(self.expansions));
         self.expansions += 1;
     }
 
-    /// Each row's `k` highest-scoring experts, from the router's `logits`.
-    fn route_top_k(&mut self, logits: usize, k: TopK, top_k: Extent) -> usize {
-        let sorted = self.push(SubOp::RouteArgsort, &[logits]);
-        self.push_own(
-            SubOp::RouteTopK { k },
-            vec![InputRef::Op(sorted)],
-            top_k.dim(),
-        )
+    /// `bank` with its pair widths, their dims interned in the walk's table.
+    fn moe_experts(&mut self, bank: MoeBank) -> MoeExperts {
+        MoeExperts::new(bank, |a, b| self.product(a, b))
     }
 
-    /// The expert half: the `(token, expert)` pairs of `x` sorted by expert, projected by
-    /// `bank` and activated as the expert body says, projected back, restored to token order,
-    /// summed by `scores`. Closes the expansion; returns the sum.
-    ///
-    /// `bank` resolves one projection's WEIGHT and SCALE sources — the two are separate
-    /// launch tensors (a bundle holds both), so an affine or fp8 bank's matmul binds them as
-    /// operands 2 and 3. A dense bank has no scale: its matmul binds the weight alone, as operand 2.
+    /// The expert half ([`moe_expand::experts`]), pushed op by op. Closes the expansion; returns
+    /// the sum.
     fn experts(
         &mut self,
         x: InputRef,
         indices: usize,
         scores: usize,
         bank: &dyn Fn(ExpertProj) -> (InputRef, InputRef),
-        e: Experts,
+        e: MoeExperts,
     ) -> usize {
-        let (k, weight, bundle) = (e.k, e.weight, e.bundle);
-        let matmul = |proj, n| SubOp::ExpertMatmul {
-            proj,
-            n,
-            k,
-            weight,
-            bundle,
-        };
-        let sort = SubOp::ExpertSort {
-            experts: e.experts,
-            k,
-            bundle,
-        };
-        let (inter, hidden) = (e.inter, e.hidden);
-        let pairs_of = |me: &mut Self, w: Extent| me.product(w, e.top_k).dim();
-        let (inter_pairs, hidden_pairs) = (pairs_of(self, inter), pairs_of(self, hidden));
-        let pairs = self.push_own(sort, vec![x, InputRef::Op(indices)], hidden_pairs);
-        let rows = |r: usize, w: InputRef, s: InputRef| match weight {
-            ExpertWeight::Affine(_) | ExpertWeight::Fp8Dynamic => {
-                vec![InputRef::Op(r), InputRef::Op(pairs), w, s]
-            }
-            ExpertWeight::Dense => vec![InputRef::Op(r), InputRef::Op(pairs), w],
-        };
-        let act = match e.body {
-            ExpertBody::Gated(act) => {
-                let (gw, gs) = bank(ExpertProj::Gate);
-                let gate = matmul(ExpertProj::Gate, inter.len());
-                let gate = self.push_own(gate, rows(pairs, gw, gs), inter_pairs);
-                let (uw, us) = bank(ExpertProj::Up);
-                let up = matmul(ExpertProj::Up, inter.len());
-                let up = self.push_own(up, rows(pairs, uw, us), inter_pairs);
-                self.push(SubOp::ExpertGatedAct { act }, &[gate, up])
-            }
-            ExpertBody::Ungated(act) => {
-                let (uw, us) = bank(ExpertProj::Up);
-                let up = matmul(ExpertProj::Up, inter.len());
-                let up = self.push_own(up, rows(pairs, uw, us), inter_pairs);
-                self.push(SubOp::ExpertAct { act }, &[up])
-            }
-        };
-        let (dw, ds) = bank(ExpertProj::Down);
-        let down = matmul(ExpertProj::Down, hidden.len());
-        let down = self.push_own(down, rows(act, dw, ds), hidden_pairs);
-        let tokens = self.push(SubOp::ExpertUnsort, &[down, pairs]);
-        let combine = SubOp::ExpertCombine {
-            hidden: hidden.len(),
-            shared: e.shared,
-        };
-        let sum = self.push_own(
-            combine,
-            vec![InputRef::Op(tokens), InputRef::Op(scores)],
-            hidden.dim(),
-        );
+        let sum = moe_expand::experts(self, x, indices, scores, bank, &e);
         self.expanding = None;
         sum
     }
@@ -1773,7 +1681,7 @@ pub fn lower_decode_to_wavefront(
                     ),
                     Routing::TopKThenSoftmax => lg,
                 };
-                let indices = bx.route_top_k(lg, k, top_k);
+                let indices = route_top_k(&mut bx, InputRef::Op(lg), k, top_k);
                 let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
                 let scores = match (router_flavor, norm_topk) {
                     (Routing::SoftmaxThenTopK, true) => bx.push(SubOp::RouteRenorm, &[scores]),
@@ -1791,7 +1699,7 @@ pub fn lower_decode_to_wavefront(
                     (Routing::TopKThenSoftmax, _) => bx.push(SubOp::RouteSoftmax, &[scores]),
                 };
                 let hidden = bx.out_cols(tile, 0, "moe_block output")?;
-                let experts = Experts {
+                let experts = bx.moe_experts(MoeBank {
                     experts,
                     k,
                     top_k,
@@ -1801,7 +1709,7 @@ pub fn lower_decode_to_wavefront(
                     bundle,
                     body,
                     shared: SharedExpertBound(shared),
-                };
+                });
                 // The fused MoE bundle is ONE source (its affine or fp8 scales resolve by
                 // tensor role at the target, not as separate operands), so both of a
                 // projection's weight operands bind it.
@@ -2116,15 +2024,15 @@ pub fn lower_decode_to_wavefront(
                     vec![InputRef::Op(xr), InputRef::Ext(r_gate)],
                     count.dim(),
                 );
-                let indices = bx.route_top_k(lg, k, top_k);
-                let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
-                let scale = (hidden.len() as f32).powf(-0.5);
-                let scores = bx.push(SubOp::RouteScale { scale }, &[scores]);
-                let scores = bx.push(SubOp::RouteSoftmax, &[scores]);
-                let scale = SubOp::RouteExpertScale { router: gemma };
-                let (s, i) = (InputRef::Op(scores), InputRef::Op(indices));
-                let scores = bx.push_op(scale, vec![s, i, InputRef::Ext(r_per_expert)]);
-                let experts = Experts {
+                // The block past its logits is ONE node: top-k of the raw logits, the scores at
+                // a `hidden^-0.5` temperature, a softmax over the k, × the per-expert scale, then
+                // the GeGLU bank. A target that has no one kernel for it expands it to that chain
+                // (`moe_expand::expand_moe`).
+                let route = MoeRoute::SoftmaxOfTopK {
+                    logit_scale: (hidden.len() as f32).powf(-0.5),
+                    router: gemma,
+                };
+                let experts = bx.moe_experts(MoeBank {
                     experts,
                     k,
                     top_k,
@@ -2138,8 +2046,8 @@ pub fn lower_decode_to_wavefront(
                     bundle: ExpertBundle::SwitchGlu,
                     body: ExpertBody::Gated(GatedAct::Gelu),
                     shared: SharedExpertBound(None),
-                };
-                let bank = &|proj: ExpertProj| {
+                });
+                let bank = |proj: ExpertProj| {
                     let (w, s) = match proj {
                         ExpertProj::Gate => (gate_w, gate_s),
                         ExpertProj::Up => (up_w, up_s),
@@ -2147,7 +2055,11 @@ pub fn lower_decode_to_wavefront(
                     };
                     (InputRef::Ext(w), InputRef::Ext(s))
                 };
-                let idx = bx.experts(expert_in, indices, scores, bank, experts);
+                let (lg, scale) = (InputRef::Op(lg), InputRef::Ext(r_per_expert));
+                let inputs = MoeOperand::inputs(expert_in, lg, scale, bank);
+                let moe = SubOp::Moe { experts, route };
+                let idx = bx.push_own(moe, inputs, hidden.dim());
+                bx.expanding = None;
                 bx.produced.insert((tile.0, 0), Producer::Op(idx));
                 result = Some(idx);
             }
@@ -2239,11 +2151,11 @@ pub fn lower_decode_to_wavefront(
                 let logits = SubOp::RouterLogits { experts, router };
                 let lg = bx.push_own(logits, vec![x, w], count.dim());
                 let lg = bx.push_op(SubOp::RouteBias { router }, vec![InputRef::Op(lg), w]);
-                let indices = bx.route_top_k(lg, k, top_k);
+                let indices = route_top_k(&mut bx, InputRef::Op(lg), k, top_k);
                 let scores = bx.push(SubOp::RouteGatherScores, &[lg, indices]);
                 let scores = bx.push(SubOp::RouteSoftmax, &[scores]);
                 let hidden = bx.out_cols(tile, 0, "gptoss_moe output")?;
-                let experts = Experts {
+                let experts = bx.moe_experts(MoeBank {
                     experts,
                     k,
                     top_k,
@@ -2253,7 +2165,7 @@ pub fn lower_decode_to_wavefront(
                     bundle: ExpertBundle::GptOss,
                     body: ExpertBody::Gated(GatedAct::SwigluOai),
                     shared: SharedExpertBound(None),
-                };
+                });
                 // The fused MoE bundle is ONE source (its affine scales resolve by tensor
                 // role at the target, not as separate operands), so both of a projection's
                 // weight operands bind it — the `moe_block` arm's own law.

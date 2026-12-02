@@ -162,6 +162,10 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
         | L::LoadRows { .. }
         | L::EmbeddingGather { .. }
         | L::ExpertCombine { .. }
+        // The one-node MoE block (metal expands it to its chain before its tape, `metal_canonical`,
+        // so never colours one), but the rule table is exhaustive by law, and its sum's colour is
+        // its chain's ExpertCombine's: FRESH.
+        | L::Moe { .. }
         // The token draw's idx stick: the kernel reads the widened logits row, its noise
         // and temperature, and the nine staged tables and writes its OWN stick — a fresh
         // buffer, never an alias of any operand. Metal never mints the sampler (it keeps

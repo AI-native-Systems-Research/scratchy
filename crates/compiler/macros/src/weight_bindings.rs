@@ -32,7 +32,7 @@ use crate::to_wavefront::{LoweredDecode, SourceBinding};
 use crate::weight_vocab::{WeightAccessor, WeightKind};
 use scratchy_subtile::handoff::EmbedState;
 use scratchy_subtile::lower::{AffineInt4, GemmWeight, InputRef};
-use scratchy_subtile::subtile_ir::{EwKind, SubOp};
+use scratchy_subtile::subtile_ir::{EwKind, MoeOperand, MoeRoute, SubOp};
 
 /// The weight-binding external of op `op_idx`, if it binds one.
 ///
@@ -296,9 +296,13 @@ fn weight_of<E: EmbedState>(
 /// type and fail far away at load, so a new weight-binding opcode is a build
 /// error here — the same discipline a target's colour rule's exhaustive match
 /// uses.
-fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String> {
+///
+/// `ext` is the bound source: an op reading two bundles (a MoE node's per-expert scale is its
+/// router's, its bank its experts') binds each as its own bundle's kind.
+fn kind_of(lowered: &LoweredDecode, op_idx: usize, ext: usize) -> Result<WeightKind, String> {
     use SubOp as L;
-    let op = &lowered.input.ops[op_idx].op;
+    let od = &lowered.input.ops[op_idx];
+    let op = &od.op;
     Ok(match op {
         // ⭐ A LAYERNORM IS A SHAPE, NOT AN OPCODE. The DSL declares a `LayerNorm` field, but by
         // the time it reaches the tape it is a `Mean -> Sub -> RmsNorm -> BiasAdd` chain, and the
@@ -326,6 +330,13 @@ fn kind_of(lowered: &LoweredDecode, op_idx: usize) -> Result<WeightKind, String>
         | L::RouteSigmoidBias { router }
         | L::RouteBias { router } => router.weight_kind(),
         L::ExpertMatmul { bundle, .. } => bundle.weight_kind(),
+        L::Moe { experts, route } => {
+            let MoeRoute::SoftmaxOfTopK { router, .. } = route;
+            match od.inputs[MoeOperand::EXPERT_SCALE] == InputRef::Ext(ext) {
+                true => router.weight_kind(),
+                false => experts.bank.bundle.weight_kind(),
+            }
+        }
         L::RopeRotate { .. } | L::RopeAppend { .. } => WeightKind::CosSin,
         // gpt-oss attention sinks: the trailing `[num_heads]` weight
         // input on the decode op (a plain AttnDecode binds no weight,
@@ -442,7 +453,7 @@ pub fn from_tape(
             let Some((id, index)) = weight_of(lowered, ext) else {
                 continue;
             };
-            let kind = kind_of(lowered, op_idx)?;
+            let kind = kind_of(lowered, op_idx, ext)?;
             // A packed pair is ONE field named for both halves, whose sources are both weights in
             // the order the name spells them — which is how the load body recovers them.
             if let Some(&up_op) = packed_partner.get(&op_idx) {

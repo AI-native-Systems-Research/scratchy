@@ -238,6 +238,9 @@ pub fn lower_step(
         | L::DraftWindowStore
         | L::DraftWindowLoad
         | L::DraftSelect
+        // The one-node MoE block: `cuda_handoff` expands every one to its op chain, which lowers
+        // above, so a tape here holds none.
+        | L::Moe { .. }
         // The collectives: CUDA runs one rank, so the analysis inserts none here.
         | L::AllReduce
         | L::AllGather { .. } => Err(CanonicalRefusal::NotLowered {
