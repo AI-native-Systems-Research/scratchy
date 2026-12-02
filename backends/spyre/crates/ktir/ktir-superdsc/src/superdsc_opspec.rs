@@ -31,9 +31,7 @@
 //!   file in the frontend.
 //!
 //! The typed core does NOT derive `Serialize`. The wire structs in [`crate::wire`] do;
-//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge. (That module used to be in the target
-//! crate this leaf must not depend on, so this could not be a link; it has since moved in, so it is
-//! one again.)
+//! [`emit_sdsc`](crate::emit::emit_sdsc) is the sole bridge.
 
 #![allow(non_snake_case)]
 
@@ -2527,41 +2525,20 @@ impl OpFunc {
     /// table (the on-card `setupVariables`/`map::at` guard). `add`/`multiply`/
     /// `sum`/`max`/`mean` are NOT in this set.
     pub fn needs_sfp_const_table(self) -> bool {
-        // NOTE (2026-06-27): rsqrt/sqrt EXCLUDED — their dxp DDL branch (unary_parallel.ddl
-        // RSQRT/SQRT) gets its Newton-Raphson bit-trick constants (ffff/maskone/zero) from
-        // the DDL's OWN `ddl.define_constant` placed into SFP-LRF; scratchy's 20-entry
-        // SfpConstTable may SHADOW/conflict with those (the on-card rsqrt computes 1/x =
-        // the unrefined passthrough, exactly what happens if the bit-trick constants are
-        // wrong). The working `add` op carries an EMPTY constantInfo, proving empty is
-        // valid. Testing whether dropping the table lets rsqrt refine correctly.
-        //
-        // NOTE (2026-07-02): Silu EXCLUDED — same shadowing pattern, now DDL-CONFIRMED. The `silu`
-        // opFuncName's DDL path (unary_parallel.ddl:155-210) computes SIGMOID(x) then FMUL(x,sig),
-        // sourcing ALL 6 sigmoid coefficients (`expVal1..5`, `zero`) via `ddl.define_constant`
-        // [INTERNAL] and reading ZERO `get_external_constant`. scratchy's SfpConstTable is non-empty
-        // AND repeats `expVal1..5` as EXTERNAL constants → collision in SFP-LRF → the sigmoid refines
-        // against shadowed coefficients. MEASURED on-card (granite micro-g3.3 layer0): gate/up matmuls
-        // exact, but silu·up |.|=69.4 vs golden 81.5 with max PRESERVED (44.9 vs 45.0) — the mid-range
-        // under-refinement fingerprint. Empty constantInfo (this exclusion) lets the DDL's own
-        // define_constants drive the sigmoid. LOCKED by `silu_constant_info_matches_ddl_contract`.
-        // NOTE (2026-07-04): Exp EXCLUDED — same shadowing pattern as silu, DDL-CONFIRMED. The `exp`
-        // opFuncName's DDL path (unary_parallel.ddl:98-137) sources ALL its polynomial coefficients
-        // expVal1..5 (0x46dc/0x46e2/0x34c5/0x2121/0x3e00) + eps via `ddl.define_constant` [INTERNAL],
-        // allocating them into SFP-LRF itself, and reads ZERO `get_external_constant`. scratchy's
-        // SfpConstTable REPEATS expVal1..5 as EXTERNAL constants → collision in SFP-LRF → the softmax
-        // exp refines against shadowed coefficients (the SAME silu·up under-refinement, but corrupting
-        // the decode-attention softmax at EVERY step). Empty constantInfo (this exclusion) lets the
-        // DDL's own define_constants drive exp. LOCKED by `exp_constant_info_matches_ddl_contract`.
-        // AUDIT (2026-07-04, DDL-CONFIRMED on-pod unary_parallel.ddl): EVERY SFP transcendental lowered
-        // through this path — silu(155-210) / exp(98-137) / reciprocal(382-417) / sigmoid / gelu / mish /
-        // tanh / rsqrt / sqrt — sources its coefficients via `ddl.define_constant` [INTERNAL] into SFP-LRF and
-        // reads ZERO `get_external_constant`. scratchy's external SfpConstTable REPEATS those coefficients
-        // (expVal1..5, plus1/minus1, sigmoid coeffs), so attaching it can ONLY collide/shadow them in SFP-LRF
-        // — the MEASURED silu·up under-refinement, and the exp/reciprocal softmax corruption fixed this
-        // session. Ops that genuinely read external constants (clip: clipMin/clipMax) are not lowered here.
+        // ⛔ AUDIT (DDL-CONFIRMED on-pod unary_parallel.ddl): EVERY SFP transcendental lowered
+        // through this path — silu(155-210) / exp(98-137) / reciprocal(382-417) / sigmoid / gelu /
+        // mish / tanh / rsqrt / sqrt — sources its coefficients via `ddl.define_constant` [INTERNAL]
+        // into SFP-LRF (rsqrt/sqrt's Newton-Raphson bit-trick constants included) and reads ZERO
+        // `get_external_constant`. scratchy's external SfpConstTable REPEATS those coefficients
+        // (expVal1..5, plus1/minus1, sigmoid coeffs), so attaching it can ONLY collide/shadow them
+        // in SFP-LRF. MEASURED on-card (granite micro-g3.3 layer0): the shadowed silu gave
+        // silu·up |.|=69.4 vs golden 81.5 with max PRESERVED (44.9 vs 45.0) — the mid-range
+        // under-refinement fingerprint — and the shadowed exp corrupted the decode-attention
+        // softmax at EVERY step. The working `add` op carries an EMPTY constantInfo, proving
+        // empty is valid. Ops that genuinely read external constants (clip: clipMin/clipMax) are
+        // not lowered here.
         // ⇒ NO op needs the external table. LOCKED per-op by the {silu,exp,reciprocal,sigmoid,gelu,mish,tanh}
-        // `_constant_info_matches_ddl_contract` Kani harnesses. Was `matches!(Exp|Reciprocal|Sigmoid|Gelu|
-        // Mish|Tanh)`; Exp+Reciprocal removed (softmax fix, measured), then the rest by DDL audit.
+        // `_constant_info_matches_ddl_contract` Kani harnesses.
         let _ = self;
         false
     }

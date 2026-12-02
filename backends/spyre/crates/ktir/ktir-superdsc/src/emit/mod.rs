@@ -6204,13 +6204,10 @@ mod transpose_stick_law {
     }
 }
 
-// ⛔ THE 3-D RESTICKIFY FAMILY IS GONE — `restickify_opspec`/`assemble_restickify` (the batched
-// mb=nqh form), `restickify_opspec_off`/`assemble_restickify_off` (its per-head raw-`u32` twin)
-// and `restickify_v_opspec_2d`/`assemble_restickify_v_2d` (the V-side re-stick, further below) had
-// ZERO callers: the Kᵀ re-stick runs through [`assemble_restickify_kt_2d`] and the value bmm reads
-// the natural V cache directly. The raw-`u32` `in_off`/`out_off` pairs were the last restickify
-// doors with no nest behind them — a caller reintroducing this op writes it against a minted
-// handle at the kt_2d door, so an offset no view computed cannot be stated.
+// ⛔ NO RAW-OFFSET RESTICKIFY DOORS: the Kᵀ re-stick runs through
+// [`assemble_restickify_kt_2d`] and the value bmm reads the natural V cache directly — a caller
+// reintroducing this op writes it against a minted handle at the kt_2d door, so an offset no
+// view computed cannot be stated.
 
 // ════════════════════════════════════════════════════════════════════════════════════════════
 // THE VENDOR TOP-K PAIR — `topk.ddl`'s `topkindex`/`topkvalue`, the selection primitive that
@@ -6957,17 +6954,10 @@ pub fn try_assemble_restickify_transpose_2d_at<T: crate::collective::Tp>(
     emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
 
-// ⛔ THE FLAT RESTICKIFY IS GONE — `restickify_flat_opspec_2d` /
-// `try_assemble_restickify_flat_2d` (the second restickify of the per-expert index-table
-// chain: the K-form's m_pad-stick re-laid flat W-stick for the `dl16tofp32` leg's
-// shared-`%stick_dim` bind) existed only for the hand-written per-op MoE card lowering,
-// which is deleted: the MoE lowers only from `kernels/moe.py` through KTIR. The probe
-// record (the same-dim "silent" control refusing at `ddl_conversion.cpp:2539`, the
-// two-distinct-stick-dims law the restackify DDL demands) survives in this file's
-// history.
-//
-// The V-side re-stick (`restickify_v_opspec_2d`/`assemble_restickify_v_2d`, "PATH B") is deleted
-// with them — see the tombstone at the 3-D family above.
+// ⛔ THE FLAT RESTICKIFY IS GONE, AND IT STAYS GONE: it existed only for the hand-written
+// per-op MoE card lowering, which is deleted — the MoE lowers only from `kernels/moe.py`
+// through KTIR. A flat re-stick reintroduced for that chain needs the two-distinct-stick-dims
+// law the restackify DDL demands (the same-dim form refuses at `ddl_conversion.cpp:2539`).
 
 /// The SFP transcendentals that CRASH the dxp compile at multi-stick width with an out-broadcast
 /// operand — see the guard in `assemble_pointwise_broadcast_off`, which explains the geometry and cites
