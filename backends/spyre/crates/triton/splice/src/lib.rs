@@ -1692,13 +1692,9 @@ pub fn lower_block_copy<
         ktir_superdsc::addr::col_window_of(rows, c_dst, dst.region.cols.start, Df::Fp16)
             .map(|w| w.column()),
     )?;
-    if src_off + c_src > c_src_total {
-        return Err(format!(
-            "triton splice: {name}: the source block [{src_off}, {}) runs past the source's \
-             {c_src_total} columns",
-            src_off + c_src
-        ));
-    }
+    // ⭐ THE SOURCE-PAST-END LAW LIVES ONCE, in the SuperDSC door's `block_copy`
+    // (`lower_ktir_to_superdsc`): every copy reaches it through the splice or through its own
+    // callers, so it is not restated here.
     let (src_py, file, whole_entry) = match blockcopy_row() {
         TritonKernelRow::Spliced {
             src, file, entry, ..

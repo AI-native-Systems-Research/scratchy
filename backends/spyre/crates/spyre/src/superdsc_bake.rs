@@ -1067,7 +1067,7 @@ impl<T: Tp> WorldGroups<T> {
         match group.kv.tp {
             None => self.compute += 1,
             Some(consume) => {
-                let kind = self.of_mut(consume.kind);
+                let kind = self.of_mut(consume.exchange.kind());
                 kind.groups += 1;
                 kind.collectives += usize::from(consume.opens());
             }
