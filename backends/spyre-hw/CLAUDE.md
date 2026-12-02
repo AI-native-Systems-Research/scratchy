@@ -2,6 +2,23 @@
 
 What to know before you trust a card number or chase one. Each item has gone wrong before.
 
+## 0. Build for the card, then check the cards
+
+- **Build with `./build.sh <scope>`**, from this directory on a card host, e.g.
+  `./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4`. The scope is
+  required. On a fresh clone it puts the senlib-rs checkout in the tree and refuses the CI stub,
+  which otherwise dies in bare unresolved-import errors. It then runs `cargo card`, this
+  workspace's alias for the card build's invariants: the oco route, `spyre-hw`, the chip and
+  release. senlib-rs-red, beside the tree, is still yours to supply.
+- **Check the cards with `spyre card info` before a card run.** It reports every card the host
+  exposes: identity, PCIe root and NUMA placement, health and versions. It reads sysfs and the
+  device plugin's topology file without opening a card. `--probe` opens each card no process
+  holds, booting it if needed, and runs DMA round trips. `--json` prints the report as JSON. It
+  exits non-zero when a card is known bad.
+  - A failing card has killed an A/B leg before.
+  - The pod has 4 cards, so a tp/8 chat can't run there.
+  - `spyre card info` says both before a run is spent on them.
+
 ## 1. Decode speed follows where the weights land, not just what runs
 
 - Decode streams every weight on every token, so its speed depends on the device address the
