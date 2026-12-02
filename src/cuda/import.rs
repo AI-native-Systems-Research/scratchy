@@ -34,8 +34,9 @@
 //! records of one model, scenario and image pull (cold, or the image cached on the node), and a
 //! pull only one engine had gets no cell: a cold pull is never averaged with a cached image, nor
 //! compared with one. A scratchy record must have run the spec's commit: its `commit`, when it
-//! has one, is that commit, and an image start's `image` is tagged `:<sha8>-`. `--images <file>` adds the
-//! image sizes: `{"<stem>": {"scratchy_compressed_mb": …, "scratchy_unpacked_mb": …,
+//! has one, is that commit, and an image start's `image` is tagged `:<sha8>-`. `--images <file>`
+//! adds the image sizes, as `backends/cuda/scripts/images.sh` reads them from the registry and
+//! writes them: `{"<stem>": {"scratchy_compressed_mb": …, "scratchy_unpacked_mb": …,
 //! "vllm_compressed_mb": …, "vllm_unpacked_mb": …}}`, MB. A size not measured is absent (or
 //! null), and a scenario missing either side gets no cell: never a zero. A top-level `_source`
 //! says how the sizes were measured and becomes the image cells' note; other `_` keys are skipped.
