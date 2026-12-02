@@ -163,6 +163,13 @@ const _: () = assert!(
     WEIGHT_BASE_RESIDUE_BYTES < WEIGHT_BASE_PERIOD_BYTES,
     "the weights' base residue is a residue of its period"
 );
+const _: () = assert!(
+    WEIGHT_BASE_PERIOD_BYTES.is_multiple_of(2 * HOST_PAGE_BYTES)
+        && WEIGHT_BASE_RESIDUE_BYTES.is_multiple_of(HOST_PAGE_BYTES)
+        && !(WEIGHT_BASE_RESIDUE_BYTES / HOST_PAGE_BYTES).is_multiple_of(2),
+    "the weights' base residue is a whole page, and an odd one: an even page costs decode 1.2–1.7% \
+     (#1511)"
+);
 
 /// A weight region's bytes inside its allocation ([`SegmentHold::weight_window`]): `skip` bytes in,
 /// `size` long.
@@ -1335,6 +1342,7 @@ mod tests {
             residue + page,
             3 * period + residue - 2 * page,
             40 * page,
+            residue + 0x80,
         ] {
             let w = held.weight_window(extent, base);
             assert_eq!((base + w.skip) % period, residue, "base {base}");
