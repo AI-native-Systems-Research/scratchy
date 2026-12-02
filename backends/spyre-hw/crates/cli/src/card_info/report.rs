@@ -388,11 +388,27 @@ impl CardReport {
 pub struct RootGroup {
     pub root: Root,
     pub cards: Vec<Bdf>,
-    /// The cards not known bad — the ones a world could run on.
+    /// The cards a world could take NOW: probed and passed, or idle (no process holds it and it
+    /// decodes). A card another process holds, or whose state did not read, is not counted.
     pub usable: Vec<Bdf>,
-    /// The largest tensor-parallel world whose every card sits under this root: one rank per
-    /// usable card.
-    pub largest_world: usize,
+    /// The largest world a build can name ([`scratchy_tp_world::WORLDS`]) whose every rank fits
+    /// on this root's usable cards; `None` when not even one card is usable.
+    pub largest_world: Option<u32>,
+}
+
+impl Verdict {
+    /// Can a world take this card now? The one place "usable" is judged.
+    pub const fn usable(self) -> bool {
+        matches!(self, Verdict::Ok | Verdict::Idle)
+    }
+}
+
+/// The largest world a build can name that `cards` usable cards hold.
+pub fn largest_world(cards: usize) -> Option<u32> {
+    scratchy_tp_world::WORLDS
+        .into_iter()
+        .rev()
+        .find(|&w| w as usize <= cards)
 }
 
 /// The cards grouped by root, roots in name order, cards in report order. A card whose root is
@@ -403,7 +419,7 @@ pub fn roots(cards: &[CardReport]) -> Vec<RootGroup> {
         if let Some(root) = card.root.known() {
             let (all, usable) = by_root.entry(root).or_default();
             all.push(card.bdf);
-            if !card.health.unhealthy() {
+            if card.health.verdict().usable() {
                 usable.push(card.bdf);
             }
         }
@@ -412,7 +428,7 @@ pub fn roots(cards: &[CardReport]) -> Vec<RootGroup> {
         .into_iter()
         .map(|(root, (cards, usable))| RootGroup {
             root: root.clone(),
-            largest_world: usable.len(),
+            largest_world: largest_world(usable.len()),
             cards,
             usable,
         })
@@ -457,8 +473,9 @@ pub struct HostReport {
     pub env: BTreeMap<String, String>,
     pub cards: Vec<CardReport>,
     pub roots: Vec<RootGroup>,
-    /// The largest tensor-parallel world one root holds.
-    pub largest_world_on_one_root: usize,
+    /// The largest world a build can name that one root's usable cards hold; `None` when no root
+    /// holds even one usable card.
+    pub largest_world_on_one_root: Option<u32>,
     /// The cards known bad, in report order.
     pub unhealthy: Vec<Bdf>,
 }
@@ -495,7 +512,7 @@ impl HostReport {
                 })),
             },
             env,
-            largest_world_on_one_root: roots.iter().map(|r| r.largest_world).max().unwrap_or(0),
+            largest_world_on_one_root: roots.iter().filter_map(|r| r.largest_world).max(),
             roots,
             unhealthy: cards
                 .iter()
@@ -687,7 +704,7 @@ impl HostReport {
                 group.root.to_string(),
                 shorts(&group.cards),
                 shorts(&group.usable),
-                group.largest_world.to_string(),
+                world_text(group.largest_world),
             ]);
             roots.style_last(0, Style::Root(i));
         }
@@ -695,7 +712,7 @@ impl HostReport {
         let _ = writeln!(
             out,
             "\nlargest tp world on one root: {} · unhealthy: {}",
-            paint.span(Style::Head, &self.largest_world_on_one_root.to_string()),
+            paint.span(Style::Head, &world_text(self.largest_world_on_one_root)),
             if self.unhealthy.is_empty() {
                 paint.span(Style::Good, "none")
             } else {
@@ -758,6 +775,15 @@ impl Paint {
             (Paint::Ansi, Some(sgr)) => format!("\x1b[{sgr}m{text}\x1b[0m"),
             _ => text.to_string(),
         }
+    }
+}
+
+/// A world as the build names it: `tp/N`, `1` for the one-rank world, `-` for none.
+fn world_text(world: Option<u32>) -> String {
+    match world {
+        None => "-".to_string(),
+        Some(1) => "1".to_string(),
+        Some(n) => format!("tp/{n}"),
     }
 }
 

@@ -21,7 +21,7 @@ pub const PROC: &str = "/proc";
 
 /// A 16-bit PCI id (vendor or device), printed as the four hex digits `lspci -n` prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PciId(pub u16);
+pub struct PciId(u16);
 
 impl fmt::Display for PciId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -37,7 +37,7 @@ impl Serialize for PciId {
 
 /// The PCI command register (config space offset 0x04), as the kernel's `config` file holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PciCommand(pub u16);
+pub struct PciCommand(u16);
 
 impl PciCommand {
     /// The command register's memory-space enable (bit 1): the card answers reads and writes to
@@ -203,7 +203,7 @@ impl fmt::Display for Aer {
 
 /// An IOMMU group — the number behind `/dev/vfio/<N>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-pub struct IommuGroup(pub u32);
+pub struct IommuGroup(u32);
 
 impl IommuGroup {
     /// The group a `/dev/vfio/<N>` path names.

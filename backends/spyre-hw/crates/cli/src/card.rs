@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `spyre card <verb>` — the host's Spyre cards. `info` is a read-only inspector: senlib's
-//! enumeration (flex-rs's card table), each card's sysfs facts and placement, the device
-//! plugin's topology file, and — with `--probe`, on cards no process holds — one open and a
-//! burst of DMA round trips through the card's own runtime
-//! ([`scratchy_target_spyre_card::inspect`]). Health is reported data: the command exits
-//! non-zero only when a card is known bad, after printing the whole report.
+//! `spyre card <verb>` — the host's Spyre cards. `info` is an inspector: senlib's enumeration
+//! (flex-rs's card table), each card's sysfs facts and placement, and the device plugin's
+//! topology file, all read without opening a card. With `--probe` it is NOT read-only: on each
+//! card no process holds it does one open (which boots a card it finds not booted) and a burst
+//! of DMA round trips through the card's own runtime ([`scratchy_target_spyre_card::inspect`]).
+//! Health is reported data: the command exits non-zero only when a card is known bad, after
+//! printing the whole report.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -45,9 +46,10 @@ pub struct InfoArgs {
     pub json: bool,
 
     /// Open each card no process holds, build its runtime and run a burst of DMA round trips
-    /// on it, one card at a time. The open is senlib's own door, the one every serve takes: a
-    /// card it finds not booted, it boots. Without this nothing is opened and health is what
-    /// sysfs states; a card some process holds is never opened.
+    /// on it, one card after another. The open is senlib's own door, the one every serve takes:
+    /// a card it finds not booted, it boots. A card that goes silent stays open on its own thread
+    /// until the command exits, while the next cards are probed. Without this nothing is opened
+    /// and health is what sysfs states; a card some process holds is never opened.
     #[arg(long)]
     pub probe: bool,
 
@@ -116,8 +118,10 @@ fn info(args: &InfoArgs) -> Result<()> {
     if args.probe {
         // flex-rs states what it reads at a card's open (the PCI RAS error mode) and at its
         // close (the final ECC counts) as log lines, in its own words: they go to stderr as
-        // they are, beside the report. Probes run one card at a time so each card's lines
-        // stand together.
+        // they are, beside the report. Probes run one card after another, each waiting for the
+        // card before it to close, so each card's lines stand together. The one exception is a
+        // card that went silent: its thread keeps it open (the process's exit closes it), and
+        // the next card is probed while it does.
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)

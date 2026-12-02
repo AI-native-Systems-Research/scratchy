@@ -66,6 +66,8 @@ scratchy-cli = { workspace = true, features = ["model"] }
 scratchy-target-spyre-worker = { workspace = true }
 # The compiled models, named here only so a card binary turns on their device compile.
 scratchy-target-spyre-models = { path = "../../../spyre/crates/models" }
+# `card info`'s "largest world" is one of the worlds a build can name (`WORLDS`), read from here.
+scratchy-tp-world = { path = "../../../../crates/core/tp-world" }
 # `spyre bundle run` ONLY: launching a bundle this binary did not bake needs the card's executor
 # directly. Reachable only under `spyre-hw`.
 scratchy-target-spyre-card = { path = "../card", optional = true }

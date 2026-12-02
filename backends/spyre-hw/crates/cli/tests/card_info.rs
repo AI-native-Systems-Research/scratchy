@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use scratchy_target_spyre_cli::card_info::bdf::Bdf;
 use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
-    Verdict, deployment_env,
+    Verdict, deployment_env, largest_world,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{
-    DecodeFault, Holder, IommuGroup, PciFacts, PciId, VfioHolders, kernel_release,
+    DecodeFault, Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
 };
 use scratchy_target_spyre_cli::card_info::topo::TopoFile;
 
@@ -95,6 +95,11 @@ const fn card(
 
 fn bdf(bus: &str) -> Bdf {
     format!("0000:{bus}:00.0").parse().unwrap()
+}
+
+/// IOMMU group `n`, minted the one way a group is: from the `/dev/vfio/<n>` path naming it.
+fn group(n: u32) -> IommuGroup {
+    IommuGroup::of_vfio_path(Path::new(&format!("/dev/vfio/{n}"))).unwrap()
 }
 
 /// The command register at its offset in a config-space head.
@@ -232,10 +237,10 @@ fn reads_a_card_as_sysfs_files_it() {
     let sys = Tree::new("reads_a_card");
     write_card(&sys, &HOST[7]);
     let facts = PciFacts::read(&sys.0, bdf("13")).unwrap();
-    assert_eq!(facts.vendor, PciId(0x1014));
+    assert_eq!(facts.vendor.to_string(), "1014");
     assert_eq!(facts.device.to_string(), "abcd");
     assert_eq!(facts.revision, 2);
-    assert_eq!(facts.iommu_group, Some(IommuGroup(193)));
+    assert_eq!(facts.iommu_group, Some(group(193)));
     assert_eq!(facts.driver.as_deref(), Some("vfio-pci"));
     assert_eq!(facts.decode_fault, None);
     assert!(!facts.in_use());
@@ -265,9 +270,9 @@ fn holders_are_the_processes_with_a_vfio_group_open() {
         pid: 7652,
         command: "spyre".to_string(),
     }];
-    assert_eq!(holders.of(IommuGroup(195)), &spyre);
-    assert_eq!(holders.of(IommuGroup(158)), &spyre);
-    assert!(holders.of(IommuGroup(193)).is_empty());
+    assert_eq!(holders.of(group(195)), &spyre);
+    assert_eq!(holders.of(group(158)), &spyre);
+    assert!(holders.of(group(193)).is_empty());
     assert_eq!(kernel_release(&proc.0).unwrap(), "6.0.0-example");
     assert!(kernel_release(&proc.0.join("absent")).is_err());
 }
@@ -346,7 +351,7 @@ fn the_report_finds_the_bad_cards_and_the_largest_world_per_root() {
     let report = host("report_roots");
     let bad: Vec<String> = report.unhealthy.iter().map(|b| b.short()).collect();
     assert_eq!(bad, ["58", "11", "14", "13"]);
-    let roots: Vec<(String, Vec<String>, Vec<String>, usize)> = report
+    let roots: Vec<(String, Vec<String>, Vec<String>, Option<u32>)> = report
         .roots
         .iter()
         .map(|g| {
@@ -359,25 +364,27 @@ fn the_report_finds_the_bad_cards_and_the_largest_world_per_root() {
         })
         .collect();
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    // Usable is what a world could take NOW: 15, 12 and 31 are held by a process, so only 32
+    // (probed and passed) counts.
     assert_eq!(
         roots,
         vec![
             (
                 "pci0000:10".to_string(),
                 s(&["15", "12", "11", "14", "13"]),
-                s(&["15", "12"]),
-                2
+                vec![],
+                None
             ),
             (
                 "pci0000:30".to_string(),
                 s(&["31", "32"]),
-                s(&["31", "32"]),
-                2
+                s(&["32"]),
+                Some(1)
             ),
-            ("pci0000:50".to_string(), s(&["58"]), vec![], 0),
+            ("pci0000:50".to_string(), s(&["58"]), vec![], None),
         ]
     );
-    assert_eq!(report.largest_world_on_one_root, 2);
+    assert_eq!(report.largest_world_on_one_root, Some(1));
     assert_eq!(report.env.len(), 1);
 }
 
@@ -421,14 +428,14 @@ fn the_table_states_every_card_and_the_summary() {
         "probe passed: open 5.6 s, bring-up 0.4 s",
         "AIU_WORLD_RANK_0=0000:32:00.0",
         "v2.0 · device-plugin-example",
-        "largest tp world on one root: 2 · unhealthy: 58 11 14 13",
+        "largest tp world on one root: 1 · unhealthy: 58 11 14 13",
     ] {
         assert!(table.contains(text), "no {text:?} in\n{table}");
     }
     let root = table.lines().find(|l| l.starts_with("pci0000:10")).unwrap();
     assert_eq!(
         root.split_whitespace().collect::<Vec<_>>(),
-        ["pci0000:10", "15", "12", "11", "14", "13", "15", "12", "2"]
+        ["pci0000:10", "15", "12", "11", "14", "13", "-", "-"]
     );
 }
 
@@ -492,7 +499,7 @@ fn the_json_carries_the_same_report() {
     let mut out = Vec::new();
     report.write_json(&mut out).unwrap();
     let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
-    assert_eq!(json["largest_world_on_one_root"], 2);
+    assert_eq!(json["largest_world_on_one_root"], 1);
     assert_eq!(
         json["unhealthy"],
         serde_json::json!([
@@ -539,5 +546,27 @@ fn an_unreadable_topology_file_is_reported_not_fatal() {
     assert!(report.topology.file.known().is_none());
     let table = report.table(Paint::Plain);
     assert!(table.contains("topology unread ("), "{table}");
-    assert_eq!(report.largest_world_on_one_root, 0);
+    assert_eq!(report.largest_world_on_one_root, None);
+}
+
+/// A root's world is always one a build can name: the largest of `scratchy_tp_world::WORLDS`
+/// its usable cards hold — never a raw card count no build serves.
+#[test]
+fn the_largest_world_is_a_world_a_build_names() {
+    let worlds: Vec<Option<u32>> = (0..=9).map(largest_world).collect();
+    assert_eq!(
+        worlds,
+        [
+            None,
+            Some(1),
+            Some(2),
+            Some(2),
+            Some(4),
+            Some(4),
+            Some(4),
+            Some(4),
+            Some(8),
+            Some(8)
+        ]
+    );
 }

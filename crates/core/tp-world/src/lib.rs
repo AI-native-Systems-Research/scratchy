@@ -71,23 +71,28 @@ impl<const N: u32> World for TpWorld<N> {
     const RANKS: u32 = N;
 }
 
+/// ⭐ EVERY WORLD A BUILD CAN NAME, smallest first — one rank (no `tp/N`), then `tp/2`, `tp/4`,
+/// `tp/8`, the features below. [`BUILD_RANKS`] picks among these, and a reader asking "which
+/// world could this host serve" (the card inspector) reads this same list.
+pub const WORLDS: [u32; 4] = [1, 2, 4, 8];
+
 /// The rank count of the world this build names — `tp-N`, or one when it names none.
 const BUILD_RANKS: u32 = {
+    // `named[i]` names `WORLDS[i + 1]`: the one-rank world is the one no feature names.
     let named = [
         cfg!(feature = "tp-2"),
         cfg!(feature = "tp-4"),
         cfg!(feature = "tp-8"),
     ];
-    let worlds = [2, 4, 8];
-    let mut ranks = 1;
+    let mut ranks = WORLDS[0];
     let mut i = 0;
     while i < named.len() {
         if named[i] {
             assert!(
-                ranks == 1,
+                ranks == WORLDS[0],
                 "a build names one tensor-parallel world: one `tp/<N>`"
             );
-            ranks = worlds[i];
+            ranks = WORLDS[i + 1];
         }
         i += 1;
     }
