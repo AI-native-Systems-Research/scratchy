@@ -920,9 +920,10 @@ impl fmt::Display for AllocError {
             Self::Directive(e) => write!(f, "{e}"),
             Self::Context(e) => write!(f, "{e}"),
             Self::Allocator(e) => write!(f, "{e}"),
-            Self::NotOneChunk { chunks } => {
-                write!(f, "a bound allocation came back as {chunks} chunk(s), not one")
-            }
+            Self::NotOneChunk { chunks } => write!(
+                f,
+                "a bound allocation came back as {chunks} chunk(s), not one"
+            ),
         }
     }
 }
@@ -1915,7 +1916,7 @@ impl DevAddr {
         kind: MemoryType,
     ) -> Result<Chunk0, HwError> {
         let whole = Self::alloc(card, nbytes, kind)?;
-        match &whole.0.chunks()[..] {
+        match whole.0.chunks() {
             [c] => Ok(Chunk0 {
                 region: c.addr.region_id,
                 offset: c.addr.offset,
