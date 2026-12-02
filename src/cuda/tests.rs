@@ -228,7 +228,7 @@ fn a_cell_at_another_concurrency_is_refused() {
 
 #[test]
 fn problems_name_each_broken_rule() {
-    let start = r#"{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged",
+    let start = r#"{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged", "pull": "cold",
         "vllm": 200.0, "scratchy": 30.0, "reps": { "vllm": [200.0], "scratchy": [30.0] },
         "phases": { "vllm": [{ "image_cached": false, "schedule": 1, "pull": 9, "server_init": 180, "first_answer": 10 }],
                     "scratchy": [{ "image_cached": false, "schedule": 1, "pull": 2, "server_init": 20, "first_answer": 7 }] } }"#;
@@ -273,6 +273,17 @@ fn problems_name_each_broken_rule() {
         (
             start.replace(r#""scenario": "image-staged","#, r#""context": "128","#),
             "a start cell has a scenario, not a context",
+        ),
+        (
+            start.replace(r#""pull": "cold","#, ""),
+            "a start cell needs its image pull (cold or cached)",
+        ),
+        (
+            CELL.replace(
+                r#""context": "128","#,
+                r#""context": "128", "pull": "cold","#,
+            ),
+            "only a start cell has an image pull",
         ),
     ];
     for (cells, want) in broken {
@@ -326,7 +337,7 @@ fn start_image_and_memory_cells_draw_their_sections() {
         serde_json::from_str(&datafile::read_json_gz(&fixture_path()).unwrap()).unwrap();
     let extra: serde_json::Value = serde_json::from_str(
         r#"[
-        { "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged",
+        { "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged", "pull": "cold",
           "vllm": 200.0, "scratchy": 30.0, "reps": { "vllm": [200.0], "scratchy": [30.0] },
           "phases": { "vllm": [{ "image_cached": false, "schedule": 1, "pull": 9, "server_init": 180, "first_answer": 10 }],
                       "scratchy": [{ "image_cached": false, "schedule": 1, "pull": 2, "server_init": 20, "first_answer": 7 }] } },
@@ -370,8 +381,8 @@ fn start_image_and_memory_cells_draw_their_sections() {
         "9,035 MB",
         "id=\"memory\"",
         "KV cache matched",
-        // Every start run is drawn and listed apart, with its image.
-        "image, weights staged, run 1 (cold pulls)",
+        // A start cell says its image pull, and the phases list every run with its image.
+        "image, weights staged, cold pull",
         "vLLM 200.0 s cold pull · scratchy 30.0 s cold pull",
     ] {
         assert!(html.contains(want), "{want}");
@@ -485,6 +496,7 @@ fn the_importer_reads_every_file_the_scripts_write() {
             &format!("start-{scenario}-{engine}-35b.json"),
             serde_json::json!({
             "scenario": scenario, "engine": engine, "model": "35b", "rep": 1, "checkpoint": checkpoint,
+            "image": if engine == "scratchy" { SCRATCHY_35B_IMAGE } else { "vllm/vllm-openai:v0.31.0" },
             "image_cached": false, "answer": { "http_200": true, "paris": true, "failed": false },
             "phases": { "schedule": schedule, "pull": pull, "install": null, "weights": weights,
                         "server_init": server_init, "first_answer": first_answer },
@@ -621,14 +633,188 @@ fn the_importer_reads_every_file_the_scripts_write() {
     );
 }
 
+/// scratchy's image for the 35B at the fixture's commit, as start.sh's records name it.
+const SCRATCHY_35B_IMAGE: &str = "quay.io/diego_castan/scratchy-cuda:054b1e01-qwen3.6-35b-a3b";
+
+/// A start cell holds one kind of start: every run on both sides had the cell's image pull.
+#[test]
+fn a_start_cell_never_mixes_a_cold_pull_with_a_cached_image() {
+    let staged = |pull: &str, vllm: [bool; 2], scratchy: bool| {
+        let phases = |cached: bool, server_init: u32| {
+            let pull = if cached { 0 } else { 9 };
+            format!(
+                r#"{{ "image_cached": {cached}, "schedule": 1, "pull": {pull}, "server_init": {server_init}, "first_answer": 10 }}"#
+            )
+        };
+        let total =
+            |cached: bool, server_init: f64| server_init + 11.0 + if cached { 0.0 } else { 9.0 };
+        let (v1, v2, s1) = (
+            total(vllm[0], 180.0),
+            total(vllm[1], 180.0),
+            total(scratchy, 20.0),
+        );
+        format!(
+            r#"{{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-staged", "pull": "{pull}",
+            "vllm": {}, "scratchy": {s1}, "reps": {{ "vllm": [{v1}, {v2}], "scratchy": [{s1}] }},
+            "phases": {{ "vllm": [{}, {}], "scratchy": [{}] }} }}"#,
+            (v1 + v2) / 2.0,
+            phases(vllm[0], 180),
+            phases(vllm[1], 180),
+            phases(scratchy, 20)
+        )
+    };
+    for clean in [
+        staged("cold", [false; 2], false),
+        staged("cached", [true; 2], true),
+    ] {
+        let p = problems(&run_of(&clean).unwrap());
+        assert!(p.is_empty(), "{p:?}");
+    }
+    // A cold pull and a cached cell of one scenario are two cells, not one key twice.
+    let both = format!(
+        "{}, {}",
+        staged("cold", [false; 2], false),
+        staged("cached", [true; 2], true)
+    );
+    assert!(problems(&run_of(&both).unwrap()).is_empty());
+    for (cell, want) in [
+        (
+            staged("cold", [false, true], false),
+            "vllm run 2 (image cached) is not the cell's image pull (cold pull)",
+        ),
+        (
+            staged("cold", [false; 2], true),
+            "scratchy run 1 (image cached) is not the cell's image pull (cold pull)",
+        ),
+        (
+            staged("cached", [true; 2], false),
+            "scratchy run 1 (cold pull) is not the cell's image pull (image cached)",
+        ),
+    ] {
+        let p = problems(&run_of(&cell).unwrap());
+        assert!(p.iter().any(|e| e.contains(want)), "want {want:?} in {p:?}");
+    }
+}
+
+/// The importer groups start.sh's records by model, scenario and image pull: a pull both engines
+/// had is a cell, a pull only one had is left off (and said), never averaged into the other. A
+/// scratchy record that ran another commit is refused.
+#[test]
+fn the_importer_pairs_starts_by_their_image_pull() {
+    let root = std::env::temp_dir().join(format!("cuda-import-{}-pulls", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let checkpoint =
+        "RedHatAI/Qwen3.6-35B-A3B-FP8-dynamic@6496d54f9127add4e6a62b7c5e3c5579ddb04ac7";
+    let record = |scenario: &str, engine: &str, rep: u32, cached: bool| {
+        let (pull, server_init) = (if cached { 0.0 } else { 9.0 }, 20.0 * f64::from(rep));
+        let install = scenario == "s3";
+        let extra = if install { 100.0 } else { 0.0 };
+        serde_json::json!({
+            "scenario": scenario, "engine": engine, "model": "35b", "rep": rep, "checkpoint": checkpoint,
+            "image": if install { "nvidia/cuda:12.9.1-devel-ubuntu22.04" }
+                     else if engine == "scratchy" { SCRATCHY_35B_IMAGE } else { "vllm/vllm-openai:v0.31.0" },
+            "image_cached": cached, "answer": { "http_200": true, "paris": true, "failed": false },
+            "phases": { "schedule": 1.0, "pull": if cached { serde_json::Value::Null } else { pull.into() },
+                        "install": if install { serde_json::json!(60.0) } else { serde_json::Value::Null },
+                        "weights": if install { serde_json::json!(40.0) } else { serde_json::Value::Null },
+                        "server_init": server_init, "first_answer": 10.0 },
+            "total_s": 11.0 + pull + server_init + extra,
+            "unaccounted_s": if install { serde_json::json!(0.0) } else { serde_json::Value::Null } })
+    };
+    let records = [
+        ("s1", "scratchy", 1, false),
+        ("s1", "scratchy", 2, false),
+        ("s1", "vllm", 1, false),
+        ("s1", "vllm", 2, true),
+        ("s3", "scratchy", 1, false),
+        ("s3", "vllm", 1, true),
+    ];
+    let write = |records: &[serde_json::Value]| {
+        let _ = std::fs::remove_dir_all(&root);
+        for (n, v) in records.iter().enumerate() {
+            let dir = root.join(format!("pod-{n}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = format!(
+                "start-{}-{}-35b.json",
+                v["scenario"].as_str().unwrap(),
+                v["engine"].as_str().unwrap()
+            );
+            std::fs::write(dir.join(name), v.to_string()).unwrap();
+        }
+        import::run(&import::Import {
+            spec: fixture_path(),
+            out: root.clone(),
+            carried: None,
+            dirs: Vec::new(),
+            start: vec![root.clone()],
+            images: None,
+        })
+    };
+    let all: Vec<serde_json::Value> = records
+        .iter()
+        .map(|&(s, e, r, c)| record(s, e, r, c))
+        .collect();
+    let (run, lines) = write(&all).expect("imports");
+    let starts: Vec<&Cell> = run
+        .cells
+        .iter()
+        .filter(|c| c.metric == Metric::Start)
+        .collect();
+    assert_eq!(
+        starts.len(),
+        1,
+        "s1 cold only: s1 cached and s3 each have one engine"
+    );
+    let cold = starts[0];
+    assert_eq!(cold.pull, Some(super::data::Pull::Cold));
+    assert_eq!(
+        (cold.reps.scratchy.clone(), cold.reps.vllm.clone()),
+        (vec![40.0, 60.0], vec![40.0])
+    );
+    for want in [
+        "qwen3.6-35b-a3b start, image, weights staged, image cached: only vLLM had it, so no cell",
+        "qwen3.6-35b-a3b start, install in a minimal pod, cold pull: only scratchy had it, so no cell",
+        "qwen3.6-35b-a3b start, install in a minimal pod, image cached: only vLLM had it, so no cell",
+    ] {
+        assert!(
+            lines.iter().any(|l| l.starts_with(want)),
+            "want {want:?} in {lines:?}"
+        );
+    }
+
+    // A scratchy record that names another commit, or whose image is tagged for one, is refused.
+    let mut other_commit = all.clone();
+    other_commit[0]["commit"] = serde_json::json!("6d3c88f9".repeat(5));
+    let err = write(&other_commit).err().expect("refused");
+    assert!(
+        err.contains(&format!(
+            "start-s1-scratchy-35b.json: scratchy ran {}, not the spec's commit 054b1e0154309d6f28affd50f444b7db878c6cf1",
+            "6d3c88f9".repeat(5)
+        )),
+        "{err}"
+    );
+    let mut other_image = all.clone();
+    other_image[1]["image"] =
+        serde_json::json!("quay.io/diego_castan/scratchy-cuda:6d3c88f9-qwen3.6-35b-a3b");
+    let err = write(&other_image).err().expect("refused");
+    assert!(
+        err.contains("start-s1-scratchy-35b.json: image quay.io/diego_castan/scratchy-cuda:6d3c88f9-qwen3.6-35b-a3b is not tagged :054b1e01-…"),
+        "{err}"
+    );
+    // The spec's own commit, named, imports.
+    let mut same_commit = all;
+    same_commit[0]["commit"] = serde_json::json!("054b1e0154309d6f28affd50f444b7db878c6cf1");
+    assert!(write(&same_commit).is_ok());
+}
+
 /// A download start's headline is its wall clock: the clock's phases plus what no phase covers.
 #[test]
 fn a_start_cell_follows_its_scenarios_clock() {
     let s2 = |scratchy_total: f64| {
         format!(
-            r#"{{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-download",
+            r#"{{ "model": "qwen3.6-35b-a3b", "metric": "start_s", "scenario": "image-download", "pull": "cold",
             "vllm": 300.0, "scratchy": {scratchy_total}, "reps": {{ "vllm": [300.0], "scratchy": [{scratchy_total}] }},
-            "phases": {{ "vllm": [{{ "image_cached": true, "schedule": 1, "pull": 0, "weights": 50, "server_init": 180, "first_answer": 10, "unaccounted": 59 }}],
+            "phases": {{ "vllm": [{{ "image_cached": false, "schedule": 1, "pull": 9, "weights": 50, "server_init": 180, "first_answer": 10, "unaccounted": 50 }}],
                         "scratchy": [{{ "image_cached": false, "schedule": 1, "pull": 2, "weights": 50, "server_init": 20, "first_answer": 7, "unaccounted": 10 }}] }} }}"#
         )
     };

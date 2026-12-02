@@ -30,7 +30,11 @@
 //!
 //! `--start <file or folder>` (repeatable) adds start.sh's records, `start-<s1|s2|s3>-<engine>-
 //! <model>.json` (a folder is searched for them), matched to the spec's models by checkpoint and
-//! revision: each record's `total_s` and phases, one rep per record. `--images <file>` adds the
+//! revision: each record's `total_s` and phases, one rep per record. A start cell holds the
+//! records of one model, scenario and image pull (cold, or the image cached on the node), and a
+//! pull only one engine had gets no cell: a cold pull is never averaged with a cached image, nor
+//! compared with one. A scratchy record must have run the spec's commit: its `commit`, when it
+//! has one, is that commit, and an image start's `image` is tagged `:<sha8>-`. `--images <file>` adds the
 //! image sizes: `{"<stem>": {"scratchy_compressed_mb": …, "scratchy_unpacked_mb": …,
 //! "vllm_compressed_mb": …, "vllm_unpacked_mb": …}}`, MB. A size not measured is absent (or
 //! null), and a scenario missing either side gets no cell: never a zero. A top-level `_source`
@@ -43,7 +47,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use super::data::{Binary, Cell, Metric, Phases, Reps, Run, Scenario, SidePhases};
+use super::data::{Binary, Cell, Metric, Phases, Pull, Reps, Run, Scenario, SidePhases};
 use super::{file_name, parse, problems};
 use crate::datafile;
 
@@ -296,6 +300,7 @@ fn cell_of(model: &str, at: At, reps: Reps, carried: Option<String>) -> Cell {
         metric: at.metric,
         context: at.context,
         scenario: at.scenario,
+        pull: None,
         vllm: super::mean(&reps.vllm),
         scratchy: super::mean(&reps.scratchy),
         reps,
@@ -554,6 +559,22 @@ fn start(run: &Run, path: &Path) -> Result<Start, String> {
         ))?
         .model
         .clone();
+    if scratchy {
+        let want = run.scratchy.commit.as_deref().unwrap_or_default();
+        if let Some(ran) = v["commit"].as_str().filter(|ran| *ran != want) {
+            return Err(format!(
+                "{file}: scratchy ran {ran}, not the spec's commit {want}"
+            ));
+        }
+        // The image starts serve scratchy's image, tagged for the commit it was built at.
+        let image = text(&v, "image");
+        let tag = format!(":{}-", run.scratchy.sha8());
+        if scenario != Scenario::Install && !image.contains(&tag) {
+            return Err(format!(
+                "{file}: image {image} is not tagged {tag}…, the spec's commit {want}"
+            ));
+        }
+    }
     let answer = |k: &str| v["answer"][k].as_bool() == Some(true);
     if !answer("http_200") || answer("failed") {
         return Err(format!(
@@ -599,23 +620,55 @@ fn start(run: &Run, path: &Path) -> Result<Start, String> {
     })
 }
 
-/// The start cells: per model and scenario, each engine's records its reps, in rep order, each
-/// with its own phases.
-fn start_cells(run: &Run, paths: &[PathBuf], carried: Option<&str>) -> Result<Vec<Cell>, String> {
-    let mut by: BTreeMap<(String, Scenario), Vec<Start>> = BTreeMap::new();
+/// The start cells: per model, scenario and image pull, each engine's records its reps, in rep
+/// order, each with its own phases. A pull only one engine had is left off, as a line to print;
+/// a scenario one engine never ran is refused.
+fn start_cells(
+    run: &Run,
+    paths: &[PathBuf],
+    carried: Option<&str>,
+) -> Result<(Vec<Cell>, Vec<String>), String> {
+    let mut by: BTreeMap<(String, Scenario, Pull), Vec<Start>> = BTreeMap::new();
     for p in start_records(paths)? {
         let s = start(run, &p)?;
-        by.entry((s.model.clone(), s.scenario)).or_default().push(s);
+        let pull = Pull::of(s.phases.image_cached);
+        by.entry((s.model.clone(), s.scenario, pull))
+            .or_default()
+            .push(s);
     }
-    let mut out = Vec::new();
-    for ((model, scenario), mut records) in by {
-        records.sort_by_key(|s| (s.scratchy, s.rep));
-        let side = |ours: bool| records.iter().filter(move |s| s.scratchy == ours);
-        if side(true).next().is_none() || side(false).next().is_none() {
+    let ran = |model: &str, scenario: Scenario, ours: bool| {
+        (by.iter()).any(|((m, s, _), rs)| {
+            m == model && *s == scenario && rs.iter().any(|r| r.scratchy == ours)
+        })
+    };
+    let (mut out, mut left_off) = (Vec::new(), Vec::new());
+    for ((model, scenario, pull), records) in &by {
+        let (model, scenario, pull) = (model.as_str(), *scenario, *pull);
+        if !ran(model, scenario, true) || !ran(model, scenario, false) {
             return Err(format!(
                 "{model} {}: start measured on one engine only",
                 scenario.label()
             ));
+        }
+        let mut records: Vec<&Start> = records.iter().collect();
+        records.sort_by_key(|s| (s.scratchy, s.rep));
+        let side = |ours: bool| records.iter().copied().filter(move |s| s.scratchy == ours);
+        if let Some(only) = [(true, "scratchy"), (false, "vLLM")]
+            .into_iter()
+            .find(|&(ours, _)| side(!ours).next().is_none())
+            .map(|(_, who)| who)
+        {
+            left_off.push(format!(
+                "{model} start, {}, {}: only {only} had it, so no cell ({})",
+                scenario.label(),
+                pull.label(),
+                records
+                    .iter()
+                    .map(|s| s.file.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            continue;
         }
         let reps = Reps {
             vllm: side(false).map(|s| s.total).collect(),
@@ -637,23 +690,24 @@ fn start_cells(run: &Run, paths: &[PathBuf], carried: Option<&str>) -> Result<Ve
             scenario: Some(scenario),
         };
         let mut c = cell_of(
-            &model,
+            model,
             where_,
             reps,
             carried.map(|c| format!("{c}: {}", files.join(","))),
         );
+        c.pull = Some(pull);
         c.phases = Some(phases);
         if !no_paris.is_empty() {
             c.note = Some(format!(
                 "{}: on {}, the start's answer does not reach \"Paris\" within its 32 tokens; the \
                  model reasons first. The start ends at that HTTP 200 answer, as on every server.",
-                super::name(run, &model),
+                super::name(run, model),
                 no_paris.join(" and ")
             ));
         }
         out.push(c);
     }
-    Ok(out)
+    Ok((out, left_off))
 }
 
 /// The image cells, from `--images`.
@@ -746,15 +800,17 @@ pub fn run(import: &Import) -> Result<(Run, Vec<String>), String> {
         cells.extend(found.cells);
         not_shown.extend(found.not_shown);
     }
-    cells.extend(start_cells(&run, &import.start, import.carried.as_deref())?);
+    let (starts, left_off) = start_cells(&run, &import.start, import.carried.as_deref())?;
+    cells.extend(starts);
+    not_shown.extend(left_off);
     if let Some(images) = &import.images {
         cells.extend(image_cells(&run, images)?);
     }
-    // The spec's model order, then metric, prompt and scenario.
+    // The spec's model order, then metric, prompt, scenario and pull.
     let order = |c: &Cell| {
         let model = run.models.iter().position(|m| m.model == c.model);
         let prompt = (c.context.as_deref()).and_then(|k| run.contexts.get(k));
-        (model, c.metric, prompt, c.scenario)
+        (model, c.metric, prompt, c.scenario, c.pull)
     };
     cells.sort_by_key(order);
     run.cells = cells;

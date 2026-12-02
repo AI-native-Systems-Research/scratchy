@@ -251,6 +251,35 @@ impl Scenario {
     }
 }
 
+/// How a start found the engine's image on its node. A cold pull and a cached image are different
+/// starts, so a start cell's key carries it and every run behind the cell had the same one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Pull {
+    /// The node pulled the image.
+    Cold,
+    /// The node already had the image ("already present on machine"): nothing was pulled.
+    Cached,
+}
+
+impl Pull {
+    /// A run's pull, from its phases' `image_cached`.
+    pub fn of(image_cached: bool) -> Pull {
+        if image_cached {
+            Pull::Cached
+        } else {
+            Pull::Cold
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Pull::Cold => "cold pull",
+            Pull::Cached => "image cached",
+        }
+    }
+}
+
 /// One cell: both servers' value at one model, metric, and prompt length or scenario, with every
 /// run behind each headline. Every cell is one request at a time: scratchy has no batched decode
 /// yet (#1298), so the page compares no other concurrency.
@@ -265,6 +294,9 @@ pub struct Cell {
     /// The setup: start, image and memory cells only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scenario: Option<Scenario>,
+    /// How every run behind both headlines found its image: start cells only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull: Option<Pull>,
     pub vllm: f64,
     pub scratchy: f64,
     /// Every run behind each headline, in run order: each headline is its side's mean.
@@ -288,8 +320,7 @@ pub struct Reps {
 }
 
 /// A start cell's runs, per side, in the order of its `reps`: each run's phases, so the page
-/// shows every start as it went (a cold pull and a cached image are different starts) rather
-/// than their mean.
+/// shows where each start's time went. Every run has the cell's `pull`.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidePhases {

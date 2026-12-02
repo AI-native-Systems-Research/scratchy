@@ -25,7 +25,7 @@ use crate::charts::{
 use crate::chrome::{self, Content, Head, Library, Published, REPO, Root, Tab};
 use crate::{DASH, Site, datafile, thousands_f};
 pub use data::Run;
-use data::{Cell, Metric, Phases, Scenario};
+use data::{Cell, Metric, Phases, Pull, Scenario};
 
 /// The run files, relative to the site's root; copied to the same place under _site/, where the
 /// about table links to each. Absent until the first run lands: the page then says so.
@@ -119,7 +119,7 @@ fn mean(xs: &[f64]) -> f64 {
 
 /// What is wrong inside one run, beyond what its types refuse: every cell at a model and prompt
 /// length the run has, measured on both sides, once; each headline its runs' mean; a start
-/// headline its phases' sum.
+/// headline its phases' sum, and every run behind a start cell the cell's image pull.
 pub fn problems(run: &Run) -> Vec<String> {
     let mut out = Vec::new();
     if run.schema != 1 {
@@ -187,7 +187,16 @@ pub fn problems(run: &Run) -> Vec<String> {
         if !(c.vllm.is_finite() && c.vllm > 0.0 && c.scratchy.is_finite() && c.scratchy > 0.0) {
             out.push(format!("{at}: both values must be measured and above 0"));
         }
-        if !seen.insert((&c.model, c.metric, &c.context, c.scenario)) {
+        match (c.pull, c.metric) {
+            (None, Metric::Start) => out.push(format!(
+                "{at}: a start cell needs its image pull (cold or cached)"
+            )),
+            (Some(_), m) if m != Metric::Start => {
+                out.push(format!("{at}: only a start cell has an image pull"))
+            }
+            _ => {}
+        }
+        if !seen.insert((&c.model, c.metric, &c.context, c.scenario, c.pull)) {
             out.push(format!("{at} is in the run twice"));
         }
         for (side, headline, reps) in [
@@ -217,6 +226,18 @@ pub fn problems(run: &Run) -> Vec<String> {
                             runs.len()
                         ));
                     }
+                    // A cold pull and a cached image are different starts: one mean never holds both.
+                    for (n, phases) in runs.iter().enumerate() {
+                        let had = Pull::of(phases.image_cached);
+                        if c.pull.is_some_and(|pull| pull != had) {
+                            out.push(format!(
+                                "{at}: {side} run {} ({}) is not the cell's image pull ({})",
+                                n + 1,
+                                had.label(),
+                                c.pull.map_or(DASH, Pull::label)
+                            ));
+                        }
+                    }
                     // Each run's clock phases, and what no phase covers, make up its total.
                     for (n, (total, phases)) in reps.iter().zip(runs).enumerate() {
                         let (clock, rest) =
@@ -245,12 +266,22 @@ pub fn problems(run: &Run) -> Vec<String> {
     out
 }
 
+/// A scenario cell's setup as the page writes it: "image, weights staged, cold pull" for a start
+/// cell, the scenario alone for any other.
+fn setup(c: &Cell) -> Option<String> {
+    let s = c.scenario?.label();
+    Some(match c.pull {
+        Some(p) => format!("{s}, {}", p.label()),
+        None => s.to_string(),
+    })
+}
+
 /// A cell's place, as an error or a tooltip names it.
 fn cell_name(c: &Cell) -> String {
     let at = c
         .context
         .clone()
-        .or_else(|| c.scenario.map(|s| s.label().to_string()))
+        .or_else(|| setup(c))
         .unwrap_or_else(|| DASH.to_string());
     format!("{} {} at {at}", c.model, c.metric.short())
 }
@@ -278,12 +309,14 @@ fn cell<'a>(
     metric: Metric,
     context: Option<&str>,
     scenario: Option<Scenario>,
+    pull: Option<Pull>,
 ) -> Option<&'a Cell> {
     run.cells.iter().find(|c| {
         c.model == model
             && c.metric == metric
             && c.context.as_deref() == context
             && c.scenario == scenario
+            && c.pull == pull
     })
 }
 
@@ -347,7 +380,7 @@ fn cell_table(run: &Run, cs: &[&Cell], first: &str) -> Element {
         c.context
             .as_deref()
             .map(|k| context_label(run, k))
-            .or_else(|| c.scenario.map(|s| s.label().to_string()))
+            .or_else(|| setup(c))
             .unwrap_or_else(|| DASH.to_string())
     };
     let runs = |m: Metric, xs: &[f64]| {
@@ -421,7 +454,7 @@ fn glance(run: &Run) -> Element {
                 contexts.iter().map(move |k| RatioSquare {
                     across: k.clone(),
                     down: m.short().to_string(),
-                    ratio: cell(run, model, m, Some(k), None)
+                    ratio: cell(run, model, m, Some(k), None, None)
                         .map(Cell::ratio)
                         .filter(|r| r.is_finite()),
                     highlight: false,
@@ -489,7 +522,7 @@ fn latency(run: &Run) -> Element {
             }
             let groups = |metric: Metric| -> Vec<(String, f64, f64)> {
                 (contexts(run).iter())
-                    .filter_map(|k| cell(run, m, metric, Some(k), None))
+                    .filter_map(|k| cell(run, m, metric, Some(k), None, None))
                     .map(|c| {
                         let k = c.context.as_deref().unwrap_or_default();
                         (context_label(run, k), c.scratchy, c.vllm)
@@ -554,7 +587,7 @@ fn throughput(run: &Run) -> Element {
                 return None;
             }
             let groups: Vec<(String, f64, f64)> = (contexts(run).iter())
-                .filter_map(|k| cell(run, m, Metric::TokS, Some(k), None))
+                .filter_map(|k| cell(run, m, Metric::TokS, Some(k), None, None))
                 .map(|c| {
                     let k = c.context.as_deref().unwrap_or_default();
                     (context_label(run, k), c.scratchy, c.vllm)
@@ -624,32 +657,7 @@ fn phase_text(r: &PhaseRow) -> String {
 
 /// A start run's image, as the page says it: pulled cold, or found on the node.
 fn image_text(p: &Phases) -> &'static str {
-    if p.image_cached {
-        "cached"
-    } else {
-        "cold pull"
-    }
-}
-
-/// The groups a cell draws as bars: one per scenario, but a start cell one per run, each run's
-/// image marked, so a cold pull and a cached image are never averaged into one bar.
-fn scenario_groups(c: &Cell) -> Vec<(String, f64, f64)> {
-    let label = c.scenario.map_or(DASH, Scenario::label);
-    let Some(p) = &c.phases else {
-        return vec![(label.to_string(), c.scratchy, c.vllm)];
-    };
-    let runs = (c.reps.scratchy.iter().zip(&p.scratchy)).zip(c.reps.vllm.iter().zip(&p.vllm));
-    (runs.enumerate())
-        .map(|(n, ((s, sp), (v, vp)))| {
-            let mark = match (sp.image_cached, vp.image_cached) {
-                (true, true) => "both images cached",
-                (false, true) => "vLLM's image cached",
-                (true, false) => "scratchy's image cached",
-                (false, false) => "cold pulls",
-            };
-            (format!("{label}, run {} ({mark})", n + 1), *s, *v)
-        })
-        .collect()
+    Pull::of(p.image_cached).label()
 }
 
 /// A scenario metric's section (start time, image size, memory): per model, bars by scenario and
@@ -673,7 +681,10 @@ fn scenario_section(
             if mine.is_empty() {
                 return None;
             }
-            let groups: Vec<(String, f64, f64)> = mine.iter().flat_map(|c| scenario_groups(c)).collect();
+            // One bar per cell: every run behind a start cell had its image pull, so its mean is one kind of start.
+            let groups: Vec<(String, f64, f64)> = (mine.iter())
+                .map(|c| (setup(c).unwrap_or_else(|| DASH.to_string()), c.scratchy, c.vllm))
+                .collect();
             let phases: Vec<PhaseRow> = (mine.iter())
                 .filter_map(|c| Some((c, c.phases.as_ref()?)))
                 .flat_map(|(c, p)| {
@@ -797,7 +808,7 @@ fn accuracy_and_levers(run: &Run) -> Element {
 // ------------------------------------------------------------- tiles, about
 
 /// The headline tiles, one per model: TTFT at the shortest prompt, TPOT there, the staged start
-/// time and the compressed image, each where the run has it.
+/// time from a cold pull (a fresh node) and the compressed image, each where the run has it.
 fn tiles(run: &Run) -> Element {
     let shortest = contexts(run).into_iter().next();
     let out: Vec<Element> = models(run)
@@ -805,10 +816,24 @@ fn tiles(run: &Run) -> Element {
         .flat_map(|m| {
             let at = shortest.clone();
             [
-                cell(run, m, Metric::Ttft, at.as_deref(), None),
-                cell(run, m, Metric::Tpot, at.as_deref(), None),
-                cell(run, m, Metric::Start, None, Some(Scenario::ImageStaged)),
-                cell(run, m, Metric::Image, None, Some(Scenario::Compressed)),
+                cell(run, m, Metric::Ttft, at.as_deref(), None, None),
+                cell(run, m, Metric::Tpot, at.as_deref(), None, None),
+                cell(
+                    run,
+                    m,
+                    Metric::Start,
+                    None,
+                    Some(Scenario::ImageStaged),
+                    Some(Pull::Cold),
+                ),
+                cell(
+                    run,
+                    m,
+                    Metric::Image,
+                    None,
+                    Some(Scenario::Compressed),
+                    None,
+                ),
             ]
             .into_iter()
             .flatten()
@@ -836,7 +861,7 @@ fn tile(run: &Run, c: &Cell) -> Element {
         .context
         .as_deref()
         .map(|k| context_label(run, k))
-        .or_else(|| c.scenario.map(|s| s.label().to_string()))
+        .or_else(|| setup(c))
         .unwrap_or_default();
     rsx! {
         Tile { style: "flex: 1 1 13rem; min-width: 13rem",
@@ -970,7 +995,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
                 {glance(run)}
                 {latency(run)}
                 {throughput(run)}
-                {scenario_section(run, Metric::Start, "start", "Start time", "From an empty pod to the answer to \"What is the capital of France?\", per scenario; the phases fold says where the time went.", &run.notes.start)}
+                {scenario_section(run, Metric::Start, "start", "Start time", "From an empty pod to the answer to \"What is the capital of France?\", per scenario. Each bar compares starts whose image pull was the same on both servers: a cold pull (the node downloaded the engine's image) against a cold pull, or an image already on the node against the same. A scenario where the two servers' pulls differed has no bar. The phases fold says where the time went.", &run.notes.start)}
                 {scenario_section(run, Metric::Image, "image", "Image size", "Each server's container image, amd64.", &[])}
                 {scenario_section(run, Metric::PeakGpu, "memory", "Memory", if run.cells.iter().any(|c| c.scenario == Some(Scenario::KvMatched)) {
                     "Peak GPU memory, sampled every 200 ms from before the server starts to after it stops. vLLM reserves most of the GPU by default, so it also runs with its KV cache cut to one 8,192-token request."
