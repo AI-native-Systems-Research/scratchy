@@ -169,8 +169,8 @@ pub const WEIGHT_STAGGER_BYTES: u64 =
 ///   and a change to what is allocated ahead of the weights (#1497's anchor, which cost decode
 ///   0.5 ms a token) no longer moves decode: that build decodes at main's speed with its base held
 ///   here (38.07–38.12 against 38.05–38.10, 7357418419). Granite-8b tp/1's base does move, 0x5000
-///   (an odd page) to 0x1D000, and both decode at ~130.0 ms (130.05 against 130.00–130.01,
-///   7356396703);
+///   (an odd page) to 0x1D000, and both decode at ~130.0 ms (130.05, 7355662907, against
+///   130.00–130.01, 7356396703);
 /// - the period is 128 KiB, not 64: the same build at 0xD000, this residue's 64 KiB twin, reads
 ///   +0.04–0.06 ms over it in every one of four interleaved rounds (7357539647).
 pub const WEIGHT_BASE_PERIOD_BYTES: u64 = 128 * 1024;
