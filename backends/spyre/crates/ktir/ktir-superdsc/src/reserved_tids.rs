@@ -652,6 +652,21 @@ pub const fn tp_recv_block_tid(cut: u32, sender: u32) -> u32 {
     TP_RECV_TID - (cut * TP_MAX_WORLD + sender)
 }
 
+/// Does `tid` name one of the receive window's blocks — a tid [`tp_recv_block_tid`] can mint?
+/// The region is the blocks' identity, so membership in it is the same fact stated the other
+/// way round, read here once beside the minter.
+///
+/// The blocks are the one placement family in the weight segment that NO host ever binds or
+/// re-binds: a peer's DMA writes a block's device region and the consume reads it there, so a
+/// block's host-side shadow is dead after prepare exactly as the bound weights' own is. The
+/// card executor's prepare-time host reclaim asks this so an unbound window block cannot mark
+/// the weight segment activation-carrying — every sharded world places the window in seg1, so
+/// without this the reclaim never releases the weight segment's host shadow at any tp width.
+pub fn is_tp_recv_block(tid: u32) -> bool {
+    let r = Region::TpRecv.tids();
+    (r.floor()..=r.base).contains(&tid)
+}
+
 /// Base of the RESERVED tid block for a PACKED PREFILL's window tables — the first tid below
 /// `tp_recv`'s floor, which nothing has been baked against (the `tp_recv` precedent: the next gap
 /// below the lowest region).
@@ -1102,4 +1117,33 @@ fn only_a_lane_factor_rope_takes_a_p_class() {
         Vec::<u32>::new()
     );
     assert_eq!(rope_p_table_class_hds([64u32].into_iter()), vec![64]);
+}
+
+/// ⭐ THE WINDOW-BLOCK PREDICATE COVERS EXACTLY WHAT THE MINTER CAN MINT — every (cut, sender)
+/// block tid is recognized, no tid past the region's own bounds is, and the mint's whole space
+/// (`TP_WINDOW_CUTS × TP_MAX_WORLD` distinct tids) IS the region, so the two cannot drift apart:
+/// a block the mint can name but the predicate misses would keep the weight segment's host
+/// shadow alive after prepare, and a tid the predicate over-claims would release a shadow a
+/// real placement still reads.
+#[test]
+fn the_window_block_predicate_covers_exactly_the_mintable_blocks() {
+    let mut minted = std::collections::BTreeSet::new();
+    for cut in 0..TP_WINDOW_CUTS {
+        for sender in 0..TP_MAX_WORLD {
+            let tid = tp_recv_block_tid(cut, sender);
+            assert!(
+                is_tp_recv_block(tid),
+                "the mint names {tid} but the predicate does not recognize it"
+            );
+            minted.insert(tid);
+        }
+    }
+    let r = Region::TpRecv.tids();
+    assert_eq!(
+        minted.len() as u32,
+        r.slots,
+        "the mint's (cut, sender) space and the region disagree on extent"
+    );
+    assert!(!is_tp_recv_block(r.base + 1));
+    assert!(!is_tp_recv_block(r.floor() - 1));
 }

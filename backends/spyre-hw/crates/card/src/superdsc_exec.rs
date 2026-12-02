@@ -3407,7 +3407,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         if std::env::var_os("SCRATCHY_SUPERDSC_DBG").is_none() {
             let mut seg_has_activation = [false; NUM_SEGMENTS];
             for (nm, p) in &self.places {
+                // ⭐ THE TP RECEIVE WINDOW'S BLOCKS ARE NOT HOST CONTENT. A peer's DMA writes a
+                //    block's device region and the consume reads it there — no host ever binds
+                //    or re-binds one — so an unbound window block must not mark its segment as
+                //    activation-carrying. Every sharded world places the window in the weight
+                //    segment, so counting them here kept the OWNER's weight shadow (the largest
+                //    host allocation the process makes) alive for the process's whole life at
+                //    every tp width: at tp/8 granite-8b that is 8 × 1.2 GiB of RSS the reclaim
+                //    was measured leaving behind, and the whole reason the reclaim exists.
                 if !self.weight_ids.contains(nm)
+                    && !ktir_superdsc::reserved_tids::is_tp_recv_block(nm.tid())
                     && let Some(s) = SegIdx::checked(p.segment as i64)
                 {
                     seg_has_activation[s.get()] = true;
