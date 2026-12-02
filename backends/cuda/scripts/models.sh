@@ -1,6 +1,7 @@
-# What the H100 benchmark serves, stated once: each FP8 model's pinned checkpoint, both engines'
-# server flags and scratchy's runtime image. Sourced by e2e.sh in the pod (as /work/models.sh, which
-# drive.sh copies in), and by start.sh and chain.sh on the driver.
+# What the H100 benchmark serves, stated once: each FP8 model's pinned checkpoint and how it is
+# fetched and checked, both engines' server flags, vLLM's version, scratchy's Cargo features and
+# runtime image, and the France request. Sourced by e2e.sh in the pod (as /work/models.sh, which
+# drive.sh copies in), and by start.sh, chain.sh and images.sh on the driver.
 # shellcheck shell=bash
 
 # Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
@@ -12,6 +13,17 @@ model_pins() {
     gemma) export REPO=RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic; export REV=ed35d7abe5d940da41b4ff06eb482feb0be8cb44; export STEM=gemma-4-26b-a4b-it; export PIN=gemma-4-26b-a4b-it ;;
     *) return 1 ;;
   esac
+}
+
+# The pin file $1's safetensors sha256s, in fetch's form.
+pin_want() { grep -v '^[[:space:]]*$' "$1" | sort | tr '\n' ' '; }
+
+# The pinned checkpoint REPO@REV, downloaded into $CK by the `hf` tool $1 (its log at $2), and its
+# safetensors checked against WANT (pin_want's). start.sh ships it into its pods with declare -f.
+fetch() {
+  timeout 3000 "$1" download "$REPO" --revision "$REV" --local-dir "$CK" > "$2" 2>&1 || return 1
+  got=$(sha256sum "$CK"/*.safetensors | cut -d' ' -f1 | sort | tr '\n' ' ')
+  [ "$got" = "$WANT" ] || { echo "sha mismatch" >> "$2"; return 1; }
 }
 
 # Every model, in chain.sh's order.

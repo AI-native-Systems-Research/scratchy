@@ -125,15 +125,7 @@ case "$ENGINE" in
   scratchy) SERVE="cuda serve $CK $SFLAGS" ;;
   vllm) SERVE="vllm serve $CK $SFLAGS $VFLAGS" ;;
 esac
-WANT=$(grep -v '^[[:space:]]*$' "$SD/pins/$PIN.txt" | sort | tr '\n' ' ')
-# The pinned checkpoint, downloaded into $CK by the `hf` tool $1 (its log at $2), and its
-# safetensors checked against the pin. Shipped into the pod (s3's entry script, s1's and s2's
-# downloader) with `declare -f`, as is models.sh's france_body.
-fetch() {
-  "$1" download "$REPO" --revision "$REV" --local-dir "$CK" > "$2" 2>&1 || return 1
-  got=$(sha256sum "$CK"/*.safetensors | cut -d' ' -f1 | sort | tr '\n' ' ')
-  [ "$got" = "$WANT" ] || { echo "sha mismatch" >> "$2"; return 1; }
-}
+WANT=$(pin_want "$SD/pins/$PIN.txt")
 
 # ── the entry script, run as the container starts: every phase is a `<name> <epoch>` line in
 # /results/phases.txt. HTTP goes through bash's /dev/tcp: neither engine's image is assumed to

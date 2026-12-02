@@ -120,15 +120,8 @@ python3 -m venv /opt/vllm
 VPIP=$!
 python3 -m venv /opt/hf
 run hfpip /opt/hf/bin/pip install huggingface_hub || stop "huggingface_hub"
-run ckpt timeout 3000 /opt/hf/bin/hf download $REPO --revision $REV --local-dir $CK || stop "checkpoint download"
-cat > /work/chk.py <<'PY'
-import sys,glob,subprocess
-d,pin=sys.argv[1:3]
-want=sorted(l.strip() for l in open(pin) if l.strip())
-got=sorted(subprocess.check_output(['sha256sum',f]).split()[0].decode() for f in glob.glob(d+'/*.safetensors'))
-ok=got==want;print('files',len(got),'match' if ok else 'MISMATCH');sys.exit(0 if ok else 1)
-PY
-run shackpt python3 -I /work/chk.py $CK /work/pin.txt || stop "checkpoint sha mismatch"
+WANT=$(pin_want /work/pin.txt)
+run ckpt fetch /opt/hf/bin/hf /logs/hf-download.log || stop "checkpoint download or sha mismatch ($(tail -1 /logs/hf-download.log))"
 
 # ── 1. build both SHAs, one clone, two worktrees (each its own target dir) ─
 run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA_A $SHA_B; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" || stop clone
