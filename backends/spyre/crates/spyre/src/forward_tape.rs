@@ -308,12 +308,33 @@ pub fn kernel_values<'a>(
 /// `row_major_is_stick_major`). [`stick_scatter`] lays f32 values by it and [`fill_card`] lays SEN
 /// bytes by it, so a gate's values and a card's bytes cannot be laid two ways.
 pub fn card_layout(rows: usize, cols: usize) -> StickLayout {
-    let blocked = StickLayout::row_blocked(rows, cols);
+    card_layout_df(rows, cols, ktir_superdsc::superdsc_opspec::Df::Fp16)
+}
+
+/// [`card_layout`] at an EXPLICIT element format — the same law at that format's own stick (an
+/// int32 index table's stick is 32 words, an fp16 table's 64 lanes).
+pub fn card_layout_df(rows: usize, cols: usize, df: ktir_superdsc::superdsc_opspec::Df) -> StickLayout {
+    let blocked = StickLayout::row_blocked_df(rows, cols, df);
     if cols <= blocked.lanes() {
-        StickLayout::flat(rows, cols)
+        StickLayout::flat_df(rows, cols, df)
     } else {
         blocked
     }
+}
+
+/// A row-major `[rows, cols]` table's bytes laid at `layout` — [`stick_scatter`]'s placement, over
+/// bytes of any element width (`row_major.len() / (rows · cols)` bytes each), for a load-time
+/// table whose values are already the device's encoding.
+pub fn card_scatter_bytes(layout: StickLayout, row_major: &[u8]) -> Vec<u8> {
+    let elem = row_major.len() / (layout.rows * layout.cols);
+    let mut out = vec![0u8; card_elems(layout) * elem];
+    for r in 0..layout.rows {
+        for (c0, n, e0) in stick_runs(layout, r) {
+            let src = (r * layout.cols + c0) * elem;
+            out[e0 * elem..(e0 + n) * elem].copy_from_slice(&row_major[src..src + n * elem]);
+        }
+    }
+    out
 }
 
 /// The device elements a `layout` table spans — one past its last element's address
@@ -1178,6 +1199,35 @@ mod tests {
     /// relayout leg exists exactly when it does not (a derived layout fact, never a width
     /// branch). The identity-at-one-row cases below are its `rows == 1` arm; the multi-row
     /// test below them is its failure.
+    /// The byte scatter IS the value scatter: an fp16 table's bytes land where [`stick_scatter`]
+    /// lands its values, and an int32 table at its own 32-word stick lands each 4-byte word
+    /// where the 32-lane stick-major address puts it.
+    #[test]
+    fn card_scatter_bytes_is_stick_scatter() {
+        let (rows, cols) = (3usize, 256usize);
+        let vals: Vec<f32> = (0..rows * cols).map(|i| i as f32).collect();
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let laid = card_scatter_bytes(card_layout(rows, cols), &bytes);
+        let want: Vec<u8> = stick_scatter(rows, cols, &vals)
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        assert_eq!(laid, want);
+        let words: Vec<u8> = (0..rows * 64).flat_map(|i| (i as i32).to_le_bytes()).collect();
+        let layout = card_layout_df(rows, 64, ktir_superdsc::superdsc_opspec::Df::SenUint32);
+        let laid = card_scatter_bytes(layout, &words);
+        let at = |r: usize, c: usize| (c / 32) * rows * 32 + r * 32 + c % 32;
+        for r in 0..rows {
+            for c in 0..64 {
+                let e = at(r, c) * 4;
+                assert_eq!(laid[e..e + 4], ((r * 64 + c) as i32).to_le_bytes(), "({r}, {c})");
+            }
+        }
+    }
+
     #[test]
     fn stick_scatter_is_the_identity_at_one_row() {
         let src: Vec<f32> = (0..256).map(|i| i as f32).collect();

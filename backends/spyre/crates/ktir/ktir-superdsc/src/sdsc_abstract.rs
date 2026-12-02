@@ -1448,7 +1448,7 @@ impl StickLayout {
         Self::row_blocked_df(m, feat, Df::Fp16)
     }
     /// [`row_blocked`](Self::row_blocked) with an EXPLICIT device format (the fp8/int8 activation path).
-    pub(crate) const fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
+    pub const fn row_blocked_df(m: usize, feat: usize, df: Df) -> Self {
         StickLayout {
             rows: m,
             cols: feat,
@@ -1478,7 +1478,7 @@ impl StickLayout {
     /// [`flat`](Self::flat) with an EXPLICIT device format — the fp32 flat data/accum the
     /// long-reduce split's partial handles declare (a partial carries the reduce's own df,
     /// never the fp16 the un-parameterised door hardcodes).
-    pub(crate) fn flat_df(rows: usize, cols: usize, df: Df) -> Self {
+    pub fn flat_df(rows: usize, cols: usize, df: Df) -> Self {
         StickLayout {
             rows,
             cols,

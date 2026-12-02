@@ -1621,8 +1621,25 @@ impl LoadConst {
                 arrangement,
                 ..
             } => (rows, operand, arrangement),
-            LoadConst::ChainStageTable { .. } | LoadConst::MoeTable { .. } => {
-                return (bytes, dt, shape);
+            LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
+            // The MoE kernel's tables span many rows AND many sticks (the spread, mask and
+            // offset tables are `[rows, entries]`), so their card form is the card's own
+            // placement law ([`card_layout_df`]) at the table's element format — stick-major
+            // whenever it is wider than one stick, never the row-major value order.
+            LoadConst::MoeTable { .. } => {
+                let df = match dt {
+                    scratchy_tensors::DType::I32 => ktir_superdsc::superdsc_opspec::Df::SenUint32,
+                    scratchy_tensors::DType::F16 => ktir_superdsc::superdsc_opspec::Df::Fp16,
+                    other => unreachable!(
+                        "build() states a MoE table as MoeTableValues::F16 or ::I32, never {other:?}"
+                    ),
+                };
+                let layout = crate::forward_tape::card_layout_df(shape[0], shape[1], df);
+                return (
+                    crate::forward_tape::card_scatter_bytes(layout, &bytes),
+                    dt,
+                    shape,
+                );
             }
         };
         if self.is_uniform_col() {
