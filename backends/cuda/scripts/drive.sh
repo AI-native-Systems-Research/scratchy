@@ -44,7 +44,7 @@ k exec $POD -- mkdir -p /work
 [ -n "$BASELINE_COHERENCE" ] && k cp "$BASELINE_COHERENCE" $POD:/work/baseline-coherence.json
 k cp $env_sh $POD:/work/env.sh
 k cp "$SCR" $POD:/work/run.sh
-for f in ab.py coh.py cmp.py report.py pids.py; do k cp "$SD/$f" $POD:/work/$f; done
+for f in ab.py coh.py cmp.py report.py pids.py models.sh; do k cp "$SD/$f" $POD:/work/$f; done
 k exec $POD -- sh -c "nohup bash /work/run.sh $* >/work/run.out 2>&1 &"
 until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
 k exec $POD -- sh -c 'cat /logs/exits.txt' > logs/$POD/exits.txt

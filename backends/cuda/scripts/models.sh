@@ -1,0 +1,30 @@
+# What the H100 benchmark serves, stated once: each FP8 model's pinned checkpoint, both engines'
+# server flags and scratchy's runtime image. Sourced by e2e.sh in the pod (as /work/models.sh, which
+# drive.sh copies in), and by start.sh and chain.sh on the driver.
+# shellcheck shell=bash
+
+# Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
+# PIN (pins/<PIN>.txt: its safetensors' sha256s) for MODEL $1 = 27b | 35b | gemma; 1 for any other.
+model_pins() {
+  case "$1" in
+    27b)   export REPO=axteam/Qwen3.8-27B-FP8-dynamic; export REV=6349d56f935f2ecc3e3627606b6a77f5b5a47a40; export STEM=qwen3.8-27b-text-only; export PIN=qwen3.8-27b ;;
+    35b)   export REPO=RedHatAI/Qwen3.6-35B-A3B-FP8-dynamic; export REV=6496d54f9127add4e6a62b7c5e3c5579ddb04ac7; export STEM=qwen3.6-35b-a3b; export PIN=qwen3.6-35b-a3b ;;
+    gemma) export REPO=RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic; export REV=ed35d7abe5d940da41b4ff06eb482feb0be8cb44; export STEM=gemma-4-26b-a4b-it; export PIN=gemma-4-26b-a4b-it ;;
+    *) return 1 ;;
+  esac
+}
+
+# Every model, in chain.sh's order.
+export MODELS="27b 35b gemma"
+
+# Both engines' server: one sequence at a time, bf16 activations, an fp8 KV cache.
+export SFLAGS="--port 8000 --max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8"
+# vLLM's own on top: scratchy's context, and its prefix cache off (scratchy has none).
+export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
+# vLLM's batching server, for the concurrency cells only: SFLAGS up to 64 sequences. Not vLLM
+# 0.31's default of 1024: a hybrid model's Mamba-style state can't hold 1024 sequences
+# (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
+export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
+
+# scratchy's runtime image for STEM (Dockerfile), the one pushed for the page's commit.
+scratchy_image() { echo "quay.io/diego_castan/scratchy-cuda:2d1bfa12-$STEM"; }

@@ -15,7 +15,8 @@
 #
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT, WORKDIR, the pod template's fields
 # (NODE_SELECTOR_KEY, NODE_SELECTOR_VALUE, TOLERATION_KEY, TOLERATION_VALUE, HF_SECRET), and:
-#   SCRATCHY_IMAGE  the scratchy image for MODEL (s1, s2; Dockerfile), e.g. quay.io/diego_castan/…
+#   SCRATCHY_IMAGE  the scratchy image for MODEL (s1, s2; Dockerfile); default the one pushed for
+#                   MODEL (models.sh's scratchy_image: quay.io/diego_castan/scratchy-cuda:2d1bfa12-<stem>)
 #   VLLM_IMAGE      default vllm/vllm-openai:v0.31.0;   VLLM_VERSION (s3) default 0.31.0
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
 #                   nvidia/cuda:12.9.1-devel-ubuntu22.04
@@ -29,13 +30,11 @@ k(){ kubectl ${KUBE_CONTEXT:+--context "$KUBE_CONTEXT"} -n "$NAMESPACE" "$@"; }
 notrun(){ echo "NOT RUN: $*"; exit 2; }
 case "$SCEN" in s1|s2|s3) ;; *) notrun "SCENARIO must be s1, s2 or s3";; esac
 case "$ENGINE" in scratchy|vllm) ;; *) notrun "ENGINE must be scratchy or vllm";; esac
-# The pins e2e.sh serves: the checkpoint, its revision, the scratchy model feature and the pin file.
-case "$MODEL" in
-  27b)   REPO=axteam/Qwen3.8-27B-FP8-dynamic; REV=6349d56f935f2ecc3e3627606b6a77f5b5a47a40; STEM=qwen3.8-27b-text-only; PIN=qwen3.8-27b ;;
-  35b)   REPO=RedHatAI/Qwen3.6-35B-A3B-FP8-dynamic; REV=6496d54f9127add4e6a62b7c5e3c5579ddb04ac7; STEM=qwen3.6-35b-a3b; PIN=qwen3.6-35b-a3b ;;
-  gemma) REPO=RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic; REV=ed35d7abe5d940da41b4ff06eb482feb0be8cb44; STEM=gemma-4-26b-a4b-it; PIN=gemma-4-26b-a4b-it ;;
-  *) notrun "MODEL must be 27b, 35b or gemma" ;;
-esac
+# The pins e2e.sh serves (the checkpoint, its revision, the scratchy model feature and the pin
+# file) and both engines' server flags: models.sh, shared with e2e.sh.
+# shellcheck source=models.sh
+. "$SD/models.sh"
+model_pins "$MODEL" || notrun "MODEL must be 27b, 35b or gemma"
 : "${NAMESPACE:?set NAMESPACE}"
 WORKDIR=${WORKDIR:-$PWD}
 VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v0.31.0}
@@ -51,16 +50,15 @@ POD=scratchy-cuda-start-$SCEN-$ENGINE-$MODEL-r$REP
 
 # ── the engine's image, where its weights are, and how it serves ──
 case "$SCEN:$ENGINE" in
-  s1:scratchy|s2:scratchy) [ -n "$SCRATCHY_IMAGE" ] || notrun "SCRATCHY_IMAGE must be set for $SCEN"; IMAGE=$SCRATCHY_IMAGE ;;
+  s1:scratchy|s2:scratchy) IMAGE=${SCRATCHY_IMAGE:-$(scratchy_image)} ;;
   s1:vllm|s2:vllm) IMAGE=$VLLM_IMAGE ;;
   s3:*) IMAGE=$CUDA_DEVEL_IMAGE ;;
 esac
 [ "$SCEN:$ENGINE" = s3:scratchy ] && { [ -n "$REPO_URL" ] && [ -n "$SHA" ] || notrun "REPO_URL and SHA must be set for s3 scratchy"; }
 CK=/ck/$MODEL
-SFLAGS="--port 8000 --max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8"
 case "$ENGINE" in
   scratchy) SERVE="cuda serve $CK $SFLAGS" ;;
-  vllm) SERVE="vllm serve $CK $SFLAGS --max-model-len 8192 --no-enable-prefix-caching" ;;
+  vllm) SERVE="vllm serve $CK $SFLAGS $VFLAGS" ;;
 esac
 WANT=$(grep -v '^[[:space:]]*$' "$SD/pins/$PIN.txt" | sort | tr '\n' ' ')
 

@@ -20,12 +20,18 @@ out, and deletes the pod, always (also on failure or Ctrl-C).
 | `BASE` (`kernels.sh`) | a second SHA whose GPU suite is compared with `SHA`'s | none |
 | `FETCH_REFS` | branches to fetch first, when a SHA is not otherwise fetchable | none |
 | `BASELINE_COHERENCE` | a local `coherence-scr.json` from an earlier run, whose tokens `e2e.sh` compares against | none |
-| `SCRATCHY_IMAGE` (`start.sh` s1, s2) | the scratchy runtime image for the model (`Dockerfile`) | required there |
+| `SCRATCHY_IMAGE` (`start.sh` s1, s2) | the scratchy runtime image for the model (`Dockerfile`) | `quay.io/diego_castan/scratchy-cuda:2d1bfa12-<stem>` (`models.sh`) |
 | `VLLM_IMAGE` (`start.sh` s1, s2), `VLLM_VERSION` (`start.sh` s3, `e2e.sh`) | vLLM's image, and the version pip installs | `vllm/vllm-openai:v0.31.0`, `0.31.0` |
 | `DOWNLOADER_IMAGE`, `CUDA_DEVEL_IMAGE` (`start.sh`) | the shared weights downloader (s1, s2), and s3's base | `python:3.12-slim`, `nvidia/cuda:12.9.1-devel-ubuntu22.04` |
 | `DRY_RUN` (`start.sh`) | `1`: render the pod and print it through `kubectl --dry-run=client -o yaml`, creating nothing | unset |
 
 A token is never written to a file: the pod reads it from the Secret, as `HF_TOKEN`.
+
+`models.sh` states once what every script serves: each model's pinned checkpoint, revision,
+scratchy model feature and pin file (`model_pins`), both engines' server flags (`SFLAGS`, vLLM's
+`VFLAGS`, and `VBATCH_SFLAGS` for vLLM's batching server), and scratchy's runtime image
+(`scratchy_image`). `chain.sh` and `start.sh` source it on the driver; `drive.sh` copies it into
+the pod, where `e2e.sh` sources it as `/work/models.sh`.
 
 ## The order
 

@@ -26,12 +26,10 @@ mkdir -p /logs /work /results /ck
 [ -f /work/env.sh ] && . /work/env.sh
 stop() { echo "STOP: $1" | tee -a /logs/exits.txt; cp /logs/gpu-hygiene.txt /results/ 2>/dev/null; echo MODEL_DONE >> /logs/exits.txt; exit 1; }
 [ -n "$REPO_URL" ] && [ -n "$SHA_A" ] && [ -n "$SHA_B" ] || stop "REPO_URL, SHA_A and SHA_B must be set"
-case "$MODEL" in
-  27b)   REPO=axteam/Qwen3.8-27B-FP8-dynamic; REV=6349d56f935f2ecc3e3627606b6a77f5b5a47a40; STEM=qwen3.8-27b-text-only ;;
-  35b)   REPO=RedHatAI/Qwen3.6-35B-A3B-FP8-dynamic; REV=6496d54f9127add4e6a62b7c5e3c5579ddb04ac7; STEM=qwen3.6-35b-a3b ;;
-  gemma) REPO=RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic; REV=ed35d7abe5d940da41b4ff06eb482feb0be8cb44; STEM=gemma-4-26b-a4b-it ;;
-  *) stop "MODEL must be 27b, 35b or gemma" ;;
-esac
+# The model's pins and both engines' server flags: models.sh, which drive.sh copies in.
+[ -f /work/models.sh ] || stop "no /work/models.sh (drive.sh copies it in)"
+. /work/models.sh
+model_pins "$MODEL" || stop "MODEL must be 27b, 35b or gemma"
 TAG=$MODEL; CK=/ck/$TAG; VLLM_VERSION=${VLLM_VERSION:-0.31.0}
 export SHA_A SHA_B MODEL
 export PATH=/usr/local/cuda/bin:/root/.cargo/bin:/opt/hf/bin:$PATH CUDA_COMPUTE_CAP=90 SCRATCHY_GPU=h100
@@ -163,7 +161,6 @@ for side in a b; do
     >/results/binary-$side.json
 done
 cd /work
-SFLAGS="--port 8000 --max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8"
 
 # ── 2. the A/B: A1, B1, A2, B2, each a fresh server on this GPU ─────
 CELLS="128:128 2048:128"
@@ -210,7 +207,6 @@ wait $VPIP
 grep -q "EXIT vllm-pip 0" /logs/exits.txt || stop "vllm pip install"
 /opt/vllm/bin/pip list 2>/dev/null | grep -i -E '^(vllm|torch|transformers) ' > /results/vllm-versions.txt
 bin=BIN_b; CLIENT=${!bin}
-VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
 for rn in 1 2; do
   tag=vllm-r$rn
   gpu_clean "before $tag" || gpu_wait_clean "before $tag"
@@ -239,15 +235,12 @@ for rn in 1 2; do
   france $tag
   kill_server $VP $tag
   mem_stop
-  # vLLM batching up to 64 sequences, for the concurrency cells only.
+  # vLLM batching up to 64 sequences (VBATCH_SFLAGS, models.sh), for the concurrency cells only.
   tag=vllm-batch-r$rn
   gpu_clean "before $tag" || gpu_wait_clean "before $tag"
   mem_start $tag
   t_start=$EPOCHREALTIME
-  # --max-num-seqs 64, not vLLM 0.31's default of 1024: a hybrid model's Mamba-style state can't
-  # hold 1024 sequences (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the
-  # concurrency-16 cell.
-  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK ${SFLAGS/--max-num-seqs 1/--max-num-seqs 64} $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
+  PATH=/opt/vllm/bin:$PATH /opt/vllm/bin/vllm serve $CK $VBATCH_SFLAGS $VFLAGS >/logs/vllm-serve-batch-r$rn.log 2>&1 &
   VP=$!
   waitready 480 $VP || { tail -40 /logs/vllm-serve-batch-r$rn.log | tee -a /logs/exits.txt; kill $VP 2>/dev/null; mem_stop; stop "$tag did not come up"; }
   server_json $tag vllm $t_start $EPOCHREALTIME
