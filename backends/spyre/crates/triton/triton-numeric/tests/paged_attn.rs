@@ -736,3 +736,125 @@ fn a_decode_batch_over_two_chunks_matches_spyre_inference() {
 fn a_decode_batch_under_the_gather_floor_matches_spyre_inference() {
     the_batch_matches_spyre_inference("batched_decode_floor");
 }
+
+/// ⭐ A TRIP OF FOUR PAGES — two kv heads reach the gather floor at four pages a trip
+/// (`TripWalk`), so the prompt walk gathers its `[KV · J]` head-pages a trip and settles its softmax
+/// state once a trip. Held to an f64 softmax over the same keys; a table with two pages swapped
+/// misses it.
+#[test]
+fn a_trip_of_four_pages_matches_the_page_walk() {
+    let (p, nqh, kv, hd, block, pages, nb) = (16usize, 8usize, 2usize, 128usize, 128usize, 9, 8);
+    let g = nqh / kv;
+    let j = scratchy_triton_splice::TripWalk::of(
+        p as u32,
+        WalkBlocks::new(nz(nb as u32)),
+        KvHeads::new(kv as u32),
+        HeadDim::new(hd as u32),
+    )
+    .blocks() as usize;
+    assert_eq!(j, 4, "two kv heads reach the floor at four pages a trip");
+    let shape = AttnShape {
+        padded_query_len: p as i128,
+        num_heads: nqh as i128,
+        num_kv_heads: kv as i128,
+        head_size: hd as i128,
+        block_size: block as i128,
+        num_pages: pages as i128,
+        num_blocks: nb as i128,
+    };
+    let k = attn_kernel(&shape);
+    let f = lower(k.src, &k.spec);
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rnd = |n: usize| -> Vec<f64> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+            })
+            .collect()
+    };
+    let q = rnd(p * nqh * hd);
+    let kp = rnd(pages * kv * block * hd);
+    let vp = rnd(pages * kv * block * hd);
+    let ctx = 900usize;
+    let pos = |r: usize| ctx - p + r;
+    let masked = |b: usize, r: usize, t: usize| b * block + t > pos(r);
+    // `[trips · P, J · block]`: trip i's line r holds its J pages' tiles side by side.
+    let w = j * block;
+    let mask: Vec<f64> = (0..nb / j * p)
+        .flat_map(|line| {
+            let (i, r) = (line / p, line % p);
+            (0..w).map(move |c| {
+                if masked(i * j + c / block, r, c % block) {
+                    -65504.0
+                } else {
+                    0.0
+                }
+            })
+        })
+        .collect();
+    let walk = [3usize, 1, 7, 2, 8, 5, 4, 6];
+    // `[trips, KV · J]`: trip i's entry h · J + j holds page `walk[i · J + j]`'s head-h row.
+    let table = |walk: &[usize]| -> Vec<i32> {
+        (0..nb / j)
+            .flat_map(|i| (0..kv).flat_map(move |h| (0..j).map(move |jj| (i, jj, h))))
+            .map(|(i, jj, h)| (walk[i * j + jj] * kv + h) as i32)
+            .collect()
+    };
+    let attend = |ids: Vec<i32>| -> Vec<f64> {
+        let rows: Vec<i32> = (0..p as i32).collect();
+        let n = ids.len();
+        let bound = vec![
+            f16_arg(&q, vec![p, nqh * hd]),
+            i32_arg(&rows, vec![p]),
+            f16_arg(&kp, vec![pages, kv * block * hd]),
+            f16_arg(&vp, vec![pages, kv * block * hd]),
+            i32_arg(&ids, vec![n]),
+            f16_arg(&mask, vec![nb / j * p, w]),
+            f16_arg(&vec![0.0; p * nqh * hd], vec![p, nqh * hd]),
+        ];
+        run(&f, bound).last().expect("the out operand").clone()
+    };
+    let scale = 1.0 / (hd as f64).sqrt();
+    let mut want = vec![0.0; p * nqh * hd];
+    for r in 0..p {
+        for hq in 0..nqh {
+            let h = hq / g;
+            let mut s = Vec::with_capacity(nb * block);
+            for (b, &pg) in walk.iter().enumerate() {
+                for t in 0..block {
+                    let kr = ((pg * kv + h) * block + t) * hd;
+                    let dot: f64 = (0..hd)
+                        .map(|d| q[r * nqh * hd + hq * hd + d] * kp[kr + d])
+                        .sum();
+                    s.push(dot * scale + if masked(b, r, t) { -65504.0 } else { 0.0 });
+                }
+            }
+            let m = s.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
+            let z: f64 = e.iter().sum();
+            for d in 0..hd {
+                let mut acc = 0.0;
+                for (b, &pg) in walk.iter().enumerate() {
+                    for t in 0..block {
+                        let vr = ((pg * kv + h) * block + t) * hd;
+                        acc += e[b * block + t] * vp[vr + d];
+                    }
+                }
+                want[r * nqh * hd + hq * hd + d] = acc / z;
+            }
+        }
+    }
+    let got = attend(table(&walk));
+    let err = max_abs(&got, &want);
+    assert!(err < 2e-2, "the four-page trip: max|ours - f64| {err:.3e}");
+    let mut swapped = walk;
+    swapped.swap(0, 7);
+    let miss = max_abs(&attend(table(&swapped)), &want);
+    assert!(
+        miss > 10.0 * err.max(1e-3),
+        "a swapped table must miss: {miss:.3e} vs {err:.3e}"
+    );
+}

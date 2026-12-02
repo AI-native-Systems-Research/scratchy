@@ -2433,6 +2433,62 @@ pub fn walk_buckets(pages: u32) -> Vec<u32> {
     buckets
 }
 
+/// ⭐ A PER-SEQUENCE WALK IN TRIPS — its blocks `trips · blocks`, a trip the `blocks` the prefill
+/// kernel's `TRIP_BLOCKS` names. Minted only by [`Self::of`]: `GATHER_FLOOR / kv_heads` blocks a
+/// trip, so a prompt trip gathers the gather floor's head-pages (`J · kv_heads = 8`), the tile one
+/// page is at eight kv heads, at every width. The trip's pages sit side by side and the page body
+/// runs over them, its softmax state and output rescale paid once a trip instead of once a page.
+/// One block a trip when the walk is the decode kernel's (one query row), when the kv heads already
+/// reach the floor, when the walk does not divide into whole trips (a gather under the floor has no
+/// addressing), and when the head is wider than [`Self::TRIP_HEAD`]: the page-at-a-time walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TripWalk {
+    blocks: std::num::NonZeroU32,
+    trips: std::num::NonZeroU32,
+}
+
+impl TripWalk {
+    /// ⭐ THE WIDEST HEAD A TRIP GATHERS — two sticks. A trip's gathered tile is the floor's eight
+    /// head-pages whatever the head, so its K/V tiles and its score rows grow with the head's width.
+    /// MEASURED (#1501): at granite's 128-wide heads the trip is −37.5% of the walk at −13% bake
+    /// RSS. At gemma-4's 512-wide global heads (8 pages a trip, one kv head) it bought no prefill at
+    /// tp/1 or tp/4 and tripled the bake's peak RSS (2.7 → 8.4 GB, 3.3 → 9.3 GB), so a wider head
+    /// walks a page a trip.
+    pub const TRIP_HEAD: u32 = 2 * ktir_superdsc::sdsc_abstract::POOL_STICK;
+
+    /// The law, for a walk of `walk` blocks over `nkvh` kv heads `head` wide at `rows` query rows a
+    /// request.
+    pub const fn of(rows: u32, walk: WalkBlocks, nkvh: KvHeads, head: HeadDim) -> TripWalk {
+        let (floor, kv) = (BatchChunking::GATHER_FLOOR, nkvh.get());
+        let page_at_a_time = TripWalk {
+            blocks: std::num::NonZeroU32::MIN,
+            trips: walk.nonzero(),
+        };
+        if rows == 1 || kv >= floor || !floor.is_multiple_of(kv) || head.get() > Self::TRIP_HEAD {
+            return page_at_a_time;
+        }
+        match (
+            std::num::NonZeroU32::new(floor / kv),
+            std::num::NonZeroU32::new(walk.get() / (floor / kv)),
+        ) {
+            (Some(blocks), Some(trips)) if walk.get().is_multiple_of(blocks.get()) => {
+                TripWalk { blocks, trips }
+            }
+            _ => page_at_a_time,
+        }
+    }
+
+    /// The blocks one trip reads: the kernel's `TRIP_BLOCKS`.
+    pub const fn blocks(self) -> u32 {
+        self.blocks.get()
+    }
+
+    /// The trips the walk relaunches its body.
+    pub const fn trips(self) -> u32 {
+        self.trips.get()
+    }
+}
+
 /// ⭐ THE CHUNK LADDER — the fine rungs ONE family walks by: a solo (one-request) prompt chunk of
 /// `PagedKvPool::PREFILL_CHUNK_SLOTS` rows. A 512-row prompt chunk's walk advances
 /// `PREFILL_CHUNK_SLOTS / SchedulerBlockTokens::REFERENCE` = 4 pages per chunk, so this ladder
@@ -3605,6 +3661,13 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
                 "PADDED_QUERY_LEN",
                 int_at(d.per_request, padded_query_len.get()),
             ));
+            let trip = TripWalk::of(
+                padded_query_len.get(),
+                blocks,
+                heads.kv_heads(),
+                heads.head_dim(),
+            );
+            constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
             attn_row()
         }
     };
@@ -6547,6 +6610,102 @@ mod walk_on_the_card {
             scale: AttnScale::new(0.125),
         })
         .expect("the walk mints")
+    }
+
+    /// ⭐ A PROMPT TRIP OF FOUR PAGES ([`TripWalk`]) — at tp/4's two kv heads, a 512-row chunk
+    /// walks its pages four at a time: each kv head's four pages gathered in one op, their Kᵀ side
+    /// by side (the batched transpose's blocks, no byte moved) and their V merged by stick runs, so
+    /// the trip is today's page body over 512 keys — its softmax state and output rescale paid once
+    /// for the four pages. 30 descriptors a trip of four pages, against the page walk's 20 a page.
+    /// The mask tile moves the same `P · 128` B a trip: the trip's tile is its pages' tiles side by
+    /// side, so its stick-major rows are the chunk's own.
+    #[test]
+    fn a_prompt_trip_of_four_pages_runs_the_page_body_over_its_four_pages() {
+        for (kv, trips, body_ops) in [(2u32, 2u32, 30usize), (8, 8, 20)] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(512, 8, 128, kv, 64);
+            let flat = flatten(&node)
+                .expect("the walk flattens")
+                .expect("a multi-trip walk states its loop");
+            assert_eq!(flat.fold.trips, trips, "kv={kv}");
+            assert_eq!(flat.fold.step_bytes, 512 * 128, "kv={kv}");
+            let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
+            allocate_paged_cache(&node, &layout).expect("the cache allocates");
+            let mut sym = 0i64;
+            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                ktir_superdsc::collective::TpWorld<1>,
+            >(
+                &node,
+                Some(&layout),
+                &mut sym,
+                &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+            )
+            .unwrap_or_else(|e| panic!("kv={kv}: the walk lowers: {}", e.message));
+            let body: Vec<&str> = ops
+                .iter()
+                .filter(|e| e.walk.is_some())
+                .map(|e| e.op_name.as_str())
+                .collect();
+            assert_eq!(body.len(), body_ops, "kv={kv}: {body:?}");
+            let count = |p: &str| body.iter().filter(|n| n.starts_with(p)).count();
+            assert_eq!(
+                (count("gather"), count("transpose"), count("bmm")),
+                (2, 1, 2),
+                "kv={kv}: one gather each of K and V, one Kᵀ, the two products"
+            );
+            assert_eq!(
+                count("merge"),
+                if kv == 2 { 4 } else { 0 },
+                "kv={kv}: V's pages merged one stick column of a kv head at a time"
+            );
+        }
+    }
+
+    /// ⭐ A HEAD WIDER THAN [`TripWalk::TRIP_HEAD`] WALKS A PAGE A TRIP — gemma-4's 512-wide global
+    /// head at one kv head would trip at eight pages; it walks one, as before the trip law. Two sticks
+    /// still trips.
+    #[test]
+    fn a_head_wider_than_two_sticks_walks_a_page_a_trip() {
+        for (hd, trips) in [(512u32, 16u32), (256, 16), (128, 2)] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(512, 16, hd, 1, 64);
+            let flat = flatten(&node)
+                .expect("the walk flattens")
+                .expect("a multi-trip walk states its loop");
+            assert_eq!(flat.fold.trips, trips, "hd={hd}");
+        }
+    }
+
+    /// ⭐ ONE TRIP OF FOUR PAGES — a first 512-row chunk's walk is its own four pages, one trip, and
+    /// a short chunk's too: the walk states no loop to relaunch, and the trip lowers straight-line
+    /// and writes the output.
+    #[test]
+    fn a_one_trip_walk_of_four_pages_lowers_straight_line() {
+        for mq in [512u32, 64, 7] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(mq, 4, 128, 2, 64);
+            let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
+            allocate_paged_cache(&node, &layout).expect("the cache allocates");
+            let mut sym = 0i64;
+            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                ktir_superdsc::collective::TpWorld<1>,
+            >(
+                &node,
+                Some(&layout),
+                &mut sym,
+                &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+            )
+            .unwrap_or_else(|e| panic!("mq={mq}: the one-trip walk lowers: {}", e.message));
+            assert!(
+                ops.iter().all(|e| e.walk.is_none()),
+                "mq={mq}: one trip relaunches nothing"
+            );
+            let out = ktir_superdsc::place::act_name((node.bindings.len() - 1) as u32);
+            assert!(
+                ops.iter().any(|e| e
+                    .arg_bindings
+                    .iter()
+                    .any(|a| !a.is_input && a.buffer == out)),
+                "mq={mq}: some op writes the stored output {out}"
+            );
+        }
     }
 
     /// ⭐ A PROMPT CHUNK UNDER TRITON'S SCATTER FLOOR WRITES ITS OUTPUT. Under 8 query rows the
