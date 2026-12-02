@@ -1277,7 +1277,11 @@ struct Runner {
 
 impl Runner {
     fn spawn(argv: &[String], backend: Backend) -> Result<Self> {
-        let stderr = std::env::temp_dir().join(format!("parity-runner-{}.err", std::process::id()));
+        // One file per runner: gates in one process (tests run as its threads) must not share it.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stderr =
+            std::env::temp_dir().join(format!("parity-runner-{}-{n}.err", std::process::id()));
         let mut child = Command::new(&argv[0])
             .args(&argv[1..])
             .stdin(Stdio::piped())

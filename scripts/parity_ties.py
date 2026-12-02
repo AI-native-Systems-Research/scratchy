@@ -110,12 +110,15 @@ def main(argv=None):
             head = tok.apply_chat_template(messages, add_generation_prompt=True, **extra)
             out = score(model, tok, head, req["tokens"])
         else:
-            # As mlx_lm.generate renders and runs it, greedy.
+            # As mlx_lm.generate renders and runs it, greedy: like its CLI, a literal backslash-n or
+            # backslash-t in the prompt becomes a newline or a tab.
+            text = req["prompt"].replace("\\n", "\n").replace("\\t", "\t")
+            messages = [{"role": "user", "content": text}]
             if tok.has_chat_template:
                 text = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **extra)
                 prompt = tok.encode(text, add_special_tokens=False)
             else:
-                prompt = tok.encode(req["prompt"])
+                prompt = tok.encode(text)
             out = {"text": generate(model, tok, prompt, max_tokens=req["max_tokens"],
                                     sampler=make_sampler(0.0))}
         print(json.dumps(out), flush=True)
