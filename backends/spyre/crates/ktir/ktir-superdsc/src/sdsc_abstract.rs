@@ -5209,14 +5209,6 @@ impl ChunkRows {
     }
 }
 
-/// THE GQA HEAD MAP: query head `qh` attends the KV head `qh / gqa` (each contiguous group of `gqa` query
-/// heads shares one K/V head; `gqa = num_q_heads / num_kv_heads`). If this map were wrong, query heads
-/// would attend the WRONG KV head — scrambled
-/// attention with a preserved-ish norm (still a real head's K/V), a norm-preserving-direction-shift class.
-pub(crate) fn gqa_kv_head(qh: usize, gqa: usize) -> usize {
-    qh / gqa
-}
-
 /// A PHYSICAL page in the resident KV pool. A request's block table maps its logical pages to these.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct PhysPage(pub u32);

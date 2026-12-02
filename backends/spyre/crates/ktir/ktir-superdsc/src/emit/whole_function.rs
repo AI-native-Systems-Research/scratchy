@@ -2404,10 +2404,10 @@ struct Bcast {
 /// broadcast operand is an ADDRESSING MODE of the op that consumes it, which
 /// [`crate::emit::EwOperand`] states through `mb_broadcast`/`out_broadcast` and
 /// [`assemble_pointwise_broadcast_off`] emits. That is not an inference from the shape of the API —
-/// it is what the hardware-proven attention does: [`crate::ir::bridge::tiled_op_sdsc_op::attn`]
+/// it is what the hardware-proven attention does: this walk's attention lowering
 /// computes this identical softmax (subtract a per-row max, exp, sum, divide by a per-row sum) and
-/// emits NO node for either broadcast; `attn_esub` reads `In::col(&hm(run_m))` and the reduce's
-/// `[rows, 1]` accumulator is the operand. So a `Program::Broadcast` variant would be inventing a
+/// emits NO node for either broadcast — the per-row max arrives as a column read of the row-max run
+/// and the reduce's `[rows, 1]` accumulator is the operand. So a `Program::Broadcast` variant would be inventing a
 /// node kind for something the device does as an operand mode, and the reason
 /// [`pointwise_extents_agree`](super::lower_ktir_to_superdsc) refuses a degenerate operand today is
 /// stated in its own refusal: the SEEDED whole-tensor builder cannot say "broadcast", and the
