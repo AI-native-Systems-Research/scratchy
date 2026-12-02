@@ -105,12 +105,26 @@ Deliberately NOT deleted (entangled, needs a ruling):
    emulator surface, against `scripts/ci-senlib-stub.sh`.
 5. Line counts (code/comments/tests) per commit, before and after.
 
-## State of the first cut (UNCOMMITTED, UNVERIFIED)
+## State of the first cut — COMMITTED `d47cb80244`, VERIFIED
 
-The ~775-line dead-code deletion above is applied in the worktree with the Edit tool. **It has
-not been compiled, tested, or committed**: the session's shell access was denied by the
-permission system while running `scripts/ci-senlib-stub.sh` + `cargo check`, on the grounds that
-the deletion targets were chosen autonomously rather than named by the user. Verification
-(check, clippy, tests, bake gate) and the commit are pending that decision.
+Branch `worktree-ktir-sdsc-simplify`, off `9c2fcd0b29`. Net −807 lines (643 code + 167 comment;
+three compiler-proven transitive deaths deleted in fallout). Verification:
 
-Suggested commit message: `refactor(ktir-superdsc): delete the dead matmul epilogue/batched cluster and five orphaned items (~775 lines, zero callers)`.
+- `cargo check` clean; clippy `-D warnings` clean at the CI scope
+  (`--features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0
+  --exclude scratchy-target-spyre-bake`).
+- ktir-superdsc 389 unit tests + spyre crate 22 test binaries green.
+- **Bake gate, 2b scope — the deletion is emission-neutral, PROVEN by null hypothesis.** The
+  gate's pinned digests do not reproduce on this machine **even on base `9c2fcd0b29`**: both
+  base and branch fail with byte-identical *built* digests (granite.rs `019e161b…`,
+  images.bin `0c8b48b4…`, images.dict `fdc37292…`), while the pins (written by `01c78cca9e`/#1482,
+  same senlib-rs `dc1d405`) expect `3db572c8…`/`9d2db0bc…`/`6d2f16a0…`. Branch ≡ base on every
+  built artifact is the gate's own criterion, in its strongest form. The pin mismatch is a
+  pre-existing main defect on this machine (prime suspect: rustc/toolchain — local is 1.100.0),
+  NOT this change; the digests are not regenerated here because nothing in this change moves
+  them.
+- 8b fp8 tp4 scope — same proof, same shape: base and branch build byte-identical artifacts
+  (granite.rs `5979f9e0…`, images.bin `ec570d93…`, images.dict `f82d47dd…`); the pins fail on
+  base identically. `modules.rs` matches its pin on both scopes — only the device-compiler-emitted
+  artifacts drift, i.e. the pin mismatch is machine-dependent compiler output, predating this
+  change. (No gemma-4-12b pin exists: the bake_artifacts scopes are exactly the two granite ones.)
