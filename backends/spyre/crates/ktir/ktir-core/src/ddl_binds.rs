@@ -436,6 +436,10 @@ pub trait DeviceGen {
     const NUM_SEGMENTS: usize;
     /// The bytes one segment may hold.
     const MAX_SEGMENT_BYTES: u64;
+    /// The device page a resident weight region's base staggers by: the weights stream fastest when
+    /// their base is an ODD multiple of this page, and a region begins on whichever of its first two
+    /// such pages is odd (`scratchy_spyre_bundle::WeightWindow`).
+    const WEIGHT_STAGGER_BYTES: u64;
     /// The tensor memory this card holds for the program's buffers, in
     /// bytes — the LPDDR left after the program regions are reserved. The
     /// ceiling a budget over the card's tensors is spent from, carried as
@@ -942,6 +946,13 @@ impl DeviceGen for Gen1 {
     /// 2^27 flits (16 GiB)") at 128 B per flit; flex-rs's
     /// `MAX_REGION_BYTES`, which the target crate pins equal.
     const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+    /// WEIGHT STAGGER = 4 KiB, address bit 12: MEASURED on the card, granite-3.1-8b tp/4, the same
+    /// weights and programs with the weight segment's base walked one 4 KiB page at a time through
+    /// 32 KiB (scratchy #1429 7353653314) — decode ran 38.48–38.57 ms a token at every base with bit
+    /// 12 clear and 38.01–38.16 at every base with it set, two rounds agreeing to 0.03 ms. No vendor
+    /// source states it; the measurement is its citation.
+    const WEIGHT_STAGGER_BYTES: u64 = 4096;
 
     /// TENSOR MEMORY = 96 GiB, as flex-rs carves snt1p0's 112 GiB of LPDDR:
     /// [`Gen1::LPDDR_REGIONS`] regions of `Self::MAX_SEGMENT_BYTES` (16 GiB), of

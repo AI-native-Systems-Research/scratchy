@@ -150,6 +150,20 @@ pub const fn page_cover(bytes: u64) -> u64 {
     bytes.div_ceil(HOST_PAGE_BYTES) * HOST_PAGE_BYTES
 }
 
+/// ⭐ THE PAGE A RESIDENT WEIGHT REGION'S BASE STAGGERS BY — the generation's own fact
+/// (`<Baked as DeviceGen>::WEIGHT_STAGGER_BYTES`): the weights stream fastest from a base that is an
+/// odd multiple of it.
+pub const WEIGHT_STAGGER_BYTES: u64 =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_STAGGER_BYTES;
+
+/// A weight region's bytes inside its allocation ([`SegmentHold::weight_window`]): `skip` bytes in,
+/// `size` long.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct WeightWindow {
+    pub skip: u64,
+    pub size: u64,
+}
+
 /// ⭐ THE RESIDENT SEGMENTS — the weights and the KV pool, placed identically in every bundle: the owner session allocates them, and every other session aliases the owner's.
 pub const RESIDENT_SEGMENTS: [ktir_superdsc::placement::SegRole; 2] = [
     ktir_superdsc::placement::SegRole::Weight,
@@ -186,13 +200,32 @@ impl SegmentHold {
 
     /// ⭐ THE BYTES A SESSION ALLOCATES FOR A WEIGHT REGION — the weight segment or an extra weight
     /// bank — of `extent` bytes held this way: [`Self::alloc_bytes`], plus, for a region the session
-    /// owns, the one [`HOST_PAGE_BYTES`] the card skips when the region would begin on an even page,
-    /// so the weights begin on an odd one (the card's `alloc_weight_region`). The ONE statement
-    /// `prepare` allocates a weight region by and the bake's residency charges one by.
+    /// owns, the one [`WEIGHT_STAGGER_BYTES`] its window may skip ([`Self::weight_window`]). The ONE
+    /// statement the card's `prepare` allocates a weight region by and the bake's residency charges
+    /// one by.
     pub const fn weight_region_bytes(self, extent: u64) -> u64 {
         match self {
-            Self::Allocated => self.alloc_bytes(extent) + HOST_PAGE_BYTES,
+            Self::Allocated => self.alloc_bytes(extent) + WEIGHT_STAGGER_BYTES,
             Self::Borrowed => self.alloc_bytes(extent),
+        }
+    }
+
+    /// ⭐ WHERE A WEIGHT REGION'S BYTES SIT IN ITS ALLOCATION — the region of `extent` bytes held this
+    /// way, allocated [`Self::weight_region_bytes`] at device offset `base`. An owned region's
+    /// weights begin on an odd [`WEIGHT_STAGGER_BYTES`] page, the first of its allocation's first two
+    /// pages that is odd; a borrowed one is its placeholder, the whole allocation.
+    pub const fn weight_window(self, extent: u64, base: u64) -> WeightWindow {
+        let size = self.alloc_bytes(extent);
+        match self {
+            Self::Borrowed => WeightWindow { skip: 0, size },
+            Self::Allocated => WeightWindow {
+                skip: if (base / WEIGHT_STAGGER_BYTES).is_multiple_of(2) {
+                    WEIGHT_STAGGER_BYTES
+                } else {
+                    0
+                },
+                size,
+            },
         }
     }
 }
@@ -1274,15 +1307,42 @@ mod tests {
             SegmentHold::Allocated.alloc_bytes(4097),
             2 * HOST_PAGE_BYTES
         );
-        // An owned weight region carries the one page its odd-page start may skip; a borrowed one
-        // is the placeholder, like any borrowed segment.
+    }
+
+    /// ⭐ AN OWNED WEIGHT REGION'S BYTES BEGIN ON AN ODD STAGGER PAGE, whatever page its allocation
+    /// begins on, and fit inside the allocation; a borrowed one is its whole placeholder.
+    #[test]
+    fn an_owned_weight_region_begins_on_an_odd_page() {
+        let page = WEIGHT_STAGGER_BYTES;
+        let extent = 3 * page + 1;
+        let held = SegmentHold::Allocated;
         assert_eq!(
-            SegmentHold::Allocated.weight_region_bytes(4097),
-            3 * HOST_PAGE_BYTES
+            held.weight_region_bytes(extent),
+            held.alloc_bytes(extent) + page
+        );
+        for base in [0, page, 2 * page, 7 * page, 40 * page] {
+            let w = held.weight_window(extent, base);
+            assert!(
+                !((base + w.skip) / page).is_multiple_of(2),
+                "base {base}: the weights begin on page {}",
+                (base + w.skip) / page
+            );
+            assert_eq!(w.size, held.alloc_bytes(extent));
+            assert!(w.skip + w.size <= held.weight_region_bytes(extent));
+        }
+        assert_eq!(held.weight_window(extent, 2 * page).skip, page);
+        assert_eq!(held.weight_window(extent, 7 * page).skip, 0);
+        let borrowed = SegmentHold::Borrowed;
+        assert_eq!(
+            borrowed.weight_region_bytes(1 << 30),
+            borrowed.alloc_bytes(1 << 30)
         );
         assert_eq!(
-            SegmentHold::Borrowed.weight_region_bytes(1 << 30),
-            SegmentHold::Borrowed.alloc_bytes(1 << 30)
+            borrowed.weight_window(1 << 30, 2 * page),
+            WeightWindow {
+                skip: 0,
+                size: borrowed.alloc_bytes(1 << 30)
+            }
         );
     }
 
