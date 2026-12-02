@@ -675,6 +675,24 @@ engine_version() { # key
                         || "${SPLASH_BIN}" --version | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 ;;
     esac 2>/dev/null || true
 }
+# The MLX runtime under an engine python runs (oMLX, mlx-lm): its mlx, mlx-metal and mlx-lm move
+# with a pip upgrade under the same engine version, and decide its kernels' speed.
+engine_runtime() { # key
+    local -a py
+    case "$1" in
+        omlx|omlx_tq) read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')" ;;
+        mlx_lm)       py=("${MLX_PYTHON}") ;;
+        *)            return 0 ;;
+    esac
+    [[ "${py[${#py[@]}-1]##*/}" == python* ]] || return 0
+    "${py[@]}" -c 'import importlib.metadata as m
+def v(p):
+    try:
+        return f"{p}={m.version(p)}"
+    except m.PackageNotFoundError:
+        return None
+print(",".join(x for x in map(v, ("mlx", "mlx-metal", "mlx-lm")) if x))' 2>/dev/null || true
+}
 pin_for() { # label -> its pinned version, or nothing; always succeeds (set -e). Any case.
     local p
     for p in ${PINS[@]+"${PINS[@]}"}; do
@@ -763,13 +781,14 @@ echo "output  : ${JSON}"
 # Launches actually discarded before COLD: the harness always primes once, and
 # run_ladder's throwaway call adds the rest (so 2 rounds up to 3).
 PRIME_LAUNCHES=$(( PRIME > 2 ? PRIME : (PRIME > 1 ? 3 : 1) ))
-# One line per engine for the JSON: key|label|installed|version|pin.
-ENGINE_INFO="scratchy|scratchy|1|${V_scratchy}|$(pin_for scratchy)"
+# One line per engine for the JSON: key|label|installed|version|pin|runtime.
+ENGINE_INFO="scratchy|scratchy|1|${V_scratchy}|$(pin_for scratchy)|"
 for row in "${ENGINE_ROWS[@]}"; do
     IFS='|' read -r key label binvar <<<"${row}"
     v="V_${key}"
     pl="${label}"; [[ "${key}" == omlx_tq ]] && pl=oMLX
-    ENGINE_INFO+=$'\n'"${key}|${label}|$(engine_on "${key}" "${binvar}" && echo 1 || echo 0)|${!v:-}|$(pin_for "${pl}")"
+    on=0; engine_on "${key}" "${binvar}" && on=1
+    ENGINE_INFO+=$'\n'"${key}|${label}|${on}|${!v:-}|$(pin_for "${pl}")|$( (( on )) && engine_runtime "${key}")"
 done
 PIN_PROBLEMS="$(printf '%s\n' ${pin_problems[@]+"${pin_problems[@]}"})"
 CLASS_TABLE="$(printf '%s\n' "${CLASSES[@]}")"
@@ -879,7 +898,7 @@ json.dump({
                  "concurrency_is": "offered (--max-concurrency), not the effective decode batch"},
              "comparison": {row.split("|")[0]: row.split("|")[2] == "1"
                             for row in e["ENGINE_INFO"].splitlines()[1:]},
-             "engines": [dict(zip(("key", "label", "installed", "version", "pin"), row.split("|")))
+             "engines": [dict(zip(("key", "label", "installed", "version", "pin", "runtime"), row.split("|")))
                          | {"installed": row.split("|")[2] == "1"}
                          for row in e["ENGINE_INFO"].splitlines()],
              "engine_versions": {row.split("|")[0]: row.split("|")[3] or None
@@ -1708,11 +1727,15 @@ rival_reused() { # key label model
     [[ -n "${SITE_REF}" ]] || { echo "--- $2: timing ${stem}: ${REUSE_OFF}"; return 1; }
     local v="V_$1" pl="$2"; [[ "$1" == omlx_tq ]] && pl=oMLX
     python3 - "${ROOT}" "${SITE_REF}" "data/metal/${slug}/" "${JSON}" "${stem}" "${id}" "$1" "$2" "$3" \
-        "${!v:-}" "$(pin_for "${pl}")" "${RAW}/reused-$1-${stem}" <<'PY' || return 1
+        "${!v:-}" "$(pin_for "${pl}")" "${RAW}/reused-$1-${stem}" "$(engine_runtime "$1")" <<'PY' || return 1
 import gzip, json, subprocess, sys
-root, ref, folder, js, stem, mid, key, label, served, version, pin, out = sys.argv[1:13]
+root, ref, folder, js, stem, mid, key, label, served, version, pin, out, runtime = sys.argv[1:14]
 SAME = ("axes", "grid_input", "grid_conc", "grid_users_output", "grid_output", "base", "workloads",
-        "task_max_prompt", "task_min_prompts", "min_rounds_per_cell", "accuracy_tasks", "task_sample")
+        "task_max_prompt", "task_min_prompts", "min_rounds_per_cell", "accuracy_tasks", "task_sample",
+        "grid_dataset", "sharegpt")
+# The Mac's own state that decides an engine's speed: its OS (Metal's driver and shader compiler),
+# its GPU wired limit and its power source.
+MACHINE = ("macos", "gpu_wired_limit_mb", "power")
 def git(*a):
     return subprocess.run(["git", "-C", root, *a], capture_output=True, check=True).stdout
 def timing(why):
@@ -1726,11 +1749,14 @@ try:
     if not timed:
         timing(f"no run of this Mac on {ref} timed it")
     r, m = max(timed, key=lambda t: t[0]["generated_utc"])
-    now, then = json.load(open(js))["config"], r["config"]
+    run = json.load(open(js))
+    now, then = run["config"], r["config"]
     eng = next((e for e in then.get("engines") or [] if e["key"] == key), {})
     old, new = then.get("scaling") or {}, now.get("scaling") or {}
     changed = [f"{what} {a} -> {b}" for what, a, b in [
         ("version", eng.get("version"), version), ("pin", eng.get("pin"), pin),
+        ("runtime", eng.get("runtime"), runtime or None),
+        *((f, r["machine"].get(f), run["machine"].get(f)) for f in MACHINE),
         ("checkpoint", m.get("model_id"), mid),
         ("served", ((m.get("engine_models") or {}).get(key) or {}).get("model"), served),
         ("scenarios", then.get("scenarios"), now.get("scenarios")),
@@ -1741,7 +1767,7 @@ day = r["generated_utc"][:10]
 if changed:
     timing(f"{'; '.join(changed)} (since {day})")
 open(out, "w").write(r["generated_utc"] + "\n")
-print(f"--- {label}: reusing {day}'s numbers for {stem} (same version, checkpoint and tasks)")
+print(f"--- {label}: reusing {day}'s numbers for {stem} (same version, runtime, checkpoint, tasks and Mac state)")
 PY
     # --resume keeps an earlier attempt's cells; a reused rival has none of this run's.
     rm -f "${RAW}/scale-$1-${stem}".*.json
