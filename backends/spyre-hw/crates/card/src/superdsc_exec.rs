@@ -29,8 +29,8 @@ use tracing::{debug, info};
 
 use crate::cb_plan;
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, ComputeWireBatch, DevAddr, H2dPin, HwError,
-    PeerLink, ReadPeek, ReadSignal, Stream,
+    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
+    HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
@@ -148,6 +148,49 @@ fn pages_of(len: usize) -> usize {
 /// nobody's to read.
 fn staging_extent(bytes: u64) -> u64 {
     pages_of(bytes.max(128) as usize) as u64
+}
+
+/// ⭐ THE WEIGHTS BEGIN ON AN ODD PAGE — a session's region for a weight region (the weight segment
+/// or an extra weight bank) of `bytes` logical bytes held as `hold`. A borrowed one is its
+/// placeholder, as any borrowed segment's. An owned one is allocated
+/// `SegmentHold::weight_region_bytes` — the bytes the bake's residency charges — and addressed as
+/// the window one page shorter whose first byte is a [`HOST_PAGE`] of odd index; the window is the
+/// extent [`staging_extent`] gives the region's host twin.
+///
+/// Decode reads every weight on every token, and its speed follows the page the weights begin on.
+/// MEASURED on granite-3.1-8b tp/4 (#1429 7353653314): the same weights and programs, the weight
+/// segment's base walked one page at a time through every page of 32 KiB, two rounds agreeing to
+/// 0.03 ms — 38.48–38.57 ms a token at every base on an even page, 38.01–38.16 at every base on an
+/// odd one. Where the base falls is otherwise whatever the sessions allocated ahead of it left the
+/// allocator's cursor at, so a prefill bundle 28 KiB larger moved it from an odd page to an even one
+/// and cost decode 0.5 ms a token. So the region carries one page past the weights and they begin on
+/// whichever of its first two pages is odd: the base's parity is this law's, never the cursor's.
+fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
+    card: &CardRuntime<'_, T>,
+    hold: scratchy_spyre_bundle::SegmentHold,
+    bytes: u64,
+) -> Result<DevAddr> {
+    let region = staging_extent(hold.weight_region_bytes(bytes));
+    let whole =
+        DevAddr::alloc(card, ByteSize(region), MemoryType::Tensor).map_err(|e| anyhow!("{e}"))?;
+    if hold == scratchy_spyre_bundle::SegmentHold::Borrowed {
+        return Ok(whole);
+    }
+    let page = HOST_PAGE as u64;
+    let Some(first) = whole.chunk0() else {
+        bail!("a weight region of {region} B was allocated with no chunk");
+    };
+    let skip = if (first.offset.0 / page).is_multiple_of(2) {
+        page
+    } else {
+        0
+    };
+    Ok(DevAddr::from_chunk(Chunk0 {
+        region: first.region,
+        offset: ByteOffset(first.offset.0 + skip),
+        size: ByteSize(region - page),
+        domain: first.domain,
+    }))
 }
 
 /// Why a host shadow buffer could not be made: the kernel's errno, by stage.
@@ -3148,18 +3191,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             } else {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
-            let bytes = hold.alloc_bytes(self.segment_bytes[i]);
             // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
             // at the same page-rounded extent its host shadow is, so the boot send's
             // rounded prefix walks inside it (a raw-sized region stops the walk one page
-            // short; `DevAddr::alloc`'s own granularity is not this law).
-            self.seg_addr[i] = Some(
+            // short; `DevAddr::alloc`'s own granularity is not this law). The weights begin on an
+            // odd page ([`alloc_weight_region`]).
+            let bytes = self.segment_bytes[i];
+            let region = if i == SEG_WEIGHT.get() {
+                alloc_weight_region(self.card, hold, bytes)
+            } else {
                 DevAddr::alloc(
                     self.card,
-                    ByteSize(staging_extent(bytes)),
+                    ByteSize(staging_extent(hold.alloc_bytes(bytes))),
                     MemoryType::Tensor,
                 )
-                .map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
+                .map_err(|e| anyhow!("{e}"))
+            };
+            self.seg_addr[i] = Some(
+                region.map_err(|e| anyhow!("prepare: seg{i} alloc of {bytes} B failed: {e}"))?,
             );
         }
         // ⭐ AND ONE REGION PER EXTRA WEIGHT BANK, immediately after the weight segment's own —
@@ -3177,21 +3226,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             } else {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
-            let bytes = hold.alloc_bytes(self.weight_bank_bytes[b]);
-            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above.
-            self.weight_bank_addr[b] = Some(
-                DevAddr::alloc(
-                    self.card,
-                    ByteSize(staging_extent(bytes)),
-                    MemoryType::Tensor,
-                )
-                .map_err(|e| {
+            // ⭐ The weight banks' DEVICE TWIN of the same law — see the segment loop above — and a
+            // bank begins on an odd page, as bank 0 does ([`alloc_weight_region`]).
+            let bytes = self.weight_bank_bytes[b];
+            self.weight_bank_addr[b] =
+                Some(alloc_weight_region(self.card, hold, bytes).map_err(|e| {
                     anyhow!(
                         "prepare: weight bank {} alloc of {bytes} B failed: {e}",
                         b + 1
                     )
-                })?,
-            );
+                })?);
         }
         // ⭐ AND ONE REGION PER LAYER PAST BANK 0 — each layer's KV pools are their own allocation
         // (`place_kv_pools`). A borrowing session takes the owner's regions at

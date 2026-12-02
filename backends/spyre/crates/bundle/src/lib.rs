@@ -167,10 +167,10 @@ impl SegmentHold {
     /// The smallest region a segment is allocated as — an empty segment's, and a borrowed one's: `tensor_allocs` is positional, so every segment has an address, and a borrowed one's is replaced by the owner's region at alias.
     pub const PLACEHOLDER_BYTES: u64 = 128;
 
-    /// ⭐ THE BYTES A SESSION ALLOCATES FOR A SEGMENT (or an extra weight bank) of `extent` bytes held
-    /// this way — its region at the host page cover ([`page_cover`]) of the extent, or of the
-    /// placeholder for a borrowed or empty one — the ONE statement the card's `prepare` allocates by
-    /// and the bake's residency charges by.
+    /// ⭐ THE BYTES A SESSION ALLOCATES FOR A SEGMENT of `extent` bytes held this way — its region at
+    /// the host page cover ([`page_cover`]) of the extent, or of the placeholder for a borrowed or
+    /// empty one — the ONE statement the card's `prepare` allocates by and the bake's residency
+    /// charges by. A weight region adds the page [`Self::weight_region_bytes`] states.
     pub const fn alloc_bytes(self, extent: u64) -> u64 {
         page_cover(match self {
             Self::Borrowed => Self::PLACEHOLDER_BYTES,
@@ -182,6 +182,18 @@ impl SegmentHold {
                 }
             }
         })
+    }
+
+    /// ⭐ THE BYTES A SESSION ALLOCATES FOR A WEIGHT REGION — the weight segment or an extra weight
+    /// bank — of `extent` bytes held this way: [`Self::alloc_bytes`], plus, for a region the session
+    /// owns, the one [`HOST_PAGE_BYTES`] the card skips when the region would begin on an even page,
+    /// so the weights begin on an odd one (the card's `alloc_weight_region`). The ONE statement
+    /// `prepare` allocates a weight region by and the bake's residency charges one by.
+    pub const fn weight_region_bytes(self, extent: u64) -> u64 {
+        match self {
+            Self::Allocated => self.alloc_bytes(extent) + HOST_PAGE_BYTES,
+            Self::Borrowed => self.alloc_bytes(extent),
+        }
     }
 }
 
@@ -1261,6 +1273,16 @@ mod tests {
         assert_eq!(
             SegmentHold::Allocated.alloc_bytes(4097),
             2 * HOST_PAGE_BYTES
+        );
+        // An owned weight region carries the one page its odd-page start may skip; a borrowed one
+        // is the placeholder, like any borrowed segment.
+        assert_eq!(
+            SegmentHold::Allocated.weight_region_bytes(4097),
+            3 * HOST_PAGE_BYTES
+        );
+        assert_eq!(
+            SegmentHold::Borrowed.weight_region_bytes(1 << 30),
+            SegmentHold::Borrowed.alloc_bytes(1 << 30)
         );
     }
 
