@@ -30,9 +30,9 @@ pub fn matmul_opspec(
     w_name: &str,
     o_name: &str,
 ) -> Result<OpSpec, String> {
-    // The untyped wrapper boundary: this signature predates the typed run, and its callers are the
-    // dense-projection lowerings whose dims are unambiguous token rows / feature widths — none of
-    // them a batch of requests, so the proven form is stated here, not defaulted below.
+    // The untyped wrapper boundary: its callers are the dense-projection lowerings whose dims are
+    // unambiguous token rows / feature widths — none of them a batch of requests, so the proven
+    // form is stated here, not defaulted below.
     matmul_opspec_off::<Fp16>(
         MatM::of_token_rows(m),
         MatN::of_out_features(n),
@@ -71,8 +71,8 @@ pub fn matmul_opspec_off<DF: DataFormat>(
     w_off: u32,
     o_off: u32,
 ) -> Result<OpSpec, String> {
-    // Default work-division = the monolith cost-model split. The Kani-verified tower drives its OWN
-    // (`CoreSplit`) via `matmul_opspec_split`, reusing everything below the split.
+    // Default work-division = the monolith cost-model split. A caller with its own division
+    // (`CoreSplit`) drives `matmul_opspec_split` directly, reusing everything below the split.
     matmul_opspec_off_operands::<DF>(
         m,
         n,
@@ -155,10 +155,10 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
 
 /// THE KERNEL'S OPERAND POSITION in every matmul this module builds — `[a, w, o]`, so 1.
 ///
-/// ⭐ NAMED HERE, IN THE MODULE THAT ORDERS THE OPERANDS, so nobody downstream re-derives it. The
-/// gathered assembler used to pass a literal `1` from two files away; a reordering of `[a, w, o]`
-/// would have made that literal point at the ACTIVATION, gathering the query stream through the KV
-/// page table — a clean bake and complete nonsense.
+/// ⭐ NAMED HERE, IN THE MODULE THAT ORDERS THE OPERANDS, so nobody downstream re-derives it: a
+/// positional literal stated at a distance survives a reordering of `[a, w, o]` and then points at
+/// the ACTIVATION, gathering the query stream through the KV page table — a clean bake and
+/// complete nonsense.
 const KERNEL_OPERAND: usize = 1;
 
 /// [`matmul_opspec_off_operands_phys`] WITH ITS KERNEL READ THROUGH AN INDEX — the hardware gather.
@@ -431,15 +431,16 @@ pub fn matmul_opspec_split<DF: DataFormat, S>(
     w_off: u32,
     o_off: u32,
     operand_df: Df,
-    // WHICH walk pair the batch>1 arm declares — see [`SharedKernelBmmForm`]. The live callers pick
-    // the splitter from this same value (`matmul_split_map_for`); the Kani seam injects its own
-    // splitter and states the proven form.
+    // WHICH walk pair the batch>1 arm declares — see [`SharedKernelBmmForm`]. The typed doors pick
+    // the splitter from this same value (`matmul_split_map_for`); an injectable-splitter caller
+    // supplies its own and states the proven form.
     form: SharedKernelBmmForm,
     // ⛔ THE TWO BATCHED OPERANDS' REAL HEAD STRIDES, so this builder can refuse a walk that would
     // step into another head. `None` ONLY at `batch <= 1`, where there is no `y` and the question does
     // not exist — and the only producer of a `Some` is `MatY::of_gqa_group`, which cannot be called
     // without both placements. This raw seam takes them as a value because it takes every other extent
-    // as a value too (the Kani tower drives it); the TYPED door above is where they are demanded.
+    // as a value too (the injectable-splitter seam drives it); the TYPED door above is where they
+    // are demanded.
     batch_strides: Option<crate::sdsc_abstract::BatchStrides>,
     splitter: S,
 ) -> Result<OpSpec, String>
@@ -500,8 +501,7 @@ where
         d.df = operand_df;
     }
     // LOWER to TileIR: this matmul's iteration domain + kind, ONE `TileOp` declaration instead of the
-    // inline `WorkPlan::divide` + hand-picked residency call — reached from the REAL `lower_one_node`
-    // SubtileTape dispatch (every `SubOp::MatmulTile`), same pattern as `pointwise_opspec`/
+    // inline `WorkPlan::divide` + hand-picked residency call — same pattern as `pointwise_opspec`/
     // `reduce_opspec_df`. `DF::DF` bridges the compile-time format marker to the runtime `Df`
     // `TileOp::resident_bytes` dispatches on (fp8 ⇒ its 1-byte operand path, unchanged).
     let tile_op = TileOp::new(

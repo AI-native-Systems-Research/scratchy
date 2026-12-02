@@ -62,7 +62,7 @@ pub fn matmul_dims<DF: DataFormat>(
 
 // The matmul cost-model splitter as a [`crate::superdsc_opspec::WorkPlan`] splitter: maps the
 // `(b,m,n,k)` cost split onto the named dims (m→mb, n→out, k→in, b→x). Reuses the existing
-// `matmul_split_plan`/`matmul_cost_split`/`core_split` (the live emitter's cost-model search)
+// `matmul_split_plan`/`matmul_cost_split`/`core_split` (`crate::work`'s cost-model search)
 // verbatim.
 // ⛔⛔⛔ THE THREAD-LOCAL `ROWS_ARE_REQUESTS` FLAG WAS DELETED HERE, AND IT WAS THE ROOT OF THE RAGGED
 // BATCH-DECODE BUG. It held the single most semantically important fact about a bundle — whether a query

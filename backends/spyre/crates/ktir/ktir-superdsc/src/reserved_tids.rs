@@ -66,9 +66,9 @@ pub const RMS_HALF_TID: u32 = u32::MAX - 6;
 
 /// RESERVED tensor id for the RMSNorm `1/cols` constant (`[1,stick]`, worker-bound = `1/hidden`). Used
 /// ONLY by the mq>1 (prefill) SUM-BASED amax: reduce-MAX is unusable on a multi-row TENSOR (returns seed 0
-/// even with a per-row mb=1 slice — CONFIRMED, Kani `rmsnorm_max_reduce_seeds_on_multirow_tensor`), so amax
+/// even with a per-row mb=1 slice — CONFIRMED), so amax
 /// = `sum|x|` via a MULTI-ROW SUM. Pre-scaling `|x|·(1/cols)` before the sum keeps every partial ≤ max|x| ≤
-/// fp16-max (no overflow, Kani `rmsnorm_sumbased_amax_finite`); `ramax = recip(mean|x|)·(1/cols) = 1/sum|x|`.
+/// fp16-max (no overflow); `ramax = recip(mean|x|)·(1/cols) = 1/sum|x|`.
 pub const RMS_INVCOLS_TID: u32 = u32::MAX - 11;
 
 /// DIAGNOSTIC (2026-07-08): a persistent seg0 probe tid holding LAYER-0's `new_v` (the V-proj output,
@@ -128,7 +128,7 @@ pub const IDENTITY_TID: u32 = u32::MAX - 19;
 /// `i == `[`selector_head_src_col`](crate::sdsc_abstract::selector_head_src_col)`(h,hd,j)` — so
 /// `matmul(q[mq,nqh·hd], Sel_h) = q_h[mq,hd]` = head h's columns, written head-major at `h·mq·hd`. The
 /// ONLY deployed way to head-major-ize row-major q/k/v for the per-head mq>1 attention ops (a strided
-/// read / 3D reshape / restickify all fail — see [`kt_write_off`] + Kani `selector_extracts_head_column`).
+/// read / 3D reshape / restickify all fail — see [`kt_write_off`]).
 /// Fixed (position/layer-independent) ⇒ bound ONCE at prepare, like [`ROPE_P_TID`]. Placed only when the
 /// tape has an mq>1 `AttnDecode` (the prefill bundle); the mq=1 decode bundle never references it.
 ///
@@ -151,7 +151,7 @@ pub const SELT_HEADMAJOR_TID: u32 = u32::MAX - 9;
 /// The head-major K/V selector writes only the `mqu` REAL rows of `kh`/`vh` (`[nkvh, mqp, hd]`); rows
 /// `[mqu..mqp)` (stick padding) are UNINITIALIZED. The restickify+score then reads those as garbage K in
 /// the masked padding columns `[mqu..mqp)`, and the NO-MAX softmax `exp(garbage·scale + MASK_NEG)`
-/// OVERFLOWS to inf (Kani `prefill_softmax_padding_must_be_zeroed`, fail-first) → the whole prefill goes
+/// OVERFLOWS to inf → the whole prefill goes
 /// inf. Copying this zero into `kh`/`vh` padding rows makes the padding-col score 0 ⇒ `exp(MASK_NEG)=0`
 /// (safe). Placed only when the tape has an mq>1 AttnDecode.
 pub const ATTN_ZERO_TID: u32 = u32::MAX - 10;

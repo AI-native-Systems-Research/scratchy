@@ -3,7 +3,7 @@
 //!     cost-model-splitter adapter (the matmul analogue of the shared `distribute_cores` the
 //!     pointwise/reduce families use). `matmul_split_plan`/`matmul_cost_split`/`core_split` (the
 //!     actual cost-model search) are genuinely shared infrastructure, not TileIR→SdscOp
-//!     translation, so they stay in the live emitter and are imported by name, same pattern as
+//!     translation, so they live in [`crate::work`] and are imported by name, same pattern as
 //!     `distribute_cores` for the other families.
 //!   - [`opspec`] — the PRIMITIVE (one `TileOp`/tiling call in, one `OpSpec` out, no internal
 //!     decomposition) opspec builders: `matmul_opspec`, `matmul_opspec_off`, `matmul_opspec_split`.

@@ -12,19 +12,17 @@
 //!   - [`matmul`] — the matmul family (plus its dim-vocabulary/cost-model-splitter helpers).
 //!
 //! All PRIMITIVE (non-decomposing: one `TileOp`/tiling call in, one `OpSpec`/`EmittedOp` out)
-//! TileIR→SdscOp entry points for these families live here for real — moved out of the live
-//! emitter (`crate::lower_subtile_tape_to_superdsc`), which now `use`s them by name so every
-//! existing unqualified call site there is unaffected. Re-exported flat at this module's own path
-//! (`crate::ir::bridge::tiled_op_sdsc_op::foo`) so no caller needed to change when this split from
-//! one file into three.
+//! TileIR→SdscOp entry points for these families live here; the emit layer (`crate::emit`) and the
+//! spyre crate's `lower_subtile_tape_to_superdsc` facade `use` them by name. Re-exported flat at
+//! this module's own path (`crate::ir::bridge::tiled_op_sdsc_op::foo`) so external callers resolve
+//! through it.
 //!
 //! The COMPOSITE-op decomposition itself (RoPE's rotate+xc+rs+add, AttnDecode's fused attention,
-//! SiluMul's internal multi-op sequence, and the `lower_*_node` dispatch functions) still lives in
-//! the live emitter: each of those already calls through to these families' functions as its own
-//! OWN primitive-op building blocks. RmsNorm's decomposition ([`rmsnorm`]) has moved here —
+//! SiluMul's internal multi-op sequence) lives in the walk (`crate::emit::whole_function`):
+//! each of those calls through to these families' functions as its own
+//! OWN primitive-op building blocks. RmsNorm's decomposition ([`rmsnorm`]) lives here —
 //! it is the first composite decomposer ported, matching torch-spyre's `spyre_rms_norm` exactly
-//! (see that module's doc). Migrating the *remaining* composite decomposers here too is real,
-//! ongoing work, not yet complete for RoPE/AttnDecode/SiluMul.
+//! (see that module's doc).
 //!   - [`rmsnorm`] — torch-spyre `spyre_rms_norm`, one formula for every row count.
 
 pub mod matmul;

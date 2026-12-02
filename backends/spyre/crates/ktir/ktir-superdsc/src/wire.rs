@@ -2907,7 +2907,7 @@ pub const SEGMENT_SIZE: u64 = 0x4_0000_0000;
 /// emit each address as `arith.addi %segbase_{seg}, off` — the torch-spyre
 /// `kernel_derived` scheme (`generate_bundle`), whose SHARED per-value operand SSA
 /// (vs a fresh `arith.constant` per per-core symbol) is what dxp's symbol machinery
-/// accepts. Kani-verified (`hbm_seg_off_reconstructs_address`).
+/// accepts.
 pub fn hbm_seg_off(addr: u64) -> (u64, u64) {
     (addr / SEGMENT_SIZE, addr % SEGMENT_SIZE)
 }

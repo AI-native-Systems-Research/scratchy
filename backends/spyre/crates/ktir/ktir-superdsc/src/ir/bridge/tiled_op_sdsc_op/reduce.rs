@@ -326,9 +326,8 @@ pub fn reduce_opspec_df_divided(
 ) -> Result<OpSpec, String> {
     let (rows, cols) = (rows_e.get(), cols_e.get());
     // LOWER to TileIR: this reduce's iteration domain + kind, ONE `TileOp` declaration instead of
-    // the inline `WorkPlan::divide` + hand-picked `pointwise_lx_resident` closure — reached from the
-    // REAL `lower_one_node` SubtileTape dispatch (every reduce: rmsnorm's mean, softmax's max/sum,
-    // fp8's amax), same as `pointwise_opspec`. The kind comes off the DDL's own input arity, and the
+    // the inline `WorkPlan::divide` + hand-picked `pointwise_lx_resident` closure — same pattern as
+    // `pointwise_opspec`. The kind comes off the DDL's own input arity, and the
     // seeded accum is charged at its TRUE one-stick-per-row size — see [`reduce_tile_kind`].
     let (dims, kind, stick_elems) = reduce_dims_kind(op, rows_e, cols_e, df)?;
     // The pad-lane mask, stated before anything else so an unmaskable shape (fp32 + pad) is a

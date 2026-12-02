@@ -523,7 +523,7 @@ impl ActiveCap {
     ///
     /// Correct because the new-token block is already the `first` block: with `first` it writes
     /// `run_m`/`run_l`/`run_o` directly rather than folding, and the finalize is `out = run_o / run_l`
-    /// — which for a single block is exactly `exp(s - max) / sum`. (`assemble_attn`'s note that the
+    /// — which for a single block is exactly `exp(s - max) / sum`. (The old emitter's note that the
     /// seed "is still followed by at least one prefix-block combine" describes the numerical ORDERING
     /// argument for seeding from the new block, not a correctness requirement for a combine to exist.)
     ///
@@ -568,9 +568,7 @@ impl ActiveCap {
     /// Empty when `cap` is small enough that no interior rung fits (⇒ single full-cap bundle = disabled).
     pub fn decode_ladder(cap: u32) -> Vec<ActiveCap> {
         let stick = Fp16::ELEMS_PER_STICK;
-        // THE LADDER, and there is no other. It used to sit behind
-        // `SCRATCHY_SUPERDSC_DECODE_RUNGS`, so which rungs a bundle baked depended on the shell
-        // that ran the build.
+        // THE LADDER, and there is no other.
         //
         // Geometric: each rung bounds the decode sweep to ~2x the true length. The low rungs
         // (64/128/256) recover short-context tok/s; the high rungs (1024/2048) keep long context
@@ -643,8 +641,8 @@ pub struct KtirNode {
     ///
     /// ⛔ AND IT CANNOT BE THE PROGRAM'S NAME. A program is named `<kind>_s<node index>` and MUST be
     /// (the emulator keys functions by name and the front end column-chunks one wide node into
-    /// several nodes sharing ONE output tensor, so `_o{tid}` collides — MEASURED, see the deleted
-    /// builder's note). So the node's output tensor is stated here, by the producer that built both halves.
+    /// several nodes sharing ONE output tensor, so `_o{tid}` collides — MEASURED).
+    /// So the node's output tensor is stated here, by the producer that built both halves.
     ///
     /// ⭐ THIS ONE STAYS, AND IT IS A BINDING, NOT A SIDECAR. Unlike the shapes and the constants that
     /// used to sit beside it, no reading can recover this: the extraction's parameters are the staging

@@ -31,9 +31,9 @@ use crate::sdsc_abstract::QueryRowCount;
 pub(crate) use crate::superdsc_opspec::{InAxis, MbAxis, OutAxis, WalkAxis, YAxis};
 
 /// ⭐ WHICH FORM a SHARED-KERNEL batched (`y > 1`, 2-D-kernel) matmul takes: the RUNG REGIME it is
-/// emitted under, carried as a VALUE of that regime's sealed type. Threaded from `assemble_attn`
-/// down through the opspec builders — no env var, no thread-local, no site that infers it from a
-/// row count. The declared rank-3 walk ORDER and the work-division policy are not stored here at
+/// emitted under, carried as a VALUE of that regime's sealed type. Threaded from the caller that
+/// parsed the bundle's row kind down through the opspec builders — no env var, no thread-local, no
+/// site that infers it from a row count. The declared rank-3 walk ORDER and the work-division policy are not stored here at
 /// all: both are ASSOCIATED to the regime type ([`RungRegime`]), so this form can only relay them,
 /// never recombine them.
 ///
@@ -41,8 +41,8 @@ pub(crate) use crate::superdsc_opspec::{InAxis, MbAxis, OutAxis, WalkAxis, YAxis
 ///   * [`SharedKernelBmmForm::of_attn_rows`] — the attention emitter's ONE parse boundary, and the
 ///     ONLY constructor that can yield the request-batch regime;
 ///   * [`SharedKernelBmmForm::batch_inner_proven`] — for every batched matmul that is not
-///     attention decode (the dense wrappers, the Kani-tower seam, the fp8 chain): the walk those
-///     callers have always emitted. It demands a [`NonAttnBmmSite`] witness, mintable only inside
+///     attention decode (the dense wrappers, the injectable-splitter seam, the fp8 chain): the walk
+///     those callers have always emitted. It demands a [`NonAttnBmmSite`] witness, mintable only inside
 ///     the matmul wrapper module and the tape lowering — the attention emitter owns neither, so
 ///     inside it this door does not open and `of_attn_rows` is the only source of a form.
 ///
@@ -86,8 +86,8 @@ impl SharedKernelBmmForm {
         SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
     }
 
-    /// Every batched matmul OUTSIDE the attention emitter: the dense/bmm wrappers, the Kani-tower
-    /// seam, the fp8 chain. None of them has request rows, so none of them can be the rung the
+    /// Every batched matmul OUTSIDE the attention emitter: the dense/bmm wrappers, the
+    /// injectable-splitter seam, the fp8 chain. None of them has request rows, so none of them can be the rung the
     /// corrected walk exists for — they keep the walk they have always emitted. Inside the
     /// attention emitter this constructor is not a door: it takes a [`NonAttnBmmSite`] witness,
     /// and both witness mints live in modules the attention emitter is not part of — the block
@@ -149,14 +149,15 @@ mod site_sealed {
 /// what [`SharedKernelBmmForm::batch_inner_proven`] charges at its door: the proven batch-inner
 /// walk is only mintable by a module that holds one of these, and the two mints —
 /// [`MatmulWrapperSite::witness`] (the matmul wrapper family: the untyped dense wrapper and the
-/// Kani-tower seam) and `TapeLoweringSite::witness` (the tape lowering's dense/fp8/RoPE/krep/vrep
+/// injectable-splitter seam) and `TapeLoweringSite::witness` (the tape lowering's dense/fp8/RoPE/krep/vrep
 /// wrappers) — are each private to their owning module. The attention emitter owns neither, so an
 /// attention builder cannot state the proven form locally; its one source of a form is
 /// [`SharedKernelBmmForm::of_attn_rows`].
 pub(crate) trait NonAttnBmmSite: site_sealed::Sealed {}
 
 /// The matmul wrapper family's [`NonAttnBmmSite`]: [`super::opspec::matmul_opspec`] (the untyped
-/// dense-projection wrapper) and [`super::assemble::assemble_matmul_split`] (the Kani-tower seam).
+/// dense-projection wrapper) and [`super::assemble::assemble_matmul_split`] (the
+/// injectable-splitter seam).
 /// The private field seals construction into [`Self::witness`], whose visibility is the matmul
 /// module.
 pub(crate) struct MatmulWrapperSite(());
@@ -450,8 +451,7 @@ impl Fp8KernelKRows {
 /// device offset must use THAT layout, not the flat 128-stick `for_view_df` model:
 /// `(n/64)·(K·64) + (n%64) + (i/2)·128 + (i%2)·64`. For the decode out-split corner
 /// (`i = 0`, `n = c·perN`, `perN % 64 == 0`) this is `c·perN·K` — per-core-contiguous.
-/// Every stride here is NAMED by its parameter's axis type; the bare-`corner[_]`
-/// arithmetic this replaces carried the same numbers with no axis attached.
+/// Every stride here is NAMED by its parameter's axis type.
 pub(crate) const fn fp8_kernel_stage_off(
     i: Corner<InAxis>,
     n: Corner<OutAxis>,

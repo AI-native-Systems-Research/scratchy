@@ -177,10 +177,10 @@ fn out_width_the_weight_holds(
     }
 }
 
-/// [`assemble_matmul_seeded`] with an INJECTABLE work-division `splitter` — the Kani-verified tower's
-/// entry point. It supplies a `CoreSplit`-derived splitter (the PROVEN 32-core partition) and reuses this
-/// ABI emit (`matmul_opspec_split` → `emit_sdsc_tiled`). Returns `Result` (no panic) so the tower keeps its
-/// `Result`-based error flow; a bad shape is an `Err`, surfaced by the caller.
+/// [`assemble_matmul_seeded`] with an INJECTABLE work-division `splitter`: the caller supplies a
+/// `CoreSplit`-derived splitter (the PROVEN 32-core partition) and this entry point reuses the
+/// ABI emit (`matmul_opspec_split` → `emit_sdsc_tiled`). Returns `Result` (no panic); a bad shape
+/// is an `Err`, surfaced by the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_matmul_split<T: crate::collective::Tp>(
     op_name: &str,
@@ -207,10 +207,10 @@ pub fn assemble_matmul_split<T: crate::collective::Tp>(
         0,
         0,
         <Fp16 as DataFormat>::DF,
-        // The tower's shapes are not attention decode rows; they keep the proven walk pair.
+        // The caller's shapes are not attention decode rows; they keep the proven walk pair.
         SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness()),
-        // No head axis to state: the Kani tower's seam drives dense shapes, never a GQA group, so
-        // there are no per-head placements and the stride check has nothing to compare.
+        // No head axis to state: this seam drives dense shapes, never a GQA group, so there are no
+        // per-head placements and the stride check has nothing to compare.
         None,
         splitter,
     )
@@ -670,17 +670,11 @@ mod out_width_caps {
     }
 }
 
-// ⛔⛔⛔ WHAT WAS HERE, AND WHY IT IS GONE: `assemble_matmul_requests_off_maybe_epilogue` — the
-// per-batch-3-D-KERNEL bmm carrying a `RequestAxis`, built for the collapsed fold's two legs. Its form
-// is REFUTED ON CARD. A `[y,in,out]` kernel gives every core its own weight start, so with `mb` pinned
+// ⛔⛔⛔ THE PER-BATCH-3-D-KERNEL BMM THAT USED TO LIVE HERE IS REFUTED ON CARD. A `[y,in,out]`
+// kernel gives every core its own weight start, so with `mb` pinned
 // to 1 and a one-stick `out` the `y` split IS `numCoresUsed_`, and the launch faulted at
 // `job_bin_ptr + numCoresUsed_*128` — one flit past the program's per-core patch table — at rungs 2, 4
 // and 8 alike, syndrome `0xc00` / locator `0x2` / cases `[PrepZeroFlitCnt,PrepSwVer]` bit-identical with
 // only the index moving. Rung 4 closed it: `{mb:1, y:4}` is the on-hardware-proven solo-decode split, so
-// the split VALUE is exonerated and the kernel RANK is what the address is made of.
-//
-// The collapsed fold now emits one op per (request, kv head) through
-// `assemble_matmul_off_phys_m_with_epilogue` — the SHIPPED shared-2-D-kernel form, `y` on the GQA group —
-// and reaches request `r`'s block by a baked offset (`GatherScratch::kernel_row_off`). Nothing in
-// attention declares a 3-D kernel any more, which is asserted on the emitted descriptors by
-// `zz_the_declared_y_of_every_gathered_op`.
+// the split VALUE is exonerated and the kernel RANK is what the address is made of. Attention emits
+// no 3-D kernel; nothing here may reintroduce one for a per-batch form.
