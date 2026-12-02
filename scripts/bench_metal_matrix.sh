@@ -788,7 +788,8 @@ for row in "${ENGINE_ROWS[@]}"; do
     v="V_${key}"
     pl="${label}"; [[ "${key}" == omlx_tq ]] && pl=oMLX
     on=0; engine_on "${key}" "${binvar}" && on=1
-    ENGINE_INFO+=$'\n'"${key}|${label}|${on}|${!v:-}|$(pin_for "${pl}")|$( (( on )) && engine_runtime "${key}")"
+    rt=; (( on )) && rt="$(engine_runtime "${key}")"
+    ENGINE_INFO+=$'\n'"${key}|${label}|${on}|${!v:-}|$(pin_for "${pl}")|${rt}"
 done
 PIN_PROBLEMS="$(printf '%s\n' ${pin_problems[@]+"${pin_problems[@]}"})"
 CLASS_TABLE="$(printf '%s\n' "${CLASSES[@]}")"
@@ -1745,16 +1746,20 @@ def snapshot(repo):
     ref = os.path.join(hub, "models--" + repo.split(":", 1)[0].replace("/", "--"), "refs", "main")
     return open(ref).read().strip() if os.path.exists(ref) else None
 def bench_code(sha):
-    """Whether the bench client that measured that run (crates/benches/src) differs from this one's."""
+    """Whether the bench client that measured that run (crates/benches/src) differs from the one
+    this run builds, uncommitted edits included."""
     run = lambda *a: subprocess.run(["git", "-C", root, *a], capture_output=True).returncode
     if not sha or run("cat-file", "-e", f"{sha}^{{commit}}"):
         return "unknown"
-    return "changed" if run("diff", "--quiet", sha, "HEAD", "--", "crates/benches/src") else None
+    return "changed" if run("diff", "--quiet", sha, "--", "crates/benches/src") else None
 def git(*a):
     return subprocess.run(["git", "-C", root, *a], capture_output=True, check=True).stdout
 def timing(why):
     print(f"--- {label}: timing {stem}: {why}")
     sys.exit(1)
+# An engine on MLX whose runtime could not be read is timed: an unknown runtime matches nothing.
+if key in ("omlx", "omlx_tq", "mlx_lm") and not runtime:
+    timing("its MLX runtime could not be read")
 try:
     runs = [json.loads(gzip.decompress(git("show", f"{ref}:{p}")))
             for p in git("ls-tree", "--name-only", ref, folder).decode().split() if p.endswith(".json.gz")]
