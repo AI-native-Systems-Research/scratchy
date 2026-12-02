@@ -436,12 +436,9 @@ pub trait DeviceGen {
     const NUM_SEGMENTS: usize;
     /// The bytes one segment may hold.
     const MAX_SEGMENT_BYTES: u64;
-    /// The period of the address a resident weight region's base is placed at: it begins at
-    /// [`Self::WEIGHT_BASE_RESIDUE_BYTES`] modulo this (`scratchy_spyre_bundle::WeightWindow`).
-    const WEIGHT_BASE_PERIOD_BYTES: u64;
-    /// The residue, modulo [`Self::WEIGHT_BASE_PERIOD_BYTES`], a resident weight region's base is
-    /// held at, so nothing allocated ahead of the weights moves where decode streams them from.
-    const WEIGHT_BASE_RESIDUE_BYTES: u64;
+    /// The device page a resident weight region's base staggers by: weights stream fastest from a
+    /// base that is an ODD multiple of it (`scratchy_spyre_bundle::WeightWindow`).
+    const WEIGHT_STAGGER_BYTES: u64;
     /// The tensor memory this card holds for the program's buffers, in
     /// bytes — the LPDDR left after the program regions are reserved. The
     /// ceiling a budget over the card's tensors is spent from, carried as
@@ -949,26 +946,14 @@ impl DeviceGen for Gen1 {
     /// `MAX_REGION_BYTES`, which the target crate pins equal.
     const MAX_SEGMENT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-    /// WEIGHT BASE = 0x1D000 modulo 128 KiB, HELD. Decode streams every weight on every token, and
-    /// its speed follows where the weights' base sits. MEASURED on the card (scratchy #1429), the
-    /// measurements are its citation, and the residue is a hand-placed constant, named as one:
-    /// - address bit 12 clear costs decode 1.2–1.7% — 38.48–38.57 against 38.01–38.16 ms a token on
-    ///   granite-3.1-8b tp/4 (7353653314), 132.2 against 130.0 at tp/1 (7355662907) — and one matmul
-    ///   alone, with no model, streams ~1.4% slower from an even page (MB1, 7358488056). So the
-    ///   residue is an odd page;
-    /// - among odd pages the residue modulo 128 KiB moves decode a further ~0.1–0.3%, but its order
-    ///   is the MODEL's, not the card's: granite runs fastest at 0x1D000 (7356066470), gemma-4-12b at
-    ///   0x7000 by 0.05 ms (7357747679), and MB1's per-matmul rates predict neither (correlation −0.64
-    ///   with granite's order). So no residue is derived as fastest;
-    /// - what is held is the residue every measured model's layout already had — granite-8b tp/4's
-    ///   0x279D000 and gemma-4-12b tp/4's 0x109FD000 are both 0x1D000 modulo 128 KiB — so holding it
-    ///   moves none of them, and a change to what is allocated ahead of the weights (#1497's anchor,
-    ///   which cost decode 0.5 ms a token) no longer moves decode: that build decodes at main's speed
-    ///   with its base held here (38.07–38.12 against 38.05–38.10, 7357418419);
-    /// - the period is 128 KiB, not 64: the same build at 0xD000, this residue's 64 KiB twin, reads
-    ///   +0.04–0.06 ms over it in every one of four interleaved rounds (7357539647).
-    const WEIGHT_BASE_PERIOD_BYTES: u64 = 128 * 1024;
-    const WEIGHT_BASE_RESIDUE_BYTES: u64 = 0x1D000;
+    /// WEIGHT STAGGER = 4 KiB, address bit 12. MEASURED on the card (scratchy #1429); no vendor
+    /// source states it, so the measurements are its citation:
+    /// - one matmul alone, with no model, streams its weights ~1.4% slower from an even page than
+    ///   from an odd one (MB1, 7358488056);
+    /// - granite-3.1-8b decode runs 1.2–1.7% slower with its weights on an even page: 38.48–38.57
+    ///   against 38.01–38.16 ms a token at tp/4 (7353653314), 132.2 against 130.0 at tp/1
+    ///   (7355662907).
+    const WEIGHT_STAGGER_BYTES: u64 = 4096;
 
     /// TENSOR MEMORY = 96 GiB, as flex-rs carves snt1p0's 112 GiB of LPDDR:
     /// [`Gen1::LPDDR_REGIONS`] regions of `Self::MAX_SEGMENT_BYTES` (16 GiB), of

@@ -150,26 +150,43 @@ pub const fn page_cover(bytes: u64) -> u64 {
     bytes.div_ceil(HOST_PAGE_BYTES) * HOST_PAGE_BYTES
 }
 
-/// ⭐ WHERE A RESIDENT WEIGHT REGION BEGINS — the generation's own facts
-/// (`<Baked as DeviceGen>::WEIGHT_BASE_PERIOD_BYTES` and `WEIGHT_BASE_RESIDUE_BYTES`): the weights
-/// begin at an address that is [`WEIGHT_BASE_RESIDUE_BYTES`] modulo [`WEIGHT_BASE_PERIOD_BYTES`],
-/// held there so nothing allocated ahead of them moves where decode streams them from.
-pub const WEIGHT_BASE_PERIOD_BYTES: u64 =
-    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_BASE_PERIOD_BYTES;
+/// The device page a resident weight region's base staggers by — the generation's own fact
+/// (`<Baked as DeviceGen>::WEIGHT_STAGGER_BYTES`): weights stream fastest from an odd multiple of it.
+pub const WEIGHT_STAGGER_BYTES: u64 =
+    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_STAGGER_BYTES;
+
+/// ⭐ WHERE A RESIDENT WEIGHT REGION BEGINS — scratchy's placement policy, not the chip's: the
+/// weights begin at an address that is [`WEIGHT_BASE_RESIDUE_BYTES`] modulo this, HELD there so
+/// nothing allocated ahead of them moves where decode streams them from. MEASURED (scratchy #1429),
+/// the residue a hand-placed constant, named as one:
+/// - the residue is an odd [`WEIGHT_STAGGER_BYTES`] page (the device's fact; asserted below);
+/// - among odd pages the residue modulo 128 KiB moves decode a further ~0.1–0.3%, but its order is
+///   the MODEL's, not the card's: granite-3.1-8b runs fastest at 0x1D000 (7356066470), gemma-4-12b
+///   at 0x7000 by 0.05 ms (7357747679), and one matmul's per-residue rates (MB1, 7358488056)
+///   predict neither (correlation −0.64 with granite's order). So no residue is derived as fastest;
+/// - what is held is the residue the measured tp/4 layouts already had — granite-8b's 0x279D000
+///   and gemma-4-12b's 0x109FD000 are both 0x1D000 modulo 128 KiB — so holding it moves neither,
+///   and a change to what is allocated ahead of the weights (#1497's anchor, which cost decode
+///   0.5 ms a token) no longer moves decode: that build decodes at main's speed with its base held
+///   here (38.07–38.12 against 38.05–38.10, 7357418419). Granite-8b tp/1's base does move, 0x5000
+///   (an odd page) to 0x1D000, and both decode at ~130.0 ms (130.05 against 130.00–130.01,
+///   7356396703);
+/// - the period is 128 KiB, not 64: the same build at 0xD000, this residue's 64 KiB twin, reads
+///   +0.04–0.06 ms over it in every one of four interleaved rounds (7357539647).
+pub const WEIGHT_BASE_PERIOD_BYTES: u64 = 128 * 1024;
 /// See [`WEIGHT_BASE_PERIOD_BYTES`].
-pub const WEIGHT_BASE_RESIDUE_BYTES: u64 =
-    <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::WEIGHT_BASE_RESIDUE_BYTES;
+pub const WEIGHT_BASE_RESIDUE_BYTES: u64 = 0x1D000;
 
 const _: () = assert!(
     WEIGHT_BASE_RESIDUE_BYTES < WEIGHT_BASE_PERIOD_BYTES,
     "the weights' base residue is a residue of its period"
 );
 const _: () = assert!(
-    WEIGHT_BASE_PERIOD_BYTES.is_multiple_of(2 * HOST_PAGE_BYTES)
-        && WEIGHT_BASE_RESIDUE_BYTES.is_multiple_of(HOST_PAGE_BYTES)
-        && !(WEIGHT_BASE_RESIDUE_BYTES / HOST_PAGE_BYTES).is_multiple_of(2),
-    "the weights' base residue is a whole page, and an odd one: an even page costs decode 1.2–1.7% \
-     (#1511)"
+    WEIGHT_BASE_PERIOD_BYTES.is_multiple_of(2 * WEIGHT_STAGGER_BYTES)
+        && WEIGHT_BASE_RESIDUE_BYTES.is_multiple_of(WEIGHT_STAGGER_BYTES)
+        && !(WEIGHT_BASE_RESIDUE_BYTES / WEIGHT_STAGGER_BYTES).is_multiple_of(2),
+    "the weights' base residue is a whole stagger page, and an odd one: the device streams weights \
+     ~1.4% slower from an even page"
 );
 
 /// A weight region's bytes inside its allocation ([`SegmentHold::weight_window`]): `skip` bytes in,
