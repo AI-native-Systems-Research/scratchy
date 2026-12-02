@@ -463,21 +463,16 @@ fn load_const_entry_tokens(
             }
         }
         scratchy_target_spyre::wiring::LoadConst::MoeTable {
-            geometry: g,
+            geometry,
             table,
             arrangement,
         } => {
-            let u = |n: std::num::NonZeroU32| proc_macro2::Literal::u32_unsuffixed(n.get());
-            let (tokens, hidden_sticks, inter, experts, top_k) =
-                (u(g.tokens), u(g.hidden_sticks), u(g.inter), u(g.experts), u(g.top_k));
-            let logit_scale = proc_macro2::Literal::f32_suffixed(g.logit_scale);
+            let geometry = moe_geometry_tokens(&geometry);
             let table = quote::format_ident!("{table:?}");
             let arrangement = arrangement_tokens(arrangement);
             quote! {
                 ::scratchy_target_spyre::wiring::LoadConst::MoeTable {
-                    geometry: ::scratchy_target_spyre::wiring::MoeGathered::of_literals(
-                        #tokens, #hidden_sticks, #inter, #experts, #top_k, #logit_scale,
-                    ),
+                    geometry: #geometry,
                     table: ::scratchy_target_spyre::wiring::MoeTableIx::#table,
                     arrangement: #arrangement,
                 }
@@ -485,6 +480,19 @@ fn load_const_entry_tokens(
         }
     };
     quote! { (#tid, #kind) }
+}
+
+/// A MoE geometry as the constant naming it.
+fn moe_geometry_tokens(g: &scratchy_target_spyre::wiring::MoeGathered) -> proc_macro2::TokenStream {
+    let u = |n: std::num::NonZeroU32| proc_macro2::Literal::u32_unsuffixed(n.get());
+    let (tokens, hidden_sticks, inter, experts, top_k) =
+        (u(g.tokens), u(g.hidden_sticks), u(g.inter), u(g.experts), u(g.top_k));
+    let logit_scale = proc_macro2::Literal::f32_suffixed(g.logit_scale);
+    quote! {
+        ::scratchy_target_spyre::wiring::MoeGathered::of_literals(
+            #tokens, #hidden_sticks, #inter, #experts, #top_k, #logit_scale,
+        )
+    }
 }
 
 fn emit_superdsc_wiring(
@@ -1260,6 +1268,23 @@ fn emit_superdsc_wiring(
             quote! { (#tid, #scale) }
         })
         .collect();
+    // The expert banks' pools, off the bake's one derivation (`moe_pools_of_ir`): the worker
+    // stages each bank in the order the MoE kernel reads it.
+    let moe_pool_toks: Vec<proc_macro2::TokenStream> = gk
+        .moe_pools
+        .iter()
+        .map(|(tid, pool)| {
+            let tid = proc_macro2::Literal::u32_suffixed(*tid);
+            let geometry = moe_geometry_tokens(&pool.geometry);
+            let order = quote::format_ident!("{}", format!("{:?}", pool.order));
+            quote! {
+                (#tid, ::scratchy_target_spyre::wiring::MoePool {
+                    geometry: #geometry,
+                    order: ::scratchy_target_spyre::wiring::MoePoolOrder::#order,
+                })
+            }
+        })
+        .collect();
 
     // The VALUE, not a `static` — the caller composes decode + prefill into one
     // `Wirings` const, because a bundle's tensor ids are per-PROGRAM and the
@@ -1412,6 +1437,7 @@ fn emit_superdsc_wiring(
             rms_invcols: &[#(#rms_invcols_lits),*],
             scalarmul_scales: &[#(#scalarmul_scale_lits),*],
             weight_scale_folds: &[#(#weight_scale_fold_lits),*],
+            moe_pools: &[#(#moe_pool_toks),*],
             fp8_k_pads: &[#(#fp8_k_pad_toks),*],
             load_consts: &[#(#load_const_toks),*],
             sample_seat: #sample_seat_tok,

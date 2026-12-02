@@ -322,9 +322,10 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
     /// path (fp8 per-channel has none) — one shared `[1]` placeholder, the same
     /// convention cuda's fused/marlin arms use for unused fields.
     ///
-    /// Any other layout (MLX-affine pre-stacked, HF fused bf16,
-    /// compressed-tensors INT4) bails for now — the fp8 checkpoint is this
-    /// track's target and a partial dequant path here would be untestable.
+    /// The HF fused 16-bit checkpoint (`gate_up_proj` / `down_proj`, the bank
+    /// `kernels/moe.py` reads) is split into the same expert-major banks, in
+    /// its own 16-bit format. Any other layout (MLX-affine pre-stacked,
+    /// compressed-tensors INT4) bails for now.
     #[allow(clippy::too_many_arguments)]
     fn load(
         gw: &mut crate::weights::GpuWeights,
@@ -337,6 +338,61 @@ impl SwitchGluExpertsOps for SwitchGluExpertsLayer {
         bits: u32,
     ) -> anyhow::Result<Self> {
         let experts_base = prefix.strip_suffix(".switch_glu").unwrap_or(prefix);
+        // ⭐ THE HF FUSED 16-BIT BANK (google/gemma-4-26B-A4B-it): `{experts}.gate_up_proj`
+        // `[E, 2·I, H]` (each expert's gate rows, then its up rows) and `{experts}.down_proj`
+        // `[E, H, I]`. Split into the expert-major `[E·I, H]` gate and up banks and the `[E·H, I]`
+        // down bank the BundleTensor sources declare, kept in the checkpoint's 16-bit format (the
+        // staging narrows); the MoE kernel's pool order is the worker's staging, after the TP cut.
+        let fused = format!("{experts_base}.gate_up_proj");
+        if gw.contains(&fused) {
+            let (e, i, h) = (num_experts, moe_intermediate_size, hidden_size);
+            let (gu, gdt, gsh) = gw.take_to_cpu_bytes(&fused)?;
+            let (down, ddt, dsh) = gw.take_to_cpu_bytes(&format!("{experts_base}.down_proj"))?;
+            anyhow::ensure!(
+                gsh == [e, 2 * i, h] && dsh == [e, h, i] && gdt == ddt && gdt.size_bytes() == 2,
+                "SwitchGluExpertsLayer (spyre): {experts_base}.gate_up_proj is {gdt:?} {gsh:?} and \
+                 .down_proj {ddt:?} {dsh:?}, expected one 16-bit format at [{e}, {}, {h}] and \
+                 [{e}, {h}, {i}]",
+                2 * i
+            );
+            let (block, half) = (2 * i * h * 2, i * h * 2);
+            let (mut gate, mut up) = (Vec::with_capacity(e * half), Vec::with_capacity(e * half));
+            for x in gu.chunks_exact(block) {
+                gate.extend_from_slice(&x[..half]);
+                up.extend_from_slice(&x[half..]);
+            }
+            let expert_gate_w = gw.alloc_packed_from_host(&gate, &[e * i, h], gdt)?;
+            let expert_up_w = gw.alloc_packed_from_host(&up, &[e * i, h], gdt)?;
+            let expert_down_w = gw.alloc_packed_from_host(&down, &[e * h, i], ddt)?;
+            // A 16-bit bank has no scales or biases: one shared `[1]` placeholder for each unused
+            // field, the fp8 arm's convention below (never bound: a dense bank's node reads its
+            // weights alone).
+            let placeholder =
+                gw.alloc_packed_from_host(&[0u8, 0], &[1], scratchy_tensors::DType::BF16)?;
+            return Ok(SwitchGluExpertsLayer {
+                expert_gate_w,
+                expert_gate_scales: placeholder,
+                expert_gate_biases: placeholder,
+                expert_up_w,
+                expert_up_scales: placeholder,
+                expert_up_biases: placeholder,
+                expert_down_w,
+                expert_down_scales: placeholder,
+                expert_down_biases: placeholder,
+                num_experts,
+                top_k,
+                moe_intermediate_size,
+                hidden_size,
+                group_size,
+                bits,
+                marlin_w1: None,
+                marlin_w2: None,
+                marlin_w1_scales: None,
+                marlin_w2_scales: None,
+                marlin_workspace: None,
+                marlin_b_type_id: 0,
+            });
+        }
         let fp8 = format!("{experts_base}.0.gate_proj.weight");
         if !gw.contains(&fp8) {
             anyhow::bail!(

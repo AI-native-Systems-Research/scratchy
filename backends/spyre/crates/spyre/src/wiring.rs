@@ -28,6 +28,29 @@ pub use ktir_superdsc::element_arrangement::{
     DL16TOFP32_PERMUTATION, ElementArrangement, arrange,
 };
 
+/// An expert bank's bytes, of elements `dt`, in its pool's order ([`MoePool::relayout`] over
+/// whole elements) — the staging the worker applies to every bank the wiring names.
+pub fn moe_pool_bytes(
+    pool: &MoePool,
+    bytes: &[u8],
+    dt: scratchy_tensors::DType,
+) -> Result<Vec<u8>, String> {
+    use scratchy_tensors::DType;
+    fn by<const N: usize>(pool: &MoePool, bytes: &[u8]) -> Result<Vec<u8>, String> {
+        let (elems, tail) = bytes.as_chunks::<N>();
+        if !tail.is_empty() {
+            return Err(format!("an expert bank of {} bytes is not whole {N}-byte elements", bytes.len()));
+        }
+        Ok(pool.relayout(elems)?.into_iter().flatten().collect())
+    }
+    match dt {
+        DType::U8 | DType::Fp8E4m3 => by::<1>(pool, bytes),
+        DType::F16 | DType::BF16 => by::<2>(pool, bytes),
+        DType::F32 | DType::U32 | DType::I32 => by::<4>(pool, bytes),
+        DType::I64 => by::<8>(pool, bytes),
+    }
+}
+
 /// A table's bytes, of elements `dt`, staged in `arrangement` ([`arrange`] over whole elements —
 /// the device permutes element positions, whatever their width).
 pub fn arrange_bytes(
@@ -1266,6 +1289,10 @@ pub struct Wiring {
     /// would have shipped, times the multiplier, once, at load. Not a per-forward cost and not a
     /// requantize: dense weights scale in place, fp8 dequant rows scale their `ws` row.
     pub weight_scale_folds: &'static [(u32, f32)],
+    /// ⭐ THE EXPERT BANKS' POOLS — `(source id, pool)` for every bank the MoE kernel reads: the
+    /// worker stages the bank's bytes in the pool's order ([`MoePool::relayout`]) after the TP
+    /// cut, so the kernel's one-row-an-entry gathers read whole expert chunks.
+    pub moe_pools: &'static [(u32, MoePool)],
     /// EVERY compile-time scalar this program's KTIR reads, in registry order: entry `i` is bound at
     /// `lower_subtile_tape_to_superdsc::scalarmul_scale_tid(i)` as a `[1,1]` fp16 — the model's own
     /// multipliers and RMSNorm epsilons, exactly the set and order `subtile→superdsc` registers.
@@ -1475,7 +1502,7 @@ pub enum LoadConst {
     },
 }
 
-pub use scratchy_triton_splice::moe::{MoeGathered, MoeTableIx};
+pub use scratchy_triton_splice::moe::{MoeGathered, MoePool, MoePoolOrder, MoeTableIx};
 
 impl LoadConst {
     /// The const's bytes, true dtype, and `[rows, cols]` shape — ONE

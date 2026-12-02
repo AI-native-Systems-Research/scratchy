@@ -313,6 +313,64 @@ impl MoeGathered {
     }
 }
 
+/// Which of a bank's two pool orders a projection's experts take: the kernel reads one expert
+/// chunk an entry, `gate`/`up` as `[S, I]` (chunk `c` of the hidden axis the projection
+/// contracts), `down` as `[I, S]` (chunk `c` of the hidden axis it writes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoePoolOrder {
+    /// The tape's per-expert `[I, H]` (`gate`, `up`): entry `e·C + c` is `W_e[:, c·S..(c+1)·S]ᵀ`.
+    ContractsHidden,
+    /// The tape's per-expert `[H, I]` (`down`): entry `e·C + c` is `W_e[c·S..(c+1)·S, :]ᵀ`.
+    WritesHidden,
+}
+
+/// One expert bank's pool: the geometry it is read at and its order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MoePool {
+    pub geometry: MoeGathered,
+    pub order: MoePoolOrder,
+}
+
+impl MoePool {
+    /// The pool the kernel reads, from the bank's tape-order elements (`E` experts, each its
+    /// projection's `[out, in]`, row-major): every expert's chunks of the hidden axis, each
+    /// transposed, in entry order. A bank of another element count is no bank of this geometry.
+    pub fn relayout<T: Copy>(&self, tape: &[T]) -> Result<Vec<T>, String> {
+        let g = &self.geometry;
+        let (e, c) = (g.experts.get() as usize, g.chunks().get() as usize);
+        let (h, i) = (g.hidden() as usize, g.inter.get() as usize);
+        let s = h / c;
+        if tape.len() != e * h * i {
+            return Err(format!(
+                "a {e}-expert bank of {i}·{h} elements an expert is {} elements, not {}",
+                e * h * i,
+                tape.len()
+            ));
+        }
+        let mut pool = Vec::with_capacity(tape.len());
+        for x in 0..e {
+            let w = &tape[x * h * i..(x + 1) * h * i];
+            for k in 0..c {
+                match self.order {
+                    // W_e is [I, H]; entry row r of [S, I] is W_e[:, k·S + r].
+                    MoePoolOrder::ContractsHidden => {
+                        for r in 0..s {
+                            pool.extend((0..i).map(|col| w[col * h + k * s + r]));
+                        }
+                    }
+                    // W_e is [H, I]; entry row r of [I, S] is W_e[k·S.., r].
+                    MoePoolOrder::WritesHidden => {
+                        for r in 0..i {
+                            pool.extend((0..s).map(|col| w[(k * s + col) * i + r]));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(pool)
+    }
+}
+
 /// A constexpr's value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ConstexprValue {

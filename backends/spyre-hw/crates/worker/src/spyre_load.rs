@@ -671,6 +671,16 @@ pub(crate) fn stage_bound_weights(
         #[cfg(not(feature = "spyre-hw"))]
         let bytes = share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut());
         let dt = bw.tensor.dtype();
+        // ⭐ AN EXPERT BANK IS STAGED AS THE MoE KERNEL'S POOL — this rank's share, in the order the
+        // kernel's one-row-an-entry gathers read it (the wiring's `moe_pools`, the bake's one
+        // derivation).
+        let bytes = match wiring.moe_pools.iter().find(|(id, _)| *id as usize == s_id) {
+            Some((_, pool)) => HostBytes::Owned(
+                scratchy_target_spyre::wiring::moe_pool_bytes(pool, bytes.as_slice(), dt)
+                    .map_err(|e| werr(format!("expert bank t{s_id}: {e}")))?,
+            ),
+            None => bytes,
+        };
         // The sengraph emits every GEMM `MatMul` with `transpose_b=false`, so the
         // bound `ModelInput` must be the logical `[in, out] = [k, n]` (= on-disk
         // `Wᵀ`). The on-disk safetensors buffer is `[out, in] = [n, k]`, recorded

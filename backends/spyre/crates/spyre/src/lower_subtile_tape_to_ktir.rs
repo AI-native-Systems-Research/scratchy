@@ -1516,6 +1516,9 @@ pub struct BundleWiring {
     /// ([`moe_scratch_of_ir`], the one derivation the bundle's resident stamp reads too), so the
     /// host fills none of them.
     pub moe_scratch: std::collections::BTreeSet<u32>,
+    /// ⭐ THE EXPERT BANKS' POOL ORDERS ([`moe_pools_of_ir`]) — the worker stages each bank in
+    /// the order the MoE kernel reads it.
+    pub moe_pools: Vec<(u32, scratchy_triton_splice::moe::MoePool)>,
 }
 
 /// One program's parameter order: `args[i]` is the tensor the i-th parameter addresses.
@@ -2081,6 +2084,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
         moe_scratch: moe_scratch_of_ir(ir),
+        moe_pools: moe_pools_of_ir(ir)?,
     })
 }
 
@@ -2266,6 +2270,29 @@ pub fn load_consts_of_ir<F: RopeForm>(
     consts.extend(chain);
     consts.extend(moe);
     Ok(consts)
+}
+
+/// Every expert bank a graph's MoE nodes read, by source: the pool the kernel reads it as
+/// (`scratchy_triton_splice::moe::MoePool`) — the order the worker stages the bank in after the
+/// TP cut. The one derivation: the wiring states these and the worker applies them.
+pub fn moe_pools_of_ir<F: RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Result<Vec<(u32, scratchy_triton_splice::moe::MoePool)>, SuperDscError> {
+    use scratchy_subtile::subtile_ir::{ExpertProj, MoeOperand};
+    use scratchy_triton_splice::moe::{MoeGathered, MoePool, MoePoolOrder};
+    let mut pools = std::collections::BTreeMap::new();
+    for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
+        let geometry = MoeGathered::of_node(node, ir).map_err(SuperDscError)?;
+        for (proj, order) in [
+            (ExpertProj::Gate, MoePoolOrder::ContractsHidden),
+            (ExpertProj::Up, MoePoolOrder::ContractsHidden),
+            (ExpertProj::Down, MoePoolOrder::WritesHidden),
+        ] {
+            let tid = node.inputs[MoeOperand::bank(proj).0].tensor.index() as u32;
+            pools.insert(tid, MoePool { geometry, order });
+        }
+    }
+    Ok(pools.into_iter().collect())
 }
 
 /// The scratch buffers a graph's MoE nodes round-trip through (`scratchy_triton_splice::moe`'s
