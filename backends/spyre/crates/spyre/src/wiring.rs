@@ -956,7 +956,7 @@ impl PagedStep {
             crate::paged_step::PagedRows::Sequence => self.extent.per_request().get(),
             crate::paged_step::PagedRows::Batch => 1,
         };
-        scratchy_triton_splice::TripWalk::of(rows, self.walk, self.nkvh())
+        scratchy_triton_splice::TripWalk::of(rows, self.walk, self.nkvh(), self.head_size())
     }
 
     /// ⭐ ONE WINDOW'S PAGE TABLE ON THE CARD, in bytes — one row per walked block, each at the

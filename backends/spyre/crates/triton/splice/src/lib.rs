@@ -2439,8 +2439,8 @@ pub fn walk_buckets(pages: u32) -> Vec<u32> {
 /// page is at eight kv heads, at every width. The trip's pages sit side by side and the page body
 /// runs over them, its softmax state and output rescale paid once a trip instead of once a page.
 /// One block a trip when the walk is the decode kernel's (one query row), when the kv heads already
-/// reach the floor, and when the walk does not divide into whole trips (a gather under the floor has
-/// no addressing): the page-at-a-time walk.
+/// reach the floor, when the walk does not divide into whole trips (a gather under the floor has no
+/// addressing), and when the head is wider than [`Self::TRIP_HEAD`]: the page-at-a-time walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TripWalk {
     blocks: std::num::NonZeroU32,
@@ -2448,14 +2448,23 @@ pub struct TripWalk {
 }
 
 impl TripWalk {
-    /// The law, for a walk of `walk` blocks over `nkvh` kv heads at `rows` query rows a request.
-    pub const fn of(rows: u32, walk: WalkBlocks, nkvh: KvHeads) -> TripWalk {
+    /// ⭐ THE WIDEST HEAD A TRIP GATHERS — two sticks. A trip's gathered tile is the floor's eight
+    /// head-pages whatever the head, so its K/V tiles and its score rows grow with the head's width.
+    /// MEASURED (#1501): at granite's 128-wide heads the trip is −37.5% of the walk at −13% bake
+    /// RSS. At gemma-4's 512-wide global heads (8 pages a trip, one kv head) it bought no prefill at
+    /// tp/1 or tp/4 and tripled the bake's peak RSS (2.7 → 8.4 GB, 3.3 → 9.3 GB), so a wider head
+    /// walks a page a trip.
+    pub const TRIP_HEAD: u32 = 2 * ktir_superdsc::sdsc_abstract::POOL_STICK;
+
+    /// The law, for a walk of `walk` blocks over `nkvh` kv heads `head` wide at `rows` query rows a
+    /// request.
+    pub const fn of(rows: u32, walk: WalkBlocks, nkvh: KvHeads, head: HeadDim) -> TripWalk {
         let (floor, kv) = (BatchChunking::GATHER_FLOOR, nkvh.get());
         let page_at_a_time = TripWalk {
             blocks: std::num::NonZeroU32::MIN,
             trips: walk.nonzero(),
         };
-        if rows == 1 || kv >= floor || !floor.is_multiple_of(kv) {
+        if rows == 1 || kv >= floor || !floor.is_multiple_of(kv) || head.get() > Self::TRIP_HEAD {
             return page_at_a_time;
         }
         match (
@@ -3652,7 +3661,12 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
                 "PADDED_QUERY_LEN",
                 int_at(d.per_request, padded_query_len.get()),
             ));
-            let trip = TripWalk::of(padded_query_len.get(), blocks, heads.kv_heads());
+            let trip = TripWalk::of(
+                padded_query_len.get(),
+                blocks,
+                heads.kv_heads(),
+                heads.head_dim(),
+            );
             constexprs.push(("TRIP_BLOCKS", int(trip.blocks())));
             attn_row()
         }
@@ -6643,6 +6657,20 @@ mod walk_on_the_card {
                 if kv == 2 { 4 } else { 0 },
                 "kv={kv}: V's pages merged one stick column of a kv head at a time"
             );
+        }
+    }
+
+    /// ⭐ A HEAD WIDER THAN [`TripWalk::TRIP_HEAD`] WALKS A PAGE A TRIP — gemma-4's 512-wide global
+    /// head at one kv head would trip at eight pages; it walks one, as before the trip law. Two sticks
+    /// still trips.
+    #[test]
+    fn a_head_wider_than_two_sticks_walks_a_page_a_trip() {
+        for (hd, trips) in [(512u32, 16u32), (256, 16), (128, 2)] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(512, 16, hd, 1, 64);
+            let flat = flatten(&node)
+                .expect("the walk flattens")
+                .expect("a multi-trip walk states its loop");
+            assert_eq!(flat.fold.trips, trips, "hd={hd}");
         }
     }
 

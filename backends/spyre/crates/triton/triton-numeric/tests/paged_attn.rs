@@ -749,6 +749,7 @@ fn a_trip_of_four_pages_matches_the_page_walk() {
         p as u32,
         WalkBlocks::new(nz(nb as u32)),
         KvHeads::new(kv as u32),
+        HeadDim::new(hd as u32),
     )
     .blocks() as usize;
     assert_eq!(j, 4, "two kv heads reach the floor at four pages a trip");
