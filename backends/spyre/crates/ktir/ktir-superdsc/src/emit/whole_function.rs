@@ -7323,7 +7323,55 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // ⛔ APPENDED AFTER the inputs and BEFORE the output, which both orders below rely on.
         // `bcast_axes` is indexed by input position, so the index may not sit among them; a
         // `ScalarMul`'s gathered table is its one tensor input, so it may not come first either.
+        // ⭐⭐⭐ ONLY A BODY THAT DECLARES THE INDEX READS A GATHERED VALUE IN PLACE. `ScalarMul` is
+        // the one — `scalarmul_at` takes the [`Gather`] and routes to
+        // `assemble_pointwise_broadcast_gather`. Every other arm of [`emit_one`] would emit an
+        // ordinary descriptor over the table, i.e. read its first `rows` rows DIRECTLY and ignore
+        // the ids: right shape, right dtype, wrong rows, and nothing downstream compares the two.
+        //
+        // So for EVERY other op, EVERY input that is a gathered load is MATERIALIZED and the op reads
+        // the materialization: the KERNEL-less gathered identity copy the vendor's own gathered
+        // fixture spells (`dxp/test/test_gather_1core`) and IBM's paged attention gathers through,
+        // into an intermediate minted once per gathered value ([`gathered_value_materializes`]).
+        // The op's own assembler then sees a plain activation at that position — a contraction's A
+        // or B, an elementwise operand, a reduction's input alike.
+        let declares_index = matches!(
+            program,
+            Lowering::ScalarMul(_) | Lowering::BoundScalarMul(_)
+        );
+        if !declares_index {
+            for (i, v) in in_values.iter().enumerate() {
+                let Some(&ti) = gathered_loads.get(v) else {
+                    continue;
+                };
+                gathered_value_materializes(
+                    k,
+                    layout,
+                    &mut GatherEmit {
+                        sym_id_base,
+                        out: &mut out,
+                        floor,
+                        inter: &mut inter,
+                    },
+                    gathers[ti],
+                )?;
+                gather_carried[ti] = true;
+                let Some(r) = inter.get(v) else {
+                    return err(format!(
+                        "{}: the gathered value t{}'s materialized intermediate is missing from the \
+                         walk's own map — the copy was emitted but its region was not recorded",
+                        f.name, v.0
+                    ));
+                };
+                let mut r = *r;
+                r.is_out = false;
+                per_op[i] = r;
+            }
+        }
         let op_gather = 'g: {
+            if !declares_index {
+                break 'g None;
+            }
             for (i, v) in in_values.iter().enumerate() {
                 if let Some(&ti) = gathered_loads.get(v) {
                     let g = gathers[ti];
@@ -7345,91 +7393,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     idx_r.is_out = false;
                     per_op.push(idx_r);
                     gather_carried[ti] = true;
-                    // ⭐ THE OP'S FIRST GATHERED INPUT, by identity. A second gathered input of the
-                    // same op is NOT checked here: this loop takes the first match, and the whole-
-                    // function consumer counting that refuses a gathered load with two consumers is
-                    // the matmul materializer's own (`gathered_matmul_materializes`). An op whose
-                    // SECOND input is also a gathered load of another tile reaches that refusal, or
-                    // the ScalarMul-only rule below — not a mid-walk one.
+                    // ⭐ THE OP'S GATHERED INPUT, by identity: a `ScalarMul` has one tensor input.
                     break 'g Some((g, ti, i));
                 }
             }
             None
         };
-        // ⛔⛔⛔ A GATHERED OPERAND MAY ONLY REACH A BODY THAT DECLARES THE INDEX. `ScalarMul` is the
-        // one — `scalarmul_at` takes the [`Gather`] and routes to
-        // `assemble_pointwise_broadcast_gather`. Every other arm of [`emit_one`] would emit an
-        // ordinary descriptor over the table, i.e. read its first `rows` rows DIRECTLY and ignore the
-        // ids: right shape, right dtype, right distribution, wrong rows, and nothing downstream
-        // compares the two. So it is refused by name rather than lowered as the nearest thing.
-        //
-        // ⭐⭐⭐ THE ONE EXCEPTION — RUNG 4: A MATMUL WHOSE **B** IS THE GATHERED TABLE. The
-        // materialization is synthesized HERE, before the refusal can fire, because the vendor's own
-        // gathered fixtures and IBM's paged attention both spell a gathered contraction exactly one
-        // way and this is it: a KERNEL-less gathered copy writing a minted intermediate, the matmul
-        // reading the intermediate as plain-B. See [`gathered_matmul_materializes`], which states the
-        // whole argument and does the work.
-        let gathered_b = if let Some((g, _ti, gi)) = op_gather
-            && matches!(program, Lowering::Node(Program::Matmul))
-        {
-            gathered_matmul_materializes(
-                k,
-                layout,
-                &mut GatherEmit {
-                    sym_id_base,
-                    out: &mut out,
-                    floor,
-                    inter: &mut inter,
-                },
-                g,
-                gi,
-                &in_values,
-            )?
-        } else {
-            false
-        };
-        if let Some((g, _, _)) = op_gather
-            && !gathered_b
-            && !matches!(
-                program,
-                Lowering::ScalarMul(_) | Lowering::BoundScalarMul(_)
-            )
-        {
-            return err(format!(
-                "{}: `{:?}` reads a `ktdp.construct_indirect_access_tile` (t{} gathered through \
-                 t{}), and this door declares an index operand only for `Program::ScalarMul` — \
-                 `scalarmul_at` is the one body that carries a `Gather`. Every other assembler here \
-                 would emit a descriptor reading the table DIRECTLY at its base, which is the right \
-                 shape and the wrong rows, from a clean bake. Give the gathered operand its own \
-                 `ScalarMul` node, or add the index to the assembler this op needs.",
-                f.name, op.op_type, g.value_tid, g.index_tid,
-            ));
-        }
-
-        // ⭐⭐⭐ RUNG 4'S SECOND HALF — THE MATMUL READS THE INTERMEDIATE, NOT THE TABLE. The copy was
-        // emitted above and the region recorded under the GATHERED VALUE; this swaps `per_op`'s B slot
-        // for it, so the matmul's own assembler sees a plain `[k, n]` activation. The index region
-        // appended by the gather join is DROPPED from the list at the same time (truncate to `n_in`):
-        // the matmul's descriptor carries no index operand (the copy declared it), and
-        // `matmul_oriented`'s `ins.len() != 2` arity check would read a three-input list as the fp8
-        // W8A8 form and refuse it.
-        if gathered_b {
-            let Some((_, _, gi)) = op_gather else {
-                unreachable!("gathered_b implies op_gather")
-            };
-            let b_value = in_values[gi];
-            let Some(r) = inter.get(&b_value) else {
-                return err(format!(
-                    "{}: the gathered B's materialized intermediate is missing from the walk's own \
-                     map — the copy was emitted but its region was not recorded",
-                    f.name
-                ));
-            };
-            let mut r = *r;
-            r.is_out = false;
-            per_op[1] = r;
-            per_op.truncate(n_in);
-        }
 
         // ⭐⭐⭐⭐⭐ A PLAIN-B CONTRACTION IS CONTRACTED WHERE IT LIES — NO RELAYOUT, NO ARCH FEATURE,
         // AND NOTHING TO EMIT HERE AT ALL.
@@ -10430,7 +10399,9 @@ fn emit_one<T: crate::collective::Tp>(
     })
 }
 
-/// ⭐⭐⭐⭐⭐ RUNG 4 — THE GATHERED MATMUL'S **B** MATERIALIZES THROUGH A KERNEL-LESS COPY.
+/// ⭐⭐⭐⭐⭐ A GATHERED VALUE MATERIALIZES THROUGH A KERNEL-LESS COPY — for every op but the one body
+/// that declares an index (`ScalarMul`), and first of all for a contraction, whose operand CANNOT
+/// carry the gather.
 ///
 /// # THE PROBLEM, AS THE VENDOR'S OWN EMITTER STATES IT
 ///
@@ -10453,28 +10424,20 @@ fn emit_one<T: crate::collective::Tp>(
 ///
 /// # WHAT THIS FUNCTION DOES
 ///
-/// For a `linalg.matmul` whose B is the program's gathered table (the join `op_gather` already
-/// proved — B's region `tid == g.value_tid`):
+/// For the gathered value `g.load` (the walk joined an op's input to it by identity), ONCE — a
+/// second reader finds the intermediate already recorded:
 ///
-/// 1. checks the program's own arithmetic stays the plain gathered copy the fixtures spell — the
-///    matmul's SECOND operand resolves to the table's region, and the ONLY other consumer of the
-///    gathered load is the matmul itself (the counts gate in `dot_to_linalg` already refused a
-///    second dot or a stray direct load at the Triton door; this is the same seal at this one);
-/// 2. mints the intermediate `[entries, head]` — the gather's own row count from the indirect
+/// 1. mints the intermediate `[entries, head]` — the gather's own row count from the indirect
 ///    tile's `Shape`, the head width from the table view's own columns — through `layout.synth`
 ///    at a tid above every bound tid, the same mint the walk uses for its own unstored results;
-/// 3. emits the gathered identity copy into it: one input (`In::full().ew()` over the table),
+/// 2. emits the gathered identity copy into it: one input (`In::full().ew()` over the table),
 ///    `op_func: "identity"`, the index operand `attach_gather_index` declares, one leg per
 ///    index stick — the whole `assemble_pointwise_broadcast_gather` body, byte for byte the
 ///    descriptor the embedding's card-proven emission builds;
-/// 4. REWRITES the matmul's B to the intermediate, as PLAIN-B `[k, n]`: the copy's output is a
-///    stick-major `[entries, head]` activation and "`RowBlocked` vs `Kernel` is the identical
-///    stick-blocked formula", so the contraction is done where the rows lie — the same argument
-///    the walk's own plain-B note states for a producing matmul's output.
-///
-/// Returns `true` when it did the work, so the caller's refusal stands down for exactly this op.
-/// `false` is not an error: a matmul whose B is NOT the gathered table still falls to the
-/// fail-closed refusal below, with its own name in the message.
+/// 3. records the intermediate under the gathered value, so every reader's operand at that position
+///    is the intermediate: the copy's output is a stick-major `[entries, head]` activation, which a
+///    contraction reads where it lies ("`RowBlocked` vs `Kernel` is the identical stick-blocked
+///    formula", the walk's own plain-B note) and an elementwise op reads as any activation.
 ///
 /// The emission's mutable scratch (`sym_id_base`, `out`, `inter`) travels in
 /// [`GatherEmit`] rather than as three more arguments — the walk owns one of these, threading it
@@ -10487,14 +10450,12 @@ struct GatherEmit<'a, T: crate::collective::Tp> {
     inter: &'a mut std::collections::HashMap<Ssa, Region>,
 }
 
-fn gathered_matmul_materializes<T: crate::collective::Tp>(
+fn gathered_value_materializes<T: crate::collective::Tp>(
     k: &KtirNode,
     layout: Option<&BundleLayout>,
     emit: &mut GatherEmit<'_, T>,
     g: Gather,
-    gathered_input: usize,
-    in_values: &[Ssa],
-) -> Result<bool, Error> {
+) -> Result<(), Error> {
     let GatherEmit {
         sym_id_base,
         out,
@@ -10502,61 +10463,28 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
         inter,
     } = emit;
     let f = &k.func;
-    // ⛔ THE GATHERED OPERAND MUST BE THE MATMUL'S **B** (input 1) — rung 4's own rule, unchanged
-    // by the multi-tile reading. A gather feeding **A** is not this exception's shape: the
-    // materialization below mints a `[k, n]` intermediate for a contraction's B leg, and an
-    // A-side gather (a row-gathered activation) is a different program the walk's own fail-closed
-    // refusal owns. Returning `false` here hands it back to that refusal, whose message names the
-    // arch reason — the control in `zz_the_gathered_matmul_materializes` pins this exact path.
-    if gathered_input != 1 {
-        return Ok(false);
+    // ⭐ ONCE PER GATHERED VALUE: every op that reads it reads the one intermediate.
+    if inter.contains_key(&g.load) {
+        return Ok(());
     }
-    // ⛔ AND B MUST BE THE GATHERED **LOAD**, proven by identity: the matmul's gathered input IS the
-    // value this tile's load produced. A TID comparison cannot prove this — a plain load of the
-    // same table resolves to the same tid, and a program whose gather feeds A while B reads the
-    // table directly would otherwise materialize an intermediate for a B that is not the gathered
-    // value (and then fail looking it up in `inter`, naming the wrong cause). A gather feeding A,
-    // or a transposed K leg (B through a `tt.trans` — refused at the Triton door with the arch
-    // reason), never matches; the walk's own refusal names them.
-    let Some(b_value) = in_values.get(gathered_input).copied() else {
-        return Ok(false);
-    };
     // ⭐⭐⭐ THIS TILE, BY IDENTITY — `g.tile` is the tile's own result SSA, read once by the same
     // walk (`gathers_of`) that built the join, so the walk and this materializer cannot disagree
     // about which trip's gather this is (issue 201 item 3: the previous re-filter matched by
     // enumeration index, which only agrees while every walk filters identically).
     let Some(indirect) = f.operations.iter().find(|o| o.result == Some(g.tile)) else {
         return err(format!(
-            "{}: the walk proved input {gathered_input} reads a gather whose tile is t{}, but no \
-             operation in this function states that result — the walk and the program disagree",
+            "{}: the walk proved an op reads a gather whose tile is t{}, but no operation in this \
+             function states that result — the walk and the program disagree",
             f.name, g.tile.0,
         ));
     };
-    // ⛔ AND THE MATMUL'S GATHERED INPUT IS THE GATHERED LOAD — the identity check the tid check
-    // cannot make. `g.load` is the `ktdp.load` over this tile, found by the walk.
-    if b_value != g.load {
-        return Ok(false);
-    }
     let gathered_result = g.load;
-    let consumers = f
-        .operations
-        .iter()
-        .filter(|o| o.operands.contains(&gathered_result))
-        .count();
-    if consumers != 1 {
-        return err(format!(
-            "{}: the gathered rows t{} have {} consumer(s) in this function — the materialized \
-             copy this door emits for a gathered contraction stands for exactly one, and a second \
-             consumer needs its own node. Split the program so each gathered read is its own op.",
-            f.name, gathered_result.0, consumers,
-        ));
-    }
     // ⛔ A `BundleLayout` IS REQUIRED — the mint is the second party that makes the intermediate's
     // buffer real (`layout: None` is the unit-test arm and cannot place one).
     let Some(layout) = layout else {
         return err(format!(
-            "{}: a gathered matmul's B needs a `BundleLayout` to hold its materialized \
-             intermediate -- `layout: None` is the unit-test arm and cannot place one",
+            "{}: a gathered value needs a `BundleLayout` to hold its materialized intermediate -- \
+             `layout: None` is the unit-test arm and cannot place one",
             f.name
         ));
     };
@@ -10626,7 +10554,7 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     // so the walk's `inter` lookup hands the matmul the intermediate's region for that operand,
     // and the caller REPLACES `per_op`'s B slot with it before `emit_one` runs.
     inter.insert(gathered_result, r);
-    Ok(true)
+    Ok(())
 }
 
 /// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.
