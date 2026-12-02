@@ -815,7 +815,13 @@ fn parse_op_line(p: &mut Parser, no: usize, t: &str) -> Result<Option<Op>, Parse
                 None => bail!((no, t), "scf.for refers to an unknown value %{nm}"),
             }
         }
-        let result_types = infer_result_types(&name, &work, &op, p);
+        // A loop's results are its `-> (...)` clause's; a loop with no carries states none, and
+        // the trailing `: i32` is its induction variable's type, never a result's.
+        let result_types = if work.contains("->") {
+            infer_result_types(&name, &work, &op, p)
+        } else {
+            Vec::new()
+        };
         if result_types.len() != iter_pairs.len() {
             bail!(
                 (no, t),

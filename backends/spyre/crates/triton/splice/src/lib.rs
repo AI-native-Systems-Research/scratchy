@@ -6038,7 +6038,11 @@ mod production_ktir_dump {
             ),
             (
                 "moe_persistent",
-                &[("lanes", "*fp16"), ("act", "*fp16")][..],
+                &[
+                    ("lanes", "*fp16"),
+                    ("expert_eye", "*fp16"),
+                    ("act", "*fp16"),
+                ][..],
                 4,
                 &[][..],
             ),
@@ -6050,6 +6054,7 @@ mod production_ktir_dump {
                 ("up", "*fp16"),
                 ("down", "*fp16"),
                 ("out", "*fp16"),
+                ("expert_scale", "*fp16"),
             ]
             .into_iter()
             .chain(scratch.iter().copied())
@@ -6061,6 +6066,7 @@ mod production_ktir_dump {
                 ("E", Val::Int(64)),
                 ("TOP_K", Val::Int(8)),
                 ("CHUNKS", Val::Int(2)),
+                ("LOGIT_SCALE", Val::Float(128f64.powf(-0.5))),
             ]
             .into_iter()
             .chain(extra.iter().cloned())

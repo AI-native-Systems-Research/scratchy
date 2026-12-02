@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE TWENTY-SIX CONFIGURATIONS, STATED ONCE.
+//! THE TWENTY-SEVEN CONFIGURATIONS, STATED ONCE.
 //!
 //! A "configuration" is a `.py` fixture plus the `tl.constexpr` values and the launch grid it is
 //! compiled at. Three consumers need that tuple: `examples/bake_py` (the dxp bake),
@@ -86,6 +86,9 @@ pub const ALL: &[&str] = &[
     // gemma-4-26b-a4b's widths: hidden 2816 in the chunk law's 4 chunks, inter 704, 128 experts,
     // top-8.
     "moe_gathered_decode",
+    // ⭐ THE PERSISTENT MoE over a 64-token prompt chunk, at the same widths: one walk trip an
+    // expert.
+    "moe_persistent_prompt",
 ];
 
 pub fn root() -> PathBuf {
@@ -689,6 +692,7 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
                     ("up", "*fp16"),
                     ("down", "*fp16"),
                     ("out", "*fp16"),
+                    ("expert_scale", "*fp16"),
                     ("lanes", "*fp16"),
                     ("slots", "*fp16"),
                     ("spread_cr", "*fp16"),
@@ -712,6 +716,36 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
                     ("CHUNKS", Val::Int(4)),
                     ("SLOTS", Val::Int(64)),
                     ("ENT", Val::Int(64)),
+                    ("LOGIT_SCALE", Val::Float(2816f64.powf(-0.5))),
+                ],
+            ),
+            vec![1],
+            Program::Moe,
+        ),
+        "moe_persistent_prompt" => (
+            kernel_spec(
+                "moe",
+                "moe_persistent",
+                &[
+                    ("x", "*fp16"),
+                    ("router_logits", "*fp16"),
+                    ("gate", "*fp16"),
+                    ("up", "*fp16"),
+                    ("down", "*fp16"),
+                    ("out", "*fp16"),
+                    ("expert_scale", "*fp16"),
+                    ("lanes", "*fp16"),
+                    ("expert_eye", "*fp16"),
+                    ("act", "*fp16"),
+                ],
+                &[
+                    ("TOKENS", Val::Int(64)),
+                    ("H", Val::Int(2816)),
+                    ("I", Val::Int(704)),
+                    ("E", Val::Int(128)),
+                    ("TOP_K", Val::Int(8)),
+                    ("CHUNKS", Val::Int(4)),
+                    ("LOGIT_SCALE", Val::Float(2816f64.powf(-0.5))),
                 ],
             ),
             vec![1],
@@ -1265,7 +1299,7 @@ mod tests {
         }
         assert_eq!(
             super::ALL.len(),
-            26,
+            27,
             "a configuration was added or removed: update ALL (and the module title) deliberately"
         );
     }

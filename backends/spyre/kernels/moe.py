@@ -13,7 +13,12 @@ theirs, in their order:
 * `gate`, `up` the CHUNKED pools `[E * CHUNKS, H / CHUNKS, I]`, entry `e * CHUNKS + c` chunk `c` of
   expert `e`'s rows of the hidden axis (`_chunk_pool_alias`);
 * `down` the chunked pool `[E * CHUNKS, I, H / CHUNKS]` (`_down_chunk_pool_alias`);
-* `out` `[TOKENS, H]`.
+* `out` `[TOKENS, H]`;
+* `expert_scale` `[1, E]`, gemma-4's `per_expert_scale`: their recipe folds it into the down stack
+  (`_fold_gemma4_expert_scale`); this tape states it on the route (`× scale[ids]` after the
+  softmax), so each routed weight is taken at it. Their router's temperature (`hidden ** -0.5`,
+  applied before the router's projection there) is the tape's on the route too: the constexpr
+  `LOGIT_SCALE`, on the logits before the softmax.
 
 `CHUNKS` is theirs too (`_derive_moe_chunks`): the fewest stick-legal chunks of the hidden axis
 that spread the `TOP_K * CHUNKS` gathered entries over the most cores. The caller computes it.
@@ -85,11 +90,13 @@ def _gelu_tanh(g, ROWS: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
-def _probs(router_logits, TOKENS: tl.constexpr, E: tl.constexpr):
-    """`_probs`: `torch.softmax(router_logits.to(reduce_dtype), dim=-1).to(router_logits.dtype)`."""
+def _probs(router_logits, TOKENS: tl.constexpr, E: tl.constexpr, LOGIT_SCALE: tl.constexpr):
+    """`_probs`: `torch.softmax(router_logits.to(reduce_dtype), dim=-1).to(router_logits.dtype)`,
+    over the logits at the router's temperature `LOGIT_SCALE` (gemma-4's `hidden ** -0.5`, which
+    their router applies before its projection and this tape states on the route)."""
     lg_desc = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
                                         block_shape=[TOKENS, E])
-    lg = lg_desc.load([0, 0]).to(tl.float32)
+    lg = lg_desc.load([0, 0]).to(tl.float32) * LOGIT_SCALE
     ex = tl.exp(lg - tl.max(lg, 1)[:, None])
     return tl.fdiv(ex, tl.sum(ex, 1)[:, None]).to(tl.float16)
 
@@ -123,48 +130,51 @@ def _mask_taken(p, sel, TOKENS: tl.constexpr, E: tl.constexpr):
 
 
 @triton.jit
-def moe_gathered(x, router_logits, gate, up, down, out,  #
+def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
                  lanes, slots, spread_cr, entry_off_cr, spread_rc, entry_off_rc, slot_eye,  #
                  slot_rows, chunk_rows,  #
                  ids, wts, entries, acts,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                  E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
-                 SLOTS: tl.constexpr, ENT: tl.constexpr):
+                 SLOTS: tl.constexpr, ENT: tl.constexpr, LOGIT_SCALE: tl.constexpr):
     """`_moe_gathered`, one token at a time (`_gathered_tokens`).
 
     THE SPLICE'S OWN CONTRACT:
 
-    * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`; the constants
-      `lanes`, `slots`, `spread_cr`, `entry_off_cr`, `spread_rc`, `entry_off_rc`, `slot_eye`,
-      `slot_rows`, `chunk_rows` (the module doc); then the scratch the program round-trips
-      through memory: `ids` `[TOKENS, SLOTS]` (the routed ids), `wts` `[TOKENS, SLOTS]` (their
-      weights), `entries` `[TOKENS, 2 * ENT]` int32 (their `slice_index`, in each of the two entry
-      orders), `acts` `[TOP_K, I]` (their `activated`).
+    * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`, `expert_scale`;
+      the constants `lanes`, `slots`, `spread_cr`, `entry_off_cr`, `spread_rc`, `entry_off_rc`,
+      `slot_eye`, `slot_rows`, `chunk_rows` (the module doc); then the scratch the program
+      round-trips through memory: `ids` `[TOKENS, SLOTS]` (the routed ids), `wts`
+      `[TOKENS, SLOTS]` (their weights), `entries` `[TOKENS, 2 * ENT]` int32 (their
+      `slice_index`, in each of the two entry orders), `acts` `[TOP_K, I]` (their `activated`).
     * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`; `SLOTS` (`TOP_K` in whole sticks),
-      `ENT` (`TOP_K * CHUNKS` in whole sticks).
+      `ENT` (`TOP_K * CHUNKS` in whole sticks); `LOGIT_SCALE`.
     * GRID: `[1]`.
     """
     S: tl.constexpr = H // CHUNKS
     RC: tl.constexpr = TOP_K * CHUNKS
 
     # ── `weights, raw_indices = _routing_weights(router_logits, top_k, "full_softmax", ...)` ──
-    probs = _probs(router_logits, TOKENS, E)
-    ln = tl.make_tensor_descriptor(lanes, shape=[1, E], strides=[E, 1],
-                                   block_shape=[1, E]).load([0, 0])
-    koffs = tl.make_tensor_descriptor(slots, shape=[1, SLOTS], strides=[SLOTS, 1],
-                                      block_shape=[1, SLOTS]).load([0, 0])
+    probs = _probs(router_logits, TOKENS, E, LOGIT_SCALE)
+    ln = _whole(lanes, 1, E)
+    es = _whole(expert_scale, 1, E)
+    koffs = _whole(slots, 1, SLOTS)
     vals = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
     picks = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
+    scales = tl.zeros([TOKENS, SLOTS], dtype=tl.float16)
     p = probs
     for j in tl.static_range(0, TOP_K):
         mx, pick, sel = _take_max(p, ln)
         oh = (koffs == j).to(tl.float16)
         vals = vals + mx * oh
         picks = picks + pick * oh
+        scales = scales + tl.sum(sel * es, 1).to(tl.float16)[:, None] * oh
         p = _mask_taken(p, sel, TOKENS, E)
-    # The one-based picks, back to expert ids; `weights = values / values.sum(-1, keepdim=True)`.
+    # The one-based picks, back to expert ids; `weights = values / values.sum(-1, keepdim=True)`,
+    # each at its expert's `per_expert_scale` (gemma-4's, which their recipe folds into the down
+    # stack and this tape states on the route).
     idsf = picks - tl.full([TOKENS, SLOTS], 1.0, tl.float16)
-    weights = tl.fdiv(vals, tl.sum(vals, 1).to(tl.float16)[:, None])
+    weights = tl.fdiv(vals, tl.sum(vals, 1).to(tl.float16)[:, None]) * scales
     tl.make_tensor_descriptor(ids, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
                               block_shape=[TOKENS, SLOTS]).store([0, 0], idsf)
     tl.make_tensor_descriptor(wts, shape=[TOKENS, SLOTS], strides=[SLOTS, 1],
@@ -242,11 +252,12 @@ def moe_gathered(x, router_logits, gate, up, down, out,  #
 
 
 @triton.jit
-def moe_persistent(x, router_logits, gate, up, down, out,  #
-                   lanes,  #
+def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
+                   lanes, expert_eye,  #
                    act,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
-                   E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr):
+                   E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
+                   LOGIT_SCALE: tl.constexpr):
     """spyre-inference's persistent MoE (`_moe_persistent`, reached from `apply_monolithic`'s
     `full_softmax` arm: `_probs`, `_route`, `_experts`): every expert over every token, each
     token's output the sum of the experts' outputs at its dense route weight, zero off its
@@ -259,16 +270,18 @@ def moe_persistent(x, router_logits, gate, up, down, out,  #
 
     THE SPLICE'S OWN CONTRACT:
 
-    * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`; the constant
-      `lanes` (the module doc); then `act` `[E * TOKENS, I]`, every expert's activated rows
-      (`_expert_tile`'s `_activation(gate_out, up_out, ...)`, staged per expert).
-    * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`.
+    * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`, `expert_scale`;
+      the constants `lanes` (the module doc) and `expert_eye` `[E, E]`, 1 at `[e, e]`; then `act`
+      `[TOKENS, I]`, the trip's expert's activated rows (`_expert_tile`'s `_activation(...)`).
+    * The walk: one trip an expert (`tl.range`), the trip's reads at its expert's entries, `out`
+      the sum carried through memory from one trip to the next.
+    * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`, `LOGIT_SCALE`.
     * GRID: `[1]`.
     """
     S: tl.constexpr = H // CHUNKS
 
     # ── `_route(layer, _probs(router_logits, route_dtype))` ─────────────────────────
-    probs = _probs(router_logits, TOKENS, E)
+    probs = _probs(router_logits, TOKENS, E, LOGIT_SCALE)
 
     # `_moe_persistent_routing`: `_, selected = _topk(values, top_k)`, `TOP_K` rounds as
     # `moe_gathered`'s; `keep_by_index(values, selected, -1, 0.0)` keeps each selected lane's
@@ -283,45 +296,48 @@ def moe_persistent(x, router_logits, gate, up, down, out,  #
         mx, pick, sel = _take_max(p, ln)
         kept = kept + probs * sel
         p = _mask_taken(p, sel, TOKENS, E)
-    route = tl.fdiv(kept, tl.sum(kept, 1).to(tl.float16)[:, None])
+    # Each kept weight at its expert's `per_expert_scale`, as the gathered form's.
+    route = tl.fdiv(kept, tl.sum(kept, 1).to(tl.float16)[:, None]) * _whole(expert_scale, 1, E)
 
-    # ── `_experts`: `for_each_tile` over the experts ──────────────────────────────────
-    x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
-                                       block_shape=[TOKENS, S])
+    # ── `_experts`: `for_each_tile` over the experts, one trip an expert ─────────────────
+    # An expert is its `CHUNKS` entries: its gate and up are their dots accumulated over the
+    # hidden axis's chunks, its down writes each chunk of the hidden axis from its own entry.
+    x_chunk = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
+                                        block_shape=[TOKENS, S])
     gate_desc = tl.make_tensor_descriptor(gate, shape=[E * CHUNKS, S, I], strides=[S * I, I, 1],
                                           block_shape=[1, S, I])
     up_desc = tl.make_tensor_descriptor(up, shape=[E * CHUNKS, S, I], strides=[S * I, I, 1],
                                         block_shape=[1, S, I])
     down_desc = tl.make_tensor_descriptor(down, shape=[E * CHUNKS, I, S], strides=[I * S, S, 1],
                                           block_shape=[1, I, S])
-    out_desc = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
-                                         block_shape=[TOKENS, S])
-    act_desc = tl.make_tensor_descriptor(act, shape=[E * TOKENS, I], strides=[I, 1],
-                                         block_shape=[TOKENS, I])
+    out_chunk = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
+                                          block_shape=[TOKENS, S])
+    eye_row = tl.make_tensor_descriptor(expert_eye, shape=[E, E], strides=[E, 1],
+                                        block_shape=[1, E])
+    act_all = tl.make_tensor_descriptor(act, shape=[TOKENS, I], strides=[I, 1],
+                                        block_shape=[TOKENS, I])
 
-    # `_expert_tile`'s `gate_out = x @ gate_tile`, `up_out = x @ up_tile` over the expert's
-    # chunk entries, and `_activation(gate_out, up_out, "gelu_tanh")`, staged per expert.
-    for e in tl.static_range(0, E):
+    # `init=torch.zeros_like(x)`.
+    for c in tl.static_range(0, CHUNKS):
+        out_chunk.store([0, c * S], tl.zeros([TOKENS, S], dtype=tl.float16))
+    for e in tl.range(0, E, 1):
+        # `_expert_tile`: `gate_out = x @ gate_tile`, `up_out = x @ up_tile`,
+        # `_activation(gate_out, up_out, "gelu_tanh")`.
         gate_out = tl.zeros([TOKENS, I], dtype=tl.float16)
         up_out = tl.zeros([TOKENS, I], dtype=tl.float16)
         for c in tl.static_range(0, CHUNKS):
-            xc = x_desc.load([0, c * S])
+            xc = x_chunk.load([0, c * S])
             g = tl.reshape(gate_desc.load([e * CHUNKS + c, 0, 0]), [S, I])
-            u = tl.reshape(up_desc.load([e * CHUNKS + c, 0, 0]), [S, I])
             gate_out = tl.dot(xc, g, gate_out)
+            u = tl.reshape(up_desc.load([e * CHUNKS + c, 0, 0]), [S, I])
             up_out = tl.dot(xc, u, up_out)
-        act_desc.store([e * TOKENS, 0], _gelu_tanh(gate_out, TOKENS, I) * up_out)
-
-    # `out = act @ down_tile`, `acc + expert_out * route_tile` over the experts, chunk c of
-    # the hidden axis from each expert's entry `e * CHUNKS + c`. `route_tile` is the route's
-    # column e, read off the `[TOKENS, E]` tile by a one-hot reduce (a `[TOKENS, 1]` window is
-    # under the 16-byte block floor).
-    for c in tl.static_range(0, CHUNKS):
-        acc = tl.zeros([TOKENS, S], dtype=tl.float16)
-        for e in tl.static_range(0, E):
+        act_all.store([0, 0], _gelu_tanh(gate_out, TOKENS, I) * up_out)
+        # `acc + (expert_out * route_tile)`: `route_tile` is the route's column `e`, read off the
+        # `[TOKENS, E]` tile against `expert_eye`'s row `e` (a `[TOKENS, 1]` window is under the
+        # 16-byte block floor).
+        w = tl.sum(route * eye_row.load([e, 0]), 1).to(tl.float16)[:, None]
+        a = act_all.load([0, 0])
+        for c in tl.static_range(0, CHUNKS):
             d = tl.reshape(down_desc.load([e * CHUNKS + c, 0, 0]), [I, S])
-            part = tl.dot(act_desc.load([e * TOKENS, 0]), d,
-                          tl.zeros([TOKENS, S], dtype=tl.float16))
-            w = tl.sum(route * (ln == e + 1).to(tl.float16), 1)[:, None]
-            acc = acc + part * w
-        out_desc.store([0, c * S], acc)
+            part = tl.dot(a, d, tl.zeros([TOKENS, S], dtype=tl.float16))
+            out_chunk.store([0, c * S], out_chunk.load([0, c * S]) + part * w)

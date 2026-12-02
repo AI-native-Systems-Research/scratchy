@@ -93,10 +93,12 @@ def cases():
     # tokens gathered, four persistent.
     moe = _shipped("moe")
     shared = {"x": "*fp16", "router_logits": "*fp16", "gate": "*fp16", "up": "*fp16",
-              "down": "*fp16", "out": "*fp16"}
+              "down": "*fp16", "out": "*fp16", "expert_scale": "*fp16"}
     consts = {"TOKENS": "constexpr", "H": "constexpr", "I": "constexpr", "E": "constexpr",
-              "TOP_K": "constexpr", "CHUNKS": "constexpr"}
-    geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2}
+              "TOP_K": "constexpr", "CHUNKS": "constexpr", "LOGIT_SCALE": "constexpr"}
+    # The router's temperature is gemma-4's `H ** -0.5`.
+    geometry = {"H": 128, "I": 64, "E": 64, "TOP_K": 8, "CHUNKS": 2,
+                "LOGIT_SCALE": 128 ** -0.5}
     gathered = {n: "*fp16" for n in ("lanes", "slots", "spread_cr", "entry_off_cr", "spread_rc",
                                      "entry_off_rc", "slot_eye")}
     gathered.update({"slot_rows": "*i32", "chunk_rows": "*i32", "ids": "*fp16", "wts": "*fp16",
@@ -109,7 +111,7 @@ def cases():
     ))
     out.append(dict(
         name="moe_persistent", fn=moe.moe_persistent,
-        signature={**shared, "lanes": "*fp16", "act": "*fp16", **consts},
+        signature={**shared, "lanes": "*fp16", "expert_eye": "*fp16", "act": "*fp16", **consts},
         constexprs={"TOKENS": 4, **geometry},
         grid=(1,),
     ))

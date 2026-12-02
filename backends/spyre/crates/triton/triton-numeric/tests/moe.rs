@@ -46,7 +46,13 @@ const SHARED: &[(&str, &str)] = &[
     ("up", "*fp16"),
     ("down", "*fp16"),
     ("out", "*fp16"),
+    ("expert_scale", "*fp16"),
 ];
+
+/// The router's temperature, gemma-4's own law over the hidden width.
+fn logit_scale() -> f64 {
+    (H as f64).powf(-0.5)
+}
 
 /// `moe_gathered`'s constants, then its scratch.
 const GATHERED_EXTRA: &[(&str, &str)] = &[
@@ -65,8 +71,12 @@ const GATHERED_EXTRA: &[(&str, &str)] = &[
     ("acts", "*fp16"),
 ];
 
-/// `moe_persistent`'s constant, then its scratch.
-const PERSISTENT_EXTRA: &[(&str, &str)] = &[("lanes", "*fp16"), ("act", "*fp16")];
+/// `moe_persistent`'s constants, then its scratch.
+const PERSISTENT_EXTRA: &[(&str, &str)] = &[
+    ("lanes", "*fp16"),
+    ("expert_eye", "*fp16"),
+    ("act", "*fp16"),
+];
 
 /// `kernel`'s spec: the shared operands then `scratch`, the shared constexprs then `extra`.
 fn spec(
@@ -89,7 +99,8 @@ fn spec(
     ]
     .into_iter()
     .chain(extra.iter().copied())
-    .map(|(k, v)| (k, Val::Int(v as i128)));
+    .map(|(k, v)| (k, Val::Int(v as i128)))
+    .chain(std::iter::once(("LOGIT_SCALE", Val::Float(logit_scale()))));
     let mut constexprs = HashMap::new();
     for (k, v) in ces {
         signature.insert(
@@ -147,6 +158,8 @@ struct Inputs {
     up: Vec<f64>,
     /// `[E * CHUNKS, I, S]`.
     down: Vec<f64>,
+    /// `[E]`, each expert's `per_expert_scale`.
+    scale: Vec<f64>,
 }
 
 /// A deterministic draw. Each token's logits are a permutation of evenly spaced values, so its
@@ -180,6 +193,7 @@ fn inputs(tokens: usize) -> Inputs {
     let gate = w(&mut d, E * CHUNKS * S * I);
     let up = w(&mut d, E * CHUNKS * S * I);
     let down = w(&mut d, E * CHUNKS * I * S);
+    let scale = (0..E).map(|_| f16(1.0 + d.sym(0.5))).collect();
     Inputs {
         tokens,
         x,
@@ -187,13 +201,18 @@ fn inputs(tokens: usize) -> Inputs {
         gate,
         up,
         down,
+        scale,
     }
 }
 
-/// `_routing_weights(router_logits, top_k, "full_softmax", float32)`: the f32 softmax narrowed to
-/// f16, its top-k (descending), each weight its value over the selected sum.
+/// `_routing_weights(router_logits, top_k, "full_softmax", float32)` over the logits at the
+/// router's temperature: the f32 softmax narrowed to f16, its top-k (descending), each weight its
+/// value over the selected sum, at its expert's `per_expert_scale`.
 fn route(x: &Inputs, t: usize) -> (Vec<usize>, Vec<f64>) {
-    let row = &x.logits[t * E..(t + 1) * E];
+    let row: Vec<f64> = x.logits[t * E..(t + 1) * E]
+        .iter()
+        .map(|&v| ((v as f32) * (logit_scale() as f32)) as f64)
+        .collect();
     let mx = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
     let ex: Vec<f64> = row.iter().map(|v| ((v - mx) as f32).exp() as f64).collect();
     let sum: f64 = ex.iter().sum();
@@ -208,7 +227,11 @@ fn route(x: &Inputs, t: usize) -> (Vec<usize>, Vec<f64>) {
         probs[id] = f64::NEG_INFINITY;
     }
     let total = f16(vals.iter().sum());
-    let w = vals.iter().map(|v| f16(v / total)).collect();
+    let w = vals
+        .iter()
+        .zip(&ids)
+        .map(|(v, &e)| f16(f16(v / total) * x.scale[e]))
+        .collect();
     (ids, w)
 }
 
@@ -331,6 +354,7 @@ fn execute(f: &IRFunction<'static>, x: &Inputs, extra: Vec<Extra>) -> HashMap<us
         (f16b(&x.up), vec![E * CHUNKS, S, I], DType::F16),
         (f16b(&x.down), vec![E * CHUNKS, I, S], DType::F16),
         (f16b(&vec![0.0; t * H]), vec![t, H], DType::F16),
+        (f16b(&x.scale), vec![1, E], DType::F16),
     ];
     for e in extra {
         bound.push(match e {
@@ -423,7 +447,7 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
     let read = execute(&f, &x, extra);
     // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be
     // the reference's top-k.
-    let got_ids: Vec<usize> = read[&15]
+    let got_ids: Vec<usize> = read[&16]
         .chunks(SLOTS)
         .flat_map(|row| row[..TOP_K].iter().map(|&v| v as usize))
         .collect();
@@ -437,10 +461,18 @@ fn the_executed_persistent_kernel_computes_the_references_persistent_moe() {
     const TOKENS: usize = 4;
     let f = lowered(&spec("moe_persistent", PERSISTENT_EXTRA, TOKENS, &[]));
     let x = inputs(TOKENS);
+    let mut eye = vec![0.0; E * E];
+    for e in 0..E {
+        eye[e * E + e] = 1.0;
+    }
     let read = execute(
         &f,
         &x,
-        vec![lanes(), Extra::Scratch(vec![E * TOKENS, I], DType::F16)],
+        vec![
+            lanes(),
+            Extra::Const(eye, vec![E, E]),
+            Extra::Scratch(vec![TOKENS, I], DType::F16),
+        ],
     );
     compare("moe_persistent", &x, &read[&5], false);
 }

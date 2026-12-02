@@ -252,6 +252,7 @@ fn moe_form(
         ("up", "*fp16"),
         ("down", "*fp16"),
         ("out", "*fp16"),
+        ("expert_scale", "*fp16"),
     ];
     let constexprs: Vec<(&str, Val)> = [
         ("TOKENS", tokens),
@@ -264,6 +265,11 @@ fn moe_form(
     .into_iter()
     .chain(extra.iter().copied())
     .map(|(k, v)| (k, Val::Int(v)))
+    // The router's temperature, `H ** -0.5` (`tools/gen_ttir_goldens.py`'s).
+    .chain(std::iter::once((
+        "LOGIT_SCALE",
+        Val::Float(128f64.powf(-0.5)),
+    )))
     .collect();
     let sig: Vec<(&str, &str)> = shared
         .iter()
@@ -305,7 +311,11 @@ pub fn moe_persistent() -> Case {
     moe_form(
         "moe_persistent",
         "moe_persistent",
-        &[("lanes", "*fp16"), ("act", "*fp16")],
+        &[
+            ("lanes", "*fp16"),
+            ("expert_eye", "*fp16"),
+            ("act", "*fp16"),
+        ],
         4,
         &[],
     )
