@@ -2643,10 +2643,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         i == SegRole::Weight.segment()
             || i == SegRole::Activation.segment()
             || i == SegRole::Logits.segment()
-            || (matches!(
-                self.code.layout.weight_tail,
-                bundle::WeightTail::Spilled { segment, .. } if segment as usize == i
-            ) && self.stages_weights())
+            || (self.code.layout.weight_tail.holds_weights(i) && self.stages_weights())
     }
 
     /// ⭐ THE ONE DOOR THAT MATERIALIZES A HOST SHADOW FOR A READ. A device-only slot holds

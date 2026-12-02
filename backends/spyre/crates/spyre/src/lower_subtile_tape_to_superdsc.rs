@@ -1894,10 +1894,19 @@ fn spill_weight_tail(
             )));
         }
         let sz = placements[&tid].size;
-        // The slot must have room for it. `MAX_SEGMENT_BYTES` binds the spill slot too — it is a
-        // device region like any other — so this cannot trade one over-size segment for another.
         let spill = spill_slot;
-        if align128(seg_bytes[spill]) + sz > bundle::MAX_SEGMENT_BYTES {
+        // Land above whatever the slot already holds — which is NOTHING, because this runs before
+        // the intermediate coloring, so the first spilled tensor sits at offset 0 and the colored
+        // intermediates pack above it. That is deliberate and load-bearing: the runtime hands each
+        // borrowing session a COPY of `[0, tail_len)` of this segment (the slot cannot be aliased),
+        // and one image is only portable to a bundle of a different extent if the tail starts at 0.
+        // A spilled weight is a weight: it begins a whole number of page pairs into its slot, as in
+        // the weight segment (`bundle::WEIGHT_TENSOR_ALIGN_BYTES`), so the first still sits at 0.
+        let off = seg_bytes[spill].next_multiple_of(bundle::WEIGHT_TENSOR_ALIGN_BYTES);
+        // The slot must have room for it where it lands. `MAX_SEGMENT_BYTES` binds the spill slot
+        // too — it is a device region like any other — so this cannot trade one over-size segment
+        // for another.
+        if off + sz > bundle::MAX_SEGMENT_BYTES {
             return Err(SuperDscError(format!(
                 "seg{w_seg} packs {} B, {} B past the {} B one device region can hold, and the \
                  spill slot seg{spill} is too full to take t{tid} ({sz} B). The tail that CAN move \
@@ -1909,14 +1918,6 @@ fn spill_weight_tail(
                 bundle::MAX_SEGMENT_BYTES,
             )));
         }
-        // Land above whatever the slot already holds — which is NOTHING, because this runs before
-        // the intermediate coloring, so the first spilled tensor sits at offset 0 and the colored
-        // intermediates pack above it. That is deliberate and load-bearing: the runtime hands each
-        // borrowing session a COPY of `[0, tail_len)` of this segment (the slot cannot be aliased),
-        // and one image is only portable to a bundle of a different extent if the tail starts at 0.
-        // A spilled weight is a weight: it begins a whole number of page pairs into its slot, as in
-        // the weight segment (`bundle::WEIGHT_TENSOR_ALIGN_BYTES`), so the first still sits at 0.
-        let off = seg_bytes[spill].next_multiple_of(bundle::WEIGHT_TENSOR_ALIGN_BYTES);
         let p = placements.get_mut(&tid).expect("tid came from this map");
         p.segment = spill;
         p.offset = off;
