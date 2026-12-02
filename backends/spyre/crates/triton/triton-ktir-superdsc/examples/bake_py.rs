@@ -226,6 +226,26 @@ fn main() {
                             ops.len(),
                             w.len()
                         );
+                        // What the ops are, by kind — an op count alone says a program grew,
+                        // never which of its ops did.
+                        let mut kinds = std::collections::BTreeMap::<String, usize>::new();
+                        for op in &ops {
+                            let kind = op
+                                .op_name
+                                .trim_end_matches(|c: char| c.is_ascii_digit() || c == '_')
+                                .to_string();
+                            *kinds.entry(kind).or_default() += 1;
+                        }
+                        let mut kinds: Vec<_> = kinds.into_iter().collect();
+                        kinds.sort_by(|a, b| b.1.cmp(&a.1));
+                        println!(
+                            "KINDS    {}",
+                            kinds
+                                .iter()
+                                .map(|(k, n)| format!("{k}={n}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        );
                         // The bound `[1,1]` registry constants a launch stages, in
                         // `bundle_run_dev`'s own `const:t<id>=<value>` spelling.
                         for (i, v) in layout.scalarmul_scales.iter().enumerate() {
