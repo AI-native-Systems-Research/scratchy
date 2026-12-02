@@ -2626,6 +2626,11 @@ pub struct EmittedOp<T: crate::collective::Tp> {
     /// times, shifting the step's sources by [`loop_fold::WalkTrips::step_bytes`] per relaunch.
     /// `None` for every op outside a walk.
     pub walk: Option<loop_fold::WalkTrips>,
+    /// ⭐ THE BUFFERS A WALK'S RELAUNCH STEPS — the tids of the parameters this body's fold moves
+    /// one step per trip ([`loop_fold::LoopFold::stepped_params`] and its pitched tables), the
+    /// only buffers the body may read through the segment the relaunch shifts. Empty for every op
+    /// outside a walk.
+    pub walk_sources: Vec<u32>,
     /// ⭐⭐⭐ THIS OP'S BATCH AXIS WALKS A **GATHERED** SCRATCH, not the paged pool.
     ///
     /// Travels beside [`Self::kv_batched_requests`] because it answers the OTHER half of `collapsed`:
@@ -2726,6 +2731,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             tp_consume: None,
             kv_page_fold: false,
             walk: None,
+            walk_sources: Vec::new(),
             kv_gathered: false,
         }
     }
@@ -2742,6 +2748,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             affine_strides: self.affine_strides.clone(),
             kv_page_fold: self.kv_page_fold,
             walk: self.walk,
+            walk_sources: self.walk_sources.clone(),
             kv_gathered: self.kv_gathered,
             tp_consume: self.tp_consume,
         }
@@ -2800,6 +2807,7 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             affine_strides,
             kv_page_fold: false,
             walk: None,
+            walk_sources: Vec::new(),
             kv_gathered: false,
             tp_consume: None,
         }

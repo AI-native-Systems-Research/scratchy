@@ -611,7 +611,27 @@ pub fn flatten(k: &KtirNode) -> Result<Option<Flattened>, Error> {
             ),
         );
     }
-    ops.extend(f.operations[at + 1..].iter().copied());
+    // The ops after the loop read its RESULTS — the carried buffers after the last trip, which the
+    // yielded values' producers write ([`Carried`]: one buffer under four names). The flattened
+    // program has no loop to define a result, so they read the yielded value instead: the same
+    // buffer, through a value whose producer is in the program and states its type.
+    let yielded_of: std::collections::HashMap<Ssa, Ssa> =
+        carried.iter().map(|c| (c.result, c.yielded)).collect();
+    ops.extend(f.operations[at + 1..].iter().map(|o| {
+        if o.operands.iter().any(|v| yielded_of.contains_key(v)) {
+            let operands: Vec<Ssa> = o
+                .operands
+                .iter()
+                .map(|v| yielded_of.get(v).copied().unwrap_or(*v))
+                .collect();
+            Operation {
+                operands: a.ssa(operands),
+                ..*o
+            }
+        } else {
+            *o
+        }
+    }));
     let body_values: std::collections::HashSet<Ssa> =
         body.iter().filter_map(|o| o.result).collect();
     let mut node = k.clone();

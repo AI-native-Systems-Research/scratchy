@@ -8281,8 +8281,18 @@ fn lower_function_folded<T: crate::collective::Tp>(
             trips: fold.trips,
             step_bytes: fold.step_bytes,
         };
+        // The buffers the relaunch steps: the fold's stepped parameters and pitched tables, each
+        // by the tid its parameter binds.
+        let sources: Vec<u32> = (fold.stepped_params.iter().copied())
+            .chain(fold.pitched.iter().map(|(p, _)| *p))
+            .filter_map(|p| {
+                let at = k.func.arguments.iter().position(|(a, _)| *a == p)?;
+                k.bindings.get(at).map(|b| b.get())
+            })
+            .collect();
         for e in &mut out[body_out.0..end] {
             e.walk = Some(trips);
+            e.walk_sources = sources.clone();
             e.kv_page_fold = true;
             e.kv_gathered = true;
         }

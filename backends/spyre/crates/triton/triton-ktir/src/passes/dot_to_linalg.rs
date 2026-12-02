@@ -245,6 +245,19 @@ pub fn run(module: &mut Module) -> Result<()> {
                     ),
                 ));
             }
+            // ⛔ A NON-ZERO ACCUMULATOR IS DROPPED ON THE CARD — the device's contraction writes
+            // `a · b` into its output, never into an accumulator, exactly as the rank-2 contracts
+            // below refuse it. The emulator honours the DPS init, so a kernel that accumulated
+            // through the dot computed right there and silently kept only its last term on the
+            // card (MEASURED: the persistent MoE's expert walk). Accumulate with the add it is.
+            if !is_zero_const_index(&index, dot.operands[2]) {
+                return Err(Refusal::new(
+                    PASS,
+                    "a batched tt.dot accumulates into a non-zero init: the card's contraction \
+                     writes `a · b` and drops the init — add the dot's result to the running \
+                     value instead (`acc + tl.dot(a, b)`)",
+                ));
+            }
             if da[2] != db[1] || da[1] != dd[1] || db[2] != dd[2] {
                 return Err(Refusal::new(
                     PASS,

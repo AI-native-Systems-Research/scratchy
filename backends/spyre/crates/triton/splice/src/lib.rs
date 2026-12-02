@@ -387,9 +387,10 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
             "the MoE lowers only from kernels/moe.py through KTIR — no per-op MoE row exists",
         ),
         // THE ONE-NODE MoE BLOCK — [`lower_moe`] is the entry, binding the node whole to
-        // `kernels/moe.py` as [`lower_attn`] binds an attention; this row exists so `row()` stays
-        // exhaustive, and names the kernel the entry compiles.
-        SubOp::Moe { .. } => moe_row(),
+        // `kernels/moe.py` as [`lower_attn`] binds an attention, at the form its rows take
+        // ([`moe::MoeForm::of`]); this row exists so `row()` stays exhaustive, and names the file
+        // and the decode step's form (an op alone states no rows to choose by).
+        SubOp::Moe { .. } => moe_row(moe::MoeForm::Gathered),
         // ⛔ A COLLECTIVE IS NOT ONE KERNEL. It is a control-block sequence in the compute
         // stream — p2p sends to the peers' receive windows, a write-done wait, then the
         // consume — and its only kernel (the consume's add) is the `Add` row's. The spyre
@@ -2021,29 +2022,6 @@ impl PagedStepTids {
         }
     }
 
-    /// Every table a walk's trip reads at attention class `class` — its decode batch's chunk page
-    /// ids and chunk masks, and every packed-prefill window's page table and mask stack
-    /// ([`paged_window_of_class`]; window 0 is the class's own step tables).
-    pub fn walked_sources(class: usize) -> Vec<u32> {
-        let tids = Self::of_class(class);
-        let mut walked = vec![tids.chunk_pages, tids.chunk_masks];
-        for r in 0..ktir_superdsc::reserved_tids::PAGED_MAX_WINDOWS {
-            for table in [WindowTable::PageTable, WindowTable::Mask] {
-                walked.push(paged_window_of_class(class, r, table));
-            }
-        }
-        walked
-    }
-
-    /// Is `tid` a table some class's walk reads ([`Self::walked_sources`])? The class is decoded from
-    /// the tid itself ([`ktir_superdsc::reserved_tids::paged_step_class_of`]; class 0's tables are the
-    /// sentinels and the window region), so this answers for every class a model can state without
-    /// enumerating, or bounding, the classes.
-    pub fn is_walked_source(tid: u32) -> bool {
-        let class =
-            ktir_superdsc::reserved_tids::paged_step_class_of(tid).map_or(0, |c| c as usize);
-        Self::walked_sources(class).contains(&tid)
-    }
 }
 
 /// A packed prefill window's table at an attention class: the query row index is shared by every
@@ -2893,37 +2871,22 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     Ok(out)
 }
 
-/// ⭐ THE WIDEST ROWS AN OP'S KERNEL BINDS IN ONE LAUNCH — `None` for every kernel that binds any
-/// row count the graph states. The gathered MoE form binds one token: its walk routes, gathers
-/// and stores one token's entries at a time ([`moe::GATHERED_TOKENS`]). The bake's prefill width
-/// is the narrowest of its graph's ops' bounds.
-pub fn rows_bound<
-    F: scratchy_subtile::subtile_ir::RopeForm,
-    S: scratchy_subtile::subtile_ir::OpStage,
->(
-    op: &SubOp<F, S>,
-) -> Option<std::num::NonZeroU32> {
-    match op {
-        SubOp::Moe { .. } => Some(moe::GATHERED_TOKENS),
-        _ => None,
-    }
-}
-
-/// The MoE kernel's row: `kernels/moe.py`'s gathered form.
-fn moe_row() -> TritonKernelRow {
+/// The MoE kernel's row: `kernels/moe.py` at `form`'s entry.
+fn moe_row(form: moe::MoeForm) -> TritonKernelRow {
     TritonKernelRow::Spliced {
         src: include_str!("../../../../kernels/moe.py"),
         file: "moe.py",
-        entry: "moe_gathered",
+        entry: form.entry(),
         program: Program::Moe,
     }
 }
 
-/// ⭐ THE MoE SPLICE — compile `kernels/moe.py`'s gathered form at the node's geometry
-/// ([`moe::MoeGathered`]) and bind it in the kernel's parameter order: `[x, router_logits, gate,
-/// up, down, out, expert_scale]`, then the tables and scratch buffers the MoE mint
-/// appended ([`moe::mint_moe`]). The router's projection stays the plain matmul it is: the
-/// kernel's boundary is the reference's, `x` and the router's logits in.
+/// ⭐ THE MoE SPLICE — compile `kernels/moe.py` at the node's geometry ([`moe::MoeGeometry`]), in
+/// the form its rows take ([`moe::MoeForm::of`]: gathered for a few tokens, persistent past them),
+/// and bind it in the kernel's parameter order: `[x, router_logits, gate, up, down, out,
+/// expert_scale]`, then the tables and scratch buffers the MoE mint appended
+/// ([`moe::mint_moe`]). The router's projection stays the plain matmul it is: the kernel's
+/// boundary is the reference's, `x` and the router's logits in.
 ///
 /// The kernel reads 16-bit experts: a bank of another weight scheme is refused by name.
 pub fn lower_moe<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::RopeForm>(
@@ -2942,15 +2905,16 @@ pub fn lower_moe<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
             experts.bank.weight
         ));
     }
-    if node.inputs.len() != moe::MINTED_INPUTS {
+    let g = moe::MoeGeometry::of_node(node, ir)?;
+    if node.inputs.len() != g.minted_inputs() {
         return Err(format!(
-            "triton splice: {name} reads {} inputs, not the {} the MoE mint states — the graph \
-             was not minted",
+            "triton splice: {name} reads {} inputs, not the {} the MoE mint states for its {:?} \
+             form — the graph was not minted",
             node.inputs.len(),
-            moe::MINTED_INPUTS
+            g.minted_inputs(),
+            g.form()
         ));
     }
-    let g = moe::MoeGathered::of_node(node, ir)?;
     let f16 = fixed("*fp16")?;
     let i32 = fixed("*i32")?;
     let ty = |int32: bool| if int32 { i32.clone() } else { f16.clone() };
@@ -2986,7 +2950,7 @@ pub fn lower_moe<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
             )
         })
         .collect();
-    let positional = paged_kernel(moe_row(), pointers, constexprs)?.program_declared()?;
+    let positional = paged_kernel(moe_row(g.form()), pointers, constexprs)?.program_declared()?;
     let t = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
         BufferId::new(tr.tensor.index() as u32)
     };

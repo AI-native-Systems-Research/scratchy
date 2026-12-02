@@ -1743,7 +1743,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             }
             // ⭐ THE MoE SCRATCH — written by the kernel before it reads it, so the host has no
             // filler for it, exactly like a prefix-KV page.
-            tids.extend(crate::lower_subtile_tape_to_ktir::moe_scratch_of_ir(ir));
+            tids.extend(crate::lower_subtile_tape_to_ktir::moe_scratch_of_ir(ir)?);
             tids.sort_unstable();
             tids.dedup();
             // ⛔ EVERY STAMPED ID IS A SOURCE OF THIS GRAPH. The runtime's completeness check
@@ -9291,16 +9291,15 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
                     continue;
                 };
                 let in_act = l.placements.get(&tid).is_some_and(|p| p.segment == act);
-                // The sources a trip walks: a class's page table and mask stack (one per window on
-                // a packed rung) or a decode batch's chunk tables
-                // (`PagedStepTids::walked_sources`), the class decoded from the tid.
-                if in_act && !scratchy_triton_splice::PagedStepTids::is_walked_source(tid) {
+                // The sources a trip walks are the walk's own: the parameters its fold steps
+                // (`EmittedOp::walk_sources`) — a class's page table and mask stack, a decode
+                // batch's chunk tables, an expert walk's eye and row table.
+                if in_act && !e.walk_sources.contains(&tid) {
                     return Err(SuperDscError(format!(
                         "[spyre-superdsc] walk body op '{}' reads t{tid} from the activation \
-                         segment, which its relaunch shifts one step per trip — only the step's \
-                         page ids and masks (a sequence's page table and mask stack, a decode \
-                         batch's chunk page ids and chunk masks) move with the trip",
-                        e.op_name
+                         segment, which its relaunch shifts one step per trip — only the walk's \
+                         own stepped sources ({:?}) move with the trip",
+                        e.op_name, e.walk_sources
                     )));
                 }
             }

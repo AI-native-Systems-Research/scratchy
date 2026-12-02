@@ -2083,7 +2083,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
-        moe_scratch: moe_scratch_of_ir(ir),
+        moe_scratch: moe_scratch_of_ir(ir)?,
         moe_pools: moe_pools_of_ir(ir)?,
     })
 }
@@ -2238,21 +2238,21 @@ pub fn load_consts_of_ir<F: RopeForm>(
                 .collect()
         }
     };
-    // ⭐ THE MoE KERNEL'S TABLES — the nine every MoE node reads past the tape's operands, one set
-    // per geometry the MoE mint appended (`scratchy_triton_splice::moe::mint_moe`), shared by the
-    // geometry's every layer: each table once, at the geometry its nodes bind.
+    // ⭐ THE MoE KERNEL'S TABLES — its form's, read by every MoE node past the tape's operands, one
+    // set per geometry the MoE mint appended (`scratchy_triton_splice::moe::mint_moe`), shared by
+    // the geometry's every layer: each table once, at the geometry its nodes bind.
     let mut moe: std::collections::BTreeMap<u32, crate::wiring::LoadConst> = Default::default();
     for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
-        use scratchy_triton_splice::moe::{MoeGathered, MoeTableIx, SCRATCH_AT, TABLES_AT};
-        let geometry = MoeGathered::of_node(node, ir).map_err(SuperDscError)?;
-        let tables = node.inputs.get(TABLES_AT..SCRATCH_AT).ok_or_else(|| {
+        use scratchy_triton_splice::moe::{MoeGeometry, TABLES_AT};
+        let geometry = MoeGeometry::of_node(node, ir).map_err(SuperDscError)?;
+        let tables = node.inputs.get(TABLES_AT..geometry.scratch_at()).ok_or_else(|| {
             SuperDscError(format!(
                 "load_consts_of_ir: MoE t{} reads {} inputs — the graph was not minted",
                 node.output.tensor.index(),
                 node.inputs.len()
             ))
         })?;
-        for (table, tr) in MoeTableIx::ALL.into_iter().zip(tables) {
+        for (table, tr) in geometry.table_ixs().into_iter().zip(tables) {
             let tid = tr.tensor.index() as u32;
             moe.insert(
                 tid,
@@ -2279,10 +2279,10 @@ pub fn moe_pools_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Vec<(u32, scratchy_triton_splice::moe::MoePool)>, SuperDscError> {
     use scratchy_subtile::subtile_ir::{ExpertProj, MoeOperand};
-    use scratchy_triton_splice::moe::{MoeGathered, MoePool, MoePoolOrder};
+    use scratchy_triton_splice::moe::{MoeGeometry, MoePool, MoePoolOrder};
     let mut pools = std::collections::BTreeMap::new();
     for node in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
-        let geometry = MoeGathered::of_node(node, ir).map_err(SuperDscError)?;
+        let geometry = MoeGeometry::of_node(node, ir).map_err(SuperDscError)?;
         for (proj, order) in [
             (ExpertProj::Gate, MoePoolOrder::ContractsHidden),
             (ExpertProj::Up, MoePoolOrder::ContractsHidden),
@@ -2295,17 +2295,21 @@ pub fn moe_pools_of_ir<F: RopeForm>(
     Ok(pools.into_iter().collect())
 }
 
-/// The scratch buffers a graph's MoE nodes round-trip through (`scratchy_triton_splice::moe`'s
-/// [`SCRATCH_AT`](scratchy_triton_splice::moe::SCRATCH_AT) inputs): sources the kernel writes
-/// before it reads them, so the host fills none of them.
-pub fn moe_scratch_of_ir<F: RopeForm>(ir: &SubtileIR<F>) -> std::collections::BTreeSet<u32> {
-    (ir.nodes.iter())
-        .filter(|n| matches!(n.op, SubOp::Moe { .. }))
-        .flat_map(|n| {
-            (n.inputs.iter().skip(scratchy_triton_splice::moe::SCRATCH_AT))
-                .map(|tr| tr.tensor.index() as u32)
-        })
-        .collect()
+/// The scratch buffers a graph's MoE nodes round-trip through (each node's inputs past its form's
+/// tables, [`scratch_at`](scratchy_triton_splice::moe::MoeGeometry::scratch_at)): sources the
+/// kernel writes before it reads them, so the host fills none of them.
+pub fn moe_scratch_of_ir<F: RopeForm>(
+    ir: &SubtileIR<F>,
+) -> Result<std::collections::BTreeSet<u32>, SuperDscError> {
+    let mut scratch = std::collections::BTreeSet::new();
+    for n in ir.nodes.iter().filter(|n| matches!(n.op, SubOp::Moe { .. })) {
+        let geometry =
+            scratchy_triton_splice::moe::MoeGeometry::of_node(n, ir).map_err(SuperDscError)?;
+        scratch.extend(
+            (n.inputs.iter().skip(geometry.scratch_at())).map(|tr| tr.tensor.index() as u32),
+        );
+    }
+    Ok(scratch)
 }
 
 /// The ids of the tables a graph's bake stages itself ([`load_consts_of_ir`]'s) — the buffers the

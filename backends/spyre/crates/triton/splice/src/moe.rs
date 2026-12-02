@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-//! THE GATHERED MoE KERNEL'S CONTRACT — `kernels/moe.py`'s `moe_gathered`, stated once.
+//! THE MoE KERNEL'S CONTRACT — `kernels/moe.py`'s two forms, stated once.
 //!
-//! The kernel takes its geometry as constexprs and its index arithmetic as constant tables (the
-//! card has no iota): the splice binds every MoE node of a graph to it at one [`MoeGathered`], the
-//! bake stages the tables [`MoeGathered::tables`] builds, and the kernel's scratch is
-//! [`MoeGathered::scratch`]. Every consumer reads the geometry off this type, so no two of them
-//! can derive a different chunk count or table.
+//! The kernels take their geometry as constexprs and their index arithmetic as constant tables
+//! (the card has no iota): the splice binds every MoE node of a graph to its form at one
+//! [`MoeGeometry`] — the gathered form for a node of at most [`GATHERED_TOKENS`] rows, the
+//! persistent form past it ([`MoeForm::of`], spyre-inference's own rule) — the bake stages the
+//! tables [`MoeGeometry::tables`] builds, and the kernel's scratch is [`MoeGeometry::scratch`].
+//! Every consumer reads the geometry off this type, so no two of them can derive a different
+//! form, chunk count or table. Both forms read one pool layout ([`MoePool`]): spyre-inference's
+//! gathered and persistent forms are views of one set of expert bytes.
 
 use std::num::NonZeroU32;
 
@@ -22,6 +25,35 @@ pub const CORES: u32 = 32;
 /// `SPYRE_MOE_GATHERED_MAX_TOKENS`: every token's entries are gathered at once, so its tables
 /// and its gathers grow with the token count.
 pub const GATHERED_TOKENS: NonZeroU32 = NonZeroU32::new(8).expect("8 is non-zero");
+
+/// Which of `kernels/moe.py`'s two forms a node binds — spyre-inference's `apply_monolithic`
+/// rule: a few tokens gather their routed experts' entries (`moe_gathered`); more than
+/// [`GATHERED_TOKENS`] walk every expert once (`moe_persistent`), so the expert bytes are read
+/// once a chunk however many tokens route to them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoeForm {
+    Gathered,
+    Persistent,
+}
+
+impl MoeForm {
+    /// The form of a node of `tokens` rows.
+    pub fn of(tokens: NonZeroU32) -> Self {
+        if tokens <= GATHERED_TOKENS {
+            MoeForm::Gathered
+        } else {
+            MoeForm::Persistent
+        }
+    }
+
+    /// The kernel's entry in `kernels/moe.py`.
+    pub const fn entry(self) -> &'static str {
+        match self {
+            MoeForm::Gathered => "moe_gathered",
+            MoeForm::Persistent => "moe_persistent",
+        }
+    }
+}
 
 /// ⭐ THE CHUNK LAW — spyre-inference's `_derive_moe_chunks`: the fewest stick-legal chunks of the
 /// hidden axis whose `top_k · chunks` entries spread over the most cores. A core holds
@@ -59,7 +91,7 @@ impl MoeChunks {
 /// `moe_gathered`'s geometry at one graph: the node's rows, the bank's widths and routing, the
 /// chunk law's count, and the router's temperature.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MoeGathered {
+pub struct MoeGeometry {
     /// Token rows of the node (`TOKENS`).
     pub tokens: NonZeroU32,
     /// Whole sticks of the hidden axis (`H / 64`).
@@ -100,10 +132,10 @@ pub struct MoeScratch {
     pub shape: [usize; 2],
 }
 
-/// Which of the tables ([`MoeGathered::tables`]), in the kernel's parameter order — a name,
-/// so reading a table by it cannot miss.
+/// Which of the gathered form's tables ([`MoeGeometry::gathered_tables`]), in the kernel's
+/// parameter order — a name, so reading a table by it cannot miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MoeTableIx {
+pub enum GatheredTable {
     Lanes,
     Slots,
     SpreadG,
@@ -119,39 +151,78 @@ pub enum MoeTableIx {
 }
 
 /// How many constant tables the gathered form takes.
-pub const TABLES: usize = 12;
+pub const GATHERED_TABLES: usize = 12;
 /// How many scratch buffers it round-trips through.
-pub const SCRATCH: usize = 6;
+pub const GATHERED_SCRATCH: usize = 6;
+
+impl GatheredTable {
+    /// The tables, in the kernel's parameter order.
+    pub const ALL: [GatheredTable; GATHERED_TABLES] = [
+        GatheredTable::Lanes,
+        GatheredTable::Slots,
+        GatheredTable::SpreadG,
+        GatheredTable::MaskG,
+        GatheredTable::OffG,
+        GatheredTable::SpreadD,
+        GatheredTable::MaskD,
+        GatheredTable::OffD,
+        GatheredTable::EyeW,
+        GatheredTable::XRows,
+        GatheredTable::ActRows,
+        GatheredTable::TokRows,
+    ];
+}
+
+/// Which of the persistent form's tables ([`MoeGeometry::persistent_tables`]), in the kernel's
+/// parameter order: the one-based expert lanes, the expert eye a trip reads its route column
+/// against, and the walk's row table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PersistentTable {
+    Lanes,
+    ExpertEye,
+    ExpertRows,
+}
+
+/// How many constant tables the persistent form takes (it round-trips nothing through memory).
+pub const PERSISTENT_TABLES: usize = 3;
+
+impl PersistentTable {
+    /// The tables, in the kernel's parameter order.
+    pub const ALL: [PersistentTable; PERSISTENT_TABLES] = [
+        PersistentTable::Lanes,
+        PersistentTable::ExpertEye,
+        PersistentTable::ExpertRows,
+    ];
+}
+
+/// ONE TABLE OF ONE FORM — the index a staged table carries: its form's own table names, so a
+/// table is read off its form's own array by position, never searched for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MoeTableIx {
+    Gathered(GatheredTable),
+    Persistent(PersistentTable),
+}
 
 impl MoeTableIx {
-    /// The tables, in the kernel's parameter order.
-    pub const ALL: [MoeTableIx; TABLES] = [
-        MoeTableIx::Lanes,
-        MoeTableIx::Slots,
-        MoeTableIx::SpreadG,
-        MoeTableIx::MaskG,
-        MoeTableIx::OffG,
-        MoeTableIx::SpreadD,
-        MoeTableIx::MaskD,
-        MoeTableIx::OffD,
-        MoeTableIx::EyeW,
-        MoeTableIx::XRows,
-        MoeTableIx::ActRows,
-        MoeTableIx::TokRows,
-    ];
-
-    /// The table it names among `tables`.
-    pub fn of(self, tables: &[MoeTable; TABLES]) -> &MoeTable {
-        &tables[self as usize]
+    /// The table it names, built at `geometry`.
+    pub fn of(self, geometry: &MoeGeometry) -> MoeTable {
+        match self {
+            MoeTableIx::Gathered(t) => geometry.gathered_tables()[t as usize].clone(),
+            MoeTableIx::Persistent(t) => geometry.persistent_tables()[t as usize].clone(),
+        }
     }
 }
+
+/// The int32 words one stick holds: a walk's row table holds one entry a stick, the page
+/// table's own layout, so its entries step one stick row a trip as the eye's rows do.
+const ROW_TABLE_WIDTH: usize = INT32_STICK as usize;
 
 /// Round `n` up to whole sticks.
 fn whole_sticks(n: u32) -> u32 {
     n.div_ceil(STICK) * STICK
 }
 
-impl MoeGathered {
+impl MoeGeometry {
     /// The geometry at literal counts — for a baked constant, where a zero count is a build
     /// error at the constant that names it.
     pub const fn of_literals(
@@ -168,7 +239,7 @@ impl MoeGathered {
                 None => panic!("a MoE geometry's counts are non-zero"),
             }
         }
-        MoeGathered {
+        MoeGeometry {
             tokens: nz(tokens),
             hidden_sticks: nz(hidden_sticks),
             inter: nz(inter),
@@ -208,20 +279,99 @@ impl MoeGathered {
         whole_sticks(self.chunks().get() * self.chunk_block())
     }
 
-    /// The kernel's constexprs, by name, in its signature's order.
-    pub fn constexprs(&self) -> [(&'static str, ConstexprValue); 9] {
+    /// The form this geometry's node binds ([`MoeForm::of`] at its rows).
+    pub fn form(&self) -> MoeForm {
+        MoeForm::of(self.tokens)
+    }
+
+    /// The form's kernel's constexprs, by name, in its signature's order: the shared geometry,
+    /// and the gathered form's two entry widths.
+    pub fn constexprs(&self) -> Vec<(&'static str, ConstexprValue)> {
         use ConstexprValue::{Float, Int};
-        [
+        let mut c = vec![
             ("TOKENS", Int(self.tokens.get())),
             ("H", Int(self.hidden())),
             ("I", Int(self.inter.get())),
             ("E", Int(self.experts.get())),
             ("TOP_K", Int(self.top_k.get())),
             ("CHUNKS", Int(self.chunks().get())),
-            ("SLOTS", Int(self.slots())),
-            ("ENT", Int(self.ent())),
-            ("LOGIT_SCALE", Float(self.logit_scale)),
+        ];
+        if self.form() == MoeForm::Gathered {
+            c.extend([("SLOTS", Int(self.slots())), ("ENT", Int(self.ent()))]);
+        }
+        c.push(("LOGIT_SCALE", Float(self.logit_scale)));
+        c
+    }
+
+    /// The form's tables' names, in the kernel's parameter order.
+    pub fn table_ixs(&self) -> Vec<MoeTableIx> {
+        match self.form() {
+            MoeForm::Gathered => GatheredTable::ALL.map(MoeTableIx::Gathered).to_vec(),
+            MoeForm::Persistent => PersistentTable::ALL.map(MoeTableIx::Persistent).to_vec(),
+        }
+    }
+
+    /// The form's constant tables, in the kernel's parameter order.
+    pub fn tables(&self) -> Vec<MoeTable> {
+        match self.form() {
+            MoeForm::Gathered => self.gathered_tables().to_vec(),
+            MoeForm::Persistent => self.persistent_tables().to_vec(),
+        }
+    }
+
+    /// The form's scratch buffers, in the kernel's parameter order after the tables.
+    pub fn scratch(&self) -> Vec<MoeScratch> {
+        match self.form() {
+            MoeForm::Gathered => self.gathered_scratch().to_vec(),
+            MoeForm::Persistent => Vec::new(),
+        }
+    }
+
+    /// Where a minted node's scratch begins among its inputs: past the tape's operands and the
+    /// form's tables.
+    pub fn scratch_at(&self) -> usize {
+        TABLES_AT + self.tables().len()
+    }
+
+    /// How many inputs a minted node of this geometry reads.
+    pub fn minted_inputs(&self) -> usize {
+        self.scratch_at() + self.scratch().len()
+    }
+
+    /// The persistent form's three constant tables (the module doc of `kernels/moe.py`'s
+    /// `moe_persistent`): the one-based expert lanes, the `[E, E]` expert eye, and the walk's
+    /// row table — expert `e`'s row `e`, one entry a stick.
+    pub fn persistent_tables(&self) -> [MoeTable; PERSISTENT_TABLES] {
+        let e = self.experts.get() as usize;
+        let mut eye = vec![0.0; e * e];
+        let mut rows = vec![0i32; e * ROW_TABLE_WIDTH];
+        for x in 0..e {
+            eye[x * e + x] = 1.0;
+            rows[x * ROW_TABLE_WIDTH] = x as i32;
+        }
+        [
+            self.lanes(),
+            MoeTable {
+                name: "expert_eye",
+                values: MoeTableValues::F16(eye),
+                shape: [e, e],
+            },
+            MoeTable {
+                name: "expert_rows",
+                values: MoeTableValues::I32(rows),
+                shape: [e, ROW_TABLE_WIDTH],
+            },
         ]
+    }
+
+    /// Both forms' first table: each expert's one-based lane number.
+    fn lanes(&self) -> MoeTable {
+        let e = self.experts.get() as usize;
+        MoeTable {
+            name: "lanes",
+            values: MoeTableValues::F16((1..=e).map(|i| i as f32).collect()),
+            shape: [1, e],
+        }
     }
 
     /// Gate's and up's entry for chunk `c`'s (token `t`, slot `j`): its block, in (token, slot)
@@ -238,9 +388,8 @@ impl MoeGathered {
     /// The twelve constant tables, in the kernel's parameter order (the module doc of
     /// `kernels/moe.py`): the one-based expert lanes, the slot numbers, each entry order's spread,
     /// token mask and chunk offsets, the down entries' slot one-hot, and the three gather indices (a gate entry's row of `x`; a down entry's activation row and token).
-    pub fn tables(&self) -> [MoeTable; TABLES] {
-        let (e, k, c) = (
-            self.experts.get() as usize,
+    pub fn gathered_tables(&self) -> [MoeTable; GATHERED_TABLES] {
+        let (k, c) = (
             self.top_k.get() as usize,
             self.chunks().get() as usize,
         );
@@ -313,11 +462,7 @@ impl MoeGathered {
         }
         let cf = c as f32;
         [
-            MoeTable {
-                name: "lanes",
-                values: MoeTableValues::F16((1..=e).map(|i| i as f32).collect()),
-                shape: [1, e],
-            },
+            self.lanes(),
             MoeTable {
                 name: "slots",
                 values: MoeTableValues::F16(
@@ -345,7 +490,7 @@ impl MoeGathered {
     /// The six scratch buffers, in the kernel's parameter order after the tables: the routed
     /// ids and weights, each entry order's int32 indices, the activations, and `x`'s rows cut
     /// into chunks.
-    pub fn scratch(&self) -> [MoeScratch; SCRATCH] {
+    pub fn gathered_scratch(&self) -> [MoeScratch; GATHERED_SCRATCH] {
         let (t, k, slots, ent) = (
             self.tokens.get() as usize,
             self.top_k.get() as usize,
@@ -390,7 +535,7 @@ pub enum MoePoolOrder {
 /// One expert bank's pool: the geometry it is read at and its order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoePool {
-    pub geometry: MoeGathered,
+    pub geometry: MoeGeometry,
     pub order: MoePoolOrder,
 }
 
@@ -446,14 +591,12 @@ use scratchy_subtile::subtile_ir::{
     TensorId, TensorRegion, TensorShape, append_sources,
 };
 
-/// Where a minted MoE node's tables begin among its inputs: past the tape's operands.
+/// Where a minted MoE node's tables begin among its inputs: past the tape's operands. Where its
+/// scratch begins, and how many inputs it reads, are its form's ([`MoeGeometry::scratch_at`],
+/// [`MoeGeometry::minted_inputs`]).
 pub const TABLES_AT: usize = MoeOperand::COUNT;
-/// Where its scratch begins: past the tables.
-pub const SCRATCH_AT: usize = TABLES_AT + TABLES;
-/// How many inputs a minted MoE node reads.
-pub const MINTED_INPUTS: usize = SCRATCH_AT + SCRATCH;
 
-impl MoeGathered {
+impl MoeGeometry {
     /// The geometry `node` (a [`SubOp::Moe`]) binds the kernel at: its rows, its input's
     /// hidden sticks, its bank's widths, its route's temperature. A node this kernel does not
     /// compute — a bank whose experts are not a gelu-gated pair, a hidden axis of partial
@@ -484,7 +627,7 @@ impl MoeGathered {
                 node.output.tensor.index()
             ));
         }
-        Ok(MoeGathered {
+        Ok(MoeGeometry {
             tokens: nz(node.output.region.rows.len(), "row count")?,
             hidden_sticks: nz(hidden / STICK, "hidden width")?,
             inter: nz(bank.inter.len(), "expert width")?,
@@ -504,17 +647,17 @@ impl MoeGathered {
 }
 
 /// ⭐ THE MoE MINT — every [`SubOp::Moe`] node of `graph` reads, past the tape's operands, its
-/// geometry's constant tables and scratch buffers ([`TABLES_AT`], [`SCRATCH_AT`]),
+/// geometry's constant tables and scratch buffers ([`TABLES_AT`], [`MoeGeometry::scratch_at`]),
 /// appended once per geometry as graph sources: every MoE layer of one geometry shares one set
 /// (a layer's launch writes the scratch before it reads it, and the tables never change). A graph
 /// with no MoE node is unchanged.
 pub fn mint_moe<F: RopeForm>(graph: &mut SubtileIR<F>) -> Result<(), String> {
-    let nodes: Vec<(usize, MoeGathered)> = (graph.nodes.iter().enumerate())
+    let nodes: Vec<(usize, MoeGeometry)> = (graph.nodes.iter().enumerate())
         .filter(|(_, n)| matches!(n.op, SubOp::Moe { .. }))
-        .map(|(i, n)| MoeGathered::of_node(n, graph).map(|g| (i, g)))
+        .map(|(i, n)| MoeGeometry::of_node(n, graph).map(|g| (i, g)))
         .collect::<Result<_, _>>()?;
     // Each geometry's sources, appended at its first node; every node's range, in node order.
-    let mut sets: Vec<(MoeGathered, std::ops::Range<u32>)> = Vec::new();
+    let mut sets: Vec<(MoeGeometry, std::ops::Range<u32>)> = Vec::new();
     let mut ranges: Vec<(usize, std::ops::Range<u32>)> = Vec::with_capacity(nodes.len());
     for (i, g) in nodes {
         let range = match sets.iter().find(|(h, _)| *h == g) {
@@ -547,6 +690,61 @@ mod tests {
         NonZeroU32::new(n).expect("non-zero")
     }
 
+    fn geometry(tokens: u32) -> MoeGeometry {
+        MoeGeometry::of_literals(tokens, 44, 704, 128, 8, 2816f32.powf(-0.5))
+    }
+
+    /// spyre-inference's rule: a node of at most eight tokens gathers its routed entries; past
+    /// that it walks every expert. Each form states its own kernel, tables and minted inputs —
+    /// the gathered form its twelve tables and six scratch buffers, the persistent form its
+    /// three tables and nothing round-tripped.
+    #[test]
+    fn a_node_binds_the_form_its_rows_take() {
+        assert_eq!(geometry(1).form(), MoeForm::Gathered);
+        assert_eq!(geometry(8).form(), MoeForm::Gathered);
+        assert_eq!(geometry(9).form(), MoeForm::Persistent);
+        assert_eq!(geometry(512).form(), MoeForm::Persistent);
+        assert_eq!(geometry(8).form().entry(), "moe_gathered");
+        assert_eq!(geometry(64).form().entry(), "moe_persistent");
+        let gathered = geometry(7);
+        assert_eq!(gathered.minted_inputs(), TABLES_AT + GATHERED_TABLES + GATHERED_SCRATCH);
+        assert_eq!(gathered.table_ixs().len(), gathered.tables().len());
+        let persistent = geometry(64);
+        assert_eq!(persistent.minted_inputs(), TABLES_AT + PERSISTENT_TABLES);
+        assert!(persistent.scratch().is_empty());
+        let names: Vec<_> = persistent.tables().iter().map(|t| t.name).collect();
+        assert_eq!(names, ["lanes", "expert_eye", "expert_rows"]);
+        let ces: Vec<_> = persistent.constexprs().iter().map(|(k, _)| *k).collect();
+        assert_eq!(ces, ["TOKENS", "H", "I", "E", "TOP_K", "CHUNKS", "LOGIT_SCALE"]);
+    }
+
+    /// The persistent form's tables: the eye is the identity, and the walk's row table holds
+    /// expert `e` at its own row, one entry a stick — and a table's index reads it off its form's
+    /// own array.
+    #[test]
+    fn the_persistent_tables_are_the_eye_and_the_walks_rows() {
+        let g = geometry(64);
+        let eye = MoeTableIx::Persistent(PersistentTable::ExpertEye).of(&g);
+        let rows = MoeTableIx::Persistent(PersistentTable::ExpertRows).of(&g);
+        assert_eq!(eye.shape, [128, 128]);
+        assert_eq!(rows.shape, [128, 32]);
+        let (MoeTableValues::F16(e), MoeTableValues::I32(r)) = (&eye.values, &rows.values) else {
+            panic!("the eye is f16 and the row table int32");
+        };
+        for x in 0..128 {
+            for y in 0..128 {
+                assert_eq!(e[x * 128 + y], if x == y { 1.0 } else { 0.0 });
+            }
+            assert_eq!(r[x * 32], x as i32);
+            assert!(r[x * 32 + 1..(x + 1) * 32].iter().all(|&v| v == 0));
+        }
+        assert_eq!(
+            MoeTableIx::Persistent(PersistentTable::Lanes).of(&g),
+            MoeTableIx::Gathered(GatheredTable::Lanes).of(&geometry(4)),
+            "both forms' lanes are one table"
+        );
+    }
+
     /// The reference's law at gemma-4 26B-A4B (hidden 2816 = 44 sticks, top-8): four chunks, 32
     /// entries over the 32 cores; and at the numeric tests' geometry (128 = 2 sticks, top-8):
     /// two chunks, 16 entries over 16 cores.
@@ -560,7 +758,7 @@ mod tests {
     /// what the kernel's `ids · spread_cr + entry_off_cr` computes.
     #[test]
     fn the_spread_tables_compute_the_references_slice_indices() {
-        let g = MoeGathered {
+        let g = MoeGeometry {
             tokens: nz(3),
             hidden_sticks: nz(44),
             inter: nz(704),
@@ -568,7 +766,7 @@ mod tests {
             top_k: nz(8),
             logit_scale: 2816f32.powf(-0.5),
         };
-        let [_, _, spread_g, mask_g, off_g, spread_d, mask_d, off_d, ..] = g.tables();
+        let [_, _, spread_g, mask_g, off_g, spread_d, mask_d, off_d, ..] = g.gathered_tables();
         let (t, k, c) = (3usize, 8usize, 4usize);
         let (ent, slots) = (g.ent() as usize, g.slots() as usize);
         // Every lane of the tile: a block's lanes past its entries come out 0.

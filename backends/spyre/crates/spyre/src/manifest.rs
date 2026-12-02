@@ -117,6 +117,25 @@ pub struct PrefixChunkRung {
 /// own `rows` (see [`SengraphBundleGroup::decode_rungs`]).
 pub type RungLoadConsts = &'static [(u32, crate::wiring::LoadConst)];
 
+/// ⭐ THE DRAW'S LOGITS ROW IN ONE RUNG'S OWN GRAPH — the tid the token draw's `Sample` node reads
+/// ([`crate::wiring::SampleSeat::row`]), stated per rung as its load consts are. A graph's op
+/// outputs are numbered past its sources, and a mint that appends sources (the MoE's tables, whose
+/// count is the rung's form) renumbers them, so the decode rung's row names nothing in a rung of
+/// another form: each rung's session reads its logits through its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DrawRow(u32);
+
+impl DrawRow {
+    pub const fn new(tid: u32) -> DrawRow {
+        DrawRow(tid)
+    }
+
+    /// The row's tid in its rung's graph.
+    pub const fn tid(self) -> u32 {
+        self.0
+    }
+}
+
 /// The registry sentinel naming a baked sibling bundle — `"SUPERDSC_BUNDLE:<fingerprint>"`.
 ///
 /// ⛔ A NEWTYPE AND NOT A `&str` because every other string in this manifest is also a `&'static str`
@@ -343,7 +362,7 @@ pub struct SengraphBundleGroup {
     /// at its stick head, so a rows=1 kind's bytes leave every row past 0
     /// reading ZERO on a wider rung (Finding 1, 2026-10-27). The worker
     /// refuses at load if a rung's kind rows ≠ the rung's rows.
-    pub decode_rungs: &'static [(RungSeqs, SweptCols, BundleSentinel, RungLoadConsts)],
+    pub decode_rungs: &'static [(RungSeqs, SweptCols, BundleSentinel, RungLoadConsts, DrawRow)],
     /// ⭐ THE PROMPT LADDERS — the card's chunk rungs, each family never empty by type
     /// ([`PromptLadders`]). A card-lowering field: the bake emits it exactly where it bakes the
     /// ladders (`spyre-lower`, which the models crate turns on here and in the bake together); an

@@ -227,6 +227,7 @@ type DecodeRungEntry = (
     u32,
     String,
     Vec<(u32, scratchy_target_spyre::wiring::LoadConst)>,
+    u32,
 );
 
 /// ⭐ ONE WORLD'S THREE LADDERS, AS TOKENS — `(prefill_rungs, decode_rungs, prefill_prefix)` for a
@@ -331,12 +332,12 @@ fn ladder_lits(
     };
     let decode = {
         let mut rungs = decode_rungs.to_vec();
-        rungs.sort_by_key(|(n, _, _, _)| *n);
-        rungs.dedup_by_key(|(n, _, _, _)| *n);
+        rungs.sort_by_key(|(n, ..)| *n);
+        rungs.dedup_by_key(|(n, ..)| *n);
         if rungs.len() > 1 {
             rungs
                 .iter()
-                .map(|(n, swept, fp, consts)| {
+                .map(|(n, swept, fp, consts, draw_row)| {
                     // ⛔ `RungSeqs`, NOT a bare u32: the decode ladder is keyed by `decode_rows` (the
                     // BATCH WIDTH), while the sibling `sk_bucket_rungs` list is keyed by `active_cap`
                     // (the SWEEP EXTENT). Both were `(u32, String)`, and the worker selects over this
@@ -354,12 +355,15 @@ fn ladder_lits(
                         .iter()
                         .map(load_const_entry_tokens)
                         .collect::<Vec<_>>();
+                    // THE RUNG'S OWN DRAW ROW, from THIS bake's wiring as its kinds are.
+                    let row = proc_macro2::Literal::u32_unsuffixed(*draw_row);
                     quote! {
                         (
                             ::scratchy_target_spyre::manifest::RungSeqs::new(#n),
                             ::scratchy_target_spyre::manifest::SweptCols::new(#sw),
                             ::scratchy_target_spyre::manifest::BundleSentinel::new(#sfp),
                             &[#(#consts),*],
+                            ::scratchy_target_spyre::manifest::DrawRow::new(#row),
                         )
                     }
                 })
@@ -468,12 +472,30 @@ fn load_const_entry_tokens(
             arrangement,
         } => {
             let geometry = moe_geometry_tokens(&geometry);
-            let table = quote::format_ident!("{table:?}");
+            // The table's form and its name within the form, as the constant naming it.
+            let table = match table {
+                scratchy_target_spyre::wiring::MoeTableIx::Gathered(t) => {
+                    let t = quote::format_ident!("{t:?}");
+                    quote! {
+                        ::scratchy_target_spyre::wiring::MoeTableIx::Gathered(
+                            ::scratchy_target_spyre::wiring::GatheredTable::#t,
+                        )
+                    }
+                }
+                scratchy_target_spyre::wiring::MoeTableIx::Persistent(t) => {
+                    let t = quote::format_ident!("{t:?}");
+                    quote! {
+                        ::scratchy_target_spyre::wiring::MoeTableIx::Persistent(
+                            ::scratchy_target_spyre::wiring::PersistentTable::#t,
+                        )
+                    }
+                }
+            };
             let arrangement = arrangement_tokens(arrangement);
             quote! {
                 ::scratchy_target_spyre::wiring::LoadConst::MoeTable {
                     geometry: #geometry,
-                    table: ::scratchy_target_spyre::wiring::MoeTableIx::#table,
+                    table: #table,
                     arrangement: #arrangement,
                 }
             }
@@ -483,13 +505,13 @@ fn load_const_entry_tokens(
 }
 
 /// A MoE geometry as the constant naming it.
-fn moe_geometry_tokens(g: &scratchy_target_spyre::wiring::MoeGathered) -> proc_macro2::TokenStream {
+fn moe_geometry_tokens(g: &scratchy_target_spyre::wiring::MoeGeometry) -> proc_macro2::TokenStream {
     let u = |n: std::num::NonZeroU32| proc_macro2::Literal::u32_unsuffixed(n.get());
     let (tokens, hidden_sticks, inter, experts, top_k) =
         (u(g.tokens), u(g.hidden_sticks), u(g.inter), u(g.experts), u(g.top_k));
     let logit_scale = proc_macro2::Literal::f32_suffixed(g.logit_scale);
     quote! {
-        ::scratchy_target_spyre::wiring::MoeGathered::of_literals(
+        ::scratchy_target_spyre::wiring::MoeGeometry::of_literals(
             #tokens, #hidden_sticks, #inter, #experts, #top_k, #logit_scale,
         )
     }
@@ -3781,6 +3803,8 @@ pub(crate) fn dump_wavefront_mega(
                 cap: u32,
                 fp: String,
                 consts: Vec<(u32, scratchy_target_spyre::wiring::LoadConst)>,
+                // The rung's own draw row (`SampleSeat::row` of THIS bake's wiring).
+                draw_row: u32,
             },
             DecodeFp(String),
             FoldCensus {
@@ -3906,12 +3930,6 @@ pub(crate) fn dump_wavefront_mega(
                 });
                 let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
-                // ⭐ THE MoE KERNEL'S CONTRACT — every MoE node reads its geometry's constant
-                // tables and scratch, appended as the graph's sources (`kernels/moe.py`'s own
-                // statement of them); the splice binds the node to the kernel over them. A
-                // graph with no MoE node is unchanged.
-                scratchy_triton_splice::moe::mint_moe(&mut krg)
-                    .unwrap_or_else(|e| panic!("[spyre] {base}: the MoE mint refused — {e}"));
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
                 // pad (`sample_pad_vocab`), so the gather's stride-`pad` walk and the
@@ -4052,6 +4070,16 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
+                // ⭐ THE MoE KERNEL'S CONTRACT, MINTED LAST — every MoE node reads its form's
+                // constant tables and scratch, appended as the graph's sources (`kernels/moe.py`'s
+                // own statement of them); the splice binds the node to the kernel over them. LAST,
+                // because the form is the rung's (a few rows gather, more walk the experts) and its
+                // sources' count with it: every mint before it — the draw's seat, the chained head —
+                // then numbers its sources alike on every rung, which is what lets a batch rung's
+                // session bind the draw's seat at the tids the decode rung's wiring states. A
+                // graph with no MoE node is unchanged.
+                scratchy_triton_splice::moe::mint_moe(&mut krg)
+                    .unwrap_or_else(|e| panic!("[spyre] {base}: the MoE mint refused — {e}"));
                 // ⛔ A GRAPH THE VALIDATOR REJECTS IS A BUILD ERROR, never a bundle silently not
                 // emitted: a skipped bundle compiles a model with no spyre wiring at all.
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
@@ -5178,6 +5206,20 @@ pub(crate) fn dump_wavefront_mega(
                                                     // uniform `[rows, 1]` tables stage at the
                                                     // rung's own rows.
                                                     consts: gk.load_consts.clone(),
+                                                    // Every rung mints the draw, so its seat
+                                                    // is its wiring's fact.
+                                                    draw_row: gk
+                                                        .sample_seat
+                                                        .as_ref()
+                                                        .map(|s| s.row)
+                                                        .unwrap_or_else(|| {
+                                                            panic!(
+                                                                "[spyre-superdsc] {base}: decode \
+                                                                 batch rung seqs={decode_rows} \
+                                                                 minted no draw — every rung \
+                                                                 mints it (`mint_sample`)"
+                                                            )
+                                                        }),
                                                 });
                                             }
                                             // The one-request bundle stays THE decode bundle for
@@ -5353,10 +5395,11 @@ pub(crate) fn dump_wavefront_mega(
                         cap,
                         fp,
                         consts,
+                        draw_row,
                     } => {
                         let mut r = world.decode_rungs.borrow_mut();
-                        if !r.iter().any(|(n, _, _, _)| *n == rows) {
-                            r.push((rows, cap, fp, consts));
+                        if !r.iter().any(|(n, ..)| *n == rows) {
+                            r.push((rows, cap, fp, consts, draw_row));
                         }
                     }
                     BakeEffect::DecodeFp(fp) => *world.fp.borrow_mut() = Some(fp),
@@ -5622,15 +5665,6 @@ pub(crate) fn dump_wavefront_mega(
         // its cuts against them (`refuse_if_staged_cut_apart`), and the prefill ladder's own
         // per-width lowering is also called `lowered`.
         let decode_bindings = lowered.bindings();
-        // ⭐ THE WIDEST ROWS EVERY OP'S KERNEL BINDS — the narrowest of the tape's ops' row bounds
-        // (`scratchy_triton_splice::rows_bound`): no rung of either ladder is wider. A bound of one
-        // row bakes no batch rung and no prefill rung — requests run one at a time, and the prompt
-        // runs through the decode bundle a token a step.
-        let kernel_rows = (lowered.input.ops.iter())
-            .filter_map(|od| scratchy_triton_splice::rows_bound(&od.op))
-            .map(std::num::NonZeroU32::get)
-            .min()
-            .unwrap_or(u32::MAX);
         // ── DECODE BATCH LADDER (superdsc) ────────────────────────────────────────────────────────
         // A decode step runs one token of each RUNNING request, and how many that is changes step to
         // step — the scheduler decides it. A SuperDSC bundle is a static-shape graph, so the emitter
@@ -5670,7 +5704,6 @@ pub(crate) fn dump_wavefront_mega(
             ktir_superdsc::sdsc_abstract::PagedKvPool::BATCH_RUNGS
                 .into_iter()
                 .rev()
-                .filter(|&seqs| seqs <= kernel_rows)
                 .collect()
         } else {
             Vec::new()
@@ -5786,13 +5819,11 @@ pub(crate) fn dump_wavefront_mega(
         //
         // The EMU bakes ONE width instead (no `spyre-lower`): the LX-derived width from
         // the model's own fp8 gemms (`emu_prefill_lx_width`, module level).
-        // ⭐ AND NO WIDER THAN EVERY OP'S KERNEL BINDS (`kernel_rows`, above).
         let prefill_m: u32 = if cfg!(feature = "spyre-lower") {
             admitted_ceiling
         } else {
             emu_prefill_lx_width(fuf, model, prefix_len.get())
-        }
-        .min(kernel_rows);
+        };
         // ── PREFILL WIDTH LADDER: bake EVERY rung up to the ceiling, ascending ──
         // The ladder is what actually lowered, so a rung the model cannot fit (the LX
         // budget scales with mq x intermediate) shortens the ladder instead of failing

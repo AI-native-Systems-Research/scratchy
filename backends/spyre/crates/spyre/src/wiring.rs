@@ -1491,18 +1491,20 @@ pub enum LoadConst {
         block: u32,
         operand: u8,
     },
-    /// One of the gathered MoE kernel's nine constant tables, at the geometry the MoE mint bound
-    /// it at. Bytes from [`MoeGathered::tables`] — the kernel's one statement of them — staged in
-    /// `arrangement`, the bake's solve ([`ElementArrangement`]): the entry tables a dot carries
-    /// into a widen are staged in the widen's inverse.
+    /// One of a MoE kernel form's constant tables, at the geometry the MoE mint bound it at.
+    /// Bytes from the form's table array ([`MoeTableIx::of`]) — the kernel's one statement of them
+    /// — staged in `arrangement`, the bake's solve ([`ElementArrangement`]): the entry tables a dot
+    /// carries into a widen are staged in the widen's inverse.
     MoeTable {
-        geometry: MoeGathered,
+        geometry: MoeGeometry,
         table: MoeTableIx,
         arrangement: ElementArrangement,
     },
 }
 
-pub use scratchy_triton_splice::moe::{MoeGathered, MoePool, MoePoolOrder, MoeTableIx};
+pub use scratchy_triton_splice::moe::{
+    GatheredTable, MoeGeometry, MoePool, MoePoolOrder, MoeTableIx, PersistentTable,
+};
 
 impl LoadConst {
     /// The const's bytes, true dtype, and `[rows, cols]` shape — ONE
@@ -1553,8 +1555,7 @@ impl LoadConst {
                 arrangement,
             } => {
                 use scratchy_triton_splice::moe::MoeTableValues;
-                let tables = geometry.tables();
-                let t = table.of(&tables);
+                let t = table.of(&geometry);
                 let (bytes, dt): (Vec<u8>, scratchy_tensors::DType) = match &t.values {
                     MoeTableValues::F16(v) => (
                         v.iter()
@@ -2333,6 +2334,7 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
         crate::manifest::SweptCols,
         crate::manifest::BundleSentinel,
         crate::manifest::RungLoadConsts,
+        crate::manifest::DrawRow,
     )],
     /// The world's prompt ladders (a card-lowering field, as the bundle group's is).
     #[cfg(feature = "spyre-lower")]

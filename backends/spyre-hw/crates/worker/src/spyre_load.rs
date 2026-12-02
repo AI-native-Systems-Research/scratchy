@@ -1776,8 +1776,8 @@ impl SpyreWorker {
                     .sum::<u64>()
                     + g0.decode_rungs
                         .iter()
-                        .filter(|(rn, _, _, _)| rn.get() > 1)
-                        .filter_map(|(_, _, sent, _)| sent.as_str().strip_prefix(SUPERDSC_SENTINEL))
+                        .filter(|(rn, ..)| rn.get() > 1)
+                        .filter_map(|(_, _, sent, ..)| sent.as_str().strip_prefix(SUPERDSC_SENTINEL))
                         .filter_map(scratchy_target_spyre::bundle_code::bundle::<World>)
                         .map(|rc| non_resident(&rc.layout))
                         .sum::<u64>()
@@ -2299,7 +2299,7 @@ impl SpyreWorker {
                 // one number per BATCH WIDTH — and the two host decisions that used to read it are
                 // per-BODY (see `DecodeRung`). Binding it to `_` rather than to a name is the point: a
                 // named ceiling sitting in this loop is what got copied onto the rung three times.
-                for (rung_n, _ceiling_swept, sentinel, rung_consts) in g0.decode_rungs {
+                for (rung_n, _ceiling_swept, sentinel, rung_consts, draw_row) in g0.decode_rungs {
                     // ⛔ `RungSeqs::get`, so this reads a BATCH WIDTH and says so. The sibling ladder
                     // (`sk_bucket_rungs`) is keyed by the SWEEP EXTENT `active_cap`; selecting over it with
                     // `>= live` would bind a body baked for a 64-column sweep because four requests are
@@ -2335,20 +2335,19 @@ impl SpyreWorker {
                     // ⭐ THE LOGITS TID IS THE SEAT'S `row`. The token-draw mint re-points every
                     // rung's RESULT to the idx stick, so `dparsed.result_id` names the
                     // `[rows, BLOCK]` pick — the placement exists but is not `seqs` rows of vocab.
-                    // The wiring's `SampleSeat.row` is the Sample node's inputs[0] — the logits
-                    // row the mint deliberately keeps placed and readable by tid — the same fact
-                    // the solo launch reads the pick through.
-                    let logits_tid = wirings.decode.sample_seat.row;
-                    let logits = rcode
-                        .layout
-                        .place_of_tid(logits_tid)
-                        .and_then(|p| LogitsGeom::from_placement(p.size, rung_width, vocab));
+                    // The seat's `row` is the Sample node's inputs[0] — the logits row the mint
+                    // deliberately keeps placed and readable by tid — and it is THIS RUNG's own
+                    // ([`DrawRow`](scratchy_target_spyre::manifest::DrawRow)): a rung of another
+                    // MoE form numbers its op outputs apart from the decode rung's.
+                    let logits_tid = draw_row.tid();
+                    let placed = rcode.layout.place_of_tid(logits_tid).map(|p| p.size);
+                    let logits =
+                        placed.and_then(|size| LogitsGeom::from_placement(size, rung_width, vocab));
                     let logits = logits.unwrap_or_else(|| {
                         panic!(
-                            "decode batch rung seqs={rn}: its baked logits placement (t{}) is \
-                             missing or is not {rn} whole rows of >= {vocab} — every rung the \
-                             bake shipped must load",
-                            dparsed.result_id
+                            "decode batch rung seqs={rn}: its baked logits placement (the draw's \
+                             row t{logits_tid}, placed {placed:?} B) is missing or is not {rn} \
+                             whole rows of >= {vocab} — every rung the bake shipped must load"
                         )
                     });
                     // ⛔ THE RUNG'S OWN KINDS, AND EVERY KIND'S ROWS ARE THE RUNG'S OWN —

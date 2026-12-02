@@ -336,6 +336,8 @@ def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
     # ── `_experts`: `for_each_tile` over the experts, one trip an expert ─────────────────
     x_all = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
                                       block_shape=[TOKENS, H]).load([0, 0])
+    # `x` by chunk of its hidden axis, `[CHUNKS, TOKENS, S]` — laid out once, before the walk.
+    x_cts = tl.trans(tl.reshape(x_all, [TOKENS, CHUNKS, S]), (1, 0, 2))
     gate_rows = tl.make_tensor_descriptor(gate, shape=[E, CHUNKS * S * I],
                                           strides=[CHUNKS * S * I, 1],
                                           block_shape=[1, CHUNKS * S * I])
@@ -348,17 +350,17 @@ def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
     eye_row = tl.make_tensor_descriptor(expert_eye, shape=[E, E], strides=[E, 1],
                                         block_shape=[1, E])
     # `init=torch.zeros_like(x)`, held by chunk.
-    acc = tl.zeros([CHUNKS, TOKENS, S], dtype=tl.float16)
+    acc = tl.zeros([CHUNKS * TOKENS, S], dtype=tl.float16)
     for e in tl.range(0, E, 1):
         row = tl.load(expert_rows + e * ROW)
         # `_expert_tile`: `gate_out = x @ gate_tile`, `up_out = x @ up_tile`,
         # `_activation(gate_out, up_out, "gelu_tanh")` — each a sum over the chunks' entries.
-        # An expert's `CHUNKS` gate entries are its rows of the hidden axis in order, so its row
-        # of the pool IS its `[H, I]` projection: one contraction over the whole hidden axis.
-        g = tl.reshape(gate_rows.load([row, 0]), [H, I])
-        gate_out = tl.dot(x_all, g, out_dtype=tl.float16)
-        u = tl.reshape(up_rows.load([row, 0]), [H, I])
-        up_out = tl.dot(x_all, u, out_dtype=tl.float16)
+        # Each of an expert's `CHUNKS` gate entries contracts its chunk of `x`'s hidden axis — one
+        # batched contraction over the chunks — and the chunks' partials sum down them.
+        g = tl.reshape(gate_rows.load([row, 0]), [CHUNKS, S, I])
+        gate_out = tl.sum(tl.dot(x_cts, g, out_dtype=tl.float16), 0).to(tl.float16)
+        u = tl.reshape(up_rows.load([row, 0]), [CHUNKS, S, I])
+        up_out = tl.sum(tl.dot(x_cts, u, out_dtype=tl.float16), 0).to(tl.float16)
         # `acc + (expert_out * route_tile)`: `route_tile` is the route's column `e`, read off the
         # `[TOKENS, E]` tile against `expert_eye`'s row `e` (a `[TOKENS, 1]` window is under the
         # 16-byte block floor). The weight scales the activation, which the down projection
@@ -366,8 +368,13 @@ def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
         w = tl.sum(route * eye_row.load([e, 0]), 1).to(tl.float16)[:, None]
         a = _gelu_tanh(gate_out, TOKENS, I) * up_out * w
         d = tl.reshape(down_rows.load([row, 0]), [CHUNKS, I, S])
-        acc = tl.dot(tl.broadcast_to(a[None, :, :], [CHUNKS, TOKENS, I]), d, acc,
-                     out_dtype=tl.float16)
+        # The sum over the walk is the ADD it is: the card's contraction writes `a · d`, never
+        # into an accumulator (a non-zero dot accumulator is refused at the door), so each trip's
+        # part is its own value, added to the running sum.
+        part = tl.dot(tl.broadcast_to(a[None, :, :], [CHUNKS, TOKENS, I]), d,
+                      out_dtype=tl.float16)
+        acc = acc + tl.reshape(part, [CHUNKS * TOKENS, S])
     tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
                               block_shape=[TOKENS, H]).store(
-        [0, 0], tl.reshape(tl.trans(acc, (1, 0, 2)), [TOKENS, H]))
+        [0, 0],
+        tl.reshape(tl.trans(tl.reshape(acc, [CHUNKS, TOKENS, S]), (1, 0, 2)), [TOKENS, H]))

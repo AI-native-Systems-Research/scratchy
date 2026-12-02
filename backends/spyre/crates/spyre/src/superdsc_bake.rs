@@ -905,7 +905,7 @@ impl BakeBudget {
     /// status and the same calibration rule as the descriptor ceiling.
     pub const MAX_BUNDLE_TRIPS: u64 = 65_536;
 
-    /// 256 COMPUTE launch groups per MODEL layer, per world, checked once per `#[forward]`
+    /// 320 COMPUTE launch groups per MODEL layer, per world, checked once per `#[forward]`
     /// expansion at the drain ([`Self::world_verdict`]). A collective's consume groups are not
     /// counted here: their count is the world's law ([`CollectiveKind::consume_groups`]), held
     /// exact, so a wider world widens them and nothing else.
@@ -918,11 +918,13 @@ impl BakeBudget {
     /// prompt chunk), not every family: an all-families fine ladder refused here at 23,305
     /// groups / 582.6 per layer (measured 2026-11-29) — the refusal that scoped it back — and
     /// the one-family ladder's own bundle count is the bake gate's to measure.
-    /// ⚠️ PROVISIONAL: the full gemma-4-26b (30 layers × 128 experts) is
-    /// unmeasured; tiny26's MoE routing alone was 46–70% of every bundle, so its density lands
-    /// somewhere above the dense models' and its first bake calibrates this the same way — by
-    /// refusing with the measured count if it must.
-    pub const MAX_GROUPS_PER_LAYER: usize = 256;
+    /// CALIBRATED by the full gemma-4-26b-a4b-it's first whole-ladder bake (2026-12-02, tp/2 build,
+    /// bf16): 8,069 groups in its 1-rank world over 30 layers = 269 per layer, refused at the old
+    /// 256 — the MoE's persistent form (an expert walk) on every prompt rung past eight tokens,
+    /// beside the gathered form on the decode and narrow rungs. 320 holds that measured density
+    /// with ~19% headroom; the dense models' densities above are unchanged, so it is room for the
+    /// MoE ladder that was measured, not for a dense ladder to double.
+    pub const MAX_GROUPS_PER_LAYER: usize = 320;
 
     /// ⭐ THE PER-WORLD BUDGET VERDICT — one world's launch groups, as [`WorldGroups`] counted
     /// them, over `layers` model layers. `Err` carries the refusal verbatim.

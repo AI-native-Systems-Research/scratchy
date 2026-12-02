@@ -38,8 +38,8 @@ const SLOTS: usize = TOP_K.div_ceil(64) * 64;
 
 /// The gathered kernel's geometry at `tokens` tokens — the splice's one statement of its tables,
 /// scratch and constexprs, read here rather than restated.
-fn gathered(tokens: usize) -> scratchy_triton_splice::moe::MoeGathered {
-    scratchy_triton_splice::moe::MoeGathered::of_literals(
+fn gathered(tokens: usize) -> scratchy_triton_splice::moe::MoeGeometry {
+    scratchy_triton_splice::moe::MoeGeometry::of_literals(
         tokens as u32,
         (H / 64) as u32,
         I as u32,
@@ -66,7 +66,7 @@ fn logit_scale() -> f64 {
 }
 
 /// `moe_gathered`'s constants, then its scratch, by the splice's own names.
-fn gathered_extra(g: &scratchy_triton_splice::moe::MoeGathered) -> Vec<(&'static str, &'static str)> {
+fn gathered_extra(g: &scratchy_triton_splice::moe::MoeGeometry) -> Vec<(&'static str, &'static str)> {
     use scratchy_triton_splice::moe::MoeTableValues;
     let ty = |int32: bool| if int32 { "*i32" } else { "*fp16" };
     (g.tables().iter())
@@ -315,7 +315,7 @@ fn lanes() -> Extra {
 
 /// The gathered kernel's bound parameters past the shared operands: the splice's tables (an
 /// index table bound 1-D, as the kernel reads it), then its scratch (zeros).
-fn gathered_extras(g: &scratchy_triton_splice::moe::MoeGathered) -> Vec<Extra> {
+fn gathered_extras(g: &scratchy_triton_splice::moe::MoeGeometry) -> Vec<Extra> {
     use scratchy_triton_splice::moe::MoeTableValues;
     (g.tables().into_iter())
         .map(|t| match t.values {
@@ -433,7 +433,7 @@ fn the_executed_gathered_kernel_computes_the_references_gathered_moe() {
     let read = execute(&f, &x, gathered_extras(&g));
     // The routing first: the ids the kernel stored in each token's first `TOP_K` slots must be
     // the reference's top-k. `ids` is the first scratch, past the shared operands and tables.
-    let ids_at = SHARED.len() + scratchy_triton_splice::moe::TABLES;
+    let ids_at = SHARED.len() + scratchy_triton_splice::moe::GATHERED_TABLES;
     let got_ids: Vec<usize> = read[&ids_at]
         .chunks(SLOTS)
         .flat_map(|row| row[..TOP_K].iter().map(|&v| v as usize))
