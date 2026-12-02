@@ -37,12 +37,16 @@ use triton_ktir_superdsc::cases;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `--compile` also runs dxp's pipeline in-process (`bake::compile`), writing the
+    // `spyreCodeDir/` a card launch (`bundle_run_dev`) reads.
+    let compile = args.iter().any(|a| a == "--compile");
+    let args: Vec<&String> = args.iter().filter(|a| *a != "--compile").collect();
     if args.len() != 2 {
-        eprintln!("use: bake_py <config> <out-dir>");
+        eprintln!("use: bake_py <config> <out-dir> [--compile]");
         eprintln!("configs: {}", cases::ALL.join(" "));
         std::process::exit(2);
     }
-    let (config, out_dir) = (&args[0], PathBuf::from(&args[1]));
+    let (config, out_dir) = (args[0], PathBuf::from(args[1]));
     let Some((kspec, grid, program)) = cases::case(config) else {
         eprintln!("no case for `{config}`");
         std::process::exit(2);
@@ -206,7 +210,13 @@ fn main() {
                 // The launch map, from the SAME layout this emission used — see
                 // `bake::write_placements` for why the directory cannot yield it on its own.
                 let written = triton_ktir_superdsc::bake::write_placements(&out_dir, &layout)
-                    .and_then(|()| triton_ktir_superdsc::bake::write_dir(&out_dir, &ops));
+                    .and_then(|()| triton_ktir_superdsc::bake::write_dir(&out_dir, &ops))
+                    .and_then(|w| {
+                        if compile {
+                            triton_ktir_superdsc::bake::compile(&out_dir, &ops)?;
+                        }
+                        Ok(w)
+                    });
                 match written {
                     Err(e) => refused!("bake", e),
                     Ok(w) => {
@@ -216,6 +226,14 @@ fn main() {
                             ops.len(),
                             w.len()
                         );
+                        // The bound `[1,1]` registry constants a launch stages, in
+                        // `bundle_run_dev`'s own `const:t<id>=<value>` spelling.
+                        for (i, v) in layout.scalarmul_scales.iter().enumerate() {
+                            println!(
+                                "CONST    const:t{}={v:?}",
+                                ktir_superdsc::reserved_tids::scalarmul_scale_tid(i)
+                            );
+                        }
                         return;
                     }
                 }
