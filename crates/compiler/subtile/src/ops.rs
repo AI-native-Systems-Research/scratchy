@@ -298,7 +298,7 @@ macro_rules! for_each_subop {
             // The tape states its `MoeOperand::COUNT` operands first; a target whose kernel binds
             // more (its constant tables, its scratch) appends them after, at its own mint.
             Moe [SubOp::Moe { .. }] arity = (|n| n >= $crate::subtile_ir::MoeOperand::COUNT),
-                cols = [bank experts hidden], rows = [in0], gemm_w = [none], tp = [whole];
+                cols = [bank experts hidden], rows = [in0], gemm_w = [none], tp = [experts];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
@@ -510,6 +510,9 @@ macro_rules! __tp_body {
     };
     ([collective]) => {
         $crate::tensor_parallel::TpRule::Collective
+    };
+    ([experts]) => {
+        $crate::tensor_parallel::TpRule::Experts
     };
     ([whole]) => {
         $crate::tensor_parallel::TpRule::Whole

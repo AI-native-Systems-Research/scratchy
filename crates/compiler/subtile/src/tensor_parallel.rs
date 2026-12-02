@@ -37,9 +37,11 @@
 //! vocabulary projection that computes the forward's result (through its logit epilogues), whose
 //! width need not divide (granite's 49155). There each rank holds `ceil(N / W)` columns rounded up
 //! to whole granules ([`split_block`]), the last rank's block zero-padded
-//! ([`SourceShard::ColBlocks`]). Padding is taken only there because the result's one reader is
+//! ([`SourceShard::ColBlocks`]). Padding is taken there because the result's one reader is
 //! the all-gather that crops it off ([`SubOp::AllGather`]'s `cols` is the real width): no op ever
-//! reads a padded column as a value.
+//! reads a padded column as a value. The one other place is INSIDE a routed expert bank
+//! ([`TpRule::Experts`]): its intermediate axis pads, and the padding is contracted away within
+//! the node, so no op outside it reads a padded value either.
 //!
 //! # Gathered rows
 //!
@@ -116,6 +118,11 @@ pub enum TpRule {
     View,
     /// Inserted by [`shard`]; never stated by a front end.
     Collective,
+    /// A routed expert bank ([`SubOp::Moe`]): every expert's intermediate axis splits — the
+    /// gate/up projections by each expert's row block, the down projection by its column block —
+    /// while the routing reads whole operands, so each rank runs every routed expert at its own
+    /// block and the output is partial.
+    Experts,
     /// No rule: whole operands, whole output, replicated weights.
     Whole,
 }
@@ -161,6 +168,10 @@ pub enum SourceShard {
     /// Rank `r` loads rows `[r·block, (r+1)·block)` — zeros past the source's height: a padded
     /// split's per-channel scale, and its gemm weight's transposed (on-disk) form.
     RowBlocks { block: NonZeroU32 },
+    /// The source's rows are `groups` equal groups, and rank `r` loads rows `[r·block,
+    /// (r+1)·block)` OF EACH GROUP, zeros past the group's height — [`Self::RowBlocks`] applied
+    /// to every group at once: an expert bank's per-expert row block.
+    GroupRowBlocks { groups: NonZeroU32, block: NonZeroU32 },
 }
 
 impl SourceShard {
@@ -191,6 +202,10 @@ impl SourceShard {
             },
             Self::RowBlocks { block } => SourceShape {
                 rows: Extent::lit(block.get()),
+                cols: s.cols,
+            },
+            Self::GroupRowBlocks { groups, block } => SourceShape {
+                rows: Extent::lit(groups.get() * block.get()),
                 cols: s.cols,
             },
         }
@@ -358,6 +373,9 @@ impl<T: World> Weave<'_, T> {
             SourceShard::Partial
             | SourceShard::ColBlocks { .. }
             | SourceShard::RowBlocks { .. } => true,
+            SourceShard::GroupRowBlocks { groups, .. } => {
+                self.input.sources[e].rows.len().is_multiple_of(groups.get())
+            }
         };
         fits && self.src[e].is_none_or(|s| s == want)
     }
@@ -560,6 +578,7 @@ impl<T: World> Weave<'_, T> {
         match desc.op.tp_rule() {
             TpRule::Collective => Err(ShardRefusal::StatedCollective { op: i }),
             TpRule::Whole => self.replicate(i),
+            TpRule::Experts => self.experts(i, &desc),
             TpRule::Contract => self.contract(i, &desc),
             TpRule::Linear => self.channel_local(i, &desc, true),
             TpRule::Pointwise | TpRule::Encode => self.channel_local(i, &desc, false),
@@ -567,6 +586,98 @@ impl<T: World> Weave<'_, T> {
             TpRule::Heads => self.heads(i, &desc),
             TpRule::View => self.view(i, &desc),
         }
+    }
+
+    /// ⭐ A ROUTED EXPERT BANK, SPLIT ON EACH EXPERT'S INTERMEDIATE AXIS — Megatron's MLP inside
+    /// every expert. The routing (`x`, the logits, the per-expert scale) reads whole operands, so
+    /// every rank routes every token to the same experts; each rank then runs each routed expert
+    /// at its own block of the intermediate axis — gate/up by that block of each expert's rows
+    /// ([`SourceShard::GroupRowBlocks`]), down by that block of its columns
+    /// ([`SourceShard::ColBlocks`]) — and the output is a [`Placement::Partial`] sum the first
+    /// whole consumer all-reduces.
+    ///
+    /// The block is the padded block law's ([`split_block`]), so an intermediate axis that does
+    /// not divide into whole granules (704 at four ranks) pads. Unlike a padded projection's, this
+    /// padding never leaves the node: a padded gate/up row is zero, so its activation is zero, and
+    /// the down projection's padded column contracts it away — no op outside the node reads a
+    /// padded value. A bank whose scales are not per output row (MLX-affine) is replicated.
+    fn experts(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
+        use crate::lower::ExpertWeight;
+        use crate::subtile_ir::{ExpertProj, MoeOperand};
+        let SubOp::Moe { experts, route } = desc.op else {
+            return self.replicate(i);
+        };
+        let bank = experts.bank;
+        let groups = bank.experts.nonzero();
+        let Some(block) = NonZeroU32::new(self.granule)
+            .and_then(|g| split_block::<T>(bank.inter.len(), SplitGranule(g)))
+        else {
+            return self.replicate(i);
+        };
+        let rows_law = SourceShard::GroupRowBlocks { groups, block };
+        let cols_law = SourceShard::ColBlocks { block };
+        // Each operand's slice law: the bank's weights by their projection's law; a scale by
+        // its weight's when it is the weight (a dense bank) or one per output row of it (fp8:
+        // gate/up's rows split with their weight, down's `hidden` rows stay whole).
+        let mut laws = vec![SourceShard::Whole; desc.inputs.len()];
+        for proj in [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down] {
+            let (w, s) = MoeOperand::bank(proj);
+            let (w_law, s_law) = match (proj, bank.weight) {
+                (_, ExpertWeight::Affine(_)) => return self.replicate(i),
+                (ExpertProj::Down, ExpertWeight::Dense) => (cols_law, cols_law),
+                (ExpertProj::Down, ExpertWeight::Fp8Dynamic) => (cols_law, SourceShard::Whole),
+                (_, ExpertWeight::Dense | ExpertWeight::Fp8Dynamic) => (rows_law, rows_law),
+            };
+            laws[w] = w_law;
+            laws[s] = s_law;
+        }
+        let adopt: Vec<(usize, SourceShard)> = desc
+            .inputs
+            .iter()
+            .zip(&laws)
+            .filter_map(|(r, &law)| match r {
+                InputRef::Ext(e) => Some((*e, law)),
+                InputRef::Op(_) => None,
+            })
+            .collect();
+        // A bank operand computed by an op, or a source another consumer loads by another law,
+        // cannot take its block: the bank is replicated.
+        let bank_ops = [ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down]
+            .iter()
+            .flat_map(|&p| {
+                let (w, s) = MoeOperand::bank(p);
+                [w, s]
+            });
+        if bank_ops
+            .clone()
+            .any(|k| matches!(desc.inputs[k], InputRef::Op(_)))
+            || adopt.iter().any(|&(e, s)| !self.can_adopt(e, s))
+        {
+            return self.replicate(i);
+        }
+        let mut inputs = Vec::with_capacity(desc.inputs.len());
+        for (k, r) in desc.inputs.iter().enumerate() {
+            inputs.push(if laws[k] == SourceShard::Whole {
+                self.whole(*r)?
+            } else {
+                *r
+            });
+        }
+        let local = crate::subtile_ir::MoeBank {
+            inter: Extent::lit(block.get()),
+            ..bank
+        };
+        Ok(Decision {
+            op: SubOp::Moe {
+                experts: crate::subtile_ir::MoeExperts::new(local, |a, b| {
+                    Extent::lit(a.len() * b.len())
+                }),
+                route,
+            },
+            out: Placement::Partial,
+            inputs,
+            adopt,
+        })
     }
 
     /// `[act, W]` or `[act, W, w_scale]`, `W` a `[K, N]` source.
@@ -1329,6 +1440,23 @@ pub fn slice_source<E: SliceElement, T: World>(
                 })
                 .collect()
         }
+        SourceShard::GroupRowBlocks { groups, block } => {
+            let (g, b) = (groups.get() as usize, block.get() as usize);
+            let gr = rows / g;
+            (0..g)
+                .flat_map(|grp| {
+                    (r * b..(r + 1) * b).flat_map(move |i| {
+                        (0..cols).map(move |c| {
+                            if i < gr {
+                                full[(grp * gr + i) * cols + c]
+                            } else {
+                                E::ZERO
+                            }
+                        })
+                    })
+                })
+                .collect()
+        }
     }
 }
 
@@ -1420,6 +1548,24 @@ pub fn slice_source_all_ranks<E: SliceElement, T: World>(
                     } else {
                         v.resize(v.len() + cols, E::ZERO);
                     }
+                }
+            }
+        }
+        // One group at a time, each rank's row block of it in rank order.
+        SourceShard::GroupRowBlocks { groups, block } => {
+            let (g, b) = (groups.get() as usize, block.get() as usize);
+            let gr = rows / g;
+            out.iter_mut()
+                .for_each(|v| *v = Vec::with_capacity(g * b * cols));
+            for grp in 0..g {
+                let group = &full[grp * gr * cols..(grp + 1) * gr * cols];
+                for (r, v) in out.iter_mut().enumerate() {
+                    let start = r * b;
+                    let real = gr.saturating_sub(start).min(b);
+                    if real > 0 {
+                        v.extend_from_slice(&group[start * cols..(start + real) * cols]);
+                    }
+                    v.resize(v.len() + (b - real) * cols, E::ZERO);
                 }
             }
         }
@@ -2059,6 +2205,121 @@ mod tests {
         sharded_equals_unsharded_at::<W>(&input, g);
     }
 
+    /// A routed fp8 expert bank 96 wide at two ranks of 64-element granules: its intermediate
+    /// axis pads to a 64 block — gate/up (and their per-row scales) by each expert's row block,
+    /// down by its column block, down's per-`hidden` scale whole — the routing reads whole
+    /// operands, the local node runs at the block, and its partial output is all-reduced before
+    /// the residual add reads it.
+    #[test]
+    fn an_expert_bank_splits_each_experts_intermediate_axis() {
+        use crate::lower::ExpertWeight;
+        use crate::subtile_ir::{
+            EwKind, ExpertBody, ExpertBundle, GatedAct, MoeBank, MoeExperts, MoeOperand,
+            MoeRoute, NumExperts, RouterBundle, SharedExpertBound, TopK,
+        };
+        type W = TpWorld<2>;
+        let (m, h, e, k, i) = (3u32, 64u32, 4u32, 2u32, 96u32);
+        let nz = |n| NonZeroU32::new(n).expect("non-zero");
+        let bank = MoeBank {
+            experts: NumExperts::new(nz(e)),
+            k: TopK::new(nz(k)),
+            top_k: Extent::lit(k),
+            inter: Extent::lit(i),
+            hidden: Extent::lit(h),
+            weight: ExpertWeight::Fp8Dynamic,
+            bundle: ExpertBundle::SwitchGlu,
+            body: ExpertBody::Gated(GatedAct::Gelu),
+            shared: SharedExpertBound(None),
+        };
+        let lit = SourceShape::lit;
+        let sources = vec![
+            lit(m, h),
+            lit(h, e),
+            lit(1, e),
+            lit(e * i, h),
+            lit(e * i, 1),
+            lit(e * i, h),
+            lit(e * i, 1),
+            lit(e * h, i),
+            lit(e * h, 1),
+        ];
+        let router = RouterBundle::Gemma;
+        let moe = SubOp::Moe {
+            experts: MoeExperts::new(bank, |a, b| Extent::lit(a.len() * b.len())),
+            route: MoeRoute::SoftmaxOfTopK {
+                logit_scale: 0.125,
+                router,
+            },
+        };
+        let bank_of = |proj| {
+            let (w, s) = MoeOperand::bank(proj);
+            (InputRef::Ext(w), InputRef::Ext(s))
+        };
+        let ops = vec![
+            OpDesc::literal(
+                SubOp::RouterLogits {
+                    experts: NumExperts::new(nz(e)),
+                    router,
+                },
+                m,
+                vec![InputRef::Ext(0), InputRef::Ext(1)],
+            ),
+            OpDesc::literal(
+                moe,
+                m,
+                MoeOperand::inputs(InputRef::Ext(0), InputRef::Op(0), InputRef::Ext(2), bank_of),
+            ),
+            OpDesc::literal(
+                SubOp::Elementwise(EwKind::Add),
+                m,
+                vec![InputRef::Op(1), InputRef::Ext(0)],
+            ),
+        ];
+        let input = LoweringInput {
+            sources,
+            dims: crate::extent::Dims::default(),
+            ops,
+            result: 2,
+            exported: None,
+        };
+        let sf = shard::<W>(&input, SplitGranule::of::<64>(), &[]).unwrap();
+        let (groups, block) = (nz(e), nz(64));
+        let rows = SourceShard::GroupRowBlocks { groups, block };
+        assert_eq!(
+            sf.sources,
+            [
+                SourceShard::Whole,
+                SourceShard::Whole,
+                SourceShard::Whole,
+                rows,
+                rows,
+                rows,
+                rows,
+                SourceShard::ColBlocks { block },
+                SourceShard::Whole,
+            ]
+        );
+        let local = &sf.local.ops[sf.op_map[1]];
+        let SubOp::Moe { experts, .. } = local.op else {
+            panic!("the bank stays one node: {:?}", local.op)
+        };
+        assert_eq!(experts.bank.inter.len(), 64, "the node runs at its rank's block");
+        let add = &sf.local.ops[sf.op_map[2]];
+        let InputRef::Op(reduced) = add.inputs[0] else {
+            panic!("the add reads an op")
+        };
+        assert!(
+            matches!(sf.local.ops[reduced].op, SubOp::AllReduce),
+            "the partial output is all-reduced before the add: {:?}",
+            sf.local.ops[reduced].op
+        );
+        assert_eq!(
+            sf.sources[3].local_shape::<W>(input.sources[3], &mut crate::extent::Dims::default()),
+            SourceShape::lit(e * 64, h),
+            "a rank holds every expert's block"
+        );
+    }
+
     /// Padding is the result's alone: an MLP 500 wide does not split into whole granules, and
     /// its gate and up projections stay whole — a padded column there would be read as a value
     /// by the activation and the down projection.
@@ -2132,6 +2393,12 @@ mod tests {
             },
             SourceShard::RowBlocks {
                 block: NonZeroU32::new(3).unwrap(),
+            },
+            // Two groups (3 rows each of a 6-row source, 4 of an 8-row one) at block 2: a
+            // group's last rank block runs past it, and at four ranks whole blocks are zero.
+            SourceShard::GroupRowBlocks {
+                groups: NonZeroU32::new(2).unwrap(),
+                block: NonZeroU32::new(2).unwrap(),
             },
         ];
         // [rows, cols]: 6 rows of 8 columns (even splits at 2 and 4, 4 heads of 2 rows),

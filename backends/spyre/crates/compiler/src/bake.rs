@@ -6707,6 +6707,24 @@ pub(crate) fn dump_wavefront_mega(
                                 }
                             }
                         }
+                        S::GroupRowBlocks { groups, block } => {
+                            let nz = |n: u32, what: &str| {
+                                let n = proc_macro2::Literal::u32_unsuffixed(n);
+                                quote! {
+                                    match ::core::num::NonZeroU32::new(#n) {
+                                        ::core::option::Option::Some(n) => n,
+                                        ::core::option::Option::None => panic!(#what),
+                                    }
+                                }
+                            };
+                            let (g, b) = (nz(groups.get(), "zero groups"), nz(block.get(), "an empty block"));
+                            quote! {
+                                ::scratchy_target_spyre::wiring::SourceShard::GroupRowBlocks {
+                                    groups: #g,
+                                    block: #b,
+                                }
+                            }
+                        }
                         S::HeadRows { heads } => {
                             let h = proc_macro2::Literal::u32_unsuffixed(heads.get());
                             quote! {

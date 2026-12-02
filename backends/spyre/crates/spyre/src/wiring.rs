@@ -2363,6 +2363,9 @@ pub enum SliceRefusal {
     },
     /// A head-block split of a gemm weight — a law the analysis gives caches, not weights.
     HeadSplitGemm { id: u32 },
+    /// A per-group row split of a gemm weight — a law the analysis gives expert banks, which
+    /// are never gemm operands.
+    GroupSplitGemm { id: u32 },
 }
 
 impl std::fmt::Display for SliceRefusal {
@@ -2390,6 +2393,9 @@ impl std::fmt::Display for SliceRefusal {
             ),
             Self::HeadSplitGemm { id } => {
                 write!(f, "source {id} is a gemm weight with a head-block split")
+            }
+            Self::GroupSplitGemm { id } => {
+                write!(f, "source {id} is a gemm weight with a per-group row split")
             }
         }
     }
@@ -2498,6 +2504,7 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRowBlocks { groups, .. } => rows.is_multiple_of(groups.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2518,6 +2525,7 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             // Rank 0 holds the value and every other rank zeros, in either byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
+            SourceShard::GroupRowBlocks { .. } => return Err(SliceRefusal::GroupSplitGemm { id }),
         }
     } else {
         (SourceShape::lit(rows, cols), shard)
@@ -2588,6 +2596,7 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRowBlocks { groups, .. } => rows.is_multiple_of(groups.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2613,6 +2622,7 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             // byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
+            SourceShard::GroupRowBlocks { .. } => return Err(SliceRefusal::GroupSplitGemm { id }),
         }
     } else {
         (SourceShape::lit(rows, cols), shard)
