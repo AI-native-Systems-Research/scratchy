@@ -6157,24 +6157,6 @@ impl PagedKvPool {
     // placement-sensitive. Having transposed-K first put all three planes at offsets the tuned
     // layout never used.
 
-    #[allow(dead_code)]
-    fn v_block_base_first(&self, qh: usize, gqa: usize, b: u32) -> u32 {
-        // The head width is the POOL's (`self.hd`), never a caller's: a V page's geometry belongs to
-        // the pool that laid it out, and taking a second `hd` here let a caller name one width while
-        // the address used another.
-        // ⭐ `b * STK * hd`, NOT `b * STK * STK`. A 64-slot block advances 64 SLOTS of one stick each,
-        // and a whole slot is `hd` elements — the two agree ONLY at head_dim 64, which is every model that
-        // had run. At head_dim 128 block 0 was exact and every later block read one plane too far, so
-        // attention was right over the first 64 cached slots and drifted from the 65th. The comment above
-        // described this bug; it is now fixed rather than described.
-        // Both hd terms arrive through the type: `hd_elems` (the host usize widening, via
-        // `as_usize`) for the page-block product, `self.hd.get()` for the u32 block term. The
-        // one `as u32` narrows the page-block product to this fn's return, not the width.
-        let hd_elems = self.hd.as_usize();
-        (gqa_kv_head(qh, gqa) * Self::POOL_PAGE_SLOTS.as_usize() * hd_elems) as u32
-            + b * STK as u32 * self.hd.get()
-    }
-
     /// Kᵀ WRITE offset of `K[slot][d]` within a page+layer — the consumer's own read model, so
     /// producer and consumer cannot diverge (the `[hd, cap]` cap-sticked kernel's `dev_off(d, slot)`
     /// at page granularity, stated through [`StickLayout::kernel`]).
