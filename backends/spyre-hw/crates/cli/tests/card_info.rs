@@ -351,7 +351,9 @@ fn the_report_finds_the_bad_cards_and_the_largest_world_per_root() {
     let report = host("report_roots");
     let bad: Vec<String> = report.unhealthy.iter().map(|b| b.short()).collect();
     assert_eq!(bad, ["58", "11", "14", "13"]);
-    let roots: Vec<(String, Vec<String>, Vec<String>, Option<u32>)> = report
+    /// One root's row: its name, its cards, its usable cards, its largest world.
+    type RootRow = (String, Vec<String>, Vec<String>, Option<u32>);
+    let roots: Vec<RootRow> = report
         .roots
         .iter()
         .map(|g| {
