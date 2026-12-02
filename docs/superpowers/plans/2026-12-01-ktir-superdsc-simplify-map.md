@@ -78,11 +78,10 @@ Deliberately NOT deleted (entangled, needs a ruling):
   `work::index_core_split` + `CopyDims::ENTRIES_PER_OP`. Folding them would change semantics, not
   remove a second statement. The original map note over-read the similarity.
 - `tiled_trips_alias` runs twice on the same ops, deliberately (spyre file :8493 and :9302).
-- **Follow-up code cleanups found in the comment pass (12-01):** `ops_for_grouping`
-  (spyre file ~:7192) is a no-op `ops.iter().collect()` whose `_fold` param is dead — the `Fused`
-  behavior lives in `trip_kinds_for`'s reclassification; inline it at its one caller (:8504) and
-  delete it. `assemble_attn` still named in two ktir-superdsc comments (sdsc_abstract ~:8595,
-  lower_ktir_to_superdsc ~:5915) — flagged to the comment-cut forks.
+- **Follow-up code cleanups found in the comment pass (12-01) — DONE:** `ops_for_grouping`
+  deleted with its never-taken filter branch (`b861b03086`); every dead `assemble_attn` name
+  re-anchored to live symbols (`8e4a624b8e`, plus the per-cluster commits); dead
+  `v_block_base_first` and `gqa_kv_head` deleted (`cfc7119d29`, `d82e78814a`).
 - `QuantizedActivations` is threaded at two points (bundle pass and inside `door::lower`).
 - Core-share arithmetic is NOT re-derived by the walk — it threads `layout` into
   `EwDivision`/`ReduceDivision`/`matmul_split_map_for`. The matmul cost search intentionally
@@ -135,3 +134,44 @@ three compiler-proven transitive deaths deleted in fallout). Verification:
   base identically. `modules.rs` matches its pin on both scopes — only the device-compiler-emitted
   artifacts drift, i.e. the pin mismatch is machine-dependent compiler output, predating this
   change. (No gemma-4-12b pin exists: the bake_artifacts scopes are exactly the two granite ones.)
+
+## Overnight comment pass + follow-up cleanups (12-01, stacked on PR #1496)
+
+Commits (all comments-only unless noted, each verified by the comments-only diff gate, `cargo
+check`, and where relevant the 389 lib tests): `acfe415b73` stale refs (23 files), `789f98fbb6`
+emit/mod + superdsc_opspec, `0b3dbdc` whole_function, `23241fed8a` spyre crate (accuracy fixes,
+zero cuts — the corpus is all law), `85bccf8fa5` lower_ktir + fp8 (+60/−86), `8e4a624b8e`
+residual `assemble_attn` dead names, `eb5a1fd7ec` sdsc_abstract (44/−146), `73c04a2276` bridge +
+support (13 files, +73/−89), `143ea6cb11` last stale cite. Code cleanups: `b861b03086` no-op
+`ops_for_grouping` + its never-taken filter branch; `cfc7119d29` dead `#[allow(dead_code)]
+v_block_base_first`; `d82e78814a` dead `gqa_kv_head` (the GQA head-map law's one statement is
+`KvHead::of_query`). Inventory: `aa3cf73926`
+([`2026-12-01-ktir-superdsc-self-reproof-inventory.md`](2026-12-01-ktir-superdsc-self-reproof-inventory.md),
+44 entries + 6 borderline).
+
+**Emission-neutrality re-proven after the pass (2b scope):** built digests byte-identical to the
+first-cut baseline — granite.rs `019e161b…`, images.bin `0c8b48b4…`, images.dict `fdc37292…` —
+and the launches test's built listing is 361 bundles against the pin file's 361 with an identical
+launches-per-bundle multiset (310 digest values drift, the same machine-dependent signature as on
+base; 51 coincide). The two pin tests fail exactly as they fail on base on this machine.
+
+### Auditor findings from the pass (recorded, not acted on)
+
+1. **Every "shared by the Kani proof (X)" citation in the tree named a proof that does not exist**
+   (they died with the old crate, `20afc313e7`). The citation clauses are trimmed; the FACTS stay
+   in the comments. Six of them (wire.rs `hbm_seg_off`, work.rs `for_pointwise`, reserved_tids
+   RMS_INVCOLS/SELT_HEADMAJOR/ATTN_ZERO, dims.rs) named the only record of their confirmations —
+   nothing in-tree pins them any more. Restore live pins vs leave dropped: auditor call.
+2. **The `cfg(kani)` modules at sdsc_abstract.rs's file end are bit-rotted**: they call
+   `SlotMap::slot_of`/`source`/`width` and `PagedKvPool::split_pool`, none of which exist — they
+   cannot compile under kani. Repair vs delete: auditor call. (whole_function.rs's Kani `proofs`
+   module and tile_op.rs's are real and were left alone.)
+3. `dims.rs`'s NO-K-SPLIT headline contradicts its own body and code (standing from the map pass).
+4. `SharedKernelBmmForm::of_attn_rows`'s request regime is constructed only by tests, while
+   walk.rs's doc calls it "the attention emitter's ONE parse boundary" — production attention is
+   the Triton paged kernels. The sealed-door law is live; the framing is stale (standing).
+5. `reserved_tids.rs` cites `SCRATCHY_SUPERDSC_KV_MATMUL` and `SCRATCHY_SUPERDSC_ISLAND_PROBE` env
+   gates as live placement conditions — pre-splice relics if still real code; CLAUDE.md forbids
+   NEW toggles, and these existing ones are a code question, not a comment question.
+6. `whole_function.rs:7906` swallows `region_for_operand`'s `Error` with `.ok()` while building the
+   scatter-destination set — a catch-and-continue on a walk error (also inventory borderline).
