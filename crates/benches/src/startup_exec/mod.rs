@@ -1186,15 +1186,10 @@ fn parity_prompts(model: &str) -> &'static [(&'static str, &'static str, usize)]
 }
 
 fn normalize(s: &str, backend: Backend) -> String {
-    let body = if backend == Backend::MlxLm {
-        s.split("==========").nth(1).unwrap_or(s)
-    } else {
-        s
-    };
     // Same line classifier the TTFT clock uses: scratchy's tracing goes to
     // stdout, and without this every scratchy answer carries its INFO lines
     // and the gate fails on outputs that agree exactly.
-    body.lines()
+    s.lines()
         .filter(|l| !is_prelude(backend, l))
         .collect::<Vec<_>>()
         .join(" ")
@@ -1528,7 +1523,7 @@ pub(crate) fn run(args: &BenchStartupArgs) -> Result<()> {
     };
 
     if let Some(ref other) = ex.parity_cmd {
-        parity_gate(&argv, ex.backend, &other.argv, ex.parity_backend, &model)?;
+        parity_gate(&argv, ex.backend, &other.argv, Backend::MlxLm, &model)?;
     }
 
     // Provenance: a number without its machine state is not a result.
@@ -1715,7 +1710,6 @@ mod tests {
             vec![Scenario::Frozen, Scenario::Cold, Scenario::Warm]
         );
         assert_eq!(a.exec_opts.backend, Backend::Scratchy);
-        assert_eq!(a.exec_opts.parity_backend, Backend::MlxLm);
         // The default list is typed too, not a string to be re-split later.
         let dflt = BenchStartupArgs::try_parse_from([
             "startup",
@@ -1742,7 +1736,8 @@ mod tests {
                    Using model: org/m\n\
                    2026-09-28T20:37:11.104104Z INFO TurboQuant KV: auto-selected\n\
                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\n";
-        let mlx = "==========\n1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\n==========\nPrompt: 9 tokens\n";
+        // The runner (parity_ties.py) replies with the answer alone.
+        let mlx = "1, 2, 3, 4, 5, 6, 7, 8, 9, 10.\n";
         assert_eq!(
             normalize(scr, Backend::Scratchy),
             normalize(mlx, Backend::MlxLm)

@@ -185,12 +185,8 @@ pub struct ExecArgs {
     /// on stdin, `{"prompt", "max_tokens"}` for its greedy answer or
     /// `{"prompt", "tokens"}` to score the `--child-cmd` side's answer token
     /// ids where the two answers' text differs, and replies a JSON line each.
-    #[arg(long, value_parser = ChildCommand::parse, requires = "parity_backend")]
+    #[arg(long, value_parser = ChildCommand::parse)]
     pub parity_cmd: Option<ChildCommand>,
-
-    /// Which framework `--parity-cmd` is, for its banner rules.
-    #[arg(long, value_enum, default_value_t = Backend::MlxLm)]
-    pub parity_backend: Backend,
 }
 
 /// A child command, already split into argv.

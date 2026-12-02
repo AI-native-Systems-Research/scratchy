@@ -1947,7 +1947,6 @@ PY
                 --child-cmd "${model_bin} chat -m ${id} -q {prompt} --max-tokens {output_len} --temperature 0" \
                 --backend scratchy \
                 --parity-cmd "${MLX_PYTHON} -I ${ROOT}/scripts/parity_ties.py --model ${id}${pconfig:+ --chat-template-config ${pconfig}}" \
-                --parity-backend mlx-lm \
                 >"${RAW}/parity-${stem}.log" 2>&1; then
             # One line per prompt (name, OK or TIE, agree n/m chars), whatever the prompts are,
             # and each near-tie token.
