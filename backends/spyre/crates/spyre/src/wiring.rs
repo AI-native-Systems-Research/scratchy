@@ -197,7 +197,7 @@ impl BakeFacts {
     }
 
     /// ⛔ REFUSE a decode bundle with no identity. Every model with attention references `ident`
-    /// unconditionally (`assemble_attn`'s GQA new_k/new_v replication), so a bundle that did not
+    /// unconditionally (the walk's GQA new_k/new_v replication), so a bundle that did not
     /// place it runs those matmuls against an UNINITIALISED buffer — silently wrong attention at
     /// every layer of every step, the "stable but incoherent" class. Not zero-safe, so not a
     /// default.
@@ -206,7 +206,7 @@ impl BakeFacts {
             return Ok(());
         }
         Err(format!(
-            "superdsc decode bundle {what} did NOT place IDENTITY_TID, but assemble_attn's GQA \
+            "superdsc decode bundle {what} did NOT place IDENTITY_TID, but the GQA \
              new_k/new_v replication references it unconditionally for every AttnDecode node — \
              decode would run with an unfilled identity buffer. Refusing to serve: \
              compute_bundle_layout's has_attn placement gate and this lookup have desynced."
@@ -375,7 +375,7 @@ impl GathersKv {
 
 /// ⭐⭐⭐ THE TOKEN ROWS **ONE LAUNCH STAGES**.
 ///
-/// ⛔ NAMED `StagedRows`, NOT `StagedRows`, BECAUSE THAT NAME IS TAKEN — `sdsc_abstract::
+/// ⛔ NAMED `StagedRows`, NOT `LaunchRows`, BECAUSE THAT NAME IS TAKEN — `sdsc_abstract::
 /// LaunchRows` is a borrowed view of a decode batch's rows (which request sits in which slot),
 /// an entirely different thing that this same file already imports. Two types with one name, in
 /// one module, differing only by crate path is the collision this whole newtype exists to

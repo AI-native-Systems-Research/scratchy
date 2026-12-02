@@ -7186,9 +7186,9 @@ pub enum FoldGrouping {
 
 /// Trip kinds under a fold grouping: `Fused` folds the per-page fold back into the ordinary work so
 /// it merges with the neighbouring run. THE one place the two variants differ.
-/// The ops a bundle variant actually contains. `Fused` serves single-page contexts, which have no
-/// FULL pages at all, so their zero-masked fold is dropped outright — keeping it would add back the
-/// very launches this variant exists to avoid.
+/// The ops a bundle variant actually contains — every op, under either grouping: the `Fused`
+/// difference is made in the TRIP KINDS ([`trip_kinds_for`] reclassifies a per-page fold as
+/// `Pure`), never by dropping ops.
 pub fn ops_for_grouping<T: ktir_superdsc::collective::Tp>(
     ops: &[EmittedOp<T>],
     _fold: FoldGrouping,
@@ -9498,7 +9498,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         sdsc_ops.len(),
     );
 
-    // ── from here down this is main's block, verbatim ──
+    // ── from here down this block is main's, ported ──
     let shifts = {
         let _pc = crate::pc::Pc::start("launch");
         launch_index(&sdsc_ops, fold)
@@ -9562,15 +9562,10 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
     )
 }
 
-// NOTE — STILL TO MIRROR FROM THE FIXTURE (the dsc tile-schedule internals, the
-// hard tail of the emitter): the per-`dscs_` entry fields T_/Tel_/P_/Pel_/B_/
-// ChipD_/CoreD_/CoreletD_/loopOrder_/loopProperties_/dataStageParam_/
-// scheduleTree_ (per-core HBM start addresses via affine folds)/primaryDsInfo_/
-// labeledDs_ (memOrg_ hbm/lx/l0)/computeOp_/pdsRelation_/pcfg_/target_. These
-// come from torch-spyre scheduler.py + scratchpad planning; emitted next,
-// matmul-first (mirror sdsc_bmm_autoBuffer.json), then add/mul/silu/rmsnorm/
-// softmax, then the SubtileIR walk. Each on-card dxp failure during the in-
-// scratchy AoT bake becomes a build-time guard (guard_superdsc_crash_patterns).
+// NOTE — the dsc tile-schedule internals this emitter once still had to mirror
+// (T_/Tel_/P_/Pel_/B_/ChipD_/CoreD_/CoreletD_/loopOrder_/loopProperties_/
+// dataStageParam_/scheduleTree_/primaryDsInfo_/labeledDs_/computeOp_/
+// pdsRelation_/pcfg_/target_) are all emitted now, through `ktir_superdsc::wire`.
 
 #[cfg(test)]
 mod tests {

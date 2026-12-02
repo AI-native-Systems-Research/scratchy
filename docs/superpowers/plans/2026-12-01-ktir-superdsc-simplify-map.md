@@ -71,11 +71,18 @@ Deliberately NOT deleted (entangled, needs a ruling):
   map re-walked 8×; store/window agreement after the walk minted the region; sweep/band/tiling
   re-checks; probe-vs-real mint divergence; orientation agreement; geometry re-checks; 9×
   `layout: None` test arms). 175 `err()` sites total.
-- **Index-entry run chunking is stated twice** (a NO-LAW-STATED-TWICE defect): emit's `index_runs`
-  (`lower_ktir_to_superdsc.rs:743`) vs the bridge's `ENTRIES_PER_OP` cap in
-  `gather_copy_opspec`/`gather_copy_cores` (`pointwise.rs:99-111, :342`). Head-major copies
-  consume the bridge's `stick_runs_chunks` — two run-chunking laws, one per layer.
+- **Index-entry run chunking: NOT a foldable double statement (auditor call, 12-01).** Re-examined
+  at source: `emit::index_runs` (entries over multiple OPS, cap `stick × BUILD_CORES`),
+  `bridge::stick_runs_chunks` (stick RUNS over ops, one a core) and `gather_copy_cores`'s mb split
+  (one op over cores) are three different contracts that already share ONE law source —
+  `work::index_core_split` + `CopyDims::ENTRIES_PER_OP`. Folding them would change semantics, not
+  remove a second statement. The original map note over-read the similarity.
 - `tiled_trips_alias` runs twice on the same ops, deliberately (spyre file :8493 and :9302).
+- **Follow-up code cleanups found in the comment pass (12-01):** `ops_for_grouping`
+  (spyre file ~:7192) is a no-op `ops.iter().collect()` whose `_fold` param is dead — the `Fused`
+  behavior lives in `trip_kinds_for`'s reclassification; inline it at its one caller (:8504) and
+  delete it. `assemble_attn` still named in two ktir-superdsc comments (sdsc_abstract ~:8595,
+  lower_ktir_to_superdsc ~:5915) — flagged to the comment-cut forks.
 - `QuantizedActivations` is threaded at two points (bundle pass and inside `door::lower`).
 - Core-share arithmetic is NOT re-derived by the walk — it threads `layout` into
   `EwDivision`/`ReduceDivision`/`matmul_split_map_for`. The matmul cost search intentionally
