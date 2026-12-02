@@ -2433,6 +2433,20 @@ pub fn walk_buckets(pages: u32) -> Vec<u32> {
     buckets
 }
 
+/// ⭐ THE BLOCKS ONE PROMPT-WALK TRIP READS — `GATHER_FLOOR / kv_heads` pages, so a trip gathers the
+/// gather floor's head-pages (`J · kv_heads = 8`): the tile one page is at eight kv heads, at every
+/// width. The trip is spyre-inference's one-chunk batched walk (`batched_decode_head_major.py`,
+/// `reduce_chunk`) over those pages, its softmax state and output rescale paid once a trip instead of
+/// once a page. One page when the kv heads already reach the floor, and when the walk does not
+/// divide into whole trips (a gather under the floor has no addressing): the page-at-a-time walk.
+pub const fn trip_blocks(walk: WalkBlocks, nkvh: KvHeads) -> u32 {
+    let (floor, kv) = (BatchChunking::GATHER_FLOOR, nkvh.get());
+    if kv >= floor || !floor.is_multiple_of(kv) || !walk.get().is_multiple_of(floor / kv) {
+        return 1;
+    }
+    floor / kv
+}
+
 /// ⭐ THE CHUNK LADDER — the fine rungs ONE family walks by: a solo (one-request) prompt chunk of
 /// `PagedKvPool::PREFILL_CHUNK_SLOTS` rows. A 512-row prompt chunk's walk advances
 /// `PREFILL_CHUNK_SLOTS / SchedulerBlockTokens::REFERENCE` = 4 pages per chunk, so this ladder
@@ -3605,6 +3619,7 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
                 "PADDED_QUERY_LEN",
                 int_at(d.per_request, padded_query_len.get()),
             ));
+            constexprs.push(("TRIP_BLOCKS", int(trip_blocks(blocks, heads.kv_heads()))));
             attn_row()
         }
     };
@@ -6547,6 +6562,54 @@ mod walk_on_the_card {
             scale: AttnScale::new(0.125),
         })
         .expect("the walk mints")
+    }
+
+    /// ⭐ A PROMPT TRIP OF FOUR PAGES ([`trip_blocks`]) — at tp/4's two kv heads, a 512-row chunk
+    /// walks its pages four at a time: each kv head's four pages gathered in one op, their Kᵀ side
+    /// by side (the batched transpose's blocks, no byte moved) and their V merged by stick runs, so
+    /// the trip is today's page body over 512 keys — its softmax state and output rescale paid once
+    /// for the four pages. 30 descriptors a trip of four pages, against the page walk's 20 a page.
+    /// The mask tile moves the same `P · 128` B a trip: the trip's tile is its pages' tiles side by
+    /// side, so its stick-major rows are the chunk's own.
+    #[test]
+    fn a_prompt_trip_of_four_pages_runs_the_page_body_over_its_four_pages() {
+        for (kv, trips, body_ops) in [(2u32, 2u32, 30usize), (8, 8, 20)] {
+            let node = walk_over::<ktir_superdsc::superdsc_opspec::Fp16>(512, 8, 128, kv, 64);
+            let flat = flatten(&node)
+                .expect("the walk flattens")
+                .expect("a multi-trip walk states its loop");
+            assert_eq!(flat.fold.trips, trips, "kv={kv}");
+            assert_eq!(flat.fold.step_bytes, 512 * 128, "kv={kv}");
+            let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
+            allocate_paged_cache(&node, &layout).expect("the cache allocates");
+            let mut sym = 0i64;
+            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                ktir_superdsc::collective::TpWorld<1>,
+            >(
+                &node,
+                Some(&layout),
+                &mut sym,
+                &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+            )
+            .unwrap_or_else(|e| panic!("kv={kv}: the walk lowers: {}", e.message));
+            let body: Vec<&str> = ops
+                .iter()
+                .filter(|e| e.walk.is_some())
+                .map(|e| e.op_name.as_str())
+                .collect();
+            assert_eq!(body.len(), body_ops, "kv={kv}: {body:?}");
+            let count = |p: &str| body.iter().filter(|n| n.starts_with(p)).count();
+            assert_eq!(
+                (count("gather"), count("transpose"), count("bmm")),
+                (2, 1, 2),
+                "kv={kv}: one gather each of K and V, one Kᵀ, the two products"
+            );
+            assert_eq!(
+                count("merge"),
+                if kv == 2 { 4 } else { 0 },
+                "kv={kv}: V's pages merged one stick column of a kv head at a time"
+            );
+        }
     }
 
     /// ⭐ A PROMPT CHUNK UNDER TRITON'S SCATTER FLOOR WRITES ITS OUTPUT. Under 8 query rows the

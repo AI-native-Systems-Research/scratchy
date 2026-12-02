@@ -1307,6 +1307,104 @@ fn head_major_pair(
     }
 }
 
+/// The chain [`blocks_side_by_side`] reads: `B` blocks of `[R, J·C]` out of `B·J` of `[R, C]`, and
+/// the chain's other two ops, lowered with its first.
+struct SideBySide {
+    blocks: u32,
+    rows: u32,
+    joined: u32,
+    transpose: Ssa,
+    last: Ssa,
+}
+
+/// The sole reader of `v` in `f`, when it has exactly one.
+fn sole_reader_of<'f>(f: &'f IRFunction<'static>, v: Ssa) -> Option<&'f Operation<'static>> {
+    let deep = f.ops_deep();
+    let mut readers = deep.into_iter().filter(|o| o.operands.contains(&v));
+    let first = readers.next()?;
+    readers.next().is_none().then_some(first)
+}
+
+/// ⭐ BATCH BLOCKS SIDE BY SIDE — a reshape of `B·J` stick-major `[R, C]` blocks one after another
+/// (a batched transpose's output, `C` whole sticks, `c` the blocks' registered width) into
+/// `[B, J, R, C]`, read only by the `[0, 2, 1, 3]` transpose into `[B, R, J, C]`, read only by the
+/// reshape into `[B, R, J·C]`. A stick-major `[R, J·C]` block is its `J·C / stick` stick columns of
+/// `R` sticks one after another, and block `(b, j)`'s `C / stick` columns are exactly columns
+/// `j·C / stick..` of block `b`'s — so the chain moves no byte (a prompt walk's Kᵀ over a trip's J
+/// pages, each page's Kᵀ the batched transpose's block).
+fn blocks_side_by_side(
+    f: &IRFunction<'static>,
+    op: &Operation<'static>,
+    c: u32,
+) -> Option<SideBySide> {
+    let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
+    let dims = |v: Ssa| stated_dims(f, v).ok();
+    let res = op.result?;
+    let src = *op.operands.first()?;
+    let (from, to) = (dims(src)?, dims(res)?);
+    let ([bj, r, cc], [b, j, r2, c2]) = (from.as_slice(), to.as_slice()) else {
+        return None;
+    };
+    if *cc != i64::from(c) || c2 != cc || r2 != r || b * j != *bj || *j < 2 || cc % stick != 0 {
+        return None;
+    }
+    let t = sole_reader_of(f, res)?;
+    let perm = t.attributes.iter().find_map(|(k, v)| match (k, v) {
+        (AttrKey::Permutation, Attr::IntList(p)) => Some(*p),
+        _ => None,
+    });
+    if t.op_type != OpKind::LinalgTranspose || perm != Some(&[0, 2, 1, 3][..]) {
+        return None;
+    }
+    let t_res = t.result?;
+    if dims(t_res)? != [*b, *r, *j, *cc] {
+        return None;
+    }
+    let last = sole_reader_of(f, t_res)?;
+    let last_res = last.result?;
+    if last.op_type != OpKind::TensorReshape || dims(last_res)? != [*b, *r, j * cc] {
+        return None;
+    }
+    Some(SideBySide {
+        blocks: u32::try_from(*b).ok()?,
+        rows: u32::try_from(*r).ok()?,
+        joined: u32::try_from(*j).ok()?,
+        transpose: t_res,
+        last: last_res,
+    })
+}
+
+/// ⭐ BATCH BLOCKS ONE AFTER ANOTHER, MERGED — a reshape of `B·J` stick-major `[R, C]` blocks (a
+/// page gather's landing, `C` whole sticks wider than one, `c` the blocks' registered width) into
+/// `[B, J·R, C]`: `(B, J, R)`. Each merged block's stick column is its `J` blocks' same column one
+/// after another, so the merge is real bytes — the caller's stick-run copies.
+fn blocks_merged(
+    f: &IRFunction<'static>,
+    op: &Operation<'static>,
+    c: u32,
+) -> Option<(u32, u32, u32)> {
+    let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
+    if op.op_type != OpKind::TensorReshape {
+        return None;
+    }
+    let from = stated_dims(f, *op.operands.first()?).ok()?;
+    let to = stated_dims(f, op.result?).ok()?;
+    let ([bj, r, cc], [b, jr, c2]) = (from.as_slice(), to.as_slice()) else {
+        return None;
+    };
+    if *cc != i64::from(c) || c2 != cc || cc % stick != 0 || *cc <= stick || *r == 0 {
+        return None;
+    }
+    if jr % r != 0 || *b == 0 || bj % b != 0 || bj / b != jr / r || jr / r < 2 {
+        return None;
+    }
+    Some((
+        u32::try_from(*b).ok()?,
+        u32::try_from(jr / r).ok()?,
+        u32::try_from(*r).ok()?,
+    ))
+}
+
 /// ⭐ THE HEAD-MAJOR PAIR AT A HEAD `S > 1` STICKS WIDE — the stick-major `[B, A·S·stick]` block
 /// holds head `a`'s stick `s` as the run of `B` sticks at stick column `a·S + s`, and the head-major
 /// `[A·B, S·stick]` holds it at `s·A·B + a·B`. So the relayout either way is `S` copies — one per
@@ -5103,6 +5201,73 @@ fn lower_function_folded<T: crate::collective::Tp>(
             OpKind::TensorReshape | OpKind::TensorCollapseShape | OpKind::TensorExpandShape
         ) && let (Some(res), Some(&src)) = (op.result, op.operands.first())
         {
+            // ⭐ BATCH BLOCKS SIDE BY SIDE ([`blocks_side_by_side`]) — no byte moves: the same buffer,
+            // read as `B` blocks of `[R, J·C]`.
+            if let Some(r) = inter.get(&src).copied()
+                && let Some(&c) = batch_blocks.get(&r.tid)
+                && let Some(chain) = blocks_side_by_side(f, op, c)
+            {
+                let merged = reframed(r, lit_frame([chain.blocks * chain.rows, chain.joined * c]));
+                batch_blocks.insert(r.tid, chain.joined * c);
+                for v in [res, chain.transpose, chain.last] {
+                    inter.insert(v, merged);
+                }
+                head_major_skip.insert(chain.transpose);
+                head_major_skip.insert(chain.last);
+                continue;
+            }
+            // ⭐ BATCH BLOCKS ONE AFTER ANOTHER, MERGED ([`blocks_merged`]) — `[B·J, R, S·stick]`
+            // blocks read as `B` blocks of `[J·R, S·stick]` (a prompt walk's V over a trip's J
+            // pages): each merged block's stick column `s` is its `J` blocks' stick columns `s`, one
+            // after another — `B·S` stick-run copies of `J` runs of `R` sticks.
+            if let Some(r) = inter.get(&src).copied()
+                && let Some(&c) = batch_blocks.get(&r.tid)
+                && let Some((blocks, joined, rows)) = blocks_merged(f, op, c)
+                && let Some(layout) = layout
+            {
+                use crate::ir::bridge::tiled_op_sdsc_op::{StickRuns, assemble_stick_runs_copy};
+                let stick = crate::work::FP16_ELEMS_PER_STICK;
+                let sticks = c / stick;
+                let tid = mint_inter(k, layout, floor, res);
+                let dst = stick_major_region(
+                    tid,
+                    crate::extent::Extent::lit(blocks * joined * rows),
+                    crate::extent::Extent::lit(sticks),
+                    layout,
+                );
+                for (b, s) in (0..blocks).flat_map(|b| (0..sticks).map(move |s| (b, s))) {
+                    out.push(
+                        assemble_stick_runs_copy(
+                            &format!("merge{b}_{s}_o{tid}"),
+                            &r.name(),
+                            &dst.name(),
+                            StickRuns {
+                                runs: crate::extent::Extent::lit(joined),
+                                run_sticks: crate::extent::Extent::lit(rows),
+                                src_pitch: sticks * rows,
+                                dst_pitch: rows,
+                                src_elems: (b * joined * sticks + s) * rows * stick,
+                                dst_elems: (b * sticks + s) * joined * rows * stick,
+                                df: crate::superdsc_opspec::Df::Fp16,
+                            },
+                            sym_id_base,
+                            Some(layout),
+                        )
+                        .map_err(|message| Error {
+                            message: format!("{}: {message}", f.name),
+                        })?,
+                    );
+                }
+                batch_blocks.insert(tid, c);
+                inter.insert(
+                    res,
+                    Region {
+                        is_out: false,
+                        ..dst
+                    },
+                );
+                continue;
+            }
             if let Some(r) = inter.get(&src)
                 && wide_blocks(&batch_blocks, r.tid)
             {
