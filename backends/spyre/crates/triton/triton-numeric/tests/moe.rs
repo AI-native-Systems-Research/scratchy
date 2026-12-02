@@ -75,11 +75,11 @@ fn gathered_extra(g: &scratchy_triton_splice::moe::MoeGathered) -> Vec<(&'static
         .collect()
 }
 
-/// `moe_persistent`'s constants, then its scratch.
+/// `moe_persistent`'s constants: its lanes, its expert eye, and the walk's row table.
 const PERSISTENT_EXTRA: &[(&str, &str)] = &[
     ("lanes", "*fp16"),
     ("expert_eye", "*fp16"),
-    ("act", "*fp16"),
+    ("expert_rows", "*i32"),
 ];
 
 /// `kernel`'s spec: the shared operands then `scratch`, the shared constexprs then `extra`.
@@ -452,13 +452,20 @@ fn the_executed_persistent_kernel_computes_the_references_persistent_moe() {
     for e in 0..E {
         eye[e * E + e] = 1.0;
     }
+    // The walk's row table: expert `e`'s row `e`, one entry a 32-word stick (the page table's own
+    // layout), bound 1-D as the kernel reads it.
+    let row = 32;
+    let mut rows = vec![0i32; E * row];
+    for e in 0..E {
+        rows[e * row] = e as i32;
+    }
     let read = execute(
         &f,
         &x,
         vec![
             lanes(),
             Extra::Const(eye, vec![E, E]),
-            Extra::Scratch(vec![TOKENS, I], DType::F16),
+            Extra::ConstI32(rows, vec![E * row]),
         ],
     );
     compare("moe_persistent", &x, &read[&5], false);

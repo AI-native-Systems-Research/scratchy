@@ -278,8 +278,7 @@ def moe_gathered(x, router_logits, gate, up, down, out, expert_scale,  #
 
 @triton.jit
 def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
-                   lanes, expert_eye,  #
-                   act,  #
+                   lanes, expert_eye, expert_rows,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                    E: tl.constexpr, TOP_K: tl.constexpr, CHUNKS: tl.constexpr,  #
                    LOGIT_SCALE: tl.constexpr):
@@ -290,20 +289,30 @@ def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
 
     The pools are `moe_gathered`'s: their gathered and persistent forms read one set of expert
     bytes (`_chunk_pool_alias`, `_down_chunk_pool_alias` are views of the persistent pools), so
-    here the whole expert is its `CHUNKS` entries. An expert's gate/up is its entries' dots
-    summed over the chunks; its down writes each chunk of the hidden axis from its own entry.
+    here an expert is its `CHUNKS` consecutive entries — ONE row of each pool read as
+    `[E, CHUNKS * ...]`. Its gate/up entries are its rows of the hidden axis in order, so that row
+    is its whole `[H, I]` projection; its down writes each chunk of the hidden axis from that
+    chunk's entry, into an accumulator held `[CHUNKS, TOKENS, H / CHUNKS]` across the walk and laid
+    back to `[TOKENS, H]` after it.
+
+    THE WALK IS THE DEVICE'S LOOP (`for_each_tile`): one trip an expert, its row read through
+    `expert_rows` as the paged walk reads its page through the page table — so the trip's reads
+    are the trip's own, and the body is one body however many experts it walks.
 
     THE SPLICE'S OWN CONTRACT:
 
     * PARAMETERS, IN ORDER: `x`, `router_logits`, `gate`, `up`, `down`, `out`, `expert_scale`;
-      the constants `lanes` (the module doc) and `expert_eye` `[E, E]`, 1 at `[e, e]`; then `act`
-      `[TOKENS, I]`, the trip's expert's activated rows (`_expert_tile`'s `_activation(...)`).
-    * The walk: one trip an expert (`tl.range`), the trip's reads at its expert's entries, `out`
-      the sum carried through memory from one trip to the next.
+      the constants `lanes` (the module doc), `expert_eye` `[E, E]`, 1 at `[e, e]`, and
+      `expert_rows` `[E, 32]` int32, `e` at `[e, 0]` — one entry a stick, the page table's own
+      layout. A walk advances every table it reads per trip by ONE step, and on the card that step
+      is one stick row: the eye's row `e` sits one stick row along in its stick-major frame, as
+      the row table's entry `e` does in its own.
     * CONSTEXPRS: `TOKENS`, `H`, `I`, `E`, `TOP_K`, `CHUNKS`, `LOGIT_SCALE`.
     * GRID: `[1]`.
     """
     S: tl.constexpr = H // CHUNKS
+    # The row table's row: one int32 stick.
+    ROW: tl.constexpr = 32
 
     # ── `_route(layer, _probs(router_logits, route_dtype))` ─────────────────────────
     probs = _probs(router_logits, TOKENS, E, LOGIT_SCALE)
@@ -325,44 +334,40 @@ def moe_persistent(x, router_logits, gate, up, down, out, expert_scale,  #
     route = tl.fdiv(kept, tl.sum(kept, 1).to(tl.float16)[:, None]) * _whole(expert_scale, 1, E)
 
     # ── `_experts`: `for_each_tile` over the experts, one trip an expert ─────────────────
-    # An expert is its `CHUNKS` entries: its gate and up are their dots accumulated over the
-    # hidden axis's chunks, its down writes each chunk of the hidden axis from its own entry.
-    x_chunk = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
-                                        block_shape=[TOKENS, S])
-    gate_desc = tl.make_tensor_descriptor(gate, shape=[E * CHUNKS, S, I], strides=[S * I, I, 1],
-                                          block_shape=[1, S, I])
-    up_desc = tl.make_tensor_descriptor(up, shape=[E * CHUNKS, S, I], strides=[S * I, I, 1],
-                                        block_shape=[1, S, I])
-    down_desc = tl.make_tensor_descriptor(down, shape=[E * CHUNKS, I, S], strides=[I * S, S, 1],
-                                          block_shape=[1, I, S])
-    out_chunk = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
-                                          block_shape=[TOKENS, S])
+    x_all = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
+                                      block_shape=[TOKENS, H]).load([0, 0])
+    gate_rows = tl.make_tensor_descriptor(gate, shape=[E, CHUNKS * S * I],
+                                          strides=[CHUNKS * S * I, 1],
+                                          block_shape=[1, CHUNKS * S * I])
+    up_rows = tl.make_tensor_descriptor(up, shape=[E, CHUNKS * S * I],
+                                        strides=[CHUNKS * S * I, 1],
+                                        block_shape=[1, CHUNKS * S * I])
+    down_rows = tl.make_tensor_descriptor(down, shape=[E, CHUNKS * I * S],
+                                          strides=[CHUNKS * I * S, 1],
+                                          block_shape=[1, CHUNKS * I * S])
     eye_row = tl.make_tensor_descriptor(expert_eye, shape=[E, E], strides=[E, 1],
                                         block_shape=[1, E])
-    act_all = tl.make_tensor_descriptor(act, shape=[TOKENS, I], strides=[I, 1],
-                                        block_shape=[TOKENS, I])
-
-    # `init=torch.zeros_like(x)`.
-    for c in tl.static_range(0, CHUNKS):
-        out_chunk.store([0, c * S], tl.zeros([TOKENS, S], dtype=tl.float16))
+    # `init=torch.zeros_like(x)`, held by chunk.
+    acc = tl.zeros([CHUNKS, TOKENS, S], dtype=tl.float16)
     for e in tl.range(0, E, 1):
+        row = tl.load(expert_rows + e * ROW)
         # `_expert_tile`: `gate_out = x @ gate_tile`, `up_out = x @ up_tile`,
-        # `_activation(gate_out, up_out, "gelu_tanh")`.
-        gate_out = tl.zeros([TOKENS, I], dtype=tl.float16)
-        up_out = tl.zeros([TOKENS, I], dtype=tl.float16)
-        for c in tl.static_range(0, CHUNKS):
-            xc = x_chunk.load([0, c * S])
-            g = tl.reshape(gate_desc.load([e * CHUNKS + c, 0, 0]), [S, I])
-            gate_out = tl.dot(xc, g, gate_out)
-            u = tl.reshape(up_desc.load([e * CHUNKS + c, 0, 0]), [S, I])
-            up_out = tl.dot(xc, u, up_out)
-        act_all.store([0, 0], _gelu_tanh(gate_out, TOKENS, I) * up_out)
+        # `_activation(gate_out, up_out, "gelu_tanh")` — each a sum over the chunks' entries.
+        # An expert's `CHUNKS` gate entries are its rows of the hidden axis in order, so its row
+        # of the pool IS its `[H, I]` projection: one contraction over the whole hidden axis.
+        g = tl.reshape(gate_rows.load([row, 0]), [H, I])
+        gate_out = tl.dot(x_all, g, out_dtype=tl.float16)
+        u = tl.reshape(up_rows.load([row, 0]), [H, I])
+        up_out = tl.dot(x_all, u, out_dtype=tl.float16)
         # `acc + (expert_out * route_tile)`: `route_tile` is the route's column `e`, read off the
         # `[TOKENS, E]` tile against `expert_eye`'s row `e` (a `[TOKENS, 1]` window is under the
-        # 16-byte block floor).
+        # 16-byte block floor). The weight scales the activation, which the down projection
+        # carries linearly to the expert's output.
         w = tl.sum(route * eye_row.load([e, 0]), 1).to(tl.float16)[:, None]
-        a = act_all.load([0, 0])
-        for c in tl.static_range(0, CHUNKS):
-            d = tl.reshape(down_desc.load([e * CHUNKS + c, 0, 0]), [I, S])
-            part = tl.dot(a, d, tl.zeros([TOKENS, S], dtype=tl.float16))
-            out_chunk.store([0, c * S], out_chunk.load([0, c * S]) + part * w)
+        a = _gelu_tanh(gate_out, TOKENS, I) * up_out * w
+        d = tl.reshape(down_rows.load([row, 0]), [CHUNKS, I, S])
+        acc = tl.dot(tl.broadcast_to(a[None, :, :], [CHUNKS, TOKENS, I]), d, acc,
+                     out_dtype=tl.float16)
+    tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
+                              block_shape=[TOKENS, H]).store(
+        [0, 0], tl.reshape(tl.trans(acc, (1, 0, 2)), [TOKENS, H]))

@@ -112,7 +112,8 @@ def cases():
     ))
     out.append(dict(
         name="moe_persistent", fn=moe.moe_persistent,
-        signature={**shared, "lanes": "*fp16", "expert_eye": "*fp16", "act": "*fp16", **consts},
+        signature={**shared, "lanes": "*fp16", "expert_eye": "*fp16", "expert_rows": "*i32",
+                   **consts},
         constexprs={"TOKENS": 4, **geometry},
         grid=(1,),
     ))

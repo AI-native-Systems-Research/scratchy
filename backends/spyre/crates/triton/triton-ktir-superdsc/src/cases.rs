@@ -754,7 +754,7 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
                     ("expert_scale", "*fp16"),
                     ("lanes", "*fp16"),
                     ("expert_eye", "*fp16"),
-                    ("act", "*fp16"),
+                    ("expert_rows", "*i32"),
                 ],
                 &[
                     ("TOKENS", Val::Int(64)),

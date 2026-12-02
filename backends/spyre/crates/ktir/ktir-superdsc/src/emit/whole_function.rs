@@ -6200,9 +6200,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     _ => lits(&d),
                 }
             };
-            if let Some((r_res, frame, sticks, geom)) =
-                head_major_pair(f, op, &exts(src), &exts(res))
-            {
+            // The transpose's input is its result permuted back — `[1, 0, 2]` is its own inverse —
+            // so the pair reads the input's extents off the op itself, wherever the input was
+            // defined (a walk's carried result states no type of its own at the top level).
+            let to = exts(res);
+            let from = match to.as_slice() {
+                [b, a, s] => vec![*a, *b, *s],
+                _ => exts(src),
+            };
+            if let Some((r_res, frame, sticks, geom)) = head_major_pair(f, op, &from, &to) {
                 let Some(source) =
                     region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied())
                 else {
@@ -7882,6 +7888,27 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // b·k]`, one stick-run copy per stick of a batch ([`HeadMajorCopies::to_block`], the
             // attention output's own relayout) — and the contraction reads blocks.
             let program = match program {
+                // ⭐ ONE ACTIVATION EVERY BATCH READS: an operand sprayed whole down the batch's own
+                // leading axis (`a[None]` broadcast to `[b, m, k]`, an outer row spray of the batch's
+                // count). The broadcast is never materialized — its source region is the operand —
+                // so every batch reads that one block at its base ([`BatchFrame::Shared`]).
+                Lowering::BatchMatmul {
+                    batch,
+                    activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                } if matches!(
+                    bcast_axes.first(),
+                    Some(Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray {
+                        count,
+                        order: crate::emit::SprayOrder::Outer,
+                        of: super::lower_ktir_to_superdsc::SprayOf::Tile,
+                    }))) if *count == batch.get()
+                ) =>
+                {
+                    Lowering::BatchMatmul {
+                        batch,
+                        activation: super::lower_ktir_to_superdsc::BatchFrame::Shared,
+                    }
+                }
                 // ⭐ THE PROMPT TRIP'S CONTRACTION ([`crate::placement::WalkDivision::HeadsInner`]): its
                 // activation is query-row-major, the geometry's `heads` heads of its `rows` rows, so the batch is
                 // the query HEAD, and each head contracts against its kv head's kernel block — the

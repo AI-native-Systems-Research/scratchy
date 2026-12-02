@@ -6578,10 +6578,15 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // one per batch.
     let kernel_batches = match activation {
         BatchFrame::HeadsInner { fold } => fold.kv_heads(),
-        BatchFrame::Flat | BatchFrame::Blocks => batch,
+        BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::Shared => batch,
+    };
+    // The batches the activation's own buffer holds: one shared block, or every batch's.
+    let a_batches = match activation {
+        BatchFrame::Shared => 1,
+        BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::HeadsInner { .. } => batch,
     };
     if batch == 0
-        || !a.v_rows.get().is_multiple_of(batch)
+        || !a.v_rows.get().is_multiple_of(a_batches)
         || !w.v_rows.get().is_multiple_of(kernel_batches)
     {
         return err(format!(
@@ -6595,7 +6600,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / batch, a.v_cols.get(), w.v_cols.get());
+    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
     if w.v_rows.get() / kernel_batches != k
         || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
@@ -6622,7 +6627,12 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // `[b, m, k] × [b, k, n] → [b, m, n]`, each extent the region's it is read from.
     let dims = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::BatchDims {
         batch: batch_e,
-        m: a.v_rows.per(batch_e),
+        m: match activation {
+            BatchFrame::Shared => a.v_rows,
+            BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::HeadsInner { .. } => {
+                a.v_rows.per(batch_e)
+            }
+        },
         n: out.v_cols,
         k: a.v_cols,
     };
@@ -6692,21 +6702,29 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             layout,
         )?]);
     }
-    let (a_h, w_h, o_h) = (
-        rb(&a.name(), rows, k),
-        Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
-        rb(&out.name(), rows, n),
-    );
-    // One contraction per batch, its activation the flat frame's rows or its own block.
-    let flat = match activation {
-        BatchFrame::Flat => true,
-        BatchFrame::Blocks => false,
+    // One contraction per batch, its activation the flat frame's rows, its own block, or the one
+    // block every batch shares: the rows the activation's buffer holds, the rows one batch's read
+    // addresses, and batch `i`'s element base.
+    let (a_held, a_rows) = match activation {
+        BatchFrame::Flat => (rows, rows),
+        BatchFrame::Blocks => (rows, m),
+        BatchFrame::Shared => (m, m),
         BatchFrame::HeadsInner { .. } => {
             return err(format!(
                 "{name}: a query-row-major activation has no per-batch rows of its own"
             ));
         }
     };
+    let a_off = |i: u32| match activation {
+        BatchFrame::Flat => i * m * stick,
+        BatchFrame::Blocks => i * m * k,
+        BatchFrame::Shared | BatchFrame::HeadsInner { .. } => 0,
+    };
+    let (a_h, w_h, o_h) = (
+        rb(&a.name(), a_held, k),
+        Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
+        rb(&out.name(), rows, n),
+    );
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
@@ -6718,11 +6736,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                     n: MatN::of_declared_features(dims.n),
                     k: MatK::of_declared_features(dims.k),
                     rows,
-                    a_rows: if flat { rows } else { m },
+                    a_rows,
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: if flat { i * m * stick } else { i * m * k },
+                    off: a_off(i),
                 },
                 RowsOperand {
                     h: &w_h,
@@ -6752,6 +6770,10 @@ pub enum BatchFrame {
     /// The blocks one after another: block `i` the stick-major `[r, c]` run at `i·r·c` (a page read
     /// `[kv, block, 128]`, permuted per kv head).
     Blocks,
+    /// ONE `[r, c]` block every batch reads: a multi-row source sprayed down the batch's own leading
+    /// axis (`a[None]` broadcast to `[b, r, c]`, [`BcastAxis::Y`] at an outer spray of the batch's
+    /// count). Batch `i` reads it at its base, so the buffer holds `r` rows, not `b·r`.
+    Shared,
     /// The query-row-major frame of the prompt trip ([`crate::placement::WalkDivision::HeadsInner`]):
     /// the stick-major flat frame `[r·b, c]` with batch `i`'s row `p` at flat row `p·b + i`, every
     /// batch's row `p` together — read and written by the row-split contraction
@@ -8406,6 +8428,54 @@ mod elementwise_tests {
             serde_json::to_value(&dsc.scheduleTree_[0].maxDimSizes_).expect("the walk serializes"),
             serde_json::json!([-1, -1]),
             "a standalone block: dxp rebuilds its own [84, 128]"
+        );
+    }
+
+    /// ⭐ ONE ACTIVATION EVERY BATCH READS — the persistent MoE's down projection: a `[64, 704]`
+    /// activation sprayed down the 4 chunks (`a[None]` broadcast to `[4, 64, 704]`) against each
+    /// chunk's own `[704, 704]` kernel. The buffer holds one `[64, 704]` block, every batch reads it
+    /// at its base, and each batch's kernel block and output rows step as a flat-frame batch's do.
+    #[test]
+    fn a_shared_activation_is_read_at_its_base_by_every_batch() {
+        let r = node(
+            reg(5, 64, 704, false),
+            reg(6, 4 * 704, 704, false),
+            reg(7, 4 * 64, 704, true),
+        );
+        let mut sym = 0i64;
+        let ops = batch_matmul(
+            "bmm_s9",
+            Extent::lit(4),
+            BatchFrame::Shared,
+            &r,
+            &mut sym,
+            None,
+        )
+        .expect("a shared activation lowers");
+        assert_eq!(ops.len(), 4, "one contraction per batch");
+        for (i, op) in ops.iter().enumerate() {
+            let i = i as u32;
+            assert_eq!(bound_at(op, "t5"), 0, "batch {i}: the one shared block");
+            assert_eq!(bound_at(op, "t6"), i * 704 * 704, "batch {i}: its own kernel block");
+            assert_eq!(bound_at(op, "t7"), i * 64 * 64, "batch {i}: its rows of the output");
+        }
+        // A shared activation's rows are ONE batch's: a buffer holding `b·m` rows is not shared.
+        let flat = node(
+            reg(5, 64, 704, false),
+            reg(6, 4 * 704, 704, false),
+            reg(7, 4 * 64, 704, true),
+        );
+        assert!(
+            batch_matmul::<crate::collective::TpWorld<1>>(
+                "bmm_s9",
+                Extent::lit(4),
+                BatchFrame::Flat,
+                &flat,
+                &mut sym,
+                None,
+            )
+            .is_err(),
+            "the same buffer read as a flat frame is refused"
         );
     }
 

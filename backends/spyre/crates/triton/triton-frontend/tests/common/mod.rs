@@ -311,7 +311,7 @@ pub fn moe() -> Case {
     )
 }
 
-/// `moe_persistent` at four tokens; its constant, then every expert's activations.
+/// `moe_persistent` at four tokens; its constants — the lanes, the expert eye, the walk's row table.
 pub fn moe_persistent() -> Case {
     moe_form(
         "moe_persistent",
@@ -319,7 +319,7 @@ pub fn moe_persistent() -> Case {
         &[
             ("lanes", "*fp16"),
             ("expert_eye", "*fp16"),
-            ("act", "*fp16"),
+            ("expert_rows", "*i32"),
         ],
         4,
         &[],

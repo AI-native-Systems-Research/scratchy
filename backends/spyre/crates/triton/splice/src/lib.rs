@@ -6167,7 +6167,7 @@ mod production_ktir_dump {
                 &[
                     ("lanes", "*fp16"),
                     ("expert_eye", "*fp16"),
-                    ("act", "*fp16"),
+                    ("expert_rows", "*i32"),
                 ][..],
                 4,
                 &[][..],
