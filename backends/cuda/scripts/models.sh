@@ -1,0 +1,55 @@
+# What the H100 benchmark serves, stated once: each FP8 model's pinned checkpoint and how it is
+# fetched and checked, both engines' server flags, vLLM's version, scratchy's Cargo features and
+# runtime image, and the France request. Sourced by e2e.sh in the pod (as /work/models.sh, which
+# drive.sh copies in), and by start.sh, chain.sh and images.sh on the driver.
+# shellcheck shell=bash
+
+# Exports REPO and REV (the checkpoint and its pinned revision), STEM (scratchy's model feature) and
+# PIN (pins/<PIN>.txt: its safetensors' sha256s) for MODEL $1 = 27b | 35b | gemma; 1 for any other.
+model_pins() {
+  case "$1" in
+    27b)   export REPO=axteam/Qwen3.8-27B-FP8-dynamic; export REV=6349d56f935f2ecc3e3627606b6a77f5b5a47a40; export STEM=qwen3.8-27b-text-only; export PIN=qwen3.8-27b ;;
+    35b)   export REPO=RedHatAI/Qwen3.6-35B-A3B-FP8-dynamic; export REV=6496d54f9127add4e6a62b7c5e3c5579ddb04ac7; export STEM=qwen3.6-35b-a3b; export PIN=qwen3.6-35b-a3b ;;
+    gemma) export REPO=RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic; export REV=ed35d7abe5d940da41b4ff06eb482feb0be8cb44; export STEM=gemma-4-26b-a4b-it; export PIN=gemma-4-26b-a4b-it ;;
+    *) return 1 ;;
+  esac
+}
+
+# The pin file $1's safetensors sha256s, in fetch's form.
+pin_want() { grep -v '^[[:space:]]*$' "$1" | sort | tr '\n' ' '; }
+
+# The pinned checkpoint REPO@REV, downloaded into $CK by the `hf` tool $1 (its log at $2), and its
+# safetensors checked against WANT (pin_want's). start.sh ships it into its pods with declare -f.
+fetch() {
+  timeout 3000 "$1" download "$REPO" --revision "$REV" --local-dir "$CK" > "$2" 2>&1 || return 1
+  got=$(sha256sum "$CK"/*.safetensors | cut -d' ' -f1 | sort | tr '\n' ' ')
+  [ "$got" = "$WANT" ] || { echo "sha mismatch" >> "$2"; return 1; }
+}
+
+# Every model, in chain.sh's order.
+export MODELS="27b 35b gemma"
+
+# Both engines' server: one sequence at a time, bf16 activations, an fp8 KV cache.
+export SFLAGS="--port 8000 --max-num-seqs 1 --dtype bfloat16 --kv-cache-dtype fp8"
+# vLLM's own on top: scratchy's context, and its prefix cache off (scratchy has none).
+export VFLAGS="--max-model-len 8192 --no-enable-prefix-caching"
+# vLLM's batching server, for the concurrency cells only: SFLAGS up to 64 sequences. Not vLLM
+# 0.31's default of 1024: a hybrid model's Mamba-style state can't hold 1024 sequences
+# (Qwen3.8-27B: "exceeds available Mamba cache blocks (827)"). 64 covers the concurrency-16 cell.
+export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
+
+# vLLM's version, the one pip installs (e2e.sh, start.sh s3), and its image at that version.
+export VLLM_VERSION=${VLLM_VERSION:-0.31.0}
+export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
+
+# scratchy's Cargo features for STEM, the binary e2e.sh builds (and the image ships) and s3 builds.
+scratchy_features() { echo "nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel"; }
+
+# The France request every server answers (e2e.sh's cell, start.sh's first answer): one user turn,
+# greedy, at most 32 tokens; $1 the model id. printf, not jq: start.sh ships it into images without jq.
+france_body() { printf '{"model":"%s","messages":[{"role":"user","content":"What is the capital of France?"}],"temperature":0,"max_tokens":32}' "$1"; }
+
+# scratchy's runtime image for STEM (Dockerfile): the one pushed for the commit being measured, SHA,
+# to the repository SCRATCHY_IMAGE_REPO (e.g. quay.io/<you>/scratchy-cuda). Both come from the run,
+# so every scratchy start run and image size is of the commit it names.
+scratchy_image() { echo "$SCRATCHY_IMAGE_REPO:${SHA:0:8}-$STEM"; }

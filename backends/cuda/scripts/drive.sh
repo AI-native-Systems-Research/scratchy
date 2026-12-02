@@ -6,7 +6,7 @@
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT (default: kubectl's current one),
 # WORKDIR (default: the current directory), the pod template's fields (IMAGE, NODE_SELECTOR_KEY,
 # NODE_SELECTOR_VALUE, TOLERATION_KEY, TOLERATION_VALUE, HF_SECRET), and what the run script reads
-# (REPO_URL, SHA, BASE, SHA_A, SHA_B, MODEL, FETCH_REFS), handed to the pod as /work/env.sh.
+# (REPO_URL, SHA, BASE, SHA_A, SHA_B, MODEL, FETCH_REFS, VLLM_VERSION), handed to the pod as /work/env.sh.
 # BASELINE_COHERENCE, if set, is a local coherence-scr.json e2e.sh compares its tokens against.
 set -o pipefail
 SD=$(cd "$(dirname "$0")" && pwd)
@@ -31,7 +31,7 @@ sed "s|\${POD}|$POD|; s|\${NAMESPACE}|$NAMESPACE|; s|\${IMAGE}|$IMAGE|; s|\${NOD
   "$SD/pod-template.yml" > $render || exit 1
 grep -q "^  name: $POD$" $render && ! grep -q '\${' $render || { echo "pod template did not render: $render"; exit 1; }
 env_sh=logs/$POD/env.sh
-for v in REPO_URL SHA BASE SHA_A SHA_B MODEL FETCH_REFS; do
+for v in REPO_URL SHA BASE SHA_A SHA_B MODEL FETCH_REFS VLLM_VERSION; do
   [ -n "${!v}" ] && printf 'export %s=%q\n' "$v" "${!v}"
 done > $env_sh
 alive(){ for i in 1 2 3 4 5; do k get pod $POD >/dev/null 2>&1 && return 0; /bin/sleep 60; done; return 1; }
@@ -44,11 +44,20 @@ k exec $POD -- mkdir -p /work
 [ -n "$BASELINE_COHERENCE" ] && k cp "$BASELINE_COHERENCE" $POD:/work/baseline-coherence.json
 k cp $env_sh $POD:/work/env.sh
 k cp "$SCR" $POD:/work/run.sh
-for f in ab.py coh.py cmp.py report.py pids.py; do k cp "$SD/$f" $POD:/work/$f; done
+for f in ab.py coh.py cmp.py report.py pids.py models.sh; do k cp "$SD/$f" $POD:/work/$f; done
 k exec $POD -- sh -c "nohup bash /work/run.sh $* >/work/run.out 2>&1 &"
 until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
 k exec $POD -- sh -c 'cat /logs/exits.txt' > logs/$POD/exits.txt
 for f in $(k exec $POD -- sh -c 'ls /logs'); do k exec $POD -- cat /logs/$f > logs/$POD/$f 2>/dev/null; done
-mkdir -p logs/$POD/results; k exec $POD -- tar cf - -C / results 2>/dev/null | tar xf - -C logs/$POD/results 2>/dev/null
+# The results come out in two parts: one tar of everything but the built binaries, then each binary
+# on its own. A single stream that carried the ~55 MB binaries arrived cut short (2026-12-02).
+mkdir -p logs/$POD/results/results
+k exec $POD -- tar cf - -C /results --exclude='./cuda-*' --exclude='./scr-*' . 2>/dev/null | tar xf - -C logs/$POD/results/results
+for b in $(k exec $POD -- sh -c 'cd /results && ls -d cuda-* scr-* 2>/dev/null'); do
+    k exec $POD -- cat /results/$b > logs/$POD/results/results/$b
+done
+want=$(k exec $POD -- sh -c 'ls /results | wc -l')
+got=$(ls logs/$POD/results/results | wc -l)
+[ "$want" -eq "$got" ] || echo "RESULTS SHORT: $got of $want files copied from $POD" | tee -a logs/$POD/exits.txt
 k delete pod $POD; k get pods
 echo POD_DONE $POD
