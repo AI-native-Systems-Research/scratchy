@@ -11,8 +11,8 @@
 //! authority is main's bodies, not a per-op table.
 //!
 //! ⛔ AND NOTHING HERE SERIALIZES ANYTHING. These bodies build SuperDSC as VALUES through the SAME
-//! proven builders the SubtileIR path used — `pw1`/`pw2`/`assemble_matmul`/`assemble_rmsnorm`/
-//! `assemble_attn` — and everything after that is main's mechanism, unchanged: `render_dxp_input`
+//! proven builders the SubtileIR path used — `pw1`/`pw2`/`assemble_matmul`/`assemble_rmsnorm` —
+//! and everything after that is main's mechanism, unchanged: `render_dxp_input`
 //! renders, `launch_index` partitions, and the `superdsc_bake` queue stages, seals and compiles.
 //!
 //! ⭐ THE DOOR. Each body took a `&SubtileNode` and read its output tensor, its input regions and its
@@ -2331,14 +2331,9 @@ pub fn elementwise_op_func(name: &str, kind: Elementwise) -> Result<(DeviceOp, u
 /// dims too, so the same silence applies; the invariant is "all operands share the output's extent",
 /// and stating it per-arity would be the scattered logic this crate exists to avoid.
 /// ⭐⭐⭐ TWO FORMS, ONE LAW — [`OperandView::of`], the ONE typed predicate behind this selector
-/// and the descriptor's basis picker ([`pointwise_rows`]) alike: every operand must hold the op's
-/// row sweep (`rows` — the basis `pointwise_rows` reads off the OUTPUT), and the form an operand
-/// holds it in is the operand's own. THE NEW ADMISSION SET (auditor-ruled, #1112) beyond the old
-/// law is exactly `{cover = the full view ∧ r_len == rows}`: the split program's windowed operand
-/// whose cover spans the view — the case the old, cover-selected law sent to the view form and
-/// refused. The window form is checked FIRST so the cover never overrides what the operand's own
-/// window states; the view form takes the cover `(0, v_rows)` as the folded family leader's own
-/// EVIDENCE, never as the selector.
+/// and the descriptor's basis picker ([`pointwise_rows`]) alike: what admits here is what the
+/// descriptor addresses. The predicate's two forms, their admission set, and the order they are
+/// checked in are stated once, on the predicate's own doc.
 ///
 /// The c_len equality is unchanged — the op's width is one number every operand shares.
 /// `what` is the refusal's label — the caller's own kind spelling (`Elementwise({kind:?})`, or
@@ -2694,16 +2689,12 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     if out.c_len.get() == 1 {
         return elementwise_per_row(name, kind, (&ins, &out), sym_id_base, layout);
     }
-    // ⛔ THIS COMMENT USED TO SAY `assemble_pointwise` EMITS THE SFP POLYNOMIAL TABLE "via
-    // `constant_info(op_func)`". THERE IS NO SUCH FUNCTION. `constant_info` is a local in `emit_sdsc`
-    // derived from the TYPED `op.op_info`, and the table is gated on
-    // `OpFunc::needs_sfp_const_table()`, whose body is `let _ = self; false` — UNCONDITIONALLY false.
-    // So `OpInfo::SfpConstTable` is never selected and `sfp_constant_table()` is dead on this path.
-    //
-    // That is not an accident: the crate's own note on `needs_sfp_const_table` records that shipping a
-    // 20-entry table SHADOWED the DDL's internal Newton bit-trick constants and made `rsqrt` compute
-    // `1/x`, and the fix was to stop shipping it rather than to hand-build the iteration. The DSM fills
-    // them. A comment claiming we emit the table describes the bug, not the fix.
+    // ⛔ THE SFP POLYNOMIAL TABLE IS NEVER SHIPPED, DELIBERATELY. The table is gated on
+    // `OpFunc::needs_sfp_const_table()`, whose body is `let _ = self; false` — UNCONDITIONALLY
+    // false — so `OpInfo::SfpConstTable` is never selected and `sfp_constant_table()` is dead on
+    // this path: shipping a 20-entry table SHADOWED the DDL's internal Newton bit-trick constants
+    // and made `rsqrt` compute `1/x`, and the fix was to stop shipping it rather than hand-build
+    // the iteration. The DSM fills them.
     let cols = out.c_len.get();
     check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⭐ THE SWEEP IS COMPUTED BEFORE THE EXTENTS LAW, because the law is now stated OVER it: a
@@ -4951,12 +4942,6 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
         .count()
 }
 
-/// The attention multiplier the PROGRAM states, as an immediate: the `arith.constant` splatted into
-/// the `arith.mulf` that scales a `linalg.matmul`'s scores.
-///
-/// ⭐ ONE SITE, RECOGNISED BY ITS OPERANDS, not by elimination among the func's float constants —
-/// the attention program also states `-1e38` and `0.0`, and telling them apart by value would be a
-/// convention rather than a reading.
 /// The RMSNORM epsilon THE PROGRAM STATES, read structurally.
 ///
 /// ⭐ RECOGNISED BY ITS SHAPE, NOT ITS VALUE. The rmsnorm program computes `1/sqrt(mean + eps)`, so
@@ -5911,8 +5896,8 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     // `[m, k]`.
     let (m, n) = (out.r_len.get(), out.c_len.get());
     let k = a.c_len.get();
-    // ⭐⭐⭐ THE HEAD-MAJOR o_proj SWAP — the matmul half of the restructure whose finalize half lives
-    // in the attention door (`assemble_attn`'s `headmajor_handoff` form). Where the bundle's
+    // ⭐⭐⭐ THE HEAD-MAJOR o_proj SWAP — the matmul half of the restructure whose finalize half is
+    // the bundle's attention finalize the walk emits. Where the bundle's
     // attention finalize writes `out` SLAB-MAJOR (one op per feature slab of the head dim), the
     // contraction axis of THIS matmul arrives permuted — head-major `s·nqh·64 + h·64 + d` — so its
     // B operand must be the second, k-shuffled o_proj copy staged under `oproj_headmajor_tid`, the
@@ -6223,53 +6208,6 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
     Ok(vec![op])
 }
 
-/// A WHOLE-TENSOR 2-D TRANSPOSE — `[mb, out]` → `[out, mb]`, one `interslicetranspose_fp16` on the PT
-/// unit, via [`super::assemble_transpose`].
-///
-/// ⭐ THE ASSEMBLER WAS ALREADY WRITTEN; WHAT WAS MISSING WAS A DOOR. `OpFunc::Transpose` is a real
-/// device primitive (`superdsc_opspec.rs`, wire name `interslicetranspose_fp16`) and
-/// [`super::assemble_transpose`] has carried its 8×8 output-stick override since the SubtileIR path —
-/// with no `Program` variant and no entry point, so it had ZERO callers and a KTIR producer could not
-/// ask for a transpose at all. This is that entry point, and it is a per-kind body like every other
-/// one here: it reads its two operands out of the program's own regions ([`split_out`]) and calls the
-/// assembler. Unlike its neighbours it ports no `lower_*_node` body, because `ibm/main` has none —
-/// main's Kᵀ is a whole-page re-transpose inside `lower_attn_node`, never a node of its own. So the
-/// descriptor name follows THIS file's own `<func>_o<tid>` convention rather than matching a main
-/// spelling; there is no main spelling to match.
-///
-/// ⭐ WHY A PRODUCER NEEDS IT. A `tt.trans` of a value the program LOADED folds into that load's
-/// access-tile order and never becomes an op. A `tt.trans` of a value the program COMPUTED — a RoPE'd
-/// K — has no access tile to fold into, so the reorder has to be a descriptor.
-///
-/// ⛔⛔⛔ AND IT IS THE STICK-ALIGNED CASE ONLY, WHICH IS THE ONE CASE THE HISTORY HERE DECIDES. This
-/// file's module header records why the generic op walk was deleted: "a `linalg.transpose` of a
-/// per-step `[1, 64]` key became a restickify whose stick extent is 1, which is not a whole multiple of
-/// the 64-element SEN169_FP16 stick". That is not a builder limitation to route around — the dxp
-/// scheduler refuses a sub-stick tile (`L3DlOpsScheduler:1040`), and the on-card ReStickify that was
-/// asked for that shape anyway wrote the SECOND Kᵀ stick wrong, which is what garbled decode past 64
-/// tokens (the reverted "LX-tile block" commit behind it).
-///
-/// So a mis-aligned extent is a LOUD REFUSAL naming the extent, the 64 rule and the alternative the
-/// shipped attention actually uses — pad the row count to a stick multiple and loop whole 64×64 tiles
-/// — and NOT an attempt at the unaligned shape. The unaligned transpose is a shape law of its own: it
-/// needs a PADDED destination (so the trailing partial stick has somewhere legal to land) and a typed
-/// tile-extent door to carry the padded-vs-logical extents apart, neither of which exists here. It is
-/// out of scope of an entry point, deliberately.
-///
-/// ⛔ THE REFUSAL IS HERE AND NOT ONLY IN THE ASSEMBLER. [`super::assemble_transpose`] `panic!`s on a
-/// bad extent (every `assemble_*` in that file does — they are called from a `#[forward]` expansion,
-/// where a panic IS the build error). A producer crossing this door gets an `Error` it can report
-/// against its own op instead: the stick law is re-stated below so the refusal can name the padding
-/// alternative, and the builder's remaining refusals arrive as `Error`s through
-/// [`super::try_assemble_transpose`]. The panicking form is never called from here.
-///
-/// ✅ THE CORE DIVISION IS NO LONGER A NARROWING. This door used to refuse shapes the stick law
-/// accepts, because the builder split `mb` alone via `distribute_cores` — only a row extent that is
-/// a multiple of `8 · 32 = 256` gave whole 8-blocks, and the vendor golden's own shape (`mb 384`)
-/// was refused. That defect is fixed at the division: [`super::transpose_core_split`] cuts BOTH axes
-/// at the block, measured against that golden (it reproduces the fixture's
-/// `numWkSlicesPerDim_ {"out": 8, "mb": 4}` verbatim), so every pair of whole 64-stick extents now
-/// bakes. The stick law below is therefore the ONLY shape this door refuses, deliberately.
 /// The registry slot holding `value` — the bound `[1,1]` const every splatted constant reaches the
 /// card through (`BundleLayout::scalarmul_scales`).
 fn registry_const(name: &str, value: f32, layout: Option<&BundleLayout>) -> Result<String, Error> {
@@ -6804,6 +6742,53 @@ pub fn index_run_gather<T: crate::collective::Tp>(
     Ok(vec![op])
 }
 
+/// A WHOLE-TENSOR 2-D TRANSPOSE — `[mb, out]` → `[out, mb]`, one `interslicetranspose_fp16` on the PT
+/// unit, via [`super::assemble_transpose`].
+///
+/// ⭐ THE ASSEMBLER WAS ALREADY WRITTEN; WHAT WAS MISSING WAS A DOOR. `OpFunc::Transpose` is a real
+/// device primitive (`superdsc_opspec.rs`, wire name `interslicetranspose_fp16`) and
+/// [`super::assemble_transpose`] has carried its 8×8 output-stick override since the SubtileIR path —
+/// with no `Program` variant and no entry point, so it had ZERO callers and a KTIR producer could not
+/// ask for a transpose at all. This is that entry point, and it is a per-kind body like every other
+/// one here: it reads its two operands out of the program's own regions ([`split_out`]) and calls the
+/// assembler. Unlike its neighbours it ports no `lower_*_node` body, because `ibm/main` has none —
+/// main's Kᵀ is a whole-page re-transpose inside `lower_attn_node`, never a node of its own. So the
+/// descriptor name follows THIS file's own `<func>_o<tid>` convention rather than matching a main
+/// spelling; there is no main spelling to match.
+///
+/// ⭐ WHY A PRODUCER NEEDS IT. A `tt.trans` of a value the program LOADED folds into that load's
+/// access-tile order and never becomes an op. A `tt.trans` of a value the program COMPUTED — a RoPE'd
+/// K — has no access tile to fold into, so the reorder has to be a descriptor.
+///
+/// ⛔⛔⛔ AND IT IS THE STICK-ALIGNED CASE ONLY, WHICH IS THE ONE CASE THE HISTORY HERE DECIDES. This
+/// file's module header records why the generic op walk was deleted: "a `linalg.transpose` of a
+/// per-step `[1, 64]` key became a restickify whose stick extent is 1, which is not a whole multiple of
+/// the 64-element SEN169_FP16 stick". That is not a builder limitation to route around — the dxp
+/// scheduler refuses a sub-stick tile (`L3DlOpsScheduler:1040`), and the on-card ReStickify that was
+/// asked for that shape anyway wrote the SECOND Kᵀ stick wrong, which is what garbled decode past 64
+/// tokens (the reverted "LX-tile block" commit behind it).
+///
+/// So a mis-aligned extent is a LOUD REFUSAL naming the extent, the 64 rule and the alternative the
+/// shipped attention actually uses — pad the row count to a stick multiple and loop whole 64×64 tiles
+/// — and NOT an attempt at the unaligned shape. The unaligned transpose is a shape law of its own: it
+/// needs a PADDED destination (so the trailing partial stick has somewhere legal to land) and a typed
+/// tile-extent door to carry the padded-vs-logical extents apart, neither of which exists here. It is
+/// out of scope of an entry point, deliberately.
+///
+/// ⛔ THE REFUSAL IS HERE AND NOT ONLY IN THE ASSEMBLER. [`super::assemble_transpose`] `panic!`s on a
+/// bad extent (every `assemble_*` in that file does — they are called from a `#[forward]` expansion,
+/// where a panic IS the build error). A producer crossing this door gets an `Error` it can report
+/// against its own op instead: the stick law is re-stated below so the refusal can name the padding
+/// alternative, and the builder's remaining refusals arrive as `Error`s through
+/// [`super::try_assemble_transpose`]. The panicking form is never called from here.
+///
+/// ✅ THE CORE DIVISION IS NO LONGER A NARROWING. This door used to refuse shapes the stick law
+/// accepts, because the builder split `mb` alone via `distribute_cores` — only a row extent that is
+/// a multiple of `8 · 32 = 256` gave whole 8-blocks, and the vendor golden's own shape (`mb 384`)
+/// was refused. That defect is fixed at the division: [`super::transpose_core_split`] cuts BOTH axes
+/// at the block, measured against that golden (it reproduces the fixture's
+/// `numWkSlicesPerDim_ {"out": 8, "mb": 4}` verbatim), so every pair of whole 64-stick extents now
+/// bakes. The stick law below is therefore the ONLY shape this door refuses, deliberately.
 pub fn transpose<T: crate::collective::Tp>(
     name: &str,
     r: &[Region],

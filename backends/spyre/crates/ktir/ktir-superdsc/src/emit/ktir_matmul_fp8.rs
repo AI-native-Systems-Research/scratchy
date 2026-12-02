@@ -424,17 +424,6 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // through `ddl.get_external_constant` BY NAME out of the descriptor's `constantInfo_`.
             // (`chi` joins them: materialised by nothing, its reservation held for allocator stability.)
             let _ = (&absx, &amax, &amaxfl, &chi, &inv448, &pos448, &neg448);
-            // REVERTED (2026-07-28): a multi-stage blocked-reduce experiment lived here (three
-            // iterations, all confirmed on real hardware to make ZERO difference to the actual bug —
-            // the K-cache inf this was meant to fix turned out to be caused by cachewr's matmul
-            // mechanism instead, see the cachewr plain-copy fix). Unlike the reduce-MAX-at-rows>1
-            // theory (which was checked against the OLD proven code and definitively disproven — that
-            // code batches rows=nqh fine), this width-blocking theory was never confirmed against any
-            // proven reference at all, was pure speculation, and never demonstrated any real effect.
-            // Keeping ~150 lines of never-validated-on-hardware blocking logic around after its own
-            // premise (fixing K-cache inf) is already fixed elsewhere is unjustified risk with no
-            // upside. Reverted to the simple, single unblocked reduce — decode already proves this form
-            // works (m=1 always takes this path); prefill (m>1) now takes it too.
             let invs_h = rb(&invs, m, stk);
             ops.push(pw1(
                 &opn("fq_invs_op"),
