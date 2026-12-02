@@ -1585,11 +1585,7 @@ pub fn eval_collective_ranks<F: RopeForm>(
                 .iter()
                 .map(|b| gather(&node.inputs[0], graph, b))
                 .collect();
-            let (rows, whole, lc) = (
-                parts[0].1 as usize,
-                parts[0].2 as usize,
-                cols as usize,
-            );
+            let (rows, whole, lc) = (parts[0].1 as usize, parts[0].2 as usize, cols as usize);
             assert_eq!(
                 whole,
                 lc * ranks.len(),
@@ -1764,11 +1760,7 @@ mod tests {
                 matches!(o.op, SubOp::Elementwise(crate::subtile_ir::EwKind::Add))
                     && o.inputs.contains(&InputRef::Op(c.op))
             });
-            assert!(
-                feeds_add,
-                "a gather at {} that no residual add reads",
-                c.op
-            );
+            assert!(feeds_add, "a gather at {} that no residual add reads", c.op);
         }
         assert_eq!(sf.placements[input.result], Placement::Whole);
     }
@@ -1945,11 +1937,7 @@ mod tests {
                         rows,
                         vec![InputRef::Ext(0)],
                     ),
-                    OpDesc::literal(
-                        SubOp::AllGather { cols },
-                        rows,
-                        vec![InputRef::Op(0)],
-                    ),
+                    OpDesc::literal(SubOp::AllGather { cols }, rows, vec![InputRef::Op(0)]),
                 ],
                 1,
             ),
@@ -1976,7 +1964,11 @@ mod tests {
             .count();
         assert_eq!(differing, 0, "AG(RS(x)) is not AR(x) bit for bit");
         for r in 1..T::RANKS as usize {
-            assert_eq!(&ar_out[r][ar.result.index()], a, "the AR differs across ranks");
+            assert_eq!(
+                &ar_out[r][ar.result.index()],
+                a,
+                "the AR differs across ranks"
+            );
             assert_eq!(
                 &rsag_out[r][rsag.result.index()],
                 b,
@@ -2550,9 +2542,16 @@ mod tests {
         // head could not keep the split there.
         fn placed<T: World>(input: &LoweringInput) {
             let sf = shard::<T>(input, SplitGranule::of::<64>(), &[]).unwrap();
+            // The two partial sites, each settled by a scatter and its gather (the 2048-wide
+            // hidden splits into whole sticks at tp4 and tp8) — and no gather of V.
             assert_eq!(
                 kinds(&sf),
-                vec![CollectiveKind::AllReduce, CollectiveKind::AllReduce],
+                vec![
+                    CollectiveKind::ReduceScatter,
+                    CollectiveKind::AllGather,
+                    CollectiveKind::ReduceScatter,
+                    CollectiveKind::AllGather,
+                ],
                 "tp{}",
                 T::RANKS
             );

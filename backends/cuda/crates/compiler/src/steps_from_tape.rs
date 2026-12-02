@@ -240,7 +240,8 @@ pub fn lower_step(
         | L::DraftSelect
         // The collectives: CUDA runs one rank, so the analysis inserts none here.
         | L::AllReduce
-        | L::AllGather { .. } => Err(CanonicalRefusal::NotLowered {
+        | L::AllGather { .. }
+        | L::ReduceScatter { .. } => Err(CanonicalRefusal::NotLowered {
             step: s.step,
             op: op.name(),
         }),
