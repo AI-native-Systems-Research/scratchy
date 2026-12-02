@@ -404,7 +404,7 @@ fn mask_stack_of(step: &PagedStep, q: usize, rows: &StepRows) -> Vec<f32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CausalStack {
     /// The walk's trips.
-    walk: usize,
+    trips: usize,
     q: usize,
     /// A trip's keys: its pages' slots side by side.
     slots: usize,
@@ -419,7 +419,7 @@ impl CausalStack {
     pub fn of(step: &PagedStep, q: usize, rows: Option<StepRows>) -> CausalStack {
         let (page_slots, trip) = (step.page_slots as usize, step.trip_walk());
         CausalStack {
-            walk: trip.trips() as usize,
+            trips: trip.trips() as usize,
             q,
             slots: trip.blocks() as usize * page_slots,
             window: step.window,
@@ -429,7 +429,7 @@ impl CausalStack {
     }
 
     fn lines(&self) -> usize {
-        self.walk * self.q
+        self.trips * self.q
     }
 
     /// The columns of line `line` its row attends — every column `c` whose absolute position

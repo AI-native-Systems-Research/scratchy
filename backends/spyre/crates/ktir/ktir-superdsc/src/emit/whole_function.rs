@@ -1337,6 +1337,10 @@ fn blocks_side_by_side(
         return None;
     }
     let deep = f.ops_deep();
+    // The reframe re-registers the SOURCE's width, so the reshape must be its only reader.
+    if sole_reader_in(&deep, src)?.result != Some(res) {
+        return None;
+    }
     let t = sole_reader_in(&deep, res)?;
     let perm = t.attributes.iter().find_map(|(k, v)| match (k, v) {
         (AttrKey::Permutation, Attr::IntList(p)) => Some(*p),
@@ -1361,6 +1365,37 @@ fn blocks_side_by_side(
         transpose: t_res,
         last: last_res,
     })
+}
+
+/// ⭐ THE MERGE'S COPIES ([`blocks_merged`]) — `B·J` stick-major `[R, S·stick]` blocks into `B` of
+/// `[J·R, S·stick]`: per merged block `b` and stick column `s`, one copy of `J` runs of `R` sticks.
+/// Source block `b·J + j`'s column `s` sits at sticks `((b·J + j)·S + s)·R`, its runs `S·R` apart;
+/// the merged block's column `s` at `(b·S + s)·J·R`, its runs `R` apart. `(b, s, copy)` in order.
+fn merge_runs(
+    blocks: u32,
+    joined: u32,
+    rows: u32,
+    sticks: u32,
+) -> Vec<(u32, u32, crate::ir::bridge::tiled_op_sdsc_op::StickRuns)> {
+    let stick = crate::work::FP16_ELEMS_PER_STICK;
+    (0..blocks)
+        .flat_map(|b| (0..sticks).map(move |s| (b, s)))
+        .map(|(b, s)| {
+            (
+                b,
+                s,
+                crate::ir::bridge::tiled_op_sdsc_op::StickRuns {
+                    runs: crate::extent::Extent::lit(joined),
+                    run_sticks: crate::extent::Extent::lit(rows),
+                    src_pitch: sticks * rows,
+                    dst_pitch: rows,
+                    src_elems: (b * joined * sticks + s) * rows * stick,
+                    dst_elems: (b * sticks + s) * joined * rows * stick,
+                    df: crate::superdsc_opspec::Df::Fp16,
+                },
+            )
+        })
+        .collect()
 }
 
 /// ⭐ BATCH BLOCKS ONE AFTER ANOTHER, MERGED — a reshape of `B·J` stick-major `[R, C]` blocks (a
@@ -1545,6 +1580,50 @@ impl<'a> HeadMajorCopies<'a> {
             }
         }
         Ok(ops)
+    }
+}
+
+#[cfg(test)]
+mod merge_runs_tests {
+    /// ⭐ THE MERGE'S COPIES ARE THE RESHAPE ([`super::merge_runs`]): applied to `B·J` numbered
+    /// stick-major `[R, S·stick]` blocks, every element lands where the stick-major `[J·R, S·stick]`
+    /// blocks the reshape names hold it — at one and at several sticks a row, one and several
+    /// merged blocks.
+    #[test]
+    fn the_merge_copies_are_the_reshape() {
+        let stick = crate::work::FP16_ELEMS_PER_STICK as usize;
+        for (bn, jn, rn, sn) in [
+            (2usize, 4usize, 128usize, 2usize),
+            (4, 2, 128, 8),
+            (1, 8, 64, 1),
+        ] {
+            let total = bn * jn * rn * sn * stick;
+            let src: Vec<u32> = (0..total as u32).collect();
+            let mut dst = vec![u32::MAX; total];
+            for (_, _, runs) in super::merge_runs(bn as u32, jn as u32, rn as u32, sn as u32) {
+                let n = runs.run_sticks.get() as usize * stick;
+                for k in 0..runs.runs.get() as usize {
+                    let from = runs.src_elems as usize + k * runs.src_pitch as usize * stick;
+                    let to = runs.dst_elems as usize + k * runs.dst_pitch as usize * stick;
+                    dst[to..to + n].copy_from_slice(&src[from..from + n]);
+                }
+            }
+            for (b, j, t, s, l) in (0..bn).flat_map(|b| {
+                (0..jn).flat_map(move |j| {
+                    (0..rn).flat_map(move |t| {
+                        (0..sn).flat_map(move |s| (0..stick).map(move |l| (b, j, t, s, l)))
+                    })
+                })
+            }) {
+                // Block `b·J + j`, stick column `s`, row `t`; merged block `b`, row `j·R + t`.
+                let from = ((b * jn + j) * sn + s) * rn * stick + t * stick + l;
+                let to = (b * sn + s) * jn * rn * stick + (j * rn + t) * stick + l;
+                assert_eq!(
+                    dst[to], src[from],
+                    "B {bn} J {jn} R {rn} S {sn}: block {b} page {j} row {t} stick {s} lane {l}"
+                );
+            }
+        }
     }
 }
 
@@ -5197,7 +5276,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 && let Some(chain) = blocks_side_by_side(f, op, c)
             {
                 let merged = reframed(r, lit_frame([chain.blocks * chain.rows, chain.joined * c]));
-                batch_blocks.insert(r.tid, chain.joined * c);
+                // The insert law ([`block_landing_cols`]) at the joined width: wider than a stick,
+                // whole blocks; a stick or narrower, the flat frame's own bytes.
+                let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
+                match block_landing_cols(chain.joined * c, stick) {
+                    Some(w) => batch_blocks.insert(r.tid, w),
+                    None => batch_blocks.remove(&r.tid),
+                };
                 for v in [res, chain.transpose, chain.last] {
                     inter.insert(v, merged);
                 }
@@ -5214,7 +5299,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 && let Some((blocks, joined, rows)) = blocks_merged(f, op, c)
                 && let Some(layout) = layout
             {
-                use crate::ir::bridge::tiled_op_sdsc_op::{StickRuns, assemble_stick_runs_copy};
+                use crate::ir::bridge::tiled_op_sdsc_op::assemble_stick_runs_copy;
                 let stick = crate::work::FP16_ELEMS_PER_STICK;
                 let sticks = c / stick;
                 let tid = mint_inter(k, layout, floor, res);
@@ -5224,21 +5309,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     crate::extent::Extent::lit(sticks),
                     layout,
                 );
-                for (b, s) in (0..blocks).flat_map(|b| (0..sticks).map(move |s| (b, s))) {
+                for (b, s, runs) in merge_runs(blocks, joined, rows, sticks) {
                     out.push(
                         assemble_stick_runs_copy(
                             &format!("merge{b}_{s}_o{tid}"),
                             &r.name(),
                             &dst.name(),
-                            StickRuns {
-                                runs: crate::extent::Extent::lit(joined),
-                                run_sticks: crate::extent::Extent::lit(rows),
-                                src_pitch: sticks * rows,
-                                dst_pitch: rows,
-                                src_elems: (b * joined * sticks + s) * rows * stick,
-                                dst_elems: (b * sticks + s) * joined * rows * stick,
-                                df: crate::superdsc_opspec::Df::Fp16,
-                            },
+                            runs,
                             sym_id_base,
                             Some(layout),
                         )
@@ -5247,7 +5324,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         })?,
                     );
                 }
-                batch_blocks.insert(tid, c);
+                if let Some(w) = block_landing_cols(c, i64::from(stick)) {
+                    batch_blocks.insert(tid, w);
+                }
                 inter.insert(
                     res,
                     Region {
