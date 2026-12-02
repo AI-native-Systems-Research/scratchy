@@ -3399,10 +3399,40 @@ mod tests {
         );
         let html = shape(&mut runs, false);
         assert!(
-            html.contains("a side kept no decode joules"),
+            html.contains("scratchy and oMLX kept no decode joules"),
             "no phase joules, said so"
         );
-        assert!(html.contains("a side kept no prefill joules"));
+        assert!(html.contains("scratchy and oMLX kept no prefill joules"));
+    }
+
+    /// A side whose numbers are borrowed from a run older than per-phase energy kept no prefill or
+    /// decode joules: its square says which side, and the run it is from.
+    #[test]
+    fn a_borrowed_side_without_phase_joules_says_so() {
+        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
+        let m = &mut runs[0].models[0];
+        let old = super::data::Utc::try_from("2026-11-25T04:50:28Z".to_string()).unwrap();
+        for (cells, phases) in [(m.tasks.as_mut(), true), (m.tasks_omlx.as_mut(), false)] {
+            for c in cells.into_iter().flatten().filter(|c| c.workload == "rag") {
+                scored(c);
+                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
+                c.prompt_tokens = Some(vec![Some(2700); n]);
+                c.tpots_ms = Some(vec![Some(10.0); n]);
+                c.task_joules = Some(vec![Some(3.0); n]);
+                c.task_prefill_joules = phases.then(|| vec![Some(2.0); n]);
+                c.task_decode_joules = phases.then(|| vec![Some(1.0); n]);
+                c.decode_tokens = phases.then(|| vec![Some(10); n]);
+                c.borrowed_from = (!phases).then(|| old.clone());
+            }
+        }
+        let machines = super::index(&runs);
+        let html = render(super::datasets::section("rag", &machines, &machines));
+        assert!(html.contains(
+            "oMLX kept no decode joules: its numbers are from its 2026-11-25 run, before \
+             per-phase energy; timing oMLX again fills it"
+        ));
+        assert!(html.contains("oMLX kept no prefill joules: its numbers are from its 2026-11-25"));
+        assert!(!html.contains("scratchy kept no"));
     }
 
     /// A section reads each model's newest run that measured its dataset, the runs a newer one
