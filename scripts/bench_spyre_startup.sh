@@ -21,8 +21,8 @@ B=${2:?usage: bench_spyre_startup.sh <scrA> <scrB> [rounds]}
 R=${3:-3}
 
 export HF_HOME=${HF_HOME:-/work/.cache/huggingface}
-export LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-/opt/ibm/spyre/senlib/lib:/opt/ibm/spyre/runtime/lib:/opt/ibm/spyre/deeptools/lib}
-export DEEPTOOLS_PATH=${DEEPTOOLS_PATH:-/opt/ibm/spyre/deeptools/share}
+# The card-host env, stated once for every card-side script (scripts/spyre-card-env.sh).
+. "$(dirname "$0")/spyre-card-env.sh"
 
 MODEL=RedHatAI/granite-3.1-2b-instruct-FP8-dynamic
 
