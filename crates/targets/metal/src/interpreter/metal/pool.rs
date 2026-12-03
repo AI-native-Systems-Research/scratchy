@@ -1625,20 +1625,17 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         if staged.is_empty() {
             return (at, None);
         }
-        let mut replaced = None;
-        if staging
-            .as_ref()
-            .is_none_or(|b| b.length() < at + staged.len())
-        {
+        let replaced = staging.take_if(|b| b.length() < at + staged.len());
+        let staging = &*staging.get_or_insert_with(|| {
+            at = 0;
             let len = staged
                 .len()
-                .max(staging.as_ref().map_or(0, |b| 2 * b.length()));
+                .max(replaced.as_ref().map_or(0, |b| 2 * b.length()));
             let buffer = crate::mtl4_dispatch::shared_zeroed(&self.device, len);
-            replaced = staging.replace(self.allocator.residency().pin(buffer));
+            let pinned = self.allocator.residency().pin(buffer);
             self.allocator.residency().commit();
-            at = 0;
-        }
-        let staging = staging.as_ref().expect("sized above");
+            pinned
+        });
         // SAFETY: `staging` is shared storage of at least `at + staged.len()` bytes, and no command
         // buffer reads them: the ones that read what is before `used` are not committed.
         unsafe {

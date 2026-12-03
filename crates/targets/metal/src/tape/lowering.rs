@@ -1759,8 +1759,7 @@ fn close_spans(
     rows: &[StepRow],
     m_divisor: &mut u32,
 ) {
-    while open.last().is_some_and(|s| s.body.end == at) {
-        let s = open.pop().expect("checked by the guard");
+    while let Some(s) = open.pop_if(|s| s.body.end == at) {
         loops.push(super::lowered::TapeLoop {
             start: s.cmd_start as u32,
             period: (commands.len() - s.cmd_start) as u32,

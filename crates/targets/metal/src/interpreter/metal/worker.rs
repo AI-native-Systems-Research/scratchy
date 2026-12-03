@@ -1372,29 +1372,29 @@ impl<W: CanonicalParams> MetalWorker<W> {
                     continue;
                 }
                 let need_barrier = std::mem::replace(&mut carried, Fence::None).max(need_barrier);
-                if need_barrier != Fence::None {
-                    // Visibility from the hazard class: RAW fences are
-                    // `Device` (memory-coherent — the reader must observe
-                    // the prior write; ordering alone left the m≥2 router
-                    // NormedGemv reading stale bytes ~50% of runs, issue
-                    // #295), WAR/WAW fences are `None` (ordering only —
-                    // `Device`'s flush costs real time where nothing reads
-                    // through the caches: measured -30 ms TTFT @ 2048-tok
-                    // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
-                    // ~5-10%).
-                    //
-                    // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
-                    // between two dispatches of ONE MTL4 compute encoder
-                    // does NOT order them (measured, M5 Max: all-zero
-                    // logits, deterministic). MTL4 fences order work
-                    // across encoder boundaries, not within one —
-                    // the stage barrier is the only in-encoder
-                    // producer→consumer mechanism.
-                    let visibility = match need_barrier {
-                        Fence::Coherent => MTL4VisibilityOptions::Device,
-                        Fence::Ordered => MTL4VisibilityOptions::None,
-                        Fence::None => unreachable!("guarded above"),
-                    };
+                // Visibility from the hazard class: RAW fences are
+                // `Device` (memory-coherent — the reader must observe
+                // the prior write; ordering alone left the m≥2 router
+                // NormedGemv reading stale bytes ~50% of runs, issue
+                // #295), WAR/WAW fences are `None` (ordering only —
+                // `Device`'s flush costs real time where nothing reads
+                // through the caches: measured -30 ms TTFT @ 2048-tok
+                // on M4 Llama-3.2-3B-4bit, gemma-4-26b conc decode
+                // ~5-10%).
+                //
+                // ⛔ NOT a fence pair: `updateFence`/`waitForFence`
+                // between two dispatches of ONE MTL4 compute encoder
+                // does NOT order them (measured, M5 Max: all-zero
+                // logits, deterministic). MTL4 fences order work
+                // across encoder boundaries, not within one —
+                // the stage barrier is the only in-encoder
+                // producer→consumer mechanism.
+                let visibility = match need_barrier {
+                    Fence::None => None,
+                    Fence::Ordered => Some(MTL4VisibilityOptions::None),
+                    Fence::Coherent => Some(MTL4VisibilityOptions::Device),
+                };
+                if let Some(visibility) = visibility {
                     enc.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
                         MTLStages::Dispatch,
                         MTLStages::Dispatch,
