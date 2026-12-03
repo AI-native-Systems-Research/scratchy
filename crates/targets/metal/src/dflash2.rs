@@ -61,7 +61,8 @@ pub fn draft_uniform(seed: DraftSeed, position: u32, draw: u32) -> f32 {
 }
 /// A block's proposals (SPLASH_DRAFT_PROPOSAL_TOKENS) — its rows less the anchor.
 pub const PROPOSALS: u32 = 7;
-/// A verify-rows threadgroup: the walk and the verify rows run one thread.
+/// A verify-rows threadgroup: the walk and the verify rows run one thread. `draft_select_edges`
+/// takes them compiled in (`DraftSelectConstants`, slot 32).
 pub const EDGE_THREADS: u32 = 256;
 
 /// Splash's acceptance prior (runtime/model/VerifyBudget.hpp `kPrior`, the fit of its measured

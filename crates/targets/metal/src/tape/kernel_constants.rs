@@ -1864,16 +1864,48 @@ impl From<FusedGateUpSiluMulPrefillConstants> for Vec<ConstantValue> {
     }
 }
 
+// ── MoE grouping (`moe_group.metal`) ──────────────────────────────
+
+/// The threads of a `moe_group_offsets` threadgroup (`moe_group.metal` slot 5, `MG_THREADS`, the
+/// dispatch's): the first one's histogram strides them over the pairs.
+pub const MOE_GROUP_OFFSETS_THREADS: u32 = 256;
+
 // ── Off-tape logits kernels ────────────────────────────────────────
 
-/// `argmax.metal` slot 0: the logits per row.
+/// `argmax.metal`'s threads a row (slot 2): the threadgroup its dispatch runs,
+/// [`crate::argmax::ARGMAX_DEFAULT_TG_SIZE`].
+fn argmax_threads() -> ConstantValue {
+    ConstantValue::uint(ConstSlot(2), crate::argmax::ARGMAX_DEFAULT_TG_SIZE as u32)
+}
+
+/// `argmax.metal` slot 0: the logits per row (and slot 2, its threads).
 pub struct ArgmaxConstants {
     pub vocab: crate::tape::ids::LogitsWidth,
 }
 
 impl From<ArgmaxConstants> for Vec<ConstantValue> {
     fn from(c: ArgmaxConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.vocab.get())]
+        vec![
+            ConstantValue::uint(ConstSlot(0), c.vocab.get()),
+            argmax_threads(),
+        ]
+    }
+}
+
+/// `argmax_split` (`argmax.metal`): slot 0 the logits of a row's prefix, slot 1 those of its
+/// suffix (and slot 2, its threads).
+pub struct ArgmaxSplitConstants {
+    pub prefix: crate::tape::ids::LogitsWidth,
+    pub suffix: crate::tape::ids::LogitsWidth,
+}
+
+impl From<ArgmaxSplitConstants> for Vec<ConstantValue> {
+    fn from(c: ArgmaxSplitConstants) -> Self {
+        vec![
+            ConstantValue::uint(ConstSlot(0), c.prefix.get()),
+            ConstantValue::uint(ConstSlot(1), c.suffix.get()),
+            argmax_threads(),
+        ]
     }
 }
 
@@ -1894,7 +1926,8 @@ impl From<LogprobsConstants> for Vec<ConstantValue> {
     }
 }
 
-/// `grammar_mask.metal`: slot 0 the logits per row, slot 1 the allow-bitset row stride.
+/// `grammar_mask.metal`: slot 0 the logits per row, slot 1 the allow-bitset row stride, slot 2
+/// the threads a row ([`crate::grammar_mask::GRAMMAR_MASK_TG_SIZE`], the dispatch's).
 pub struct GrammarMaskConstants {
     pub vocab: crate::tape::ids::LogitsWidth,
     pub words_per_row: crate::tape::ids::BitsetWords,
@@ -1905,6 +1938,10 @@ impl From<GrammarMaskConstants> for Vec<ConstantValue> {
         vec![
             ConstantValue::uint(ConstSlot(0), c.vocab.get()),
             ConstantValue::uint(ConstSlot(1), c.words_per_row.get()),
+            ConstantValue::uint(
+                ConstSlot(2),
+                crate::grammar_mask::GRAMMAR_MASK_TG_SIZE as u32,
+            ),
         ]
     }
 }
@@ -1939,7 +1976,8 @@ impl From<SamplerConstants> for Vec<ConstantValue> {
 }
 
 /// `mtp_chain.metal`: slot 0 a multi-token-prediction head's hidden width, slot 1 its drafts a
-/// step, slot 2 the width of its rotary cos/sin rows (0: its rope reads positions).
+/// step, slot 2 the width of its rotary cos/sin rows (0: its rope reads positions), slot 3 the
+/// threads a sequence ([`crate::mtp_chain::MTP_CHAIN_THREADS`], the dispatch's).
 #[derive(Clone, Copy)]
 pub struct MtpChainConstants {
     pub hidden: HiddenSize,
@@ -1953,7 +1991,21 @@ impl From<MtpChainConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(0), c.hidden.get()),
             ConstantValue::uint(ConstSlot(1), c.drafts.get()),
             ConstantValue::uint(ConstSlot(2), c.rope.get()),
+            ConstantValue::uint(ConstSlot(3), crate::mtp_chain::MTP_CHAIN_THREADS),
         ]
+    }
+}
+
+/// `select_rows.metal` slot 0: the threads an op ([`crate::select_rows::SELECT_ROWS_THREADS`],
+/// the dispatch's).
+pub struct SelectRowsConstants;
+
+impl From<SelectRowsConstants> for Vec<ConstantValue> {
+    fn from(_: SelectRowsConstants) -> Self {
+        vec![ConstantValue::uint(
+            ConstSlot(0),
+            crate::select_rows::SELECT_ROWS_THREADS,
+        )]
     }
 }
 
@@ -2072,7 +2124,8 @@ impl From<DraftConstants> for Vec<ConstantValue> {
     }
 }
 
-/// Every `dflash2_select.metal` kernel's constants (`SELECT_*`, slots 0-31).
+/// Every `dflash2_select.metal` kernel's constants (`SELECT_*`, slots 0-32; slot 32 the threads of
+/// a `draft_select_edges` row, [`crate::dflash2::EDGE_THREADS`], its dispatch's).
 pub struct DraftSelectConstants {
     pub vocab: u32,
     pub rows: u32,
@@ -2117,6 +2170,10 @@ impl From<DraftSelectConstants> for Vec<ConstantValue> {
                 .zip(cost.0.into_iter().flatten())
                 .map(|(s, x)| ConstantValue::float(ConstSlot(s), x)),
         );
+        v.push(ConstantValue::uint(
+            ConstSlot(32),
+            crate::dflash2::EDGE_THREADS,
+        ));
         v
     }
 }

@@ -13,6 +13,10 @@ use crate::off_tape::{OffTapeKernels, OffTapePipeline};
 use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 
+/// The threads of an op's threadgroup, striding its words. The kernel takes them compiled in
+/// ([`SelectRowsConstants`](crate::tape::kernel_constants::SelectRowsConstants)).
+pub const SELECT_ROWS_THREADS: u32 = 64;
+
 pub struct SelectRowsKernel {
     pub pipeline: OffTapePipeline,
 }
@@ -130,5 +134,8 @@ pub fn encode_select_rows(
         height: 1,
         depth: 1,
     };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(size(count), size(64));
+    encoder.dispatchThreadgroups_threadsPerThreadgroup(
+        size(count),
+        size(SELECT_ROWS_THREADS as usize),
+    );
 }

@@ -40,11 +40,12 @@ template <typename T>
     const device uint* pos     [[buffer(3)]],
     const device uint* topk_indices [[buffer(4)]],
     const device T*  down_bias      [[buffer(5)]],
-    uint2 gid [[thread_position_in_grid]],
-    uint2 grid [[threads_per_grid]]) {
+    uint2 gid [[thread_position_in_grid]]) {
   uint d = gid.x;
   uint n = gid.y;
-  if (d >= uint(MWS_HIDDEN) || n >= grid.y) return;
+  // Every row of the grid is a live token's (its rows scale with the step); only the columns
+  // round up to whole threadgroups.
+  if (d >= uint(MWS_HIDDEN)) return;
   float acc = 0.0f;
   device const T* row_scores = scores + n * uint(MWS_TOP_K);
   for (int k = 0; k < MWS_TOP_K; ++k) {
