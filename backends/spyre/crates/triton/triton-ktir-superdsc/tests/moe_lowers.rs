@@ -112,11 +112,16 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
 /// program, its route transposed through the padded copy.
 #[test]
 fn the_persistent_entry_point_lowers_a_batch_at_gemma_4_26b_geometry() {
-    for tokens in [2, 4, 8, 16, 25, 32] {
-        let ops = lowered("moe_persistent", tokens, GEMMA_4_26B)
-            .unwrap_or_else(|e| panic!("moe_persistent at {tokens} tokens: {e}"));
-        assert!(!ops.is_empty(), "moe_persistent at {tokens} tokens emitted no ops");
-    }
+    // The decode batches and the prompt chunks the bake's ladder asks for.
+    let failed: Vec<String> = [2, 4, 8, 16, 25, 32, 35, 64, 71, 80, 88, 96, 112, 128]
+        .into_iter()
+        .filter_map(|tokens| match lowered("moe_persistent", tokens, GEMMA_4_26B) {
+            Ok(ops) if !ops.is_empty() => None,
+            Ok(_) => Some(format!("{tokens} tokens: no ops")),
+            Err(e) => Some(format!("{tokens} tokens: {e}")),
+        })
+        .collect();
+    assert!(failed.is_empty(), "moe_persistent:\n{}", failed.join("\n"));
 }
 
 #[test]
