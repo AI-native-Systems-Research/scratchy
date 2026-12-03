@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: Apache-2.0
+//! `test-fixtures/ladder_ops.py`, one kernel per general lowering, from Triton source to SuperDSC:
+//! each lowers, and states the device ops its law says it emits.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use ktir_superdsc::ktir_node::Program;
+use triton_frontend::codegen::{ArgSpec, KernelSpec};
+use triton_frontend::semantic::Val;
+use triton_frontend::target::Target;
+
+type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
+
+/// The kernel's module after the passes, and its ops through the whole-function door.
+fn lowered(kernel: &str, ptrs: &[&str], consts: &[(&str, i128)]) -> (triton_ktir::ir::Module, Vec<Op>) {
+    let mut signature = HashMap::new();
+    for p in ptrs {
+        signature.insert(p.to_string(), ArgSpec::parse("*fp16").expect("pointer spec"));
+    }
+    let mut constexprs = HashMap::new();
+    for &(k, v) in consts {
+        signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+        constexprs.insert(k.to_string(), Val::Int(v));
+    }
+    let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/ladder_ops.py");
+    let spec = KernelSpec {
+        kernel: kernel.to_string(),
+        signature,
+        constexprs,
+        file: file.to_string_lossy().into_owned(),
+    };
+    let src = std::fs::read_to_string(&file).expect("read the fixture");
+    let mut tt = triton_frontend::codegen::compile(&src, &spec, Target::spyre())
+        .unwrap_or_else(|e| panic!("{kernel}: front end: {e}"));
+    triton_frontend::opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("{kernel}: make_ttir: {e}"));
+    let mut m = triton_ktir::from_ttir::convert(&tt).unwrap_or_else(|e| panic!("{kernel}: from_ttir: {e}"));
+    triton_ktir::make_ktir(&mut m, &[1]).unwrap_or_else(|e| panic!("{kernel}: make_ktir: {e}"));
+    triton_ktir::passes::to_ktir::run(&mut m, &[1]).unwrap_or_else(|e| panic!("{kernel}: to_ktir: {e}"));
+    // `Program::Sample` is the label the case table's probes ride to the whole-function walk; the
+    // walk reads no fact off it.
+    let node = triton_ktir_superdsc::node_for(&m, Program::Sample)
+        .unwrap_or_else(|e| panic!("{kernel}: node: {e:?}"));
+    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+    let flat = ktir_superdsc::emit::loop_fold::flatten(&node)
+        .unwrap_or_else(|e| panic!("{kernel}: flatten: {e:?}"));
+    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
+    let regions = lk::regions(at_trip0).unwrap_or_else(|e| panic!("{kernel}: regions: {e:?}"));
+    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
+        .unwrap_or_else(|e| panic!("{kernel}: layout: {e}"));
+    let ops = triton_ktir_superdsc::emit_whole(&node, Some(&layout))
+        .unwrap_or_else(|e| panic!("{kernel}: door: {e:?}"));
+    (m, ops)
+}
+
+fn funcs(ops: &[Op]) -> Vec<String> {
+    ops.iter()
+        .flat_map(|o| {
+            o.dsc()
+                .dscs_
+                .dsc()
+                .computeOp_
+                .iter()
+                .map(|c| c.opFuncName.to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+const RN: &[(&str, i128)] = &[("R", 64), ("N", 64)];
+
+#[test]
+fn a_row_minimum_is_the_devices_min() {
+    let (_, ops) = lowered("row_min", &["x", "out"], RN);
+    assert_eq!(funcs(&ops), ["min", "sub"], "the row minimum, then the per-row subtract");
+}
+
+#[test]
+fn a_lane_ramp_read_as_fp16_is_a_float_constant_buffer() {
+    let (m, ops) = lowered("lane_ramp_row", &["x", "out"], RN);
+    assert_eq!(funcs(&ops), ["add"], "the ramp is a load; the convert folded away");
+    assert_eq!(m.compiler_buffers.len(), 1, "one staged ramp");
+}
+
+#[test]
+fn a_ramp_down_the_rows_is_staged_at_the_shape_it_is_read_at() {
+    let (m, ops) = lowered("lane_ramp_column", &["x", "out"], RN);
+    assert_eq!(funcs(&ops), ["add"], "the ramp is a per-row column operand");
+    assert_eq!(m.compiler_buffers.len(), 1, "one staged ramp");
+}
+
+#[test]
+fn a_pointwise_op_over_part_of_a_stick_walks_the_padded_stick() {
+    let (_, ops) = lowered("narrow_row", &["x", "out"], &[("W", 8)]);
+    assert_eq!(funcs(&ops), ["mul"]);
+}
+
+#[test]
+fn a_broadcast_a_contraction_reads_is_materialized_by_the_byte_move() {
+    let (_, ops) = lowered(
+        "broadcast_into_dot",
+        &["x", "w", "out"],
+        &[("B", 4), ("M", 4), ("K", 64), ("N", 64)],
+    );
+    let f = funcs(&ops);
+    assert_eq!(f.first().map(String::as_str), Some("identity"), "the spray, written once: {f:?}");
+    assert!(f.len() > 1, "then the contraction: {f:?}");
+}
+
+#[test]
+fn a_per_row_scalar_repeated_in_a_row_is_a_repeated_column() {
+    let (_, ops) = lowered("row_scalars_inner", &["v", "w", "out"], &[("K", 8), ("G", 4), ("N", 64)]);
+    let f = funcs(&ops);
+    assert_eq!(
+        f,
+        ["mul", "sum", "identity", "mul"],
+        "the row as a column (`I · v` folded), the column repeated, then the per-row multiply"
+    );
+}
+
+#[test]
+fn each_trips_table_row_is_a_row_vector_at_its_row() {
+    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 64), ("E", 4), ("N", 64)]);
+    let f = funcs(&ops);
+    // Each trip: its row as a column (`I · v` folded), the per-row multiply, the accumulate (the
+    // first trip's accumulate is into the zeros, folded away).
+    let trip = ["mul", "sum", "mul"];
+    let mut want: Vec<&str> = trip.to_vec();
+    for _ in 1..4 {
+        want.extend(trip);
+        want.push("add");
+    }
+    assert_eq!(f, want);
+}
+
+#[test]
+fn one_computed_index_has_one_home_for_every_gather_of_it() {
+    // The int door's own width: 64 entries, the device width its tiles plan at.
+    let (m, _) = lowered("shared_index", &["a", "b", "out"], &[("V", 128), ("R", 64), ("N", 64)]);
+    let indices = m
+        .compiler_buffers
+        .iter()
+        .filter(|b| matches!(b.contents(), triton_ktir::ir::BufferContents::Index(_)))
+        .count();
+    assert_eq!(indices, 1, "the two gathers share the one spilled index");
+}
+
+#[test]
+fn a_stored_leading_fold_writes_the_parameter_it_is_stored_to() {
+    let (_, ops) = lowered("fold_to_store", &["x", "out"], &[("J", 4), ("N", 64)]);
+    assert_eq!(funcs(&ops), ["maximum", "maximum"], "J = 4 halves in two levels");
+}
