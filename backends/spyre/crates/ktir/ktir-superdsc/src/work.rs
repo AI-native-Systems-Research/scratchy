@@ -173,9 +173,8 @@ pub const fn stick_count(elems: u32) -> u32 {
 }
 
 /// The core split of one op's `[rows, cols]` output: `row_cores × stick_cores`, each core owning a
-/// contiguous row-chunk × stick-chunk. CANONICAL here (subtile) so the emitter and the Kani-verifying tower
-/// (`scratchy-sdsc`, which RE-EXPORTS this + proves it disjoint+covering) share ONE definition — no
-/// duplicate brain. Output dims are split largest-first (rows vs stick-count), each by `core_split`; a
+/// contiguous row-chunk × stick-chunk. CANONICAL here (subtile) so every consumer reads ONE
+/// definition — no duplicate brain. Output dims are split largest-first (rows vs stick-count), each by `core_split`; a
 /// reduction dim is never split. `row_cores * stick_cores ≤` the generation's cores. (Was ported from `distribute_cores`,
 /// which the pointwise/reduce ops already use — so making matmul use THIS makes the whole emit one split.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,7 +477,7 @@ impl DeviceWidth {
     /// logits): round to a 64-stick, then bump a prime/awkward stick count to ≥8-splittable UNCONDITIONALLY.
     /// This EQUALS `for_output(m, logical_n, k)` for any producer matmul with `macs ≥ 2^20` (every real
     /// producer of a padded tensor — lm_head/o_proj/down_proj), so a pointwise CONSUMER addresses the exact
-    /// same device layout its matmul PRODUCER emitted. (Kani: `devwidth_pointwise_matches_matmul`.)
+    /// same device layout its matmul PRODUCER emitted.
     pub fn for_pointwise(logical_n: u32) -> DeviceWidth {
         DeviceWidth(bump_sticks_to_splittable(Fp16Sticks::from_elems(
             logical_n.next_multiple_of(FP16_ELEMS_PER_STICK),
@@ -1368,14 +1367,11 @@ pub fn matmul_split_plan(
 ) -> MatmulSplit {
     let n_sticks = n_elems.div_ceil(stick).max(1);
     let k_sticks = k_elems.div_ceil(stick).max(1);
-    // K-SPLIT RE-ENABLED (2026-07-28) now that its blocker is fixed. It was disabled because
-    // splitting the reduction dim emitted a DESCRIPTOR THAT CONTRADICTED ITS OWN ADDRESSING for fp8
-    // operands: `gen_fp8_kernel_in_fold` / `gen_fp8_input_in_fold` hardcoded
-    // `{"factor_": 1, "label_": "core_fold"}` for the `in` dim (written under the older invariant
-    // that the reduction is never split), so the coordInfo reconstructed only K/nsplits while
-    // `numWkSlicesPerDim_["in"]` and `per_core_addr` encoded a real nsplits-way split. Both
-    // generators now take `nsplits` and emit it as core_fold, exactly as their fp16 sibling
-    // `gen_coord_info_value` always has, so the descriptor and the addressing agree again.
+    // The reduction dim MAY split, and the fp8 fold generators must say so: they take `nsplits`
+    // and emit it as `core_fold`, exactly as their fp16 sibling `gen_coord_info_value` always has.
+    // A generator that hardcodes `{"factor_": 1}` for the `in` dim while `numWkSlicesPerDim_["in"]`
+    // and `per_core_addr` encode a real nsplits-way split emits a descriptor that contradicts its
+    // own addressing.
     //
     // This matters for prefill THROUGHPUT, not just tidiness: measured on hardware, prefill is
     // compute-bound (75.4 GMAC in 82.9 ms = 909 GMAC/s) while decode is weight-bandwidth-bound

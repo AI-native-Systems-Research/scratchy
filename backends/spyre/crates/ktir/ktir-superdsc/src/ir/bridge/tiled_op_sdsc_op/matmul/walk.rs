@@ -10,7 +10,7 @@
 //!
 //! So "which stride does `mb` get" is decided by nothing but the ORDER of two string
 //! literals — a quantity with no name and no type, and the recorded mq>1 defect class
-//! (attn.rs, "the two are SWAPPED"): `[mb, y, in]` assigns mb the batch BLOCK `y·in`
+//! ("the two are SWAPPED"): `[mb, y, in]` assigns mb the batch BLOCK `y·in`
 //! while the physical head-major operand's row pitch is `in`, numerically equal exactly
 //! at `mb == 1`. Every matmul walk axis has a NAME ([`WalkAxis`], stated once in
 //! [`crate::superdsc_opspec`], where an operand's pitch reads it too), and this module gives
@@ -31,9 +31,9 @@ use crate::sdsc_abstract::QueryRowCount;
 pub(crate) use crate::superdsc_opspec::{InAxis, MbAxis, OutAxis, WalkAxis, YAxis};
 
 /// ⭐ WHICH FORM a SHARED-KERNEL batched (`y > 1`, 2-D-kernel) matmul takes: the RUNG REGIME it is
-/// emitted under, carried as a VALUE of that regime's sealed type. Threaded from `assemble_attn`
-/// down through the opspec builders — no env var, no thread-local, no site that infers it from a
-/// row count. The declared rank-3 walk ORDER and the work-division policy are not stored here at
+/// emitted under, carried as a VALUE of that regime's sealed type. Threaded from the caller that
+/// parsed the bundle's row kind down through the opspec builders — no env var, no thread-local, no
+/// site that infers it from a row count. The declared rank-3 walk ORDER and the work-division policy are not stored here at
 /// all: both are ASSOCIATED to the regime type ([`RungRegime`]), so this form can only relay them,
 /// never recombine them.
 ///
@@ -41,8 +41,8 @@ pub(crate) use crate::superdsc_opspec::{InAxis, MbAxis, OutAxis, WalkAxis, YAxis
 ///   * [`SharedKernelBmmForm::of_attn_rows`] — the attention emitter's ONE parse boundary, and the
 ///     ONLY constructor that can yield the request-batch regime;
 ///   * [`SharedKernelBmmForm::batch_inner_proven`] — for every batched matmul that is not
-///     attention decode (the dense wrappers, the Kani-tower seam, the fp8 chain): the walk those
-///     callers have always emitted. It demands a [`NonAttnBmmSite`] witness, mintable only inside
+///     attention decode (the dense wrappers, the injectable-splitter seam, the fp8 chain): the walk
+///     those callers have always emitted. It demands a [`NonAttnBmmSite`] witness, mintable only inside
 ///     the matmul wrapper module and the tape lowering — the attention emitter owns neither, so
 ///     inside it this door does not open and `of_attn_rows` is the only source of a form.
 ///
@@ -65,34 +65,6 @@ impl SharedKernelBmmForm {
         }
     }
 
-    /// ⭐⭐⭐⭐⭐ THE SCORE LEG'S DOOR when its contraction is SLAB-SPLIT — the head-OUTERMOST order,
-    /// because it is the only one whose `y` stride depends on the operand's pitch at all.
-    ///
-    /// ⛔ `BatchInnerMq1Proven` DERIVES `y` = `in`, FULL STOP. Its order is `[mb, y, in]`, so `mb` sits
-    /// OUTSIDE `y` and contributes nothing: with a one-stick `in` the walk strides `y` by 64 whatever
-    /// pitch the operand declares. That is the build-time refusal "strides `y` by 64 elems
-    /// (derived=64, in=64), but adjacent heads are 128 elems apart" — the pitch was right and the ORDER
-    /// could not use it.
-    ///
-    /// `[y, mb, in]` derives `mb_dev * in`, so with each operand at its own pitch
-    /// ([`crate::sdsc_abstract::BatchStrides`]):
-    ///   qs (token stream) pitch `mq*nslab` ⇒ `mq*nslab*stick` = `mq*hd`    — its real head stride ✓
-    ///   sc (head-major)   pitch `mq`       ⇒ `mq*stick`                    — its real head stride ✓
-    ///
-    /// At one slab the split degenerates and this door returns the proven form, so every hd=64 bundle
-    /// keeps the on-hardware-proven walk byte-for-byte.
-    pub fn of_score_leg(
-        rows_are_requests: bool,
-        mq: QueryRowCount,
-        slabs: crate::addr::Slabs,
-    ) -> Self {
-        if slabs.get() > 1 {
-            SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
-        } else {
-            Self::of_attn_rows(rows_are_requests, mq)
-        }
-    }
-
     /// ⭐⭐⭐⭐⭐ THE KV CACHE WRITE'S DOOR — the plane walk, head-OUTERMOST at EVERY head dim, and no
     /// witness to charge because there is nothing here for a caller to choose.
     ///
@@ -101,8 +73,7 @@ impl SharedKernelBmmForm {
     /// the pool. `[mb, y, in]` cannot express either: `mb` sits outside `y`, so the walk strides `y` by
     /// exactly `in` (64) whatever pitch an operand declares. So the batch-inner order is not an
     /// alternative for this site at any width — including `mq == 1`, where every OTHER site's proven
-    /// form is the batch-inner one. That asymmetry is why this is its own door rather than a call to
-    /// [`Self::of_score_leg`] (which degenerates at one slab).
+    /// form is the batch-inner one. That asymmetry is why this is its own door.
     pub fn of_kv_cache_write() -> Self {
         SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
     }
@@ -115,8 +86,8 @@ impl SharedKernelBmmForm {
         SharedKernelBmmForm(SharedKernelBmmRegime::Requests(HeadOutermostRequests(())))
     }
 
-    /// Every batched matmul OUTSIDE the attention emitter: the dense/bmm wrappers, the Kani-tower
-    /// seam, the fp8 chain. None of them has request rows, so none of them can be the rung the
+    /// Every batched matmul OUTSIDE the attention emitter: the dense/bmm wrappers, the
+    /// injectable-splitter seam, the fp8 chain. None of them has request rows, so none of them can be the rung the
     /// corrected walk exists for — they keep the walk they have always emitted. Inside the
     /// attention emitter this constructor is not a door: it takes a [`NonAttnBmmSite`] witness,
     /// and both witness mints live in modules the attention emitter is not part of — the block
@@ -178,14 +149,15 @@ mod site_sealed {
 /// what [`SharedKernelBmmForm::batch_inner_proven`] charges at its door: the proven batch-inner
 /// walk is only mintable by a module that holds one of these, and the two mints —
 /// [`MatmulWrapperSite::witness`] (the matmul wrapper family: the untyped dense wrapper and the
-/// Kani-tower seam) and `TapeLoweringSite::witness` (the tape lowering's dense/fp8/RoPE/krep/vrep
+/// injectable-splitter seam) and `TapeLoweringSite::witness` (the tape lowering's dense/fp8/RoPE/krep/vrep
 /// wrappers) — are each private to their owning module. The attention emitter owns neither, so an
 /// attention builder cannot state the proven form locally; its one source of a form is
 /// [`SharedKernelBmmForm::of_attn_rows`].
 pub(crate) trait NonAttnBmmSite: site_sealed::Sealed {}
 
 /// The matmul wrapper family's [`NonAttnBmmSite`]: [`super::opspec::matmul_opspec`] (the untyped
-/// dense-projection wrapper) and [`super::assemble::assemble_matmul_split`] (the Kani-tower seam).
+/// dense-projection wrapper) and [`super::assemble::assemble_matmul_split`] (the
+/// injectable-splitter seam).
 /// The private field seals construction into [`Self::witness`], whose visibility is the matmul
 /// module.
 pub(crate) struct MatmulWrapperSite(());
@@ -398,17 +370,6 @@ impl Walk3<YAxis, MbAxis, InAxis> {
     }
 }
 
-impl Walk3<YAxis, InAxis, OutAxis> {
-    /// The per-batch 3-D KERNEL walk `[y, in, out]`, stick `out` — `y` carries the head,
-    /// striding one `in·out` block per batch (each head its OWN K/V; the whole difference
-    /// from [`Walk2::kernel_shared`]).
-    pub(crate) fn kernel_per_head() -> Self {
-        Walk3 {
-            _order: PhantomData,
-        }
-    }
-}
-
 impl Walk3<YAxis, MbAxis, OutAxis> {
     /// The batched bmm OUTPUT walk `[y, mb, out]` — batch outermost, same provenance as
     /// [`Walk3::input_head_outermost`] on the N stick: `y` one head plane (`mb·out`),
@@ -490,8 +451,7 @@ impl Fp8KernelKRows {
 /// device offset must use THAT layout, not the flat 128-stick `for_view_df` model:
 /// `(n/64)·(K·64) + (n%64) + (i/2)·128 + (i%2)·64`. For the decode out-split corner
 /// (`i = 0`, `n = c·perN`, `perN % 64 == 0`) this is `c·perN·K` — per-core-contiguous.
-/// Every stride here is NAMED by its parameter's axis type; the bare-`corner[_]`
-/// arithmetic this replaces carried the same numbers with no axis attached.
+/// Every stride here is NAMED by its parameter's axis type.
 pub(crate) const fn fp8_kernel_stage_off(
     i: Corner<InAxis>,
     n: Corner<OutAxis>,

@@ -1,7 +1,7 @@
 //! Matmul family: the PRIMITIVE (one `TileOp`/tiling call in, one `OpSpec` out, no internal
 //! decomposition) opspec builders. See `super`'s module doc.
 
-use super::dims::{matmul_dims, matmul_split_map, matmul_split_map_for};
+use super::dims::{matmul_dims, matmul_split_map_for};
 use super::walk::{
     InAxis, MatmulWrapperSite, MbAxis, OutAxis, RungRegime, SharedKernelBmmForm,
     SharedKernelBmmRegime, Walk2, Walk3, WalkAxis, YAxis,
@@ -30,9 +30,9 @@ pub fn matmul_opspec(
     w_name: &str,
     o_name: &str,
 ) -> Result<OpSpec, String> {
-    // The untyped wrapper boundary: this signature predates the typed run, and its callers are the
-    // dense-projection lowerings whose dims are unambiguous token rows / feature widths — none of
-    // them a batch of requests, so the proven form is stated here, not defaulted below.
+    // The untyped wrapper boundary: its callers are the dense-projection lowerings whose dims are
+    // unambiguous token rows / feature widths — none of them a batch of requests, so the proven
+    // form is stated here, not defaulted below.
     matmul_opspec_off::<Fp16>(
         MatM::of_token_rows(m),
         MatN::of_out_features(n),
@@ -71,8 +71,8 @@ pub fn matmul_opspec_off<DF: DataFormat>(
     w_off: u32,
     o_off: u32,
 ) -> Result<OpSpec, String> {
-    // Default work-division = the monolith cost-model split. The Kani-verified tower drives its OWN
-    // (`CoreSplit`) via `matmul_opspec_split`, reusing everything below the split.
+    // Default work-division = the monolith cost-model split. A caller with its own division
+    // (`CoreSplit`) drives `matmul_opspec_split` directly, reusing everything below the split.
     matmul_opspec_off_operands::<DF>(
         m,
         n,
@@ -129,7 +129,7 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
     operand_df: Df,
     phys_mb: Option<PhysM>,
 ) -> Result<OpSpec, String> {
-    // The floor of the typed run: `matmul_opspec_split` is the raw-extent seam the Kani tower also
+    // The floor of the typed run: `matmul_opspec_split` is the raw-extent seam the typed run
     // drives, so the quantities give up their names here — after the slots have been filled. The
     // form picks the LIVE splitter in the same breath as it will pick the walks below, so the
     // split policy and the declared order come from one value.
@@ -155,10 +155,10 @@ pub fn matmul_opspec_off_operands_phys<DF: DataFormat>(
 
 /// THE KERNEL'S OPERAND POSITION in every matmul this module builds — `[a, w, o]`, so 1.
 ///
-/// ⭐ NAMED HERE, IN THE MODULE THAT ORDERS THE OPERANDS, so nobody downstream re-derives it. The
-/// gathered assembler used to pass a literal `1` from two files away; a reordering of `[a, w, o]`
-/// would have made that literal point at the ACTIVATION, gathering the query stream through the KV
-/// page table — a clean bake and complete nonsense.
+/// ⭐ NAMED HERE, IN THE MODULE THAT ORDERS THE OPERANDS, so nobody downstream re-derives it: a
+/// positional literal stated at a distance survives a reordering of `[a, w, o]` and then points at
+/// the ACTIVATION, gathering the query stream through the KV page table — a clean bake and
+/// complete nonsense.
 const KERNEL_OPERAND: usize = 1;
 
 /// [`matmul_opspec_off_operands_phys`] WITH ITS KERNEL READ THROUGH AN INDEX — the hardware gather.
@@ -410,9 +410,9 @@ impl MatmulRows {
     }
 }
 
-/// [`matmul_opspec_off`] with an INJECTABLE work-division `splitter` — the SEAM the Kani-verified tower
-/// (`scratchy-sdsc`) drives: it passes a `CoreSplit`-derived splitter so the emitted SDSC uses the PROVEN
-/// 32-core partition (disjoint+covering, #50-free by proof), while this fn keeps owning the ABI OpSpec /
+/// [`matmul_opspec_off`] with an INJECTABLE work-division `splitter` — the raw-extent seam the typed
+/// run drives from below: the form passes its splitter so the split policy and the declared order
+/// come from one value, while this fn keeps owning the ABI OpSpec /
 /// TensorArg assembly. `splitter` matches `WorkPlan::divide`'s: `(dims, max_cores) -> {name → >1 split}`.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_opspec_split<DF: DataFormat, S>(
@@ -431,15 +431,16 @@ pub fn matmul_opspec_split<DF: DataFormat, S>(
     w_off: u32,
     o_off: u32,
     operand_df: Df,
-    // WHICH walk pair the batch>1 arm declares — see [`SharedKernelBmmForm`]. The live callers pick
-    // the splitter from this same value (`matmul_split_map_for`); the Kani seam injects its own
-    // splitter and states the proven form.
+    // WHICH walk pair the batch>1 arm declares — see [`SharedKernelBmmForm`]. The typed doors pick
+    // the splitter from this same value (`matmul_split_map_for`); an injectable-splitter caller
+    // supplies its own and states the proven form.
     form: SharedKernelBmmForm,
     // ⛔ THE TWO BATCHED OPERANDS' REAL HEAD STRIDES, so this builder can refuse a walk that would
     // step into another head. `None` ONLY at `batch <= 1`, where there is no `y` and the question does
     // not exist — and the only producer of a `Some` is `MatY::of_gqa_group`, which cannot be called
     // without both placements. This raw seam takes them as a value because it takes every other extent
-    // as a value too (the Kani tower drives it); the TYPED door above is where they are demanded.
+    // as a value too (the injectable-splitter seam drives it); the TYPED door above is where they
+    // are demanded.
     batch_strides: Option<crate::sdsc_abstract::BatchStrides>,
     splitter: S,
 ) -> Result<OpSpec, String>
@@ -500,8 +501,7 @@ where
         d.df = operand_df;
     }
     // LOWER to TileIR: this matmul's iteration domain + kind, ONE `TileOp` declaration instead of the
-    // inline `WorkPlan::divide` + hand-picked residency call — reached from the REAL `lower_one_node`
-    // SubtileTape dispatch (every `SubOp::MatmulTile`), same pattern as `pointwise_opspec`/
+    // inline `WorkPlan::divide` + hand-picked residency call — same pattern as `pointwise_opspec`/
     // `reduce_opspec_df`. `DF::DF` bridges the compile-time format marker to the runtime `Df`
     // `TileOp::resident_bytes` dispatches on (fp8 ⇒ its 1-byte operand path, unchanged).
     let tile_op = TileOp::new(
@@ -885,142 +885,6 @@ fn batched_output_arg<A: WalkAxis, B: WalkAxis>(
     .map_err(|e| e.0)
 }
 
-/// Build the typed [`OpSpec`] for a TRUE PER-BATCH (3-D-kernel) batchmatmul —
-/// `A[batch,m,k] · W[batch,k,n] → O[batch,m,n]`, the multi-head attention bmm.
-///
-/// THE FIX for the confirmed shared-K attention bug: [`matmul_opspec`]'s KERNEL is a BARE 2-D
-/// `["in","out"]` (broadcast across the batch — the dxp `SHARED_WEIGHT_UNIT_BMM`, correct ONLY
-/// for batch=1 / a shared weight). For attention `batch=nqh>1` that makes EVERY query head
-/// attend with head-0's K/V. torch-spyre's `lower_bmm` (`_inductor/lowering.py:417`) handles
-/// this as the `x_ndim==3 && y_ndim==3` case: `tmp2 = y[i0,r0,i2]` — the KERNEL is
-/// indexed PER-BATCH (`y[batch,K,N]`), and `_static_bmm_custom_meta` confirms a
-/// batch>1 bmm gets NO shared-weight marker. So ALL THREE operands carry the batch
-/// dim, BATCH-OUTERMOST (mirroring the reference's `[i0,…]`-first index):
-///   INPUT  `[y,mb,in]`  stick `in`  — `y`=batch(nqh), `mb`=M(=mq), `in`=K
-///   KERNEL `[y,in,out]` stick `out` — the 3-D per-batch weight (`y[batch,K,N]`)
-///   OUTPUT `[y,mb,out]` stick `out`
-/// With `y` in the KERNEL's layout, `per_core_addr`/`build_coordinates` emit a
-/// per-`y` coordinate ⇒ dxp advances the kernel base by one head's `in·out` block
-/// per batch (the per-head K/V). The caller MUST lay the kernel tensor out
-/// head-contiguous batch-outermost (`[nqh,in,out]`) — the K-cache restickify now
-/// emits `[mb,out,y]` for exactly this.
-pub fn matmul_opspec_batched(
-    m: u32,
-    n: u32,
-    k: u32,
-    batch: u32,
-    a_name: &str,
-    w_name: &str,
-    o_name: &str,
-) -> Result<OpSpec, String> {
-    // The untyped wrapper boundary. Its own contract (the fn doc above) fixes the meanings: `m` is
-    // the query rows and `batch` carries the HEADS of the per-batch bmm.
-    matmul_opspec_batched_off(
-        MatM::of_query_rows(crate::sdsc_abstract::QueryRowCount::of_mq(m)),
-        MatN::of_out_features(n),
-        MatK::of_in_features(k),
-        MatY::of_heads(batch),
-        a_name,
-        w_name,
-        o_name,
-        0,
-        0,
-        0,
-    )
-}
-
-/// [`matmul_opspec_batched`] with per-operand ELEMENT start-offsets — each block of the
-/// online-softmax loop reads a 64-slot window of the resident K/V cache, so the kernel starts at
-/// `b · <block stride>`, not 0. At zero offsets it is [`matmul_opspec_batched`] exactly.
-#[allow(clippy::too_many_arguments)]
-pub fn matmul_opspec_batched_off(
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    a_name: &str,
-    w_name: &str,
-    o_name: &str,
-    a_off: u32,
-    w_off: u32,
-    o_off: u32,
-) -> Result<OpSpec, String> {
-    // ⛔⛔⛔ THIS FORM IS NOT FOR REQUESTS, AND THAT IS A CARD MEASUREMENT. A `RequestAxis` parameter here
-    // once carried the three `y` steps a request-batched fold leg would take, checked against the walk
-    // this function declares. The form it guarded — a per-batch 3-D `[y,in,out]` KERNEL, one distinct
-    // weight start per core — faulted at `job_bin_ptr + numCoresUsed_*128` at every rung, one flit past
-    // the program's per-core patch table, and rung 4's `{mb:1, y:4}` (the proven solo-decode split)
-    // faulted identically, so the kernel RANK is the fault and not the split. The collapsed fold now
-    // emits the shared-2-D-kernel form per request; see `attn.rs`'s collapsed-fold arm.
-    //
-    // The floor of the typed run for the batched form: raw extents from here down.
-    let (m, n, k, batch) = (m.get(), n.get(), k.get(), batch.get());
-    let n_ext = StickExtent::<Fp16>::new(n)?;
-    let k_ext = StickExtent::<Fp16>::new(k)?;
-    // Attention bmm operands are fp16 (SEN169) — 64-lane sticks.
-    let dims = matmul_dims::<Fp16>(crate::extent::Extent::lit(m), &n_ext, &k_ext, batch);
-    // LOWER to TileIR: same pattern as `matmul_opspec_split` — the batched-attention bmm's TileOp.
-    let tile_op = TileOp::new(
-        crate::ir::island::tile_op::TileOpKind::Matmul,
-        &dims,
-        Df::Fp16,
-    );
-    let tiled = tile_op
-        .tile(crate::device_gen::whole(), matmul_split_map, OutAxis::NAME)
-        .map_err(|e| e.0)?;
-    let (plan, time_tile) = (tiled.plan, tiled.time_tile);
-    // INPUT [y,mb,in] stick=in (batch-outermost; reduction = OMIT `in` from OUTPUT).
-    let input_walk = Walk3::input_head_outermost();
-    let input = TensorArg::<3>::new(
-        true,
-        a_name.to_string(),
-        Role::Input,
-        [Scale::Active, Scale::Active, Scale::Active],
-        plan.iter_syms(input_walk.order()),
-        input_walk.order(),
-        input_walk.stick(),
-        Allocation::Hbm,
-    )
-    .map_err(|e| e.0)?
-    .with_offset(a_off);
-    // KERNEL [y,in,out] stick=out — the 3-D PER-BATCH weight (`y` carries the head),
-    // NOT the 2-D shared kernel. This is the entire difference from `matmul_opspec`.
-    let kernel_walk = Walk3::kernel_per_head();
-    let kernel = TensorArg::<3>::new(
-        true,
-        w_name.to_string(),
-        Role::Kernel,
-        [Scale::Active, Scale::Active, Scale::Active],
-        plan.iter_syms(kernel_walk.order()),
-        kernel_walk.order(),
-        kernel_walk.stick(),
-        Allocation::Hbm,
-    )
-    .map_err(|e| e.0)?
-    .with_offset(w_off);
-    let output_walk = Walk3::output_head_outermost();
-    let output = TensorArg::<3>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        [Scale::Active, Scale::Active, Scale::Active],
-        plan.iter_syms(output_walk.order()),
-        output_walk.order(),
-        output_walk.stick(),
-        Allocation::Hbm,
-    )
-    .map_err(|e| e.0)?
-    .with_offset(o_off);
-    Ok(OpSpec::new(
-        OpFunc::matmul(batch),
-        plan,
-        vec![AnyTensorArg::R3(input), AnyTensorArg::R3(kernel)],
-        AnyTensorArg::R3(output),
-    )
-    .map_err(|e| e.0)?
-    .with_time_tile(time_tile))
-}
-
 /// ⭐ A BATCHED CONTRACTION'S EXTENTS — `batch` contractions of `[m, k] × [k, n]`, each the number
 /// and the dim it is the value of. `n` and `k` are whole sticks.
 #[derive(Clone, Copy, Debug)]
@@ -1056,7 +920,7 @@ impl BatchDims {
 /// trip's elementwise ops do and every intermediate can stay in that core's LX.
 ///
 /// ⛔ ITS KERNEL IS CORE-LOCAL LX, AS THE REFERENCE'S IS. A 3-D per-batch kernel read from HBM with a
-/// distinct start per core FAULTED on the card ([`matmul_opspec_batched_off`]'s doc); the reference never
+/// distinct start per core FAULTED on the card; the reference never
 /// patches its kernel per core because each core's block is already in its own LX. The caller refuses
 /// the form unless the scratchpad plan put the kernel there.
 ///
@@ -1187,8 +1051,7 @@ impl BatchRows {
 /// `c` contracts rows `c·m/chunks..` of every batch against every batch's kernel. The reference's
 /// compiled prompt trip divides its QKᵀ and P·V this way (split on its prompt rows alone,
 /// `numWkSlicesPerDim_ {y: 16}`), so its kernels — Kᵀ and V — are read from HBM at ONE start by every
-/// core, never patched per core (the per-core 3-D HBM kernel is the form that faulted,
-/// [`matmul_opspec_batched_off`]'s doc).
+/// core, never patched per core (the per-core 3-D HBM kernel is the form that faulted).
 ///
 /// The activation and the output each state where the batch sits in their rows ([`BatchRows`]); the
 /// reference's own QKᵀ reads its query head-major and writes its scores kv-innermost, so the two may

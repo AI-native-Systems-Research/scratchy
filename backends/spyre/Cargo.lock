@@ -1790,7 +1790,6 @@ dependencies = [
  "scratchy-triton-splice",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "tempfile",
  "tracing",
  "triton-ktir-superdsc",
@@ -2398,7 +2397,6 @@ dependencies = [
  "serde_json",
  "triton-frontend",
  "triton-ktir",
- "triton-ktir-superdsc",
 ]
 
 [[package]]

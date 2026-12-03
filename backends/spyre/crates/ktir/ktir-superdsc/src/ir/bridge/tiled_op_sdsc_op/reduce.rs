@@ -326,9 +326,8 @@ pub fn reduce_opspec_df_divided(
 ) -> Result<OpSpec, String> {
     let (rows, cols) = (rows_e.get(), cols_e.get());
     // LOWER to TileIR: this reduce's iteration domain + kind, ONE `TileOp` declaration instead of
-    // the inline `WorkPlan::divide` + hand-picked `pointwise_lx_resident` closure — reached from the
-    // REAL `lower_one_node` SubtileTape dispatch (every reduce: rmsnorm's mean, softmax's max/sum,
-    // fp8's amax), same as `pointwise_opspec`. The kind comes off the DDL's own input arity, and the
+    // the inline `WorkPlan::divide` + hand-picked `pointwise_lx_resident` closure — same pattern as
+    // `pointwise_opspec`. The kind comes off the DDL's own input arity, and the
     // seeded accum is charged at its TRUE one-stick-per-row size — see [`reduce_tile_kind`].
     let (dims, kind, stick_elems) = reduce_dims_kind(op, rows_e, cols_e, df)?;
     // The pad-lane mask, stated before anything else so an unmaskable shape (fp32 + pad) is a
@@ -956,56 +955,6 @@ pub fn assemble_reduce_off<T: crate::collective::Tp, D: KindTag, A: KindTag>(
     })
 }
 
-/// The parameter list of [`assemble_reduce_off_divided`], carried as a struct (the `PointwiseDivided`
-/// shape). Every field but `division` is [`assemble_reduce_off`]'s, with the same contract.
-pub struct ReduceDivided<'a, D: KindTag, A: KindTag> {
-    pub op_name: &'a str,
-    pub op_func: &'static str,
-    pub rows: crate::sdsc_abstract::RowCount,
-    pub cols: crate::sdsc_abstract::BlockCols,
-    pub data: Win<'a, D>,
-    pub accum: Win<'a, A>,
-    pub df: Df,
-    /// How the cores are spent. [`ReduceDivision::Rows`] is [`assemble_reduce_off`] byte for byte.
-    pub division: ReduceDivision,
-}
-
-/// [`assemble_reduce_off`] under a STATED [`ReduceDivision`] — the decode batch chunk's row max and row
-/// sum take [`ReduceDivision::ReducedAxis`] (`attn`'s `ChunkBufs::red_division_of` says why).
-pub fn assemble_reduce_off_divided<T: crate::collective::Tp, D: KindTag, A: KindTag>(
-    r: ReduceDivided<'_, D, A>,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let ReduceDivided {
-        op_name,
-        op_func,
-        rows,
-        cols,
-        data,
-        accum,
-        df,
-        division,
-    } = r;
-    let op = reduce_opspec_off_divided(ReduceOffSpec {
-        op: op_func_from_str(op_func),
-        rows: rows.get(),
-        cols: cols.get(),
-        data,
-        accum,
-        df,
-        division,
-        scaling: ScalingExtent::whole(cols.get()),
-    })
-    .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
-    })?;
-    let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_reduce_off_divided {op_name}: {e}"))
-    })
-}
-
 /// ⭐⭐⭐⭐⭐ THE LONG-REDUCE SPLIT — the ONE law for a seeded row reduce too long for one
 /// on-core LX pass.
 ///
@@ -1030,7 +979,7 @@ pub fn assemble_reduce_off_divided<T: crate::collective::Tp, D: KindTag, A: Kind
 ///   whole-stick run at the full per-trip width, and a sub-stick width's tail pad rides the
 ///   LAST slice as its raw remainder — masked by the reduce's own coordinate mask, the same law
 ///   the single-shot padded reduce lives by. Slice 0 seeds the CALLER's accum
-///   (attn's bmax→run_m law: no copy op for the only-ever-first slot); slices 1..time each land
+///   (the bmax→run_m law: no copy op for the only-ever-first slot); slices 1..time each land
 ///   in their OWN `[rows, stick]` synth under the reduce's place
 ///   ([`crate::place::SynthRole::ReducePartial`]), so no two reduces share an output byte — the
 ///   alias is unrepresentable, not avoided. Each slice is single-shot BY CONSTRUCTION: its

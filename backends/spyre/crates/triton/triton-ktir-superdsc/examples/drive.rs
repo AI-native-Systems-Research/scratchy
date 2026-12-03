@@ -167,8 +167,8 @@ fn main() {
     // THE GEOMETRY DOOR. `rope` cannot be dispatched from a runtime `Program`, so it gets its own
     // entry point and the geometry is READ from the fixture's recorded constexprs.
     //
-    // ⛔ ATTENTION HAS NO ARM HERE, ON PURPOSE. The old `Program::Attn` arm routed through
-    // `drive_attn` → `attn_at::<NQH, NKVH, HD>`, scratchy's prebuilt fragment-assembly lowering
+    // ⛔ ATTENTION HAS NO ARM HERE, ON PURPOSE. The old attention arm routed through
+    // `drive_attn`, scratchy's prebuilt fragment-assembly lowering
     // selected by constexpr-geometry match — pattern matching instead of lowering the given
     // code. Removed; attention is `emit_node_with`'s problem like every other program (the
     // whole-function door in `bake_py` is the from-source path that runs on card).

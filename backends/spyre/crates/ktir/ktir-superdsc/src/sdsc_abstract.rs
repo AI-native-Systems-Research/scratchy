@@ -666,11 +666,6 @@ impl MatY {
     pub(crate) const fn batch_strides(self) -> Option<BatchStrides> {
         self.1
     }
-    /// `y` walks attention HEADS, each with its own K/V slice — the true per-batch bmm
-    /// (`matmul_opspec_batched`'s contract).
-    pub(crate) const fn of_heads(heads: u32) -> MatY {
-        MatY(heads, None)
-    }
     /// The untyped wrapper boundary (`matmul_opspec` / `assemble_matmul*`): the caller's own batch
     /// count, passed through unexamined. Callers inside the typed run use a meaning-bearing
     /// constructor instead.
@@ -1084,11 +1079,9 @@ pub fn row_major_is_stick_major(rows: usize, cols: usize) -> bool {
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  SYSTOLIC LAYOUT vocabulary — the typed core that makes "wrong layout" unexpressible. `StickLayout`
-//  OWNS `dev_off` (delegates to the free fn above, byte-identical — Kani `dev_off_method_equals_free_fn`
-//  in scratchy-sdsc's `systolic_ir`). Lives HERE (next to `dev_off`) so the live emitter — which cannot
-//  depend on the `scratchy-sdsc` tower (circular) — routes its device addresses through it; the tower's
-//  `SystolicIR` graph pass RE-USES these types. The pool's `kt_write_off`/`v_write_off` are the
-//  live call sites migrated onto it.
+//  OWNS `dev_off` (delegates to the free fn above, byte-identical). Lives HERE (next to `dev_off`)
+//  so the live emitter routes its device addresses through it. The pool's `kt_write_off`/`v_write_off`
+//  are the live call sites migrated onto it.
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 
 /// HOW MUCH of a dim one tensor view's address spans, when the view does not range over that dim.
@@ -2315,8 +2308,8 @@ impl Staged {
 }
 
 // ── The typed tensor handle `Stk<K>` — a producer/consumer KIND mismatch is a `cargo build` error ──
-// Lives HERE (with `StickLayout`) so the LIVE emitter can thread typed handles; the scratchy-sdsc tower
-// re-exports it. A leaf helper that requires kind `K'` accepts only `&Stk<K'>`, so a wrong-kind handoff
+// Lives HERE (with `StickLayout`) so the LIVE emitter can thread typed handles. A leaf helper that
+// requires kind `K'` accepts only `&Stk<K'>`, so a wrong-kind handoff
 // (e.g. addressing the K/V cache as a non-`Kernel`) does not type-check.
 
 mod sealed {
@@ -2432,18 +2425,13 @@ impl Stk<KernelTag> {
     }
 }
 
-/// (The Kᵀ/V producer-offset free fns that used to live here — `kcache_kt_write_offset` /
-/// `vcache_write_offset` — were the last raw-`hd: usize` doors in the pool's orbit. They were
-/// thin wrappers over [`StickLayout::kernel`]`..dev_off(..)`; the pool's own
-/// [`PagedKvPool::kt_write_off`] / [`PagedKvPool::v_write_off`] are the typed doors, and the
-/// layout tests state the address law through `StickLayout` directly.)
 /// THE RoPE ROTATE-HALF PERMUTATION MATRIX ENTRY `P[inn][o]` for a head of width `hd` (even). RoPE
 /// computes `out = x·cos + rot·sin` with `rot = x·P`; this P makes `rot` the NeoX rotate-half:
 /// `rot[o] = -x[o+half]` for `o < half`, `+x[o-half]` for `o >= half` (half = hd/2). SINGLE SOURCE OF
-/// TRUTH shared by (a) the worker's `ROPE_P` seg0-activation fill (`spyre_worker.rs`), (b) the Kani
-/// proof (`rope_permutation_matrix_is_rotate_half`) and (c) [`RotateHalf::of`], which reads the rope's
-/// device factors off it — so there is NO transcription gap between the code that RUNS on-card, the
-/// code that is LOWERED and the code that is PROVEN. Pure integer (no heap) ⇒ CBMC-tractable.
+/// TRUTH shared by (a) the worker's `ROPE_P` seg0-activation fill (`spyre_worker.rs`) and (b)
+/// [`RotateHalf::of`], which reads the rope's device factors off it — so there is NO transcription
+/// gap between the code that RUNS on-card and the code that is LOWERED. Pure integer (no heap) ⇒
+/// CBMC-tractable.
 /// ```
 /// use ktir_superdsc::sdsc_abstract::rope_p_entry;
 /// // hd=4, half=2: rot[0]=-x[2], rot[1]=-x[3], rot[2]=+x[0], rot[3]=+x[1].
@@ -2738,9 +2726,9 @@ impl<S: AsRef<[RotSign]>> SinTable<S> {
 /// attention prefix-length mask (`ATTN_MASK_TID`) is VALID (additive 0) exactly on cache columns `[0..p)`
 /// and −∞ on `[p..cap)`. This is the single decision that sets how many prefix slots the softmax attends;
 /// combined with the new token as slot `p` it must yield `attn_reference`'s `nslot = p+1` contiguous
-/// softmax. SINGLE SOURCE OF TRUTH shared by (a) the worker's `pmask` fill (`spyre_worker.rs`) and (b) the
-/// Kani proof (`decode_attn_masked_split_equals_contiguous_reference`) — no transcription gap between the
-/// on-card mask and the proof. An off-by-one here is the classic norm-preserving softmax redistribution.
+/// softmax. SINGLE SOURCE OF TRUTH shared by the worker's `pmask` fill (`spyre_worker.rs`) — no
+/// transcription gap between the on-card mask and this law. An off-by-one here is the classic
+/// norm-preserving softmax redistribution.
 pub fn decode_prefix_col_valid(col: usize, p: usize) -> bool {
     col < p
 }
@@ -3264,9 +3252,8 @@ impl KvHistory {
     /// Record `n` slots written from `at` — a prefill chunk, or one decode token at `n == 1`.
     ///
     /// TOTAL, with no failure mode to assert on: `at` comes from [`BatchSlot::of`] over a set that
-    /// includes this history, so `at >= self.end()` (proved by `batch_slot_is_past_every_history`), and
-    /// both branches below are then correct. [`appended_run`]'s clamp is what makes it total rather than
-    /// a panic; the proof is what makes the clamp never fire.
+    /// includes this history, so `at >= self.end()`, and both branches below are then correct.
+    /// [`appended_run`]'s clamp is what makes it total rather than a panic.
     /// ⭐ RECORD THE RUN A PREFILL CHUNK WROTE, AT THE SLOT IT WROTE IT — including a stepped-back chunk
     /// that re-writes slots this request already holds.
     ///
@@ -3834,20 +3821,6 @@ impl BatchSlot {
     }
 }
 
-// ⛔⛔⛔ `AffineRows` WAS HERE — a witness that the batch's KV rows were CONSECUTIVE, minted only by
-// `AffineRows::of` and required BY VALUE at the bind so a launch could not be built from a pool that did not
-// satisfy it. It guarded a real hazard: with the request baked into the block index, launch slot `i` wrote
-// pool row `base + i`, so a request finishing in the MIDDLE left a gap and slot 2 wrote nobody's row.
-//
-// The rows are gone. `kv_rows` left the device layer at `5e319159`, and the host-side `KvRow` that survived
-// existed only to name the pages reserved behind a batched write — which the host allocates now (`own pages +
-// 1`, `KvSlotSpan::blocks_this_step`). A launch slot binds its own block table, so there is no stride to
-// witness, no consecutiveness to preserve, and no fragmented-pool fallback to degrade into.
-//
-// ⭐ THE TYPE WAS RIGHT FOR ITS TIME, and it is worth saying why it is not a loss: it replaced an `if` in the
-// worker, which is the guard shape this project forbids. What replaced IT is better still — the precondition
-// it witnessed no longer exists to be violated.
-
 /// ⛔ WHETHER THE FOLD ACTUALLY SWEEPS EVERY SLOT A REQUEST HOLDS.
 ///
 /// The prefix fold attends `swept_per_pass * passes` slots — `active_cap` columns per pass, once per
@@ -4207,7 +4180,7 @@ impl PerRequestRows {
 /// and the ONE quantity the worker's intermediate-segment rebase stride derives from
 /// (`fold_plan::SessionKv::int_rep_stride_bytes`, set via `set_int_stride`).
 ///
-/// ⛔ THE MIRROR THIS CLOSES. The emitter chose the regime (`attn.rs`, `BlockRows`) and the worker
+/// ⛔ THE MIRROR THIS CLOSES. The emitter chose the regime ([`FoldRowRegime`], below) and the worker
 /// hand-mirrored the consequence as `const FOLD_IS_PER_REQUEST: bool = false` — two constants, two
 /// crates, no tie — and the worker's comment argued its value from the wrong premise ("the fold
 /// really is COLLAPSED, tested on card"). Collapse (`fold_plan::collapsed`: a request axis on the
@@ -4867,7 +4840,7 @@ impl SeqPos {
 ///
 /// ⭐ WHICH FORM IS THE BUNDLE'S DECISION, NOT THIS FUNCTION'S. Under `PerPage` a fold pass is one PAGE
 /// and reads EVERY request's copy of that page: the score kernel carries a request axis
-/// (`matmul_opspec_batched_off` with `y = mq`) over the gathered scratch, so row `h*mq + r` of the pass
+/// (`MatmulRows::Batched` with `y = mq`) over the gathered scratch, so row `h*mq + r` of the pass
 /// reads request `r`'s own Kᵀ block and needs the validity of request `r`'s own history — not of
 /// whichever request the pass belonged to. So a block describes the whole batch and there is one per
 /// page, where `PerRowPage` has one per `(request, page)` with `(mq-1)/mq` of every block spent on −∞
@@ -4961,9 +4934,8 @@ pub fn decode_batch_prefix_mask_f16<const COLS: u32>(
 /// new tokens, query row `row` (0-based within the chunk) attends new-token column `col` iff `col <= row`
 /// — the token attends itself + all EARLIER new tokens, never a LATER one. Additive mask: 0 when valid,
 /// −∞ when `col > row`. This is the `[mq,mq]` causal block that folds (jointly with the prefix score
-/// [mq,cap]) into ONE softmax per query row. SINGLE SOURCE OF TRUTH shared by (a) the deleted builder's
-/// `cmask` fill for the mq>1 attention (`lower_attn_node`, the batched-prefill path replacing the mq>1 build-Err)
-/// and (b) the Kani proof (`prefill_causal_mask_partition_ok`). An off-by-one here (`col < row`, dropping
+/// [mq,cap]) into ONE softmax per query row. SINGLE SOURCE OF TRUTH, composed into the causal mask by
+/// [`CausalKey::mask`]. An off-by-one here (`col < row`, dropping
 /// the diagonal self-term) or wrong direction (`col >= row`) scrambles causal attention — a
 /// coherence bug with a preserved-ish norm, so it MUST be pinned, not eyeballed.
 pub fn prefill_causal_col_valid(col: usize, row: usize) -> bool {
@@ -5100,8 +5072,8 @@ impl CausalKey {
 /// DEPLOYED extraction copies those `hidden/64` runs one stick at a time (see `LAST_HIDDEN_TID`); a
 /// one-hot `sel[1,m] @ hidden[m,hidden]` cannot be used because `k = m` is never a whole 64-stick, and
 /// a single strided read cannot be expressed at fp16 (see [`StickLayout::group_stride`]). Either way the
-/// ROW is the same fact, and this is its SINGLE SOURCE OF TRUTH — shared by the emitter's copy offsets
-/// and the Kani proof (`selector_lastrow_picks_last_row`). A wrong row feeds the WRONG token's hidden to
+/// ROW is the same fact, and this is its SINGLE SOURCE OF TRUTH — shared by the emitter's copy offsets.
+/// A wrong row feeds the WRONG token's hidden to
 /// the lm_head → a wrong first generated token, with everything downstream still perfectly fluent.
 pub const fn selector_lastrow_col(m: usize) -> usize {
     m - 1
@@ -5231,20 +5203,10 @@ impl ChunkRows {
     /// IDENTITY WHEN `real == mq`: the map is `min(row, mq-1) == row`, so a chunk that fills its rung
     /// binds byte-identical rotary and mask data to the pre-fold path. SINGLE SOURCE OF TRUTH for the
     /// worker's rope-position staging AND its causal-mask fill ([`CausalKey::mask`] composes it
-    /// with [`prefill_causal_col_valid`]), pinned by the Kani proof
-    /// `prefill_pad_row_holds_last_real_token`.
+    /// with [`prefill_causal_col_valid`]).
     pub fn row_logical_pos(self, row: usize, real: usize) -> usize {
         row.min(real - 1)
     }
-}
-
-/// THE GQA HEAD MAP: query head `qh` attends the KV head `qh / gqa` (each contiguous group of `gqa` query
-/// heads shares one K/V head; `gqa = num_q_heads / num_kv_heads`). SINGLE SOURCE OF TRUTH shared by (a) the
-/// deleted builder's K/V GQA-replication in `lower_attn_node` (`copy(new_k, kvh*hd, krep, qh*hd)`) and (b) the Kani
-/// proof (`gqa_replicate_*`). If this map were wrong, query heads would attend the WRONG KV head — scrambled
-/// attention with a preserved-ish norm (still a real head's K/V), a norm-preserving-direction-shift class.
-pub(crate) fn gqa_kv_head(qh: usize, gqa: usize) -> usize {
-    qh / gqa
 }
 
 /// A PHYSICAL page in the resident KV pool. A request's block table maps its logical pages to these.
@@ -5383,24 +5345,13 @@ const _: () = {
 // any pool the runtime can budget for (a pool is ONE allocation, capped at one region) and makes
 // memory the binding constraint. The runtime enforces the baked number from the artifact
 // (`BakedMaskBlocks`): `RowPages::within_mask_reach` at admission, `MaskBlocks::fits` per launch.
-// ⛔⛔⛔ THE QUADRATIC MASK ASSERTION IS DELETED — IT WAS FALSE, AND MEASUREMENT KILLED IT.
-//
-// It asserted `pages * width^2 * nqh * 512 <= 1_638_400` for every rung, i.e. `pages*width^2 <= 100`. Read
-// from each rung's OWN bundle by TID (`[mask-cap]`, `8e7dfa96`) on granite-3.1-8b fp8:
-//     rung seqs=2: pmask = 2,097,152 B  => cap = 16384 slots
-//     rung seqs=4: pmask = 4,194,304 B  => cap = 16384 slots
-// **pmask SCALES WITH `mq`** — the reservation already accounts for the batch width — so there is no
-// quadratic squeeze and no fixed 1.6 MB ceiling. The true mask bound is `pages*width <= cap/POOL_PAGE_SLOTS`
-// = **64**, and the failing configuration (`width 4 x 8 pages` = 32) is WELL INSIDE it.
-//
-// So the mask is EXONERATED, the law was mine and wrong, and the guard blocked the failing case only by
-// coincidence. `1_638_400` came from an `attn.rs` comment about a DIFFERENT (prefill) bundle — the same
-// wrong-bundle reading that made me call the mask hypothesis "refuted" hours earlier, now inverted.
-//
-// ⛔ NOT REPLACED BY A CORRECTED CONSTANT, because the real `cap` is a PER-RUNG BAKE FACT (16384 here) read
-// at load, not a compile-time const — and asserting a relation whose terms are runtime is how the last
-// three wrong laws got written. The `[mask-cap]` line reports it; the REAL cause of the width-4 x 8-page
-// failure is still unknown and must be found before anything is asserted about it.
+// ⛔ THE QUADRATIC MASK ASSERTION THAT USED TO FOLLOW IS DELETED, NOT CORRECTED. It asserted
+// `pages * width^2 * nqh * 512 <= 1_638_400` and was false: pmask SCALES WITH the batch width (the
+// table above), so there is no quadratic squeeze and no fixed 1.6 MB ceiling — the true bound is
+// `pages*width <= cap/POOL_PAGE_SLOTS` — and the real `cap` is a PER-RUNG BAKE FACT read at load,
+// not a compile-time const: asserting a relation whose terms are runtime is how the wrong laws got
+// written. The `[mask-cap]` line reports it; the real cause of the width-4 x 8-page failure was
+// unknown when the assertion was deleted, and nothing here asserts one.
 
 // ⛔ A CHUNK MUST FIT A PAGE, OR BE A WHOLE NUMBER OF THEM, or `chunk_write_start` has no boundary to
 // fall back to: skipping to the next page would leave the same overrun there. So a prefill width that is
@@ -5445,7 +5396,7 @@ const _: () = assert!(
 /// group past this ceiling is a build error (the oversized-group guard in
 /// `lower_subtile_tape_to_superdsc::ktir_groups_via_superdsc`), not a multi-hour dxp that looks
 /// like a hang — and the emitter pre-empts it by splitting an over-ceiling gathered fold into
-/// self-contained window chunks (see `attn.rs`'s chunk sweep).
+/// self-contained window chunks.
 pub struct DxGroupCeiling;
 
 impl DxGroupCeiling {
@@ -5937,30 +5888,11 @@ impl PagedKvPool {
     /// be absorbed without widening anything the attention actually sweeps.
     pub const PLANE_SLOTS: usize = Self::POOL_PAGE_SLOTS.as_usize() + Self::WRITE_SLACK;
 
-    // REQUESTS ONE PAGE HOLDS — the extent of the pool's request dimension, and the widest batch any
-    // launch can express.
-    //
-    // A BAKE CONSTANT, and it has to be: the decode rungs and the prefill rungs are separate baked
-    // programs sharing one KV segment by alias, so a value that differed between them would give the
-    // same tensor two layouts and one of them would read the other's keys. Being a `const` is what
-    // makes that unexpressible rather than checked.
-    //
-    // 32 = the widest rung of `BATCH_RUNGS`, and it costs NOTHING against the pool the flat layout
-    // defaulted to. There the default was `8 pages * widest_rung` = 256 pages, each 31.5 MB at
-    // granite-3.1-2b, because a run had to be cut per row; here it is 8 pages of `32 * 31.5 MB`. Same
-    // 8 GB, same 2048 positions per request, same 32 concurrent requests — the bytes moved from the
-    // page count to the page.
-    //
-    // ⛔ `ROWS` IS GONE. A page used to hold `ROWS = 32` REQUESTS side by side, which is what taught the
-    // device what a request is: every address carried a request term, the head stride was `ROWS` request
-    // strides, and a page cost `ROWS`x its own slots (~1 GB, so an 8-page pool was 7.6 GB).
-    //
-    // A page is now SLOTS AND NOTHING ELSE, and a request owns a LIST OF PAGES through the host's block
-    // table — ordinary paged attention. Request identity exists only in the host-staged mask. Two things
-    // follow that were the whole bug family: prefill and decode cannot disagree about which row a request
-    // occupies, because there is no such row; and a ragged batch has no per-request hole to mask, because
-    // requests do not share a page's slot axis.
-
+    /// A BAKE CONSTANT, and it has to be: the decode rungs and the prefill rungs are separate baked
+    /// programs sharing one KV segment by alias, so a value that differed between them would give the
+    /// same tensor two layouts and one of them would read the other's keys. Being a `const` is what
+    /// makes that unexpressible rather than checked.
+    ///
     /// ⛔ THERE IS NO `MAX_PAGES_PER_ROW`, AND ITS ABSENCE IS THE LAW.
     ///
     /// It was a hand-picked const (6, then 16, then 32) that bound a row's context before the
@@ -5978,9 +5910,7 @@ impl PagedKvPool {
     /// derived count — one expression feeds both arms, so the old guard tying a separate
     /// `MAX_PAGES_PER_REQUEST` to this const is gone with the pair of constants it related.
     ///
-    /// THE DECODE BATCH LADDER, so the widths that get baked and the requests a page holds cannot
-    /// disagree. A rung wider than [`ROWS`](Self::ROWS) would bake a launch whose request axis walks
-    /// off the end of the page into the next kv head's keys — silently, and only for the highest rows.
+    /// THE DECODE BATCH LADDER.
     /// ⛔ ONLY RUNGS THE PREFIX MASK CAN SERVE AT THE DERIVED PAGE CEILING.
     ///
     /// A gathered fold takes ONE mask block per page, and every rung reserves the same derived
@@ -6027,7 +5957,8 @@ impl PagedKvPool {
     /// Kᵀ's `[hd][POOL_PAGE_SLOTS]` block and V's `[POOL_PAGE_SLOTS][hd]` block hold the same elements in a
     /// different order, so they are the same size.
     ///
-    /// It is also exactly what the kernel dataspaces already declare. `matmul_opspec_batched_off` lays
+    /// It is also exactly what the kernel dataspaces already declare. The batched matmul form
+    /// (`MatmulRows::Batched`) lays
     /// a kernel out `[y, in, out]` and steps `y` by `in * out`, and the score kernel is declared
     /// `[hd, POOL_PAGE_SLOTS]` while the value kernel is `[POOL_PAGE_SLOTS, hd]` — so a truthful declaration of
     /// the block's own physical extent produces this stride and no override lies about anything.
@@ -6075,21 +6006,6 @@ impl PagedKvPool {
         block + inside
     }
 
-    /// THE (kv head, request) CELL INDEX inside a plane — the ONE place the `ROWS` factor is written.
-    ///
-    /// Every per-head base below is `block_index(kvh) * <block elements>`, and the emitter's nests
-    /// reproduce the same base as `.block(block_index(kvh))` over the block's own footprint. Naming it
-    /// once is the guard: the head stride and the request stride cannot drift apart, because the head
-    /// stride IS `ROWS` request strides.
-    ///
-    /// Row 0, deliberately. The live request's row is a RUNTIME fact (which pool row it holds for its
-    /// lifetime), so it is added by the launch as a segment shift, never baked into an op — the same
-    /// division of labour the physical page already had.
-    /// ELEMENTS IN ONE KV HEAD'S BLOCK of a plane — `hd * POOL_PAGE_SLOTS`, the whole of one head's page.
-    ///
-    /// This replaced `block_index(kvh) = kvh * ROWS` and `request_stride`. The head stride used to be
-    /// `ROWS` request strides; it is now simply a head's own footprint, so there is no second quantity to
-    /// drift against.
     /// ⭐ HOW MANY SLOTS A PREFILL CHUNK STARTING AT `start` MAY CLAIM — the room left in its window.
     ///
     /// A chunk's cache write is cut into one part per PAGE, each part resolving its own page through the
@@ -6232,24 +6148,6 @@ impl PagedKvPool {
     // work — but it decides the byte offset each plane lands on, and this path is measurably
     // placement-sensitive. Having transposed-K first put all three planes at offsets the tuned
     // layout never used.
-
-    #[allow(dead_code)]
-    fn v_block_base_first(&self, qh: usize, gqa: usize, b: u32) -> u32 {
-        // The head width is the POOL's (`self.hd`), never a caller's: a V page's geometry belongs to
-        // the pool that laid it out, and taking a second `hd` here let a caller name one width while
-        // the address used another.
-        // ⭐ `b * STK * hd`, NOT `b * STK * STK`. A 64-slot block advances 64 SLOTS of one stick each,
-        // and a whole slot is `hd` elements — the two agree ONLY at head_dim 64, which is every model that
-        // had run. At head_dim 128 block 0 was exact and every later block read one plane too far, so
-        // attention was right over the first 64 cached slots and drifted from the 65th. The comment above
-        // described this bug; it is now fixed rather than described.
-        // Both hd terms arrive through the type: `hd_elems` (the host usize widening, via
-        // `as_usize`) for the page-block product, `self.hd.get()` for the u32 block term. The
-        // one `as u32` narrows the page-block product to this fn's return, not the width.
-        let hd_elems = self.hd.as_usize();
-        (gqa_kv_head(qh, gqa) * Self::POOL_PAGE_SLOTS.as_usize() * hd_elems) as u32
-            + b * STK as u32 * self.hd.get()
-    }
 
     /// Kᵀ WRITE offset of `K[slot][d]` within a page+layer — the consumer's own read model, so
     /// producer and consumer cannot diverge (the `[hd, cap]` cap-sticked kernel's `dev_off(d, slot)`
@@ -6613,9 +6511,9 @@ pub fn page_gather_index_table(
 /// it is the buffer's own row.
 ///
 /// ## The shape, and why `windows` is in it
-/// ⛔ ONE FOLD PASS IS `nb` WINDOWS, NOT ONE. `assemble_attn`'s prefix loop is
-/// `for w in SlotWindow::sweep(SlotCount::new(active_cap))` and `SlotWindow::count_in(swept)` is
-/// `swept/64`, so a pass emits `nb = active_cap / 64` blocks, each reading a DIFFERENT 64-slot stick
+/// ⛔ ONE FOLD PASS IS `nb` WINDOWS, NOT ONE. A pass sweeps
+/// `SlotWindow::count_in(swept)` = `swept/64` windows, so it emits `nb = active_cap / 64` blocks,
+/// each reading a DIFFERENT 64-slot stick
 /// block of the SAME page. A paged bundle's `active_cap` is a `ActiveCap::decode_ladder` rung below or
 /// at `POOL_PAGE_SLOTS = 256`, so `nb ∈ {1, 2, 4}` — and it is 4 at the ceiling rung, which is the multi-page
 /// regime the collapse is worth anything in. Sizing the scratch or the index by `nkvh * mq` (dropping
@@ -6918,16 +6816,10 @@ impl PagePlaneExtent {
     }
 }
 
-// ⛔⛔⛔ WHAT WAS HERE, AND WHY IT IS GONE: `PlanesPerPage` / `planes_per_page` / `PageEntry`, a SECOND
-// entry unit in which one index entry named a whole page PLANE. It existed for exactly one reason — the
-// page-granular gather pinned a whole plane on the gather dim — and that pin is REFUSED ON CARD
-// (`PagePlaneExtent::entry_elems` carries the refusal and why). With the pin back at one stick block, the
-// factor is `EntriesPerPage` and the entry is `GatherEntry`, which already carry this exact identity and
-// the three-term composition's guard rails.
-//
-// ⭐ AND THE PAGE GRANULARITY DID NOT GO WITH THEM. It never lived in the entry unit: it is the ROW LAW
-// (`PageScratch::row_of` — a row is a REQUEST, holding a whole page plane), which is unchanged. What one
-// entry names and what one row holds are different questions, and conflating them is what cost the pin.
+// ⭐ PAGE GRANULARITY NEVER LIVED IN THE ENTRY UNIT: it is the ROW LAW (`PageScratch::row_of` — a row
+// is a REQUEST, holding a whole page plane), which is unchanged. What one entry names (`GatherEntry`,
+// factored by `EntriesPerPage`) and what one row holds are different questions, and conflating them is
+// what cost the card-refused whole-plane pin (`PagePlaneExtent::entry_elems` carries the refusal and why).
 
 /// ⭐⭐⭐⭐⭐ THE PAGE-GRANULAR GATHER DESTINATION — one row per REQUEST, each row one whole page plane.
 ///
@@ -7278,7 +7170,7 @@ impl PageScratch {
     }
 }
 
-/// ⭐⭐⭐ HOW A LAUNCH'S CAUSAL NEW-TOKEN BLOCK IS EMITTED — one law, read by the emitter (`assemble_attn`)
+/// ⭐⭐⭐ HOW A LAUNCH'S CAUSAL NEW-TOKEN BLOCK IS EMITTED — one law, read by the attention walk's emitter
 /// and by the host that tiles the causal mask (`forward_tape::causal_tiled`), so the mask's layout and the
 /// ops that read it cannot disagree.
 ///
@@ -7623,7 +7515,7 @@ impl ChunkScratch {
     ///     from [`crate::placement::LX_PIN_BASE`] up to [`crate::superdsc_opspec::FRONTEND_LX_END`]),
     ///     TOGETHER WITH the op-local pin slots the rung already placed above the window's top
     ///     (`op_local_bytes`) and the probability-part pins the form mints beside its gathers
-    ///     (`prob_pin_bytes`, summed by [`crate::ir::bridge::tiled_op_sdsc_op::attn::chunk_prob_pins`])
+    ///     (`prob_pin_bytes`, the recorded probability-part term — `0` while no form mints any)
     ///     — one budget, [`crate::placement::lx_window_fits`], the same function the allocator's own
     ///     guard asserts. At granite-8b that refuses the 48-, 56- and 64-page rungs (1.5–2 MiB of
     ///     pins), which keep the HBM scratch. The 12-page rung has neither a whole V part nor whole
@@ -8598,7 +8490,7 @@ impl GatherScratch {
     /// load-bearing padding and this door did not break anything — the recorded clean sweep simply does not
     /// reproduce from the commit that records it. Full table and the order of work at that call site. This
     /// door is therefore used only where it costs no addresses (the emitter names the index tensor under
-    /// it, which `assemble_attn` already ignores at hd=128), and the three-door split stays OPEN and
+    /// it, which the attention emitter already ignores at hd=128), and the three-door split stays OPEN and
     /// documented rather than closed by a change nothing can currently measure.
     ///
     /// ⛔ AND IT IS `of_fold_pass`, NOT A COPY OF ITS CONDITIONS. The window count is the ONE input a
@@ -9060,12 +8952,10 @@ impl GatherCopy {
     }
 }
 
-// ⛔⛔⛔ WHAT WAS HERE, AND WHY IT IS GONE: `RequestAxis` — the three `y` steps a per-batch-kernel
-// request-axis matmul would take, differenced out of the three buffers that have them, checked against
-// the walk `matmul_opspec_batched_off` derived. It guarded the `[y,in,out]` KERNEL form, and that form
-// is REFUTED ON CARD: it gives every core its own weight start, so `numCoresUsed_` collapsed onto the
-// request count and the launch faulted at `job_bin_ptr + cores*128` at rungs 2, 4 and 8 alike (the
-// syndrome, locator and case set bit-identical; only the index moved).
+// ⛔⛔⛔ THE `[y,in,out]` KERNEL FORM IS REFUTED ON CARD: it gives every core its own weight start, so
+// `numCoresUsed_` collapsed onto the request count and the launch faulted at `job_bin_ptr + cores*128`
+// at rungs 2, 4 and 8 alike (the syndrome, locator and case set bit-identical; only the index moved).
+// The `RequestAxis` type that guarded it is deleted with it.
 //
 // The collapsed fold now reaches request `r`'s block by a baked OFFSET
 // (`GatherScratch::kernel_row_off`) with `y` back on the GQA group, so no operand strides across
@@ -9737,30 +9627,6 @@ impl TokenId {
     }
 }
 
-/// ONE ROW'S PAGES, AS A RUN. Built only by [`PoolSplit::run`], so a non-affine page map is not a
-/// value this type can hold — which is the point: it is a build-time guard, not a checked invariant.
-///
-/// The run is now the WHOLE pool, identically for every row, because the row separates requests inside
-/// a page rather than by choosing pages. It is still a distinct type per row, and still the only way to
-/// get a physical page, so nothing that consults a row's pages can forget which row it asked about —
-/// and the pool can go back to being cut into runs (a denser page, a per-row reservation) without
-/// touching a caller.
-// ⛔⛔⛔ `PageRun` IS DELETED, AND THAT DELETION *IS* THE LOCK-DOWN.
-//
-// It held `physical(lp) = row * pages_per_row + lp` — a page address DERIVED BY FORMULA from the row. That
-// formula is what made two requests sharing a page unrepresentable, which is why spyre became the only
-// backend whose worker reported `supports_prefix_caching() == false`, and it is what capped one request at
-// `pool_pages / rows` (the cap that killed granite-8b at 768 positions). The GPU targets address KV through
-// an arbitrary per-request `block_table` and neither problem exists there.
-//
-// Pages now come from a FREE LIST (`pages_held` + `ensure_pages`, `f5e26a3e`), so a request's page list IS
-// its block table. Nothing in the tree maps `(row, logical page) -> physical page` any more, so the stripe
-// cannot be written down again without re-introducing this type — which is exactly the point. A guard that
-// only *documented* the rule would leave the formula one keystroke away; deleting the API makes the whole
-// CLASS unrepresentable.
-//
-// What a `KvRow` still means: the identity of a LAUNCH SLOT (`PoolSplit::row`/`all_rows` still mint it).
-// It is no longer a capacity share, and no longer an address term.
 /// The address model EXPOSES the live inf bug — `sp` written per-head as `[1,cap]` (a=1,
 /// contiguous) but read full as `[nqh,cap]` (a=nqh, device-tiled `[cap/64,nqh,64]`) resolves the
 /// SAME logical element to DIFFERENT addresses for h≥1, so the softmax reads garbage:
@@ -10089,8 +9955,8 @@ pub fn attn_reference(
 /// The SubtileIR `RopeRotate` reference (NeoX rotate-half): per head `h`, dim `d`:
 /// `out[h,d] = x[h,d]·cos[d] + rotate_half(x)[h,d]·sin[d]`, where
 /// `rotate_half(x)[h,d] = -x[h,d+half]` for `d<half` and `+x[h,d-half]` for `d>=half`.
-/// This is the math the deleted builder's permutation-matmul form (`rot = x·P; out = x·cos + rot·sin`,
-/// `lower_rope_node`) must reproduce. Returns `[heads*hd]` row-major.
+/// This is the math the lowered rotate-half ([`rope_p_entry`]'s `P`; `rot = x·P; out = x·cos + rot·sin`)
+/// must reproduce. Returns `[heads*hd]` row-major.
 pub fn rope_reference(
     x: &dyn Fn(usize, usize) -> f64, // (h,d)
     cos: &dyn Fn(usize) -> f64,      // (d)

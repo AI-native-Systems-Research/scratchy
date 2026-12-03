@@ -31,9 +31,10 @@
 //!
 //! ⛔ THE ONE DOOR THE CALLER CROSSES IS MONOMORPHISATION. Head counts and head dim parameterise the
 //! device layout (GQA grouping, slabs, head strides), so they must be `const`, not values:
-//! [`emit::lower_ktir_to_superdsc::attn_at`]`::<NQH, NKVH, HD>` and
-//! [`emit::lower_ktir_to_superdsc::rope_at`]`::<HD>` are generic entry points and the CALLER
-//! instantiates them from its own model configs. That arm set is the consumer's model inventory, so a
+//! [`emit::lower_ktir_to_superdsc::rope_at`]`::<HD>` is the generic entry point pattern and the
+//! CALLER instantiates it through its own value-to-const dispatch (`with_config_head_dim`), from its
+//! own model configs — the attention geometry is the same door, as
+//! [`addr::Shape`]`<HD, NQH, NKVH, CAP>`. That arm set is the consumer's model inventory, so a
 //! leaf crate must not own it, and it cannot be received as data either.
 //!
 //! ⚠️ NOT YET LEAF-CLEAN: [`emit::EmittedOp`], this crate's own output type, still carries a

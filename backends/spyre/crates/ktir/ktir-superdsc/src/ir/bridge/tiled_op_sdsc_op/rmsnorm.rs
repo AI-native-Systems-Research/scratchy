@@ -429,7 +429,7 @@ pub fn assemble_rmsnorm_unit<T: crate::collective::Tp>(
 ///
 /// THREE pointwise ops, because that IS the function: `realdiv` by the cap,
 /// `tanh`, `multiply` by the cap. Both `realdiv` and `tanh` are DDL primitives
-/// already live on card (`attn.rs`'s rescale, `rmsnorm`'s rsqrt chain), and the
+/// already live on card (`whole_function.rs`'s attention rescale, `rmsnorm`'s rsqrt chain), and the
 /// cap const is read through `In::scalar` — the `[1,1]` out-broadcast mode the
 /// rmsnorm uses for its epsilon — so the SAME bound constant serves the divide
 /// and the multiply.

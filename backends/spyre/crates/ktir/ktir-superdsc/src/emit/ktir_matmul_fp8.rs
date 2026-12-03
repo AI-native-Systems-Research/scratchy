@@ -136,7 +136,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
     // (decompositions.py:966) takes `scale` as an input computed by the CALLER via native `torch.abs` +
     // `torch.ops.aten.amax` (confirmed via grep — no L2-norm substitute anywhere in torch-spyre); the
     // `#33` belief that reduce-MAX "seeds 0 for rows>1" was disproved by the stable-softmax `block_max`
-    // (attn.rs), itself a multi-row MAX reduce. ONE formula for any row count (m==1 decode or m>1
+    // (this file), itself a multi-row MAX reduce. ONE formula for any row count (m==1 decode or m>1
     // prefill), matching torch-spyre exactly — mirrors rmsnorm's unification (no scratchy-only approx,
     // no diagnostic-sweep scaffolding left in the live path).
     let (m, k) = (m_e.get(), k_e.get());
@@ -331,7 +331,7 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
                 // row sits at `g·m·64`, so a whole-slice shift is exactly `j` blocks of the reduce's
                 // own `[m, k/time]` slab (block-aligned, which is what keeps `reduce_opspec_off` on
                 // the stick-major rank-2 path — a flat rank-3 read of a RowBlocked buffer scrambles
-                // at rows>1 && cols>64). Partial 0 seeds `ascale` itself (attn's bmax→run_m
+                // at rows>1 && cols>64). Partial 0 seeds `ascale` itself (the bmax→run_m
                 // precedent: no copy op for the only-ever-first slot); partials 1..time each land in
                 // their OWN `[m,64]` synth, so no two reduces share an output byte — the aliasing
                 // the bake guard refuses is unrepresentable here, not merely avoided. Each partial
@@ -424,17 +424,6 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // through `ddl.get_external_constant` BY NAME out of the descriptor's `constantInfo_`.
             // (`chi` joins them: materialised by nothing, its reservation held for allocator stability.)
             let _ = (&absx, &amax, &amaxfl, &chi, &inv448, &pos448, &neg448);
-            // REVERTED (2026-07-28): a multi-stage blocked-reduce experiment lived here (three
-            // iterations, all confirmed on real hardware to make ZERO difference to the actual bug —
-            // the K-cache inf this was meant to fix turned out to be caused by cachewr's matmul
-            // mechanism instead, see the cachewr plain-copy fix). Unlike the reduce-MAX-at-rows>1
-            // theory (which was checked against the OLD proven code and definitively disproven — that
-            // code batches rows=nqh fine), this width-blocking theory was never confirmed against any
-            // proven reference at all, was pure speculation, and never demonstrated any real effect.
-            // Keeping ~150 lines of never-validated-on-hardware blocking logic around after its own
-            // premise (fixing K-cache inf) is already fixed elsewhere is unjustified risk with no
-            // upside. Reverted to the simple, single unblocked reduce — decode already proves this form
-            // works (m=1 always takes this path); prefill (m>1) now takes it too.
             let invs_h = rb(&invs, m, stk);
             ops.push(pw1(
                 &opn("fq_invs_op"),

@@ -178,11 +178,13 @@ ktir_core::with_variant_names! {
         /// `cols == one stick`, where the gather's row-major-over-entries write and the
         /// RowBlocked handle coincide), request r's picked row at sticks
         /// `[r·row_entries, (r+1)·row_entries)`. This is NOT the body's operand: the emission
-        /// reads the m>1 residual stream STICK-MAJOR (`spyre_forward.rs:228-235`), so leg 4 —
+        /// reads the m>1 residual stream STICK-MAJOR (the spyre crate's `forward_tape.rs`,
+        /// `stick_scatter`'s landing law), so leg 4 —
         /// a pointwise-identity relayout, a Flat `[width, hidden]` read of THIS scratch into
         /// the RowBlocked `[width, hidden]` activation — exists exactly when
         /// `sdsc_abstract::row_major_is_stick_major(width, hidden)` is FALSE (a derived layout
-        /// fact, never a width branch; `embed_row_relayout_proofs` is the Kani record). ELIDED
+        /// fact, never a width branch; pinned on the emitted wire by
+        /// `tests/zz_the_chain_out_is_minted_stick_blocked.rs`). ELIDED
         /// entirely at the coincidence — width 1 keeps the tip's exact `[1, hidden]` dest and
         /// this role is never minted.
         ChainRow,

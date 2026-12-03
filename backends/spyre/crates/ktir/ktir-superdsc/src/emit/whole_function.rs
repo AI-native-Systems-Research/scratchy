@@ -129,7 +129,7 @@ pub struct SiluMulChain {
 ///   out(N)]` with `rows = k_in`, and `matmul` declares exactly that (`Stk::kernel(k, n_dev, ..)`) for
 ///   BOTH forms. `PagedKvPool::v_write_off`'s doc states the same thing for the hardware-proven attention —
 ///   "the V cache … the VALUE bmm reads as a `[cap, hd]` KERNEL sticked on `hd` (`out`) … the kernel is
-///   `[k=cap, n=hd]`" — and `attn.rs`'s value leg contracts the V cache WHERE IT LIES, no relayout, at
+///   `[k=cap, n=hd]`" — and the attention value leg contracts the V cache WHERE IT LIES, no relayout, at
 ///   41 tok/s. `p @ V` IS this contraction. Its twin `kt_write_off` is the other half of the
 ///   argument: the score leg's kernel is `[hd, cap]`, in-rows again, which is why the K cache is
 ///   written already-transposed rather than transposed on the way in.
@@ -2570,10 +2570,10 @@ struct Bcast {
 /// broadcast operand is an ADDRESSING MODE of the op that consumes it, which
 /// [`crate::emit::EwOperand`] states through `mb_broadcast`/`out_broadcast` and
 /// [`assemble_pointwise_broadcast_off`] emits. That is not an inference from the shape of the API —
-/// it is what the hardware-proven attention does: [`crate::ir::bridge::tiled_op_sdsc_op::attn`]
+/// it is what the hardware-proven attention does: this walk's attention lowering
 /// computes this identical softmax (subtract a per-row max, exp, sum, divide by a per-row sum) and
-/// emits NO node for either broadcast; `attn_esub` reads `In::col(&hm(run_m))` and the reduce's
-/// `[rows, 1]` accumulator is the operand. So a `Program::Broadcast` variant would be inventing a
+/// emits NO node for either broadcast — the per-row max arrives as a column read of the row-max run
+/// and the reduce's `[rows, 1]` accumulator is the operand. So a `Program::Broadcast` variant would be inventing a
 /// node kind for something the device does as an operand mode, and the reason
 /// [`pointwise_extents_agree`](super::lower_ktir_to_superdsc) refuses a degenerate operand today is
 /// stated in its own refusal: the SEEDED whole-tensor builder cannot say "broadcast", and the
@@ -6916,8 +6916,6 @@ fn lower_function_folded<T: crate::collective::Tp>(
             bound_scale,
             scalar_binary,
         ) {
-            // The two tensors the rmsnorm recogniser proved, walked back through the rank plumbing to
-            // values a `Region` exists for.
             (Some(c), ..) => match c.gain {
                 // The two tensors the recogniser proved, walked back through the rank
                 // plumbing to values a `Region` exists for.
@@ -7373,7 +7371,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
         //
         // ⭐ THE DEVICE EVIDENCE IS THE SHIPPED ATTENTION, AND IT IS THIS EXACT CONTRACTION.
         // `sdsc_abstract::PagedKvPool::v_write_off`: "the V cache … the VALUE bmm reads as a `[cap, hd]`
-        // KERNEL sticked on `hd` (`out`) … the kernel is `[k=cap, n=hd]`", and `attn.rs`'s value leg
+        // KERNEL sticked on `hd` (`out`) … the kernel is `[k=cap, n=hd]`", and the attention value leg
         // declares `Stk::kernel(v_stride, hd)` — the V cache contracted in place, no relayout, granite
         // fp8 at 41 tok/s. `p @ V` is `tl.dot(p, v)`. Its twin `kt_write_off` completes the
         // argument from the other side: the SCORE leg's kernel is `[hd, cap]`, in-rows again, which is
@@ -10550,13 +10548,6 @@ fn gathered_matmul_materializes<T: crate::collective::Tp>(
     Ok(true)
 }
 
-/// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.
-///
-/// `swiglu_mlp.py` produces the chain that MATCHES, so the shipped configurations only ever prove the
-/// accepting path. The refusals are the part that keeps a near-miss from being lowered as
-/// `OpFunc::Silu` — a well-formed descriptor computing a different function — so they are the part
-/// that has to be tested deliberately. Each case below is one link of the chain broken, and the
-/// MATCHING chain is the control that keeps a broken builder from passing them all vacuously.
 /// THE BROADCAST RECOGNISER'S FAIL-CLOSED HALF, and every refusal has a control that isolates it.
 ///
 /// ⭐⭐⭐ A TEST SET THAT ONLY ACCEPTS IS SATISFIED BY A PREDICATE THAT ACCEPTS EVERYTHING. This door
@@ -11896,6 +11887,13 @@ mod matmul_orientation_tests {
     }
 }
 
+/// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.
+///
+/// `swiglu_mlp.py` produces the chain that MATCHES, so the shipped configurations only ever prove the
+/// accepting path. The refusals are the part that keeps a near-miss from being lowered as
+/// `OpFunc::Silu` — a well-formed descriptor computing a different function — so they are the part
+/// that has to be tested deliberately. Each case below is one link of the chain broken, and the
+/// MATCHING chain is the control that keeps a broken builder from passing them all vacuously.
 #[cfg(test)]
 mod silu_chain_tests {
     use super::*;

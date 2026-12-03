@@ -70,11 +70,8 @@ pub fn gather_copy_opspec(
     } = spec;
     crate::superdsc_opspec::assert_df_stick_multiple(cols, df)?;
     // ⭐ `cols` IS the whole-stick width by the one-stick law below (`cols == df.elems_per_stick()`),
-    // so it needs no `StickExtent` round-trip — and a typed one would have to name a format. The
-    // historical `StickExtent::<Fp16>` spelling only ever worked by coincidence: fp16 (64) and fp8
-    // (128) sticks are both 64-multiples, so the fp16 extent accepted the fp8 caller's width. A
-    // SenUint32 stick is 32 elems and the fp16 extent refuses it — while the one-stick law holds at
-    // u32 exactly as at fp16, since the law is stated in the PASSED `df`'s own stick width.
+    // so it needs no `StickExtent` round-trip — and a typed one would have to name a format, while
+    // the law is stated in the PASSED `df`'s own stick width and holds at every format alike.
     if cols != df.elems_per_stick() {
         return Err(format!(
             "gather_copy_opspec('{src}' -> '{dst}'): `out` is {cols} elements, and a gathered copy's \
@@ -1616,7 +1613,7 @@ where
 }
 
 /// TileIR → SdscOp for the [`EwOperand`]-broadcast pointwise family: takes an ALREADY-LOWERED
-/// `TileOp` (from `pointwise_broadcast_opspec_df` in the live emitter) and runs the tiler + TensorArg assembly.
+/// `TileOp` (from `pointwise_broadcast_opspec_df` in `crate::emit`) and runs the tiler + TensorArg assembly.
 /// `rows`/`cols` stay EXPLICIT parameters (not re-derived from `tile_op.dims`) because this
 /// builder's `stickmajor`/block-alignment logic needs the untouched `rows·cols` product, not the
 /// stick-rounded `out` extent `TileOp` carries.
@@ -1979,9 +1976,8 @@ pub fn assemble_pointwise_broadcast_off_from_tile<T: crate::collective::Tp, O: K
     .map_err(|e| {
         crate::superdsc_error::SuperDscError(format!("assemble_pointwise_broadcast {op_name}: {e}"))
     })?;
-    // ⛔ ONE SHARED LIST, NOT A SECOND COPY. This was a verbatim duplicate of the `const` in
-    // `emit::assemble_pointwise_broadcast_off`, so a fix had to land in both — and `"mish"` had been
-    // added to neither. See [`crate::emit::SFP_SPLIT_TRANSCENDENTALS`] for the geometry, the dxp
+    // ⛔ ONE SHARED LIST, NOT A SECOND COPY — a second copy here would have to take every fix
+    // twice. See [`crate::emit::SFP_SPLIT_TRANSCENDENTALS`] for the geometry, the dxp
     // `map::at` observation, and why the list cannot be keyed on `OpFunc` yet.
     if crate::emit::SFP_SPLIT_TRANSCENDENTALS.contains(&op_func)
         && cols > Fp16::ELEMS_PER_STICK

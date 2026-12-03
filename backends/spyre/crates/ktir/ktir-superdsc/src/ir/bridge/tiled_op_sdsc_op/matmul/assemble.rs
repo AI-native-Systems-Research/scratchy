@@ -1,7 +1,7 @@
 //! Matmul family: the `assemble_matmul*` wrappers (opspec builder + `emit_sdsc_tiled`). See
 //! `super`'s module doc.
 
-use super::opspec::{matmul_opspec_batched, matmul_opspec_off, matmul_opspec_split};
+use super::opspec::{matmul_opspec_off, matmul_opspec_split};
 use super::walk::SharedKernelBmmForm;
 use crate::emit::EmittedOp;
 use crate::placement::BundleLayout;
@@ -177,10 +177,10 @@ fn out_width_the_weight_holds(
     }
 }
 
-/// [`assemble_matmul_seeded`] with an INJECTABLE work-division `splitter` — the Kani-verified tower's
-/// entry point. It supplies a `CoreSplit`-derived splitter (the PROVEN 32-core partition) and reuses this
-/// ABI emit (`matmul_opspec_split` → `emit_sdsc_tiled`). Returns `Result` (no panic) so the tower keeps its
-/// `Result`-based error flow; a bad shape is an `Err`, surfaced by the caller.
+/// [`assemble_matmul_seeded`] with an INJECTABLE work-division `splitter`: the caller supplies a
+/// `CoreSplit`-derived splitter (the PROVEN 32-core partition) and this entry point reuses the
+/// ABI emit (`matmul_opspec_split` → `emit_sdsc_tiled`). Returns `Result` (no panic); a bad shape
+/// is an `Err`, surfaced by the caller.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_matmul_split<T: crate::collective::Tp>(
     op_name: &str,
@@ -207,42 +207,16 @@ pub fn assemble_matmul_split<T: crate::collective::Tp>(
         0,
         0,
         <Fp16 as DataFormat>::DF,
-        // The tower's shapes are not attention decode rows; they keep the proven walk pair.
+        // The caller's shapes are not attention decode rows; they keep the proven walk pair.
         SharedKernelBmmForm::batch_inner_proven(super::walk::MatmulWrapperSite::witness()),
-        // No head axis to state: the Kani tower's seam drives dense shapes, never a GQA group, so
-        // there are no per-head placements and the stride check has nothing to compare.
+        // No head axis to state: this seam drives dense shapes, never a GQA group, so there are no
+        // per-head placements and the stride check has nothing to compare.
         None,
         splitter,
     )
     .map_err(crate::superdsc_error::SuperDscError)?;
     let folds = SdscFoldSet::new(op.iter.cores_used());
     crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout)
-}
-
-/// [`assemble_matmul_seeded`] for the TRUE PER-BATCH (3-D-kernel) batchmatmul —
-/// the multi-head attention score/value bmms. See [`matmul_opspec_batched`]: the
-/// KERNEL carries the batch dim (`y`) so each head reads its OWN K/V, fixing the
-/// confirmed shared-K bug (vs `assemble_matmul_seeded`, whose 2-D kernel is shared).
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_batched_seeded<T: crate::collective::Tp>(
-    op_name: &str,
-    m: u32,
-    n: u32,
-    k: u32,
-    batch: u32,
-    a_name: &str,
-    w_name: &str,
-    o_name: &str,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let op = matmul_opspec_batched(m, n, k, batch, a_name, w_name, o_name).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched {op_name}: {e}"))
-    })?;
-    let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched {op_name}: {e}"))
-    })
 }
 
 /// [`assemble_matmul_seeded`] with per-operand ELEMENT start-offsets — the per-GQA-group
@@ -341,7 +315,7 @@ pub fn assemble_matmul_windowed<T: crate::collective::Tp>(
     )
     .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
     // ⛔ THE KERNEL'S OWN `in` EXTENT, and a phys SMALLER than the swept k is a mis-declaration
-    // (the same rule `matmul_opspec_batched_off` states): a window never covers more than its
+    // (the same rule the batched form states): a window never covers more than its
     // allocation. Refused here rather than emitting a descriptor whose declared span exceeds the
     // footprint the placement reserved.
     if w_in_phys < k.get() {
@@ -584,439 +558,6 @@ fn assemble_from_opspec<T: crate::collective::Tp>(
     })
 }
 
-/// [`assemble_from_opspec`] with a FUSED POINTWISE EPILOGUE chained onto this matmul's own output —
-/// the general foundation for every matmul-epilogue fusion in scratchy-superdsc (see
-/// `OpSpec::attach_fused_epilogue`), not a
-/// one-off for any single caller. `epi` is a typed operand handle (its OWN tag is irrelevant here —
-/// only its device NAME is read; `attach_fused_epilogue` clones THIS op's own output shape/layout
-/// onto it, matching `bmm.ddl`'s bias/resadd convention exactly) at device offset `epi_off`.
-///
-/// REFUSES (an `Err`) a tiled matmul (`op.time() != 1`) — the epilogue operand is not threaded through
-/// `rewrite_op_for_time_tile`'s per-trip affine-stride machinery, so fusing onto a tiled matmul would
-/// silently address only the first trip. A future tiled target needs that machinery extended first,
-/// not this guard removed.
-#[allow(clippy::too_many_arguments)]
-fn assemble_from_opspec_with_epilogue<
-    T: crate::collective::Tp,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    mut op: crate::superdsc_opspec::OpSpec,
-    epi: &Stk<E>,
-    epi_off: crate::addr::DevOff,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    if op.time() != 1 {
-        return Err(crate::superdsc_error::SuperDscError(format!(
-            "assemble_matmul {op_name}: a fused epilogue needs an untiled (time=1) matmul — got time={}",
-            op.time()
-        )));
-    }
-    op.attach_fused_epilogue(crate::superdsc_opspec::EpilogueSpecs {
-        one: crate::superdsc_opspec::EpilogueSpec {
-            operand_name: epi.name().to_string(),
-            offset_elems: epi_off.into_raw_elems(),
-            op_func: epi_op_func,
-            broadcast_dims,
-            broadcast_batch,
-        },
-    });
-    assemble_from_opspec(op_name, op, sym_id_base, layout)
-}
-
-/// [`assemble_from_opspec_with_epilogue`] where the epilogue is OPTIONAL — the SAME op, with or
-/// without a fused stage, chosen by whether the caller has an operand to chain.
-///
-/// The online-softmax value leg is the caller. A FOLD block adds the running accumulator it is
-/// folding onto; the SEED block has nothing to add, because it ESTABLISHES that accumulator. Those
-/// are the same matmul over the same operands at the same offsets — only the addend differs — so the
-/// choice is one `Option` at one call site. Spelling it as two full argument lists instead is
-/// precisely how a block that should fold gets emitted as one that seeds (which DISCARDS every page
-/// folded before it, silently and fluently), because the two lists drift independently.
-#[allow(clippy::too_many_arguments)]
-fn assemble_from_opspec_maybe_epilogue<
-    T: crate::collective::Tp,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    op: crate::superdsc_opspec::OpSpec,
-    epi: Option<(&Stk<E>, crate::addr::DevOff)>,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    match epi {
-        Some((e, off)) => assemble_from_opspec_with_epilogue(
-            op_name,
-            op,
-            e,
-            off,
-            epi_op_func,
-            broadcast_dims,
-            broadcast_batch,
-            sym_id_base,
-            layout,
-        ),
-        None => assemble_from_opspec(op_name, op, sym_id_base, layout),
-    }
-}
-
-/// [`assemble_matmul_off`] with an OPTIONAL fused pointwise epilogue — see
-/// [`assemble_from_opspec_maybe_epilogue`] for why the epilogue is an `Option` and not two callers.
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_off_maybe_epilogue<
-    T: crate::collective::Tp,
-    O: crate::sdsc_abstract::KindTag,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    form: SharedKernelBmmForm,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_off: crate::addr::DevOff,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: crate::addr::DevOff,
-    o: &Stk<O>,
-    o_off: crate::addr::DevOff,
-    epi: Option<(&Stk<E>, crate::addr::DevOff)>,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_off.into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = matmul_opspec_off::<Fp16>(
-        m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
-    assemble_from_opspec_maybe_epilogue(
-        op_name,
-        op,
-        epi,
-        epi_op_func,
-        broadcast_dims,
-        broadcast_batch,
-        sym_id_base,
-        layout,
-    )
-}
-
-/// [`assemble_matmul_off_phys_m`] with an OPTIONAL fused pointwise epilogue — see
-/// [`assemble_from_opspec_maybe_epilogue`].
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_off_phys_m_maybe_epilogue<
-    T: crate::collective::Tp,
-    O: crate::sdsc_abstract::KindTag,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    form: SharedKernelBmmForm,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_place: OperandPlacement,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: crate::addr::DevOff,
-    o: &Stk<O>,
-    o_off: crate::addr::DevOff,
-    epi: Option<(&Stk<E>, crate::addr::DevOff)>,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_off_operands_phys::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
-    assemble_from_opspec_maybe_epilogue(
-        op_name,
-        op,
-        epi,
-        epi_op_func,
-        broadcast_dims,
-        broadcast_batch,
-        sym_id_base,
-        layout,
-    )
-}
-
-/// [`assemble_matmul_off`] with a fused pointwise epilogue — see [`assemble_from_opspec_with_epilogue`].
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_off_with_epilogue<
-    T: crate::collective::Tp,
-    O: crate::sdsc_abstract::KindTag,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    form: SharedKernelBmmForm,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_off: crate::addr::DevOff,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: crate::addr::DevOff,
-    o: &Stk<O>,
-    o_off: crate::addr::DevOff,
-    epi: &Stk<E>,
-    epi_off: crate::addr::DevOff,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_off.into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = matmul_opspec_off::<Fp16>(
-        m, n, k, batch, form, a_name, w_name, o_name, a_off_raw, w_off_raw, o_off_raw,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
-    assemble_from_opspec_with_epilogue(
-        op_name,
-        op,
-        epi,
-        epi_off,
-        epi_op_func,
-        broadcast_dims,
-        broadcast_batch,
-        sym_id_base,
-        layout,
-    )
-}
-
-/// [`assemble_matmul_off_phys_m`] with a fused pointwise epilogue — see
-/// [`assemble_from_opspec_with_epilogue`].
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_off_phys_m_with_epilogue<
-    T: crate::collective::Tp,
-    O: crate::sdsc_abstract::KindTag,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    form: SharedKernelBmmForm,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_place: OperandPlacement,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: crate::addr::DevOff,
-    o: &Stk<O>,
-    o_off: crate::addr::DevOff,
-    epi: &Stk<E>,
-    epi_off: crate::addr::DevOff,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_off_operands_phys::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
-    assemble_from_opspec_with_epilogue(
-        op_name,
-        op,
-        epi,
-        epi_off,
-        epi_op_func,
-        broadcast_dims,
-        broadcast_batch,
-        sym_id_base,
-        layout,
-    )
-}
-
-/// ⭐⭐⭐⭐⭐ [`assemble_matmul_off_phys_m_with_epilogue`] WITH ITS KERNEL READ THROUGH AN INDEX — the
-/// hardware gather, on the leg that reads KV.
-///
-/// This is what indirect addressing is FOR in attention: the score leg's Kᵗ operand stops being reached
-/// through a base this launch baked and becomes `addr = idx * skip_addr + base`, so every row reads its
-/// OWN keys from one launch instead of one launch per request. `SessionKv::fold_requests` names the cost
-/// that removes — *"ONE LAUNCHED OP HAS ONE PAGE BASE, so B requests cannot share a pass: the fold runs
-/// `pages x requests` times"*.
-///
-/// `gather` is `(index operand name, the kernel axis one index entry advances)`. Which OPERAND is the
-/// kernel is not this function's to say — `matmul_opspec_off_operands_phys_gathered` attaches the pair
-/// inside the builder that ordered `[a, w, o]`, so the position is answered where it is decided, and
-/// the axis is a closed [`crate::superdsc_opspec::KernelAxis`] rather than a dim name that could miss.
-/// Together those two make the declaration either right or unwritable: an index tensor with no
-/// declaration — which dxp reads as an ordinary arithmetic input — is not reachable from here.
-///
-/// ⛔ THE ONE THING THAT MAKES OR BREAKS IT IS `skip_addr`, AND WE DO NOT SUPPLY IT. dxp derives it from
-/// the value tensor's own per-dim capacities, so it equals ONE ENTRY'S SIZE, and the index steps whatever
-/// that is. Declare an entry smaller than the pool's real page stride and every index step lands a
-/// fraction of a page in — fluent text built from another request's keys, from a CLEAN BAKE, with every
-/// counter green. `zz_skip_addr_computed_from_our_own_emission.rs` recomputes dxp's own derivation off
-/// the emitted JSON for exactly this reason. ⛔ CHECK IT BEFORE BAKING; a card run cannot tell you.
-///
-/// `None` emits byte-for-byte what the ungathered assembler does — the indirect fields are absent from
-/// the descriptor when undeclared, which the gather-free test asserts rather than assumes.
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_off_phys_m_with_epilogue_gathered<
-    T: crate::collective::Tp,
-    O: crate::sdsc_abstract::KindTag,
-    E: crate::sdsc_abstract::KindTag,
->(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    form: SharedKernelBmmForm,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_place: OperandPlacement,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: crate::addr::DevOff,
-    o: &Stk<O>,
-    o_off: crate::addr::DevOff,
-    epi: &Stk<E>,
-    epi_off: crate::addr::DevOff,
-    epi_op_func: crate::superdsc_opspec::EpilogueOpFunc,
-    broadcast_dims: &[(&str, crate::superdsc_opspec::Scale)],
-    broadcast_batch: bool,
-    gather: Option<crate::superdsc_opspec::GatherIndex>,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<crate::emit::EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    // Same three offsets, from the same places, as the ungathered sibling — the activation's comes from
-    // its PLACEMENT, so this entry point cannot pair a law's pitch with a hand-added offset.
-    let (a_off_raw, w_off_raw, o_off_raw) = (
-        a_place.off().into_raw_elems(),
-        w_off.into_raw_elems(),
-        o_off.into_raw_elems(),
-    );
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    // ONE failure channel: the gather is attached inside the builder, so a shortfall arrives as the
-    // same `Err` the ungathered path already reports, at the same `cargo build`.
-    let op = super::opspec::matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        m,
-        n,
-        k,
-        batch,
-        form,
-        a_name,
-        w_name,
-        o_name,
-        a_off_raw,
-        w_off_raw,
-        o_off_raw,
-        <Fp16 as crate::superdsc_opspec::DataFormat>::DF,
-        Some(a_place.head_pitch()),
-        gather,
-    )
-    .map_err(|e| crate::superdsc_error::SuperDscError(format!("assemble_matmul {op_name}: {e}")))?;
-    assemble_from_opspec_with_epilogue(
-        op_name,
-        op,
-        epi,
-        epi_off,
-        epi_op_func,
-        broadcast_dims,
-        broadcast_batch,
-        sym_id_base,
-        layout,
-    )
-}
-
-/// [`assemble_matmul_off`] for the TRUE PER-BATCH (3-D-kernel) batchmatmul: ONE op covering
-/// `batch` kv-heads instead of `batch · gqa` per-head ops. See [`matmul_opspec_batched_off`] for
-/// the offset contract.
-///
-/// Same typed-operand discipline as [`assemble_matmul_off`] — activation is `RowBlocked`, the
-/// K/V cache is a `Kernel`, so addressing the cache as a non-Kernel does not type-check.
-#[allow(clippy::too_many_arguments)]
-pub fn assemble_matmul_batched_off<T: crate::collective::Tp, O: crate::sdsc_abstract::KindTag>(
-    op_name: &str,
-    m: MatM,
-    n: MatN,
-    k: MatK,
-    batch: MatY,
-    a: &Stk<crate::sdsc_abstract::RowBlockedTag>,
-    a_off: u32,
-    w: &Stk<crate::sdsc_abstract::KernelTag>,
-    w_off: u32,
-    o: &Stk<O>,
-    o_off: u32,
-    sym_id_base: &mut i64,
-    layout: Option<&BundleLayout>,
-) -> Result<EmittedOp<T>, crate::superdsc_error::SuperDscError> {
-    let (a_name, w_name, o_name) = (a.name(), w.name(), o.name());
-    let op = super::opspec::matmul_opspec_batched_off(
-        m, n, k, batch, a_name, w_name, o_name, a_off, w_off, o_off,
-    )
-    .map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched_off {op_name}: {e}"))
-    })?;
-    let folds = SdscFoldSet::new(op.iter.cores_used());
-    crate::emit::emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| {
-        crate::superdsc_error::SuperDscError(format!("assemble_matmul_batched_off {op_name}: {e}"))
-    })
-}
-
 /// THE CONTROL SET FOR [`out_width_the_weight_holds`], and the reason it is not vacuous.
 ///
 /// ⛔⛔⛔ THE GUARD UNDER TEST EXISTS BECAUSE AN INVENTED WIDTH IS A SILENT WRONG ANSWER, so a
@@ -1129,17 +670,11 @@ mod out_width_caps {
     }
 }
 
-// ⛔⛔⛔ WHAT WAS HERE, AND WHY IT IS GONE: `assemble_matmul_requests_off_maybe_epilogue` — the
-// per-batch-3-D-KERNEL bmm carrying a `RequestAxis`, built for the collapsed fold's two legs. Its form
-// is REFUTED ON CARD. A `[y,in,out]` kernel gives every core its own weight start, so with `mb` pinned
+// ⛔⛔⛔ THE PER-BATCH-3-D-KERNEL BMM THAT USED TO LIVE HERE IS REFUTED ON CARD. A `[y,in,out]`
+// kernel gives every core its own weight start, so with `mb` pinned
 // to 1 and a one-stick `out` the `y` split IS `numCoresUsed_`, and the launch faulted at
 // `job_bin_ptr + numCoresUsed_*128` — one flit past the program's per-core patch table — at rungs 2, 4
 // and 8 alike, syndrome `0xc00` / locator `0x2` / cases `[PrepZeroFlitCnt,PrepSwVer]` bit-identical with
 // only the index moving. Rung 4 closed it: `{mb:1, y:4}` is the on-hardware-proven solo-decode split, so
-// the split VALUE is exonerated and the kernel RANK is what the address is made of.
-//
-// The collapsed fold now emits one op per (request, kv head) through
-// `assemble_matmul_off_phys_m_with_epilogue` — the SHIPPED shared-2-D-kernel form, `y` on the GQA group —
-// and reaches request `r`'s block by a baked offset (`GatherScratch::kernel_row_off`). Nothing in
-// attention declares a 3-D kernel any more, which is asserted on the emitted descriptors by
-// `zz_the_declared_y_of_every_gathered_op`.
+// the split VALUE is exonerated and the kernel RANK is what the address is made of. Attention emits
+// no 3-D kernel; nothing here may reintroduce one for a per-batch form.

@@ -12,19 +12,17 @@
 //!   - [`matmul`] — the matmul family (plus its dim-vocabulary/cost-model-splitter helpers).
 //!
 //! All PRIMITIVE (non-decomposing: one `TileOp`/tiling call in, one `OpSpec`/`EmittedOp` out)
-//! TileIR→SdscOp entry points for these families live here for real — moved out of the live
-//! emitter (`crate::lower_subtile_tape_to_superdsc`), which now `use`s them by name so every
-//! existing unqualified call site there is unaffected. Re-exported flat at this module's own path
-//! (`crate::ir::bridge::tiled_op_sdsc_op::foo`) so no caller needed to change when this split from
-//! one file into three.
+//! TileIR→SdscOp entry points for these families live here; the emit layer (`crate::emit`) and the
+//! spyre crate's `lower_subtile_tape_to_superdsc` facade `use` them by name. Re-exported flat at
+//! this module's own path (`crate::ir::bridge::tiled_op_sdsc_op::foo`) so external callers resolve
+//! through it.
 //!
 //! The COMPOSITE-op decomposition itself (RoPE's rotate+xc+rs+add, AttnDecode's fused attention,
-//! SiluMul's internal multi-op sequence, and the `lower_*_node` dispatch functions) still lives in
-//! the live emitter: each of those already calls through to these families' functions as its own
-//! OWN primitive-op building blocks. RmsNorm's decomposition ([`rmsnorm`]) has moved here —
+//! SiluMul's internal multi-op sequence) lives in the walk (`crate::emit::whole_function`):
+//! each of those calls through to these families' functions as its own
+//! OWN primitive-op building blocks. RmsNorm's decomposition ([`rmsnorm`]) lives here —
 //! it is the first composite decomposer ported, matching torch-spyre's `spyre_rms_norm` exactly
-//! (see that module's doc). Migrating the *remaining* composite decomposers here too is real,
-//! ongoing work, not yet complete for RoPE/AttnDecode/SiluMul.
+//! (see that module's doc).
 //!   - [`rmsnorm`] — torch-spyre `spyre_rms_norm`, one formula for every row count.
 
 pub mod matmul;
@@ -33,11 +31,11 @@ pub mod reduce;
 pub mod rmsnorm;
 
 pub use matmul::{
-    RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul, assemble_matmul_batched_off,
-    assemble_matmul_batched_seeded, assemble_matmul_off, assemble_matmul_off_phys_m,
-    assemble_matmul_placed, assemble_matmul_rows, assemble_matmul_seeded, assemble_matmul_split,
-    assemble_matmul_windowed, matmul_opspec, matmul_opspec_batched, matmul_opspec_batched_off,
-    matmul_opspec_off, matmul_opspec_off_operands, matmul_opspec_split, try_assemble_matmul_seeded,
+    RowsOperand, RowsShape, SharedKernelBmmForm, assemble_matmul, assemble_matmul_off,
+    assemble_matmul_off_phys_m, assemble_matmul_placed, assemble_matmul_rows,
+    assemble_matmul_seeded, assemble_matmul_split, assemble_matmul_windowed, matmul_opspec,
+    matmul_opspec_off, matmul_opspec_off_operands, matmul_opspec_split,
+    try_assemble_matmul_seeded,
 };
 pub use pointwise::{
     BandAt, GatheredWords, IndexSelectPage, LandingOp, PageGatherRows, ScatterCopySpec, StickBands,
@@ -49,9 +47,9 @@ pub use pointwise::{
     scatter_copy_opspec, stick_bands_opspec, stick_permute_opspec, stick_runs_chunks,
 };
 pub use reduce::{
-    ReduceDivided, ReduceDivision, ReduceOffSpec, ReduceSplit, ScalingExtent, assemble_reduce,
-    assemble_reduce_df, assemble_reduce_off, assemble_reduce_off_divided, assemble_reduce_seeded,
-    assemble_reduce_split, reduce_opspec, reduce_opspec_df, reduce_opspec_off,
-    reduce_opspec_off_divided, win_reduce_accum, win_reduce_data,
+    ReduceDivision, ReduceOffSpec, ReduceSplit, ScalingExtent, assemble_reduce,
+    assemble_reduce_df, assemble_reduce_off, assemble_reduce_seeded, assemble_reduce_split,
+    reduce_opspec, reduce_opspec_df, reduce_opspec_off, reduce_opspec_off_divided,
+    win_reduce_accum, win_reduce_data,
 };
 pub use rmsnorm::{assemble_rmsnorm, assemble_rmsnorm_unit, assemble_tanhsoftcap};

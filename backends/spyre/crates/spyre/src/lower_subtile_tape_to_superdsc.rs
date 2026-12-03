@@ -31,10 +31,11 @@
 #![allow(non_snake_case)]
 
 pub use crate::ir::bridge::tiled_op_sdsc_op::matmul_opspec_off;
-// Re-exports: external crates reference these matmul-family functions directly through this
-// module's path (`scratchy-forward-compiler-macro`'s codegen: `superdsc::assemble_matmul`;
-// `scratchy-sdsc`'s emit.rs: `mono::assemble_matmul_split`) — keep those paths resolving after
-// the matmul family's real home moved to `ir::bridge::tiled_op_sdsc_op::matmul`.
+// Re-exports: this crate's own tests reference these matmul-family functions directly through
+// this module's path (`tests/element_torchspyre_parity.rs`: `superdsc::assemble_matmul_split`;
+// `tests/chunk_explore_is_the_groups.rs` and others: `superdsc::assemble_matmul`) — keep those
+// paths resolving after the matmul family's real home moved to
+// `ir::bridge::tiled_op_sdsc_op::matmul`.
 //
 // `assemble_matmul_seeded` / `assemble_matmul_off` moved from the private `use` above to this
 // `pub use` (2026-07-28): tests/element_torchspyre_parity.rs calls both through this module path,
@@ -1255,8 +1256,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // row-major identity (single stick) ⇒ NO RetileDescriptor (like the all-ones). The mq>1 cachewr
     // becomes matmul(kh[mqu,hd], I[hd,hd]) = kh, replacing the mqu·nqh·2 SlotSolo copies.
     //
-    // BUG #1 (found via a real pod trace, 20cf993a): `assemble_attn`'s GQA new_k/new_v replication
-    // (ir::bridge::tiled_op_sdsc_op::attn.rs, `attn_krep{h}`/`attn_vrep{h}`) references this SAME
+    // BUG #1 (found via a real pod trace, 20cf993a): the walk's GQA new_k/new_v replication
+    // (place.rs's `SynthRole::NewKRep`/`NewVRep`, wire `newkrep{h}`/`newvrep{h}`) references this SAME
     // `ident` tensor UNCONDITIONALLY — every model with attention, every mq, no env-var check at
     // all (the on-card multi-row plain copy is proven broken, so this IS the copy mechanism, not
     // an optional #3 optimization for it). But this placement was gated ONLY on the opt-in
@@ -1271,7 +1272,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ran for decode's own bundle at all. Confirmed by the worker's own hard-fail: decode's baked
     // bundle_layout.json genuinely never had IDENTITY_TID, exactly as this predicts. Moved OUTSIDE that
     // mq>1 guard so it runs for ANY AttnDecode node regardless of mq, matching the consumer's real,
-    // unconditional need (assemble_attn_head references `ident` at every mq, decode included).
+    // unconditional need (the replication references `ident` at every mq, decode included).
     // ⭐⭐ ONE IDENTITY PER DISTINCT ATTENTION HEAD DIM, NOT ONE AT THE MAX. The max-fold this
     // replaced sized the placement at the widest `AttnDecode` head dim while the VALUE was staged at
     // the base head dim — so on gemma-4 tiny-allglobal a `[64,64]` identity sat in a `[128,128]`
@@ -6779,8 +6780,8 @@ pub enum GroupKind<T: ktir_superdsc::collective::Tp> {
     /// property of the kind and must stay in ONE place; a gathered fold's passes communicate through a
     /// scratch they rewrite, an ungathered fold's do not, and that is the whole difference.
     PageFold { gathered: bool },
-    /// A GATHERED read outside any fold — the split-KV chunk's copies (`attn.rs`'s
-    /// `assemble_attn_chunk`), which pull every resident page through the index ONCE per launch.
+    /// A GATHERED read outside any fold — the split-KV chunk's copies, which pull every resident
+    /// page through the index ONCE per launch.
     /// Consecutive `Gathered` trips FUSE, but never with anything else: the group's `KvShifts::gathered`
     /// is what zeroes its KV page shift (the entries are absolute) and what tells the host this body
     /// needs its index staged, so a `Pure` op swept in would lose its page base, and a copy swept into
@@ -6852,7 +6853,7 @@ impl<T: ktir_superdsc::collective::Tp> GroupKind<T> {
     ///
     /// What stood here claimed two things, and both were false. It said gating on the gather "would put
     /// the decision in a second place (the trip carries no gather bit, so it would have to be threaded)":
-    /// [`EmittedOp::kv_gathered`] already exists, `attn.rs` already sets it from the same `gather` the
+    /// [`EmittedOp::kv_gathered`] already exists, the walk already sets it from the same `gather` the
     /// fold's own [`GatheredFold`] is built from, and [`launch_index`] already reads it one function
     /// away — so the bit was never absent, and carrying it in the KIND keeps the rule in exactly the one
     /// place that comment wanted. It also said "the ungathered fold loses nothing by it: fewer groups is
@@ -7193,17 +7194,9 @@ pub enum FoldGrouping {
 // since a session carries ONE intermediate stride.
 
 /// Trip kinds under a fold grouping: `Fused` folds the per-page fold back into the ordinary work so
-/// it merges with the neighbouring run. THE one place the two variants differ.
-/// The ops a bundle variant actually contains. `Fused` serves single-page contexts, which have no
-/// FULL pages at all, so their zero-masked fold is dropped outright — keeping it would add back the
-/// very launches this variant exists to avoid.
-pub fn ops_for_grouping<T: ktir_superdsc::collective::Tp>(
-    ops: &[EmittedOp<T>],
-    _fold: FoldGrouping,
-) -> Vec<&EmittedOp<T>> {
-    ops.iter().collect()
-}
-
+/// it merges with the neighbouring run. THE one place the two variants differ: the ops a bundle
+/// variant contains are the SAME under either grouping — the `Fused` difference is made here in
+/// the TRIP KINDS (a per-page fold is reclassified as `Pure`), never by dropping ops.
 fn trip_kinds_for<T: ktir_superdsc::collective::Tp>(
     ops: &[EmittedOp<T>],
     fold: FoldGrouping,
@@ -7426,7 +7419,7 @@ pub fn launch_index<T: ktir_superdsc::collective::Tp>(
             );
         }
     }
-    // FUSION CANDIDATES, MEASURED, not guessed from reading `attn.rs`. Every prior candidate list
+    // FUSION CANDIDATES, MEASURED, not guessed. Every prior candidate list
     // came from reading model-arch source; this walks the ACTUAL emitted
     // tape for whatever model/config is baking, generic across architectures (no attention-specific or
     // granite-specific logic below) — a `(matmul, next-op)` pair is a candidate iff they share a buffer
@@ -8220,8 +8213,9 @@ pub fn emit_bundle<T: ktir_superdsc::collective::Tp>(
 /// fused variant.
 ///
 /// ⛔ THE FUSED TWIN'S NAME KEYS OFF THE UNFILTERED OPS. The runtime finds a body's fused twin as
-/// `<split fp>f`, so the base hash must be the split body's, computed before `ops_for_grouping` drops
-/// anything. Hashing the trimmed list is what made the twin unfindable.
+/// `<split fp>f`, so the base hash must be the split body's — the ops are the SAME under either
+/// grouping (see [`trip_kinds_for`]), so no trimmed list ever enters a fingerprint. Hashing a
+/// trimmed list is what made the twin unfindable.
 ///
 /// ⛔⛔⛔ AND IT DIGESTS THE LAYOUT, BECAUSE THE OPS CANNOT. Two rungs can lower to BIT-IDENTICAL ops
 /// while their layouts differ: a packed prefill's seam bundles (embed, lm-head) are the same programs a
@@ -8508,16 +8502,6 @@ fn emit_bundle_inner<T: ktir_superdsc::collective::Tp>(
             e.op_name, e.time
         )));
     }
-
-    let kept: Vec<&EmittedOp<T>> = ops_for_grouping(ops, fold);
-    let filtered: Vec<EmittedOp<T>>;
-    let ops: &[EmittedOp<T>] = if kept.len() == ops.len() {
-        ops
-    } else {
-        // Rebuild the trimmed list by value only when something was actually dropped.
-        filtered = kept.into_iter().map(EmittedOp::shallow_copy).collect();
-        &filtered
-    };
 
     // ⭐ ONE SHARED KTIR, TWO CONSUMERS. `-Fspyre-emu` runs the group's own programs directly, so
     // the group IS the result — nothing is staged and nothing is submitted. `-Fspyre-lower` (and so
@@ -9506,7 +9490,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         sdsc_ops.len(),
     );
 
-    // ── from here down this is main's block, verbatim ──
+    // ── from here down this block is main's, ported ──
     let shifts = {
         let _pc = crate::pc::Pc::start("launch");
         launch_index(&sdsc_ops, fold)
@@ -9570,15 +9554,10 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
     )
 }
 
-// NOTE — STILL TO MIRROR FROM THE FIXTURE (the dsc tile-schedule internals, the
-// hard tail of the emitter): the per-`dscs_` entry fields T_/Tel_/P_/Pel_/B_/
-// ChipD_/CoreD_/CoreletD_/loopOrder_/loopProperties_/dataStageParam_/
-// scheduleTree_ (per-core HBM start addresses via affine folds)/primaryDsInfo_/
-// labeledDs_ (memOrg_ hbm/lx/l0)/computeOp_/pdsRelation_/pcfg_/target_. These
-// come from torch-spyre scheduler.py + scratchpad planning; emitted next,
-// matmul-first (mirror sdsc_bmm_autoBuffer.json), then add/mul/silu/rmsnorm/
-// softmax, then the SubtileIR walk. Each on-card dxp failure during the in-
-// scratchy AoT bake becomes a build-time guard (guard_superdsc_crash_patterns).
+// NOTE — the dsc tile-schedule internals this emitter once still had to mirror
+// (T_/Tel_/P_/Pel_/B_/ChipD_/CoreD_/CoreletD_/loopOrder_/loopProperties_/
+// dataStageParam_/scheduleTree_/primaryDsInfo_/labeledDs_/computeOp_/
+// pdsRelation_/pcfg_/target_) are all emitted now, through `ktir_superdsc::wire`.
 
 #[cfg(test)]
 mod tests {
@@ -10371,7 +10350,7 @@ mod tests {
         // must be a genuine no-op, never a panic — `matmul_dims` omits "y" entirely at batch==1, and
         // `batch_dim_name()` reporting `None` there is exactly what lets `attach_fused_epilogue` skip
         // marking it instead of reaching for a dim that does not exist (the caller-side bug class
-        // this mechanism replaces: attn.rs no longer computes "is this op batched" itself to decide
+        // this mechanism replaces: nothing re-computes "is this op batched" itself to decide
         // whether "y" is safe to name).
         let mut op = matmul_opspec(384, 384, 64, 1, "Tensor0", "Tensor1", "Tensor2").unwrap();
         assert_eq!(

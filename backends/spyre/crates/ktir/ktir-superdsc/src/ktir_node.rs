@@ -78,7 +78,7 @@ ktir_core::with_variant_names! {
         /// `a - b`. `OpFunc::Subtract`, dxp `"sub"`.
         Sub,
         // ── UNARY (`OpFunc` + `op_func_from_str` arm already existed for every one) ──
-        /// `e^x`. Live on card already via the attention softmax (`attn.rs`).
+        /// `e^x`. Live on card already via the attention softmax (`whole_function.rs`).
         Exp,
         /// `ln(x)`. The card's own `log` opFunc (`OpFuncs::LOG_FWD`, `arch_enums.cpp`) —
         /// the on-card Gumbel noise's `g = -log(-log(u))` (front-b-noise, auditor order
@@ -107,9 +107,9 @@ ktir_core::with_variant_names! {
         /// `x·tanh(ln(1 + e^x))`.
         Mish,
         // ── BINARY ──
-        /// `a / b`. Live on card already via the attention rescale (`attn.rs`).
+        /// `a / b`. Live on card already via the attention rescale (`whole_function.rs`).
         RealDiv,
-        /// `max(a, b)`. Live on card already via the attention running max (`attn.rs`) and the fp8
+        /// `max(a, b)`. Live on card already via the attention running max (`whole_function.rs`) and the fp8
         /// quantiser's clamp (`ktir_matmul_fp8.rs`).
         Maximum,
         /// `min(a, b)`. Live on card already via the fp8 quantiser's clamp (`ktir_matmul_fp8.rs`).
@@ -183,9 +183,8 @@ impl Elementwise {
 /// refused by name rather than silently lowered as the nearest one — arrive only as a stated kind. And the
 /// label is currently UNCHECKED: `elementwise` emits its op-func string from the kind alone and never
 /// inspects the ops, so a mislabelled program lowers to the wrong descriptor silently. The crate already
-/// has the antidote pattern three times over (`program_rmsnorm_eps`, `program_scalarmul_scale`,
-/// `program_score_scale`, the last of which `attn_at` uses to PROVE a caller's value matches the
-/// program's). Applying it here — deriving the kind and refusing a disagreement — is the outstanding work,
+/// has the antidote pattern twice over (`program_rmsnorm_eps`, `program_scalarmul_scale`). Applying it
+/// here — deriving the kind and refusing a disagreement — is the outstanding work,
 /// and until then a producer that could state the fact from its own ops is being asked to classify by hand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Program {
@@ -438,7 +437,7 @@ pub enum Program {
     /// `gamma` row `[1, D]` shared across heads, the flatten's output `t_out`);
     /// TWO in the unit form (no gamma). Which form a program is — and the head
     /// count, width and gain convention — is derived at the door from the
-    /// program's own views, the same way [`Program::Attn`]'s geometry is: `x`
+    /// program's own views: `x`
     /// states `[m, H·D]`, `gamma` states `[1, D]` (or is absent), the output
     /// states `[m, H·D]` and its first access tile is one head's window
     /// `[m, D]`.
@@ -524,7 +523,7 @@ impl ActiveCap {
     ///
     /// Correct because the new-token block is already the `first` block: with `first` it writes
     /// `run_m`/`run_l`/`run_o` directly rather than folding, and the finalize is `out = run_o / run_l`
-    /// — which for a single block is exactly `exp(s - max) / sum`. (`assemble_attn`'s note that the
+    /// — which for a single block is exactly `exp(s - max) / sum`. (The old emitter's note that the
     /// seed "is still followed by at least one prefix-block combine" describes the numerical ORDERING
     /// argument for seeding from the new block, not a correctness requirement for a combine to exist.)
     ///
@@ -569,9 +568,7 @@ impl ActiveCap {
     /// Empty when `cap` is small enough that no interior rung fits (⇒ single full-cap bundle = disabled).
     pub fn decode_ladder(cap: u32) -> Vec<ActiveCap> {
         let stick = Fp16::ELEMS_PER_STICK;
-        // THE LADDER, and there is no other. It used to sit behind
-        // `SCRATCHY_SUPERDSC_DECODE_RUNGS`, so which rungs a bundle baked depended on the shell
-        // that ran the build.
+        // THE LADDER, and there is no other.
         //
         // Geometric: each rung bounds the decode sweep to ~2x the true length. The low rungs
         // (64/128/256) recover short-context tok/s; the high rungs (1024/2048) keep long context
@@ -644,8 +641,8 @@ pub struct KtirNode {
     ///
     /// ⛔ AND IT CANNOT BE THE PROGRAM'S NAME. A program is named `<kind>_s<node index>` and MUST be
     /// (the emulator keys functions by name and the front end column-chunks one wide node into
-    /// several nodes sharing ONE output tensor, so `_o{tid}` collides — MEASURED, see the deleted
-    /// builder's note). So the node's output tensor is stated here, by the producer that built both halves.
+    /// several nodes sharing ONE output tensor, so `_o{tid}` collides — MEASURED).
+    /// So the node's output tensor is stated here, by the producer that built both halves.
     ///
     /// ⭐ THIS ONE STAYS, AND IT IS A BINDING, NOT A SIDECAR. Unlike the shapes and the constants that
     /// used to sit beside it, no reading can recover this: the extraction's parameters are the staging

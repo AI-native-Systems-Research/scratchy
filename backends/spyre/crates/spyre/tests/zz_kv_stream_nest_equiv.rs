@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! ⛔⛔⛔ THE LAST TWO HAND-SUMMED ADDRESSES IN THE ATTENTION EMITTER, PINNED BEFORE THEY ARE REPLACED.
 //!
-//! `attn.rs:728` and `:982` both read the kv stream as
+//! Two attention-emitter sites both read the kv stream as
 //!     `rc_of(mq, nkvh * hd, j * stick, kvh * hd + sl * stick)`
 //! — a COLUMN built by hand from two products of DIFFERENT UNITS (kv-head x head_dim, slab x lanes) plus a
 //! ROW built from another (sub-block x lanes). That is the exact expression shape this file has already been
