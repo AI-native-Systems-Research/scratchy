@@ -336,27 +336,139 @@ fn choose(
         .iter()
         .filter_map(|&tid| {
             let name = crate::place::act_name(tid);
-            let shares = by_tensor.get(name.as_str())?;
+            let per_core = one_slice(by_tensor.get(name.as_str())?)?;
             let lifetime = *life.get(name.as_str())?;
-            let LxShare::Slices { corners, .. } = shares.first()? else {
-                return None;
-            };
-            // Every op starts each core's slice alike; the slice reaches as far as any op reads it
-            // (a stick-plane window reaches its plane, `emit::stick_plane`).
-            let mut per_core = 0u64;
-            shares
-                .iter()
-                .all(|s| match s {
-                    LxShare::Slices { bytes, corners: c } if c == corners => {
-                        per_core = per_core.max(*bytes);
-                        true
-                    }
-                    _ => false,
-                })
-                .then_some((tid, per_core, lifetime))
+            Some((tid, per_core, lifetime))
         })
         .collect();
     place(&candidates, free)
+}
+
+/// ⭐ THE RESIDENCY LAW — the slice of a tensor every op touching it hands each core, when they all
+/// hand out the same one: each core's bytes, as far as any op reads them (a stick-plane window
+/// reaches its plane, `emit::stick_plane`). `None` when one op slices it otherwise, walks it a trip
+/// at a time, reads it through an index or from an offset, or needs it core-local by its form.
+fn one_slice(shares: &[&LxShare]) -> Option<u64> {
+    let LxShare::Slices { corners, .. } = shares.first()? else {
+        return None;
+    };
+    let mut per_core = 0u64;
+    shares
+        .iter()
+        .all(|s| match s {
+            LxShare::Slices { bytes, corners: c } if c == corners => {
+                per_core = per_core.max(*bytes);
+                true
+            }
+            _ => false,
+        })
+        .then_some(per_core)
+}
+
+/// One program of a bundle, as the bundle's probe lowered it ([`plan_bundle`]): each op's buffers,
+/// with whether the op reads each, and the touches the probe logged while the program lowered.
+pub struct ProgramProbe {
+    pub ops: Vec<Vec<(String, bool)>>,
+    pub touches: Vec<LxTouch>,
+}
+
+/// A value [`plan_bundle`] keeps in LX: its tensor, one core's slice, and its offset in the bytes
+/// the plan holds ([`BundlePlan::reach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BundlePin {
+    pub tid: u32,
+    pub per_core: u64,
+    pub at: u64,
+}
+
+/// What [`plan_bundle`] keeps in LX, and the bytes per core they need together.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundlePlan {
+    pub pins: Vec<BundlePin>,
+    pub reach: u64,
+}
+
+/// ⭐ THE BUNDLE'S SCRATCHPAD PLAN — torch-spyre plans every buffer of its graph, and [`plan`] sees
+/// one program at a time, so a value one program writes and a LATER program of the same bundle reads
+/// (a norm's output into the fp8 quantize, a dequantized matmul into silu·mul) made an HBM round trip
+/// between them. This plans those, over every program of every bundle in program order, by the same
+/// law as within a program. A value is kept when:
+/// - it is an intermediate the bundle places (`intermediate` names it), never a step input, an output,
+///   a weight, a KV page or the receive window;
+/// - no collective sends it (`apart`): a send reads its operand from HBM;
+/// - exactly one bundle touches it, and in it more than one program;
+/// - the first op to touch it writes it and the last one reads it, so it is born and dies inside the
+///   bundle — a value carried from one layer's replay to the next, or read by the host or by a later
+///   bundle, is not;
+/// - every op touching it hands each core the same slice ([`one_slice`]).
+///
+/// The kept values are placed by their lifetimes, in program steps, within `room` bytes ([`place`]).
+pub fn plan_bundle(
+    bundles: &[Vec<ProgramProbe>],
+    intermediate: impl Fn(&str) -> Option<u32>,
+    apart: &BTreeSet<u32>,
+    room: u64,
+) -> BundlePlan {
+    /// What the walk below learns of one buffer.
+    struct Seen {
+        bundles: BTreeSet<usize>,
+        programs: BTreeSet<usize>,
+        first_writes: bool,
+        last_reads: bool,
+        life: Lifetime,
+    }
+    let mut seen: BTreeMap<&str, Seen> = BTreeMap::new();
+    let mut shares: BTreeMap<&str, Vec<&LxShare>> = BTreeMap::new();
+    let mut step = 0usize;
+    for (b, programs) in bundles.iter().enumerate() {
+        for program in programs {
+            for (buffer, reads) in program.ops.iter().flatten() {
+                let s = seen.entry(buffer.as_str()).or_insert_with(|| Seen {
+                    bundles: BTreeSet::new(),
+                    programs: BTreeSet::new(),
+                    first_writes: !*reads,
+                    last_reads: *reads,
+                    life: Lifetime {
+                        start: step,
+                        end: step + 1,
+                    },
+                });
+                s.bundles.insert(b);
+                s.programs.insert(step);
+                s.last_reads = *reads;
+                s.life.end = step + 1;
+            }
+            for t in &program.touches {
+                shares.entry(t.tensor.as_str()).or_default().push(&t.share);
+            }
+            step += 1;
+        }
+    }
+    let candidates: Vec<(u32, u64, Lifetime)> = seen
+        .iter()
+        .filter(|(_, s)| {
+            s.bundles.len() == 1 && s.programs.len() > 1 && s.first_writes && s.last_reads
+        })
+        .filter_map(|(&name, s)| {
+            let tid = intermediate(name).filter(|tid| !apart.contains(tid))?;
+            let per_core = one_slice(shares.get(name)?)?;
+            Some((tid, per_core, s.life))
+        })
+        .collect();
+    let pins: Vec<BundlePin> = place(&candidates, room)
+        .into_iter()
+        .map(|c| BundlePin {
+            tid: c.tid,
+            per_core: c.per_core,
+            at: c.at,
+        })
+        .collect();
+    let reach = pins
+        .iter()
+        .map(|p| p.at + pin_bytes(p.per_core))
+        .max()
+        .unwrap_or(0);
+    BundlePlan { pins, reach }
 }
 
 /// torch-spyre's greedy placement (`GreedyLayoutSolver.plan_layout`, `greedy_solver.py`) of each
@@ -548,5 +660,91 @@ mod tests {
             "acc: seeded before the body, carried through it"
         );
         assert_eq!(span("out"), (5, 6), "out: after the walk");
+    }
+
+    /// One program as the bundle's probe sees it: `(buffer, reads)` per op, and the slices its ops
+    /// hand each buffer.
+    fn program(ops: &[&[(&str, bool)]], touches: &[(&str, LxShare)]) -> ProgramProbe {
+        ProgramProbe {
+            ops: ops
+                .iter()
+                .map(|op| op.iter().map(|&(b, r)| (b.to_string(), r)).collect())
+                .collect(),
+            touches: touches
+                .iter()
+                .map(|(t, share)| touch("op", t, share.clone()))
+                .collect(),
+        }
+    }
+
+    /// ⭐ THE BUNDLE'S VERDICTS, one value each: kept when one program writes it, a later program of
+    /// the same bundle reads it last, and every op slices it alike; left in HBM when it is a collective's
+    /// operand, touched by a second bundle, read before it is written (a value one layer hands the
+    /// next), written last (read by the host or a later bundle), sliced two ways, touched by one
+    /// program only, or not an intermediate the bundle places.
+    #[test]
+    fn a_value_stays_in_lx_across_programs_only_when_it_lives_and_dies_in_one_bundle() {
+        let even = slices(128, &[0, 64, 128, 192]);
+        let w = |t: &'static str| (t, false);
+        let r = |t: &'static str| (t, true);
+        let body = vec![
+            program(
+                &[
+                    &[r("t1"), w("t2")],
+                    &[w("t3"), w("t4"), w("t5"), w("t6"), w("t7")],
+                ],
+                &[
+                    ("t2", even.clone()),
+                    ("t3", even.clone()),
+                    ("t4", even.clone()),
+                    ("t5", even.clone()),
+                    ("t6", even.clone()),
+                    ("t7", even.clone()),
+                ],
+            ),
+            program(
+                &[&[
+                    r("t2"),
+                    r("t3"),
+                    r("t4"),
+                    r("t5"),
+                    r("t6"),
+                    r("t7"),
+                    w("t1"),
+                ]],
+                &[
+                    ("t2", even.clone()),
+                    ("t3", even.clone()),
+                    ("t4", even.clone()),
+                    ("t5", slices(128, &[0, 0, 0, 0])),
+                    ("t6", even.clone()),
+                    ("t7", even.clone()),
+                ],
+            ),
+            program(&[&[w("t8"), r("t8")]], &[("t8", even.clone())]),
+        ];
+        let suffix = vec![program(&[&[r("t4")]], &[("t4", even.clone())])];
+        let placed: BTreeSet<&str> = ["t1", "t2", "t3", "t4", "t5", "t6", "t8"].into();
+        let apart: BTreeSet<u32> = [3].into();
+        let plan = plan_bundle(
+            &[body, suffix],
+            |name| {
+                placed
+                    .contains(name)
+                    .then(|| name[1..].parse().expect("a test tensor is `t` and its id"))
+            },
+            &apart,
+            1 << 20,
+        );
+        assert_eq!(
+            plan.pins
+                .iter()
+                .map(|p| (p.tid, p.per_core))
+                .collect::<Vec<_>>(),
+            [(2, 128), (6, 128)],
+            "t2 and t6 kept; t1 read before it is written, t3 a collective's operand, t4 read by a \
+             second bundle, t5 sliced two ways, t7 not an intermediate, t8 one program's own"
+        );
+        assert_eq!(plan.reach, 256, "t2 and t6 live together, one slot each");
     }
 }

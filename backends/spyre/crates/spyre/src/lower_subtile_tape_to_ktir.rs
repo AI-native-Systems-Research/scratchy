@@ -3375,6 +3375,99 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             })?;
         }
     }
+    // ⭐ THE BUNDLES' SCRATCHPAD PLAN — the values one program writes and a later program of the
+    // same bundle reads, which no program's own plan can keep in LX
+    // ([`ktir_superdsc::emit::lx_plan::plan_bundle`]). Every program has now lowered into the layout,
+    // so its own plans, pins and slots are fixed: the probe lowers each program again, over a copy
+    // of the declared layout with the scratchpad probe on (every program replays the plan it
+    // declared, so this is one more walk, not a plan per program), and logs how every op slices
+    // every tensor. The values kept go in the bytes no program held ([`BundleLayout::lx_unused_room`]),
+    // so nothing any program lowers lands on one while it lives; the real pass then reads and
+    // writes them in LX.
+    {
+        let probe = bundle_layout.clone();
+        *probe.lx_probe.borrow_mut() = Some(Vec::new());
+        // A send reads its collective's operand from HBM, so no operand is a candidate.
+        let mut apart: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        let mut bundles_probed: Vec<Vec<ktir_superdsc::emit::lx_plan::ProgramProbe>> = Vec::new();
+        for ops in std::iter::once(&prefix)
+            .chain(body_op_lists.iter().copied())
+            .chain(std::iter::once(&suffix))
+        {
+            let mut probe_syms: i64 = 0;
+            let mut probe_fp8 =
+                ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
+            let mut programs = Vec::new();
+            for e in ops.iter() {
+                apart.extend(e.tp_consume.map(|c| c.operand.tid()));
+                let Some(k) = e.ktir.as_ref() else { continue };
+                // The declare pass's own skip: an emulator bake declares no program binding the KV
+                // cache.
+                if !cfg!(feature = "spyre-lower")
+                    && k.bindings.iter().any(|b| pools.contains(&b.get()))
+                {
+                    continue;
+                }
+                let logged = probe.lx_probe.borrow().as_ref().map_or(0, Vec::len);
+                let lowered = crate::ktir_superdsc_door::lower::<T>(
+                    k,
+                    &mut probe_syms,
+                    Some(&probe),
+                    &mut probe_fp8,
+                )
+                .map_err(|err| {
+                    SuperDscError(format!(
+                        "{}: probing the bundle's scratchpad plan: {}",
+                        e.op_name, err.message
+                    ))
+                })?;
+                let touches = probe
+                    .lx_probe
+                    .borrow()
+                    .as_ref()
+                    .map(|log| log[logged..].to_vec())
+                    .unwrap_or_default();
+                programs.push(ktir_superdsc::emit::lx_plan::ProgramProbe {
+                    ops: lowered
+                        .iter()
+                        .map(|o| {
+                            o.arg_bindings
+                                .iter()
+                                .map(|a| (a.buffer.clone(), a.is_input))
+                                .collect()
+                        })
+                        .collect(),
+                    touches,
+                });
+            }
+            bundles_probed.push(programs);
+        }
+        // The bundle's own intermediates, by the name its programs bind them under.
+        let intermediates: std::collections::HashMap<String, u32> = bundle_layout
+            .placements
+            .iter()
+            .filter(|(_, p)| p.role == ktir_superdsc::placement::SegRole::Intermediate)
+            .map(|(&tid, _)| (ktir_superdsc::place::act_name(tid), tid))
+            .collect();
+        let plan = ktir_superdsc::emit::lx_plan::plan_bundle(
+            &bundles_probed,
+            |name| intermediates.get(name).copied(),
+            &apart,
+            bundle_layout.lx_unused_room(),
+        );
+        if !plan.pins.is_empty() {
+            let window = bundle_layout.reserve_lx_above_peak(plan.reach);
+            for pin in &plan.pins {
+                bundle_layout.synth_lx_planned(
+                    ktir_superdsc::place::SynthId::Act(pin.tid),
+                    ktir_superdsc::placement::LxPin {
+                        per_core: pin.per_core,
+                        at: window.base() + pin.at,
+                    },
+                );
+            }
+        }
+    }
     // Device re-tile manifest: each matmul kernel weight (layer 0) + its per-layer
     // copies → a RetileDescriptor built SOLELY from the DeviceTileLayout witness (the
     // SAME source per_core_addr uses for the stride), so the shim's host re-tile and the

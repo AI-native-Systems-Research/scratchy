@@ -1425,6 +1425,39 @@ impl BundleLayout {
         a.next_down - a.next
     }
 
+    /// The bytes no core-local pin and no op-local slot has ever held: from the highest the cursor
+    /// reached ([`LxAlloc::peak`]) up to the op-local slots. What the bundle's scratchpad plan
+    /// ([`crate::emit::lx_plan::plan_bundle`]) may take once every program has lowered into the
+    /// layout.
+    pub fn lx_unused_room(&self) -> u64 {
+        let a = self.lx.borrow();
+        a.next_down - a.peak
+    }
+
+    /// Reserve `bytes` above every byte a program's pin, plan or slot has held
+    /// ([`Self::lx_unused_room`]) for the bundle's scratchpad plan. No program lowered so far lands
+    /// there, so a value kept from one program to a later one is never overwritten while it lives;
+    /// every pin declared after it lands past it.
+    ///
+    /// ⛔ PANICS past the op-local slots, as [`Self::reserve_lx_plan`] does.
+    pub fn reserve_lx_above_peak(&self, bytes: u64) -> LxPlanWindow {
+        let mut a = self.lx.borrow_mut();
+        let base = a.peak;
+        assert!(
+            lx_window_fits(base + bytes - LX_PIN_BASE, a.op_local_bytes),
+            "the bundle's scratchpad plan of {bytes} B per core overflows the frontend's LX window at \
+             {base}, meeting the {} B of op-local slots reserved against the {LX_PIN_END} boundary — \
+             it sized itself against the room no program held (`lx_unused_room`)",
+            a.op_local_bytes
+        );
+        a.next = base + bytes;
+        a.peak = a.next;
+        LxPlanWindow {
+            base,
+            end: base + bytes,
+        }
+    }
+
     /// Declare a PLANNED tensor core-local at its pin ([`Self::lx_planned`]), inside the window the
     /// plan reserved ([`Self::reserve_lx_plan`]) — the same declaration as
     /// [`Self::synth_lx_core_local`], at the plan's address instead of the next free one. Idempotent
