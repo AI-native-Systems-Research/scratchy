@@ -2130,7 +2130,9 @@ fn model_params_from_json(
         bounds.insert("target_num_experts".to_string(), target_experts);
     }
     let rope_scaling = extract_rope_scaling(json);
-    let rope_scaling_hash = json.get("rope_scaling").map(hash_json_value);
+    let rope_scaling_hash = json
+        .get("rope_scaling")
+        .map(scratchy_forward_compiler::hash_json_value);
     let mrope_section = extract_mrope_section(json);
     let arch = resolve_arch_spec(spec, json, source_stem);
     let expert_activation = ExpertActivation::of(json);
@@ -2662,53 +2664,6 @@ fn extract_mrope_section(json: &serde_json::Value) -> Option<[u32; 3]> {
     let b = arr[1].as_u64()? as u32;
     let c = arr[2].as_u64()? as u32;
     Some([a, b, c])
-}
-
-/// Macro-side mirror of `scratchy_forward_compiler::hash_json_value` — the
-/// macro can't depend on `scratchy-forward-compiler` (cycle), so the same
-/// function body is duplicated here. Changes MUST stay in lockstep:
-/// the manifest hash baked at compile time only matches the
-/// runtime hash if both hashers agree bit-for-bit.
-fn hash_json_value(v: &serde_json::Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    fn recurse<H: Hasher>(v: &serde_json::Value, h: &mut H) {
-        match v {
-            serde_json::Value::Null => 0u8.hash(h),
-            serde_json::Value::Bool(b) => {
-                1u8.hash(h);
-                b.hash(h);
-            }
-            serde_json::Value::Number(n) => {
-                2u8.hash(h);
-                let f = n.as_f64().unwrap_or(0.0);
-                f.to_bits().hash(h);
-            }
-            serde_json::Value::String(s) => {
-                3u8.hash(h);
-                s.hash(h);
-            }
-            serde_json::Value::Array(arr) => {
-                4u8.hash(h);
-                arr.len().hash(h);
-                for v in arr {
-                    recurse(v, h);
-                }
-            }
-            serde_json::Value::Object(obj) => {
-                5u8.hash(h);
-                let mut keys: Vec<&String> = obj.keys().collect();
-                keys.sort();
-                keys.len().hash(h);
-                for k in keys {
-                    k.hash(h);
-                    recurse(&obj[k], h);
-                }
-            }
-        }
-    }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    recurse(v, &mut h);
-    h.finish()
 }
 
 /// Parse the `rope_scaling` subobject into a [`RopeScaling`]. Returns

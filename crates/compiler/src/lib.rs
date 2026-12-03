@@ -184,9 +184,9 @@ pub use scratchy_tensors::GpuWeightsHandle;
 /// `type` + `max_position_embeddings` but different `short_factor` /
 /// `long_factor` vectors (Phi-3.5-mini vs Phi-3-mini-128k,
 /// Phi-4-mini-instruct vs Phi-4-mini-reasoning). The macro's
-/// `emit_fingerprint_check` bakes the manifest's hash as a `u64`
-/// literal; the executor passes the live HF config's hash via
-/// `HfFingerprint::rope_scaling_hash`.
+/// `emit_fingerprint_check` bakes this function's hash of the manifest
+/// as a `u64` literal; the executor passes this function's hash of the
+/// live HF config via `HfFingerprint::rope_scaling_hash`.
 pub fn hash_json_value(v: &serde_json::Value) -> u64 {
     use std::hash::{Hash, Hasher};
     fn recurse<H: Hasher>(v: &serde_json::Value, h: &mut H) {
