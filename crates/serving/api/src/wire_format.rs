@@ -18,9 +18,21 @@ pub struct WireFormats {
 }
 
 /// A tool call opened by `<tool_call>` with a JSON object for its body, as the template
-/// writes it inside a Jinja string (`\n{\"`) or as raw text.
+/// writes it inside a double-quoted Jinja string (`\n{\"`), inside a single-quoted one
+/// (`\n{"`, the assistant turn's `'\n<tool_call>\n{"name": "'`), or as raw text.
 fn json_tool_call(template: &str) -> bool {
-    template.contains(r#"<tool_call>\n{\""#) || template.contains("<tool_call>\n{\"")
+    template.contains(r#"<tool_call>\n{\""#)
+        || template.contains(r#"<tool_call>\n{""#)
+        || template.contains("<tool_call>\n{\"")
+}
+
+/// A bare JSON call the template asks for in its own words: an object with the function's
+/// `name` and its `parameters`, the JSON the `llama3_json` parser reads, with no
+/// `<|python_tag|>` before it.
+fn json_parameters_call(template: &str) -> bool {
+    template.contains(
+        r#"{"name": function name, "parameters": dictionary of argument name and its value}"#,
+    )
 }
 
 /// The tool-call format of a template.
@@ -38,7 +50,8 @@ fn tool(template: &str) -> Option<&'static str> {
     {
         // Role-tagged turns, with calls after `<|tool_call|>` or `<tool_call>`.
         Some("granite")
-    } else if template.contains("<|python_tag|>") {
+    } else if template.contains("<|python_tag|>") || json_parameters_call(template) {
+        // `<|python_tag|>` calls, or `{"name": .., "parameters": ..}` JSON.
         Some("llama3_json")
     } else if json_tool_call(template) {
         // `<tool_call>\n{"name": .., "arguments": ..}\n</tool_call>`.
@@ -78,7 +91,8 @@ pub fn wire_formats(template: Option<&str>) -> WireFormats {
 mod tests {
     use super::*;
 
-    /// Each fixture is a marker snippet copied from a published chat template.
+    /// Each fixture is a marker snippet copied from a published chat template, or a whole
+    /// published template.
     fn fixture(name: &str) -> &'static str {
         match name {
             "gemma4" => include_str!("../tests/fixtures/wire_format/gemma4.jinja"),
@@ -91,10 +105,19 @@ mod tests {
                 include_str!("../tests/fixtures/wire_format/granite_role_xml.jinja")
             }
             "llama3_json" => include_str!("../tests/fixtures/wire_format/llama3_json.jinja"),
+            "llama3_json_parameters" => {
+                include_str!("../tests/fixtures/wire_format/llama3_json_parameters.jinja")
+            }
             "hermes_think" => include_str!("../tests/fixtures/wire_format/hermes_think.jinja"),
             "hermes" => include_str!("../tests/fixtures/wire_format/hermes.jinja"),
+            "hermes_escaped_newline" => {
+                include_str!("../tests/fixtures/wire_format/hermes_escaped_newline.jinja")
+            }
             "harmony" => include_str!("../tests/fixtures/wire_format/harmony.jinja"),
             "xml_args_think" => include_str!("../tests/fixtures/wire_format/xml_args_think.jinja"),
+            "xml_args_prompt_think" => {
+                include_str!("../tests/fixtures/wire_format/xml_args_prompt_think.jinja")
+            }
             "think_instructions" => {
                 include_str!("../tests/fixtures/wire_format/think_instructions.jinja")
             }
@@ -134,10 +157,29 @@ mod tests {
         assert_eq!(formats("llama3_json"), (Some("llama3_json"), None));
     }
 
+    /// A whole template that asks for `{"name": .., "parameters": ..}` JSON and renders an
+    /// assistant call as that JSON, with no `<|python_tag|>` anywhere.
+    #[test]
+    fn name_and_parameters_json_calls_select_llama3_json() {
+        let template = fixture("llama3_json_parameters");
+        assert!(!template.contains("<|python_tag|>"));
+        assert_eq!(formats("llama3_json_parameters"), (Some("llama3_json"), None));
+    }
+
     #[test]
     fn json_tool_call_bodies_select_hermes() {
         assert_eq!(formats("hermes"), (Some("hermes"), None));
         assert_eq!(formats("hermes_think"), (Some("hermes"), Some("qwen3")));
+    }
+
+    /// A whole template whose system prompt writes `{{\"name\"` (no `{\"` after the
+    /// `<tool_call>\n`), so only its assistant turn's single-quoted `'\n<tool_call>\n{"name": "'`
+    /// names the JSON body.
+    #[test]
+    fn a_json_body_in_a_single_quoted_string_selects_hermes() {
+        let template = fixture("hermes_escaped_newline");
+        assert!(!template.contains(r#"<tool_call>\n{\""#));
+        assert_eq!(formats("hermes_escaped_newline"), (Some("hermes"), None));
     }
 
     #[test]
@@ -148,6 +190,14 @@ mod tests {
     #[test]
     fn a_tool_call_without_a_json_body_selects_no_tool_parser() {
         assert_eq!(formats("xml_args_think"), (None, Some("qwen3")));
+    }
+
+    /// A whole template that renders `reasoning_content` in `<think>` and opens `<think>` in
+    /// the generation prompt, so the output carries only `</think>`, the qwen3 parser's shape;
+    /// its `<arg_key>` calls have no parser.
+    #[test]
+    fn prompt_opened_thinking_with_xml_args_selects_qwen3_reasoning_only() {
+        assert_eq!(formats("xml_args_prompt_think"), (None, Some("qwen3")));
     }
 
     #[test]
