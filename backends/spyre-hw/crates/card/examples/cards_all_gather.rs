@@ -40,8 +40,10 @@
 //! ```text
 //! cargo run --release -p scratchy-target-spyre-card --features snt1p0 --example cards_all_gather -- [[N]] [vendor|run2|alone2|split2]
 //! ```
-//! N defaults to every card this host's card table (`CardTable`) enumerates, opened by PCI
-//! address.
+//! N defaults to every card this host's card table (`CardTable`) enumerates that the world's
+//! claim can field: a card the claim refuses (it does not decode its memory, or a process holds
+//! it) is named on stdout and left out — the run path's own selection law, so a host with dead
+//! cards still exercises its live ones instead of dying at the first open.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -245,8 +247,26 @@ fn main() -> Result<()> {
     //    link and sends, not a tensor-parallel world). ──
     let table =
         scratchy_target_spyre_card::runtime::CardTable::enumerate().map_err(|e| anyhow!("{e}"))?;
-    let have = table.cards().len();
-    // `[N] mode`: N defaults to every card the host has, the mode to `vendor`.
+    // ── Every enumerated card as its own one-card table, claimed — the claim is the one judge
+    //    of drivability, and its refusal names the card. ──
+    let mut worlds: Vec<WorldCards<TpWorld<1>>> = Vec::new();
+    let mut pcis: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for card in table.cards() {
+        let one = CardTable::of([(card.index(), card.pci().to_string())]);
+        match WorldCards::claim(&one) {
+            Ok(world) => {
+                pcis.push(card.pci().to_string());
+                worlds.push(world);
+            }
+            Err(why) => refused.push(format!("{why}")),
+        }
+    }
+    for why in &refused {
+        println!("refused: {why}");
+    }
+    let have = worlds.len();
+    // `[N] mode`: N defaults to every claimable card the host has, the mode to `vendor`.
     let mut args = std::env::args().skip(1);
     let (n, mode) = match args.next().as_deref() {
         None => (have, Mode::Vendor),
@@ -263,25 +283,17 @@ fn main() -> Result<()> {
     };
     ensure!(
         n >= 2 && n <= have,
-        "N={n}: needs 2..={have} cards (senlib enumerates {have})"
+        "N={n}: needs 2..={have} claimable cards (senlib enumerates {}, refused {})",
+        table.cards().len(),
+        refused.len()
     );
-    let pcis: Vec<String> = table.cards()[..n]
-        .iter()
-        .map(|c| c.pci().to_string())
-        .collect();
-    let own: Vec<CardTable> = table.cards()[..n]
-        .iter()
-        .map(|c| CardTable::of([(c.index(), c.pci().to_string())]))
-        .collect();
+    worlds.truncate(n);
+    pcis.truncate(n);
 
     // ── Phase 1: open every card, in parallel — each bring-up is ~5.7 s, and every open runs
     //    on its own thread (`open_cards` spawns, `join_opens` joins only after every open is
     //    already in flight). ──
     let t = Instant::now();
-    let worlds: Vec<WorldCards<TpWorld<1>>> = own
-        .into_iter()
-        .map(|one| WorldCards::claim(&one).map_err(|e| anyhow!("{e}")))
-        .collect::<Result<_>>()?;
     let opens: Vec<_> = worlds.iter().map(|w| w.open_cards()).collect();
     let opened: Vec<_> = opens
         .into_iter()
@@ -493,8 +505,8 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                     "split2: sends submitted; synchronizing the sends ALONE (a hang here = the \
                      message-1 send never retires; retiring sends = the wait is the stuck CB)"
                 );
-                for j in 0..n {
-                    streams[j]
+                for (j, stream) in streams.iter().enumerate() {
+                    stream
                         .synchronize()
                         .map_err(|e| anyhow!("card {j}: synchronize after the sends: {e}"))?;
                 }
@@ -523,9 +535,9 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                     );
                 }
                 println!("split2: submitting the waits (a hang here = the wait cannot consume)");
-                for i in 0..n {
+                for (i, stream) in streams.iter().enumerate() {
                     let items = waits(i);
-                    streams[i]
+                    stream
                         .submit_batch(&items, true, None)
                         .map_err(|e| anyhow!("card {i} waits ({} items): {e}", items.len()))?;
                 }
@@ -569,8 +581,8 @@ fn exchange(cards: &[CardRuntime<'_>], n: usize, mode: Mode) -> Result<()> {
                 }
             }
             println!("synchronizing (a wedged wait hangs here; the census above is the verdict)");
-            for j in 0..n {
-                streams[j]
+            for (j, stream) in streams.iter().enumerate() {
+                stream
                     .synchronize()
                     .map_err(|e| anyhow!("card {j}: synchronize after the exchange: {e}"))?;
             }

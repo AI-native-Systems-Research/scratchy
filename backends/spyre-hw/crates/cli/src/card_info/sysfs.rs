@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::bdf::Bdf;
+use scratchy_target_spyre_host::pci::{AtRest, AtRestFacts, Bar, Bdf, PciCommand};
 
 /// Where sysfs files PCI devices: `/sys/bus/pci/devices`.
-pub const PCI_DEVICES: &str = "/sys/bus/pci/devices";
+pub use scratchy_target_spyre_host::pci::PCI_DEVICES;
 
 /// Where the kernel lists processes: `/proc`.
 pub const PROC: &str = "/proc";
@@ -32,118 +32,6 @@ impl fmt::Display for PciId {
 impl Serialize for PciId {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.collect_str(self)
-    }
-}
-
-/// The PCI command register (config space offset 0x04), as the kernel's `config` file holds it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PciCommand(u16);
-
-impl PciCommand {
-    /// The command register's memory-space enable (bit 1): the card answers reads and writes to
-    /// its memory BARs only while it is set.
-    const MEMORY_SPACE: u16 = 1 << 1;
-    /// The command register's bus-master enable (bit 2): set by whoever opened the card for DMA.
-    const BUS_MASTER: u16 = 1 << 2;
-    /// Its offset in config space.
-    const OFFSET: usize = 0x04;
-
-    /// The register out of the head of a `config` file: two little-endian bytes at 0x04.
-    pub fn from_config(config: &[u8]) -> Option<Self> {
-        let bytes = config.get(Self::OFFSET..Self::OFFSET + 2)?;
-        Some(PciCommand(u16::from_le_bytes([bytes[0], bytes[1]])))
-    }
-
-    /// Does the card decode its memory BARs?
-    pub fn memory_space(self) -> bool {
-        self.0 & Self::MEMORY_SPACE != 0
-    }
-
-    /// Is the card a bus master — has whoever holds it enabled DMA?
-    pub fn bus_master(self) -> bool {
-        self.0 & Self::BUS_MASTER != 0
-    }
-}
-
-impl fmt::Display for PciCommand {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:#06x}", self.0)
-    }
-}
-
-impl Serialize for PciCommand {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_str(self)
-    }
-}
-
-/// A memory BAR's span, as the first line of the kernel's `resource` file states BAR0: start,
-/// end, flags. A start of zero is a BAR the platform never assigned an address.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct Bar {
-    pub start: u64,
-    pub end: u64,
-}
-
-impl Bar {
-    /// BAR0, out of a `resource` file's text.
-    pub fn bar0(resource: &str) -> Option<Self> {
-        let mut fields = resource.lines().next()?.split_whitespace();
-        let hex = |f: Option<&str>| u64::from_str_radix(f?.strip_prefix("0x")?, 16).ok();
-        Some(Bar {
-            start: hex(fields.next())?,
-            end: hex(fields.next())?,
-        })
-    }
-
-    /// Does the BAR have an address?
-    pub fn assigned(self) -> bool {
-        self.start != 0
-    }
-
-    /// The BAR's size in bytes (`end` is inclusive).
-    pub fn bytes(self) -> u64 {
-        if self.assigned() {
-            self.end - self.start + 1
-        } else {
-            0
-        }
-    }
-}
-
-/// Why a card does not decode its memory, as its BAR0 and command register state it: a process
-/// that opens such a card cannot reach its registers at all. A card that decodes has none.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecodeFault {
-    /// BAR0 has no address: vfio has no region to map, and an open refuses
-    /// `RegionNotMmapable`.
-    Bar0Unassigned,
-    /// BAR0 has an address but the command register's memory-space bit is clear: the card
-    /// answers none of its registers.
-    MemoryDecodeOff,
-}
-
-impl DecodeFault {
-    /// The fault these two facts give, if any. BAR0's address is read first: a card with
-    /// neither has no address to decode.
-    pub fn of(bar0: Bar, command: PciCommand) -> Option<Self> {
-        if !bar0.assigned() {
-            Some(DecodeFault::Bar0Unassigned)
-        } else if !command.memory_space() {
-            Some(DecodeFault::MemoryDecodeOff)
-        } else {
-            None
-        }
-    }
-}
-
-impl fmt::Display for DecodeFault {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            DecodeFault::Bar0Unassigned => "BAR0 unassigned (an open refuses RegionNotMmapable)",
-            DecodeFault::MemoryDecodeOff => "memory decode off",
-        })
     }
 }
 
@@ -230,10 +118,8 @@ pub struct PciFacts {
     pub driver: Option<String>,
     pub command: PciCommand,
     pub bar0: Bar,
-    /// Why the card does not decode its memory; `None` when it does.
-    pub decode_fault: Option<DecodeFault>,
-    /// The kernel's enable count: non-zero while some process has the device enabled.
-    pub enable_count: u32,
+    /// The at-rest judgment over these same facts — the one the world's card claim reads.
+    pub at_rest: AtRest,
     pub link: Option<Link>,
     pub aer: Option<Aer>,
     /// The device power state (`D0`), when the kernel names one.
@@ -256,10 +142,10 @@ impl fmt::Display for SysfsError {
 impl std::error::Error for SysfsError {}
 
 impl PciFacts {
-    /// Read the card at `bdf` under `devices` (sysfs' [`PCI_DEVICES`]). The ids, the command
-    /// register, BAR0 and the enable count are required — without them there is no decode and
-    /// no in-use answer; the link, AER counters, driver, group and power state are read when
-    /// the kernel has them.
+    /// Read the card at `bdf` under `devices` (sysfs' [`PCI_DEVICES`]). The ids and the
+    /// at-rest facts (the command register, BAR0 and the enable count — read once, through
+    /// [`AtRestFacts`], the same read the world's card claim takes) are required; the link,
+    /// AER counters, driver, group and power state are read when the kernel has them.
     ///
     /// # Errors
     /// A required file that cannot be read or does not parse, by path.
@@ -289,18 +175,16 @@ impl PciFacts {
                 .map(PciId)
                 .map_err(|_| unparsed(name, &format!("{v:#x}")))
         };
-        let config = std::fs::read(dir.join("config")).map_err(|e| SysfsError {
-            path: dir.join("config"),
-            why: e.to_string(),
+        let at_rest_facts = AtRestFacts::read(devices, bdf).map_err(|e| SysfsError {
+            path: e.path,
+            why: e.why,
         })?;
-        let command = PciCommand::from_config(&config).ok_or_else(|| SysfsError {
-            path: dir.join("config"),
-            why: format!("{} bytes, shorter than the command register", config.len()),
-        })?;
-        let resource = required("resource")?;
-        let bar0 = Bar::bar0(&resource).ok_or_else(|| unparsed("resource", &resource))?;
-        let enable = required("enable")?;
-        let enable_count = enable.parse().map_err(|_| unparsed("enable", &enable))?;
+        let AtRestFacts {
+            command,
+            bar0,
+            enable_count: _,
+        } = at_rest_facts;
+        let at_rest = AtRest::of(&at_rest_facts);
         let revision = hex("revision")?;
         let link_state = |speed: &str, width: &str| {
             Some(LinkState {
@@ -336,8 +220,7 @@ impl PciFacts {
             driver: link_name("driver"),
             command,
             bar0,
-            decode_fault: DecodeFault::of(bar0, command),
-            enable_count,
+            at_rest,
             link,
             aer,
             power_state: text("power_state").ok(),
@@ -346,7 +229,7 @@ impl PciFacts {
 
     /// Does some process have the card enabled — is it in use?
     pub fn in_use(&self) -> bool {
-        self.enable_count > 0
+        matches!(self.at_rest, AtRest::InUse)
     }
 }
 
@@ -432,57 +315,6 @@ pub fn kernel_release(proc: &Path) -> Result<String, SysfsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The command register at its offset in a config-space head.
-    fn config(command: u16) -> Vec<u8> {
-        let mut head = vec![0u8; 64];
-        head[4..6].copy_from_slice(&command.to_le_bytes());
-        head
-    }
-
-    #[test]
-    fn the_command_register_reads_little_endian_at_its_offset() {
-        let cmd = PciCommand::from_config(&config(0x0146)).unwrap();
-        assert_eq!(cmd, PciCommand(0x0146));
-        assert!(cmd.memory_space() && cmd.bus_master());
-        assert_eq!(cmd.to_string(), "0x0146");
-        assert!(!PciCommand(0x0140).memory_space());
-        assert!(PciCommand::from_config(&[0; 5]).is_none());
-    }
-
-    #[test]
-    fn decode_names_each_way_an_open_cannot_map_the_card() {
-        let assigned = Bar {
-            start: 0x1eed_8200_0000,
-            end: 0x1eed_823f_ffff,
-        };
-        let unassigned = Bar { start: 0, end: 0 };
-        assert_eq!(DecodeFault::of(assigned, PciCommand(0x0142)), None);
-        assert_eq!(DecodeFault::of(assigned, PciCommand(0x0146)), None);
-        assert_eq!(
-            DecodeFault::of(assigned, PciCommand(0x0000)),
-            Some(DecodeFault::MemoryDecodeOff)
-        );
-        assert_eq!(
-            DecodeFault::of(unassigned, PciCommand(0x0140)),
-            Some(DecodeFault::Bar0Unassigned)
-        );
-        assert_eq!(assigned.bytes(), 4 << 20);
-        assert_eq!(unassigned.bytes(), 0);
-    }
-
-    #[test]
-    fn bar0_is_the_resource_files_first_line() {
-        let bar = Bar::bar0(
-            "0x00001eee82000000 0x00001eee823fffff 0x000000000014220c\n\
-             0x0000000000000000 0x0000000000000000 0x0000000000000000\n",
-        )
-        .unwrap();
-        assert!(bar.assigned());
-        assert_eq!(bar.start, 0x1eee_8200_0000);
-        assert!(Bar::bar0("").is_none());
-        assert!(Bar::bar0("garbage").is_none());
-    }
 
     #[test]
     fn aer_reads_the_total_line() {
