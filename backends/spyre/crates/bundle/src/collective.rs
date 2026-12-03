@@ -86,20 +86,26 @@ pub fn cb_pipeline<'g, T: Tp>(
         .flat_map(|(group, g)| group_steps(group, g.kv.tp))
 }
 
-/// WHERE A CONSUME'S SENDS READ AND LAND — segment-relative, as the bundle baked it. The source is
-/// the consume's fragment inside the operand's placement; the landing is the SENDING rank's block of
-/// the window cut, on every peer (the layout is card-symmetric, so every peer's window is at the
-/// same place, and the sender's block is the same block on every one). Only the segment BASES are
-/// bound at load: the launch the sends are aimed from supplies them, exactly as it supplies them to
-/// the consume's own program.
+/// WHERE A CONSUME'S SENDS READ AND LAND — segment-relative, as the bundle baked it. The sources
+/// are every peer's fragment inside the operand's placement, in rank order; the landing is the
+/// SENDING rank's block of the window cut, on every peer (the layout is card-symmetric, so every
+/// peer's window is at the same place, and the sender's block is the same block on every one).
+/// Only the segment BASES are bound at load: the launch the sends are aimed from supplies them,
+/// exactly as it supplies them to the consume's own program.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TpSend<T: Tp> {
+    /// The consume these sends are for — the one statement of every peer's fragment
+    /// ([`TpConsume::send_fragment`]: the one fragment for every exchange but a scatter, each
+    /// peer's own column block for a scatter, every peer's the same size by the even-split law).
+    pub consume: TpConsume<T>,
     /// The program segment the operand lives in.
     pub source_segment: u8,
-    /// The fragment's first byte inside that segment.
+    /// The operand placement's first byte: the send to `to` reads `to`'s fragment of the operand
+    /// at its own offset from here.
     pub source_offset: u64,
     /// The sending rank's block of the window cut, inside [`WINDOW_SEGMENT`].
     pub window_offset: u64,
+    /// ONE PEER's payload — every peer's is the same size.
     pub bytes: CutPayload<T>,
     /// The cut it lands in — message `m` lands in slot `(cut, m)`, signalling that slot's sid.
     pub cut: WindowCut,
@@ -181,7 +187,7 @@ pub fn baked_window<T: Tp>(
 }
 
 impl<T: Tp> TpSend<T> {
-    /// Read `consume`'s send — landing in its window cut — off `layout`'s placements.
+    /// Read `consume`'s sends — landing in its window cut — off `layout`'s placements.
     ///
     /// # Errors
     /// [`SendUnplaced`], by name.
@@ -191,7 +197,9 @@ impl<T: Tp> TpSend<T> {
     ) -> Result<Self, SendUnplaced> {
         let me = consume.plays_at;
         let window = baked_window::<T>(layout)?.ok_or(SendUnplaced::Window)?;
-        let bytes = consume.fragment.bytes();
+        // What one send carries: one peer's fragment — every peer's is the same size (the
+        // even-split law on `TpConsume::send_fragment`), and what lands must fit a block.
+        let bytes = consume.send_fragment(me).bytes();
         if bytes.get() > window.block().get() {
             return Err(SendUnplaced::WindowTooSmall {
                 window: window.block().get(),
@@ -205,7 +213,8 @@ impl<T: Tp> TpSend<T> {
         if operand.segment == WINDOW_SEGMENT {
             return Err(SendUnplaced::OperandInWeightSegment(consume.operand));
         }
-        let end = consume.fragment.byte_offset() + bytes.get();
+        // The FULL fragment bounds every peer's — a scatter's peers tile inside it.
+        let end = consume.fragment.byte_offset() + consume.fragment.bytes().get();
         if end > operand.size {
             return Err(SendUnplaced::FragmentPastOperand {
                 operand: consume.operand,
@@ -213,18 +222,21 @@ impl<T: Tp> TpSend<T> {
                 size: operand.size,
             });
         }
-        let source_offset = operand.offset + consume.fragment.byte_offset();
-        for offset in [source_offset, landing] {
-            if !offset.is_multiple_of(FLIT_BYTES) {
-                return Err(SendUnplaced::Misaligned { offset });
+        for r in ranks::<T>()
+            .map(|p| operand.offset + consume.send_fragment(p).byte_offset())
+            .chain([landing])
+        {
+            if !r.is_multiple_of(FLIT_BYTES) {
+                return Err(SendUnplaced::Misaligned { offset: r });
             }
         }
         Ok(Self {
+            consume,
             // `Placement::segment` is below `NUM_SEGMENTS`.
             source_segment: operand.segment as u8,
-            source_offset,
+            source_offset: operand.offset,
             window_offset: landing,
-            // A fragment within one block is within the block's slots (`RecvWindow::new`).
+            // A peer's fragment within one block is within the block's slots (`RecvWindow::new`).
             bytes: CutPayload::new(bytes).ok_or(SendUnplaced::WindowTooSmall {
                 window: window.block().get(),
                 bytes: bytes.get(),
@@ -247,16 +259,19 @@ pub struct TpMessage<T: Tp> {
 }
 
 impl<T: Tp> TpSend<T> {
-    /// ⭐ THE CUT: the send as one F-send per message ([`Payload::messages`]), each advancing the
-    /// source and the landing together, and each in a landing slot of its own
-    /// ([`CutPayload::landings`]). Every message is a complete send (the count law on
-    /// [`Message`]) — the only shape that raises every slot's count, so a send of N messages is
-    /// waited for N times, once per slot.
-    pub fn messages(self) -> impl Iterator<Item = TpMessage<T>> {
+    /// ⭐ THE CUT: the send to `to` as one F-send per message ([`Payload::messages`]) — `to`'s own
+    /// fragment of the operand ([`Self::sources`]) — each message advancing the source and the
+    /// landing together, and each in a landing slot of its own ([`CutPayload::landings`]). Every
+    /// message is a complete send (the count law on [`Message`]) — the only shape that raises
+    /// every slot's count, so a send of N messages is waited for N times, once per slot. Every
+    /// peer's fragment is the same size, so any peer's messages enumerate the slots a wait waits
+    /// on.
+    pub fn messages(self, to: Rank<T>) -> impl Iterator<Item = TpMessage<T>> {
+        let source = self.source_offset + self.consume.send_fragment(to).byte_offset();
         self.bytes
             .landings(self.cut)
             .map(move |(slot, m)| TpMessage {
-                source_offset: self.source_offset + m.offset,
+                source_offset: source + m.offset,
                 window_offset: self.window_offset + m.offset,
                 bytes: m.bytes,
                 slot,
@@ -328,9 +343,8 @@ mod tests {
         }
     }
 
-    fn consume_at<T: Tp>(kind: CollectiveKind, me: Rank<T>, cut: usize) -> TpConsume<T> {
+    fn consume_at<T: Tp>(me: Rank<T>, cut: usize) -> TpConsume<T> {
         TpConsume {
-            kind,
             operand: crate::PlaceId::Act(7),
             fragment: frag(),
             plays_at: me,
@@ -350,7 +364,7 @@ mod tests {
                 for round in pairwise_rounds::<T>() {
                     groups.push(consume_group(TpConsume {
                         exchange: Exchange::Pairwise(round),
-                        ..consume_at(CollectiveKind::AllReduce, me, 0)
+                        ..consume_at(me, 0)
                     }));
                 }
                 let mut want = Vec::new();
@@ -389,16 +403,12 @@ mod tests {
         fn check<T: Tp>() {
             let ranks: Vec<Rank<T>> = ranks::<T>().collect();
             let mut groups = vec![crate::LaunchGroup::default()];
-            groups.extend(
-                ranks
-                    .iter()
-                    .map(|&r| consume_group(consume_at(CollectiveKind::AllReduce, r, 0))),
-            );
+            groups.extend(ranks.iter().map(|&r| consume_group(consume_at(r, 0))));
             groups.push(crate::LaunchGroup::default());
             let last = groups.len() - 1;
             for (i, &me) in ranks.iter().enumerate() {
                 let mine = 1 + i;
-                let consume = consume_at(CollectiveKind::AllReduce, me, 0);
+                let consume = consume_at(me, 0);
                 let mut want = vec![CbStep::Launch { group: 0 }];
                 want.extend(me.peers().map(|to| CbStep::Send {
                     group: mine,
@@ -431,7 +441,7 @@ mod tests {
     fn a_consume_reads_the_window_unshifted_and_unbanked() {
         let plain = crate::KvShifts::<TpWorld<4>>::default();
         let me = Rank::<TpWorld<4>>::of::<1>();
-        let consuming = consume_group(consume_at(CollectiveKind::AllReduce, me, 0)).kv;
+        let consuming = consume_group(consume_at(me, 0)).kv;
         assert_eq!(plain.weight_slot(4096, 2), (4096, 2));
         assert_eq!(consuming.weight_slot(4096, 2), (0, 0));
     }
@@ -491,13 +501,14 @@ mod tests {
                     let cut = WindowCut::of_collective(k);
                     let consume = TpConsume {
                         fragment,
-                        ..consume_at(CollectiveKind::AllReduce, me, k)
+                        ..consume_at(me, k)
                     };
                     assert_eq!(
                         TpSend::resolve(&places, consume).unwrap(),
                         TpSend {
+                            consume,
                             source_segment: 0,
-                            source_offset: 8192 + fragment.byte_offset(),
+                            source_offset: 8192,
                             window_offset: (1 << 20)
                                 + k as u64 * u64::from(T::RANKS) * block
                                 + u64::from(me.get()) * block,
@@ -505,6 +516,15 @@ mod tests {
                             cut,
                         }
                     );
+                    // The send to every peer reads the one fragment at the operand's placement.
+                    for to in ranks::<T>() {
+                        let m = TpSend::resolve(&places, consume)
+                            .unwrap()
+                            .messages(to)
+                            .next()
+                            .unwrap();
+                        assert_eq!(m.source_offset, 8192 + fragment.byte_offset());
+                    }
                 }
             }
         }
@@ -513,6 +533,38 @@ mod tests {
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
         check::<TpWorld<MAX_WORLD>>();
+    }
+
+    /// ⭐ A SCATTER'S SEND TO A PEER READS THAT PEER'S OWN BLOCK of the operand: at `W = 4` over a
+    /// `[512, 4096]` operand, the send to peer `p` is `p`'s `[512, 1024]` block — one message,
+    /// read at `p · 1 MiB` into the operand's placement — and every peer's messages enumerate the
+    /// same one slot, so a wait on any peer's names it.
+    #[test]
+    fn a_scatters_send_to_a_peer_reads_that_peers_own_block() {
+        type W4 = TpWorld<4>;
+        let operand = placed(crate::PlaceId::Act(7), 0, 4096, 512 * 4096 * 2);
+        let places = layout(with(window_of::<W4>(WireBytes::CAP.get()), operand));
+        let f = fragments(512, 4096, Payload::from(WireBytes::CAP)).unwrap()[0];
+        let me = Rank::<W4>::of::<1>();
+        // Rank 0's block: 4096 cols / W = 4 → 16 sticks, the operand's rows.
+        let block = Fragment::baked(0, 16, 512);
+        let consume = TpConsume {
+            operand: crate::PlaceId::Act(7),
+            fragment: f,
+            plays_at: me,
+            cut: WindowCut::of_collective(0),
+            exchange: Exchange::Scatter { block },
+        };
+        let send = TpSend::resolve(&places, consume).unwrap();
+        for p in ranks::<W4>() {
+            let m: Vec<TpMessage<W4>> = send.messages(p).collect();
+            assert_eq!(m.len(), 1, "one message per peer");
+            assert_eq!(m[0].source_offset, 4096 + u64::from(p.get()) * (1 << 20));
+            assert_eq!(
+                m[0].slot,
+                LandingSlot::of(WindowCut::of_collective(0), 0).unwrap()
+            );
+        }
     }
 
     /// The window reads back off the bake as the one window its cuts tile — a block per rank of
@@ -544,10 +596,10 @@ mod tests {
         let operand = placed(crate::PlaceId::Act(7), 0, 0, frag().bytes().get());
         let places = layout(with(window_of::<W4>(block), operand));
         let groups = [
-            consume_group(consume_at(CollectiveKind::AllReduce, me, 0)),
+            consume_group(consume_at(me, 0)),
             crate::LaunchGroup::<W4>::default(),
-            consume_group(consume_at(CollectiveKind::AllReduce, me, 1)),
-            consume_group(consume_at(CollectiveKind::AllReduce, me, 2)),
+            consume_group(consume_at(me, 1)),
+            consume_group(consume_at(me, 2)),
         ];
         let landed: Vec<(usize, u64)> = sends(&places, &groups)
             .unwrap()
@@ -572,13 +624,14 @@ mod tests {
         let cap = WireBytes::CAP.get();
         let cut = WindowCut::of_collective(1);
         let send = TpSend::<W2> {
+            consume: consume_at(Rank::<W2>::of::<0>(), 1),
             source_segment: 0,
             source_offset: 8192,
             window_offset: 1 << 30,
             bytes: CutPayload::new(Payload::new(2 * cap + 256).unwrap()).unwrap(),
             cut,
         };
-        let m: Vec<TpMessage<W2>> = send.messages().collect();
+        let m: Vec<TpMessage<W2>> = send.messages(Rank::<W2>::of::<0>()).collect();
         assert_eq!(m.len(), 3);
         for (k, x) in m.iter().enumerate() {
             let at = k as u64 * cap;
@@ -612,7 +665,7 @@ mod tests {
     #[test]
     fn an_unplaced_send_refuses_by_name() {
         type W2 = TpWorld<2>;
-        let consume = consume_at(CollectiveKind::AllReduce, Rank::<W2>::of::<0>(), 0);
+        let consume = consume_at(Rank::<W2>::of::<0>(), 0);
         let whole = frag().bytes().get();
         let window = || window_of::<W2>(WireBytes::CAP.get());
         let operand = || placed(crate::PlaceId::Act(7), 0, 0, whole);

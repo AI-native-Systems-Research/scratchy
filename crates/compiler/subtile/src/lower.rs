@@ -254,6 +254,7 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | O::MlaAttend { .. }
             | O::AllReduce
             | O::AllGather { .. }
+            | O::ReduceScatter { .. }
             | O::RopeRotate { .. }
             | O::RopeAppend { .. }
             | O::KvAppend { .. }

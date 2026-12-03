@@ -2141,20 +2141,11 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
         walk,
         tp,
     } = kv;
-    // A collective's consume: its kind, the operand it sends, and the fragment — re-minted through
+    // A collective's consume: the operand it sends, and the fragment — re-minted through
     // `Fragment::baked`, a `const fn`, so the static this lands in re-proves the fragment's law.
     let tp = match tp {
         None => quote! { ::core::option::Option::None },
         Some(c) => {
-            use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::CollectiveKind as K;
-            let kind = match c.kind {
-                K::AllReduce => {
-                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllReduce }
-                }
-                K::AllGather => {
-                    quote! { ::scratchy_target_spyre::bundle_code::collective::CollectiveKind::AllGather }
-                }
-            };
             let operand = place_id_tokens(&c.operand);
             let [first, sticks, rows] = [
                 c.fragment.first_stick(),
@@ -2171,13 +2162,27 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             // The window cut, re-minted through the const fn that refuses a cut the window
             // does not have.
             let cut = proc_macro2::Literal::u32_unsuffixed(c.cut.index() as u32);
-            // The exchange: every peer, or a pairwise round re-minted through
-            // `PairwiseRound::baked`, the const fn that refuses a round past the world's.
+            // The exchange: every peer, a pairwise round re-minted through `PairwiseRound::baked`
+            // (the const fn that refuses a round past the world's), or a scatter re-minted through
+            // its block's parts — rank 0's block, the same `Fragment::baked` law as the consume's
+            // own fragment.
             let exchange = {
                 use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::collective::Exchange as X;
                 match c.exchange {
                     X::EveryPeer => {
                         quote! { ::scratchy_target_spyre::bundle_code::collective::Exchange::EveryPeer }
+                    }
+                    X::Scatter { block } => {
+                        let [b_first, b_sticks, b_rows] =
+                            [block.first_stick(), block.sticks(), block.rows()]
+                                .map(proc_macro2::Literal::u32_unsuffixed);
+                        quote! {
+                            ::scratchy_target_spyre::bundle_code::collective::Exchange::Scatter {
+                                block: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
+                                    #b_first, #b_sticks, #b_rows,
+                                ),
+                            }
+                        }
                     }
                     X::Pairwise(round) => {
                         let r = proc_macro2::Literal::u32_unsuffixed(round.get());
@@ -2191,7 +2196,6 @@ fn launch_tokens<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             };
             quote! {
                 ::core::option::Option::Some(::scratchy_target_spyre::bundle_code::collective::TpConsume {
-                    kind: #kind,
                     operand: #operand,
                     fragment: ::scratchy_target_spyre::bundle_code::collective::Fragment::baked(
                         #first, #sticks, #rows,
@@ -5449,20 +5453,27 @@ pub(crate) fn dump_wavefront_mega(
         >(
                 &lowered,
                 scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                scratchy_target_spyre::tp_plan::SPYRE_DECODE_SETTLE,
                 &chained_row_gathers(&lowered, model, true),
             )
             .unwrap_or_else(|e| {
                 panic!("[spyre-tp] {stem}: the {TP_WORLD}-rank forward is malformed — {e:?}")
             });
-            let gathers = sf
-                .collectives
-                .iter()
-                .filter(|c| c.kind == scratchy_subtile::tensor_parallel::CollectiveKind::AllGather)
-                .count();
+            let count =
+                |k: scratchy_subtile::tensor_parallel::CollectiveKind| {
+                    sf.collectives
+                        .iter()
+                        .filter(|c| c.kind == k)
+                        .count()
+                };
+            let (gathers, scatters) = (
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::AllGather),
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::ReduceScatter),
+            );
             eprintln!(
-                "[spyre-tp] {stem}: tp={TP_WORLD} — {} ops, {} all-reduce(s), {gathers} all-gather(s)",
+                "[spyre-tp] {stem}: tp={TP_WORLD} — {} ops, {} all-reduce(s), {gathers} all-gather(s), {scatters} reduce-scatter(s)",
                 tp_lwd.input.ops.len(),
-                sf.collectives.len() - gathers,
+                count(scratchy_subtile::tensor_parallel::CollectiveKind::AllReduce),
             );
             // ⭐ THE COLLECTIVE LEDGER — every site the analysis wove, with the op whose output it
             // reads and the weights that op contracts, by their generated field names: what an
@@ -5639,6 +5650,7 @@ pub(crate) fn dump_wavefront_mega(
                                     >(
                                         &lwd_b,
                                         scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        scratchy_target_spyre::tp_plan::SPYRE_DECODE_SETTLE,
                                         &chained_row_gathers(&lwd_b, model, true),
                                     )
                                     .unwrap_or_else(|e| {
@@ -5819,6 +5831,7 @@ pub(crate) fn dump_wavefront_mega(
                             >(
                                     &lwd_p,
                                     scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                    scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                     &[],
                                 )
                                 .unwrap_or_else(|e| {
@@ -5938,6 +5951,7 @@ pub(crate) fn dump_wavefront_mega(
                             >(
                                     &lwd_p,
                                     scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                    scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                     &[],
                                 )
                                 .unwrap_or_else(|e| {
@@ -6013,6 +6027,7 @@ pub(crate) fn dump_wavefront_mega(
                                     >(
                                         &lwd_p,
                                         scratchy_target_spyre::tp_plan::SPYRE_SPLIT_GRANULE,
+                                        scratchy_target_spyre::tp_plan::SPYRE_PREFILL_SETTLE,
                                         &[],
                                     )
                                     .unwrap_or_else(|e| {

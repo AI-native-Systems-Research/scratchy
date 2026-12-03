@@ -631,7 +631,10 @@ fn send_fragment<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 
 /// ⭐ THE WINDOW CUT `node`'S COLLECTIVE USES — [`WindowCut::of_collective`] its index in the
 /// forward's own order (how many collectives precede it in `ir`), so consecutive collectives land
-/// in alternate cuts. The same index on every rank and in every bundle that carries the node.
+/// in alternate cuts: a reduce-scatter is collective `k` and the all-gather after it `k + 1`, so
+/// the gather's sends land in the cut the scatter's consume still reads its blocks from — the
+/// two-cut law's own order, which is why the scatter's scratch writes into its cut's blocks are
+/// safe. The same index on every rank and in every bundle that carries the node.
 ///
 /// [`WindowCut::of_collective`]: ktir_superdsc::collective::WindowCut::of_collective
 fn window_cut<F: RopeForm>(
@@ -642,7 +645,12 @@ fn window_cut<F: RopeForm>(
         .nodes
         .iter()
         .take_while(|n| n.id != node.id)
-        .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
+        .filter(|n| {
+            matches!(
+                n.op,
+                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+            )
+        })
         .count();
     ktir_superdsc::collective::WindowCut::of_collective(k)
 }
@@ -705,7 +713,7 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     rows_are_requests: bool,
 ) -> NodeLowering<T> {
-    use ktir_superdsc::collective::{CollectiveKind, TpConsume};
+    use ktir_superdsc::collective::{CollectiveKind, Exchange, TpConsume, pairwise_rounds, ranks};
     use scratchy_subtile::subtile_ir::{EwKind, Range, Region, TensorRegion};
     let x = node.inputs[0];
     let rows = x.region.rows.len();
@@ -724,50 +732,53 @@ fn all_reduce_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     };
     let out = fragment_of(node.output);
     let mut ops = Vec::new();
-    // ⭐ THE CONSUMES ARE THE KIND'S LAW: `CollectiveKind::consumes`, which the bake's budget
-    // counts by. A round adds its exchange's one peer — the round's partner — to the running sum.
-    for (me, exchange) in CollectiveKind::AllReduce.consumes::<T>() {
-        let acc = fragment_of(exchange_operand(node, exchange));
-        let consume = TpConsume {
-            kind: CollectiveKind::AllReduce,
-            operand: ktir_superdsc::place::PlaceId::Act(acc.tensor.index() as u32),
-            fragment: f,
-            plays_at: me,
-            cut,
-            exchange,
-        };
-        let add = SubtileNode {
-            id: node.id,
-            op: SubOp::Elementwise(EwKind::Add),
-            inputs: std::iter::once(acc)
-                .chain(exchange.peers(me).map(|partner| {
-                    whole_block(
-                        TensorId::from_index(cut.block_tid(partner) as usize),
-                        rows,
-                        f.cols(),
-                    )
-                }))
-                .collect(),
-            output: out,
-        };
-        let mut e = match scratchy_triton_splice::lower(&add, ir, rows_are_requests) {
-            Ok(e) => e,
-            Err(reason) => return NodeLowering::Unhandled(reason),
-        };
-        // One name per (rank, round): they share the node's id, and a launch's name is its
-        // program's identity.
-        let name = format!(
-            "tpreduce_s{}_r{}_p{}",
-            node.id.index(),
-            me.get(),
-            exchange.index()
-        );
-        if let Some(kt) = e.ktir.as_mut() {
-            kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
+    // ⭐ ONE CONSUME PER (RANK, ROUND) — the all-reduce's `consume_groups` law, which the bake's
+    // budget counts by. A round adds its exchange's one peer — the round's partner — to the
+    // running sum.
+    for me in ranks::<T>() {
+        for round in pairwise_rounds::<T>() {
+            let exchange = Exchange::Pairwise(round);
+            let acc = fragment_of(exchange_operand(node, exchange));
+            let consume = TpConsume {
+                operand: ktir_superdsc::place::PlaceId::Act(acc.tensor.index() as u32),
+                fragment: f,
+                plays_at: me,
+                cut,
+                exchange,
+            };
+            let add = SubtileNode {
+                id: node.id,
+                op: SubOp::Elementwise(EwKind::Add),
+                inputs: std::iter::once(acc)
+                    .chain(exchange.peers(me).map(|partner| {
+                        whole_block(
+                            TensorId::from_index(cut.block_tid(partner) as usize),
+                            rows,
+                            f.cols(),
+                        )
+                    }))
+                    .collect(),
+                output: out,
+            };
+            let mut e = match scratchy_triton_splice::lower(&add, ir, rows_are_requests) {
+                Ok(e) => e,
+                Err(reason) => return NodeLowering::Unhandled(reason),
+            };
+            // One name per (rank, round): they share the node's id, and a launch's name is its
+            // program's identity.
+            let name = format!(
+                "tpreduce_s{}_r{}_p{}",
+                node.id.index(),
+                me.get(),
+                exchange.index()
+            );
+            if let Some(kt) = e.ktir.as_mut() {
+                kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
+            }
+            e.op_name = name;
+            e.tp_consume = Some(consume);
+            ops.push(e);
         }
-        e.op_name = name;
-        e.tp_consume = Some(consume);
-        ops.push(e);
     }
     NodeLowering::Ops(ops)
 }
@@ -787,7 +798,9 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
     cols: u32,
 ) -> NodeLowering<T> {
-    use ktir_superdsc::collective::{CollectiveKind, STICK_ELEMS, TpConsume, World, ranks};
+    use ktir_superdsc::collective::{
+        CollectiveKind, Exchange, STICK_ELEMS, TpConsume, World, ranks,
+    };
     use scratchy_subtile::subtile_ir::{Range, Region, TensorRegion};
     let x = node.inputs[0];
     let (rows, lc) = (x.region.rows.len(), x.region.cols.len());
@@ -828,16 +841,15 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         },
     };
     let mut ops = Vec::with_capacity((w * w) as usize);
-    // ⭐ THE CONSUMES ARE THE KIND'S LAW: `CollectiveKind::consumes`, which the bake's budget
-    // counts by — one per rank, its one every-peer exchange.
-    for (me, exchange) in CollectiveKind::AllGather.consumes::<T>() {
+    // ⭐ ONE CONSUME PER RANK, its one every-peer exchange — the all-gather's `consume_groups`
+    // law, which the bake's budget counts by.
+    for me in ranks::<T>() {
         let consume = TpConsume {
-            kind: CollectiveKind::AllGather,
             operand: ktir_superdsc::place::PlaceId::Act(x.tensor.index() as u32),
             fragment,
             plays_at: me,
             cut,
-            exchange,
+            exchange: Exchange::EveryPeer,
         };
         for s in ranks::<T>() {
             let src = if s == me {
@@ -849,10 +861,18 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     width_of(s.get()),
                 )
             };
+            // The source's own storage width: the operand tensor's for `me`'s own block, the
+            // window block's payload for a peer's (a synthetic tensor's storage IS its region).
+            let src_cols = if s == me {
+                ir.tensors[x.tensor.index()].cols.len()
+            } else {
+                width_of(s.get())
+            };
             let name = format!("tpgather_s{}_r{}_b{}", node.id.index(), me.get(), s.get());
             match scratchy_triton_splice::lower_block_copy(
                 node,
                 src,
+                src_cols,
                 block_at(s.get()),
                 span,
                 &name,
@@ -863,6 +883,164 @@ fn all_gather_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 }
                 Err(reason) => return NodeLowering::Unhandled(reason),
             }
+        }
+    }
+    NodeLowering::Ops(ops)
+}
+
+/// ⭐ THE REDUCE-SCATTER'S CONSUMES — a reduce-scatter takes a partial value to its column blocks;
+/// the analysis weaves one only on the way to `Whole`, paired with its all-gather. Per rank `me`,
+/// ONE consume group ([`Exchange::Scatter`]): the sends move every peer its own column block of
+/// `me`'s operand ([`TpConsume::send_fragment`]), and the group's programs — ONE block copy, then
+/// `W − 1` binary
+/// `Add` splices, the pairwise tree level by level — sum the `W` partials of `me`'s own column
+/// block into `node.output`. The tree is the all-reduce's own (`tensor_parallel::eval_collective_ranks`
+/// states the same law on the host): level 0 pairs `(q0, q1), (q2, q3), …`, each later level
+/// pairs the previous level's sums in order, so the bits are the all-reduce's bits for `me`'s
+/// columns — and the all-gather after the scatter restores the whole value, bit for bit.
+///
+/// ⭐ `q_me` ENTERS THE TREE THROUGH THE OUTPUT. The copy is the group's first program: `me`'s own
+/// column block of the operand — a column window `[me·lc, (me+1)·lc)` of the WHOLE-WIDTH operand
+/// storage — placed at the output's columns. A window of a wider storage into a narrower tensor is
+/// the block-copy family's own shape (per-side windows); the pointwise family states ONE storage
+/// window per node, so the operand's `[rows, whole]` beside the window blocks' `[rows, lc]` is two
+/// and no `Add` can spell it. The pair holding `me` then reads the output the copy wrote.
+///
+/// ⭐ NO TEMPORARIES. Every other `q_s` is rank `s`'s landing in `me`'s cut of the receive window.
+/// Each non-final sum is written INTO A WINDOW BLOCK OF ITS PAIR that is not `me`'s own leg: the
+/// pair holding `me` (whose `me`-leg is the output) has exactly one such block, every other pair
+/// has two and takes the lower rank's; at levels past the first the pair's blocks are the level
+/// before's targets (never `me`'s own leg), and the first of the pair is taken. Every pair writes
+/// one of its own two blocks, so nothing is written before its pair has read it; and the two-cut
+/// law — the scatter is collective `k`, its all-gather `k + 1` — guarantees nothing lands in this
+/// cut until every rank's consume of it has retired.
+///
+/// The group's programs run IN ORDER (the launch group's own law, the same one the production
+/// MLP group's data-dependent chain runs by), so a level's reads see the level before's writes.
+///
+/// [`Exchange::Scatter`]: ktir_superdsc::collective::Exchange::Scatter
+/// [`TpConsume::send_fragment`]: ktir_superdsc::collective::TpConsume::send_fragment
+fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    lc: scratchy_subtile::tensor_parallel::ColBlock,
+    rows_are_requests: bool,
+) -> NodeLowering<T> {
+    use ktir_superdsc::collective::{
+        CollectiveKind, Exchange, Fragment, Rank, STICK_ELEMS, TpConsume, ranks,
+    };
+    use scratchy_subtile::subtile_ir::{EwKind, Range, Region, TensorRegion};
+    let x = node.inputs[0];
+    let rows = x.region.rows.len();
+    let lc = lc.get();
+    let whole = x.region.cols.len();
+    let f = match send_fragment::<T, F>(node, ir, CollectiveKind::ReduceScatter) {
+        Ok(f) => f,
+        Err(refusal) => return refusal,
+    };
+    // ⭐ THE BLOCK THE EXCHANGE CARRIES — rank 0's of the operand's `W` even column blocks, the
+    // even-split law's one spelling ([`ColBlock::split`], which minted `lc`): `lc` columns of
+    // whole sticks, so `lc / STICK_ELEMS` sticks, the operand's rows.
+    let block = Fragment::baked(0, lc / STICK_ELEMS, rows);
+    let cut = window_cut(node, ir);
+    let out_cols = ir.tensors[node.output.tensor.index()].cols.len();
+    let mut ops = Vec::new();
+    // ⭐ ONE CONSUME PER RANK, its one scatter — the reduce-scatter's `consume_groups` law,
+    // which the bake's budget counts by.
+    for me in ranks::<T>() {
+        let exchange = Exchange::Scatter { block };
+        let consume = TpConsume {
+            operand: ktir_superdsc::place::PlaceId::Act(x.tensor.index() as u32),
+            fragment: f,
+            plays_at: me,
+            cut,
+            exchange,
+        };
+        // `q_me` — the operand's own column block `me` — copied into the output, the group's
+        // first program (the pair holding `me` reads it at level 0).
+        let name = format!("tpscatter_s{}_r{}_q", node.id.index(), me.get());
+        let mut e = match scratchy_triton_splice::lower_block_copy(
+            node,
+            TensorRegion {
+                tensor: x.tensor,
+                region: Region {
+                    rows: x.region.rows,
+                    cols: Range::new(x.region.cols.start + me.get() * lc, Extent::lit(lc)),
+                },
+            },
+            whole,
+            node.output,
+            out_cols,
+            &name,
+        ) {
+            Ok(e) => e,
+            Err(reason) => return NodeLowering::Unhandled(reason),
+        };
+        if let Some(kt) = e.ktir.as_mut() {
+            kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
+        }
+        e.op_name = name;
+        e.tp_consume = Some(consume);
+        ops.push(e);
+        // Each running value: the region it is read from, and the rank whose window block the
+        // pair law writes its pair's sum into. Level 0's are the `q_s` — the output (holding
+        // `q_me`) for `s == me`, rank `s`'s landing for every other.
+        let mut items: Vec<(TensorRegion, Rank<T>)> = ranks::<T>()
+            .map(|s| {
+                let region = if s.get() == me.get() {
+                    node.output
+                } else {
+                    whole_block(TensorId::from_index(cut.block_tid(s) as usize), rows, lc)
+                };
+                (region, s)
+            })
+            .collect();
+        let mut level = 0u32;
+        while items.len() > 1 {
+            let final_level = items.len() == 2;
+            let mut next = Vec::with_capacity(items.len() / 2);
+            for i in 0..items.len() / 2 {
+                let (a, b) = (items[2 * i], items[2 * i + 1]);
+                // The pair's sum lands in the block of the pair that is not `me`'s own leg:
+                // the other member's for `me`'s pair, the first's for every other — and for
+                // every pair at levels past the first, whose items are never `me`'s leg.
+                let target = if a.1.get() == me.get() { b.1 } else { a.1 };
+                let out = if final_level {
+                    node.output
+                } else {
+                    whole_block(
+                        TensorId::from_index(cut.block_tid(target) as usize),
+                        rows,
+                        lc,
+                    )
+                };
+                let add = SubtileNode {
+                    id: node.id,
+                    op: SubOp::Elementwise(EwKind::Add),
+                    inputs: vec![a.0, b.0],
+                    output: out,
+                };
+                let mut e = match scratchy_triton_splice::lower(&add, ir, rows_are_requests) {
+                    Ok(e) => e,
+                    Err(reason) => return NodeLowering::Unhandled(reason),
+                };
+                let name = format!(
+                    "tpscatter_s{}_r{}_l{}_{}",
+                    node.id.index(),
+                    me.get(),
+                    level,
+                    i
+                );
+                if let Some(kt) = e.ktir.as_mut() {
+                    kt.func.name = ktir_core::arena::Arena::global().str(name.clone());
+                }
+                e.op_name = name;
+                e.tp_consume = Some(consume);
+                ops.push(e);
+                next.push((out, target));
+            }
+            items = next;
+            level += 1;
         }
     }
     NodeLowering::Ops(ops)
@@ -984,6 +1162,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // this rank's operand or the sender's window block; the bake carries one consume per rank
         // and each session plays its own (`bundle::collective::cb_pipeline`).
         SubOp::AllGather { cols } => all_gather_consumes(node, ir, *cols),
+        // ⭐ THE REDUCE-SCATTER'S CONSUMES: the sends move every peer its own column block of the
+        // operand, and the consume group sums the `W` partials of this rank's block pairwise-tree
+        // wise into the node's output — the all-gather after it restores the whole, so the pair
+        // is the all-reduce bit for bit at a width that splits.
+        SubOp::ReduceScatter { cols } => {
+            reduce_scatter_consumes(node, ir, *cols, rows_are_requests)
+        }
         // ⛔ THE 2b EXPANSION KINDS, named here instead of `expansion_ops!()`: the 2a
         // routing below made the macro's patterns for THOSE kinds unreachable
         // (`unreachable_patterns` is `-D warnings`), and the remaining members are a
@@ -2696,7 +2881,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             .nodes
             .iter()
             .take_while(|n| Some(n.id) != first_suffix_node)
-            .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
+            .filter(|n| {
+                matches!(
+                    n.op,
+                    SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+                )
+            })
             .count();
         assert!(
             ktir_superdsc::collective::WindowCut::of_collective(before_suffix)

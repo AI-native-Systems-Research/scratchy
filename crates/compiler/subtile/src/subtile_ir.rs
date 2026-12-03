@@ -985,7 +985,8 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             | L::DraftWindowLoad
             | L::DraftSelect
             | L::AllReduce
-            | L::AllGather { .. } => None,
+            | L::AllGather { .. }
+            | L::ReduceScatter { .. } => None,
         }
     }
 
@@ -1055,6 +1056,9 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
             SubOp::AllReduce => {}
             // The whole width a gather restores is class: two widths are two exchanges.
             SubOp::AllGather { cols } => cols.hash(h),
+            // The block a scatter leaves is class for the same reason: two block widths are two
+            // exchanges.
+            SubOp::ReduceScatter { cols } => cols.hash(h),
             // The vocab and the row count are class: two vocab widths are
             // different programs (every staged table and the whole row's tile
             // shape key off it), and so are two batch widths (the grid and
@@ -1700,6 +1704,16 @@ pub enum SubOp<F: RopeForm = NeoX, S: OpStage = Tiled> {
     /// block lands at columns `[r · cols / W, (r + 1) · cols / W)`. `inputs` = `[x]`; `cols` is the
     /// WHOLE width the gather restores. `W` is the forward's world type.
     AllGather { cols: u32 },
+    /// The sum over every rank of a PARTIAL value, SCATTERED by columns: rank `r` holds column
+    /// block `r` of the sum — `[rows, cols]`, ONE RANK'S EVEN COLUMN BLOCK
+    /// ([`crate::tensor_parallel::ColBlock`], minted only by its `split`), so `cols · W` is the
+    /// operand's width by the type's own law. The sums are the all-reduce's own, in the same
+    /// rank order, so `AllGather(ReduceScatter(x))` is the all-reduce of `x` bit for bit.
+    /// `inputs` = `[x]`; the operand is rank-local (`Partial`), the output column-split. `W` is
+    /// the forward's world type.
+    ReduceScatter {
+        cols: crate::tensor_parallel::ColBlock,
+    },
 
     // ── A MoE block, op by op (see `NumExperts`) ──────────────────
     /// The router's own pre-norm: `rmsnorm(x, router.scale)`. `inputs` = `[x, router]`.
@@ -3398,13 +3412,14 @@ pub fn mint_embed_chain<F: RopeForm>(
     //    readable by tid; the host simply stops seeding it.
     //
     // ⭐ OVER A SPLIT TABLE THE GATHER IS ONE RANK'S ADDEND, so its rows' ONLY reader is the
-    // all-reduce the sharding analysis wove in for them (`tensor_parallel::RowGather`); over a
-    // whole table nothing reduces them. Either disagreement is a forward sharded for a different
-    // chain than this one, and is refused here, by name.
+    // reduction the sharding analysis wove in for them (`tensor_parallel::RowGather` — an
+    // all-reduce, or the reduce-scatter half of one); over a whole table nothing reduces them.
+    // Either disagreement is a forward sharded for a different chain than this one, and is
+    // refused here, by name.
     for node in graph.nodes.iter().skip(1) {
         if node.inputs.iter().any(|i| i.tensor == embed_row) {
             assert_eq!(
-                matches!(node.op, SubOp::AllReduce),
+                matches!(node.op, SubOp::AllReduce | SubOp::ReduceScatter { .. }),
                 split,
                 "mint_embed_chain: the embed rows t{} are read by a {:?} — over {} table the \
                  gather's rows are read {}",
@@ -3412,7 +3427,7 @@ pub fn mint_embed_chain<F: RopeForm>(
                 node.op,
                 if split { "a split" } else { "a whole" },
                 if split {
-                    "by the analysis's all-reduce alone (a gathered row's partial sum)"
+                    "by the analysis's reduction alone (a gathered row's partial sum)"
                 } else {
                     "whole, and nothing reduces them"
                 }
@@ -4101,7 +4116,7 @@ pub fn eval_node<F: RopeForm>(
         // ⛔ A COLLECTIVE HAS NO ONE-RANK VALUE: it reads every rank's operand. The sharded
         // forward that carries one is evaluated by `tensor_parallel::eval_ranks`, which runs
         // every other node through here and the collectives across ranks itself.
-        SubOp::AllReduce | SubOp::AllGather { .. } => panic!(
+        SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. } => panic!(
             "{} read on one rank: a sharded forward is evaluated by \
              tensor_parallel::eval_ranks",
             node.op.name()
@@ -5012,6 +5027,7 @@ pub fn lower_region(
             SubOp::MlaAttend { mla, layer } => SubOp::MlaAttend { mla, layer },
             SubOp::AllReduce => SubOp::AllReduce,
             SubOp::AllGather { cols } => SubOp::AllGather { cols },
+            SubOp::ReduceScatter { cols } => SubOp::ReduceScatter { cols },
             SubOp::RouterNorm { eps, router } => SubOp::RouterNorm { eps, router },
             SubOp::RouterLogits { experts, router } => SubOp::RouterLogits { experts, router },
             SubOp::RouteSoftmax => SubOp::RouteSoftmax,

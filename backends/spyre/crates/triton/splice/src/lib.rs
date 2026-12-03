@@ -388,10 +388,12 @@ pub fn row<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F>) -> TritonKe
         // stream — p2p sends to the peers' receive windows, a write-done wait, then the
         // consume — and its only kernel (the consume's add) is the `Add` row's. The spyre
         // emitter's collective arm owns it; no Triton program states a card-to-card transfer.
-        SubOp::AllReduce | SubOp::AllGather { .. } => TritonKernelRow::Refused(
-            "a collective lowers as a CB sequence by the spyre emitter's collective arm, \
-             never as one spliced kernel",
-        ),
+        SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. } => {
+            TritonKernelRow::Refused(
+                "a collective lowers as a CB sequence by the spyre emitter's collective arm, \
+                 never as one spliced kernel",
+            )
+        }
         SubOp::TanhSoftCap { .. } => TritonKernelRow::Spliced {
             src: include_str!("../../../../kernels/tanhsoftcap.py"),
             file: "tanhsoftcap.py",
@@ -596,8 +598,13 @@ pub fn lm_head_tail<F: scratchy_subtile::subtile_ir::RopeForm>(
             // The projection — the chain's end.
             SubOp::MatmulTile { .. } => return Some(tail),
             // A single-input epilogue: the chain continues through its one input, which every
-            // tile of it reads.
-            SubOp::TanhSoftCap { .. } | SubOp::ScalarMul { .. } | SubOp::AllGather { .. }
+            // tile of it reads. The reduce-scatter is one too (row `r` of its output is row `r`
+            // of the sums, my columns — no row mixing), so a split projection's tail passes
+            // through the scatter and its gather alike.
+            SubOp::TanhSoftCap { .. }
+            | SubOp::ScalarMul { .. }
+            | SubOp::AllGather { .. }
+            | SubOp::ReduceScatter { .. }
                 if writers.iter().all(|n| {
                     n.inputs.len() == 1 && n.inputs[0].tensor == first.inputs[0].tensor
                 }) =>
@@ -1163,6 +1170,9 @@ pub fn row_local_tail_op<F: scratchy_subtile::subtile_ir::RopeForm>(op: &SubOp<F
             // ⭐ AN ALL-GATHER IS ROW-LOCAL: row `r` of its output is row `r` of every rank's
             // block, side by side — a split vocabulary projection's tail passes through it.
             | SubOp::AllGather { .. }
+            // ⭐ SO IS THE REDUCE-SCATTER BEFORE IT: row `r` of its output is row `r` of the
+            // sums, this rank's columns — no row mixing either.
+            | SubOp::ReduceScatter { .. }
     )
 }
 
@@ -1635,16 +1645,19 @@ fn lower_prefill_lm_head_fold<
     Ok(vec![extract, matmul])
 }
 
-/// THE BLOCK COPY'S PRODUCER — `dst = src` for a whole source (a graph tensor, or the receive
-/// window beyond the graph) and a destination region that is a column window `[0, R) × [off,
-/// off + C_SRC)` of a `dst_cols`-wide tensor: one spliced `blockcopy.py` program named `name`.
-/// `node` is the collective the copy realizes — its id and op key the program like every other.
+/// THE BLOCK COPY'S PRODUCER — `dst[:, off .. off + C_SRC] = src[:, src.region.cols.start ..]`:
+/// the source region's column block of a `src_cols`-wide source tensor (a graph tensor, or the
+/// receive window beyond the graph — a whole source is the corner-0 case), placed at the
+/// destination region's column window `[0, R) × [off, off + C_SRC)` of a `dst_cols`-wide tensor:
+/// one spliced `blockcopy.py` program named `name`. `node` is the collective the copy realizes —
+/// its id and op key the program like every other.
 pub fn lower_block_copy<
     T: ktir_superdsc::collective::Tp,
     F: scratchy_subtile::subtile_ir::RopeForm,
 >(
     node: &SubtileNode<F>,
     src: scratchy_subtile::subtile_ir::TensorRegion,
+    src_cols: u32,
     dst: scratchy_subtile::subtile_ir::TensorRegion,
     dst_cols: u32,
     name: &str,
@@ -1661,15 +1674,27 @@ pub fn lower_block_copy<
         "source width",
         StickExtent::<Fp16>::new(src.region.cols.len()).map(|s| s.elems()),
     )?;
+    let c_src_total = whole(
+        "source storage width",
+        StickExtent::<Fp16>::new(src_cols).map(|s| s.elems()),
+    )?;
     let c_dst = whole(
         "destination width",
         StickExtent::<Fp16>::new(dst_cols).map(|s| s.elems()),
+    )?;
+    let src_off = whole(
+        "source column",
+        ktir_superdsc::addr::col_window_of(rows, c_src_total, src.region.cols.start, Df::Fp16)
+            .map(|w| w.column()),
     )?;
     let off = whole(
         "destination column",
         ktir_superdsc::addr::col_window_of(rows, c_dst, dst.region.cols.start, Df::Fp16)
             .map(|w| w.column()),
     )?;
+    // ⭐ THE SOURCE-PAST-END LAW LIVES ONCE, in the SuperDSC door's `block_copy`
+    // (`lower_ktir_to_superdsc`): every copy reaches it through the splice or through its own
+    // callers, so it is not restated here.
     let (src_py, file, whole_entry) = match blockcopy_row() {
         TritonKernelRow::Spliced {
             src, file, entry, ..
@@ -1696,6 +1721,8 @@ pub fn lower_block_copy<
     let tail = std::num::NonZeroU32::new(tail_h);
     let mut stated = vec![
         ("C_SRC", c_src),
+        ("C_SRC_TOTAL", c_src_total),
+        ("SRC_OFF", src_off),
         ("C_DST", c_dst),
         ("COL_OFF", off),
         ("BLOCK_M", block_m),
@@ -4630,20 +4657,24 @@ fn bind(
 /// about the window is malformed in a way no kernel can spell: it is refused by name
 /// here rather than silently strided wrong. A whole-region node answers
 /// `(cols, 0)`, the constants the one-tile form always implied.
+///
+/// A SYNTHETIC BEYOND THE GRAPH (the tensor-parallel receive window) has no storage in the graph:
+/// its storage IS its region, from its first byte — `matmul_window_of`'s law for the LAST_HIDDEN
+/// staging — on the OUTPUT exactly as on an input (a reduce-scatter's tree writes its non-final
+/// sums into window blocks, spelled as just such tensors). So it joins the node's one storage
+/// window only when that region is exactly the window the output states; anything else is the
+/// disagreement refused below.
 fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
 ) -> Result<(ktir_superdsc::extent::Extent, u32), String> {
     let out = &node.output;
-    let n_total = ir.tensors[out.tensor.index()].cols.len();
+    let storage = ir.tensors.get(out.tensor.index());
+    let n_total = storage.map_or(out.region.cols.len(), |s| s.cols.len());
     let (r, c_start) = (out.region.rows.start, out.region.cols.start);
     // The operands must window the SAME slice of the SAME storage — the builder's
     // own law (`load_region` per operand, one chunk per node).
     for tr in &node.inputs {
-        // A SYNTHETIC BEYOND THE GRAPH (the tensor-parallel receive window) has no storage in the
-        // graph: its storage IS its region, from its first byte — `matmul_window_of`'s law for the
-        // LAST_HIDDEN staging. So it joins the node's one storage window only when that region is
-        // exactly the window the output states; anything else is the disagreement refused below.
         let in_total = ir
             .tensors
             .get(tr.tensor.index())
@@ -4661,7 +4692,9 @@ fn window_of<F: scratchy_subtile::subtile_ir::RopeForm>(
         }
     }
     Ok((
-        declared_extent(ir.tensors[out.tensor.index()].cols),
+        storage.map_or(declared_extent(out.region.cols.extent()), |s| {
+            declared_extent(s.cols)
+        }),
         c_start,
     ))
 }
@@ -4725,6 +4758,7 @@ fn reader_states_logical_width<F: scratchy_subtile::subtile_ir::RopeForm>(op: &S
             | SubOp::TanhSoftCap { .. }
             | SubOp::AllReduce
             | SubOp::AllGather { .. }
+            | SubOp::ReduceScatter { .. }
     )
 }
 

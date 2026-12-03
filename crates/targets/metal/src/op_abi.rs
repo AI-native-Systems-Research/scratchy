@@ -181,7 +181,8 @@ pub fn metal_colour_rule<F: RopeForm, S: OpStage>(op: &SubOp<F, S>) -> ColourRul
         // The collectives (tensor parallelism's; metal runs one rank, so the analysis inserts
         // none here): each writes the whole value into a buffer of its own.
         | L::AllReduce
-        | L::AllGather { .. } => FRESH,
+        | L::AllGather { .. }
+        | L::ReduceScatter { .. } => FRESH,
         // The rest of a MoE block lives in the op scratch (`moe_write`), not the arena.
         L::RouterNorm { .. }
         | L::RouterLogits { .. }

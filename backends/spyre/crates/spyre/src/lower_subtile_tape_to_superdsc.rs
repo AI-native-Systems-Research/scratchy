@@ -1152,7 +1152,12 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let operands = ir
         .nodes
         .iter()
-        .filter(|n| matches!(n.op, SubOp::AllReduce | SubOp::AllGather { .. }))
+        .filter(|n| {
+            matches!(
+                n.op,
+                SubOp::AllReduce | SubOp::AllGather { .. } | SubOp::ReduceScatter { .. }
+            )
+        })
         .filter(|_| <T as ktir_superdsc::collective::World>::SHARDED)
         .map(|n| crate::tp_plan::collective_operand(n, ir));
     let block =
@@ -3180,6 +3185,7 @@ fn collective_kind<F: RopeForm>(
     match op {
         SubOp::AllReduce => Some(CollectiveKind::AllReduce),
         SubOp::AllGather { .. } => Some(CollectiveKind::AllGather),
+        SubOp::ReduceScatter { .. } => Some(CollectiveKind::ReduceScatter),
         _ => None,
     }
 }
@@ -3214,7 +3220,13 @@ impl GatePeer<'_> {
                 }
             })
             .collect();
-        scratchy_subtile::tensor_parallel::eval_collective(node, ir, &ranks)
+        // THIS RANK'S bytes of the collective — the same value everywhere for an all-reduce or
+        // an all-gather, its own column block for a reduce-scatter
+        // (`tensor_parallel::eval_collective_ranks`'s law).
+        scratchy_subtile::tensor_parallel::eval_collective_ranks(node, ir, &ranks)
+            .into_iter()
+            .nth(self.rank as usize)
+            .expect("the peer's rank is one of the ranks it read")
     }
 }
 
@@ -6378,24 +6390,52 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 && covering.is_none_or(|c| c.contains(&(n.output.tensor.index() as u64)))
         })
         .collect();
-    // ⭐ ONE EXCHANGE PER CONSUME — the kind's own exchanges (`CollectiveKind::exchanges`, the
-    // law the emitter lowers by): an all-gather one, an all-reduce one per pairwise round, each
-    // opening its own segment. A step names its collective node and its exchange; what it sends
-    // is the node's operand, or for a later round the running sum the round before wrote
-    // (`lower_subtile_tape_to_ktir::exchange_operand`, the emitter's own law).
+    // ⭐ ONE EXCHANGE PER CONSUME — the law the lowering emits by: an all-gather one, an
+    // all-reduce one per pairwise round, a reduce-scatter its one scatter, each opening its own
+    // segment. A step names its collective node and its exchange; what it sends is the node's
+    // operand, or for a later round the running sum the round before wrote
+    // (`lower_subtile_tape_to_ktir::exchange_operand`, the emitter's own law). A scatter's
+    // exchange is the operand's own — rank 0's block, a fact the node does not carry — so it is
+    // read off the baked consume that opens its segment.
     type Step<'n, F, T> = (
         &'n scratchy_subtile::subtile_ir::SubtileNode<F>,
         crate::bundle_code::collective::Exchange<T>,
     );
-    let steps: Vec<Step<'_, F, T>> = collective_nodes
-        .iter()
-        .flat_map(|n| {
-            collective_kind(&n.op)
-                .into_iter()
-                .flat_map(|kind| kind.exchanges::<T>())
-                .map(move |exchange| (*n, exchange))
-        })
-        .collect();
+    let mut steps: Vec<Step<'_, F, T>> = Vec::new();
+    // Each step's consume opens the segment after the last: segment 0 runs before any
+    // collective, and every step opens exactly one segment.
+    let mut next_seg = 1usize;
+    for n in &collective_nodes {
+        match &n.op {
+            SubOp::AllReduce => {
+                for round in crate::bundle_code::collective::pairwise_rounds::<T>() {
+                    steps.push((
+                        *n,
+                        crate::bundle_code::collective::Exchange::Pairwise(round),
+                    ));
+                    next_seg += 1;
+                }
+            }
+            SubOp::AllGather { .. } => {
+                steps.push((*n, crate::bundle_code::collective::Exchange::EveryPeer));
+                next_seg += 1;
+            }
+            SubOp::ReduceScatter { .. } => {
+                let exchange = segs[0]
+                    .get(next_seg)
+                    .and_then(|s| s.first())
+                    .and_then(|g| g.kv.tp)
+                    .map(|c| c.exchange)
+                    .ok_or_else(|| {
+                        format!("segment {next_seg} does not open with a reduce-scatter consume")
+                    })?;
+                steps.push((*n, exchange));
+                next_seg += 1;
+            }
+            // `collective_nodes` holds only the ops `is_collective` passes.
+            _ => unreachable!("a collective node that is no collective"),
+        }
+    }
     let sent = |(n, exchange): Step<'_, F, T>| {
         crate::lower_subtile_tape_to_ktir::exchange_operand(n, exchange)
     };
@@ -6480,8 +6520,11 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         k + 1
                     )
                 })?;
-                // The fragment's columns are the operand REGION's (`send_fragment` cuts the region).
-                let f = c.fragment;
+                // The fragment's columns are the operand REGION's (`send_fragment` cuts the
+                // region) — and it is the block THIS RECEIVER is sent: a scatter's every peer
+                // lands the receiver's own column block of its operand, not one payload for all
+                // (`TpConsume::send_fragment`); every other exchange's one fragment.
+                let f = c.send_fragment(mine.plays_at);
                 let (r0, fr) = (x.region.rows.start as usize, f.rows() as usize);
                 let (c0, fc) = (
                     (x.region.cols.start + f.first_col()) as usize,
@@ -11807,22 +11850,26 @@ mod tests {
         );
     }
 
-    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world: each
-    /// (rank, pairwise round) consume sends its round's operand — the partial in round 0, the running
-    /// sum after — at its own placement into THAT RANK'S block of the window, the very bytes its
-    /// round's partner's consume reads for it, and a layout that lost the window refuses by name, the
-    /// bake's gate.
+    /// A sharded bundle's sends, as the loader reads them off the BAKED layout, at every world and
+    /// under BOTH settles: one consume (and its send) per (collective, rank). At the prefill settle
+    /// the splitting width's forward is a reduce-scatter and its gather — the scatter's send reads
+    /// the partial, one peer's block of it per peer (`TpConsume::send_fragment`, all peers
+    /// equal-sized), at the operand's placement into the SENDER'S OWN block of the window, cut 0;
+    /// the gather's send reads the scatter's output whole, into the sender's own block of cut 1.
+    /// At the decode settle it is one all-reduce — the send reads the partial whole into the
+    /// sender's own block of cut 0. A layout that lost the window refuses by name, the bake's gate.
     #[test]
     fn a_baked_send_reads_the_partial_into_its_senders_block() {
-        use crate::bundle_code::collective::{Rank, Tp, TpWorld, World};
+        use crate::bundle_code::collective::{CollectiveKind, Rank, Tp, TpWorld, WindowCut, World};
         use crate::lower_subtile_tape_to_ktir::lower_graph_to_superdsc;
-        use crate::tp_plan::tp_bake;
+        use crate::tp_plan::{SPYRE_DECODE_SETTLE, SPYRE_PREFILL_SETTLE, tp_bake};
         use ktir_superdsc::ktir_node::ActiveCap;
         use scratchy_subtile::fixtures::mlp_sublayer;
         use scratchy_subtile::subtile_ir::lower_region;
+        use scratchy_subtile::tensor_parallel::PartialSettle;
 
-        fn check<T: Tp>() {
-            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192)).unwrap();
+        fn check<T: Tp>(settle: PartialSettle) {
+            let b = tp_bake::<T>(&mlp_sublayer(2048, 8192), settle).unwrap();
             let ir = lower_region(&b.sharded.local, std::num::NonZeroU32::new(128).unwrap());
             let weight_ids: std::collections::HashSet<u32> = [2u32, 3, 4].into_iter().collect();
             let (ops, layout) = lower_graph_to_superdsc::<T, _>(
@@ -11845,26 +11892,71 @@ mod tests {
                     .collect();
             let baked = bake_layout(&layout);
             let sends = bundle::collective::sends(&baked, &groups).unwrap();
+            let expected = match settle {
+                PartialSettle::ScatterGather => 2 * <T as World>::RANKS as usize,
+                // The all-reduce's sends follow its pairwise rounds: one per (rank, round).
+                PartialSettle::AllReduce => {
+                    <T as World>::RANKS as usize * T::PAIRWISE_ROUNDS as usize
+                }
+            };
             assert_eq!(
                 sends.len(),
-                (<T as World>::RANKS * <T as World>::PAIRWISE_ROUNDS) as usize,
-                "one all-reduce, one consume (and its send) per (rank, round)"
+                expected,
+                "one consume (and its send) per (collective, rank) at {settle:?}"
             );
             for s in &sends {
                 let consume = groups[s.group].kv.tp.unwrap();
                 let me = consume.plays_at;
-                let partial = layout.placements[&consume.operand.tid()];
+                let operand = layout.placements[&consume.operand.tid()];
                 let block = layout.placements[&consume.cut.block_tid(me)];
-                assert_eq!(consume.cut, bundle::collective::WindowCut::of_collective(0));
+                let bytes = match consume.exchange.kind() {
+                    // A scatter's peers tile inside its operand: one peer's block per message.
+                    CollectiveKind::ReduceScatter => consume.send_fragment(me).bytes(),
+                    CollectiveKind::AllGather => consume.fragment.bytes(),
+                    CollectiveKind::AllReduce => consume.fragment.bytes(),
+                };
                 assert_eq!(
                     s.send,
                     bundle::collective::TpSend {
-                        source_segment: partial.segment as u8,
-                        source_offset: partial.offset,
+                        consume,
+                        source_segment: operand.segment as u8,
+                        source_offset: operand.offset,
                         window_offset: block.offset,
-                        bytes: bundle::collective::CutPayload::new(consume.fragment.bytes())
-                            .unwrap(),
+                        bytes: bundle::collective::CutPayload::new(bytes).unwrap(),
                         cut: consume.cut,
+                    },
+                    "rank {}'s {} send",
+                    me.get(),
+                    match consume.exchange.kind() {
+                        CollectiveKind::ReduceScatter => "scatter",
+                        CollectiveKind::AllGather => "gather",
+                        CollectiveKind::AllReduce => "reduce",
+                    }
+                );
+            }
+            // The scatter's W sends at cut 0, the gather's W at cut 1 — the two-cut law's own
+            // order; at the decode settle the all-reduce's W sends all sit at cut 0.
+            let scatters = sends
+                .iter()
+                .filter(|s| {
+                    groups[s.group].kv.tp.unwrap().exchange.kind() == CollectiveKind::ReduceScatter
+                })
+                .count();
+            assert_eq!(
+                scatters,
+                match settle {
+                    PartialSettle::ScatterGather => <T as World>::RANKS as usize,
+                    PartialSettle::AllReduce => 0,
+                }
+            );
+            for s in &sends {
+                let consume = groups[s.group].kv.tp.unwrap();
+                assert_eq!(
+                    consume.cut,
+                    match consume.exchange.kind() {
+                        CollectiveKind::ReduceScatter => WindowCut::of_collective(0),
+                        CollectiveKind::AllGather => WindowCut::of_collective(1),
+                        CollectiveKind::AllReduce => WindowCut::of_collective(0),
                     }
                 );
             }
@@ -11888,9 +11980,11 @@ mod tests {
                 })
             );
         }
-        check::<TpWorld<2>>();
-        check::<TpWorld<4>>();
-        check::<TpWorld<8>>();
+        for settle in [SPYRE_PREFILL_SETTLE, SPYRE_DECODE_SETTLE] {
+            check::<TpWorld<2>>(settle);
+            check::<TpWorld<4>>(settle);
+            check::<TpWorld<8>>(settle);
+        }
     }
 
     /// ⛔ THE REFUSAL ITSELF: a layout whose synthetics collide with a real placement is a BUILD
