@@ -239,7 +239,8 @@ pub fn expert_slab() -> Case {
 const MOE: &[(&str, &str)] = &[
     ("x", "*fp16"),
     ("router_logits", "*fp16"),
-    ("gate_up", "*fp16"),
+    ("gate", "*fp16"),
+    ("up", "*fp16"),
     ("down", "*fp16"),
     ("per_expert_scale", "*fp16"),
     ("out", "*fp16"),
@@ -255,7 +256,8 @@ const MOE: &[(&str, &str)] = &[
 const MOE_PERSISTENT: &[(&str, &str)] = &[
     ("x", "*fp16"),
     ("router_logits", "*fp16"),
-    ("gate_up", "*fp16"),
+    ("gate", "*fp16"),
+    ("up", "*fp16"),
     ("down", "*fp16"),
     ("per_expert_scale", "*fp16"),
     ("out", "*fp16"),

@@ -29,7 +29,7 @@ const GEMMA_4_26B: Geometry = Geometry { h: 2816, i: 704, e: 128 };
 
 fn spec(kernel: &str, tokens: i128, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
-    let mut ptrs = vec!["x", "router_logits", "gate_up", "down", "per_expert_scale", "out"];
+    let mut ptrs = vec!["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"];
     if kernel == "moe_persistent" {
         ptrs.push("route_buf");
     }
@@ -72,10 +72,10 @@ fn lowered(kernel: &str, tokens: i128, g: Geometry) -> Result<Vec<Op>, String> {
     let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
     let layout =
         triton_ktir_superdsc::layout::for_regions(&node, &regions).map_err(|e| format!("layout: {e}"))?;
-    // The expert pools — `gate_up`, `down`, parameters 2 and 3 — are allocated row-outermost, each
+    // The expert banks — `gate`, `up`, `down`, parameters 2..=4 — are allocated row-outermost, each
     // expert's block one contiguous slab, as torch-spyre lays a `[E, ·, ·]` pool out and as the
     // paged KV cache is allocated: a gather of an expert is then one slab.
-    for (i, pool) in node.bindings.iter().enumerate().take(4).skip(2) {
+    for (i, pool) in node.bindings.iter().enumerate().take(5).skip(2) {
         layout
             .allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(pool.get())
             .map_err(|e| format!("pool {i}: {}", e.0))?;

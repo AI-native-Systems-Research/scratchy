@@ -14,11 +14,12 @@ THE MATH IS THE TAPE'S, op for op (`crates/compiler/subtile/src/subtile_ir.rs`, 
 * `ExpertMatmul` gate / up, `ExpertGatedAct` (gelu), `ExpertMatmul` down: per selected expert.
 * `ExpertCombine`: the experts' outputs weighted and summed, in slot order.
 
-THE OPERANDS ARE THE CHECKPOINT'S OWN TENSORS, as the shared bundle map names them (no staging):
-`x [TOKENS, H]`, `router_logits [TOKENS, E]` (the router projection already applied, the reference's
-boundary, R:1122-1128), `gate_up [E, 2I, H]` (each expert's gate rows, then its up rows),
-`down [E, H, I]` and `per_expert_scale [E]`. Both projections are stored out-major (`[out, in]`), so
-the kernel contracts against their transposes.
+THE OPERANDS ARE THE TAPE'S OWN SOURCES (the shared expert bundle's tensors, staged as every target
+stages them; nothing is staged for this kernel): `x [TOKENS, H]`, `router_logits [TOKENS, E]` (the
+router projection already applied, the reference's boundary, R:1122-1128), the experts' `gate` and
+`up` banks `[E·I, H]` and `down` bank `[E·H, I]` (each expert's rows one after another), and
+`per_expert_scale [1, E]`. The banks are out-major (`[out, in]`), so the kernel contracts against
+their transposes.
 
 Two entry points, chosen by token count as the reference's `apply_monolithic` chooses
 (R:1153-1176):
@@ -77,7 +78,7 @@ def _route(logits, pes, lanes, slots, ROUTE_SCALE: tl.constexpr, TOP_K: tl.const
 
 
 @triton.jit
-def moe_gathered(x, router_logits, gate_up, down, per_expert_scale, out,  #
+def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                  E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr):
     x_rows = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
@@ -86,10 +87,11 @@ def moe_gathered(x, router_logits, gate_up, down, per_expert_scale, out,  #
     o_rows = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
     p_desc = tl.make_tensor_descriptor(per_expert_scale, shape=[1, E], strides=[E, 1],
                                        block_shape=[1, E])
-    # One row per expert: expert e's `[2I, H]` gate-then-up block, its gate the first `I·H` of the
-    # row and its up the second; and its `[H, I]` down block.
-    gu_rows = tl.make_tensor_descriptor(gate_up, shape=[E, 2 * I * H], strides=[2 * I * H, 1],
-                                        block_shape=[1, I * H])
+    # One row per expert: expert e's `[I, H]` gate and up blocks and its `[H, I]` down block.
+    g_rows = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    u_rows = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
     d_rows = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
                                        block_shape=[1, H * I])
     # The expert lanes and top-k slots as fp16 values: the device's compare (`equal`) and select
@@ -105,16 +107,16 @@ def moe_gathered(x, router_logits, gate_up, down, per_expert_scale, out,  #
         weights, indices = _route(l_rows.load([t, 0]), pes, lanes, slots, ROUTE_SCALE, TOP_K)
         # R:412-413 / R:426: the selected experts' whole blocks.
         experts = tl.reshape(indices.to(tl.int32), [TOP_K])
-        gate = tl.reshape(gu_rows.gather(experts, 0), [TOP_K, I, H])
-        up = tl.reshape(gu_rows.gather(experts, I * H), [TOP_K, I, H])
+        g = tl.reshape(g_rows.gather(experts, 0), [TOP_K, I, H])
+        u = tl.reshape(u_rows.gather(experts, 0), [TOP_K, I, H])
         dn = tl.reshape(d_rows.gather(experts, 0), [TOP_K, H, I])
         # R:406-411 `inputs`: the token's row once per selected expert. Triton-spyre's `tl.dot`
         # needs M >= 4 (premises 4.1), so the row is stated 4 times: a contraction's rows are
         # independent, so every one of the 4 is the token's own result, bit for bit.
         inputs = tl.broadcast_to(tl.reshape(x_row, [1, 1, H]), [TOP_K, 4, H])
         # `ExpertMatmul` gate / up against the out-major blocks.
-        gate_out = tl.dot(inputs, tl.trans(gate, (0, 2, 1)), out_dtype=tl.float16)
-        up_out = tl.dot(inputs, tl.trans(up, (0, 2, 1)), out_dtype=tl.float16)
+        gate_out = tl.dot(inputs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
+        up_out = tl.dot(inputs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
         activated = _gelu_tanh(gate_out) * up_out
         # `ExpertMatmul` down.
         parts = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
@@ -128,7 +130,7 @@ def moe_gathered(x, router_logits, gate_up, down, per_expert_scale, out,  #
 
 
 @triton.jit
-def moe_persistent(x, router_logits, gate_up, down, per_expert_scale, out, route_buf,  #
+def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, route_buf,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                    E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
@@ -139,10 +141,12 @@ def moe_persistent(x, router_logits, gate_up, down, per_expert_scale, out, route
                                        block_shape=[TOKENS, H])
     p_desc = tl.make_tensor_descriptor(per_expert_scale, shape=[1, E], strides=[E, 1],
                                        block_shape=[1, E])
-    # Expert e's tiles: its gate rows `e·2I ..`, its up rows `e·2I + I ..` of `gate_up [E·2I, H]`,
-    # and its down rows `e·H ..` of `down [E·H, I]`.
-    gu_tiles = tl.make_tensor_descriptor(gate_up, shape=[E * 2 * I, H], strides=[H, 1],
-                                         block_shape=[I, H])
+    # Expert e's tiles: its rows `e·I ..` of the `gate` and `up` banks `[E·I, H]`, and its rows
+    # `e·H ..` of the `down` bank `[E·H, I]`.
+    g_tiles = tl.make_tensor_descriptor(gate, shape=[E * I, H], strides=[H, 1],
+                                        block_shape=[I, H])
+    u_tiles = tl.make_tensor_descriptor(up, shape=[E * I, H], strides=[H, 1],
+                                        block_shape=[I, H])
     d_tiles = tl.make_tensor_descriptor(down, shape=[E * H, I], strides=[I, 1],
                                         block_shape=[H, I])
     r_all = tl.make_tensor_descriptor(route_buf, shape=[E, TOKENS], strides=[TOKENS, 1],
@@ -169,8 +173,8 @@ def moe_persistent(x, router_logits, gate_up, down, per_expert_scale, out, route
     acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
     for e in tl.range(0, E, 1):
         # R:526-534 `_expert_tile`, against the out-major tiles.
-        gate_out = tl.dot(xv, tl.trans(gu_tiles.load([e * 2 * I, 0])), out_dtype=tl.float16)
-        up_out = tl.dot(xv, tl.trans(gu_tiles.load([e * 2 * I + I, 0])), out_dtype=tl.float16)
+        gate_out = tl.dot(xv, tl.trans(g_tiles.load([e * I, 0])), out_dtype=tl.float16)
+        up_out = tl.dot(xv, tl.trans(u_tiles.load([e * I, 0])), out_dtype=tl.float16)
         expert_out = tl.dot(_gelu_tanh(gate_out) * up_out, tl.trans(d_tiles.load([e * H, 0])),
                             out_dtype=tl.float16)
         # R:504 `acc + (expert_out * route_tile)`.
