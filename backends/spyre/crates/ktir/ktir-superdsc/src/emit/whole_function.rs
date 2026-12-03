@@ -8053,13 +8053,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     gather: op_gather.map(|(g, _, _)| g),
                     bcast: &bcast_axes,
                     df: op_df,
+                    scratch: OpScratch::of(k, Some(layout), floor, op.result),
                 },
                 BundleFacts {
                     headmajor,
                     quantized: &mut *quantized,
                     lx_scope: &mut lx_scope,
                 },
-                OpScratch::of(k, Some(layout), floor, op.result),
             )?;
             out.append(&mut emitted);
             if let Lowering::BatchTranspose { .. } = program {
@@ -8168,13 +8168,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 gather: op_gather.map(|(g, _, _)| g),
                 bcast: &bcast_axes,
                 df: op_df,
+                scratch: OpScratch::of(k, layout, floor, op.result),
             },
             BundleFacts {
                 headmajor,
                 quantized: &mut *quantized,
                 lx_scope: &mut lx_scope,
             },
-            OpScratch::of(k, layout, floor, op.result),
         )?;
         out.append(&mut emitted);
         lowered += 1;
@@ -10173,6 +10173,9 @@ struct WalkProof<'a> {
     /// the `Elementwise` arm, which states it on the tile and every `TensorArg`; unread by the
     /// arms whose formats ride other facts (the convert's ride its `OpFunc`).
     df: Df,
+    /// Where THIS op's own tensors are minted ([`OpScratch`]): the walk's node, layout and floor,
+    /// keyed on the op's result. Read by the fp8 matmul's door.
+    scratch: OpScratch<'a>,
 }
 
 /// What the BUNDLE states to one op of the walk — facts no program carries, threaded from the door
@@ -10201,14 +10204,13 @@ fn emit_one<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     proof: WalkProof<'_>,
     bundle: BundleFacts<'_>,
-    // Where the op's own tensors are minted ([`OpScratch`]) — read by the fp8 matmul's door.
-    scratch: OpScratch<'_>,
 ) -> Result<Vec<super::EmittedOp<T>>, Error> {
     let WalkProof {
         b_orient,
         gather,
         bcast,
         df,
+        scratch,
     } = proof;
     let BundleFacts {
         headmajor,
