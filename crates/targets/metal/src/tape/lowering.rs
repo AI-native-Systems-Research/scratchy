@@ -1674,7 +1674,7 @@ fn quantizing_norm(norm: &GatedCommand, quant: &GatedCommand) -> Option<GatedCom
     let (hidden, threads) = (constant(n, 1)?, n.dispatch.threads_per_threadgroup.0);
     let scaling = |c: &LoweredCommand| c.dispatch.m_scaling.map(|s| (s.bucket_m, s.set_axis));
     // The row (2-byte activations) and the row sum's partials in threadgroup memory.
-    let fits = 2 * hidden + 4 * threads <= 32768;
+    let fits = 2 * hidden + 4 * threads <= crate::tape::targets::THREADGROUP_MEMORY_BYTES;
     // The 8-row bucket's small-M pre-pass runs on its small-M steps alone (`OnlyIfSmallMTokens`)
     // and its norm on every step: the quantizing norm runs on every step too, the scratch it
     // writes read only on the small-M steps (its other steps' matvecs read the normed rows).
@@ -6122,7 +6122,7 @@ fn lower_one(
                 && seq_rows + kernel_drafts(p) < 32
                 && seq_rows * (2 * hk + 2 * hv) * 4
                     + (2 * seq_rows + kernel_drafts(p) + 1 + 3 * seq_rows) * 4
-                    <= 32768)
+                    <= crate::tape::targets::THREADGROUP_MEMORY_BYTES)
                 .then(|| {
                     let rows = [
                         ConstantValue::uint(7, seq_rows),
@@ -7094,23 +7094,20 @@ const MLA_MERGE_THREADS: u32 = 256;
 const MLA_HEADS_PER_TG: u32 = 1;
 
 /// The threadgroup memory an MLA attention's merge holds its simdgroups' latent partials in: half
-/// a threadgroup's 32 KiB, a hand-picked budget.
-const MLA_MERGE_BYTES: u32 = 16 * 1024;
+/// a threadgroup's memory, a hand-picked budget.
+const MLA_MERGE_BYTES: u32 = crate::tape::targets::THREADGROUP_MEMORY_BYTES / 2;
 
-/// The most simdgroups a threadgroup runs: a pipeline's default `maxTotalThreadsPerThreadgroup`
-/// (1024 threads) over a simdgroup's 32 lanes.
-pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 = 1024 / 32;
-
-/// The threadgroup memory every Metal target holds (`threadgroup_memory_bytes` in
-/// [`crate::tape::targets`]).
-pub(crate) const METAL_THREADGROUP_BYTES: u32 = 32768;
+/// The most simdgroups a threadgroup runs: a threadgroup's most threads
+/// ([`crate::tape::targets::MAX_THREADS_PER_THREADGROUP`]) over a simdgroup's 32 lanes.
+pub(crate) const MAX_SIMDGROUPS_PER_THREADGROUP: u32 =
+    crate::tape::targets::MAX_THREADS_PER_THREADGROUP / 32;
 
 // The attention's threadgroup memory: its simdgroups' latent partials (`tg_o`, within
 // MLA_MERGE_BYTES by the tiling) and each served head's softmax max and sum per simdgroup (`tg_m`,
 // `tg_l`, f32). At the most heads and simdgroups the tiling picks, they fit a threadgroup.
 const _: () = assert!(
     MLA_MERGE_BYTES + 2 * 4 * MLA_HEADS_PER_TG * MAX_SIMDGROUPS_PER_THREADGROUP
-        <= METAL_THREADGROUP_BYTES,
+        <= crate::tape::targets::THREADGROUP_MEMORY_BYTES,
     "MLA attention: the merge budget and the softmax partials overflow a threadgroup"
 );
 

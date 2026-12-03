@@ -1623,7 +1623,7 @@ impl MlaAttendTiles {
             Some((19, u.fragment())),
             Some((20, u.block_rows())),
             u.slice().map(|slice| (21, slice)),
-            Some((22, crate::tape::lowering::METAL_THREADGROUP_BYTES)),
+            Some((22, crate::tape::targets::THREADGROUP_MEMORY_BYTES)),
         ]
         .into_iter()
         .flatten()

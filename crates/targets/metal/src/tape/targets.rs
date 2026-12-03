@@ -37,12 +37,19 @@ pub struct MetalTargetProfile {
     /// Unified memory size in GB
     pub unified_memory_gb: u32,
 
-    /// Maximum threadgroup memory in bytes (32KB for all Apple Silicon)
+    /// Maximum threadgroup memory in bytes ([`THREADGROUP_MEMORY_BYTES`])
     pub threadgroup_memory_bytes: u32,
 
     /// Maximum threads per threadgroup
     pub max_threads_per_threadgroup: u32,
 }
+
+/// The threadgroup memory every Apple Silicon GPU holds, in bytes.
+pub const THREADGROUP_MEMORY_BYTES: u32 = 32768;
+
+/// The most threads a threadgroup runs on every Apple Silicon GPU: a pipeline's default
+/// `maxTotalThreadsPerThreadgroup`.
+pub const MAX_THREADS_PER_THREADGROUP: u32 = 1024;
 
 /// M1 device profile (base model, 8 GPU cores)
 pub const M1_8CORE: MetalTargetProfile = MetalTargetProfile {
@@ -50,8 +57,8 @@ pub const M1_8CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 2.6,
     memory_bandwidth_gbps: 68.25,
     unified_memory_gb: 16,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M1 Max device profile (32 GPU cores)
@@ -60,8 +67,8 @@ pub const M1_MAX: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 10.4,
     memory_bandwidth_gbps: 400.0,
     unified_memory_gb: 64,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M2 device profile (10 GPU cores)
@@ -70,8 +77,8 @@ pub const M2_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 3.6,
     memory_bandwidth_gbps: 100.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M3 device profile (base model, 10 GPU cores)
@@ -80,8 +87,8 @@ pub const M3_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 4.0,
     memory_bandwidth_gbps: 100.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M4 device profile (10 GPU cores)
@@ -90,8 +97,8 @@ pub const M4_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 4.5,
     memory_bandwidth_gbps: 120.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M5 device profile (base model, 10 GPU cores).
@@ -106,8 +113,8 @@ pub const M5_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 5.0,
     memory_bandwidth_gbps: 150.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// Returns `true` if the given generation has the NAX (Neural Accelerator
