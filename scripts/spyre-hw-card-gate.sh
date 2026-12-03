@@ -79,3 +79,5 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
 # would resolve under backends/spyre-hw after it and find nothing.
 . "$root/scripts/spyre-card-env.sh"
 target/release/examples/cards_all_gather alone2
+# The purity lints over the card workspace (scripts/purity.sh; needs cargo-dylint 6.4.0).
+"$root/scripts/purity.sh" --scope spyre-hw
