@@ -1815,7 +1815,7 @@ mod step_bound_segs_tests {
             );
         }
         let has = layout.step_bound_segs().0;
-        assert_eq!(has[weight], false);
+        assert!(!has[weight]);
         // One per-step activation marks the activation segment, and only it.
         layout.placements.insert(
             4,
@@ -1829,12 +1829,12 @@ mod step_bound_segs_tests {
             },
         );
         let has = layout.step_bound_segs().0;
-        assert_eq!(has[activation], true);
-        assert_eq!(has[weight], false);
-        assert_eq!(has[intermediate], false);
+        assert!(has[activation]);
+        assert!(!has[weight]);
+        assert!(!has[intermediate]);
         // An intermediate marks its own segment.
         let layout = placed(5, SegRole::Intermediate, intermediate);
-        assert_eq!(layout.step_bound_segs().0[intermediate], true);
+        assert!(layout.step_bound_segs().0[intermediate]);
     }
 
     /// A synthetic minted during emission counts as the intermediate it is — the runtime walks
@@ -1844,18 +1844,12 @@ mod step_bound_segs_tests {
     #[test]
     fn a_synthetic_marks_the_intermediate_segment() {
         let mut layout = placed(1, SegRole::Weight, SegRole::Weight.segment());
-        assert_eq!(
-            layout.step_bound_segs().0[SegRole::Intermediate.segment()],
-            false
-        );
+        assert!(!layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
         layout.synth.get_mut().take(
             "t1_sq".to_string(),
             std::num::NonZeroU64::new(128).expect("128 B"),
         );
-        assert_eq!(
-            layout.step_bound_segs().0[SegRole::Intermediate.segment()],
-            true
-        );
+        assert!(layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
     }
 }
 
