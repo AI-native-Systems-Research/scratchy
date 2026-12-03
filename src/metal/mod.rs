@@ -2796,7 +2796,14 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
                                 .map(|k| format!("helper kept {k} guessed tokens")),
                         ];
                         let tip = tip.into_iter().flatten().collect();
-                        squares.insert((m, r, k, p), MapSquare { ratio, tip });
+                        squares.insert(
+                            (m, r, k, p),
+                            MapSquare {
+                                ratio,
+                                tip,
+                                hatch: None,
+                            },
+                        );
                         heat_map.insert((m, r, k, p), (chip, stem, gm.name));
                     }
                 }
@@ -3241,7 +3248,7 @@ mod tests {
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines));
         assert!(html.contains("vs oMLX</strong>"), "ratios while all answer");
-        assert!(!html.contains("most requests failed"));
+        assert!(!html.contains("failed most requests"));
         // Each ratio square carries its log2, for charts.js to re-colour when
         // the scale's zoom moves the colour range.
         assert!(html.matches("data-log2=\"").count() > html.matches("data-log2=\"\"").count());
@@ -3253,13 +3260,60 @@ mod tests {
         }
         let machines = super::index(&runs);
         let html = render(super::datasets::section("rag", &machines, &machines));
-        assert!(html.contains("most requests failed"));
+        assert!(html.contains("oMLX failed most requests"));
         assert!(!html.contains("vs oMLX</strong>"), "no square has a ratio");
         // Every data-log2 is empty: no square has a ratio to re-colour.
         assert_eq!(
             html.matches("data-log2=\"").count(),
             html.matches("data-log2=\"\"").count()
         );
+    }
+
+    /// A summary square where a side gave up names that side and why, and is hatched one way for
+    /// scratchy's side, the other for its rival's: failed requests, or its memory guard declining.
+    #[test]
+    fn a_summary_square_says_which_side_gave_up() {
+        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
+        let m = &mut runs[0].models[0];
+        for cells in [m.tasks.as_mut(), m.tasks_omlx.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            for c in cells.iter_mut().filter(|c| c.workload == "rag") {
+                let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
+                c.prompt_tokens = Some(vec![Some(3200); n]);
+                scored(c);
+            }
+        }
+        let html = |runs: &[Run]| {
+            let machines = super::index(runs);
+            render(super::datasets::section("rag", &machines, &machines))
+        };
+        assert!(!html(&runs).contains("class=\"hatch-"), "no side gave up");
+        let ours = runs[0].models[0].tasks.iter_mut().flatten();
+        for c in ours.filter(|c| c.workload == "rag") {
+            let sent = c.completed.unwrap() + c.failed.unwrap_or(0);
+            c.completed = Some(1);
+            c.failed = Some(sent - 1);
+        }
+        let h = html(&runs);
+        assert!(h.contains("scratchy failed most requests: 1 of"));
+        assert!(h.contains("class=\"hatch-ours\""));
+        assert!(!h.contains("hatch-theirs"));
+        let m = &mut runs[0].models[0];
+        m.tasks = fixtures(&[REQUESTS_FIXTURE])[0].models[0].tasks.clone();
+        for c in m.tasks.iter_mut().flatten().filter(|c| c.workload == "rag") {
+            let n = c.ttfts_ms.as_ref().map_or(0, Vec::len);
+            c.prompt_tokens = Some(vec![Some(3200); n]);
+            scored(c);
+        }
+        m.tasks_omlx = None;
+        let guard = super::data::NonEmpty::try_from("does not fit".to_string()).unwrap();
+        m.engine_declined = Some([("omlx".to_string(), guard)].into());
+        let h = html(&runs);
+        assert!(h.contains("oMLX declined by its memory guard: does not fit"));
+        assert!(h.contains("class=\"hatch-theirs\""));
+        assert!(!h.contains("hatch-ours"));
     }
 
     /// The summary map's 2u and 4u rows are E2E × J: in a bucket, the median end-to-end

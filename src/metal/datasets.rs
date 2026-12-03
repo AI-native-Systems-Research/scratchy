@@ -786,6 +786,8 @@ pub(super) type MapAt = (usize, usize, usize, usize);
 pub(super) struct MapSquare {
     pub ratio: Result<(f64, String), String>,
     pub tip: Vec<String>,
+    /// The hatch class of a square whose side gave up (styles.css), in place of the plain stripes.
+    pub hatch: Option<&'static str>,
 }
 
 /// One row of a summary map: its label (P, D, 2u), its measure's name, and what it measures.
@@ -881,7 +883,11 @@ impl SummaryMap<'_> {
                         format!("×{r:.2} vs {vs}"),
                     )
                 }
-                Err(why) => (STRIPED.to_string(), None, why.clone()),
+                Err(why) => (
+                    if sq.hatch.is_some() { "" } else { STRIPED }.to_string(),
+                    None,
+                    why.clone(),
+                ),
             };
             rsx! {
                 // The grid's own cell, and a flex box: Carbon puts the trigger in an inline box in its
@@ -889,7 +895,7 @@ impl SummaryMap<'_> {
                 cds-tooltip { "align": align(row, at.2, at.3), style: "{place}; display: flex",
                     // Its own width: Carbon wraps the trigger in an inline box, so an empty square would
                     // shrink to nothing.
-                    div { tabindex: "0", "data-log2": "{log2}", style: "width: {SQUARE}; height: {SQUARE}; {fill}; display: flex; align-items: center; justify-content: center; font-size: 0.625rem; font-weight: 600",
+                    div { tabindex: "0", class: sq.hatch, "data-log2": "{log2}", style: "width: {SQUARE}; height: {SQUARE}; {fill}; display: flex; align-items: center; justify-content: center; font-size: 0.625rem; font-weight: 600",
                         if let Some(label) = label { "{label}" }
                     }
                     cds-tooltip-content { style: "text-align: left",
@@ -970,7 +976,14 @@ fn summary_map(
     let pair = |chip: &str, column: &str| -> Option<Pair> {
         let stem = grid.stem(chip, column)?;
         let Entry { m, .. } = machines[chip].latest(stem)?;
-        let rival = tasks::rival_of(m, dataset);
+        // A rival that declined the model or timed every cell out measured nothing, but its
+        // squares still say so.
+        let rival = tasks::rival_of(m, dataset).or_else(|| {
+            Engine::RIVALS.into_iter().find(|&e| {
+                (m.engine_declined.as_ref()).is_some_and(|d| d.contains_key(e.key()))
+                    || (e.tasks(m).iter()).any(|c| c.workload == dataset)
+            })
+        });
         let by = |e: Engine| -> BTreeMap<u32, &TaskCell> {
             cells(m, e, dataset)
                 .into_iter()
@@ -978,6 +991,7 @@ fn summary_map(
                 .collect()
         };
         Some(Pair {
+            model: m,
             stem: m.stem.as_str(),
             rival,
             ours: by(Engine::Scratchy),
@@ -1033,17 +1047,22 @@ fn summary_map(
         rows
     };
     let bs = of(dataset).map_or(buckets::WHOLE, |d| d.buckets);
+    // Why each side, scratchy then its rival, gave up at a users count, where it did.
+    let sides = |p: &Pair, users: u32| {
+        [Some(Engine::Scratchy), p.rival].map(|e| gave_up(p.model, e?, dataset, users))
+    };
     // A square's ratio, how many times better scratchy is, or why it has none.
     let ratio = |p: Option<&Pair>, row: &Row, b: usize| -> Result<(f64, String), String> {
         let p = p.ok_or("not run")?;
+        let gave: Vec<String> = sides(p, row.users).into_iter().flatten().collect();
+        if !gave.is_empty() {
+            return Err(gave.join("; "));
+        }
         let rival = p.rival.ok_or("scratchy alone so far")?;
         let (ours, theirs) = (p.ours.get(&row.users), p.theirs.get(&row.users));
         let (Some(ours), Some(theirs)) = (ours, theirs) else {
             return Err("not run at this load".into());
         };
-        if tasks::mostly_failed(ours) || tasks::mostly_failed(theirs) {
-            return Err("most requests failed".into());
-        }
         let Measure(timing) = row.measure;
         // The row's time: its median over the bucket's requests, the side it is missing on named.
         let (ta, tt) = (
@@ -1135,6 +1154,15 @@ fn summary_map(
                             .then(|| format!("over {a} and {t} requests{joules}"))
                     });
                     let stem = p.as_ref().map_or("", |p| p.stem);
+                    // Hatched one way where scratchy's side gave up, the other where its rival's did.
+                    let hatch =
+                        p.as_ref()
+                            .and_then(|p| match sides(p, row.users).map(|s| s.is_some()) {
+                                [true, true] => Some("hatch-both"),
+                                [true, false] => Some("hatch-ours"),
+                                [false, true] => Some("hatch-theirs"),
+                                [false, false] => None,
+                            });
                     // scratchy's guesses kept over the whole cell: its helper's, not a bucket's.
                     let helped = (p.as_ref())
                         .and_then(|p| kept(p.ours.get(&row.users)?.spec_decode.as_ref()))
@@ -1154,6 +1182,7 @@ fn summary_map(
                         MapSquare {
                             ratio: got,
                             tip: tip.into_iter().flatten().collect(),
+                            hatch,
                         },
                     );
                 }
@@ -1225,8 +1254,24 @@ fn no_ratio_why(
     missing.join("; ")
 }
 
+/// Why `e`'s side gave up `dataset` at `users` users, where it did: its memory guard declined the
+/// model, its cell timed out, or most of its requests failed.
+fn gave_up(m: &Model, e: Engine, dataset: &str, users: u32) -> Option<String> {
+    let name = e.label();
+    if let Some(why) = (m.engine_declined.as_ref()).and_then(|d| d.get(e.key())) {
+        return Some(format!("{name} declined by its memory guard: {why}"));
+    }
+    let c = (e.tasks(m).iter()).find(|c| c.workload == dataset && c.conc == users)?;
+    if c.timed_out {
+        return Some(format!("{name} timed out before its requests finished"));
+    }
+    tasks::mostly_failed(c)
+        .then(|| format!("{name} failed most requests: {}", tasks::no_accuracy(c)))
+}
+
 /// One machine and model's cells of a dataset, scratchy's and its rival's, by users count.
 struct Pair<'a> {
+    model: &'a Model,
     stem: &'a str,
     rival: Option<Engine>,
     ours: BTreeMap<u32, &'a TaskCell>,
