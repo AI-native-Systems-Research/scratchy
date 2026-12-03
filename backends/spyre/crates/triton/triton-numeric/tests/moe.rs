@@ -189,7 +189,6 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b =
         |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
-    let i32b = |n: usize| vec![0u8; 4 * n];
     let (gate, up, down) = c.staged();
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
@@ -204,8 +203,9 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     }
     // The compiler's own index buffers (`spill_gather_indices`), from its list.
     for b in &compiler_buffers {
-        let n = b.entries().get() as usize;
-        bound.push((i32b(n), vec![n], DType::I32));
+        let v = b.contents().initial_i32();
+        let n = v.len();
+        bound.push((v.iter().flat_map(|w| w.to_le_bytes()).collect(), vec![n], DType::I32));
     }
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params

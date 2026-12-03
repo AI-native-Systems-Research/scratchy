@@ -13,8 +13,10 @@ pub mod distribute_work;
 pub mod dot_to_linalg;
 pub mod legalize_types;
 pub mod plan_corelets;
-/// A gather's computed indices, given a compiler-placed index buffer (runs first in `make_ktir`).
+/// A gather's computed indices, given a compiler-placed index buffer (runs early in `make_ktir`).
 pub mod spill_gather_indices;
+/// A lane ramp (`tl.arange`), given a compiler-placed constant buffer (runs first in `make_ktir`).
+pub mod stage_lane_ramps;
 pub mod to_ktir;
 /// The second half of the KTDP -> KTIR stage: `to_ktir`'s rewrites, EMITTED as
 /// `ktir_core::ir::IRFunction`.

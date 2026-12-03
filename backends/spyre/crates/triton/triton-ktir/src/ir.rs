@@ -1173,23 +1173,37 @@ pub struct Module {
     /// `convert_ttir_to_ktdp` gives the memory view it builds this shape.
     pub described: HashMap<Ssa, Shape>,
     /// ⭐ THE BUFFERS THE COMPILER ADDED TO THE KERNEL'S PARAMETERS, in parameter order, after the
-    /// kernel's own — the one statement of them. Whoever binds the kernel binds each to a buffer of
-    /// its own from this list, never by counting parameters. Written by
-    /// [`crate::passes::spill_gather_indices`].
+    /// kernel's own — the one statement of them. Whoever binds the kernel binds each from this list
+    /// by its [`BufferContents`], never by counting parameters. Written by
+    /// [`crate::passes::stage_lane_ramps`] and [`crate::passes::spill_gather_indices`].
     pub compiler_buffers: Vec<CompilerBuffer>,
 }
 
-/// One parameter the compiler appended to a kernel: an `[entries]` int32 index buffer holding a
-/// gather's computed indices ([`crate::passes::spill_gather_indices`]).
+/// One parameter the compiler appended to a kernel, and what its buffer holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompilerBuffer {
     param: Ssa,
-    entries: IndexEntries,
+    contents: BufferContents,
+}
+
+/// What a compiler-appended buffer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferContents {
+    /// `[entries]` int32 a gather's computed indices are stored to and read back from
+    /// ([`crate::passes::spill_gather_indices`]): the kernel writes it, so it is bound empty.
+    Index(IndexEntries),
+    /// A lane ramp, int32 `start, start + 1, …` ([`crate::passes::stage_lane_ramps`]): a
+    /// compile-time constant the kernel only reads, so it is bound holding exactly these values.
+    Lanes(LaneRamp),
 }
 
 impl CompilerBuffer {
     pub(crate) fn index(param: Ssa, entries: IndexEntries) -> Self {
-        Self { param, entries }
+        Self { param, contents: BufferContents::Index(entries) }
+    }
+
+    pub(crate) fn lanes(param: Ssa, ramp: LaneRamp) -> Self {
+        Self { param, contents: BufferContents::Lanes(ramp) }
     }
 
     /// The kernel parameter this buffer binds to.
@@ -1197,9 +1211,51 @@ impl CompilerBuffer {
         self.param
     }
 
-    /// The int32 entries it holds.
-    pub fn entries(&self) -> IndexEntries {
-        self.entries
+    /// What the buffer holds.
+    pub fn contents(&self) -> BufferContents {
+        self.contents
+    }
+}
+
+impl BufferContents {
+    /// The int32 contents the buffer is bound holding: an index buffer empty (zeros — the kernel
+    /// writes it before it reads it), a lane ramp its values. The one statement every binder reads.
+    pub fn initial_i32(self) -> Vec<i32> {
+        match self {
+            BufferContents::Index(n) => vec![0; n.get() as usize],
+            BufferContents::Lanes(r) => r.values().collect(),
+        }
+    }
+}
+
+/// The int32 lane ramp `start, start + 1, …, start + len - 1` — `tl.arange(start, start + len)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LaneRamp {
+    start: i32,
+    len: std::num::NonZeroU32,
+}
+
+impl LaneRamp {
+    /// The ramp `start..end`, when it is non-empty and its values fit int32.
+    pub fn new(start: i64, end: i64) -> Option<Self> {
+        let s = i32::try_from(start).ok()?;
+        i32::try_from(end).ok()?;
+        let len = u32::try_from(end.checked_sub(start)?).ok().and_then(std::num::NonZeroU32::new)?;
+        Some(Self { start: s, len })
+    }
+
+    pub fn start(self) -> i32 {
+        self.start
+    }
+
+    /// How many values the ramp holds.
+    pub fn count(self) -> std::num::NonZeroU32 {
+        self.len
+    }
+
+    /// Its values, in order — the buffer's contents.
+    pub fn values(self) -> impl Iterator<Item = i32> {
+        (0..self.len.get()).map(move |i| self.start.wrapping_add(i as i32))
     }
 }
 
