@@ -375,17 +375,13 @@ pub(crate) fn emit(cx: &DispatchCx<'_>) -> TokenStream {
                 }
             }
 
-            fn metal_off_tape(
-                &self,
-            ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
+            fn metal_off_tape(&self) -> &'static ::scratchy_target_metal::off_tape::OffTapeKernels {
                 match self {
                     #(#metal_off_tape_arms)*
                 }
             }
 
-            fn metal_rungs(
-                &self,
-            ) -> &'static (dyn ::core::any::Any + ::core::marker::Send + ::core::marker::Sync) {
+            fn metal_rungs(&self) -> &'static ::scratchy_target_metal::interpreter::metal::MetalRungs {
                 match self {
                     #(#metal_rungs_arms)*
                 }

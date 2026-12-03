@@ -34,9 +34,7 @@ use scratchy_core_model::weight::HfModelConfig;
 use scratchy_forward_compiler::{ArchLoad, HfFingerprint, hash_json_value};
 use scratchy_state_decoder_gdn::pool::{GdnSeqSlots, GdnSlot, GdnStatePool};
 use scratchy_target_metal::gdn_state::GDN_SSM_STATE_DTYPE;
-use scratchy_target_metal::interpreter::metal::{
-    BLOCKS_PER_CHUNK, MetalDtype, MetalRungs, TerminalReads,
-};
+use scratchy_target_metal::interpreter::metal::{BLOCKS_PER_CHUNK, MetalDtype, TerminalReads};
 use scratchy_target_metal::kv_cache::KvCachePool;
 use scratchy_target_metal::sparse_kv::{KvMapper, SparseStores};
 use scratchy_target_metal::weights::GpuWeights;
@@ -346,7 +344,7 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
         .expect("the first chunk");
     // The block-table width: the model's KV cap rung for the capacity, as the worker sizes it.
     gpu.metal_bucket_max_m = Some(bucket_cap);
-    let rungs = MetalRungs::of(model.metal_rungs()).expect("MetalRungs");
+    let rungs = model.metal_rungs();
     let capacity = max_model_len.div_ceil(BLOCK_SIZE).clamp(1, NUM_BLOCKS);
     let rung = rungs.pick(&device, gpu.metal_bucket_max_m, capacity, gpu.kv_addressing);
     let block_cap = rung.expect("a KV cap rung").cap.get() as usize;

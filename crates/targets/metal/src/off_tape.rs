@@ -3,7 +3,7 @@
 //! the logits its forward leaves, the spec-decode chain advance, and a multi-token-prediction
 //! head's chain between its passes — baked like the tape's kernels ([`crate::aot::bake`]) with the
 //! model's logits width, dtype, KV block size and hidden width compiled in. The `#[forward]` macro emits one [`OffTapeKernels`] per model
-//! (`ScratchyWeights::metal_off_tape`); the worker builds
+//! (`MetalWeights::metal_off_tape`); the worker builds
 //! [`ArgmaxKernels`](crate::argmax::ArgmaxKernels),
 //! [`GrammarMaskKernels`](crate::grammar_mask::GrammarMaskKernels),
 //! [`SamplerKernels`](crate::sampling::SamplerKernels),
@@ -321,16 +321,6 @@ impl<K> OffTape<K, Vec<K>> {
 }
 
 impl OffTapeKernels {
-    /// The off-tape kernels `ScratchyWeights::metal_off_tape` hands out (typed there as `Any`:
-    /// the trait cannot name this crate).
-    pub fn of(
-        baked: &'static (dyn std::any::Any + Send + Sync),
-    ) -> Result<&'static Self, MetalStreamError> {
-        baked
-            .downcast_ref()
-            .ok_or(MetalStreamError::NotOffTapeKernels)
-    }
-
     /// The sampler stages this build dispatches: with the telemetry spill under
     /// `sampler-telemetry`.
     pub fn sampler(&self) -> &[BakedKernel; SamplerStage::COUNT] {
