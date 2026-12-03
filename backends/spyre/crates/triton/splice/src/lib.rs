@@ -2970,6 +2970,128 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     Ok(out)
 }
 
+/// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes, each the fact the
+/// folded block's own steps state: its rows (`tokens`), the combine's `hidden`, the gate projection's
+/// width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoutedBlockGeometry {
+    pub tokens: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub experts: u32,
+    pub top_k: u32,
+    pub route_scale: f32,
+}
+
+/// The reference's split of a routed-experts block by its token count (`apply_monolithic`,
+/// spyre-inference `moe.py:1153-1176`, `envs.py:44`): the gathered form through this many tokens,
+/// the persistent form past it.
+pub const GATHERED_TOKENS: u32 = 8;
+
+impl RoutedBlockGeometry {
+    fn gathered(&self) -> bool {
+        self.tokens <= GATHERED_TOKENS
+    }
+}
+
+/// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry, by token count, its
+/// pointers in the kernel's order and its constexprs off the geometry.
+pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String> {
+    let row = TritonKernelRow::Spliced {
+        src: include_str!("../../../../kernels/moe.py"),
+        file: "moe.py",
+        entry: if g.gathered() {
+            "moe_gathered"
+        } else {
+            "moe_persistent"
+        },
+        program: Program::Walk,
+    };
+    let mut pointers = Vec::new();
+    for p in ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"] {
+        pointers.push((p, fixed("*fp16")?));
+    }
+    if !g.gathered() {
+        pointers.push(("route_buf", fixed("*fp16")?));
+    }
+    paged_kernel(
+        row,
+        pointers,
+        vec![
+            ("TOKENS", int(g.tokens)),
+            ("H", int(g.hidden)),
+            ("I", int(g.inter)),
+            ("E", int(g.experts)),
+            ("TOP_K", int(g.top_k)),
+            ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
+        ],
+    )
+}
+
+/// The buffers the block's kernel's compiler appended to its parameters, in their order — the
+/// constants its caller mints and stages for it ([`triton_ktir::ir::CompilerBuffer`]).
+pub fn routed_block_compiler_buffers(
+    g: RoutedBlockGeometry,
+) -> Result<Vec<triton_ktir::ir::CompilerBuffer>, String> {
+    let k = routed_block_kernel(g)?;
+    Ok(compile_kernel(k.src, &k.spec, &[1])?.compiler_buffers.clone())
+}
+
+/// The folded block's operands, each the graph tensor its step states — the block's input (the
+/// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
+/// the per-expert scale (`RouteExpertScale`'s), the combine's output — the persistent form's
+/// expert-major route scratch (`[experts, tokens]`, written and read by the kernel alone), and the
+/// compiler's buffers, in the kernel's parameter order.
+pub struct RoutedBlockOperands<'a> {
+    pub x: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub logits: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub gate: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub up: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub down: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub per_expert_scale: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub out: &'a scratchy_subtile::subtile_ir::TensorRegion,
+    pub route_buf: Option<BufferId>,
+    pub compiler_buffers: &'a [BufferId],
+}
+
+/// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
+/// routed-experts knowledge past the fold: which kernel entry, its constexprs, and which tensor is
+/// which parameter. A route scratch where the entry takes none, or none where it takes one, is
+/// refused by name: the entry's parameter list states which.
+pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
+    name: String,
+    g: RoutedBlockGeometry,
+    o: RoutedBlockOperands<'_>,
+) -> Result<Vec<EmittedOp<T>>, String> {
+    if g.gathered() == o.route_buf.is_some() {
+        return Err(format!(
+            "triton splice: {name}: a {}-token routed block runs moe.py's {} form, which takes {} \
+             route scratch",
+            g.tokens,
+            if g.gathered() { "gathered" } else { "persistent" },
+            if g.gathered() { "no" } else { "a" }
+        ));
+    }
+    let positional = routed_block_kernel(g)?.program()?;
+    let t =
+        |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
+    let mut bindings = vec![
+        t(o.x),
+        t(o.logits),
+        t(o.gate),
+        t(o.up),
+        t(o.down),
+        t(o.per_expert_scale),
+        t(o.out),
+    ];
+    bindings.extend(o.route_buf);
+    bindings.extend_from_slice(o.compiler_buffers);
+    let k = rebind(positional, name.clone(), bindings, None)?;
+    let mut e = EmittedOp::bare(name);
+    e.ktir = Some(k);
+    Ok(vec![e])
+}
+
 /// ⭐ A KV POOL'S ELEMENT FORMAT, AS THE TAPE STATES IT — one answer per KV writer, read by every
 /// reader of its pools: the write's and the attention's kernels ([`kv_write_at`],
 /// [`paged_attn_at`], [`batched_decode_at`]) and the bake's pool placement ([`kv_pool_formats`]).

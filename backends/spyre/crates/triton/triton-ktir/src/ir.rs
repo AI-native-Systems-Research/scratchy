@@ -1233,17 +1233,23 @@ pub struct Identity {
 }
 
 impl Identity {
-    /// The `[n, n]` identity of `elem`, when `n > 0`.
-    pub fn new(n: i64, elem: FloatElem) -> Option<Self> {
-        let n = u32::try_from(n).ok().and_then(std::num::NonZeroU32::new)?;
-        Some(Self { n, elem })
+    /// The `[n, n]` identity of `elem`, when `n` is a positive `u32`. `const`, so a compile-time
+    /// record of one (a generated load-constant list) is minted through this same law.
+    pub const fn new(n: i64, elem: FloatElem) -> Option<Self> {
+        if n <= 0 || n > u32::MAX as i64 {
+            return None;
+        }
+        match std::num::NonZeroU32::new(n as u32) {
+            Some(n) => Some(Self { n, elem }),
+            None => None,
+        }
     }
 
-    pub fn n(self) -> std::num::NonZeroU32 {
+    pub const fn n(self) -> std::num::NonZeroU32 {
         self.n
     }
 
-    pub fn elem(self) -> FloatElem {
+    pub const fn elem(self) -> FloatElem {
         self.elem
     }
 }
@@ -1319,38 +1325,47 @@ pub struct LaneRamp {
 }
 
 impl LaneRamp {
-    /// The ramp `start..end`, when it is non-empty and its values fit int32.
-    pub fn new(start: i64, end: i64) -> Option<Self> {
-        let s = i32::try_from(start).ok()?;
-        i32::try_from(end).ok()?;
-        let len = u32::try_from(end.checked_sub(start)?).ok().and_then(std::num::NonZeroU32::new)?;
-        Some(Self { start: s, len, elem: None })
+    /// The ramp `start..end`, when it is non-empty and its values fit int32. `const`, so a
+    /// compile-time record of one (a generated load-constant list) is minted through this same law.
+    pub const fn new(start: i64, end: i64) -> Option<Self> {
+        let (lo, hi) = (i32::MIN as i64, i32::MAX as i64);
+        if start < lo || start > hi || end < lo || end > hi || end <= start {
+            return None;
+        }
+        match std::num::NonZeroU32::new((end - start) as u32) {
+            Some(len) => Some(Self { start: start as i32, len, elem: None }),
+            None => None,
+        }
     }
 
     /// The same ramp held as `elem` values — the constant an `arith.sitofp` to `elem` of it IS —
     /// when every value is EXACT in `elem` (fp16: `|v| <= 2048`; fp32: `|v| <= 2^24`). `None` when
     /// some value would round: the convert then stays an op.
-    pub fn as_float(self, elem: FloatElem) -> Option<Self> {
+    pub const fn as_float(self, elem: FloatElem) -> Option<Self> {
         let exact: i64 = match elem {
             FloatElem::F16 => 1 << 11,
             FloatElem::F32 => 1 << 24,
         };
-        let last = i64::from(self.start) + i64::from(self.len.get()) - 1;
-        (i64::from(self.start).abs() <= exact && last.abs() <= exact)
-            .then_some(Self { elem: Some(elem), ..self })
+        let first = self.start as i64;
+        let last = first + self.len.get() as i64 - 1;
+        if first.abs() <= exact && last.abs() <= exact {
+            Some(Self { elem: Some(elem), ..self })
+        } else {
+            None
+        }
     }
 
     /// The element type the buffer holds: int32, or the float the ramp was folded to.
-    pub fn elem(self) -> Option<FloatElem> {
+    pub const fn elem(self) -> Option<FloatElem> {
         self.elem
     }
 
-    pub fn start(self) -> i32 {
+    pub const fn start(self) -> i32 {
         self.start
     }
 
     /// How many values the ramp holds.
-    pub fn count(self) -> std::num::NonZeroU32 {
+    pub const fn count(self) -> std::num::NonZeroU32 {
         self.len
     }
 
@@ -1365,12 +1380,19 @@ impl LaneRamp {
 pub struct IndexEntries(std::num::NonZeroU32);
 
 impl IndexEntries {
-    /// The count, when it is a positive `u32`.
-    pub fn new(n: i64) -> Option<Self> {
-        u32::try_from(n).ok().and_then(std::num::NonZeroU32::new).map(Self)
+    /// The count, when it is a positive `u32`. `const`, so a compile-time record of one (a generated
+    /// load-constant list) is minted through this same law.
+    pub const fn new(n: i64) -> Option<Self> {
+        if n <= 0 || n > u32::MAX as i64 {
+            return None;
+        }
+        match std::num::NonZeroU32::new(n as u32) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
     }
 
-    pub fn get(self) -> u32 {
+    pub const fn get(self) -> u32 {
         self.0.get()
     }
 }
