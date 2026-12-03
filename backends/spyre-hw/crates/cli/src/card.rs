@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
+use flex_rs::card_claim::pci::Bdf;
+use flex_rs::card_claim::topo::{self, TopoFile};
 use flex_rs::numa::{CardCpus, PciRoot};
 use scratchy_target_spyre_card::inspect::{self, ProbeStep};
 use scratchy_target_spyre_card::runtime::{CardTable, EnumeratedCard};
@@ -22,8 +24,6 @@ use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, Probe, ProbeLog, Root, deployment_env,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{self, PciFacts, VfioHolders};
-use scratchy_target_spyre_host::pci::Bdf;
-use scratchy_target_spyre_host::topo::{self, TopoFile};
 
 /// `spyre card <subcommand>`.
 #[derive(Parser, Debug)]

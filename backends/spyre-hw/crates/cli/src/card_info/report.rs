@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::sysfs::{Holder, PciFacts, VfioHolders};
-use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
-use scratchy_target_spyre_host::topo::{Metadata, PeerTier, TopoError, TopoFile};
+use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card_claim::topo::{Metadata, PeerTier, TopoError, TopoFile};
 
 /// A fact that was read, or why it could not be. JSON carries the value itself, or
 /// `{"unread": "<why>"}`.

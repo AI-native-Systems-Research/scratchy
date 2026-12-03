@@ -22,10 +22,6 @@ snt1p0 = ["scratchy-target-spyre/snt1p0", "flex-rs/snt1p0"]
 alloc-census = ["flex-rs/alloc-census"]
 
 [dependencies]
-# The host's card facts — PCI addresses, the at-rest state, the device plugin's topology file:
-# the one source the world's card claim reads (and `spyre card info` reports). A leaf: no
-# flex-rs, no SDK.
-scratchy-target-spyre-host = { path = "../host" }
 # The shared target: the bundle types, the lowering's outputs, the weight staging and the wiring
 # the executor launches against. It never depends on this crate.
 scratchy-target-spyre = { path = "../../../spyre/crates/spyre", features = ["spyre-hw"] }

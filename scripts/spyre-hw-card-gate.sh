@@ -9,10 +9,10 @@
 #
 #   scripts/spyre-hw-card-gate.sh
 #
-# It fails loudly (never skips) when that checkout is absent. Everything here
-# but the last leg is clippy and compile-only doctests — the export-controlled stub
-# senlib-rs names is enough for those; the last leg LINKS and RUNS on the cards
-# (`cards_all_gather alone2`, #1429's count law), so it takes the oco route
+# It fails loudly (never skips) when that checkout is absent. The first legs are
+# clippy and compile-only doctests — the export-controlled stub senlib-rs names is
+# enough for those. The last two LINK: the tests that compile flex-rs, and the run on
+# the cards (`cards_all_gather alone2`, #1429's count law), so both take the oco route
 # (`--config patches/oco.toml`) the card binary's builds take.
 set -euo pipefail
 
@@ -62,6 +62,22 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo clippy -p scratchy-target-spyre-cli \
 # The card crate's compile_fail doctests (the nightly job's leg).
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-card --features snt1p0
 
+# The card-host env, stated once for every leg that runs what a card build makes
+# (scripts/spyre-card-env.sh): the test binaries below link the oco .so and need its
+# library path when they run, as the card run does. Through $root, the absolute path
+# computed before this script's own `cd`: a relative dirname-$0 would resolve under
+# backends/spyre-hw after it and find nothing.
+. "$root/scripts/spyre-card-env.sh"
+
+# ⭐ THE TESTS THAT COMPILE flex-rs: the card crate's unit tests, and `spyre card
+# info`'s lib and integration tests (their facts' types are flex-rs's, so they build
+# only under `spyre-hw`). No CI job can compile them; this leg is the only place they
+# run. The card crate's unit tests rotted on main unseen once (#1542). Same model as
+# the clippy legs above.
+cargo --config patches/oco.toml test -p scratchy-target-spyre-card --features snt1p0 --lib
+cargo --config patches/oco.toml test -p scratchy-target-spyre-cli \
+    --features spyre-hw,model/granite-3.1-2b-instruct,snt1p0 --lib --test card_info
+
 # ⭐ THE COUNT LAW, LIVE ON THE CARDS (#1429 — the law is stated once, on
 # ktir-superdsc's `Message`): one wdone bump per run, on the last message, so every
 # message of a multi-message send must be its own complete send (`RunPlace::ALONE`).
@@ -73,9 +89,4 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-ca
 # route, like every link-bearing build.
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
-# The card-host env, stated once for every leg that runs what a card build
-# makes (scripts/spyre-card-env.sh). Through $root, the
-# absolute path computed before this script's own `cd`: a relative dirname-$0
-# would resolve under backends/spyre-hw after it and find nothing.
-. "$root/scripts/spyre-card-env.sh"
 target/release/examples/cards_all_gather alone2
