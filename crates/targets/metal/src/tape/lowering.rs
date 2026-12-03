@@ -1448,15 +1448,15 @@ fn decode_cache(
         AttnClass::Full => (0, true),
         AttnClass::Sliding => (kernel_window(p)?, false),
     };
-    let (rot_dim, pair_off, on, table) = rope_on_read_params(p, is_global);
+    let arm = rope_on_read_params(p, is_global);
     let hd = class.head_dim().get();
-    let lanes = match pair_coresident_param(rot_dim, pair_off, on, hd) {
+    let lanes = match pair_coresident_param(arm, hd) {
         Some(_) => PairLanes::Coresident,
         None => PairLanes::Shuffled,
     };
-    let rope_on_read = (rot_dim.zip(pair_off)).map(|(rot_dim, pair_off)| RopeOnRead {
-        rot_dim,
-        pair_off,
+    let rope_on_read = arm.map(|arm| RopeOnRead {
+        rot_dim: arm.rot_dim,
+        pair_off: arm.pair_off,
         lanes,
     });
     let cache = DecodeCache {
@@ -1469,7 +1469,7 @@ fn decode_cache(
         window: super::ids::AttnWindow(window),
         rope_on_read,
     };
-    Ok((cache, w.rotary(table)?))
+    Ok((cache, w.rotary(arm.map(|arm| arm.global))?))
 }
 
 /// The class masked `mask` and its int8 decode's cut at the KV cap rung `block_cap`, of the keys
@@ -2295,33 +2295,34 @@ fn update_shape_state(step: &MetalStep, m_divisor: &mut u32) {
     }
 }
 
-/// Spans rope-on-read: per-attention-arm rotary params for the kernel
-/// fn-consts (rot_dim/pair_off/rope_on_read) + the BindingSet's
-/// `rope_on_read` flag. Returns all-`None` when the attention does not rope on read
-/// (non-spans → byte-identical lowering). `is_global` selects the
+/// A rope-on-read attention arm's rotary params: the kernel fn-consts' `rot_dim` / `pair_off`,
+/// and the class whose rotary table the arm's BindingSet binds (the global class's, or the
+/// base's).
+#[derive(Clone, Copy)]
+struct RopeOnReadArm {
+    rot_dim: super::ids::RotDim,
+    pair_off: super::ids::RopePairOff,
+    global: bool,
+}
+
+impl RopeOnReadArm {
+    /// The kernel's `rope_on_read` fn-const, set on every arm that ropes on read.
+    const ON: u32 = 1;
+}
+
+/// Spans rope-on-read: the attention arm's rotary params ([`RopeOnReadArm`]). `None` when the
+/// attention does not rope on read (non-spans → byte-identical lowering). `is_global` selects the
 /// layer class: GLOBAL arms (`AttentionViaCache`/`AttentionPrefillPaged`)
 /// use `GLOBAL_ROT_DIM` + proportional pairing; SLIDING arms use the
 /// base `ROT_DIM` with full-NeoX `rot_dim/2` pairing. MUST match how
-/// `rope_append` rotated that layer (lowering.rs ~2339).
-#[allow(clippy::type_complexity)]
-fn rope_on_read_params(
-    p: &ModelFacts,
-    is_global: bool,
-) -> (
-    Option<super::ids::RotDim>,
-    Option<super::ids::RopePairOff>,
-    Option<u32>,
-    Option<bool>,
-) {
+/// `rope_append` rotated that layer.
+fn rope_on_read_params(p: &ModelFacts, is_global: bool) -> Option<RopeOnReadArm> {
     // A model whose keys are rotated at write (or that has no rope, or no attention) re-ropes
     // nothing.
-    let (a, rope) = match p.attention() {
-        Some(a) => match a.rope() {
-            Some(rope) if rope.kv_rope() == scratchy_ir::model_facts::KvRope::OnRead => (a, rope),
-            _ => return (None, None, None, None),
-        },
-        None => return (None, None, None, None),
-    };
+    let a = p.attention()?;
+    let rope = a
+        .rope()
+        .filter(|rope| rope.kv_rope() == scratchy_ir::model_facts::KvRope::OnRead)?;
     let class = if is_global { a.global() } else { a.base() };
     let (rd, hd) = (class.rot_dim().get(), class.head_dim().get());
     let pair_off =
@@ -2330,12 +2331,11 @@ fn rope_on_read_params(
         } else {
             rd / 2
         };
-    (
-        Some(super::ids::RotDim(rd)),
-        Some(super::ids::RopePairOff(pair_off)),
-        Some(1),
-        Some(is_global),
-    )
+    Some(RopeOnReadArm {
+        rot_dim: super::ids::RotDim(rd),
+        pair_off: super::ids::RopePairOff(pair_off),
+        global: is_global,
+    })
 }
 
 /// The sdpa-paged prefill attention: one threadgroup per (q head, query
@@ -2530,20 +2530,13 @@ fn steel_paged_dispatch(q_heads: u32, bucket_m: u32, bq: u32, threads: u32) -> D
 /// `pair_off == head_dim/2` (so the lane's co-resident `+head_dim/2` partner
 /// IS the rope pair). `None` whenever rope-on-read is off, which is
 /// byte-identical to non-spans.
-fn pair_coresident_param(
-    _rot_dim: Option<super::ids::RotDim>,
-    pair_off: Option<super::ids::RopePairOff>,
-    rope_on_read: Option<u32>,
-    head_dim: u32,
-) -> Option<u32> {
-    if rope_on_read != Some(1) {
-        return None;
-    }
+fn pair_coresident_param(arm: Option<RopeOnReadArm>, head_dim: u32) -> Option<u32> {
+    let arm = arm?;
     // The co-resident lane holds `{d, d+head_dim/2}`; that is the rope pair
     // iff `pair_off == head_dim/2` (true for full NeoX AND gemma4's
     // proportional rope, where pair_off is set to head_dim/2 in
     // `rope_on_read_params`). Any other pairing falls back to the shuffle path.
-    if pair_off.map(|p| p.get()) != Some(head_dim / 2) {
+    if arm.pair_off.get() != head_dim / 2 {
         return None;
     }
     // The co-resident lane layout splits its `qk_per_thread =
@@ -4455,11 +4448,10 @@ fn lower_one(
                 p,
                 *in_slot,
                 *out_slot,
-                *layer,
+                super::ids::LayerId(*layer + layer_offset),
                 false,
                 bucket_m,
                 w.of(WeightKind::Linear, 0)?,
-                layer_offset,
             )?
         }
         I::AffineGatedQmv(g, act) => {
@@ -4542,11 +4534,10 @@ fn lower_one(
                 p,
                 *in_slot,
                 *out_slot,
-                *layer,
+                super::ids::LayerId(*layer + layer_offset),
                 true,
                 bucket_m,
                 w.of(WeightKind::Linear, 0)?,
-                layer_offset,
             )?
         }
 
@@ -4927,8 +4918,10 @@ fn lower_one(
             // one source. Bug class #8 — drift between the three
             // independent `&'static str` fields — can't recur.
             use crate::steel_paged::steel_paged_symbol;
-            // Spans rope-on-read, the class's. All-None when !ROPE_ON_READ.
-            let (ror_rd, ror_po, ror_on, ror_bind) = rope_on_read_params(p, !sliding);
+            // Spans rope-on-read, the class's. None when !ROPE_ON_READ.
+            let ror = rope_on_read_params(p, !sliding);
+            let ror_rd = ror.map(|arm| arm.rot_dim);
+            let ror_on = ror.map(|_| RopeOnReadArm::ON);
             // The simdgroup steel kernel's Q rows a threadgroup; a NAX instantiation carries its own
             // (`NaxTile::bq`).
             const BQ_STEEL: u32 = 32;
@@ -5049,7 +5042,7 @@ fn lower_one(
                     None
                 },
                 rot_dim: ror_rd,
-                pair_off: ror_po,
+                pair_off: ror.map(|arm| arm.pair_off),
                 rope_on_read: if sliding_steel_spans { None } else { ror_on },
                 // Slot 11: gqa_shared reads pre-roped K from the scratch.
                 k_scratch: if gqa_shared_spans { Some(1) } else { None },
@@ -5085,7 +5078,7 @@ fn lower_one(
             // The attention's bindings: K from the rope-once scratch, or from
             // the cache, with cos_sin to re-rope unrotated span blocks when
             // `reropes`.
-            let rotary = w.rotary(ror_bind)?;
+            let rotary = w.rotary(ror.map(|arm| arm.global))?;
             let sinks = w.sinks();
             let bindings_for = |scratch: bool, reropes: bool| {
                 super::kernel_bindings::AttentionPrefillPagedBindingSet {
@@ -7498,17 +7491,16 @@ fn gelu_constants(n: u32) -> &'static [ConstantValue] {
 /// (SwiGLU, `is_gelu = false`) and `FusedGateUpGeluMul` (dense GeGLU —
 /// Gemma3 text, `is_gelu = true`); the `IS_GELU` fn-const (slot 9
 /// decode / 10 prefill) flips the kernel epilogue. Dispatch / bindings
-/// are identical across activations.
-#[allow(clippy::too_many_arguments)]
+/// are identical across activations. `layer` is the bound weight's layer (the step's, past the
+/// tape's layer offset).
 fn fused_gate_up_mul_cmd(
     p: &ModelFacts,
     in_slot: u32,
     out_slot: u32,
-    layer: u32,
+    layer: super::ids::LayerId,
     is_gelu: bool,
     bucket_m: u32,
     ix: SourceIx,
-    layer_offset: u32,
 ) -> Result<LoweredCommand, LoweringError> {
     let inter = intermediate(p)?.get() as u32;
     let (threadgroups, threads_per_threadgroup) = if bucket_m == 1 {
@@ -7584,12 +7576,7 @@ fn fused_gate_up_mul_cmd(
                 slot: in_slot,
                 binding_index: 1,
             },
-            source(
-                ix,
-                WeightTensor::Weight,
-                super::ids::LayerId(layer + layer_offset),
-                2,
-            ),
+            source(ix, WeightTensor::Weight, layer, 2),
         ]),
     })
 }
