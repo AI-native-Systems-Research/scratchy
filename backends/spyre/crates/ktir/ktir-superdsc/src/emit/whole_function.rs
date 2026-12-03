@@ -6867,26 +6867,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 ReduceKind::Min => Elementwise::Minimum,
                 ReduceKind::Sum => Elementwise::Add,
             };
-            // ⭐ A ROW BLOCK SEVERAL STICKS WIDE (head dim 128) combines one stick column at a time: a
-            // window at a row corner is addressable only inside one column plane of its view.
-            let columns = if column {
-                1
-            } else {
-                (src.c_len.get() / stick).max(1)
-            };
-            let in_column = |r: Region, c: u32| {
-                if columns == 1 {
-                    r
-                } else {
-                    let c_start = r.c_start + c * stick;
-                    Region {
-                        c_start,
-                        c_len: lit(stick),
-                        c_cover: (c_start, c_start + stick),
-                        ..r
-                    }
-                }
-            };
+            // ⭐ A ROW BLOCK SEVERAL STICKS WIDE combines as ONE band: a window at a row corner is
+            // the band of its taller parent at every width, addressed at the parent's pitch
+            // (`lower_ktir_to_superdsc::band_corner`'s one law at every width).
             if halving {
                 // Each level folds the first half of the windows against the second, into the first
                 // half of the accumulator: `J → J/2 → … → 1`, `log₂ J` levels. Level 0 reads the
@@ -6909,16 +6892,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         Some((t, r)) => span(t, r, 0, half, true),
                         None => sticks(acc),
                     };
-                    for c in 0..columns {
-                        out.extend(super::lower_ktir_to_superdsc::elementwise(
-                            f.name,
-                            combine,
-                            &[in_column(lhs, c), in_column(rhs, c), in_column(dst, c)],
-                            &[],
-                            sym_id_base,
-                            Some(layout),
-                        )?);
-                    }
+                    out.extend(super::lower_ktir_to_superdsc::elementwise(
+                        f.name,
+                        combine,
+                        &[lhs, rhs, dst],
+                        &[],
+                        sym_id_base,
+                        Some(layout),
+                    )?);
                     n = half;
                     from_src = false;
                 }
@@ -6932,20 +6913,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             ..acc
                         })
                     };
-                    for c in 0..columns {
-                        out.extend(super::lower_ktir_to_superdsc::elementwise(
-                            f.name,
-                            combine,
-                            &[
-                                in_column(lhs, c),
-                                in_column(window(j), c),
-                                in_column(sticks(acc), c),
-                            ],
-                            &[],
-                            sym_id_base,
-                            Some(layout),
-                        )?);
-                    }
+                    out.extend(super::lower_ktir_to_superdsc::elementwise(
+                        f.name,
+                        combine,
+                        &[lhs, window(j), sticks(acc)],
+                        &[],
+                        sym_id_base,
+                        Some(layout),
+                    )?);
                 }
             }
             inter.insert(
