@@ -229,7 +229,7 @@ cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
 # it is scripts/spyre-hw-card-gate.sh, on a card host. Against the stub, CI lints the binary:
 (cd backends/spyre-hw && cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli \
   --all-targets --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings)
-# ... and the CUDA workspace (backends/cuda), no nvcc; linux-cuda then runs its host and tape tests
+# ... and the CUDA workspace (backends/cuda), no nvcc: CI's linux-cuda job lints it and runs its host and tape tests
 (cd backends/cuda && cargo clippy --workspace --all-targets \
   --features scratchy-models/qwen3.8-27b-text-only,scratchy-quantizations/fp8-dynamic-per-channel \
   -- -D warnings)

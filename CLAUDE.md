@@ -155,10 +155,12 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 (excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
 binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
 stub; the card workspace's flex-rs-compiling checks
-(`scripts/spyre-hw-card-gate.sh`) gate on a card host. It also lints
-`backends/cuda` (`--workspace --all-targets` at the 27B FP8 scope, no nvcc), and the
-**linux-cuda** job runs that workspace's host tests, its ThunderKittens source check
-and the three FP8 models' tape tests. All five metal crates are excluded because
+(`scripts/spyre-hw-card-gate.sh`) gate on a card host. The **linux-cuda** job lints
+`backends/cuda` (`--workspace --all-targets` at the 27B FP8 scope, no nvcc) and runs
+its host tests, its ThunderKittens source check and the three FP8 models' tape tests;
+a PR skips them only when every changed file is in a crate outside the CUDA workspace's
+graph (`scripts/ci-cuda-scope.sh`, read from `backends/cuda/Cargo.lock`), and a push to
+main always runs them. All five metal crates are excluded because
 they depend unconditionally on Apple-only `objc2` — the
 CLI, compiler, models and worker crates via their own edges to scratchy-target-metal — and `--workspace`
 builds every member as a root regardless of `--features`, so excluding only
