@@ -2453,7 +2453,7 @@ pub enum SprayOf {
     /// One value per source row, sprayed along the stick as well — a per-row scalar (`Col`)
     /// sprayed down a leading axis too (`[B, KV, G] -> [J, B, KV, G, block]`, a decode batch's
     /// one-chunk running max against its scores), or repeated in a row down the axis before the
-    /// stick (`[K, 1, 1] -> [K, G, block]`, a routed expert's weight over its rows). The source is the reduction's `[rows, 1]`
+    /// stick (`[K, 1, 1] -> [K, G, block]`, each of `K` values over its own `G` rows). The source is the reduction's `[rows, 1]`
     /// column at one stick per row, read at `out`'s stride-0 stick and `y`'s stride-0 dim.
     RowScalars,
 }
@@ -2563,6 +2563,20 @@ pub fn elementwise_df<T: crate::collective::Tp>(
              address some other operand as the vector",
             bcast.len(),
             ins.len(),
+        ));
+    }
+    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
+    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
+    // the whole output's worth of work on a descriptor whose only input is one lane per row. The
+    // ONE unary that IS a materialization is the byte move: `identity` over a spray writes the
+    // dense tile the spray states (the walk's spray materializer, the form [`fill`] emits over a
+    // sprayed scalar). Every other unary is named rather than given a meaning here.
+    if arity == 1 && op != DeviceOp::Identity && bcast.iter().any(Option::is_some) {
+        return err(format!(
+            "Elementwise({kind:?}) {name}: the only input of a unary op is marked broadcast, so the \
+             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
+             operand mode of an op that also reads a dense operand; a materialization is the byte \
+             move's, and this door does not invent another"
         ));
     }
     // ⛔⛔⛔ THE BROADCAST AND PER-ROW ARMS CANNOT CARRY A CORNER — COLUMN OR ROW — AND ONE NEVER
@@ -3394,21 +3408,6 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // door holds it from [`elementwise_op_func`] already, and the INTEGER door holds the same
     // class of fact from [`IntBinary::op_func`] — a descriptor name that feeds the bundle
     // fingerprint, so the two doors cannot drift about which op a broadcast arm emits.
-    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
-    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
-    // the whole output's worth of work on a descriptor whose only input is one lane per row. The
-    // ONE unary that IS a materialization is the byte move: `identity` over a spray writes the
-    // dense tile the spray states — the walk's spray materializer
-    // (`sprayed_value_materializes`), the same form [`fill`] emits over a sprayed scalar. Every
-    // other unary is named rather than given a meaning here.
-    if ins.len() < 2 && op_func != DeviceOp::Identity.op_func() {
-        return err(format!(
-            "{what} {name}: the only input of a unary op is marked broadcast, so the \
-             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
-             operand mode of an op that also reads a dense operand; a materialization is a different \
-             op and this door does not invent one"
-        ));
-    }
     // EVERY OPERAND'S EXTENT AGAINST WHAT ITS FLAG CLAIMS — the dense ones at the output's extent
     // (the law [`pointwise_extents_agree`] states), the broadcast ones degenerate on the sprayed axis
     // and matching the output on the other. A `Col` operand must still have the output's ROW count:
@@ -3554,8 +3553,8 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             ),
         };
         // ⭐ AN `Mb` OPERAND READS ONE ROW FROM ITS BASE, so a one-row window at row 0 of a taller
-        // view IS the row it reads — a walk's trip-0 row of its route table (`r_row.load([e, 0])`),
-        // which the relaunch's step moves per trip. Every other mode holds its view.
+        // view IS the row it reads — a walk's trip-0 row of a table (`rows.load([j, 0])`), which the
+        // relaunch's step moves per trip. Every other mode holds its view.
         let held = match bcast[i] {
             Some(BcastAxis::Mb) if x.r_start == 0 || mb_row_at(x, bcast[i], df).is_some() => {
                 x.r_len.get()
@@ -3593,7 +3592,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     //
     // ⭐ AND A WHOLE SUB-STICK AXIS WALKS ITS STICK-PADDED STORAGE ([`Df::stick_padded`], the dense
     // arm's own law): the `[rows, 1]` one-stick width is that pad-up at one element, and an
-    // `[rows, 8]` top-k row is the same pad-up at eight — the pad lanes computed unmasked, as the
+    // `[rows, 8]` row is the same pad-up at eight — the pad lanes computed unmasked, as the
     // vendor's pointwise computes them. A window narrower than its view is not the whole axis and
     // keeps its own width (the whole-stick check below refuses it if it is sub-stick).
     let cols = if let Some(s) = split {
@@ -3638,7 +3637,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             // the spray) fits it exactly.
             //
             // ⭐ AND A WHOLE-AXIS OPERAND STATES ITS STICK-PADDED STORAGE ([`Df::stick_padded`]),
-            // the footprint `synth_footprint_bytes` reserved it at — an `[1, 8]` top-k row is one
+            // the footprint `synth_footprint_bytes` reserved it at — an `[1, 8]` row is one
             // stick, which is what the padded sweep reads. A stick-multiple axis pads to itself.
             _ => Ok(rb(
                 n,
@@ -3718,7 +3717,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
 /// ⭐ ONE ROW OF A ONE-STICK SOURCE, READ AS A ROW VECTOR — its element in the stick-major
 /// source. Row `r` of a source one stick wide is the one stick at element `r · stick`, so a
 /// row-vector (`Mb`) operand placed there reads exactly the row the program loads (an unrolled
-/// walk's per-trip row of its route table). `None` for any other operand: a row of a wider source
+/// walk's per-trip row of a table). `None` for any other operand: a row of a wider source
 /// is several sticks a view-height apart, which one row-vector read does not state.
 fn mb_row_at(x: &Region, mode: Option<BcastAxis>, df: Df) -> Option<crate::addr::DevOff> {
     let stick = df.elems_per_stick();
