@@ -34,6 +34,7 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 #include "baked.h"
+#include "gguf_tile.h"
 
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -44,8 +45,7 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_M, 2);
 SCRATCHY_CONSTANT_OPTIONAL(bool, STAGED_SPREAD, 3);
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 
-// GGUF_TILE_COLUMNS, GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP (metal/abi/Gguf.h).
-constant constexpr uint kTileColumns = 64;
+// GGUF_STAGED_COLUMNS, GGUF_STAGED_STEP (metal/abi/Gguf.h); GGUF_TILE_COLUMNS is `gguf_tile.h`'s.
 constant constexpr uint kStagedColumns = 32;
 constant constexpr uint kStagedStep = 32;
 

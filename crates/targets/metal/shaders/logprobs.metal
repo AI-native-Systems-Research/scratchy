@@ -8,7 +8,7 @@ using namespace metal;
 // ---------------------------------------------------------------------------
 // logprobs_topk — the OpenAI `logprobs` / `top_logprobs` of emitted tokens: for each scored entry,
 // the log-softmax of its logits row at the token emitted from it, that token's rank, and the
-// row's LOGPROBS_TOP (20, OpenAI's `top_logprobs` maximum) most likely tokens, as cuda's
+// row's LOGPROBS_TOP (OpenAI's `top_logprobs` maximum) most likely tokens, as cuda's
 // `log_softmax_topk_gather` computes them; a request keeps as many as it asked for.
 //
 // Input:  logits [rows, LOGPROBS_VOCAB]  (half / bfloat), the step's sampled rows
@@ -32,11 +32,11 @@ using namespace metal;
 // ---------------------------------------------------------------------------
 
 SCRATCHY_CONSTANT(uint, LOGPROBS_VOCAB, 0);
-
-constant constexpr uint LOGPROBS_THREADS = 1024;
+// A threadgroup's threads (`logprobs::THREADS`).
+SCRATCHY_CONSTANT(uint, LOGPROBS_THREADS, 1);
 constant constexpr uint LOGPROBS_SIMDGROUPS = LOGPROBS_THREADS / 32;
-// The most top tokens any request asks for: OpenAI's `top_logprobs` maximum.
-constant constexpr uint LOGPROBS_TOP = 20;
+// The most top tokens any request asks for: OpenAI's `top_logprobs` maximum (`logprobs::TOP`).
+SCRATCHY_CONSTANT(uint, LOGPROBS_TOP, 2);
 
 // `a` before `b` in the top list: larger, or equal at a smaller id.
 inline bool logprobs_before(float a, uint a_id, float b, uint b_id) {

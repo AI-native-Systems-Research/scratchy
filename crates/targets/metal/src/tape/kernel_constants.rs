@@ -634,9 +634,9 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
 /// target every 4-bit weight's codes are stored XOR 0x88; every kernel
 /// that reads them carries this, and on `Offset8` gets `AFFINE_CODES_OFFSET8`
 /// (slot 5) to XOR them back. `Planes` is offset-8 codes regrouped a 64-input chunk at a
-/// time (`affine_codes.h`: chunk `c`'s 32 bytes of every row, row after row), which a kernel
-/// reads under `AFFINE_CODES_PLANES` (slot 24) as well; `k` is the rows' input count, which
-/// the store needs to regroup them.
+/// time (`affine_codes.h`: chunk `c`'s [`AFFINE_PLANE_ROW_BYTES`] of every row, row after row),
+/// which a kernel reads under `AFFINE_CODES_PLANES` (slot 24, with the chunk's bytes at slot 25)
+/// as well; `k` is the rows' input count, which the store needs to regroup them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AffineCodes {
     AsWritten,
@@ -644,11 +644,15 @@ pub enum AffineCodes {
     Planes { k: u32 },
 }
 
-/// The bytes of a 64-input chunk of one 4-bit row: the unit [`AffineCodes::Planes`] regroups.
+/// The bytes of a 64-input chunk of one 4-bit row: the unit [`AffineCodes::Planes`] regroups. A
+/// planes reader takes it compiled in, as `AFFINE_PLANE_ROW_BYTES` (slot 25, `affine_codes.h`).
 pub const AFFINE_PLANE_ROW_BYTES: usize = 32;
 
 /// `AFFINE_CODES_PLANES`' constant slot (`affine_codes.h`).
 pub const AFFINE_CODES_PLANES_SLOT: ConstSlot = ConstSlot(24);
+
+/// `AFFINE_PLANE_ROW_BYTES`' constant slot (`affine_codes.h`).
+pub const AFFINE_PLANE_ROW_BYTES_SLOT: ConstSlot = ConstSlot(25);
 
 impl AffineCodes {
     pub fn of(profile: Option<&crate::targets::MetalTargetProfile>, bits: u32) -> Self {
@@ -666,11 +670,17 @@ impl AffineCodes {
     }
 
     /// Every constant a kernel reading codes stored this way takes: slot 5 on offset-8 storage,
-    /// and slot 24 besides on planes.
+    /// and slots 24 and 25 (a chunk's bytes of a row) besides on planes.
     pub fn constants(self) -> impl Iterator<Item = ConstantValue> {
-        let planes = matches!(self, AffineCodes::Planes { .. })
-            .then(|| ConstantValue::boolean(AFFINE_CODES_PLANES_SLOT, true));
-        self.constant().into_iter().chain(planes)
+        let planes = matches!(self, AffineCodes::Planes { .. }).then(|| {
+            [
+                ConstantValue::boolean(AFFINE_CODES_PLANES_SLOT, true),
+                ConstantValue::int(AFFINE_PLANE_ROW_BYTES_SLOT, AFFINE_PLANE_ROW_BYTES as i32),
+            ]
+        });
+        self.constant()
+            .into_iter()
+            .chain(planes.into_iter().flatten())
     }
 
     /// Signed (q - 8) codes: offset-8, as planes or not — what the matrix-unit kernels read.
@@ -1867,14 +1877,20 @@ impl From<ArgmaxConstants> for Vec<ConstantValue> {
     }
 }
 
-/// `logprobs.metal` slot 0: the logits per row.
+/// `logprobs.metal`: slot 0 the logits per row, slot 1 a threadgroup's threads
+/// ([`crate::logprobs::THREADS`]), slot 2 the top tokens an entry scores
+/// ([`crate::logprobs::TOP`]).
 pub struct LogprobsConstants {
     pub vocab: crate::tape::ids::LogitsWidth,
 }
 
 impl From<LogprobsConstants> for Vec<ConstantValue> {
     fn from(c: LogprobsConstants) -> Self {
-        vec![ConstantValue::uint(ConstSlot(0), c.vocab.get())]
+        vec![
+            ConstantValue::uint(ConstSlot(0), c.vocab.get()),
+            ConstantValue::uint(ConstSlot(1), crate::logprobs::THREADS as u32),
+            ConstantValue::uint(ConstSlot(2), crate::logprobs::TOP as u32),
+        ]
     }
 }
 
@@ -1894,7 +1910,9 @@ impl From<GrammarMaskConstants> for Vec<ConstantValue> {
 }
 
 /// `sampling.metal`: slot 0 the logits per row, slot 1 whether the telemetry spill is compiled
-/// in (`sample_softmax_materialize` / `sample_finalize` only).
+/// in (`sample_softmax_materialize` / `sample_finalize` only), and on every stage the sampler's
+/// own geometry (`crate::sampling`): slot 2 a threadgroup's threads, slot 3 the candidates a row
+/// keeps at most, slot 4 the simdgroup width, slot 5 a row's `row_state` words.
 pub struct SamplerConstants {
     pub vocab: crate::tape::ids::LogitsWidth,
     pub telemetry: Option<bool>,
@@ -1902,9 +1920,21 @@ pub struct SamplerConstants {
 
 impl From<SamplerConstants> for Vec<ConstantValue> {
     fn from(c: SamplerConstants) -> Self {
+        use crate::sampling::{
+            ROW_STATE_LEN, SAMPLER_MAX_CANDIDATES, SAMPLER_TG_SIZE, SAMPLER_WARP_SIZE,
+        };
         let vocab = ConstantValue::uint(ConstSlot(0), c.vocab.get());
         let telemetry = c.telemetry.map(|t| ConstantValue::boolean(ConstSlot(1), t));
-        std::iter::once(vocab).chain(telemetry).collect()
+        let geometry = [
+            ConstantValue::int(ConstSlot(2), SAMPLER_TG_SIZE as i32),
+            ConstantValue::int(ConstSlot(3), SAMPLER_MAX_CANDIDATES as i32),
+            ConstantValue::int(ConstSlot(4), SAMPLER_WARP_SIZE as i32),
+            ConstantValue::int(ConstSlot(5), ROW_STATE_LEN as i32),
+        ];
+        std::iter::once(vocab)
+            .chain(telemetry)
+            .chain(geometry)
+            .collect()
     }
 }
 
@@ -1940,8 +1970,10 @@ impl From<ChainAdvanceConstants> for Vec<ConstantValue> {
 
 // ── Splash's DFlash2 drafter (`dflash2.metal`, `dflash2_select.metal`) ─────────────────────────
 
-/// `dflash2_target_sampling.metal`'s constants (`TSAMPLE_*`, slots 0-1): a target's logits width
-/// and its drafter's block.
+/// `dflash2_target_sampling.metal`'s constants: a target's logits width and its drafter's block
+/// (`TSAMPLE_*`, slots 0-1), then the policy's geometry (slots 2-5): the shards a row's softmax
+/// denominator sums over, the threads of a row's search and its draw's groups, and a proposal
+/// position's candidates.
 pub struct TargetSamplingConstants {
     pub vocab: crate::tape::ids::LogitsWidth,
     pub rows: u32,
@@ -1949,15 +1981,23 @@ pub struct TargetSamplingConstants {
 
 impl From<TargetSamplingConstants> for Vec<ConstantValue> {
     fn from(c: TargetSamplingConstants) -> Self {
+        use crate::dflash2::{
+            CANDIDATES, TARGET_SAMPLING_SHARDS, VOCABULARY_GROUPS, VOCABULARY_THREADS,
+        };
         vec![
             ConstantValue::uint(ConstSlot(0), c.vocab.get()),
             ConstantValue::uint(ConstSlot(1), c.rows),
+            ConstantValue::uint(ConstSlot(2), TARGET_SAMPLING_SHARDS),
+            ConstantValue::uint(ConstSlot(3), VOCABULARY_THREADS),
+            ConstantValue::uint(ConstSlot(4), VOCABULARY_GROUPS),
+            ConstantValue::uint(ConstSlot(5), CANDIDATES),
         ]
     }
 }
 
 /// `dflash2_accept.metal`'s constants (`ACCEPT_*`, slots 0-1): a drafter's block and the token
-/// its proposal rows embed.
+/// its proposal rows embed; slot 2 a proposal position's candidates
+/// ([`crate::dflash2::CANDIDATES`]).
 #[derive(Clone, Copy, Debug)]
 pub struct DraftAcceptConstants {
     pub rows: u32,
@@ -1969,6 +2009,7 @@ impl From<DraftAcceptConstants> for Vec<ConstantValue> {
         vec![
             ConstantValue::uint(ConstSlot(0), c.rows),
             ConstantValue::uint(ConstSlot(1), c.mask),
+            ConstantValue::uint(ConstSlot(2), crate::dflash2::CANDIDATES),
         ]
     }
 }
@@ -1995,7 +2036,8 @@ impl From<CaptureConstants> for Vec<ConstantValue> {
 }
 
 /// Every `dflash2.metal` kernel's constants: the drafter's geometry and the convolution stage a
-/// `draft_conv` runs (`DRAFT_*`, slots 0-10; every kernel of the shader sets every slot).
+/// `draft_conv` runs (`DRAFT_*`, slots 0-10), and the context window's code group
+/// ([`crate::dflash2::CONTEXT_GROUP`], slot 11); every kernel of the shader sets every slot.
 pub struct DraftConstants {
     pub rows: u32,
     pub query_heads: u32,
@@ -2025,6 +2067,7 @@ impl From<DraftConstants> for Vec<ConstantValue> {
             ConstantValue::uint(ConstSlot(8), c.conv_finish),
             ConstantValue::float(ConstSlot(9), c.rms_eps),
             ConstantValue::float(ConstSlot(10), c.scale),
+            ConstantValue::uint(ConstSlot(11), crate::dflash2::CONTEXT_GROUP as u32),
         ]
     }
 }
