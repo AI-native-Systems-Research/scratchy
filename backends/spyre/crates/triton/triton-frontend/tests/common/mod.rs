@@ -239,25 +239,25 @@ pub fn expert_slab() -> Case {
 const MOE: &[(&str, &str)] = &[
     ("x", "*fp16"),
     ("router_logits", "*fp16"),
-    ("gate_w", "*fp16"),
-    ("up_w", "*fp16"),
-    ("down_w", "*fp16"),
+    ("gate_up", "*fp16"),
+    ("down", "*fp16"),
+    ("per_expert_scale", "*fp16"),
     ("out", "*fp16"),
     ("TOKENS", "constexpr"),
     ("H", "constexpr"),
     ("I", "constexpr"),
     ("E", "constexpr"),
     ("TOP_K", "constexpr"),
-    ("STICK", "constexpr"),
+    ("ROUTE_SCALE", "constexpr"),
 ];
 
 /// `moe_persistent`'s signature: `MOE`'s pointers, its route buffer, then the geometry.
 const MOE_PERSISTENT: &[(&str, &str)] = &[
     ("x", "*fp16"),
     ("router_logits", "*fp16"),
-    ("gate_w", "*fp16"),
-    ("up_w", "*fp16"),
-    ("down_w", "*fp16"),
+    ("gate_up", "*fp16"),
+    ("down", "*fp16"),
+    ("per_expert_scale", "*fp16"),
     ("out", "*fp16"),
     ("route_buf", "*fp16"),
     ("TOKENS", "constexpr"),
@@ -265,7 +265,7 @@ const MOE_PERSISTENT: &[(&str, &str)] = &[
     ("I", "constexpr"),
     ("E", "constexpr"),
     ("TOP_K", "constexpr"),
-    ("STICK", "constexpr"),
+    ("ROUTE_SCALE", "constexpr"),
 ];
 
 /// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
@@ -283,7 +283,7 @@ fn moe_case(kernel: &str, sig: &[(&str, &str)], tokens: i128) -> Case {
             ("I", Val::Int(64)),
             ("E", Val::Int(16)),
             ("TOP_K", Val::Int(8)),
-            ("STICK", Val::Int(64)),
+            ("ROUTE_SCALE", Val::Float(0.25)),
         ],
     )
 }
