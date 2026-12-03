@@ -3182,6 +3182,10 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
+    /// The routed blocks the fold took whole in `krg`, their buffers minted, which the emulator's
+    /// numeric gate stages as the bake does.
+    #[cfg(feature = "spyre-emu")]
+    blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
     weight_ids: std::collections::HashSet<u32>,
     gk: scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     /// The pages the ceiling body walks.
@@ -3970,7 +3974,7 @@ pub(crate) fn dump_wavefront_mega(
                          overflowing count is a bake bug, named here at the mint"
                     )
                 });
-                let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
+                let (fused, fused_index) = scratchy_subtile::lower::fuse_silu_mul_indexed(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
@@ -4112,6 +4116,15 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
+                // ⭐ THE FOLD'S BLOCKS — the shared fold pass over the forward, its verdicts
+                // carried onto `krg`, and each block kernel's buffers minted as sources. LAST of
+                // the mints: a later source insert would move the minted ids.
+                let mut blocks =
+                    scratchy_target_spyre::routed_block::RoutedBlocks::of(lwd, &fused_index, &krg)
+                        .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                blocks
+                    .mint(&mut krg)
+                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
                     return None;
@@ -4168,6 +4181,7 @@ pub(crate) fn dump_wavefront_mega(
                 .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let gk = match scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<$W, _>(
                     &krg,
+                    &blocks,
                     &weight_ids,
                     active_cap,
                     scratchy_target_spyre::paged_step::PagedRows::of_requests(rows_are_requests),
@@ -4225,6 +4239,7 @@ pub(crate) fn dump_wavefront_mega(
                     rows_are_requests,
                     query_rows,
                     scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
+                    &blocks,
                 )
                 .map(|rolled| {
                     // The walk rungs: every bucket below a whole-pool walk — a
@@ -4279,6 +4294,7 @@ pub(crate) fn dump_wavefront_mega(
                             match superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                                 &tape_rolled, &krg, &weight_ids, rung, rows_are_requests, query_rows,
                                 scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
+                                &blocks,
                             ) {
                                 Ok(rr) => (rung, rung_swept, rr),
                                 // ⛔ A RUNG THE LADDER ASKED FOR MUST LOWER (#1023). Dropping it
@@ -4301,6 +4317,8 @@ pub(crate) fn dump_wavefront_mega(
                     shards: shards.map(<[_]>::to_vec),
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
+                    #[cfg(feature = "spyre-emu")]
+                    blocks,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 })
             },
@@ -4311,6 +4329,8 @@ pub(crate) fn dump_wavefront_mega(
                     shards,
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
+                    #[cfg(feature = "spyre-emu")]
+                    blocks,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 } = declared;
                 let is_prefill = prefill_mq.is_some();
@@ -5086,6 +5106,7 @@ pub(crate) fn dump_wavefront_mega(
                                                         active_cap,
                                                         query_rows,
                                                         shards: shards.as_deref(),
+                                                        blocks: &blocks,
                                                     };
                                                     // The shipped bundle's own pin window, read
                                                     // from its layout, so the twin's programs carry

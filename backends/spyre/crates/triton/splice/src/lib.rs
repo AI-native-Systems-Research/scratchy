@@ -2988,9 +2988,19 @@ pub struct RoutedBlockGeometry {
 /// the persistent form past it.
 pub const GATHERED_TOKENS: u32 = 8;
 
+/// The block's kernel parameters the graph states, in the kernel's order; the persistent form's
+/// route scratch follows them, then the compiler's buffers.
+pub const ROUTED_BLOCK_OPERANDS: [&str; 7] =
+    ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"];
+
 impl RoutedBlockGeometry {
     fn gathered(&self) -> bool {
         self.tokens <= GATHERED_TOKENS
+    }
+
+    /// Whether the block's kernel takes a route scratch (the persistent form does).
+    pub fn takes_route_scratch(&self) -> bool {
+        !self.gathered()
     }
 }
 
@@ -3008,10 +3018,10 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
         program: Program::Walk,
     };
     let mut pointers = Vec::new();
-    for p in ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"] {
+    for p in ROUTED_BLOCK_OPERANDS {
         pointers.push((p, fixed("*fp16")?));
     }
-    if !g.gathered() {
+    if g.takes_route_scratch() {
         pointers.push(("route_buf", fixed("*fp16")?));
     }
     paged_kernel(
@@ -3063,7 +3073,7 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
     g: RoutedBlockGeometry,
     o: RoutedBlockOperands<'_>,
 ) -> Result<Vec<EmittedOp<T>>, String> {
-    if g.gathered() == o.route_buf.is_some() {
+    if g.takes_route_scratch() != o.route_buf.is_some() {
         return Err(format!(
             "triton splice: {name}: a {}-token routed block runs moe.py's {} form, which takes {} \
              route scratch",

@@ -12,7 +12,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use scratchy_subtile::handoff::{EmbedState, LoweredDecode};
 use scratchy_subtile::ops::SubOpKind;
-use scratchy_subtile::subtile_ir::{RopeForm, SubtileIR, SubtileId, ValidatedGraph, lower_region};
+use scratchy_subtile::extent::Extent;
+use scratchy_subtile::subtile_ir::{
+    RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, ValidatedGraph, insert_sources,
+    lower_region,
+};
+use scratchy_triton_splice::RoutedBlockGeometry;
 use scratchy_subtile::subtile_tape::lower_dag_to_tape;
 use scratchy_subtile::tape_folding::{
     FoldPattern, FusedShape, FusionTable, ModelFoldFacts, ROUTE_TAIL_STAGES, fold_tape,
@@ -79,11 +84,22 @@ pub struct RoutedBlockNodes {
     pub unsort: SubtileId,
 }
 
-/// Every folded block of a graph: by its driving combine, and the set of the steps it absorbed.
+/// Every folded block of a graph: by its driving combine, and the set of the steps it absorbed —
+/// and, once [`RoutedBlocks::mint`] ran, each block's minted buffers.
 #[derive(Clone, Debug, Default)]
 pub struct RoutedBlocks {
     by_driver: BTreeMap<SubtileId, RoutedBlockNodes>,
     absorbed: BTreeSet<SubtileId>,
+    minted: BTreeMap<SubtileId, MintedBuffers>,
+    load_consts: Vec<(u32, crate::wiring::LoadConst)>,
+}
+
+/// A block's kernel buffers the graph holds as sources: the persistent form's route scratch, and its
+/// compiler's buffers in the kernel's parameter order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MintedBuffers {
+    pub route_buf: Option<TensorId>,
+    pub compiler_buffers: Vec<TensorId>,
 }
 
 impl RoutedBlocks {
@@ -175,6 +191,144 @@ impl RoutedBlocks {
             blocks.by_driver.insert(node(driver)?, nodes);
         }
         Ok(blocks)
+    }
+
+    /// The geometry of the block `nodes` drives at `driver`: each constexpr off the step that states
+    /// it — the combine's rows and width, the gate projection's width, the sort's experts and top-k,
+    /// `RouteScale`'s constant.
+    pub fn geometry<F: RopeForm>(
+        ir: &SubtileIR<F>,
+        driver: SubtileId,
+        nodes: &RoutedBlockNodes,
+    ) -> Result<RoutedBlockGeometry, String> {
+        let op = |id: SubtileId| &ir.nodes[id.index()].op;
+        let combine = &ir.nodes[driver.index()];
+        let SubOp::ExpertCombine { hidden, .. } = combine.op else {
+            return Err("a routed block's driver is not its combine".to_string());
+        };
+        let SubOp::ExpertMatmul { n: inter, .. } = *op(nodes.gate) else {
+            return Err("a routed block's gate is not an expert projection".to_string());
+        };
+        let SubOp::ExpertSort { experts, k, .. } = *op(nodes.sort) else {
+            return Err("a routed block's sort is not an expert sort".to_string());
+        };
+        let route_scale = nodes
+            .scores
+            .iter()
+            .flatten()
+            .find_map(|&s| match *op(s) {
+                SubOp::RouteScale { scale } => Some(scale),
+                _ => None,
+            })
+            .ok_or_else(|| "a routed block's scores state no RouteScale".to_string())?;
+        Ok(RoutedBlockGeometry {
+            tokens: combine.output.region.rows.len(),
+            hidden,
+            inter,
+            experts: experts.get(),
+            top_k: k.get(),
+            route_scale,
+        })
+    }
+
+    /// ⭐ THE BLOCKS' KERNEL BUFFERS, MINTED — each distinct geometry's route scratch (the
+    /// persistent form's) and compiler buffers, inserted as sources once ([`insert_sources`]) at the
+    /// frames the door reads those parameters at (the kernel's own regions), every block of the
+    /// geometry binding the one set: their contents are the geometry's, and a scratch each launch
+    /// overwrites. Each minted source's load constant is recorded ([`Self::load_consts`]).
+    pub fn mint<F: RopeForm>(&mut self, ir: &mut SubtileIR<F>) -> Result<(), String> {
+        use crate::wiring::LoadConst;
+        use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+        // The kernel's own parameters past the seven the graph states: their frames and kinds.
+        let mut geometries: Vec<RoutedBlockGeometry> = Vec::new();
+        let mut of_driver: Vec<(SubtileId, usize)> = Vec::new();
+        for (&driver, nodes) in &self.by_driver {
+            let g = Self::geometry(ir, driver, nodes)?;
+            let at = match geometries.iter().position(|x| *x == g) {
+                Some(i) => i,
+                None => {
+                    geometries.push(g);
+                    geometries.len() - 1
+                }
+            };
+            of_driver.push((driver, at));
+        }
+        let mut shapes: Vec<TensorShape> = Vec::new();
+        let mut kinds: Vec<LoadConst> = Vec::new();
+        let mut layout: Vec<(bool, usize)> = Vec::new();
+        for &g in &geometries {
+            let node = scratchy_triton_splice::routed_block_kernel(g)?.program()?;
+            let regions = lk::regions(&node).map_err(|e| format!("{e:?}"))?;
+            let frame = |param: usize| -> Result<(u32, u32), String> {
+                let tid = node
+                    .bindings
+                    .get(param)
+                    .ok_or_else(|| format!("the routed block's kernel has no parameter {param}"))?
+                    .get();
+                regions
+                    .iter()
+                    .find(|r| r.tid == tid)
+                    .map(|r| (r.v_rows.get(), r.v_cols.get()))
+                    .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
+            };
+            let buffers = scratchy_triton_splice::routed_block_compiler_buffers(g)?;
+            let stated = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
+            let scratch = g.takes_route_scratch();
+            let first = stated + usize::from(scratch);
+            if scratch {
+                let (rows, cols) = frame(stated)?;
+                shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
+                kinds.push(LoadConst::KernelScratch { rows, cols });
+            }
+            for (i, b) in buffers.iter().enumerate() {
+                let (rows, cols) = frame(first + i)?;
+                let held = match b.contents().initial() {
+                    triton_ktir::ir::Initial::I32 { values, .. } => values.len(),
+                    triton_ktir::ir::Initial::Float { values, .. } => values.len(),
+                };
+                if held != rows as usize * cols as usize {
+                    return Err(format!(
+                        "the routed block's compiler buffer {i} holds {held} values, and the door \
+                         reads its parameter as `[{rows}, {cols}]`"
+                    ));
+                }
+                shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
+                kinds.push(LoadConst::CompilerBuffer { contents: b.contents(), rows, cols });
+            }
+            layout.push((scratch, buffers.len()));
+        }
+        let tids = insert_sources(ir, shapes);
+        let mut next = 0usize;
+        let mut sets: Vec<MintedBuffers> = Vec::new();
+        for &(scratch, n) in &layout {
+            let route_buf = scratch.then(|| {
+                next += 1;
+                tids[next - 1]
+            });
+            let compiler_buffers = tids[next..next + n].to_vec();
+            next += n;
+            sets.push(MintedBuffers { route_buf, compiler_buffers });
+        }
+        for (driver, at) in of_driver {
+            self.minted.insert(driver, sets[at].clone());
+        }
+        self.load_consts = tids
+            .iter()
+            .zip(kinds)
+            .map(|(t, k)| (t.index() as u32, k))
+            .collect();
+        Ok(())
+    }
+
+    /// Each minted source's load constant ([`Self::mint`]): the entries `load_consts_of_ir` lists
+    /// beside the graph's own.
+    pub fn load_consts(&self) -> &[(u32, crate::wiring::LoadConst)] {
+        &self.load_consts
+    }
+
+    /// The buffers minted for the block `driver` drives.
+    pub fn minted(&self, driver: SubtileId) -> Option<&MintedBuffers> {
+        self.minted.get(&driver)
     }
 
     /// Whether a fold took `node` into a block: it lowers nothing of its own.
