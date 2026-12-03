@@ -62,6 +62,8 @@ SCRATCHY_CONSTANT_OPTIONAL(int, MG_TOP_K, 3);
 // `MG_MPAD_MAX` = MG_M + (BM-1)*MG_NUM_EXPERTS: worst-case padded rows, the
 // rows `indices_pad` holds and the threads of the offsets' grid.
 SCRATCHY_CONSTANT_OPTIONAL(int, MG_MPAD_MAX, 2);
+// The threads of the command's threadgroup (its dispatch's): every kernel here sets it.
+SCRATCHY_CONSTANT(uint, MG_THREADS, 5);
 
 // The live pairs are the step's rows' (`num_tokens` of them, MG_TOP_K picks each): a bucket's rows
 // past them hold picks no step made, which Splash's grouping leaves out of its tiles as it does a
@@ -77,7 +79,6 @@ kernel void moe_group_offsets(
     device uint*       indices_pad [[buffer(5)]],
     device uint*       fill      [[buffer(6)]],
     uint tid     [[thread_position_in_threadgroup]],
-    uint tgsize  [[threads_per_threadgroup]],
     uint gid     [[thread_position_in_grid]],
     uint tg      [[threadgroup_position_in_grid]]) {
   if (gid < uint(MG_MPAD_MAX)) {
@@ -92,19 +93,19 @@ kernel void moe_group_offsets(
   // One bin per expert: the bake compiles this kernel at its block's expert count.
   threadgroup atomic_uint local[MG_NUM_EXPERTS];
   const uint E = uint(MG_NUM_EXPERTS);
-  for (uint i = tid; i < E; i += tgsize) {
+  for (uint i = tid; i < E; i += MG_THREADS) {
     atomic_store_explicit(&local[i], 0u, memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint live = min(uint(MG_M), num_tokens[0] * uint(MG_TOP_K));
-  for (uint i = tid; i < live; i += tgsize) {
+  for (uint i = tid; i < live; i += MG_THREADS) {
     uint e = topk_inds[i];
     if (e < E) {
       atomic_fetch_add_explicit(&local[e], 1u, memory_order_relaxed);
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint i = tid; i < E; i += tgsize) {
+  for (uint i = tid; i < E; i += MG_THREADS) {
     count[i] = atomic_load_explicit(&local[i], memory_order_relaxed);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -138,8 +139,7 @@ kernel void moe_group_scatter(
     device uint*       indices_pad [[buffer(5)]],
     device T*          x_pad     [[buffer(6)]],
     uint2 tid  [[thread_position_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tgsz [[threads_per_threadgroup]]) {
+    uint2 tgid [[threadgroup_position_in_grid]]) {
   const uint i = tgid.y;
   if (i >= uint(MG_M)) return;
   threadgroup uint p_shared;
@@ -158,7 +158,7 @@ kernel void moe_group_scatter(
   const uint token = i / uint(MG_TOP_K);
   const device T* x_row = x + size_t(token) * uint(MG_K);
   device T* xp_row = x_pad + size_t(p) * uint(MG_K);
-  for (uint d = tid.x; d < uint(MG_K); d += tgsz.x) {
+  for (uint d = tid.x; d < uint(MG_K); d += MG_THREADS) {
     xp_row[d] = x_row[d];
   }
 }
@@ -186,8 +186,7 @@ kernel void moe_group_scatter_q8(
     device uint*       indices_pad [[buffer(5)]],
     device uchar*      x_pad     [[buffer(6)]],
     uint2 tid  [[thread_position_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tgsz [[threads_per_threadgroup]]) {
+    uint2 tgid [[threadgroup_position_in_grid]]) {
   const uint i = tgid.y;
   if (i >= uint(MG_M)) return;
   threadgroup uint p_shared;
@@ -206,12 +205,12 @@ kernel void moe_group_scatter_q8(
   const uint K = uint(MG_K), KC = K / 64, rows = uint(MG_M) / uint(MG_TOP_K);
   const device uint4* src = (const device uint4*)(x + size_t(token) * K);
   device uint4* dst = (device uint4*)(x_pad + size_t(p) * K);
-  for (uint d = tid.x; d < K / 16; d += tgsz.x) {
+  for (uint d = tid.x; d < K / 16; d += MG_THREADS) {
     dst[d] = src[d];
   }
   const device float2* qa = (const device float2*)(x + size_t(rows) * K) + size_t(token) * KC;
   device float2* qa_pad = (device float2*)(x_pad + size_t(uint(MG_MPAD_MAX)) * K) + size_t(p) * KC;
-  for (uint c = tid.x; c < KC; c += tgsz.x) {
+  for (uint c = tid.x; c < KC; c += MG_THREADS) {
     qa_pad[c] = qa[c];
   }
 }

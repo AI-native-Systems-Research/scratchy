@@ -12,16 +12,17 @@
 
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
+use scratchy_target_metal::argmax::ARGMAX_DEFAULT_TG_SIZE;
 use scratchy_target_metal::detect_device;
 use scratchy_target_metal::mtl4_dispatch::{Mtl4DispatchBatch, shared_slice, shared_zeroed};
 use scratchy_target_metal::off_tape::VocabSuffix;
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
-use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize};
+use scratchy_target_metal::tape::ids::{AffineBits, AffineGroupSize, LogitsWidth};
 use scratchy_target_metal::tape::ids::{KDimI32, MDimI32, NDimI32};
 use scratchy_target_metal::tape::kernel_constants::{
-    AffineCodes, AffineQmvConstants, AffineQmvWideConstants,
+    AffineCodes, AffineQmvConstants, AffineQmvWideConstants, ArgmaxConstants,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::quantized::{
@@ -119,7 +120,10 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
         let argmax = build(&PipelineKey::new(
             "argmax",
             "argmax_bf16",
-            vec![ConstantValue::uint(0, V)],
+            ArgmaxConstants {
+                vocab: LogitsWidth(V),
+            }
+            .into(),
         ));
         let one = |w: usize| MTLSize {
             width: w,
@@ -150,7 +154,7 @@ fn a_wide_pass_whole_vocabulary_vs_prefix_and_suffix() {
                     &[],
                     &[],
                     one(m as usize),
-                    one(1024),
+                    one(ARGMAX_DEFAULT_TG_SIZE),
                 );
                 batch.barrier();
             }
