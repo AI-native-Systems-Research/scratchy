@@ -130,7 +130,8 @@ fn pages_of(len: usize) -> usize {
     PageExtent::covering(len).bytes()
 }
 
-/// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole [`HOST_PAGE`]. THE
+/// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole host page
+/// ([`PageExtent`], the bundle's `page_cover`). THE
 /// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the host shadow
 /// ([`HostShadow::staging`]) and the device region (the segment and weight-bank allocs in
 /// `prepare`). [`send_prefix_and_fill`] rounds the staged prefix up to a whole page (the
@@ -346,8 +347,8 @@ impl std::ops::Deref for HostBuf {
 impl HostBuf {
     /// ⭐ THE MAPPING ITSELF — the buffer's whole page cover ([`PageExtent`]`::covering(len)`): its
     /// `len` bytes, then the mapping's own zeros to the next page. Every host→device send takes its
-    /// bytes off it, at a window the host page law states ([`Self::page_prefix`] at boot, an
-    /// [`h2d_run`] at the refill), and the region it lands in is allocated at that same law — so a
+    /// bytes off it, at a window the host page law states ([`Self::page_prefix`] at boot, a
+    /// [`flit_run`] at the refill), and the region it lands in is allocated at that same law — so a
     /// send's window is a window of this slice by construction.
     fn mapped(&self) -> &[u8] {
         if self.len == 0 {
@@ -402,12 +403,17 @@ impl Drop for HostBuf {
 /// refuses.
 #[derive(Debug)]
 enum HostShadow {
-    /// A real host buffer: staged weights, a per-step mirror (the activation and logits
-    /// segments), or one materialized on demand by a read. `Default` is the empty buffer —
-    /// the pre-staging state; [`Executor::stage_weights`] is what sizes it.
+    /// A real host buffer for a slot the STEP can write ([`Executor::step_bound_segs`]): the
+    /// per-step mirror of the activation and logits segments. Sized by
+    /// [`Executor::stage_weights`] to the page-rounded extent, but **born zero and never
+    /// boot-staged** — mapping is free (an anonymous `mmap` faults no page), so the shadow
+    /// costs exactly the bytes the step's own binds write, and the boot send's bytes for this
+    /// slot live in the dying [`Executor::boot_staging`] instead. Read doors may also
+    /// materialize a `Host` on demand.
     Host(HostBuf),
-    /// No host bytes, by the bundle's own statement (see [`Executor::host_owned_seg`]):
-    /// device-filled at boot, materialized only when a read asks.
+    /// No host bytes, ever: the slot's boot content (weights, load consts, pool statics) is
+    /// staged into and sent from [`Executor::boot_staging`], which dies at `prepare`'s end.
+    /// Materialized only when a read asks (through [`Executor::shadow_for_read`]).
     DeviceOnly,
 }
 
@@ -418,14 +424,13 @@ impl Default for HostShadow {
 }
 
 impl HostShadow {
-    /// ⭐ THE SHADOW A HOST-OWNED SLOT IS BORN WITH — the HOST TWIN of
-    /// [`staging_extent`]'s law: the page-rounded extent, whose bytes past the logical
-    /// length read as born zeros (anonymous `mmap` semantics), so the boot send's page
-    /// round-up lands inside it structurally and the pad it adds is byte-identical on the
-    /// device to the zero fill it replaces. Both birth sites of a staging shadow (the
-    /// segments, the extra weight banks) go through here; the read doors' on-demand
-    /// materializations ([`Executor::shadow_for_read`], `read_tensor_raw`) do not
-    /// boot-send and keep their exact window sizes.
+    /// ⭐ THE SHADOW A STEP-BOUND SLOT IS BORN WITH ([`Executor::step_bound_segs`]) — the HOST
+    /// TWIN of [`staging_extent`]'s law: the page-rounded extent, whose bytes past the logical
+    /// length read as born zeros (anonymous `mmap` semantics), so every run a step's refill
+    /// sends ([`flit_run`], inside the placement footprints) lands inside it structurally.
+    /// Born zero and never boot-staged: only the bytes the steps' own binds write ever fault
+    /// a page. The read doors' on-demand materializations ([`Executor::shadow_for_read`],
+    /// `read_tensor_raw`) do not boot-send either and keep their exact window sizes.
     fn staging(bytes: u64) -> Result<Self, HostBufError> {
         Ok(HostShadow::Host(HostBuf::zeroed(
             staging_extent(bytes) as usize
@@ -1012,19 +1017,22 @@ struct BoundRung<T: ktir_superdsc::collective::Tp> {
     records: &'static [bundle::RungBody<'static>],
 }
 
-/// ⭐ THE H2D WINDOW AN ACTIVATION AT `[offset, offset + len)` GOES OUT IN — `offset` down to its
-/// page and the end up to its page cover, the host page law ([`PageExtent`], [`HOST_PAGE`]). Slicing
-/// to a bind's EXACT range was tried and tripped a DMA sub-address/alignment error; any alignment
-/// coarser than the hardware's is also legal, so this needs no knowledge of the exact requirement.
-/// The one law both refill sources take — a `bound` activation converted at the refill and one
-/// `bind_input_f32` converted at bind — so they go out alike. A bind lies inside its segment's
-/// shadow and covering is monotone, so the window lies inside the shadow's mapping
-/// ([`HostBuf::mapped`]), the bytes it is sent from.
-fn h2d_run(offset: u64, len: u64) -> (u64, u64) {
-    let page = HOST_PAGE as u64;
+/// ⭐ THE RUN A BIND'S `[offset, offset + len)` GOES OUT IN — the bind's own FLIT FOOTPRINT:
+/// the start is the placement's own 128-aligned offset, the end rounded UP to the next flit.
+/// The card's DMA control-block fields are flit-granular — chip's `set_dev_len_at` refuses a
+/// length that is not a 128-multiple, the historical "DMA sub-address/alignment error" that
+/// once made this a 4096-page cover — and every placement's allocated footprint is `align128`
+/// of its size, so the flit run lands INSIDE the placement's own footprint: the pad it adds
+/// is the placement's own pad, born zeros in the step-bound shadow and zeroed on the device
+/// by the boot fill, byte-identical on both sides, and no run can touch a byte of a
+/// NEIGHBORING placement — a 4096-page cover could, which was harmless only while the shadow
+/// held the whole segment's boot image; the step-bound shadow does not, so the run is the
+/// footprint, not the page. One law both refill sources take — a `bound` activation converted
+/// at the refill and one `bind_input_f32` converted at bind — so they go out alike.
+fn flit_run(offset: u64, len: u64) -> (u64, u64) {
     (
-        (offset / page) * page,
-        PageExtent::covering((offset + len) as usize).bytes() as u64,
+        offset,
+        scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset + len),
     )
 }
 
@@ -1096,11 +1104,12 @@ fn fill_zero_walk_from(stream: &Stream<'_>, addr: &DevAddr, skip: usize, what: &
 /// region's boot state is byte-identical to what the whole-region send produced: the staged
 /// bytes, then zeros.
 ///
-/// The prefix's end is rounded UP to a page so the DMA's sub-address law holds ([`HOST_PAGE`], the
-/// alignment [`h2d_run`] states for the plain door too): the send is the staged prefix's page cover
-/// off the shadow's own mapping ([`HostBuf::page_prefix`]), whose bytes past the staged prefix are
-/// the walk's born zeros and the mapping's own. The region is allocated at the same law
-/// ([`PageExtent`]), so the cover fits it by construction.
+/// The prefix's end is rounded UP to a page so the DMA's sub-address law holds (the host page
+/// law, [`PageExtent`] — coarser than the flit law [`flit_run`] states for the plain door): the
+/// send is the staged prefix's page cover off the scratch's own mapping
+/// ([`HostBuf::page_prefix`]), whose bytes past the staged prefix are the walk's born zeros and
+/// the mapping's own. The region is allocated at the same law, so the cover fits it by
+/// construction.
 fn send_prefix_and_fill<'a, 'ctx>(
     stream: &'a Stream<'ctx>,
     shadow: &'a HostBuf,
@@ -1192,18 +1201,14 @@ fn send_premapped<'a, 'ctx>(
     Ok(())
 }
 
-/// The smallest page a host maps. One write per this many bytes faults in every page of a buffer,
-/// whatever page size the host actually uses.
-///
-/// The card's spelling of `scratchy_spyre_bundle::HOST_PAGE_BYTES`.
-const HOST_PAGE: usize = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;
-
-/// ⭐ THE HOST PAGE LAW — a byte extent rounded up to whole [`HOST_PAGE`]s, its ONE statement. A
-/// host shadow is mapped at it ([`pages_of`]), the device region a host-owned slot sends to is
-/// allocated at it, and a boot send is the page cover of the staged prefix taken off the shadow's
-/// own mapping ([`HostBuf::page_prefix`]). The staged prefix is carved out of the shadow, so it is
-/// at most the shadow's length, and covering is monotone: the send fits the mapping and the region
-/// by construction, with no clamp and no refusal between them.
+/// ⭐ THE HOST PAGE LAW — a byte extent rounded up to whole host pages
+/// (`scratchy_spyre_bundle::page_cover`, its ONE statement), its card-side spelling
+/// [`PageExtent`]. A host shadow is mapped at it ([`pages_of`]), the device region a
+/// host-staged slot sends to is allocated at it, and a boot send is the page cover of the
+/// staged prefix taken off the scratch's own mapping ([`HostBuf::page_prefix`]). The staged
+/// prefix is carved out of the scratch, so it is at most the scratch's length, and covering
+/// is monotone: the send fits the mapping and the region by construction, with no clamp and
+/// no refusal between them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct PageExtent(usize);
 
@@ -1390,7 +1395,21 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// segment 1); it is a different REGION bound into the same positional slot by the launch that
     /// needs it. See [`bundle::Placement::bank`] and [`Executor::slot_of`].
     weight_bank_addr: Vec<Option<DevAddr>>,
-    weight_bank_host: Vec<HostShadow>,
+    /// ⭐ THE BOOT STAGING — every slot's staged bytes as ONE VALUE WHOSE SCOPE IS ITS SEND.
+    /// Indexed by the flat slot space `slot_of` names (the segments, then the extra banks), each
+    /// entry born at [`Executor::stage_weights`] and sized to its slot's staging extent.
+    /// [`Executor::prepare`] MOVES the whole vec into its own scope before it sends
+    /// (`std::mem::take`), so the buffers die at prepare's end — after the pins retire — on
+    /// every exit path, by `HostBuf`'s own `Drop` (the `munmap` it already is). No boot-staged
+    /// byte is reachable after prepare: the value that held it is gone, which is the whole
+    /// difference from a session-lifetime shadow whose dead pages nothing ever released
+    /// (measured, nickm5, granite-3.1-8b fp8 tp/8, 2026-12-02: 8.4 GiB resident at idle while
+    /// one request writes 0.36 GiB — the boot-staged pages were ~all of the difference).
+    ///
+    /// The borrows prove the ordering: the send pins borrow these buffers, and a local's
+    /// borrow cannot outlive it, so the compiler itself refuses any path where the pages
+    /// `munmap` under a live DMA.
+    boot_staging: Vec<HostBuf>,
     weight_bank_bytes: Vec<u64>,
     /// Per extra bank: its region is BORROWED from an owner session, so never H2D this session's
     /// shadow over it. Mirrors [`Self::seg_aliased`], which cannot cover banks because it is indexed
@@ -1848,11 +1867,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // regions its weights need at cargo-build; nothing here chooses. Empty (one bank) for
             // every model whose weights fit one region.
             weight_bank_addr: code.layout.weight_bank_bytes.iter().map(|_| None).collect(),
-            weight_bank_host: code
-                .layout
-                .weight_bank_bytes
-                .iter()
-                .map(|_| HostShadow::Host(HostBuf::empty()))
+            // ⭐ born EMPTY — every slot's staging is mapped on demand by `stage_weights`, sized
+            // to its slot's staging extent, and unmapped when `prepare`'s scope ends. An empty
+            // `HostBuf` is no mapping at all (`len == 0 ⟺ never mapped`).
+            boot_staging: (0..NUM_SEGMENTS + code.layout.weight_bank_bytes.len())
+                .map(|_| HostBuf::empty())
                 .collect(),
             weight_bank_bytes: code.layout.weight_bank_bytes.to_vec(),
             weight_bank_aliased: vec![false; code.layout.weight_bank_bytes.len()],
@@ -2621,7 +2640,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         self.staged_extent.get(slot).copied().unwrap_or(0)
     }
 
-    /// ⭐ WHETHER A SEGMENT'S HOST SIDE EXISTS AT ALL — the bundle's own statement, not a
+    /// ⭐ WHETHER A SEGMENT'S BOOT CONTENT IS HOST-STAGED — the bundle's own statement, not a
     /// measurement of what staging wrote. `SegRole` names each segment's job; `WeightTail`
     /// names the one intermediate-colour slot that carries spilled weights (a bare role
     /// table would device-fill the spilled lm_head, so the spill is part of the statement).
@@ -2629,21 +2648,51 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// SESSION rule ([`Self::stages_weights`]): a borrower stages no tail, and its slot is
     /// device-filled at boot exactly like its banks.
     ///
-    /// The segments named here are the ones the HOST owns: their boot content is the staged
-    /// shadow (weights, the spill tail, the activation segment's staged constants and born
-    /// zeros), sent by H2D, and the session keeps using their shadow after prepare (the
-    /// activation segment it writes every step, the logits segment the per-step D2H reads
-    /// back into). Every other segment — the KV pool, the intermediates — is DEVICE-ONLY:
-    /// `prepare` fills its region on the device ([`Stream::fill_zero`], ~62 GB/s measured,
-    /// vs ~6-7 GB/s for host-pushed zeros — for the KV pool alone that is ~10 GB of wire
-    /// time) and it gets NO host shadow, which deletes the ~10 GB a 2b model allocated,
-    /// memset, and held in RSS for the session's whole life.
+    /// The segments named here are the ones whose boot content the host STAGES (weights, the
+    /// spill tail, the activation segment's staged constants) into [`Self::boot_staging`] and
+    /// sends by H2D; every other segment — the KV pool, the intermediates — is device-filled
+    /// at boot ([`Stream::fill_zero`], ~62 GB/s measured, vs ~6-7 GB/s for host-pushed zeros
+    /// — for the KV pool alone that is ~10 GB of wire time), which deletes the ~10 GB a 2b
+    /// model allocated, memset, and held in RSS for the session's whole life.
+    ///
+    /// This is the SEND-side statement only. Which slots keep a host SHADOW after prepare is
+    /// a different question with a different law — [`Self::step_bound_segs`] — and the two
+    /// must not be conflated: the weight segment's boot content is host-staged, yet it holds
+    /// no shadow, because no step ever writes into it from the host.
     fn host_owned_seg(&self, i: usize) -> bool {
         use scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole;
         i == SegRole::Weight.segment()
             || i == SegRole::Activation.segment()
             || i == SegRole::Logits.segment()
             || (self.code.layout.weight_tail.holds_weights(i) && self.stages_weights())
+    }
+
+    /// ⭐ THE SEGMENTS A STEP CAN WRITE FROM THE HOST — the one law that decides which slots
+    /// keep a host shadow after prepare. A segment is step-bound iff some placement in it
+    /// belongs to a non-weight id the session binds per step (an input activation, a
+    /// converted-at-bind input, a keyed tensor), and the placement is not a tp-recv window
+    /// block (those are written by the collective, never by the host — the same predicate
+    /// the reserved-tid law states once, [`ktir_superdsc::reserved_tids::is_tp_recv_block`]).
+    ///
+    /// Those segments — and ONLY those — are born with a sized shadow ([`HostShadow::staging`]):
+    /// mapping is free (an anonymous `mmap` faults no page), so the shadow costs exactly the
+    /// bytes the steps' own binds write, and the step's refill sends read back exactly those
+    /// bytes. Every other host-staged slot is [`HostShadow::DeviceOnly`]: its boot content
+    /// lives in [`Self::boot_staging`], which dies at prepare's end, so no boot-staged byte
+    /// is resident past the boot wave — the ownership fix for the ~8.4 GiB idle serve RSS
+    /// measured at tp/8 (nickm5, 2026-12-02), where boot-staged weight and constant shadows
+    /// lived for the session's whole life as dead pages.
+    fn step_bound_segs(&self) -> [bool; NUM_SEGMENTS] {
+        let mut has = [false; NUM_SEGMENTS];
+        for (nm, p) in &self.places {
+            if !self.weight_ids.contains(nm)
+                && !ktir_superdsc::reserved_tids::is_tp_recv_block(nm.tid())
+                && let Some(s) = SegIdx::checked(p.segment as i64)
+            {
+                has[s.get()] = true;
+            }
+        }
+        has
     }
 
     /// ⭐ THE ONE DOOR THAT MATERIALIZES A HOST SHADOW FOR A READ. A device-only slot holds
@@ -2816,6 +2865,19 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //    DEVICE-ONLY: no host bytes at all, `prepare` fills its region on the device.
         //    That deletes the ~10 GB KV shadow a 2b model allocated, memset, and kept in RSS
         //    for the session's whole life. ──
+        // ⭐ TWO DIFFERENT QUESTIONS, ANSWERED BY TWO DIFFERENT LAWS, IN THIS ONE LOOP:
+        // (1) WHERE THE BOOT CONTENT STAGES — every host-staged slot ([`Self::host_owned_seg`],
+        //     not borrowed, not aliased away) gets a scratch buffer in [`Self::boot_staging`],
+        //     sized to the page-rounded staging extent ([`staging_extent`]) exactly as the old
+        //     session-lifetime shadow was, because the boot send's page cover lands inside it
+        //     structurally. The scratch is the value whose scope is its send: `prepare` moves
+        //     it into its own scope and it dies — munmap, every page — at prepare's end.
+        // (2) WHICH SLOTS KEEP A SHADOW AFTER PREPARE — [`Self::step_bound_segs`], and only
+        //     those: a sized mapping born zero (mapping faults no page), costing exactly the
+        //     bytes the steps' own binds write. Every other host-staged slot is
+        //     [`HostShadow::DeviceOnly`]: its boot bytes live in the dying scratch, so no
+        //     boot-staged page outlives the boot wave.
+        let step_bound = self.step_bound_segs();
         for i in 0..NUM_SEGMENTS {
             // A BORROWED segment is never staged or H2D'd by this session, so its host side is
             // dead too (an alias repoints the region at the owner's). ...but ONLY for the
@@ -2825,18 +2887,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             if self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i) {
                 self.seg_host[i] = HostShadow::DeviceOnly;
             } else {
-                self.seg_host[i] = HostShadow::staging(self.segment_bytes[i])?;
+                self.boot_staging[i] =
+                    HostBuf::zeroed(staging_extent(self.segment_bytes[i]) as usize)?;
+                self.seg_host[i] = if step_bound[i] {
+                    HostShadow::staging(self.segment_bytes[i])?
+                } else {
+                    HostShadow::DeviceOnly
+                };
             }
         }
-        // ⭐ AND ONE SHADOW PER EXTRA WEIGHT BANK: a bank holds only weights, so it follows the
+        // ⭐ AND ONE SCRATCH PER EXTRA WEIGHT BANK: a bank holds only weights, so it follows the
         // weight segment's own session rule exactly ([`Self::stages_weights`]) — a session
-        // that stages no weights stages into no bank at all, so every bank of such a session
-        // is device-only.
+        // that stages no weights stages into no bank at all. A bank is never step-bound (no
+        // step writes a bank from the host), so it keeps no shadow at all: its staged bytes
+        // live in the dying scratch and nowhere else.
         for b in 0..self.weight_bank_bytes.len() {
-            if !self.stages_weights() {
-                self.weight_bank_host[b] = HostShadow::DeviceOnly;
-            } else {
-                self.weight_bank_host[b] = HostShadow::staging(self.weight_bank_bytes[b])?;
+            if self.stages_weights() {
+                self.boot_staging[NUM_SEGMENTS + b] =
+                    HostBuf::zeroed(staging_extent(self.weight_bank_bytes[b]) as usize)?;
             }
         }
 
@@ -2853,18 +2921,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let mut tasks: Vec<StageTask<'_>> = Vec::with_capacity(n_items);
         {
             // ⭐ THE SLOT SPACE IS THE SEGMENTS **THEN** THE EXTRA WEIGHT BANKS, in that order, which
-            // is exactly what `slot_of` returns — one flat list of destinations, so the split-and-
-            // advance below (and its disjointness proof) is unchanged by banking. `chain` here rather
-            // than a second staging loop: a bank holds ~half a model's weights, and a serial pass
-            // over those would cost more than the whole parallel stage it bypassed.
-            // A device-only slot holds `None` — no item may land in one (items stage weights, and
-            // weights only land in host-owned slots), so the take below refuses instead of
-            // silently staging into nothing.
+            // is exactly what `slot_of` returns and exactly how [`Self::boot_staging`] is indexed —
+            // one flat list of destinations, so the split-and-advance below (and its disjointness
+            // proof) is unchanged by banking. A slot that stages nothing holds an EMPTY scratch
+            // (`len == 0 ⟺ never mapped`), which maps to `None` here — no item may land in one
+            // (items stage boot content, and boot content only stages into host-staged slots), so
+            // the take below refuses instead of silently staging into nothing.
             let mut rests: Vec<Option<&mut [u8]>> = self
-                .seg_host
+                .boot_staging
                 .iter_mut()
-                .chain(self.weight_bank_host.iter_mut())
-                .map(|s| s.host_buf_mut().map(|v| &mut v[..]))
+                .map(|v| (!v.is_empty()).then(|| &mut v[..]))
                 .collect();
             let mut cursor = vec![0usize; rests.len()];
             for it in &items {
@@ -3267,8 +3333,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             );
         }
 
-        // ── Convert + stage weights into seg_host — a NO-OP if the caller already ran it off the
-        //    critical path. The per-slot STAGED EXTENT (`staged_extent`) is all the host bytes
+        // ── Convert + stage weights into the boot staging — a NO-OP if the caller already ran it
+        //    off the critical path. The per-slot STAGED EXTENT (`staged_extent`) is all the host bytes
         //    the sends below carry: the rest of every region is born zeros on the host, and the
         //    device's own fill door states those bytes at ~62 GB/s where pushing them through
         //    the host (grow + fault + pin) states them at ~0.5 GB/s (measured at tp/8: 13 GB of
@@ -3281,19 +3347,29 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let n_weights = self.n_weights_staged;
         lap("weight-convert", &mut t0);
 
+        // ⭐ THE BOOT STAGING MOVES INTO THIS SCOPE — prepare IS the send, and the staging's
+        // scope is its send ([`Self::boot_staging`]). Declared BEFORE `pinned` on purpose:
+        // locals drop in reverse declaration order, so the pins retire (each guard's own
+        // Drop synchronizes before it unpins) before the scratch munmaps, and the borrow
+        // checker itself proves no pin can outlive the bytes it pins — a DMA reading a page
+        // after its munmap is UNREPRESENTABLE, not merely audited for. The staging dies at
+        // prepare's end on every exit path — early return, refusal, unwind, and success
+        // alike — by `HostBuf`'s own `Drop`, which is the whole fix: boot-staged pages
+        // cannot outlive the boot wave because the value holding them is gone.
+        let staging = std::mem::take(&mut self.boot_staging);
         // ── SEND every tensor-segment region's content ONCE, ROUTED BY THE BUNDLE'S OWN ROLE
-        //    STATEMENT ([`Self::host_owned_seg`]): a host-owned slot (the weight segment, the
+        //    STATEMENT ([`Self::host_owned_seg`]): a host-staged slot (the weight segment, the
         //    spill slot, the activation segment with its staged constants) goes out by the
-        //    PRE-MAPPED door ([`send_premapped`]) from its shadow — pinned once, ~59 GB/s,
-        //    where the plain per-call door pays its DmaBuf setup for 6-7; every other slot —
-        //    the KV pool, the intermediates — holds only zeros at boot, and those go out as
-        //    a DEVICE-SIDE FILL ([`Stream::fill_zero`], ~62 GB/s measured), which for the KV
-        //    pool alone is ~10 GB of wire time on a 2b model. Activations refill per
+        //    PRE-MAPPED door ([`send_premapped`]) from its DYING SCRATCH — pinned once, ~59
+        //    GB/s, where the plain per-call door pays its DmaBuf setup for 6-7; every other
+        //    slot — the KV pool, the intermediates — holds only zeros at boot, and those go
+        //    out as a DEVICE-SIDE FILL ([`Stream::fill_zero`], ~62 GB/s measured), which for
+        //    the KV pool alone is ~10 GB of wire time on a 2b model. Activations refill per
         //    step. ──
         // The mapper is one per prepare (a page size and a table); `pinned` holds every
-        // guard the sends below take. Each guard owns its mapping and borrows the shadow
-        // it pinned, and its own Drop synchronizes before unpinning — so the guards are
-        // safe to drop on ANY exit from here on, not just the sync below.
+        // guard the sends below take. Each guard owns its mapping and borrows the scratch
+        // slice it pinned, and its own Drop synchronizes before unpinning — so the guards
+        // are safe to drop on ANY exit from here on, not just the sync below.
         let mapper = PfIommuMapper::new(self.card.card());
         let mut pinned: Vec<H2dPin<'_, '_>> = Vec::new();
         for i in 0..NUM_SEGMENTS {
@@ -3315,11 +3391,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 continue;
             }
             // The staged prefix goes out by the pre-mapped door, the pad by the device's own
-            // fill (see `send_prefix_and_fill`). A host-owned slot with no shadow is the same
-            // role-statement disagreement it always was, refused.
-            let shadow = self.seg_host[i]
-                .host_buf()
-                .ok_or_else(|| anyhow!("prepare: seg{i} is host-owned but holds no host shadow"))?;
+            // fill (see `send_prefix_and_fill`). The staging slot is this segment's DYING
+            // SCRATCH: an empty one (nothing staged) simply sends nothing and fills the whole
+            // region — `staged_extent_of` is 0 exactly when the walk wrote nothing, which is
+            // exactly when the scratch is empty.
+            let shadow = &staging[i];
             let staged = self.staged_extent_of(i);
             if d.prep_time {
                 eprintln!(
@@ -3352,12 +3428,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         .as_ref()
                         .ok_or_else(|| anyhow!("prepare: weight bank {} has no region", b + 1))?,
                 );
-                let shadow = self.weight_bank_host[b].host_buf().ok_or_else(|| {
-                    anyhow!(
-                        "prepare: weight bank {} is host-owned but holds no host shadow",
-                        b + 1
-                    )
-                })?;
+                let shadow = &staging[NUM_SEGMENTS + b];
                 send_prefix_and_fill(
                     stream,
                     shadow,
@@ -3396,55 +3467,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         drop(load);
         self.prepared = true;
 
-        // ── RECLAIM host memory that is DEAD after prepare (~2× the model in host RSS otherwise).
-        //    The weights are resident on-device; nothing reads their host bytes again, and a
-        //    segment holding ONLY weights has a dead staging buffer too (a step re-H2Ds only
-        //    activation segments). Guarded by !SCRATCHY_SUPERDSC_DBG, whose readback D2Hs arbitrary
-        //    segments back into seg_host. ──
+        // ⭐ AND THE BOUND WEIGHT VALUES' SCOPE ENDS HERE — the same law the staging just
+        // enacted for its bytes. Staging was their last reader (it walked them into the
+        // scratch), but their PRESENCE in `bound` is also what `binds_resident` — the
+        // session rule the send loop above routed by — keys on, so they ride until the boot
+        // wave is done and leave with it. After this, `bound` holds only what a step can
+        // bind; nothing boot-staged is reachable from the session.
         for nm in &self.weight_ids {
             self.bound.remove(nm);
-        }
-        if std::env::var_os("SCRATCHY_SUPERDSC_DBG").is_none() {
-            let mut seg_has_activation = [false; NUM_SEGMENTS];
-            for (nm, p) in &self.places {
-                // ⭐ THE TP RECEIVE WINDOW'S BLOCKS ARE NOT HOST CONTENT. A peer's DMA writes a
-                //    block's device region and the consume reads it there — no host ever binds
-                //    or re-binds one — so an unbound window block must not mark its segment as
-                //    activation-carrying. Every sharded world places the window in the weight
-                //    segment, so counting them here kept the OWNER's weight shadow (the largest
-                //    host allocation the process makes) alive for the process's whole life at
-                //    every tp width: at tp/8 granite-8b that is 8 × 1.2 GiB of RSS the reclaim
-                //    was measured leaving behind, and the whole reason the reclaim exists.
-                if !self.weight_ids.contains(nm)
-                    && !ktir_superdsc::reserved_tids::is_tp_recv_block(nm.tid())
-                    && let Some(s) = SegIdx::checked(p.segment as i64)
-                {
-                    seg_has_activation[s.get()] = true;
-                }
-            }
-            for (i, (host, has_act)) in self.seg_host.iter_mut().zip(seg_has_activation).enumerate()
-            {
-                // The KV slot is device-only by the role statement (read doors materialize on
-                // demand), so this keep is about the mirrored segments: has_act covers the
-                // activation segment and anything else the host re-binds per step.
-                if i == SEG_KV.get() || has_act {
-                    continue;
-                }
-                // Empty, not gone: a read door may still materialize this slot again, and a
-                // device-only slot stays device-only.
-                if let HostShadow::Host(v) = host {
-                    *v = HostBuf::empty();
-                }
-            }
-            // ⭐ AND EVERY BANK SHADOW, unconditionally: a bank holds ONLY weights (that is what
-            // makes it aliasable), so there is no activation to keep one alive and nothing reads its
-            // host bytes after the H2D. Not reclaiming these is the largest host allocation in the
-            // process — a bank is up to 16 GiB.
-            for host in self.weight_bank_host.iter_mut() {
-                if let HostShadow::Host(v) = host {
-                    *v = HostBuf::empty();
-                }
-            }
         }
         debug!(
             "[sdsc-superdsc] prepare OK — {n_weights} weight(s) placed into {NUM_SEGMENTS} packed \
@@ -5124,9 +5154,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // ~1.5 ms no amount of shrinking the mask could reach, because the transfer is sized by the
         // SEGMENT and not by the content.
         //
-        // Each bind goes out in its own ALIGNED COVERING WINDOW ([`h2d_run`]). It degrades to the
-        // whole segment whenever a window cannot be formed, so the worst case is exactly the old
-        // behaviour.
+        // Each bind goes out in its own FLIT FOOTPRINT ([`flit_run`]) — the placement's own
+        // 128-aligned extent, never wider: the step-bound shadow holds only what the steps'
+        // binds wrote, so a wider send would push born-zero bytes over the device's
+        // boot-staged constants.
         let mut seg_dirty = [false; NUM_SEGMENTS];
         // ⛔ ONE COVERING WINDOW IS NOT ENOUGH — MEASURED. The bound tensors are SCATTERED across
         // seg3 (model constants low, masks high), so min-to-max spanned the whole 8425 KB and
@@ -5181,7 +5212,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             }
             writes.push((seg.get(), p.offset, src));
             seg_dirty[seg.get()] = true;
-            seg_runs[seg.get()].push(h2d_run(p.offset, src.len() as u64));
+            seg_runs[seg.get()].push(flit_run(p.offset, src.len() as u64));
             if d.phase_time {
                 eprintln!(
                     "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB",
@@ -5202,7 +5233,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 continue;
             };
             seg_dirty[seg.get()] = true;
-            seg_runs[seg.get()].push(h2d_run(p.offset, len));
+            seg_runs[seg.get()].push(flit_run(p.offset, len));
             if d.phase_time {
                 eprintln!(
                     "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB (converted at bind)",
@@ -5284,13 +5315,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             }
             let addr = self.seg_addr[i].as_ref().unwrap();
             let tot = addr.total_size().as_u64();
-            // THE MERGED ALIGNED RUNS, or the whole segment when they cannot be used.
+            // THE MERGED FLIT RUNS — this step's dirty footprints, unioned where they overlap.
+            // There is no whole-segment fallback and no cover-collapse: the step-bound shadow
+            // holds ONLY the bytes the steps' own binds wrote (its boot content lived in the
+            // dying staging), so a send wider than the dirty footprints would push born-zero
+            // shadow bytes over the device's boot-staged constants — the run is the footprint,
+            // always.
             let mut runs: Vec<(u64, u64)> = Vec::new();
-            if addr.is_single_chunk() {
+            {
                 let mut r = seg_runs[i].clone();
                 r.sort_unstable();
                 for (a, b) in r {
-                    let b = b.min(tot);
                     if b <= a {
                         continue;
                     }
@@ -5299,17 +5334,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         _ => runs.push((a, b)),
                     }
                 }
-                // If the runs cover essentially everything, one whole-segment DMA is cheaper.
-                let covered: u64 = runs.iter().map(|(a, b)| b - a).sum();
-                if runs.is_empty() || covered * 8 >= tot * 7 {
-                    runs.clear();
-                }
             }
-            let sent = if runs.is_empty() {
-                tot
-            } else {
-                runs.iter().map(|(a, b)| b - a).sum()
-            };
+            let sent: u64 = runs.iter().map(|(a, b)| b - a).sum();
             total += sent;
             if d.phase_time {
                 note.push_str(&format!(" seg{i}={}KB", sent >> 10));
@@ -5323,42 +5349,39 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // switch at all, the remaining cross-step barrier drains deques that hold
             // nothing, and the queue's own FIFO orders the preamble CB ahead of the step's
             // compute CBs — the whole step submits with no host-side waits.
-            if runs.is_empty() {
-                // The whole-segment fallback sends the shadow itself — the segment's own
-                // bytes, never the region's alignment pad past it (that pad is device-side
-                // zeros `prepare` filled once and no step ever writes; the shadow stops at
-                // the segment's declared extent).
-                let shadow = self.seg_host[i]
-                    .host()
-                    .ok_or_else(|| anyhow!("preamble: seg{i} is dirty but DEVICE-ONLY"))?;
-                let take = shadow.len().min(tot as usize);
-                let src = shadow.get(..take).ok_or_else(|| {
-                    anyhow!(
-                        "preamble: seg{i} shadow of {} B cannot cover a {take} B send",
-                        shadow.len()
-                    )
-                })?;
-                last_h2d = Some(
-                    stream
-                        .h2d_on_compute_signaled(src, addr)
-                        .map_err(|e| anyhow!("preamble H2D seg{i}: {e}"))?,
-                );
-            } else {
-                for (a, b) in runs {
-                    let win = addr
-                        .window(ByteOffset(a), ByteSize(b - a))
-                        .ok_or_else(|| anyhow!("seg{i} window {a}..{b} unaddressable"))?;
-                    // The run's bytes off the shadow's mapping ([`HostBuf::mapped`]): the window is
-                    // the page cover of a bind inside the shadow, so it is a window of the mapping.
-                    let shadow = self.seg_host[i]
-                        .host_buf()
-                        .ok_or_else(|| anyhow!("preamble: seg{i} is dirty but DEVICE-ONLY"))?;
+            // The run's bytes off the shadow's mapping ([`HostBuf::mapped`]): a run is a
+            // placement footprint inside the shadow, so it is a window of the mapping.
+            let shadow = self.seg_host[i]
+                .host_buf()
+                .ok_or_else(|| anyhow!("preamble: seg{i} is dirty but DEVICE-ONLY"))?;
+            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `windows` at the region's own
+            // size yields each chunk exactly once in region order, so a single-chunk region
+            // sends exactly the sub-window it always did (the one window IS the chunk) and an
+            // interleaved one sends each run's slice per chunk — no run ever crosses a chunk
+            // boundary on the wire. The step is the region's total, which covers every chunk
+            // (a region is allocated at least its own extent; the placeholder is 128 B).
+            let step = NonZeroU64::new(tot).expect("a region holds at least its 128 B placeholder");
+            let mut off = 0u64;
+            for w in addr.windows(step) {
+                let wlen = w.total_size().as_u64();
+                for &(a, b) in &runs {
+                    let (lo, hi) = (a.max(off), b.min(off + wlen));
+                    if lo >= hi {
+                        continue;
+                    }
+                    let win = w
+                        .window(ByteOffset(lo - off), ByteSize(hi - lo))
+                        .ok_or_else(|| anyhow!("seg{i} run {lo}..{hi} unaddressable"))?;
                     last_h2d = Some(
                         stream
-                            .h2d_on_compute_signaled(&shadow.mapped()[a as usize..b as usize], &win)
+                            .h2d_on_compute_signaled(
+                                &shadow.mapped()[lo as usize..hi as usize],
+                                &win,
+                            )
                             .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
                     );
                 }
+                off += wlen;
             }
         }
         self.last_h2d = last_h2d;
@@ -6805,6 +6828,12 @@ fn report_phase_timers(compute_ms: f64) {
 mod tests {
     use super::*;
 
+    /// The smallest page a host maps — the tests' spelling of
+    /// `scratchy_spyre_bundle::HOST_PAGE_BYTES`. The code's own page law goes through
+    /// [`PageExtent`] and `page_cover` and never needs the bare size; the tests assert
+    /// against it (alignment, born zeros past a page edge, the rounded-send property).
+    const HOST_PAGE: usize = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;
+
     /// ⭐ THE SHADOW BUFFER'S OWN LAWS — everything the pre-mapped send rests on that a card
     /// is not needed for: page alignment (the vendor's pre-mapped contract), born zeros
     /// (mmap semantics — the pad extents a staging walk never touches still read as zero),
@@ -6988,11 +7017,12 @@ mod tests {
         );
     }
 
-    /// ⭐ A BIND CONVERTED AT BIND GOES OUT EXACTLY AS ONE CONVERTED AT THE REFILL: the same window
-    /// (one [`h2d_run`] law for both sources), and the same bytes in it — the shadow slot
+    /// ⭐ A BIND CONVERTED AT BIND GOES OUT EXACTLY AS ONE CONVERTED AT THE REFILL: the same run
+    /// (one [`flit_run`] law for both sources), and the same bytes in it — the shadow slot
     /// `bind_input_f32` writes in one pass is the slot the refill's `ieee_to_sen_bytes` wrote from
-    /// `f32_to_f16_le`'s buffer. Over offsets on and off the 4 KiB grid and lengths on both sides
-    /// of it, so the window's round-down and round-up both move.
+    /// `f32_to_f16_le`'s buffer. Over lengths on both sides of the 128 B flit grid, so the
+    /// end-round-up moves, and at offsets already on the grid, so the start never does (a
+    /// placement's own offset is 128-aligned by the allocator's law).
     #[test]
     fn a_bind_converted_at_bind_goes_out_as_one_converted_at_refill() {
         let vals: Vec<f32> = (0..3000).map(|i| (i as f32 - 1500.0) * 0.37).collect();
@@ -7004,19 +7034,18 @@ mod tests {
             (8064, 64),
         ] {
             let len = n as u64 * 2;
-            let (a, b) = h2d_run(offset, len);
-            assert!(
-                a <= offset && offset + len <= b,
-                "the window covers the bind"
+            let (a, b) = flit_run(offset, len);
+            // The run is the bind's own flit footprint: it starts AT the placement's offset,
+            // covers the bind, ends on the flit grid, and never reaches past the placement's
+            // own `align128` footprint (one flit of pad at most).
+            assert_eq!(a, offset, "the run starts at the placement's own offset");
+            assert!(offset + len <= b, "the run covers the bind");
+            assert_eq!(
+                b,
+                scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset + len),
+                "the run ends at the next flit"
             );
-            assert!(
-                a.is_multiple_of(HOST_PAGE as u64) && b.is_multiple_of(HOST_PAGE as u64),
-                "on the grid"
-            );
-            assert!(
-                b - a < len + 2 * HOST_PAGE as u64,
-                "and no wider than the grid forces"
-            );
+            assert!(b - a < len + 128, "and no wider than one flit of pad");
             // The two shadows: the refill's two-pass write, and the one-pass write at bind.
             let mut two = vec![0u8; b as usize];
             let ieee = sen_convert::f32_to_f16_le(&vals[..n]);
@@ -7025,7 +7054,15 @@ mod tests {
             sen_convert::f32_to_sen_bytes(&vals[..n], &mut one[offset as usize..][..len as usize]);
             assert!(
                 one[a as usize..b as usize] == two[a as usize..b as usize],
-                "offset {offset} n {n}: the window's bytes differ"
+                "offset {offset} n {n}: the run's bytes differ"
+            );
+            // The pad the round-up adds is zeros on both sides — the born-zero shadow byte the
+            // send carries is byte-identical to the device's boot-filled pad byte it lands on.
+            assert!(
+                two[offset as usize + len as usize..b as usize]
+                    .iter()
+                    .all(|&x| x == 0),
+                "offset {offset} n {n}: the run's pad is not zeros"
             );
         }
     }
