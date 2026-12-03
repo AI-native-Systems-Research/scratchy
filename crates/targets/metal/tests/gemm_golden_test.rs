@@ -104,8 +104,7 @@ fn gemm_bf16_blocked_is_the_tile8_gemm_bit_for_bit() {
     let cache = SpecializedPipelineCache::new(device.clone(), &[]).expect("pipeline cache");
     for (m, n, k) in [(2048, 128, 2816), (256, 256, 2048), (300, 100, 1032)] {
         let dims = GemmDims { m, n, k };
-        let (blocked, shape) =
-            gemm_pipeline(MetalDtype::Bf16, dims, GemmBody::Blocked).expect("gemm key");
+        let (blocked, shape) = gemm_pipeline(MetalDtype::Bf16, dims, GemmBody::Blocked);
         assert_eq!(blocked.kernel_name, "gemm_bf16_blocked");
         let tile8 = PipelineKey::new("gemm", "gemm_bf16_specialized", blocked.constants.clone());
         let (m, n, k) = (m as usize, n as usize, k as usize);
@@ -177,11 +176,7 @@ fn make_pipelines() -> Option<(common::Device, SpecializedPipelines)> {
         .flat_map(|dtype| SHAPES.iter().map(move |&(m, n, k)| (dtype, m, n, k)))
         .map(|(dtype, m, n, k)| {
             let (m, n, k) = (m as u32, n as u32, k as u32);
-            GemmBody::ALL.map(|body| {
-                gemm_pipeline(dtype, GemmDims { m, n, k }, body)
-                    .expect("gemm key")
-                    .0
-            })
+            GemmBody::ALL.map(|body| gemm_pipeline(dtype, GemmDims { m, n, k }, body).0)
         })
         .collect();
     let keys: Vec<_> = keys.into_iter().flatten().collect();
@@ -269,7 +264,7 @@ fn gemm_bf16_nax_matches_cpu_golden() {
             n: n as u32,
             k: k as u32,
         };
-        let (key, shape) = gemm_pipeline(MetalDtype::Bf16, dims, GemmBody::Nax).expect("gemm key");
+        let (key, shape) = gemm_pipeline(MetalDtype::Bf16, dims, GemmBody::Nax);
         assert_eq!(key.kernel_name, "gemm_nax_bf16_dense");
         let pso = baked_build(&cache, &key).expect("pipeline");
 

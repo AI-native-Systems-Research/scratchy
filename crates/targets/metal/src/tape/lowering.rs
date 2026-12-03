@@ -2363,7 +2363,9 @@ fn sdpa_paged_command(
         crate::tape::lowered::MetalDtype::Bf16 => {
             LoweredCommand::for_kernel::<AttentionSdpaPagedBf16>(constants, bindings, dispatch)
         }
-        _ => LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch),
+        crate::tape::lowered::MetalDtype::F16 => {
+            LoweredCommand::for_kernel::<AttentionSdpaPagedF16>(constants, bindings, dispatch)
+        }
     }
 }
 
@@ -4894,7 +4896,7 @@ fn lower_one(
             };
             let steel_dtype_tag: &str = match p.act_dtype() {
                 crate::tape::lowered::MetalDtype::Bf16 => "bf16",
-                _ => "f16",
+                crate::tape::lowered::MetalDtype::F16 => "f16",
             };
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let nax_kernel = is_nax
@@ -5217,7 +5219,7 @@ fn lower_one(
                     };
                     let elem_bytes = match p.act_dtype() {
                         crate::tape::lowered::MetalDtype::Bf16 => 2u32,
-                        _ => 2u32,
+                        crate::tape::lowered::MetalDtype::F16 => 2u32,
                     };
                     // Size the rope-once scratch to the PER-SEQUENCE block capacity
                     // (the rung's cap), not one prefill bucket: a chunked-prefill
@@ -7281,16 +7283,12 @@ fn head_qmv_static_name(act: MetalDtype, scale: ScaleDtype) -> &'static str {
         (MetalDtype::F16, ScaleDtype::Bf16) => "head_qmv_f16_s_bf16",
         (MetalDtype::Bf16, ScaleDtype::F16) => "head_qmv_bf16_s_f16",
         (MetalDtype::Bf16, ScaleDtype::Bf16) => "head_qmv_bf16_s_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("metal lowering: Int4 dtype not yet wired through kernel symbol picker")
-        }
     }
 }
 
 /// Pick the f16-or-bf16 specialization for a kernel that follows the
-/// `<base>_<dtype>_specialized` naming convention. Centralizes the
-/// `Int4`-not-yet-wired panic so each lowering arm spells out only
-/// the two symbol names it owns.
+/// `<base>_<dtype>_specialized` naming convention, so each lowering arm
+/// spells out only the two symbol names it owns.
 fn pick_specialized_symbol(
     f16_symbol: &'static str,
     bf16_symbol: &'static str,
@@ -7299,13 +7297,6 @@ fn pick_specialized_symbol(
     match dtype {
         MetalDtype::F16 => f16_symbol,
         MetalDtype::Bf16 => bf16_symbol,
-        // AWQ/GPTQ dequant kernels have a different binding contract
-        // (packed u32 weights + group scales) so a single dtype
-        // substitution can't model them — surfaced as a panic for
-        // clarity since a metal dtype of Int4 is unreachable today.
-        MetalDtype::Int4 => {
-            panic!("metal lowering: Int4 dtype not yet wired through kernel symbol picker")
-        }
     }
 }
 
@@ -7460,28 +7451,20 @@ fn norm_gain_dtype(p: &ModelFacts, bundle: WeightKind) -> ScaleDtype {
         WeightKind::LayerNorm => match p.act_dtype() {
             MetalDtype::F16 => ScaleDtype::F16,
             MetalDtype::Bf16 => ScaleDtype::Bf16,
-            MetalDtype::Int4 => {
-                panic!("layer_norm gains: Int4 activations unsupported")
-            }
         },
         other => panic!("norm_gain_dtype: {other:?} is not a norm bundle"),
     }
 }
 
 /// `vision_layernorm.metal` host-name picker,
-/// `vision_layernorm_<T_act>_s_<T_scale>`. Activations are unquantized
-/// (Int4 is unreachable — there is no quantized vision tower, and the
-/// text encoders that share this kernel are unquantized too); the gain
-/// dtype comes from [`norm_gain_dtype`], NOT from the activation.
+/// `vision_layernorm_<T_act>_s_<T_scale>`. The gain dtype comes from
+/// [`norm_gain_dtype`], NOT from the activation.
 fn vision_layernorm_static_name(dtype: MetalDtype, scale: ScaleDtype) -> &'static str {
     match (dtype, scale) {
         (MetalDtype::F16, ScaleDtype::F16) => "vision_layernorm_f16_s_f16",
         (MetalDtype::F16, ScaleDtype::Bf16) => "vision_layernorm_f16_s_bf16",
         (MetalDtype::Bf16, ScaleDtype::F16) => "vision_layernorm_bf16_s_f16",
         (MetalDtype::Bf16, ScaleDtype::Bf16) => "vision_layernorm_bf16_s_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("vision_layernorm: Int4 unsupported (vision tower is unquantized bf16/f16)")
-        }
     }
 }
 
@@ -7598,9 +7581,6 @@ fn embedding_gather_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "embedding_gather_rows_f16",
         MetalDtype::Bf16 => "embedding_gather_rows_bf16",
-        MetalDtype::Int4 => {
-            panic!("embedding_gather: Int4 unsupported (activations are bf16/f16)")
-        }
     }
 }
 
@@ -7614,9 +7594,6 @@ fn vision_rope_2d_static_name(dtype: MetalDtype, interleaved: bool) -> &'static 
         (MetalDtype::Bf16, false) => "vision_rope_2d_bf16",
         (MetalDtype::F16, true) => "vision_rope_2d_interleaved_f16",
         (MetalDtype::Bf16, true) => "vision_rope_2d_interleaved_bf16",
-        (MetalDtype::Int4, _) => {
-            panic!("vision_rope_2d: Int4 unsupported (vision tower is bf16/f16)")
-        }
     }
 }
 
@@ -7625,9 +7602,6 @@ fn vision_varlen_attn_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "vision_varlen_attn_f16",
         MetalDtype::Bf16 => "vision_varlen_attn_bf16",
-        MetalDtype::Int4 => {
-            panic!("vision_varlen_attn: Int4 unsupported (vision tower is bf16/f16)")
-        }
     }
 }
 
@@ -7636,7 +7610,6 @@ fn copy_rows_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "copy_rows_f16",
         MetalDtype::Bf16 => "copy_rows_bf16",
-        MetalDtype::Int4 => panic!("copy_rows: Int4 unsupported (pixels are bf16/f16)"),
     }
 }
 
@@ -7645,7 +7618,6 @@ fn concat_rows_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "concat_rows_f16",
         MetalDtype::Bf16 => "concat_rows_bf16",
-        MetalDtype::Int4 => panic!("concat_rows: Int4 unsupported (activations are bf16/f16)"),
     }
 }
 
@@ -7654,7 +7626,6 @@ fn mm_embed_splice_static_name(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "mm_embed_splice_f16",
         MetalDtype::Bf16 => "mm_embed_splice_bf16",
-        MetalDtype::Int4 => panic!("mm_embed_splice: Int4 unsupported (embeds are bf16/f16)"),
     }
 }
 
@@ -7668,10 +7639,6 @@ fn dequant_dtype_for(p: &ModelFacts) -> DequantDtype {
     match p.act_dtype() {
         MetalDtype::F16 => DequantDtype::F16,
         MetalDtype::Bf16 => DequantDtype::Bf16,
-        MetalDtype::Int4 => panic!(
-            "metal lowering: MetalStep::AffineQmm requires p.act_dtype() \
-             ∈ {{F16, Bf16}} (the activation dtype); got Int4"
-        ),
     }
 }
 
@@ -7763,10 +7730,6 @@ fn rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'stat
         (MetalDtype::Bf16, S::F16) => "rmsnorm_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "rmsnorm_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "rmsnorm_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "rmsnorm_kernel_static_name: (dtype={dt:?}, scale_dtype={sdt:?}) \
-             not instantiated"
-        ),
     }
 }
 
@@ -7781,10 +7744,6 @@ fn fused_add_rmsnorm_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype)
         (MetalDtype::Bf16, S::F16) => "fused_add_rmsnorm_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "fused_add_rmsnorm_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "fused_add_rmsnorm_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "fused_add_rmsnorm_kernel_static_name: (dtype={dt:?}, \
-             scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -7806,9 +7765,6 @@ fn normed_gemv_kernel_static_name(
         (MetalDtype::Bf16, S::F16, false) => "gemv_normed_rows_bf16_s_f16",
         (MetalDtype::F16, S::Bf16, false) => "gemv_normed_rows_f16_s_bf16",
         (MetalDtype::Bf16, S::Bf16, false) => "gemv_normed_rows_bf16_s_bf16",
-        (dt, sdt, _) => {
-            unreachable!("gemv_normed: (dtype={dt:?}, scale_dtype={sdt:?}) not instantiated")
-        }
     }
 }
 
@@ -7819,9 +7775,6 @@ fn row_program_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype) -> &'
         (MetalDtype::Bf16, S::F16) => "row_program_bf16_s_f16",
         (MetalDtype::F16, S::Bf16) => "row_program_f16_s_bf16",
         (MetalDtype::Bf16, S::Bf16) => "row_program_bf16_s_bf16",
-        (dt, sdt) => {
-            unreachable!("row_program: (dtype={dt:?}, scale_dtype={sdt:?}) not instantiated")
-        }
     }
 }
 
@@ -7835,9 +7788,6 @@ fn norm_add_scalar_mul_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtyp
         (MetalDtype::Bf16, S::F16) => "norm_add_scalar_mul_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "norm_add_scalar_mul_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "norm_add_scalar_mul_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "norm_add_scalar_mul_kernel_static_name: (dtype={dt:?},              scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -7851,10 +7801,6 @@ fn rope_append_normed_kernel_static_name(p: &ModelFacts, scale_dtype: ScaleDtype
         (MetalDtype::Bf16, S::F16) => "rope_append_normed_bf16_s_f16_specialized",
         (MetalDtype::F16, S::Bf16) => "rope_append_normed_f16_s_bf16_specialized",
         (MetalDtype::Bf16, S::Bf16) => "rope_append_normed_bf16_s_bf16_specialized",
-        (dt, sdt) => unreachable!(
-            "rope_append_normed_kernel_static_name: (dtype={dt:?}, \
-             scale_dtype={sdt:?}) not instantiated"
-        ),
     }
 }
 
@@ -8394,7 +8340,6 @@ fn softmax_precise_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "block_softmax_precise_float16",
         MetalDtype::Bf16 => "block_softmax_precise_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8402,7 +8347,6 @@ fn take_along_axis_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "take_along_axis_2d_contig_float16",
         MetalDtype::Bf16 => "take_along_axis_2d_contig_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8410,7 +8354,6 @@ fn moe_weighted_sum_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "moe_weighted_sum_float16",
         MetalDtype::Bf16 => "moe_weighted_sum_bfloat16",
-        MetalDtype::Int4 => panic!(),
     }
 }
 
@@ -8426,9 +8369,6 @@ fn argpartition_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
         (MetalDtype::Bf16, false) => "c_arg_block_sort_bfloat16_uint32_bn32_tn4",
         (MetalDtype::F16, true) => "c_arg_block_sort_float16_uint32_bn64_tn4",
         (MetalDtype::Bf16, true) => "c_arg_block_sort_bfloat16_uint32_bn64_tn4",
-        (MetalDtype::Int4, _) => {
-            panic!("argpartition_symbol: MoE router argsort over int4 dtype is nonsensical")
-        }
     }
 }
 
@@ -8439,7 +8379,6 @@ fn moe_route_symbol(p: &ModelFacts, num_experts: u32) -> &'static str {
         (MetalDtype::Bf16, false) => "moe_route_bfloat16_bn32",
         (MetalDtype::F16, true) => "moe_route_float16_bn64",
         (MetalDtype::Bf16, true) => "moe_route_bfloat16_bn64",
-        (MetalDtype::Int4, _) => panic!("moe_route_symbol: MoE routing over int4 is nonsensical"),
     }
 }
 
@@ -8586,7 +8525,6 @@ fn moe_group_scatter_symbol(dtype: MetalDtype) -> &'static str {
     match dtype {
         MetalDtype::F16 => "moe_group_scatter_float16",
         MetalDtype::Bf16 => "moe_group_scatter_bfloat16",
-        _ => "moe_group_scatter_float32",
     }
 }
 
@@ -9311,7 +9249,6 @@ fn lower_moe_step(
             let symbol = match p.act_dtype() {
                 MetalDtype::F16 => "topk_renorm_float16",
                 MetalDtype::Bf16 => "topk_renorm_bfloat16",
-                MetalDtype::Int4 => panic!("topk_renorm: int4 unreachable"),
             };
             let bindings = vec![s.at(0, R::TopKScores), s.at(1, R::TopKScores)];
             let shape = grid((bucket_m, 1, 1), (256, 1, 1), ms(A::X));
@@ -9802,7 +9739,6 @@ fn moe_per_expert_scale_symbol(p: &ModelFacts) -> &'static str {
     match p.act_dtype() {
         MetalDtype::F16 => "moe_per_expert_scale_float16",
         MetalDtype::Bf16 => "moe_per_expert_scale_bfloat16",
-        MetalDtype::Int4 => panic!("moe_per_expert_scale: int4 unreachable"),
     }
 }
 

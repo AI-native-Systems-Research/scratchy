@@ -14,18 +14,10 @@
 /// Llama-3.x ships bf16 on disk. Casting to fp16 clips the exponent range
 /// and accumulates into nonsense output across deep layer chains (28
 /// layers for Llama-3.2-3B).
-///
-/// `Int4` is a placeholder for the upcoming AWQ / GPTQ dequant path
-/// (group-wise int4 weights with bf16 scales / zeros). When that
-/// lands the dtype routes through this enum just like bf16 does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ActDtype {
     F16,
     Bf16,
-    /// Reserved — int4 quantized weight path. Not yet wired through
-    /// the lowering kernel-symbol pickers; placed here so callers
-    /// can already speak in `ActDtype` terms.
-    Int4,
 }
 
 impl ActDtype {
@@ -36,7 +28,6 @@ impl ActDtype {
         match self {
             Self::F16 => "f16",
             Self::Bf16 => "bf16",
-            Self::Int4 => "int4",
         }
     }
 }
