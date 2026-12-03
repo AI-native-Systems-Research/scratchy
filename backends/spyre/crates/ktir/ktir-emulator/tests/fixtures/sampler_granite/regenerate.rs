@@ -313,9 +313,12 @@ fn regenerate_sampler_fixture() {
     let staggered =
         scratchy_target_spyre::lower_subtile_tape_to_ktir::staggered_of_ir(&ir, query_rows)
             .expect("arrangements");
-    let consts =
-        scratchy_target_spyre::lower_subtile_tape_to_ktir::load_consts_of_ir(&ir, &staggered)
-            .expect("the load-const list derives");
+    let consts = scratchy_target_spyre::lower_subtile_tape_to_ktir::load_consts_of_ir(
+        &ir,
+        &staggered,
+        &scratchy_target_spyre::routed_block::RoutedBlocks::default(),
+    )
+    .expect("the load-const list derives");
     let tables: Vec<String> = consts
         .iter()
         .map(|&(tid, kind)| {

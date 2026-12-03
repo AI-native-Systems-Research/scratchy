@@ -1064,6 +1064,68 @@ impl WeightFolds {
     }
 }
 
+/// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED-BLOCK FOLD: a step the fold absorbed lowers nothing of
+/// its own, the combine that drives a block lowers the block's one program
+/// ([`scratchy_triton_splice::lower_routed_block`]), and every other node is [`lower_one_node`]'s.
+fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+    node: &SubtileNode<F>,
+    ir: &SubtileIR<F>,
+    folds: &WeightFolds,
+    blocks: &crate::routed_block::RoutedBlocks,
+    active_cap: ActiveCap,
+    rows_are_requests: bool,
+    query_rows: scratchy_triton_splice::GraphExtent,
+) -> NodeLowering<T> {
+    if blocks.absorbs(node.id) {
+        return NodeLowering::Ops(Vec::new());
+    }
+    let Some(nodes) = blocks.driven_by(node.id) else {
+        return lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows);
+    };
+    let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
+        let g = crate::routed_block::RoutedBlocks::geometry(ir, node.id, nodes)?;
+        let minted = blocks
+            .minted(node.id)
+            .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
+        let input = |id: scratchy_subtile::subtile_ir::SubtileId, k: usize| {
+            ir.nodes[id.index()].inputs.get(k).ok_or_else(|| {
+                format!("the routed block's step {} states no operand {k}", id.index())
+            })
+        };
+        let expert_scale = nodes
+            .scores
+            .iter()
+            .flatten()
+            .copied()
+            .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
+            .ok_or_else(|| "a routed block's scores state no RouteExpertScale".to_string())?;
+        let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
+            ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
+        };
+        let compiler_buffers: Vec<ktir_superdsc::ktir_node::BufferId> =
+            minted.compiler_buffers.iter().copied().map(buffer).collect();
+        scratchy_triton_splice::lower_routed_block(
+            format!("moe_s{}", node.id.index()),
+            g,
+            scratchy_triton_splice::RoutedBlockOperands {
+                x: input(nodes.sort, 0)?,
+                logits: input(nodes.argsort, 0)?,
+                gate: input(nodes.gate, 2)?,
+                up: input(nodes.up, 2)?,
+                down: input(nodes.down, 2)?,
+                per_expert_scale: input(expert_scale, 2)?,
+                out: &node.output,
+                route_buf: minted.route_buf.map(buffer),
+                compiler_buffers: &compiler_buffers,
+            },
+        )
+    })();
+    match lowered {
+        Ok(v) => NodeLowering::Ops(v),
+        Err(e) => NodeLowering::Unhandled(e),
+    }
+}
+
 /// Lower ONE [`SubtileNode`] to its SuperDSC op(s) — the single source of the the
 /// per-`SubOp` match. `ir` is needed only for `AttnDecode`'s cache-capacity lookup.
 /// ⭐⭐⭐ ONE NODE, ONE PROGRAM.
@@ -1472,6 +1534,8 @@ pub fn lower_graph_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // rather than a bool, so there is one spelling of "the layer structure" and not two).
     let bundle_layout = compute_bundle_layout::<T, F>(
         ir,
+        // The unrolled lowering walks node by node: it folds nothing.
+        &crate::routed_block::RoutedBlocks::default(),
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &[],
@@ -1962,6 +2026,9 @@ pub fn paged_step_of_ir<F: RopeForm>(
 /// wiring pass that threads `None` does not get placement-independent answers, it gets no answers.
 pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
+    // The routed blocks the fold took whole: their minted buffers are load constants the
+    // wiring lists ([`load_consts_of_ir`]).
+    blocks: &crate::routed_block::RoutedBlocks,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     paged_rows: scratchy_triton_splice::PagedRows,
@@ -2202,7 +2269,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ THE LOAD-CONST LIST AND THE SEAT, derived with the merged arrangement facts in hand —
     // the one derivations, so the wiring's ids, arrangements and the layout's placements cannot
     // disagree (the `weight_copies` one-mint law).
-    let load_consts = load_consts_of_ir(ir, &staggered)?;
+    let load_consts = load_consts_of_ir(ir, &staggered, blocks)?;
     let sample_seat = sample_seat_of_ir(ir)?;
     // ⭐ THE CHAIN FACT, off the same minted nodes — after `load_consts` so
     // the one-node law's error propagates before the first-wins read.
@@ -2278,6 +2345,9 @@ pub fn load_consts_of_ir<F: RopeForm>(
         u32,
         ktir_superdsc::element_arrangement::ElementArrangement,
     >,
+    // The routed blocks the fold took whole, whose kernels' buffers were minted as sources
+    // ([`crate::routed_block::RoutedBlocks::mint`]).
+    blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
     // ⭐ THE SAMPLER'S MINT — the twenty operand tables (built by the shared
     // `sample_staged_tables` derivation the kind names; the ten UNIFORM tables
@@ -2405,6 +2475,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
     };
     let mut consts = sample;
     consts.extend(chain);
+    consts.extend(blocks.load_consts().iter().copied());
     Ok(consts)
 }
 
@@ -2748,6 +2819,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     query_rows: scratchy_triton_splice::GraphExtent,
     // The model the graph is of: whose dims table its programs' declared dims are numbered by.
     model: ModelName<'_>,
+    // The routed-experts blocks the fold took whole ([`crate::routed_block::RoutedBlocks`]).
+    blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
@@ -2787,6 +2860,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // boundaries to know which (class, iteration) launches must stay in one bank.
     let mut bundle_layout = compute_bundle_layout::<T, F>(
         ir,
+        blocks,
         weight_ids,
         scratchy_triton_splice::PagedRows::of_requests(rows_are_requests),
         &per_layer_ext,
@@ -3238,7 +3312,15 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         group_weight_banks[seg].insert(p.bank);
                     }
                 }
-                match lower_one_node(n, ir, &folds, active_cap, rows_are_requests, query_rows) {
+                match lower_walked_node(
+                    n,
+                    ir,
+                    &folds,
+                    blocks,
+                    active_cap,
+                    rows_are_requests,
+                    query_rows,
+                ) {
                     NodeLowering::Ops(v) => {
                         if seg == 0 {
                             prefix.extend(v);
