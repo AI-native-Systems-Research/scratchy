@@ -691,8 +691,8 @@ impl Recording<'_> {
         self.weight(i).map_or(LayerId(0), |e| self.layer(e))
     }
 
-    /// A weight's accessor base: its family's at its layer ([`MetalStepFacts::families`], the base
-    /// the weights struct names its field by). A `BundleTensor` binding names the BUNDLE — the
+    /// A weight's accessor base, in snake case: its family's at its layer
+    /// ([`MetalStepFacts::families`], the base the weights struct names its field by). A `BundleTensor` binding names the BUNDLE — the
     /// tensor inside it resolves by `WeightTensor` at command lowering, so the base is the
     /// bundle's own.
     fn base(&self, i: usize, e: usize) -> Result<String, StepRefusal> {
@@ -1877,7 +1877,7 @@ impl Recording<'_> {
                 };
                 // One packed site, read for both weights.
                 let (eg, eu) = (self.weight_of(gate)?, self.weight_of(up)?);
-                let base = format!("{}__fused__{}", self.base(gate, eg)?, self.base(up, eu)?);
+                let base = format!("{}_fused_{}", self.base(gate, eg)?, self.base(up, eu)?);
                 self.read_through(gate, WeightKind::Linear, eg, &base)?;
                 self.read_through(up, WeightKind::Linear, eu, &base)?;
                 let site = vec![WeightSlot {

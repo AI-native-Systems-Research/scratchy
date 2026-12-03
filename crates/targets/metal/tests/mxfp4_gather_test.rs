@@ -9,7 +9,9 @@ use half::bf16;
 use objc2_metal::{MTLBuffer as _, MTLSize};
 use scratchy_target_metal::aot::baked_build;
 use scratchy_target_metal::detect_device;
-use scratchy_target_metal::mtl4_dispatch::{Buffer, Device, Mtl4DispatchBatch, shared_slice};
+use scratchy_target_metal::mtl4_dispatch::{
+    Buffer, Device, Mtl4DispatchBatch, ThreadgroupGrid, shared_slice,
+};
 use scratchy_target_metal::specialized_pipeline_cache::{
     ConstantValue, PipelineKey, SpecializedPipelineCache,
 };
@@ -127,7 +129,11 @@ fn run(
         height,
         depth,
     };
-    batch.encode(&pso, bindings, &[], &[], &[], size(grid), size(threads));
+    let grid = ThreadgroupGrid {
+        threadgroups: size(grid),
+        threads_per_threadgroup: size(threads),
+    };
+    batch.encode(&pso, bindings, &[], &[], &[], grid);
     batch.commit(true);
 }
 

@@ -24,6 +24,62 @@ use serde::ser::{self, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
+/// `use <path> as <alias>;` for each of `rows`, in order.
+fn uses_of<'a>(rows: impl IntoIterator<Item = &'a ModuleRow>) -> TokenStream {
+    let uses = rows.into_iter().map(|row| {
+        let path = row
+            .path
+            .split("::")
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                let seg = format_ident!("{seg}");
+                quote!(:: #seg)
+            });
+        let alias = format_ident!("{}", row.alias);
+        quote! { use #(#path)* as #alias; }
+    });
+    quote! { #(#uses)* }
+}
+
+/// Whether `body` mentions each of `names` as an ident, at any depth.
+fn mentioned<'a>(body: &TokenStream, names: impl Iterator<Item = &'a str>) -> Vec<bool> {
+    fn mark(tokens: &TokenStream, names: &[&str], seen: &mut [bool]) {
+        for tree in tokens.clone() {
+            match tree {
+                proc_macro2::TokenTree::Ident(ident) => {
+                    for (name, seen) in names.iter().zip(seen.iter_mut()) {
+                        *seen |= ident == name;
+                    }
+                }
+                proc_macro2::TokenTree::Group(group) => mark(&group.stream(), names, seen),
+                proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => {}
+            }
+        }
+    }
+    let names: Vec<&str> = names.collect();
+    let mut seen = vec![false; names.len()];
+    mark(body, &names, &mut seen);
+    seen
+}
+
+/// Which of `names` `body` mentions, at any depth: an emitted item names what it reads and
+/// nothing else.
+pub fn named<const N: usize>(body: &TokenStream, names: [&str; N]) -> [bool; N] {
+    let seen = mentioned(body, names.into_iter());
+    std::array::from_fn(|i| seen[i])
+}
+
+/// The `use` items of `uses` (each beside the name it brings into scope) whose names `body`
+/// mentions, in `uses`' order: an emitted block imports what it names and nothing else.
+pub fn uses_named<const N: usize>(
+    body: &TokenStream,
+    uses: [(&str, TokenStream); N],
+) -> TokenStream {
+    let seen = named(body, uses.each_ref().map(|(name, _)| *name));
+    let items = (uses.into_iter().zip(seen)).filter_map(|((_, item), seen)| seen.then_some(item));
+    quote!(#(#items)*)
+}
+
 /// One module of a target's tape types: the alias the emitted values name it by, its absolute
 /// path, and the types that live in it.
 #[derive(Clone, Copy, Debug)]
@@ -57,19 +113,14 @@ impl ModuleTable {
     /// `use <path> as <alias>;` for every row, in order: emitted at the top of the block that
     /// holds the values, the only place the aliases are in scope.
     pub fn preamble(&self) -> TokenStream {
-        let uses = self.rows.iter().map(|row| {
-            let path = row
-                .path
-                .split("::")
-                .filter(|seg| !seg.is_empty())
-                .map(|seg| {
-                    let seg = format_ident!("{seg}");
-                    quote!(:: #seg)
-                });
-            let alias = format_ident!("{}", row.alias);
-            quote! { use #(#path)* as #alias; }
-        });
-        quote! { #(#uses)* }
+        uses_of(self.rows)
+    }
+
+    /// [`Self::preamble`]'s `use` items for only the aliases `body` names: an emitted block
+    /// imports what it names and nothing else.
+    pub fn preamble_named(&self, body: &TokenStream) -> TokenStream {
+        let seen = mentioned(body, self.rows.iter().map(|row| row.alias));
+        uses_of((self.rows.iter().zip(seen)).filter_map(|(row, seen)| seen.then_some(row)))
     }
 
     /// The alias of the module `ty` lives in. A type missing here is a macro-time error naming
