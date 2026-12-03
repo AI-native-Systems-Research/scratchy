@@ -2988,10 +2988,45 @@ pub struct RoutedBlockGeometry {
 /// the persistent form past it.
 pub const GATHERED_TOKENS: u32 = 8;
 
+/// One of the block's kernel parameters the graph states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutedOperand {
+    X,
+    RouterLogits,
+    Gate,
+    Up,
+    Down,
+    PerExpertScale,
+    Out,
+}
+
+impl RoutedOperand {
+    /// The parameter's name in `kernels/moe.py`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            RoutedOperand::X => "x",
+            RoutedOperand::RouterLogits => "router_logits",
+            RoutedOperand::Gate => "gate",
+            RoutedOperand::Up => "up",
+            RoutedOperand::Down => "down",
+            RoutedOperand::PerExpertScale => "per_expert_scale",
+            RoutedOperand::Out => "out",
+        }
+    }
+}
+
 /// The block's kernel parameters the graph states, in the kernel's order; the persistent form's
 /// route scratch follows them, then the compiler's buffers.
-pub const ROUTED_BLOCK_OPERANDS: [&str; 7] =
-    ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"];
+pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
+    use RoutedOperand as O;
+    [O::X, O::RouterLogits, O::Gate, O::Up, O::Down, O::PerExpertScale, O::Out]
+};
+
+/// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
+/// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), so each bank is allocated
+/// row-outermost, as a paged cache is.
+pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
+    [RoutedOperand::Gate, RoutedOperand::Up, RoutedOperand::Down];
 
 impl RoutedBlockGeometry {
     fn gathered(&self) -> bool {
@@ -3019,7 +3054,7 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
     };
     let mut pointers = Vec::new();
     for p in ROUTED_BLOCK_OPERANDS {
-        pointers.push((p, fixed("*fp16")?));
+        pointers.push((p.name(), fixed("*fp16")?));
     }
     if g.takes_route_scratch() {
         pointers.push(("route_buf", fixed("*fp16")?));
@@ -3038,6 +3073,23 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
     )
 }
 
+/// ⭐ THE BLOCK'S BANKS ALLOCATED ROW-OUTERMOST — each operand the kernel `node` gathers whole rows
+/// of ([`ROUTED_BLOCK_ROW_GATHERED`]), at the tensor `tid_of` names for it, at the format the
+/// kernel's own parameter states, as a paged cache is allocated ([`allocate_paged_cache`]).
+pub fn allocate_routed_block_banks(
+    node: &KtirNode,
+    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
+    for op in ROUTED_BLOCK_ROW_GATHERED {
+        let Some(at) = ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op) else {
+            return Err(format!("{}: `{}` is not a stated operand", node.func.name, op.name()));
+        };
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(node, at, tid_of(op)?, layout)?;
+    }
+    Ok(())
+}
+
 /// The buffers the block's kernel's compiler appended to its parameters, in their order — the
 /// constants its caller mints and stages for it ([`triton_ktir::ir::CompilerBuffer`]).
 pub fn routed_block_compiler_buffers(
@@ -3053,6 +3105,14 @@ pub fn routed_block_compiler_buffers(
 /// expert-major route scratch (`[experts, tokens]`, written and read by the kernel alone), and the
 /// compiler's buffers, in the kernel's parameter order.
 pub struct RoutedBlockOperands<'a> {
+    pub tensors: RoutedBlockTensors<'a>,
+    pub route_buf: Option<BufferId>,
+    pub compiler_buffers: &'a [BufferId],
+}
+
+/// The graph tensor at each of the block's stated operands ([`RoutedOperand`]).
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedBlockTensors<'a> {
     pub x: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub logits: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub gate: &'a scratchy_subtile::subtile_ir::TensorRegion,
@@ -3060,8 +3120,21 @@ pub struct RoutedBlockOperands<'a> {
     pub down: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub per_expert_scale: &'a scratchy_subtile::subtile_ir::TensorRegion,
     pub out: &'a scratchy_subtile::subtile_ir::TensorRegion,
-    pub route_buf: Option<BufferId>,
-    pub compiler_buffers: &'a [BufferId],
+}
+
+impl<'a> RoutedBlockTensors<'a> {
+    /// The tensor bound at `op`.
+    pub const fn get(&self, op: RoutedOperand) -> &'a scratchy_subtile::subtile_ir::TensorRegion {
+        match op {
+            RoutedOperand::X => self.x,
+            RoutedOperand::RouterLogits => self.logits,
+            RoutedOperand::Gate => self.gate,
+            RoutedOperand::Up => self.up,
+            RoutedOperand::Down => self.down,
+            RoutedOperand::PerExpertScale => self.per_expert_scale,
+            RoutedOperand::Out => self.out,
+        }
+    }
 }
 
 /// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
@@ -3083,17 +3156,10 @@ pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
         ));
     }
     let positional = routed_block_kernel(g)?.program()?;
-    let t =
-        |tr: &scratchy_subtile::subtile_ir::TensorRegion| BufferId::new(tr.tensor.index() as u32);
-    let mut bindings = vec![
-        t(o.x),
-        t(o.logits),
-        t(o.gate),
-        t(o.up),
-        t(o.down),
-        t(o.per_expert_scale),
-        t(o.out),
-    ];
+    let mut bindings: Vec<BufferId> = ROUTED_BLOCK_OPERANDS
+        .iter()
+        .map(|&op| BufferId::new(o.tensors.get(op).tensor.index() as u32))
+        .collect();
     bindings.extend(o.route_buf);
     bindings.extend_from_slice(o.compiler_buffers);
     let k = rebind(positional, name.clone(), bindings, None)?;
@@ -5670,7 +5736,6 @@ mod production_ktir_dump {
     const LMLAST: &str = include_str!("../../../../kernels/lmlast.py");
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
-    const MOE: &str = include_str!("../../../../kernels/moe.py");
     const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
     const SAMPLE: &str = include_str!("../../../../kernels/sample_fwd.py");
@@ -6259,39 +6324,22 @@ mod production_ktir_dump {
                 ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
             ]
         };
-        // `moe.py`: both entry points at the emulator tests' small geometry.
-        let routed = |tokens: i128| -> Vec<(&'static str, Val)> {
-            vec![
-                ("TOKENS", Val::Int(tokens)),
-                ("H", Val::Int(128)),
-                ("I", Val::Int(64)),
-                ("E", Val::Int(16)),
-                ("TOP_K", Val::Int(8)),
-                ("STICK", Val::Int(64)),
-            ]
-        };
-        let routed_ptrs: &[(&str, &str)] = &[
-            ("x", "*fp16"),
-            ("router_logits", "*fp16"),
-            ("gate_w", "*fp16"),
-            ("up_w", "*fp16"),
-            ("down_w", "*fp16"),
-            ("out", "*fp16"),
-        ];
-        v.push((
-            "moe_gathered",
-            MOE,
-            spec("moe.py", "moe_gathered", routed_ptrs, &routed(1)),
-            vec![1],
-        ));
-        let persistent_ptrs: Vec<(&str, &str)> =
-            routed_ptrs.iter().copied().chain([("route_buf", "*fp16")]).collect();
-        v.push((
-            "moe_persistent",
-            MOE,
-            spec("moe.py", "moe_persistent", &persistent_ptrs, &routed(8)),
-            vec![1],
-        ));
+        // `moe.py`: both entry points as the splice binds them (`routed_block_kernel`), at the
+        // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
+        // persistent.
+        for (name, tokens) in [("moe_gathered", 1), ("moe_persistent", 64)] {
+            let k = routed_block_kernel(RoutedBlockGeometry {
+                tokens,
+                hidden: 128,
+                inter: 64,
+                experts: 64,
+                top_k: 8,
+                route_scale: 0.25,
+            })
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(k.spec.kernel, name, "the splice picks the entry by token count");
+            v.push((name, k.src, k.spec, vec![1]));
+        }
         // `moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route
         // (`desc_dense`) — no id/scratch sticks, the route is dense in the prompt form.
         v.push((
@@ -6430,6 +6478,7 @@ mod production_ktir_dump {
             | "paged_kv_write_hd128"
             | "paged_kv_write_rows_hd128"
             | "paged_kv_write_prompt_hd128" => Program::PagedKvWrite,
+            "moe_gathered" | "moe_persistent" => Program::Walk,
             other => panic!(
                 "`{other}` is in the dump table but `program_of` states no Program for it — \
                  a dumped kernel with no program is a silent skip of the SDSC leg, which the \
@@ -6446,15 +6495,9 @@ mod production_ktir_dump {
             // driver would have to state from the fixture's constexprs (`bake_py`'s rope
             // arm). The KTIR-text leg still covers it.
             "rope_fwd" => Some("the model-geometry const door (rope_at::<HD>)"),
-            // The paged step's card lowering is not ported: the door refuses both programs by
-            // name. The KTIR-text leg covers them.
-            // No `Program` variant exists and none is inventable here: the MoE lowers
-            // only from `kernels/moe.py` through KTIR, and no per-op row names a
-            // program for it. Stating one in a dump driver would be routing invented
-            // outside the registry.
-            "moe_gathered" | "moe_persistent" | "moe_prefill_fwd" => {
-                Some("no Program variant — the MoE has no door row")
-            }
+            // No splice binds `moe_prefill.py`, so no row names a program for it. Stating one in a
+            // dump driver would be routing invented outside the registry.
+            "moe_prefill_fwd" => Some("no Program variant — no splice binds it"),
             _ => None,
         }
     }
@@ -6517,6 +6560,18 @@ mod production_ktir_dump {
         if matches!(program_of(name), Program::PagedAttn | Program::PagedKvWrite) {
             allocate_paged_cache(node, &layout)?;
         }
+        if matches!(name, "moe_gathered" | "moe_persistent") {
+            // The block's banks at the kernel's own parameters, allocated as the bake does.
+            let at = |op: RoutedOperand| {
+                ROUTED_BLOCK_OPERANDS
+                    .iter()
+                    .position(|&o| o == op)
+                    .and_then(|i| node.bindings.get(i))
+                    .map(|b| b.get())
+                    .ok_or_else(|| format!("{name}: no binding for `{}`", op.name()))
+            };
+            allocate_routed_block_banks(node, at, &layout)?;
+        }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
             lk::Error,
@@ -6545,7 +6600,8 @@ mod production_ktir_dump {
             | Program::Sample
             | Program::PagedAttn
             | Program::PagedKvWrite
-            | Program::KvQuantize => windowed(lower_planned(
+            | Program::KvQuantize
+            | Program::Walk => windowed(lower_planned(
                 node,
                 Some(&layout),
                 &mut sym,
@@ -6657,7 +6713,7 @@ mod production_ktir_dump {
         skipped.sort_unstable();
         assert_eq!(
             skipped,
-            ["moe_gathered", "moe_persistent", "moe_prefill_fwd", "rope_fwd"],
+            ["moe_prefill_fwd", "rope_fwd"],
             "the named skips moved"
         );
     }

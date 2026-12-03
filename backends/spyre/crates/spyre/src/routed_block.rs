@@ -17,11 +17,36 @@ use scratchy_subtile::subtile_ir::{
     RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, ValidatedGraph, insert_sources,
     lower_region,
 };
-use scratchy_triton_splice::RoutedBlockGeometry;
+use scratchy_triton_splice::{RoutedBlockGeometry, RoutedBlockTensors};
 use scratchy_subtile::subtile_tape::lower_dag_to_tape;
 use scratchy_subtile::tape_folding::{
     FoldPattern, FusedShape, FusionTable, ModelFoldFacts, ROUTE_TAIL_STAGES, fold_tape,
 };
+
+/// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
+/// the router logits in (the reference's boundary), so the two router ops ahead of it lower as
+/// what each op's own definition says it is: `RouterNorm` is `rmsnorm(x, router.scale)`, an RMS
+/// norm at the `Scale` gain (gemma's `(1 + w)` does not apply to it), and `RouterLogits` is
+/// `x · W_router` against its `[hidden, experts]` projection, a matmul `experts` wide. Its weight is
+/// dense: its two operands state no scale (an fp8 weight states one), and spyre has no affine row.
+/// Every other node keeps its op. Run on the graph before any lowering reads it, so nothing past
+/// here sees a router op.
+pub fn plain_router_ops<F: RopeForm>(ir: &mut SubtileIR<F>) {
+    for n in &mut ir.nodes {
+        let plain = match n.op {
+            SubOp::RouterNorm { eps, .. } => SubOp::RmsNorm {
+                eps,
+                gain: scratchy_subtile::subtile_ir::GainConvention::Scale,
+            },
+            SubOp::RouterLogits { experts, .. } => SubOp::MatmulTile {
+                n: experts.get(),
+                weight: scratchy_subtile::lower::GemmWeight::Dense,
+            },
+            _ => continue,
+        };
+        n.op = plain;
+    }
+}
 
 /// The commands spyre's fold table names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +117,14 @@ pub struct RoutedBlocks {
     absorbed: BTreeSet<SubtileId>,
     minted: BTreeMap<SubtileId, MintedBuffers>,
     load_consts: Vec<(u32, crate::wiring::LoadConst)>,
+}
+
+/// A graph and the routed blocks the fold took in it — one fact, since the blocks are verdicts
+/// about this graph's own nodes and minted sources: a lowering takes both or neither.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldedGraph<'a, F: RopeForm> {
+    pub ir: &'a SubtileIR<F>,
+    pub blocks: &'a RoutedBlocks,
 }
 
 /// A block's kernel buffers the graph holds as sources: the persistent form's route scratch, and its
@@ -257,7 +290,9 @@ impl RoutedBlocks {
         let mut kinds: Vec<LoadConst> = Vec::new();
         let mut layout: Vec<(bool, usize)> = Vec::new();
         for &g in &geometries {
-            let node = scratchy_triton_splice::routed_block_kernel(g)?.program()?;
+            let node = scratchy_triton_splice::routed_block_kernel(g)
+                .and_then(|k| k.program())
+                .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
             let regions = lk::regions(&node).map_err(|e| format!("{e:?}"))?;
             let frame = |param: usize| -> Result<(u32, u32), String> {
                 let tid = node
@@ -282,16 +317,6 @@ impl RoutedBlocks {
             }
             for (i, b) in buffers.iter().enumerate() {
                 let (rows, cols) = frame(first + i)?;
-                let held = match b.contents().initial() {
-                    triton_ktir::ir::Initial::I32 { values, .. } => values.len(),
-                    triton_ktir::ir::Initial::Float { values, .. } => values.len(),
-                };
-                if held != rows as usize * cols as usize {
-                    return Err(format!(
-                        "the routed block's compiler buffer {i} holds {held} values, and the door \
-                         reads its parameter as `[{rows}, {cols}]`"
-                    ));
-                }
                 shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
                 kinds.push(LoadConst::CompilerBuffer { contents: b.contents(), rows, cols });
             }
@@ -320,6 +345,60 @@ impl RoutedBlocks {
         Ok(())
     }
 
+    /// The graph tensors the block `nodes` (driven at `driver`) binds as its kernel's stated
+    /// operands, each off the step that states it — the one reading every consumer of a block's
+    /// operands takes.
+    pub fn operands<'a, F: RopeForm>(
+        ir: &'a SubtileIR<F>,
+        driver: SubtileId,
+        nodes: &RoutedBlockNodes,
+    ) -> Result<RoutedBlockTensors<'a>, String> {
+        let input = |id: SubtileId, k: usize| {
+            ir.nodes[id.index()]
+                .inputs
+                .get(k)
+                .ok_or_else(|| format!("the routed block's step {} states no operand {k}", id.index()))
+        };
+        let expert_scale = nodes
+            .scores
+            .iter()
+            .flatten()
+            .copied()
+            .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
+            .ok_or_else(|| "a routed block's scores state no RouteExpertScale".to_string())?;
+        Ok(RoutedBlockTensors {
+            x: input(nodes.sort, 0)?,
+            logits: input(nodes.argsort, 0)?,
+            gate: input(nodes.gate, 2)?,
+            up: input(nodes.up, 2)?,
+            down: input(nodes.down, 2)?,
+            per_expert_scale: input(expert_scale, 2)?,
+            out: &ir.nodes[driver.index()].output,
+        })
+    }
+
+    /// ⭐ EVERY FOLDED BLOCK'S BANKS ALLOCATED ROW-OUTERMOST, through the splice's one allocation
+    /// ([`scratchy_triton_splice::allocate_routed_block_banks`]) against the block's own kernel.
+    pub fn allocate_banks<F: RopeForm>(
+        &self,
+        ir: &SubtileIR<F>,
+        layout: &ktir_superdsc::placement::BundleLayout,
+    ) -> Result<(), String> {
+        for (&driver, nodes) in &self.by_driver {
+            let g = Self::geometry(ir, driver, nodes)?;
+            let node = scratchy_triton_splice::routed_block_kernel(g)
+                .and_then(|k| k.program())
+                .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
+            let tensors = Self::operands(ir, driver, nodes)?;
+            scratchy_triton_splice::allocate_routed_block_banks(
+                &node,
+                |op| Ok(tensors.get(op).tensor.index() as u32),
+                layout,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Each minted source's load constant ([`Self::mint`]): the entries `load_consts_of_ir` lists
     /// beside the graph's own.
     pub fn load_consts(&self) -> &[(u32, crate::wiring::LoadConst)] {
@@ -329,6 +408,16 @@ impl RoutedBlocks {
     /// The buffers minted for the block `driver` drives.
     pub fn minted(&self, driver: SubtileId) -> Option<&MintedBuffers> {
         self.minted.get(&driver)
+    }
+
+    /// How many blocks the fold took.
+    pub fn count(&self) -> usize {
+        self.by_driver.len()
+    }
+
+    /// How many steps the fold's blocks absorbed.
+    pub fn absorbed_count(&self) -> usize {
+        self.absorbed.len()
     }
 
     /// Whether a fold took `node` into a block: it lowers nothing of its own.

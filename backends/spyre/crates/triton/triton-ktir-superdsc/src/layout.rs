@@ -119,29 +119,41 @@ pub fn allocate_paged_cache(node: &KtirNode, layout: &BundleLayout) -> Result<()
                 node.bindings.len()
             ));
         };
-        // ⭐ THE CACHE'S FORMAT — the data→type door: the parameter's own view element type, each
-        // format the cache is allocated at by name, anything else refused by name.
-        let ptr = node.func.arguments.get(i).map(|(p, _)| *p);
-        let allocated = match ptr
-            .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
-        {
-            Some(ktir_core::dtypes::DType::F16) => {
-                layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(b.get())
-            }
-            Some(ktir_core::dtypes::DType::Fp8E4m3) => {
-                layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp8>(b.get())
-            }
-            other => {
-                return Err(format!(
-                    "{}: the paged cache at parameter {i} states element type {other:?} — a paged \
-                     cache is allocated at f16 or f8E4M3FN",
-                    node.func.name
-                ));
-            }
-        };
-        allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))?;
+        allocate_param_row_outermost(node, i, b.get(), layout)?;
     }
     Ok(())
+}
+
+/// ⭐ A KERNEL PARAMETER'S BUFFER ALLOCATED ROW-OUTERMOST — `tid`, the buffer bound at parameter
+/// `param` of `node`, at the format the data→type door reads off the parameter's own view element
+/// type: each format a row-outermost buffer is allocated at by name, anything else refused by name.
+/// The one statement every row-gathered buffer's allocation takes (a paged cache, any bank a kernel
+/// gathers whole rows of).
+pub fn allocate_param_row_outermost(
+    node: &KtirNode,
+    param: usize,
+    tid: u32,
+    layout: &BundleLayout,
+) -> Result<(), String> {
+    let ptr = node.func.arguments.get(param).map(|(p, _)| *p);
+    let allocated = match ptr
+        .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
+    {
+        Some(ktir_core::dtypes::DType::F16) => {
+            layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(tid)
+        }
+        Some(ktir_core::dtypes::DType::Fp8E4m3) => {
+            layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp8>(tid)
+        }
+        other => {
+            return Err(format!(
+                "{}: parameter {param} states element type {other:?} — a row-outermost buffer is \
+                 allocated at f16 or f8E4M3FN",
+                node.func.name
+            ));
+        }
+    };
+    allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))
 }
 
 pub fn for_node(node: &KtirNode) -> Result<BundleLayout, Error> {

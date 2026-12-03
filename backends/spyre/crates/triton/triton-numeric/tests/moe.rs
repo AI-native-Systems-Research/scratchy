@@ -245,6 +245,18 @@ fn gathered_one_token() {
     check("moe_gathered", SMALL, 1);
 }
 
+/// Below the gather floor: the two picks ride one 8-row gather group whose six pad slots weigh 0.
+#[test]
+fn gathered_top2() {
+    check("moe_gathered", Geometry { k: 2, ..SMALL }, 7);
+}
+
+/// Top-2 past the gathered form's tokens: the persistent form's route needs no gather.
+#[test]
+fn persistent_top2() {
+    check("moe_persistent", Geometry { tokens: 8, k: 2, ..SMALL }, 8);
+}
+
 #[test]
 fn gathered_two_tokens() {
     check("moe_gathered", Geometry { tokens: 2, ..SMALL }, 2);
