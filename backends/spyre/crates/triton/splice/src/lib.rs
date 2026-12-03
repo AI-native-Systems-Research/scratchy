@@ -2983,10 +2983,12 @@ pub struct RoutedBlockGeometry {
     pub route_scale: f32,
 }
 
-/// The reference's split of a routed-experts block by its token count (`apply_monolithic`,
-/// spyre-inference `moe.py:1153-1176`, `envs.py:44`): the gathered form through this many tokens,
-/// the persistent form past it.
-pub const GATHERED_TOKENS: u32 = 8;
+/// The split of a routed-experts block by its token count: the gathered form through this many
+/// tokens, the persistent form past it. The reference runs its gathered kernel at ONE token
+/// ("The gathered kernel only lowers at one token", spyre-inference `moe.py` `_gathered_tokens`)
+/// and loops it on the host over a batch; here a batch is rows of one program, which is the
+/// persistent form — every expert over every row, as every batched kernel of this ladder runs.
+pub const GATHERED_TOKENS: u32 = 1;
 
 /// One of the block's kernel parameters the graph states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

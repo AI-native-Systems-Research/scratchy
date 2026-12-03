@@ -21,12 +21,12 @@ router projection already applied, the reference's boundary, R:1122-1128), the e
 `per_expert_scale [1, E]`. The banks are out-major (`[out, in]`), so the kernel contracts against
 their transposes.
 
-Two entry points, chosen by token count as the reference's `apply_monolithic` chooses
-(R:1153-1176):
+Two entry points, chosen by token count (the reference's `apply_monolithic`, R:1153-1176, whose
+gathered kernel runs at one token, `_gathered_tokens`):
 
-* `moe_gathered` — few tokens: the reference's gathered form (R:394-431), one token at a time
-  (R:622-631): the selected experts' blocks gathered, one batched contraction per projection.
-* `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534).
+* `moe_gathered` — one token: the reference's gathered form (R:394-431): the selected experts'
+  blocks gathered, one batched contraction per projection.
+* `moe_persistent` — a batch: a dense route, then every expert over every token (R:483-534).
   The route is stored expert-major, `route_buf [E, TOKENS]` (R:497), and the expert loop reads
   expert e's row as its `[TOKENS, 1]` tile (R:506-511).
 """
