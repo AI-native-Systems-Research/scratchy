@@ -57,8 +57,9 @@ prompt-ladders = ["spyre"]
 # THE DUMP: each bundle's dxp input written beside its identity, under the directory the build
 # passes in — dxp's own renderers of its input boundaries (`write_dxp_input`), so this alone links
 # dxp into the front. A debugging build asks for it by name (`superdsc-dump` on the models crate);
-# no other build carries the edge.
-superdsc-dump = ["dep:dxp-frontend"]
+# no other build carries the edge. It also opens triton's `dxp` door (`bake`), whose
+# `write_placements` is the ONE writer of the launch-map format the dump's tests emit through.
+superdsc-dump = ["dep:dxp-frontend", "triton-ktir-superdsc/dxp"]
 spyre-emu = ["spyre", "dep:ktir-emulator"]
 # ⭐ THE TRITON SPLICE IS THE ONLY PRODUCER — UNCONDITIONAL. `lower_one_node` routes
 # every spliced op kind (`MatmulTile`, `Elementwise`, `SiluMul`, `RmsNorm`,

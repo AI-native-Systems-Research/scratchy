@@ -276,7 +276,7 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{FlitOffset, KvBank, StepBoundSegs, WeightTail};
+pub use ktir_superdsc::placement::{FLIT_BYTES, FlitOffset, KvBank, StepBoundSegs, WeightTail};
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -377,7 +377,7 @@ fn dump_cell(frame: Frame, entries: u64, slab: u64, root: &std::path::Path, sha:
         sha: sha.into(),
     };
     let runnable = cell.missing.is_none();
-    write_cell(&dir, &l, runnable.then_some(&ops), &cell);
+    write_cell(&dir, &mut l, runnable.then_some(&ops), &cell);
     cell
 }
 
@@ -730,9 +730,17 @@ fn classify(
 
 /// Write the bundle (`group_0/` + `placements.json`) and the manifest. `ops: None` ⇒ the cell is
 /// MISSING-LOWERING: only `cell.json` is written, exactly as the bake would refuse the function.
+///
+/// The launch map is written by the ONE writer of the format — `bake::write_placements`, the same
+/// function the bake itself calls — never a second copy of it here. What this sweep states as the
+/// producer is stated as PLACEMENTS, before that writer runs: the walk's own synthetics (the
+/// landing and its scratch) become placement rows in the layout — the placement itself is the
+/// walk's (segment, offset, size from `l.synth`); only the role label is the producer's — with
+/// the READ-BACK tensor labeled `Logits` (the role the runtime's launcher reads off the file)
+/// and every other synth intermediate `Activation`.
 fn write_cell(
     dir: &std::path::Path,
-    l: &BundleLayout,
+    l: &mut BundleLayout,
     ops: Option<&Vec<EmittedOp<ktir_superdsc::collective::TpWorld<1>>>>,
     cell: &Cell,
 ) {
@@ -740,70 +748,32 @@ fn write_cell(
         superdsc::write_dxp_input(dir, ops, superdsc::FoldGrouping::Split)
             .unwrap_or_else(|e| panic!("{}: write_dxp_input: {e}", dir.display()));
     }
-    // The launch map, the `bake.rs::write_placements` format: the segment sizes at the synth
-    // high-water (so the walk's minted landing and scratch have their bytes), every placement,
-    // every synth row.
     let synth = l.synth.borrow();
-    let mut seg_bytes = l.segment_bytes;
     let intermediate = SegRole::Intermediate.segment();
-    seg_bytes[intermediate] = seg_bytes[intermediate].max(synth.high_water());
-    let mut s = String::new();
-    s.push_str("{\n  \"segment_bytes\": [");
-    for (i, b) in seg_bytes.iter().enumerate() {
-        s.push_str(&format!("{}{}", if i == 0 { "" } else { ", " }, b));
-    }
-    s.push_str("],\n  \"places\": [\n");
-    // The parameters, then the walk's own synth placements (the landing and its scratch) — the
-    // runtime's launcher (`bundle_run`) reads ONLY this `places` list and demands the read-back
-    // tensor carry the `Logits` role, so each synth row is carried in verbatim (the walk's own
-    // segment/offset/size from `l.synth`) with the READ-BACK tensor labeled `Logits` and every
-    // other synth intermediate `Activation`. The placement itself is the walk's; only the
-    // read-back role label is the producer's.
-    let mut rows: Vec<String> = l
-        .placements
-        .iter()
-        .map(|(tid, p)| {
-            format!(
-                "    {{\"tid\": {}, \"role\": \"{:?}\", \"segment\": {}, \"bank\": {}, \
-                 \"offset\": {}, \"size\": {}}}",
-                tid, p.role, p.segment, p.bank, p.offset, p.size
-            )
-        })
-        .collect();
     for (name, off, size) in synth.iter() {
         let tid: u32 = name
             .trim_start_matches('t')
             .parse()
             .unwrap_or_else(|_| panic!("synth intermediate {name} is not a t<tid>"));
-        rows.push(format!(
-            "    {{\"tid\": {}, \"role\": \"{}\", \"segment\": {}, \"bank\": 0, \"offset\": {}, \
-             \"size\": {}}}",
+        l.placements.insert(
             tid,
-            if tid == cell.readback_tid {
-                "Logits"
-            } else {
-                "Activation"
+            TensorPlacement {
+                tid,
+                role: if tid == cell.readback_tid {
+                    SegRole::Logits
+                } else {
+                    SegRole::Activation
+                },
+                segment: intermediate,
+                bank: 0,
+                offset: off,
+                size,
             },
-            intermediate,
-            off,
-            size,
-        ));
+        );
     }
-    s.push_str(&rows.join(",\n"));
-    s.push_str("\n  ],\n  \"synth\": [\n");
-    for (i, (name, off, size)) in synth.iter().enumerate() {
-        s.push_str(&format!(
-            "    {{\"name\": \"{}\", \"segment\": {}, \"offset\": {}, \"size\": {}}}{}\n",
-            name,
-            intermediate,
-            off,
-            size,
-            if i + 1 == synth.len() { "" } else { "," },
-        ));
-    }
-    s.push_str("  ],\n  \"scalarmul_scales\": [\n  ]\n}\n");
-    std::fs::write(dir.join("placements.json"), s).unwrap();
     drop(synth);
+    triton_ktir_superdsc::bake::write_placements(dir, l)
+        .unwrap_or_else(|e| panic!("{}: write_placements: {e}", dir.display()));
     std::fs::write(
         dir.join("cell.json"),
         serde_json::to_string_pretty(cell).unwrap(),
