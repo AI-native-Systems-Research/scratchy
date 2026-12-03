@@ -1292,7 +1292,13 @@ impl BufferContents {
                 Initial::I32 { shape: vec![n], values: vec![0; n] }
             }
             BufferContents::Lanes(r) => {
-                Initial::I32 { shape: vec![r.count().get() as usize], values: r.values().collect() }
+                let shape = vec![r.count().get() as usize];
+                match r.elem() {
+                    None => Initial::I32 { shape, values: r.values().collect() },
+                    Some(elem) => {
+                        Initial::Float { shape, elem, values: r.values().map(|v| v as f32).collect() }
+                    }
+                }
             }
             BufferContents::Identity(id) => {
                 let n = id.n().get() as usize;
@@ -1303,11 +1309,13 @@ impl BufferContents {
     }
 }
 
-/// The int32 lane ramp `start, start + 1, …, start + len - 1` — `tl.arange(start, start + len)`.
+/// The lane ramp `start, start + 1, …, start + len - 1` — `tl.arange(start, start + len)` — held as
+/// int32, or as the float values an exact `sitofp` of it would produce ([`LaneRamp::as_float`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LaneRamp {
     start: i32,
     len: std::num::NonZeroU32,
+    elem: Option<FloatElem>,
 }
 
 impl LaneRamp {
@@ -1316,7 +1324,25 @@ impl LaneRamp {
         let s = i32::try_from(start).ok()?;
         i32::try_from(end).ok()?;
         let len = u32::try_from(end.checked_sub(start)?).ok().and_then(std::num::NonZeroU32::new)?;
-        Some(Self { start: s, len })
+        Some(Self { start: s, len, elem: None })
+    }
+
+    /// The same ramp held as `elem` values — the constant an `arith.sitofp` to `elem` of it IS —
+    /// when every value is EXACT in `elem` (fp16: `|v| <= 2048`; fp32: `|v| <= 2^24`). `None` when
+    /// some value would round: the convert then stays an op.
+    pub fn as_float(self, elem: FloatElem) -> Option<Self> {
+        let exact: i64 = match elem {
+            FloatElem::F16 => 1 << 11,
+            FloatElem::F32 => 1 << 24,
+        };
+        let last = i64::from(self.start) + i64::from(self.len.get()) - 1;
+        (i64::from(self.start).abs() <= exact && last.abs() <= exact)
+            .then_some(Self { elem: Some(elem), ..self })
+    }
+
+    /// The element type the buffer holds: int32, or the float the ramp was folded to.
+    pub fn elem(self) -> Option<FloatElem> {
+        self.elem
     }
 
     pub fn start(self) -> i32 {

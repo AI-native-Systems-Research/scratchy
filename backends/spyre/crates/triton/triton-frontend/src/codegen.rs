@@ -2663,6 +2663,43 @@ impl<'a> CodeGen<'a> {
                     .map(Val::Ir)
                     .map_err(|e| Self::located(e, pos))
             }
+            // `tl.broadcast_to(input, *shape)` -> `tt.broadcast` (upstream
+            // `semantic.broadcast_impl_shape`): the shape as one tuple or as positional ints, the
+            // ranks equal, and every source extent either the target's or 1 — upstream's own two
+            // `ValueError`s, refused here with its words.
+            "broadcast_to" => {
+                let x = self.ir_arg(&get(0, "input"), "tl.broadcast_to", pos)?;
+                let dims: Vec<Val> = match &args[1.min(args.len())..] {
+                    [Val::Seq(d)] => d.clone(),
+                    rest => rest.to_vec(),
+                };
+                let shape = self.const_shape(&Some(Val::Seq(dims)), "tl.broadcast_to", pos)?;
+                let src = self.sem.ty(x).shape().to_vec();
+                if src.len() != shape.len() {
+                    return Err(Error::new(
+                        format!("Cannot broadcast, rank mismatch: {src:?}, {:?}", &shape[..]),
+                        pos.line,
+                        pos.col,
+                    ));
+                }
+                if let Some(i) = (0..src.len()).find(|&i| src[i] != shape[i] && src[i] != 1) {
+                    return Err(Error::new(
+                        format!(
+                            "Cannot broadcast, the expanded size of the tensor ({}) must match the \
+                             existing size ({}) at non-singleton dimension {i}: {src:?}, {:?}",
+                            shape[i],
+                            src[i],
+                            &shape[..]
+                        ),
+                        pos.line,
+                        pos.col,
+                    ));
+                }
+                self.sem
+                    .broadcast_to(x, &shape)
+                    .map(Val::Ir)
+                    .map_err(|e| Self::located(e, pos))
+            }
             // `tl.trans(input, *dims)` -> `tt.trans` with `dims` as its `order` (upstream
             // `semantic.permute`). The dims arrive as one tuple or as positional ints; with none,
             // a rank-2 tensor swaps its two axes, as upstream's default does.

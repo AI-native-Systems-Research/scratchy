@@ -32,15 +32,17 @@ const PASS: &str = "StageLaneRamps";
 
 /// Give every `tt.make_range` of `module`'s kernel its constant lane buffer.
 pub fn run(module: &mut Module) -> Result<()> {
-    let paths: Vec<walk::OpPath> = walk::paths(module)
+    let ramps: Vec<(walk::OpPath, Op)> = walk::paths(module)
         .into_iter()
-        .filter(|p| walk::at(module, p).is_some_and(|o| o.kind == OpKind::TtMakeRange))
+        .filter_map(|p| {
+            let o = walk::at(module, &p).filter(|o| o.kind == OpKind::TtMakeRange)?.clone();
+            Some((p, o))
+        })
         .collect();
     let mut buffers: HashMap<LaneRamp, Ssa> = HashMap::new();
     let mut appended = Vec::new();
     let mut edits = Vec::new();
-    for path in paths {
-        let op = walk::at(module, &path).expect("path").clone();
+    for (path, op) in ramps {
         let bound = |key: &str| match op.attr(&AttrKey::Other(key.into())) {
             Some(Attr::Int(i)) => Some(*i),
             _ => None,
@@ -49,47 +51,96 @@ pub fn run(module: &mut Module) -> Result<()> {
         else {
             return Err(Refusal::new(PASS, "tt.make_range states no `start`, `end` or result"));
         };
-        let Some(ramp) = LaneRamp::new(start, end) else {
+        let Some(int_ramp) = LaneRamp::new(start, end) else {
             return Err(Refusal::new(
                 PASS,
                 format!("tt.make_range {start}..{end} is not a non-empty int32 lane ramp"),
             ));
         };
-        let entries = i64::from(ramp.count().get());
+        // ⭐ A CONSTANT IS STAGED AT THE SHAPE IT IS READ AT, IN THE TYPE IT IS READ AT. A shape op
+        // moves no value, so a single-reader `tt.expand_dims` / `tt.reshape` chain off the ramp is
+        // the same lanes under another shape: the chain folds into the staged load, which states
+        // the chain's last shape (`[1, 4, 1]` is four values down the middle axis, and the load
+        // says so). And when the chain ends in an `arith.sitofp` to fp16/fp32 at which every value
+        // is exact, the buffer holds the float values and the load IS the convert's result.
+        let sole_reader = |v: Ssa| -> Option<(walk::OpPath, Op)> {
+            let mut r = walk::paths(module).into_iter().filter_map(|p| {
+                let o = walk::at(module, &p).filter(|o| o.operands.contains(&v))?.clone();
+                Some((p, o))
+            });
+            match (r.next(), r.next()) {
+                (Some(found), None) => Some(found),
+                _ => None,
+            }
+        };
+        let mut dims: Vec<i64> = vec![i64::from(int_ramp.count().get())];
+        let mut read_as = result;
+        let mut ramp = int_ramp;
+        while let Some((p, o)) = sole_reader(read_as) {
+            match (&o.kind, o.result(), o.result_type().and_then(IrType::dims)) {
+                (OpKind::TtExpandDims | OpKind::TtReshape, Some(next), Some(d)) => {
+                    dims = d.to_vec();
+                    read_as = next;
+                    edits.push((p, Vec::new()));
+                }
+                (OpKind::ArithSitofp, Some(converted), _) => {
+                    let exact = o
+                        .result_type()
+                        .and_then(IrType::elem)
+                        .and_then(FloatElem::of)
+                        .and_then(|elem| int_ramp.as_float(elem));
+                    if let Some(float_ramp) = exact {
+                        ramp = float_ramp;
+                        read_as = converted;
+                        edits.push((p, Vec::new()));
+                    }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let elem = ramp.elem().map_or(DType::I32, FloatElem::dtype);
+        let desc_elem = ramp.elem().map_or(DType::SI32, FloatElem::dtype);
         let buffer = *buffers.entry(ramp).or_insert_with(|| {
             let b = module.fresh_named("lane_buffer");
-            appended.push(CompilerBuffer::lanes(b, ramp));
+            appended.push((b, ramp));
             b
         });
-        let (c0, c_n, c1, desc) = (
-            module.fresh_named("c0"),
-            module.fresh_named("lanes"),
-            module.fresh_named("c1"),
-            module.fresh_named("lane_desc"),
-        );
-        module.described.insert(desc, Shape::from(vec![entries]));
         let constant = |v: Ssa, ty: DType, n: i64| {
             Op::new(OpKind::ArithConstant)
                 .with_result(v, IrType::Scalar(ty))
                 .with_attr(AttrKey::Value, Attr::Int(n))
         };
-        edits.push((
-            path,
-            vec![
-                constant(c0, DType::I32, 0),
-                constant(c_n, DType::I32, entries),
-                constant(c1, DType::I64, 1),
-                Op::new(OpKind::TtMakeTensorDescriptor)
-                    .with_result(
-                        desc,
-                        IrType::TensorDesc { dims: Shape::from(vec![entries]), elem: DType::SI32 },
-                    )
-                    .with_operands([buffer, c_n, c1]),
-                Op::new(OpKind::TtDescriptorLoad)
-                    .with_result(result, IrType::Tensor { dims: Shape::from(vec![entries]), elem: DType::I32 })
-                    .with_operands([desc, c0]),
-            ],
-        ));
+        // The buffer is the ramp's lanes, row-major under `dims`: each extent and its
+        // row-major stride, one zero offset per axis.
+        let strides: Vec<i64> = (0..dims.len()).map(|i| dims[i + 1..].iter().product()).collect();
+        let c0 = module.fresh_named("c0");
+        let mut staged = vec![constant(c0, DType::I32, 0)];
+        let mut extent_ssas = Vec::new();
+        for &n in &dims {
+            let v = module.fresh_named("lanes");
+            staged.push(constant(v, DType::I32, n));
+            extent_ssas.push(v);
+        }
+        let mut stride_ssas = Vec::new();
+        for &n in &strides {
+            let v = module.fresh_named("stride");
+            staged.push(constant(v, DType::I64, n));
+            stride_ssas.push(v);
+        }
+        let desc = module.fresh_named("lane_desc");
+        module.described.insert(desc, Shape::from(dims.clone()));
+        staged.push(
+            Op::new(OpKind::TtMakeTensorDescriptor)
+                .with_result(desc, IrType::TensorDesc { dims: Shape::from(dims.clone()), elem: desc_elem })
+                .with_operands(std::iter::once(buffer).chain(extent_ssas).chain(stride_ssas)),
+        );
+        staged.push(
+            Op::new(OpKind::TtDescriptorLoad)
+                .with_result(read_as, IrType::Tensor { dims: Shape::from(dims.clone()), elem })
+                .with_operands(std::iter::once(desc).chain(dims.iter().map(|_| c0))),
+        );
+        edits.push((path, staged));
     }
     if appended.is_empty() {
         return Ok(());
@@ -103,10 +154,12 @@ pub fn run(module: &mut Module) -> Result<()> {
         ));
     };
     let args = &mut func.regions[0].args;
-    for b in &appended {
-        args.push((b.param(), IrType::Ptr { elem: DType::I32 }));
+    for &(param, ramp) in &appended {
+        args.push((param, IrType::Ptr { elem: ramp.elem().map_or(DType::I32, FloatElem::dtype) }));
     }
     walk::splice_many(module, edits);
-    module.compiler_buffers.extend(appended);
+    module
+        .compiler_buffers
+        .extend(appended.into_iter().map(|(param, ramp)| CompilerBuffer::lanes(param, ramp)));
     Ok(())
 }

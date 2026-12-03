@@ -72,8 +72,12 @@ def moe_gathered(x, router_logits, gate_w, up_w, down_w, out,  #
                                        block_shape=[1, H * I])
     d_rows = tl.make_tensor_descriptor(down_w, shape=[E, I * H], strides=[I * H, 1],
                                        block_shape=[1, I * H])
-    lanes = tl.arange(0, E)[None, :]
-    slots = tl.arange(0, TOP_K)[None, :]
+    # The expert lanes and top-k slots as fp16 values: the device's compare (`equal`) and select
+    # (`where3`) are float ops (`broadcast_ops.ddl:36-42`), and every lane index below 2048 is exact
+    # in fp16 — stated, not assumed.
+    tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
+    lanes = tl.arange(0, E)[None, :].to(tl.float16)
+    slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
     # R:625-631: one token at a time.
     for t in tl.static_range(TOKENS):
         x_row = x_rows.load([t, 0])
@@ -83,27 +87,28 @@ def moe_gathered(x, router_logits, gate_w, up_w, down_w, out,  #
         # to it, that lane then masked out.
         v = probs
         values = tl.zeros([1, TOP_K], dtype=probs.dtype)
-        indices = tl.zeros([1, TOP_K], dtype=tl.int32)
+        indices = tl.zeros([1, TOP_K], dtype=tl.float16)
         for j in tl.static_range(TOP_K):
-            mx = tl.max(v, 1)
-            idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1)
+            # Each reduction in the probs' own dtype, as the reference's `torch.topk` keeps it
+            # (triton-spyre widens an fp16 reduce to fp32; the narrow closes that island).
+            mx = tl.max(v, 1).to(probs.dtype)
+            idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1).to(lanes.dtype)
             values = tl.where(slots == j, mx[:, None], values)
             indices = tl.where(slots == j, idx[:, None], indices)
             v = tl.where(lanes == idx[:, None], float("-inf"), v)
         # R:333 `weights = selected_values / selected_values.sum(-1, keepdim=True)`.
-        weights = tl.fdiv(values, tl.sum(values, 1)[:, None])
+        weights = tl.fdiv(values, tl.sum(values, 1).to(values.dtype)[:, None])
         # R:412-413 / R:426 `gate[slice_index]`, `up[slice_index]`, `down[slice_index]`: the
         # selected experts' whole blocks.
-        experts = tl.reshape(indices, [TOP_K])
+        experts = tl.reshape(indices.to(tl.int32), [TOP_K])
         gate = tl.reshape(g_rows.gather(experts, 0), [TOP_K, H, I])
         up = tl.reshape(u_rows.gather(experts, 0), [TOP_K, H, I])
         down = tl.reshape(d_rows.gather(experts, 0), [TOP_K, I, H])
         # R:406-411 `inputs`: the token's row once per selected expert. Triton-spyre's `tl.dot`
-        # needs M >= 4 (premises 4.1), so the row is row 0 of 4, the rest zero, and row 0 is what
-        # is kept.
-        pad = tl.arange(0, 4)[None, :, None] == 0
-        inputs = tl.where(pad, tl.reshape(x_row, [1, 1, H]),
-                          tl.zeros([TOP_K, 4, H], dtype=x_row.dtype))
+        # needs M >= 4 (premises 4.1), so the row is stated 4 times: a contraction's rows are
+        # independent, so every one of the 4 is the token's own result, bit for bit, and the
+        # reference's zero rows (R:298-301) contribute nothing it keeps.
+        inputs = tl.broadcast_to(tl.reshape(x_row, [1, 1, H]), [TOP_K, 4, H])
         # R:412-416 `torch.bmm(inputs, gate[...])`, `torch.bmm(inputs, up[...])`.
         gate_out = tl.dot(inputs, gate, out_dtype=tl.float16)
         up_out = tl.dot(inputs, up, out_dtype=tl.float16)
@@ -111,9 +116,12 @@ def moe_gathered(x, router_logits, gate_w, up_w, down_w, out,  #
         activated = _gelu_tanh(gate_out) * up_out
         # R:426 `parts = torch.bmm(act_rep, down[slice_index])`.
         parts = tl.dot(activated, down, out_dtype=tl.float16)
-        # R:429-431 `(expert_out * weights[..., None]).sum(dim=1)`, over row 0 of the pad.
-        expert_out = tl.sum(tl.where(pad, parts, 0.0), 1)
-        row = tl.sum(expert_out * tl.reshape(weights, [TOP_K, 1]), 0)
+        # R:429-431 `(expert_out * weights[..., None]).sum(dim=1)`: each expert's rows weighted,
+        # summed over the experts, and then the token's row of the 4 — they are equal, and the
+        # max of equal values is that value exactly.
+        weighted = parts * tl.reshape(weights, [TOP_K, 1])[:, :, None]
+        rows = tl.sum(weighted, 0).to(parts.dtype)
+        row = tl.max(rows, 0).to(x_row.dtype)
         o_rows.store([t, 0], tl.reshape(row, [1, H]))
 
 
@@ -144,16 +152,17 @@ def moe_persistent(x, router_logits, gate_w, up_w, down_w, out, route_buf,  #
     # R:433-446 `_moe_persistent_routing`: the top-k probs kept by index, zero elsewhere,
     # renormalized. Its relu / identity-matmul layout step (R:447-448) is torch-spyre's
     # (premises 3.3); the route is the dense [TOKENS, E] it computes.
-    lanes = tl.arange(0, E)[None, :]
+    tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
+    lanes = tl.arange(0, E)[None, :].to(tl.float16)
     v = probs
     kept = tl.zeros([TOKENS, E], dtype=probs.dtype)
     for j in tl.static_range(TOP_K):
-        mx = tl.max(v, 1)
-        idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1)
+        mx = tl.max(v, 1).to(probs.dtype)
+        idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1).to(lanes.dtype)
         hit = lanes == idx[:, None]
         kept = tl.where(hit, probs, kept)
         v = tl.where(hit, float("-inf"), v)
-    route = tl.fdiv(kept, tl.sum(kept, 1)[:, None])
+    route = tl.fdiv(kept, tl.sum(kept, 1).to(kept.dtype)[:, None])
     # R:497 `route.permute(1, 0, 2).contiguous()`: the route, expert-major.
     r_all.store([0, 0], tl.trans(route))
     # R:483-513: every expert over every token, accumulated in the activations' dtype.

@@ -9,7 +9,7 @@ use crate::ir::island::tile_op::{TileOp, TileOpKind};
 use crate::placement::BundleLayout;
 use crate::sdsc_abstract::{BlockCols, KindTag, RowCount, StickKind, Stk};
 use crate::superdsc_opspec::{
-    Allocation, AnyTensorArg, DataFormat, Df, Fp16, Fp32, OpFunc, OpInfo, OpSpec, Role,
+    Allocation, AnyTensorArg, DataFormat, Df, Fp16, OpFunc, OpInfo, OpSpec, Role,
     SamvCoordinateMask, Scale, SdscFoldSet, TensorArg,
 };
 use crate::work::distribute_cores;
@@ -47,18 +47,9 @@ fn reduce_tile_kind(op: OpFunc) -> TileOpKind {
 /// pads every iteration space to stick alignment, and their `[mb=32, 514]` max fixture walks
 /// `out_ = 576` with `coordinateMasking_: {"out": [[514, 62]]}` (sdsc_max.json).
 pub(crate) fn reduce_stick_elems(cols: u32, df: Df) -> Result<u32, String> {
-    if cols == 0 {
-        return Err(
-            "reduce width 0: a reduce needs at least one element along its reduced axis"
-                .to_string(),
-        );
-    }
-    let eps = if matches!(df, Df::Fp32) {
-        <Fp32 as DataFormat>::ELEMS_PER_STICK
-    } else {
-        <Fp16 as DataFormat>::ELEMS_PER_STICK
-    };
-    Ok(cols.div_ceil(eps) * eps)
+    // A reduce states its stick on the fp32 or the fp16 basis.
+    let basis = if matches!(df, Df::Fp32) { Df::Fp32 } else { Df::Fp16 };
+    basis.stick_padded(cols).map_err(|e| format!("reduce width {cols}: {e}"))
 }
 
 /// The reduce's SHARED `TileOp` front matter — the `[mb, out(stick), y]` iteration domain
@@ -151,7 +142,13 @@ fn reduce_coordinate_mask(
         dim: crate::wire::Dim::Out,
         valid: cols,
         pad,
-        mask_bits: if matches!(op, OpFunc::Max) { 0xFFFE } else { 0 },
+        // The reduce's identity, the template's own words (`summeanmaxexx2.ddl:69-72`): negInf for
+        // max, posInf for min, zero otherwise.
+        mask_bits: match op {
+            OpFunc::Max => 0xFFFE,
+            OpFunc::Min => 0x7FFE,
+            _ => 0,
+        },
     }))
 }
 
@@ -1538,6 +1535,7 @@ pub(crate) fn reduce_data_handle<D: KindTag>(
 #[cfg(test)]
 mod long_reduce_split {
     use super::*;
+    use crate::superdsc_opspec::Fp32;
 
     /// A handle for the tests: a row-blocked `[rows, cols]` data parent and a `[rows, stick]`
     /// accum, over plain names (no layout — the mints' no-authority bound is the handle's own

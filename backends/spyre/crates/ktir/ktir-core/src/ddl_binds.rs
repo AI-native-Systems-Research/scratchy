@@ -150,6 +150,7 @@ device_ops!(
     Maximum,
     Minimum,
     Equal,
+    Where3,
     Gelu,
     Reciprocal,
     Tanh,
@@ -162,6 +163,7 @@ device_ops!(
     Rsqrt,
     Mish,
     Log,
+    Identity,
     // ── the convert family
     AddI32ToI32,
     MulI32ToI32,
@@ -193,6 +195,7 @@ impl DeviceOp {
             DeviceOp::Maximum => "maximum",
             DeviceOp::Minimum => "minimum",
             DeviceOp::Equal => "equal",
+            DeviceOp::Where3 => "where3",
             DeviceOp::Gelu => "gelu",
             DeviceOp::Reciprocal => "reciprocal",
             DeviceOp::Tanh => "tanh",
@@ -205,6 +208,7 @@ impl DeviceOp {
             DeviceOp::Rsqrt => "rsqrt",
             DeviceOp::Mish => "mish",
             DeviceOp::Log => "log",
+            DeviceOp::Identity => "identity",
             DeviceOp::AddI32ToI32 => "addi32toi32",
             DeviceOp::MulI32ToI32 => "muli32toi32",
             DeviceOp::Int32ToFp32 => "int32tofp32",
@@ -231,6 +235,7 @@ impl DeviceOp {
             | DeviceOp::Maximum
             | DeviceOp::Minimum
             | DeviceOp::Equal
+            | DeviceOp::Where3
             | DeviceOp::Gelu
             | DeviceOp::Reciprocal
             | DeviceOp::Tanh
@@ -242,7 +247,8 @@ impl DeviceOp {
             | DeviceOp::Sqrt
             | DeviceOp::Rsqrt
             | DeviceOp::Mish
-            | DeviceOp::Log => DeviceFamily::Pointwise,
+            | DeviceOp::Log
+            | DeviceOp::Identity => DeviceFamily::Pointwise,
             DeviceOp::AddI32ToI32 | DeviceOp::MulI32ToI32 => DeviceFamily::Pointwise,
             DeviceOp::Int32ToFp32
             | DeviceOp::Fp32ToInt32
@@ -637,6 +643,14 @@ impl DeviceGen for Gen1 {
             arrangement: ElementArrangement::Standard,
             citation: "broadcast_ops.ddl:41 equal [%type_fp16, %type_fp32]",
         },
+        DeviceOpRow {
+            op: DeviceOp::Where3,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "broadcast_ops.ddl:36 where3 [%type_fp16, %type_fp32], 3 inputs; :291-296 \
+                   NOTEQUAL(inp1, 0) into the state reg, then SELECT(state, inp2, inp3)",
+        },
         // ── unary_parallel.ddl — the one-input family, most rows bound at both
         //    formats (the fp32 rows ride an internal tensor).
         DeviceOpRow {
@@ -753,6 +767,17 @@ impl DeviceGen for Gen1 {
             citation: "unary_pipeline.ddl:22 log [%type_fp16] (PE+SFP \
                    pipeline) / unary_parallel.ddl:40 log [%type_fp32] \
                    (parallel)",
+        },
+        // The byte move. Its bind states NO type list — it moves bytes at every format — so it is
+        // bound at both float formats the pointwise family states, and admitted at both: a byte
+        // move computes nothing a format could get wrong.
+        DeviceOpRow {
+            op: DeviceOp::Identity,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16, DdlDf::Fp32],
+            arrangement: ElementArrangement::Standard,
+            citation: "unary_parallel.ddl:45 identity [] over %inptensor_shuf -> %outtensor_shuf \
+                   (a byte move at any format; :46 shuffle is its alias)",
         },
         // ── the integer broadcast ops — the MoE lanes chain's own rows (the
         //    i32 mul/add). Bound in fp32 MODE over uint32 tensors, the value

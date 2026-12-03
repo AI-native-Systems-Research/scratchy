@@ -125,6 +125,15 @@ ktir_core::with_variant_names! {
         /// other elementwise op expresses it: `maximum` answers the larger operand, not the
         /// compare, and a subtract-then-sign trick rounds near-ties into false zeros in f16.
         Equal,
+        /// `c ? a : b` — `arith.select` over a 0/1 mask `c`. `OpFunc::Where3`, dxp `"where3"`, the
+        /// device's own select (`broadcast_ops.ddl:36`, `:291-296`): `NOTEQUAL(c, 0)` into the state
+        /// register, then `SELECT(state, a, b)` — the operand chosen whole, so an infinite or NaN `a`
+        /// or `b` passes through exactly as the select states it. Three inputs: the mask, `a`, `b`.
+        Where,
+        /// `y = x` — the device's byte move (`unary_parallel.ddl:45`), one input. The walk emits it
+        /// to MATERIALIZE a spray an op that addresses no spray reads (a contraction's operand):
+        /// the copy reads the source in its spray mode and writes the dense tile.
+        Identity,
     }
 }
 
@@ -156,6 +165,8 @@ impl Elementwise {
         Elementwise::Maximum,
         Elementwise::Minimum,
         Elementwise::Equal,
+        Elementwise::Where,
+        Elementwise::Identity,
     ];
 }
 
@@ -842,6 +853,10 @@ pub enum Scratch {
     Fp8Raw,
     /// The raw output times the per-token scale, before the per-channel one.
     Fp8Dequant,
+    /// ⭐ A PER-ROW SCALAR'S COLUMN REPEATED IN A ROW — `[K, 1]` as the `[K·G, 1]` column a `Col`
+    /// operand reads (`emit::whole_function`'s inner row-scalars arm). Its own variant: the buffer
+    /// is the column of the spray's VALUE, a shape no other site mints under that value.
+    RowScalarColumn,
 }
 
 impl Clone for KtirNode {
@@ -900,14 +915,18 @@ pub enum ReduceKind {
     Sum,
     /// `arith.maxnumf` as the combiner.
     Max,
+    /// `arith.minnumf` as the combiner — `summeanmaxexx2.ddl:47`'s `min`.
+    Min,
 }
 
 impl ReduceKind {
-    /// The `opFuncName` this kind emits. `sfp` for both.
+    /// The `opFuncName` this kind emits. `sfp` for all three.
     pub const fn op_func(self) -> &'static str {
         match self {
             ReduceKind::Sum => "sum",
             ReduceKind::Max => "max",
+            ReduceKind::Min => "min",
         }
     }
+
 }

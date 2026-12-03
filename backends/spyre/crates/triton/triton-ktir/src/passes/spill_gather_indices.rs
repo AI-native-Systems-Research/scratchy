@@ -38,22 +38,52 @@ const PASS: &str = "SpillGatherIndices";
 
 /// Spill every computed gather / scatter index of `module`'s kernel to an appended index buffer.
 pub fn run(module: &mut Module) -> Result<()> {
-    let paths: Vec<walk::OpPath> = walk::paths(module)
+    let indexed: Vec<(walk::OpPath, Op)> = walk::paths(module)
         .into_iter()
-        .filter(|p| {
-            walk::at(module, p).is_some_and(|o| {
-                matches!(o.kind, OpKind::TtDescriptorGather | OpKind::TtDescriptorScatter)
-            })
+        .filter_map(|p| {
+            let o = walk::at(module, &p)
+                .filter(|o| matches!(o.kind, OpKind::TtDescriptorGather | OpKind::TtDescriptorScatter))?
+                .clone();
+            Some((p, o))
         })
         .collect();
     let mut edits = Vec::new();
     let mut appended = Vec::new();
-    for path in paths {
-        let op = walk::at(module, &path).expect("path").clone();
+    // ⭐ ONE HOME PER COMPUTED INDEX VALUE: the first gather of a value places its buffer, its store
+    // and its load, and every later gather of the SAME value reads those ids — a value is written
+    // once, wherever many gathers read it (a routed expert's id selects its gate, up and down rows
+    // alike). Keyed by the value, where the first placement was made and the ids it loaded.
+    let mut homes: std::collections::HashMap<Ssa, (walk::OpPath, Ssa)> = std::collections::HashMap::new();
+    for (path, op) in indexed {
         let Some(&x) = op.operands.get(1) else {
             return Err(Refusal::new(PASS, format!("{} with no x_offsets operand", op.kind.spelling())));
         };
         if module.def_of(x).is_some_and(|d| d.kind == OpKind::TtDescriptorLoad) {
+            continue;
+        }
+        if let Some((first, ids)) = homes.get(&x) {
+            // The first placement's load must dominate this gather: an op later in the first's own
+            // block, or nested under a later op of it.
+            let d = first.0.len() - 1;
+            let dominated = path.0.len() > d
+                && path.0[..d] == first.0[..d]
+                && path.0[d].0 == first.0[d].0
+                && path.0[d].1 > first.0[d].1;
+            if !dominated {
+                return Err(Refusal::new(
+                    PASS,
+                    format!(
+                        "two {}s read the computed index %{} and the first's placement does not \
+                         dominate the second — the one buffer the value is written to must be \
+                         written before every read of it",
+                        op.kind.spelling(),
+                        x.0
+                    ),
+                ));
+            }
+            let mut rewritten = op.clone();
+            rewritten.operands[1] = *ids;
+            edits.push((path, vec![rewritten]));
             continue;
         }
         let ty = module.type_of(x);
@@ -88,6 +118,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         };
         let mut rewritten = op.clone();
         rewritten.operands[1] = ids;
+        homes.insert(x, (path.clone(), ids));
         edits.push((
             path,
             vec![
