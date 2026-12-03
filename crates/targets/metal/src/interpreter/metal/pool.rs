@@ -1129,49 +1129,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
         ) -> Result<(), ForwardError>,
     {
         self.ensure_mtl4();
-        // gemma3-mm SigLIP vision tower: the projector tail
-        // (`AvgPool2d -> soft_emb_norm -> mm_input_projection`) hits an
-        // in-command-buffer write→read coherence failure at the
-        // 4096-patch scale — the projector gemm reads the soft-emb-norm
-        // output as all-zero (→ silent all-zero vision embeds → garbled
-        // text) unless a CB boundary (commit + host-wait) separates the
-        // writer from the reader. No in-CB barrier fixes it (None,
-        // Device, or forced-on-every-dispatch all fail); only the CB
-        // boundary does. So run the WHOLE vision bucket as serialized
-        // single-dispatch segments (each its own CB + host-wait), the
-        // proven-correct execution from the dump replay. This is a
-        // once-per-image prefill path (vision towers have no argmax
-        // tail), so the per-segment host-wait overhead (~0.5 ms ×
-        // dispatches) is immaterial against the multi-second tower.
-        // The AvgPool2d-tape auto-trigger runs the segment at K=1.
-        let needs_serialized = worker.bucket_has_avg_pool_2d(bucket);
-        if needs_serialized {
-            assert!(
-                deferred.is_none(),
-                "a serialized forward waits for each of its command buffers"
-            );
-            assert!(
-                tail.is_none(),
-                "serialized chunked forward does not support a tail hook \
-                 (vision towers have no argmax tail)",
-            );
-            let k = 1;
-            let total = worker.count_dispatches(bucket);
-            let mut start = 0usize;
-            while start < total {
-                let end = (start + k).min(total);
-                self.run_dump_segment(
-                    worker,
-                    bucket,
-                    num_seqs,
-                    sampled_rows,
-                    start..end,
-                    (start == 0).then_some(writes),
-                )?;
-                start = end;
-            }
-            return Ok(());
-        }
         let trace = std::env::var_os("SCRATCHY_METAL_TRACE").is_some();
         let encode = |enc: &::objc2::runtime::ProtocolObject<
             dyn ::objc2_metal::MTL4ComputeCommandEncoder,
@@ -1335,29 +1292,6 @@ impl<W: CanonicalParams> MetalWorkerPool<W> {
                 commit: t_pre.elapsed() - t_encoded,
             },
         ))
-    }
-
-    /// One activation-dump replay segment: encode flat dispatch
-    /// indices `range` of the bucket's baked tape on a fresh MTL4 CB,
-    /// commit, and host-wait.
-    fn run_dump_segment(
-        &self,
-        worker: &MetalWorker<W>,
-        bucket: &W::Bucket,
-        num_seqs: u32,
-        sampled_rows: crate::tape::ids::SampledRowCount,
-        range: std::ops::Range<usize>,
-        writes: Option<&InputWrites>,
-    ) -> Result<(), ForwardError>
-    where
-        W: BakedBuckets,
-    {
-        self.submit(writes, |enc| {
-            worker
-                .run_bucket_mtl4_range(bucket, num_seqs, sampled_rows, enc, range)
-                .map_err(ForwardError::Worker)
-        })?;
-        Ok(())
     }
 
     /// Phase 6 chain-driver primitive. Opens ONE MTL4 command buffer
@@ -1829,10 +1763,6 @@ impl<W: CanonicalParams + BakedBuckets> Onto<'_, W> {
             "a forward played in another's command buffer is waited for with it"
         );
         let pool = self.guard.pool;
-        assert!(
-            !self.guard.worker.bucket_has_avg_pool_2d(&bucket),
-            "a serialized forward runs in command buffers of its own"
-        );
         let writes = begin_step(&self.guard, inputs, pool.block_table_stride)?;
         let pooled = &mut *self.guard;
         let staging = &mut pooled.staging[self.slot];
