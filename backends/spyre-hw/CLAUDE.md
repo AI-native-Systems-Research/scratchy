@@ -4,12 +4,13 @@ What to know before you trust a card number or chase one. Each item has gone wro
 
 ## 0. Build for the card, then check the cards
 
-- **Build with `./build.sh <scope>`**, from this directory on a card host, e.g.
-  `./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4`. The scope is
-  required. On a fresh clone it puts the senlib-rs checkout in the tree and refuses the CI stub,
-  which otherwise dies in bare unresolved-import errors. It then runs `cargo card`, this
-  workspace's alias for the card build's invariants: the oco route, `spyre-hw`, the chip and
-  release. senlib-rs-red, beside the tree, is still yours to supply.
+- **Build with `cargo card --features <scope>`**, from this directory on a card host, e.g.
+  `cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/4`.
+  `cargo card` is this workspace's alias for the card build's invariants: the oco route,
+  `spyre-hw`, the chip and release. The scope is required. senlib-rs and senlib-rs-red must
+  already sit beside the tree; nothing clones them ([`docs/BUILD.md`](../../docs/BUILD.md#building-spyre-for-a-card)).
+  A manifest-only CI stub there instead of the real senlib-rs dies in bare unresolved-import
+  errors.
 - **Check the cards with `spyre card info` before a card run.** It reports every card the host
   exposes: identity, PCIe root and NUMA placement, health and versions. It reads sysfs and the
   device plugin's topology file without opening a card. `--probe` opens each card no process
