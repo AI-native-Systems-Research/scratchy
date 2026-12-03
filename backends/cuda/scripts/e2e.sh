@@ -3,7 +3,8 @@
 # chain.sh, README.md):
 #   MODEL=27b|35b|gemma REPO_URL=… SHA_A=… SHA_B=… ./drive.sh scratchy-cuda-e2e-27b e2e.sh pins/qwen3.8-27b.txt
 #   1. the checkpoint at its pinned revision, its files checked against the pin's sha256s;
-#   2. both SHAs' CLI built in two worktrees of one clone, each its own target dir;
+#   2. both SHAs' CLI built in two worktrees of one clone, each its own target dir, and each
+#      side's tape dump (tape_dump, no GPU), A's and B's compared;
 #   3. per run (A1, B1, A2, B2) a fresh server: `bench serve` 128x128 and 2048x128 (2 warm-ups,
 #      then 10 requests), and at the first run of each SHA the 5 coherence prompts (coh.py scr);
 #   4. vLLM in the same pod, twice, a fresh server each (--no-enable-prefix-caching): its 5
@@ -153,6 +154,25 @@ for side in a b; do
     '{side: $side, commit: $commit, model: $stem, features: $features, sha256: $sha256, size_bytes: $size}' \
     >/results/binary-$side.json
 done
+# Each side's tape dump (backends/cuda/crates/models/tests/tape_dump.rs, no GPU): its
+# TAPE_DUMP_MODEL hash in exits.txt, and whether A's and B's are equal. Equal tapes launch the same
+# steps, so the token gate in step 4 must PASS; tapes that differ move bits on purpose, and the
+# gate is a report.
+for side in a b; do
+  if [ -f /root/$side/backends/cuda/crates/models/tests/tape_dump.rs ]; then
+    cd /root/$side/backends/cuda
+    run tape-$side cargo test --release -p scratchy-target-cuda-models \
+      --features scratchy-models/$STEM,scratchy-quantizations/fp8-dynamic-per-channel --test tape_dump -- --ignored --nocapture
+    h=$(grep -h -o "TAPE_DUMP_MODEL $STEM sha256=[0-9a-f]*" /logs/tape-$side.log | cut -d= -f2)
+  else
+    h=""
+  fi
+  echo "TAPE $side ${h:-missing}" | tee -a /logs/exits.txt
+  eval "TAPE_$side=\$h"
+done
+if [ -z "$TAPE_a" ] || [ -z "$TAPE_b" ]; then echo "TAPES A vs B: not compared"
+elif [ "$TAPE_a" = "$TAPE_b" ]; then echo "TAPES A vs B: equal"
+else echo "TAPES A vs B: differ"; fi | tee -a /logs/exits.txt
 cd /work
 
 # ── 2. the A/B: A1, B1, A2, B2, each a fresh server on this GPU ─────
@@ -257,7 +277,8 @@ fi
 # ── 4. the report ───────────────────────────────────────────────────
 run report python3 -I /work/report.py /results /work/baseline-coherence.json /results/ab.md
 # The gate for a change that must not move a bit: every coherence prompt's tokens match between A
-# and B. Printed whatever the change; a change that moves bits on purpose reads it as a report.
+# and B. Printed whatever the change. With the TAPES line `equal` it must PASS; a change that moves
+# bits on purpose (`differ`) reads it as a report.
 python3 -I - <<'PY' 2>&1 | tee /results/ab-tokens.txt | tee -a /logs/exits.txt
 import json
 a = json.load(open("/results/coherence-a.json"))["records"]; b = json.load(open("/results/coherence-b.json"))["records"]
