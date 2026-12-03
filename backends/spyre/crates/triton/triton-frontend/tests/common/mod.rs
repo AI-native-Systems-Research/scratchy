@@ -273,9 +273,9 @@ const MOE_PERSISTENT: &[(&str, &str)] = &[
 /// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
 /// Triton's gather floor), `tokens` tokens. The contractions meet triton-spyre's dot floor
 /// (`M >= 4, N >= 64, K >= 64`).
-fn moe_case(kernel: &str, sig: &[(&str, &str)], tokens: i128) -> Case {
+fn moe_case(name: &str, kernel: &str, sig: &[(&str, &str)], tokens: i128, top_k: i128) -> Case {
     build(
-        kernel,
+        name,
         "spyre/moe",
         kernel,
         sig,
@@ -284,7 +284,7 @@ fn moe_case(kernel: &str, sig: &[(&str, &str)], tokens: i128) -> Case {
             ("H", Val::Int(128)),
             ("I", Val::Int(64)),
             ("E", Val::Int(16)),
-            ("TOP_K", Val::Int(8)),
+            ("TOP_K", Val::Int(top_k)),
             ("ROUTE_SCALE", Val::Float(0.25)),
         ],
     )
@@ -292,13 +292,18 @@ fn moe_case(kernel: &str, sig: &[(&str, &str)], tokens: i128) -> Case {
 
 /// The gathered entry point at one token.
 pub fn moe_gathered() -> Case {
-    moe_case("moe_gathered", MOE, 1)
+    moe_case("moe_gathered", "moe_gathered", MOE, 1, 8)
+}
+
+/// The gathered entry point at one token and top-2, below Triton's 8-row gather floor.
+pub fn moe_gathered_top2() -> Case {
+    moe_case("moe_gathered_top2", "moe_gathered", MOE, 1, 2)
 }
 
 /// The persistent entry point at eight tokens, its fewest (its expert-major route row must be 16
 /// bytes, Triton's descriptor floor).
 pub fn moe_persistent() -> Case {
-    moe_case("moe_persistent", MOE_PERSISTENT, 8)
+    moe_case("moe_persistent", "moe_persistent", MOE_PERSISTENT, 8, 8)
 }
 
 /// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.

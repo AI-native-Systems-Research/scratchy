@@ -1087,18 +1087,7 @@ fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         let minted = blocks
             .minted(node.id)
             .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
-        let input = |id: scratchy_subtile::subtile_ir::SubtileId, k: usize| {
-            ir.nodes[id.index()].inputs.get(k).ok_or_else(|| {
-                format!("the routed block's step {} states no operand {k}", id.index())
-            })
-        };
-        let expert_scale = nodes
-            .scores
-            .iter()
-            .flatten()
-            .copied()
-            .find(|s| matches!(ir.nodes[s.index()].op, SubOp::RouteExpertScale { .. }))
-            .ok_or_else(|| "a routed block's scores state no RouteExpertScale".to_string())?;
+        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, nodes)?;
         let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
             ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
         };
@@ -1108,13 +1097,7 @@ fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             format!("moe_s{}", node.id.index()),
             g,
             scratchy_triton_splice::RoutedBlockOperands {
-                x: input(nodes.sort, 0)?,
-                logits: input(nodes.argsort, 0)?,
-                gate: input(nodes.gate, 2)?,
-                up: input(nodes.up, 2)?,
-                down: input(nodes.down, 2)?,
-                per_expert_scale: input(expert_scale, 2)?,
-                out: &node.output,
+                tensors,
                 route_buf: minted.route_buf.map(buffer),
                 compiler_buffers: &compiler_buffers,
             },
@@ -1251,9 +1234,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // every MoE row and the door has no MoE arm, so a graph still
         // stating these sub-ops cannot bake on the card; the message names
         // the one path that exists.
-        SubOp::RouterNorm { .. }
-        | SubOp::RouterLogits { .. }
-        | SubOp::RouteScale { .. }
+        SubOp::RouterNorm { .. } | SubOp::RouterLogits { .. } => Unhandled(format!(
+            "{:?} t{} reached the walk as a router op — the bake states it as the plain op it is \
+             (`routed_block::plain_router_ops`) before any lowering reads the graph",
+            node.op,
+            node.output.tensor.index() as u32,
+        )),
+        SubOp::RouteScale { .. }
         | SubOp::RouteSoftmax
         | SubOp::RouteRenorm
         | SubOp::RouteArgsort
@@ -2096,10 +2083,11 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // and the prefill arm's window family (a packed rung's one-op-per-window unroll)
                 // refused a symbolic batch's 96-request pair outright. The wiring's programs and the
                 // shipped ones must come from ONE lowering of each node.
-                let ops = match lower_one_node::<T, F>(
+                let ops = match lower_walked_node::<T, F>(
                     node,
                     ir,
                     &folds,
+                    blocks,
                     ActiveCap::FULL,
                     paged_rows == scratchy_triton_splice::PagedRows::Batch,
                     query_rows,
@@ -2807,7 +2795,8 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
 /// weights) for the executor's per-iteration address advance.
 pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    ir: &SubtileIR<F>,
+    // The graph, and the routed-experts blocks the fold took whole in it.
+    graph: crate::routed_block::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     // Swept KV extent for the decode attention (paged-attn ladder rung); FULL ⇒ full cap (byte-identical).
     // The driver calls this once per rung with a different `active_cap`; every rung shares the SAME
@@ -2819,9 +2808,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     query_rows: scratchy_triton_splice::GraphExtent,
     // The model the graph is of: whose dims table its programs' declared dims are numbered by.
     model: ModelName<'_>,
-    // The routed-experts blocks the fold took whole ([`crate::routed_block::RoutedBlocks`]).
-    blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
+    let crate::routed_block::FoldedGraph { ir, blocks } = graph;
     use scratchy_subtile::subtile_tape::{ComputeInput, Instr, LoopBound};
     let _pc = crate::pc::Pc::start("producer");
     let folds = WeightFolds::of(ir);
@@ -3185,10 +3173,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         // below builds each as `[dev_out/64, KB, 64]` (in=KB) — exactly the block matmul's read
                         // (`ksplit_block_weight_kslice_offset_matches_read`). Worker gathers the K-slice bytes.
                     }
-                    // The router's gemm has no per-op card path — the MoE lowers only
-                    // from `kernels/moe.py` through KTIR; the worklist below refuses
-                    // the op itself, nothing to collect.
-                    Some(1) if matches!(n.op, SubOp::RouterLogits { .. }) => {}
                     // Bank-staged no longer: the gathered expert gemm has no per-op
                     // card path (the MoE lowers only from `kernels/moe.py` through
                     // KTIR); the worklist below refuses the op itself, nothing to

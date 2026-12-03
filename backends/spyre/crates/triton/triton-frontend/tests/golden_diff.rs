@@ -164,6 +164,13 @@ fn moe_gathered_matches_golden() {
     check_case(&common::moe_gathered());
 }
 
+/// The gathered form at top-2: the selected experts ride one 8-row gather group (Triton's
+/// descriptor-gather floor), the six pad slots scored `-inf` at expert 0.
+#[test]
+fn moe_gathered_top2_matches_golden() {
+    check_case(&common::moe_gathered_top2());
+}
+
 /// The routed experts' persistent form (`kernels/moe.py`'s `moe_persistent`): the dense route, its
 /// expert-major store, and the expert loop's three dots.
 #[test]

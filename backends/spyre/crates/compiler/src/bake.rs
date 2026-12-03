@@ -3976,6 +3976,7 @@ pub(crate) fn dump_wavefront_mega(
                 });
                 let (fused, fused_index) = scratchy_subtile::lower::fuse_silu_mul_indexed(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
+                scratchy_target_spyre::routed_block::plain_router_ops(&mut krg);
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
                 // pad (`sample_pad_vocab`), so the gather's stride-`pad` walk and the
@@ -4125,6 +4126,11 @@ pub(crate) fn dump_wavefront_mega(
                 blocks
                     .mint(&mut krg)
                     .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                eprintln!(
+                    "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed",
+                    blocks.count(),
+                    blocks.absorbed_count(),
+                );
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
                     return None;
@@ -4230,16 +4236,19 @@ pub(crate) fn dump_wavefront_mega(
                     active_cap,
                     None,
                 );
+                let folded = scratchy_target_spyre::routed_block::FoldedGraph {
+                    ir: &krg,
+                    blocks: &blocks,
+                };
                 let walked = superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                     &tape_rolled,
-                    &krg,
+                    folded,
                     &weight_ids,
                     active_cap, // decode: FULL (sk_bucket rungs land below). prefill: NONE for a
                     // start==0 chunk, FULL for the continuation bundle.
                     rows_are_requests,
                     query_rows,
                     scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
-                    &blocks,
                 )
                 .map(|rolled| {
                     // The walk rungs: every bucket below a whole-pool walk — a
@@ -4292,9 +4301,8 @@ pub(crate) fn dump_wavefront_mega(
                         use rayon::prelude::*;
                         ladder.into_par_iter().map(|(rung, rung_swept)| {
                             match superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
-                                &tape_rolled, &krg, &weight_ids, rung, rows_are_requests, query_rows,
+                                &tape_rolled, folded, &weight_ids, rung, rows_are_requests, query_rows,
                                 scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
-                                &blocks,
                             ) {
                                 Ok(rr) => (rung, rung_swept, rr),
                                 // ⛔ A RUNG THE LADDER ASKED FOR MUST LOWER (#1023). Dropping it

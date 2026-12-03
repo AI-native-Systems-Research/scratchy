@@ -1771,6 +1771,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .map(|(tid, t)| (tid as u32, [t.rows.len(), t.cols.len()]))
             .collect(),
     };
+    // ⭐ EVERY FOLDED BLOCK'S BANKS ARE ALLOCATED ROW-OUTERMOST — its kernel reads each by whole-row
+    // gathers — before any op addresses them.
+    blocks.allocate_banks(ir, &layout).map_err(SuperDscError)?;
     // ⭐ THE CACHE IS ALLOCATED ROW-OUTERMOST, as spyre-inference's `allocate_pages` allocates it
     // (`head_major_kv_layout`) — before any op addresses it.
     for &(tid, format) in kv_pools.iter().filter(|(p, _)| pools.contains(p)) {
@@ -9610,23 +9613,21 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
 /// [`lower_subtile_tape_to_ktir`]: crate::lower_subtile_tape_to_ktir::lower_subtile_tape_to_ktir
 pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    ir: &SubtileIR<F>,
+    graph: crate::routed_block::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     rows_are_requests: bool,
     query_rows: scratchy_triton_splice::GraphExtent,
     model: crate::superdsc_bake::ModelName<'_>,
-    blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
     crate::lower_subtile_tape_to_ktir::lower_subtile_tape_to_ktir(
         tape,
-        ir,
+        graph,
         weight_ids,
         active_cap,
         rows_are_requests,
         query_rows,
         model,
-        blocks,
     )
 }
 

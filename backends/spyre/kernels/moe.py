@@ -46,19 +46,23 @@ def _gelu_tanh(x):
 
 
 @triton.jit
-def _route(logits, pes, lanes, slots, ROUTE_SCALE: tl.constexpr, TOP_K: tl.constexpr):
-    """The routing ops over `logits [R, E]`: the `[R, TOP_K]` weights and expert indices (fp16)."""
+def _route(logits, pes, lanes, slots, ROUTE_SCALE: tl.constexpr, TOP_K: tl.constexpr,
+           SLOTS: tl.constexpr):
+    """The routing ops over `logits [R, E]`: the `[R, SLOTS]` weights and expert indices (fp16).
+
+    The `TOP_K` picks fill the last `TOP_K` of the `SLOTS >= TOP_K` slots; a slot before them is
+    a pad: score `-inf` (so its softmax weight is exactly 0), expert 0, scale 0."""
     v = logits
-    scores = tl.zeros([logits.shape[0], TOP_K], dtype=logits.dtype)
-    scales = tl.zeros([logits.shape[0], TOP_K], dtype=logits.dtype)
-    indices = tl.zeros([logits.shape[0], TOP_K], dtype=tl.float16)
+    scores = tl.zeros([logits.shape[0], SLOTS], dtype=logits.dtype) - float("inf")
+    scales = tl.zeros([logits.shape[0], SLOTS], dtype=logits.dtype)
+    indices = tl.zeros([logits.shape[0], SLOTS], dtype=tl.float16)
     for j in tl.static_range(TOP_K):
         # `RouteArgsort` + `RouteTopK`: round `j` takes the `j`-th largest, into slot
-        # `TOP_K - 1 - j`, the highest lane among equals. Each reduction narrowed back to the
+        # `SLOTS - 1 - j`, the highest lane among equals. Each reduction narrowed back to the
         # logits' dtype (triton-spyre widens an fp16 reduce to fp32).
         mx = tl.max(v, 1).to(logits.dtype)
         idx = tl.max(tl.where(v == mx[:, None], lanes, -1), 1).to(lanes.dtype)
-        slot = slots == TOP_K - 1 - j
+        slot = slots == SLOTS - 1 - j
         chosen = lanes == idx[:, None]
         # `RouteGatherScores`.
         scores = tl.where(slot, mx[:, None], scores)
@@ -67,8 +71,8 @@ def _route(logits, pes, lanes, slots, ROUTE_SCALE: tl.constexpr, TOP_K: tl.const
         pick = tl.max(tl.where(chosen, pes, float("-inf")), 1).to(logits.dtype)
         scales = tl.where(slot, pick[:, None], scales)
         v = tl.where(chosen, float("-inf"), v)
-    # `RouteScale`, then `RouteSoftmax` over the `TOP_K` scores: the exponent in fp32 (the device's
-    # `exp` is fp32), the reductions at the scores' own dtype.
+    # `RouteScale`, then `RouteSoftmax` over the `TOP_K` scores (a pad's `-inf` adds an exact 0):
+    # the exponent in fp32 (the device's `exp` is fp32), the reductions at the scores' own dtype.
     s = scores * ROUTE_SCALE
     m = tl.max(s, 1).to(s.dtype)
     ex = tl.exp((s - m[:, None]).to(tl.float32)).to(s.dtype)
@@ -98,22 +102,27 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
     # (`where3`) are float ops (`broadcast_ops.ddl:36-42`), and every lane index below 2048 is exact
     # in fp16 — stated, not assumed.
     tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
+    # A descriptor gather takes whole groups of 8 rows (Triton: "descriptor gather must have at
+    # least 8 rows"), so the selected experts ride `SLOTS`, `TOP_K` rounded up to them; each pad
+    # slot gathers expert 0 at weight 0, which adds an exact 0 to the combine.
+    SLOTS: tl.constexpr = ((TOP_K + 7) // 8) * 8
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
-    slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
+    slots = tl.arange(0, SLOTS)[None, :].to(tl.float16)
     pes = p_desc.load([0, 0])
     # R:625-631: one token at a time.
     for t in tl.static_range(TOKENS):
         x_row = x_rows.load([t, 0])
-        weights, indices = _route(l_rows.load([t, 0]), pes, lanes, slots, ROUTE_SCALE, TOP_K)
+        weights, indices = _route(l_rows.load([t, 0]), pes, lanes, slots, ROUTE_SCALE, TOP_K,
+                                  SLOTS)
         # R:412-413 / R:426: the selected experts' whole blocks.
-        experts = tl.reshape(indices.to(tl.int32), [TOP_K])
-        g = tl.reshape(g_rows.gather(experts, 0), [TOP_K, I, H])
-        u = tl.reshape(u_rows.gather(experts, 0), [TOP_K, I, H])
-        dn = tl.reshape(d_rows.gather(experts, 0), [TOP_K, H, I])
+        experts = tl.reshape(indices.to(tl.int32), [SLOTS])
+        g = tl.reshape(g_rows.gather(experts, 0), [SLOTS, I, H])
+        u = tl.reshape(u_rows.gather(experts, 0), [SLOTS, I, H])
+        dn = tl.reshape(d_rows.gather(experts, 0), [SLOTS, H, I])
         # R:406-411 `inputs`: the token's row once per selected expert. Triton-spyre's `tl.dot`
         # needs M >= 4 (premises 4.1), so the row is stated 4 times: a contraction's rows are
         # independent, so every one of the 4 is the token's own result, bit for bit.
-        inputs = tl.broadcast_to(tl.reshape(x_row, [1, 1, H]), [TOP_K, 4, H])
+        inputs = tl.broadcast_to(tl.reshape(x_row, [1, 1, H]), [SLOTS, 4, H])
         # `ExpertMatmul` gate / up against the out-major blocks.
         gate_out = tl.dot(inputs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
         up_out = tl.dot(inputs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
@@ -123,7 +132,7 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
         # `ExpertCombine`: each expert's rows weighted, summed over the experts in slot order, and
         # then the token's row of the 4 — they are equal, and the max of equal values is that
         # value exactly.
-        weighted = parts * tl.reshape(weights, [TOP_K, 1])[:, :, None]
+        weighted = parts * tl.reshape(weights, [SLOTS, 1])[:, :, None]
         rows = tl.sum(weighted, 0).to(parts.dtype)
         row = tl.max(rows, 0).to(x_row.dtype)
         o_rows.store([t, 0], tl.reshape(row, [1, H]))
@@ -157,8 +166,9 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, rout
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
     slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
     xv = x_desc.load([0, 0])
+    # No gather here, so the slots are the `TOP_K` picks alone.
     weights, indices = _route(l_desc.load([0, 0]), p_desc.load([0, 0]), lanes, slots,
-                              ROUTE_SCALE, TOP_K)
+                              ROUTE_SCALE, TOP_K, TOP_K)
     # The dense `[TOKENS, E]` route (R:433-446): each slot's weight at its expert's lane, zero
     # elsewhere.
     route = tl.zeros([TOKENS, E], dtype=weights.dtype)
