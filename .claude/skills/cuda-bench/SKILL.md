@@ -23,8 +23,13 @@ give them the `! git push …` line instead. The agent runs everything else.
 
 **The GPUs are shared.** The H100s are a Spot pool other people use. `drive.sh` and `start.sh`
 create their own pods and delete them on every exit. Delete only pods this round created. A round
-takes three pods for about 20 minutes each (step 3), then about 24 short pods (step 5; an s3 pod
-runs about 8 minutes).
+takes three pods for a little over 20 minutes each (step 3; the 2026-12-02 round's pods ran
+17–19 minutes before the tape dumps joined them), then about 24 short pods (step 5; an s3 pod
+runs about 8 minutes). Every scratchy build, both sides' and the tape dumps', runs in those pods;
+only the site's own crate builds where the agent runs (steps 6 and 7).
+
+**This file is checked by use.** When a round finds a step here wrong, fix the step in a PR to
+`main` beside the round's data PR.
 
 ## The page's rules
 
@@ -76,20 +81,9 @@ export SCRATCHY_IMAGE_REPO=<registry>/<namespace>/scratchy-cuda
   The user runs `! docker login <registry>`.
 - **vLLM:** the round serves `models.sh`'s `VLLM_VERSION`. Ask the user whether this round keeps
   it. To change it, set `VLLM_VERSION` for every script in steps 3 to 5.
-- **The tapes, with no GPU:** dump them at both sides, for each model, in a worktree of each SHA:
 
-  ```bash
-  cd backends/cuda && cargo test -p scratchy-target-cuda-models \
-    --features scratchy-models/<stem>,scratchy-quantizations/fp8-dynamic-per-channel \
-    --test tape_dump -- --ignored --nocapture | grep TAPE_DUMP_MODEL
-  ```
-
-  - Equal `TAPE_DUMP_MODEL` lines mean CUDA runs the same steps at A and at B. A number that
-    moves past the runs' noise then comes from the GPU or the pool, not from the code.
-  - Different lines are expected after a CUDA change. Note which models moved, for step 8.
-
-**Done when:** no earlier round's pod is left, the secret exists, the user has logged in to the
-registry and confirmed the commit and the vLLM version, and you have each model's two tape lines.
+**Done when:** no earlier round's pod is left, the secret exists, and the user has logged in to the
+registry and confirmed the commit and the vLLM version.
 
 ## 3. Latency and memory
 
@@ -102,18 +96,31 @@ mkdir -p "$WORKDIR"
 for m in $(echo $MODELS); do      # $(echo …) splits in zsh as well as bash
   ( model_pins $m; MODEL=$m ./drive.sh scratchy-cuda-bench-$m e2e.sh pins/$PIN.txt > "$WORKDIR/drive-$m.log" 2>&1 ) &
 done; wait
-grep -H -E 'MODEL_DONE|STOP|GATE|RESULTS SHORT|WARN|POD GONE' "$WORKDIR"/logs/scratchy-cuda-bench-*/exits.txt
+grep -H -E 'MODEL_DONE|STOP|TAPES|GATE|Coherence, B|RESULTS SHORT|WARN|POD GONE' "$WORKDIR"/logs/scratchy-cuda-bench-*/exits.txt
 ```
 
 - **`POD GONE`:** the Spot pool took the node back. Run that model again; `drive.sh` has
   already deleted its pod.
 - **`STOP:`:** the run could not go on. Read that step's log in `logs/<pod>/` before you run it
   again.
+- **`TAPES A vs B:`** each pod dumps both sides' tapes (`tape_dump`, no GPU) after it builds them.
+  - `equal`: CUDA launches the same steps at A and at B. The token gate must then read PASS, and a
+    number that moves past the runs' noise comes from the GPU or the pool, not from the code.
+  - `differ` (a CUDA change between the rounds) or `not compared`: the gate line is a report for
+    the commit message. B's answers are then held to vLLM's instead, by the D2 line
+    `## Coherence, B (<sha8>) …: n/5 PASS` (`n` is how many of the 5 prompts pass).
 - **`WARN`:** a vLLM or concurrency cell failed and the run went on. That cell has no file, so
   it can't go on the page. If a latency cell failed, run the model again.
 
 **Done when:** each of the three `exits.txt` has `MODEL_DONE`, no `STOP:`, no `RESULTS SHORT`
-and `GATE A vs B tokens identical: n/n prompts PASS`, and you have listed every `WARN`.
+and a `TAPES A vs B:` line, and:
+- where the tapes are `equal`, `GATE A vs B tokens identical: n/n prompts PASS`. A FAIL there
+  means the same steps gave other tokens: stop and tell the user;
+- where they `differ` or were `not compared`, B's `n` is at least the model's `coherence` in the
+  newest data file (Gemma 4 26B-A4B has read 4/5 since #978), and you have noted the gate line
+  for step 8. A lower `n`: stop and tell the user.
+
+You have also listed every `WARN`.
 
 ## 4. Images
 
@@ -238,7 +245,8 @@ gh pr create -R AI-native-Systems-Research/scratchy --base site --title "data(si
 
 The commit message says:
 - when and where each side ran (the GPU, the pool, the vLLM version);
-- the A-vs-B gate and the tape comparison;
+- each model's tape comparison, and its A-vs-B gate line (a gate, or a report when the tapes
+  differ), with B's coherence against vLLM;
 - which cells are missing, and why.
 
 **Done when:** the user has the PR link.
