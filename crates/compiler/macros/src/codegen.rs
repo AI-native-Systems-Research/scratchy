@@ -5388,30 +5388,27 @@ fn emit_unindexed_let(
             n_expert_group,
             topk_group,
         } => {
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 let #name = crate::__gpu::layers_moe::DeepSeekV2MoELayer::load(
                     gw,
                     #prefix,
-                    #n_routed_experts,
+                    #bank,
                     #n_shared_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
-                    #norm_topk_prob,
-                    #routed_scaling_factor,
-                    #use_sigmoid,
-                    #n_expert_group,
-                    #topk_group,
+                    #routing,
                     stream,
                 )?;
             }
@@ -5429,30 +5426,27 @@ fn emit_unindexed_let(
             n_expert_group,
             topk_group,
         } => {
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 let #name = crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer::load(
                     gw,
                     #prefix,
-                    #n_routed_experts,
+                    #bank,
                     #n_shared_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
-                    #norm_topk_prob,
-                    #routed_scaling_factor,
-                    #use_sigmoid,
-                    #n_expert_group,
-                    #topk_group,
+                    #routing,
                     __fp8_dtype,
                     stream,
                 )?;
@@ -5471,30 +5465,27 @@ fn emit_unindexed_let(
             n_expert_group,
             topk_group,
         } => {
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 let #name = crate::__gpu::layers_moe::DeepSeekV2GgmlMoELayer::load_gguf(
                     gw,
                     #prefix,
-                    #n_routed_experts,
+                    #bank,
                     #n_shared_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
-                    #norm_topk_prob,
-                    #routed_scaling_factor,
-                    #use_sigmoid,
-                    #n_expert_group,
-                    #topk_group,
+                    #routing,
                     stream,
                 )?;
             }
@@ -5508,24 +5499,16 @@ fn emit_unindexed_let(
             affine,
             gate_bits,
         } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank = expert_bank_tokens(*num_experts, *top_k, *intermediate_size, *hidden_size);
             if let Some((group_size, bits)) = *affine {
                 let gate_bits = gate_bits.unwrap_or(bits.up());
-                let bits = bits.tokens();
+                let quant = affine_experts_tokens(group_size, bits.tokens(), gate_bits);
                 quote! {
                     let #name = crate::__gpu::layers_moe::FusedMoELayer::load_affine(
                         gw,
                         #prefix,
-                        #num_experts,
-                        #top_k,
-                        #intermediate_size,
-                        #hidden_size,
-                        #group_size,
-                        #bits,
-                        #gate_bits,
+                        #bank,
+                        #quant,
                     )?;
                 }
             } else {
@@ -5533,10 +5516,7 @@ fn emit_unindexed_let(
                     let #name = crate::__gpu::layers_moe::FusedMoELayer::load(
                         gw,
                         #prefix,
-                        #num_experts,
-                        #top_k,
-                        #intermediate_size,
-                        #hidden_size,
+                        #bank,
                         stream,
                     )?;
                 }
@@ -5552,26 +5532,19 @@ fn emit_unindexed_let(
             affine,
             gate_bits,
         } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
+            let bank =
+                expert_bank_tokens(*num_experts, *top_k, *moe_intermediate_size, *hidden_size);
             let shared_expert_intermediate_size = *shared_expert_intermediate_size;
-            let hidden_size = *hidden_size;
             if let Some((group_size, bits)) = *affine {
                 let gate_bits = gate_bits.unwrap_or(bits.up());
-                let bits = bits.tokens();
+                let quant = affine_experts_tokens(group_size, bits.tokens(), gate_bits);
                 quote! {
                     let #name = crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
                         gw,
                         #prefix,
-                        #num_experts,
-                        #top_k,
-                        #moe_intermediate_size,
+                        #bank,
                         #shared_expert_intermediate_size,
-                        #hidden_size,
-                        #group_size,
-                        #bits,
-                        #gate_bits,
+                        #quant,
                     )?;
                 }
             } else {
@@ -5579,11 +5552,8 @@ fn emit_unindexed_let(
                     let #name = crate::__gpu::layers_moe::SharedFusedMoELayer::load(
                         gw,
                         #prefix,
-                        #num_experts,
-                        #top_k,
-                        #moe_intermediate_size,
+                        #bank,
                         #shared_expert_intermediate_size,
-                        #hidden_size,
                         stream,
                     )?;
                 }
@@ -5617,20 +5587,15 @@ fn emit_unindexed_let(
             group_size,
             bits,
         } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank =
+                expert_bank_tokens(*num_experts, *top_k, *moe_intermediate_size, *hidden_size);
             let group_size = *group_size;
             let bits = *bits;
             quote! {
                 let #name = crate::__gpu::layers_moe::SwitchGluExpertsLayer::load(
                     gw,
                     #prefix,
-                    #num_experts,
-                    #top_k,
-                    #moe_intermediate_size,
-                    #hidden_size,
+                    #bank,
                     #group_size,
                     #bits,
                 )?;
@@ -5645,10 +5610,7 @@ fn emit_unindexed_let(
             experts,
             router,
         } => {
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank = expert_bank_tokens(*num_experts, *top_k, *intermediate_size, *hidden_size);
             // Op-keyed arm: the Dense/verbatim config reaches here too and
             // must still codegen (it is never the runtime-selected
             // specialization), so default its storage params —
@@ -5662,10 +5624,7 @@ fn emit_unindexed_let(
                 let #name = crate::__gpu::layers_moe::GptOssMoELayer::load(
                     gw,
                     #prefix,
-                    #num_experts,
-                    #top_k,
-                    #intermediate_size,
-                    #hidden_size,
+                    #bank,
                     #codes,
                     #router,
                 )?;
@@ -5716,6 +5675,55 @@ fn gemma_router_affine_ts(affine: Option<(u32, u32)>) -> TokenStream {
             quote! { ::core::option::Option::Some((#group_size, #bits)) }
         }
         None => quote! { ::core::option::Option::None },
+    }
+}
+
+/// A routed bank's geometry as the emitted `layers_moe::ExpertBank` its loader takes. Every MoE
+/// load emission (single and layered) builds it here.
+fn expert_bank_tokens(
+    num_experts: usize,
+    top_k: usize,
+    intermediate_size: usize,
+    hidden_size: usize,
+) -> TokenStream {
+    quote! {
+        crate::__gpu::layers_moe::ExpertBank {
+            num_experts: #num_experts,
+            top_k: #top_k,
+            intermediate_size: #intermediate_size,
+            hidden_size: #hidden_size,
+        }
+    }
+}
+
+/// An MLX-affine bank's storage as the emitted `layers_moe::AffineExperts`: its group width, its
+/// projections' bits (one bank's, or a layer's pick of the per-layer table) and the router's.
+fn affine_experts_tokens(group_size: u32, bits: TokenStream, gate_bits: u32) -> TokenStream {
+    quote! {
+        crate::__gpu::layers_moe::AffineExperts {
+            group_size: #group_size,
+            bits: #bits,
+            gate_bits: #gate_bits,
+        }
+    }
+}
+
+/// A DeepSeek-V2-family router's grouped top-k as the emitted `layers_moe::GroupedRouting`.
+fn grouped_routing_tokens(
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+    use_sigmoid: bool,
+    n_expert_group: usize,
+    topk_group: usize,
+) -> TokenStream {
+    quote! {
+        crate::__gpu::layers_moe::GroupedRouting {
+            norm_topk_prob: #norm_topk_prob,
+            routed_scaling_factor: #routed_scaling_factor,
+            use_sigmoid: #use_sigmoid,
+            n_expert_group: #n_expert_group,
+            topk_group: #topk_group,
+        }
     }
 }
 
@@ -6376,32 +6384,29 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> {
                         crate::__gpu::layers_moe::DeepSeekV2MoELayer::load(
                             gw,
                             &#p,
-                            #n_routed_experts,
+                            #bank,
                             #n_shared_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
-                            #norm_topk_prob,
-                            #routed_scaling_factor,
-                            #use_sigmoid,
-                            #n_expert_group,
-                            #topk_group,
+                            #routing,
                             stream,
                         )
                     })
@@ -6454,32 +6459,29 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> {
                         crate::__gpu::layers_moe::DeepSeekV2Fp8BlockMoELayer::load(
                             gw,
                             &#p,
-                            #n_routed_experts,
+                            #bank,
                             #n_shared_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
-                            #norm_topk_prob,
-                            #routed_scaling_factor,
-                            #use_sigmoid,
-                            #n_expert_group,
-                            #topk_group,
+                            #routing,
                             __fp8_dtype,
                             stream,
                         )
@@ -6505,32 +6507,29 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let n_routed_experts = *n_routed_experts;
+            let bank = expert_bank_tokens(
+                *n_routed_experts,
+                *top_k,
+                *moe_intermediate_size,
+                *hidden_size,
+            );
             let n_shared_experts = *n_shared_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
-            let norm_topk_prob = *norm_topk_prob;
-            let routed_scaling_factor = *routed_scaling_factor;
-            let use_sigmoid = *use_sigmoid;
-            let n_expert_group = *n_expert_group;
-            let topk_group = *topk_group;
+            let routing = grouped_routing_tokens(
+                *norm_topk_prob,
+                *routed_scaling_factor,
+                *use_sigmoid,
+                *n_expert_group,
+                *topk_group,
+            );
             quote! {
                 (0u32..#n_lit)
                     .map(|layer: u32| -> ::anyhow::Result<_> {
                         crate::__gpu::layers_moe::DeepSeekV2GgmlMoELayer::load_gguf(
                             gw,
                             &#p,
-                            #n_routed_experts,
+                            #bank,
                             #n_shared_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
-                            #norm_topk_prob,
-                            #routed_scaling_factor,
-                            #use_sigmoid,
-                            #n_expert_group,
-                            #topk_group,
+                            #routing,
                             stream,
                         )
                     })
@@ -6551,10 +6550,7 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank = expert_bank_tokens(*num_experts, *top_k, *intermediate_size, *hidden_size);
             if let Some((group_size, bits)) = *affine {
                 let gate_bits = gate_bits.unwrap_or(bits.up());
                 // Per-layer routed-expert bits for MLX mixed/dynamic quant
@@ -6563,19 +6559,15 @@ fn emit_layered_load_body(
                     Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
                     None => bits.tokens(),
                 };
+                let quant = affine_experts_tokens(group_size, bits_expr, gate_bits);
                 quote! {
                     (0u32..#n_lit)
                         .map(|layer: u32| -> ::anyhow::Result<_> {
                             crate::__gpu::layers_moe::FusedMoELayer::load_affine(
                                 gw,
                                 &#p,
-                                #num_experts,
-                                #top_k,
-                                #intermediate_size,
-                                #hidden_size,
-                                #group_size,
-                                #bits_expr,
-                                #gate_bits,
+                                #bank,
+                                #quant,
                             )
                         })
                         .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
@@ -6587,10 +6579,7 @@ fn emit_layered_load_body(
                             crate::__gpu::layers_moe::FusedMoELayer::load(
                                 gw,
                                 &#p,
-                                #num_experts,
-                                #top_k,
-                                #intermediate_size,
-                                #hidden_size,
+                                #bank,
                                 stream,
                             )
                         })
@@ -6613,31 +6602,25 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
+            let bank =
+                expert_bank_tokens(*num_experts, *top_k, *moe_intermediate_size, *hidden_size);
             let shared_expert_intermediate_size = *shared_expert_intermediate_size;
-            let hidden_size = *hidden_size;
             if let Some((group_size, bits)) = *affine {
                 let gate_bits = gate_bits.unwrap_or(bits.up());
                 let bits_expr: TokenStream = match &per_layer_bits_lit {
                     Some(bits_slice) => quote! { (#bits_slice)[layer as usize] },
                     None => bits.tokens(),
                 };
+                let quant = affine_experts_tokens(group_size, bits_expr, gate_bits);
                 quote! {
                     (0u32..#n_lit)
                         .map(|layer: u32| -> ::anyhow::Result<_> {
                             crate::__gpu::layers_moe::SharedFusedMoELayer::load_affine(
                                 gw,
                                 &#p,
-                                #num_experts,
-                                #top_k,
-                                #moe_intermediate_size,
+                                #bank,
                                 #shared_expert_intermediate_size,
-                                #hidden_size,
-                                #group_size,
-                                #bits_expr,
-                                #gate_bits,
+                                #quant,
                             )
                         })
                         .collect::<::anyhow::Result<::std::vec::Vec<_>>>()?
@@ -6649,11 +6632,8 @@ fn emit_layered_load_body(
                             crate::__gpu::layers_moe::SharedFusedMoELayer::load(
                                 gw,
                                 &#p,
-                                #num_experts,
-                                #top_k,
-                                #moe_intermediate_size,
+                                #bank,
                                 #shared_expert_intermediate_size,
-                                #hidden_size,
                                 stream,
                             )
                         })
@@ -6703,10 +6683,8 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let moe_intermediate_size = *moe_intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank =
+                expert_bank_tokens(*num_experts, *top_k, *moe_intermediate_size, *hidden_size);
             let group_size = *group_size;
             let bits = *bits;
             // MLX-native mixed/dynamic quant (OptiQ): the experts ship at
@@ -6723,10 +6701,7 @@ fn emit_layered_load_body(
                         crate::__gpu::layers_moe::SwitchGluExpertsLayer::load(
                             gw,
                             &#p,
-                            #num_experts,
-                            #top_k,
-                            #moe_intermediate_size,
-                            #hidden_size,
+                            #bank,
                             #group_size,
                             #bits_expr,
                         )
@@ -6748,10 +6723,7 @@ fn emit_layered_load_body(
                 vision_zero_prefix_ref,
                 decoder_zero_prefix_ref,
             );
-            let num_experts = *num_experts;
-            let top_k = *top_k;
-            let intermediate_size = *intermediate_size;
-            let hidden_size = *hidden_size;
+            let bank = expert_bank_tokens(*num_experts, *top_k, *intermediate_size, *hidden_size);
             // Op-keyed arm — the Dense/verbatim config's storage params
             // default rather than panic (the unindexed arm's tolerance).
             let codes = experts.unwrap_or(crate::quantization::DENSE_CONFIG_EXPERT_CODES);
@@ -6780,10 +6752,7 @@ fn emit_layered_load_body(
                         crate::__gpu::layers_moe::GptOssMoELayer::load(
                             gw,
                             &#p,
-                            #num_experts,
-                            #top_k,
-                            #intermediate_size,
-                            #hidden_size,
+                            #bank,
                             #codes_expr,
                             #router,
                         )
