@@ -32,7 +32,6 @@ use super::forward::{
     CommitFeedback, Deferral, Delivered, DeviceInputInto, ForwardError, ForwardInputs,
     ForwardReads, InFlight,
 };
-use super::lowered::{LoweredMetalTape, ModelSources};
 use super::pipelines::SpecializedPipelines;
 use super::runtime::{InputWrite, InputWrites, Padding, RuntimeBindings};
 use super::worker::{
@@ -44,6 +43,7 @@ use crate::tape::constants::TapeVariant;
 use crate::tape::ids::{DecodeRows, MaxBlocksPerSeq};
 use crate::tape::lowered::PerScratch;
 use crate::tape::lowered::{ClassedTape, KvAddressing};
+use crate::tape::lowered::{LoweredMetalTape, ModelSources};
 use objc2::runtime::ProtocolObject;
 use scratchy_ir::{CanonicalParams, Instruction};
 
@@ -2428,10 +2428,10 @@ fn bytes_of(src: &[u32]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::interpreter::metal::__re::{Buffer, MTLDevice, MTLResourceOptions};
-    use crate::interpreter::metal::lowered::{
+    use crate::tape::ids::{LayerId, SourceIx};
+    use crate::tape::lowered::{
         Binding, DispatchShape, KernelId, LoweredCommand, LoweredMetalTape, SourceRef, WeightTensor,
     };
-    use crate::tape::ids::{LayerId, SourceIx};
     use scratchy_layers::RmsNorm;
     use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2575,7 +2575,7 @@ mod tests {
                 threads_per_threadgroup: (crate::tape::kernel_constants::NORM_THREADS, 1, 1),
                 m_scaling: None,
             },
-            bindings: crate::interpreter::metal::lowered::baked(vec![
+            bindings: crate::tape::lowered::baked(vec![
                 Binding::ArenaSlot {
                     slot: 0,
                     binding_index: 0,
@@ -2595,8 +2595,7 @@ mod tests {
         LoweredMetalTape {
             bucket_m,
             num_arena_slots: 2,
-            commands: crate::interpreter::metal::lowered::baked_commands(vec![cmd.into()])
-                .expect("commands"),
+            commands: crate::tape::lowered::baked_commands(vec![cmd.into()]).expect("commands"),
             splitk_scratch_bytes: 0,
             barrier_before: &[],
             // Straight-line: this fixture is one hand-built body, no rolled layer loop.

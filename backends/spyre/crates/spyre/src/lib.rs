@@ -51,16 +51,7 @@ pub mod superdsc_bake;
 /// Spyre's half of tensor parallelism: the world and split granule the shared analysis takes as
 /// input, and the ring schedule its collectives run as.
 pub mod tp_plan;
-/// Path shims kept from `scratchy-subtile`'s lib so the moved lowering
-/// keeps its existing `crate::…` references: the modules themselves
-/// live under `ir::island` / `ir::bridge`.
-pub mod tile_op {
-    pub use crate::ir::island::tile_op::*;
-    pub use crate::ir::island::tiled_op::TiledOp;
-}
-pub mod subtile_tape_to_tile_ir {
-    pub use crate::ir::bridge::subtile_tape_tile_op::*;
-}
+
 /// THE FORWARD TAPE — one decode step as ordered steps rather than a function
 /// body: which host kernels run, what each fills, and where the single device
 /// launch sits. The LAUNCHER is the worker's (it owns the session).

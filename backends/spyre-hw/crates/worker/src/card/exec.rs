@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use scratchy_serving_worker::error::ExecutorResult;
+use scratchy_serving_engine::error::ExecutorResult;
 
 use crate::spyre_forward::*;
 use crate::spyre_types::*;

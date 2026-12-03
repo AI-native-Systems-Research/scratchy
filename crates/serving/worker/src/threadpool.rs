@@ -23,9 +23,9 @@ use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use tracing::info;
 
-use crate::error::ExecutorResult;
 use crate::parallel::ResolvedParallelConfig;
 use crate::worker::Worker;
+use scratchy_serving_engine::error::ExecutorResult;
 
 // ---------------------------------------------------------------------------
 // Worker handle (OS thread + channels)

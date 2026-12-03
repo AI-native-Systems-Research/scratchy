@@ -31,7 +31,7 @@ use std::path::Path;
 use crate::spyre_types::*;
 use scratchy_core_model::weight::HfModelConfig;
 
-use scratchy_serving_worker::error::ExecutorError;
+use scratchy_serving_engine::error::ExecutorError;
 use scratchy_serving_worker::worker::{Worker, WorkerConfig};
 
 pub(crate) fn werr(msg: impl Into<String>) -> ExecutorError {

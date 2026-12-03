@@ -1086,7 +1086,7 @@ fn a_narrow_projection_fast_matvec_row_is_the_one_row_bits() {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(dev.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(dev.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }

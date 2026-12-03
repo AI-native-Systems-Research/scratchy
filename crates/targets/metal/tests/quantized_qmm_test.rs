@@ -717,7 +717,7 @@ fn affine_qmm_t_nax_b4_bf16_matches_cpu_reference() {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
-    let is_nax = scratchy_target_metal::targets::is_nax_capable(dev.profile.generation);
+    let is_nax = scratchy_target_metal::tape::targets::is_nax_capable(dev.profile.generation);
     if !is_nax {
         eprintln!(
             "skipping NAX parity test on non-NAX-capable hardware ({:?})",
@@ -888,7 +888,7 @@ fn affine_qmm_t_b4_offset8_codes_match_cpu_reference() {
             false,
         ),
     ];
-    if scratchy_target_metal::targets::is_nax_capable(dev.profile.generation) {
+    if scratchy_target_metal::tape::targets::is_nax_capable(dev.profile.generation) {
         kernels.extend(NaxDequant::ALL.map(QmmTKernel::Nax));
     }
     let (packed, scales, biases, x) = make_inputs_bf16(0x0FF5E7, n, k, m, gs as usize);
@@ -936,7 +936,7 @@ fn affine_qmm_t_nax_k_steps_and_tails_match_cpu_reference() {
         eprintln!("skipping: no Metal 4 GPU");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(dev.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(dev.profile.generation) {
         eprintln!("skipping: no NAX matrix unit");
         return;
     }

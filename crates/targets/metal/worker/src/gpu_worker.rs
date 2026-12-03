@@ -45,12 +45,12 @@ use scratchy_target_metal::MetalWeightsExt;
 use scratchy_target_metal::weights::GpuWeights;
 use scratchy_target_metal::{GpuDevice, GpuTensor, MetalAllocator, MetalMem, TensorView};
 
-use scratchy_serving_worker::error::{ExecutorError, ExecutorResult};
-use scratchy_serving_worker::input_batch::InputBatch;
+use scratchy_serving_engine::error::{ExecutorError, ExecutorResult};
+use scratchy_serving_engine::input_batch::InputBatch;
 #[cfg(feature = "vision")]
-use scratchy_serving_worker::input_batch::PreparedInputs;
+use scratchy_serving_engine::input_batch::PreparedInputs;
+use scratchy_serving_engine::worker_factory::Draft;
 use scratchy_serving_worker::worker::{SequenceState, Worker};
-use scratchy_serving_worker::worker_factory::Draft;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -59,7 +59,7 @@ use scratchy_serving_worker::worker_factory::Draft;
 // `WorkerCreateConfig` lives in the neutral `worker_factory` module so the
 // dispatch path compiles without a backend feature; re-exported here for the
 // gated worker code that constructs it.
-pub use scratchy_serving_worker::worker_factory::WorkerCreateConfig;
+pub use scratchy_serving_engine::worker_factory::WorkerCreateConfig;
 
 /// Per-image MRoPE metadata in seq space, used by
 /// `build_mrope_positions_2d` to walk the entire seq for
@@ -420,7 +420,7 @@ unsafe impl Send for MetalWorker {}
 // `resolve_model_path` is backend-agnostic HF-hub plumbing; it lives in the
 // neutral `worker_factory` module and is re-exported here for the gated
 // worker load paths.
-pub use scratchy_serving_worker::worker_factory::resolve_model_path;
+pub use scratchy_serving_engine::worker_factory::resolve_model_path;
 
 /// MRoPE position builders — `build_mrope_positions_2d` is pure index math over
 /// `PreparedInputs` + per-req patch grids, and `build_per_req_mm_seq_info_metal`
@@ -2680,7 +2680,7 @@ impl MetalWorker {
     fn gdn_step(
         &mut self,
         scheduler_output: &SchedulerOutput,
-        prepared: &scratchy_serving_worker::input_batch::PreparedInputs,
+        prepared: &scratchy_serving_engine::input_batch::PreparedInputs,
     ) -> ExecutorResult<(Vec<i32>, Vec<u32>)> {
         let ops = &scheduler_output.recurrent_state;
         let attn = &prepared.attn_meta;
@@ -9635,7 +9635,7 @@ impl Worker for MetalWorker {
 /// fallback is a hard error pointing at exactly what to add.
 pub struct MetalWorkerFactory;
 
-impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFactory {
+impl scratchy_serving_engine::worker_factory::WorkerFactory for MetalWorkerFactory {
     fn name(&self) -> &'static str {
         "metal"
     }
@@ -9643,10 +9643,10 @@ impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFacto
     fn create(
         &self,
         worker_config: WorkerCreateConfig,
-    ) -> anyhow::Result<scratchy_serving_worker::worker_factory::WorkerCreationResult> {
+    ) -> anyhow::Result<scratchy_serving_engine::worker_factory::WorkerCreationResult> {
         use anyhow::Context as _;
 
-        use scratchy_serving_worker::error::ExecutorError;
+        use scratchy_serving_engine::error::ExecutorError;
 
         let mut worker = MetalWorker::new(worker_config);
         worker
@@ -9676,7 +9676,7 @@ impl scratchy_serving_worker::worker_factory::WorkerFactory for MetalWorkerFacto
 }
 
 inventory::submit!(
-    &MetalWorkerFactory as &dyn scratchy_serving_worker::worker_factory::WorkerFactory
+    &MetalWorkerFactory as &dyn scratchy_serving_engine::worker_factory::WorkerFactory
 );
 
 #[cfg(test)]

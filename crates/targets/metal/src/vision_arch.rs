@@ -24,8 +24,8 @@ use scratchy_vision::{
     permute_rows_block_grouped_bf16, u32_slice_as_bytes,
 };
 
-use crate::mm_dispatch::{MultimodalForward, PixelInput};
 use crate::{EmbedPatch, ForwardCtx};
+use scratchy_forward_compiler::{MultimodalForward, PixelInput};
 
 /// Per-arch `Weights` glue — the macro emits one impl per variant module.
 /// Carries the baked [`VisionConfig`], a pointer to the per-arch host-side

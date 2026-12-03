@@ -318,8 +318,6 @@ pub mod stream;
 /// The pure tape-construction layer (no objc) — shared with the
 /// `#[forward]` macro, which constructs these values at expansion.
 pub mod tape;
-/// Apple Silicon target profiles and cost models.
-pub mod targets;
 pub mod vocab_suffix;
 
 // The bake: AoT metallib compiles.
@@ -408,13 +406,14 @@ pub mod kv_cache;
 // crates — the metal copy lives here next to the cuda copy in targets/cuda.
 pub mod forward_ctx;
 #[cfg(feature = "vision")]
-pub mod mm_dispatch;
-#[cfg(feature = "vision")]
 pub mod vision_arch;
 pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut};
 pub use interpreter::metal::ForwardReads;
+/// [`PixelInput`] / [`MultimodalForward`] are backend-neutral compiler types;
+/// re-exported at the root so the macro's emissions under the `__gpu` alias
+/// name them through this crate.
 #[cfg(feature = "vision")]
-pub use mm_dispatch::{MultimodalForward, PixelInput};
+pub use scratchy_forward_compiler::{MultimodalForward, PixelInput};
 #[cfg(feature = "vision")]
 pub use vision_arch::{VisionArchWeights, VisionWrapper};
 
