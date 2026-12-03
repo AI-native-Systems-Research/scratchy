@@ -335,11 +335,7 @@ fn executed() -> Vec<f64> {
         (f16b(&[0.0; T * E]), vec![T, E], DType::F16),
     ];
     // The compiler's own buffers, each bound holding its contents, after the kernel's.
-    for b in &buffers {
-        let v = b.contents().initial_i32();
-        let n = v.len();
-        bound.push((v.iter().flat_map(|w| w.to_le_bytes()).collect(), vec![n], DType::I32));
-    }
+    bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
     assert_eq!(
         bound.len(),
         params.len(),

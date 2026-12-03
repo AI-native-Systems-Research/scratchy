@@ -108,11 +108,7 @@ fn executed(l: &Lowered, x: &Inputs, own_index_buffer: bool) -> Vec<f64> {
     if own_index_buffer {
         bound.push((i32b(&[0; T]), vec![T], DType::I32));
     }
-    for b in &l.compiler_buffers {
-        let v = b.contents().initial_i32();
-        let n = v.len();
-        bound.push((i32b(&v), vec![n], DType::I32));
-    }
+    bound.extend(l.compiler_buffers.iter().map(triton_numeric::bound_compiler_buffer));
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()

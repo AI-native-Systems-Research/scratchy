@@ -17,6 +17,8 @@ pub mod plan_corelets;
 pub mod spill_gather_indices;
 /// A lane ramp (`tl.arange`), given a compiler-placed constant buffer (runs first in `make_ktir`).
 pub mod stage_lane_ramps;
+/// A row vector reshaped into a column, lowered to the identity contraction (early in `make_ktir`).
+pub mod relayout_row_vectors;
 pub mod to_ktir;
 /// The second half of the KTDP -> KTIR stage: `to_ktir`'s rewrites, EMITTED as
 /// `ktir_core::ir::IRFunction`.

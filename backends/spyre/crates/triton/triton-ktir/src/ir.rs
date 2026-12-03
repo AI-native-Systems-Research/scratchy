@@ -1195,6 +1195,66 @@ pub enum BufferContents {
     /// A lane ramp, int32 `start, start + 1, …` ([`crate::passes::stage_lane_ramps`]): a
     /// compile-time constant the kernel only reads, so it is bound holding exactly these values.
     Lanes(LaneRamp),
+    /// The `[n, n]` identity of a float element type ([`crate::passes::relayout_row_vectors`]): a
+    /// compile-time constant the kernel only reads.
+    Identity(Identity),
+}
+
+/// A float element type a compiler constant holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatElem {
+    F16,
+    F32,
+}
+
+impl FloatElem {
+    /// `elem`, when it is a float type.
+    pub fn of(elem: DType) -> Option<Self> {
+        match elem {
+            DType::F16 => Some(FloatElem::F16),
+            DType::F32 => Some(FloatElem::F32),
+            _ => None,
+        }
+    }
+
+    pub fn dtype(self) -> DType {
+        match self {
+            FloatElem::F16 => DType::F16,
+            FloatElem::F32 => DType::F32,
+        }
+    }
+}
+
+/// The `[n, n]` identity matrix of a float element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Identity {
+    n: std::num::NonZeroU32,
+    elem: FloatElem,
+}
+
+impl Identity {
+    /// The `[n, n]` identity of `elem`, when `n > 0`.
+    pub fn new(n: i64, elem: FloatElem) -> Option<Self> {
+        let n = u32::try_from(n).ok().and_then(std::num::NonZeroU32::new)?;
+        Some(Self { n, elem })
+    }
+
+    pub fn n(self) -> std::num::NonZeroU32 {
+        self.n
+    }
+
+    pub fn elem(self) -> FloatElem {
+        self.elem
+    }
+}
+
+/// A compiler buffer's contents when it is bound: its shape, and its values in row-major order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Initial {
+    /// int32 values.
+    I32 { shape: Vec<usize>, values: Vec<i32> },
+    /// float values of `elem`.
+    Float { shape: Vec<usize>, elem: FloatElem, values: Vec<f32> },
 }
 
 impl CompilerBuffer {
@@ -1204,6 +1264,10 @@ impl CompilerBuffer {
 
     pub(crate) fn lanes(param: Ssa, ramp: LaneRamp) -> Self {
         Self { param, contents: BufferContents::Lanes(ramp) }
+    }
+
+    pub(crate) fn identity(param: Ssa, id: Identity) -> Self {
+        Self { param, contents: BufferContents::Identity(id) }
     }
 
     /// The kernel parameter this buffer binds to.
@@ -1218,12 +1282,23 @@ impl CompilerBuffer {
 }
 
 impl BufferContents {
-    /// The int32 contents the buffer is bound holding: an index buffer empty (zeros — the kernel
-    /// writes it before it reads it), a lane ramp its values. The one statement every binder reads.
-    pub fn initial_i32(self) -> Vec<i32> {
+    /// What the buffer is bound holding: an index buffer empty (zeros — the kernel writes it before
+    /// it reads it), a lane ramp its values, an identity its ones on the diagonal. The one statement
+    /// every binder reads.
+    pub fn initial(self) -> Initial {
         match self {
-            BufferContents::Index(n) => vec![0; n.get() as usize],
-            BufferContents::Lanes(r) => r.values().collect(),
+            BufferContents::Index(n) => {
+                let n = n.get() as usize;
+                Initial::I32 { shape: vec![n], values: vec![0; n] }
+            }
+            BufferContents::Lanes(r) => {
+                Initial::I32 { shape: vec![r.count().get() as usize], values: r.values().collect() }
+            }
+            BufferContents::Identity(id) => {
+                let n = id.n().get() as usize;
+                let values = (0..n * n).map(|k| if k / n == k % n { 1.0 } else { 0.0 }).collect();
+                Initial::Float { shape: vec![n, n], elem: id.elem(), values }
+            }
         }
     }
 }

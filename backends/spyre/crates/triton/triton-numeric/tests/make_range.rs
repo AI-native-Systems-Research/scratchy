@@ -188,11 +188,7 @@ fn the_executed_kernel_computes_the_lane_vectors_exactly() {
         (encode(&x), vec![M, N], DType::F16),
         (encode(&vec![0.0; n]), vec![M, N], DType::F16),
     ];
-    for b in &buffers {
-        let v = b.contents().initial_i32();
-        let len = v.len();
-        bound.push((v.iter().flat_map(|w| w.to_le_bytes()).collect(), vec![len], DType::I32));
-    }
+    bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()

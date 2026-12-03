@@ -197,11 +197,15 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 9] = [
+    let pipeline: [(&'static str, Pass); 10] = [
         // FIRST: a lane ramp is a compile-time constant read from memory, so every later pass —
         // the gather spill included, whose indices may be computed from one — sees a load.
         ("make_ktir:stage_lane_ramps", |m, _| {
             passes::stage_lane_ramps::run(m)
+        }),
+        // A row→column reshape is a relayout; it lowers to ops every later pass already lowers.
+        ("make_ktir:relayout_row_vectors", |m, _| {
+            passes::relayout_row_vectors::run(m)
         }),
         // Every later pass reads a gather's indices from memory, so a computed index is given its
         // index buffer before any of them runs.
