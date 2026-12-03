@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE MoE KERNEL THROUGH THE FRONT END AND THE EMULATOR: `kernels/moe.py`'s `moe_gathered`
-//! against an f64 model of the reference's math (`spyre_inference/moe.py` R:394-431).
+//! THE MoE KERNEL THROUGH THE FRONT END AND THE EMULATOR: `kernels/moe.py`'s two entry points
+//! against an f64 model of the tape's MoE block (each routing `SubOp`'s doc, `subtile_ir.rs`).
 //!
-//! The weights are drawn in CHECKPOINT order (`gate_up_proj [E, 2I, H]`, `down_proj [E, H, I]`,
-//! `per_expert_scale [E]`) and staged by the permutation `kernels/moe.py`'s docstring states; the
-//! f64 model reads the checkpoint arrays directly, so the staging is checked with the kernel.
+//! The weights are the CHECKPOINT's own arrays (`gate_up_proj [E, 2I, H]`, `down_proj [E, H, I]`,
+//! `per_expert_scale [E]`), bound as they are: nothing is staged.
 
 use std::collections::HashMap;
 
@@ -19,9 +18,6 @@ use triton_frontend::target::Target;
 
 const SRC: &str = include_str!("../../../../kernels/moe.py");
 
-/// The device stick in fp16 elements: the kernel's `STICK`.
-const STICK: usize = 64;
-
 #[derive(Clone, Copy)]
 struct Geometry {
     tokens: usize,
@@ -31,7 +27,10 @@ struct Geometry {
     k: usize,
 }
 
-const PTRS: [&str; 6] = ["x", "router_logits", "gate_w", "up_w", "down_w", "out"];
+const PTRS: [&str; 6] = ["x", "router_logits", "gate_up", "down", "per_expert_scale", "out"];
+
+/// `RouteScale`'s constant (a softmax temperature), as the op states it.
+const ROUTE_SCALE: f64 = 0.25;
 
 /// Each entry point's pointer parameters, in order: the persistent one adds its route buffer.
 fn ptrs(kernel: &str) -> Vec<&'static str> {
@@ -54,11 +53,12 @@ fn spec(kernel: &str, g: Geometry) -> KernelSpec {
         ("I", g.i),
         ("E", g.e),
         ("TOP_K", g.k),
-        ("STICK", STICK),
     ] {
         signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
         constexprs.insert(k.to_string(), Val::Int(v as i128));
     }
+    signature.insert("ROUTE_SCALE".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+    constexprs.insert("ROUTE_SCALE".to_string(), Val::Float(ROUTE_SCALE));
     KernelSpec { kernel: kernel.to_string(), signature, constexprs, file: "moe.py".to_string() }
 }
 
@@ -116,48 +116,32 @@ impl Checkpoint {
             per_expert_scale: (0..g.e).map(|_| r.next(1.0).abs() + 0.5).collect(),
         }
     }
-
-    /// The staged pools, by `kernels/moe.py`'s docstring.
-    fn staged(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        let Geometry { h, i, e, .. } = self.g;
-        let (mut gate, mut up, mut down) = (vec![0.0; e * h * i], vec![0.0; e * h * i], vec![0.0; e * i * h]);
-        for ex in 0..e {
-            for hh in 0..h {
-                for ii in 0..i {
-                    gate[(ex * h + hh) * i + ii] = self.gate_up_proj[(ex * 2 * i + ii) * h + hh];
-                    up[(ex * h + hh) * i + ii] = self.gate_up_proj[(ex * 2 * i + i + ii) * h + hh];
-                    down[(ex * i + ii) * h + hh] =
-                        f16(self.per_expert_scale[ex] * self.down_proj[(ex * h + hh) * i + ii]);
-                }
-            }
-        }
-        (gate, up, down)
-    }
 }
 
 fn gelu_tanh(x: f64) -> f64 {
     0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
-/// The f64 model off the CHECKPOINT arrays: softmax, top-k (lowest lane on a tie), renormalized
-/// weights, Σ_k w_k · down_e(gelu(x·gate_e) ⊙ (x·up_e)). `shift` moves every selected expert to its
-/// neighbour: the control.
+/// The f64 model of the tape's block off the CHECKPOINT arrays: the indices sorted by ascending
+/// logit (stable), the last `k` of them in that order; their logits times `ROUTE_SCALE`, a softmax
+/// over the `k`, each weight times its expert's `per_expert_scale`; then
+/// Σ_slot w · down_e(gelu(x·gate_e) ⊙ (x·up_e)) in slot order. `shift` moves every selected expert
+/// to its neighbour: the control.
 fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
     let Geometry { tokens, h, i, e, k } = c.g;
     let mut out = vec![0.0; tokens * h];
     for t in 0..tokens {
         let l = &c.logits[t * e..(t + 1) * e];
-        let m = l.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        let ex: Vec<f64> = l.iter().map(|v| (v - m).exp()).collect();
-        let s: f64 = ex.iter().sum();
-        let probs: Vec<f64> = ex.iter().map(|v| v / s).collect();
         let mut order: Vec<usize> = (0..e).collect();
-        order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).expect("finite").then(a.cmp(&b)));
-        let chosen = &order[..k];
-        let total: f64 = chosen.iter().map(|&x| probs[x]).sum();
+        order.sort_by(|&a, &b| l[a].partial_cmp(&l[b]).expect("finite"));
+        let chosen = &order[e - k..];
+        let s: Vec<f64> = chosen.iter().map(|&x| l[x] * ROUTE_SCALE).collect();
+        let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let ex: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();
+        let total: f64 = ex.iter().sum();
         let xr = &c.x[t * h..(t + 1) * h];
-        for &sel in chosen {
-            let w = probs[sel] / total;
+        for (slot, &sel) in chosen.iter().enumerate() {
+            let w = ex[slot] / total * c.per_expert_scale[sel];
             let ex = (sel + shift) % e;
             let mut act = vec![0.0; i];
             for (ii, a) in act.iter_mut().enumerate() {
@@ -172,7 +156,7 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
                 let d: f64 = act
                     .iter()
                     .enumerate()
-                    .map(|(ii, a)| a * c.per_expert_scale[ex] * c.down_proj[(ex * h + hh) * i + ii])
+                    .map(|(ii, a)| a * c.down_proj[(ex * h + hh) * i + ii])
                     .sum();
                 out[t * h + hh] += w * d;
             }
@@ -189,13 +173,12 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b =
         |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
-    let (gate, up, down) = c.staged();
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
         (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
-        (f16b(&gate), vec![g.e, g.h * g.i], DType::F16),
-        (f16b(&up), vec![g.e, g.h * g.i], DType::F16),
-        (f16b(&down), vec![g.e, g.i * g.h], DType::F16),
+        (f16b(&c.gate_up_proj), vec![g.e, 2 * g.i * g.h], DType::F16),
+        (f16b(&c.down_proj), vec![g.e, g.h * g.i], DType::F16),
+        (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
         (f16b(&vec![0.0; g.tokens * g.h]), vec![g.tokens, g.h], DType::F16),
     ];
     if kernel == "moe_persistent" {
