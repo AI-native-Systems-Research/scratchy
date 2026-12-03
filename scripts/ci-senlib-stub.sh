@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # ⭐ THE CI-ONLY CHECKOUT: a minimal senlib-rs checkout, synthesized where the real one
 # cannot reach. `backends/spyre-hw` resolves `flex-rs` by path into the senlib-rs
-# checkout inside the tree (`senlib-rs/`, gitignored), and cargo loads every workspace
-# member's dependencies' manifests — optional ones included — so even the emulator-only
-# `spyre` build and a plain `cargo metadata` refuse to resolve without it. The real checkout lives on IBM-internal git
-# (a card host fact); this script writes the smallest tree that satisfies resolution:
-# the flex-rs manifest with the one feature this workspace names (`snt1p0`), over an
-# EMPTY lib.
+# checkout BESIDE the tree (`../../../senlib-rs`, assumed already on the machines that
+# build the card path), and cargo loads every workspace member's dependencies'
+# manifests — optional ones included — so even the emulator-only `spyre` build and a
+# plain `cargo metadata` refuse to resolve without it. The real checkout lives on
+# IBM-internal git (a card host fact); this script writes the smallest tree that
+# satisfies resolution: the flex-rs manifest with the one feature this workspace
+# names (`snt1p0`), over an EMPTY lib.
 #
 # The same holds for `backends/spyre`, whose bake depends on the device compiler,
 # deeptools-rs, which lives in the senlib-rs repository (`deeptools-rs/`, its own
@@ -33,7 +34,9 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-stub="$root/senlib-rs"
+# BESIDE the tree, where the layout contract puts the real checkout — never
+# inside it, so nothing synthesized lands where a checkout could be committed.
+stub="$(dirname "$root")/senlib-rs"
 
 if [[ -e "$stub/.git" ]]; then
   echo "refusing: $stub is a git checkout — the real senlib-rs, not a stub's home." >&2

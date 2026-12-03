@@ -13,9 +13,9 @@
 # alias fires only when typed.
 #
 # It demands two things this repository does not hold, and fails loudly without
-# them: the senlib-rs checkout INSIDE the tree (build.sh puts it there on a
-# fresh clone; without it every cargo command here dies on
-# `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml`) and senlib-rs-red
-# BESIDE the tree (card hosts only — see docs/BUILD.md).
+# them: the senlib-rs checkout BESIDE the tree (`../../../senlib-rs`, assumed
+# already on the machine — nothing clones or wires it; without it every cargo
+# command here dies on `failed to read .../senlib-rs/crates/flex-rs/Cargo.toml`)
+# and senlib-rs-red BESIDE the tree too (card hosts only — see docs/BUILD.md).
 [alias]
 card = "build --release --config patches/oco.toml --features spyre-hw,snt1p0"

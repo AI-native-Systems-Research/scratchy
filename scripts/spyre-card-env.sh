@@ -1,7 +1,7 @@
 # ⭐ THE CARD-HOST ENV, SOURCED — never run directly. The Spyre library path and
 # the deeptools share path, stated ONCE (the law: a path list spelled twice is
-# a defect waiting to diverge). Sourced by backends/spyre-hw/build.sh and
-# scripts/spyre-hw-card-gate.sh — the two scripts that RUN BAKES, where the
+# a defect waiting to diverge). Sourced by scripts/spyre-hw-card-gate.sh, and
+# by hand before running what a card build made — the places the
 # loader-identity law below bites. The measurement scripts
 # (spyre_card_timing.sh, spyre_pr_cells.sh, bench_spyre_startup.sh) keep their
 # own historical forms deliberately: they run binaries, not bakes, and a bench
