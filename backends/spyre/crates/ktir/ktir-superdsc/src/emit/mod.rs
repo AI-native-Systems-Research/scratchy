@@ -2013,6 +2013,11 @@ fn note_lx_touches(
             crate::placement::LxShare::TimeTiled
         } else if v.offset_elems != 0 && stick_plane(op, v).is_none() {
             crate::placement::LxShare::Partial
+        } else if Allocation::LxCoreLocal
+            .carries_pitch_on(v.name, &v.pitched_dims())
+            .is_err()
+        {
+            crate::placement::LxShare::Pitched
         } else {
             // A stick-plane window reaches its plane's end of each core's slice.
             let (bytes, corners) = core_slices(op, v)?;

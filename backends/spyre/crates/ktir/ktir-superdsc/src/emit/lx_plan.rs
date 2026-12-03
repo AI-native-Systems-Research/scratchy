@@ -573,8 +573,8 @@ mod tests {
 
     /// ⭐ torch-spyre's verdicts, one tensor each: kept when every op starts each core's slice alike
     /// (one op reading only a stick plane of it reaches less far, and the slice is sized by the
-    /// furthest reach); spilled on a division mismatch, an indirect read, a trip-at-a-time walk, or
-    /// when this function did not mint it.
+    /// furthest reach); spilled on a division mismatch, an indirect read, a trip-at-a-time walk, a
+    /// pitched view, or when this function did not mint it.
     #[test]
     fn a_tensor_stays_in_lx_only_when_every_op_slices_it_alike() {
         let even = slices(128, &[0, 64, 128, 192]);
@@ -588,14 +588,17 @@ mod tests {
             touch("add", "t13", even.clone()),
             touch("add_tiled", "t13", LxShare::TimeTiled),
             touch("add", "t14", even.clone()),
+            touch("mul", "t15", even.clone()),
+            touch("rope", "t15", LxShare::Pitched),
         ];
-        let minted: BTreeSet<u32> = [10, 11, 12, 13].into();
-        let life = all_live(&["t10", "t11", "t12", "t13", "t14"]);
+        let minted: BTreeSet<u32> = [10, 11, 12, 13, 15].into();
+        let life = all_live(&["t10", "t11", "t12", "t13", "t14", "t15"]);
         let kept = choose(&log, &minted, &life, 1 << 20);
         assert_eq!(
             kept.iter().map(|c| (c.tid, c.per_core)).collect::<Vec<_>>(),
             [(10, 128)],
-            "t10 at its furthest reach; t11 mismatched, t12 indirect, t13 tiled, t14 not minted here"
+            "t10 at its furthest reach; t11 mismatched, t12 indirect, t13 tiled, t14 not minted \
+             here, t15 viewed with a pitch"
         );
     }
 
