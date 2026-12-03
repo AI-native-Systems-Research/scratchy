@@ -154,18 +154,19 @@ for side in a b; do
     '{side: $side, commit: $commit, model: $stem, features: $features, sha256: $sha256, size_bytes: $size}' \
     >/results/binary-$side.json
 done
-# Each side's tape dump (backends/cuda/crates/models/tests/tape_dump.rs, no GPU): its
-# TAPE_DUMP_MODEL hash in exits.txt, and whether A's and B's are equal. Equal tapes launch the same
-# steps, so the token gate in step 4 must PASS; tapes that differ move bits on purpose, and the
-# gate is a report.
+# What could move bits between A and B: each side's tape dump (backends/cuda/crates/models/tests/
+# tape_dump.rs, no GPU), its TAPE_DUMP_MODEL hash and whether A's and B's are equal; and whether
+# the CUDA backend's own source (its kernels and runtime, which no tape holds) changed. Equal tapes
+# and the same source launch the same steps, so the token gate in step 4 must PASS; otherwise the
+# change may move bits on purpose, and the gate is a report.
 for side in a b; do
+  h=""
   if [ -f /root/$side/backends/cuda/crates/models/tests/tape_dump.rs ]; then
     cd /root/$side/backends/cuda
-    run tape-$side cargo test --release -p scratchy-target-cuda-models \
-      --features scratchy-models/$STEM,scratchy-quantizations/fp8-dynamic-per-channel --test tape_dump -- --ignored --nocapture
+    run tape-$side cargo test --release -p scratchy-target-cuda-models --features "$(tape_features)" \
+      --test tape_dump -- --ignored --nocapture
     h=$(grep -h -o "TAPE_DUMP_MODEL $STEM sha256=[0-9a-f]*" /logs/tape-$side.log | cut -d= -f2)
-  else
-    h=""
+    [ -n "$h" ] || echo "WARN tape-$side: no TAPE_DUMP_MODEL line for $STEM (/logs/tape-$side.log)" | tee -a /logs/exits.txt
   fi
   echo "TAPE $side ${h:-missing}" | tee -a /logs/exits.txt
   eval "TAPE_$side=\$h"
@@ -173,6 +174,9 @@ done
 if [ -z "$TAPE_a" ] || [ -z "$TAPE_b" ]; then echo "TAPES A vs B: not compared"
 elif [ "$TAPE_a" = "$TAPE_b" ]; then echo "TAPES A vs B: equal"
 else echo "TAPES A vs B: differ"; fi | tee -a /logs/exits.txt
+if git -C /root/pr diff --quiet $SHA_A $SHA_B -- backends/cuda ':!backends/cuda/scripts'; then
+  echo "CUDA SOURCE A vs B: same"
+else echo "CUDA SOURCE A vs B: changed"; fi | tee -a /logs/exits.txt
 cd /work
 
 # ── 2. the A/B: A1, B1, A2, B2, each a fresh server on this GPU ─────
@@ -277,8 +281,8 @@ fi
 # ── 4. the report ───────────────────────────────────────────────────
 run report python3 -I /work/report.py /results /work/baseline-coherence.json /results/ab.md
 # The gate for a change that must not move a bit: every coherence prompt's tokens match between A
-# and B. Printed whatever the change. With the TAPES line `equal` it must PASS; a change that moves
-# bits on purpose (`differ`) reads it as a report.
+# and B. Printed whatever the change. With `TAPES A vs B: equal` and `CUDA SOURCE A vs B: same` it
+# must PASS; otherwise a change that moves bits on purpose reads it as a report.
 python3 -I - <<'PY' 2>&1 | tee /results/ab-tokens.txt | tee -a /logs/exits.txt
 import json
 a = json.load(open("/results/coherence-a.json"))["records"]; b = json.load(open("/results/coherence-b.json"))["records"]

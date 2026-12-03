@@ -44,6 +44,8 @@ export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
 
 # scratchy's Cargo features for STEM, the binary e2e.sh builds (and the image ships) and s3 builds.
 scratchy_features() { echo "nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel"; }
+# The features tape_dump (backends/cuda/crates/models/tests/tape_dump.rs) takes for STEM.
+tape_features() { echo "scratchy-models/$STEM,scratchy-quantizations/fp8-dynamic-per-channel"; }
 
 # The France request every server answers (e2e.sh's cell, start.sh's first answer): one user turn,
 # greedy, at most 32 tokens; $1 the model id. printf, not jq: start.sh ships it into images without jq.
