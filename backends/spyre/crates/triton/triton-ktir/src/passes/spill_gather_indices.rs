@@ -51,8 +51,8 @@ pub fn run(module: &mut Module) -> Result<()> {
     let mut appended = Vec::new();
     // ⭐ ONE HOME PER COMPUTED INDEX VALUE: the first gather of a value places its buffer, its store
     // and its load, and every later gather of the SAME value reads those ids — a value is written
-    // once, wherever many gathers read it (a routed expert's id selects its gate, up and down rows
-    // alike). Keyed by the value, where the first placement was made and the ids it loaded.
+    // once, wherever many gathers read it (one id selecting the rows of several tables alike).
+    // Keyed by the value, where the first placement was made and the ids it loaded.
     let mut homes: std::collections::HashMap<Ssa, (walk::OpPath, Ssa)> = std::collections::HashMap::new();
     for (path, op) in indexed {
         let Some(&x) = op.operands.get(1) else {
