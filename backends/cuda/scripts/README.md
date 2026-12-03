@@ -109,10 +109,15 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
 - `STOP: <why>`: a step the run cannot go on without failed; the script ends there;
 - `K_DONE` (`kernels.sh`), `MODEL_DONE` (`e2e.sh`): the script's last line, which `drive.sh` waits
   for;
+- `TAPE <side> <sha256>|missing` and `TAPES A vs B: equal|differ|not compared` (`e2e.sh`): each
+  side's `TAPE_DUMP_MODEL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
+  `CUDA SOURCE A vs B: same|changed`: whether `backends/cuda` outside `scripts/` (the kernels and
+  the runtime, which no tape holds) differs between the SHAs;
 - `GATE A vs B tokens identical: <n>/<m> prompts PASS|FAIL` (`e2e.sh`): whether A's and B's
-  coherence tokens match;
+  coherence tokens match, which must PASS when the tapes are equal and the CUDA source the same;
 - `FRANCE <tag> mean_ttft_ms=<ms> all_paris=<bool>` (`e2e.sh`): one server's France cell;
-- `WARN …` (`e2e.sh`): a vLLM or concurrency cell that failed, which does not stop the run;
+- `WARN …` (`e2e.sh`): a vLLM or concurrency cell that failed, or a tape dump that gave no hash
+  (`WARN tape-<side>`), which does not stop the run;
 - `START_DONE <pod>` (`start.sh`): the record was written; `POD NOT READY` / `POD GONE`: the pod
   never ran its script, or disappeared;
 - `POD GONE` (`drive.sh`): the pod disappeared mid-run; `NOT RUN: … already exists`: a pod of that
