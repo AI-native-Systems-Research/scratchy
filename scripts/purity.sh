@@ -11,7 +11,7 @@
 #   metal      the five metal crates, one model (macOS)
 #   metal-all  the five metal crates, every model, MTP heads, TurboQuant and vision (macOS, CI)
 #   spyre      backends/spyre (any host)
-#   spyre-hw   backends/spyre-hw (a card host: a real ../senlib-rs checkout beside this tree)
+#   spyre-hw   backends/spyre-hw (a card host: a real senlib-rs checkout inside this tree)
 #   all        root, spyre, metal where macOS, spyre-hw where a card host
 #
 # Exit 0 when clean, 1 with the findings on stderr, 3 when cargo-dylint is missing.
@@ -39,7 +39,7 @@ if ! cargo dylint --version 2>/dev/null | grep -q "${DYLINT_VERSION}"; then
 fi
 
 macos() { [[ "$(uname -s)" == Darwin ]]; }
-card_host() { [[ -e "${ROOT}/../senlib-rs/.git" ]]; }
+card_host() { [[ -e "${ROOT}/senlib-rs/.git" ]]; }
 
 # Runs dylint in one workspace directory with cargo-check arguments; findings go to stderr.
 lint() { # dir args...
@@ -55,8 +55,8 @@ lint() { # dir args...
     return "${rc}"
 }
 
-# The card workspaces resolve a sibling senlib-rs checkout; off a card host, the stub stands in.
-resolve_senlib() { [[ -e "${ROOT}/../senlib-rs" ]] || "${ROOT}/scripts/ci-senlib-stub.sh" >/dev/null; }
+# The card workspaces resolve the senlib-rs checkout inside the tree; off a card host, the stub stands in.
+resolve_senlib() { [[ -e "${ROOT}/senlib-rs" ]] || "${ROOT}/scripts/ci-senlib-stub.sh" >/dev/null; }
 
 metal_packages() { local c; for c in "${METAL_CRATES[@]}"; do printf -- '-p\n%s\n' "${c}"; done; }
 metal_excludes() { local c; for c in "${METAL_CRATES[@]}"; do printf -- '--exclude\n%s\n' "${c}"; done; }
@@ -77,7 +77,10 @@ scope() { # name
             lint . "${args[@]}" --features "${features}" ;;
         spyre)
             resolve_senlib
-            lint backends/spyre --workspace --features "${SPYRE_FEATURES}" ;;
+            # The bake links the device compiler, deeptools-rs, which the stub holds as an empty
+            # manifest: off a card host it is left out, as CI's spyre clippy leaves it out.
+            card_host || args=(--exclude scratchy-target-spyre-bake)
+            lint backends/spyre --workspace ${args[@]+"${args[@]}"} --features "${SPYRE_FEATURES}" ;;
         spyre-hw)
             card_host || { say "backends/spyre-hw builds only on a card host; skipped"; return 0; }
             # Nothing here links, so the build script's FFI link directives are skipped.
@@ -141,6 +144,10 @@ file() { # path
             while IFS= read -r a; do feat+=("${a}"); done < <(with_model "${name}" scratchy-models "${FILE_FEATURES}")
             lint . "${feat[@]}" ;;
         /backends/spyre)
+            # The bake links deeptools-rs, which off a card host is the stub's empty manifest.
+            if [[ "${name}" == scratchy-target-spyre-bake ]] && ! card_host; then
+                say "${name} links the device compiler, built only on a card host; skipped"; return 0
+            fi
             while IFS= read -r a; do feat+=("${a}"); done < <(with_model "${name}" scratchy-target-spyre-models "${SPYRE_FEATURES}")
             lint backends/spyre "${feat[@]}" ;;
         # The card workspace's members need its model alias, so a file there lints the workspace.
