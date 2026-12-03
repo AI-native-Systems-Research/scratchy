@@ -345,10 +345,12 @@ pub struct SengraphBundleGroup {
     /// refuses at load if a rung's kind rows ≠ the rung's rows.
     pub decode_rungs: &'static [(RungSeqs, SweptCols, BundleSentinel, RungLoadConsts)],
     /// ⭐ THE PROMPT LADDERS — the card's chunk rungs, each family never empty by type
-    /// ([`PromptLadders`]). A card-lowering field: the bake emits it exactly where it bakes the
-    /// ladders (`spyre-lower`, which the models crate turns on here and in the bake together); an
-    /// emulator build bakes one prompt width and reads none of this.
-    #[cfg(feature = "spyre-lower")]
+    /// ([`PromptLadders`]). A card bake's field: it exists exactly where the bake emits it —
+    /// `prompt-ladders`, which the models crate's own `spyre-lower` turns on beside the bake it
+    /// runs and NOTHING else (the card runtime's `spyre-lower` is the lowering's fact, not the
+    /// bake's — see the feature's comment); an emulator build bakes one prompt width and reads
+    /// none of this.
+    #[cfg(feature = "prompt-ladders")]
     pub prompt: &'static PromptLadders,
 }
 

@@ -189,6 +189,9 @@ docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work \
     cd backends/spyre &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
       --exclude scratchy-target-spyre-bake -- -D warnings &&
+    cargo clippy -p scratchy-target-spyre-models \
+      --features scratchy-target-spyre/spyre-lower,scratchy-models/granite-3.1-2b-instruct,scratchy-target-spyre-models/snt1p0 \
+      -- -D warnings &&
     cd ../spyre-hw &&
     cargo clippy -p scratchy-target-spyre-worker -p scratchy-target-spyre-cli --all-targets \
       --features spyre-emu,model/granite-3.1-8b-instruct,snt1p0 -- -D warnings'

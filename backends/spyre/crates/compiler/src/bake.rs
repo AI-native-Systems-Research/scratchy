@@ -358,9 +358,11 @@ fn ladder_lits(
             Vec::new()
         }
     };
-    // ⭐ THE PROMPT LADDERS, A CARD LOWERING'S FIELD — emitted exactly where the ladders bake
-    // (`spyre-lower`, which turns on the target crate's field of the same name), each chunk family
-    // its narrowest rung and the wider ones, so the worker builds them without asking whether one
+    // ⭐ THE PROMPT LADDERS, A CARD BAKE'S FIELD — emitted exactly where the ladders bake (this
+    // crate's `spyre-lower`), filling the target crate's `prompt` fields, which ride on its
+    // `prompt-ladders` — both forwarded from the models crate's ONE `spyre-lower`, so the
+    // emission and the manifest fields it fills cannot disagree. Each chunk family ships its
+    // narrowest rung and the wider ones, so the worker builds them without asking whether one
     // exists. A card bake that shipped no rung of a family fails here, at the build.
     let prompt = if cfg!(feature = "spyre-lower") {
         let family = |rows: Vec<proc_macro2::TokenStream>, what: &str| {

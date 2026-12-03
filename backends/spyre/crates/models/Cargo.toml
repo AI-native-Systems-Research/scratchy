@@ -8,10 +8,20 @@ description = "The selected models, compiled for spyre: the model scope `scratch
 [features]
 default = []
 # THE CARD'S LOWERING, no device compile (see scratchy-target-spyre-compiler's `spyre-lower`): the
-# step CI runs to see a card-only lowering defect without a card. The target crate's `spyre-lower`
-# rides with the bake's, so the card-only manifest fields the bake emits (`SengraphBundleGroup::prompt`)
-# exist exactly where they are emitted.
-spyre-lower = ["scratchy-target-spyre-compiler/spyre-lower", "scratchy-target-spyre/spyre-lower"]
+# step CI runs to see a card-only lowering defect without a card. ⭐ THE ONE SWITCH FOR BOTH SIDES
+# OF THE BAKE: it forwards the compiler's `spyre-lower` (what the emission bakes) AND the target
+# crate's `prompt-ladders` (the manifest fields that emission fills — `SengraphBundleGroup::prompt`,
+# `TpForward::prompt`), stated HERE and nowhere else, so the manifest's shape cannot disagree with
+# the tape the same build emitted. The target crate's own `spyre-lower` is NOT that switch: the
+# card runtime turns it on unconditionally, and a workspace holding that crate (spyre-hw's
+# `--workspace`) unifies it onto this crate's copy of the target too — which is how the card
+# gate's first leg went red (#1524: the field present, the emitted initializer without it, E0063
+# in the generated granite tape).
+spyre-lower = [
+    "scratchy-target-spyre-compiler/spyre-lower",
+    "scratchy-target-spyre/spyre-lower",
+    "scratchy-target-spyre/prompt-ladders",
+]
 # The device compile rides with `spyre-hw` alone: only its front writes launch groups onto the tape
 # (`superdsc_bake::tape()`), so only it links dxp (`scratchy-target-spyre-bake`) and reads the tape's
 # program shards.
