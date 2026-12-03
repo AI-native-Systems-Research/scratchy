@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 // ⭐ THE COLLECTIVE PLAN'S TWO WIRE FACTS ARE THE RUNTIME'S. The bundle crate is a leaf and cannot
@@ -48,6 +49,10 @@ use flex_rs::allocator::{
 };
 pub use flex_rs::card::Card;
 pub use flex_rs::card_table::{CardTable, CardTableError, EnumeratedCard};
+// The claim's refusals live with the law ([`crate::claim`]); the re-export keeps the
+// `runtime::ClaimRefusal` path every consumer already speaks.
+use crate::claim;
+pub use crate::claim::ClaimRefusal;
 use flex_rs::compute::{BootstrapOffset, ComputeParams, KernelName};
 use flex_rs::device_memory_allocator::DeviceMemoryAllocator;
 use flex_rs::dma::{
@@ -72,6 +77,8 @@ use flex_rs::stream::{
 };
 use flex_rs::topology::populate_domain_topology;
 use flex_rs::util::Status;
+use scratchy_target_spyre_host::pci::{AtRest, Bdf, PCI_DEVICES};
+use scratchy_target_spyre_host::topo::TopoFile;
 
 /// ⭐ ONE OPEN SPYRE CARD AND THE FLEX RUNTIME DRIVING IT. Nothing card-scoped is process-global:
 /// every stream, allocation and capacity query goes through the `CardRuntime` it acts on, and a
@@ -555,28 +562,37 @@ impl fmt::Display for HwError {
 impl std::error::Error for HwError {}
 
 /// ⭐ THE WORLD'S CARDS — one distinct card per rank of world `T`, claimed from the host's card table
-/// ([`CardTable`], senlib's enumeration read once). Rank `r` runs on `cards.get(r)`: an index into a
-/// value with exactly `T::RANKS` cards, not an integer re-derived per rank.
+/// ([`CardTable`], senlib's enumeration read once) by the law stated at [`crate::claim`]: the
+/// `RANKS`-card subset with the fewest switch crossings, every card claimable at rest, ties to
+/// the least senlib indices. Rank `r` runs on the subset's `r`-th card in senlib's order: an
+/// index into a value with exactly `T::RANKS` cards, not an integer re-derived per rank.
 ///
-/// ⭐ THE SOURCE, STATED: the world is the FIRST `T::RANKS` cards of senlib's enumeration, in its
-/// order — what every TP build has run on. A different subset is a second, typed source; never an
-/// environment variable.
+/// ⭐ THE SOURCE, STATED: the world is the `T::RANKS`-card subset of senlib's enumeration with
+/// the fewest switch crossings (see [`crate::claim`] for the whole law) — a subset of the
+/// machine's own cards, read from the machine's own files, never chosen by an environment
+/// variable.
 ///
 /// The second source, typed: [`WorldCards::one`] — a world of ONE card, named by its table
 /// entry (`spyre card info --probe` opens each idle card on its own).
 ///
-/// ⭐ DISTINCT BY CONSTRUCTION: [`Self::claim`] refuses a repeated address, and a world of one
-/// has no second rank to repeat it, so no two ranks hold one card and nothing downstream checks
-/// it again.
+/// ⭐ DISTINCT BY CONSTRUCTION: [`Self::claim`] refuses a repeated address among the claimable
+/// cards, and a world of one has no second rank to repeat it, so no two ranks hold one card and
+/// nothing downstream checks it again.
 #[derive(Debug)]
-pub struct WorldCards<T: ktir_superdsc::collective::Tp>(PerRank<T, WorldCard<T>>);
+pub struct WorldCards<T: ktir_superdsc::collective::Tp> {
+    ranks: PerRank<T, WorldCard<T>>,
+    /// Every enumerated card the claim refused, with its reason — the world's own record of
+    /// what it skipped, shown beside its ranks ([`Self::describe`]).
+    excluded: Vec<(String, claim::Excluded)>,
+}
 
 impl WorldCards<TpWorld<1>> {
     /// The world of one on `card` — any card of the host's table, not only its first.
     pub fn one(card: EnumeratedCard) -> Self {
-        WorldCards(PerRank::from_fn(|_| {
-            WorldCard(card.clone(), std::marker::PhantomData)
-        }))
+        WorldCards {
+            ranks: PerRank::from_fn(|_| WorldCard(card.clone(), std::marker::PhantomData)),
+            excluded: Vec::new(),
+        }
     }
 }
 
@@ -592,62 +608,124 @@ impl<T: ktir_superdsc::collective::Tp> WorldCard<T> {
     }
 }
 
-/// Why a world's cards could not be claimed from the host's table — a fact of this machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClaimRefusal {
-    /// The world needs more cards than senlib enumerates.
-    TooFewCards { needed: u32, enumerated: usize },
-    /// senlib names one PCIe address for two enumerated cards.
-    RepeatedCard { pci: String },
-}
-
-impl fmt::Display for ClaimRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooFewCards { needed, enumerated } => write!(
-                f,
-                "this build's world needs {needed} Spyre card(s); senlib enumerates {enumerated}"
-            ),
-            Self::RepeatedCard { pci } => write!(
-                f,
-                "senlib names card {pci} twice — a world's ranks need distinct cards"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ClaimRefusal {}
-
 impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
-    /// Claim world `T`'s cards from `table`: rank `r` is the table's `r`-th card.
+    /// ⭐ THE WORLD'S CARDS, CLAIMED ONCE — [`crate::claim`]'s law, read off this machine: the
+    /// `RANKS`-card subset of senlib's enumeration with the fewest switch crossings, every card
+    /// claimable at rest ([`AtRest`]: decoding, held by nobody), pairs priced by the device
+    /// plugin's topology file (`AIU_TOPO_FILE`, else its default — the same file `spyre card
+    /// info` reads; a pair the file does not price, and every pair when the deployment has no
+    /// file, is priced far), ties to the least senlib indices. A card that cannot open — one
+    /// whose BAR0 is unassigned, one a process holds — is refused HERE, by name, not at its
+    /// rank's open.
+    ///
+    /// # Errors
+    /// [`ClaimRefusal`], by name — every refused card named with its reason.
+    pub fn claim(table: &CardTable) -> Result<Self, ClaimRefusal> {
+        let topo = TopoFile::read_deployed_if_present()
+            .map_err(|why| ClaimRefusal::TopologyUnavailable { why })?;
+        let at_rest: Vec<AtRest> = table
+            .cards()
+            .iter()
+            .map(|c| match c.pci().parse::<Bdf>() {
+                Ok(bdf) => AtRest::read(Path::new(PCI_DEVICES), bdf),
+                Err(e) => AtRest::Unread { why: e.to_string() },
+            })
+            .collect();
+        Self::claim_among(table, topo.as_ref(), &at_rest)
+    }
+
+    /// The same claim over stated facts — the law with the topology file (`None`: the
+    /// deployment has none, so no pair is priced) and each card's at-rest state as inputs,
+    /// `at_rest` aligned with `table.cards()`. What a test stands in for the machine with.
     ///
     /// # Errors
     /// [`ClaimRefusal`], by name.
-    pub fn claim(table: &CardTable) -> Result<Self, ClaimRefusal> {
+    pub fn claim_among(
+        table: &CardTable,
+        topo: Option<&TopoFile>,
+        at_rest: &[AtRest],
+    ) -> Result<Self, ClaimRefusal> {
         let cards = table.cards();
+        debug_assert_eq!(
+            at_rest.len(),
+            cards.len(),
+            "one at-rest state per enumerated card"
+        );
         let needed = <T as scratchy_target_spyre::bundle_code::collective::World>::RANKS;
-        if cards.len() < needed as usize {
-            return Err(ClaimRefusal::TooFewCards {
-                needed,
-                enumerated: cards.len(),
-            });
+
+        // The candidates: claimable at rest, their address a BDF (everything else is refused
+        // with its reason). The topology file prices pairs; it never excludes a card — a pair
+        // it does not price is priced far.
+        let mut candidates: Vec<usize> = Vec::new();
+        let mut bdfs: Vec<Bdf> = Vec::new();
+        let mut excluded: Vec<(String, claim::Excluded)> = Vec::new();
+        for (pos, card) in cards.iter().enumerate() {
+            let state = &at_rest[pos];
+            if !state.claimable() {
+                excluded.push((
+                    card.pci().to_string(),
+                    claim::Excluded::AtRest(state.clone()),
+                ));
+            } else {
+                match card.pci().parse::<Bdf>() {
+                    Ok(bdf) => {
+                        candidates.push(pos);
+                        bdfs.push(bdf);
+                    }
+                    // `claim` funnels an unparseable address into `AtRest::Unread` before
+                    // this arm; only a directly-constructed `claim_among` reaches it.
+                    Err(e) => excluded.push((
+                        card.pci().to_string(),
+                        claim::Excluded::AtRest(AtRest::Unread { why: e.to_string() }),
+                    )),
+                }
+            }
         }
-        let world = &cards[..needed as usize];
-        for (i, c) in world.iter().enumerate() {
-            if world[..i].iter().any(|p| p.pci() == c.pci()) {
+
+        // ⭐ DISTINCT BY CONSTRUCTION: a repeated address among the candidates refuses; past
+        // them, a repeat is not the world's concern.
+        for (i, &pos) in candidates.iter().enumerate() {
+            if candidates[..i]
+                .iter()
+                .any(|&p| cards[p].pci() == cards[pos].pci())
+            {
                 return Err(ClaimRefusal::RepeatedCard {
-                    pci: c.pci().to_string(),
+                    pci: cards[pos].pci().to_string(),
                 });
             }
         }
-        Ok(WorldCards(PerRank::from_fn(|r| {
-            WorldCard(world[r.get() as usize].clone(), std::marker::PhantomData)
-        })))
+
+        if candidates.len() < needed as usize {
+            return Err(ClaimRefusal::NotEnoughClaimableCards {
+                needed,
+                claimable: candidates.len(),
+                enumerated: cards.len(),
+                excluded,
+            });
+        }
+
+        // The search's own law: least total crossings, ties to the least positions. A pair the
+        // file does not price — and every pair when there is no file — is priced far
+        // ([`claim::UNPRICED_PAIR_TIER`]) — never near.
+        let chosen = claim::fewest_crossings(candidates.len(), needed as usize, |a, b| {
+            topo.and_then(|topo| topo.tier(bdfs[a], bdfs[b]))
+                .map_or(claim::UNPRICED_PAIR_TIER, u64::from)
+        });
+
+        Ok(WorldCards {
+            ranks: PerRank::from_fn(|r| {
+                WorldCard(
+                    cards[candidates[chosen[r.get() as usize]]].clone(),
+                    std::marker::PhantomData,
+                )
+            }),
+            excluded,
+        })
     }
 
     /// Rank by rank, each rank's card.
     pub fn per_rank(&self) -> &PerRank<T, WorldCard<T>> {
-        &self.0
+        &self.ranks
     }
 
     /// PHASE 1 of the two-phase bring-up: open the world's cards, each on its own plain thread
@@ -664,7 +742,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
         &self,
     ) -> PerRank<T, std::thread::JoinHandle<Result<flex_rs::card::Card, BringUpError>>> {
         PerRank::<T, _>::from_fn(|r| {
-            let claimed = self.0.get(r);
+            let claimed = self.ranks.get(r);
             let (index, pci) = (claimed.0.index(), claimed.0.pci().to_string());
             std::thread::spawn(move || open_card(index, &pci))
         })
@@ -705,7 +783,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
         std::thread::scope(|build| {
             let handles = PerRank::<T, _>::from_fn(|r| {
                 let card = cards.get(r);
-                let claimed = self.0.get(r);
+                let claimed = self.ranks.get(r);
                 let (index, pci) = (claimed.0.index(), claimed.0.pci().to_string());
                 build.spawn(move || CardRuntime::build(index, &pci, card, scope))
             });
@@ -772,11 +850,23 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     ///
     /// (A world of one is the same claim: its card is the first senlib enumerates.)
     pub fn describe(&self) -> String {
-        self.0
+        let ranks = self
+            .ranks
             .iter()
             .map(|(r, c)| format!("r{}={}", r.get(), c.pci()))
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        if self.excluded.is_empty() {
+            ranks
+        } else {
+            let refused = self
+                .excluded
+                .iter()
+                .map(|(pci, why)| format!("{pci} ({why})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{ranks} · refused {refused}")
+        }
     }
 }
 
@@ -2430,6 +2520,9 @@ mod tests {
 mod world_cards_tests {
     use super::{CardTable, ClaimRefusal, WorldCards};
     use scratchy_target_spyre::bundle_code::collective::{Rank, TpWorld};
+    use scratchy_target_spyre_host::pci::{AtRest, Bar, Bdf, DecodeFault, PciCommand};
+    use scratchy_target_spyre_host::topo::{PeerTiers, TopoDevice, TopoFile};
+    use std::collections::BTreeMap;
 
     fn table(pcis: &[&str]) -> CardTable {
         CardTable::of(
@@ -2439,41 +2532,258 @@ mod world_cards_tests {
         )
     }
 
-    /// ⭐ THE WORLD IS THE TABLE'S FIRST `RANKS` CARDS, IN ITS ORDER: rank `r` holds the `r`-th.
+    /// A topology file from pair tiers: `(a, b, tier)` prices the pair `a`-`b`. Every card a
+    /// pair names gets a peers entry, so the file knows it.
+    fn topo(pairs: &[(&str, &str, u8)]) -> TopoFile {
+        let mut devices: BTreeMap<Bdf, TopoDevice> = BTreeMap::new();
+        for pci in pairs.iter().flat_map(|(a, b, _)| [a, b]) {
+            devices.entry(pci.parse().unwrap()).or_insert(TopoDevice {
+                linkspeed: None,
+                peers: Some(PeerTiers::default()),
+                metadata: None,
+            });
+        }
+        for (a, b, tier) in pairs {
+            let peer: Bdf = b.parse().unwrap();
+            let peers = devices
+                .get_mut(&a.parse().unwrap())
+                .unwrap()
+                .peers
+                .as_mut()
+                .unwrap();
+            let slot = match tier {
+                0 => &mut peers.peers_0,
+                1 => &mut peers.peers_1,
+                _ => &mut peers.peers_2,
+            };
+            slot.get_or_insert(BTreeMap::new()).insert(peer, 4);
+        }
+        TopoFile {
+            version: None,
+            server: None,
+            timestamp: None,
+            devices,
+        }
+    }
+
+    fn idle(n: usize) -> Vec<AtRest> {
+        vec![AtRest::Idle; n]
+    }
+
+    fn no_decode() -> AtRest {
+        AtRest::NoDecode {
+            fault: DecodeFault::Bar0Unassigned,
+        }
+    }
+
+    fn in_use() -> AtRest {
+        AtRest::InUse
+    }
+
+    /// ⭐ THE WORLD IS THE FEWEST-CROSSINGS SUBSET, IN SENLIB'S ORDER: rank `r` holds the
+    /// subset's `r`-th card, and a host of mutual tier-0 cards gives the first `RANKS` of
+    /// them — what a healthy host has always run on.
     #[test]
-    fn a_world_claims_the_first_cards_in_order() {
+    fn a_world_claims_the_fewest_crossings_cards_in_order() {
         let t = table(&["0000:1a:00.0", "0000:1b:00.0", "0000:1c:00.0"]);
-        let w = WorldCards::<TpWorld<2>>::claim(&t).unwrap();
+        let topo = topo(&[
+            ("0000:1a:00.0", "0000:1b:00.0", 0),
+            ("0000:1a:00.0", "0000:1c:00.0", 0),
+            ("0000:1b:00.0", "0000:1c:00.0", 0),
+        ]);
+        let w = WorldCards::<TpWorld<2>>::claim_among(&t, Some(&topo), &idle(3)).unwrap();
         assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
         assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:1b:00.0");
         assert_eq!(w.describe(), "r0=0000:1a:00.0 r1=0000:1b:00.0");
     }
 
-    /// A world bigger than the host refuses, by name.
+    /// The law's own case: a far card in the enumeration's head loses to a near group past it —
+    /// the world crosses fewer switches, not fewer positions.
     #[test]
-    fn a_world_bigger_than_the_host_is_refused() {
-        let t = table(&["0000:1a:00.0"]);
-        assert_eq!(
-            WorldCards::<TpWorld<2>>::claim(&t).unwrap_err(),
-            ClaimRefusal::TooFewCards {
-                needed: 2,
-                enumerated: 1
-            }
+    fn a_far_card_loses_to_a_near_group() {
+        let t = table(&[
+            "0000:1a:00.0",
+            "0000:1b:00.0",
+            "0000:2a:00.0",
+            "0000:2b:00.0",
+            "0000:2c:00.0",
+        ]);
+        // 1a-1b share a switch; 2a-2b-2c share another; every cross pair is two crossings.
+        let topo = topo(&[
+            ("0000:1a:00.0", "0000:1b:00.0", 0),
+            ("0000:2a:00.0", "0000:2b:00.0", 0),
+            ("0000:2a:00.0", "0000:2c:00.0", 0),
+            ("0000:2b:00.0", "0000:2c:00.0", 0),
+            ("0000:1a:00.0", "0000:2a:00.0", 2),
+            ("0000:1b:00.0", "0000:2c:00.0", 2),
+        ]);
+        let w = WorldCards::<TpWorld<3>>::claim_among(&t, Some(&topo), &idle(5)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:2a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:2b:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<2>()).pci(), "0000:2c:00.0");
+    }
+
+    /// Equal crossings go to the least senlib indices — the first-found, never a later tie.
+    #[test]
+    fn ties_go_to_the_least_indices() {
+        let t = table(&[
+            "0000:1a:00.0",
+            "0000:1b:00.0",
+            "0000:2a:00.0",
+            "0000:2b:00.0",
+        ]);
+        let topo = topo(&[
+            ("0000:1a:00.0", "0000:1b:00.0", 0),
+            ("0000:2a:00.0", "0000:2b:00.0", 0),
+            ("0000:1a:00.0", "0000:2a:00.0", 2),
+        ]);
+        let w = WorldCards::<TpWorld<2>>::claim_among(&t, Some(&topo), &idle(4)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:1b:00.0");
+    }
+
+    /// A card that cannot open — here, one whose BAR0 is unassigned — is refused AT THE CLAIM,
+    /// by name, and the world takes the next crossing-cheapest set without it.
+    #[test]
+    fn an_unopenable_card_is_skipped_and_named() {
+        let t = table(&[
+            "0000:1a:00.0",
+            "0000:1b:00.0",
+            "0000:1c:00.0",
+            "0000:2a:00.0",
+        ]);
+        let topo = topo(&[
+            ("0000:1a:00.0", "0000:1b:00.0", 0),
+            ("0000:1a:00.0", "0000:1c:00.0", 0),
+            ("0000:1b:00.0", "0000:1c:00.0", 0),
+            ("0000:1a:00.0", "0000:2a:00.0", 2),
+            ("0000:1b:00.0", "0000:2a:00.0", 2),
+            ("0000:1c:00.0", "0000:2a:00.0", 2),
+        ]);
+        // 1b does not decode: the near group cannot field the world, so the claim crosses to 2a.
+        let at_rest = vec![AtRest::Idle, no_decode(), AtRest::Idle, AtRest::Idle];
+        let w = WorldCards::<TpWorld<3>>::claim_among(&t, Some(&topo), &at_rest).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:1c:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<2>()).pci(), "0000:2a:00.0");
+        let described = w.describe();
+        assert!(
+            described.contains("0000:1b:00.0 (BAR0 unassigned"),
+            "names the refused card and its reason: {described}"
         );
     }
 
-    /// ⭐ DISTINCT BY CONSTRUCTION: a table naming one address twice inside the world refuses; past
-    /// the world's cards, a repeat is not the world's concern.
+    /// A world bigger than the host's claimable cards refuses, naming every refused card with
+    /// its reason.
     #[test]
-    fn a_repeated_card_inside_the_world_is_refused() {
+    fn a_world_bigger_than_the_claimable_cards_is_refused() {
+        let t = table(&["0000:1a:00.0", "0000:1b:00.0", "0000:1c:00.0"]);
+        let topo = topo(&[("0000:1a:00.0", "0000:1b:00.0", 0)]);
+        let at_rest = vec![AtRest::Idle, no_decode(), in_use()];
+        match WorldCards::<TpWorld<3>>::claim_among(&t, Some(&topo), &at_rest) {
+            Err(ClaimRefusal::NotEnoughClaimableCards {
+                needed,
+                claimable,
+                enumerated,
+                excluded,
+            }) => {
+                assert_eq!((needed, claimable, enumerated), (3, 1, 3));
+                let text = ClaimRefusal::NotEnoughClaimableCards {
+                    needed,
+                    claimable,
+                    enumerated,
+                    excluded,
+                }
+                .to_string();
+                assert!(text.contains("0000:1b:00.0: BAR0 unassigned"), "{text}");
+                assert!(text.contains("0000:1c:00.0: in use"), "{text}");
+            }
+            other => panic!("a 3-world over one claimable card claimed {other:?}"),
+        }
+    }
+
+    /// A claimable card the topology file does not carry is never excluded — its pairs are
+    /// priced far, so it loses to a priced-nearer group when one fields the world, and is
+    /// claimed only when the world needs it.
+    #[test]
+    fn a_card_unknown_to_the_topology_is_priced_far() {
+        let t = table(&[
+            "0000:1a:00.0",
+            "0000:1b:00.0",
+            "0000:2a:00.0",
+            "0000:2b:00.0",
+        ]);
+        // The file prices only the 2a-2b pair; 1a and 1b appear in no pair.
+        let topo = topo(&[("0000:2a:00.0", "0000:2b:00.0", 0)]);
+        // A 2-world fields itself from the priced-near pair — the unknown cards lose to it.
+        let w = WorldCards::<TpWorld<2>>::claim_among(&t, Some(&topo), &idle(4)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:2a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:2b:00.0");
+        // A 3-world must take an unknown card, priced far against everything: the cheapest
+        // set keeps the one priced pair and takes the least unknown card beside it.
+        let w = WorldCards::<TpWorld<3>>::claim_among(&t, Some(&topo), &idle(4)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:2a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<2>()).pci(), "0000:2b:00.0");
+    }
+
+    /// A deployment with no topology file prices no pair: every subset ties, and the claim
+    /// takes the first claimable cards — exactly the cards a health-blind claim would have,
+    /// so a host the plugin never wrote a file for keeps serving. A world of one is the same
+    /// law at its own width: no pair to price, the first claimable card.
+    #[test]
+    fn no_topology_file_prices_no_pair() {
+        let t = table(&["0000:1a:00.0", "0000:1b:00.0", "0000:2a:00.0"]);
+        let w = WorldCards::<TpWorld<1>>::claim_among(&t, None, &idle(3)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
+        let w = WorldCards::<TpWorld<2>>::claim_among(&t, None, &idle(3)).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1a:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:1b:00.0");
+        // The health law still holds without a file: the first card unclaimable, the world
+        // takes the next.
+        let at_rest = vec![no_decode(), AtRest::Idle, AtRest::Idle];
+        let w = WorldCards::<TpWorld<2>>::claim_among(&t, None, &at_rest).unwrap();
+        assert_eq!(w.per_rank().get(Rank::of::<0>()).pci(), "0000:1b:00.0");
+        assert_eq!(w.per_rank().get(Rank::of::<1>()).pci(), "0000:2a:00.0");
+    }
+
+    /// ⭐ DISTINCT BY CONSTRUCTION: a repeated address among the claimable cards refuses — the
+    /// selection must never place one card under two ranks.
+    #[test]
+    fn a_repeated_card_among_the_claimable_is_refused() {
         let t = table(&["0000:1a:00.0", "0000:1a:00.0", "0000:1c:00.0"]);
+        let topo = topo(&[("0000:1a:00.0", "0000:1c:00.0", 0)]);
         assert_eq!(
-            WorldCards::<TpWorld<2>>::claim(&t).unwrap_err(),
+            WorldCards::<TpWorld<2>>::claim_among(&t, Some(&topo), &idle(3)).unwrap_err(),
             ClaimRefusal::RepeatedCard {
                 pci: "0000:1a:00.0".to_string()
             }
         );
-        let t = table(&["0000:1a:00.0", "0000:1b:00.0", "0000:1b:00.0"]);
-        assert!(WorldCards::<TpWorld<2>>::claim(&t).is_ok());
+        // A repeat among cards the claim refuses anyway is not the world's concern.
+        let at_rest = vec![no_decode(), no_decode(), AtRest::Idle];
+        let t = table(&["0000:1a:00.0", "0000:1a:00.0", "0000:1c:00.0"]);
+        assert!(WorldCards::<TpWorld<1>>::claim_among(&t, Some(&topo), &at_rest).is_ok());
+    }
+
+    /// The at-rest states the claim refuses are exactly the ones that cannot open: a card whose
+    /// BAR0 is unassigned is the refusal the driver would otherwise raise at the rank's open
+    /// (`RegionNotMmapable`), stated here as the fact it already was.
+    #[test]
+    fn the_at_rest_facts_are_the_drivers_own_refusal() {
+        let unassigned = AtRest::NoDecode {
+            fault: DecodeFault::Bar0Unassigned,
+        };
+        assert_eq!(
+            unassigned.to_string(),
+            "BAR0 unassigned (an open refuses RegionNotMmapable)"
+        );
+        // The fault itself, from the two sysfs facts that state it: a BAR0 with no address,
+        // read out of the resource file's own shape.
+        let unassigned_bar = Bar { start: 0, end: 0 };
+        let command = PciCommand::from_config(&[0, 0, 0, 0, 0x42, 0x01]).unwrap();
+        assert_eq!(
+            DecodeFault::of(unassigned_bar, command),
+            Some(DecodeFault::Bar0Unassigned)
+        );
     }
 }

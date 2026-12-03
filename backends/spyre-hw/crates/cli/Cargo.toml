@@ -60,6 +60,10 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [dependencies]
+# The host's Spyre card facts — PCI addresses, the at-rest state, the device plugin's topology
+# file: the one source `card info` reports and the world's card claim reads (in the card crate).
+# Unconditional: it links no card runtime, so the card-free build compiles it.
+scratchy-target-spyre-host = { path = "../host" }
 # The shared commands (`scratchy_cli::run`), with model-name completion.
 scratchy-cli = { workspace = true, features = ["model"] }
 # The spyre worker: the `WorkerFactory` the engine serves through. `main.rs` anchors it.

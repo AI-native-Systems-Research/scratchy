@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::bdf::Bdf;
-use super::sysfs::{DecodeFault, Holder, PciFacts, VfioHolders};
-use super::topo::{Metadata, PeerTier, TopoError, TopoFile};
+use super::sysfs::{Holder, PciFacts, VfioHolders};
+use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
+use scratchy_target_spyre_host::topo::{Metadata, PeerTier, TopoError, TopoFile};
 
 /// A fact that was read, or why it could not be. JSON carries the value itself, or
 /// `{"unread": "<why>"}`.
@@ -263,14 +263,13 @@ impl Health {
                 };
             }
         };
-        if let Some(fault) = pci.decode_fault {
-            Health::NoDecode { fault }
-        } else if pci.in_use() {
-            Health::InUse {
+        match &pci.at_rest {
+            AtRest::NoDecode { fault } => Health::NoDecode { fault: *fault },
+            AtRest::InUse => Health::InUse {
                 holders: pci.iommu_group.map_or(&[][..], |g| holders.of(g)).to_vec(),
-            }
-        } else {
-            Health::Idle
+            },
+            AtRest::Idle => Health::Idle,
+            AtRest::Unread { why } => Health::Unread { why: why.clone() },
         }
     }
 

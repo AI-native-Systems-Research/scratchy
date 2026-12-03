@@ -13,15 +13,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use scratchy_target_spyre_cli::card_info::bdf::Bdf;
 use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
     Verdict, deployment_env, largest_world,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{
-    DecodeFault, Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
+    Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
 };
-use scratchy_target_spyre_cli::card_info::topo::TopoFile;
+use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
+use scratchy_target_spyre_host::topo::TopoFile;
 
 /// A directory tree under this test's own target directory, never `/tmp`.
 struct Tree(PathBuf);
@@ -257,7 +257,7 @@ fn reads_a_card_as_sysfs_files_it() {
     assert_eq!(facts.revision, 2);
     assert_eq!(facts.iommu_group, Some(group(193)));
     assert_eq!(facts.driver.as_deref(), Some("vfio-pci"));
-    assert_eq!(facts.decode_fault, None);
+    assert_eq!(facts.at_rest, AtRest::Idle);
     assert!(!facts.in_use());
     assert_eq!(facts.aer.unwrap().correctable, 1);
     assert!(!facts.link.as_ref().unwrap().downtrained());

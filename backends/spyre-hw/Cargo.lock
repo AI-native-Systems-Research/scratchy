@@ -2527,7 +2527,6 @@ dependencies = [
  "scratchy-triton-splice",
  "serde",
  "serde_json",
- "sha2",
  "tracing",
  "triton-ktir-superdsc",
 ]
@@ -2553,6 +2552,7 @@ dependencies = [
  "libc",
  "scratchy-spyre-bundle",
  "scratchy-target-spyre",
+ "scratchy-target-spyre-host",
  "scratchy-tensors",
  "scratchy-triton-splice",
  "serde",
@@ -2577,9 +2577,11 @@ dependencies = [
  "scratchy-models",
  "scratchy-quantizations",
  "scratchy-target-spyre-card",
+ "scratchy-target-spyre-host",
  "scratchy-target-spyre-models",
  "scratchy-target-spyre-worker",
  "scratchy-tp",
+ "scratchy-tp-world",
  "serde",
  "serde_json",
  "tokio",
@@ -2605,6 +2607,14 @@ dependencies = [
  "serde_json",
  "syn 3.0.9",
  "zstd",
+]
+
+[[package]]
+name = "scratchy-target-spyre-host"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

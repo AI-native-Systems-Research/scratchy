@@ -18,6 +18,9 @@ pub(crate) mod cb_plan;
 /// proof instrument, framed around the serving loop's collected decode steps.
 #[cfg(feature = "alloc-census")]
 pub mod census;
+/// The world's card claim — the law that picks which cards a tensor-parallel world runs on, and
+/// its refusals. Stated once; consumed by [`runtime::WorldCards::claim`].
+pub mod claim;
 /// One card opened alone and exercised once — the probe behind `spyre card info --probe`.
 pub mod inspect;
 /// The typed card surface over flex-rs: streams, device addresses, launches, and the card's

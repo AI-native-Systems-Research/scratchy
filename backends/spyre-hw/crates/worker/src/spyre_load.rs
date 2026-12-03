@@ -884,9 +884,12 @@ impl SpyreWorker {
         // runtime's build) runs on a background thread spawned NOW, so it overlaps the host-side
         // weight load below; the runtimes arrive BUILT at the join, where the first session
         // needs them. Every session of this worker spans all of them.
-        // ⭐ THE WORLD'S CARDS, CLAIMED ONCE: the first `World::RANKS` cards senlib enumerates,
-        // distinct by construction (`WorldCards::claim`). Rank r opens `cards.get(r)` by its PCIe
-        // address — no index arithmetic, and nothing in the environment chooses the set.
+        // ⭐ THE WORLD'S CARDS, CLAIMED ONCE: the `World::RANKS`-card subset of senlib's
+        // enumeration with the fewest switch crossings — every card claimable at rest, so a
+        // card that cannot open is refused AT THE CLAIM, by name, not at its rank's open
+        // (`WorldCards::claim`, the law stated in the card crate's `claim` module). Rank r
+        // opens `cards.get(r)` by its PCIe address — no index arithmetic, and nothing in the
+        // environment chooses the set.
         #[cfg(feature = "spyre-hw")]
         let bring_up = {
             let table = scratchy_target_spyre_card::runtime::CardTable::enumerate()
