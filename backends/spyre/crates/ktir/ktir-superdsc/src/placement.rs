@@ -752,6 +752,35 @@ impl WalkDivision {
     }
 }
 
+/// ⭐ WHETHER A CORE-LOCAL TENSOR TAKES THIS WINDOW. Each core's slice sits at the pin, so the views
+/// into it are the whole tensor and whole stick planes of its rows: a STICK-PLANE window sits at that
+/// plane of every core's slice (`emit::stick_plane`), which the read law bounds by the pin. The law
+/// [`BundleLayout::check_window`] refuses a core-local operand by, and the scratchpad probe logs a
+/// tensor by, so no plan keeps in LX a tensor some op windows otherwise.
+///
+/// ⭐ A ROW BLOCK OF A ONE-STICK TENSOR IS A PLANE TOO. One stick wide, a stick-major tensor's bytes
+/// are its rows in order, so a window of whole rows at a whole-row offset is the same kind of view a
+/// stick plane is: the tensor cut into equal blocks of `rows` rows, the window block
+/// `off / (rows · stick)` of them. Each core holding every block's share of its rows holds that
+/// block's share at block · per-core rows · stick into its slice — the offset `emit::stick_plane`
+/// computes from the op's own division, which the core-local read law then holds every op of the
+/// tensor to.
+fn core_local_window(layout: StickLayout, off_elems: u64, rows: u32, cols: u32) -> bool {
+    let stick = layout.df.elems_per_stick() as u64;
+    let plane = u64::from(layout.rows as u32) * stick;
+    let plane_window = layout.kind == StickKind::RowBlocked
+        && rows as usize == layout.rows
+        && off_elems.is_multiple_of(plane.max(1));
+    let block = u64::from(rows) * stick;
+    let row_block = layout.kind == StickKind::RowBlocked
+        && layout.cols as u64 == stick
+        && cols as u64 == stick
+        && rows > 0
+        && (layout.rows as u64).is_multiple_of(u64::from(rows))
+        && off_elems.is_multiple_of(block);
+    off_elems == 0 || plane_window || row_block
+}
+
 /// One op's touch of one tensor, as the planner's probe records it ([`BundleLayout::lx_probe`]): how
 /// the op hands the tensor out to its cores, or why it cannot share it core-locally at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1001,6 +1030,12 @@ impl BundleLayout {
         let end_bytes = end_elems * word;
         // 1. THE DECLARED SHAPE — the window fits the tensor the HANDLE declares.
         window_fits_declared(name, layout, off_elems, rows, cols, what)?;
+        // The scratchpad probe reads the core-local window law here, where it is stated: a tensor
+        // some op windows in a way no core-local tensor takes is no candidate for LX.
+        let core_local_view = core_local_window(layout, off_elems, rows, cols);
+        if !core_local_view {
+            self.note_lx_touch(what, name, LxShare::Partial);
+        }
         // 2. THE PLACEMENT FOOTPRINT — `resolve_seg_base`'s three arms, same numbers, so the mint
         //    and the bake-time guard read ONE window model.
         if let Some((_pin, fp)) = self.lx_pin(name) {
@@ -1009,28 +1044,7 @@ impl BundleLayout {
             // its declared shape may be the full tensor's — the same early return the bake-time
             // guard takes. But it has no addressable offset: every core's slice starts AT the pin.
             if self.lx_core_local(name) {
-                // A STICK-PLANE window — whole planes of the tensor's own rows — sits at that plane
-                // of every core's slice (`emit::stick_plane`), which the read law bounds by the pin.
-                let stick = layout.df.elems_per_stick() as u64;
-                let plane = u64::from(layout.rows as u32) * stick;
-                let plane_window = layout.kind == StickKind::RowBlocked
-                    && rows as usize == layout.rows
-                    && off_elems.is_multiple_of(plane.max(1));
-                // ⭐ A ROW BLOCK OF A ONE-STICK TENSOR IS A PLANE TOO. One stick wide, a stick-major
-                // tensor's bytes are its rows in order, so a window of whole rows at a whole-row
-                // offset is the same kind of view a stick plane is: the tensor cut into equal blocks
-                // of `rows` rows, the window block `off / (rows · stick)` of them. Each core holding
-                // every block's share of its rows holds that block's share at block · per-core rows ·
-                // stick into its slice — the offset `emit::stick_plane` computes from the op's own
-                // division, which the core-local read law then holds every op of the tensor to.
-                let block = u64::from(rows) * stick;
-                let row_block = layout.kind == StickKind::RowBlocked
-                    && layout.cols as u64 == stick
-                    && cols as u64 == stick
-                    && rows > 0
-                    && (layout.rows as u64).is_multiple_of(u64::from(rows))
-                    && off_elems.is_multiple_of(block);
-                if off_elems != 0 && !plane_window && !row_block {
+                if !core_local_view {
                     return Err(format!(
                         "{what}: core-local LX tensor '{name}' windowed at element {off_elems} — \
                          each core's slice sits at the pin, and only a whole stick plane of its \
