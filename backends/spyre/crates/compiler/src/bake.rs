@@ -4042,7 +4042,7 @@ pub(crate) fn dump_wavefront_mega(
                 scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(cap),
             ),
             SOLO_DECODE_ROWS,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            crate::EXPERT_BANKS,
         )
     };
     let first = lower_at(prefix_len);
@@ -6262,7 +6262,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 seqs,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_b) => {
                     let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
@@ -6418,7 +6418,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 pl,
-                to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             );
             match lowered {
                 Ok(lwd_p) => {
@@ -6566,7 +6566,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 m,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
@@ -6641,7 +6641,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 w * s,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
