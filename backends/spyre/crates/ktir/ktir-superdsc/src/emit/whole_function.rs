@@ -7344,7 +7344,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 let Some(&ti) = gathered_loads.get(v) else {
                     continue;
                 };
-                gathered_value_materializes(
+                let mut r = gathered_value_materializes(
                     k,
                     layout,
                     &mut GatherEmit {
@@ -7356,14 +7356,6 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     gathers[ti],
                 )?;
                 gather_carried[ti] = true;
-                let Some(r) = inter.get(v) else {
-                    return err(format!(
-                        "{}: the gathered value t{}'s materialized intermediate is missing from the \
-                         walk's own map — the copy was emitted but its region was not recorded",
-                        f.name, v.0
-                    ));
-                };
-                let mut r = *r;
                 r.is_out = false;
                 per_op[i] = r;
             }
@@ -10434,8 +10426,8 @@ fn emit_one<T: crate::collective::Tp>(
 ///    `op_func: "identity"`, the index operand `attach_gather_index` declares, one leg per
 ///    index stick — the whole `assemble_pointwise_broadcast_gather` body, byte for byte the
 ///    descriptor the embedding's card-proven emission builds;
-/// 3. records the intermediate under the gathered value, so every reader's operand at that position
-///    is the intermediate: the copy's output is a stick-major `[entries, head]` activation, which a
+/// 3. records the intermediate under the gathered value and returns it, so every reader's operand at
+///    that position is the intermediate: the copy's output is a stick-major `[entries, head]` activation, which a
 ///    contraction reads where it lies ("`RowBlocked` vs `Kernel` is the identical stick-blocked
 ///    formula", the walk's own plain-B note) and an elementwise op reads as any activation.
 ///
@@ -10455,7 +10447,7 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     emit: &mut GatherEmit<'_, T>,
     g: Gather,
-) -> Result<(), Error> {
+) -> Result<Region, Error> {
     let GatherEmit {
         sym_id_base,
         out,
@@ -10464,8 +10456,8 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     } = emit;
     let f = &k.func;
     // ⭐ ONCE PER GATHERED VALUE: every op that reads it reads the one intermediate.
-    if inter.contains_key(&g.load) {
-        return Ok(());
+    if let Some(r) = inter.get(&g.load) {
+        return Ok(*r);
     }
     // ⭐⭐⭐ THIS TILE, BY IDENTITY — `g.tile` is the tile's own result SSA, read once by the same
     // walk (`gathers_of`) that built the join, so the walk and this materializer cannot disagree
@@ -10488,7 +10480,7 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
             f.name
         ));
     };
-    // ── (2) THE INTERMEDIATE, minted the same way the walk mints its own unstored results.
+    // ── (1) THE INTERMEDIATE, minted the same way the walk mints its own unstored results.
     //
     // Rows: the indirect tile's own `Shape` — the program's statement of how many rows are
     // gathered, which `gather_of` read as `entries`. Cols: the head width the contraction itself
@@ -10504,7 +10496,7 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     let tid = mint_inter(k, layout, *floor, gathered_result);
     layout.synth(crate::place::SynthId::Act(tid), &[rows, head]);
     let r = Region::whole(tid, frame, true);
-    // ── (3) THE GATHERED IDENTITY COPY — the `test_gather_1core` shape, through the one body
+    // ── (2) THE GATHERED IDENTITY COPY — the `test_gather_1core` shape, through the one body
     // that declares an index operand. One input (the table), `identity`, the intermediate as
     // output; `assemble_pointwise_broadcast_gather` owns the one-index-stick ceiling and the
     // per-stick legs, so nothing here counts entries.
@@ -10550,11 +10542,10 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     )
     .map_err(Error::from)?;
     out.extend(copied);
-    // ── (4) THE MATMUL'S B, REWRITTEN TO THE INTERMEDIATE — recorded under the GATHERED VALUE
-    // so the walk's `inter` lookup hands the matmul the intermediate's region for that operand,
-    // and the caller REPLACES `per_op`'s B slot with it before `emit_one` runs.
+    // ── (3) THE INTERMEDIATE, recorded under the GATHERED VALUE — a later reader of the same value
+    // is handed it above — and returned, so the caller puts it at the reader's operand position.
     inter.insert(gathered_result, r);
-    Ok(())
+    Ok(r)
 }
 
 /// THE SILU RECOGNISER'S FAIL-CLOSED HALF, which no fixture exercises.

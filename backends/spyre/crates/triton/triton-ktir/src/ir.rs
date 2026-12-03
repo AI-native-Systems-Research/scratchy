@@ -1172,6 +1172,50 @@ pub struct Module {
     /// [`Module::hints`]: the descriptor's type holds the block and its operands the numbers.
     /// `convert_ttir_to_ktdp` gives the memory view it builds this shape.
     pub described: HashMap<Ssa, Shape>,
+    /// ⭐ THE BUFFERS THE COMPILER ADDED TO THE KERNEL'S PARAMETERS, in parameter order, after the
+    /// kernel's own — the one statement of them. Whoever binds the kernel binds each to a buffer of
+    /// its own from this list, never by counting parameters. Written by
+    /// [`crate::passes::spill_gather_indices`].
+    pub compiler_buffers: Vec<CompilerBuffer>,
+}
+
+/// One parameter the compiler appended to a kernel: an `[entries]` int32 index buffer holding a
+/// gather's computed indices ([`crate::passes::spill_gather_indices`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompilerBuffer {
+    param: Ssa,
+    entries: IndexEntries,
+}
+
+impl CompilerBuffer {
+    pub(crate) fn index(param: Ssa, entries: IndexEntries) -> Self {
+        Self { param, entries }
+    }
+
+    /// The kernel parameter this buffer binds to.
+    pub fn param(&self) -> Ssa {
+        self.param
+    }
+
+    /// The int32 entries it holds.
+    pub fn entries(&self) -> IndexEntries {
+        self.entries
+    }
+}
+
+/// How many int32 indices a compiler-placed index buffer holds: at least one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexEntries(std::num::NonZeroU32);
+
+impl IndexEntries {
+    /// The count, when it is a positive `u32`.
+    pub fn new(n: i64) -> Option<Self> {
+        u32::try_from(n).ok().and_then(std::num::NonZeroU32::new).map(Self)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
 }
 
 impl Module {

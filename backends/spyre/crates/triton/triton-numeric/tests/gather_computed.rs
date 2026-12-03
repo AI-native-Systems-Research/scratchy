@@ -45,7 +45,13 @@ fn spec(kernel: &str, ptrs: &[(&str, &str)]) -> KernelSpec {
     }
 }
 
-fn lowered(spec: &KernelSpec) -> IRFunction<'static> {
+/// A lowered kernel and the buffers the compiler appended to its parameters.
+struct Lowered {
+    f: IRFunction<'static>,
+    compiler_buffers: Vec<triton_ktir::ir::CompilerBuffer>,
+}
+
+fn lowered(spec: &KernelSpec) -> Lowered {
     let k = &spec.kernel;
     let mut tt = codegen::compile(SRC, spec, Target::spyre())
         .unwrap_or_else(|e| panic!("{k}: codegen refused the kernel: {e}"));
@@ -55,8 +61,9 @@ fn lowered(spec: &KernelSpec) -> IRFunction<'static> {
     triton_ktir::make_ktir(&mut m, &[1]).unwrap_or_else(|e| panic!("{k}: make_ktir refused: {e}"));
     triton_ktir::passes::to_ktir::run(&mut m, &[1])
         .unwrap_or_else(|e| panic!("{k}: to_ktir refused: {e}"));
-    triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
-        .unwrap_or_else(|e| panic!("{k}: to_ktir_emit refused: {e}"))
+    let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
+        .unwrap_or_else(|e| panic!("{k}: to_ktir_emit refused: {e}"));
+    Lowered { f, compiler_buffers: m.compiler_buffers.clone() }
 }
 
 struct Inputs {
@@ -84,9 +91,10 @@ fn expected(x: &Inputs) -> Vec<f64> {
     out
 }
 
-/// Execute `f`, binding the kernel's four buffers then, for each further parameter, a zeroed `[T]`
-/// int32 buffer; returns `out`.
-fn executed(f: &IRFunction<'static>, x: &Inputs) -> Vec<f64> {
+/// Execute `l`: the kernel's four shared buffers, the hand-spilled kernel's own `idx_buf` when
+/// `own_index_buffer`, then each compiler buffer from `l`'s list; returns `out`.
+fn executed(l: &Lowered, x: &Inputs, own_index_buffer: bool) -> Vec<f64> {
+    let f = &l.f;
     let i32b = |v: &[i32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let f16b =
         |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
@@ -97,9 +105,14 @@ fn executed(f: &IRFunction<'static>, x: &Inputs) -> Vec<f64> {
         (f16b(&x.table), vec![E, D], DType::F16),
         (f16b(&vec![0.0; T * D]), vec![T, D], DType::F16),
     ];
-    while bound.len() < params.len() {
+    if own_index_buffer {
         bound.push((i32b(&[0; T]), vec![T], DType::I32));
     }
+    for b in &l.compiler_buffers {
+        let n = b.entries().get() as usize;
+        bound.push((i32b(&vec![0; n]), vec![n], DType::I32));
+    }
+    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
@@ -117,10 +130,26 @@ fn a_computed_index_is_given_one_compiler_placed_buffer() {
         "gather_computed",
         &[("base", "*i32"), ("step", "*i32"), ("table", "*fp16"), ("out", "*fp16")],
     ));
+    assert_eq!(plain.compiler_buffers.len(), 1, "one computed gather, one compiler buffer");
+    assert_eq!(plain.compiler_buffers[0].entries().get() as usize, T, "it holds the T indices");
     assert_eq!(
-        plain.arguments.len(),
+        plain.f.arguments.len(),
         5,
         "the kernel's four parameters, then the one index buffer the compiler appended"
+    );
+    let spilled = lowered(&spec(
+        "gather_computed_spilled",
+        &[
+            ("base", "*i32"),
+            ("step", "*i32"),
+            ("table", "*fp16"),
+            ("out", "*fp16"),
+            ("idx_buf", "*i32"),
+        ],
+    ));
+    assert!(
+        spilled.compiler_buffers.is_empty(),
+        "a gather of indices the kernel stored and loaded itself gets no compiler buffer"
     );
 }
 
@@ -134,6 +163,7 @@ fn the_gathered_rows_are_the_computed_indices_rows() {
             &[("base", "*i32"), ("step", "*i32"), ("table", "*fp16"), ("out", "*fp16")],
         )),
         &x,
+        false,
     );
     let spilled = executed(
         &lowered(&spec(
@@ -147,6 +177,7 @@ fn the_gathered_rows_are_the_computed_indices_rows() {
             ],
         )),
         &x,
+        true,
     );
     assert_eq!(plain, want, "the compiler-spilled gather differs from the host's");
     assert_eq!(spilled, want, "the hand-spilled gather differs from the host's");
