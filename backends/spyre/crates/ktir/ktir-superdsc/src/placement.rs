@@ -159,6 +159,22 @@ impl SegRole {
     }
 }
 
+/// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over the placements it packed,
+/// stated ONCE here (beside the [`SegRole`] it is a fold over) and carried to the runtime as a
+/// bundle field, never re-derived by walking the placements at load.
+///
+/// A segment is step-bound iff it holds a placement whose role is not [`SegRole::Weight`]: the
+/// weight segment's residents — the packed weights, the banks, a spilled tail, and the tp-recv
+/// window blocks minted into it AS weights — are the only placements the host never writes per
+/// step. Everything else it may: `Activation` placements are the per-step inputs and the consts
+/// re-bound per step, `Intermediate` (and its color segments 5/6) placements are written where a
+/// step's own bind names them, and the `Kv` pools and the `Logits` row round out the segments a
+/// step can reach. The runtime's shadow law consumes this as-is — a step-bound slot is born with
+/// a sized host shadow, every other host-staged slot is device-only past the boot wave — so the
+/// verdict decides host RSS, and it is the bake's to state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StepBoundSegs(pub [bool; 7]);
+
 /// ⭐ ONE LAYER'S KV REGION — the bank of the KV segment that holds one (class, iteration) launch
 /// block's pools. Every layer's pools are their OWN device allocation, at the same intra-layer
 /// offsets for every layer of a class, so a layer's launch re-bases the KV slot by handing it this
@@ -199,8 +215,9 @@ pub struct TensorPlacement {
     /// weight in a bundle whose weights need more than one device region, and a layer's own KV
     /// pools ([`KvBank`]).
     pub bank: u32,
-    /// Byte offset WITHIN the segment region (128 B aligned), and within its BANK when banked.
-    pub offset: u64,
+    /// Byte offset WITHIN the segment region, and within its BANK when banked — a
+    /// [`FlitOffset`]: on the flit grid by the mint that made it.
+    pub offset: FlitOffset,
     /// Byte size (f16 = 2 B/elem, rows*cols*2).
     pub size: u64,
 }
@@ -431,7 +448,7 @@ pub struct BundleLayout {
 #[derive(Clone, Debug, Default, Hash, serde::Serialize)]
 pub struct SynthAlloc {
     next: u64,
-    map: std::collections::BTreeMap<String, u64>,
+    map: std::collections::BTreeMap<String, FlitOffset>,
     /// The FULL footprint (bytes) of each name, reserved with its offset.
     sizes: std::collections::BTreeMap<String, u64>,
 }
@@ -448,20 +465,20 @@ impl SynthAlloc {
     /// Reserve `bytes` for `name` once: its offset, the first time; the same offset after. A
     /// synthetic of no bytes is a tensor with a zero extent, which no op can read or write — so the
     /// door takes a [`std::num::NonZeroU64`] and there is no zero case to round up.
-    fn take(&mut self, name: String, bytes: std::num::NonZeroU64) -> u64 {
+    fn take(&mut self, name: String, bytes: std::num::NonZeroU64) -> FlitOffset {
         if let Some(&o) = self.map.get(&name) {
             return o;
         }
-        let o = align128(self.next);
+        let o = FlitOffset::mint(align128(self.next));
         let fp = align128(bytes.get());
-        self.next = o + fp;
+        self.next = o.get() + fp;
         self.map.insert(name.clone(), o);
         self.sizes.insert(name, fp);
         o
     }
 
     /// `name`'s offset in the Intermediate segment, when it was reserved.
-    pub fn offset(&self, name: &str) -> Option<u64> {
+    pub fn offset(&self, name: &str) -> Option<FlitOffset> {
         self.map.get(name).copied()
     }
 
@@ -491,7 +508,7 @@ impl SynthAlloc {
     }
 
     /// Every reservation as `(name, offset, size)`, in name order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, u64, u64)> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = (&str, FlitOffset, u64)> + '_ {
         self.map
             .iter()
             .map(|(name, &o)| (name.as_str(), o, self.sizes[name]))
@@ -791,12 +808,54 @@ pub fn synth_footprint_bytes(dims: &[u32], df: Df) -> u64 {
     outer * inner_stick as u64 * word_length as u64
 }
 
-/// Round `n` up to a 128-byte boundary (Spyre requires tensor start addresses to be
-/// multiples of 128 B — `runtime_operation.hpp:365`). This is the ACTUAL primitive the segment `pack`
+/// The FLIT — the device's own granularity, 128 B (`runtime_operation.hpp:365`): every
+/// placement base sits on this grid and every device length is a multiple of it.
+pub const FLIT_BYTES: u64 = 128;
+
+/// Round `n` up to a [`FLIT_BYTES`] boundary. This is the ACTUAL primitive the segment `pack`
 /// closure advances every tensor base by; `pub` so the SegLayout island's Kani proof
 /// (`align128_emitter_equals_model`) can assert the on-card packing rests on the proven round-up.
 pub fn align128(n: u64) -> u64 {
-    (n + 127) & !127
+    (n + FLIT_BYTES - 1) & !(FLIT_BYTES - 1)
+}
+
+/// ⭐ A PLACEMENT BASE — a byte offset ON THE [`FLIT_BYTES`] GRID. The device address of a
+/// placement is written in flits, so a base off the grid would TRUNCATE on the card; the
+/// type makes that unconstructible: the one mint ([`FlitOffset::new`], taken by every
+/// placement allocator) refuses an off-grid base at the bake, so no card DMA alignment
+/// error and no load-time alignment check can exist — the law is stated once, here, as a
+/// type, not in a doc comment on the offset nor re-derived where the offset is spent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(transparent)]
+pub struct FlitOffset(u64);
+
+impl FlitOffset {
+    /// The one mint: an offset already on the flit grid, or `None`.
+    pub const fn new(raw: u64) -> Option<Self> {
+        if raw.is_multiple_of(FLIT_BYTES) {
+            Some(Self(raw))
+        } else {
+            None
+        }
+    }
+
+    /// [`Self::new`] with the bake's own refusal — a base off the grid is a placement-pass
+    /// defect the bake names the moment it is minted, never a card incident an hour later.
+    /// `const` so a baked placement row states it in the `static` the card reads: the refusal
+    /// is a build error of the model that bakes it.
+    pub const fn mint(raw: u64) -> Self {
+        match Self::new(raw) {
+            Some(o) => o,
+            // A plain literal: a const mint (the baked `static` rows) cannot format. The grid
+            // is FLIT_BYTES; the base is the `raw` this was called with.
+            None => panic!("a placement base is off the FLIT_BYTES flit grid"),
+        }
+    }
+
+    /// The offset as raw bytes — the spelling of every address arithmetic on a placement base.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 /// Mint a synthetic's operand SPELLING and record its identity with the layout in one step.
@@ -898,6 +957,26 @@ impl BundleLayout {
     /// The identity behind an emitted operand's spelling, or `None` if nothing minted it.
     pub fn id_of(&self, name: &str) -> Option<PlaceId> {
         self.ids.borrow().get(name).copied()
+    }
+
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the ONE fold that states it, over the
+    /// placements this layout packed (synthetics included: they are intermediates, minted into
+    /// the Intermediate segment during emission, so they count exactly as the placed
+    /// intermediates do). Ask it when the placements are FINAL — at the bake, after emission —
+    /// and carry the [`StepBoundSegs`] it answers to the runtime as a bundle field; the runtime
+    /// reads the verdict and never re-derives it.
+    pub fn step_bound_segs(&self) -> StepBoundSegs {
+        let mut has = [false; 7];
+        for p in self.placements.values() {
+            if p.role != SegRole::Weight && p.segment < has.len() {
+                has[p.segment] = true;
+            }
+        }
+        let intermediate = SegRole::Intermediate.segment();
+        if !self.synth.borrow().is_empty() && intermediate < has.len() {
+            has[intermediate] = true;
+        }
+        StepBoundSegs(has)
     }
 
     /// ⭐ THE P TABLE A ROPE OF HEAD DIM `hd` READS — its class's tid off [`Self::rope_class_hds`]
@@ -1688,6 +1767,93 @@ impl BundleLayout {
 }
 
 #[cfg(test)]
+mod step_bound_segs_tests {
+    use super::*;
+
+    fn placed(tid: u32, role: SegRole, segment: usize) -> BundleLayout {
+        let mut layout = BundleLayout::default();
+        layout.placements.insert(
+            tid,
+            TensorPlacement {
+                tid,
+                role,
+                segment,
+                bank: 0,
+                offset: FlitOffset::mint(0),
+                size: 128,
+            },
+        );
+        layout
+    }
+
+    /// ⭐ THE VERDICT IS THE ROLES' OWN — every segment holding a non-`Weight` placement is
+    /// step-bound, and the weight segment alone never is: its packed weights, its banks, a
+    /// spilled tail (moved as `Weight`-role placements) and the tp-recv window blocks (minted
+    /// into it AS weights) are the placements the host never writes per step. The runtime's
+    /// shadow law reads this fold off the bundle and never re-derives it, so the fold's own
+    /// test states the whole law: weights and window blocks leave their segment unmarked,
+    /// everything else marks its own.
+    #[test]
+    fn only_a_weight_role_leaves_its_segment_unmarked() {
+        let activation = SegRole::Activation.segment();
+        let weight = SegRole::Weight.segment();
+        let intermediate = SegRole::Intermediate.segment();
+        // A weight, a window block minted as a Weight beside it, and a spilled tail row also as
+        // a Weight: none of them marks the weight segment.
+        let mut layout = placed(1, SegRole::Weight, weight);
+        for tid in [2, 3] {
+            layout.placements.insert(
+                tid,
+                TensorPlacement {
+                    tid,
+                    role: SegRole::Weight,
+                    segment: weight,
+                    bank: 0,
+                    offset: FlitOffset::mint(tid as u64 * 8 * 128),
+                    size: 8 * 128,
+                },
+            );
+        }
+        let has = layout.step_bound_segs().0;
+        assert!(!has[weight]);
+        // One per-step activation marks the activation segment, and only it.
+        layout.placements.insert(
+            4,
+            TensorPlacement {
+                tid: 4,
+                role: SegRole::Activation,
+                segment: activation,
+                bank: 0,
+                offset: FlitOffset::mint(0),
+                size: 128,
+            },
+        );
+        let has = layout.step_bound_segs().0;
+        assert!(has[activation]);
+        assert!(!has[weight]);
+        assert!(!has[intermediate]);
+        // An intermediate marks its own segment.
+        let layout = placed(5, SegRole::Intermediate, intermediate);
+        assert!(layout.step_bound_segs().0[intermediate]);
+    }
+
+    /// A synthetic minted during emission counts as the intermediate it is — the runtime walks
+    /// the baked places list, synthetics included, so the fold must count them too or the
+    /// Intermediate segment's verdict would depend on whether a real intermediate happens to sit
+    /// beside them.
+    #[test]
+    fn a_synthetic_marks_the_intermediate_segment() {
+        let mut layout = placed(1, SegRole::Weight, SegRole::Weight.segment());
+        assert!(!layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
+        layout.synth.get_mut().take(
+            "t1_sq".to_string(),
+            std::num::NonZeroU64::new(128).expect("128 B"),
+        );
+        assert!(layout.step_bound_segs().0[SegRole::Intermediate.segment()]);
+    }
+}
+
+#[cfg(test)]
 mod pool_rows_tests {
     use super::*;
     use crate::superdsc_opspec::{Fp8, Fp16};
@@ -1702,7 +1868,7 @@ mod pool_rows_tests {
                 role: SegRole::Kv,
                 segment: SegRole::Kv.segment(),
                 bank: 0,
-                offset: 0,
+                offset: FlitOffset::mint(0),
                 size: bytes,
             },
         );
@@ -1736,7 +1902,7 @@ mod pool_rows_tests {
                 role: SegRole::Kv,
                 segment: SegRole::Kv.segment(),
                 bank: 0,
-                offset: 8 * 128,
+                offset: FlitOffset::mint(8 * 128),
                 size: 8 * 128,
             },
         );
@@ -1756,7 +1922,7 @@ mod row_outermost_tests {
             role: SegRole::Kv,
             segment: SegRole::Kv.segment(),
             bank: 0,
-            offset: 0,
+            offset: FlitOffset::mint(0),
             size,
         }
     }

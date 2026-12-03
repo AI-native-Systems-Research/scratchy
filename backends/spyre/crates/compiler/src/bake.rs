@@ -1824,12 +1824,13 @@ fn placement_tokens(
     let (segment, bank, offset, size) = (
         proc_macro2::Literal::u32_unsuffixed(*segment),
         proc_macro2::Literal::u32_unsuffixed(*bank),
-        proc_macro2::Literal::u64_unsuffixed(*offset),
+        proc_macro2::Literal::u64_unsuffixed(offset.get()),
         proc_macro2::Literal::u64_unsuffixed(*size),
     );
     quote! {
         __KPlacement {
-            id: #id, segment: #segment, bank: #bank, offset: #offset, size: #size,
+            id: #id, segment: #segment, bank: #bank,
+            offset: __KFlitOffset::mint(#offset), size: #size,
             is_logits: #is_logits,
         }
     }
@@ -2035,6 +2036,7 @@ fn layout_tokens<'b>(
         lx_prob_pin_bytes,
         lx_pin_window_bytes,
         num_sources,
+        step_bound_segs,
         resident_source_tids,
     } = l;
     let segs = segment_bytes
@@ -2080,6 +2082,9 @@ fn layout_tokens<'b>(
     // reads them off the bundle it runs rather than off another graph's wiring (the mint's
     // renumbering makes the two differ; see the layout field's own doc).
     let nsrc = proc_macro2::Literal::u32_unsuffixed(*num_sources);
+    // ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the layout's own fold, baked as one bool per
+    // segment so the card reads the verdict and never re-derives it from the placements.
+    let sbs = step_bound_segs.0.iter().map(|b| quote! { #b });
     let res = resident_source_tids
         .iter()
         .map(|t| proc_macro2::Literal::u32_unsuffixed(*t));
@@ -2114,6 +2119,7 @@ fn layout_tokens<'b>(
             lx_prob_pin_bytes: #lxpp,
             lx_pin_window_bytes: #lxpw,
             num_sources: #nsrc,
+            step_bound_segs: ::scratchy_target_spyre::bundle_code::StepBoundSegs([#(#sbs),*]),
             resident_source_tids: ::std::borrow::Cow::Borrowed(&[#(#res),*]),
         }
     }
@@ -3110,7 +3116,7 @@ fn kv_layer_map<T: ktir_superdsc::collective::Tp>(
                 walk.layout
                     .placements
                     .get(&pool.tid)
-                    .map(|p| (p.segment, p.bank, p.offset, p.size))
+                    .map(|p| (p.segment, p.bank, p.offset.get(), p.size))
             })
             .collect(),
     )
@@ -6729,7 +6735,7 @@ mod tests {
             id: PlaceId::Act(tid),
             segment: 3,
             bank: 0,
-            offset,
+            offset: scratchy_target_spyre::bundle_code::FlitOffset::mint(offset),
             size: 128,
             is_logits: false,
         };

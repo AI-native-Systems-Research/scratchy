@@ -276,7 +276,7 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{KvBank, WeightTail};
+pub use ktir_superdsc::placement::{FLIT_BYTES, FlitOffset, KvBank, StepBoundSegs, WeightTail};
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -302,9 +302,10 @@ pub struct Placement {
     /// 0 for every tensor of every bundle whose weights fit one region — which is every bundle that
     /// worked before banking existed, so their placements are byte-identical.
     pub bank: u32,
-    /// Byte offset WITHIN the segment region (128 B aligned) — and within its BANK, when `bank` is
+    /// Byte offset WITHIN the segment region — and within its BANK, when `bank` is
     /// set: each bank is packed from 0, so this is what the descriptor bakes either way.
-    pub offset: u64,
+    /// A [`FlitOffset`]: on the device's flit grid by the mint that made it.
+    pub offset: FlitOffset,
     /// Byte size.
     pub size: u64,
     /// This is the graph result read back each step (`SegRole::Logits`).
@@ -517,6 +518,12 @@ pub struct BundleLayout<'a> {
     /// actually runs, the `SegRole::Logits` law: a bundle-stated fact survives renumbering
     /// because each bundle states its own.
     pub num_sources: u32,
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict ([`StepBoundSegs`], stated
+    /// once over the placements the bake packed), read by the card as the law that decides which
+    /// slots keep a host shadow after prepare. Never re-derived at load: the deleted walk combined
+    /// the session's bind history (`weight_ids`) with a reserved-tid predicate to reconstruct what
+    /// the placement pass's own roles had said all along.
+    pub step_bound_segs: StepBoundSegs,
     /// ⭐ THE SOURCES NO PER-STEP BIND FILLS — prefix-KV caches and load-time constant tables,
     /// the ids the completeness check excuses. The bake derives them from the same nodes the
     /// wiring's `layers`/`load_consts` lists derive from, and asserts each is a real source of
@@ -1641,7 +1648,7 @@ mod tests {
                     id: PlaceId::Act(788),
                     segment: 4,
                     bank: 0,
-                    offset: 0,
+                    offset: FlitOffset::mint(0),
                     size: 98304,
                     is_logits: true,
                 },
@@ -1649,7 +1656,7 @@ mod tests {
                     id: PlaceId::Act(728).synth(SynthRole::Sq16).place(),
                     segment: 0,
                     bank: 0,
-                    offset: 4096,
+                    offset: FlitOffset::mint(4096),
                     size: 2048,
                     is_logits: false,
                 },
@@ -1661,7 +1668,8 @@ mod tests {
         assert_eq!(
             l.place(PlaceId::Act(728).synth(SynthRole::Sq16).place())
                 .unwrap()
-                .offset,
+                .offset
+                .get(),
             4096
         );
         // ⛔ THE ONE THAT MATTERS. `t728_sq16` shares tid 728, so a tid-only key would return it

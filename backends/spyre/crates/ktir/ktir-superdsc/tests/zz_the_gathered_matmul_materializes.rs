@@ -41,7 +41,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// `[m=8, k=64] · [64, 64] -> [8, 64]` over a `[128, 64]` V table gathered by a `[64]` i32 index —
 /// the rung-4 fixture's own geometry (M=8, K=64, V=128, HEAD_DIM=64), the smallest shape every
@@ -316,7 +316,7 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
                 segment: 3,
                 bank: 0,
                 // Distinct offsets inside seg3, so no two parameters share a base.
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );

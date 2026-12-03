@@ -33,9 +33,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::EmittedOp;
+use ktir_superdsc::extent::Extent;
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::reserved_tids::{PAGED_INT32_ZERO_TID, RESERVED_TID_FLOOR};
 use ktir_superdsc::superdsc_opspec::{Df, Fp8, Fp16, StickExtent};
 use scratchy_triton_splice::{
@@ -159,7 +160,7 @@ fn f16_at(layout: &BundleLayout, tid: u32, vals: &[f32]) -> Result<Vec<u8>> {
 /// segment sizes) and the trips compiled into it by the bake's own compile.
 fn bake(dir: &Path, ops: &[EmittedOp<W1>], layout: &BundleLayout) -> Result<()> {
     let _ = std::fs::remove_dir_all(dir);
-    triton_ktir_superdsc::bake::write_placements(dir, layout)
+    triton_ktir_superdsc::launch_map::write_placements(dir, layout)
         .map_err(|e| anyhow!("{}: {e}", dir.display()))?;
     triton_ktir_superdsc::bake::compile(dir, ops).map_err(|e| anyhow!("{}: {e}", dir.display()))
 }
@@ -291,7 +292,7 @@ fn reference_pool(root: &Path, which: u32) -> Result<Vec<u8>> {
                 role,
                 segment: seg,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );
@@ -302,8 +303,8 @@ fn reference_pool(root: &Path, which: u32) -> Result<Vec<u8>> {
     let op = ktir_superdsc::emit::assemble_convert::<W1>(
         "qfp8ch_ref",
         "qfp8ch",
-        POOL_ROWS,
-        HD,
+        Extent::lit(POOL_ROWS),
+        Extent::lit(HD),
         &ktir_superdsc::emit::rb(&act_name(src), POOL_ROWS, HD),
         &ktir_superdsc::emit::rb_df(&act_name(dst), POOL_ROWS, HD, Df::Fp8),
         &mut sym,

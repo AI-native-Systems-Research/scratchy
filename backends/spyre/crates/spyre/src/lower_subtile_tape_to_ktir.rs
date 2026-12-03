@@ -3710,7 +3710,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 continue;
             };
             if p0.segment == w_seg && matches!(p0.role, SegRole::Weight) {
-                let entry = (pj.bank as u8, pj.offset.wrapping_sub(p0.offset));
+                let entry = (pj.bank as u8, pj.offset.get().wrapping_sub(p0.offset.get()));
                 if let Some(prev) = w_entry
                     && prev != entry
                 {
@@ -3744,7 +3744,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             };
             if p0.segment == w_seg
                 && matches!(p0.role, SegRole::Weight)
-                && (pj.bank as u8 != wb || pj.offset != wo.wrapping_add(p0.offset))
+                && (pj.bank as u8 != wb || pj.offset.get() != wo.wrapping_add(p0.offset.get()))
             {
                 return Err(SuperDscError(format!(
                     "reroll-superdsc: per-layer weight t{tid} (layer {layer} of body {body}, \
@@ -3755,10 +3755,10 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                     tid = tids[iter as usize],
                     layer = launch_layer[li],
                     bank = pj.bank,
-                    off = pj.offset,
-                    want = wo.wrapping_add(p0.offset),
+                    off = pj.offset.get(),
+                    want = wo.wrapping_add(p0.offset.get()),
                     wo = wo,
-                    base = p0.offset,
+                    base = p0.offset.get(),
                     body = body,
                     iter = iter,
                     wb = wb,

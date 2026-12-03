@@ -51,7 +51,8 @@ struct PlaceRow {
 }
 
 /// One `synth` entry: an intermediate the lowering minted, with the segment and offset it was
-/// bump-allocated at. Written by `bake::write_placements` so a host can read a STAGE off the card.
+/// bump-allocated at. Written by `launch_map::write_placements` so a host can read a STAGE off the
+/// card.
 #[derive(Debug, serde::Deserialize)]
 struct SynthRow {
     name: String,
@@ -63,6 +64,12 @@ struct SynthRow {
 #[derive(Debug, serde::Deserialize)]
 struct PlacementsFile {
     segment_bytes: Vec<u64>,
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over its own placements
+    /// (`BundleLayout::step_bound_segs`, the ONE statement of the shadow law's verdict), written
+    /// by `launch_map::write_placements` so this reads it instead of re-deriving it from the rows. A
+    /// fixed `[bool; NUM_SEGMENTS]`: the count is the type's own, so a file that states another
+    /// length is a parse error here, never a runtime walk over it.
+    step_bound_segs: [bool; scratchy_target_spyre::bundle_code::NUM_SEGMENTS],
     places: Vec<PlaceRow>,
     #[serde(default)]
     synth: Vec<SynthRow>,
@@ -431,18 +438,32 @@ fn run_loaded(
     let places: Vec<scratchy_target_spyre::bundle_code::Placement> = pf
         .places
         .iter()
-        .map(|p| scratchy_target_spyre::bundle_code::Placement {
-            id: ktir_superdsc::place::PlaceId::Act(p.tid),
-            segment: p.segment,
-            bank: p.bank,
-            offset: p.offset,
-            size: p.size,
-            // ⛔ READ OFF THE PRODUCER'S ROLE, NOT GUESSED FROM THE SEGMENT. The read-back tensor is
-            // whichever the producer marked `Logits`; a launcher that picked "the last place" or "the
-            // highest segment" would read the wrong buffer on any bundle whose output is not last.
-            is_logits: p.role == "Logits",
+        .map(|p| {
+            // The door into the flit grid is the mint's own refusal, stated as a PARSE ERROR of
+            // the file — an outside producer's off-grid offset is a malformed launch map, not a
+            // panic of the runner that read it.
+            let offset =
+                scratchy_target_spyre::bundle_code::FlitOffset::new(p.offset).ok_or_else(|| {
+                    anyhow!(
+                        "placements.json places t{} at offset {}, off the {} B flit grid",
+                        p.tid,
+                        p.offset,
+                        scratchy_target_spyre::bundle_code::FLIT_BYTES
+                    )
+                })?;
+            Ok(scratchy_target_spyre::bundle_code::Placement {
+                id: ktir_superdsc::place::PlaceId::Act(p.tid),
+                segment: p.segment,
+                bank: p.bank,
+                offset,
+                size: p.size,
+                // ⛔ READ OFF THE PRODUCER'S ROLE, NOT GUESSED FROM THE SEGMENT. The read-back tensor is
+                // whichever the producer marked `Logits`; a launcher that picked "the last place" or "the
+                // highest segment" would read the wrong buffer on any bundle whose output is not last.
+                is_logits: p.role == "Logits",
+            })
         })
-        .collect();
+        .collect::<Result<_>>()?;
     let out_ids: Vec<u32> = pf
         .places
         .iter()
@@ -494,6 +515,10 @@ fn run_loaded(
         // single-kernel bundle has no prefix-KV cache for the device to fill and no load-time
         // constant tables for an owner to bind.
         resident_source_tids: std::borrow::Cow::Owned(Vec::new()),
+        // The bake's own verdict, read off the file — never re-derived from the parsed rows (the
+        // fold lives once, in `BundleLayout::step_bound_segs`, and the producer wrote its answer
+        // here). The file's count is the parse's own: a wrong length never reaches this line.
+        step_bound_segs: scratchy_target_spyre::bundle_code::StepBoundSegs(pf.step_bound_segs),
     };
 
     println!("  parsed segment_bytes {:?}", segment_bytes);

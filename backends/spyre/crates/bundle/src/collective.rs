@@ -170,19 +170,21 @@ pub fn baked_window<T: Tp>(
                 bank: block.bank,
             });
         }
-        if block.size != first.size || block.offset != first.offset + i as u64 * first.size {
+        if block.size != first.size
+            || block.offset.get() != first.offset.get() + i as u64 * first.size
+        {
             return Err(SendUnplaced::WindowCutsApart {
                 cut,
-                offset: block.offset,
+                offset: block.offset.get(),
                 size: block.size,
             });
         }
     }
     Payload::new(first.size)
-        .and_then(|block| RecvWindow::new(first.offset, block))
+        .and_then(|block| RecvWindow::new(first.offset.get(), block))
         .map(Some)
         .ok_or(SendUnplaced::Misaligned {
-            offset: first.offset,
+            offset: first.offset.get(),
         })
 }
 
@@ -223,7 +225,7 @@ impl<T: Tp> TpSend<T> {
             });
         }
         for r in ranks::<T>()
-            .map(|p| operand.offset + consume.send_fragment(p).byte_offset())
+            .map(|p| operand.offset.get() + consume.send_fragment(p).byte_offset())
             .chain([landing])
         {
             if !r.is_multiple_of(FLIT_BYTES) {
@@ -234,7 +236,7 @@ impl<T: Tp> TpSend<T> {
             consume,
             // `Placement::segment` is below `NUM_SEGMENTS`.
             source_segment: operand.segment as u8,
-            source_offset: operand.offset,
+            source_offset: operand.offset.get(),
             window_offset: landing,
             // A peer's fragment within one block is within the block's slots (`RecvWindow::new`).
             bytes: CutPayload::new(bytes).ok_or(SendUnplaced::WindowTooSmall {
@@ -451,7 +453,7 @@ mod tests {
             id,
             segment,
             bank: 0,
-            offset,
+            offset: crate::FlitOffset::mint(offset),
             size,
             is_logits: false,
         }
@@ -690,12 +692,12 @@ mod tests {
         // The first block of cut 1 — sender 0's — moved off the window.
         let cut1 = <W2 as World>::RANKS as usize;
         let mut apart = window();
-        apart[cut1].offset += FLIT_BYTES;
+        apart[cut1].offset = crate::FlitOffset::mint(apart[cut1].offset.get() + FLIT_BYTES);
         assert_eq!(
             refusal(with(apart.clone(), operand())),
             SendUnplaced::WindowCutsApart {
                 cut: 1,
-                offset: apart[cut1].offset,
+                offset: apart[cut1].offset.get(),
                 size: apart[cut1].size
             }
         );
@@ -724,9 +726,9 @@ mod tests {
                 size: whole - FLIT_BYTES
             }
         );
-        assert_eq!(
-            refusal(with(window(), placed(crate::PlaceId::Act(7), 0, 64, whole))),
-            SendUnplaced::Misaligned { offset: 64 }
-        );
+        // `Misaligned`'s placement-base path is proven by the type now: `placed` mints through
+        // `FlitOffset`, which refuses an off-grid base at construction, so no test can hand
+        // `resolve` one (this arm used to place the operand at 64 B). The refusal still guards
+        // the SEND's own arithmetic — a base on the grid plus an off-grid fragment offset.
     }
 }

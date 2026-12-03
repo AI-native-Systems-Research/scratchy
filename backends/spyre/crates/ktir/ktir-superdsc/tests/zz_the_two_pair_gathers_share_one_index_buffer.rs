@@ -32,7 +32,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// The two-pair program at the sibling file's own geometry (`M=8, K=64,
 /// HEAD=64`, 64-entry gathers): TWO tables gathered through ONE ids buffer,
@@ -281,7 +281,7 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );

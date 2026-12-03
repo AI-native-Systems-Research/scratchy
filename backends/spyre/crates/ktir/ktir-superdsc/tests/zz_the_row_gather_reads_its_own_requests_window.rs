@@ -40,7 +40,7 @@ use ktir_core::ir::IRFunction;
 use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, embed_row_gather};
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::PlaceId;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// The b2 geometry at the smallest shape that lowers: `hidden = 128` (two
 /// one-stick row-gather entries, `l_sticks = 1`), `vocab = 512` (eight slabs),
@@ -123,7 +123,7 @@ fn layout() -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: 0x10000 * (i as u64 + 1),
+                offset: FlitOffset::mint(0x10000 * (i as u64 + 1)),
                 size: bytes,
             },
         );

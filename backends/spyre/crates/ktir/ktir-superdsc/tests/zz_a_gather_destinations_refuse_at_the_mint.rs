@@ -31,7 +31,7 @@
 use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{assemble_gather_copy, gather_copy_opspec};
 use ktir_superdsc::place::{PlaceId, SynthRole};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// The test pool: head count and width as the raw fixture numbers, minted through the pool's
 /// own typed doors (nonzero, whole sticks) — the refusals live in the types, not the fixture.
@@ -92,7 +92,7 @@ fn layout_placing(tid: u32, size: u64) -> BundleLayout {
             role: SegRole::Activation,
             segment: 3,
             bank: 0,
-            offset: 0,
+            offset: FlitOffset::mint(0),
             size,
         },
     );

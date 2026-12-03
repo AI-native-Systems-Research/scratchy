@@ -1073,7 +1073,7 @@ mod tests {
     /// matched no placement and the executor's name-keyed lookup silently skipped it.
     #[test]
     fn a_step_whose_tensor_was_never_placed_is_reported() {
-        use crate::bundle_code::{BundleLayout, Placement};
+        use crate::bundle_code::{BundleLayout, FlitOffset, Placement};
         let sh = ForwardShape { rows: 1, ..shape() };
         let bound: Vec<PlaceId> = sh
             .steps()
@@ -1085,7 +1085,7 @@ mod tests {
             id,
             segment: 0,
             bank: 0,
-            offset: 0,
+            offset: FlitOffset::mint(0),
             size: 64,
             is_logits: false,
         };

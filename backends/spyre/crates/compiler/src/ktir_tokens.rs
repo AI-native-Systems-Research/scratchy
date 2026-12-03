@@ -39,7 +39,8 @@ pub fn preamble() -> proc_macro2::TokenStream {
         };
         #[allow(unused_imports)]
         use ::scratchy_target_spyre::bundle_code::{
-            Elementwise as __KElem, KernelWeight as __KWeight, LaunchProgram as __KProg,
+            Elementwise as __KElem, FlitOffset as __KFlitOffset, KernelWeight as __KWeight,
+            LaunchProgram as __KProg,
             OpLocalRole as __KOpLocal, PlaceId as __KPlace, PlaceRow as __KRow, PlaceTable as __KPlaceTable,
             Placement as __KPlacement, Places as __KPlaces, Program as __KProgram,
             SynthRole as __KRole, WalkArm as __KArm,

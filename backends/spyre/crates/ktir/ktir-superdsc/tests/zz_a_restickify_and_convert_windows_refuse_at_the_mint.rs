@@ -28,7 +28,7 @@ use ktir_superdsc::emit::{
     try_assemble_restickify_transpose_2d,
 };
 use ktir_superdsc::place::PlaceId;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::sdsc_abstract::{
     KtTileFeats, KtTileSlots, RowBlockedTag, RowWindow, StickLayout, Stk,
 };
@@ -54,7 +54,7 @@ fn layout_placing(entries: &[(u32, u64)]) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: 0,
+                offset: FlitOffset::mint(0),
                 size,
             },
         );

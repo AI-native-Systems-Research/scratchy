@@ -799,7 +799,7 @@ mod tests {
             let cut = ops.iter().find_map(|e| e.tp_consume).unwrap().cut;
             let at = |tid: u32| {
                 let p = layout.placements[&tid];
-                (SEGMENT_OFFSETS[p.segment] + p.offset, p.size)
+                (SEGMENT_OFFSETS[p.segment] + p.offset.get(), p.size)
             };
             for me in ranks::<T>() {
                 let starts: Vec<u64> = rank_group_starts(&ops, me.get(), true)
@@ -895,7 +895,7 @@ mod tests {
                 .cut;
             let at = |tid: u32| {
                 let p = layout.placements[&tid];
-                SEGMENT_OFFSETS[p.segment] + p.offset
+                SEGMENT_OFFSETS[p.segment] + p.offset.get()
             };
             for me in ranks::<T>() {
                 let starts: Vec<u64> = rank_group_starts(&ops, me.get(), true)
@@ -959,7 +959,7 @@ mod tests {
             .unwrap();
             let at = |tid: u32| {
                 let p = layout.placements[&tid];
-                SEGMENT_OFFSETS[p.segment] + p.offset
+                SEGMENT_OFFSETS[p.segment] + p.offset.get()
             };
             let cut = ops.iter().find_map(|e| e.tp_consume).unwrap().cut;
             let out = at(ir.result.index() as u32);
@@ -1035,7 +1035,7 @@ mod tests {
                 .tensor
                 .index() as u32;
             let p = layout.placements[&partial];
-            let at_partial = SEGMENT_OFFSETS[p.segment] + p.offset;
+            let at_partial = SEGMENT_OFFSETS[p.segment] + p.offset.get();
             for me in ranks::<T>() {
                 let c = ops
                     .iter()
@@ -1101,7 +1101,7 @@ mod tests {
                 .tensor
                 .index() as u32;
             let p = layout.placements[&partial];
-            let at_partial = SEGMENT_OFFSETS[p.segment] + p.offset;
+            let at_partial = SEGMENT_OFFSETS[p.segment] + p.offset.get();
             let lc = 2048 / T::RANKS;
             for me in ranks::<T>() {
                 let c = ops
@@ -1383,7 +1383,7 @@ mod tests {
                 .collect();
             let first = layout.placements[&blocks[0]];
             assert_eq!(first.segment, SegRole::Weight.segment());
-            assert_eq!(first.offset % 128, 0);
+            // `first.offset` is a `FlitOffset`: on the 128 B grid by its mint, not by this check.
             let hidden = CollectiveOperand::new(CollectiveRows::Tokens, 2048);
             assert_eq!(
                 first.size,
@@ -1393,16 +1393,23 @@ mod tests {
             for (i, tid) in blocks.iter().enumerate() {
                 let p = layout.placements[tid];
                 assert_eq!((p.segment, p.bank, p.size), (first.segment, 0, first.size));
-                assert_eq!(p.offset, first.offset + i as u64 * first.size, "block {i}");
+                assert_eq!(
+                    p.offset.get(),
+                    first.offset.get() + i as u64 * first.size,
+                    "block {i}"
+                );
             }
             let weights_end = layout
                 .placements
                 .values()
                 .filter(|p| !blocks.contains(&p.tid) && p.segment == first.segment)
-                .map(|p| p.offset + p.size)
+                .map(|p| p.offset.get() + p.size)
                 .max()
                 .unwrap_or(0);
-            assert!(first.offset >= weights_end, "the window overlaps a weight");
+            assert!(
+                first.offset.get() >= weights_end,
+                "the window overlaps a weight"
+            );
         }
         check::<TpWorld<2>>(&weight_ids);
         check::<TpWorld<4>>(&weight_ids);

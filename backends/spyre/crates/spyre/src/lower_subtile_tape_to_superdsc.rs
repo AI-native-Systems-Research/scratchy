@@ -204,7 +204,7 @@ pub use ktir_superdsc::reserved_tids::{
 // stayed right here. That is the seam: a third-party producer builds the same struct from its own
 // facts.
 pub use ktir_superdsc::placement::{
-    BundleLayout, KvBank, RetileDescriptor, SegRole, SynthAlloc, TensorPlacement,
+    BundleLayout, FlitOffset, KvBank, RetileDescriptor, SegRole, SynthAlloc, TensorPlacement,
     WEIGHT_SPILL_SEGS, WeightTail, align128, syn, synth_footprint_bytes,
 };
 // ⭐⭐⭐ AND THE EMITTER ITSELF NOW LIVES IN `ktir_superdsc::emit` — `emit_sdsc`/`emit_sdsc_tiled`, the
@@ -315,15 +315,8 @@ fn audit_layout_addresses(
             fail.push(format!("{}: segment {seg} does not exist", p.id));
             continue;
         }
-        if p.offset % 128 != 0 {
-            fail.push(format!(
-                "{} is at offset {} in seg{seg}, which is not 128-byte aligned — its device \
-                 address is written in flits and would truncate to {}",
-                p.id,
-                p.offset,
-                (p.offset / 128) * 128
-            ));
-        }
+        // A placement's offset is a `FlitOffset` — on the device's flit grid by the mint that
+        // made it — so the alignment law needs no check here: the type states it once.
         if p.size == 0 {
             fail.push(format!(
                 "{} has size 0 in seg{seg} — the device reads a zero length as 2^27 flits (16 GiB)",
@@ -341,12 +334,12 @@ fn audit_layout_addresses(
             ));
             continue;
         };
-        if p.offset + p.size > cap {
+        if p.offset.get() + p.size > cap {
             fail.push(format!(
                 "{} spans [{}, {}) of seg{seg} bank {}, which is only {cap} B",
                 p.id,
-                p.offset,
-                p.offset + p.size,
+                p.offset.get(),
+                p.offset.get() + p.size,
                 p.bank,
             ));
         }
@@ -393,7 +386,7 @@ pub fn ladder_stages_one_layout(ceiling: &BundleLayout, rung: &BundleLayout) -> 
         l.placements
             .values()
             .filter(|p| matches!(p.role, SegRole::Activation) && p.tid != KV_BLOCK_INDEX_TID)
-            .map(|p| (p.tid, p.segment, p.offset, p.size))
+            .map(|p| (p.tid, p.segment, p.offset.get(), p.size))
             .collect()
     };
     let (c, r) = (staged(ceiling), staged(rung));
@@ -1008,7 +1001,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 // Bank 0 — every placement is packed into one region here, and `bank_weight_segment`
                 // is the ONE pass that ever moves a weight to another bank.
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size: sz,
             },
         );
@@ -1119,7 +1112,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 && matches!(p.role, SegRole::Weight)
                 && per_layer_tids.contains(&p.tid)
         })
-        .map(|p| align128(p.offset + p.size))
+        .map(|p| align128(p.offset.get() + p.size))
         .max()
         .unwrap_or(0);
     let (weight_bank_bytes, weight_tail) = if per_layer_block_end <= bundle::MAX_SEGMENT_BYTES {
@@ -1198,7 +1191,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                         role: SegRole::Weight,
                         segment: w,
                         bank: 0,
-                        offset: window.block_offset(cut, from),
+                        offset: FlitOffset::mint(window.block_offset(cut, from)),
                         size: window.block().get(),
                     },
                 );
@@ -1230,7 +1223,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 bank: 0,
                 role: SegRole::Activation,
                 segment: seg,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size: sz,
             },
         );
@@ -1299,7 +1292,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     bank: 0,
                     role: SegRole::Activation,
                     segment: seg,
-                    offset: off,
+                    offset: FlitOffset::mint(off),
                     size: sz,
                 },
             );
@@ -1374,7 +1367,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 bank: 0,
                 role: SegRole::Activation,
                 segment: seg,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size: sz,
             },
         );
@@ -1406,7 +1399,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 bank: 0,
                 role: SegRole::Activation,
                 segment: a,
-                offset: hoff,
+                offset: FlitOffset::mint(hoff),
                 size: sz,
             },
         );
@@ -1420,7 +1413,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 bank: 0,
                 role: SegRole::Activation,
                 segment: a,
-                offset: ioff,
+                offset: FlitOffset::mint(ioff),
                 size: sz,
             },
         );
@@ -1448,7 +1441,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     role: SegRole::Activation,
                     segment: a,
                     bank: 0,
-                    offset: off,
+                    offset: FlitOffset::mint(off),
                     size: sz,
                 },
             );
@@ -1515,7 +1508,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 role: SegRole::Intermediate,
                 segment: seg,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size: nbytes(tid),
             },
         );
@@ -1628,7 +1621,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 role: SegRole::Activation,
                 segment: a,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size: 2,
             },
         );
@@ -1660,7 +1653,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                     role,
                     segment: seg,
                     bank: 0,
-                    offset: off,
+                    offset: FlitOffset::mint(off),
                     size,
                 },
             );
@@ -1848,7 +1841,7 @@ fn spill_weight_tail(
     let high_water = |pl: &std::collections::BTreeMap<u32, TensorPlacement>| -> u64 {
         pl.values()
             .filter(|p| p.segment == w_seg)
-            .map(|p| align128(p.offset + p.size))
+            .map(|p| align128(p.offset.get() + p.size))
             .max()
             .unwrap_or(0)
     };
@@ -1925,7 +1918,7 @@ fn spill_weight_tail(
         }
         let p = placements.get_mut(&tid).expect("tid came from this map");
         p.segment = spill;
-        p.offset = off;
+        p.offset = FlitOffset::mint(off);
         seg_bytes[spill] = align128(off + sz);
         seg_bytes[w_seg] = high_water(placements);
         moved.push((tid, spill, sz));
@@ -1962,7 +1955,7 @@ fn weight_tail_of_placements(
     placements
         .values()
         .filter(|p| p.segment == spill_slot && matches!(p.role, SegRole::Weight))
-        .map(|p| align128(p.offset + p.size))
+        .map(|p| align128(p.offset.get() + p.size))
         .max()
         .map_or(WeightTail::InPlace, |bytes| WeightTail::Spilled {
             segment: spill_slot as u32,
@@ -1996,7 +1989,7 @@ mod weight_tail_tests {
                     role: SegRole::Weight,
                     segment: w,
                     bank: 0,
-                    offset,
+                    offset: FlitOffset::mint(offset),
                     size,
                 },
             );
@@ -2022,7 +2015,10 @@ mod weight_tail_tests {
                 bytes: 419_430_400
             }
         );
-        assert_eq!((placements[&41].segment, placements[&41].offset), (6, 0));
+        assert_eq!(
+            (placements[&41].segment, placements[&41].offset.get()),
+            (6, 0)
+        );
         assert_eq!(placements[&40].segment, SegRole::Weight.segment());
         assert_eq!(weight_tail_of_placements(&placements), tail);
     }
@@ -2068,7 +2064,7 @@ type KvPoolBanks = (Vec<u64>, std::collections::BTreeMap<u32, Vec<KvBank>>);
 /// starts where the one before it ended. No public constructor; the fields are private.
 #[derive(Clone, Copy, Debug)]
 struct KvSlot {
-    offset: u64,
+    offset: FlitOffset,
 }
 
 /// ⭐ A KV BANK CARVED FRONT TO BACK — the one writer of KV offsets, the KV twin of `SynthAlloc`:
@@ -2086,7 +2082,9 @@ impl KvCarve {
 
     /// The next slot: `bytes` wide, starting where the last one ended.
     fn take(&mut self, bytes: u64) -> KvSlot {
-        let slot = KvSlot { offset: self.next };
+        let slot = KvSlot {
+            offset: FlitOffset::mint(self.next),
+        };
         self.next = align128(self.next + bytes);
         slot
     }
@@ -2242,18 +2240,18 @@ pub fn place_kv_pools_at<T: ktir_superdsc::collective::Tp>(
         let Some(p) = layout.placements.get_mut(&step.kv_row_pool()) else {
             continue;
         };
-        if align128(p.offset + p.size) != layout.segment_bytes[p.segment] {
+        if align128(p.offset.get() + p.size) != layout.segment_bytes[p.segment] {
             return Err(SuperDscError(format!(
                 "t{}: the row pool ends at {} of seg{}, which runs to {} — it grows in place only as \
                  its segment's last placement",
                 p.tid,
-                align128(p.offset + p.size),
+                align128(p.offset.get() + p.size),
                 p.segment,
                 layout.segment_bytes[p.segment]
             )));
         }
         p.size = step.card_kv_row_pool_bytes();
-        layout.segment_bytes[p.segment] = align128(p.offset + p.size);
+        layout.segment_bytes[p.segment] = align128(p.offset.get() + p.size);
     }
     Ok(())
 }
@@ -2471,7 +2469,7 @@ fn bank_weight_segment(
     // immutable borrow across the re-placement's `get_mut`, and pre-copying every launch's span into
     // a side table would duplicate the walk. The map is threaded explicitly instead.
     let off_of = |m: &std::collections::BTreeMap<u32, TensorPlacement>, t: &u32| -> Option<u64> {
-        m.get(t).map(|p| p.offset)
+        m.get(t).map(|p| p.offset.get())
     };
     // Every launch, as the tid list it must keep together: one per (class, iteration), in the
     // class's own iteration order.
@@ -2549,7 +2547,7 @@ fn bank_weight_segment(
             .iter()
             .map(|&t| {
                 let p = placements.get(&t).expect("tid came from this map");
-                (t, p.offset, p.size)
+                (t, p.offset.get(), p.size)
             })
             .collect();
         let lo = offs.iter().map(|(_, o, _)| *o).min().unwrap_or(0);
@@ -2577,7 +2575,7 @@ fn bank_weight_segment(
         for (t, o, _sz) in &offs {
             let p = placements.get_mut(t).expect("tid came from this map");
             p.bank = cur_bank as u32;
-            p.offset = *o - lo + cur_end;
+            p.offset = FlitOffset::mint(*o - lo + cur_end);
         }
         cur_end += span;
         bank_bytes[cur_bank] = cur_end;
@@ -2612,7 +2610,7 @@ fn bank_weight_segment(
     for tid in &tail {
         let p = placements.get_mut(tid).expect("tid came from this map");
         p.bank = tail_bank as u32;
-        p.offset = cur;
+        p.offset = FlitOffset::mint(cur);
         cur = align128(cur + p.size);
         bank_bytes[tail_bank] = cur;
     }
@@ -8032,6 +8030,12 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // The graph's own wiring facts — see the destructure above.
         num_sources: *num_sources,
         resident_source_tids: std::borrow::Cow::Owned(resident_source_tids.clone()),
+        // ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the layout's own fold over its final
+        // placements (synthetics included: emission has finished by the time this bakes), stated
+        // once at the bake and read by the card as the shadow law. The runtime never re-derives
+        // it — the deleted load-time walk reconstructed this same verdict from the session's bind
+        // history and a reserved-tid predicate.
+        step_bound_segs: l.step_bound_segs(),
     }
 }
 
@@ -10057,7 +10061,8 @@ mod tests {
                 "t{tid} lands in ITS ROLE's segment"
             );
             assert_eq!(
-                p.offset, 0,
+                p.offset.get(),
+                0,
                 "t{tid} is the only tensor in that segment, so it packs at 0"
             );
             assert!(
@@ -10073,7 +10078,7 @@ mod tests {
             );
             assert_eq!(
                 layout.segment_bytes[p.segment],
-                align128(p.offset + p.size),
+                align128(p.offset.get() + p.size),
                 "segment {} is sized to its packed contents, 128 B aligned",
                 p.segment
             );
@@ -10087,7 +10092,7 @@ mod tests {
             by_seg
                 .entry(p.segment)
                 .or_default()
-                .push((p.offset, p.size));
+                .push((p.offset.get(), p.size));
         }
         for ranges in by_seg.values() {
             for (i, &(o1, s1)) in ranges.iter().enumerate() {
@@ -11747,7 +11752,7 @@ mod tests {
                     role: SegRole::Activation,
                     segment: 0,
                     bank: 0,
-                    offset: u64::from(tid) * 0x10000,
+                    offset: FlitOffset::mint(u64::from(tid) * 0x10000),
                     size: 8 * 64 * 2,
                 },
             );
@@ -11920,8 +11925,8 @@ mod tests {
                     bundle::collective::TpSend {
                         consume,
                         source_segment: operand.segment as u8,
-                        source_offset: operand.offset,
-                        window_offset: block.offset,
+                        source_offset: operand.offset.get(),
+                        window_offset: block.offset.get(),
                         bytes: bundle::collective::CutPayload::new(bytes).unwrap(),
                         cut: consume.cut,
                     },
@@ -12152,8 +12157,8 @@ mod kv_pool_placement_tests {
         );
         for v in 0..layers {
             let (k, val) = (placements[&(1000 + v)], placements[&(2000 + v)]);
-            assert_eq!((k.bank, k.offset), (v, 0), "layer {v}'s K");
-            assert_eq!((val.bank, val.offset), (v, pool), "layer {v}'s V");
+            assert_eq!((k.bank, k.offset.get()), (v, 0), "layer {v}'s K");
+            assert_eq!((val.bank, val.offset.get()), (v, pool), "layer {v}'s V");
         }
     }
 
@@ -12173,8 +12178,12 @@ mod kv_pool_placement_tests {
             &mut placements,
         )
         .expect("the pools place");
-        assert_eq!(placements[&2000].offset, 2048, "V starts past the widest K");
-        assert_eq!(placements[&2001].offset, 2048);
+        assert_eq!(
+            placements[&2000].offset.get(),
+            2048,
+            "V starts past the widest K"
+        );
+        assert_eq!(placements[&2001].offset.get(), 2048);
     }
 
     /// A pool no per-layer table names sits in bank 0, after that bank's block — where the
@@ -12195,7 +12204,7 @@ mod kv_pool_placement_tests {
         )
         .expect("the pools place");
         let lone = placements[&9000];
-        assert_eq!((lone.bank, lone.offset), (0, 2 * pool));
+        assert_eq!((lone.bank, lone.offset.get()), (0, 2 * pool));
         assert_eq!(seg_bytes[SegRole::Kv.segment()], 3 * pool);
         assert_eq!(
             extra,

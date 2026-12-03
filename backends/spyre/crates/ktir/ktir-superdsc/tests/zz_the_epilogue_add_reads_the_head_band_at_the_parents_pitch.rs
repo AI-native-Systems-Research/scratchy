@@ -31,7 +31,7 @@ use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, elementwise};
 use ktir_superdsc::ktir_node::Elementwise;
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// The canonical instance's own tids, verbatim — the door mints `add_o{out.tid}`, so the
 /// emitted ops are named `add_o1190` exactly as the bake names them.
@@ -99,7 +99,7 @@ fn layout_placing() -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );

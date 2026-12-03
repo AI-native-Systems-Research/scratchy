@@ -32,7 +32,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::{bound_scale_of, lower_function};
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::act_name;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// The shape of the scale parameter's view — the one variable of the discriminator tests.
 #[derive(Clone, Copy, PartialEq)]
@@ -192,7 +192,7 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );
@@ -423,7 +423,7 @@ fn a_baked_scale_does_not_read_the_scale_parameter() {
                 role: SegRole::Activation,
                 segment: 2,
                 bank: 0,
-                offset: 0,
+                offset: FlitOffset::mint(0),
                 size: 2,
             },
         );
