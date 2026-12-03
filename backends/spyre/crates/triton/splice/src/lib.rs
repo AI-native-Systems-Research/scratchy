@@ -6127,27 +6127,37 @@ mod production_ktir_dump {
                 ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
             ]
         };
-        let moe_ptrs: &[(&str, &str)] = &[
-            ("desc_xr", "*fp16"),
-            ("desc_rg", "*fp16"),
-            ("desc_rw", "*fp16"),
-            ("desc_pes", "*fp16"),
-            ("desc_xe", "*fp16"),
-            ("desc_wg", "*fp8e4nv"),
-            ("desc_sg", "*fp16"),
-            ("desc_wu", "*fp8e4nv"),
-            ("desc_su", "*fp16"),
-            ("desc_wd", "*fp8e4nv"),
-            ("desc_sd", "*fp16"),
-            ("desc_o", "*fp16"),
-            ("desc_ids", "*i32"),
-            ("desc_rs", "*fp16"),
-            ("desc_act", "*fp16"),
+        // `moe.py`: both entry points at the emulator tests' small geometry.
+        let routed = |tokens: i128| -> Vec<(&'static str, Val)> {
+            vec![
+                ("TOKENS", Val::Int(tokens)),
+                ("H", Val::Int(128)),
+                ("I", Val::Int(64)),
+                ("E", Val::Int(16)),
+                ("TOP_K", Val::Int(8)),
+                ("STICK", Val::Int(64)),
+            ]
+        };
+        let routed_ptrs: &[(&str, &str)] = &[
+            ("x", "*fp16"),
+            ("router_logits", "*fp16"),
+            ("gate_w", "*fp16"),
+            ("up_w", "*fp16"),
+            ("down_w", "*fp16"),
+            ("out", "*fp16"),
         ];
         v.push((
-            "moe_fwd",
+            "moe_gathered",
             MOE,
-            spec("moe.py", "moe_fwd", moe_ptrs, &moe_ces("M", 1)),
+            spec("moe.py", "moe_gathered", routed_ptrs, &routed(1)),
+            vec![1],
+        ));
+        let persistent_ptrs: Vec<(&str, &str)> =
+            routed_ptrs.iter().copied().chain([("route_buf", "*fp16")]).collect();
+        v.push((
+            "moe_persistent",
+            MOE,
+            spec("moe.py", "moe_persistent", &persistent_ptrs, &routed(8)),
             vec![1],
         ));
         // `moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route
@@ -6310,7 +6320,9 @@ mod production_ktir_dump {
             // only from `kernels/moe.py` through KTIR, and no per-op row names a
             // program for it. Stating one in a dump driver would be routing invented
             // outside the registry.
-            "moe_fwd" | "moe_prefill_fwd" => Some("no Program variant — the MoE has no door row"),
+            "moe_gathered" | "moe_persistent" | "moe_prefill_fwd" => {
+                Some("no Program variant — the MoE has no door row")
+            }
             _ => None,
         }
     }
@@ -6513,7 +6525,7 @@ mod production_ktir_dump {
         skipped.sort_unstable();
         assert_eq!(
             skipped,
-            ["moe_fwd", "moe_prefill_fwd", "rope_fwd"],
+            ["moe_gathered", "moe_persistent", "moe_prefill_fwd", "rope_fwd"],
             "the named skips moved"
         );
     }

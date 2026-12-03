@@ -234,59 +234,69 @@ pub fn expert_slab() -> Case {
     )
 }
 
-/// `kernels/moe.py`'s signature: the router's input, gain, projection and per-expert scale;
-/// the experts' input; the three fp8 banks and their scales; the output; the scratch.
+/// `kernels/moe.py`'s `moe_gathered` signature: the token rows and router logits, the three staged
+/// expert pools, the output, then the geometry.
 const MOE: &[(&str, &str)] = &[
-    ("desc_xr", "*fp16"),
-    ("desc_rg", "*fp16"),
-    ("desc_rw", "*fp16"),
-    ("desc_pes", "*fp16"),
-    ("desc_xe", "*fp16"),
-    ("desc_wg", "*fp8e4nv"),
-    ("desc_sg", "*fp16"),
-    ("desc_wu", "*fp8e4nv"),
-    ("desc_su", "*fp16"),
-    ("desc_wd", "*fp8e4nv"),
-    ("desc_sd", "*fp16"),
-    ("desc_o", "*fp16"),
-    ("desc_ids", "*i32"),
-    ("desc_rs", "*fp16"),
-    ("desc_act", "*fp16"),
-    ("M", "constexpr"),
+    ("x", "*fp16"),
+    ("router_logits", "*fp16"),
+    ("gate_w", "*fp16"),
+    ("up_w", "*fp16"),
+    ("down_w", "*fp16"),
+    ("out", "*fp16"),
+    ("TOKENS", "constexpr"),
     ("H", "constexpr"),
     ("I", "constexpr"),
     ("E", "constexpr"),
-    ("K", "constexpr"),
-    ("EPS", "constexpr"),
-    ("INV_H", "constexpr"),
-    ("TEMP", "constexpr"),
-    ("INV_QMAX", "constexpr"),
-    ("SCALE_FLOOR", "constexpr"),
+    ("TOP_K", "constexpr"),
+    ("STICK", "constexpr"),
 ];
 
-/// The fused MoE kernel at the smallest geometry the golden's real-Triton compile admits:
-/// one token, `E = 64` (the router dot's `N` at the M=1 dot floor `(1, 64, 64)`), `K = 8`
-/// (the `[M, K]` id and weight blocks need 16 bytes a row), `H = 128`, `I = 64`.
-pub fn moe() -> Case {
-    let h = 128.0f64;
+/// `moe_persistent`'s signature: `MOE`'s pointers, its route buffer, then the geometry.
+const MOE_PERSISTENT: &[(&str, &str)] = &[
+    ("x", "*fp16"),
+    ("router_logits", "*fp16"),
+    ("gate_w", "*fp16"),
+    ("up_w", "*fp16"),
+    ("down_w", "*fp16"),
+    ("out", "*fp16"),
+    ("route_buf", "*fp16"),
+    ("TOKENS", "constexpr"),
+    ("H", "constexpr"),
+    ("I", "constexpr"),
+    ("E", "constexpr"),
+    ("TOP_K", "constexpr"),
+    ("STICK", "constexpr"),
+];
+
+/// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
+/// Triton's gather floor), `tokens` tokens. The contractions meet triton-spyre's dot floor
+/// (`M >= 4, N >= 64, K >= 64`).
+fn moe_case(kernel: &str, sig: &[(&str, &str)], tokens: i128) -> Case {
     build(
-        "moe",
+        kernel,
         "spyre/moe",
-        "moe_fwd",
-        MOE,
+        kernel,
+        sig,
         &[
-            ("M", Val::Int(1)),
+            ("TOKENS", Val::Int(tokens)),
             ("H", Val::Int(128)),
             ("I", Val::Int(64)),
-            ("E", Val::Int(64)),
-            ("K", Val::Int(8)),
-            ("EPS", Val::Float(1e-6)),
-            ("INV_H", Val::Float(1.0 / h)),
-            ("TEMP", Val::Float(h.powf(-0.5))),
-            ("INV_QMAX", Val::Float(1.0 / 448.0)),
-            ("SCALE_FLOOR", Val::Float(1.0 / 448.0 / 448.0)),
+            ("E", Val::Int(16)),
+            ("TOP_K", Val::Int(8)),
+            ("STICK", Val::Int(64)),
         ],
     )
+}
+
+/// The gathered entry point at one token.
+pub fn moe_gathered() -> Case {
+    moe_case("moe_gathered", MOE, 1)
+}
+
+/// The persistent entry point at eight tokens, its fewest (its expert-major route row must be 16
+/// bytes, Triton's descriptor floor).
+pub fn moe_persistent() -> Case {
+    moe_case("moe_persistent", MOE_PERSISTENT, 8)
 }
 
 /// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.
