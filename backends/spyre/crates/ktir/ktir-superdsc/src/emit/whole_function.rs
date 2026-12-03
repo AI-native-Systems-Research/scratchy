@@ -2204,6 +2204,14 @@ pub fn reduce_kind_of(op: &ktir_core::ir::Operation<'static>) -> Option<ReduceKi
     })
 }
 
+/// The cast op kinds — the one statement of which ops are a dtype convert.
+fn is_convert(op: OpKind) -> bool {
+    matches!(
+        op,
+        OpKind::ArithExtf | OpKind::ArithFptosi | OpKind::ArithSitofp | OpKind::ArithTruncf
+    )
+}
+
 /// THE CONVERT A CAST NAMES, where the naming is 1:1 in (op kind, element pair).
 ///
 /// ⭐ NOT IN [`program_of`] for the same reason [`reduce_kind_of`] is not: `program_of` takes an
@@ -2227,10 +2235,7 @@ fn convert_kind_of(
     f: &IRFunction<'static>,
     op: &ktir_core::ir::Operation<'static>,
 ) -> Result<Option<ConvertKind>, Error> {
-    if !matches!(
-        op.op_type,
-        OpKind::ArithExtf | OpKind::ArithFptosi | OpKind::ArithSitofp | OpKind::ArithTruncf
-    ) {
+    if !is_convert(op.op_type) {
         return Ok(None);
     }
     // The operand's element type, read off its DEFINING op's result type — the same lookup
@@ -3193,13 +3198,15 @@ fn program_broadcast_chains(
             y_admitted = true;
         }
         if !saw_degenerate_expand && !y_admitted {
-            // ⭐ THE SOURCE'S OWN LOAD IS A SECOND PROOF OF THE SAME FACT. An fp8 weight-scale chain
+            // ⭐ THE SOURCE'S OWN SHAPE IS A SECOND PROOF OF THE SAME FACT. An fp8 weight-scale chain
             // does not spell the expand: the kernel loads the scale as a `[1, n]` WINDOW of its own
             // parameter (`matmul_fp8.py`'s `ws_desc.load([0, 0])` over a `[1, n]` descriptor),
-            // collapses the degenerate dim away, and broadcasts the 1-D result down the rows. The
-            // load's OWN shape states the vector-ness the expand would have — extent 1 on the
-            // sprayed axis — because the window it names is the whole parameter. A source that is
-            // neither an expand-proven vector nor a load of extent 1 on the spray axis keeps the
+            // collapses the degenerate dim away, and broadcasts the 1-D result down the rows. A
+            // computed `[1, n]` value reaches a broadcast down the rows as itself, no expand either.
+            // Either way the source's OWN stated shape — the load's window, the op's result — is
+            // extent 1 on the sprayed axis, the vector-ness the expand would have stated (the flat
+            // form's `Mb` proof above reads it the same way). A source that is neither an
+            // expand-proven vector nor of extent 1 on the spray axis by its own shape keeps the
             // refusal below: its extent is unproven, and addressing it as a broadcast would read
             // past its end.
             let source_proves_vector = def_of(cursor).is_some_and(|d| {
@@ -3231,7 +3238,11 @@ fn program_broadcast_chains(
                         BcastAxis::Y(_) => false,
                     })
                 } else {
-                    d.op_type == OpKind::KtdpLoad
+                    // ⛔ NOT A CONVERT: a cast's stated shape is a restatement of its operand's,
+                    // and the walk-back stops AT a convert only when that operand's shape is
+                    // stated nowhere — there the cast's own shape proves nothing (the guard
+                    // `a_convert_of_an_unstated_operand_stops_the_walk` pins it).
+                    !is_convert(d.op_type)
                         && super::lower_ktir_to_superdsc::shape_2d(d).is_some_and(|(r, c)| {
                             match axis {
                                 BcastAxis::Mb => r == 1,
