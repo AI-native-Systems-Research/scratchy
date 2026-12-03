@@ -457,16 +457,13 @@ impl DeviceWidth {
     /// `n_dev = n` would hit. `UTIL_FLOOR_CORES` is the floor both the drop test and guard #11
     /// use — named once, not three hard-coded `8`s.
     pub fn for_matmul(m: u32, logical_n: u32, k: u32, windowed: bool) -> DeviceWidth {
-        if windowed {
-            let n64 = logical_n.next_multiple_of(FP16_ELEMS_PER_STICK);
-            if n64 > logical_n
-                && CoreSplit::plan(m, logical_n).ncores()
-                    >= crate::device_gen::BUILD_UTIL_FLOOR_CORES
-            {
-                // The logical width already meets the util floor the bump was buying — and its
-                // stick rounding is kept by returning `n64`, not `logical_n`.
-                return DeviceWidth(n64);
-            }
+        if windowed
+            && CoreSplit::plan(m, logical_n).ncores() >= crate::device_gen::BUILD_UTIL_FLOOR_CORES
+        {
+            // The logical width already meets the util floor the bump was buying — whole sticks
+            // or not: a window whose width is whole sticks has no padded columns behind it either
+            // (a bank's tile is followed by the next tile). The stick rounding is kept.
+            return DeviceWidth(logical_n.next_multiple_of(FP16_ELEMS_PER_STICK));
         }
         DeviceWidth::for_output(m, logical_n, k)
     }
@@ -854,6 +851,22 @@ mod core_plan_tests {
     fn the_split_order_is_the_one_that_occupies_more_cores() {
         let sp = CoreSplit::plan_capped(35, 704, 32);
         assert_eq!((sp.row_cores, sp.stick_cores), (1, 11));
+    }
+
+    /// A windowed weight whose width is whole sticks keeps that width when its logical split
+    /// already meets the util floor — no columns stand behind a window to pad into — and takes
+    /// the bump when it does not.
+    #[test]
+    fn a_whole_stick_window_keeps_its_width_when_the_floor_is_met() {
+        use super::DeviceWidth;
+        assert_eq!(DeviceWidth::for_matmul(25, 384, 2816, true).get(), 384);
+        assert_eq!(DeviceWidth::for_matmul(32, 384, 2816, true).get(), 384);
+        // One row over six sticks splits onto six cores, under the floor: the bump stands.
+        assert_eq!(
+            DeviceWidth::for_matmul(1, 384, 2816, true).get(),
+            DeviceWidth::for_output(1, 384, 2816).get()
+        );
+        assert!(DeviceWidth::for_output(1, 384, 2816).get() > 384);
     }
 
     /// Both orders occupying as many cores, the larger extent splits first.
