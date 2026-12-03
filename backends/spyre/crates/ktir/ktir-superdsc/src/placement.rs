@@ -234,8 +234,8 @@ pub struct BundleLayout {
     pub ids: std::cell::RefCell<std::collections::BTreeMap<String, PlaceId>>,
     /// ⭐ THE INTERMEDIATE-TID CURSOR — the ONE source of fresh intermediate tids, bundle-unique.
     ///
-    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): the mint used to
-    /// be seeded per NODE from that node's own bindings' max, so node B's mint landed on node
+    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): a mint seeded
+    /// per NODE from that node's own bindings' max lands node B's mint on node
     /// A's placement — `1310 placements collapse to 1214 distinct ids` (96 duplicates = the
     /// number of intermediates one rope mints per node), the runtime refused to load, and the
     /// load-time aliasing is worse than the refusal: a `BTreeMap` keeps ONE entry per id, so

@@ -3,7 +3,7 @@
 //! [`SdscOp`], plus every `assemble_*` entry point the assemblers and the lowering call.
 //!
 //! ⭐ THE CONSUMER HALF OF THE PROVEN EMITTER, WITHOUT ITS PRODUCER HALF. Two contiguous ranges of
-//! the on-card-proven `lower_subtile_tape_to_superdsc` moved here verbatim: the pointwise assemblers
+//! the on-card-proven `lower_subtile_tape_to_superdsc` live here verbatim: the pointwise assemblers
 //! through `op_func_from_str` (the pointwise/restickify/transpose assemblers, [`ArgBinding`],
 //! [`EmittedOp`], [`emit_sdsc`]/[`emit_sdsc_tiled`], `resolve_seg_base`, [`pw1`]/[`pw2`]) and
 //! [`bmm_site`] through [`check_pointwise_cols`] (the SFP constant table and the SEN169 encoder).

@@ -2289,8 +2289,8 @@ pub(crate) fn per_layer_output_twins<F: RopeForm>(
 ///
 /// The walk is fed FROM here rather than re-deriving it, so the fact is collected once: the
 /// `External` arm downstream extends this map, it does not rebuild it.
-/// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, which now
-/// lives in [`crate::lower_subtile_tape_to_ktir`]. Same visibility widening `lower_one_node` took.
+/// `pub(crate)` for the SPLIT and nothing else: the caller is the rolled entry point, in
+/// [`crate::lower_subtile_tape_to_ktir`]. Same visibility widening `lower_one_node` took.
 pub(crate) fn per_layer_external_tids(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
 ) -> Vec<std::collections::BTreeMap<u32, Vec<u32>>> {

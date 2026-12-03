@@ -279,8 +279,8 @@ pub struct Placement {
     /// ⭐ WHICH **BANK** OF THAT SEGMENT — the second coordinate a weight needs once one segment's
     /// worth of addresses is no longer one device region's worth of bytes.
     ///
-    /// A segment is ONE region and a region is [`MAX_SEGMENT_BYTES`], so the weight segment used to
-    /// be the ceiling on a model. It is not a ceiling on the *addresses*: the rolled body bakes only
+    /// A segment is ONE region and a region is [`MAX_SEGMENT_BYTES`], so the weight segment looks
+    /// like the ceiling on a model. It is not a ceiling on the *addresses*: the rolled body bakes only
     /// LAYER 0's offsets and reaches layer `v` by advancing the base it is handed
     /// (`off[SEG_WEIGHT] = v·weight_stride`), and `tensor_allocs` is positional PER LAUNCH with no
     /// segment identity in a `DevAddr`. So the weight segment can be a BANK of regions, each holding
