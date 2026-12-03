@@ -2090,6 +2090,7 @@ fn same_pipeline(a: &ComputePipelineState, b: &ComputePipelineState) -> bool {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::interpreter::metal::test_support::{empty_runtime, zeroed_f16};
     use crate::specialized_pipeline_cache::{ConstantValue, SpecializedPipelineCache};
     use crate::tape::constants::TapeVariant;
     use crate::tape::lowered::{
@@ -2098,7 +2099,6 @@ mod tests {
     };
     use scratchy_ir::CanonicalParams;
     use scratchy_layers::{Linear, LinearLayer, RmsNorm};
-    use scratchy_tensors::{DType, DeviceAllocator, GpuTensor};
     use std::sync::Arc;
 
     /// The test tapes' variant: `TestWeights`' block capacity.
@@ -2418,87 +2418,18 @@ mod tests {
         let mut allocator = MetalAllocator::new(device);
 
         // RmsNorm weight: [Q_SIZE] f16 = 4 KB.
-        let rmsnorm_bytes = vec![0u8; TestWeights::Q_SIZE * 2];
-        let rmsnorm_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(rmsnorm_bytes.as_ptr(), rmsnorm_bytes.len())
-                .expect("rmsnorm tensor")
-        };
-        let rmsnorm_tensor =
-            unsafe { GpuTensor::new(rmsnorm_ptr, &[TestWeights::Q_SIZE], DType::F16) };
+        let rmsnorm_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE]);
 
         // LinearLayer weight: [Q_SIZE, Q_SIZE] f16 = ~8 MB. Sized to
         // the largest TinyLlama-class projection so the dense-GEMM dim
         // checks pass.
-        let linear_bytes = vec![0u8; TestWeights::Q_SIZE * TestWeights::Q_SIZE * 2];
-        let linear_ptr = unsafe {
-            allocator
-                .alloc_and_copy_host(linear_bytes.as_ptr(), linear_bytes.len())
-                .expect("linear tensor")
-        };
-        let linear_tensor = unsafe {
-            GpuTensor::new(
-                linear_ptr,
-                &[TestWeights::Q_SIZE, TestWeights::Q_SIZE],
-                DType::F16,
-            )
-        };
+        let linear_tensor = zeroed_f16(&mut allocator, &[TestWeights::Q_SIZE, TestWeights::Q_SIZE]);
 
         let weights = Arc::new(TestWeights {
             rmsnorm_layer: RmsNorm::new(rmsnorm_tensor, 1e-5),
             linear_layer: LinearLayer::Dense(Linear::new(linear_tensor, None)),
         });
         (weights, Arc::new(allocator))
-    }
-
-    fn alloc_buffer(device: &Device, bytes: u64) -> Buffer {
-        device
-            .newBufferWithLength_options(
-                bytes.max(1) as usize,
-                MTLResourceOptions::StorageModeShared,
-            )
-            .expect("newBufferWithLength_options returned nil")
-    }
-
-    fn empty_runtime(device: &Device, num_layers: usize) -> RuntimeBindings {
-        RuntimeBindings {
-            input_ids: alloc_buffer(device, 16),
-            positions: alloc_buffer(device, 16),
-            slot_mappings: vec![alloc_buffer(device, 16)],
-            cu_seqlens_q: alloc_buffer(device, 16),
-            seq_used_k: alloc_buffer(device, 16),
-            span_ids: alloc_buffer(device, 16),
-            block_tables: vec![alloc_buffer(device, 16)],
-            layer_to_group: Vec::new(),
-            kv_cache_k: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            kv_cache_v: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            block_unrotated_flags: (0..num_layers).map(|_| alloc_buffer(device, 16)).collect(),
-            int8: None,
-            num_tokens_u32: alloc_buffer(device, 4),
-            num_sample_rows_u32: alloc_buffer(device, 4),
-            sample_indices: alloc_buffer(device, 16),
-            gdn_state_conv: ::std::vec::Vec::new(),
-            gdn_state_ssm: ::std::vec::Vec::new(),
-            gdn_lanes_conv: ::std::vec::Vec::new(),
-            gdn_lanes_ssm: ::std::vec::Vec::new(),
-            gdn_state_indices: alloc_buffer(device, 16),
-            gdn_is_fresh: alloc_buffer(device, 16),
-            vision_rope_freqs: alloc_buffer(device, 16),
-            pixels: alloc_buffer(device, 16),
-            vision_pos_embeds: alloc_buffer(device, 16),
-            target_hidden: alloc_buffer(device, 16),
-            mm_embeds: alloc_buffer(device, 16),
-            mm_dst_rows: alloc_buffer(device, 16),
-            mrope_cos_sin: alloc_buffer(device, 16),
-            vision_cu_seqlens_full: alloc_buffer(device, 16),
-            vision_cu_seqlens_window: alloc_buffer(device, 16),
-            vision_window_index: alloc_buffer(device, 16),
-            vision_reverse_indices: alloc_buffer(device, 16),
-            vision_position_ids: alloc_buffer(device, 16),
-            draft_capture: alloc_buffer(device, 16),
-            draft: None,
-            written: Default::default(),
-        }
     }
 
     /// The test weights' RMSNorm constants at `bucket_m` rows.
