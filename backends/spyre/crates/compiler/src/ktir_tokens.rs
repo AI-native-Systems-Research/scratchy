@@ -417,6 +417,7 @@ fn program_kind_tokens(
         Program::BlockCopy => quote! { __KProgram::BlockCopy },
         Program::Rope => quote! { __KProgram::Rope },
         Program::PagedAttn => quote! { __KProgram::PagedAttn },
+        Program::Walk => quote! { __KProgram::Walk },
         Program::PagedKvWrite => quote! { __KProgram::PagedKvWrite },
         Program::KvQuantize => quote! { __KProgram::KvQuantize },
         Program::Transpose => quote! { __KProgram::Transpose },

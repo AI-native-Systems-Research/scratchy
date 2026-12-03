@@ -130,6 +130,8 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         // A walk was lowered above; a one-block walk states no loop (the front end promotes a
         // one-trip `scf.for` to its body) and is the straight-line program it reads as.
         Program::PagedAttn => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
+        // A whole-function body: the walk lowers its every op.
+        Program::Walk => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
         // ⭐ THE CHAINED HEAD'S ROW PRODUCTION — the same no-door-to-cross shape as the
         // transpose: the three legs (slab gather, restickify transpose, row gather) are
         // parameterised by the extents its own regions state. See [`lk::embed_row_gather`]

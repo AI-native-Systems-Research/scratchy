@@ -4012,8 +4012,8 @@ impl FrameLaw {
                 // a banded launch — per-core tiles over positions, the band the launch's own.
                 Program::Rope => FrameLaw::OwnLaw,
                 // the page walk and the pool scatter — gathered and scattered rows, the
-                // pools' own frames.
-                Program::PagedAttn | Program::PagedKvWrite => FrameLaw::OwnLaw,
+                // pools' own frames — and a whole-function body, every op by its own law.
+                Program::PagedAttn | Program::PagedKvWrite | Program::Walk => FrameLaw::OwnLaw,
                 // door-assembled gather legs — the index sticks' own frames.
                 Program::EmbedRowGather { .. } | Program::ChainStage { .. } => FrameLaw::OwnLaw,
             },

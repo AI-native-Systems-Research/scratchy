@@ -25,7 +25,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::handoff::{LoweredDecode, SourceBinding};
+use crate::handoff::{EmbedState, LoweredDecode, SourceBinding};
 use crate::lower::{GemmWeight, GemmWeightKind};
 use crate::ops::SubOpKind;
 use crate::subtile_ir::{
@@ -659,6 +659,9 @@ pub struct TapeFolds<K> {
     fusions: BTreeMap<SlotId, Vec<Fusion<K>>>,
     /// `absorbed`, by source op.
     absorbed_ops: Vec<(usize, usize)>,
+    /// The source op each step's slot is written by: the key a target keys its own facts of a
+    /// fold's steps by, when its graph is not the one the fold read.
+    source_ops: BTreeMap<SlotId, usize>,
     /// The epilogues [`TapeFolds::role`] lowers as epilogues, by source op.
     epilogue_ops: Vec<(usize, usize)>,
 }
@@ -692,6 +695,11 @@ impl<K> TapeFolds<K> {
 
     /// Every absorbed step's source op, with the source op of the step whose fused command
     /// computes it.
+    /// The source op the step writing `slot` computes.
+    pub fn source_op(&self, slot: SlotId) -> Option<usize> {
+        self.source_ops.get(&slot).copied()
+    }
+
     pub fn absorbed_ops(&self) -> &[(usize, usize)] {
         &self.absorbed_ops
     }
@@ -780,10 +788,10 @@ impl std::fmt::Display for FoldError {
 /// `lowered` carries the op list `graph` was lowered from (the table is keyed on its ops), the
 /// source bindings (a weight operand is one bound to a weight), and each op's canonical tile — the
 /// node order a matcher over the canonical graph meets candidates in.
-pub fn fold_tape<K: Copy + PartialEq>(
+pub fn fold_tape<K: Copy + PartialEq, E: EmbedState>(
     graph: &SubtileIR,
     tape: &SubtileTape,
-    lowered: &LoweredDecode,
+    lowered: &LoweredDecode<E>,
     table: &FusionTable<K>,
     model: ModelFoldFacts,
 ) -> Result<TapeFolds<K>, FoldError> {
@@ -852,8 +860,8 @@ enum Arg {
 }
 
 /// The unrolled tape indexed by source op: each source op is computed by exactly one step.
-struct Ops<'a> {
-    lowered: &'a LoweredDecode,
+struct Ops<'a, E: EmbedState> {
+    lowered: &'a LoweredDecode<E>,
     /// Each source op's step's node op.
     ops: Vec<&'a SubOp>,
     pos: Vec<StepPos>,
@@ -864,11 +872,11 @@ struct Ops<'a> {
     rows: Vec<u32>,
 }
 
-impl<'a> Ops<'a> {
+impl<'a, E: EmbedState> Ops<'a, E> {
     fn read(
         graph: &'a SubtileIR,
         tape: &SubtileTape,
-        lowered: &'a LoweredDecode,
+        lowered: &'a LoweredDecode<E>,
     ) -> Result<Self, FoldError> {
         let steps = read_steps(graph, tape).map_err(FoldError::Tape)?;
         let mut at: Vec<Option<usize>> = vec![None; lowered.input.ops.len()];
@@ -992,8 +1000,8 @@ struct Peeled {
 }
 
 /// The decisions so far, by source op.
-struct Folder<'a, K> {
-    ops: Ops<'a>,
+struct Folder<'a, K, E: EmbedState> {
+    ops: Ops<'a, E>,
     consumers: Vec<usize>,
     /// The ops read after the forward ran ([`fold_tape`]).
     observed: Vec<usize>,
@@ -1003,7 +1011,7 @@ struct Folder<'a, K> {
     fusions: Vec<Vec<Fusion<K>>>,
 }
 
-impl<K: Copy + PartialEq> Folder<'_, K> {
+impl<K: Copy + PartialEq, E: EmbedState> Folder<'_, K, E> {
     fn apply(&mut self, pattern: &FoldPattern<K>, i: usize) -> Result<(), FoldError> {
         match *pattern {
             FoldPattern::Sibling {
@@ -2218,6 +2226,7 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 .collect(),
             absorbed: by_slot(&self.absorbed),
             epilogue: by_slot(&self.epilogue),
+            source_ops: slot.iter().enumerate().map(|(j, &s)| (s, j)).collect(),
             fusions: self
                 .fusions
                 .into_iter()

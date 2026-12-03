@@ -928,7 +928,9 @@ fn reserved_consts_for(p: Program) -> Option<&'static [&'static str]> {
         // are bound at the paged step's reserved tids (`PAGED_STEP_BASE`), but as parameters: no
         // body names one.
         | Program::PagedAttn
-        | Program::PagedKvWrite => None,
+        | Program::PagedKvWrite
+        // A whole-function body names no reserved constant: its every op is the walk's.
+        | Program::Walk => None,
         // ⭐ NO ENTRY POINT ON THIS LADDER, SO NO CONSTANTS TO NAME. None of these programs has a
         // body this crate's door can reach — the splice's registry produces none of them (its
         // by-name refusals stop their SubOps at the producer), and the door itself refuses them by
@@ -1230,6 +1232,8 @@ fn scales_for(
         // write is a pure scatter; neither reads the registry.
         | Program::PagedAttn
         | Program::PagedKvWrite
+        // A whole-function body's scales are its walk's, never a per-`Program` body's.
+        | Program::Walk
         // `EmbedRowGather` and `ChainStage` are the spyre door's `#603` bodies (see the
         // same note at `reserved_consts_for`); on THIS ladder they are refused at both
         // the splice and the door, so there is no body to ask.

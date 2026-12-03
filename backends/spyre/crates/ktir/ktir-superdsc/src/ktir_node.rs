@@ -272,6 +272,10 @@ pub enum Program {
     /// page index table, `kv_row_pool` (the decode kernel's), the mask stack, `out`. The paged form's
     /// SuperDSC lowering is the generic whole-function route.
     PagedAttn,
+    /// A WHOLE-FUNCTION BODY with no program of its own: the generic walk lowers it from its ops,
+    /// and the label states no fact any reader reads (no reserved constant, no registry scale, no
+    /// per-`Program` body). The label a splice gives a kernel whose every op the walk lowers.
+    Walk,
     /// THE PAGED KV CACHE WRITE — `kernels/reshape_and_cache_head_major.py`, spyre-inference's
     /// `reshape_and_cache_head_major`: this step's K and V rows SCATTERED into the pools
     /// (`ktdp.store` through an indirect access tile). Their parameters: `key`, `value`, the K pool,
