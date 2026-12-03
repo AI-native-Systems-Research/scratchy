@@ -457,6 +457,93 @@ pub(crate) fn load_const_kind_tokens(
                 }
             }
         }
+        scratchy_target_spyre::wiring::LoadConst::CompilerBuffer {
+            contents,
+            rows,
+            cols,
+        } => {
+            let contents = compiler_buffer_tokens(contents);
+            let rows = proc_macro2::Literal::u32_unsuffixed(rows);
+            let cols = proc_macro2::Literal::u32_unsuffixed(cols);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::CompilerBuffer {
+                    contents: #contents,
+                    rows: #rows,
+                    cols: #cols,
+                }
+            }
+        }
+        scratchy_target_spyre::wiring::LoadConst::KernelScratch { rows, cols } => {
+            let rows = proc_macro2::Literal::u32_unsuffixed(rows);
+            let cols = proc_macro2::Literal::u32_unsuffixed(cols);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::KernelScratch {
+                    rows: #rows,
+                    cols: #cols,
+                }
+            }
+        }
+    }
+}
+
+/// A compiler buffer's record as a `const` expression: each content type's own constructor, so the
+/// generated list is minted through the same law the compiler's pass minted it by (a record no
+/// constructor admits is a `const` panic — a build failure — never a different value).
+fn compiler_buffer_tokens(
+    contents: scratchy_target_spyre::triton_ktir::ir::BufferContents,
+) -> proc_macro2::TokenStream {
+    use scratchy_target_spyre::triton_ktir::ir::{BufferContents, FloatElem};
+    let ir = quote! { ::scratchy_target_spyre::triton_ktir::ir };
+    let elem = |e: FloatElem| match e {
+        FloatElem::F16 => quote! { #ir::FloatElem::F16 },
+        FloatElem::F32 => quote! { #ir::FloatElem::F32 },
+    };
+    let made = quote! { panic!("a compiler buffer record its own constructor refuses") };
+    match contents {
+        BufferContents::Index(n) => {
+            let n = proc_macro2::Literal::i64_unsuffixed(i64::from(n.get()));
+            quote! {
+                #ir::BufferContents::Index(match #ir::IndexEntries::new(#n) {
+                    Some(n) => n,
+                    None => #made,
+                })
+            }
+        }
+        BufferContents::Lanes(r) => {
+            let start = proc_macro2::Literal::i64_unsuffixed(i64::from(r.start()));
+            let end = proc_macro2::Literal::i64_unsuffixed(
+                i64::from(r.start()) + i64::from(r.count().get()),
+            );
+            let ramp = quote! {
+                match #ir::LaneRamp::new(#start, #end) {
+                    Some(r) => r,
+                    None => #made,
+                }
+            };
+            let ramp = match r.elem() {
+                None => ramp,
+                Some(e) => {
+                    let e = elem(e);
+                    quote! {
+                        match #ramp.as_float(#e) {
+                            Some(r) => r,
+                            None => #made,
+                        }
+                    }
+                }
+            };
+            quote! { #ir::BufferContents::Lanes(#ramp) }
+        }
+        BufferContents::Identity(id) => {
+            let n = proc_macro2::Literal::i64_unsuffixed(i64::from(id.n().get()));
+            let e = elem(id.elem());
+            quote! {
+                #ir::BufferContents::Identity(match #ir::Identity::new(#n, #e) {
+                    Some(i) => i,
+                    None => #made,
+                })
+            }
+        }
     }
 }
 
