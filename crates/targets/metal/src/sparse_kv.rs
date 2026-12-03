@@ -67,9 +67,12 @@ impl KvMapper {
 /// block ends in, so a block need not fill whole tiles.
 /// A sparse buffer in the wired residency set takes no memory, where a plain capacity-sized one
 /// is committed in full when made resident (gemma-4-26b on a 64 GB Mac: ~19 GiB of KV at
-/// startup). Each step maps the next run of blocks of every buffer from ONE heap and at least
-/// doubles what is mapped, so a pool reached through `n` blocks holds O(log n) heaps — not one
-/// per buffer per chunk (~65k for granite-2b's int8 stores on a 32 GB M5).
+/// startup). Its mapped pages are resident through the buffer in the wired residency set, so the
+/// heaps that back them stay out of it: the GPU driver counts a heap in the set too, and pinning
+/// both charges every mapped byte twice. Each step maps the next run of blocks of every buffer
+/// from ONE heap and at least doubles what is mapped, so a pool reached through `n` blocks holds
+/// O(log n) heaps — not one per buffer per chunk (~65k for granite-2b's int8 stores on a 32 GB
+/// M5).
 pub struct SparseStores {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     residency: MetalResidencySet,
@@ -83,7 +86,7 @@ pub struct SparseStores {
     /// holds (a whole number of `unit`s).
     mapped: Arc<AtomicUsize>,
     capacity: usize,
-    heaps: Vec<Pinned<ProtocolObject<dyn MTLHeap>>>,
+    heaps: Vec<Retained<ProtocolObject<dyn MTLHeap>>>,
 }
 
 impl SparseStores {
@@ -123,7 +126,7 @@ impl SparseStores {
         })
     }
 
-    /// Map blocks `from..to` of every store: one heap, wired, and zeroed where a store's blocks must
+    /// Map blocks `from..to` of every store: one heap, resident through the buffers' pins, and zeroed where a store's blocks must
     /// read zero.
     fn map(&mut self, from: usize, to: usize, mapper: &KvMapper) -> Result<(), String> {
         let tile = self.tile.get();
@@ -180,7 +183,7 @@ impl SparseStores {
     }
 
     /// Map every store through `blocks` blocks, if it is not yet: one heap for the step, which at
-    /// least doubles what is mapped (up to the capacity), mapped on `mapper`, wired, and zeroed
+    /// least doubles what is mapped (up to the capacity), mapped on `mapper`, resident through the buffers' pins, and zeroed
     /// where a store's blocks must read zero — in place when this returns. No forward in flight
     /// names a block past what was mapped before, so this races none. Whether it mapped a step.
     pub fn grow_to(&mut self, blocks: usize, mapper: &KvMapper) -> Result<bool, String> {
@@ -208,7 +211,7 @@ pub(crate) struct MapRange<'a> {
     pub zeroed: bool,
 }
 
-/// Map every range from ONE new placement heap, on `mapper`, wire the heap in `residency`, and zero
+/// Map every range from ONE new placement heap, on `mapper`, and zero
 /// the ranges that must read zero: in place when this returns. The heap backs every range it
 /// mapped, so it lives as long as any of them is read. No forward in flight names a byte of a range
 /// not mapped before, so this races none.
@@ -217,7 +220,7 @@ pub(crate) fn map_step(
     residency: &MetalResidencySet,
     mapper: &KvMapper,
     ranges: &[MapRange<'_>],
-) -> Result<Pinned<ProtocolObject<dyn MTLHeap>>, String> {
+) -> Result<Retained<ProtocolObject<dyn MTLHeap>>, String> {
     let tile = sparse_tile(device)?.get();
     let desc = MTLHeapDescriptor::new();
     desc.setType(MTLHeapType::Placement);
@@ -245,7 +248,6 @@ pub(crate) fn map_step(
         };
         at += tiles;
     }
-    let heap = residency.pin(heap);
     mapper.wait();
     residency.commit();
     let mut zeroed = ranges.iter().filter(|r| r.zeroed).peekable();
