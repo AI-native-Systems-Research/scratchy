@@ -4960,6 +4960,26 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
         .count()
 }
 
+/// The value of the float constant `s` splats — `arith.constant` → `tensor.splat`, the one
+/// spelling a splatted constant has in a program — or `None` when `s` is not a splat of a float
+/// constant. Every structural reader of a pinned constant (the norms' epsilons, the scalarmul
+/// scale, the gain offset, the softcap cap, the longhand chains' constants) reads it here.
+pub(crate) fn splat_value(f: &IRFunction<'_>, s: Ssa) -> Option<f64> {
+    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
+    let sp = def_of(s)?;
+    if sp.op_type != OpKind::TensorSplat {
+        return None;
+    }
+    let c = def_of(*sp.operands.first()?)?;
+    if c.op_type != OpKind::ArithConstant {
+        return None;
+    }
+    c.attributes.iter().find_map(|(k, v)| match (k, v) {
+        (AttrKey::Value, Attr::Float(x)) => Some(*x),
+        _ => None,
+    })
+}
+
 /// The attention multiplier the PROGRAM states, as an immediate: the `arith.constant` splatted into
 /// the `arith.mulf` that scales a `linalg.matmul`'s scores.
 ///
@@ -5011,20 +5031,6 @@ fn param_tiles_deep(f: &IRFunction<'static>, ptr: &Ssa) -> usize {
 /// are part of the door.
 pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     // ONE root op — `math.sqrt` or `math.rsqrt` — or this is not the shape this reading assumes. Two
     // roots means two rmsnorms in one program (or something that is not one at all), and picking
     // either one's epsilon would be a guess about which node is being lowered.
@@ -5043,7 +5049,7 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
     // The other operand is the mean — `arith.divf` here, `arith.mulf` by a splatted `1/cols` in a
     // producer that folds the divisor — and NEITHER is a splat, so exactly one of the two is. That is
     // the whole discriminator, and it holds for any spelling of the mean.
-    let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+    let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
     let eps = splats.next()?;
     if splats.next().is_some() {
         return None;
@@ -5062,21 +5068,6 @@ pub fn program_rmsnorm_eps(f: &IRFunction<'static>) -> Option<f32> {
 /// value is looked up in, by bits, so it must be able to read the same value rather than restate the
 /// reading.
 pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
-    let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut found: Option<f64> = None;
     for m in f
         .operations
@@ -5084,7 +5075,7 @@ pub fn program_scalarmul_scale(f: &IRFunction<'static>) -> Option<f32> {
         .filter(|o| o.op_type == OpKind::ArithMulf)
     {
         // Exactly one operand of a scalarmul's multiply is the splat; the other is the loaded tile.
-        let mut splats = m.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = m.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5141,20 +5132,6 @@ fn scale_slot(layout: Option<&BundleLayout>, value: f32) -> Option<usize> {
 /// a stated zero-offset addf is a producer bug worth seeing.
 fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     for add in f
         .operations
         .iter()
@@ -5168,7 +5145,7 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
         if !has_load {
             continue;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let v = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5194,20 +5171,6 @@ fn program_gain_offset(f: &IRFunction<'static>) -> Option<f32> {
 /// the reading.
 pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut roots = f
         .operations
         .iter()
@@ -5228,7 +5191,7 @@ pub fn program_windowed_eps(f: &IRFunction<'static>) -> Option<f32> {
         if add.op_type != OpKind::ArithAddf {
             return None;
         }
-        let mut splats = add.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = add.operands.iter().filter_map(|&s| splat_value(f, s));
         let eps = splats.next()?;
         if splats.next().is_some() {
             return None;
@@ -5322,20 +5285,6 @@ pub fn program_score_scale(f: &IRFunction<'static>) -> Option<f32> {
 /// wrong constant.
 pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
-    let splat_value = |s: Ssa| -> Option<f64> {
-        let sp = def_of(s)?;
-        if sp.op_type != OpKind::TensorSplat {
-            return None;
-        }
-        let c = def_of(*sp.operands.first()?)?;
-        if c.op_type != OpKind::ArithConstant {
-            return None;
-        }
-        c.attributes.iter().find_map(|(kk, v)| match (kk, v) {
-            (AttrKey::Value, Attr::Float(x)) => Some(*x),
-            _ => None,
-        })
-    };
     let mut cap: Option<f64> = None;
     for tanh in f
         .operations
@@ -5348,7 +5297,7 @@ pub fn program_tanhsoftcap_cap(f: &IRFunction<'static>) -> Option<f32> {
         }
         // Exactly one operand of the divide is the splatted cap; the other is
         // the tile being capped.
-        let mut splats = div.operands.iter().filter_map(|&s| splat_value(s));
+        let mut splats = div.operands.iter().filter_map(|&s| splat_value(f, s));
         let this = splats.next()?;
         if splats.next().is_some() {
             return None;
