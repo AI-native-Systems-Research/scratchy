@@ -8027,6 +8027,12 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // The graph's own wiring facts — see the destructure above.
         num_sources: *num_sources,
         resident_source_tids: std::borrow::Cow::Owned(resident_source_tids.clone()),
+        // ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the layout's own fold over its final
+        // placements (synthetics included: emission has finished by the time this bakes), stated
+        // once at the bake and read by the card as the shadow law. The runtime never re-derives
+        // it — the deleted load-time walk reconstructed this same verdict from the session's bind
+        // history and a reserved-tid predicate.
+        step_bound_segs: l.step_bound_segs(),
     }
 }
 

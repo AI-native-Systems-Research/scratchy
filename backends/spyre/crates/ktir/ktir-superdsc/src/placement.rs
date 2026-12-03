@@ -159,6 +159,22 @@ impl SegRole {
     }
 }
 
+/// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over the placements it packed,
+/// stated ONCE here (beside the [`SegRole`] it is a fold over) and carried to the runtime as a
+/// bundle field, never re-derived by walking the placements at load.
+///
+/// A segment is step-bound iff it holds a placement whose role is not [`SegRole::Weight`]: the
+/// weight segment's residents — the packed weights, the banks, a spilled tail, and the tp-recv
+/// window blocks minted into it AS weights — are the only placements the host never writes per
+/// step. Everything else it may: `Activation` placements are the per-step inputs and the consts
+/// re-bound per step, `Intermediate` (and its color segments 5/6) placements are written where a
+/// step's own bind names them, and the `Kv` pools and the `Logits` row round out the segments a
+/// step can reach. The runtime's shadow law consumes this as-is — a step-bound slot is born with
+/// a sized host shadow, every other host-staged slot is device-only past the boot wave — so the
+/// verdict decides host RSS, and it is the bake's to state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct StepBoundSegs(pub [bool; 7]);
+
 /// ⭐ ONE LAYER'S KV REGION — the bank of the KV segment that holds one (class, iteration) launch
 /// block's pools. Every layer's pools are their OWN device allocation, at the same intra-layer
 /// offsets for every layer of a class, so a layer's launch re-bases the KV slot by handing it this
@@ -937,6 +953,26 @@ impl BundleLayout {
     /// The identity behind an emitted operand's spelling, or `None` if nothing minted it.
     pub fn id_of(&self, name: &str) -> Option<PlaceId> {
         self.ids.borrow().get(name).copied()
+    }
+
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the ONE fold that states it, over the
+    /// placements this layout packed (synthetics included: they are intermediates, minted into
+    /// the Intermediate segment during emission, so they count exactly as the placed
+    /// intermediates do). Ask it when the placements are FINAL — at the bake, after emission —
+    /// and carry the [`StepBoundSegs`] it answers to the runtime as a bundle field; the runtime
+    /// reads the verdict and never re-derives it.
+    pub fn step_bound_segs(&self) -> StepBoundSegs {
+        let mut has = [false; 7];
+        for p in self.placements.values() {
+            if p.role != SegRole::Weight && p.segment < has.len() {
+                has[p.segment] = true;
+            }
+        }
+        let intermediate = SegRole::Intermediate.segment();
+        if !self.synth.borrow().is_empty() && intermediate < has.len() {
+            has[intermediate] = true;
+        }
+        StepBoundSegs(has)
     }
 
     /// ⭐ THE P TABLE A ROPE OF HEAD DIM `hd` READS — its class's tid off [`Self::rope_class_hds`]
@@ -1723,6 +1759,93 @@ impl BundleLayout {
             .checked_div(cols)
             .filter(|&rows| rows * cols == elems)?;
         u32::try_from(rows).ok()
+    }
+}
+
+#[cfg(test)]
+mod step_bound_segs_tests {
+    use super::*;
+
+    fn placed(tid: u32, role: SegRole, segment: usize) -> BundleLayout {
+        let mut layout = BundleLayout::default();
+        layout.placements.insert(
+            tid,
+            TensorPlacement {
+                tid,
+                role,
+                segment,
+                bank: 0,
+                offset: FlitOffset::mint(0),
+                size: 128,
+            },
+        );
+        layout
+    }
+
+    /// ⭐ THE VERDICT IS THE ROLES' OWN — every segment holding a non-`Weight` placement is
+    /// step-bound, and the weight segment alone never is: its packed weights, its banks, a
+    /// spilled tail (moved as `Weight`-role placements) and the tp-recv window blocks (minted
+    /// into it AS weights) are the placements the host never writes per step. The runtime's
+    /// shadow law reads this fold off the bundle and never re-derives it, so the fold's own
+    /// test states the whole law: weights and window blocks leave their segment unmarked,
+    /// everything else marks its own.
+    #[test]
+    fn only_a_weight_role_leaves_its_segment_unmarked() {
+        let activation = SegRole::Activation.segment();
+        let weight = SegRole::Weight.segment();
+        let intermediate = SegRole::Intermediate.segment();
+        // A weight, a window block minted as a Weight beside it, and a spilled tail row also as
+        // a Weight: none of them marks the weight segment.
+        let mut layout = placed(1, SegRole::Weight, weight);
+        for tid in [2, 3] {
+            layout.placements.insert(
+                tid,
+                TensorPlacement {
+                    tid,
+                    role: SegRole::Weight,
+                    segment: weight,
+                    bank: 0,
+                    offset: FlitOffset::mint(tid as u64 * 8 * 128),
+                    size: 8 * 128,
+                },
+            );
+        }
+        let has = layout.step_bound_segs().0;
+        assert_eq!(has[weight], false);
+        // One per-step activation marks the activation segment, and only it.
+        layout.placements.insert(
+            4,
+            TensorPlacement {
+                tid: 4,
+                role: SegRole::Activation,
+                segment: activation,
+                bank: 0,
+                offset: FlitOffset::mint(0),
+                size: 128,
+            },
+        );
+        let has = layout.step_bound_segs().0;
+        assert_eq!(has[activation], true);
+        assert_eq!(has[weight], false);
+        assert_eq!(has[intermediate], false);
+        // An intermediate marks its own segment.
+        let layout = placed(5, SegRole::Intermediate, intermediate);
+        assert_eq!(layout.step_bound_segs().0[intermediate], true);
+    }
+
+    /// A synthetic minted during emission counts as the intermediate it is — the runtime walks
+    /// the baked places list, synthetics included, so the fold must count them too or the
+    /// Intermediate segment's verdict would depend on whether a real intermediate happens to sit
+    /// beside them.
+    #[test]
+    fn a_synthetic_marks_the_intermediate_segment() {
+        let mut layout = placed(1, SegRole::Weight, SegRole::Weight.segment());
+        assert_eq!(layout.step_bound_segs().0[SegRole::Intermediate.segment()], false);
+        layout
+            .synth
+            .get_mut()
+            .take("t1_sq".to_string(), std::num::NonZeroU64::new(128).expect("128 B"));
+        assert_eq!(layout.step_bound_segs().0[SegRole::Intermediate.segment()], true);
     }
 }
 

@@ -2666,11 +2666,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     }
 
     /// ⭐ THE SEGMENTS A STEP CAN WRITE FROM THE HOST — the one law that decides which slots
-    /// keep a host shadow after prepare. A segment is step-bound iff some placement in it
-    /// belongs to a non-weight id the session binds per step (an input activation, a
-    /// converted-at-bind input, a keyed tensor), and the placement is not a tp-recv window
-    /// block (those are written by the collective, never by the host — the same predicate
-    /// the reserved-tid law states once, [`ktir_superdsc::reserved_tids::is_tp_recv_block`]).
+    /// keep a host shadow after prepare, READ off the bundle the bake packed (the layout's own
+    /// fold over its placements, [`bundle::StepBoundSegs`]): a segment is step-bound iff it
+    /// holds a placement whose role is not the weight segment's — the packed weights, the
+    /// banks, a spilled tail and the tp-recv window blocks minted into it AS weights are the
+    /// only placements the host never writes per step. The bake states the verdict once; this
+    /// never re-derives it (the deleted walk reconstructed it from the session's bind history
+    /// and a reserved-tid predicate, a compile-time fact re-derived at load).
     ///
     /// Those segments — and ONLY those — are born with a sized shadow ([`HostShadow::staging`]):
     /// mapping is free (an anonymous `mmap` faults no page), so the shadow costs exactly the
@@ -2681,16 +2683,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// measured at tp/8 (nickm5, 2026-12-02), where boot-staged weight and constant shadows
     /// lived for the session's whole life as dead pages.
     fn step_bound_segs(&self) -> [bool; NUM_SEGMENTS] {
-        let mut has = [false; NUM_SEGMENTS];
-        for (nm, p) in &self.places {
-            if !self.weight_ids.contains(nm)
-                && !ktir_superdsc::reserved_tids::is_tp_recv_block(nm.tid())
-                && let Some(s) = SegIdx::checked(p.segment as i64)
-            {
-                has[s.get()] = true;
-            }
-        }
-        has
+        self.code.layout.step_bound_segs.0
     }
 
     /// ⭐ THE ONE DOOR THAT MATERIALIZES A HOST SHADOW FOR A READ. A device-only slot holds

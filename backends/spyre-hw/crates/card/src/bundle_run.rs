@@ -63,6 +63,10 @@ struct SynthRow {
 #[derive(Debug, serde::Deserialize)]
 struct PlacementsFile {
     segment_bytes: Vec<u64>,
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over its own placements
+    /// (`BundleLayout::step_bound_segs`, the ONE statement of the shadow law's verdict), written
+    /// by `bake::write_placements` so this reads it instead of re-deriving it from the rows.
+    step_bound_segs: Vec<bool>,
     places: Vec<PlaceRow>,
     #[serde(default)]
     synth: Vec<SynthRow>,
@@ -494,6 +498,23 @@ fn run_loaded(
         // single-kernel bundle has no prefix-KV cache for the device to fill and no load-time
         // constant tables for an owner to bind.
         resident_source_tids: std::borrow::Cow::Owned(Vec::new()),
+        // The bake's own verdict, read off the file — never re-derived from the parsed rows (the
+        // fold lives once, in `BundleLayout::step_bound_segs`, and the producer wrote its answer
+        // here). The file's count is checked against this build's segment count below.
+        step_bound_segs: {
+            let mut has = [false; scratchy_target_spyre::bundle_code::NUM_SEGMENTS];
+            for (i, b) in pf.step_bound_segs.iter().enumerate() {
+                if i >= has.len() {
+                    bail!(
+                        "placements.json states {} step-bound segments; this build has {}",
+                        pf.step_bound_segs.len(),
+                        has.len()
+                    );
+                }
+                has[i] = *b;
+            }
+            scratchy_target_spyre::bundle_code::StepBoundSegs(has)
+        },
     };
 
     println!("  parsed segment_bytes {:?}", segment_bytes);

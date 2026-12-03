@@ -276,7 +276,7 @@ pub use ktir_superdsc::ktir_node::{Elementwise, Program};
 pub use ktir_superdsc::place::{OpLocalKind, OpLocalRole, PlaceId, SynthId, SynthRole};
 /// The segment budget's verdict on the weight tail, declared beside the producer's layout for the
 /// same reason as [`PlaceId`]: both ends read the one type.
-pub use ktir_superdsc::placement::{FlitOffset, KvBank, WeightTail};
+pub use ktir_superdsc::placement::{FlitOffset, KvBank, StepBoundSegs, WeightTail};
 
 /// One tensor's baked placement inside its segment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -518,6 +518,12 @@ pub struct BundleLayout<'a> {
     /// actually runs, the `SegRole::Logits` law: a bundle-stated fact survives renumbering
     /// because each bundle states its own.
     pub num_sources: u32,
+    /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict ([`StepBoundSegs`], stated
+    /// once over the placements the bake packed), read by the card as the law that decides which
+    /// slots keep a host shadow after prepare. Never re-derived at load: the deleted walk combined
+    /// the session's bind history (`weight_ids`) with a reserved-tid predicate to reconstruct what
+    /// the placement pass's own roles had said all along.
+    pub step_bound_segs: StepBoundSegs,
     /// ⭐ THE SOURCES NO PER-STEP BIND FILLS — prefix-KV caches and load-time constant tables,
     /// the ids the completeness check excuses. The bake derives them from the same nodes the
     /// wiring's `layers`/`load_consts` lists derive from, and asserts each is a real source of
