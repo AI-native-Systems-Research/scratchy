@@ -128,6 +128,6 @@ pub fn target_model_inputs(
     scope: &scratchy_forward_compiler_macro::Scope,
 ) -> Result<Vec<TargetModelInput>, scratchy_forward_compiler_macro::CarrierError> {
     let recording = Recording(std::sync::Mutex::new(Vec::new()));
-    scratchy_forward_compiler_macro::compile_carrier(carrier, models_dir, None, scope, &recording)?;
+    scratchy_forward_compiler_macro::compile_carrier(carrier, models_dir, scope, &recording)?;
     Ok(recording.0.into_inner().unwrap_or_else(|e| e.into_inner()))
 }

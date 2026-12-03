@@ -77,7 +77,6 @@ fn main() {
         metadata: &metadata,
         out_dir: &out_dir,
         emitter: &scratchy_target_metal_compiler::Metal,
-        dump_dir: None,
         inspect: &metal_tape_models,
     });
     write_metal_bake(&out_dir);
