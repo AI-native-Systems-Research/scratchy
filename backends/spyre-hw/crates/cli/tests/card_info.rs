@@ -7,12 +7,17 @@
 //!
 //! The host it builds is the one the inspector was written against: eight cards over three
 //! PCIe roots — five under the first, two under the second, one under the third — where two
-//! have no BAR0 address, one has its memory decode switched off, one decodes but loses its
-//! completions (only a probe sees it), and three are held by a running process.
+//! have no BAR0 address, one has its memory decode switched off, one decodes but never completes
+//! a DMA (senlib-rs's check refuses its open), and three are held by a running process. Its
+//! facts' types and the health judgment are flex-rs's, so it builds under `spyre-hw`.
+
+#![cfg(feature = "spyre-hw")]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card_claim::topo::TopoFile;
 use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
     Verdict, deployment_env, largest_world,
@@ -20,8 +25,6 @@ use scratchy_target_spyre_cli::card_info::report::{
 use scratchy_target_spyre_cli::card_info::sysfs::{
     Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
 };
-use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
-use scratchy_target_spyre_host::topo::TopoFile;
 
 /// A directory tree under this test's own target directory, never `/tmp`.
 struct Tree(PathBuf);
@@ -70,7 +73,7 @@ const HOST: [Card; 8] = [
     card("11", "pci0000:10", 0x0140, 0, 0, 189),
     // memory decode switched off
     card("14", "pci0000:10", 0x0000, 0x1eee_8200_0000, 0, 192),
-    // decodes at rest, loses its completions under a probe
+    // decodes at rest, never completes a DMA: senlib-rs's check refuses its open
     card("13", "pci0000:10", 0x0142, 0x1eed_8200_0000, 0, 193),
 ];
 
@@ -188,8 +191,22 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/topo.json")
 }
 
-/// What the probe reports for the two idle cards that decode: `32` passes, `13` opens and
-/// builds and then never reports its round trips done.
+/// The open's refusal senlib-rs's check gives `13` in these tests — carried through verbatim.
+const NO_DMA: &str = "card does not complete a DMA";
+
+/// senlib-rs's judgment of each card ([`flex_rs::card_claim::health`]): `13` opens and never
+/// answers its DMA; every other card it opens is healthy.
+fn verdict(bus: &str) -> flex_rs::card_claim::Health {
+    match bus {
+        "13" => flex_rs::card_claim::Health::Refused(flex_rs::card_claim::Excluded::Dma(
+            NO_DMA.to_string(),
+        )),
+        _ => flex_rs::card_claim::Health::Healthy,
+    }
+}
+
+/// What the probe reports for a healthy card: `32` passes; any other card opens and builds and
+/// then never reports its round trips done.
 fn probe(bus: &str) -> Health {
     let t0 = Instant::now();
     let mut log = ProbeLog::start(t0);
@@ -202,7 +219,8 @@ fn probe(bus: &str) -> Health {
     Health::Probed { probe }
 }
 
-/// The report over the whole host, every card read from the tree, the idle ones probed.
+/// The report over the whole host, every card read from the tree and judged, the healthy ones
+/// probed.
 fn host(name: &str) -> HostReport {
     let sys = Tree::new(&format!("{name}-sys"));
     let proc = Tree::new(&format!("{name}-proc"));
@@ -215,7 +233,7 @@ fn host(name: &str) -> HostReport {
         .map(|(card, index)| {
             let bdf = bdf(card.bus);
             let pci = Fact::of(PciFacts::read(&sys.0, bdf));
-            let mut health = Health::at_rest(&pci, &holders);
+            let mut health = Health::at_rest(&pci, &holders).judged(&verdict(card.bus));
             if health.probe_may_open() {
                 health = probe(card.bus);
             }
@@ -293,7 +311,7 @@ fn holders_are_the_processes_with_a_vfio_group_open() {
 }
 
 #[test]
-fn the_health_at_rest_names_each_card_and_opens_only_the_idle_ones() {
+fn the_health_at_rest_names_each_card_and_probes_only_the_healthy_ones() {
     let sys = Tree::new("at_rest_sys");
     let proc = Tree::new("at_rest_proc");
     HOST.iter().for_each(|c| write_card(&sys, c));
@@ -322,12 +340,25 @@ fn the_health_at_rest_names_each_card_and_opens_only_the_idle_ones() {
         }
     );
     assert_eq!(at_rest("13"), Health::Idle);
+    assert!(
+        !at_rest("13").probe_may_open(),
+        "an unjudged card is not probed"
+    );
+    // senlib-rs's judgment turns the idle cards into healthy or not; the other states stand.
+    assert_eq!(
+        at_rest("13").judged(&verdict("13")),
+        Health::NoDma {
+            why: NO_DMA.to_string()
+        }
+    );
+    assert_eq!(at_rest("32").judged(&verdict("32")), Health::Healthy);
+    assert_eq!(at_rest("11").judged(&verdict("11")), at_rest("11"));
     let may_open: Vec<&str> = HOST
         .iter()
-        .filter(|c| at_rest(c.bus).probe_may_open())
+        .filter(|c| at_rest(c.bus).judged(&verdict(c.bus)).probe_may_open())
         .map(|c| c.bus)
         .collect();
-    assert_eq!(may_open, ["32", "13"]);
+    assert_eq!(may_open, ["32"]);
 }
 
 #[test]
@@ -435,7 +466,7 @@ fn the_table_states_every_card_and_the_summary() {
     for text in [
         "held by pid 7652 (spyre); not opened",
         "memory decode off; not opened",
-        "probe heard nothing from the round trips within 60 s",
+        "its open refused: card does not complete a DMA",
         "probe passed: open 5.6 s, bring-up 0.4 s",
         "AIU_WORLD_RANK_0=0000:32:00.0",
         "v2.0 · device-plugin-example",
@@ -525,8 +556,8 @@ fn the_json_carries_the_same_report() {
     assert_eq!(card("11")["health"]["fault"], "bar0_unassigned");
     assert_eq!(card("11")["pci"]["command"], "0x0140");
     assert_eq!(card("12")["health"]["holders"][0]["pid"], 7652);
-    assert_eq!(card("13")["health"]["probe"]["end"]["result"], "silent");
-    assert_eq!(card("13")["health"]["probe"]["end"]["at"], "round_trips");
+    assert_eq!(card("13")["health"]["state"], "no_dma");
+    assert_eq!(card("13")["health"]["why"], NO_DMA);
     assert_eq!(card("32")["health"]["probe"]["end"]["result"], "passed");
     assert_eq!(card("32")["health"]["probe"]["memory_bytes"], 112u64 << 30);
     assert_eq!(card("32")["pci"]["vendor"], "1014");

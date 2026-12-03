@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use super::sysfs::{Holder, PciFacts, VfioHolders};
-use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
-use scratchy_target_spyre_host::topo::{Metadata, PeerTier, TopoError, TopoFile};
+use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card_claim::topo::{Metadata, PeerTier, TopoError, TopoFile};
 
 /// A fact that was read, or why it could not be. JSON carries the value itself, or
 /// `{"unread": "<why>"}`.
@@ -201,11 +201,14 @@ impl ProbeLog {
 pub enum Verdict {
     /// Probed, and every step passed.
     Ok,
-    /// Known bad: it does not decode its memory, or a probe refused or went silent.
+    /// Opened, and its DMA check answered — the claim's own judgment of a healthy card.
+    Healthy,
+    /// Known bad: it does not decode its memory, its open's DMA check went unanswered, or a
+    /// probe refused or went silent.
     Unhealthy,
     /// A process holds it; the static read found nothing wrong.
     InUse,
-    /// Nobody holds it and it decodes; not opened.
+    /// Nobody holds it and it decodes; not checked.
     Idle,
     /// Its sysfs facts did not read.
     Unread,
@@ -216,6 +219,7 @@ impl Verdict {
     pub const fn style(self) -> Style {
         match self {
             Verdict::Ok => Style::Good,
+            Verdict::Healthy => Style::Good,
             Verdict::Unhealthy => Style::Bad,
             Verdict::InUse => Style::Warn,
             Verdict::Idle => Style::Plain,
@@ -228,6 +232,7 @@ impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Verdict::Ok => "ok",
+            Verdict::Healthy => "healthy",
             Verdict::Unhealthy => "UNHEALTHY",
             Verdict::InUse => "in use",
             Verdict::Idle => "idle",
@@ -246,8 +251,13 @@ pub enum Health {
     NoDecode { fault: DecodeFault },
     /// A process has it enabled. It is not opened: the static read is the whole answer.
     InUse { holders: Vec<Holder> },
-    /// No process has it, and it decodes; it was not opened (no `--probe`).
+    /// No process has it, and it decodes; senlib-rs's check has not judged it.
     Idle,
+    /// It was idle, and senlib-rs's check opened it and its DMA answered.
+    Healthy,
+    /// It was idle, and senlib-rs's check opened it and its open refused — the card never
+    /// completed the open's DMA, or the open failed: the open's own words.
+    NoDma { why: String },
     /// It was idle, and opened and exercised.
     Probed { probe: Probe },
 }
@@ -273,9 +283,24 @@ impl Health {
         }
     }
 
-    /// Is the card one a probe may open — idle, decoding, held by nobody?
+    /// Apply senlib-rs's own judgment of the card ([`flex_rs::card_claim::health`]) to a card
+    /// this read found idle: it opened and its DMA answered, or the open's refusal. Every other
+    /// state is the at-rest read's, unchanged — senlib-rs refuses those at rest too, by the same
+    /// facts.
+    pub fn judged(self, verdict: &flex_rs::card_claim::Health) -> Self {
+        use flex_rs::card_claim::{Excluded, Health as Judged};
+        match (self, verdict) {
+            (Health::Idle, Judged::Healthy) => Health::Healthy,
+            (Health::Idle, Judged::Refused(Excluded::Dma(why))) => {
+                Health::NoDma { why: why.clone() }
+            }
+            (state, _) => state,
+        }
+    }
+
+    /// Is the card one a probe may open — healthy by senlib-rs's check, held by nobody?
     pub fn probe_may_open(&self) -> bool {
-        matches!(self, Health::Idle)
+        matches!(self, Health::Healthy)
     }
 
     /// The verdict — the one place a health state is judged.
@@ -285,6 +310,8 @@ impl Health {
             Health::NoDecode { .. } => Verdict::Unhealthy,
             Health::InUse { .. } => Verdict::InUse,
             Health::Idle => Verdict::Idle,
+            Health::Healthy => Verdict::Healthy,
+            Health::NoDma { .. } => Verdict::Unhealthy,
             Health::Probed { probe } => match probe.end {
                 ProbeEnd::Passed { .. } => Verdict::Ok,
                 ProbeEnd::Refused { .. } | ProbeEnd::Silent { .. } => Verdict::Unhealthy,
@@ -309,7 +336,11 @@ impl Health {
                 let who: Vec<String> = holders.iter().map(Holder::to_string).collect();
                 format!("held by {}; not opened", who.join(", "))
             }
-            Health::Idle => "idle; not opened (--probe opens it)".to_string(),
+            Health::Idle => "idle; not checked".to_string(),
+            Health::Healthy => {
+                "opened, and its DMA check answered (--probe exercises it)".to_string()
+            }
+            Health::NoDma { why } => format!("its open refused: {why}"),
             Health::Probed { probe } => {
                 let secs = |s: Option<f64>| s.map_or("-".to_string(), |s| format!("{s:.1} s"));
                 let steps = format!(
@@ -387,8 +418,9 @@ impl CardReport {
 pub struct RootGroup {
     pub root: Root,
     pub cards: Vec<Bdf>,
-    /// The cards a world could take NOW: probed and passed, or idle (no process holds it and it
-    /// decodes). A card another process holds, or whose state did not read, is not counted.
+    /// The cards a world could take NOW: healthy by senlib-rs's check (no process holds it, it
+    /// decodes, its open's DMA answered), or probed and passed. A card another process holds, or
+    /// whose state did not read, is not counted.
     pub usable: Vec<Bdf>,
     /// The largest world a build can name ([`scratchy_tp_world::WORLDS`]) whose every rank fits
     /// on this root's usable cards; `None` when not even one card is usable.
@@ -398,7 +430,7 @@ pub struct RootGroup {
 impl Verdict {
     /// Can a world take this card now? The one place "usable" is judged.
     pub const fn usable(self) -> bool {
-        matches!(self, Verdict::Ok | Verdict::Idle)
+        matches!(self, Verdict::Ok | Verdict::Healthy)
     }
 }
 

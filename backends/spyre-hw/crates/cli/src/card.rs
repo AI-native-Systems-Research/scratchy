@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `spyre card <verb>` — the host's Spyre cards. `info` is an inspector: senlib's enumeration
-//! (flex-rs's card table), each card's sysfs facts and placement, and the device plugin's
-//! topology file, all read without opening a card. With `--probe` it is NOT read-only: on each
-//! card no process holds it does one open (which boots a card it finds not booted) and a burst
-//! of DMA round trips through the card's own runtime ([`scratchy_target_spyre_card::inspect`]).
+//! (flex-rs's card table), each card's sysfs facts and placement, the device plugin's topology
+//! file, and each card's health as senlib-rs's claim judges it ([`flex_rs::card_claim::health`]:
+//! a card no process holds is opened once — the open boots a card it finds not booted, and
+//! reads 4 KiB from the card, refusing one that never answers — and closed; a card a process
+//! holds is never opened). With `--probe`, each healthy card also gets one more open and a
+//! burst of DMA round trips through the card's own runtime
+//! ([`scratchy_target_spyre_card::inspect`]).
 //! Health is reported data: the command exits non-zero only when a card is known bad, after
 //! printing the whole report.
 
@@ -15,6 +18,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 
+use flex_rs::card_claim::pci::Bdf;
+use flex_rs::card_claim::topo::{self, TopoFile};
 use flex_rs::numa::{CardCpus, PciRoot};
 use scratchy_target_spyre_card::inspect::{self, ProbeStep};
 use scratchy_target_spyre_card::runtime::{CardTable, EnumeratedCard};
@@ -22,8 +27,6 @@ use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, Probe, ProbeLog, Root, deployment_env,
 };
 use scratchy_target_spyre_cli::card_info::sysfs::{self, PciFacts, VfioHolders};
-use scratchy_target_spyre_host::pci::Bdf;
-use scratchy_target_spyre_host::topo::{self, TopoFile};
 
 /// `spyre card <subcommand>`.
 #[derive(Parser, Debug)]
@@ -45,11 +48,11 @@ pub struct InfoArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Open each card no process holds, build its runtime and run a burst of DMA round trips
-    /// on it, one card after another. The open is senlib's own door, the one every serve takes:
-    /// a card it finds not booted, it boots. A card that goes silent stays open on its own thread
-    /// until the command exits, while the next cards are probed. Without this nothing is opened
-    /// and health is what sysfs states; a card some process holds is never opened.
+    /// Open each healthy card again, build its runtime and run a burst of DMA round trips on it,
+    /// one card after another. The open is senlib's own door, the one every serve takes. A card
+    /// that goes silent stays open on its own thread until the command exits, while the next
+    /// cards are probed. Without this a healthy card is opened only for senlib-rs's own check; a
+    /// card some process holds is never opened.
     #[arg(long)]
     pub probe: bool,
 
@@ -98,10 +101,13 @@ fn info(args: &InfoArgs) -> Result<()> {
     let proc = Path::new(sysfs::PROC);
     let devices = Path::new(sysfs::PCI_DEVICES);
     let holders = VfioHolders::scan(proc);
+    // senlib-rs's own judgment, one per card: what its claim would make of each.
+    let verdicts = flex_rs::card_claim::health(&table);
     let mut cards = table
         .cards()
         .iter()
-        .map(|entry| {
+        .zip(&verdicts)
+        .map(|(entry, verdict)| {
             let bdf: Bdf = entry.pci().parse()?;
             let pci = Fact::of(PciFacts::read(devices, bdf));
             let root = Fact::of(PciRoot::read(entry.pci()).map(|r| Root::named(r.get())));
@@ -110,7 +116,7 @@ fn info(args: &InfoArgs) -> Result<()> {
                 cpus: c.cpus().map(|l| l.to_string()),
                 no_node: c.no_node().map(|why| why.to_string()),
             }));
-            let health = Health::at_rest(&pci, &holders);
+            let health = Health::at_rest(&pci, &holders).judged(verdict);
             Ok(CardReport::new(entry.index(), bdf, pci, root, numa, health))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -128,11 +134,11 @@ fn info(args: &InfoArgs) -> Result<()> {
             .try_init()
             .map_err(|e| anyhow!("the probe's log subscriber: {e}"))?;
         let window = Duration::from_secs(args.probe_timeout);
-        for (card, entry) in cards.iter_mut().zip(table.cards()) {
+        for ((card, entry), verdict) in cards.iter_mut().zip(table.cards()).zip(&verdicts) {
             // Read again just before the open: a process that took the card since the first
             // read is left alone.
             card.pci = Fact::of(PciFacts::read(devices, card.bdf));
-            card.health = Health::at_rest(&card.pci, &VfioHolders::scan(proc));
+            card.health = Health::at_rest(&card.pci, &VfioHolders::scan(proc)).judged(verdict);
             if card.health.probe_may_open() {
                 card.health = Health::Probed {
                     probe: probe(entry, window),

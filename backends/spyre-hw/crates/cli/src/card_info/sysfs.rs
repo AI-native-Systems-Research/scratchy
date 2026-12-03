@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use scratchy_target_spyre_host::pci::{AtRest, AtRestFacts, Bar, Bdf, PciCommand};
+use flex_rs::card_claim::pci::{AtRest, AtRestFacts, Bar, Bdf, PciCommand};
 
 /// Where sysfs files PCI devices: `/sys/bus/pci/devices`.
-pub use scratchy_target_spyre_host::pci::PCI_DEVICES;
+pub use flex_rs::card_claim::pci::PCI_DEVICES;
 
 /// Where the kernel lists processes: `/proc`.
 pub const PROC: &str = "/proc";
