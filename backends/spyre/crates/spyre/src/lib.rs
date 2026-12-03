@@ -74,6 +74,7 @@ pub mod forward_tape;
 pub mod host_buf;
 pub mod manifest;
 pub mod paged_step;
+pub mod routed_block;
 /// ⭐ THE POOL-PAGES LAW — how many pages of KV pool a card's budget holds: the budget over
 /// the session's residency (fixed bytes plus bytes per page), floored at the model's own
 /// context pages. The ONE formula a pool is sized by.
