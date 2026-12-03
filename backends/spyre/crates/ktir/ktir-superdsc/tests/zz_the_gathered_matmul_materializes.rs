@@ -479,14 +479,11 @@ fn the_gathered_matmul_emits_the_copy_then_the_matmul() {
 }
 
 /// ⭐⭐ A GATHER THAT FEEDS THE MATMUL'S **A** MATERIALIZES THE SAME WAY, and the matmul's A is the
-/// intermediate — never the table read at its base, which is the trap the gather guard existed to
-/// refuse. (This was a control asserting the A side REFUSED; the program it drove was not a
-/// well-formed matmul — its B was the `[8, 64]` P under a K of 64 — so it proved the guard fired and
-/// nothing about a lowerable A-side gather. The materialization now covers every reader of a
-/// gathered value, so the A side is proven by the same address test as the B side.)
+/// intermediate — never the table read at its base, the wrong-rows trap. Proven by the same address
+/// test as the B side.
 ///
-/// The swap is still by SLOT, same table and ids: both operands are `[64, 64]`, attention's own
-/// square, so a TID join would mis-lower it — which is why the walk joins by VALUE IDENTITY.
+/// The swap is by SLOT, same table and ids: both operands are `[64, 64]`, attention's own square,
+/// so a TID join would mis-lower it — which is why the walk joins by VALUE IDENTITY.
 #[test]
 fn a_gather_over_the_matmuls_a_materializes_and_the_matmul_reads_the_copy() {
     let ops = emitted(&paged_program(GatheredSlot::A))

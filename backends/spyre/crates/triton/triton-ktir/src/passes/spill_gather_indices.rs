@@ -5,7 +5,7 @@
 //! `IndirectAccess`: `allocate-Tensor1_hbm indirectAllocType_ index_tensor`), and KTDP states it
 //! the same way: `ktdp.construct_indirect_access_tile` names the memory VIEW its indices are read
 //! from (`ConvertTTIRToKTDP.cpp`'s `traceToSourceMemoryView`). A kernel that COMPUTES its indices —
-//! `table.gather(ids + offs, 0)`, a top-k's chosen lanes — hands `tt.descriptor_gather` a value
+//! `table.gather(ids + offs, 0)`, the lanes a reduction picked — hands `tt.descriptor_gather` a value
 //! that is in no memory at all.
 //!
 //! This pass gives every such value a home, as a compiler gives a value it must address a stack
@@ -27,8 +27,8 @@
 //! ```
 //!
 //! Every pass after this one sees a gather of loaded indices, the form it already lowers. The
-//! appended parameters come AFTER the kernel's own, in the order their gathers appear; whoever binds
-//! the kernel binds each to an `[N]` int32 buffer of its own.
+//! appended parameters come AFTER the kernel's own, in the order their gathers appear, and are
+//! recorded in [`Module::compiler_buffers`]: whoever binds the kernel binds each from that list.
 
 use crate::ir::*;
 use crate::passes::walk;
@@ -57,20 +57,21 @@ pub fn run(module: &mut Module) -> Result<()> {
             continue;
         }
         let ty = module.type_of(x);
-        let entries = match ty.as_ref().map(|t| (t, t.dims(), t.elem())) {
-            Some((IrType::Tensor { .. }, Some(&[n]), Some(DType::I32))) => n,
-            _ => {
-                let other = ty.clone();
-                return Err(Refusal::new(
-                    PASS,
-                    format!(
-                        "a computed {} index of type {other:?}: Triton's gather takes a rank-1 int32 \
-                         index, which is what the index buffer holds",
-                        op.kind.spelling()
-                    ),
-                ));
-            }
+        let typed = match ty.as_ref().map(|t| (t, t.dims(), t.elem())) {
+            Some((IrType::Tensor { .. }, Some(&[n]), Some(DType::I32))) => IndexEntries::new(n),
+            _ => None,
         };
+        let Some(typed) = typed else {
+            return Err(Refusal::new(
+                PASS,
+                format!(
+                    "a computed {} index of type {ty:?}: the index buffer holds a non-empty rank-1 \
+                     int32 index",
+                    op.kind.spelling()
+                ),
+            ));
+        };
+        let entries = i64::from(typed.get());
         let buffer = module.fresh_named("index_buffer");
         let (c0, c_n, c1) = (
             module.fresh_named("c0"),
@@ -106,7 +107,7 @@ pub fn run(module: &mut Module) -> Result<()> {
                 rewritten,
             ],
         ));
-        appended.push((buffer, entries));
+        appended.push(CompilerBuffer::index(buffer, typed));
     }
     if appended.is_empty() {
         return Ok(());
@@ -120,9 +121,10 @@ pub fn run(module: &mut Module) -> Result<()> {
         ));
     };
     let args = &mut func.regions[0].args;
-    for &(buffer, _) in &appended {
-        args.push((buffer, IrType::Ptr { elem: DType::I32 }));
+    for b in &appended {
+        args.push((b.param(), IrType::Ptr { elem: DType::I32 }));
     }
     walk::splice_many(module, edits);
+    module.compiler_buffers.extend(appended);
     Ok(())
 }
