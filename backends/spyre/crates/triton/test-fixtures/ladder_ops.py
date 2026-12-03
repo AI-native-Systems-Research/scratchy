@@ -94,3 +94,24 @@ def fold_to_store(x, out, J: tl.constexpr, N: tl.constexpr):
     xd = tl.make_tensor_descriptor(x, shape=[J, N], strides=[N, 1], block_shape=[J, N])
     od = tl.make_tensor_descriptor(out, shape=[1, N], strides=[N, 1], block_shape=[1, N])
     od.store([0, 0], tl.reshape(tl.max(xd.load([0, 0]), 0), [1, N]))
+
+
+@triton.jit
+def widen_exp_narrow(x, out, R: tl.constexpr, N: tl.constexpr):
+    # A stability-widening island the device cannot collapse (its `exp` is bound at fp32 alone):
+    # the widen's output is staggered, the narrow back inverts it.
+    xd = tl.make_tensor_descriptor(x, shape=[R, N], strides=[N, 1], block_shape=[R, N])
+    od = tl.make_tensor_descriptor(out, shape=[R, N], strides=[N, 1], block_shape=[R, N])
+    xv = xd.load([0, 0])
+    od.store([0, 0], tl.exp(xv.to(tl.float32)).to(tl.float16) * xv)
+
+
+@triton.jit
+def shared_ramp_two_types(x, out, R: tl.constexpr, N: tl.constexpr):
+    # One ramp read at two types: its fp16 reading added to the row, its fp32 reading compared and
+    # selected in fp32 and narrowed.
+    xd = tl.make_tensor_descriptor(x, shape=[R, N], strides=[N, 1], block_shape=[R, N])
+    od = tl.make_tensor_descriptor(out, shape=[R, N], strides=[N, 1], block_shape=[R, N])
+    half = tl.arange(0, N)[None, :].to(tl.float16)
+    lane3 = tl.where(tl.arange(0, N)[None, :].to(tl.float32) == 3.0, 1.0, 0.0).to(tl.float16)
+    od.store([0, 0], xd.load([0, 0]) + half + lane3)

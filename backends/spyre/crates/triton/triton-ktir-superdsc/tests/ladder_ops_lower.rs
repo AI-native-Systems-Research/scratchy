@@ -41,6 +41,10 @@ fn lowered(kernel: &str, ptrs: &[&str], consts: &[(&str, i128)]) -> (triton_ktir
     // walk reads no fact off it.
     let node = triton_ktir_superdsc::node_for(&m, Program::Sample)
         .unwrap_or_else(|e| panic!("{kernel}: node: {e:?}"));
+    // The bake's arrangement propagation over the same program (`graph_wiring`): a fixture lowers
+    // only as the bake lowers it.
+    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
+        .unwrap_or_else(|e| panic!("{kernel}: arrangement: {}", e.message));
     use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
     let flat = ktir_superdsc::emit::loop_fold::flatten(&node)
         .unwrap_or_else(|e| panic!("{kernel}: flatten: {e:?}"));
@@ -68,6 +72,32 @@ fn funcs(ops: &[Op]) -> Vec<String> {
 }
 
 const RN: &[(&str, i128)] = &[("R", 64), ("N", 64)];
+
+/// The narrow back over the widen's stagger lands standard (the measured inverse), so the island's
+/// product with a standard operand is pointwise in one order and reaches its store: the bake's
+/// arrangement propagation passes it (`lowered` runs it), and the door emits the fp32 `exp` and the
+/// product.
+#[test]
+fn a_narrow_over_the_widens_stagger_is_standard() {
+    let (_, ops) = lowered("widen_exp_narrow", &["x", "out"], RN);
+    assert_eq!(funcs(&ops), ["exp", "mul"], "the island's exp, then the product");
+}
+
+/// One ramp read at two types is staged once per type: an fp16 lane buffer and an fp32 one.
+#[test]
+fn a_ramp_read_at_two_types_is_staged_at_each() {
+    let (m, _) = lowered("shared_ramp_two_types", &["x", "out"], RN);
+    let mut elems: Vec<_> = m
+        .compiler_buffers
+        .iter()
+        .filter_map(|b| match b.contents() {
+            triton_ktir::ir::BufferContents::Lanes(r) => Some(format!("{:?}", r.elem())),
+            _ => None,
+        })
+        .collect();
+    elems.sort();
+    assert_eq!(elems, ["Some(F16)", "Some(F32)"], "one lane buffer per type the ramp is read at");
+}
 
 #[test]
 fn a_row_minimum_is_the_devices_min() {

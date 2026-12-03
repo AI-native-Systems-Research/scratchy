@@ -2677,7 +2677,10 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                  is refused by name rather than mis-addressed"
             ));
         }
-        let cols = out.c_len.get();
+        // ⭐ A ROW NARROWER THAN THE POINTWISE UNIT WALKS THE WHOLE UNIT, as an fp16 one walks its
+        // stick: the buffers it addresses are reserved at the same width
+        // ([`DeviceWidth::for_pointwise_row`]), and the lanes past the row are pad nobody reads.
+        let cols = DeviceWidth::for_pointwise_row(out.c_len.get(), df).get();
         check_pointwise_cols_df(cols, "Elementwise", out.tid, df)?;
         let rows_e = pointwise_rows(name, &out)?;
         let rows = rows_e.get();
@@ -2689,13 +2692,14 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         // generalization — with the `df` riding the `TileOp` into every `TensorArg`.
         let out_h = rb(&out.name(), rows, cols);
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
+        // Every operand is swept at the padded `cols` the output is (their extents agree, above).
         let in_handles: Vec<_> = in_names
             .iter()
             .zip(ins.iter())
-            .map(|(n, x)| rb(n, x.v_rows.get(), x.c_len.get()))
+            .map(|(n, x)| rb(n, x.v_rows.get(), cols))
             .collect();
         let ew: Vec<_> = in_handles.iter().map(|h| In::full(h).ew()).collect();
-        let (mb, out_ext) = (rows_e, out.c_len);
+        let (mb, out_ext) = (rows_e, Extent::lit(cols));
         let tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), arity as u32 + 1, df);
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
             &op_name,
@@ -4713,6 +4717,8 @@ fn pointwise_width_the_output_holds(
     rows: u32,
     view_cols: u32,
     cols: u32,
+    // The format the op addresses its tensors at: a buffer's bytes are its elements at this word.
+    df: Df,
 ) -> Result<(u32, u32), Error> {
     let Some(l) = layout else {
         // No layout (every unit test; the gate probes): the op keeps its floored width and the
@@ -4745,9 +4751,12 @@ fn pointwise_width_the_output_holds(
         }?;
         // A footprint is `synth_footprint_bytes`: the INNER (column) axis stick-rounded, the outer
         // multiplied. So one row costs a stick-rounded column count, and the width the buffer holds is
-        // its size divided by the rows, in whole fp16 sticks.
+        // its size divided by the rows, in whole pointwise units of the op's own format
+        // ([`DeviceWidth::pointwise_unit`]).
         let row_bytes = (bytes / rows as u64).max(1);
-        Some(((row_bytes / 2) as u32 / FP16_ELEMS_PER_STICK) * FP16_ELEMS_PER_STICK)
+        let elems = (row_bytes / u64::from(df.word_length())) as u32;
+        let unit = DeviceWidth::pointwise_unit(df);
+        Some((elems / unit) * unit)
     };
     let Some(held) = names.iter().filter_map(|n| held_of(n)).min() else {
         return Ok((cols, cols));
@@ -4847,7 +4856,7 @@ mod pointwise_width_caps {
     /// view of `view` columns and a floored ask of `cols`.
     fn width_for(size: u64, view: u32, cols: u32) -> Result<u32, Error> {
         let l = placed(size);
-        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols)
+        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols, Df::Fp16)
             .map(|(op, _)| op)
     }
 
@@ -4910,7 +4919,7 @@ mod pointwise_width_caps {
         let narrow = narrow.as_str();
         let out = act_name(1);
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512, Df::Fp16)
                 .expect("the narrow input's floor pad drops")
                 .0,
             64,
@@ -4918,7 +4927,7 @@ mod pointwise_width_caps {
              allocator rather than in `placements` — both halves of the bug this once had"
         );
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512, Df::Fp16)
                 .expect("the output alone holds the pad")
                 .0,
             512,
@@ -4944,6 +4953,7 @@ mod pointwise_width_caps {
             512,
             512,
             DeviceWidth::for_pointwise(512).get(),
+            Df::Fp16,
         ) else {
             panic!(
                 "the vacuous reproduction was ACCEPTED — the add bakes at [512, 256] and half \
@@ -6537,6 +6547,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let c_name = registry_const(name, value, layout)?;
     let (x_h, out_h, c_h) = (
@@ -6563,11 +6574,12 @@ pub fn scalar_binary<T: crate::collective::Tp>(
 
 /// A buffer SEEDED with one value — a walk's carried state at the value the program initialises it
 /// to (`tensor.splat` of a constant): the registry's bound `[1,1]` const, sprayed over the whole
-/// buffer by an `identity`.
+/// buffer by an `identity`, at the buffer's own format `df`.
 pub fn fill<T: crate::collective::Tp>(
     name: &str,
     value: f32,
     out: &Region,
+    df: Df,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
@@ -6578,9 +6590,10 @@ pub fn fill<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let c_name = registry_const(name, value, layout)?;
-    let (out_h, c_h) = (rb(&out.name(), rows, store_cols), rbo(&c_name));
+    let (out_h, c_h) = (rb_df(&out.name(), rows, store_cols, df), rbo(&c_name));
     let inputs = [In::scalar(&c_h).ew()];
     // The width the output holds is the region's own, or the device's where it pads.
     let cols_e = if cols == out.c_len.get() {
@@ -11564,6 +11577,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let scale_name = crate::place::act_name(scale_tid);
     let op_name = format!("scalarmul_o{}", out.tid);

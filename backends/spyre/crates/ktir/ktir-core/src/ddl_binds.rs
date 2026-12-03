@@ -100,6 +100,17 @@ pub enum ElementArrangement {
     Dl16ToFp32,
 }
 
+/// ⭐ ONE MEASURED INVERSE — `op`, reading an input whose buffer carries `undoes`, writes its output
+/// in STANDARD order: the op's own measured lane permutation is the inverse of `undoes`'s, so the
+/// two compose to the identity. A generation's rows are its card's measurements of both
+/// permutations; a staggered input with no row here composes to no fact the table states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrangementInverse {
+    pub op: DeviceOp,
+    pub undoes: ElementArrangement,
+    pub citation: &'static str,
+}
+
 /// The device family an op is asked in — the layout half of the table's
 /// key. The pointwise door, the reduce door and the convert door are three
 /// different asks of the card; `max` at the reduce door and `maximum` at
@@ -376,6 +387,10 @@ pub trait DeviceGen {
     /// has to refuse. An op this generation does not bind is a row with
     /// `dfs: &[]`, never an absent row.
     const DEVICE_OPS: [DeviceOpRow; DEVICE_OP_COUNT];
+    /// This generation's measured arrangement inverses ([`ArrangementInverse`]): the compositions of
+    /// a staggered input with an op's own stagger that land standard. Read by
+    /// [`output_arrangement_over`] alone.
+    const ARRANGEMENT_INVERSES: &'static [ArrangementInverse];
     /// ⛔ THE KEY-ORDER PIN, EVERY GENERATION'S — the compile-time half of
     /// the table's law, stated ONCE here over [`Self::DEVICE_OPS`]: entry
     /// `i` MUST state the row for `DeviceOp::ALL[i]`, the variant list the
@@ -588,6 +603,18 @@ impl Gen1 {
 }
 
 impl DeviceGen for Gen1 {
+    /// GEN1'S ONE MEASURED INVERSE: the narrow-back over the widen's stagger. Both permutations are
+    /// card measurements of the same 8-byte input-group map in opposite directions — the
+    /// `dl16tofp32` widen a 1-bit right rotation of the group index (probe-8, granite-2b fp8,
+    /// 2026-10-26), the `fp32todl16` narrow the 1-bit left rotation (convert-probe, 2026-11-07,
+    /// element-exact at [256,2048] and [1,2048]) — so a narrow reading a widened buffer writes
+    /// standard order.
+    const ARRANGEMENT_INVERSES: &'static [ArrangementInverse] = &[ArrangementInverse {
+        op: DeviceOp::Fp32ToDl16,
+        undoes: ElementArrangement::Dl16ToFp32,
+        citation: "dl16tofp32 ror (probe-8, 2026-10-26) ∘ fp32todl16 rol (convert-probe, \
+                   2026-11-07): inverse rotations of one group index",
+    }];
     /// GEN1'S TABLE. Every row cites the gen1 vendor templates (read on the
     /// card pod, 2026-11-07) and line; an op gen1 does not bind is a row
     /// with `dfs: &[]` — stated, never absent.
@@ -1175,6 +1202,23 @@ pub fn output_arrangement<G: DeviceGen>(op: DeviceOp) -> ElementArrangement {
     row::<G>(op).arrangement
 }
 
+/// The arrangement `op`'s output carries on `G` when its input carries `input`: a standard input
+/// is the op's own row ([`output_arrangement`]); a staggered one lands standard where the
+/// generation measured the op to invert it ([`DeviceGen::ARRANGEMENT_INVERSES`]), and is `None` —
+/// no fact the table states — everywhere else.
+pub fn output_arrangement_over<G: DeviceGen>(
+    op: DeviceOp,
+    input: ElementArrangement,
+) -> Option<ElementArrangement> {
+    match input {
+        ElementArrangement::Standard => Some(output_arrangement::<G>(op)),
+        staggered => G::ARRANGEMENT_INVERSES
+            .iter()
+            .any(|r| r.op == op && r.undoes == staggered)
+            .then_some(ElementArrangement::Standard),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1272,6 +1316,25 @@ mod tests {
         assert_eq!(
             output_arrangement::<Gen1>(DeviceOp::Fp32ToDl16),
             ElementArrangement::Standard
+        );
+    }
+
+    /// The narrow back over the widen's stagger lands standard — the measured inverse — and no
+    /// other op over a staggered input composes to a stated fact: a second widen, or an integer
+    /// cast, of a staggered value stays unstated.
+    #[test]
+    fn the_narrow_over_the_widens_stagger_is_the_one_stated_inverse() {
+        let st = ElementArrangement::Dl16ToFp32;
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Fp32ToDl16, st),
+            Some(ElementArrangement::Standard)
+        );
+        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, st), None);
+        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Fp32ToInt32, st), None);
+        // A standard input reads the op's own row.
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, ElementArrangement::Standard),
+            Some(ElementArrangement::Dl16ToFp32)
         );
     }
 

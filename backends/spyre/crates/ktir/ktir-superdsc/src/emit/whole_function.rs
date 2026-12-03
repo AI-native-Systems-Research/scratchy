@@ -4799,6 +4799,14 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
     // walk — so the carries here are the for's own `IterArgs`/`ResultNames`/yield, which the
     // solve joins by itself.
     let frames = assign_frames(f, None)?;
+    // ⭐ A SPLAT IS ORDER-FREE: every lane holds the one value, so no permutation of its lanes
+    // changes it — read lane for lane in any arrangement, it is the same operand.
+    let splats: std::collections::HashSet<Ssa> = f
+        .ops_deep()
+        .into_iter()
+        .filter(|o| o.op_type == OpKind::TensorSplat)
+        .filter_map(|o| o.result)
+        .collect();
 
     for op in f.operations.iter() {
         if is_plumbing(op.op_type) {
@@ -4935,6 +4943,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
         let resolved = |v: Ssa| -> Result<(Ssa, bool), Error> {
             match bcasts.get(&v) {
                 Some(b) => Ok((b.src, b.axis == BcastAxis::Col)),
+                None if splats.contains(&v) => Ok((v, true)),
                 None => Ok((v, frames.world_of(f, v)? == World::Column)),
             }
         };
@@ -4947,12 +4956,33 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             // A REDUCTION IS ORDER-FREE: the stagger permutes within 64-element blocks and the
             // reduction's answer is a function of the multiset, so the stagger ends here.
             Lowering::Reduce(_) => ElementArrangement::Standard,
-            // THE ONLY PLACE AN ARRANGEMENT IS DECIDED: the convert's own const-table
-            // row — one row per op by construction (the table is an array keyed by the
-            // op, pinned at its length), so there is no absent row to guess a default
-            // for and nothing to refuse here.
+            // THE ONLY PLACE AN ARRANGEMENT IS DECIDED: the convert's const-table facts over
+            // its input's arrangement — the op's own row for a standard input, a measured
+            // inverse for a staggered one. A staggered input no row composes is refused:
+            // the composition is no fact the table states, so it is not guessed.
             Lowering::Convert(kind) => {
-                ktir_core::ddl_binds::output_arrangement::<G>(kind.device_op())
+                let input = match raw_in.first() {
+                    Some(&v) => {
+                        let (src, _) = resolved(v)?;
+                        arr.get(&src).copied().unwrap_or(ElementArrangement::Standard)
+                    }
+                    None => ElementArrangement::Standard,
+                };
+                match ktir_core::ddl_binds::output_arrangement_over::<G>(kind.device_op(), input)
+                {
+                    Some(out) => out,
+                    None => {
+                        return err(format!(
+                            "{}: a {input:?}-staggered value enters the dtype-convert `{}` ({:?}) \
+                             — the composition of the stagger with the convert's own output \
+                             arrangement is not a fact the const table states, so it is refused \
+                             rather than guessed. Reduce before the convert",
+                            f.name,
+                            kind.device_op().op_func(),
+                            op.result,
+                        ));
+                    }
+                }
             }
             // POINTWISE — the stagger propagates through it, and every same-width operand that
             // is read lane-for-lane must agree with the output's arrangement.
@@ -4993,12 +5023,12 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                             }
                             None => {
                                 return err(format!(
-                                    "{}: a standard value this function computed meets a \
-                                     staggered one at `{:?}` — the pointwise lane order is the \
-                                     stagger's, so the standard operand would be read permuted. \
-                                     Stage the operand through the arrangement (a parameter the \
-                                     bake can restage) or reduce before the mix",
-                                    f.name, op.op_type
+                                    "{}: a standard value this function computed ({src:?}) meets \
+                                     a staggered one at `{:?}` ({:?}) — the pointwise lane order \
+                                     is the stagger's, so the standard operand would be read \
+                                     permuted. Stage the operand through the arrangement (a \
+                                     parameter the bake can restage) or reduce before the mix",
+                                    f.name, op.op_type, op.result
                                 ));
                             }
                         }
@@ -5025,24 +5055,6 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 ElementArrangement::Standard
             }
         };
-        // ⛔ A CONVERT'S OWN STAGGERED INPUT is a composition of two arrangements the table
-        // does not state — refused before the output's row is applied.
-        let convert_input_staggered = match (program, raw_in.first()) {
-            (Lowering::Convert(_), Some(&v)) => {
-                let (src, _) = resolved(v)?;
-                staggered(&arr, src)
-            }
-            _ => false,
-        };
-        if convert_input_staggered {
-            return err(format!(
-                "{}: a staggered value enters a dtype-convert — the composition of the \
-                 stagger with the convert's own output arrangement is not a fact the \
-                 const table states, so it is refused rather than guessed. Reduce \
-                 before the convert",
-                f.name
-            ));
-        }
         if let Some(r) = op.result {
             arr.insert(r, out_arr);
             // ⛔ AND A STAGGERED VALUE NEVER REACHES A STORE: the host read-back channel is
@@ -5318,23 +5330,24 @@ fn lower_function_folded<T: crate::collective::Tp>(
         };
         let def_of = |v: Ssa| f.operations.iter().find(|o| o.result == Some(v));
         for c in &fold.carried {
-            let init = def_of(c.init);
-            let dims: Vec<i64> = init
-                .and_then(|o| o.result_type)
-                .and_then(|t| t.dims())
-                .map(<[i64]>::to_vec)
-                .unwrap_or_default();
-            if dims.is_empty() {
+            let Some(init) = def_of(c.init).filter(|o| {
+                o.result_type
+                    .and_then(|t| t.dims())
+                    .is_some_and(|d| !d.is_empty())
+            }) else {
                 return err(format!(
                     "{}: the walk's carried value %{} states no shaped init",
                     f.name, c.arg.0
                 ));
-            }
+            };
+            // The carried buffer is its init's format, reserved and seeded at it.
+            let df = result_df_of(f.name, init)?;
             let frame = frames.frame_of_exts(f, c.init, &stated_exts(k, c.init)?)?;
             let tid = mint_inter(k, layout, floor, c.arg);
-            layout.synth(
+            layout.synth_df(
                 crate::place::SynthId::Act(tid),
                 &frame.map(crate::extent::Extent::get),
+                df,
             );
             let r = Region::whole(tid, frame, false);
             inter.insert(c.arg, r);
@@ -5344,6 +5357,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 f.name,
                 c.seed,
                 &Region { is_out: true, ..r },
+                df,
                 sym_id_base,
                 Some(layout),
             )?);
@@ -5389,11 +5403,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         if inter.contains_key(&v) {
                             continue;
                         }
-                        if let Some((r, value)) = splat_buffer(k, layout, floor, &frames, v)? {
+                        if let Some((r, value, df)) = splat_buffer(k, layout, floor, &frames, v)? {
                             out.extend(super::lower_ktir_to_superdsc::fill(
                                 f.name,
                                 value,
                                 &r,
+                                df,
                                 sym_id_base,
                                 layout,
                             )?);
@@ -7344,11 +7359,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // reads it keeps its own kind; only a multiply/min/max beside a dense tensor
                     // reads its constant side as a scalar instead (`ScalarMul`, `ScalarBinary`).
                     None => match splat_buffer(k, layout, floor, &frames, *v)? {
-                        Some((r, value)) => {
+                        Some((r, value, df)) => {
                             out.extend(super::lower_ktir_to_superdsc::fill(
                                 f.name,
                                 value,
                                 &r,
+                                df,
                                 sym_id_base,
                                 layout,
                             )?);
@@ -9491,7 +9507,7 @@ fn splat_buffer(
     floor: u32,
     frames: &Frames,
     v: Ssa,
-) -> Result<Option<(Region, f32)>, Error> {
+) -> Result<Option<(Region, f32, Df)>, Error> {
     let f = &k.func;
     let def_of = |s: Ssa| f.operations.iter().find(|o| o.result == Some(s));
     let Some(splat) = def_of(v).filter(|o| o.op_type == OpKind::TensorSplat) else {
@@ -9524,11 +9540,16 @@ fn splat_buffer(
         &k.value_dims(v).map_or_else(|| lits(dims), <[_]>::into_vec),
     )?;
     let tid = mint_inter(k, layout, floor, v);
-    layout.synth(
+    // The buffer is the splat's own format — an fp32 splat beside an fp32 select is fp32 lanes —
+    // reserved at it (the footprint law holds the width a pointwise sweep covers) and returned
+    // for the fill that writes it.
+    let df = result_df_of(f.name, splat)?;
+    layout.synth_df(
         crate::place::SynthId::Act(tid),
         &frame.map(crate::extent::Extent::get),
+        df,
     );
-    Ok(Some((Region::whole(tid, frame, true), value)))
+    Ok(Some((Region::whole(tid, frame, true), value, df)))
 }
 
 /// ⭐ THE INT32 ZERO a chained index's run is copied against

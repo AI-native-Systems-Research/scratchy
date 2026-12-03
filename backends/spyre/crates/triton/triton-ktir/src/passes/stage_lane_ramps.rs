@@ -30,8 +30,86 @@ use crate::{Refusal, Result};
 
 const PASS: &str = "StageLaneRamps";
 
+/// ⭐ A RAMP READ IN SEVERAL PLACES IS STAGED ONCE PER READING. Two `tl.arange`s of the same bounds
+/// (and the same shape ops over them) are one chain after CSE, and each reader may read it at another
+/// shape or type (one as fp16, one as fp32). Where a ramp's chain — the `make_range` and the
+/// single-reader shape ops off it — reaches a value with several readers, the chain up to that value
+/// is cloned once per further reader, beside it, so each reading's chain is its own and folds into
+/// its own staged load. Identical readings still share one buffer (the staging keys its buffers by
+/// the ramp it holds).
+fn split_shared_ramps(module: &mut Module) {
+    loop {
+        let readers_of = |module: &Module, v: Ssa| -> Vec<walk::OpPath> {
+            walk::paths(module)
+                .into_iter()
+                .filter(|p| walk::at(module, p).is_some_and(|o| o.operands.contains(&v)))
+                .collect()
+        };
+        // The first ramp chain that reaches a shared value: the chain's ops, the shared value's
+        // path, and its readers.
+        let mut found = None;
+        for path in walk::paths(module) {
+            let Some(head) = walk::at(module, &path).filter(|o| o.kind == OpKind::TtMakeRange)
+            else {
+                continue;
+            };
+            let head = head.clone();
+            let mut shape_ops: Vec<Op> = Vec::new();
+            let mut at = path.clone();
+            loop {
+                let last = shape_ops.last().unwrap_or(&head);
+                let Some(&v) = last.results.first() else { break };
+                let readers = readers_of(module, v);
+                if readers.len() > 1 {
+                    found = Some((head.clone(), shape_ops.clone(), at.clone(), v, readers));
+                    break;
+                }
+                match readers.first().and_then(|p| walk::at(module, p).map(|o| (p, o))) {
+                    Some((p, o)) if matches!(o.kind, OpKind::TtExpandDims | OpKind::TtReshape) => {
+                        shape_ops.push(o.clone());
+                        at = p.clone();
+                    }
+                    _ => break,
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((head, shape_ops, at, shared, readers)) = found else { return };
+        let chain: Vec<Op> = std::iter::once(head.clone()).chain(shape_ops.iter().cloned()).collect();
+        let mut inserted = vec![shape_ops.last().unwrap_or(&head).clone()];
+        for reader in readers.iter().skip(1) {
+            // A fresh copy of the whole chain, each op reading the previous copy's result.
+            let mut prev: Option<(Ssa, Ssa)> = None;
+            let mut last = shared;
+            for op in &chain {
+                let mut c = op.clone();
+                if let Some((old, new)) = prev {
+                    for v in c.operands.iter_mut().filter(|v| **v == old) {
+                        *v = new;
+                    }
+                }
+                let old = c.results[0];
+                let new = module.fresh_named("lanes");
+                c.results = vec![new];
+                prev = Some((old, new));
+                last = new;
+                inserted.push(c);
+            }
+            if let Some(r) = walk::at_mut(module, reader) {
+                for v in r.operands.iter_mut().filter(|v| **v == shared) {
+                    *v = last;
+                }
+            }
+        }
+        walk::splice_many(module, vec![(at, inserted)]);
+    }
+}
+
 /// Give every `tt.make_range` of `module`'s kernel its constant lane buffer.
 pub fn run(module: &mut Module) -> Result<()> {
+    split_shared_ramps(module);
     let ramps: Vec<(walk::OpPath, Op)> = walk::paths(module)
         .into_iter()
         .filter_map(|p| {

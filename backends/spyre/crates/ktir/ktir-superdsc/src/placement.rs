@@ -852,7 +852,14 @@ pub fn synth_footprint_bytes(dims: &[u32], df: Df) -> u64 {
     let stick_elems = df.elems_per_stick();
     let word_length = df.word_length();
     let inner = dims.last().copied().unwrap_or(stick_elems);
-    let inner_stick = inner.div_ceil(stick_elems) * stick_elems;
+    // ⭐ AN fp32 ROW HOLDS THE WIDTH A POINTWISE OP SWEEPS IT AT — whole pointwise units
+    // ([`crate::work::DeviceWidth::pointwise_unit`]), two fp32 sticks for a row narrower than 64
+    // lanes. A `[·, 1]` column is read lane 0 per row (the per-row law) and holds its one stick.
+    let unit = match df {
+        Df::Fp32 if inner > 1 => crate::work::DeviceWidth::pointwise_unit(df),
+        _ => stick_elems,
+    };
+    let inner_stick = inner.div_ceil(unit) * unit;
     // The product of the outer dims (1 for a rank-1 tensor). A zero outer dim is a zero-byte
     // tensor, which the allocator's door refuses — never rounded up to one row.
     let outer: u64 = dims

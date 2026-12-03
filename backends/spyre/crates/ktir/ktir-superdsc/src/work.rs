@@ -500,6 +500,27 @@ impl DeviceWidth {
         DeviceWidth(logical_cols.next_multiple_of(FP16_ELEMS_PER_STICK))
     }
 
+    /// The device width a POINTWISE op sweeps a `[·, logical_cols]` row of format `df` at — whole
+    /// [`Self::pointwise_unit`]s. A row narrower than one walks the whole unit, the lanes past it
+    /// pad nobody reads; the buffers it addresses are reserved at the same width.
+    pub fn for_pointwise_row(logical_cols: u32, df: Df) -> DeviceWidth {
+        DeviceWidth(logical_cols.next_multiple_of(Self::pointwise_unit(df)))
+    }
+
+    /// The unit a FLOAT pointwise sweep of format `df` comes in: whole sticks of `df`, and whole
+    /// 64-element widths — the dxp scheduler takes no sub-stick tile (`L3DlOpsScheduler:1040`)
+    /// and the door's float tile basis is the 64-element stick. For fp16 they are one stick;
+    /// fp32's 32-element stick takes two; fp8's 128-element stick is already whole widths. (The
+    /// int32 ops sweep their own 32-element stick and do not read this.)
+    pub const fn pointwise_unit(df: Df) -> u32 {
+        let stick = df.elems_per_stick();
+        if stick > FP16_ELEMS_PER_STICK {
+            stick
+        } else {
+            FP16_ELEMS_PER_STICK
+        }
+    }
+
     pub fn get(self) -> u32 {
         self.0
     }
