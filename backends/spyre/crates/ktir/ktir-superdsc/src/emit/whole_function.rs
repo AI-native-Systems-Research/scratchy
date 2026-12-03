@@ -6952,6 +6952,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     ..acc
                 },
             );
+            // The fold is the program's compute, however few its combines.
+            lowered += 1;
             continue;
         }
         // `arith.mulf` by a SPLATTED CONSTANT is a scalar multiply, not an `Elementwise(Mul)` — the
