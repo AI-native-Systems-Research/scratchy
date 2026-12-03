@@ -13,7 +13,21 @@ use triton_frontend::target::Target;
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
 
-fn spec(kernel: &str, tokens: i128) -> KernelSpec {
+/// A routed-experts geometry: hidden width, expert intermediate width, experts.
+#[derive(Clone, Copy)]
+struct Geometry {
+    h: i128,
+    i: i128,
+    e: i128,
+}
+
+/// The emulator tests' small geometry, with whole-stick expert lanes.
+const SMALL: Geometry = Geometry { h: 128, i: 64, e: 64 };
+/// gemma-4-26b-a4b's own (`configs/gemma4-moe/gemma-4-26b-a4b-it.json`: hidden 2816, moe intermediate
+/// 704, 128 experts, top-8).
+const GEMMA_4_26B: Geometry = Geometry { h: 2816, i: 704, e: 128 };
+
+fn spec(kernel: &str, tokens: i128, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
     let mut ptrs = vec!["x", "router_logits", "gate_w", "up_w", "down_w", "out"];
     if kernel == "moe_persistent" {
@@ -24,7 +38,7 @@ fn spec(kernel: &str, tokens: i128) -> KernelSpec {
     }
     let mut constexprs = HashMap::new();
     // E = 64: the expert lanes are whole 64-element sticks, as a real MoE's are (gemma-4-26b: 128).
-    for (k, v) in [("TOKENS", tokens), ("H", 128), ("I", 64), ("E", 64), ("TOP_K", 8), ("STICK", 64)] {
+    for (k, v) in [("TOKENS", tokens), ("H", g.h), ("I", g.i), ("E", g.e), ("TOP_K", 8), ("STICK", 64)] {
         signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
         constexprs.insert(k.to_string(), Val::Int(v));
     }
@@ -39,8 +53,8 @@ fn spec(kernel: &str, tokens: i128) -> KernelSpec {
     }
 }
 
-fn lowered(kernel: &str, tokens: i128) -> Result<Vec<Op>, String> {
-    let spec = spec(kernel, tokens);
+fn lowered(kernel: &str, tokens: i128, g: Geometry) -> Result<Vec<Op>, String> {
+    let spec = spec(kernel, tokens, g);
     let src = std::fs::read_to_string(&spec.file).expect("read the kernel");
     let mut tt = triton_frontend::codegen::compile(&src, &spec, Target::spyre())
         .map_err(|e| format!("front end: {e}"))?;
@@ -69,7 +83,7 @@ fn lowered(kernel: &str, tokens: i128) -> Result<Vec<Op>, String> {
 
 #[test]
 fn the_gathered_entry_point_lowers_to_superdsc() {
-    let ops = lowered("moe_gathered", 1).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
+    let ops = lowered("moe_gathered", 1, SMALL).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
     assert!(!ops.is_empty(), "moe_gathered emitted no ops");
 }
 
@@ -78,6 +92,32 @@ fn the_persistent_entry_point_lowers_to_superdsc() {
     // The persistent form runs past the gathered form's tokens (R:1155), at a whole stick of them:
     // its route is stored expert-major through a transpose, which the device states over whole
     // sticks of both extents.
-    let ops = lowered("moe_persistent", 64).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
+    let ops = lowered("moe_persistent", 64, SMALL).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
     assert!(!ops.is_empty(), "moe_persistent emitted no ops");
+}
+
+#[test]
+fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
+    let ops = lowered("moe_gathered", 1, GEMMA_4_26B).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
+    eprintln!("moe_gathered at gemma-4-26b: {} descriptors {:?}", ops.len(), histogram(&ops));
+    assert!(!ops.is_empty());
+}
+
+#[test]
+fn the_persistent_entry_point_lowers_at_gemma_4_26b_geometry() {
+    let ops =
+        lowered("moe_persistent", 64, GEMMA_4_26B).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
+    eprintln!("moe_persistent at gemma-4-26b: {} descriptors {:?}", ops.len(), histogram(&ops));
+    assert!(!ops.is_empty());
+}
+
+/// Each device op's descriptor count, the price's first term.
+fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
+    let mut h = std::collections::BTreeMap::new();
+    for o in ops {
+        for c in o.dsc().dscs_.dsc().computeOp_.iter() {
+            *h.entry(c.opFuncName.to_string()).or_insert(0) += 1;
+        }
+    }
+    h
 }
