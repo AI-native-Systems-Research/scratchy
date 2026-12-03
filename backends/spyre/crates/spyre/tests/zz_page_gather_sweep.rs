@@ -183,7 +183,7 @@ struct Cell {
 }
 
 /// Dump every cell. One directory per cell: `group_0/` ([`superdsc::write_dxp_input`]),
-/// `placements.json` (the launch map, the `bake.rs::write_placements` format) and `cell.json`
+/// `placements.json` (the launch map, the `launch_map::write_placements` format) and `cell.json`
 /// (this sweep's own statement of the op, for the runner's fills and decoder).
 #[test]
 #[ignore]
@@ -731,8 +731,9 @@ fn classify(
 /// Write the bundle (`group_0/` + `placements.json`) and the manifest. `ops: None` ⇒ the cell is
 /// MISSING-LOWERING: only `cell.json` is written, exactly as the bake would refuse the function.
 ///
-/// The launch map is written by the ONE writer of the format — `bake::write_placements`, the same
-/// function the bake itself calls — never a second copy of it here. What this sweep states as the
+/// The launch map is written by the ONE writer of the format — `launch_map::write_placements`,
+/// the same function the bake itself calls — never a second copy of it here. What this sweep
+/// states as the
 /// producer is stated as PLACEMENTS, before that writer runs: the walk's own synthetics (the
 /// landing and its scratch) become placement rows in the layout — the placement itself is the
 /// walk's (segment, offset, size from `l.synth`); only the role label is the producer's — with
@@ -772,7 +773,7 @@ fn write_cell(
         );
     }
     drop(synth);
-    triton_ktir_superdsc::bake::write_placements(dir, l)
+    triton_ktir_superdsc::launch_map::write_placements(dir, l)
         .unwrap_or_else(|e| panic!("{}: write_placements: {e}", dir.display()));
     std::fs::write(
         dir.join("cell.json"),

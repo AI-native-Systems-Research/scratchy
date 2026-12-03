@@ -51,7 +51,8 @@ struct PlaceRow {
 }
 
 /// One `synth` entry: an intermediate the lowering minted, with the segment and offset it was
-/// bump-allocated at. Written by `bake::write_placements` so a host can read a STAGE off the card.
+/// bump-allocated at. Written by `launch_map::write_placements` so a host can read a STAGE off the
+/// card.
 #[derive(Debug, serde::Deserialize)]
 struct SynthRow {
     name: String,
@@ -65,7 +66,7 @@ struct PlacementsFile {
     segment_bytes: Vec<u64>,
     /// ⭐ THE SEGMENTS A STEP WRITES FROM THE HOST — the bake's verdict over its own placements
     /// (`BundleLayout::step_bound_segs`, the ONE statement of the shadow law's verdict), written
-    /// by `bake::write_placements` so this reads it instead of re-deriving it from the rows. A
+    /// by `launch_map::write_placements` so this reads it instead of re-deriving it from the rows. A
     /// fixed `[bool; NUM_SEGMENTS]`: the count is the type's own, so a file that states another
     /// length is a parse error here, never a runtime walk over it.
     step_bound_segs: [bool; scratchy_target_spyre::bundle_code::NUM_SEGMENTS],

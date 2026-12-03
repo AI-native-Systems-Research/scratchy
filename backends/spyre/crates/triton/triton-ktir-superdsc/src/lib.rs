@@ -66,6 +66,9 @@ pub mod bake;
 // second statement of the grid left 252 of 256 token positions unwritten and still baked.
 pub mod cases;
 pub mod layout;
+// The launch map (`placements.json`) — the ONE writer of the format. Pure JSON over
+// `ktir_superdsc`'s own types, so it is ungated: a consumer of the file does not need dxp.
+pub mod launch_map;
 
 /// What went wrong, and at which stage.
 #[derive(Debug, Clone)]

@@ -151,7 +151,7 @@ fn main() {
                     // and this one did not, so a rope baked 35 descriptors and then had no
                     // `placements.json` for the launcher to bind against — the bake looked like a
                     // success and was unrunnable. Same call, same reason as the whole-function arm.
-                    if let Err(e) = triton_ktir_superdsc::bake::write_placements(&out_dir, &layout)
+                    if let Err(e) = triton_ktir_superdsc::launch_map::write_placements(&out_dir, &layout)
                     {
                         refused!("bake", e);
                     }
@@ -198,8 +198,8 @@ fn main() {
             Err(e) => refused!(e.stage, e.message),
             Ok(ops) => {
                 // The launch map, from the SAME layout this emission used — see
-                // `bake::write_placements` for why the directory cannot yield it on its own.
-                let written = triton_ktir_superdsc::bake::write_placements(&out_dir, &layout)
+                // `launch_map::write_placements` for why the directory cannot yield it on its own.
+                let written = triton_ktir_superdsc::launch_map::write_placements(&out_dir, &layout)
                     .and_then(|()| triton_ktir_superdsc::bake::write_dir(&out_dir, &ops));
                 match written {
                     Err(e) => refused!("bake", e),
@@ -235,7 +235,7 @@ fn main() {
 
     // LEG 4 — the descriptors as the files dxp_standalone reads, plus the one file a LAUNCH needs
     // and dxp does not produce: each tensor's (segment, offset, size).
-    if let Err(e) = triton_ktir_superdsc::bake::write_placements(&out_dir, &layout) {
+    if let Err(e) = triton_ktir_superdsc::launch_map::write_placements(&out_dir, &layout) {
         refused!(e.stage, e.message);
     }
     match triton_ktir_superdsc::bake::write_dir(&out_dir, &ops) {
