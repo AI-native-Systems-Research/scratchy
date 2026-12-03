@@ -868,14 +868,13 @@ impl<T: World> Weave<'_, T> {
     }
 
     /// Linear in operand 0, every other operand read whole: a partial operand 0 gives a partial
-    /// result. A combine with an undeclared shared expert ([`crate::subtile_ir::SharedExpertBound`])
-    /// adds a term the target owns, so it is not linear in its rows alone and is replicated.
+    /// result. An op that adds a term no operand states ([`SubOp::adds_an_unstated_term`]) is not
+    /// linear in its operands alone and is replicated.
     fn linear_in_first(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
-        let own_term = matches!(desc.op, SubOp::ExpertCombine { shared, .. } if shared.0.is_some());
         let Some((&first, rest)) = desc.inputs.split_first() else {
             return self.replicate(i);
         };
-        if own_term || self.place_of(first) != Placement::Partial {
+        if desc.op.adds_an_unstated_term() || self.place_of(first) != Placement::Partial {
             return self.replicate(i);
         }
         let mut inputs = vec![self.as_is(first)];
