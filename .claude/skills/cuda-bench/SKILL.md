@@ -111,7 +111,9 @@ grep -H -E 'MODEL_DONE|STOP|TAPES|CUDA SOURCE|GATE|Coherence, B|RESULTS SHORT|WA
     report for the commit message. B's answers are then held to vLLM's instead, by the D2 line
     `## Coherence, B (<sha8>) …: n/5 PASS` (`n` is how many of the 5 prompts pass).
 - **`WARN`:** a vLLM or concurrency cell failed and the run went on. That cell has no file, so
-  it can't go on the page. If a latency cell failed, run the model again.
+  it can't go on the page. If a latency cell failed, run the model again. `WARN tape-<side>` is
+  a tape dump that gave no hash: read `/logs/tape-<side>.log` in the pod's logs, because the gate
+  then reads as a report.
 
 **Done when:** each of the three `exits.txt` has `MODEL_DONE`, no `STOP:`, no `RESULTS SHORT`
 and both comparison lines, and:

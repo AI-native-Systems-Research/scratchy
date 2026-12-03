@@ -42,10 +42,12 @@ export VBATCH_SFLAGS="${SFLAGS/--max-num-seqs 1/--max-num-seqs 64}"
 export VLLM_VERSION=${VLLM_VERSION:-0.31.0}
 export VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v$VLLM_VERSION}
 
+# The quant preset every model is built at: the CUDA build compiles FP8 only.
+export QUANT=fp8-dynamic-per-channel
 # scratchy's Cargo features for STEM, the binary e2e.sh builds (and the image ships) and s3 builds.
-scratchy_features() { echo "nvcc,serve,bench,model/$STEM,quant/fp8-dynamic-per-channel"; }
+scratchy_features() { echo "nvcc,serve,bench,model/$STEM,quant/$QUANT"; }
 # The features tape_dump (backends/cuda/crates/models/tests/tape_dump.rs) takes for STEM.
-tape_features() { echo "scratchy-models/$STEM,scratchy-quantizations/fp8-dynamic-per-channel"; }
+tape_features() { echo "scratchy-models/$STEM,scratchy-quantizations/$QUANT"; }
 
 # The France request every server answers (e2e.sh's cell, start.sh's first answer): one user turn,
 # greedy, at most 32 tokens; $1 the model id. printf, not jq: start.sh ships it into images without jq.
