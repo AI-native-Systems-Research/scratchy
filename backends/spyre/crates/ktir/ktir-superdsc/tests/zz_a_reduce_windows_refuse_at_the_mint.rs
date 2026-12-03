@@ -17,7 +17,7 @@ use ktir_superdsc::ir::bridge::tiled_op_sdsc_op::{
     reduce_opspec_off, win_reduce_accum, win_reduce_data,
 };
 use ktir_superdsc::place::PlaceId;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::sdsc_abstract::{BlockCols, RowBlockedTag, RowCount, StickLayout, Stk};
 use ktir_superdsc::superdsc_opspec::{Df, OpFunc};
 
@@ -194,7 +194,7 @@ fn a_layout_in_hand_consults_the_placement_footprint() {
             role: SegRole::Activation,
             segment: 3,
             bank: 0,
-            offset: 0,
+            offset: FlitOffset::mint(0),
             size: 1024,
         },
     );

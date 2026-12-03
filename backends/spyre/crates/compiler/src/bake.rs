@@ -1824,7 +1824,7 @@ fn placement_tokens(
     let (segment, bank, offset, size) = (
         proc_macro2::Literal::u32_unsuffixed(*segment),
         proc_macro2::Literal::u32_unsuffixed(*bank),
-        proc_macro2::Literal::u64_unsuffixed(*offset),
+        proc_macro2::Literal::u64_unsuffixed(offset.get()),
         proc_macro2::Literal::u64_unsuffixed(*size),
     );
     quote! {
@@ -3110,7 +3110,7 @@ fn kv_layer_map<T: ktir_superdsc::collective::Tp>(
                 walk.layout
                     .placements
                     .get(&pool.tid)
-                    .map(|p| (p.segment, p.bank, p.offset, p.size))
+                    .map(|p| (p.segment, p.bank, p.offset.get(), p.size))
             })
             .collect(),
     )
@@ -6729,7 +6729,7 @@ mod tests {
             id: PlaceId::Act(tid),
             segment: 3,
             bank: 0,
-            offset,
+            offset: scratchy_target_spyre::bundle_code::FlitOffset::mint(offset),
             size: 128,
             is_logits: false,
         };

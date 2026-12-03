@@ -1404,8 +1404,8 @@ mod decoder_from_the_fixture {
             .map(|p| {
                 (
                     p.segment,
-                    p.offset,
-                    p.offset + ktir_superdsc::placement::align128(p.size).max(128),
+                    p.offset.get(),
+                    p.offset.get() + ktir_superdsc::placement::align128(p.size).max(128),
                     p.tid,
                 )
             })
@@ -1504,7 +1504,7 @@ mod paged_score_from_the_fixture {
         // THE PREMISE: the ids' granule span IS the segment's high-water — p [8,64] at 0, table
         // [128,64] at 1024, ids at 17408, so the pre-fix `segment_bytes[3]` was 17664 exactly.
         assert_eq!(
-            ids.offset + ktir_superdsc::placement::align128(ids.size).max(128),
+            ids.offset.get() + ktir_superdsc::placement::align128(ids.size).max(128),
             17664,
             "the ids' span must end at the pre-fix high-water 17664 B, or the slack test is \
              not measuring this defect"
@@ -1532,7 +1532,7 @@ mod paged_score_from_the_fixture {
              gather leg's HBM fetch over-reads the ids by up to one granule and faults on a \
              flush segment boundary — measured on card, rung 4",
             ids.segment,
-            ids.offset + ids.size
+            ids.offset.get() + ids.size
         );
     }
 }

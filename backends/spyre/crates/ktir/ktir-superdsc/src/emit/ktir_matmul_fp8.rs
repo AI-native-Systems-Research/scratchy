@@ -770,7 +770,7 @@ mod tests {
                     role,
                     segment: seg,
                     bank: 0,
-                    offset: off,
+                    offset: crate::placement::FlitOffset::mint(off),
                     size,
                 },
             );

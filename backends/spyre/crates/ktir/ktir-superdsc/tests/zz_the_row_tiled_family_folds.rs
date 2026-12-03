@@ -37,7 +37,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, Elementwise, KtirNode, Program};
 use ktir_superdsc::place::act_name;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::wire::Dim;
 
 /// One binary-add program over parameters `a`, `b`, `out` — each viewed `[view.0, view.1]` —
@@ -328,7 +328,7 @@ fn layout_for(k: &KtirNode, view: (i64, i64)) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: (view.0 * view.1 * 2) as u64,
             },
         );

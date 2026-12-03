@@ -2070,6 +2070,23 @@ impl DevAddr {
         })
     }
 
+    /// The WHOLE region as one window per chunk, in the region's chunk order — `windows` at the
+    /// region's own total, stated in the region's type instead of re-derived as a nonzero step at
+    /// the walk's door. No `NonZeroU64` is minted here because none is needed: a chunk's window
+    /// IS the chunk, and the region's being non-empty is the allocation door's fact
+    /// ([`scratchy_spyre_bundle::SegmentHold::alloc_bytes`]: every segment region is at least
+    /// its 128 B placeholder), not this walk's.
+    pub fn chunk_windows(&self) -> impl Iterator<Item = DevAddr> {
+        self.0.chunks().iter().map(|c| {
+            DevAddr::from_chunk(Chunk0 {
+                region: c.addr.region_id,
+                offset: c.addr.offset,
+                size: c.size,
+                domain: c.domain_id,
+            })
+        })
+    }
+
     /// A shifted single-chunk window `sh` bytes into this region — size = the bytes remaining
     /// past `sh`, or the whole chunk when `sh` is beyond it.
     pub fn shifted(&self, sh: ByteSize) -> Option<DevAddr> {
@@ -2425,6 +2442,38 @@ mod tests {
                 (7, (1 << 20) + 8, 5, 0),
             ]
         );
+        assert_eq!(
+            got.iter().map(|w| w.2).sum::<u64>(),
+            addr.total_size().as_u64()
+        );
+    }
+
+    /// ⭐ THE CHUNK-A-TIME WALK NEEDS NO STEP MINTED AT ITS DOOR — `chunk_windows` is `windows`
+    /// at the region's own total (each chunk exactly once, whole), so the preamble's merged-flit
+    /// H2D walk reads the region's shape from the region itself and the "a region holds at least
+    /// its 128 B placeholder" law stays where it lives (`SegmentHold::alloc_bytes`), never
+    /// re-derived as a runtime `NonZeroU64` mint.
+    #[test]
+    fn chunk_windows_are_windows_at_the_regions_own_total() {
+        let addr = DevAddr(Arc::new(CompositeAddress::from_chunks(vec![
+            chunk(7, 4096, 20, 0),
+            chunk(9, 0, 8, 1),
+            chunk(3, 64, 0, 1),
+            chunk(7, 1 << 20, 13, 0),
+        ])));
+        let got: Vec<(u64, u64, u64, u32)> = addr
+            .chunk_windows()
+            .map(|w| {
+                assert!(w.is_single_chunk(), "a window is one chunk");
+                let c = w.chunk0().expect("a window has a chunk");
+                (c.region.0, c.offset.0, c.size.0, c.domain.0)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![(7, 4096, 20, 0), (9, 0, 8, 1), (3, 64, 0, 1), (7, 1 << 20, 13, 0)]
+        );
+        // The walk never names bytes the region does not own: it sums to the total.
         assert_eq!(
             got.iter().map(|w| w.2).sum::<u64>(),
             addr.total_size().as_u64()

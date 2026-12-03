@@ -4748,7 +4748,7 @@ mod pointwise_width_caps {
                 role: SegRole::Intermediate,
                 segment: 0,
                 bank: 0,
-                offset: 0,
+                offset: crate::placement::FlitOffset::mint(0),
                 size,
             },
         );

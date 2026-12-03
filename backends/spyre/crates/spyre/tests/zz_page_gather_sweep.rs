@@ -78,7 +78,7 @@ use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::wire::Dim;
 use scratchy_target_spyre::lower_subtile_tape_to_superdsc as superdsc;
 
@@ -312,7 +312,7 @@ fn dump_cell(frame: Frame, entries: u64, slab: u64, root: &std::path::Path, sha:
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );

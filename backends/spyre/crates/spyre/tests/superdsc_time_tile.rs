@@ -348,7 +348,7 @@ fn reduce_and_multiop_invariants() {
 //    BYTE-exact. This pins the wire shape that mechanism emits.
 #[test]
 fn rmsnorm_rinv_is_pinned_lx() {
-    use ktir_superdsc::placement::{BundleLayout, LX_PIN_END, SegRole, TensorPlacement};
+    use ktir_superdsc::placement::{BundleLayout, FlitOffset, LX_PIN_END, SegRole, TensorPlacement};
     use scratchy_target_spyre::bundle_code::PlaceId;
 
     // A minimal layout holding the chain's real operands (x / gamma / eps / out), so
@@ -367,7 +367,7 @@ fn rmsnorm_rinv_is_pinned_lx() {
                     role: SegRole::Intermediate,
                     segment: 0,
                     bank: 0,
-                    offset: 0,
+                    offset: FlitOffset::mint(0),
                     size,
                 },
             );
@@ -523,7 +523,7 @@ fn rmsnorm_rinv_is_pinned_lx() {
 /// chains mint two DIFFERENT rinv pins of ONE footprint class ([64, 64] f16 = 8192 B)
 /// into ONE shared slot.
 fn two_norm_layout() -> ktir_superdsc::placement::BundleLayout {
-    use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+    use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
     use scratchy_target_spyre::bundle_code::PlaceId;
 
     let mut l = BundleLayout::default();
@@ -538,7 +538,7 @@ fn two_norm_layout() -> ktir_superdsc::placement::BundleLayout {
                 role: SegRole::Intermediate,
                 segment: 0,
                 bank: 0,
-                offset: 0,
+                offset: FlitOffset::mint(0),
                 size,
             },
         );

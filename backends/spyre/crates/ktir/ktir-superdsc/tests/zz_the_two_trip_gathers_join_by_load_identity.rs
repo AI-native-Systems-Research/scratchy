@@ -34,7 +34,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// Two gathered trips over the same `[128, 64]` V table and `[128]` ids — the multi-block
 /// paged-attention shape at its smallest, `M=8, K=64, V=128, HEAD=64` (the rung-4 fixture's own
@@ -298,7 +298,7 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );

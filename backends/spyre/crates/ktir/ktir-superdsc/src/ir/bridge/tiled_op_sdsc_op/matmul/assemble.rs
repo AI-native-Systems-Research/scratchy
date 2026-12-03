@@ -1074,7 +1074,7 @@ mod out_width_caps {
                 role: SegRole::Weight,
                 segment: 1,
                 bank: 0,
-                offset: 0,
+                offset: crate::placement::FlitOffset::mint(0),
                 size,
             },
         );

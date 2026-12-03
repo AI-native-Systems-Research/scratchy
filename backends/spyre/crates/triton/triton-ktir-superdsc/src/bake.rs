@@ -323,7 +323,7 @@ pub fn write_placements(
             p.role,
             p.segment,
             p.bank,
-            p.offset,
+            p.offset.get(),
             p.size,
             if i + 1 == layout.placements.len() {
                 ""
@@ -339,7 +339,7 @@ pub fn write_placements(
             "    {{\"name\": \"{}\", \"segment\": {}, \"offset\": {}, \"size\": {}}}{}",
             name,
             intermediate,
-            off,
+            off.get(),
             size,
             if i + 1 == synth.len() { "" } else { "," }
         );

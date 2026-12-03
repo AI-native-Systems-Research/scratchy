@@ -32,7 +32,7 @@ use ktir_core::opkind::OpKind;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 /// One page's slab: 8192 elements (128 sticks) — wide enough that `w` of 128 is two sticks and
 /// the rank-2 frame's stick column is not the per-block landing, and that the consuming
@@ -250,7 +250,7 @@ fn layout_for(k: &KtirNode) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );

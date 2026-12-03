@@ -474,8 +474,8 @@ mod tests {
     use flex_rs::address::{ByteOffset, RegionId};
     use flex_rs::memory_region::DomainId;
     use scratchy_target_spyre::bundle_code::collective::{
-        CollectiveKind, CutPayload, Exchange, LandingSlot, Payload, Rank, Tp, TpWorld, WindowCut,
-        WireBytes, World, fragments, pairwise_rounds, ranks,
+        CutPayload, Exchange, LandingSlot, Payload, Rank, Tp, TpWorld, WindowCut, WireBytes, World,
+        fragments, pairwise_rounds, ranks,
     };
 
     /// One launch over seven distinct segment bases, region `10 + segment`.
@@ -497,7 +497,6 @@ mod tests {
 
     fn consume<T: Tp>(me: Rank<T>) -> TpConsume<T> {
         TpConsume {
-            kind: CollectiveKind::AllReduce,
             operand: scratchy_target_spyre::bundle_code::PlaceId::Act(7),
             fragment: fragments(1, 2048, Payload::from(WireBytes::CAP)).unwrap()[0],
             plays_at: me,

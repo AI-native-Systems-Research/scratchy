@@ -24,7 +24,7 @@ use ktir_superdsc::collective::TpWorld;
 use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, elementwise};
 use ktir_superdsc::ktir_node::Elementwise;
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 
 type W = TpWorld<1>;
 
@@ -44,7 +44,7 @@ fn layout(p: u32, r: u32, c: u32) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: off,
+                offset: FlitOffset::mint(off),
                 size,
             },
         );

@@ -435,7 +435,7 @@ fn run_loaded(
             id: ktir_superdsc::place::PlaceId::Act(p.tid),
             segment: p.segment,
             bank: p.bank,
-            offset: p.offset,
+            offset: scratchy_target_spyre::bundle_code::FlitOffset::mint(p.offset),
             size: p.size,
             // ⛔ READ OFF THE PRODUCER'S ROLE, NOT GUESSED FROM THE SEGMENT. The read-back tensor is
             // whichever the producer marked `Logits`; a launcher that picked "the last place" or "the

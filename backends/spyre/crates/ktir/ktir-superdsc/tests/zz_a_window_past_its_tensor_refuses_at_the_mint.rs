@@ -20,7 +20,7 @@
 
 use ktir_superdsc::addr::{DevOff, Feat, Idx, Nest, Row};
 use ktir_superdsc::place::{PlaceId, SynthRole};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::sdsc_abstract::{RowBlockedTag, StickLayout, Stk};
 use ktir_superdsc::superdsc_opspec::Df;
 
@@ -52,7 +52,7 @@ fn layout_placing(tid: u32, size: u64) -> BundleLayout {
             role: SegRole::Activation,
             segment: 3,
             bank: 0,
-            offset: 0,
+            offset: FlitOffset::mint(0),
             size,
         },
     );

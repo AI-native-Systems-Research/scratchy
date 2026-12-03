@@ -36,7 +36,7 @@ use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, embed_row_gather};
 use ktir_superdsc::extent::Extent;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::PlaceId;
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::sdsc_abstract::StickLayout;
 
 const HIDDEN: u32 = 128;
@@ -101,7 +101,7 @@ fn layout(w: u32) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: 0x10000 * (i as u64 + 1),
+                offset: FlitOffset::mint(0x10000 * (i as u64 + 1)),
                 size: bytes,
             },
         );

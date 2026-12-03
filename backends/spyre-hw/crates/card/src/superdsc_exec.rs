@@ -1018,21 +1018,19 @@ struct BoundRung<T: ktir_superdsc::collective::Tp> {
 }
 
 /// ⭐ THE RUN A BIND'S `[offset, offset + len)` GOES OUT IN — the bind's own FLIT FOOTPRINT:
-/// the start is the placement's own 128-aligned offset, the end rounded UP to the next flit.
+/// the start is the placement's own offset (a [`bundle::FlitOffset`], on the flit grid by the
+/// mint that made it), the end rounded UP to the next flit.
 /// The card's DMA control-block fields are flit-granular — chip's `set_dev_len_at` refuses a
-/// length that is not a 128-multiple, the historical "DMA sub-address/alignment error" that
-/// once made this a 4096-page cover — and every placement's allocated footprint is `align128`
+/// length that is not a 128-multiple — and every placement's allocated footprint is `align128`
 /// of its size, so the flit run lands INSIDE the placement's own footprint: the pad it adds
 /// is the placement's own pad, born zeros in the step-bound shadow and zeroed on the device
 /// by the boot fill, byte-identical on both sides, and no run can touch a byte of a
-/// NEIGHBORING placement — a 4096-page cover could, which was harmless only while the shadow
-/// held the whole segment's boot image; the step-bound shadow does not, so the run is the
-/// footprint, not the page. One law both refill sources take — a `bound` activation converted
+/// NEIGHBORING placement. One law both refill sources take — a `bound` activation converted
 /// at the refill and one `bind_input_f32` converted at bind — so they go out alike.
-fn flit_run(offset: u64, len: u64) -> (u64, u64) {
+fn flit_run(offset: bundle::FlitOffset, len: u64) -> (u64, u64) {
     (
-        offset,
-        scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset + len),
+        offset.get(),
+        scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset.get() + len),
     )
 }
 
@@ -2259,14 +2257,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                  REFUSING, this would corrupt the following tensors",
                 p.size,
                 p.segment,
-                p.offset
+                p.offset.get()
             );
         }
         // The shadow's quiet point, at the door: this write can arrive with no
         // drain behind it (a request switch's fresh binds, a k>1 iteration).
         // `p`'s fields copy out FIRST — the placement's borrow of `self` cannot
         // live across a `&mut self` call.
-        let (segi, off) = (seg.get(), p.offset);
+        let (segi, off) = (seg.get(), p.offset.get());
         self.quiet_shadow()?;
         // An activation placement names the ACTIVATION segment, whose shadow is real by the
         // role statement — a device-only slot here means the placement and the bundle's own
@@ -2471,7 +2469,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 bytes.len(),
                 p.size,
                 p.segment,
-                p.offset
+                p.offset.get()
             );
         }
         self.weight_ids.insert(id);
@@ -2790,7 +2788,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     src.len(),
                     p.size,
                     p.segment,
-                    p.offset
+                    p.offset.get()
                 );
             }
             let Some(slot) = self.slot_of(seg.get(), p.bank) else {
@@ -2810,10 +2808,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 None => self.segment_bytes[slot],
                 Some(b) => self.weight_bank_bytes[b],
             };
-            if p.offset as usize + src.len() > cap as usize {
+            if p.offset.get() as usize + src.len() > cap as usize {
                 bail!(
                     "stage: weight '{nm}' off {} + {} B exceeds seg{} bank {} ({} B)",
-                    p.offset,
+                    p.offset.get(),
                     src.len(),
                     p.segment,
                     p.bank,
@@ -2852,7 +2850,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             items.push(Item {
                 name: format!("{nm}"),
                 slot,
-                offset: p.offset as usize,
+                offset: p.offset.get() as usize,
                 src,
                 mode,
             });
@@ -4597,10 +4595,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // was materialized to its full region above, so a miss here is a layout shock in ANY
             // segment — and the skip is WRITTEN, never silent (the doc's own law).
             let avail = got[i] as u64;
-            if avail == 0 || p.offset + p.size > avail {
+            if avail == 0 || p.offset.get() + p.size > avail {
                 skipped.push_str(&format!(
                     "op{opno} prog{prog} {id}: seg{} off {} size {} past the {} B read back\n",
-                    p.segment, p.offset, p.size, avail
+                    p.segment, p.offset.get(), p.size, avail
                 ));
                 continue;
             }
@@ -4612,7 +4610,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                      materialize pass above — the shadow state and the dump loop disagree"
                 );
             };
-            let cur = &host[p.offset as usize..][..p.size as usize];
+            let cur = &host[p.offset.get() as usize..][..p.size as usize];
             let moved = match dump.snap.get(id) {
                 Some(prev) => prev.as_slice() != cur,
                 None => cur.iter().any(|b| *b != 0),
@@ -5196,7 +5194,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     src.len(),
                     p.size,
                     p.segment,
-                    p.offset
+                    p.offset.get()
                 );
             }
             match self.seg_host[seg.get()].host() {
@@ -5205,19 +5203,19 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                      placement and the bundle's own role statement disagree",
                     p.segment
                 ),
-                Some(h) if p.offset as usize + src.len() > h.len() => {
+                Some(h) if p.offset.get() as usize + src.len() > h.len() => {
                     bail!("submit_step: activation '{nm}' overflows seg{}", p.segment);
                 }
                 _ => {}
             }
-            writes.push((seg.get(), p.offset, src));
+            writes.push((seg.get(), p.offset.get(), src));
             seg_dirty[seg.get()] = true;
             seg_runs[seg.get()].push(flit_run(p.offset, src.len() as u64));
             if d.phase_time {
                 eprintln!(
                     "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB",
                     p.segment,
-                    p.offset,
+                    p.offset.get(),
                     src.len() as f64 / 1048576.0
                 );
             }
@@ -5238,7 +5236,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 eprintln!(
                     "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB (converted at bind)",
                     p.segment,
-                    p.offset,
+                    p.offset.get(),
                     len as f64 / 1048576.0
                 );
             }
@@ -5273,7 +5271,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let dst = self.seg_host[seg.get()]
                 .host_buf_mut()
                 .ok_or_else(|| anyhow!("submit_step: seg{} is DEVICE-ONLY", p.segment))?
-                .get_mut(p.offset as usize..p.offset as usize + src.len())
+                .get_mut(p.offset.get() as usize..p.offset.get() as usize + src.len())
                 .ok_or_else(|| {
                     anyhow!("submit_step: activation '{nm}' overflows seg{}", p.segment)
                 })?;
@@ -5314,7 +5312,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 continue;
             }
             let addr = self.seg_addr[i].as_ref().unwrap();
-            let tot = addr.total_size().as_u64();
             // THE MERGED FLIT RUNS — this step's dirty footprints, unioned where they overlap.
             // There is no whole-segment fallback and no cover-collapse: the step-bound shadow
             // holds ONLY the bytes the steps' own binds wrote (its boot content lived in the
@@ -5354,15 +5351,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let shadow = self.seg_host[i]
                 .host_buf()
                 .ok_or_else(|| anyhow!("preamble: seg{i} is dirty but DEVICE-ONLY"))?;
-            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `windows` at the region's own
-            // size yields each chunk exactly once in region order, so a single-chunk region
-            // sends exactly the sub-window it always did (the one window IS the chunk) and an
-            // interleaved one sends each run's slice per chunk — no run ever crosses a chunk
-            // boundary on the wire. The step is the region's total, which covers every chunk
-            // (a region is allocated at least its own extent; the placeholder is 128 B).
-            let step = NonZeroU64::new(tot).expect("a region holds at least its 128 B placeholder");
+            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `chunk_windows` yields each
+            // chunk exactly once in region order, so a single-chunk region sends exactly the
+            // sub-window it always did (the one window IS the chunk) and an interleaved one
+            // sends each run's slice per chunk — no run ever crosses a chunk boundary on the
+            // wire. The region's being non-empty is the allocation door's fact
+            // (`SegmentHold::alloc_bytes`: at least the 128 B placeholder), not a step minted
+            // here.
             let mut off = 0u64;
-            for w in addr.windows(step) {
+            for w in addr.chunk_windows() {
                 let wlen = w.total_size().as_u64();
                 for &(a, b) in &runs {
                     let (lo, hi) = (a.max(off), b.min(off + wlen));
@@ -5774,13 +5771,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         elems = elems.min(cap_elems);
         // The convert may only read the bytes the transfer actually brought back: a placement
         // reaching past the shadow's window yields what exists, and says how much.
-        let avail = (got as u64).saturating_sub(p.offset);
+        let avail = (got as u64).saturating_sub(p.offset.get());
         if elems as u64 * 2 > avail {
             debug!(
                 "[sdsc-superdsc] read_tensor({name}): {elems} elems requested at seg{} off {} but \
                  only {got} B of the segment are host-readable — CLAMPED to {} elems",
                 p.segment,
-                p.offset,
+                p.offset.get(),
                 avail / 2
             );
             elems = (avail / 2) as usize;
@@ -5790,7 +5787,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         let src = self.seg_host[seg.get()]
             .host()
-            .and_then(|h| h.get(p.offset as usize..p.offset as usize + elems * 2))
+            .and_then(|h| h.get(p.offset.get() as usize..p.offset.get() as usize + elems * 2))
             .ok_or_else(|| {
                 anyhow!(
                     "read_tensor('{name}'): seg{} lost its host mirror",
@@ -5891,14 +5888,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // same cargo-build guard (`audit_layout_addresses`): the offset is
         // 128-aligned and offset+size stays inside the region.
         let len = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(want)
-            .min(tot - p.offset);
+            .min(tot - p.offset.get());
         // A multi-chunk region has no addressable sub-window; fall back to the
         // whole-region read, exactly as the logits row's read does.
         let win = (len < tot)
-            .then(|| addr.window(ByteOffset(p.offset), ByteSize(len)))
+            .then(|| addr.window(ByteOffset(p.offset.get()), ByteSize(len)))
             .flatten();
         let (src, a, b) = match win.as_ref() {
-            Some(w) => (w, p.offset, p.offset + len),
+            Some(w) => (w, p.offset.get(), p.offset.get() + len),
             None => (addr, 0, tot),
         };
         // The landing: the shadow window (one-shot law) or a ring slot (in-flight
@@ -5963,7 +5960,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(DeferredRead {
             id,
             seg,
-            offset: p.offset,
+            offset: p.offset.get(),
             end: b,
             win_start: a,
             size: p.size,
@@ -7022,7 +7019,7 @@ mod tests {
     /// `bind_input_f32` writes in one pass is the slot the refill's `ieee_to_sen_bytes` wrote from
     /// `f32_to_f16_le`'s buffer. Over lengths on both sides of the 128 B flit grid, so the
     /// end-round-up moves, and at offsets already on the grid, so the start never does (a
-    /// placement's own offset is 128-aligned by the allocator's law).
+    /// placement's own offset is a `FlitOffset` — on the grid by its mint).
     #[test]
     fn a_bind_converted_at_bind_goes_out_as_one_converted_at_refill() {
         let vals: Vec<f32> = (0..3000).map(|i| (i as f32 - 1500.0) * 0.37).collect();
@@ -7034,7 +7031,7 @@ mod tests {
             (8064, 64),
         ] {
             let len = n as u64 * 2;
-            let (a, b) = flit_run(offset, len);
+            let (a, b) = flit_run(bundle::FlitOffset::mint(offset), len);
             // The run is the bind's own flit footprint: it starts AT the placement's offset,
             // covers the bind, ends on the flit grid, and never reaches past the placement's
             // own `align128` footprint (one flit of pad at most).

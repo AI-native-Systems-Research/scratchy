@@ -48,7 +48,8 @@ use ktir_superdsc::emit::lower_ktir_to_superdsc::{Region, regions};
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
 use ktir_superdsc::placement::{
-    BundleLayout, SegRole, SynthAlloc, TensorPlacement, WeightTail, align128, synth_footprint_bytes,
+    BundleLayout, FlitOffset, SegRole, SynthAlloc, TensorPlacement, WeightTail, align128,
+    synth_footprint_bytes,
 };
 use ktir_superdsc::reserved_tids::{rope_p_class_tid, rope_p_table_class_hds, scalarmul_scale_tid};
 use ktir_superdsc::superdsc_opspec::Df;
@@ -622,7 +623,7 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // high-water (only the last is), so the per-tid checks cannot double-add to one segment.
     for index_tid in &index_tids {
         if let Some(&p) = placements.get(index_tid)
-            && p.offset + align128(p.size).max(GRANULE) == segment_bytes[p.segment]
+            && p.offset.get() + align128(p.size).max(GRANULE) == segment_bytes[p.segment]
         {
             segment_bytes[p.segment] += GRANULE;
         }
@@ -975,7 +976,7 @@ fn pack(
             role,
             segment,
             bank: 0,
-            offset,
+            offset: FlitOffset::mint(offset),
             size,
         },
     ) {
@@ -989,7 +990,7 @@ fn pack(
                 "{name}: t{tid} is placed twice — already at {} B of seg{} ({} B), now at {offset} B \
                  of seg{segment} ({size} B). One buffer cannot hold two placements: the second wins \
                  and every descriptor built against the first addresses the wrong bytes.",
-                prev.offset, prev.segment, prev.size,
+                prev.offset.get(), prev.segment, prev.size,
             ),
         });
     }
@@ -1015,8 +1016,8 @@ fn overlaps_none(
         .map(|p| {
             (
                 p.segment,
-                p.offset,
-                p.offset + align128(p.size).max(GRANULE),
+                p.offset.get(),
+                p.offset.get() + align128(p.size).max(GRANULE),
                 p.tid,
             )
         })

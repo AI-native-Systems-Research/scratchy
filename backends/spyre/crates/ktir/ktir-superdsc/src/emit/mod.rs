@@ -3328,7 +3328,7 @@ fn resolve_seg_base(
                     p.size, p.segment
                 )));
             }
-            return Ok((segment_base(p.segment)?, p.offset + slice));
+            return Ok((segment_base(p.segment)?, p.offset.get() + slice));
         }
         // 2. A SYNTHETIC intermediate (silu/rmsnorm decomposition: `t{id}_silu`,
         //    `t{id}_sq`, …) — no `t{id}` placement. Assign it a STABLE offset in the
@@ -3379,7 +3379,7 @@ fn resolve_seg_base(
                  or the op's view/offset."
             )));
         }
-        return Ok((segment_base(seg)?, off + slice));
+        return Ok((segment_base(seg)?, off.get() + slice));
     }
     // No layout (single-op fixtures / unit tests): per-op segment by arg position.
     Ok((segment_base(arg_index)?, slice))
@@ -9074,7 +9074,7 @@ mod embed_row_gather_tests {
                     role: SegRole::Intermediate,
                     segment: 0,
                     bank: 0,
-                    offset: 0,
+                    offset: crate::placement::FlitOffset::mint(0),
                     size: bytes,
                 },
             );
@@ -9505,7 +9505,7 @@ mod chain_stage_tests {
                     role: crate::placement::SegRole::Intermediate,
                     segment: 0,
                     bank: 0,
-                    offset: 0,
+                    offset: crate::placement::FlitOffset::mint(0),
                     size: bytes,
                 },
             );

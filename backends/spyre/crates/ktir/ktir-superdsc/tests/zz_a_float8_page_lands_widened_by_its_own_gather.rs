@@ -28,7 +28,7 @@ use ktir_superdsc::emit::EmittedOp;
 use ktir_superdsc::emit::whole_function::lower_function;
 use ktir_superdsc::ktir_node::{BufferId, KtirNode, Program};
 use ktir_superdsc::place::{PlaceId, act_name};
-use ktir_superdsc::placement::{BundleLayout, SegRole, TensorPlacement};
+use ktir_superdsc::placement::{BundleLayout, FlitOffset, SegRole, TensorPlacement};
 use ktir_superdsc::superdsc_opspec::{DataFormat, Fp8, Fp16, OpFunc};
 
 /// One page's slab: 8192 elements — read as one `[64, 128]` block, whose 128-wide row is one whole
@@ -277,7 +277,7 @@ fn layout_for<P: DataFormat>(k: &KtirNode) -> BundleLayout {
                 role: SegRole::Activation,
                 segment: 3,
                 bank: 0,
-                offset: (i as u64) * 0x10000,
+                offset: FlitOffset::mint((i as u64) * 0x10000),
                 size: bytes,
             },
         );
