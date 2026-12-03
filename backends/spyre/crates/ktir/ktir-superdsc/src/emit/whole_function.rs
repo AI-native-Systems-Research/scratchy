@@ -7673,9 +7673,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     sym_id_base,
                     Some(layout),
                 )?);
+                // The transpose reads the padded view and is told the rows it covers: the
+                // input's own, so its output is the input's view, swapped.
                 per_op[0] = Region {
                     is_out: false,
-                    ..whole
+                    ..copy_rows
                 };
             }
         }
