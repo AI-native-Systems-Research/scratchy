@@ -869,6 +869,13 @@ pub enum KvOperand {
 /// mis-roll — the failure mode this exists to end is invisible at the tape and only shows up as
 /// wrong tokens on the device.
 impl<F: RopeForm, S: OpStage> SubOp<F, S> {
+    /// Whether the op adds a term no operand states — a combine with an undeclared shared expert
+    /// ([`SharedExpertBound`]), whose term the target owns — so the op is not linear in its
+    /// operands alone.
+    pub const fn adds_an_unstated_term(&self) -> bool {
+        matches!(self, SubOp::ExpertCombine { shared: SharedExpertBound(Some(_)), .. })
+    }
+
     /// The layer this node belongs to, when it carries one.
     ///
     /// Only the KV-cache writer names its layer on the tape; everything else in a layer is
