@@ -379,7 +379,7 @@ fn run_loaded(
     // Both whole-bundle compiles produce a spyrecode.json with exactly ONE `ComputeOnDevice` step and
     // an `init_binary` holding every descriptor (33792 B / 348672 B), and dxp's ModuleStitcher orders
     // them by the `{idx}_{op}` key the emission already carries. So the split is not required, and
-    // production's own `GroupSize::PRODUCTION = 128` descriptors per group dir says the same.
+    // production's own `ProductionGroupSize` (128) descriptors per group dir says the same.
     //
     // A bundle directory holding `group_0/`, `group_1/`, ... is still read as that many groups and
     // launched in order — a producer may split for its own reasons — and a directory with

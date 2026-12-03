@@ -48,6 +48,7 @@ use common::numerics::{
     gdn_conv_reference, gdn_gating_bound, gdn_gating_reference, gdn_norm_reference,
     gdn_scan_reference, widen,
 };
+use scratchy_state_decoder_gdn::geometry::ConvKernel;
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::subtile_ir::GainConvention;
 use scratchy_target_cuda::kernels::{gemm_bf16_abt, rms_norm_bf16, rope_bf16};
@@ -70,6 +71,7 @@ use scratchy_target_cuda::tape::{
 use scratchy_target_cuda_compiler::canonical::{CanonicalAt, lower_canonical};
 use scratchy_target_cuda_compiler::emit::static_tape;
 use scratchy_tensors::RopeTheta;
+use std::num::NonZeroU32;
 
 /// One worker's buckets: `M = 128` and `M = 256` of the same two-GEMM graph.
 static TWO_GEMM_BUCKETS: [CudaTape; 2] = [TWO_GEMM_M128, TWO_GEMM_M256];
@@ -1944,7 +1946,14 @@ fn read_scratch(worker: &mut CudaWorker<'_>, tape: &CudaTape) -> Scratch {
 
 /// Layer 0's slot `slot`: `(conv ring, ssm state)`.
 fn read_gdn(worker: &mut CudaWorker<'_>, slot: u32) -> (Vec<f32>, Vec<f32>) {
-    let l = GdnStateLayout::new(GDN_SLOTS, 16, 16, 128, 128, 4);
+    let l = GdnStateLayout::new(
+        NonZeroU32::new(GDN_SLOTS).expect("a slot"),
+        16,
+        16,
+        128,
+        128,
+        ConvKernel::new(4),
+    );
     let mut conv = vec![0f32; l.conv_elems_per_slot()];
     let mut ssm = vec![0f32; l.ssm_elems_per_slot()];
     worker
@@ -2527,7 +2536,14 @@ fn a_bad_gdn_sequence_is_refused_before_any_copy() {
     );
     pass &= got == Err(ForwardError::GdnUnexpected);
     // A state read of a slot, a layer or a size the pool does not have.
-    let l = GdnStateLayout::new(GDN_SLOTS, 16, 16, 128, 128, 4);
+    let l = GdnStateLayout::new(
+        NonZeroU32::new(GDN_SLOTS).expect("a slot"),
+        16,
+        16,
+        128,
+        128,
+        ConvKernel::new(4),
+    );
     let (ce, se) = (l.conv_elems_per_slot(), l.ssm_elems_per_slot());
     for (layer, slot, conv_len, ssm_len) in [(0, 4, ce, se), (1, 0, ce, se), (0, 0, ce - 1, se)] {
         let (mut c, mut s) = (vec![0f32; conv_len], vec![0f32; ssm_len]);

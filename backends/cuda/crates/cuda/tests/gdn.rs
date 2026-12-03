@@ -27,12 +27,14 @@ use common::numerics::{
     f32_to_halves, gdn_chunk_bound, gdn_conv_bound, gdn_conv_reference, gdn_gating_bound,
     gdn_gating_reference, gdn_norm_reference, gdn_scan_bound, gdn_scan_reference, widen,
 };
+use scratchy_state_decoder_gdn::geometry::ConvKernel;
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_target_cuda::kernels::{
     KernelError, gdn_chunk_scan, gdn_conv1d, gdn_gating, gdn_rms_norm_gated, gdn_scan,
 };
 use scratchy_target_cuda::runtime::{CudaDevice, DeviceBuffer};
 use scratchy_target_cuda::step::gdn_scale;
+use std::num::NonZeroU32;
 
 /// qwen3.5-0.8b's linear attention: 16 key heads, 16 value heads.
 const G08: GdnDims = GdnDims {
@@ -115,12 +117,12 @@ struct Pool {
 impl Pool {
     fn new(device: &CudaDevice, d: GdnDims, fill: u32) -> Self {
         let layout = GdnStateLayout::new(
-            SLOTS,
+            NonZeroU32::new(SLOTS).expect("a slot"),
             d.nk as u32,
             d.nv as u32,
             d.head_k as u32,
             d.head_v as u32,
-            d.conv_kernel as u32,
+            ConvKernel::new(d.conv_kernel as u32),
         );
         Self {
             layout,
@@ -633,7 +635,14 @@ fn a_continued_step_starts_from_its_slot() {
         let bu = bundle(d, 0x6C00);
         let bb = upload_bundle(&device, &bu);
         let x = inputs(d, 300, 0x6C01);
-        let l = GdnStateLayout::new(4, 16, d.nv as u32, 128, 128, 4);
+        let l = GdnStateLayout::new(
+            NonZeroU32::new(4).expect("a slot"),
+            16,
+            d.nv as u32,
+            128,
+            128,
+            ConvKernel::new(4),
+        );
         let ring = f32_inputs(l.conv_elems_per_slot(), 0x6C02, (-1.0, 1.0));
         let state = f32_inputs(l.ssm_elems_per_slot(), 0x6C03, (-0.5, 0.5));
         for q_len in [1, 65, 300] {
@@ -2238,7 +2247,14 @@ fn a_continued_chunked_scan_starts_from_its_slot() {
         let bu = bundle(d, 0xF610);
         let bb = upload_bundle(&device, &bu);
         let x = inputs(d, 300, 0xF611);
-        let l = GdnStateLayout::new(4, 16, d.nv as u32, 128, 128, 4);
+        let l = GdnStateLayout::new(
+            NonZeroU32::new(4).expect("a slot"),
+            16,
+            d.nv as u32,
+            128,
+            128,
+            ConvKernel::new(4),
+        );
         let ring = f32_inputs(l.conv_elems_per_slot(), 0xF612, (-1.0, 1.0));
         let state = f32_inputs(l.ssm_elems_per_slot(), 0xF613, (-0.5, 0.5));
         for q_len in [1, 65, 300] {

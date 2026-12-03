@@ -6679,7 +6679,8 @@ impl Worker for MetalWorker {
             decode_rows(self.config.verify_seqs, self.max_num_seqs_resolved()).0,
             &sampler,
             max_model_len.max(1) as u32,
-        );
+        )
+        .map_err(|e| ExecutorError::WorkerInit(format!("sampler arena: {e:?}")))?;
         info!(
             "ScratchyWorker(metal): sampler arena in {:?}",
             t_arena.elapsed()
@@ -7090,7 +7091,6 @@ impl Worker for MetalWorker {
             let next = std::cell::Cell::new(0usize);
             let gdn_pool = unsafe {
                 GdnStatePool::new(
-                    num_layers,
                     &gdn_cfg.linear_layers,
                     num_slots,
                     lanes,
