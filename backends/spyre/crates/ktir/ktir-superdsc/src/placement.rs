@@ -841,10 +841,14 @@ impl FlitOffset {
 
     /// [`Self::new`] with the bake's own refusal — a base off the grid is a placement-pass
     /// defect the bake names the moment it is minted, never a card incident an hour later.
-    pub fn mint(raw: u64) -> Self {
+    /// `const` so a baked placement row states it in the `static` the card reads: the refusal
+    /// is a build error of the model that bakes it.
+    pub const fn mint(raw: u64) -> Self {
         match Self::new(raw) {
             Some(o) => o,
-            None => panic!("a placement base {raw} is off the {FLIT_BYTES} B flit grid"),
+            // A plain literal: a const mint (the baked `static` rows) cannot format. The grid
+            // is FLIT_BYTES; the base is the `raw` this was called with.
+            None => panic!("a placement base is off the FLIT_BYTES flit grid"),
         }
     }
 

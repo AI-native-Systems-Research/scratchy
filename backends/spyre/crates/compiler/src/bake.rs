@@ -1829,7 +1829,8 @@ fn placement_tokens(
     );
     quote! {
         __KPlacement {
-            id: #id, segment: #segment, bank: #bank, offset: #offset, size: #size,
+            id: #id, segment: #segment, bank: #bank,
+            offset: __KFlitOffset::mint(#offset), size: #size,
             is_logits: #is_logits,
         }
     }
