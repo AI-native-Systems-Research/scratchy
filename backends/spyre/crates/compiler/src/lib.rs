@@ -34,6 +34,12 @@ pub const FP8_HEADS: scratchy_ir::Fp8Heads = match std::num::NonZeroU32::new(
     None => panic!("a float8 stick holds elements"),
 };
 
+/// ⭐ THE EXPERT BANKS SPYRE HAS KERNELS FOR — dense ones: `kernels/moe.py` reads the checkpoint's
+/// own bf16 banks, so every lowering of a forward this target bakes states a dense bank as the
+/// dense bank it is, with no scale operands.
+pub(crate) const EXPERT_BANKS: scratchy_forward_compiler_macro::to_wavefront::DenseExperts =
+    scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Lower;
+
 impl Spyre {
     /// The emitter a build's KV features name: `kv/dense` (`kv-dense`) named wins over `kv/fp8`
     /// (`kv-fp8`, the spyre CLI's card default (`spyre-hw`)), so a 16-bit-KV build needs no
