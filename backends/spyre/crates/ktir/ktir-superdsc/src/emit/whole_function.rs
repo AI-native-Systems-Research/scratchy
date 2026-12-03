@@ -3244,13 +3244,26 @@ fn program_broadcast_chains(
                 }
             });
             if !source_proves_vector {
+                let source = def_of(cursor).map_or_else(
+                    || format!("t{} (a parameter or region argument)", cursor.0),
+                    |d| {
+                        format!(
+                            "t{} = `{:?}` of shape {:?}",
+                            cursor.0,
+                            d.op_type,
+                            super::lower_ktir_to_superdsc::shape_2d(d)
+                        )
+                    },
+                );
                 return err(format!(
-                    "{}: a `linalg.broadcast` sprays along {axis:?} but its source is not reached \
-                     through a `tensor.expand_shape` that inserts a DEGENERATE dim, nor is it a load \
-                     whose own window has extent 1 on that axis{} Either is the thing that says the \
-                     source IS a row or column vector, so without one the operand's extent is \
-                     unproven and addressing it as a broadcast would read past its end.",
+                    "{}: the `linalg.broadcast` t{} sprays along {axis:?} but its source — the walk \
+                     back ended at {source} — is not reached through a `tensor.expand_shape` that \
+                     inserts a DEGENERATE dim, nor is it a load whose own window has extent 1 on \
+                     that axis{} Either is the thing that says the source IS a row or column \
+                     vector, so without one the operand's extent is unproven and addressing it as a \
+                     broadcast would read past its end.",
                     f.name,
+                    bc.result.map_or(u32::MAX, |r| r.0),
                     if flat {
                         " (for the rank > 2 flat form: nor does its own proof hold — `Col` needs \
                          one source element per result row, `Mb` needs a one-flat-row source)"
