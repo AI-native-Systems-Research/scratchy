@@ -78,11 +78,14 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
     `compile_error!` refuses a build that names none — the ktir/triton crates that
     only depend on ktir-core name it as `ktir-core/snt1p0`.
     **The seam**: the card workspace resolves `flex-rs` by path into the senlib-rs
-    checkout (IBM-internal git) INSIDE the tree, at `senlib-rs/` (gitignored, never
-    committed; a worktree gets its own, e.g. `git -C ~/git/senlib-rs worktree add
-    <tree>/senlib-rs`). Every path is relative and none names the tree's own
-    directory. Even a missing-optional-dep build (the emulator) refuses to resolve
-    without it; CI runs against a synthesized manifest-only stub
+    checkout (IBM-internal git) BESIDE the tree, at `../../../senlib-rs` from
+    `backends/spyre-hw` — the same place the card host's senlib-rs-red sits. It is
+    ASSUMED to already be on the machine: nothing clones or wires it (the
+    repository it lives in allows no clone without credentials, which these hosts
+    do not hold), and an absent checkout fails resolution loudly. Every path is
+    relative and none names the tree's own directory. Even a missing-optional-dep
+    build (the emulator) refuses to resolve without it; CI runs against a
+    synthesized manifest-only stub
     (`scripts/ci-senlib-stub.sh`) — enough to resolve, hollow to compile — and the
     checks that must compile flex-rs live in `scripts/spyre-hw-card-gate.sh`,
     run on a card host. A card host's link-bearing build applies red's
@@ -91,16 +94,15 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
     sits BESIDE the tree (export-controlled, so never inside a tree the pods are
     synced from). **A card build, end to end** ([`docs/BUILD.md`](docs/BUILD.md#building-spyre-for-a-card)):
     ```bash
-    cd backends/spyre-hw && ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
-    #   ^ installs senlib-rs into the tree if absent, then cargo card --features <scope>
+    cd backends/spyre-hw && cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
     ```
-    `cargo card` — the alias `backends/spyre-hw/.cargo/config.toml` defines — is the
-    same build on its own once the tree has its `senlib-rs/`: the alias carries the
-    invariants (the oco route, `spyre-hw`, the chip, release — never the manifest,
+    `cargo card` — the alias `backends/spyre-hw/.cargo/config.toml` defines — carries
+    the invariants (the oco route, `spyre-hw`, the chip, release — never the manifest,
     which would make every resolution demand red) and the model/quant/tp scope is
     appended, always named, never defaulted.
-    A pod gets the tree, `senlib-rs/` included, by `oc rsync --delete` of a worktree;
-    its `senlib-rs-red` stays beside it. Compare a gemma-4 decode number only at
+    A pod gets the tree by `oc rsync --delete` of a worktree, with no senlib-rs
+    inside it; the pod's own `senlib-rs` and `senlib-rs-red` sit beside it. Compare
+    a gemma-4 decode number only at
     matched sampling (`--temperature 0`): its own top-k/top-p has no card leg.
     Before trusting or chasing any card number, read
     [`backends/spyre-hw/CLAUDE.md`](backends/spyre-hw/CLAUDE.md): decode moves with
@@ -116,10 +118,12 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
   Without `nvcc` the workspace builds anywhere. See [`backends/cuda/README.md`](backends/cuda/README.md).
 - The Spyre device compiler, **deeptools-rs** (dxp's scheduling half and codegen in Rust, run
   in-process by the bake), is IBM-derived, so it lives in the senlib-rs repository (IBM-internal
-  git) as a workspace of its own, `deeptools-rs/`, so it arrives with the tree's `senlib-rs/`
-  checkout: `backends/spyre` reaches the compiler at `../../senlib-rs/deeptools-rs`, and the
-  compiler reaches this tree's `ktir-core`/`ktir-superdsc` at `../../../../backends/spyre/crates/ktir`
-  — both paths inside the one tree, real directories (cargo does not resolve symlinks: a crate
+  git) as a workspace of its own, `deeptools-rs/`, inside the senlib-rs checkout BESIDE the
+  tree: `backends/spyre` reaches the compiler at `../../../senlib-rs/deeptools-rs`, and the
+  compiler reaches back into the scratchy tree beside it — `dxp-frontend`'s
+  `ktir-core`/`ktir-superdsc` at `../../../../scratchy/backends/spyre/crates/ktir` — so, for
+  now, that tree is named `scratchy` (on the pods, `/work/scratchy`). Real directories both
+  ways (cargo does not resolve symlinks: a crate
   reached through one is a second package and the build refuses). Which builds need it:
   `spyre-hw` (the bake), the `spyre` crate's `superdsc-dump` (and the tests that write dxp's
   input), `triton-ktir-superdsc`'s `dxp`, and the card crate's examples. CI resolves against

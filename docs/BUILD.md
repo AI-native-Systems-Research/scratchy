@@ -57,30 +57,28 @@ names this checkout's own directory, so the layout is:
 
 ```text
 <parent>/
-  <tree>/                  this repository, any name (a worktree, /work/scratchy-private, ...)
-    senlib-rs/             the senlib-rs checkout, INSIDE the tree (gitignored, never committed)
-      crates/flex-rs/
-      deeptools-rs/
+  <tree>/                  this repository, any name (a worktree, /work/scratchy, ...)
+  senlib-rs/               the senlib-rs checkout, BESIDE the tree (never inside it, never committed)
+    crates/flex-rs/
+    deeptools-rs/
   senlib-rs-red/           card hosts only: the export-controlled values, BESIDE the tree
 ```
 
 ```bash
-# the card build, one command (installs senlib-rs into the tree if the tree lacks
-# it — a detached worktree of ~/git/senlib-rs, or a clone; card hosts also need
-# senlib-rs-red beside the tree, see below). The scope is required, never
-# defaulted — the crates' own law:
-cd backends/spyre-hw && ./build.sh model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
-# the same build once the tree has its senlib-rs — `cargo card`, the alias the
-# workspace's .cargo/config.toml defines, carries the invariants (the oco route,
-# spyre-hw, the chip, release) and the scope is appended, always named:
+# the card build, from the card workspace. `cargo card` — the alias its
+# .cargo/config.toml defines — carries the invariants (the oco route, spyre-hw,
+# the chip, release); the scope is appended, always named, never defaulted (the
+# crates' own law). senlib-rs is ASSUMED to already be beside the tree (above):
+# nothing clones or wires it — the repository it lives in allows no clone
+# without credentials, which these hosts do not hold.
+cd backends/spyre-hw
 cargo card --features model/granite-3.1-8b-instruct,quant/fp8-dynamic-per-channel,tp/8
-# by hand, or for the senlib-rs branch a scratchy PR names (a worktree of an
-# existing clone works the same way):
-git clone git@github.ibm.com:cloud-computer/senlib-rs.git senlib-rs
-#   or: git -C ~/git/senlib-rs worktree add "$PWD/senlib-rs" <branch>
-# card hosts only: senlib-rs-red beside the tree (see below for where it comes from)
 # another scope, said to cargo directly, with red's values patched in for this one command:
 cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,model/granite-3.1-2b-instruct
+# for the senlib-rs branch a scratchy PR names (the checkout beside the tree):
+git -C ../senlib-rs checkout <branch>
+# to RUN what the build made on the card host (the loader-identity law), the env:
+. ../../scripts/spyre-card-env.sh
 ./target/release/spyre chat RedHatAI/granite-3.1-8b-instruct-FP8-dynamic -q "..." --bench
 ```
 
@@ -96,11 +94,12 @@ cargo build --release --config patches/oco.toml -Fspyre-hw,snt1p0,model/granite-
   its owners, not this repository.
 - Only `spyre-hw` builds the device compile (the bake, `scratchy-target-spyre-bake`); the
   emulator and `spyre-lower` builds resolve senlib-rs but compile none of it. CI resolves
-  against `scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub (and
-  refuses to write over a real checkout).
-- On a pod the tree arrives by `oc rsync --delete` of a worktree, `senlib-rs/` included:
-  the pods have no credentials for github.ibm.com, so senlib-rs is checked out where they
-  exist and synced in with the tree. `senlib-rs-red` stays on the pod beside it. On the dev
+  against `scripts/ci-senlib-stub.sh`, which writes a manifest-only `senlib-rs/` stub beside
+  the tree (and refuses to write over a real checkout).
+- On a pod the tree arrives by `oc rsync --delete` of a worktree, with no senlib-rs inside
+  it: the pods have no credentials for github.ibm.com, so the pod's `senlib-rs` sits beside
+  the tree (on the dev pods, `/work/senlib-rs` beside `/work/scratchy`), synced from a
+  senlib-rs worktree the same way. `senlib-rs-red` stays on the pod beside it. On the dev
   pods `HOME` is `/work` and the Rust toolchain is in `~/.cargo/bin`, which is not on the
   default `PATH`.
 - The card samples with temperature alone. A checkpoint whose `generation_config.json` asks

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # ⭐ THE CARD-HOST GATE: every check CI used to run on backends/spyre-hw that must
 # COMPILE senlib-rs's flex-rs, plus the card runs that prove the transport live. The
-# workspace resolves flex-rs by path into the senlib-rs checkout inside the tree
-# (`senlib-rs/`, IBM-internal git — a card host fact), so no GitHub runner can
-# run these; CI's counterpart (scripts/ci-senlib-stub.sh) covers the steps that only
-# resolve. Run this on a card host, from anywhere in the scratchy tree:
+# workspace resolves flex-rs by path into the senlib-rs checkout BESIDE the tree
+# (`../../../senlib-rs` from backends/spyre-hw, IBM-internal git — a card host fact),
+# so no GitHub runner can run these; CI's counterpart (scripts/ci-senlib-stub.sh)
+# covers the steps that only resolve. Run this on a card host, from anywhere in the
+# scratchy tree:
 #
 #   scripts/spyre-hw-card-gate.sh
 #
@@ -19,9 +20,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 hw="$root/backends/spyre-hw"
 
 # The seam's own layout contract: an absent checkout fails by path — never a fallback.
-if [ ! -f "$root/senlib-rs/crates/flex-rs/Cargo.toml" ]; then
-    echo "scripts/spyre-hw-card-gate.sh: no senlib-rs checkout at $root/senlib-rs" >&2
-    echo "this gate compiles flex-rs, which lives in senlib-rs (IBM-internal), checked out in the tree" >&2
+if [ ! -f "$(dirname "$root")/senlib-rs/crates/flex-rs/Cargo.toml" ]; then
+    echo "scripts/spyre-hw-card-gate.sh: no senlib-rs checkout beside the tree, at $(dirname "$root")/senlib-rs" >&2
+    echo "this gate compiles flex-rs, which lives in senlib-rs (IBM-internal), checked out beside the tree" >&2
     exit 1
 fi
 
@@ -72,8 +73,8 @@ SCRATCHY_SKIP_SENDNN_CXX=1 cargo +nightly test --doc -p scratchy-target-spyre-ca
 # route, like every link-bearing build.
 SCRATCHY_SKIP_SENDNN_CXX=1 cargo --config patches/oco.toml build --release \
     --example cards_all_gather -p scratchy-target-spyre-card --features snt1p0
-# The card-host env, stated once for the two scripts that run bakes — this gate
-# and backends/spyre-hw/build.sh (scripts/spyre-card-env.sh). Through $root, the
+# The card-host env, stated once for every leg that runs what a card build
+# makes (scripts/spyre-card-env.sh). Through $root, the
 # absolute path computed before this script's own `cd`: a relative dirname-$0
 # would resolve under backends/spyre-hw after it and find nothing.
 . "$root/scripts/spyre-card-env.sh"

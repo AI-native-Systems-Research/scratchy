@@ -71,11 +71,11 @@ rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The device compiler, deeptools-rs: IBM-derived, so it lives in the senlib-rs repository (IBM-internal
-# git), whose checkout sits inside this tree at `senlib-rs/` (gitignored), as the card workspace's
-# flex-rs does. It reaches back into this workspace's ktir crates by a path inside the same tree. An
-# absent checkout fails resolution loudly; CI resolves against scripts/ci-senlib-stub.sh's
-# manifest-only stub.
-dxp-frontend = { path = "../../senlib-rs/deeptools-rs/crates/dxp-frontend" }
+# git), whose checkout sits BESIDE this tree — `../../../senlib-rs` from here, wherever the tree's own
+# directory is called, as the card workspace's flex-rs does. It is assumed to already be on the machine
+# (no script clones or wires it; the repository allows no clone without credentials); an absent checkout
+# fails resolution loudly. CI resolves against scripts/ci-senlib-stub.sh's manifest-only stub.
+dxp-frontend = { path = "../../../senlib-rs/deeptools-rs/crates/dxp-frontend" }
 tempfile = "3"
 # No default features: they add only `attributes`, the `#[instrument]` macro (tracing-attributes,
 # a proc-macro crate), which nothing in the tree uses.
