@@ -109,55 +109,27 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         // (`subtile_ir.rs`'s set); for the rest the guard is a no-op at
         // corner 0, and it makes a corner that ever reaches one a build error naming the op, not a
         // piece written at the buffer base.
-        Program::Elementwise(_) => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
-        Program::SiluMul => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
-        Program::RmsNorm => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
-        Program::ScalarMul => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
+        Program::Elementwise(_) => {
+            windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized))
+        }
+        Program::SiluMul => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
+        Program::RmsNorm => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
+        Program::ScalarMul => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
         // ⭐ THE TOKEN DRAW — the whole-function walk, like every pointwise kind:
         // a straight-line body of whole-row reduces, equality compares and staged-table
         // multiplies over generic ops, whole-tensor at corner 0 (the splice's own
         // region guard refuses a windowed one). No door fact is read off the program.
-        Program::Sample => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
+        Program::Sample => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
         // The float8 cache's quantize — its saturations and its narrowing, generic ops of the walk.
-        Program::KvQuantize => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
+        Program::KvQuantize => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
         // The KV write is its stores of loaded rows through the write-rows table — the walk's
         // scatter of a parameter's rows (`lk::load_scatters`), as for any program.
-        Program::PagedKvWrite => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
+        Program::PagedKvWrite => {
+            windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized))
+        }
         // A walk was lowered above; a one-block walk states no loop (the front end promotes a
         // one-trip `scf.for` to its body) and is the straight-line program it reads as.
-        Program::PagedAttn => windowed(
-            name,
-            &r,
-            lower_planned(k, layout, sym_id_base, quantized),
-        ),
+        Program::PagedAttn => windowed(name, &r, lower_planned(k, layout, sym_id_base, quantized)),
         // ⭐ THE CHAINED HEAD'S ROW PRODUCTION — the same no-door-to-cross shape as the
         // transpose: the three legs (slab gather, restickify transpose, row gather) are
         // parameterised by the extents its own regions state. See [`lk::embed_row_gather`]
