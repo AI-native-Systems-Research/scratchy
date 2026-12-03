@@ -1400,9 +1400,7 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// (`std::mem::take`), so the buffers die at prepare's end — after the pins retire — on
     /// every exit path, by `HostBuf`'s own `Drop` (the `munmap` it already is). No boot-staged
     /// byte is reachable after prepare: the value that held it is gone, which is the whole
-    /// difference from a session-lifetime shadow whose dead pages nothing ever released
-    /// (measured, nickm5, granite-3.1-8b fp8 tp/8, 2026-12-02: 8.4 GiB resident at idle while
-    /// one request writes 0.36 GiB — the boot-staged pages were ~all of the difference).
+    /// difference from a session-lifetime shadow whose dead pages nothing ever released.
     ///
     /// The borrows prove the ordering: the send pins borrow these buffers, and a local's
     /// borrow cannot outlive it, so the compiler itself refuses any path where the pages
@@ -2679,9 +2677,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// bytes the steps' own binds write, and the step's refill sends read back exactly those
     /// bytes. Every other host-staged slot is [`HostShadow::DeviceOnly`]: its boot content
     /// lives in [`Self::boot_staging`], which dies at prepare's end, so no boot-staged byte
-    /// is resident past the boot wave — the ownership fix for the ~8.4 GiB idle serve RSS
-    /// measured at tp/8 (nickm5, 2026-12-02), where boot-staged weight and constant shadows
-    /// lived for the session's whole life as dead pages.
+    /// is resident past the boot wave.
     fn step_bound_segs(&self) -> [bool; NUM_SEGMENTS] {
         self.code.layout.step_bound_segs.0
     }

@@ -658,10 +658,10 @@ pub const fn tp_recv_block_tid(cut: u32, sender: u32) -> u32 {
 ///
 /// The blocks are the one placement family in the weight segment that NO host ever binds or
 /// re-binds: a peer's DMA writes a block's device region and the consume reads it there, so a
-/// block's host-side shadow is dead after prepare exactly as the bound weights' own is. The
-/// card executor's prepare-time host reclaim asks this so an unbound window block cannot mark
-/// the weight segment activation-carrying — every sharded world places the window in seg1, so
-/// without this the reclaim never releases the weight segment's host shadow at any tp width.
+/// block's host-side bytes are dead after prepare exactly as the bound weights' own are. The
+/// bake's shadow-ownership fold states the same fact the placements' roles already carry — the
+/// blocks are minted into the weight segment AS weights — so the weight segment is never marked
+/// step-bound at any tp width.
 pub fn is_tp_recv_block(tid: u32) -> bool {
     let r = Region::TpRecv.tids();
     (r.floor()..=r.base).contains(&tid)
