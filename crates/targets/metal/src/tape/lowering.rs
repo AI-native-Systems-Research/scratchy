@@ -17,7 +17,7 @@
 //! compile here (E0004) until its arm exists.
 
 use crate::tape::facts::{
-    attention, base, class, drafter, final_softcap, gdn, global, intermediate, kernel_drafts,
+    attention, base, class, drafter, final_softcap, gdn, intermediate, kernel_drafts,
     kernel_window, masked, proportional, q_heads, rope_on_read, target, vision, vocab,
 };
 use crate::tape::ids::ArenaSlotIdx as Slot;
@@ -3499,43 +3499,13 @@ fn lower_one(
                     return dispatched(vec![quant, gemm]);
                 }
                 match kernel {
-                    QmmTKernel::Nax(_) => {
+                    QmmTKernel::Nax(_) | QmmTKernel::Standard => {
                         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
                         LoweredCommand {
-                            kernel: KernelId::AffineQmmTNax,
-                            library,
-                            function,
-                            constants: super::kernel_constants::AffineQmmTConstants {
-                                k: super::ids::KDimI32(k_v as i32),
-                                n: super::ids::NDimI32(n_v as i32),
-                                m: super::ids::MDimI32(bucket_m as i32),
-                                codes: codes_for(
-                                    p, profile, gen_class, as_stored, ix, bits_v, k_v, group,
-                                ),
-                            }
-                            .into_baked(),
-                            dispatch: DispatchShape {
-                                threadgroups: tg,
-                                threads_per_threadgroup: tpg,
-                                // qmm_t NAX grid = (n_tiles, m_tiles=ceil(M/64), B)
-                                m_scaling: Some(crate::tape::lowered::MScaling {
-                                    set_axis: None,
-                                    axis: crate::tape::lowered::MScaleAxis::Y,
-                                    bucket_m: super::ids::BucketM(bucket_m),
-                                }),
+                            kernel: match kernel {
+                                QmmTKernel::Nax(_) => KernelId::AffineQmmTNax,
+                                _ => KernelId::AffineQmmT,
                             },
-                            bindings: baked(affine_qmm_bindings(
-                                *in_slot,
-                                *out_slot,
-                                super::ids::LayerId(*layer + layer_offset),
-                                w.of(WeightKind::Linear, 0)?,
-                            )),
-                        }
-                    }
-                    QmmTKernel::Standard => {
-                        let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_v, /*B=*/ 1);
-                        LoweredCommand {
-                            kernel: KernelId::AffineQmmT,
                             library,
                             function,
                             constants: super::kernel_constants::AffineQmmTConstants {
@@ -3550,7 +3520,8 @@ fn lower_one(
                             dispatch: DispatchShape {
                                 threadgroups: tg,
                                 threads_per_threadgroup: tpg,
-                                // qmm_t Standard grid = (n_tiles, m_tiles=ceil(M/32), B)
+                                // qmm_t grid = (n_tiles, m_tiles=ceil(M/tile), B): a
+                                // 64-row tile on NAX, 32 on Standard
                                 m_scaling: Some(crate::tape::lowered::MScaling {
                                     set_axis: None,
                                     axis: crate::tape::lowered::MScaleAxis::Y,
@@ -4780,10 +4751,20 @@ fn lower_one(
         }
 
         // ── Decode-bucket attention (single query token / seq) ─────
-        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
-            // Spans rope-on-read (GLOBAL class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Full, chunked, w)?;
+        // One decode for both attention classes: the GLOBAL class's geometry
+        // (on uniform arches the only one), or the SLIDING class's (Gemma2/3/4
+        // local layers), whose `ATTN_WINDOW` function constant carries
+        // `p.sliding_window` (the decode kernel skips keys with
+        // `kv_len-1 - k >= window`).
+        I::AttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing)
+        | I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
+            let attn_class = match inst {
+                I::SlidingAttentionViaCache(..) => AttnClass::Sliding,
+                _ => AttnClass::Full,
+            };
+            // Spans rope-on-read (the layer's class). All-None when !ROPE_ON_READ.
+            let (cache, rope_table) = decode_cache(p, attn_class, chunked, w)?;
+            let geometry = self::class(p, attn_class)?;
             // 2D dispatch: (batch, num_q_heads). Each threadgroup
             // computes one head's attention output for one sequence.
             // `bucket_m == batch` for decode buckets.
@@ -4802,9 +4783,9 @@ fn lower_one(
             // once for the whole group instead of once per query head; the
             // threadgroups count drops to the KV heads' head groups.
             let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(global(p)?.head_dim().get()),
+                super::ids::HeadDim(geometry.head_dim().get()),
                 super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(global(p)?.kv_heads().get()),
+                super::ids::NumKvHeads(geometry.kv_heads().get()),
             );
             LoweredCommand {
                 kernel: KernelId::AttentionViaCache,
@@ -5366,61 +5347,6 @@ fn lower_one(
                 attn_cmd
             } else {
                 sdpa_paged(constants, bindings)
-            }
-        }
-
-        // ── Sliding-window decode attention (Gemma2/3/4 local layers) ─
-        // Identical to `AttentionViaCache` except the kernel's
-        // `ATTN_WINDOW` function constant carries `p.sliding_window`
-        // (the decode kernel skips keys with `kv_len-1 - k >= window`).
-        I::SlidingAttentionViaCache(Slot(q_slot), Slot(out_slot), LayerId(layer), _pairing) => {
-            // Spans rope-on-read (SLIDING class). All-None when !ROPE_ON_READ.
-            let (cache, rope_table) =
-                decode_cache(p, scratchy_ir::model_facts::AttnClass::Sliding, chunked, w)?;
-            let n_q_heads = q_heads(p)?;
-            // The sliding class serves its own GQA group per threadgroup
-            // (the global arm's note), on the sliding geometry.
-            let served = super::ids::DecodeHeads::largest_group(
-                super::ids::HeadDim(base(p)?.head_dim().get()),
-                super::ids::NumQHeads(n_q_heads),
-                super::ids::NumKvHeads(base(p)?.kv_heads().get()),
-            );
-            LoweredCommand {
-                kernel: KernelId::AttentionViaCache,
-                library: "attention",
-                function: pick_specialized_symbol(
-                    "attention_via_cache_v2_f16_specialized",
-                    "attention_via_cache_v2_bf16_specialized",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::AttentionViaCacheConstants {
-                    cache,
-                    sinks: match w.sinks() {
-                        Some(_) => super::kernel_constants::SinkColumn::Present,
-                        None => super::kernel_constants::SinkColumn::Absent,
-                    },
-                    heads: served,
-                    query_rows: QueryRows::for_bucket(bucket_m),
-                }
-                .into_baked(),
-                dispatch: DispatchShape {
-                    threadgroups: (bucket_m, n_q_heads / served.get(), 1),
-                    threads_per_threadgroup: (1024, 1, 1),
-                    m_scaling: Some(crate::tape::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: super::kernel_bindings::AttentionViaCacheBindingSet {
-                    output: super::ids::ArenaSlotIdx(*out_slot),
-                    q: super::ids::ArenaSlotIdx(*q_slot),
-                    kv_layer: super::ids::LayerId(*layer + layer_offset),
-                    rope_on_read: rope_table,
-                    sinks: w.sinks(),
-                    query_rows: QueryRows::for_bucket(bucket_m),
-                }
-                .into_baked(),
             }
         }
 
@@ -6296,46 +6222,7 @@ fn lower_one(
         // and binding index 3 points at the WEIGHT buffer so the
         // argument is a valid allocation the kernel never dereferences
         // (Metal requires the binding to exist even when unread).
-        I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
-            let layer_id = super::ids::LayerId(*layer + layer_offset);
-            let ix = w.of(WeightKind::RmsNorm, 0)?;
-            LoweredCommand {
-                kernel: KernelId::VisionLayerNorm,
-                library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::RmsNorm),
-                ),
-                constants: baked(vec![
-                    ConstantValue::uint(0, eff_m),
-                    ConstantValue::uint(1, width.get()),
-                    ConstantValue::float(2, p.eps().get()),
-                    ConstantValue::uint(3, 0),
-                ]),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, 1, 1),
-                    threads_per_threadgroup: (THREADS_PER_GROUP, 1, 1),
-                    m_scaling: Some(crate::tape::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    }),
-                },
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: *out_slot,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *in_slot,
-                        binding_index: 1,
-                    },
-                    source(ix, WeightTensor::Weight, layer_id, 2),
-                    source(ix, WeightTensor::Weight, layer_id, 3),
-                ]),
-            }
-        }
-
+        //
         // Faithful to the cuda `Instruction::MeanSubRmsNormBiasAdd` eval
         // (`instr.rs`): one fused `(x-mean)*rsqrt(var+eps)*weight + bias`
         // pass over the row-width. The `vision_layernorm` kernel does one
@@ -6344,21 +6231,26 @@ fn lower_one(
         // `LN_M` / the grid are `eff_m` (= bucket_m here — all three
         // norms precede the merger reshape). Weight + bias resolve from
         // one `LayerNorm` source, mirroring the multi-tensor `GatedDeltaNet` binding pattern.
-        I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
+        I::MeanSubRmsNorm(Slot(in_slot), Slot(out_slot), LayerId(layer), width)
+        | I::MeanSubRmsNormBiasAdd(Slot(in_slot), Slot(out_slot), LayerId(layer), width) => {
+            // The bias flag (`LN_HAS_BIAS`) and binding 3's tensor: the
+            // weight-only norm binds its weight there, never read.
+            let (kind, has_bias, slot3) = match inst {
+                I::MeanSubRmsNorm(..) => (WeightKind::RmsNorm, 0, WeightTensor::Weight),
+                _ => (WeightKind::LayerNorm, 1, WeightTensor::Bias),
+            };
             let layer_id = super::ids::LayerId(*layer + layer_offset);
-            let ix = w.of(WeightKind::LayerNorm, 0)?;
+            let gain = norm_gain_dtype(p, &kind);
+            let ix = w.of(kind, 0)?;
             LoweredCommand {
                 kernel: KernelId::VisionLayerNorm,
                 library: "vision_layernorm",
-                function: vision_layernorm_static_name(
-                    p.act_dtype(),
-                    norm_gain_dtype(p, WeightKind::LayerNorm),
-                ),
+                function: vision_layernorm_static_name(p.act_dtype(), gain),
                 constants: baked(vec![
                     ConstantValue::uint(0, eff_m),
                     ConstantValue::uint(1, width.get()),
                     ConstantValue::float(2, p.eps().get()),
-                    ConstantValue::uint(3, 1),
+                    ConstantValue::uint(3, has_bias),
                 ]),
                 dispatch: DispatchShape {
                     threadgroups: (eff_m, 1, 1),
@@ -6379,7 +6271,7 @@ fn lower_one(
                         binding_index: 1,
                     },
                     source(ix, WeightTensor::Weight, layer_id, 2),
-                    source(ix, WeightTensor::Bias, layer_id, 3),
+                    source(ix, slot3, layer_id, 3),
                 ]),
             }
         }
@@ -7459,7 +7351,7 @@ fn gdn_rms_norm_gated_simd_static_name(dtype: DequantDtype) -> &'static str {
 ///
 /// Reading one as the other is a bit-reinterpretation, not a rounding
 /// error: an f16 0.575 read as bf16 is 7.3e-05.
-fn norm_gain_dtype(p: &ModelFacts, bundle: WeightKind) -> ScaleDtype {
+fn norm_gain_dtype(p: &ModelFacts, bundle: &WeightKind) -> ScaleDtype {
     match bundle {
         WeightKind::RmsNorm => scale_dtype_for(p),
         WeightKind::LayerNorm => match p.act_dtype() {
