@@ -1,13 +1,16 @@
 # 🛑 METAL 4 ONLY — FOR ALL TIME.
 #
-# Classic-MTL3 command buffers are banned in the metal backend. The hard,
+# Classic-MTL3 command buffers are banned in every Metal-using crate. The hard,
 # build-failing enforcement lives in `crates/targets/metal/build.rs`
-# (`guard_no_classic_mtl3` scans for `.commandBuffer()` and panics the build on
-# EVERY host). This clippy ban is the semantic / editor-surfaced twin: it flags
-# the classic `MTLCommandQueue::commandBuffer` call site directly, and CI runs
-# clippy with `-D warnings` (.github/workflows/rust.yml) so it fails there too.
+# (`guard_no_classic_mtl3` scans for `.commandBuffer()` and the classic encoder
+# calls and panics the build on EVERY host). This clippy ban is the semantic /
+# editor-surfaced twin: it flags the classic queue's command buffers
+# (`commandBuffer`, `commandBufferWithDescriptor`), the classic command buffer's
+# encoder (`computeCommandEncoderWithDispatchType`) and the classic encoder's
+# barrier (`memoryBarrierWithScope`) at the call site, and CI runs clippy with
+# `-D warnings` (.github/workflows/rust.yml) so it fails there too.
 #
-# Dispatch through `scratchy_target_metal::mtl4_dispatch` (tests/cost-sweep)
+# Dispatch through `scratchy_target_metal::mtl4_dispatch` (tests)
 # or `interpreter::metal::run_bucket_mtl4` (production). MTL4 builds
 # command buffers via `device.newCommandBuffer()` +
 # `beginCommandBufferWithAllocator`, never `queue.commandBuffer()`.
@@ -23,6 +26,9 @@
 # clippy.toml so its single construction site is exempt without an #[allow].
 disallowed-methods = [
     { path = "objc2_metal::MTLCommandQueue::commandBuffer", reason = "classic MTL3 is banned — the metal backend is Metal 4 only; dispatch via mtl4_dispatch / run_bucket_mtl4" },
+    { path = "objc2_metal::MTLCommandQueue::commandBufferWithDescriptor", reason = "classic MTL3 is banned — the metal backend is Metal 4 only; dispatch via mtl4_dispatch / run_bucket_mtl4" },
+    { path = "objc2_metal::MTLCommandBuffer::computeCommandEncoderWithDispatchType", reason = "classic MTL3 is banned — the metal backend is Metal 4 only; encode on an MTL4CommandBuffer via mtl4_dispatch / run_bucket_mtl4" },
+    { path = "objc2_metal::MTLComputeCommandEncoder::memoryBarrierWithScope", reason = "classic MTL3 is banned — the metal backend is Metal 4 only; fence through the MTL4 compute encoder's barriers" },
     { path = "ureq::Agent::config_builder", reason = "the one client-TLS door: build agents from scratchy_tls::agent_config(), never a bare config_builder (rustls-no-provider panics without it)" },
     { path = "ureq::Agent::new_with_defaults", reason = "the one client-TLS door: build agents from scratchy_tls::agent_config(), never a default agent (rustls-no-provider panics without it)" },
     { path = "ureq::agent", reason = "the one client-TLS door: build agents from scratchy_tls::agent_config(), never a default agent (rustls-no-provider panics without it)" },
