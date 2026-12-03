@@ -1,78 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Scratchy's Triton mixture-of-experts kernel — gemma-4's whole sparse block, router
-included, as ONE program.
+"""Routed experts: a port of spyre-inference's MoE (`spyre_inference/moe.py`, "R").
 
-    out[m] = Σ_j  w[m, j] · down_e( act_e( x_e[m] ) )        e = ids[m, j]
+The premises this port rests on, each cited, are in
+`docs/superpowers/plans/2026-12-02-gemma4-moe-v3-premises.md`.
 
-THE COMPUTATION, IN PROGRAM ORDER:
+The inputs are the reference's (R:1122-1128): `x [TOKENS, H]` and `router_logits [TOKENS, E]`, the
+router projection already applied. The recipe is gemma-4's: `full_softmax` routing and `gelu_tanh`.
 
-1. ROUTER NORM — `rmsnorm(x_r, router.scale)`, gemma's plain-gain convention (no `+1`),
-   over the UN-normed residual (the DSL's `gemma_moe(hidden_states, h2, …)` routes off its
-   first argument).
-2. ROUTER LOGITS — `xn @ router.proj.T`, the dense `[E, H]` projection, f16.
-3. TOP-K — K rounds over the whole `[M, E]` row: the row maximum, the highest expert id
-   among the lanes equal to it, then that lane masked out. The selection `topk.ddl`'s
-   ripple computes: descending by value, and among equal values the later scan position
-   first. Slot 0 the maximum.
-4. ROUTE WEIGHTS — the K selected logits × `H^-0.5`, a softmax over the K, then × each
-   selected expert's `router.per_expert_scale`, read BY ITS ID.
-5. EXPERTS — per routed pair, the gate/up/down slabs selected BY ID out of the stacked
-   `[E, ·, ·]` fp8 banks (`W.load([e, 0, 0])`, the `_p_matmul.py:423` slab gather), at
-   the card's W8A8 numerics, `gelu_tanh(gate) · up` between.
-6. COMBINE — `Σ_j w[m, j] · down_j`, accumulated in f16 (the card's combine legs).
+THE WEIGHTS ARE THE REFERENCE'S STAGED POOLS (R:1028-1044), derived once at load from the
+checkpoint's `gate_up_proj [E, 2I, H]`, `down_proj [E, H, I]` and `per_expert_scale [E]`:
 
-THE NUMERICS ARE THE CARD'S, SPELLED HERE. A W8A8 projection on the card is
-`fp8_quantize_descriptors` + `matmulfp8` + two dequant legs
-(`ktir_matmul_fp8.rs`):
+* `gate_w [E, H, I]`: `gate_w[e, h, i] = gate_up_proj[e, i, h]` (R:1029, R:1031).
+* `up_w [E, H, I]`: `up_w[e, h, i] = gate_up_proj[e, I + i, h]` (R:1029, R:1032).
+* `down_w [E, I, H]`: `down_w[e, i, h] = per_expert_scale[e] * down_proj[e, h, i]`, gemma's output
+  scale folded in at load (`models/gemma4.py:152-156`), then transposed (R:1037-1043).
 
-    s     = min(max(amax(|a|) · 1/448, 1/448²), 448)    one scale per token row
-    q     = fp8(min(max(a · (1/s), -448), 448))         the activation's codes
-    raw   = q @ W_codes.T                                f16
-    out   = (raw · s) · w_scale                          two f16 roundings
+Two entry points, chosen by token count as the reference's `apply_monolithic` chooses
+(R:1153-1176):
 
-and the scale's ROW is the unit the projection's activation actually has:
-
-* gate/up read the TOKEN's input, so the token row `[1, H]` takes one scale, shared by all
-  K pairs (quantized once — every pair's two gemms read the same codes);
-* down reads each PAIR's own activation, so each `(token, slot)` row `[1, I]` takes its
-  own scale — the `[K, I]` activation matrix quantized in one `quantscalepertokenfp8` op,
-  one scale per row.
-
-Per pair, and not one scale over all K activations, because a prompt's experts are swept
-densely and its down activations are natively per `(token, expert)` rows; the decode
-kernel quantizes at the same grain so the same token computes the same numbers on either
-path (a prefix cached by one must be reusable by the other). Writing the quantize in the
-program is what makes the emulator compute what the card computes; before this kernel the
-emulator ran these projections W8A16.
-
-THE SPLICE'S OWN CONTRACT:
-
-* PARAMETERS, IN ORDER: the router input `desc_xr` `[M, H]`, its gain `desc_rg` `[H]`, its
-  projection `desc_rw` `[E, H]`, its per-expert scale `desc_pes` `[E]`; the expert input
-  `desc_xe` `[M, H]`; the three banks and their per-channel scales `desc_wg`/`desc_sg`
-  `[E, I, H]`/`[E, I]`, `desc_wu`/`desc_su` the same, `desc_wd`/`desc_sd` `[E, H, I]`/`[E, H]`;
-  the output `desc_o` `[M, H]`; then the SCRATCH the program round-trips through memory —
-  `desc_ids` `[M, K]` the routed ids as i32, `desc_rs` `[M, K]` the route weights,
-  `desc_act` `[M, K·I]` the K activations.
-* CONSTEXPRS: `M`, `H`, `I`, `E`, `K`; `EPS`, `INV_H` (the router norm); `TEMP` (`H^-0.5`);
-  `INV_QMAX` (`1/448`) and `SCALE_FLOOR` (`1/448²`), the per-token scale's `mulConst` and
-  `clipMin` (`OpFunc::op_consts`).
-* GRID: `[1]`.
-
-⛔ WHY THE SCRATCH IS MEMORY. The slab gather reads its index through a POINTER (the
-indirect tile's index view is a kernel argument — `convert_ttir_to_ktdp::slab_gather`), so
-the routed ids are stored as i32 before any slab is read; the route weights ride with them;
-and each pair's activation is staged at its own window of `desc_act`, the `[K, I]` rows the
-card's down quantize reads as one matrix.
-
-⛔ WHY THE TOP-K IS ROUND-BASED, NOT THE `topk.ddl` RIPPLE. The ripple reads the logits
-one `[M, 1]` column at a time, and a descriptor block must carry at least 16 bytes in its
-last dimension (upstream's own check — real Triton refuses the 2-byte column). Rounds over
-the whole row select the same experts in the same slot order with no column access.
-
-⛔ EVERY LOOP IS `tl.static_range` — the ladder's law: every
-offset but the routed expert id is a trace-time constant, and the id is the ONLY data-
-dependent address in the program.
+* `moe_gathered` — few tokens: the reference's gathered form (R:394-431), run one token at a time
+  (R:622-631). Its chunk split (R:396-404) is torch-spyre's division of the work across cores, not
+  the routed-expert math, and is not ported (premises 3.5).
+* `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534).
+  The route is stored expert-major, `route_buf [E, TOKENS]`, as the reference stores it
+  (R:497 `route.permute(1, 0, 2).contiguous()`), and the expert loop reads expert e's row as its
+  `[TOKENS, 1]` tile (R:506-511). A row is `TOKENS * 2` bytes, which Triton's 16-byte descriptor
+  floor admits for `TOKENS >= 8`: the persistent form runs only past the gathered form's 8 tokens
+  (R:1155, envs.py:44).
 """
 
 import triton
@@ -80,160 +34,136 @@ import triton.language as tl
 
 
 @triton.jit
-def _fp8_scale(amax, INV_QMAX: tl.constexpr, SCALE_FLOOR: tl.constexpr):
-    """The per-token activation scale — `quantscalepertokenfp8`'s
-    `FMIN(FMAX(amax · mulConst, clipMin), clipMax)` (`OpFunc::op_consts`), for one token
-    row (`amax` is `[1]`). The bounds are f16 tiles from birth: `tl.minimum`/`tl.maximum`
-    turn a bare Python float into an f32 tensor, which would widen the scale to f32."""
-    lo = tl.full([1], SCALE_FLOOR, tl.float16)
-    hi = tl.full([1], 448.0, tl.float16)
-    return tl.minimum(tl.maximum(amax * INV_QMAX, lo), hi)
-
-
-@triton.jit
-def _fp8_codes(a, inv, N: tl.constexpr):
-    """`clip(a · (1/s), ±448)` rounded to e4m3 — the card's `fq_sc`/`fq_clip`/`qfp8ch` legs,
-    for one `[1, N]` row. Widened back to f16 for the dot: the codes are the values."""
-    lo = tl.full([1, N], -448.0, tl.float16)
-    hi = tl.full([1, N], 448.0, tl.float16)
-    q = tl.minimum(tl.maximum(a * inv[:, None], lo), hi)
-    return q.to(tl.float8e4nv).to(tl.float16)
-
-
-@triton.jit
-def _w8a8(q, s, w_codes, w_scale, ROWS: tl.constexpr, N: tl.constexpr):
-    """`(q @ W.T · s) · w_scale` — the matmulfp8 and its two dequant legs."""
-    raw = tl.dot(q, w_codes.T, tl.zeros([ROWS, N], dtype=tl.float16))
-    return (raw * s[:, None]) * w_scale
-
-
-@triton.jit
-def _gelu_tanh(g, N: tl.constexpr):
-    """`gatedact.py`'s gelu: the tanh form through the sigmoid identity, the cubic in the
-    f32 island (an f16 x³ overflows at |x| ≥ 41). The `1` is an f16 tile, `swiglu_mlp.py`'s
-    spelling: `1.0 + e` would make the divide an f16-by-f32 `fdiv`, which upstream refuses."""
-    g32 = g.to(tl.float32)
-    v = 1.5957691216057308 * (g32 + 0.044715 * g32 * g32 * g32)
+def _gelu_tanh(x):
+    # R:342-343 `F.gelu(x, approximate="tanh")`: x / (1 + exp(-2 sqrt(2/pi) (x + 0.044715 x^3))),
+    # the cubic in fp32, as `elementwise.py`'s `gelu_fwd` spells it.
+    x32 = x.to(tl.float32)
+    v = 1.5957691216057308 * (x32 + 0.044715 * x32 * x32 * x32)
     e = tl.exp(-v).to(tl.float16)
-    return tl.fdiv(g, tl.full([1, N], 1.0, tl.float16) + e)
+    return tl.fdiv(x, 1.0 + e)
 
 
 @triton.jit
-def moe_fwd(desc_xr, desc_rg, desc_rw, desc_pes,  #
-            desc_xe, desc_wg, desc_sg, desc_wu, desc_su, desc_wd, desc_sd,  #
-            desc_o,  #
-            desc_ids, desc_rs, desc_act,  #
-            M: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
-            E: tl.constexpr, K: tl.constexpr,  #
-            EPS: tl.constexpr, INV_H: tl.constexpr, TEMP: tl.constexpr,  #
-            INV_QMAX: tl.constexpr, SCALE_FLOOR: tl.constexpr):
-    # ── the router ────────────────────────────────────────────────────────────
-    xr_desc = tl.make_tensor_descriptor(desc_xr, shape=[M, H], strides=[H, 1],
-                                        block_shape=[M, H])
-    rg_desc = tl.make_tensor_descriptor(desc_rg, shape=[H], strides=[1], block_shape=[H])
-    rw_desc = tl.make_tensor_descriptor(desc_rw, shape=[E, H], strides=[H, 1],
-                                        block_shape=[E, H])
-    pes_desc = tl.make_tensor_descriptor(desc_pes, shape=[E], strides=[1], block_shape=[E])
-    xr = xr_desc.load([0, 0])
-    ms = tl.sum(xr * xr, 1) * INV_H
-    r = tl.rsqrt((ms + EPS).to(tl.float32)).to(tl.float16)
-    xn = xr * r[:, None] * rg_desc.load([0])[None, :]
-    lg = tl.dot(xn, rw_desc.load([0, 0]).T, tl.zeros([M, E], dtype=tl.float16))
+def _probs(logits, E: tl.constexpr, STICK: tl.constexpr):
+    # R:321-322 `softmax(router_logits.to(reduce_dtype)).to(router_logits.dtype)`, `reduce_dtype`
+    # fp32 when the experts are whole sticks (R:304-310), else the logits' own.
+    if E % STICK == 0:
+        z = logits.to(tl.float32)
+    else:
+        z = logits
+    m = tl.max(z, 1)
+    ex = tl.exp(z - m[:, None])
+    p = ex / tl.sum(ex, 1)[:, None]
+    return p.to(logits.dtype)
 
-    # THE TOP-K, K rounds over the whole `[M, E]` row: each round takes the row maximum
-    # and the HIGHEST expert id among the lanes equal to it, then masks that lane out.
-    # This is `topk.ddl`'s ripple order exactly — descending by value, and among equal
-    # values the later scan position first (the ripple's strict `>` lets the newcomer take
-    # the slot). The lane ids ride f16 (exact to 2048; the real router's `E = 128`).
-    offs = tl.arange(0, E).to(tl.float16)
-    koffs = tl.arange(0, K).to(tl.float16)
-    pes = pes_desc.load([0])
-    vals = tl.zeros([M, K], dtype=tl.float16)
-    idsf = tl.zeros([M, K], dtype=tl.float16)
-    psel = tl.zeros([M, K], dtype=tl.float16)
-    # Every select is tile-on-tile f16 (the select law): a bare Python float in a
-    # `tl.where` becomes an f32 tensor and widens the whole select.
-    neg_inf = tl.full([M, E], float("-inf"), tl.float16)
-    no_lane = tl.full([M, E], -1.0, tl.float16)
-    zero_e = tl.zeros([M, E], dtype=tl.float16)
-    one_k = tl.full([K], 1.0, tl.float16)
-    zero_k = tl.zeros([K], dtype=tl.float16)
-    for j in tl.static_range(0, K):
-        # `tl.max` reduces an f16 tile in f32 (upstream's own promotion); each reduce is
-        # narrowed straight back, the widening island LegalizeTypes collapses.
-        mx = tl.max(lg, 1).to(tl.float16)
-        lanes = tl.where(lg == mx[:, None], offs[None, :] + zero_e, no_lane)
-        idx = tl.max(lanes, 1).to(tl.float16)
-        sel = offs[None, :] == idx[:, None]
-        # The selected expert's per-expert scale, by its id (a one-hot over the E lanes).
-        pj = tl.sum(tl.where(sel, pes[None, :] + zero_e, zero_e), 1)
-        # Slot j of the three `[M, K]` results: each slot is written exactly once, so
-        # accumulating a one-hot column into zeros places it exactly. The one-hot is a
-        # select of f16 tiles, not a bool cast (`.to` of an i1 is `arith.uitofp`).
-        oh = tl.where(koffs == j, one_k, zero_k)[None, :]
-        vals = vals + mx[:, None] * oh
-        idsf = idsf + idx[:, None] * oh
-        psel = psel + pj[:, None] * oh
-        lg = tl.where(sel, neg_inf, lg)
 
-    # The route weights: the K selected logits at the `H^-0.5` temperature, a softmax over
-    # the K (`routesoftmax.py`'s chain), × each selected expert's scale. The ids land as i32:
-    # the slab gather reads them back through a pointer (its index view).
-    ids_desc = tl.make_tensor_descriptor(desc_ids, shape=[M, K], strides=[K, 1],
-                                         block_shape=[M, K])
-    rs_desc = tl.make_tensor_descriptor(desc_rs, shape=[M, K], strides=[K, 1],
-                                        block_shape=[M, K])
-    ids_desc.store([0, 0], idsf.to(tl.int32))
-    sv = (vals * TEMP).to(tl.float32)
-    ex = tl.exp(sv - tl.max(sv, 1)[:, None])
-    rs_desc.store([0, 0], tl.fdiv(ex, tl.sum(ex, 1)[:, None]).to(tl.float16) * psel)
+@triton.jit
+def moe_gathered(x, router_logits, gate_w, up_w, down_w, out,  #
+                 TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
+                 E: tl.constexpr, TOP_K: tl.constexpr, STICK: tl.constexpr):
+    x_rows = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
+    l_rows = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
+                                       block_shape=[1, E])
+    o_rows = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
+    # One row per expert: expert e's whole [H, I] (gate, up) or [I, H] (down) block.
+    g_rows = tl.make_tensor_descriptor(gate_w, shape=[E, H * I], strides=[H * I, 1],
+                                       block_shape=[1, H * I])
+    u_rows = tl.make_tensor_descriptor(up_w, shape=[E, H * I], strides=[H * I, 1],
+                                       block_shape=[1, H * I])
+    d_rows = tl.make_tensor_descriptor(down_w, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    lanes = tl.arange(0, E)[None, :]
+    slots = tl.arange(0, TOP_K)[None, :]
+    # R:625-631: one token at a time.
+    for t in tl.static_range(TOKENS):
+        x_row = x_rows.load([t, 0])
+        # R:393 `_routing_weights(..., "full_softmax")`: the probs, their top-k, renormalized.
+        probs = _probs(l_rows.load([t, 0]), E, STICK)
+        # R:300 `torch.topk(probs, top_k)`: TOP_K rounds of the row max and the lowest lane equal
+        # to it, that lane then masked out.
+        v = probs
+        values = tl.zeros([1, TOP_K], dtype=probs.dtype)
+        indices = tl.zeros([1, TOP_K], dtype=tl.int32)
+        for j in tl.static_range(TOP_K):
+            mx = tl.max(v, 1)
+            idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1)
+            values = tl.where(slots == j, mx[:, None], values)
+            indices = tl.where(slots == j, idx[:, None], indices)
+            v = tl.where(lanes == idx[:, None], float("-inf"), v)
+        # R:333 `weights = selected_values / selected_values.sum(-1, keepdim=True)`.
+        weights = tl.fdiv(values, tl.sum(values, 1)[:, None])
+        # R:412-413 / R:426 `gate[slice_index]`, `up[slice_index]`, `down[slice_index]`: the
+        # selected experts' whole blocks.
+        experts = tl.reshape(indices, [TOP_K])
+        gate = tl.reshape(g_rows.gather(experts, 0), [TOP_K, H, I])
+        up = tl.reshape(u_rows.gather(experts, 0), [TOP_K, H, I])
+        down = tl.reshape(d_rows.gather(experts, 0), [TOP_K, I, H])
+        # R:406-411 `inputs`: the token's row once per selected expert. Triton-spyre's `tl.dot`
+        # needs M >= 4 (premises 4.1), so the row is row 0 of 4, the rest zero, and row 0 is what
+        # is kept.
+        pad = tl.arange(0, 4)[None, :, None] == 0
+        inputs = tl.where(pad, tl.reshape(x_row, [1, 1, H]),
+                          tl.zeros([TOP_K, 4, H], dtype=x_row.dtype))
+        # R:412-416 `torch.bmm(inputs, gate[...])`, `torch.bmm(inputs, up[...])`.
+        gate_out = tl.dot(inputs, gate, out_dtype=tl.float16)
+        up_out = tl.dot(inputs, up, out_dtype=tl.float16)
+        # R:423 `_activation(gate_out, up_out, "gelu_tanh")`.
+        activated = _gelu_tanh(gate_out) * up_out
+        # R:426 `parts = torch.bmm(act_rep, down[slice_index])`.
+        parts = tl.dot(activated, down, out_dtype=tl.float16)
+        # R:429-431 `(expert_out * weights[..., None]).sum(dim=1)`, over row 0 of the pad.
+        expert_out = tl.sum(tl.where(pad, parts, 0.0), 1)
+        row = tl.sum(expert_out * tl.reshape(weights, [TOP_K, 1]), 0)
+        o_rows.store([t, 0], tl.reshape(row, [1, H]))
 
-    # ── the experts ───────────────────────────────────────────────────────────
-    xe_desc = tl.make_tensor_descriptor(desc_xe, shape=[M, H], strides=[H, 1],
-                                        block_shape=[1, H])
-    wg_desc = tl.make_tensor_descriptor(desc_wg, shape=[E, I, H], strides=[I * H, H, 1],
-                                        block_shape=[1, I, H])
-    wu_desc = tl.make_tensor_descriptor(desc_wu, shape=[E, I, H], strides=[I * H, H, 1],
-                                        block_shape=[1, I, H])
-    wd_desc = tl.make_tensor_descriptor(desc_wd, shape=[E, H, I], strides=[H * I, I, 1],
-                                        block_shape=[1, H, I])
-    sg_desc = tl.make_tensor_descriptor(desc_sg, shape=[E, I], strides=[I, 1],
-                                        block_shape=[1, I])
-    su_desc = tl.make_tensor_descriptor(desc_su, shape=[E, I], strides=[I, 1],
-                                        block_shape=[1, I])
-    sd_desc = tl.make_tensor_descriptor(desc_sd, shape=[E, H], strides=[H, 1],
-                                        block_shape=[1, H])
-    rw1_desc = tl.make_tensor_descriptor(desc_rs, shape=[M, K], strides=[K, 1],
-                                         block_shape=[1, K])
-    act_desc = tl.make_tensor_descriptor(desc_act, shape=[M, K * I], strides=[K * I, 1],
-                                         block_shape=[1, I])
-    o_desc = tl.make_tensor_descriptor(desc_o, shape=[M, H], strides=[H, 1],
-                                       block_shape=[1, H])
-    for m in tl.static_range(0, M):
-        # This token's K route weights, one row; slot j's weight is its one-hot sum.
-        wrow = rw1_desc.load([m, 0])
-        # The gate/up activation: the token's input, one scale for all K pairs.
-        xe = xe_desc.load([m, 0])
-        sx = _fp8_scale(tl.max(tl.abs(xe), 1).to(tl.float16), INV_QMAX, SCALE_FLOOR)
-        qx = _fp8_codes(xe, tl.fdiv(tl.full([1], 1.0, tl.float16), sx), H)
-        # Per routed pair: gate/up at the token's scale, gelu·up, then down at the PAIR's own
-        # activation scale, weighted into the f16 accumulator.
-        acc = tl.zeros([1, H], dtype=tl.float16)
-        for j in tl.static_range(0, K):
-            e = tl.load(desc_ids + (m * K + j))
-            wg = tl.reshape(wg_desc.load([e, 0, 0]), [I, H]).to(tl.float16)
-            wu = tl.reshape(wu_desc.load([e, 0, 0]), [I, H]).to(tl.float16)
-            gate = _w8a8(qx, sx, wg, sg_desc.load([e, 0]), 1, I)
-            up = _w8a8(qx, sx, wu, su_desc.load([e, 0]), 1, I)
-            act = _gelu_tanh(gate, I) * up
-            # The pair's activation is staged in `desc_act` at its own window: the card
-            # quantizes the `[K, I]` activation rows in one op, one scale per row.
-            act_desc.store([m, j * I], act)
-            a = act_desc.load([m, j * I])
-            sa = _fp8_scale(tl.max(tl.abs(a), 1).to(tl.float16), INV_QMAX, SCALE_FLOOR)
-            qa = _fp8_codes(a, tl.fdiv(tl.full([1], 1.0, tl.float16), sa), I)
-            wd = tl.reshape(wd_desc.load([e, 0, 0]), [H, I]).to(tl.float16)
-            down = _w8a8(qa, sa, wd, sd_desc.load([e, 0]), 1, H)
-            w = tl.sum(tl.where(koffs[None, :] == j, wrow, tl.zeros([1, K], tl.float16)), 1)
-            acc = acc + down * w[:, None]
-        o_desc.store([m, 0], acc)
+
+@triton.jit
+def moe_persistent(x, router_logits, gate_w, up_w, down_w, out, route_buf,  #
+                   TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
+                   E: tl.constexpr, TOP_K: tl.constexpr, STICK: tl.constexpr):
+    x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
+                                       block_shape=[TOKENS, H])
+    l_desc = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
+                                       block_shape=[TOKENS, E])
+    o_desc = tl.make_tensor_descriptor(out, shape=[TOKENS, H], strides=[H, 1],
+                                       block_shape=[TOKENS, H])
+    # Expert e's tile: rows e*H.. of gate/up `[E*H, I]`, rows e*I.. of down `[E*I, H]`.
+    g_tiles = tl.make_tensor_descriptor(gate_w, shape=[E * H, I], strides=[I, 1],
+                                        block_shape=[H, I])
+    u_tiles = tl.make_tensor_descriptor(up_w, shape=[E * H, I], strides=[I, 1],
+                                        block_shape=[H, I])
+    d_tiles = tl.make_tensor_descriptor(down_w, shape=[E * I, H], strides=[H, 1],
+                                        block_shape=[I, H])
+    r_all = tl.make_tensor_descriptor(route_buf, shape=[E, TOKENS], strides=[TOKENS, 1],
+                                      block_shape=[E, TOKENS])
+    r_row = tl.make_tensor_descriptor(route_buf, shape=[E, TOKENS], strides=[TOKENS, 1],
+                                      block_shape=[1, TOKENS])
+    xv = x_desc.load([0, 0])
+    # R:1165-1166 `probs = _probs(router_logits, route_dtype)`.
+    probs = _probs(l_desc.load([0, 0]), E, STICK)
+    # R:433-446 `_moe_persistent_routing`: the top-k probs kept by index, zero elsewhere,
+    # renormalized. Its relu / identity-matmul layout step (R:447-448) is torch-spyre's
+    # (premises 3.3); the route is the dense [TOKENS, E] it computes.
+    lanes = tl.arange(0, E)[None, :]
+    v = probs
+    kept = tl.zeros([TOKENS, E], dtype=probs.dtype)
+    for j in tl.static_range(TOP_K):
+        mx = tl.max(v, 1)
+        idx = tl.min(tl.where(v == mx[:, None], lanes, E), 1)
+        hit = lanes == idx[:, None]
+        kept = tl.where(hit, probs, kept)
+        v = tl.where(hit, float("-inf"), v)
+    route = tl.fdiv(kept, tl.sum(kept, 1)[:, None])
+    # R:497 `route.permute(1, 0, 2).contiguous()`: the route, expert-major.
+    r_all.store([0, 0], tl.trans(route))
+    # R:483-513: every expert over every token, accumulated in the activations' dtype.
+    acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
+    for e in tl.range(0, E, 1):
+        # R:526-534 `_expert_tile`.
+        gate_out = tl.dot(xv, g_tiles.load([e * H, 0]), out_dtype=tl.float16)
+        up_out = tl.dot(xv, u_tiles.load([e * H, 0]), out_dtype=tl.float16)
+        expert_out = tl.dot(_gelu_tanh(gate_out) * up_out, d_tiles.load([e * I, 0]),
+                            out_dtype=tl.float16)
+        # R:504 `acc + (expert_out * route_tile)`.
+        acc = acc + expert_out * tl.reshape(r_row.load([e, 0]), [TOKENS, 1])
+    o_desc.store([0, 0], acc)
