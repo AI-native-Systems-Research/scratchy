@@ -109,8 +109,9 @@ fn executed(l: &Lowered, x: &Inputs, own_index_buffer: bool) -> Vec<f64> {
         bound.push((i32b(&[0; T]), vec![T], DType::I32));
     }
     for b in &l.compiler_buffers {
-        let n = b.entries().get() as usize;
-        bound.push((i32b(&vec![0; n]), vec![n], DType::I32));
+        let v = b.contents().initial_i32();
+        let n = v.len();
+        bound.push((i32b(&v), vec![n], DType::I32));
     }
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
@@ -131,7 +132,13 @@ fn a_computed_index_is_given_one_compiler_placed_buffer() {
         &[("base", "*i32"), ("step", "*i32"), ("table", "*fp16"), ("out", "*fp16")],
     ));
     assert_eq!(plain.compiler_buffers.len(), 1, "one computed gather, one compiler buffer");
-    assert_eq!(plain.compiler_buffers[0].entries().get() as usize, T, "it holds the T indices");
+    assert!(
+        matches!(
+            plain.compiler_buffers[0].contents(),
+            triton_ktir::ir::BufferContents::Index(n) if n.get() as usize == T
+        ),
+        "it is an index buffer holding the T indices"
+    );
     assert_eq!(
         plain.f.arguments.len(),
         5,
