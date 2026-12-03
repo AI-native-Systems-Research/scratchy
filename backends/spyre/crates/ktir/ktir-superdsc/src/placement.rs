@@ -541,8 +541,14 @@ pub const LX_PIN_BASE: u64 = 128 * 1024;
 #[derive(Clone, Debug)]
 pub struct LxAlloc {
     /// Next free pin byte for CORE-LOCAL pins (starts at [`LX_PIN_BASE`]; bumps by each
-    /// tensor's 128-aligned footprint so pinned tensors never overlap each other).
+    /// tensor's 128-aligned footprint so pinned tensors never overlap each other). It falls back
+    /// only when a scratchpad plan's program has lowered and nothing was pinned above the plan's
+    /// window ([`BundleLayout::release_lx_plan`]).
     pub next: u64,
+    /// The highest [`Self::next`] has reached: every byte a core-local pin has held. The op-local
+    /// slots stay above it, so a slot never lands on bytes a plan held, and the bundle's recorded
+    /// pin window ([`BundleLayout::lx_window_bytes`]) is measured to it.
+    pub peak: u64,
     /// Next free byte for OP-LOCAL shared slots, bumping DOWN from [`LX_PIN_END`]. The two
     /// cursors are independent by construction — only [`lx_window_fits`] asserts they never
     /// meet — so a chunk pin landing later in walk order can never eat a slot reserved earlier.
@@ -583,6 +589,7 @@ impl Default for LxAlloc {
     fn default() -> Self {
         LxAlloc {
             next: LX_PIN_BASE,
+            peak: LX_PIN_BASE,
             next_down: LX_PIN_END,
             op_local_bytes: 0,
             prob_pin_bytes: 0,
@@ -694,6 +701,23 @@ impl LxScope {
 pub struct LxPin {
     pub per_core: u64,
     pub at: u64,
+}
+
+/// The bytes one scratchpad plan holds in the core-local pin window, `[base, end)`: reserved before
+/// its program lowers ([`BundleLayout::reserve_lx_plan`]) and handed back after it has
+/// ([`BundleLayout::release_lx_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct LxPlanWindow {
+    base: u64,
+    end: u64,
+}
+
+impl LxPlanWindow {
+    /// The window's first byte: a planned tensor's pin is this plus its offset in the plan.
+    pub const fn base(self) -> u64 {
+        self.base
+    }
 }
 
 /// How the scratchpad plan divides a program ([`BundleLayout::lx_division`]) — the two
@@ -1241,7 +1265,7 @@ impl BundleLayout {
             None => (a.next_down - fp, fp),
         };
         assert!(
-            lx_window_fits(a.next - LX_PIN_BASE, a.op_local_bytes + added),
+            lx_window_fits(a.peak - LX_PIN_BASE, a.op_local_bytes + added),
             "op-local LX slots meet the core-local pins inside the frontend's LX window: the \
              {fp}-byte class of '{name}' slots at {slot}, with core-local pins through {} and \
              {} B of op-local slots against the {LX_PIN_END} boundary. The op-local classes are \
@@ -1249,7 +1273,7 @@ impl BundleLayout {
              rows shrank a class away, or a chunk form this bundle also declares leaves no room \
              for it. The `lx_form` witness reads the same budget (`lx_window_fits`), so it \
              refusing a chunk form here is the designed alternative, not this panic.",
-            a.next,
+            a.peak,
             a.op_local_bytes + added
         );
         if added > 0 {
@@ -1349,17 +1373,18 @@ impl BundleLayout {
             a.op_local_bytes
         );
         a.next = o + fp;
+        a.peak = a.peak.max(a.next);
         a.map.insert(name.clone(), o);
         a.sizes.insert(name.clone(), fp);
         a.core_local.insert(name);
     }
 
-    /// Reserve `bytes` of the core-local pin window for one scratchpad plan and return where they
-    /// start: the plan places its tensors at offsets within them ([`LxPin::at`] is this base plus the
-    /// offset), and every pin declared after it lands past them.
+    /// Reserve `bytes` of the core-local pin window for one scratchpad plan and return them: the
+    /// plan places its tensors at offsets within them ([`LxPin::at`] is the window's base plus the
+    /// offset), and every pin declared while its program lowers lands past them.
     ///
     /// ⛔ PANICS past [`LX_PIN_END`], as [`Self::synth_lx_core_local`] does.
-    pub fn reserve_lx_plan(&self, bytes: u64) -> u64 {
+    pub fn reserve_lx_plan(&self, bytes: u64) -> LxPlanWindow {
         let mut a = self.lx.borrow_mut();
         let base = a.next;
         assert!(
@@ -1370,7 +1395,34 @@ impl BundleLayout {
             a.op_local_bytes
         );
         a.next = base + bytes;
-        base
+        a.peak = a.peak.max(a.next);
+        LxPlanWindow {
+            base,
+            end: base + bytes,
+        }
+    }
+
+    /// ⭐ HAND A PLAN'S WINDOW BACK once its program has lowered. A plan keeps only what its own
+    /// program mints and reads ([`crate::emit::lx_plan`]), and a bundle's programs run one after
+    /// another, so every tensor in the window is dead before the next program's first op: the next
+    /// plan may take the same bytes, as the op-local slots are one per class for every program
+    /// ([`Self::synth_lx_op_local`]). Without it every program's plan would hold its bytes for the
+    /// whole bundle, and the window would run out a few programs in.
+    ///
+    /// The cursor falls back only when nothing was pinned above the window while the program
+    /// lowered (a walk's chunk pins are), so a pin outside the plan is never handed out twice.
+    pub fn release_lx_plan(&self, window: LxPlanWindow) {
+        let mut a = self.lx.borrow_mut();
+        if a.next == window.end {
+            a.next = window.base;
+        }
+    }
+
+    /// The bytes a scratchpad plan may take now: from the core-local cursor up to the op-local
+    /// slots.
+    pub fn lx_plan_room(&self) -> u64 {
+        let a = self.lx.borrow();
+        a.next_down - a.next
     }
 
     /// Declare a PLANNED tensor core-local at its pin ([`Self::lx_planned`]), inside the window the
@@ -1408,7 +1460,7 @@ impl BundleLayout {
 
     /// ⭐ THE PIN WINDOW ITSELF, as one number — the exact budget the bake's own
     /// [`lx_window_fits`] guard proved for this layout: the core-local pin bytes
-    /// ([`Self::lx_core_local_bytes`], the up-cursor's whole distance from
+    /// ([`Self::lx_core_local_bytes`], the up-cursor's highest reach above
     /// [`LX_PIN_BASE`]) plus the op-local slot bytes
     /// ([`Self::lx_op_local_slot_bytes`]). This is the number the emulator's
     /// resident fused path charges per segment (auditor ruling 2026-10-27): the
@@ -1438,10 +1490,10 @@ impl BundleLayout {
         self.lx.borrow().prob_pin_bytes
     }
 
-    /// The core-local pin bytes declared so far (the up-cursor's distance from
-    /// [`LX_PIN_BASE`]) — the other [`lx_window_fits`] term.
+    /// The core-local pin bytes the layout has held at most (the up-cursor's highest reach above
+    /// [`LX_PIN_BASE`], [`LxAlloc::peak`]) — the other [`lx_window_fits`] term.
     pub fn lx_core_local_bytes(&self) -> u64 {
-        self.lx.borrow().next - LX_PIN_BASE
+        self.lx.borrow().peak - LX_PIN_BASE
     }
 
     /// Whether `name` was declared OP-LOCAL ([`Self::synth_lx_op_local`]) — a same-class

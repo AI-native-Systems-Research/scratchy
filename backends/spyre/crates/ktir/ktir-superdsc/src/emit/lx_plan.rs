@@ -28,7 +28,7 @@ use super::EmittedOp;
 use super::lower_ktir_to_superdsc::{Error, err};
 use crate::ktir_node::KtirNode;
 use crate::place::PlaceId;
-use crate::placement::{BundleLayout, LX_PIN_BASE, LX_PIN_END, LxShare, LxTouch, WalkDivision};
+use crate::placement::{BundleLayout, LxPlanWindow, LxShare, LxTouch, WalkDivision};
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
 const PIN_ALIGN: u64 = 128;
@@ -74,11 +74,15 @@ type OpUses<'a> = (bool, Vec<(&'a str, bool)>);
 /// pinned tensors still planned here) lowers under that plan again, with the tensors it minted: a card
 /// bake lowers each program twice into one layout (the pass that declares the bundle's synthetics,
 /// then the real one), and planning the second time would plan around the first time's own pins.
+///
+/// Returns the window this call reserved, for the caller to hand back once the program has
+/// lowered ([`BundleLayout::release_lx_plan`]); `None` when it replayed an earlier plan and
+/// reserved nothing.
 pub(crate) fn plan<T: crate::collective::Tp>(
     node: &KtirNode,
     layout: &BundleLayout,
     probe: impl Fn(&BundleLayout) -> Result<Vec<EmittedOp<T>>, Error>,
-) -> Result<(), Error> {
+) -> Result<Option<LxPlanWindow>, Error> {
     let done = node
         .lx_plan
         .lock()
@@ -91,7 +95,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .all(|id| layout.lx_planned.borrow().contains_key(id))
     {
         layout.lx_division.set(done.division);
-        return Ok(());
+        return Ok(None);
     }
     let minted = || -> BTreeSet<u32> {
         node.minted
@@ -101,7 +105,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .copied()
             .collect()
     };
-    let free = (LX_PIN_END - LX_PIN_BASE).saturating_sub(layout.lx_window_bytes());
+    let free = layout.lx_plan_room();
     let record = || {
         node.minted
             .lock()
@@ -180,7 +184,8 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         .map(|c| c.at + pin_bytes(c.per_core))
         .max()
         .unwrap_or(0);
-    let base = layout.reserve_lx_plan(reach);
+    let window = layout.reserve_lx_plan(reach);
+    let base = window.base();
     layout
         .lx_planned
         .borrow_mut()
@@ -197,7 +202,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         division: groups,
         pinned,
     });
-    Ok(())
+    Ok(Some(window))
 }
 
 /// The batches of `node`'s batched contractions — `linalg.batch_matmul`'s `[b, m, n]` leading extent,

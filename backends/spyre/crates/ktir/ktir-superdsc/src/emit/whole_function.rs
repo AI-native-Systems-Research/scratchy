@@ -4864,7 +4864,7 @@ pub fn lower_planned<T: crate::collective::Tp>(
     let Some(layout) = layout else {
         return lower_function_folded(node, None, sym_id_base, None, fold, quantized);
     };
-    super::lx_plan::plan(node, layout, |probe| {
+    let window = super::lx_plan::plan(node, layout, |probe| {
         // The probe is a dry run: it learns the slicing from the set as the real lowering will
         // see it, and leaves the bundle's set as it found it.
         let mut sym = *sym_id_base;
@@ -4904,6 +4904,11 @@ pub fn lower_planned<T: crate::collective::Tp>(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+    }
+    // Every tensor the plan kept is this program's own, dead once its last op has run: the next
+    // program's plan may take the same bytes.
+    if let Some(window) = window {
+        layout.release_lx_plan(window);
     }
     Ok(ops)
 }
