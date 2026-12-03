@@ -173,7 +173,7 @@ fn lowered(node: &KtirNode) -> Result<(BundleLayout, Vec<EmittedOp<W1>>)> {
         allocate_paged_cache(node, &layout).map_err(|e| anyhow!("{e}"))?;
     }
     let mut sym = 0i64;
-    let ops = ktir_superdsc::emit::whole_function::lower_walk::<W1>(
+    let ops = ktir_superdsc::emit::whole_function::lower_planned::<W1>(
         node,
         Some(&layout),
         &mut sym,

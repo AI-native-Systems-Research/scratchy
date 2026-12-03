@@ -4483,7 +4483,7 @@ fn mint(k: &KtirNode, layout: &BundleLayout, floor: u32, key: crate::ktir_node::
 }
 
 /// The node-derived FLOOR [`mint_inter`] honors: above the highest non-reserved tensor the node
-/// binds (see the law at [`lower_walk`]'s use).
+/// binds (see the law at [`lower_planned`]'s use).
 pub(super) fn mint_floor(k: &KtirNode) -> u32 {
     k.bindings
         .iter()
@@ -4835,17 +4835,22 @@ pub fn lower_function<T: crate::collective::Tp>(
     lower_function_folded(k, layout, sym_id_base, headmajor, None, quantized)
 }
 
-/// ⭐ A PROGRAM THAT WALKS — one constant-trip `scf.for`, the paged attention's page walk — through
-/// the SAME per-op walk as every straight-line program: [`super::loop_fold::flatten`] states the
-/// body inline at trip 0, the walk lowers it op by op, and the ops the body emitted are marked as the
-/// walk's ([`super::EmittedOp::walk`]) — the descriptors the card relaunches once per trip. The
-/// loop-carried values are buffers seeded before the walk with the values the program initialises
-/// them to and overwritten by each trip's yielded values.
+/// ⭐ ONE PROGRAM, UNDER THE SCRATCHPAD PLAN — every program a bundle lowers, straight-line or
+/// walking, as torch-spyre plans LX for every buffer of its graph and not for one kind of op: a
+/// probe lowering learns how each op slices each tensor the program mints, and the plan keeps in LX
+/// the ones every op hands out alike ([`super::lx_plan`]), so an intermediate never makes an HBM
+/// round trip between the op that writes it and the ops that read it. A program that mints nothing
+/// the plan can keep lowers exactly as [`lower_function`] lowers it.
 ///
-/// A ONE-TRIP walk states no loop at all — the front end promotes it to its body (MLIR's
-/// `SimplifyTrivialLoops`), the carried values read as their splatted inits — and lowers as the
-/// straight-line program it is.
-pub fn lower_walk<T: crate::collective::Tp>(
+/// A PROGRAM THAT WALKS — one constant-trip `scf.for`, the paged attention's page walk — goes
+/// through the SAME per-op walk as every straight-line program: [`super::loop_fold::flatten`]
+/// states the body inline at trip 0, the walk lowers it op by op, and the ops the body emitted are
+/// marked as the walk's ([`super::EmittedOp::walk`]) — the descriptors the card relaunches once per
+/// trip. The loop-carried values are buffers seeded before the walk with the values the program
+/// initialises them to and overwritten by each trip's yielded values. A ONE-TRIP walk states no
+/// loop at all — the front end promotes it to its body (MLIR's `SimplifyTrivialLoops`), the carried
+/// values read as their splatted inits — and lowers as the straight-line program it is.
+pub fn lower_planned<T: crate::collective::Tp>(
     k: &KtirNode,
     layout: Option<&BundleLayout>,
     sym_id_base: &mut i64,
@@ -4856,8 +4861,6 @@ pub fn lower_walk<T: crate::collective::Tp>(
         Some(flat) => (&flat.node, Some(&flat.fold)),
         None => (k, None),
     };
-    // ⭐ torch-spyre plans LX before it emits ([`super::lx_plan`]): a probe lowering learns how every
-    // op slices every tensor, and the plan keeps in LX what every op hands out alike.
     let Some(layout) = layout else {
         return lower_function_folded(node, None, sym_id_base, None, fold, quantized);
     };

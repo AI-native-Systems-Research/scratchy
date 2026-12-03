@@ -361,7 +361,7 @@ pub struct BundleLayout {
     /// emits. `None` on every real lowering.
     #[serde(skip)]
     pub lx_probe: std::cell::RefCell<Option<Vec<LxTouch>>>,
-    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a walking program is lowered under a plan
+    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a program is lowered under a plan
     /// that divides its elementwise and reduce ops into row groups, one a core
     /// ([`crate::work::EwDivision::Groups`]); `None` otherwise. [`Self::ew_law`] and
     /// [`Self::reduce_rows`] read it where those ops resolve their default division, and the walk's
@@ -696,7 +696,7 @@ pub struct LxPin {
     pub at: u64,
 }
 
-/// How the scratchpad plan divides a walking program ([`BundleLayout::lx_division`]) — the two
+/// How the scratchpad plan divides a program ([`BundleLayout::lx_division`]) — the two
 /// divisions torch-spyre's compiled walks take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDivision {

@@ -33,7 +33,7 @@ use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
 use ktir_superdsc::emit::lower_ktir_to_superdsc::{
     Error, Region, err, regions, rope_at, split_out,
 };
-use ktir_superdsc::emit::whole_function::{lower_function, lower_walk};
+use ktir_superdsc::emit::whole_function::lower_planned;
 use ktir_superdsc::ktir_node::{KtirNode, Program};
 use ktir_superdsc::placement::BundleLayout;
 
@@ -45,13 +45,17 @@ use ktir_superdsc::placement::BundleLayout;
 ///
 /// ⭐⭐⭐ THE GENERIC KINDS GO THROUGH THE ONE WALK. The pointwise kinds (elementwise, silumul,
 /// rmsnorm, scalarmul), the matmuls (fp16 and fp8 W8A8) and the LmLast copy are lowered by
-/// [`lower_function`] — the same per-op walk the whole-function door is — rather than by
+/// [`lower_planned`] — the same per-op walk the whole-function door is — rather than by
 /// per-`Program` arms of their own: one implementation of each body, reached from both doors, so
 /// the two cannot drift about what a silu or a contraction emits. The walk classifies each op
 /// from the program's own ops (chain recognizers, splat/bound tiebreaks, the 1:1 map), proves
 /// what the per-`Program` arms assumed (the matmul's B orientation, from `indexing_maps`), and
 /// folds a row-blocked pointwise family into one whole-view descriptor (see
 /// `whole_function::row_tiled_family`).
+///
+/// ⭐⭐ EVERY ONE OF THEM UNDER THE SCRATCHPAD PLAN, as every walking program is: an intermediate a
+/// program mints and every op of it slices alike stays in LX, rather than an HBM round trip between
+/// a norm's steps or a silu and its multiply.
 ///
 /// ⭐ THE fp8 ACTIVATION-QUANTIZE DEDUP IS THE BUNDLE'S, AND IT IS THREADED HERE. `quantized` is
 /// one [`QuantizedActivations`] per bundle pass, so q/k/v reading one rms output quantize it once
@@ -92,7 +96,7 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
     // itself does — the top-level `regions` reading below stops at the loop. Whatever it computes:
     // the loop is the program's shape, not its kind.
     if ktir_superdsc::emit::loop_fold::walks(k) {
-        return lower_walk(k, layout, sym_id_base, quantized);
+        return lower_planned(k, layout, sym_id_base, quantized);
     }
     let r = regions(k)?;
     // ⭐⭐⭐ ON THE TYPE, NOT ON THE NAME. This was `match name.split('_').next()`, so a program's kind
@@ -108,22 +112,22 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         Program::Elementwise(_) => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         Program::SiluMul => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         Program::RmsNorm => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         Program::ScalarMul => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         // ⭐ THE TOKEN DRAW — the whole-function walk, like every pointwise kind:
         // a straight-line body of whole-row reduces, equality compares and staged-table
@@ -132,27 +136,27 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         Program::Sample => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         // The float8 cache's quantize — its saturations and its narrowing, generic ops of the walk.
         Program::KvQuantize => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         // The KV write is its stores of loaded rows through the write-rows table — the walk's
         // scatter of a parameter's rows (`lk::load_scatters`), as for any program.
         Program::PagedKvWrite => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         // A walk was lowered above; a one-block walk states no loop (the front end promotes a
         // one-trip `scf.for` to its body) and is the straight-line program it reads as.
         Program::PagedAttn => windowed(
             name,
             &r,
-            lower_function(k, layout, sym_id_base, None, quantized),
+            lower_planned(k, layout, sym_id_base, quantized),
         ),
         // ⭐ THE CHAINED HEAD'S ROW PRODUCTION — the same no-door-to-cross shape as the
         // transpose: the three legs (slab gather, restickify transpose, row gather) are
@@ -184,13 +188,13 @@ fn lower_kind<T: ktir_superdsc::collective::Tp>(
         // `TransposeB` and `OperandOrigin::Staged`; the walk reads the orientation off the op's own
         // `indexing_maps` (`whole_function::matmul_b_orientation`) and states the operands' origin
         // as windows — the facts the spurious-pad drop in `matmul_oriented` discriminates on.
-        Program::Matmul => lower_function(k, layout, sym_id_base, None, quantized),
+        Program::Matmul => lower_planned(k, layout, sym_id_base, quantized),
         // The last-row extraction is a PURE COPY (loads and stores only); the walk's own LmLast
         // arm keys on the stated `Program` and refuses a copy that grew a compute op rather than
         // half-lowering it.
-        Program::LmLast => lower_function(k, layout, sym_id_base, None, quantized),
+        Program::LmLast => lower_planned(k, layout, sym_id_base, quantized),
         // An all-gather consume's block copy — the same pure-copy arm of the walk.
-        Program::BlockCopy => lower_function(k, layout, sym_id_base, None, quantized),
+        Program::BlockCopy => lower_planned(k, layout, sym_id_base, quantized),
         Program::Rope => rope(name, &r, sym_id_base, layout),
         // ⭐ NO DOOR TO CROSS. A transpose's descriptor is parameterised by the two extents its own
         // program states and by nothing about the model, so the arm is the body — unlike `rope`/`attn`

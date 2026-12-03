@@ -686,7 +686,7 @@ pub struct KtirNode {
     /// `KtirNode` in a process-wide `static` and requires `Sync`. The clone the memo hands
     /// each rung carries the record BY CONTENTS — see the manual `Clone` below.
     pub minted: std::sync::Mutex<std::collections::HashMap<MintKey, u32>>,
-    /// The scratchpad plan this walking program was lowered under ([`WalkPlan`]), once it has been.
+    /// The scratchpad plan this program was lowered under ([`WalkPlan`]), once it has been.
     pub lx_plan: std::sync::Mutex<Option<WalkPlan>>,
 }
 
@@ -755,7 +755,7 @@ impl KtirNode {
     }
 }
 
-/// The scratchpad plan a walking program was lowered under ([`crate::emit::lx_plan`]): the division
+/// The scratchpad plan a program was lowered under ([`crate::emit::lx_plan`]): the division
 /// it chose and the tensors it pinned. A card bake lowers each program twice into one layout — the
 /// pass that declares the bundle's synthetics, then the real one — and the second lowers under the
 /// first's plan, with the first's tensors, rather than planning again around the first's own pins.
@@ -801,7 +801,7 @@ pub enum Scratch {
     /// the first would win — SPLITTING them is therefore a real change, not a rename, and it needs
     /// its own evidence: a before/after descriptor diff of the FULL-MODEL bakes, since two of the
     /// four (the scatter's rows, the block relayout's middle) are reached by the forward and not by
-    /// `lower_walk`, which is all the walk-level diff covers.
+    /// the walking programs, which are all the walk-level diff covers.
     RelayoutMid,
     /// A gathered index table, permuted stick-to-row.
     GatherTableRowMajor,
