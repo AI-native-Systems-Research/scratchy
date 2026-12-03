@@ -708,7 +708,7 @@ impl LLM {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("execute_query requires a chat template"))?;
 
-        let cfg = crate::spans::SpanConfig::from_tokenizer(self.block_size, &tokenizer);
+        let cfg = crate::spans::SpanConfig::unpadded(self.block_size);
         let block_size = self.block_size;
 
         // SAFETY: template_ptr points into self.chat_template which is not mutated

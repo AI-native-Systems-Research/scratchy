@@ -3397,7 +3397,7 @@ pub(crate) fn dump_wavefront_mega(
     // (spliced into the per-model module); empty under every other target.
     ktir_bundle_out: &mut proc_macro2::TokenStream,
     // Where the bake writes each bundle's dxp input, when the build asked (`superdsc-dump`): the
-    // build script's own output directory, passed down from `compile_carrier`'s caller.
+    // tape build script's own output directory, which it sets on the emitter (`Spyre::dump_dir`).
     dump_dir: Option<&std::path::Path>,
 ) {
     use scratchy_forward_compiler_macro::to_wavefront;

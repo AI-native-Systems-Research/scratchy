@@ -20,15 +20,15 @@ fn main() {
     let metadata = ScopeMetadata::from_dep_env();
     // A `superdsc-dump` build writes each baked bundle's dxp input under this crate's OUT_DIR,
     // where the front renders it; any other build writes no dump.
-    let dump_dir = cfg!(feature = "superdsc-dump").then_some(out_dir.as_path());
+    let emitter = scratchy_target_spyre_compiler::Spyre::of_kv_features(
+        cfg!(feature = "kv-fp8"),
+        cfg!(feature = "kv-dense"),
+    )
+    .with_dump_dir(cfg!(feature = "superdsc-dump").then(|| out_dir.clone()));
     let built = scratchy_models_build::build(&ModelsBuild {
         metadata: &metadata,
         out_dir: &glue,
-        emitter: &scratchy_target_spyre_compiler::Spyre::of_kv_features(
-            cfg!(feature = "kv-fp8"),
-            cfg!(feature = "kv-dense"),
-        ),
-        dump_dir,
+        emitter: &emitter,
         inspect: &|_| Vec::new(),
     });
     // A build without a card writes the empty tape through the same writer, so the two can never

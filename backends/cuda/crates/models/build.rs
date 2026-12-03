@@ -39,7 +39,6 @@ fn main() {
         metadata: &metadata,
         out_dir: &out_dir,
         emitter: &scratchy_target_cuda_compiler::Cuda,
-        dump_dir: None,
         inspect: &|_| Vec::new(),
     });
 }
