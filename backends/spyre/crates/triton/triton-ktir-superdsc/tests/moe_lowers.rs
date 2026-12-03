@@ -108,6 +108,17 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
     assert!(!ops.is_empty());
 }
 
+/// A decode batch and the prompt chunks under a stick: every token count is rows of the one
+/// program, its route transposed through the padded copy.
+#[test]
+fn the_persistent_entry_point_lowers_a_batch_at_gemma_4_26b_geometry() {
+    for tokens in [2, 4, 8, 16, 25, 32] {
+        let ops = lowered("moe_persistent", tokens, GEMMA_4_26B)
+            .unwrap_or_else(|e| panic!("moe_persistent at {tokens} tokens: {e}"));
+        assert!(!ops.is_empty(), "moe_persistent at {tokens} tokens emitted no ops");
+    }
+}
+
 #[test]
 fn the_persistent_entry_point_lowers_at_gemma_4_26b_geometry() {
     let ops =

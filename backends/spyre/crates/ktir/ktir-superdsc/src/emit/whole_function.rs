@@ -7637,6 +7637,48 @@ fn lower_function_folded<T: crate::collective::Tp>(
             };
             bcast_axes[i] = Some(BcastAxis::Col);
         }
+        // ⭐ A TRANSPOSE OF A SUB-STICK ROW COUNT READS A STICK-PADDED COPY. The device transposes
+        // whole sticks of both extents, and the input's rows become the output's stick: so the input
+        // is copied into the first rows of a buffer whose rows are whole sticks, and that buffer is
+        // transposed. The lanes past the input's rows land in the pad of each output row — the
+        // output's footprint already holds whole sticks per row — where no reader reads.
+        if matches!(program, Lowering::Node(Program::Transpose))
+            && let Some(&src) = per_op.first()
+        {
+            let stk = crate::work::FP16_ELEMS_PER_STICK;
+            let (mb, cols) = (src.v_rows.get(), src.v_cols.get());
+            if mb != 0 && !mb.is_multiple_of(stk) && cols.is_multiple_of(stk) {
+                let Some(layout) = layout else {
+                    return err(format!(
+                        "{}: a transpose of {mb} rows needs a `BundleLayout` to hold its \
+                         stick-padded copy",
+                        f.name
+                    ));
+                };
+                let lit = crate::extent::Extent::lit;
+                let padded = mb.next_multiple_of(stk);
+                let tid = mint_scratch(k, layout, floor, named_values[0], Scratch::TransposeRowPad);
+                layout.synth(crate::place::SynthId::Act(tid), &[padded, cols]);
+                let whole = Region::whole(tid, [lit(padded), lit(cols)], true);
+                let copy_rows = Region {
+                    r_len: lit(mb),
+                    r_cover: (0, mb),
+                    ..whole
+                };
+                out.extend(super::lower_ktir_to_superdsc::elementwise(
+                    &format!("{}: `%{}` stick-padded", f.name, named_values[0].0),
+                    Elementwise::Identity,
+                    &[src, copy_rows],
+                    &[None],
+                    sym_id_base,
+                    Some(layout),
+                )?);
+                per_op[0] = Region {
+                    is_out: false,
+                    ..whole
+                };
+            }
+        }
         let op_gather = 'g: {
             if !declares_index {
                 break 'g None;
