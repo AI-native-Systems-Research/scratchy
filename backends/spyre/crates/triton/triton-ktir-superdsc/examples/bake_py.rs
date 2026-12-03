@@ -151,7 +151,8 @@ fn main() {
                     // and this one did not, so a rope baked 35 descriptors and then had no
                     // `placements.json` for the launcher to bind against — the bake looked like a
                     // success and was unrunnable. Same call, same reason as the whole-function arm.
-                    if let Err(e) = triton_ktir_superdsc::launch_map::write_placements(&out_dir, &layout)
+                    if let Err(e) =
+                        triton_ktir_superdsc::launch_map::write_placements(&out_dir, &layout)
                     {
                         refused!("bake", e);
                     }

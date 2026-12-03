@@ -3710,10 +3710,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 continue;
             };
             if p0.segment == w_seg && matches!(p0.role, SegRole::Weight) {
-                let entry = (
-                    pj.bank as u8,
-                    pj.offset.get().wrapping_sub(p0.offset.get()),
-                );
+                let entry = (pj.bank as u8, pj.offset.get().wrapping_sub(p0.offset.get()));
                 if let Some(prev) = w_entry
                     && prev != entry
                 {

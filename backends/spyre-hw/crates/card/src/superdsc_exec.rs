@@ -4587,7 +4587,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             if avail == 0 || p.offset.get() + p.size > avail {
                 skipped.push_str(&format!(
                     "op{opno} prog{prog} {id}: seg{} off {} size {} past the {} B read back\n",
-                    p.segment, p.offset.get(), p.size, avail
+                    p.segment,
+                    p.offset.get(),
+                    p.size,
+                    avail
                 ));
                 continue;
             }

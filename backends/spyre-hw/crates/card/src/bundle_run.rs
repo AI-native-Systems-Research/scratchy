@@ -442,16 +442,15 @@ fn run_loaded(
             // The door into the flit grid is the mint's own refusal, stated as a PARSE ERROR of
             // the file — an outside producer's off-grid offset is a malformed launch map, not a
             // panic of the runner that read it.
-            let offset = scratchy_target_spyre::bundle_code::FlitOffset::new(p.offset).ok_or_else(
-                || {
+            let offset =
+                scratchy_target_spyre::bundle_code::FlitOffset::new(p.offset).ok_or_else(|| {
                     anyhow!(
                         "placements.json places t{} at offset {}, off the {} B flit grid",
                         p.tid,
                         p.offset,
                         scratchy_target_spyre::bundle_code::FLIT_BYTES
                     )
-                },
-            )?;
+                })?;
             Ok(scratchy_target_spyre::bundle_code::Placement {
                 id: ktir_superdsc::place::PlaceId::Act(p.tid),
                 segment: p.segment,

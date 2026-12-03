@@ -990,7 +990,9 @@ fn pack(
                 "{name}: t{tid} is placed twice — already at {} B of seg{} ({} B), now at {offset} B \
                  of seg{segment} ({size} B). One buffer cannot hold two placements: the second wins \
                  and every descriptor built against the first addresses the wrong bytes.",
-                prev.offset.get(), prev.segment, prev.size,
+                prev.offset.get(),
+                prev.segment,
+                prev.size,
             ),
         });
     }

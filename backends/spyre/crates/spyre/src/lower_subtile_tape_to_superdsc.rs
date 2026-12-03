@@ -2015,7 +2015,10 @@ mod weight_tail_tests {
                 bytes: 419_430_400
             }
         );
-        assert_eq!((placements[&41].segment, placements[&41].offset.get()), (6, 0));
+        assert_eq!(
+            (placements[&41].segment, placements[&41].offset.get()),
+            (6, 0)
+        );
         assert_eq!(placements[&40].segment, SegRole::Weight.segment());
         assert_eq!(weight_tail_of_placements(&placements), tail);
     }

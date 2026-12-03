@@ -154,7 +154,10 @@ fn main() {
                 for (tid, p) in &l.placements {
                     println!(
                         "place t{tid:<12} seg{} off={:<10} size={:<10} role={:?}",
-                        p.segment, p.offset.get(), p.size, p.role
+                        p.segment,
+                        p.offset.get(),
+                        p.size,
+                        p.role
                     );
                 }
                 for (i, s) in l.scalarmul_scales.iter().enumerate() {

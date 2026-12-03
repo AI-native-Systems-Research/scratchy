@@ -1406,7 +1406,10 @@ mod tests {
                 .map(|p| p.offset.get() + p.size)
                 .max()
                 .unwrap_or(0);
-            assert!(first.offset.get() >= weights_end, "the window overlaps a weight");
+            assert!(
+                first.offset.get() >= weights_end,
+                "the window overlaps a weight"
+            );
         }
         check::<TpWorld<2>>(&weight_ids);
         check::<TpWorld<4>>(&weight_ids);

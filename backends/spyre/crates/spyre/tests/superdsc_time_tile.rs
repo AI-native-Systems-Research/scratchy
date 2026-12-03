@@ -348,7 +348,9 @@ fn reduce_and_multiop_invariants() {
 //    BYTE-exact. This pins the wire shape that mechanism emits.
 #[test]
 fn rmsnorm_rinv_is_pinned_lx() {
-    use ktir_superdsc::placement::{BundleLayout, FlitOffset, LX_PIN_END, SegRole, TensorPlacement};
+    use ktir_superdsc::placement::{
+        BundleLayout, FlitOffset, LX_PIN_END, SegRole, TensorPlacement,
+    };
     use scratchy_target_spyre::bundle_code::PlaceId;
 
     // A minimal layout holding the chain's real operands (x / gamma / eps / out), so

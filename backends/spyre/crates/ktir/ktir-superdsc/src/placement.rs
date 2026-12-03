@@ -1844,12 +1844,18 @@ mod step_bound_segs_tests {
     #[test]
     fn a_synthetic_marks_the_intermediate_segment() {
         let mut layout = placed(1, SegRole::Weight, SegRole::Weight.segment());
-        assert_eq!(layout.step_bound_segs().0[SegRole::Intermediate.segment()], false);
-        layout
-            .synth
-            .get_mut()
-            .take("t1_sq".to_string(), std::num::NonZeroU64::new(128).expect("128 B"));
-        assert_eq!(layout.step_bound_segs().0[SegRole::Intermediate.segment()], true);
+        assert_eq!(
+            layout.step_bound_segs().0[SegRole::Intermediate.segment()],
+            false
+        );
+        layout.synth.get_mut().take(
+            "t1_sq".to_string(),
+            std::num::NonZeroU64::new(128).expect("128 B"),
+        );
+        assert_eq!(
+            layout.step_bound_segs().0[SegRole::Intermediate.segment()],
+            true
+        );
     }
 }
 

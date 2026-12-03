@@ -170,7 +170,9 @@ pub fn baked_window<T: Tp>(
                 bank: block.bank,
             });
         }
-        if block.size != first.size || block.offset.get() != first.offset.get() + i as u64 * first.size {
+        if block.size != first.size
+            || block.offset.get() != first.offset.get() + i as u64 * first.size
+        {
             return Err(SendUnplaced::WindowCutsApart {
                 cut,
                 offset: block.offset.get(),

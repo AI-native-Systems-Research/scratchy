@@ -2471,7 +2471,12 @@ mod tests {
             .collect();
         assert_eq!(
             got,
-            vec![(7, 4096, 20, 0), (9, 0, 8, 1), (3, 64, 0, 1), (7, 1 << 20, 13, 0)]
+            vec![
+                (7, 4096, 20, 0),
+                (9, 0, 8, 1),
+                (3, 64, 0, 1),
+                (7, 1 << 20, 13, 0)
+            ]
         );
         // The walk never names bytes the region does not own: it sums to the total.
         assert_eq!(
