@@ -4467,6 +4467,52 @@ pub(super) fn mint_scratch(
     )
 }
 
+/// ⭐ WHERE ONE OP'S OWN TENSORS ARE MINTED — for a door below the walk that writes tensors only its
+/// own descriptors read back (the fp8 W8A8 chain's, [`super::ktir_matmul_fp8`]). Each is minted on
+/// first ask as a scratch of the op's result ([`mint_scratch`]), exactly as the walk mints its
+/// intermediates: the plan's probe and the real lowering ask in one order and so name one tensor,
+/// and the scratchpad plan may keep it in LX ([`super::lx_plan`] plans every tensor its program
+/// minted). [`Self::unplaced`] is a door no plan runs over — the per-`Program` door, a unit test —
+/// where the door's own spelling stands and the tensor stays in HBM.
+#[derive(Clone, Copy)]
+pub struct OpScratch<'a> {
+    mint: Option<(&'a KtirNode, &'a BundleLayout, u32, Ssa)>,
+}
+
+impl<'a> OpScratch<'a> {
+    /// The tensors op `result` of `node` mints into `layout` above `floor` ([`mint_floor`]);
+    /// [`Self::unplaced`] with no layout to mint into or no result to key them on.
+    pub(super) fn of(
+        node: &'a KtirNode,
+        layout: Option<&'a BundleLayout>,
+        floor: u32,
+        result: Option<Ssa>,
+    ) -> Self {
+        OpScratch {
+            mint: layout.zip(result).map(|(l, r)| (node, l, floor, r)),
+        }
+    }
+
+    /// A door no scratchpad plan runs over: every tensor keeps the door's own spelling.
+    pub fn unplaced() -> Self {
+        OpScratch { mint: None }
+    }
+
+    /// The op's own tensor `which`: minted where there is a layout to mint into, else `spelled`.
+    pub(crate) fn id(
+        self,
+        which: Scratch,
+        spelled: crate::place::SynthId,
+    ) -> crate::place::SynthId {
+        match self.mint {
+            Some((node, layout, floor, result)) => {
+                crate::place::SynthId::Act(mint_scratch(node, layout, floor, result, which))
+            }
+            None => spelled,
+        }
+    }
+}
+
 fn mint(k: &KtirNode, layout: &BundleLayout, floor: u32, key: crate::ktir_node::MintKey) -> u32 {
     let mut minted = k.minted.lock().unwrap_or_else(|p| p.into_inner());
     // Declared by this layout either way: an HBM synthetic, or a core-local LX one the scratchpad
@@ -8013,6 +8059,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     quantized: &mut *quantized,
                     lx_scope: &mut lx_scope,
                 },
+                OpScratch::of(k, Some(layout), floor, op.result),
             )?;
             out.append(&mut emitted);
             if let Lowering::BatchTranspose { .. } = program {
@@ -8127,6 +8174,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 quantized: &mut *quantized,
                 lx_scope: &mut lx_scope,
             },
+            OpScratch::of(k, layout, floor, op.result),
         )?;
         out.append(&mut emitted);
         lowered += 1;
@@ -10153,6 +10201,8 @@ fn emit_one<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     proof: WalkProof<'_>,
     bundle: BundleFacts<'_>,
+    // Where the op's own tensors are minted ([`OpScratch`]) — read by the fp8 matmul's door.
+    scratch: OpScratch<'_>,
 ) -> Result<Vec<super::EmittedOp<T>>, Error> {
     let WalkProof {
         b_orient,
@@ -10336,6 +10386,7 @@ fn emit_one<T: crate::collective::Tp>(
                     // weight, byte-identical to what this arm always emitted.
                     headmajor,
                 },
+                scratch,
             )?
         }
         Program::Elementwise(e) => super::lower_ktir_to_superdsc::elementwise_df(

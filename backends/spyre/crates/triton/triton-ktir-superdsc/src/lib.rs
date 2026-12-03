@@ -491,6 +491,8 @@ fn emit_regions<T: ktir_superdsc::collective::Tp>(
                     // so its matmul takes no head-major handoff.
                     headmajor: None,
                 },
+                // Nor does it run a scratchpad plan: the fp8 chain's tensors keep their own names.
+                emit::whole_function::OpScratch::unplaced(),
             )
         }
         // THE NOT-YET-LOWERED VOCABULARY, REFUSED BY NAME — enumerated, never `_`, so a new

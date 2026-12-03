@@ -16,12 +16,13 @@
 use super::{
     ClipOp, EmittedOp, In, assemble_clip, assemble_convert, assemble_convert_col,
     assemble_pointwise_broadcast_off, bmm_site, emit_sdsc_tiled, op_func_from_str, pw1, pw2, rb,
-    rb_df, rbo,
+    rb_df, rbo, whole_function::OpScratch,
 };
 use crate::extent::Extent;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
     assemble_reduce_off, assemble_reduce_seeded, reduce_opspec, win_reduce_accum, win_reduce_data,
 };
+use crate::ktir_node::Scratch;
 use crate::place::{PlaceId, SynthRole};
 use crate::placement::{BundleLayout, syn};
 use crate::reserved_tids::{FP8_INV448_TID, FP8_NEG448_TID, FP8_POS448_TID};
@@ -35,9 +36,9 @@ use crate::superdsc_opspec::{DataFormat, Df, Fp16, Role, SdscFoldSet};
 /// its weight view through `view_fp8`, which writes `Dtype = Fp8E4m3` on the
 /// `ktdp.construct_memory_view` — so the recogniser asks the view what its element type is rather than
 /// guessing from arity.
-pub(crate) struct Fp8Facts {
-    /// The activation's tensor id — the quant chain's tensors are keyed off it so two matmuls on one
-    /// activation share a single quantize.
+pub(crate) struct Fp8Facts<'a> {
+    /// The activation's tensor id — the chain's SHARED tensors (the fp8 activation and its
+    /// per-token scale) are keyed off it, so two matmuls on one activation share a single quantize.
     pub a_tid: u32,
     pub a_name: String,
     /// The fp8 weight's buffer name.
@@ -46,6 +47,9 @@ pub(crate) struct Fp8Facts {
     pub ws_name: String,
     /// The output tensor id.
     pub out_tid: u32,
+    /// Where the chain's OWN tensors are minted ([`OpScratch`]) — the ones only this program's
+    /// descriptors read back, so the scratchpad plan may keep them in LX.
+    pub scratch: OpScratch<'a>,
 }
 
 /// ⭐⭐⭐ THE ACTIVATIONS A BUNDLE HAS QUANTIZED, so far in program order — what lets every fp8
@@ -123,7 +127,7 @@ impl QuantizedActivations {
 /// convert stands (byte-identical to the pre-pair emission), and at `pairs == 1` this is the
 /// dense law verbatim (`cl_reach = k_pad = fp8_k_pad(k)`, one tail window, one convert).
 pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
-    facts: &Fp8Facts,
+    facts: &Fp8Facts<'_>,
     // The activation's rows and columns, each with the dim it is the value of.
     m_e: Extent,
     k_e: Extent,
@@ -184,9 +188,10 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
         use SynthRole as R;
         // SHARED quant tensors are a pure function of the ACTIVATION (abs→amax→scale→clamp→fp8) — derive
         // them from the ACTIVATION's id so a second matmul on the same activation resolves the IDENTICAL
-        // fp8 tensor + a_scale (the layout `synth` is idempotent per id → one reservation). PER-MATMUL
-        // tensors (the matmul output `raw` and its dequant `dqa`) derive from the OUTPUT's id — those
-        // belong to the dense body, not this half.
+        // fp8 tensor + a_scale (the layout `synth` is idempotent per id → one reservation). The
+        // chain's OWN tensors (the reciprocal scale, the scaled and the clamped activation), which
+        // only the program emitting the chain reads, are minted by that program below
+        // ([`Fp8Facts::scratch`]).
         // ⭐ THE DOOR: the ids come from the KTIR-recovered facts, not from a `&SubtileNode`. They are
         // the same tensor ids either way — `Fp8Facts::a_tid`/`out_tid` are recorded off the program's
         // own views — so the placements these mint are the ones the proven path minted.
@@ -197,31 +202,25 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
         // OP names — a DIFFERENT namespace from tensor names (a program's ops are not placed), so
         // they stay strings and take no `PlaceId`.
         let opn = |s: &str| format!("{out}_{s}");
-        let (absx, amax, amaxfl, ascale, invs, sc, chi, cl) = (
+        let (absx, amax, amaxfl, ascale, chi) = (
             qn(R::FqAbsX),
             qn(R::FqAmax),
             qn(R::FqAmaxFl),
             qn(R::FqAscale),
-            qn(R::FqInvS),
-            qn(R::FqSc),
             qn(R::FqChi),
-            qn(R::FqCl),
         );
         let afp8 = qn(R::FqAfp8); // quantized fp8 activation — sized/typed fp8 via synth_df + the convert
         if let Some(l) = layout {
             // Footprints are `m` query rows (decode m=1 ⇒ byte-identical to the old `[1,·]`; prefill m>1
             // reserves the real multi-row extent so a per-row write can't clobber a neighbor row).
-            for r in [R::FqAbsX, R::FqSc, R::FqChi] {
+            for r in [R::FqAbsX, R::FqChi] {
                 l.synth(a_id.synth(r), &[m, k]);
             }
-            // The chain's tail widens to the PAD: `cl` feeds the convert (whose 128-elem stick law
-            // is the reason the pad exists) and `afp8` is the fp8 contraction operand — both are
-            // reserved at the PER-PAIR PADDED width, the one layout the convert, the per-pair
-            // matmul A windows, and the packed weight's K rows all share (`cl` only to its last
-            // convert's REACH — the one-stick overhang the fill below covers).
-            l.synth(a_id.synth(R::FqCl), &[m, cl_reach]);
+            // `afp8` is the fp8 contraction operand, reserved at the PER-PAIR PADDED width — the
+            // one layout the convert, the per-pair matmul A windows, and the packed weight's K rows
+            // all share.
             l.synth_df(a_id.synth(R::FqAfp8), &[m, k_pad], Df::Fp8); // 1-byte / 128-stick residency (½ fp16)
-            for r in [R::FqAmax, R::FqAmaxFl, R::FqAscale, R::FqInvS] {
+            for r in [R::FqAmax, R::FqAmaxFl, R::FqAscale] {
                 l.synth(a_id.synth(r), &[m, stk]);
             }
         }
@@ -238,6 +237,23 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
         // launch/op cost paid ONCE per distinct activation instead of once per matmul.)
         let already_quantized = !quantized.first(facts.a_tid, QuantGeometry { m, k, pairs })?;
         if !already_quantized {
+            // ⭐ THE CHAIN'S OWN TENSORS, minted by the program that emits the chain
+            // ([`Fp8Facts::scratch`]) — a reuse emits none of them, so mints none. The tail widens
+            // to the PAD: `cl` feeds the convert (whose 128-elem stick law is the reason the pad
+            // exists), reserved to its last convert's REACH — the one-stick overhang the fill below
+            // covers.
+            let own = |which: Scratch, spelled: R| facts.scratch.id(which, a_id.synth(spelled));
+            let (invs_id, sc_id, cl_id) = (
+                own(Scratch::Fp8InvScale, R::FqInvS),
+                own(Scratch::Fp8Scaled, R::FqSc),
+                own(Scratch::Fp8Clamped, R::FqCl),
+            );
+            if let Some(l) = layout {
+                l.synth(sc_id, &[m, k]);
+                l.synth(cl_id, &[m, cl_reach]);
+                l.synth(invs_id, &[m, stk]);
+            }
+            let (invs, sc, cl) = (syn(layout, invs_id), syn(layout, sc_id), syn(layout, cl_id));
             // `absx`'s ONLY consumer is the MAX-reduce right below (never a matmul) — same bug class as
             // rmsnorm's `sq16` (see rmsnorm.rs): a shape-driven RowBlocked handle would make it stickmajor-
             // eligible purely from shape (rows>1 && cols>64, true here for any real hidden/intermediate `k`),
@@ -618,7 +634,7 @@ pub(crate) struct Fp8Dims {
 /// body: `matmulfp8` binding the WHOLE packed weight as one `[k_pad, n]` view, then the
 /// two dequant legs. The signature is the pre-split one — every caller and test stands.
 pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
-    facts: &Fp8Facts,
+    facts: &Fp8Facts<'_>,
     dims: Fp8Dims,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
@@ -646,18 +662,21 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     let opn = |s: &str| format!("{out}_{s}");
     // `afp8`/`ascale` resolve the SAME synth names the chain reserved (`syn` is idempotent per
     // id) — the already-quantized reuse path reads them back by name, exactly as before the
-    // split; PER-MATMUL tensors (`raw`, `dqa`) derive from the OUTPUT's id.
+    // split; the PER-MATMUL tensors (`raw`, `dqa`) are this program's own, minted by it
+    // ([`Fp8Facts::scratch`]).
     let afp8 = syn(layout, a_id.synth(R::FqAfp8));
     let ascale = syn(layout, a_id.synth(R::FqAscale));
-    let (raw, dqa) = (
-        syn(layout, out_id.synth(R::FqRaw)),
-        syn(layout, out_id.synth(R::FqDqA)),
+    let (raw_id, dqa_id) = (
+        facts.scratch.id(Scratch::Fp8Raw, out_id.synth(R::FqRaw)),
+        facts
+            .scratch
+            .id(Scratch::Fp8Dequant, out_id.synth(R::FqDqA)),
     );
     if let Some(l) = layout {
-        for r in [R::FqRaw, R::FqDqA] {
-            l.synth(out_id.synth(r), &[m, n]);
-        }
+        l.synth(raw_id, &[m, n]);
+        l.synth(dqa_id, &[m, n]);
     }
+    let (raw, dqa) = (syn(layout, raw_id), syn(layout, dqa_id));
     // matmulfp8: raw = act_fp8 @ W_fp8 → fp16. Build the plain matmul opspec, then declare both operands
     // (A = quantized act, W = kernel) fp8 via `set_df` — that typed marker is what selects the `matmulfp8`
     // opFunc + the 128-stick / 1-byte operand residency. The output `raw` stays fp16 (the DDL `%ptsum_fp`).
@@ -786,13 +805,14 @@ mod tests {
         l
     }
 
-    fn facts() -> Fp8Facts {
+    fn facts() -> Fp8Facts<'static> {
         Fp8Facts {
             a_tid: 7,
             a_name: act_name(7),
             w_name: act_name(8),
             ws_name: act_name(9),
             out_tid: 10,
+            scratch: OpScratch::unplaced(),
         }
     }
 
