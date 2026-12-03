@@ -27,11 +27,13 @@
 use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 
 use super::buffer::DeviceBuffer;
 use super::device::CudaDevice;
 use super::ffi;
 use super::{CudaError, check};
+use scratchy_state_decoder_gdn::geometry::ConvKernel;
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
 
@@ -873,14 +875,17 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             (None, None) => None,
         };
         let gdn_layout = match (gdn_geometry(tapes)?, gdn_pool) {
-            (Some(g), Some(GdnPoolConfig { num_slots })) if num_slots >= 1 => {
+            (Some(g), Some(GdnPoolConfig { num_slots })) => {
+                // A pool of no slots is no pool.
+                let slots = NonZeroU32::new(num_slots).ok_or(WorkerError::GdnPoolMissing)?;
+                // `validate` holds the tape's conv kernel inside `GDN_CONV_KERNEL_RANGE`.
                 let layout = GdnStateLayout::new(
-                    num_slots,
+                    slots,
                     g.num_k_heads,
                     g.num_v_heads,
                     g.head_k,
                     g.head_v,
-                    g.conv_kernel,
+                    ConvKernel::new(g.conv_kernel),
                 );
                 let (offsets, bytes) = gdn_pool_layout(&layout, g.layers.len())
                     .ok_or(WorkerError::GdnPoolTooLarge { num_slots })?;

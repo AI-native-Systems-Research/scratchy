@@ -25,7 +25,7 @@
 //! ⛔ IT IS **EXACTLY** THE KV-HEAD STRIDE, AND A NEAR-MISS READING OF THAT IS REFUTED BELOW. The
 //! distance to the next kv head is `plane_block_elems() = hd * PLANE_SLOTS` — PHYSICAL slots — while
 //! `hd * POOL_PAGE_SLOTS` is the ADDRESSABLE count, so the natural guess is that the baked constant falls
-//! SHORT of kv head 1 by `hd * WRITE_SLACK`. It does not: `WRITE_SLACK` is 0 today, both quantities are
+//! SHORT of kv head 1 by a plane slack. It does not: `PLANE_SLOTS` is the page, both quantities are
 //! 16384, and the first test here records that assertion failing. The step is not approximately the
 //! wrong axis, it is precisely the wrong one — see
 //! [`the_pinned_request_stride_is_exactly_the_kv_head_stride`].
@@ -77,17 +77,17 @@ const NKVH: usize = 8;
 /// ⭐⭐⭐ THE PINNED CONSTANT **IS** THE KV-HEAD STRIDE, EXACTLY — so `y = r` addresses kv head `r`.
 ///
 /// ⛔ I FIRST WROTE THIS TEST ASSERTING THE CONSTANT WAS *SHORT* of the kv-head stride by
-/// `hd * WRITE_SLACK`, reasoning from the addressable-vs-physical split that really did put a padded
-/// chunk write on the next head's keys. **The assertion failed: both are 16384.** `WRITE_SLACK` is `0`
-/// today (`sdsc_abstract.rs:5195`, and `:90` says so outright), so `PLANE_SLOTS == POOL_PAGE_SLOTS` and the
-/// two readings coincide. The hypothesis is recorded as refuted because the near-miss story it tells is
-/// more forgiving than the truth: the step is not approximately the wrong axis, it is EXACTLY the
+/// a plane slack, reasoning from the addressable-vs-physical split that really did put a padded
+/// chunk write on the next head's keys. **The assertion failed: both are 16384.** `PLANE_SLOTS` is
+/// defined as `POOL_PAGE_SLOTS` (`PagedKvPool::PLANE_SLOTS`), so the two readings coincide. The
+/// hypothesis is recorded as refuted because the near-miss story it tells is more forgiving than the
+/// truth: the step is not approximately the wrong axis, it is EXACTLY the
 /// wrong axis.
 ///
-/// ⚠️ AND THE IDENTITY IS A COINCIDENCE WITH AN EXPIRY. `sdsc_abstract.rs:113` records that a non-zero
-/// `WRITE_SLACK` "arrived, and broke head_dim 128". Whenever it is non-zero again, `hd * POOL_PAGE_SLOTS`
-/// stops being any axis at all — so this test pins the equality rather than the constant, and fails
-/// loudly the day the two split.
+/// ⚠️ AND THE IDENTITY HOLDS ONLY WHILE THE PLANE IS THE PAGE. `PagedKvPool::PLANE_SLOTS` records that
+/// a plane wider than its page breaks head_dim 128. Were the plane ever wider, `hd * POOL_PAGE_SLOTS`
+/// would stop being any axis at all — so this test pins the equality rather than the constant, and
+/// fails loudly the day the two split.
 #[test]
 fn the_pinned_request_stride_is_exactly_the_kv_head_stride() {
     let pool = pool(NKVH, HD);
@@ -102,14 +102,15 @@ fn the_pinned_request_stride_is_exactly_the_kv_head_stride() {
         pool.plane_block_elems(),
         "`hd * POOL_PAGE_SLOTS` — the constant three request-axis attempts baked as the deleted \
          `PagedKvPool::request_stride` — is the KV-HEAD stride. A `y` step of one advances one kv \
-         head. If this ever stops holding (WRITE_SLACK != 0) the constant becomes no axis at all, \
+         head. If this ever stops holding (a plane wider than its page) the constant becomes no axis at all, \
          which is worse, not better."
     );
     assert_eq!(
-        PagedKvPool::WRITE_SLACK,
-        0,
-        "the equality above holds only while WRITE_SLACK is 0 — when it is not, `hd * POOL_PAGE_SLOTS` \
-         names nothing in the law and this file's second test is the one that still holds"
+        PagedKvPool::PLANE_SLOTS,
+        PagedKvPool::POOL_PAGE_SLOTS.as_usize(),
+        "the equality above holds only while the plane is the page — when it is not, \
+         `hd * POOL_PAGE_SLOTS` names nothing in the law and this file's second test is the one that \
+         still holds"
     );
 }
 

@@ -388,7 +388,6 @@ fn load(repo: &str, bucket_cap: u32) -> Loaded {
     let gdn = model.recurrent_state().map(|cfg| {
         unsafe {
             GdnStatePool::new(
-                layers,
                 &cfg.linear_layers,
                 1,
                 // A lane for a model that drafts: its tapes bind one, though this one never does.

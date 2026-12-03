@@ -437,7 +437,6 @@ mod imp {
         // zero-inits state — and carried into every decode step after it.
         let gdn_pool = model.recurrent_state().map(|gdn_cfg| unsafe {
             scratchy_state_decoder_gdn::pool::GdnStatePool::new(
-                layers,
                 &gdn_cfg.linear_layers,
                 1,
                 // A lane for a model that drafts: its tapes bind one, though this one never does.

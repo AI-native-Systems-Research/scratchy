@@ -838,9 +838,11 @@ pub fn small_m_kernel_static_name(
         })
 }
 
-/// Rows of one W4A8 GEMM threadgroup (`affine_qmm_w4a8_*`, TM). Tiles of
+/// Rows of one W4A8 GEMM threadgroup (`affine_qmm_w4a8_*`, TM): the 32-row tile
+/// ([`RowTile::Rows32`](crate::tape::lowered::RowTile::Rows32), which
+/// [`RowTile::of`](crate::tape::lowered::RowTile::of) names for this kernel). Tiles of
 /// 64+ rows collapse on the int8 lane (measured 4-6 TOPS vs ~17).
-pub const W4A8_TILE_ROWS: u32 = 32;
+pub const W4A8_TILE_ROWS: u32 = crate::tape::lowered::RowTile::Rows32.get();
 
 /// The grouped (MoE) W4A8 GEMM's tile at every width. Each expert's slab
 /// streams from DRAM for only its few rows a chunk; the narrower tile keeps
@@ -935,8 +937,7 @@ pub const W4A8_SPLIT_K_MAX_ROWS: u32 = 2 * W4A8_TILE_ROWS;
 
 /// Rows of the small-M step's W4A8 tile ([`W4a8Gemm::SmallM`]): the most tokens a
 /// [`SMALL_M_TOKENS`] step has.
-pub const W4A8_SMALL_M_ROWS: u32 = 16;
-const _: () = assert!(W4A8_SMALL_M_ROWS == *SMALL_M_TOKENS.end());
+pub const W4A8_SMALL_M_ROWS: u32 = *SMALL_M_TOKENS.end();
 
 /// The row tile of a split-K W4A8 GEMM: the bucket's [`W4A8_TILE_ROWS`], or the small-M step's
 /// [`W4A8_SMALL_M_ROWS`] (the shader's two `TM` instantiations).

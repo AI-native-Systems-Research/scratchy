@@ -757,7 +757,7 @@ pub enum TapeError {
     /// with.
     GdnStepGeometry { step: usize },
     /// The tape's own GDN geometry is one the kernels do not take: `conv_kernel` outside
-    /// [`GDN_CONV_KERNEL_RANGE`] (0 included, which `GdnStateLayout::new` asserts against), no
+    /// [`GDN_CONV_KERNEL_RANGE`] (0 included, which `ConvKernel` cannot hold), no
     /// key or value heads, value heads not a whole number per key head, `head_k` not
     /// [`GDN_HEAD_K`], `head_v` not a non-zero multiple of [`GDN_HEAD_V_MULTIPLE`] up to
     /// [`GDN_HEAD_V_MAX`], or a `conv_dim` that overflows `u32`. The worker would size its state
@@ -3685,8 +3685,8 @@ mod tests {
     }
 
     /// A hand-written tape whose own GDN geometry the kernels do not take is refused by `validate`,
-    /// before `CudaWorker::new` would size a pool from it (and `GdnStateLayout::new` assert on a
-    /// conv kernel of 0).
+    /// before `CudaWorker::new` would size a pool from it (and `ConvKernel::new` refuse a conv
+    /// kernel of 0).
     #[test]
     fn gdn_geometry() {
         for gdn in [

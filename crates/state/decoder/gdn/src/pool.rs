@@ -476,16 +476,16 @@ unsafe impl<M: PoolMemory> Sync for GdnStatePool<M> {}
 impl<M: PoolMemory> GdnStatePool<M> {
     /// Allocate the GDN state pool.
     ///
-    /// `is_linear_layer[l]` selects which of the `num_layers` global layers are
-    /// GDN (linear-attention) layers — only those get `conv_state`/`ssm_state`
-    /// buffers; the rest store `None`. `num_slots = max_num_seqs`; `lanes` the draft state of the
+    /// `is_linear_layer` has one entry per global layer (its length is the pool's
+    /// `num_layers`); `is_linear_layer[l]` selects which are GDN (linear-attention)
+    /// layers — only those get `conv_state`/`ssm_state` buffers; the rest store
+    /// `None`. `num_slots = max_num_seqs`; `lanes` the draft state of the
     /// sequences that draft (module docs).
     ///
     /// # Safety
     /// Caller must ensure the backend context is current (the `alloc_buffer`
     /// closure performs GPU allocations).
     pub unsafe fn new(
-        num_layers: usize,
         is_linear_layer: &[bool],
         num_slots: usize,
         lanes: Option<DraftLanes>,
@@ -493,11 +493,7 @@ impl<M: PoolMemory> GdnStatePool<M> {
         ssm_dtype: DType,
         mut alloc_buffer: impl FnMut(usize) -> Result<M>,
     ) -> Result<Self> {
-        assert_eq!(
-            is_linear_layer.len(),
-            num_layers,
-            "GdnStatePool: is_linear_layer mask length must equal num_layers"
-        );
+        let num_layers = is_linear_layer.len();
         assert!(
             dims.conv_kernel >= 1,
             "GdnStatePool: conv_kernel must be >= 1"

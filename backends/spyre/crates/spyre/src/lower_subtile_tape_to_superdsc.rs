@@ -71,7 +71,10 @@ pub use crate::lower_subtile_tape_to_ktir::{
 pub use ktir_superdsc::ktir_node::ActiveCap;
 use ktir_superdsc::superdsc_opspec::{Component, DataFormat};
 use scratchy_subtile::subtile_ir::{RopeForm, SubOp, SubtileIR};
+use scratchy_tensors::typed::typenum::{NonZero, U128, U512};
+use scratchy_tensors::typed::{DimN, FitsIn};
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 // Re-export the hardware constants from the typed core so the whole emitter
 // shares ONE source of truth (the typed witnesses live in `superdsc_opspec`).
@@ -156,9 +159,8 @@ pub use ktir_superdsc::wire::{
 //     16,945,651,712 in seg1, so `SEGMENT_OFFSETS[1] + off` lands beyond `SEGMENT_OFFSETS[2]` and the
 //     lm_head weight would have been addressed inside the KV segment. Not a fault — wrong logits.
 //
-// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one,
-// and this assert is what keeps the number it uses tied to this scheme.
-const _: () = assert!(bundle::MAX_SEGMENT_BYTES == SEGMENT_SIZE);
+// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one:
+// `bundle::MAX_SEGMENT_BYTES` and `SEGMENT_SIZE` both read `<Baked as DeviceGen>::MAX_SEGMENT_BYTES`.
 
 // ───────────────────────────────────────────────────────────────────────────
 // GLOBAL bundle memory layout (task #55) — the fix for the multi-op address bug.
@@ -7057,59 +7059,36 @@ pub fn group_ranges_cover_ok<T: ktir_superdsc::collective::Tp>(
 ///
 /// The `2048` the canonical pod env sets is a THIRD value and the "it tanks throughput" warning attached
 /// to it is about 2048, not about 512 — conflating the two is what kept this a read.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct GroupSize(usize);
+///
+/// A group size is a type, `GroupSize<T>`, whose trips `T` are a number rustc holds to its law: at
+/// least one trip, and no more than [`GroupCeiling`]. A group of none, or one past the ceiling, names
+/// no `TRIPS` (E0599 at the use), so no group the emission reads can break it.
+pub struct GroupSize<T>(PhantomData<T>);
 
-impl GroupSize {
-    /// The largest partition measured to bake. It was set by `dxp_standalone`'s per-process thread
-    /// limit; the in-process compile has no such limit, and nothing past 512 has been measured.
-    const CEILING: usize = 512;
+/// The largest partition measured to bake. It was set by `dxp_standalone`'s per-process thread
+/// limit; the in-process compile has no such limit, and nothing past 512 has been measured.
+pub type GroupCeiling = U512;
 
-    /// The ONE value the emission uses. 128 is what an unset variable produced, so this is a pure
-    /// constant-ification of a bare `cargo build` and of CI — no bundle fingerprint moves for them.
-    /// ⛔ It is NOT what the pod wrappers were exporting, so pod headline numbers taken at 512 do not
-    /// describe this build and must be re-measured, not carried over.
-    pub const PRODUCTION: Self = Self::new(128);
-
-    /// Const-evaluated, so an out-of-range group is `error[E0080]` at build time rather than a
-    /// part-way dxp death or a silently different partition.
-    const fn new(trips: usize) -> Self {
-        assert!(trips >= 1, "a launch group holds at least one trip");
-        assert!(
-            trips <= Self::CEILING,
-            "group size exceeds the largest partition measured to bake, see GroupSize::CEILING"
-        );
-        Self(trips)
-    }
-
+impl<T: FitsIn<GroupCeiling> + NonZero> GroupSize<T> {
     /// Trips in one group. `1` = the historical per-op path (each trip its own program), which is the
     /// fault-isolation end of the range.
-    pub const fn trips(self) -> usize {
-        self.0
-    }
+    pub const TRIPS: usize = <T as DimN>::N as usize;
 }
 
-/// ⛔⭐ THIS LINE IS WHAT MAKES THE CEILING A LOCK, AND WITHOUT IT THERE IS NO LOCK AT ALL.
-/// `new`'s asserts alone do NOT fire for [`GroupSize::PRODUCTION`]: an associated const in an inherent
-/// impl is evaluated ON DEMAND, and a read from a runtime expression (`group_size()`) does not demand it
-/// — MEASURED, `Self::new(513)` passed `cargo check` clean and recompiled in 0.40 s with no diagnostic.
-/// A module-level `const _: ()` is a required-const context, so it forces the evaluation and turns an
-/// out-of-range group into `error[E0080]`. Mutation-checked in both directions: 513 is E0080 here, 128 is
-/// clean. Same defect class as [`an-unused-associated-const-is-not-a-static-assert`] — do not remove
-/// this in the belief that the `const fn` covers it.
-const _: () = {
-    assert!(GroupSize::PRODUCTION.trips() >= 1);
-    assert!(GroupSize::PRODUCTION.trips() <= GroupSize::CEILING);
-};
+/// The ONE group size the emission uses. 128 is what an unset variable produced, so this is a pure
+/// constant-ification of a bare `cargo build` and of CI — no bundle fingerprint moves for them.
+/// ⛔ It is NOT what the pod wrappers were exporting, so pod headline numbers taken at 512 do not
+/// describe this build and must be re-measured, not carried over.
+pub type ProductionGroupSize = GroupSize<U128>;
 
-/// Medium-grain fusion group size (trips per concrete dxp bundle) — [`GroupSize::PRODUCTION`].
+/// Medium-grain fusion group size (trips per concrete dxp bundle) — [`ProductionGroupSize`].
 /// Stays a function so the pure `group_ranges` takes it as an argument and CBMC keeps its bound
 /// (see `plan_capped`); it no longer reads the environment.
 pub fn group_size() -> usize {
     // Decode is ~100% launch-count bound (measured ~3640 launches/tok @ ~41µs); fusing consecutive ops
     // into ≤g groups collapses that. 2048 was too aggressive — a fp8-dynamic granite prefill body fused
     // 512-trip groups fine but a dxp_standalone `vector::_M_range_check` crash surfaced once fusion pushed
-    // past that. `GroupSize::new(1)` is the per-op fault-isolation end, reached by a source edit.
+    // past that. `GroupSize<U1>` is the per-op fault-isolation end, reached by a source edit.
     //
     // ⛔ THE CLAIM THAT STOOD HERE — "forwarded by each arch build.rs (rerun-if-env-changed +
     // rustc-env) so a change recompiles" — WAS FALSE. No build.rs mentioned the variable; nothing
@@ -7123,7 +7102,7 @@ pub fn group_size() -> usize {
     // ⭐ AND IT IS FREE AT RUNTIME. MEASURED on granite-3.1-8b fp8: neither TTFT nor ITL moves between
     // 512 and 128 — consistent with the recorded bs=1 result that a launch is essentially free, and with
     // the earlier 128-vs-512 comparison that found slow-mode ITL identical to within 0.1 ms.
-    GroupSize::PRODUCTION.trips()
+    ProductionGroupSize::TRIPS
 }
 
 /// Expand one [`EmittedOp`] into its CONCRETE per-trip [`SdscOp`]s. A time=1 op
@@ -9280,7 +9259,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
         // A walk's trips, as many as one launch group holds, in each launch (as dxp unrolls
         // torch-spyre's walk into its one).
         let lowered =
-            ktir_superdsc::emit::loop_fold::unroll_walk(lowered, GroupSize::PRODUCTION.trips());
+            ktir_superdsc::emit::loop_fold::unroll_walk(lowered, ProductionGroupSize::TRIPS);
         drop(_pc_cls);
         crate::pc::count(crate::pc::mint_class(&e.op_name), lowered.len() as u64);
         // ⭐ PER-PROGRAM ATTRIBUTION, because a TRIP IS NOT A DESCRIPTOR. `render_dxp_input`
