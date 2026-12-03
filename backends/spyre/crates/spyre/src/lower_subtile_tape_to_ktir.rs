@@ -1067,7 +1067,7 @@ impl WeightFolds {
 /// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED-BLOCK FOLD: a step the fold absorbed lowers nothing of
 /// its own, the combine that drives a block lowers the block's one program
 /// ([`scratchy_triton_splice::lower_routed_block`]), and every other node is [`lower_one_node`]'s.
-fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
+pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     node: &SubtileNode<F>,
     ir: &SubtileIR<F>,
     folds: &WeightFolds,
@@ -2038,7 +2038,7 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let classes = crate::lower_subtile_tape_to_superdsc::KernelTableClasses::of(ir);
     let registries = WiringRegistries {
         scalarmul_scales: crate::lower_subtile_tape_to_superdsc::bundle_registry::<T, F>(
-            ir, paged_rows, query_rows,
+            ir, blocks, paged_rows, query_rows,
         )?,
         // Same rule as the placement pass's own field: the fold list the worker applies to
         // staged bytes at load, keyed by weight tid (the `SubtileId` half is a placement-pass

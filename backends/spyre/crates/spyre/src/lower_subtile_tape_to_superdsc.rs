@@ -596,21 +596,25 @@ pub(crate) fn scalar_registry<F: RopeForm>(ir: &SubtileIR<F>) -> Vec<f32> {
 /// door's refusal, never a silent slot.
 pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
+    // The routed blocks the fold took whole: each node is read through the walk's own lowering,
+    // so a block's program states its constants here as the walk emits it.
+    blocks: &crate::routed_block::RoutedBlocks,
     paged_rows: scratchy_triton_splice::PagedRows,
     // The graph's query extents, minted by the bake — threaded, never re-derived here:
     // a registry walk that minted its own pair from graph rows would agree with the
     // graph yet state the wrong per-request width the day a packed prefill arrives.
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> Result<Vec<f32>, SuperDscError> {
-    use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
+    use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_walked_node};
     let mut registry = scalar_registry(ir);
     let rows_are_requests = paged_rows == scratchy_triton_splice::PagedRows::Batch;
     let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
-        let NodeLowering::Ops(ops) = lower_one_node::<T, F>(
+        let NodeLowering::Ops(ops) = lower_walked_node::<T, F>(
             node,
             ir,
             &folds,
+            blocks,
             ActiveCap::FULL,
             rows_are_requests,
             query_rows,
@@ -1614,7 +1618,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //    only the placement: a `[1,1]` worker-bound const per scale in seg0 (ACTIVATION,
     //    exactly like ATTN_SCALE). The pointwise `mul` the door lowers reads the index here →
     //    the const TID it multiplies by; the worker binds each `t{tid}=[scale]`.
-    let scalarmul_scales = bundle_registry::<T, F>(ir, paged_rows, query_rows)?;
+    let scalarmul_scales = bundle_registry::<T, F>(ir, blocks, paged_rows, query_rows)?;
     for i in 0..scalarmul_scales.len() {
         let a = SegRole::Activation.segment();
         let off = seg_bytes[a];
