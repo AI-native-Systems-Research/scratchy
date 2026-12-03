@@ -233,10 +233,10 @@ fn every_refusal_names_its_pass_and_says_something() {
             .unwrap();
             triton_ktir::make_ktir(&mut m, &[]).unwrap_err()
         },
-        // Genuine f32 compute.
+        // Genuine f32 compute: an fp32 `log`, which the card binds but the ladder does not admit.
         {
             let mut m = parse::parse(
-                "module {\n  tt.func public @k(%p: !tt.ptr<f16>) attributes {noinline = false} {\n    %a = arith.constant dense<1.000000e+00> : tensor<64xf32>\n    %b = arith.addf %a, %a : tensor<64xf32>\n    tt.return\n  }\n}\n",
+                "module {\n  tt.func public @k(%p: !tt.ptr<f16>) attributes {noinline = false} {\n    %a = arith.constant dense<1.000000e+00> : tensor<64xf32>\n    %b = math.log %a : tensor<64xf32>\n    tt.return\n  }\n}\n",
             )
             .unwrap();
             triton_ktir::make_ktir(&mut m, &[1]).unwrap_err()

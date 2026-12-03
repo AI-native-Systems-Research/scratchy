@@ -90,8 +90,11 @@ pub fn make_ttir(m: &mut Module) -> Result<()> {
         changed |= combine_add_ptrs(m);
         changed |= sort_commutative_operands(m);
         changed |= promote_single_trip_loops(m);
-        changed |= cse(m);
+        // DEAD CODE GOES BEFORE CSE, as the C++ pipeline orders them (its canonicalizer, which
+        // erases dead ops, runs before `cse`): merging a dead occurrence with a live one first
+        // would keep the dead one's position.
         changed |= dce(m);
+        changed |= cse(m);
         if !changed {
             break;
         }

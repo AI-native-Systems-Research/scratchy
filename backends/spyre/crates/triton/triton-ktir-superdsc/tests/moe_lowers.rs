@@ -66,6 +66,9 @@ fn lowered(kernel: &str, tokens: i128, g: Geometry) -> Result<Vec<Op>, String> {
     triton_ktir::passes::to_ktir::run(&mut m, &[1]).map_err(|e| format!("to_ktir: {e}"))?;    // `Program::Sample` is the label the case table's probes ride to the whole-function walk; the
     // walk reads no fact off it.
     let node = triton_ktir_superdsc::node_for(&m, Program::Sample).map_err(|e| format!("node: {e:?}"))?;
+    // The bake's arrangement propagation over the same program (`graph_wiring`).
+    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
+        .map_err(|e| format!("arrangement: {}", e.message))?;
     use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
     let flat = ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
     let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
