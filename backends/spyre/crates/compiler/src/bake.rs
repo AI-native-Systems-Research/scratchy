@@ -176,15 +176,14 @@ fn superdsc_model_head_dim(model: &ModelParams) -> u64 {
 fn superdsc_rotary_kind(
     model: &ModelParams,
     hd: u64,
-    theta: f64,
     local: bool,
 ) -> scratchy_target_spyre::wiring::RotaryKind {
-    let theta_bits = (theta as f32).to_bits();
+    // θ is the config's, typed at load (stated, or its arch's own default).
+    let theta = model.text.rope_theta;
     if local {
-        let local_theta = model.text.rope_local_for(&model.source_stem).get();
         scratchy_target_spyre::wiring::RotaryKind::Default {
             head_dim: hd as u32,
-            theta_bits: (local_theta as f32).to_bits(),
+            theta: model.text.rope_local_for(&model.source_stem),
         }
     } else {
         let g_hd = model
@@ -196,7 +195,7 @@ fn superdsc_rotary_kind(
             Some(f) if g_hd != hd as u32 && (f - 1.0).abs() > 1e-9 => {
                 scratchy_target_spyre::wiring::RotaryKind::Proportional {
                     head_dim: g_hd,
-                    theta_bits,
+                    theta,
                     rotated: (f * g_hd as f64).round() as u32,
                 }
             }
@@ -204,7 +203,7 @@ fn superdsc_rotary_kind(
                 // Uniform: the class is the base head dim and θ (g_hd == hd
                 // here whenever the factor is absent).
                 head_dim: g_hd,
-                theta_bits,
+                theta,
             },
         }
     }
@@ -518,9 +517,16 @@ fn emit_superdsc_wiring(
     let nqh = u32l(heads as u32);
     let kv_dim = u32l((b("num_key_value_heads").max(1) * hd) as u32);
     // θ is the config's, typed at load (stated, or its arch's own default), the same value the
-    // numeric gate's prefill probe stages its rows by.
-    let theta = model.text.rope_theta.get() as f32;
-    let theta_bits = u32l(theta.to_bits());
+    // numeric gate's prefill probe stages its rows by. Spelled as the float it is — `f64`'s
+    // shortest round-trip literal through its checked constructor, so the baked value is the
+    // bake's own, bit for bit, and a baked θ that breaks the law fails the build.
+    let theta_toks = |theta: scratchy_target_spyre::wiring::RopeTheta| {
+        let lit = proc_macro2::Literal::f64_suffixed(theta.get());
+        quote! {
+            ::scratchy_target_spyre::wiring::RopeTheta::try_new(#lit).expect("a rope base θ")
+        }
+    };
+    let rope_theta = theta_toks(model.text.rope_theta);
 
     // cos/sin carry their FULL column width: GQA gives more than one (Q vs K),
     // each filled by tiling the per-position rotary row across heads.
@@ -538,30 +544,27 @@ fn emit_superdsc_wiring(
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
     let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
-            scratchy_target_spyre::wiring::RotaryKind::Default {
-                head_dim,
-                theta_bits,
-            } => {
+        match superdsc_rotary_kind(model, hd, local) {
+            scratchy_target_spyre::wiring::RotaryKind::Default { head_dim, theta } => {
                 let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
+                let th = theta_toks(theta);
                 quote! {
                     ::scratchy_target_spyre::wiring::RotaryKind::Default {
-                        head_dim: #hd_lit, theta_bits: #tb,
+                        head_dim: #hd_lit, theta: #th,
                     }
                 }
             }
             scratchy_target_spyre::wiring::RotaryKind::Proportional {
                 head_dim,
-                theta_bits,
+                theta,
                 rotated,
             } => {
                 let hd_lit = u32l(head_dim);
-                let tb = u32l(theta_bits);
+                let th = theta_toks(theta);
                 let r = u32l(rotated);
                 quote! {
                     ::scratchy_target_spyre::wiring::RotaryKind::Proportional {
-                        head_dim: #hd_lit, theta_bits: #tb, rotated: #r,
+                        head_dim: #hd_lit, theta: #th, rotated: #r,
                     }
                 }
             }
@@ -597,7 +600,7 @@ fn emit_superdsc_wiring(
     // source so every stager reads it and none derives it. A signed table is spelled through
     // `SignedSin::baked`, whose one-sign-per-stick law is const-evaluated in the wiring static.
     let sin_table = |local: bool| -> proc_macro2::TokenStream {
-        let kind = superdsc_rotary_kind(model, hd, f64::from(theta), local);
+        let kind = superdsc_rotary_kind(model, hd, local);
         match scratchy_target_spyre::wiring::sin_table_of(kind, &model.source_stem) {
             scratchy_target_spyre::wiring::SinTable::Plain => {
                 quote! { ::scratchy_target_spyre::wiring::SinTable::Plain }
@@ -1374,7 +1377,7 @@ fn emit_superdsc_wiring(
                 layers: #n_layers,
                 head_dim: #head_dim,
                 nqh: #nqh,
-                rope_theta_bits: #theta_bits,
+                rope_theta: #rope_theta,
             },
             rope_class_hds: &[#(#rope_class_hds),*],
             attn_class_hds: &[#(#attn_class_hds),*],
@@ -1646,8 +1649,8 @@ fn cow_u8s(v: &[u8]) -> proc_macro2::TokenStream {
 /// cannot drift from the type it is a value of.
 /// One [`bundle::SynthRole`] as tokens.
 ///
-/// ⛔ AN EXHAUSTIVE MATCH, NOT A STRING. A synthetic's role used to be a name SUFFIX
-/// (`format!("{out}_rot")`) built at the emit site and matched at the consume site. Here the
+/// ⛔ AN EXHAUSTIVE MATCH, NOT A STRING. A synthetic's role is not a name SUFFIX
+/// (`format!("{out}_rot")`) built at the emit site and matched at the consume site: the
 /// bake holds the value and the macro emits the value; adding a role breaks THIS match at build
 /// time, which is the whole reason it is an enum.
 fn synth_role_tokens(
@@ -4851,7 +4854,6 @@ pub(crate) fn dump_wavefront_mega(
                                         let prefill_classes: Option<PrefillRotaryClasses> =
                                             prefill_mq.map(|mq| {
                                             let hd = superdsc_model_head_dim(model);
-                                            let theta = model.text.rope_theta.get();
                                             let mut rotary_cos = Vec::new();
                                             let mut rotary_sin = Vec::new();
                                             for (i, b) in lwd.bindings().iter().enumerate() {
@@ -4864,8 +4866,7 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                     _ => continue,
                                                 };
-                                                let kind =
-                                                    superdsc_rotary_kind(model, hd, theta, local);
+                                                let kind = superdsc_rotary_kind(model, hd, local);
                                                 let pair = (i as u32, kind);
                                                 if want_cos {
                                                     rotary_cos.push(pair)
