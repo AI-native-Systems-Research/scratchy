@@ -1234,21 +1234,20 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
     // (its match is exhaustive over the same enum); this is a public fn, so the echo
     // exists for the direct caller.
     let row = row(&node.op);
-    let TritonKernelRow::Spliced {
-        src,
-        file,
-        entry,
-        program,
-    } = &row
-    else {
-        let TritonKernelRow::Refused(why) = &row else {
-            unreachable!()
-        };
-        return Err(format!(
-            "triton splice: {:?} — {why}. Routing it here means adding a family \
-             function and a kernel",
-            node.op
-        ));
+    let (src, file, entry, program) = match &row {
+        TritonKernelRow::Spliced {
+            src,
+            file,
+            entry,
+            program,
+        } => (src, file, entry, program),
+        TritonKernelRow::Refused(why) => {
+            return Err(format!(
+                "triton splice: {:?} — {why}. Routing it here means adding a family \
+                 function and a kernel",
+                node.op
+            ));
+        }
     };
     // ⛔ THE LM-HEAD TAIL'S FOLD IS `lower_all`'s now — the vocab-wide m>1 matmul is
     // rewritten THERE (answer-row extraction + the re-lowered m=S matmul), so a
