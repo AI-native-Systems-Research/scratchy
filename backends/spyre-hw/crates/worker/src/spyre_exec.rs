@@ -889,14 +889,9 @@ impl Worker for SpyreWorker {
 
         // One sampled token per request, in processing order; intermediate
         // prefill chunks (None) carry no token.
-        let tokens: Vec<u32> = sampled.iter().map(|s| s.unwrap_or(0)).collect();
-        let mut out = ModelRunnerOutput::from_ordered(order, tokens);
-        for (idx, s) in sampled.iter().enumerate() {
-            if s.is_none() {
-                out.sampled_token_ids[idx].clear();
-            }
-        }
-        Ok(out)
+        Ok(ModelRunnerOutput::from_ordered(
+            order.into_iter().zip(sampled),
+        ))
     }
 
     fn shutdown(&mut self) {

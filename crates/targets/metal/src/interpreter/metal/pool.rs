@@ -126,7 +126,7 @@ pub struct MetalBucketSpec {
     /// `backbone`/`lm_head`). `true` means the MTL4 path must emit a
     /// `Dispatch→Dispatch` barrier before this instruction's first
     /// dispatched `LoweredCommand`. The runtime carries these
-    /// straight to `Mtl4Step.barrier_before`; no runtime hazard
+    /// straight to `Launch::barrier_before`; no runtime hazard
     /// walk. See `scratchy-forward-compiler-macro::interpreter_codegen::
     /// lower_bucket` for the analysis.
     pub backbone_barriers: &'static [bool],

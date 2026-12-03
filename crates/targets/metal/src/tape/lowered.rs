@@ -2773,7 +2773,7 @@ pub struct LoweredMetalTape {
     /// hazard pattern across iterations (byte-equivalence is the
     /// compression precondition), so iteration N's body row i
     /// reuses iteration 0's fence at the same position. The bake
-    /// pass propagates this into `Mtl4Step.barrier_before`; the
+    /// pass propagates this into `Launch::barrier_before`; the
     /// runtime never re-derives the analysis.
     pub barrier_before: &'static [Fence],
     /// The layer loops the bake kept ROLLED, OUTERMOST FIRST: `commands[start..start+period]`
