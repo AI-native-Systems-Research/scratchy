@@ -1703,6 +1703,68 @@ fn plain_store_of<'f>(
     })
 }
 
+/// ⭐⭐⭐⭐⭐ THE STORE's OWN TILE IS THE OUTPUT's WINDOW — the load side's own law
+/// ([`region_for_operand`]'s "THE WINDOW IS THE LOAD'S OWN TILE"), stated for the store.
+/// `regions()` keeps the FIRST access tile over each parameter's view and falls back to the whole
+/// view when a corner is not a constant, so a banded program's stores would hand the body the whole
+/// `[v_rows, v_cols]` window: the descriptor would sweep rows the program never stores and address
+/// the band's own rows at the buffer base. The store's tile states the window, and
+/// `windowed_region` resolves it — constants or the per-core uniform band — through the ONE walk the
+/// load side takes, so the two cannot disagree. `op` is the op whose result `store` writes (named
+/// in a refusal).
+fn stored_region(
+    k: &KtirNode,
+    op: &ktir_core::ir::Operation<'static>,
+    store: &ktir_core::ir::Operation<'static>,
+    layout: Option<&BundleLayout>,
+) -> Result<Region, Error> {
+    let f = &k.func;
+    let out_tile = store.operands.get(1).copied();
+    let Some(tile) = f
+        .operations
+        .iter()
+        .find(|o| o.op_type == OpKind::KtdpConstructAccessTile && o.result == out_tile)
+    else {
+        return err(format!(
+            "{}: `{:?}`'s store names no access tile",
+            f.name, op.op_type
+        ));
+    };
+    let Some(o) = region_of_view_operand(k, tile, 0)? else {
+        return err(format!(
+            "{}: `{:?}`'s store names no parameter",
+            f.name, op.op_type
+        ));
+    };
+    windowed_region(k, o, tile, layout)
+}
+
+/// The plain store an op's result is written by — its own, or through a shape op that moves no byte
+/// of it ([`stored_through_shape`], whose stated dims ride along as `through`).
+pub struct StoreOfResult<'f> {
+    /// The `ktdp.store`.
+    pub store: &'f ktir_core::ir::Operation<'static>,
+    /// The op's own stated dims, when the store reads it through a shape op.
+    pub through: Option<Vec<i64>>,
+}
+
+/// ⭐ THE ONE ANSWER TO "WHICH STORE WRITES THIS OP'S RESULT": the direct plain store, else the one
+/// through a byte-preserving shape op. The walk reads it to write the op straight into the stored
+/// parameter, and the placement reads it to size that parameter at the width the op sweeps — one
+/// statement, so the buffer the op writes and the buffer the layout reserves cannot be two.
+pub fn store_of_result<'f>(
+    f: &'f IRFunction<'static>,
+    op: &ktir_core::ir::Operation<'static>,
+) -> Result<Option<StoreOfResult<'f>>, Error> {
+    if let Some(store) = plain_store_of(f, op.result) {
+        return Ok(Some(StoreOfResult { store, through: None }));
+    }
+    Ok(stored_through_shape(f, op)?.map(|(store, dims)| StoreOfResult {
+        store,
+        through: Some(dims),
+    }))
+}
+
 /// ⭐ THE SCATTER A VALUE IS STORED THROUGH — `res`, or a shape op that moves no byte of it, written
 /// by a `ktdp.store` through an indirect access tile: its rows land on the rows of the destination
 /// parameter its index names. `None` when no such store reads it.
@@ -1969,6 +2031,8 @@ pub fn program_of(op: OpKind) -> Option<Program> {
         OpKind::ArithMaxnumf => Program::Elementwise(Elementwise::Maximum),
         OpKind::ArithMinnumf => Program::Elementwise(Elementwise::Minimum),
         OpKind::LinalgTranspose => Program::Transpose,
+        // `c ? a : b` — the device's `where3`; its condition is the 0/1 mask its compare folds to.
+        OpKind::ArithSelect => Program::Elementwise(Elementwise::Where),
         _ => return None,
     })
 }
@@ -2200,6 +2264,7 @@ pub fn reduce_kind_of(op: &ktir_core::ir::Operation<'static>) -> Option<ReduceKi
     op.attributes.iter().find_map(|(k, v)| match (k, v) {
         (AttrKey::ReduceFn, Attr::Op(OpKind::ArithAddf)) => Some(ReduceKind::Sum),
         (AttrKey::ReduceFn, Attr::Op(OpKind::ArithMaxnumf)) => Some(ReduceKind::Max),
+        (AttrKey::ReduceFn, Attr::Op(OpKind::ArithMinnumf)) => Some(ReduceKind::Min),
         _ => None,
     })
 }
@@ -2338,7 +2403,31 @@ fn result_df_of(name: &str, op: &ktir_core::ir::Operation<'static>) -> Result<Df
 /// i1 results the fold consumed (skipped at the walk's loop top, beside the chain interiors).
 struct EqualMasks {
     by_retype: std::collections::HashMap<Ssa, (Ssa, Ssa)>,
+    /// A `cmpf(oeq)` whose one reader is an `arith.select`'s CONDITION: the compare is itself the
+    /// fold's terminal — the `Elementwise(Equal)` whose 0/1 mask the select's `where3` reads — at
+    /// the select's own float format (the compare's `i1` has no buffer format). Its result → the
+    /// compare's two operands and that format.
+    by_condition: std::collections::HashMap<Ssa, ((Ssa, Ssa), Df)>,
     consumed: std::collections::HashSet<Ssa>,
+}
+
+impl EqualMasks {
+    /// `op`'s two compared operands when `op` is a fold terminal — an equality mask's retype, or a
+    /// compare that is a select's condition. The one statement both walks read.
+    fn terminal(&self, op: &ktir_core::ir::Operation<'static>) -> Option<(Ssa, Ssa)> {
+        let r = op.result?;
+        match op.op_type {
+            OpKind::ArithUitofp => self.by_retype.get(&r).copied(),
+            OpKind::ArithCmpf => self.by_condition.get(&r).map(|(ab, _)| *ab),
+            _ => None,
+        }
+    }
+
+    /// The format a select-condition compare's mask is minted at — the select's own.
+    fn condition_df(&self, op: &ktir_core::ir::Operation<'static>) -> Option<Df> {
+        let r = op.result.filter(|_| op.op_type == OpKind::ArithCmpf)?;
+        self.by_condition.get(&r).map(|(_, df)| *df)
+    }
 }
 
 /// ⭐⭐⭐ THE EQUALITY MASK — `arith.cmpf(oeq)` retyped by `arith.uitofp`, folded to ONE
@@ -2380,6 +2469,7 @@ struct EqualMasks {
 fn program_equal_masks(f: &IRFunction<'static>) -> Result<EqualMasks, Error> {
     let mut masks = EqualMasks {
         by_retype: std::collections::HashMap::new(),
+        by_condition: std::collections::HashMap::new(),
         consumed: std::collections::HashSet::new(),
     };
     let deep = f.ops_deep();
@@ -2398,10 +2488,56 @@ fn program_equal_masks(f: &IRFunction<'static>) -> Result<EqualMasks, Error> {
             continue;
         }
         let [a, b] = op.operands[..] else { continue };
-        // ⛔ EXACTLY ONE READER, AND IT IS THE RETYPE — see the seal above.
-        let mut consumers = deep.iter().copied().filter(|o| o.operands.contains(&res));
-        let Some(u) = consumers.next() else { continue };
-        if consumers.next().is_some() || u.op_type != OpKind::ArithUitofp || u.operands != [res] {
+        let readers = |v: Ssa| -> Vec<&ktir_core::ir::Operation<'static>> {
+            deep.iter().copied().filter(|o| o.operands.contains(&v)).collect()
+        };
+        let consumers = readers(res);
+        // ⭐ SELECT CONDITIONS: the compare is the terminal, minted at the selects' own float format
+        // — `where3` reads the mask as `!= 0`, so the 0/1 tensor `Equal` writes IS the condition.
+        // The mask is a real minted value (nothing is destroyed), so ANY number of selects may read
+        // it — each as its condition only (operand 0, never a value), all at one float format —
+        // directly, or through shape ops and broadcasts of it (a shape op moves no element and a
+        // spray is addressing: the selects read the one minted mask at their own extent). Any
+        // other reader leaves the compare unclaimed.
+        fn condition_df<'o>(
+            v: Ssa,
+            readers: &dyn Fn(Ssa) -> Vec<&'o ktir_core::ir::Operation<'static>>,
+        ) -> Option<Df> {
+            let mut found: Option<Df> = None;
+            let rs = readers(v);
+            if rs.is_empty() {
+                return None;
+            }
+            for u in rs {
+                if u.operands.first() != Some(&v) || u.operands[1..].contains(&v) {
+                    return None;
+                }
+                let df = match u.op_type {
+                    OpKind::ArithSelect => match u.result_type {
+                        Some(ktir_core::irtype::IrType::Tensor { elem: DType::F16, .. }) => Df::Fp16,
+                        Some(ktir_core::irtype::IrType::Tensor { elem: DType::F32, .. }) => Df::Fp32,
+                        _ => return None,
+                    },
+                    OpKind::LinalgBroadcast
+                    | OpKind::TensorReshape
+                    | OpKind::TensorCollapseShape
+                    | OpKind::TensorExpandShape => condition_df(u.result?, readers)?,
+                    _ => return None,
+                };
+                if found.is_some_and(|d| d != df) {
+                    return None;
+                }
+                found = Some(df);
+            }
+            found
+        }
+        if let Some(df) = condition_df(res, &readers) {
+            masks.by_condition.insert(res, ((a, b), df));
+            continue;
+        }
+        // ⛔ OTHERWISE EXACTLY ONE READER, AND IT IS THE RETYPE — see the seal above.
+        let [u] = consumers[..] else { continue };
+        if u.op_type != OpKind::ArithUitofp || u.operands != [res] {
             continue;
         }
         // ⛔ THE RETYPE'S TARGET IS F16 OR F32 — the two formats the elementwise door lowers, and
@@ -2751,6 +2887,29 @@ fn program_broadcast_chains(
                     )),
                     false,
                 )
+            }
+            // ⭐ THE AXIS JUST BEFORE THE STICK, AND THE STICK: a per-row scalar repeated `y` times
+            // in a row — `[K, 1, 1] -> [K, G, block]`, each of `K` values over its own `G` rows — the
+            // inner row spray of per-row scalars, the `[mb, y, out]` order of the outer form above.
+            // Both covers (the source's rows ARE the result's rows before the axis; one value per
+            // such row) are proved after the walk-back.
+            (r, [a, b]) if r > 2 && *a as usize == r - 2 && *b as usize == r - 1 => {
+                match res_dims.get(*a as usize) {
+                    Some(&y) if y > 1 => (
+                        BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::inner_row_scalars(
+                            y as u32,
+                        )),
+                        false,
+                    ),
+                    other => {
+                        return err(format!(
+                            "{}: `linalg.broadcast` adds dims {a} and {b} of a rank-{r} tensor — \
+                             the axis before the stick, and the stick — to an extent of {other:?} on \
+                             the first; a spray of one is no broadcast",
+                            f.name
+                        ));
+                    }
+                }
             }
             // ⭐ THE AXIS JUST BEFORE THE STICK IS THE INNER ROW SPRAY: each of the source's flat
             // rows repeated `y` times in a row (`[J, B, KV, 1, block] -> [J, B, KV, G, block]`, a
@@ -3150,12 +3309,15 @@ fn program_broadcast_chains(
                 }
             }
         }
-        // ⭐ THE INNER SPRAY'S COVER: the source's flat rows must BE the result's rows before the
-        // sprayed axis — `[J·B·KV, block]` under `[J, B, KV, G, block]` — or the copies would read
-        // rows the source does not have. Proved on the resolved source's own shape, independently
-        // of the count the classification read off the result.
+        // ⭐ THE INNER TILE SPRAY'S COVER: the source's flat rows must BE the result's rows before
+        // the sprayed axis — `[J·B·KV, block]` under `[J, B, KV, G, block]` — or the copies would
+        // read rows the source does not have. Proved on the resolved source's own shape,
+        // independently of the count the classification read off the result. A spray of per-row
+        // SCALARS holds one value per such row, in whatever frame it was written (a reduction's
+        // column states its values as a rank-1 row): its cover is the element count, proved below.
         if let BcastAxis::Y(sp) = axis
             && sp.order == crate::emit::SprayOrder::Inner
+            && sp.of == super::lower_ktir_to_superdsc::SprayOf::Tile
         {
             let source_rows = def_of(cursor)
                 .and_then(super::lower_ktir_to_superdsc::shape_2d)
@@ -4685,12 +4847,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             None
         };
         let rms = rmsnorms.iter().find(|c| op.result == Some(c.out));
-        let equal = (op.op_type == OpKind::ArithUitofp)
-            .then(|| {
-                op.result
-                    .and_then(|r| equal_masks.by_retype.get(&r).copied())
-            })
-            .flatten();
+        let equal = equal_masks.terminal(op);
         let convert = convert_kind_of(f, op)?;
         let Some(program) = terminal
             .map(|c| {
@@ -6630,9 +6787,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // A block count that is not a power of two keeps the walk too: the halving would leave an
             // odd window per level, and the pairing that handles it is a second law for a shape this
             // port never bakes (`J = min(32 / seqs, blocks)` over power-of-two buckets is always one).
-            let halving = matches!(kind, ReduceKind::Max) && blocks.is_power_of_two();
-            let tid = mint_inter(k, layout, floor, res);
-            layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
+            // `min` is exactly reassociable for the same reason `max` is.
+            let halving = matches!(kind, ReduceKind::Max | ReduceKind::Min) && blocks.is_power_of_two();
+            // ⭐ A STORED RESULT IS WRITTEN WHERE IT IS STORED — the store's own window
+            // ([`stored_region`], the main walk's reading), when it is the fold's `[rows, cols]`;
+            // otherwise the fold's own minted buffer.
+            let stored = match store_of_result(f, op)? {
+                Some(s) => Some(stored_region(k, op, s.store, Some(layout))?),
+                None => None,
+            }
+            .filter(|o| (o.r_len.get(), o.c_len.get()) == (rows, src.c_len.get()));
             // ⛔ THE TREE'S WIDE LEVELS GET THEIR OWN BUFFER, NOT A TALLER RESULT. A level above the
             // last writes several windows, and the result buffer is ONE window — the shape every
             // consumer of this reduction reads. Widening it instead made the result present as its
@@ -6651,9 +6815,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 );
                 (t, half)
             });
-            let acc = Region {
-                c_len: src.c_len,
-                ..Region::whole(tid, [rows_e, src.v_cols], true)
+            let acc = match stored {
+                Some(o) => Region { is_out: true, ..o },
+                None => {
+                    let tid = mint_inter(k, layout, floor, res);
+                    layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
+                    Region {
+                        c_len: src.c_len,
+                        ..Region::whole(tid, [rows_e, src.v_cols], true)
+                    }
+                }
             };
             // A column's one-stick rows, as the dense arm combines them.
             let sticks = |r: Region| {
@@ -6693,6 +6864,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 };
             let combine = match kind {
                 ReduceKind::Max => Elementwise::Maximum,
+                ReduceKind::Min => Elementwise::Minimum,
                 ReduceKind::Sum => Elementwise::Add,
             };
             // ⭐ A ROW BLOCK SEVERAL STICKS WIDE (head dim 128) combines one stick column at a time: a
@@ -6728,7 +6900,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         (false, Some((t, r))) => (t, r),
                         // Unreachable: `from_src` is false only after a level wrote, and a level
                         // above the last is the only writer of anything but `acc`.
-                        (false, None) => (tid, rows_e),
+                        (false, None) => (acc.tid, acc.v_rows),
                     };
                     let lhs = span(from_tid, from_rows, 0, half, false);
                     let rhs = span(from_tid, from_rows, half, half, false);
@@ -6810,16 +6982,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // An rmsnorm chain's TERMINAL gain multiply becomes the one fused program. Checked before the
         // splat arm and before the 1:1 map, both of which would otherwise claim it.
         let rms = rmsnorms.iter().find(|c| op.result == Some(c.out));
-        // AN EQUALITY MASK'S RETYPE is the fold's terminal: the `Elementwise(Equal)` stands for the
-        // `cmpf(oeq)`+`uitofp` pair, and its inputs are the comparison's own operands (resolved
-        // below). Checked before the 1:1 map, which has no `ArithUitofp` arm — an unfolded retype
-        // falls to the by-name refusal, correctly.
-        let equal = (op.op_type == OpKind::ArithUitofp)
-            .then(|| {
-                op.result
-                    .and_then(|r| equal_masks.by_retype.get(&r).copied())
-            })
-            .flatten();
+        // AN EQUALITY MASK'S TERMINAL — its retype, or a select-condition compare — is the
+        // `Elementwise(Equal)`, and its inputs are the comparison's own operands (resolved below).
+        // Checked before the 1:1 map, which has no `ArithUitofp` or `ArithCmpf` arm — an unfolded
+        // one falls to the by-name refusal, correctly.
+        let equal = equal_masks.terminal(op);
         // A dtype-convert cast, 1:1 in (op kind, element pair) — see [`convert_kind_of`]. `Err` for
         // an `extf`/`fptosi` whose pair is outside the two recipes (the named refusal lives there);
         // `None` for every other op kind, which falls through to the 1:1 map.
@@ -6939,10 +7106,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .or_else(|| program_of(op.op_type).map(Lowering::Node))
         else {
             return err(format!(
-                "{}: `{:?}` has no 1:1 `Program`, so this door cannot lower it without choosing a \
-                 node kind on the producer's behalf. Either it belongs to a fused kind the producer \
-                 should state by calling that entry point directly, or it needs a `Program` variant",
-                f.name, op.op_type
+                "{}: `{:?}` (`%{}`, reading {:?}) has no 1:1 `Program`, so this door cannot lower \
+                 it without choosing a node kind on the producer's behalf. Either it belongs to a \
+                 fused kind the producer should state by calling that entry point directly, or it \
+                 needs a `Program` variant",
+                f.name,
+                op.op_type,
+                op.result.map_or(-1, |r| i64::from(r.0)),
+                op.operands.iter().map(|v| v.0).collect::<Vec<_>>()
             ));
         };
 
@@ -6952,7 +7123,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // an f32 buffer at an fp16 reservation is half the bytes, aliased onto the next tensor)
         // and to the ELEMENTWISE EMISSION (the stick basis and `dataFormat_` are the dtype's own
         // facts). Read once here so no consumer re-derives it and drifts.
-        let op_df = result_df_of(f.name, op)?;
+        let op_df = match equal_masks.condition_df(op) {
+            Some(df) => df,
+            None => result_df_of(f.name, op)?,
+        };
 
         // THE WEIGHT'S ORIENTATION, PROVEN FROM THE MAPS before any extent is trusted. See
         // [`BOrient`]: the extent guards downstream cannot distinguish the two framings when
@@ -7092,6 +7266,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .iter()
             .map(|v| bcasts.get(v).map_or(1, |b| b.count))
             .collect();
+        // The values the op names, before a spray is read through to its source: a contraction's
+        // sprayed operand is materialized under the spray's own value below.
+        let named_values: Vec<Ssa> = in_values.clone();
         let in_values: Vec<Ssa> = in_values
             .iter()
             .map(|v| bcasts.get(v).map_or(*v, |b| b.src))
@@ -7387,6 +7564,86 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 per_op[i] = r;
             }
         }
+        // ⭐ A SPRAY A CONTRACTION READS IS MATERIALIZED. A spray is addressing — a pointwise op
+        // reads its source in the spray's mode — and a contraction has no such mode: its operand
+        // is a dense tile. So the spray is written once as that tile, by the device's byte move
+        // reading the source in the spray's mode ([`sprayed_value_materializes`]), and the
+        // contraction reads the tile.
+        if matches!(program, Lowering::Node(Program::Matmul) | Lowering::BatchMatmul { .. }) {
+            for i in 0..per_op.len().min(named_values.len()) {
+                let Some(axis) = bcast_axes.get(i).copied().flatten() else {
+                    continue;
+                };
+                let r = sprayed_value_materializes(
+                    k,
+                    layout,
+                    &mut GatherEmit {
+                        sym_id_base,
+                        out: &mut out,
+                        floor,
+                        inter: &mut inter,
+                    },
+                    (named_values[i], axis, per_op[i]),
+                )?;
+                per_op[i] = Region { is_out: false, ..r };
+                bcast_axes[i] = None;
+            }
+        }
+        // ⭐ A PER-ROW SCALAR REPEATED IN A ROW IS A COLUMN, REPEATED. The inner row spray of
+        // per-row scalars (`[K, 1, 1] -> [K, G, block]`) reads each value down `G` rows and along
+        // the stick at once — a three-axis form the card mis-addresses with a broadcast operand
+        // (see `elementwise_by_inner_spray`). So it is the composition of two card-proven forms:
+        // the one-stick column repeated in a row (the inner TILE spray, which that arm lowers as a
+        // row-vector broadcast) into its own `[K·G, 1]` column, then that column as the op's
+        // ordinary per-row `Col` operand.
+        for i in 0..per_op.len().min(bcast_axes.len()) {
+            let Some(BcastAxis::Y(sp)) = bcast_axes[i] else {
+                continue;
+            };
+            if sp.order != crate::emit::SprayOrder::Inner
+                || sp.of != super::lower_ktir_to_superdsc::SprayOf::RowScalars
+            {
+                continue;
+            }
+            let Some(layout) = layout else {
+                return err(format!(
+                    "{}: a per-row scalar repeated in a row needs a `BundleLayout` to hold its \
+                     repeated column",
+                    f.name
+                ));
+            };
+            let src = per_op[i];
+            let lit = crate::extent::Extent::lit;
+            let rows = src.r_len.get() * src.c_len.get() * sp.count;
+            let tid = mint_scratch(k, layout, floor, named_values[i], Scratch::RowScalarColumn);
+            layout.synth(crate::place::SynthId::Act(tid), &[rows, 1]);
+            let column = Region::whole(tid, [lit(rows), lit(1)], true);
+            // The values, one per row: the column the per-row scalars' frame holds them in.
+            let n = src.r_len.get() * src.c_len.get();
+            let values = Region {
+                v_rows: lit(n),
+                r_len: lit(n),
+                r_cover: (0, n),
+                v_cols: lit(1),
+                c_len: lit(1),
+                c_cover: (0, 1),
+                is_out: false,
+                ..src
+            };
+            out.extend(super::lower_ktir_to_superdsc::elementwise(
+                &format!("{}: the per-row scalars `%{}` repeated", f.name, named_values[i].0),
+                Elementwise::Identity,
+                &[values, column],
+                &[Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::inner(sp.count)))],
+                sym_id_base,
+                Some(layout),
+            )?);
+            per_op[i] = Region {
+                is_out: false,
+                ..column
+            };
+            bcast_axes[i] = Some(BcastAxis::Col);
+        }
         let op_gather = 'g: {
             if !declares_index {
                 break 'g None;
@@ -7529,19 +7786,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // result, and the byte proof — only when the direct store is missing, and refuses by name
         // when a live through-path's shapes are unstated: a pair nobody stated passes
         // `same_card_bytes` with neither side proven.
-        let mut through_shape = false;
-        let mut op_dims: Vec<i64> = Vec::new();
-        let mut stored = match plain_store_of(f, op.result) {
-            Some(s) => Some(s),
-            None => match stored_through_shape(f, op)? {
-                Some((store, dims)) => {
-                    through_shape = true;
-                    op_dims = dims;
-                    Some(store)
-                }
-                None => None,
-            },
+        let (mut stored, through) = match store_of_result(f, op)? {
+            Some(StoreOfResult { store, through }) => (Some(store), through),
+            None => (None, None),
         };
+        let through_shape = through.is_some();
+        let op_dims: Vec<i64> = through.unwrap_or_default();
         // ⭐⭐⭐ THE fp8 WEIGHT-SCALE EPILOGUE, ABSORBED AT THE DOT. `matmul_fp8.py` spells the W8A8
         // contraction's scale multiply IN THE KERNEL — `p * ws` between the dot and the store — so
         // the dot's result is never stored directly: without this arm the walk would mint it an
@@ -7688,9 +7938,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // consumers address, so no buffer can be sized for it.
                     if frames.world_of(f, res)? == World::Row && dims.len() < 2 {
                         return err(format!(
-                            "{}: `{:?}`'s result is an intermediate but states no 2-D tensor type, so \
-                             its footprint is unknown and no buffer can be sized for it",
-                            f.name, op.op_type
+                            "{}: `{:?}`'s result `%{}` `{:?}` is an intermediate row vector of rank \
+                             {} — it states no 2-D tensor type, so its footprint is unknown and no \
+                             buffer can be sized for it",
+                            f.name,
+                            op.op_type,
+                            res.0,
+                            dims,
+                            dims.len()
                         ));
                     }
                     // ⭐⭐⭐ A RANK > 2 INTERMEDIATE IS MINTED IN THE FLAT FRAME — every axis but the
@@ -8085,32 +8340,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             lowered += 1;
             continue;
         };
-        let out_tile = store.operands.get(1).copied();
-        let tile = f
-            .operations
-            .iter()
-            .find(|o| o.op_type == OpKind::KtdpConstructAccessTile && o.result == out_tile);
-        // ⭐⭐⭐⭐⭐ THE STORE's OWN TILE IS THE OUTPUT's WINDOW — the load side's own law
-        // ([`region_for_operand`]'s "THE WINDOW IS THE LOAD'S OWN TILE"), stated for the store.
-        // `regions()` keeps the FIRST access tile over each parameter's view and falls back to
-        // the whole view when a corner is not a constant, so a banded program's stores would
-        // hand the body the whole `[v_rows, v_cols]` window: the descriptor would sweep rows the
-        // program never stores and address the band's own rows at the buffer base. The store's
-        // tile states the window, and `windowed_region` resolves it — constants or the per-core
-        // uniform band — through the ONE walk the load side takes, so the two cannot disagree.
-        let Some(tile) = tile else {
-            return err(format!(
-                "{}: `{:?}`'s store names no access tile",
-                f.name, op.op_type
-            ));
-        };
-        let Some(mut o) = region_of_view_operand(k, tile, 0)? else {
-            return err(format!(
-                "{}: `{:?}`'s store names no parameter",
-                f.name, op.op_type
-            ));
-        };
-        o = windowed_region(k, o, tile, layout)?;
+        let mut o = stored_region(k, op, store, layout)?;
         // ⭐ A POINTWISE OP's STORE STATES ITS OWN WINDOW AS ITS EXTENT ([`at_own_extent`]) —
         // the terminal's row basis is then the window it stores (the gelu longhand's `[0, 42)`
         // head block of a 64-row output), never the parameter's whole view: a value's extent
@@ -9214,19 +9444,20 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
             op.op_type,
             OpKind::ArithMulf | OpKind::ArithMinnumf | OpKind::ArithMaxnumf
         );
-        let binary = scalar_side
-            || matches!(
-                op.op_type,
-                OpKind::ArithAddf | OpKind::ArithSubf | OpKind::ArithDivf
-            );
-        let [a, b] = op.operands[..] else { continue };
-        if !binary {
-            continue;
-        }
-        for (x, other) in [(a, b), (b, a)] {
+        // The operands the walk reads as dense splats — [`dense_splat_operands`], the one
+        // statement of which ops those are.
+        for x in dense_splat_operands(f, op) {
             let Some(v) = splat_value(x) else { continue };
-            let absorbed =
-                scalar_side && splat_value(other).is_none() && !bcasts.contains_key(&other);
+            // A multiply/min/max's splat beside a dense, unbroadcast tensor is that op's SCALAR
+            // operand (`ScalarMul`, `ScalarBinary`), never materialized.
+            let absorbed = scalar_side
+                && match op.operands[..] {
+                    [a, b] => {
+                        let other = if a == x { b } else { a };
+                        splat_value(other).is_none() && !bcasts.contains_key(&other)
+                    }
+                    _ => false,
+                };
             if !absorbed && !out.iter().any(|y| y.to_bits() == v.to_bits()) {
                 out.push(v);
             }
@@ -9235,9 +9466,12 @@ pub fn splat_fill_values(f: &IRFunction<'static>) -> Result<Vec<f32>, Error> {
     Ok(out)
 }
 
-/// The splatted float constants a binary float op reads as OPERANDS — the values the walk's body
-/// materializes before its descriptors begin. A contraction's `outs` and a reduction's init are not
-/// among them: those are the op's own seeds, never read as data.
+/// The splatted float constants a float op reads as OPERANDS — the values the walk's body
+/// materializes before its descriptors begin: a binary float op's, a compare's (`equal` reads both
+/// sides as tensors — `slots == j` reads its `j` as a filled buffer), and a select's (`where3`
+/// reads its chosen values as tensors; its condition is a compare's mask, never a float splat). A
+/// contraction's `outs` and a reduction's init are not among them: those are the op's own seeds,
+/// never read as data.
 fn dense_splat_operands(f: &IRFunction<'static>, o: &Operation<'static>) -> Vec<Ssa> {
     if !matches!(
         o.op_type,
@@ -9247,6 +9481,8 @@ fn dense_splat_operands(f: &IRFunction<'static>, o: &Operation<'static>) -> Vec<
             | OpKind::ArithDivf
             | OpKind::ArithMinnumf
             | OpKind::ArithMaxnumf
+            | OpKind::ArithCmpf
+            | OpKind::ArithSelect
     ) {
         return Vec::new();
     }
@@ -10572,6 +10808,51 @@ fn gathered_value_materializes<T: crate::collective::Tp>(
     // ── (3) THE INTERMEDIATE, recorded under the GATHERED VALUE — a later reader of the same value
     // is handed it above — and returned, so the caller puts it at the reader's operand position.
     inter.insert(gathered_result, r);
+    Ok(r)
+}
+
+/// ⭐ A SPRAYED VALUE, WRITTEN AS THE DENSE TILE IT STATES — once per value: the `identity` byte
+/// move over the source in the spray's own mode, into an intermediate minted at the value's flat
+/// frame. The elementwise door owns the mode (and refuses one it cannot address), so this states
+/// only the tile.
+fn sprayed_value_materializes<T: crate::collective::Tp>(
+    k: &KtirNode,
+    layout: Option<&BundleLayout>,
+    emit: &mut GatherEmit<'_, T>,
+    (value, axis, src): (Ssa, BcastAxis, Region),
+) -> Result<Region, Error> {
+    let GatherEmit {
+        sym_id_base,
+        out,
+        floor,
+        inter,
+    } = emit;
+    let f = &k.func;
+    if let Some(r) = inter.get(&value) {
+        return Ok(*r);
+    }
+    let Some(layout) = layout else {
+        return err(format!(
+            "{}: the spray `%{}` a contraction reads needs a `BundleLayout` to hold its \
+             materialized tile -- `layout: None` is the unit-test arm and cannot place one",
+            f.name, value.0
+        ));
+    };
+    let dims = stated_dims(f, value)?;
+    let [rows, cols] = flat_frame(&dims);
+    let lit = crate::extent::Extent::lit;
+    let tid = mint_inter(k, layout, *floor, value);
+    layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
+    let r = Region::whole(tid, [lit(rows), lit(cols)], true);
+    out.extend(super::lower_ktir_to_superdsc::elementwise(
+        &format!("{}: the spray `%{}` materialized", f.name, value.0),
+        Elementwise::Identity,
+        &[Region { is_out: false, ..src }, r],
+        &[Some(axis)],
+        sym_id_base,
+        Some(layout),
+    )?);
+    inter.insert(value, r);
     Ok(r)
 }
 

@@ -7063,6 +7063,7 @@ pub fn op_func_from_str(s: &str) -> OpFunc {
         "tanh" => OpFunc::Tanh,
         "sum" => OpFunc::Sum,
         "max" => OpFunc::Max,
+        "min" => OpFunc::Min,
         "mean" => OpFunc::Mean,
         // The ONLY runtime-supported spelling: plain `exx2` maps to `OpFuncs::EXX2` →
         // exx2_fwd.smc (updatelibrary.cpp). The `exx2_zeromean` spelling ddc can rewrite to

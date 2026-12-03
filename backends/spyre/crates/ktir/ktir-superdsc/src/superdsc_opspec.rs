@@ -471,6 +471,16 @@ impl Df {
             Df::SenUint32 => <SenUint32 as DataFormat>::ELEMS_PER_STICK,
         }
     }
+    /// ⭐ THE STICK PAD-UP, stated once: the whole sticks of this format a `logical`-element axis
+    /// occupies, in elements — [`StickExtent::padding`]'s law, read where the format is a value.
+    /// `Err` only for an empty axis, which occupies no stick.
+    pub fn stick_padded(self, logical: u32) -> Result<u32, String> {
+        let stick = self.elems_per_stick();
+        if logical == 0 {
+            return Err(format!("an axis of 0 elements occupies no {stick}-element {self:?} stick"));
+        }
+        Ok(logical.div_ceil(stick) * stick)
+    }
     /// Bytes per element (`wordLength`) — from the type-level [`DataFormat`] impl.
     pub const fn word_length(self) -> u32 {
         match self {
@@ -541,6 +551,19 @@ impl<DF: DataFormat> StickExtent<DF> {
             elems: extent,
             _df: PhantomData,
         })
+    }
+
+    /// ⭐ THE STICK-PADDED EXTENT — the whole sticks a `logical`-element axis occupies on the
+    /// device. The allocator hands out whole sticks, so a sub-stick axis IS this many elements
+    /// wide in memory, and an op walking it walks the pad lanes too: the vendor pads every
+    /// iteration space to stick alignment (`_get_padded_iteration_space`,
+    /// codegen/superdsc.py:477-507). What the pad lanes hold is the reader's concern, stated once
+    /// per reader: a reduction over the axis masks them with its identity
+    /// (`reduce_coordinate_mask`), a pointwise op computes them unmasked ("Unmasked, the valid
+    /// lanes are correct", `_get_coordinate_mask`), and a contraction over a padded K is refused
+    /// at its own door. `Err` only for an empty axis, which occupies no stick.
+    pub fn padding(logical: u32) -> Result<Self, String> {
+        Self::new(DF::DF.stick_padded(logical)?)
     }
 
     /// Element extent.
@@ -1957,6 +1980,9 @@ pub enum OpFunc {
     AddI32ToI32,
     Sum,
     Max,
+    /// `min` — the same `summeanmaxexx2.ddl` template's row-minimum (`:47`), fp16, its pad lanes
+    /// masked with the template's own `posInf` identity.
+    Min,
     Mean,
     /// ⭐ `exx2` — the machine's OWN fused `mean(x²)` reduce: the same `summeanmaxexx2.ddl` template
     /// [`Mean`] rides (its `%exx2_op` bind, `:50`), computing the square INSIDE the reduce's SFP
@@ -2173,7 +2199,8 @@ impl OpFunc {
             OpFunc::MulI32ToI32 => Some(OpFunc::AddI32ToI32),
             OpFunc::AddI32ToI32 => Some(OpFunc::Sum),
             OpFunc::Sum => Some(OpFunc::Max),
-            OpFunc::Max => Some(OpFunc::Mean),
+            OpFunc::Max => Some(OpFunc::Min),
+            OpFunc::Min => Some(OpFunc::Mean),
             OpFunc::Mean => Some(OpFunc::Exx2),
             OpFunc::Exx2 => Some(OpFunc::Identity),
             OpFunc::Identity => Some(OpFunc::Maximum),
@@ -2277,6 +2304,7 @@ impl OpFunc {
             OpFunc::AddI32ToI32 => "addi32toi32",
             OpFunc::Sum => "sum",
             OpFunc::Max => "max",
+            OpFunc::Min => "min",
             OpFunc::Mean => "mean",
             // The ONLY runtime-supported spelling: plain `exx2` maps to OpFuncs::EXX2 →
             // exx2_fwd.smc (updatelibrary.cpp's libMapping). The `exx2_zeromean` spelling ddc
@@ -2413,7 +2441,11 @@ impl OpFunc {
             // `summeanmaxexx2.ddl` binds the data AND the seeded accumulator — TWO inputs (the reduce
             // fixture: accum is `inputLabeledDs[1]`). The accumulator counts because these rows
             // bind it so ([`OpFunc::reduction_binding`] `Seeded`), so one data operand is the bind.
-            OpFunc::Sum | OpFunc::Max | OpFunc::Mean | OpFunc::Exx2 => Some(2),
+            OpFunc::Sum
+            | OpFunc::Max
+            | OpFunc::Min
+            | OpFunc::Mean
+            | OpFunc::Exx2 => Some(2),
             OpFunc::QuantScalePerTokenFp8 => Some(1),
             // `unary_pipeline.ddl:16` binds clip as `([%type_fp16], [%inptensor], [%outtensor])` —
             // ONE input. Both bounds are external constants, so unlike the seeded reduces there is no
@@ -2437,7 +2469,11 @@ impl OpFunc {
     pub const fn reduction_binding(self) -> ReductionBinding {
         match self {
             // `summeanmaxexx2.ddl`: the accumulator is the output AND `inputLabeledDs[1]`.
-            OpFunc::Sum | OpFunc::Max | OpFunc::Mean | OpFunc::Exx2 => ReductionBinding::Seeded,
+            OpFunc::Sum
+            | OpFunc::Max
+            | OpFunc::Min
+            | OpFunc::Mean
+            | OpFunc::Exx2 => ReductionBinding::Seeded,
             // The contraction's K, the fused per-token scale (`quant_scale_per_token.ddl:41`, an
             // on-chip `ddl.internal_tensor`) and the top-k ring (`topk.ddl:36-37`): the running
             // state is the template's own, so the output is only the output.

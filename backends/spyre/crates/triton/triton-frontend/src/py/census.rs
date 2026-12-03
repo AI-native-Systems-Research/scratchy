@@ -51,6 +51,10 @@ pub const TL_FUNCTIONS: &[&str] = &[
     // `amax(|x|)` (`moe.py`). The floating `math.absf` arm only.
     "abs",
     "arange",
+    // Not in the five-fixture census: the routed experts' one token row stated once per
+    // `tl.dot` row (`moe.py`). An explicit `tt.broadcast`, the op every implicit broadcast
+    // already emits.
+    "broadcast_to",
     "dot",
     "exp",
     // Not in the five-fixture census: the sampler's [1] -> [1, 1] seam (`argmax_first_max.py`).
