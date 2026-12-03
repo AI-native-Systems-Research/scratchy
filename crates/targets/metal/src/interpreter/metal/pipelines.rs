@@ -199,7 +199,7 @@ impl SpecializedPipelines {
         dims: GemmDims,
     ) -> Result<(ComputePipelineState, DispatchShape), PipelineLookupError> {
         let body = gemm_body(dims.m, dims.n, dims.k, self.has_nax);
-        let (key, dispatch) = gemm_pipeline(dtype, dims, body)?;
+        let (key, dispatch) = gemm_pipeline(dtype, dims, body);
         let pipeline = self
             .cache
             .get_or_build(&key)
@@ -230,7 +230,7 @@ pub fn gemm_pipeline(
     dtype: MetalDtype,
     dims: GemmDims,
     body: GemmBody,
-) -> Result<(PipelineKey, DispatchShape), PipelineLookupError> {
+) -> (PipelineKey, DispatchShape) {
     let GemmDims { m, n, k } = dims;
     let gemv = m <= GEMV_MAX_ROWS && n >= GEMV_ROWS;
     // The NAX body's own library and constants: the quantized_qmm_nax kernels read K, N, M as
@@ -252,10 +252,10 @@ pub fn gemm_pipeline(
             ConstantValue::int(1, n as i32),
             ConstantValue::int(2, m as i32),
         ];
-        return Ok((
+        return (
             PipelineKey::new("quantized_qmm_nax", "gemm_nax_bf16_dense", constants),
             dispatch,
-        ));
+        );
     }
     // The kernel, the outputs a threadgroup covers along N (and M), and its threads.
     let (function, tile, threads) = match (dtype, gemv, body) {
@@ -266,9 +266,6 @@ pub fn gemm_pipeline(
         (MetalDtype::Bf16, false, GemmBody::Blocked) => ("gemm_bf16_blocked", 32, 128),
         (MetalDtype::F16, true, _) => ("gemv_f16_specialized", GEMV_ROWS, 256),
         (MetalDtype::Bf16, true, _) => ("gemv_bf16_specialized", GEMV_ROWS, 256),
-        (MetalDtype::Int4, ..) => {
-            return Err(PipelineLookupError::GemmDtypeNotYetWired(MetalDtype::Int4));
-        }
     };
     let dispatch = DispatchShape {
         threadgroups: (
@@ -288,7 +285,7 @@ pub fn gemm_pipeline(
         ConstantValue::uint(1, n),
         ConstantValue::uint(2, k),
     ];
-    Ok((PipelineKey::new("gemm", function, constants), dispatch))
+    (PipelineKey::new("gemm", function, constants), dispatch)
 }
 
 #[derive(Debug)]
@@ -296,13 +293,6 @@ pub enum PipelineLookupError {
     /// `KernelId::Reshape` is metadata-only. Callers should drop it
     /// before reaching this layer; the lowering pass already does so.
     MetadataOnly(KernelId),
-    /// Caller asked for a dtype the pipeline cache can't resolve yet.
-    /// Currently used for `MetalDtype::Int4` — the AWQ / GPTQ dequant
-    /// path needs different binding shapes (packed u32 + group scales)
-    /// so a single symbol picker can't transparently model it.
-    DtypeNotYetWired(KernelId, MetalDtype),
-    /// A dense GEMM at a dtype no GEMM kernel takes.
-    GemmDtypeNotYetWired(MetalDtype),
     /// Cache build error (shader compile, function constant mismatch,
     /// pipeline state construction). The wrapped variant carries the
     /// underlying message verbatim.
@@ -316,16 +306,6 @@ impl std::fmt::Display for PipelineLookupError {
                 f,
                 "specialized pipeline lookup: {k:?} is a metadata-only op (lowering should drop it)"
             ),
-            Self::DtypeNotYetWired(k, d) => write!(
-                f,
-                "specialized pipeline lookup: kernel {k:?} dtype {d:?} not yet wired"
-            ),
-            Self::GemmDtypeNotYetWired(d) => {
-                write!(
-                    f,
-                    "specialized pipeline lookup: dense GEMM dtype {d:?} not yet wired"
-                )
-            }
             Self::Build(e) => write!(f, "specialized pipeline build: {e}"),
         }
     }
@@ -372,8 +352,7 @@ mod tests {
                 k: 2048,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.library_name, "quantized_qmm_nax");
         assert_eq!(key.kernel_name, "gemm_nax_bf16_dense");
         assert_eq!(
@@ -401,8 +380,7 @@ mod tests {
                 k: 2048,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.kernel_name, "gemv_bf16_specialized");
         assert_eq!(shape.threads_per_threadgroup, (256, 1, 1));
         let (key, _) = gemm_pipeline(
@@ -413,8 +391,7 @@ mod tests {
                 k: 2000,
             },
             GemmBody::Nax,
-        )
-        .expect("gemm key");
+        );
         assert_eq!(key.kernel_name, "gemm_bf16_specialized");
         // F16 has no NAX or blocked body: every body's key is the 8×8-tile GEMM's.
         for body in GemmBody::ALL {
@@ -426,8 +403,7 @@ mod tests {
                     k: 2048,
                 },
                 body,
-            )
-            .expect("gemm key");
+            );
             assert_eq!(key.kernel_name, "gemm_f16_specialized");
         }
     }
@@ -460,9 +436,6 @@ mod tests {
         bucket_m: u32,
         dtype: MetalDtype,
     ) -> Result<(&'static str, &'static str), PipelineLookupError> {
-        if matches!(dtype, MetalDtype::Int4) {
-            return Err(PipelineLookupError::DtypeNotYetWired(kernel, dtype));
-        }
         Ok(match (kernel, dtype) {
             (KernelId::Embed, MetalDtype::F16) => ("embed", "embed_f16_specialized"),
             (KernelId::Embed, MetalDtype::Bf16) => ("embed", "embed_bf16_specialized"),
@@ -653,7 +626,6 @@ mod tests {
                      `pipeline_for_command(cmd)` directly"
                 );
             }
-            (_, MetalDtype::Int4) => unreachable!("Int4 filtered at fn entry"),
         })
     }
 
@@ -4182,7 +4154,6 @@ mod tests {
         let symbol = match dtype {
             MetalDtype::F16 => "fused_gate_up_silu_mul_gemm_steel_f16_specialized",
             MetalDtype::Bf16 => "fused_gate_up_silu_mul_gemm_steel_bf16_specialized",
-            MetalDtype::Int4 => unreachable!("int4 not exercised by this test"),
         };
         let key = PipelineKey::new(
             "fused_gate_up_silu_mul",
@@ -4268,7 +4239,6 @@ mod tests {
         let elem_bytes = match dtype {
             MetalDtype::F16 => std::mem::size_of::<half::f16>(),
             MetalDtype::Bf16 => std::mem::size_of::<half::bf16>(),
-            MetalDtype::Int4 => unreachable!(),
         };
         let (input_buf, weight_buf) = match dtype {
             MetalDtype::F16 => (
@@ -4279,7 +4249,6 @@ mod tests {
                 alloc_bf16(&device, &input_data),
                 alloc_bf16(&device, &weight_data),
             ),
-            MetalDtype::Int4 => unreachable!(),
         };
         let output_buf = alloc_zero(&device, m * n, elem_bytes);
 
@@ -4328,7 +4297,6 @@ mod tests {
                     .map(|&v| half::bf16::from_f32(v).to_f32())
                     .collect(),
             ),
-            MetalDtype::Int4 => unreachable!(),
         };
         let gate_w = &weight_round[0..n * k];
         let up_w = &weight_round[n * k..2 * n * k];
@@ -4354,7 +4322,6 @@ mod tests {
         let output_metal = match dtype {
             MetalDtype::F16 => read_f16(&output_buf, output_cpu.len()),
             MetalDtype::Bf16 => read_bf16(&output_buf, output_cpu.len()),
-            MetalDtype::Int4 => unreachable!(),
         };
 
         // K=2048 reduction; bf16 has 7-bit mantissa → larger drift
@@ -4363,7 +4330,6 @@ mod tests {
         let tol: f32 = match dtype {
             MetalDtype::F16 => 5e-2,
             MetalDtype::Bf16 => 1e-1,
-            MetalDtype::Int4 => unreachable!(),
         };
         let mut max_diff: f32 = 0.0;
         for i in 0..output_cpu.len() {

@@ -1272,7 +1272,6 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
         // AttnDecode arm of `lower_compute`. No SubtileTape loop bracket.
         let h = builder.alloc_slot();
         let w = builder.compute_to(node.id, h, &inputs_built);
-        written[nid as usize] = Some(w);
         // Record this node as the writer of its output tensor (mirrors
         // predecessors() so subsequent nodes can find their producers).
         writers[node.output.tensor.0 as usize].push((nid, node.output.region));
@@ -1295,8 +1294,9 @@ pub fn lower_dag_to_tape<F: crate::subtile_ir::RopeForm>(
         // codec's staging writes a runtime buffer, not a value) holds its slot while it computes
         // only; left to the sweep below, its slot would outlive every layer body and trail the tape.
         if consumer_remaining[nid as usize] == 0 && node.output.tensor != graph.result {
-            let effect = written[nid as usize].take().expect("written above");
-            builder.free_slot(effect);
+            builder.free_slot(w);
+        } else {
+            written[nid as usize] = Some(w);
         }
     }
 

@@ -2290,10 +2290,10 @@ pub fn load_consts_of_ir<F: RopeForm>(
     // reciprocal — are PER-STEP operands the runtime binds every decode step;
     // they are deliberately NOT in this list (a load-time constant staged
     // over them would freeze one draw's seed into every step).
-    let mut mints = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::Sample { .. }));
+    let mut mints = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::Sample { vocab, rows } => Some((n, vocab, rows)),
+        _ => None,
+    });
     let sample: Vec<_> = match (mints.next(), mints.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
@@ -2303,10 +2303,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     .to_string(),
             ));
         }
-        (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
-                unreachable!("the filter matched a Sample")
-            };
+        (Some((node, vocab, rows)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 26,
@@ -2347,10 +2344,10 @@ pub fn load_consts_of_ir<F: RopeForm>(
     // operands 1 and 2 of the kind), staged ONCE at load exactly like the
     // sampler's nine. A second ChainStage is a build error, not a
     // last-write-wins — the same one-node law the Sample arm states.
-    let mut stages = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::ChainStage { .. }));
+    let mut stages = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::ChainStage { pad_vocab, k, .. } => Some((n, pad_vocab, k)),
+        _ => None,
+    });
     let chain: Vec<(u32, crate::wiring::LoadConst)> = match (stages.next(), stages.next()) {
         (None, _) => Vec::new(),
         (Some(_), Some(_)) => {
@@ -2360,10 +2357,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     .to_string(),
             ));
         }
-        (Some(node), None) => {
-            let SubOp::ChainStage { pad_vocab, k, .. } = node.op else {
-                unreachable!("the filter matched a ChainStage")
-            };
+        (Some((node, pad_vocab, k)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 5,
@@ -2554,10 +2548,10 @@ pub fn staggered_of_ir<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 pub fn sample_seat_of_ir<F: RopeForm>(
     ir: &SubtileIR<F>,
 ) -> Result<Option<crate::wiring::SampleSeat>, SuperDscError> {
-    let mut mints = ir
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.op, SubOp::Sample { .. }));
+    let mut mints = ir.nodes.iter().filter_map(|n| match n.op {
+        SubOp::Sample { vocab, rows } => Some((n, vocab, rows)),
+        _ => None,
+    });
     match (mints.next(), mints.next()) {
         (None, _) => Ok(None),
         (Some(_), Some(_)) => Err(SuperDscError(
@@ -2565,10 +2559,7 @@ pub fn sample_seat_of_ir<F: RopeForm>(
              means two mints ran over one graph"
                 .to_string(),
         )),
-        (Some(node), None) => {
-            let SubOp::Sample { vocab, rows } = node.op else {
-                unreachable!("the filter matched a Sample")
-            };
+        (Some((node, vocab, rows)), None) => {
             assert_eq!(
                 node.inputs.len(),
                 26,

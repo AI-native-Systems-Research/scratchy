@@ -212,32 +212,26 @@ pub fn uniform_corners(body: &[Op], index: &DefIndex, landmark: Ssa) -> HashMap<
                 let fb = out.get(&b).copied();
                 let ka = const_int_index(index, a);
                 let kb = const_int_index(index, b);
-                match op.kind {
-                    OpKind::ArithAddi => match (fa, fb, ka, kb) {
-                        (Some(x), Some(y), _, _) => {
-                            compose(x.stride.checked_add(y.stride), x.base.checked_add(y.base))
-                        }
-                        (Some(x), None, _, Some(c)) => {
-                            compose(Some(x.stride), x.base.checked_add(c))
-                        }
-                        (None, Some(y), Some(c), _) => {
-                            compose(Some(y.stride), y.base.checked_add(c))
-                        }
-                        _ => None,
-                    },
+                match (&op.kind, fa, fb, ka, kb) {
+                    (OpKind::ArithAddi, Some(x), Some(y), _, _) => {
+                        compose(x.stride.checked_add(y.stride), x.base.checked_add(y.base))
+                    }
+                    (OpKind::ArithAddi, Some(x), None, _, Some(c)) => {
+                        compose(Some(x.stride), x.base.checked_add(c))
+                    }
+                    (OpKind::ArithAddi, None, Some(y), Some(c), _) => {
+                        compose(Some(y.stride), y.base.checked_add(c))
+                    }
                     // A product of two position terms is quadratic, not uniform: only
                     // mul by a CONSTANT propagates. This is the one op family where
                     // the recognizer is deliberately narrower than the arithmetic.
-                    OpKind::ArithMuli => match (fa, fb, ka, kb) {
-                        (Some(x), None, _, Some(c)) => {
-                            compose(x.stride.checked_mul(c), x.base.checked_mul(c))
-                        }
-                        (None, Some(y), Some(c), _) => {
-                            compose(y.stride.checked_mul(c), y.base.checked_mul(c))
-                        }
-                        _ => None,
-                    },
-                    _ => unreachable!("the outer match admits only these two kinds"),
+                    (OpKind::ArithMuli, Some(x), None, _, Some(c)) => {
+                        compose(x.stride.checked_mul(c), x.base.checked_mul(c))
+                    }
+                    (OpKind::ArithMuli, None, Some(y), Some(c), _) => {
+                        compose(y.stride.checked_mul(c), y.base.checked_mul(c))
+                    }
+                    _ => None,
                 }
             }
             _ => None,

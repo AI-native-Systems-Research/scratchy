@@ -351,19 +351,18 @@ impl ModelRunnerOutput {
         }
     }
 
-    /// Build from pre-ordered req_ids and per-request token IDs.
+    /// Build from pre-ordered requests, each with the token its step sampled (`None`: a step
+    /// that samples none, an intermediate prefill chunk, carries no token).
     ///
     /// More efficient than `from_token_map` — avoids the intermediate HashMap
-    /// and its String clones. `req_ids` and `token_ids` must have the same length
-    /// and be in the same order.
-    pub fn from_ordered(req_ids: Vec<String>, token_ids: Vec<u32>) -> Self {
-        debug_assert_eq!(req_ids.len(), token_ids.len());
-        let mut req_id_to_index = HashMap::with_capacity(req_ids.len());
-        let mut sampled_token_ids = Vec::with_capacity(req_ids.len());
-        for (idx, id) in req_ids.iter().enumerate() {
-            req_id_to_index.insert(id.clone(), idx);
-            sampled_token_ids.push(vec![token_ids[idx]]);
-        }
+    /// and its String clones.
+    pub fn from_ordered(rows: impl IntoIterator<Item = (String, Option<u32>)>) -> Self {
+        let (req_ids, sampled_token_ids): (Vec<String>, Vec<Vec<u32>>) = (rows.into_iter())
+            .map(|(id, token)| (id, token.into_iter().collect()))
+            .unzip();
+        let req_id_to_index = (req_ids.iter().enumerate())
+            .map(|(idx, id)| (id.clone(), idx))
+            .collect();
         Self {
             req_ids,
             req_id_to_index,

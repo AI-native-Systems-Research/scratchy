@@ -136,109 +136,6 @@ pub fn kernel_values<'a>(
     // has no single head dim or θ, and the model-wide pair this used to read
     // built every table from the WRONG class's facts.
     let (rows, h) = (shape.rows, inp.hidden);
-    // ⭐⭐⭐ THE PAGED STEP, SERVED BEFORE THE f32 TAIL because all but one of its tables are not
-    // floats at all.
-    //
-    // ⛔ A PAGED STEP WITH NO TABLES IS A REFUSAL, NOT AN EMPTY BUFFER. An unstaged page table reads
-    // as ZERO, and page 0 is a real page: every block of the walk would read page 0's keys, and the
-    // write would scatter this request's keys into it. Fluent, wrong and silent, so the absence is
-    // named here rather than filled in.
-    if let ForwardKernel::Paged = step.kernel {
-        let tid = step.tensor.tid();
-        let cards = inp.paged.ok_or_else(|| {
-            format!(
-                "paged step t{tid} on a forward with no KV blocks: an unstaged page table reads as \
-                 ZERO, and page 0 is a REAL page — every block would read page 0's keys"
-            )
-        })?;
-        // ⭐ THE CLASS'S OWN SET — a hybrid model's classes each stage their own tables, and the
-        // tid names which class's set this step reads.
-        if let Some((_, mask)) = cards
-            .iter()
-            .flat_map(|c| c.masks.iter())
-            .find(|(m, _)| *m == tid)
-        {
-            return Ok(Staged::Table(Box::new(mask)));
-        }
-        return cards
-            .iter()
-            .find_map(|c| c.words(tid))
-            .map(|w| Staged::I32(w.to_vec()))
-            .ok_or_else(|| {
-                format!(
-                    "paged step t{tid}: no class's step staged such a table — the forward's step \
-                     and the bundle's are not one step"
-                )
-            });
-    }
-    // ⭐⭐⭐ THE CHAINED HEAD'S SEED — also raw u32 words served before the f32
-    // tail: the sticks carry u32 lane values an f32 arm would round, and the
-    // seed is the ONE decompose derivation's host half (`t>>6` / `t&63` off
-    // the token this step feeds — the same arithmetic the staged tables and
-    // the mint's reference state). A ChainSeed step on a prefill forward, or
-    // a step naming a tensor the chain does not, is a refusal: the sticks are
-    // the gather's only index, and an unstaged or mis-staged one gathers the
-    // wrong row silently.
-    if let ForwardKernel::ChainSeed = step.kernel {
-        let ForwardPhase::Decode { chain } = shape.phase else {
-            return Err(
-                "ChainSeed step on a prefill forward — the sticks are the gather's only index, so \
-                 a step the phase does not back is a tape/wiring desync"
-                    .to_string(),
-            );
-        };
-        let toks = inp.chain_seeds.ok_or_else(|| {
-            "ChainSeed step on a forward whose seeds are the card's own — the launcher skips the \
-             bind on an OnCard launch, so reaching kernel_values with none is a tape/launcher desync"
-                .to_string()
-        })?;
-        if toks.is_empty() {
-            return Err(
-                "ChainSeed step on a forward with no token to seed from — the sticks are the \
-                 gather's only index, and an unstaged one gathers the wrong row silently"
-                    .to_string(),
-            );
-        }
-        let is_s = step.tensor == PlaceId::Act(chain.s_src);
-        if !is_s && step.tensor != PlaceId::Act(chain.l_src) {
-            return Err(format!(
-                "ChainSeed step on t{} — the chain names t{} (s) and t{} (l), and a seed landing \
-                 anywhere else is a stick the gather never reads",
-                step.tensor.tid(),
-                chain.s_src,
-                chain.l_src
-            ));
-        }
-        // ⭐ THE SEEDS ARE PER-REQUEST-ROW AT THE LAUNCH'S OWN WIDTH — the ONE
-        // per-row spelling (`chain_s_seed` / `chain_l_seed`, the same fns the
-        // emulator's twin push calls): row r carries ITS OWN token's decompose,
-        // pad rows repeat the last real token's, and the s seed is
-        // `[rows, lanes]` while the l seed is `[rows·l_sticks, lanes]` — the
-        // placement shapes the mint states and the doors cross-check. The OLD
-        // solo spelling staged `tokens.first()` and ONE stick — row 0's — at
-        // every width, leaving every later row's sticks unstaged (an unstaged
-        // index reads whatever was there, a fluent wrong row). At `rows == 1`
-        // the per-row spelling IS the solo one byte-for-byte, so the W=1
-        // byte-identity rides the same construction rather than a width branch.
-        return Ok(Staged::ChainSeed(ChainSeed {
-            chain,
-            is_s,
-            toks: toks.iter().map(|&t| t as u32).collect(),
-            rows,
-        }));
-    }
-    // ⭐ SERVED BEFORE THE OWNED TAIL, because a constant is not COMPUTED here — it is a table
-    // the macro put in the binary, and the arms below all build their rows. Routing it through
-    // them cost a copy of `2·hd²` floats per token for the identity and rope-P kernels alone.
-    if let ForwardKernel::Const(i) = step.kernel {
-        return Ok(Staged::F32(
-            inp.consts
-                .get(i)
-                .ok_or_else(|| format!("no constant {i}"))?
-                .1
-                .to_cow(),
-        ));
-    }
     // The layout every per-step table is staged at: the card's own, or row-major when the caller
     // stages row-major (the two coincide at one row — see [`stick_scatter`]).
     let layout = |cols: usize| {
@@ -292,9 +189,109 @@ pub fn kernel_values<'a>(
                 table,
             })
         }
-        ForwardKernel::Paged => unreachable!("served above, where its index words stay INTEGERS"),
-        ForwardKernel::Const(_) => unreachable!("served above, where it is borrowed not built"),
-        ForwardKernel::ChainSeed => unreachable!("served above, where it stays a raw word"),
+        // ⭐⭐⭐ THE PAGED STEP STAGES ITS OWN KIND, not a built table, because all but one of its
+        // tables are not floats at all.
+        //
+        // ⛔ A PAGED STEP WITH NO TABLES IS A REFUSAL, NOT AN EMPTY BUFFER. An unstaged page table
+        // reads as ZERO, and page 0 is a real page: every block of the walk would read page 0's
+        // keys, and the write would scatter this request's keys into it. Fluent, wrong and silent,
+        // so the absence is named here rather than filled in.
+        ForwardKernel::Paged => {
+            let tid = step.tensor.tid();
+            let cards = inp.paged.ok_or_else(|| {
+                format!(
+                    "paged step t{tid} on a forward with no KV blocks: an unstaged page table reads as \
+                     ZERO, and page 0 is a REAL page — every block would read page 0's keys"
+                )
+            })?;
+            // ⭐ THE CLASS'S OWN SET — a hybrid model's classes each stage their own tables, and
+            // the tid names which class's set this step reads.
+            if let Some((_, mask)) = cards
+                .iter()
+                .flat_map(|c| c.masks.iter())
+                .find(|(m, _)| *m == tid)
+            {
+                return Ok(Staged::Table(Box::new(mask)));
+            }
+            return cards
+                .iter()
+                .find_map(|c| c.words(tid))
+                .map(|w| Staged::I32(w.to_vec()))
+                .ok_or_else(|| {
+                    format!(
+                        "paged step t{tid}: no class's step staged such a table — the forward's step \
+                         and the bundle's are not one step"
+                    )
+                });
+        }
+        // ⭐ BORROWED, NOT BUILT, because a constant is not COMPUTED here — it is a table
+        // the macro put in the binary, and the table arms all build their rows. Routing it through
+        // them cost a copy of `2·hd²` floats per token for the identity and rope-P kernels alone.
+        ForwardKernel::Const(i) => {
+            return Ok(Staged::F32(
+                inp.consts
+                    .get(i)
+                    .ok_or_else(|| format!("no constant {i}"))?
+                    .1
+                    .to_cow(),
+            ));
+        }
+        // ⭐⭐⭐ THE CHAINED HEAD'S SEED — also raw u32 words staged as their own
+        // kind, not a built table: the sticks carry u32 lane values an f32 arm would round, and the
+        // seed is the ONE decompose derivation's host half (`t>>6` / `t&63` off
+        // the token this step feeds — the same arithmetic the staged tables and
+        // the mint's reference state). A ChainSeed step on a prefill forward, or
+        // a step naming a tensor the chain does not, is a refusal: the sticks are
+        // the gather's only index, and an unstaged or mis-staged one gathers the
+        // wrong row silently.
+        ForwardKernel::ChainSeed => {
+            let ForwardPhase::Decode { chain } = shape.phase else {
+                return Err(
+                    "ChainSeed step on a prefill forward — the sticks are the gather's only index, so \
+                     a step the phase does not back is a tape/wiring desync"
+                        .to_string(),
+                );
+            };
+            let toks = inp.chain_seeds.ok_or_else(|| {
+                "ChainSeed step on a forward whose seeds are the card's own — the launcher skips the \
+                 bind on an OnCard launch, so reaching kernel_values with none is a tape/launcher desync"
+                    .to_string()
+            })?;
+            if toks.is_empty() {
+                return Err(
+                    "ChainSeed step on a forward with no token to seed from — the sticks are the \
+                     gather's only index, and an unstaged one gathers the wrong row silently"
+                        .to_string(),
+                );
+            }
+            let is_s = step.tensor == PlaceId::Act(chain.s_src);
+            if !is_s && step.tensor != PlaceId::Act(chain.l_src) {
+                return Err(format!(
+                    "ChainSeed step on t{} — the chain names t{} (s) and t{} (l), and a seed landing \
+                     anywhere else is a stick the gather never reads",
+                    step.tensor.tid(),
+                    chain.s_src,
+                    chain.l_src
+                ));
+            }
+            // ⭐ THE SEEDS ARE PER-REQUEST-ROW AT THE LAUNCH'S OWN WIDTH — the ONE
+            // per-row spelling (`chain_s_seed` / `chain_l_seed`, the same fns the
+            // emulator's twin push calls): row r carries ITS OWN token's decompose,
+            // pad rows repeat the last real token's, and the s seed is
+            // `[rows, lanes]` while the l seed is `[rows·l_sticks, lanes]` — the
+            // placement shapes the mint states and the doors cross-check. The OLD
+            // solo spelling staged `tokens.first()` and ONE stick — row 0's — at
+            // every width, leaving every later row's sticks unstaged (an unstaged
+            // index reads whatever was there, a fluent wrong row). At `rows == 1`
+            // the per-row spelling IS the solo one byte-for-byte, so the W=1
+            // byte-identity rides the same construction rather than a width branch.
+            return Ok(Staged::ChainSeed(ChainSeed {
+                chain,
+                is_s,
+                toks: toks.iter().map(|&t| t as u32).collect(),
+                rows,
+            }));
+        }
         ForwardKernel::Decode => {
             return Err("Decode is a device step, not a host call".to_string());
         }

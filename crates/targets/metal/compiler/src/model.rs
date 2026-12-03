@@ -2590,8 +2590,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 crate::__gpu::dtype::DType::F16,
                             ::scratchy_target_metal::interpreter::metal::MetalDtype::Bf16 =>
                                 crate::__gpu::dtype::DType::BF16,
-                            ::scratchy_target_metal::interpreter::metal::MetalDtype::Int4 =>
-                                ::core::unreachable!("Int4 has no logits dtype"),
                         };
                         // Null where the logits are a sparse (private) slot the host cannot read:
                         // the GPU's argmax and sampler bind the buffer, and a pool whose owner

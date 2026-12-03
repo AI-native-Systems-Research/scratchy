@@ -1410,25 +1410,14 @@ impl<A: DeviceAllocator> GpuWeights<A> {
 
         let src = cpu_ref.data();
         let mut buf = vec![0u8; new_size_bytes];
-        match dim {
-            0 => {
-                // Padding rows: copy old `[d0_old, d1] * elem` bytes
-                // to leading slice; trailing rows stay zero.
-                let copy_bytes = old_shape[0] * old_shape[1] * elem;
-                buf[..copy_bytes].copy_from_slice(&src[..copy_bytes]);
-            }
-            1 => {
-                // Padding cols: per-row copy of `d1_old * elem` bytes
-                // into the first `d1_old * elem` of each padded row.
-                let src_row = old_shape[1] * elem;
-                let dst_row = new_shape[1] * elem;
-                let rows = old_shape[0];
-                for r in 0..rows {
-                    let s = &src[r * src_row..(r + 1) * src_row];
-                    buf[r * dst_row..r * dst_row + src_row].copy_from_slice(s);
-                }
-            }
-            _ => unreachable!(),
+        // Each old row's `d1_old * elem` bytes land at the head of its padded
+        // row: padding cols leaves each row's tail zero, padding rows (equal
+        // widths) lays the old rows down contiguously and leaves the trailing
+        // rows zero.
+        let src_row = old_shape[1] * elem;
+        let dst_row = new_shape[1] * elem;
+        for r in 0..old_shape[0] {
+            buf[r * dst_row..][..src_row].copy_from_slice(&src[r * src_row..][..src_row]);
         }
 
         cpu_ref.mmap = None;

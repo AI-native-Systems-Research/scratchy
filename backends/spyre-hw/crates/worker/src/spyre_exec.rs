@@ -417,9 +417,12 @@ impl Worker for SpyreWorker {
                 .copied()
                 .unwrap_or(0);
             let start = cr.num_computed_tokens.get(i).copied().unwrap_or(0) as usize;
-            if n <= 1 || !requests.contains_key(id) {
+            if n <= 1 {
                 continue;
             }
+            let Some(draw) = requests.get(id).map(|r| r.draw) else {
+                continue;
+            };
             let prompt_len = input_batch.prompt_len(id);
             let toks: Vec<usize> = (start..start + n)
                 .map(|p| {
@@ -433,7 +436,6 @@ impl Worker for SpyreWorker {
                 .block_table(id)
                 .map(scratchy_target_spyre::paged_step::request_pages)
                 .unwrap_or_default();
-            let draw = requests.get(id).expect("checked contains_key").draw;
             wave.push(PackedTail {
                 id: id.clone(),
                 start,
@@ -840,11 +842,11 @@ impl Worker for SpyreWorker {
         // resolver knocks, THEN waits — in that order, because a resolver that waited first
         // would block the one thread that can fill the cells.
         #[cfg(feature = "spyre-hw")]
-        if !owed_rows.is_empty() {
+        if let Some(last_row) = owed_rows.last() {
             if let Some(door) = self.drain_door.clone() {
                 // The knock names the LAST row's cell, so the drain pops every older piece on
                 // the way to it — submission order, one pop, one path.
-                let last = owed_rows.last().expect("checked non-empty").cell.clone();
+                let last = last_row.cell.clone();
                 let req_ids: Vec<String> = owed_rows.iter().map(|r| r.id.clone()).collect();
                 let rows = owed_rows;
                 let resolver = move || -> Result<Vec<u32>, String> {
@@ -887,14 +889,9 @@ impl Worker for SpyreWorker {
 
         // One sampled token per request, in processing order; intermediate
         // prefill chunks (None) carry no token.
-        let tokens: Vec<u32> = sampled.iter().map(|s| s.unwrap_or(0)).collect();
-        let mut out = ModelRunnerOutput::from_ordered(order, tokens);
-        for (idx, s) in sampled.iter().enumerate() {
-            if s.is_none() {
-                out.sampled_token_ids[idx].clear();
-            }
-        }
-        Ok(out)
+        Ok(ModelRunnerOutput::from_ordered(
+            order.into_iter().zip(sampled),
+        ))
     }
 
     fn shutdown(&mut self) {

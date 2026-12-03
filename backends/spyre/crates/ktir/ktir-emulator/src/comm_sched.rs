@@ -603,53 +603,49 @@ impl CommOp for InterTileReduce {
         // The ring spans the WHOLE workgroup in id order (origin tracking masks
         // the fold to in-plan producers). Single-core workgroup: no comm.
         let n = self.num_cores;
-        // `Init` is handled without holding a `&mut self.state` borrow across the
-        // `&self` plan/reshape calls; `Running` extracts its scalars up front and
-        // re-stores after `combine` (which needs `&self`), so no borrow spans it.
-        if matches!(self.state, RingState::Init) {
-            let is_prod = self.plan.is_producer(ctx.core_id);
-            // Seed: real partial for producers, identity for non-producers.
-            let seed = if is_prod {
-                self.local_partial
-                    .clone()
-                    .ok_or("ktdp.inter_tile_reduce: producer core has no partial")?
-            } else {
-                self.identity.clone()
-            };
-            if n <= 1 {
-                // Lone core: result is the seed (folded with nothing).
-                let out = if self.plan.is_consumer(ctx.core_id) {
-                    Some(Value::Tile(self.reshape_result(seed)?))
+        // The `Init` arm binds nothing, so no borrow of `self.state` spans its `&self`
+        // plan/reshape calls or its `self.state` store; `Running` extracts its scalars up
+        // front (ending the borrow) and re-stores after `combine` (which needs `&self`).
+        let (cur_result, rounds_left, next_core, prev_core) = match self.state {
+            RingState::Init => {
+                let is_prod = self.plan.is_producer(ctx.core_id);
+                // Seed: real partial for producers, identity for non-producers.
+                let seed = if is_prod {
+                    self.local_partial
+                        .clone()
+                        .ok_or("ktdp.inter_tile_reduce: producer core has no partial")?
                 } else {
-                    None
+                    self.identity.clone()
                 };
-                return Ok(CommStep::Done(Box::new(out)));
+                if n <= 1 {
+                    // Lone core: result is the seed (folded with nothing).
+                    let out = if self.plan.is_consumer(ctx.core_id) {
+                        Some(Value::Tile(self.reshape_result(seed)?))
+                    } else {
+                        None
+                    };
+                    return Ok(CommStep::Done(Box::new(out)));
+                }
+                let next_core = (ctx.core_id + 1) % n;
+                let prev_core = (ctx.core_id + n - 1) % n;
+                // Round 1: inject the local seed onto the wire, wait for prev.
+                ctx.send_to(next_core, seed.clone());
+                self.state = RingState::Running {
+                    result: seed.clone(),
+                    to_forward: seed,
+                    rounds_left: n - 1,
+                    next_core,
+                    prev_core,
+                };
+                return Ok(CommStep::Recv(RecvRequest { src: prev_core }));
             }
-            let next_core = (ctx.core_id + 1) % n;
-            let prev_core = (ctx.core_id + n - 1) % n;
-            // Round 1: inject the local seed onto the wire, wait for prev.
-            ctx.send_to(next_core, seed.clone());
-            self.state = RingState::Running {
-                result: seed.clone(),
-                to_forward: seed,
-                rounds_left: n - 1,
-                next_core,
-                prev_core,
-            };
-            return Ok(CommStep::Recv(RecvRequest { src: prev_core }));
-        }
-
-        // Running: pull out the scalars (ends the `&mut self.state` borrow before
-        // the `&self` combine/plan/reshape calls below).
-        let (cur_result, rounds_left, next_core, prev_core) = match &self.state {
             RingState::Running {
-                result,
+                ref result,
                 rounds_left,
                 next_core,
                 prev_core,
                 ..
-            } => (result.clone(), *rounds_left, *next_core, *prev_core),
-            RingState::Init => unreachable!("handled above"),
+            } => (result.clone(), rounds_left, next_core, prev_core),
         };
         let received =
             incoming.ok_or("ktdp.inter_tile_reduce: resumed without an incoming tile")?;
@@ -1086,58 +1082,53 @@ impl RegionCommDriver {
         ops: &[Operation<'static>],
         ctx: &mut CoreContext,
     ) -> Result<FrameStep, String> {
-        let is_for = matches!(self.frames[frame_idx], RegionFrame::For { .. });
-        if is_for {
-            // Take the captured scf.yield value (a Tuple), pop the body scope, then
-            // rebind the yields as iter_args in the parent scope for the next
-            // iteration. The yielded tile's LX is freed on pop and re-charged on
-            // rebind — the #118 carry-tile lifetime, alias-aware.
-            let (names, yielded) = match &mut self.frames[frame_idx] {
-                RegionFrame::For {
-                    iter_arg_names,
-                    pending_yield,
-                    scope_open,
-                    ..
-                } => {
-                    *scope_open = false;
-                    (iter_arg_names.clone(), pending_yield.take())
-                }
-                _ => unreachable!(),
+        // Close the frame's body scope and take its captured scf.yield value. An scf.for also
+        // hands back its iter_arg names, to rebind the yields for the next iteration.
+        let (yielded, rebind) = match &mut self.frames[frame_idx] {
+            RegionFrame::For {
+                iter_arg_names,
+                pending_yield,
+                scope_open,
+                ..
+            } => {
+                *scope_open = false;
+                (pending_yield.take(), Some(iter_arg_names.clone()))
+            }
+            RegionFrame::If {
+                pending_yield,
+                scope_open,
+                ..
+            } => {
+                *scope_open = false;
+                (pending_yield.take(), None)
+            }
+        };
+        ctx.pop_scope();
+        let Some(names) = rebind else {
+            // scf.if completes.
+            self.pop_frame_with_result(frame_idx, ops, ctx, yielded)?;
+            return Ok(FrameStep::Continue);
+        };
+        // scf.for: rebind the yields (a Tuple) as iter_args in the parent scope for the next
+        // iteration. The yielded tile's LX is freed on pop and re-charged on rebind — the #118
+        // carry-tile lifetime, alias-aware.
+        if let Some(yielded) = yielded {
+            let vals = match yielded {
+                Value::Tuple(v) => v,
+                single => vec![single],
             };
-            ctx.pop_scope();
-            if let Some(yielded) = yielded {
-                let vals = match yielded {
-                    Value::Tuple(v) => v,
-                    single => vec![single],
-                };
-                for (&name, val) in names.iter().zip(vals.iter()) {
-                    ctx.set_value(name, val.clone());
-                    if let Value::Tile(t) = val {
-                        ctx.track_lx_tile(name, t)?;
-                    }
-                }
-                if let RegionFrame::For { current_values, .. } = &mut self.frames[frame_idx] {
-                    *current_values = vals;
+            for (&name, val) in names.iter().zip(vals.iter()) {
+                ctx.set_value(name, val.clone());
+                if let Value::Tile(t) = val {
+                    ctx.track_lx_tile(name, t)?;
                 }
             }
-            // Next iteration starts on the next run_frame (scope_open == false).
-            Ok(FrameStep::Continue)
-        } else {
-            let yielded = match &mut self.frames[frame_idx] {
-                RegionFrame::If {
-                    pending_yield,
-                    scope_open,
-                    ..
-                } => {
-                    *scope_open = false;
-                    pending_yield.take()
-                }
-                _ => unreachable!(),
-            };
-            ctx.pop_scope();
-            self.pop_frame_with_result(frame_idx, ops, ctx, yielded)?;
-            Ok(FrameStep::Continue)
+            if let RegionFrame::For { current_values, .. } = &mut self.frames[frame_idx] {
+                *current_values = vals;
+            }
         }
+        // Next iteration starts on the next run_frame (scope_open == false).
+        Ok(FrameStep::Continue)
     }
 
     /// Pop the topmost frame and deliver its result `value` to the parent: either

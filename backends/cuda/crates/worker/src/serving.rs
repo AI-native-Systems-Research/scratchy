@@ -579,12 +579,10 @@ impl Worker for CudaServingWorker {
             ))
         })?;
         let token = self.step(req_id, start, n)?;
-        let mut out =
-            ModelRunnerOutput::from_ordered(vec![req_id.to_string()], vec![token.unwrap_or(0)]);
-        if token.is_none() {
-            out.sampled_token_ids[0].clear();
-        }
-        Ok(out)
+        Ok(ModelRunnerOutput::from_ordered([(
+            req_id.to_string(),
+            token,
+        )]))
     }
 
     /// The prefill buckets' largest: no step may run more tokens than one forward holds.
