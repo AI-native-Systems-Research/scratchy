@@ -2591,10 +2591,14 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // on every other body. The DENSE arm below carries both corners; this guard is what keeps the
     // other two from silently dropping them.
     // ⭐ EXCEPT ONE ROW OF A ONE-STICK SOURCE READ AS A ROW VECTOR ([`mb_row_at`]): that row is one
-    // stick at a known element of the stick-major source, which `In::mb_at` places exactly.
+    // stick at a known element of the stick-major source, which `In::mb_at` places exactly; AND A
+    // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
+    // places the row at each column.
     let corner_free_or_placed = |(i, x): (usize, &Region)| {
+        let mode = bcast.get(i).copied().flatten();
         (x.c_start == 0 && x.r_start == 0)
-            || mb_row_at(x, bcast.get(i).copied().flatten(), df).is_some()
+            || mb_row_at(x, mode, df).is_some()
+            || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
     };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
         && (out.c_start != 0
@@ -3440,10 +3444,10 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
     let lanes = df.elems_per_stick();
-    if out.c_len.get() > lanes
-        && ins.iter().zip(bcast).any(|(x, b)| {
-            matches!(b, Some(BcastAxis::Mb)) && x.v_rows.get() > 1 && x.v_cols.get() > lanes
-        })
+    if ins
+        .iter()
+        .zip(bcast)
+        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
     {
         let as_rows: Vec<Option<BcastAxis>> = bcast
             .iter()
@@ -3723,6 +3727,18 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
 /// row-vector (`Mb`) operand placed there reads exactly the row the program loads (an unrolled
 /// walk's per-trip row of a table). `None` for any other operand: a row of a wider source
 /// is several sticks a view-height apart, which one row-vector read does not state.
+/// ⭐ A ROW VECTOR SEVERAL STICKS WIDE, READ FROM A MULTI-ROW VIEW, BESIDE AN OUTPUT WIDER THAN ONE
+/// STICK: [`elementwise_broadcast`] sprays it one stick column at a time
+/// ([`elementwise_y_by_column`]), each column's stick read at the row's own offset — so its row
+/// corner is placed there, and that arm checks the operand's window against its own law.
+fn mb_rows_by_column(x: &Region, mode: Option<BcastAxis>, out: &Region, df: Df) -> bool {
+    let lanes = df.elems_per_stick();
+    matches!(mode, Some(BcastAxis::Mb))
+        && out.c_len.get() > lanes
+        && x.v_rows.get() > 1
+        && x.v_cols.get() > lanes
+}
+
 fn mb_row_at(x: &Region, mode: Option<BcastAxis>, df: Df) -> Option<crate::addr::DevOff> {
     let stick = df.elems_per_stick();
     (mode == Some(BcastAxis::Mb)
@@ -4046,13 +4062,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     } = req;
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
-    // A sub-stick row is stored one stick wide (the mint's footprint), and runs as that one stick.
-    let width = if cols < stick { stick } else { cols };
-    if y < 2 || !rows.is_multiple_of(y) || !width.is_multiple_of(stick) || out.c_start != 0 {
+    // A row is stored at whole sticks (the mint's footprint), its last stick padded when its
+    // columns end inside one, and runs at that stored width: the pad lanes compute into the pad.
+    let width = cols.next_multiple_of(stick);
+    if y < 2 || !rows.is_multiple_of(y) || out.c_start != 0 {
         return err(format!(
             "{what} {name}: an outer spray of {y} over the `[{rows}, {cols}]` output t{} — the \
-             spray needs rows == y*mb (whole sprays of rows) and whole {stick}-element stick \
-             columns from column 0",
+             spray needs rows == y*mb (whole sprays of rows) from column 0",
             out.tid
         ));
     }

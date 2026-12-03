@@ -176,6 +176,33 @@ fn each_trips_table_row_is_a_row_vector_at_its_row() {
     assert_eq!(f, want);
 }
 
+/// [`each_trips_table_row_is_a_row_vector_at_its_row`]'s ops for a row two sticks wide (stored
+/// width): the row-as-column multiply once per stick column.
+fn two_stick_route_rows() -> Vec<&'static str> {
+    let trip = ["mul", "mul", "sum", "mul"];
+    let mut want: Vec<&str> = trip.to_vec();
+    for _ in 1..4 {
+        want.extend(trip);
+        want.push("add");
+    }
+    want
+}
+
+/// A table row several sticks wide, at each trip's row: the row-as-column chain sprays it one stick
+/// column at a time, each column reading the row at its own offset.
+#[test]
+fn each_trips_table_row_wider_than_a_stick_is_read_at_its_row() {
+    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 128), ("E", 4), ("N", 64)]);
+    assert_eq!(funcs(&ops), two_stick_route_rows());
+}
+
+/// A table row whose last stick is partial: the spray runs at the row's stored, stick-padded width.
+#[test]
+fn each_trips_table_row_ending_inside_a_stick_sprays_its_padded_width() {
+    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 80), ("E", 4), ("N", 64)]);
+    assert_eq!(funcs(&ops), two_stick_route_rows());
+}
+
 #[test]
 fn one_computed_index_has_one_home_for_every_gather_of_it() {
     // The int door's own width: 64 entries, the device width its tiles plan at.

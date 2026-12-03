@@ -196,27 +196,36 @@ impl CoreSplit {
     }
 
     /// The PURE planning math (no env, no I/O): distribute up to `cap` cores over `[rows, cols]`,
-    /// splitting the larger output extent first. Kani-provable — the only loop (`core_split`) is
-    /// bounded by the concrete `cap`. `plan` = this with the env-derived cap.
+    /// one output extent split first and the other over the cores left. The split is the order that
+    /// occupies more cores, the larger extent first when both occupy as many: 35 rows split first
+    /// take 7 cores and leave 4, which 11 sticks do not divide, where the 11 sticks first take 11.
+    /// Kani-provable — the only loop (`core_split`) is bounded by the concrete `cap`. `plan` = this
+    /// with the env-derived cap.
     pub fn plan_capped(rows: u32, cols: u32, cap: u32) -> CoreSplit {
         let sc = stick_count(cols);
-        let (first_is_rows, big, small) = if rows >= sc {
-            (true, rows, sc)
-        } else {
-            (false, sc, rows)
+        let rows_first = {
+            let row_cores = core_split(rows, cap);
+            CoreSplit {
+                row_cores,
+                stick_cores: core_split(sc, (cap / row_cores).max(1)),
+            }
         };
-        let big_split = core_split(big, cap);
-        let small_split = core_split(small, (cap / big_split).max(1));
-        if first_is_rows {
+        let sticks_first = {
+            let stick_cores = core_split(sc, cap);
             CoreSplit {
-                row_cores: big_split,
-                stick_cores: small_split,
+                row_cores: core_split(rows, (cap / stick_cores).max(1)),
+                stick_cores,
             }
+        };
+        let (larger, other) = if rows >= sc {
+            (rows_first, sticks_first)
         } else {
-            CoreSplit {
-                row_cores: small_split,
-                stick_cores: big_split,
-            }
+            (sticks_first, rows_first)
+        };
+        if other.ncores() > larger.ncores() {
+            other
+        } else {
+            larger
         }
     }
 
@@ -898,6 +907,28 @@ const _: () = assert!(core_split(320, 32) == 32 && core_split(200, 32) == 25);
 const _: () = assert!(core_split(1, 32) == 1 && core_split(0, 32) == 1);
 const _: () = assert!(matches!(one_row_core_fill(200, 64, 32), (8, 4)));
 const _: () = assert!(matches!(index_core_split(64, 32, 32), Some(32)));
+
+#[cfg(test)]
+mod core_plan_tests {
+    use super::CoreSplit;
+
+    /// The order that occupies more cores: 35 rows first take 7 and leave 4, which 11 sticks do
+    /// not divide; the 11 sticks first take 11.
+    #[test]
+    fn the_split_order_is_the_one_that_occupies_more_cores() {
+        let sp = CoreSplit::plan_capped(35, 704, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (1, 11));
+    }
+
+    /// Both orders occupying as many cores, the larger extent splits first.
+    #[test]
+    fn a_tie_splits_the_larger_extent_first() {
+        let sp = CoreSplit::plan_capped(64, 64, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (32, 1));
+        let sp = CoreSplit::plan_capped(4, 4096, 32);
+        assert_eq!((sp.row_cores, sp.stick_cores), (1, 32));
+    }
+}
 
 #[cfg(test)]
 mod gather_split_tests {
