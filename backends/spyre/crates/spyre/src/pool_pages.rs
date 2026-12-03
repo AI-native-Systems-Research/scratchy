@@ -194,14 +194,35 @@ pub const fn extra_rows(pool: PoolPages, context: ContextPages) -> u32 {
     pool.get().saturating_sub(context.get()) * SchedulerBlockTokens::REFERENCE.get()
 }
 
+/// ⭐ WHERE A BAKED WORLD RUNS. A card build serves its own world on its cards: the one-rank
+/// world, or the sharded world its `tp/N` names. A sharded build also bakes the one-rank world —
+/// the forward every rank's is cut from, whose static the weight cut reads its whole shapes off —
+/// and never launches it on a card, so no card budget sizes its pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serves {
+    /// The binary launches this world on the card.
+    Card,
+    /// The binary reads this world on the host alone.
+    Host,
+}
+
+impl Serves {
+    /// The one-rank world of a build whose world is `B`: served on the card when it is the
+    /// build's world, read on the host when the build shards.
+    pub const fn one_rank_of<B: crate::bundle_code::collective::World>() -> Self {
+        if B::SHARDED { Self::Host } else { Self::Card }
+    }
+}
+
 /// ⭐ THE BAKE'S POOL — the pages a world's sessions run at, read once off their summed residency.
-/// On a card build (`spyre-lower`) it is [`within`] at the generation the bake targets. Off the card
-/// the KV cache is the emulator's KTIR buffers, host memory no card budget sizes, so the pool is the
-/// context's own pages — as it is for a residency that costs no page ([`PageBytes::of`]'s `None`).
-/// The ONE statement of which pool a world places.
-pub fn of_bake(residency: Residency, context: ContextPages) -> PoolPages {
+/// On a card build (`spyre-lower`), for a world it serves on the card ([`Serves::Card`]), it is
+/// [`within`] at the generation the bake targets. Off the card, and for a world the binary reads on
+/// the host, no card budget sizes it: the pool is the context's own pages — as it is for a
+/// residency that costs no page ([`PageBytes::of`]'s `None`). The ONE statement of which pool a
+/// world places.
+pub fn of_bake(residency: Residency, context: ContextPages, serves: Serves) -> PoolPages {
     match PageBytes::of(residency.page()) {
-        Some(page) if cfg!(feature = "spyre-lower") => within(
+        Some(page) if cfg!(feature = "spyre-lower") && serves == Serves::Card => within(
             CardBudget::of::<ktir_core::ddl_binds::Baked>(),
             residency.fixed(),
             page,
@@ -642,7 +663,9 @@ mod tests {
             &[fp16(512), fp16(512)],
             &[],
         );
-        let pool = of_bake(residency, context);
+        let pool = of_bake(residency, context, Serves::Card);
+        // A world the binary reads on the host alone runs at the context's pages, card or not.
+        assert_eq!(of_bake(residency, context, Serves::Host).get(), context.get());
         if cfg!(feature = "spyre-lower") {
             let page = PageBytes::of(residency.page()).expect("two pools cost a page");
             assert_eq!(
@@ -664,7 +687,7 @@ mod tests {
             &[fp16(512), fp16(512)],
             &[],
         );
-        assert_eq!(of_bake(no_page, context).get(), context.get());
+        assert_eq!(of_bake(no_page, context, Serves::Card).get(), context.get());
         let page = PageBytes::new(nz64(1024));
         assert_eq!(
             BakedPool::new(pool, page).bytes(),

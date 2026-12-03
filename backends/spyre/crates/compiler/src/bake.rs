@@ -3937,6 +3937,7 @@ fn pooled<'s, T: ktir_superdsc::collective::Tp + 's>(
 fn pool_world(
     world: &mut [(SessionRole, &mut dyn PooledSession)],
     context: ContextPages,
+    serves: scratchy_target_spyre::pool_pages::Serves,
 ) -> PoolPages {
     let pool = of_bake(
         world
@@ -3944,6 +3945,7 @@ fn pool_world(
             .filter_map(|(role, s)| s.residency(*role))
             .sum(),
         context,
+        serves,
     );
     for (_, s) in world.iter_mut() {
         s.place(pool);
@@ -6738,9 +6740,14 @@ pub(crate) fn dump_wavefront_mega(
                     .extend(pooled(SessionRole::Borrower, tp.iter_mut().map(|(_, d)| d)));
             }
             let context = ContextPages::of_slots(prefix_len);
+            use scratchy_target_spyre::pool_pages::Serves;
             (
-                pool_world(&mut one_rank_sessions, context),
-                pool_world(&mut sharded_sessions, context),
+                pool_world(
+                    &mut one_rank_sessions,
+                    context,
+                    Serves::one_rank_of::<scratchy_target_spyre::bundle_code::collective::Build>(),
+                ),
+                pool_world(&mut sharded_sessions, context, Serves::Card),
             )
         };
         // Each world's stamped pool — `None` only for a world whose decode never declared, which commits no decode wiring to stamp.
@@ -7663,6 +7670,7 @@ mod tests {
             scratchy_target_spyre::pool_pages::of_bake(
                 w.iter().zip(roles).map(|(s, role)| s.at(role)).sum(),
                 context,
+                scratchy_target_spyre::pool_pages::Serves::Card,
             )
         };
         let pool_of = |w: &mut [Fake]| {
@@ -7670,7 +7678,11 @@ mod tests {
                 .into_iter()
                 .zip(w.iter_mut().map(|s| s as &mut dyn PooledSession))
                 .collect();
-            pool_world(&mut sessions, context)
+            pool_world(
+                &mut sessions,
+                context,
+                scratchy_target_spyre::pool_pages::Serves::Card,
+            )
         };
         let check = |sessions: &[Fake], pool: PoolPages| {
             for (s, role) in sessions.iter().zip(roles) {
