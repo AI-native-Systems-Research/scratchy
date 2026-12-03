@@ -1096,15 +1096,35 @@ fn summary_map(
                 if buckets::joules(ours, timing).is_none()
                     || buckets::joules(theirs, timing).is_none()
                 {
-                    return Err(match timing {
-                        RequestTiming::E2el => "a side kept no joules a request".into(),
-                        RequestTiming::Ttft => "a side kept no prefill joules: measured where \
-                            requests run one at a time, by runs from 100 ms power sampling on"
-                            .into(),
-                        RequestTiming::Tpot => "a side kept no decode joules: measured where \
-                            requests run one at a time, by runs from 100 ms power sampling on"
-                            .into(),
-                    });
+                    let phase = match timing {
+                        RequestTiming::E2el => return Err("a side kept no joules a request".into()),
+                        RequestTiming::Ttft => "prefill",
+                        RequestTiming::Tpot => "decode",
+                    };
+                    // The sides that kept none: one whose numbers are borrowed from a run older
+                    // than per-phase energy gets it once that engine is timed again.
+                    let (mut why, mut new) = (Vec::new(), Vec::new());
+                    for (side, c) in [("scratchy", *ours), (rival.label(), *theirs)] {
+                        if buckets::joules(c, timing).is_some() {
+                            continue;
+                        }
+                        match &c.borrowed_from {
+                            Some(w) => why.push(format!(
+                                "{side} kept no {phase} joules: its numbers are from its {} run, \
+                                 before per-phase energy; timing {side} again fills it",
+                                w.date()
+                            )),
+                            None => new.push(side),
+                        }
+                    }
+                    if !new.is_empty() {
+                        why.push(format!(
+                            "{} kept no {phase} joules: measured where requests run one at a \
+                             time, by runs from 100 ms power sampling on",
+                            new.join(" and ")
+                        ));
+                    }
+                    return Err(why.join("; "));
                 }
                 let (a, t) = (
                     buckets::time_joules_per_right_in(ours, bs, timing, b),
