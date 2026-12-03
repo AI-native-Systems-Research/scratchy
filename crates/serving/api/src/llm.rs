@@ -1302,22 +1302,16 @@ mod tests {
                 }
             }
         } else {
-            let all_token_ids = prompts.iter().all(|p| {
-                matches!(
-                    p,
-                    Prompt::TokenIds(_) | Prompt::TokenIdsWithAnnotations(_, _)
-                )
-            });
-            if all_token_ids {
-                let seqs: Vec<Vec<u32>> = prompts
-                    .iter()
-                    .map(|p| match p {
-                        Prompt::TokenIds(ids) | Prompt::TokenIdsWithAnnotations(ids, _) => {
-                            ids.clone()
-                        }
-                        Prompt::Text(_) => unreachable!(),
-                    })
-                    .collect();
+            let token_ids: Option<Vec<Vec<u32>>> = prompts
+                .iter()
+                .map(|p| match p {
+                    Prompt::TokenIds(ids) | Prompt::TokenIdsWithAnnotations(ids, _) => {
+                        Some(ids.clone())
+                    }
+                    Prompt::Text(_) => None,
+                })
+                .collect();
+            if let Some(seqs) = token_ids {
                 protocol::CompletionPrompt::MultipleTokenIds(seqs)
             } else {
                 let texts: Vec<String> = prompts
