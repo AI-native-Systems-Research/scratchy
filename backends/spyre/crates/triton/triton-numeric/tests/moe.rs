@@ -3,8 +3,10 @@
 //! THE MoE KERNEL THROUGH THE FRONT END AND THE EMULATOR: `kernels/moe.py`'s two entry points
 //! against an f64 model of the tape's MoE block (each routing `SubOp`'s doc, `subtile_ir.rs`).
 //!
-//! The weights are the CHECKPOINT's own arrays (`gate_up_proj [E, 2I, H]`, `down_proj [E, H, I]`,
-//! `per_expert_scale [E]`), bound as they are: nothing is staged.
+//! The weights are drawn as the CHECKPOINT's arrays (`gate_up_proj [E, 2I, H]`, `down_proj
+//! [E, H, I]`, `per_expert_scale [E]`) and bound as the tape's sources state them: the gate and up
+//! banks `[E·I, H]` (each expert's rows of `gate_up_proj`, the gate's then the up's), the down bank
+//! `[E·H, I]` and the `[1, E]` scale. The f64 model reads the checkpoint arrays.
 
 use std::collections::HashMap;
 
@@ -27,7 +29,7 @@ struct Geometry {
     k: usize,
 }
 
-const PTRS: [&str; 6] = ["x", "router_logits", "gate_up", "down", "per_expert_scale", "out"];
+const PTRS: [&str; 7] = ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"];
 
 /// `RouteScale`'s constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
@@ -116,6 +118,18 @@ impl Checkpoint {
             per_expert_scale: (0..g.e).map(|_| r.next(1.0).abs() + 0.5).collect(),
         }
     }
+
+    /// One `[E·I, H]` bank of `gate_up_proj`: each expert's `I` rows from row `first` of its
+    /// `2I` (the gate's at 0, the up's at `I`), the rows the tape's gate or up source holds.
+    fn bank(&self, first: usize) -> Vec<f64> {
+        let Geometry { h, i, e, .. } = self.g;
+        (0..e)
+            .flat_map(|ex| {
+                let at = (ex * 2 * i + first) * h;
+                self.gate_up_proj[at..at + i * h].iter().copied()
+            })
+            .collect()
+    }
 }
 
 fn gelu_tanh(x: f64) -> f64 {
@@ -176,7 +190,8 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
         (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
-        (f16b(&c.gate_up_proj), vec![g.e, 2 * g.i * g.h], DType::F16),
+        (f16b(&c.bank(0)), vec![g.e, g.i * g.h], DType::F16),
+        (f16b(&c.bank(g.i)), vec![g.e, g.i * g.h], DType::F16),
         (f16b(&c.down_proj), vec![g.e, g.h * g.i], DType::F16),
         (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
         (f16b(&vec![0.0; g.tokens * g.h]), vec![g.tokens, g.h], DType::F16),
@@ -195,7 +210,7 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     let (raw, _latency) =
         ktir_emulator::interpreter::execute_function_with_latency(&f, &args, HardwareConfig::default())
             .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
-    raw.get(&params[5]).expect("`out` is written").data.iter().map(|&v| v as f64).collect()
+    raw.get(&params[6]).expect("`out` is written").data.iter().map(|&v| v as f64).collect()
 }
 
 fn worst(got: &[f64], want: &[f64]) -> f64 {
