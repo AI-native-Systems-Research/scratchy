@@ -202,11 +202,7 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
         bound.push((f16b(&vec![0.0; g.e * g.tokens]), vec![g.e, g.tokens], DType::F16));
     }
     // The compiler's own index buffers (`spill_gather_indices`), from its list.
-    for b in &compiler_buffers {
-        let v = b.contents().initial_i32();
-        let n = v.len();
-        bound.push((v.iter().flat_map(|w| w.to_le_bytes()).collect(), vec![n], DType::I32));
-    }
+    bound.extend(compiler_buffers.iter().map(triton_numeric::bound_compiler_buffer));
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
