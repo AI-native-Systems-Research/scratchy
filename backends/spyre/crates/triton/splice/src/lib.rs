@@ -1574,6 +1574,7 @@ fn lower_prefill_lm_head_fold<
     ce("W", Val::Int(i128::from(w)))?;
     ce("S", Val::Int(i128::from(s)))?;
     ce("N_STICKS", Val::Int(i128::from(hidden / stk)))?;
+    ce("STICK", Val::Int(i128::from(stk)))?;
     let spec = KernelSpec {
         file: "lmlast.py".to_string(),
         kernel: "lmlast_fwd".to_string(),
@@ -1870,8 +1871,9 @@ pub struct BatchChunking {
 }
 
 impl BatchChunking {
-    /// `spyre_attn_bucketer._SPYRE_CORE_COUNT`: the cores a chunk's entries are sized to.
-    pub const CORES: u32 = 32;
+    /// `spyre_attn_bucketer._SPYRE_CORE_COUNT`: the cores a chunk's entries are sized to — the
+    /// baked generation's.
+    pub const CORES: u32 = <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::CORES;
     /// Triton's gather floor.
     pub const GATHER_FLOOR: u32 = 8;
 
@@ -3677,6 +3679,7 @@ pub fn paged_attn_kernel_of<P: DataFormat>(
         ("NUM_PAGES", int(pages.get())),
         ("NUM_BLOCKS", int_at(d.blocks, blocks.get())),
         ("SCALE", Bound::Float(f64::from(scale.get()))),
+        ("INT32_ELEMS_PER_STICK", int(INT32_STICK)),
     ];
     // ⭐ ONE REQUEST'S QUERY WIDTH, NOT THE GRAPH'S ROWS — the prefill kernel gathers `P` rows
     // through `query_row_index` (a per-request table) and scatters them back through the same rows,
@@ -4472,7 +4475,8 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     node.output.tensor.index()
                 ));
             }
-            let stk: u32 = 64; // Fp16::ELEMS_PER_STICK — the door's own stick law
+            // The fp16 stick — the door's own stick law.
+            let stk = ktir_superdsc::sdsc_abstract::POOL_STICK;
             if c_in % stk != 0 || c_out % stk != 0 {
                 return Err(format!(
                     "triton splice: reshape t{}: a {c_in}- or {c_out}-wide side is not a whole \
@@ -4502,6 +4506,7 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             ce("R_OUT", Bound::Int(m_e))?;
             ce("C_OUT", Bound::Int(c_e))?;
             ce("N_STICKS", Bound::Int(r_in.times(c_in).per(lit(stk))))?;
+            ce("STICK", Bound::Int(lit(stk)))?;
         }
         (SubOp::Sample { vocab, rows: _ }, "sample_fwd") => {
             // The token draw's own facts, all derived from the node's vocab and
@@ -5886,6 +5891,10 @@ mod production_ktir_dump {
                     ("R_OUT", Val::Int(2)),
                     ("C_OUT", Val::Int(512)),
                     ("N_STICKS", Val::Int(16)),
+                    (
+                        "STICK",
+                        Val::Int(i128::from(ktir_superdsc::sdsc_abstract::POOL_STICK)),
+                    ),
                 ],
             ),
             vec![1],
@@ -5910,6 +5919,10 @@ mod production_ktir_dump {
                         ("W", Val::Int(5)),
                         ("S", Val::Int(s)),
                         ("N_STICKS", Val::Int(32)),
+                        (
+                            "STICK",
+                            Val::Int(i128::from(ktir_superdsc::sdsc_abstract::POOL_STICK)),
+                        ),
                     ],
                 ),
                 vec![1],

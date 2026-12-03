@@ -403,8 +403,12 @@ fn apply_symbol_to_flit_data(
     symbol_value: i64,
     symbol_locations: &[SymLoc],
 ) -> Result<()> {
-    const WORDS_PER_FLIT: u32 = 16; // 128 bytes / 8 bytes per u64
-    const WORDS_PER_SLICE: u32 = 2; // 16 bytes / 8 bytes per u64
+    // A flit's u64 words, and a slice's: a flit is one stick wide, cut into the stick's slices.
+    const WORDS_PER_FLIT: u32 =
+        (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::FLIT_BYTES
+            / std::mem::size_of::<u64>() as u64) as u32;
+    const WORDS_PER_SLICE: u32 = WORDS_PER_FLIT
+        / <ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::SLICES_PER_STICK;
 
     for entry in symbol_locations {
         // Calculate the u64 word index:

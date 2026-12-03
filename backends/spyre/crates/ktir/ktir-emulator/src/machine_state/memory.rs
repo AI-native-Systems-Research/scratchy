@@ -217,9 +217,12 @@ pub fn lx_fusion_budget() -> usize {
         .unwrap_or(LX_FUSION_BUDGET_BYTES as usize)
 }
 
-/// Per-core LX size in MB, as modelled: 2, matching `LXScratchpad::new(.., 2)` and
-/// [`LX_FUSION_BUDGET_BYTES`].
-pub const LX_CAPACITY_MB: i64 = 2;
+/// Per-core LX size in MB, as modelled: the baked generation's
+/// (`<Baked as DeviceGen>::LX_CAPACITY_BYTES`), the capacity [`LX_FUSION_BUDGET_BYTES`] is a share
+/// of.
+pub const LX_CAPACITY_MB: i64 =
+    (<ktir_core::ddl_binds::Baked as ktir_core::ddl_binds::DeviceGen>::LX_CAPACITY_BYTES
+        / (1024 * 1024)) as i64;
 
 /// The per-core LX size to build a [`SpyreMemoryHierarchy`] with —
 /// [`LX_CAPACITY_MB`] unless overridden by `KTIR_LX_CAPACITY_MB`.
