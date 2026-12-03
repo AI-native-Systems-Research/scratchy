@@ -124,6 +124,12 @@ pub enum TpRule {
     Encode,
     /// Reduces over each row's whole column extent.
     Rowwise,
+    /// Operand 0, a group of rows per pair, contracted against a bank of `group`-row blocks — an
+    /// expert projection ([`SubOp::ExpertMatmul`]): N-split per group over a whole operand, K-split
+    /// over a group-split one.
+    GroupContract,
+    /// Linear in operand 0; every other operand is an index or a multiplier read whole.
+    LinearInFirst,
     /// Local to an attention head.
     Heads,
     /// Re-lays rows against columns (the per-head view).
@@ -143,6 +149,13 @@ pub enum Axis {
     /// The head count rides along because only a view back over the same `heads` turns this
     /// into a column split again.
     HeadRows { heads: NonZeroU32 },
+    /// Columns in `group`-wide groups (an expert projection's pair rows: each pair's `group`
+    /// output channels side by side): rank `r` holds columns `[r·block, (r+1)·block)` of EVERY
+    /// group, zeros past the group when `W·block` exceeds it ([`split_block`]'s padded block).
+    Groups {
+        group: NonZeroU32,
+        block: NonZeroU32,
+    },
 }
 
 /// Where a value lives across the group.
@@ -175,14 +188,27 @@ pub enum SourceShard {
     /// Rank `r` loads rows `[r·block, (r+1)·block)` — zeros past the source's height: a padded
     /// split's per-channel scale, and its gemm weight's transposed (on-disk) form.
     RowBlocks { block: NonZeroU32 },
+    /// Rank `r` loads rows `[r·block, (r+1)·block)` of EVERY `group`-row group, zeros past the
+    /// group — an expert bank `[E·group, k]` split on each expert's `group` output channels
+    /// ([`Axis::Groups`]). [`Self::HeadRows`] is this law at an even block.
+    GroupRows {
+        group: NonZeroU32,
+        block: NonZeroU32,
+    },
+    /// [`Self::GroupRows`] in the transposed frame: rank `r` loads columns `[r·block,
+    /// (r+1)·block)` of EVERY `group`-column group, zeros past the group — the cut of a
+    /// row-group law over a source whose bytes are its stated shape's transpose.
+    GroupCols {
+        group: NonZeroU32,
+        block: NonZeroU32,
+    },
 }
 
 impl SourceShard {
-    fn of_split(axis: Axis) -> Self {
-        match axis {
-            Axis::Cols => Self::Cols,
-            Axis::HeadRows { heads } => Self::HeadRows { heads },
-        }
+    /// [`Self::HeadRows`]' `(group, block)`: a head group cut at its even share — the row-group
+    /// law [`group_block_rows`] cuts both it and [`Self::GroupRows`] by.
+    fn head_row_groups<T: World>(heads: NonZeroU32) -> (usize, usize) {
+        (heads.get() as usize, (heads.get() / T::RANKS) as usize)
     }
 
     /// The source's per-rank shape: a split axis the quotient of the whole one by the world,
@@ -206,6 +232,14 @@ impl SourceShard {
             Self::RowBlocks { block } => SourceShape {
                 rows: Extent::lit(block.get()),
                 cols: s.cols,
+            },
+            Self::GroupRows { group, block } => SourceShape {
+                rows: Extent::lit(s.rows.len() / group * block.get()),
+                cols: s.cols,
+            },
+            Self::GroupCols { group, block } => SourceShape {
+                rows: s.rows,
+                cols: Extent::lit(s.cols.len() / group * block.get()),
             },
         }
     }
@@ -282,6 +316,10 @@ pub enum ShardRefusal {
     /// through its view. Gathering it would need a strided all-gather no target lowers, and no
     /// arch states this shape.
     HeadRowsEscape { op: usize },
+    /// A group split ([`Axis::Groups`]) reaches a consumer that needs the whole value: no
+    /// collective gathers every group's blocks, and an expert projection's split is closed by the
+    /// contraction that reads it.
+    GroupsEscape { op: usize },
     /// A [`RowGather`] whose sources are not a `[m, k]` row over a `[k, n]` table, or whose row
     /// is gathered twice.
     MalformedGather { gather: RowGather },
@@ -393,6 +431,12 @@ impl<T: World> Weave<'_, T> {
             SourceShard::HeadRows { heads } => {
                 heads.get().is_multiple_of(T::RANKS)
                     && (self.input.sources[e].rows.len()).is_multiple_of(heads.get())
+            }
+            SourceShard::GroupRows { group, .. } => {
+                self.input.sources[e].rows.len().is_multiple_of(group.get())
+            }
+            SourceShard::GroupCols { group, .. } => {
+                self.input.sources[e].cols.len().is_multiple_of(group.get())
             }
             SourceShard::Partial
             | SourceShard::ColBlocks { .. }
@@ -531,6 +575,9 @@ impl<T: World> Weave<'_, T> {
             Placement::Split(Axis::HeadRows { .. }) => {
                 return Err(ShardRefusal::HeadRowsEscape { op: j });
             }
+            Placement::Split(Axis::Groups { .. }) => {
+                return Err(ShardRefusal::GroupsEscape { op: j });
+            }
         };
         let reads = InputRef::Op(self.op_map[j]);
         let at = self.weave(op, kind, reads, self.input.ops[j].m, cols);
@@ -639,6 +686,8 @@ impl<T: World> Weave<'_, T> {
             TpRule::Linear => self.channel_local(i, &desc, true),
             TpRule::Pointwise | TpRule::Encode => self.channel_local(i, &desc, false),
             TpRule::Rowwise => self.rowwise(i, &desc),
+            TpRule::GroupContract => self.group_contract(i, &desc),
+            TpRule::LinearInFirst => self.linear_in_first(i, &desc),
             TpRule::Heads => self.heads(i, &desc),
             TpRule::View => self.view(i, &desc),
         }
@@ -744,6 +793,104 @@ impl<T: World> Weave<'_, T> {
         }
     }
 
+    /// Each rank's block of a `group`-wide extent split `W` ways: the even share when the
+    /// extent divides into whole granules, else [`split_block`]'s padded block. `None` when the
+    /// law leaves nothing to split.
+    fn group_block(&self, group: u32) -> Option<NonZeroU32> {
+        if self.splits(group) {
+            return NonZeroU32::new(group / T::RANKS);
+        }
+        split_block::<T>(group, SplitGranule(NonZeroU32::new(self.granule)?))
+    }
+
+    /// `[rows, routing, bank]` — `rows` a group of `k` per row, contracted against `bank`, whose
+    /// rows are `group`-row blocks (one per member of the bank; each row of `routing` names the
+    /// block each of its pairs reads). Over a WHOLE `rows`, each rank computes block `r` of every
+    /// group's `n` output channels ([`Axis::Groups`]) from those rows of every block
+    /// ([`SourceShard::GroupRows`]). Over a GROUP-SPLIT `rows` whose group is the bank's
+    /// contracted width, each rank contracts its block of it against those columns of the bank —
+    /// zero past the width, so a padded block's lanes contribute nothing whatever they hold — and
+    /// the result is partial. A bank read with a scale operand keeps its scale's own layout and is
+    /// replicated.
+    fn group_contract(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
+        let (
+            SubOp::ExpertMatmul {
+                proj,
+                n,
+                k,
+                weight,
+                bundle,
+            },
+            [rows, routing, InputRef::Ext(bank)],
+        ) = (desc.op, desc.inputs.as_slice())
+        else {
+            return self.replicate(i);
+        };
+        let (rows, routing, bank) = (*rows, *routing, *bank);
+        let (bank_rows, bank_cols) = self.src_shape(bank);
+        if let Placement::Split(Axis::Groups { group, block }) = self.place_of(rows) {
+            let law = if block.get() * T::RANKS == group.get() {
+                SourceShard::Cols
+            } else {
+                SourceShard::ColBlocks { block }
+            };
+            if bank_cols != group.get() || !self.can_adopt(bank, law) {
+                return self.replicate(i);
+            }
+            let routing = self.whole(routing)?;
+            return Ok(Decision {
+                op: desc.op,
+                out: Placement::Partial,
+                inputs: vec![self.as_is(rows), routing, InputRef::Ext(bank)],
+                adopt: vec![(bank, law)],
+            });
+        }
+        let (Some(group), Some(block)) = (NonZeroU32::new(n), self.group_block(n)) else {
+            return self.replicate(i);
+        };
+        let law = SourceShard::GroupRows { group, block };
+        if !bank_rows.is_multiple_of(n) || !self.can_adopt(bank, law) {
+            return self.replicate(i);
+        }
+        let (rows, routing) = (self.whole(rows)?, self.whole(routing)?);
+        Ok(Decision {
+            op: SubOp::ExpertMatmul {
+                proj,
+                n: block.get(),
+                k,
+                weight,
+                bundle,
+            },
+            out: Placement::Split(Axis::Groups { group, block }),
+            inputs: vec![rows, routing, InputRef::Ext(bank)],
+            adopt: vec![(bank, law)],
+        })
+    }
+
+    /// Linear in operand 0, every other operand read whole: a partial operand 0 gives a partial
+    /// result. A combine with an undeclared shared expert ([`crate::subtile_ir::SharedExpertBound`])
+    /// adds a term the target owns, so it is not linear in its rows alone and is replicated.
+    fn linear_in_first(&mut self, i: usize, desc: &OpDesc) -> Result<Decision, ShardRefusal> {
+        let own_term = matches!(desc.op, SubOp::ExpertCombine { shared, .. } if shared.0.is_some());
+        let Some((&first, rest)) = desc.inputs.split_first() else {
+            return self.replicate(i);
+        };
+        if own_term || self.place_of(first) != Placement::Partial {
+            return self.replicate(i);
+        }
+        let mut inputs = vec![self.as_is(first)];
+        for r in rest {
+            inputs.push(self.whole(*r)?);
+        }
+        let adopt = Self::whole_sources(&inputs);
+        Ok(Decision {
+            op: desc.op,
+            out: Placement::Partial,
+            inputs,
+            adopt,
+        })
+    }
+
     /// The channel-local rules. Op operands as wide as the output VOTE for its placement;
     /// every other operand must [`Follow`] it. `linear` admits a partial sum — but only when every
     /// source operand is a scalar multiplier, since a partial plus a whole addend counts the
@@ -823,8 +970,8 @@ impl<T: World> Weave<'_, T> {
                     Placement::Split(Axis::Cols) if cols == 1 => {
                         Follow::Adopts(e, SourceShard::Whole)
                     }
-                    Placement::Split(axis @ Axis::HeadRows { .. }) if rows == out.0 => {
-                        Follow::Adopts(e, SourceShard::of_split(axis))
+                    Placement::Split(Axis::HeadRows { heads }) if rows == out.0 => {
+                        Follow::Adopts(e, SourceShard::HeadRows { heads })
                     }
                     Placement::Split(Axis::HeadRows { .. }) if rows == 1 => {
                         Follow::Adopts(e, SourceShard::Whole)
@@ -1341,6 +1488,64 @@ impl<const N: usize> SliceElement for [u8; N] {
     const ZERO: Self = [0; N];
 }
 
+/// ⭐ THE ROW-GROUP LAW — rank `r`'s rows of a `cols`-wide source in `(group, block)` row groups:
+/// rows `[r·block, (r+1)·block)` of every `group`-row group, zero rows past the group. Appended to
+/// `out`; the one statement both slice functions cut [`SourceShard::HeadRows`] and
+/// [`SourceShard::GroupRows`] by.
+fn group_block_rows<E: SliceElement>(
+    group: &[E],
+    cols: usize,
+    block: usize,
+    r: usize,
+    out: &mut Vec<E>,
+) {
+    let real = group_block_range(group.len() / cols, block, r);
+    let pad = block - real.len();
+    out.extend_from_slice(&group[real.start * cols..real.end * cols]);
+    out.resize(out.len() + pad * cols, E::ZERO);
+}
+
+/// The row-group law's REAL rows: of a `g`-row group, rank `r`'s rows `[r·block, (r+1)·block)`
+/// that lie inside the group — every row past it is a zero row of the rank's block.
+fn group_block_range(g: usize, block: usize, r: usize) -> std::ops::Range<usize> {
+    let start = (r * block).min(g);
+    start..start + g.saturating_sub(start).min(block)
+}
+
+/// [`group_block_rows`] over every group of `full`.
+fn cut_row_groups<E: SliceElement>(
+    full: &[E],
+    cols: usize,
+    (g, b): (usize, usize),
+    r: usize,
+) -> Vec<E> {
+    let groups = full.len() / (g * cols);
+    let mut out = Vec::with_capacity(groups * b * cols);
+    for t in 0..groups {
+        group_block_rows(&full[t * g * cols..(t + 1) * g * cols], cols, b, r, &mut out);
+    }
+    out
+}
+
+/// The row-group law for every rank in one pass over `full`, group by group in source order, into
+/// shares born at `groups · b` rows: rank `r`'s real rows of group `t` land at its block's base,
+/// and the zero rows past a group are the birth's.
+fn cut_row_groups_into<E: SliceElement, B: SliceSink<E>>(
+    full: &[E],
+    cols: usize,
+    (g, b): (usize, usize),
+    out: &mut [B],
+) {
+    for (t, group) in full.chunks_exact(g * cols).enumerate() {
+        for (r, v) in out.iter_mut().enumerate() {
+            let real = group_block_range(g, b, r);
+            if !real.is_empty() {
+                v.write(t * b * cols, &group[real.start * cols..real.end * cols]);
+            }
+        }
+    }
+}
+
 /// THE SLICE LAW: rank `rank`'s share of a source of `shape` under `shard`. One function, read
 /// by the loader that stages a rank's weights and by [`eval_ranks`]' reference alike.
 pub fn slice_source<E: SliceElement, T: World>(
@@ -1371,14 +1576,23 @@ pub fn slice_source<E: SliceElement, T: World>(
                 .collect()
         }
         SourceShard::HeadRows { heads } => {
-            let h = heads.get() as usize;
-            let lh = h / w;
-            (0..rows / h)
-                .flat_map(|t| {
-                    let first = t * h + r * lh;
-                    full[first * cols..(first + lh) * cols].iter().copied()
-                })
-                .collect()
+            cut_row_groups(full, cols, SourceShard::head_row_groups::<T>(heads), r)
+        }
+        SourceShard::GroupRows { group, block } => cut_row_groups(
+            full,
+            cols,
+            (group.get() as usize, block.get() as usize),
+            r,
+        ),
+        SourceShard::GroupCols { group, block } => {
+            let (g, b) = (group.get() as usize, block.get() as usize);
+            let mut out = Vec::with_capacity(rows * cols / g * b);
+            for row in full.chunks_exact(cols) {
+                for col_group in row.chunks_exact(g) {
+                    group_block_rows(col_group, 1, b, r, &mut out);
+                }
+            }
+            out
         }
         SourceShard::ColBlocks { block } => {
             let b = block.get() as usize;
@@ -1510,17 +1724,30 @@ pub fn slice_source_all_ranks_into<E: SliceElement, T: World, B: SliceSink<E>>(
             }
             Ok(out)
         }
-        // One token's head rows at a time, each rank's head block in rank order.
+        // One row group at a time, each rank's block of it in rank order.
         SourceShard::HeadRows { heads } => {
-            let h = heads.get() as usize;
-            let lh = h / w;
-            // The share's extent is the TOKENS the law walks (`rows / h`), each rank's
-            // head block of `lh` rows — the per-rank cut's own final length.
-            let mut out = born::<E, B>(w, (rows / h) * lh * cols)?;
-            for t in 0..rows / h {
+            let (g, b) = SourceShard::head_row_groups::<T>(heads);
+            let mut out = born::<E, B>(w, rows / g * b * cols)?;
+            cut_row_groups_into(full, cols, (g, b), &mut out);
+            Ok(out)
+        }
+        SourceShard::GroupRows { group, block } => {
+            let (g, b) = (group.get() as usize, block.get() as usize);
+            let mut out = born::<E, B>(w, rows / g * b * cols)?;
+            cut_row_groups_into(full, cols, (g, b), &mut out);
+            Ok(out)
+        }
+        // One row at a time, each of its column groups cut for every rank in rank order: a
+        // column group is a row group of one-element rows.
+        SourceShard::GroupCols { group, block } => {
+            let (g, b) = (group.get() as usize, block.get() as usize);
+            let mut out = born::<E, B>(w, rows * (cols / g) * b)?;
+            for (j, col_group) in full.chunks_exact(g).enumerate() {
                 for (r, v) in out.iter_mut().enumerate() {
-                    let first = t * h + r * lh;
-                    v.write(t * lh * cols, &full[first * cols..(first + lh) * cols]);
+                    let real = group_block_range(g, b, r);
+                    if !real.is_empty() {
+                        v.write(j * b, &col_group[real]);
+                    }
                 }
             }
             Ok(out)
@@ -2789,5 +3016,173 @@ mod tests {
         sharded_equals_unsharded_at::<TpWorld<2>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<4>>(&input, SplitGranule::of::<64>());
         sharded_equals_unsharded_at::<TpWorld<8>>(&input, SplitGranule::of::<64>());
+    }
+
+    /// A routed-expert block, `hidden` wide, `experts` banks of `inter` channels, top-`k`:
+    /// x → router logits → top-k → scores; x sorted into pairs → gate, up → `gelu(gate)·up` →
+    /// down → unsort → combine → a norm (the first reader that needs the whole value).
+    fn routed_block(hidden: u32, inter: u32, experts: u32, k: u32) -> LoweringInput {
+        use crate::subtile_ir::{
+            ExpertBundle, ExpertProj, GainConvention, GatedAct, NumExperts, SharedExpertBound,
+            SourceShape, TopK,
+        };
+        let nz = |v: u32| NonZeroU32::new(v).expect("a nonzero fixture extent");
+        let (top, count) = (TopK::new(nz(k)), NumExperts::new(nz(experts)));
+        let bundle = ExpertBundle::SwitchGlu;
+        let proj = |proj, n| SubOp::ExpertMatmul {
+            proj,
+            n,
+            k: top,
+            weight: crate::lower::ExpertWeight::Dense,
+            bundle,
+        };
+        let op = |op, inputs| OpDesc::literal(op, 1, inputs);
+        use InputRef::{Ext, Op};
+        LoweringInput {
+            dims: Default::default(),
+            exported: None,
+            sources: vec![
+                SourceShape::lit(1, hidden),               // 0 x
+                SourceShape::lit(hidden, experts),         // 1 router [K = hidden, N = E]
+                SourceShape::lit(experts * inter, hidden), // 2 gate bank
+                SourceShape::lit(experts * inter, hidden), // 3 up bank
+                SourceShape::lit(experts * hidden, inter), // 4 down bank
+                SourceShape::lit(1, hidden),               // 5 norm gain
+            ],
+            ops: vec![
+                op(
+                    SubOp::MatmulTile {
+                        n: experts,
+                        weight: crate::lower::GemmWeight::Dense,
+                    },
+                    vec![Ext(0), Ext(1)],
+                ),
+                op(SubOp::RouteArgsort, vec![Op(0)]),
+                op(SubOp::RouteTopK { k: top }, vec![Op(1)]),
+                op(SubOp::RouteGatherScores, vec![Op(0), Op(2)]),
+                op(SubOp::RouteSoftmax, vec![Op(3)]),
+                op(
+                    SubOp::ExpertSort {
+                        experts: count,
+                        k: top,
+                        bundle,
+                    },
+                    vec![Ext(0), Op(2)],
+                ),
+                op(proj(ExpertProj::Gate, inter), vec![Op(5), Op(5), Ext(2)]),
+                op(proj(ExpertProj::Up, inter), vec![Op(5), Op(5), Ext(3)]),
+                op(SubOp::ExpertGatedAct { act: GatedAct::Gelu }, vec![Op(6), Op(7)]),
+                op(proj(ExpertProj::Down, hidden), vec![Op(8), Op(5), Ext(4)]),
+                op(SubOp::ExpertUnsort, vec![Op(9), Op(5)]),
+                op(
+                    SubOp::ExpertCombine {
+                        hidden,
+                        shared: SharedExpertBound(None),
+                    },
+                    vec![Op(10), Op(4)],
+                ),
+                op(
+                    SubOp::RmsNorm {
+                        eps: 1e-6,
+                        gain: GainConvention::Scale,
+                    },
+                    vec![Op(11), Ext(5)],
+                ),
+            ],
+            result: 12,
+        }
+    }
+
+    /// ⭐ THE REFERENCE'S EXPERT SPLIT, DERIVED: each rank computes a block of every expert's
+    /// intermediate channels — gate and up from those rows of each bank, the activation on them,
+    /// down contracting them against those columns of its bank — so the combine is a partial sum,
+    /// and the norm that needs it whole gets the block's one all-reduce. 176 channels over 4 ranks
+    /// is 44, under a 64-channel granule: each rank takes the padded block, 64.
+    #[test]
+    fn a_routed_block_splits_each_experts_channels_and_reduces_once() {
+        let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
+        let input = routed_block(128, 176, 4, 2);
+        let sf = shard::<TpWorld<4>>(&input, SplitGranule::of::<64>(), &[]).unwrap();
+        let (group, block) = (nz(176), nz(64));
+        use SourceShard::*;
+        assert_eq!(
+            sf.sources,
+            vec![
+                Whole,
+                Whole,
+                GroupRows { group, block },
+                GroupRows { group, block },
+                ColBlocks { block },
+                Whole
+            ]
+        );
+        for i in [6, 7, 8] {
+            assert_eq!(sf.placements[i], Placement::Split(Axis::Groups { group, block }), "op {i}");
+        }
+        for i in [9, 10, 11] {
+            assert_eq!(sf.placements[i], Placement::Partial, "op {i}");
+        }
+        assert_eq!(kinds(&sf), vec![CollectiveKind::AllReduce]);
+        let InputRef::Op(reads) = sf.collectives[0].reads else {
+            panic!("the all-reduce reads an op")
+        };
+        assert_eq!(reads, sf.op_map[11], "the all-reduce reads the combine");
+        assert!(matches!(
+            sf.local.ops[sf.op_map[6]].op,
+            SubOp::ExpertMatmul { n: 64, .. }
+        ));
+        assert_eq!(sf.placements[12], Placement::Whole);
+    }
+
+    /// Channels that divide into whole granules split evenly: 256 over 4 ranks is 64 each, the
+    /// down bank cut by plain columns.
+    #[test]
+    fn an_even_expert_split_takes_plain_column_blocks() {
+        let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
+        let sf = shard::<TpWorld<4>>(&routed_block(128, 256, 4, 2), SplitGranule::of::<64>(), &[])
+            .unwrap();
+        assert_eq!(
+            sf.sources[2],
+            SourceShard::GroupRows {
+                group: nz(256),
+                block: nz(64)
+            }
+        );
+        assert_eq!(sf.sources[4], SourceShard::Cols);
+    }
+
+    /// The row-group law: rows `[r·b, (r+1)·b)` of every group, zero rows past the group; its
+    /// transposed twin cuts the same elements out of the transposed bytes; and the all-ranks cut
+    /// is every per-rank cut.
+    #[test]
+    fn the_row_group_law_and_its_transposed_twin_cut_alike() {
+        let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
+        let (rows, cols) = (6u32, 2u32);
+        let full: Vec<f32> = (0..rows * cols).map(|v| v as f32).collect();
+        let shape = SourceShape::lit(rows, cols);
+        let rows_law = SourceShard::GroupRows {
+            group: nz(3),
+            block: nz(2),
+        };
+        let r0 = slice_source(&full, shape, rows_law, Rank::<TpWorld<2>>::of::<0>());
+        let r1 = slice_source(&full, shape, rows_law, Rank::<TpWorld<2>>::of::<1>());
+        assert_eq!(r0, vec![0., 1., 2., 3., 6., 7., 8., 9.]);
+        assert_eq!(r1, vec![4., 5., 0., 0., 10., 11., 0., 0.]);
+        let all = slice_source_all_ranks::<f32, TpWorld<2>>(&full, shape, rows_law);
+        assert_eq!(all, vec![r0.clone(), r1.clone()]);
+        // The transposed bytes `[cols, rows]`, cut by the twin, give each rank's block transposed.
+        let t: Vec<f32> = (0..cols)
+            .flat_map(|c| (0..rows).map(move |r| (r * cols + c) as f32))
+            .collect();
+        let cols_law = SourceShard::GroupCols {
+            group: nz(3),
+            block: nz(2),
+        };
+        let tshape = SourceShape::lit(cols, rows);
+        let t0 = slice_source(&t, tshape, cols_law, Rank::<TpWorld<2>>::of::<0>());
+        let untransposed: Vec<f32> = (0..4).flat_map(|r| [t0[r], t0[4 + r]]).collect();
+        assert_eq!(untransposed, r0);
+        let all = slice_source_all_ranks::<f32, TpWorld<2>>(&t, tshape, cols_law);
+        assert_eq!(all[0], t0);
     }
 }

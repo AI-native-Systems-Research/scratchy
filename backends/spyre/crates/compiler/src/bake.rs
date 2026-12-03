@@ -6822,6 +6822,33 @@ pub(crate) fn dump_wavefront_mega(
                                 }
                             }
                         }
+                        S::GroupRows { group, block } | S::GroupCols { group, block } => {
+                            let nz = |v: u32| {
+                                let v = proc_macro2::Literal::u32_unsuffixed(v);
+                                quote! {
+                                    match ::core::num::NonZeroU32::new(#v) {
+                                        ::core::option::Option::Some(n) => n,
+                                        ::core::option::Option::None => panic!("an empty group"),
+                                    }
+                                }
+                            };
+                            let (group, block) = (nz(group.get()), nz(block.get()));
+                            if matches!(s, S::GroupRows { .. }) {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::GroupRows {
+                                        group: #group,
+                                        block: #block,
+                                    }
+                                }
+                            } else {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::GroupCols {
+                                        group: #group,
+                                        block: #block,
+                                    }
+                                }
+                            }
+                        }
                     });
                     let tp_pool_lit = baked_pool_tokens(tp_pool);
                     vec![quote! {

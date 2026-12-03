@@ -2618,6 +2618,8 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
+        SourceShard::GroupCols { group, .. } => cols.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2637,6 +2639,8 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
             // Rank 0 holds the value and every other rank zeros, in either byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
+            SourceShard::GroupRows { group, block } => (disk, SourceShard::GroupCols { group, block }),
+            SourceShard::GroupCols { group, block } => (disk, SourceShard::GroupRows { group, block }),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {
@@ -2708,6 +2712,8 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
+        SourceShard::GroupCols { group, .. } => cols.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2732,6 +2738,8 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             // The caller serves Whole and Partial from one shared backing, in either
             // byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
+            SourceShard::GroupRows { group, block } => (disk, SourceShard::GroupCols { group, block }),
+            SourceShard::GroupCols { group, block } => (disk, SourceShard::GroupRows { group, block }),
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {
