@@ -48,5 +48,14 @@ LL | /// Copied from (~/tmp/src/lib.rs).
    |
    = help: cite the in-tree source, or use a placeholder such as <out-dir> in a command example
 
-error: aborting due to 6 previous errors
+error: P11: this comment narrates history (`used to be`); comments describe the code as it is, in the present tense
+  --> $DIR/p11_comments.rs:20:1
+   |
+LL | / // A phrase that wraps: the segment used to
+LL | | // be the ceiling.
+   | |__________________^
+   |
+   = help: say what the code does now, or delete the comment
+
+error: aborting due to 7 previous errors
 

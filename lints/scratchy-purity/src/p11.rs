@@ -124,17 +124,34 @@ fn file_tokens(file: &rustc_span::SourceFile, found: &mut Found) {
     };
     let mut offset = 0u32;
     let mut after_fn = false;
+    // A run of line comments, one per line with nothing but indentation between them, is one
+    // comment: a phrase that wraps from one line to the next is read whole.
+    let mut joins = false;
     for token in rustc_lexer::tokenize(src, rustc_lexer::FrontmatterAllowed::No) {
         let len = token.len;
         let text = &src[offset as usize..(offset + len) as usize];
         let lo = file.start_pos + rustc_span::BytePos(offset);
         let span = rustc_span::Span::with_root_ctxt(lo, lo + rustc_span::BytePos(len));
         match token.kind {
-            rustc_lexer::TokenKind::LineComment { .. }
-            | rustc_lexer::TokenKind::BlockComment { .. } => {
-                found.comments.push((span, comment_body(text).to_owned()));
+            rustc_lexer::TokenKind::LineComment { .. } => {
+                match found.comments.last_mut().filter(|_| joins) {
+                    Some((run, body)) => {
+                        *run = run.to(span);
+                        body.truncate(body.trim_end().len());
+                        body.push(' ');
+                        body.push_str(comment_body(text).trim_start());
+                    }
+                    None => found.comments.push((span, comment_body(text).to_owned())),
+                }
+                joins = true;
             }
-            rustc_lexer::TokenKind::Whitespace => {}
+            rustc_lexer::TokenKind::BlockComment { .. } => {
+                found.comments.push((span, comment_body(text).to_owned()));
+                joins = false;
+            }
+            rustc_lexer::TokenKind::Whitespace => {
+                joins &= text.matches('\n').count() == 1;
+            }
             rustc_lexer::TokenKind::Ident => {
                 if after_fn {
                     found.fns.push((span, text.to_owned()));
@@ -142,6 +159,12 @@ fn file_tokens(file: &rustc_span::SourceFile, found: &mut Found) {
                 after_fn = text == "fn";
             }
             _ => after_fn = false,
+        }
+        if !matches!(
+            token.kind,
+            rustc_lexer::TokenKind::LineComment { .. } | rustc_lexer::TokenKind::Whitespace
+        ) {
+            joins = false;
         }
         offset += len;
     }

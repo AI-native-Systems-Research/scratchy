@@ -41,9 +41,14 @@ fn word_at(text: &str, start: usize, len: usize) -> bool {
         )
 }
 
-/// The tombstone phrase a comment's text contains, matched case-insensitively on word boundaries.
+/// The tombstone phrase a comment's text contains, matched case-insensitively on word boundaries,
+/// any run of whitespace read as one space (a phrase can wrap across the lines of a comment).
 pub fn tombstone(comment: &str) -> Option<&'static str> {
-    let lower = comment.to_lowercase();
+    let lower = comment
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     TOMBSTONES.iter().copied().find(|phrase| {
         lower
             .match_indices(phrase)
@@ -224,6 +229,12 @@ mod tests {
             None
         );
         assert_eq!(tombstone("unmoved from `here`"), None);
+    }
+
+    #[test]
+    fn a_phrase_that_wraps_is_found() {
+        assert_eq!(tombstone("the segment used to\n  be the ceiling"), Some("used to be"));
+        assert_eq!(tombstone("which now\nlives in"), Some("now lives"));
     }
 
     #[test]

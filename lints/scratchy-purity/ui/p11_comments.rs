@@ -17,6 +17,10 @@ fn d() {}
 /// Copied from (~/tmp/src/lib.rs).
 fn e() {}
 
+// A phrase that wraps: the segment used to
+// be the ceiling.
+fn i() {}
+
 // Clean: comment-like text inside strings, and tmp as a word.
 
 fn f() -> (&'static str, &'static str) {
@@ -38,4 +42,5 @@ fn main() {
     let _ = f();
     g();
     h();
+    i();
 }
