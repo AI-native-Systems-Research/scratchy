@@ -156,9 +156,8 @@ pub use ktir_superdsc::wire::{
 //     16,945,651,712 in seg1, so `SEGMENT_OFFSETS[1] + off` lands beyond `SEGMENT_OFFSETS[2]` and the
 //     lm_head weight would have been addressed inside the KV segment. Not a fault — wrong logits.
 //
-// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one,
-// and this assert is what keeps the number it uses tied to this scheme.
-const _: () = assert!(bundle::MAX_SEGMENT_BYTES == SEGMENT_SIZE);
+// So the `audit_layout_addresses` ceiling check is an ADDRESSING guard as much as an allocation one:
+// `bundle::MAX_SEGMENT_BYTES` and `SEGMENT_SIZE` both read `<Baked as DeviceGen>::MAX_SEGMENT_BYTES`.
 
 // ───────────────────────────────────────────────────────────────────────────
 // GLOBAL bundle memory layout (task #55) — the fix for the multi-op address bug.

@@ -49,8 +49,8 @@ const STK: usize = POOL_STICK as usize;
 ///
 /// ⛔ `POOL_PAGE_SLOTS` AND `PLANE_SLOTS` ARE BOTH 256 AND MEAN DIFFERENT THINGS. Addressable: masks are blocked by it,
 /// the fold sweeps it, a `KvSlot` never exceeds it. Physical: what separates one kv head's block from the next,
-/// and therefore the quantity a padded chunk write overruns. They differ by `WRITE_SLACK`, which is 0 today —
-/// **and was 32 once, which BROKE head_dim 128** (` Rome. Q` became ` Romes,`), because the extra slots move the
+/// and therefore the quantity a padded chunk write overruns. `PLANE_SLOTS` is defined as the page: a plane 32
+/// slots wider **BREAKS head_dim 128** (` Rome. Q` becomes ` Romes,`), because the extra slots move the
 /// feature-stick GROUP stride that every reader re-derives and a head spans two sticks above hd=64.
 ///
 /// So this is a coincidence with a proven failure history: the two were equal, a commit made them differ, and the
@@ -72,7 +72,7 @@ impl PlaneExtent {
 /// in the same expressions: `nsub = mq_pad / stick` divides a padded ROW COUNT by a LANE COUNT, and substituting
 /// either for the other type-checks and yields 1. They diverge the moment a prefill chunk exceeds 64 rows, which
 /// no baked rung has done — so this is a coincidence waiting on a wider rung, exactly like `POOL_PAGE_SLOTS` vs
-/// `PLANE_SLOTS` was waiting on a non-zero `WRITE_SLACK` (which arrived, and broke head_dim 128).
+/// `PLANE_SLOTS` (see [`PlaneExtent`]: a plane wider than its page breaks head_dim 128).
 ///
 /// The three roles, named because they are genuinely different questions about the same block:
 /// * [`rows`](Self::rows) — how many query rows the block is padded to;
@@ -5402,35 +5402,6 @@ const _: () = {
 // three wrong laws got written. The `[mask-cap]` line reports it; the REAL cause of the width-4 x 8-page
 // failure is still unknown and must be found before anything is asserted about it.
 
-// ⛔ A CHUNK MUST FIT A PAGE, OR BE A WHOLE NUMBER OF THEM, or `chunk_write_start` has no boundary to
-// fall back to: skipping to the next page would leave the same overrun there. So a prefill width that is
-// neither has to be a `cargo build` error rather than a silent re-run of the corruption it replaced.
-//
-// 🛑 **AT MODULE LEVEL, AND THE PLACEMENT IS THE ENTIRE GUARD.** This lived inside `impl PagedKvPool` as a
-// NAMED associated const (`const CHUNK_FITS_ONE_PAGE`), because `const _` is illegal in an impl — and a
-// named associated const that NOTHING FORCES is never const-evaluated. It was INERT, confirmed by
-// experiment: inverted to `PREFILL_CHUNK_SLOTS > POOL_PAGE_SLOTS` — plainly false — it still compiled clean,
-// `cargo check` reporting only "associated item `CHUNK_FITS_ONE_PAGE` is never used". A guard whose failure
-// mode is a dead-code WARNING is not a guard, and it read as one in the notes for days. At module level the
-// same inversion is `error[E0080]: evaluation panicked` — demonstrated, then reverted.
-//
-// ⭐ THE TWO WAYS, and a named associated const only works the second way. `const _: ()` at module level is
-// evaluated because nothing has to reach it. A named one must be FORCED at a use site — which is exactly
-// what `PrefixMaskShape::_COLS_IS_WHOLE_STICKS` and `BakeQueue::_BOUNDED` do (`let () = Self::_BOUNDED;` in
-// their constructors), and they have to: both are generic in the const they check, so neither can move out
-// here. This one is not generic, so it belongs at module level where the forcing cannot be forgotten.
-//
-// ⭐ A WINDOW WIDER THAN A PAGE IS A WHOLE NUMBER OF PAGES. Its cache write is cut into page parts, each
-// resolving its OWN page through the request's block table (`EmittedOp::kv_slot_offset`), so a window of
-// `PREFILL_WINDOW_PAGES` pages starting at a page boundary is as safe as one page was. A window that is not
-// a whole number of pages would leave a part straddling a page, which no part can address.
-const _: () = assert!(
-    PagedKvPool::PREFILL_CHUNK_SLOTS <= PagedKvPool::POOL_PAGE_SLOTS.as_usize()
-        || PagedKvPool::PREFILL_CHUNK_SLOTS.is_multiple_of(PagedKvPool::POOL_PAGE_SLOTS.as_usize()),
-    "a prefill chunk's padded write must fit inside ONE page, or span a whole number of pages — \
-     otherwise a write part straddles a page boundary and lands on the next kv head's plane"
-);
-
 /// ⛔ THE LARGEST SINGLE dxp GROUP A BUNDLE MAY STAGE (descriptors) — the ONE ceiling the emitter's
 /// gathered-fold chunk split and the bake-side oversized-group guard BOTH read.
 ///
@@ -5627,30 +5598,33 @@ impl PagedKvPool {
     /// That is why this number, and not the chunk length, is what the page has to accommodate.
     ///
     /// Kept here rather than beside the prefill rung ladder because the POOL is what must make room for
-    /// it; `codegen`'s `PREFILL_RUNGS` ceiling is asserted equal to it, so the two cannot drift.
+    /// it; `codegen`'s `PREFILL_RUNGS` ceiling is written as it, so the two are one number.
     ///
-    /// ⭐ 512 — TWO WHOLE PAGES ([`PREFILL_WINDOW_PAGES`](Self::PREFILL_WINDOW_PAGES)). A window wider
-    /// than a page is cut, at emission, into one cache-write part per page, each resolving its own page
-    /// through the request's block table — so the window may span whole pages, never part of one. A
+    /// ⭐ 512 — [`PREFILL_WINDOW_PAGES`](Self::PREFILL_WINDOW_PAGES) WHOLE PAGES, by construction: a
+    /// chunk's padded write is a whole number of pages, so no write part straddles a page boundary onto
+    /// the next kv head's plane, and `chunk_write_start` always has a page boundary to fall back to. A
+    /// window wider than a page is cut, at emission, into one cache-write part per page, each resolving
+    /// its own page through the request's block table (`EmittedOp::kv_slot_offset`) — so the window may
+    /// span whole pages, never part of one. A
     /// prompt chunked from a page boundary starts every chunk at offset 0, so no padded write needs
     /// [`chunk_write_start`](Self::chunk_write_start) to step back. It is the ceiling of the ladder, not
     /// every model's: a model whose causal block stays sub-blocked bakes to 128 (see `codegen`'s
     /// `PREFILL_RUNGS`), and the runtime writes at the bundle's own baked width either way. (At 96 the
     /// third chunk of every page stepped back and re-processed the overlap; at 256, one page, a 10k
     /// prompt ran 40 chunks, each re-reading every weight once.)
-    pub const PREFILL_CHUNK_SLOTS: usize = 512;
+    pub const PREFILL_CHUNK_SLOTS: usize =
+        Self::PREFILL_WINDOW_PAGES * Self::POOL_PAGE_SLOTS.as_usize();
 
-    /// ⭐ PAGES ONE PROMPT WINDOW MAY SPAN — the widest prefill chunk in whole pages (1 when it fits in
-    /// one). A window starting at a page boundary may fill all of them; one starting mid-page stays
-    /// inside that page (see [`chunk_room`](Self::chunk_room)).
-    pub const PREFILL_WINDOW_PAGES: usize =
-        Self::PREFILL_CHUNK_SLOTS.div_ceil(Self::POOL_PAGE_SLOTS.as_usize());
+    /// ⭐ PAGES ONE PROMPT WINDOW MAY SPAN — the widest prefill chunk, in whole pages. A window starting
+    /// at a page boundary may fill all of them; one starting mid-page stays inside that page (see
+    /// [`chunk_room`](Self::chunk_room)).
+    pub const PREFILL_WINDOW_PAGES: usize = 2;
 
     /// ⛔⛔⛔ A CHUNK-FORM MODEL'S **BAKED** PREFILL LADDER MUST REACH THE POOL'S WINDOW — the bake's proof,
     /// panicked on by the macro.
     ///
-    /// `codegen`'s const assert ties [`PREFILL_CHUNK_SLOTS`](Self::PREFILL_CHUNK_SLOTS) to the ceiling of
-    /// the CONST ladder, and the bake then lowers what it can of it: a rung that does not lower is
+    /// The ceiling of `codegen`'s CONST ladder IS [`PREFILL_CHUNK_SLOTS`](Self::PREFILL_CHUNK_SLOTS),
+    /// and the bake then lowers what it can of it: a rung that does not lower is
     /// skipped, and the prefix-capable bundle is baked at the widest one that did. The host follows
     /// whatever was baked, so a short ladder is never wrong — only silently slower. MEASURED: the
     /// 512-row ladder baked to 256 behind a leftover resident-cache cap, loaded as `PREFILL ladder =
@@ -5894,48 +5868,28 @@ impl PagedKvPool {
         ))
     }
 
-    /// ⭐ SLOTS A PADDED CHUNK WRITE MAY OVERRUN ITS PAGE BY — the physical slack every plane carries
-    /// past its addressable [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS) so that overrun lands in DEAD SPACE instead
-    /// of the next kv head's keys.
+    /// ⭐ THE PLANE'S PHYSICAL SLOT EXTENT — what separates one kv head's block from the next. It is
+    /// EXACTLY the addressable page.
     ///
-    /// ⛔ THIS IS THE LONG-CONTEXT BUG, MADE UNREACHABLE. `PREFILL_CHUNK_SLOTS` was 96, which does not
-    /// divide `POOL_PAGE_SLOTS` (256), so a chunk eventually started with less than a full chunk of room left: with
-    /// chunks clipped to the room remaining, starts land on page offsets 0, 96, 192, and the one at 192
-    /// has 64 slots of room for a 96-slot write. The 32-slot tail used to land at
-    /// `block + POOL_PAGE_SLOTS*hd`, which IS the next kv head's block — so kv heads 1..nkvh lost the first
-    /// 32 slots of their context. On card that read as a correct FIRST token (the last chunk scores from
-    /// its own freshly computed K/V) and then fluent garbage from the second on, for every prompt long
-    /// enough to need a third chunk. Measured boundary: coherent at a 192-token prompt, garbage at 204.
+    /// DISTINCT IN MEANING FROM [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS), which is how many slots are
+    /// ADDRESSABLE: masks are blocked by it, the fold sweeps it, and a [`KvSlot`] never exceeds it. The
+    /// two are one number because a plane wider than its page moves the feature-stick GROUP stride.
+    /// **MEASURED: 32 slack slots per plane break hd=128.** On granite-3.1-8b they turn ` Rome. Q` /
+    /// ` Madrid. Q` into ` Romes,` / ` Madridge.` — the right answer plus corruption — and a plane of
+    /// exactly the page gives the byte-for-byte 2b outputs. Some consumer of the feature-stick GROUP
+    /// stride does not follow the plane at `hd > 64`, where a head spans two sticks; auditing the V
+    /// write/read, Knat, Kᵀ and Q did not find it. The page-granular gather ([`PagePlaneExtent`]) is
+    /// contiguous for the same reason.
     ///
-    /// `POOL_PAGE_SLOTS % PREFILL_CHUNK_SLOTS` is the room the last chunk of a page gets; the write needs a
-    /// whole `PREFILL_CHUNK_SLOTS`, so the shortfall is the difference. Zero when the chunk divides the
-    /// page, which is the only configuration that needs no slack at all.
-    /// ⛔ ZERO, AND IT MUST STAY ZERO — the plane is EXACTLY the addressable page.
-    ///
-    /// This was `PREFILL_CHUNK_SLOTS - POOL_PAGE_SLOTS % PREFILL_CHUNK_SLOTS` (= 32), widening every plane so a
-    /// prefill chunk's PADDED write had dead space to land in. **MEASURED: that broke hd=128.** On
-    /// granite-3.1-8b it turned ` Rome. Q` / ` Madrid. Q` into ` Romes,` / ` Madridge.` — the right answer
-    /// plus corruption — and forcing this to 0 restored them to the byte-for-byte 2b outputs. Some consumer
-    /// of the feature-stick GROUP stride does not follow this constant at `hd > 64`, where a head spans two
-    /// sticks; auditing the V write/read, Knat, Kᵀ and Q did not find it.
-    ///
-    /// The padded write is instead kept inside the page by the HOST choosing the write slot
-    /// ([`PagedKvPool::chunk_room`] clips a chunk to its page, and a chunk whose PADDED window would still
-    /// leave the page starts at the NEXT page instead, taking a [`KvHistory`] hole the mask already masks).
+    /// A padded chunk write is kept inside its page by the HOST choosing the write slot
+    /// ([`PagedKvPool::chunk_room`] clips a chunk to its page, and
+    /// [`chunk_write_start`](Self::chunk_write_start) steps a chunk whose PADDED window would leave the
+    /// page back to a start where it fits).
     ///
     /// ⭐ PREFER THE FIX THAT CHANGES THE FEWEST ADDRESSES. A stride EVERYTHING reads is the worst place to
-    /// solve a problem the host can solve by choosing one number differently — "just +32 slots" reached every
-    /// plane, every kv head and every feature stick at every head dim.
-    pub const WRITE_SLACK: usize = 0;
-
-    /// ⭐ THE PLANE'S PHYSICAL SLOT EXTENT — what separates one kv head's block from the next.
-    ///
-    /// DISTINCT FROM [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS), which is how many slots are ADDRESSABLE: masks are
-    /// blocked by it, the fold sweeps it, and a [`KvSlot`] never exceeds it. The extra
-    /// [`WRITE_SLACK`](Self::WRITE_SLACK) slots exist only so a padded chunk write has somewhere harmless
-    /// to land, and nothing ever reads them — keeping the two numbers separate is what lets the overrun
-    /// be absorbed without widening anything the attention actually sweeps.
-    pub const PLANE_SLOTS: usize = Self::POOL_PAGE_SLOTS.as_usize() + Self::WRITE_SLACK;
+    /// solve a problem the host can solve by choosing one number differently — "just +32 slots" reaches
+    /// every plane, every kv head and every feature stick at every head dim.
+    pub const PLANE_SLOTS: usize = Self::POOL_PAGE_SLOTS.as_usize();
 
     // REQUESTS ONE PAGE HOLDS — the extent of the pool's request dimension, and the widest batch any
     // launch can express.
@@ -6127,7 +6081,8 @@ impl PagedKvPool {
     /// a launch already rely on.
     ///
     /// ⛔ TWO REJECTED ALTERNATIVES, BOTH MEASURED:
-    /// 1. **Widen the plane** ([`WRITE_SLACK`], now 0) so the tail lands in dead space — BROKE hd=128
+    /// 1. **Widen the plane** past [`POOL_PAGE_SLOTS`](Self::POOL_PAGE_SLOTS) so the tail lands in dead
+    ///    space — BROKE hd=128
     ///    (` Rome. Q`/` Madrid. Q` became ` Romes,`/` Madridge.`), because the extra slots move the
     ///    feature-stick GROUP stride every reader re-derives, and a head spans two sticks above hd=64.
     /// 2. **Skip FORWARD** to the next page, leaving a [`KvHistory`] hole — BROKE long context outright
@@ -6208,7 +6163,7 @@ impl PagedKvPool {
     /// ⭐ `nkvh` BLOCKS, with the block size stated ONCE in
     /// [`plane_block_elems`](Self::plane_block_elems). It used to spell `hd * POOL_PAGE_SLOTS` again here,
     /// which is the same number only while nothing separates the addressable page from the physical
-    /// plane — and once [`WRITE_SLACK`](Self::WRITE_SLACK) did, the two disagreed: the stride between
+    /// plane — and once a plane slack did, the two disagreed: the stride between
     /// kv heads grew while the PLACEMENT reserved from this function did not, so kv head 7 addressed
     /// 258048+8192 B inside a 262144 B footprint. The emitter's own placement guard caught it at build
     /// time ("the op addresses PAST its own tensor"), which is exactly the argument for deriving both
@@ -6713,7 +6668,7 @@ pub fn page_gather_index_table(
 /// ## The contiguity, proven from [`PagedKvPool::addr`] and not assumed
 /// For `Knat`/`V`, `addr = kvh * plane_block_elems + (feat/stk)*(pls*stk) + slot*stk + feat%stk`, with
 /// `plane_block_elems == hd * POOL_PAGE_SLOTS` and `pls == plane_extent()`. Because
-/// [`PagedKvPool::WRITE_SLACK`] is `0`, `pls == POOL_PAGE_SLOTS`, so the feature-stick stride `pls*stk` is
+/// [`PagedKvPool::PLANE_SLOTS`] is the page, `pls == POOL_PAGE_SLOTS`, so the feature-stick stride `pls*stk` is
 /// exactly `POOL_PAGE_SLOTS*stk` and the per-head block is exactly `hd*POOL_PAGE_SLOTS` — the slabs tile the block
 /// with NO HOLE, and consecutive kv heads abut. So one page's whole plane over every kv head is the
 /// contiguous range `[0, nkvh*hd*POOL_PAGE_SLOTS)`:
@@ -6722,24 +6677,15 @@ pub fn page_gather_index_table(
 ///
 /// ⇒ ONE index entry reaches a request's whole page at ANY head dim that is a multiple of a stick.
 ///
-/// ⛔⛔⛔ AND THAT IS TRUE **ONLY WHILE `WRITE_SLACK == 0`**, which is why this is a type with a build
-/// guard and not a comment. A nonzero write slack makes `pls > POOL_PAGE_SLOTS`, which opens a
+/// ⛔⛔⛔ AND THAT IS TRUE **ONLY BECAUSE THE PLANE HAS NO SLACK**: `PLANE_SLOTS` is defined as
+/// `POOL_PAGE_SLOTS`. A plane wider than its page would make `pls > POOL_PAGE_SLOTS`, which opens a
 /// `(pls - POOL_PAGE_SLOTS) * stk`-element hole between feature slabs — every slab above the first would then
-/// be gathered from the wrong offset, at `hd > 64` only, with a clean bake and fluent wrong output. The
-/// guard below is evaluated (a module-level `const _` is a required-const context, unlike an associated
-/// const — see `GroupSize` in the target crate for the measurement).
+/// be gathered from the wrong offset, at `hd > 64` only, with a clean bake and fluent wrong output.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct PagePlaneExtent {
     nkvh: NonZeroU32,
     hd: HeadWidth,
 }
-
-const _: () = assert!(
-    PagedKvPool::WRITE_SLACK == 0,
-    "PagePlaneExtent: a page-granular gather is contiguous only while WRITE_SLACK == 0 — a nonzero \
-     slack opens a hole between feature slabs and silently mis-gathers every slab above the first at \
-     hd > 64. Re-derive the entry law before changing it."
-);
 
 // ⭐⭐⭐⭐⭐ THE EVEN-PIN CHECK, AS A BUILD-TIME PROPERTY — this is what `PagePlaneExtent::pin_is_even`
 // WAS, and it had no business being a runtime `if` in `PageScratch::of_pass`.
