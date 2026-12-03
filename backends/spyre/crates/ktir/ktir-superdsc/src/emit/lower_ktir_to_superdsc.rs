@@ -7071,16 +7071,29 @@ pub fn transpose<T: crate::collective::Tp>(
             },
         ));
     }
-    // The OUTPUT's own view must BE the transpose. Otherwise the descriptor would write a shape the
-    // program never declared — and the two extents would still be stick-aligned, so nothing above
-    // catches it. ⭐ The one admitted difference is the stick pad: an input stick-padded from fewer
-    // rows (`whole_function`'s padded transpose) writes an output whose rows hold those fewer lanes
-    // of a whole-stick row — its view's columns, rounded to the stick, ARE the input's rows.
-    if out.v_rows.get() != cols || out.v_cols.get().next_multiple_of(stk) != mb {
+    // The input's access tiles must cover it from row 0 — `Region::r_len` is block 0's height alone —
+    // and the rows they cover are the rows transposed. The descriptor sweeps the VIEW's rows, so the
+    // view may exceed the covered rows only by the stick pad (`whole_function`'s padded transpose
+    // hands over a `⌈rows⌉`-row copy covering its `rows`); for every other input the cover IS the
+    // view.
+    let held = a.r_cover.1;
+    if a.r_cover.0 != 0 || held == 0 || held.next_multiple_of(stk) != mb {
         return err(format!(
-            "{name}: reads t{} `[{mb}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output view \
-             is its input's, swapped (`[{cols}, {mb}]`). The descriptor iterates the INPUT shape and \
-             carries the reorder on the output's own stick order, so it cannot reshape as well.",
+            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
+             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`, or \
+             `0..rows` of a view that is those rows padded to the {stk}-element stick.",
+            a.tid, a.r_cover.0, a.r_cover.1,
+        ));
+    }
+    // The OUTPUT's own view must BE the transpose of the covered rows. Otherwise the descriptor would
+    // write a shape the program never declared — and the two extents would still be stick-aligned,
+    // so nothing above catches it.
+    if (out.v_rows.get(), out.v_cols.get()) != (cols, held) {
+        return err(format!(
+            "{name}: reads t{} `[{held}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output \
+             view is its input's, swapped (`[{cols}, {held}]`). The descriptor iterates the INPUT \
+             shape and carries the reorder on the output's own stick order, so it cannot reshape as \
+             well.",
             a.tid,
             out.tid,
             out.v_rows.get(),
@@ -7111,15 +7124,7 @@ pub fn transpose<T: crate::collective::Tp>(
     // which is the input's column extent by the check above.
     if node_rows(name, &out)?.get() != cols {
         return err(format!(
-            "{name}: the output's store windows do not cover its `[{cols}, {mb}]` view"
-        ));
-    }
-    // The input's access tiles must likewise cover it — `Region::r_len` is block 0's height alone.
-    if a.r_cover != (0, mb) {
-        return err(format!(
-            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
-             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`.",
-            a.tid, a.r_cover.0, a.r_cover.1,
+            "{name}: the output's store windows do not cover its `[{cols}, {held}]` view"
         ));
     }
     // ⛔⛔⛔ THE RELAYOUT GOES OUT ON THE **RESTICKIFY** DOOR, NOT ON `OpFunc::Transpose`.
