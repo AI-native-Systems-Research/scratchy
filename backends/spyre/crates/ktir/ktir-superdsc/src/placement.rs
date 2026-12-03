@@ -124,7 +124,7 @@ pub enum WeightTail {
     /// Every weight sits in the weight segment: it fits one device region.
     #[default]
     InPlace,
-    /// The tail was moved to `segment` (one of [`WEIGHT_SPILL_SEGS`]) at `[0, bytes)`, which every
+    /// The tail sits in `segment` (one of [`WEIGHT_SPILL_SEGS`]) at `[0, bytes)`, which every
     /// borrowing session has to be handed its own copy of.
     Spilled { segment: u32, bytes: u64 },
 }
@@ -145,7 +145,7 @@ impl WeightTail {
 //
 // Both constants were hand-picked page ceilings on the prefix mask — 32 was chosen to keep the
 // reservation byte-identical to a pre-paged mask that no longer exists, and 64 was the pass budget
-// of an uncollapsed fold the gathered form superseded — and together they bound a row's context
+// of an uncollapsed fold, which the gathered form replaces — and together they bound a row's context
 // before the pool's memory ever got a vote. The mask's block count is now DERIVED at bake from the
 // device (`compute_bundle_layout`: `MAX_SEGMENT_BYTES / page_bytes`, the most pages one region of
 // KV can hold), one expression feeding the `rows_are_requests` and broadcast arms alike, so there
@@ -245,8 +245,8 @@ pub struct BundleLayout {
     pub ids: std::cell::RefCell<std::collections::BTreeMap<String, PlaceId>>,
     /// ⭐ THE INTERMEDIATE-TID CURSOR — the ONE source of fresh intermediate tids, bundle-unique.
     ///
-    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): the mint used to
-    /// be seeded per NODE from that node's own bindings' max, so node B's mint landed on node
+    /// ⛔ MEASURED on the card (2026-10-20, granite-2b fp16 at `load_model`): a mint seeded
+    /// per NODE from that node's own bindings' max lands node B's mint on node
     /// A's placement — `1310 placements collapse to 1214 distinct ids` (96 duplicates = the
     /// number of intermediates one rope mints per node), the runtime refused to load, and the
     /// load-time aliasing is worse than the refusal: a `BTreeMap` keeps ONE entry per id, so
