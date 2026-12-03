@@ -7073,8 +7073,10 @@ pub fn transpose<T: crate::collective::Tp>(
     }
     // The OUTPUT's own view must BE the transpose. Otherwise the descriptor would write a shape the
     // program never declared — and the two extents would still be stick-aligned, so nothing above
-    // catches it.
-    if (out.v_rows.get(), out.v_cols.get()) != (cols, mb) {
+    // catches it. ⭐ The one admitted difference is the stick pad: an input stick-padded from fewer
+    // rows (`whole_function`'s padded transpose) writes an output whose rows hold those fewer lanes
+    // of a whole-stick row — its view's columns, rounded to the stick, ARE the input's rows.
+    if out.v_rows.get() != cols || out.v_cols.get().next_multiple_of(stk) != mb {
         return err(format!(
             "{name}: reads t{} `[{mb}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output view \
              is its input's, swapped (`[{cols}, {mb}]`). The descriptor iterates the INPUT shape and \

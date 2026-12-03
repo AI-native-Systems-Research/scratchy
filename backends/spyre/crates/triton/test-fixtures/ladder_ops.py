@@ -107,6 +107,14 @@ def widen_exp_narrow(x, out, R: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def transpose_short_rows(x, out, R: tl.constexpr, N: tl.constexpr):
+    # A transpose whose input rows are not a whole stick: the rows become the output's stick.
+    xd = tl.make_tensor_descriptor(x, shape=[R, N], strides=[N, 1], block_shape=[R, N])
+    od = tl.make_tensor_descriptor(out, shape=[N, R], strides=[R, 1], block_shape=[N, R])
+    od.store([0, 0], tl.trans(xd.load([0, 0]) * 2.0))
+
+
+@triton.jit
 def shared_ramp_two_types(x, out, R: tl.constexpr, N: tl.constexpr):
     # One ramp read at two types: its fp16 reading added to the row, its fp32 reading compared and
     # selected in fp32 and narrowed.

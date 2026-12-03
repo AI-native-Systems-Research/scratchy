@@ -83,6 +83,19 @@ fn a_narrow_over_the_widens_stagger_is_standard() {
     assert_eq!(funcs(&ops), ["exp", "mul"], "the island's exp, then the product");
 }
 
+/// A transpose of 25 rows copies them into a 64-row buffer and transposes whole sticks; a whole
+/// stick of rows transposes as it is, with no copy.
+#[test]
+fn a_transpose_of_rows_under_a_stick_transposes_a_padded_copy() {
+    let count = |f: &[String], op: &str| f.iter().filter(|g| *g == op).count();
+    let short = funcs(&lowered("transpose_short_rows", &["x", "out"], &[("R", 25), ("N", 64)]).1);
+    assert_eq!(count(&short, "identity"), 1, "one padded copy: {short:?}");
+    assert_eq!(count(&short, "ReStickifyOpHBM"), 1, "one transpose: {short:?}");
+    let whole = funcs(&lowered("transpose_short_rows", &["x", "out"], &[("R", 64), ("N", 64)]).1);
+    assert_eq!(count(&whole, "identity"), 0, "a whole stick of rows needs no copy: {whole:?}");
+    assert_eq!(count(&whole, "ReStickifyOpHBM"), 1, "one transpose: {whole:?}");
+}
+
 /// One ramp read at two types is staged once per type: an fp16 lane buffer and an fp32 one.
 #[test]
 fn a_ramp_read_at_two_types_is_staged_at_each() {

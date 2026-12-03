@@ -861,6 +861,10 @@ pub enum Scratch {
     /// operand reads (`emit::whole_function`'s inner row-scalars arm). Its own variant: the buffer
     /// is the column of the spray's VALUE, a shape no other site mints under that value.
     RowScalarColumn,
+    /// ⭐ A TRANSPOSE'S INPUT AT WHOLE STICKS OF ROWS — `[mb, cols]` copied into the first rows of
+    /// `[⌈mb⌉₆₄, cols]` so the device transposes whole sticks (`emit::whole_function`'s padded
+    /// transpose). Its own variant: the buffer is the input's value at another row count.
+    TransposeRowPad,
 }
 
 impl Clone for KtirNode {
