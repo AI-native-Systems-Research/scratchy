@@ -41,6 +41,19 @@ spyre-lower = ["spyre"]
 # the lowering emits, which `scratchy-target-spyre-bake` compiles with dxp. dxp itself is not this
 # crate's dependency — the front's build graph holds no device compiler.
 spyre-hw = ["spyre-lower"]
+#   prompt-ladders — the manifest fields that carry what the models crate's card bake EMITTED
+#                  (`SengraphBundleGroup::prompt`, `TpForward::prompt`). Not a device tier, and
+#                  ⛔ NEVER implied by `spyre-lower`/`spyre-hw`: those state the lowering's facts,
+#                  which the card runtime (`scratchy-target-spyre-card`) needs and turns on
+#                  unconditionally — and a workspace holding that crate (spyre-hw's `--workspace`)
+#                  unifies them onto EVERY member's copy of this crate, including a models crate
+#                  baking the emulator's one prompt width, whose tape carries no ladders. On its
+#                  own feature, the fields are decided by the one fact that decides their
+#                  emission: the bake's own `spyre-lower` (`scratchy-target-spyre-models`), which
+#                  forwards this feature beside the compiler's. A build where the two sides
+#                  disagree does not compile — the emitted initializer names a field the struct
+#                  lacks, or vice versa (#1524: E0063 in the generated granite tape).
+prompt-ladders = ["spyre"]
 # THE DUMP: each bundle's dxp input written beside its identity, under the directory the build
 # passes in — dxp's own renderers of its input boundaries (`write_dxp_input`), so this alone links
 # dxp into the front. A debugging build asks for it by name (`superdsc-dump` on the models crate);

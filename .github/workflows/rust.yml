@@ -114,6 +114,22 @@ jobs:
         working-directory: backends/spyre
         run: cargo check -p scratchy-target-spyre-models --features scratchy-models/granite-3.1-8b-instruct,scratchy-quantizations/fp8-dynamic-per-channel,snt1p0
 
+      # ⭐ THE CARD GATE'S LEG-1 PAIRING, WITHOUT THE CARD (#1524): the card workspace's
+      # `--workspace` clippy builds the card member, which turns the target crate's
+      # `spyre-lower` on for EVERY member — including the models crate, whose bake at
+      # default features is the emulator's one-width regime and emits no prompt ladders.
+      # The manifest fields that carry them (`SengraphBundleGroup::prompt`,
+      # `TpForward::prompt`) therefore ride on their own `prompt-ladders` feature,
+      # forwarded from the models crate's `spyre-lower` alone — never implied by the
+      # target's `spyre-lower`. This leg forces the two apart the same way (the target's
+      # `spyre-lower` on, the bake emu): a field re-coupled to the target's feature is
+      # an E0063 here, the exact red the card gate's first leg carried on main. The
+      # small granite, as the card gate's worker leg scopes it.
+      - name: Clippy the bake/manifest field pairing (forced target spyre-lower)
+        working-directory: backends/spyre
+        run: cargo clippy -p scratchy-target-spyre-models --features scratchy-target-spyre/spyre-lower,scratchy-models/granite-3.1-2b-instruct,scratchy-target-spyre-models/snt1p0
+          -- -D warnings
+
       # e_otel.rs, which needs `otel` and runs on any backend, type-checked
       # and linted: the macOS e2e step builds without `otel`. Here rather than
       # on macOS, whose tests job is the longer one.

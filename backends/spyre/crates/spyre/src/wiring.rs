@@ -2260,8 +2260,9 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
         crate::manifest::BundleSentinel,
         crate::manifest::RungLoadConsts,
     )],
-    /// The world's prompt ladders (a card-lowering field, as the bundle group's is).
-    #[cfg(feature = "spyre-lower")]
+    /// The world's prompt ladders (a card bake's field, as the bundle group's is:
+    /// `prompt-ladders`, turned on by the models crate's `spyre-lower` alone).
+    #[cfg(feature = "prompt-ladders")]
     pub prompt: &'static crate::manifest::PromptLadders,
     /// Their launch wirings, numbered by the rank-local forwards' own tensor ids.
     pub wirings: Wirings,
