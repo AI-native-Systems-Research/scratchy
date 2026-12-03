@@ -476,35 +476,11 @@ pub struct LayerWiring {
     pub prefix_v: u32,
 }
 
-/// ⭐ A ROPE BASE θ — the `f32` every rotary frequency is a power of, held as its bits so the
-/// `const`-able structs that carry it still derive `Eq` and `Hash`: `f32` is not structurally-eq,
-/// so equality here is bit equality, inside. Minted from the float and read back as the float;
-/// the bits never leave it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RopeTheta(u32);
-
-impl RopeTheta {
-    /// θ, refused unless finite and positive: a zero, negative or non-finite base has no
-    /// frequencies. A `const fn`, so a baked θ that fails it fails the build.
-    pub const fn new(theta: f32) -> Self {
-        assert!(
-            theta.is_finite() && theta > 0.0,
-            "a rope base θ is finite and positive"
-        );
-        Self(theta.to_bits())
-    }
-
-    #[inline]
-    pub const fn get(self) -> f32 {
-        f32::from_bits(self.0)
-    }
-}
-
-impl std::fmt::Debug for RopeTheta {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "RopeTheta({:?})", self.get())
-    }
-}
+/// The rope base θ every rotary frequency is a power of — the shared fact every target's tape
+/// names ([`scratchy_tensors::RopeTheta`]), re-exported so the baked wiring spells it under the
+/// same `::scratchy_target_spyre::wiring::` prefix as every other wiring type. Finite and positive,
+/// so its `==` is an equivalence and the `const` structs that carry it derive `Eq`.
+pub use scratchy_tensors::RopeTheta;
 
 /// Model geometry, baked.
 ///
@@ -545,7 +521,7 @@ pub struct Geometry {
 impl Geometry {
     #[inline]
     pub const fn rope_theta(&self) -> f32 {
-        self.rope_theta.get()
+        self.rope_theta.get() as f32
     }
 }
 
@@ -599,7 +575,7 @@ impl RotaryKind {
     /// The class's rope base θ (see [`RopeTheta`]).
     pub const fn theta(self) -> f32 {
         match self {
-            Self::Default { theta, .. } | Self::Proportional { theta, .. } => theta.get(),
+            Self::Default { theta, .. } | Self::Proportional { theta, .. } => theta.get() as f32,
         }
     }
 }

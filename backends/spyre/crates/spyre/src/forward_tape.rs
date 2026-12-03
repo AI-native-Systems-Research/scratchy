@@ -725,7 +725,7 @@ mod tests {
     /// borrow it (a literal in place is a dropped temporary).
     const KIND: crate::wiring::RotaryKind = crate::wiring::RotaryKind::Default {
         head_dim: 64,
-        theta: crate::wiring::RopeTheta::new(1e6),
+        theta: crate::wiring::RopeTheta::try_new(1e6).expect("1e6 is a rope base"),
     };
 
     /// A granite-shaped step: 4 pages of 4 slots, 2 kv heads, a 3-row bundle walking every block.

@@ -176,15 +176,14 @@ fn superdsc_model_head_dim(model: &ModelParams) -> u64 {
 fn superdsc_rotary_kind(
     model: &ModelParams,
     hd: u64,
-    theta: f64,
     local: bool,
 ) -> scratchy_target_spyre::wiring::RotaryKind {
-    let theta = scratchy_target_spyre::wiring::RopeTheta::new(theta as f32);
+    // θ is the config's, typed at load (stated, or its arch's own default).
+    let theta = model.text.rope_theta;
     if local {
-        let local_theta = model.text.rope_local_for(&model.source_stem).get();
         scratchy_target_spyre::wiring::RotaryKind::Default {
             head_dim: hd as u32,
-            theta: scratchy_target_spyre::wiring::RopeTheta::new(local_theta as f32),
+            theta: model.text.rope_local_for(&model.source_stem),
         }
     } else {
         let g_hd = model
@@ -516,15 +515,16 @@ fn emit_superdsc_wiring(
     let nqh = u32l(heads as u32);
     let kv_dim = u32l((b("num_key_value_heads").max(1) * hd) as u32);
     // θ is the config's, typed at load (stated, or its arch's own default), the same value the
-    // numeric gate's prefill probe stages its rows by.
-    let theta = model.text.rope_theta.get() as f32;
-    // A θ spelled as the float it is: `f32`'s shortest round-trip literal, so the baked value is
-    // the bake's own, bit for bit.
+    // numeric gate's prefill probe stages its rows by. Spelled as the float it is — `f64`'s
+    // shortest round-trip literal through its checked constructor, so the baked value is the
+    // bake's own, bit for bit, and a baked θ that breaks the law fails the build.
     let theta_toks = |theta: scratchy_target_spyre::wiring::RopeTheta| {
-        let lit = proc_macro2::Literal::f32_suffixed(theta.get());
-        quote! { ::scratchy_target_spyre::wiring::RopeTheta::new(#lit) }
+        let lit = proc_macro2::Literal::f64_suffixed(theta.get());
+        quote! {
+            ::scratchy_target_spyre::wiring::RopeTheta::try_new(#lit).expect("a rope base θ")
+        }
     };
-    let rope_theta = theta_toks(scratchy_target_spyre::wiring::RopeTheta::new(theta));
+    let rope_theta = theta_toks(model.text.rope_theta);
 
     // cos/sin carry their FULL column width: GQA gives more than one (Q vs K),
     // each filled by tiling the per-position rotary row across heads.
@@ -542,7 +542,7 @@ fn emit_superdsc_wiring(
     // spelling — derived, never re-derived, so the wiring's baked tables and
     // the gate's staged rows cannot disagree.
     let rot_kind = |local: bool| -> proc_macro2::TokenStream {
-        match superdsc_rotary_kind(model, hd, f64::from(theta), local) {
+        match superdsc_rotary_kind(model, hd, local) {
             scratchy_target_spyre::wiring::RotaryKind::Default { head_dim, theta } => {
                 let hd_lit = u32l(head_dim);
                 let th = theta_toks(theta);
@@ -598,7 +598,7 @@ fn emit_superdsc_wiring(
     // source so every stager reads it and none derives it. A signed table is spelled through
     // `SignedSin::baked`, whose one-sign-per-stick law is const-evaluated in the wiring static.
     let sin_table = |local: bool| -> proc_macro2::TokenStream {
-        let kind = superdsc_rotary_kind(model, hd, f64::from(theta), local);
+        let kind = superdsc_rotary_kind(model, hd, local);
         match scratchy_target_spyre::wiring::sin_table_of(kind, &model.source_stem) {
             scratchy_target_spyre::wiring::SinTable::Plain => {
                 quote! { ::scratchy_target_spyre::wiring::SinTable::Plain }
@@ -4848,7 +4848,6 @@ pub(crate) fn dump_wavefront_mega(
                                         let prefill_classes: Option<PrefillRotaryClasses> =
                                             prefill_mq.map(|mq| {
                                             let hd = superdsc_model_head_dim(model);
-                                            let theta = model.text.rope_theta.get();
                                             let mut rotary_cos = Vec::new();
                                             let mut rotary_sin = Vec::new();
                                             for (i, b) in lwd.bindings().iter().enumerate() {
@@ -4861,8 +4860,7 @@ pub(crate) fn dump_wavefront_mega(
                                                     }
                                                     _ => continue,
                                                 };
-                                                let kind =
-                                                    superdsc_rotary_kind(model, hd, theta, local);
+                                                let kind = superdsc_rotary_kind(model, hd, local);
                                                 let pair = (i as u32, kind);
                                                 if want_cos {
                                                     rotary_cos.push(pair)
