@@ -317,6 +317,28 @@ impl DeviceAllocator for SpyreAllocator {
     }
 }
 
+impl Drop for SpyreAllocator {
+    /// ⭐ THE SHARDS' PAGES RETURN AT THE BOOT WAVE'S END — the allocator's own
+    /// scope. Staging faults the mappings' pages reading the checkpoint to the
+    /// device; at the allocator's death they are clean file pages no reader
+    /// needs held resident, so `MADV_DONTNEED` hands them to the page cache. A
+    /// keepalive `Arc` that outlives this drop (a `View` the load handed out)
+    /// then holds a COLD mapping — valid, empty of resident pages, a read
+    /// faulting its own page back from the cache. The last `Arc` drops here
+    /// too and `memmap2` unmaps, on every exit path.
+    fn drop(&mut self) {
+        // `get_mut`: the allocator owns the lock outright at its own death, so the
+        // pages release without taking it — and a mutex poisoned by an earlier panic
+        // cannot abort the process mid-unwind; the pages then leave with the
+        // mapping's own drop instead.
+        if let Ok(backings) = self.backings.get_mut() {
+            for m in backings.iter() {
+                dont_need(m.as_ptr() as *mut std::ffi::c_void, m.len());
+            }
+        }
+    }
+}
+
 /// `MADV_WILLNEED` over a mapping the store just opened — best-effort BY
 /// NATURE (it is an advice): a kernel that refuses it leaves the pages to
 /// fault on first read, exactly the behavior without the hint, which the
@@ -339,6 +361,31 @@ fn will_need(ptr: *mut std::ffi::c_void, mapped: usize) {
 /// Only Linux drives a card — elsewhere the store's pages fault on first read.
 #[cfg(not(target_os = "linux"))]
 fn will_need(_ptr: *mut std::ffi::c_void, _mapped: usize) {}
+
+/// `MADV_DONTNEED` over a mapping at the allocator's death — best-effort BY
+/// NATURE (it is an advice): the mapping's clean file pages return to the page
+/// cache, and a reader after the drop faults its page back. A kernel that
+/// refuses it leaves the pages resident until the last `Arc` unmaps, which the
+/// refusal line names when it happens.
+#[cfg(target_os = "linux")]
+fn dont_need(ptr: *mut std::ffi::c_void, mapped: usize) {
+    // SAFETY: `ptr`/`mapped` are the caller's live mapping (every caller
+    // passes a shard the store holds), and `madvise` reads only the VMA
+    // metadata.
+    unsafe {
+        if libc::madvise(ptr, mapped, libc::MADV_DONTNEED) != 0 {
+            let errno = std::io::Error::last_os_error();
+            tracing::debug!(
+                "MADV_DONTNEED refused ({errno}) — the shard's pages stay resident until its last keepalive drops"
+            );
+        }
+    }
+}
+
+/// Only Linux drives a card — elsewhere the pages leave with the mapping's own
+/// drop.
+#[cfg(not(target_os = "linux"))]
+fn dont_need(_ptr: *mut std::ffi::c_void, _mapped: usize) {}
 
 /// Read a registered shard sequentially, once, on a detached thread — the
 /// readahead the card's NFS owes the view load. `madvise`/`fadvise(WILLNEED)`

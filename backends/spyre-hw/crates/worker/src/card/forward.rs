@@ -698,7 +698,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     );
     let inputs = scratchy_target_spyre::forward_tape::ForwardInputs {
         hidden: h,
-        embed_tokens: sh.embed_tokens,
+        embed_table: sh.embed_table,
         tokens: &tokens,
         // ⭐ THE SEED LAW'S WIRE SPELLING: a decode launch seeds the sticks only in the `Host` arm;
         // an `OnCard` launch passes `None` and the launcher's ChainSeed steps stage nothing. A
@@ -2008,10 +2008,17 @@ mod pad_clamp_tests {
         let ftape = tape_steps(&steps, &ops);
 
         // (the hand-off list, whether the seeds staged, and the tape's own launch flag)
+        // The zero-row table — the same constructor every table takes, over zero bytes:
+        // this launch's tape has no embed-row step, so no row is read.
+        let no_embed = scratchy_target_spyre::forward_tape::EmbedTable::new(
+            scratchy_target_spyre::HostBytes::Owned(Vec::new()),
+            scratchy_tensors::DType::F32,
+            2048,
+        );
         let play_with = |chain_seeds: Option<&'static [usize]>| {
             let inputs = ForwardInputs {
                 hidden: 2048,
-                embed_tokens: &[],
+                embed_table: &no_embed,
                 tokens: &[],
                 chain_seeds,
                 positions: &[],

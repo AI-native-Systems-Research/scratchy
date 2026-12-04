@@ -10,6 +10,9 @@ use scratchy_core_model::weight::HfModelConfig;
 use scratchy_layers::weights::GpuWeights;
 use scratchy_target_spyre::HostBytes;
 use scratchy_target_spyre::SpyreAllocator;
+// The narrowing pass below is the card path's own (`spyre-hw`); the emulator
+// stages the checkpoint's bytes verbatim.
+#[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::manifest::bytes_to_f32;
 // `--target sendnn` swaps the KTIR emulator runner for the on-silicon sendnn
 // runner; the bundle type + session type are cfg-selected, everything else
@@ -1048,14 +1051,18 @@ impl SpyreWorker {
             .superdsc_embed()
             .ok_or_else(|| werr("the matched model exposes no embedding table"))?
             .map_err(|e| werr(format!("embed table: {e}")))?;
-        let _t_embed = std::time::Instant::now();
-        let embed_tokens = bytes_to_f32(gpu_tensor_bytes(&embed_t), embed_t.dtype());
-        // The embed table is `[vocab, hidden]` and this widens ALL of it to f32 up front,
-        // so it is sized by the vocabulary, not by the prompt.
-        tracing::debug!(
-            "[timing] embed table -> f32 ({} elems) took {:.2}s",
-            embed_tokens.len(),
-            _t_embed.elapsed().as_secs_f64()
+        // ⭐ BY PROVENANCE, NEVER WIDENED. The gather reads ONE row per prompted token
+        // ([`EmbedTable`]'s row doors), so the table is the loader's own bytes at their
+        // on-disk dtype — a VIEW of the shard's mapping when the load aliased one (the
+        // common case: no page faults, no resident byte, until a prompted token's row is
+        // read), the one owned copy a materialized buffer needs otherwise. A
+        // whole-vocabulary f32 image — 768 MiB resident for the process life at
+        // granite-8b, for rows only prompts touch — is a form the table's type cannot
+        // express.
+        let embed_table = scratchy_target_spyre::forward_tape::EmbedTable::new(
+            share_from_store(gpu_tensor_bytes(&embed_t), Some(gw.allocator_mut())),
+            embed_t.dtype(),
+            embed_t.dim(1),
         );
 
         // Parse the decode + prefill manifests (sources/wiring/dims). For KTIR the
@@ -3137,7 +3144,7 @@ impl SpyreWorker {
         Ok(Loaded {
             model_dir,
             hf_config,
-            embed_tokens,
+            embed_table,
             hidden,
             vocab,
             session,
