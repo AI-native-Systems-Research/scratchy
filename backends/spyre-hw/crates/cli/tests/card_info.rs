@@ -8,11 +8,16 @@
 //! The host it builds is the one the inspector was written against: eight cards over three
 //! PCIe roots — five under the first, two under the second, one under the third — where two
 //! have no BAR0 address, one has its memory decode switched off, one decodes but loses its
-//! completions (only a probe sees it), and three are held by a running process.
+//! completions (only a probe sees it), and three are held by a running process. Its facts' types
+//! are flex-rs's, so it builds under `spyre-hw`.
+
+#![cfg(feature = "spyre-hw")]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card_claim::topo::TopoFile;
 use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
     Verdict, deployment_env, largest_world,
@@ -20,8 +25,6 @@ use scratchy_target_spyre_cli::card_info::report::{
 use scratchy_target_spyre_cli::card_info::sysfs::{
     Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
 };
-use scratchy_target_spyre_host::pci::{AtRest, Bdf, DecodeFault};
-use scratchy_target_spyre_host::topo::TopoFile;
 
 /// A directory tree under this test's own target directory, never `/tmp`.
 struct Tree(PathBuf);
