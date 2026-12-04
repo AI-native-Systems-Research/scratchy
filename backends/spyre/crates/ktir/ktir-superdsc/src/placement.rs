@@ -1341,12 +1341,12 @@ impl BundleLayout {
         }
     }
 
-    /// The writer division an op iterating `dims` inherits from the operands it reads whole
-    /// (`inputs`): `Some` when at least one of them has a recorded writer, every one that has agrees,
-    /// and the op iterates exactly that writer's output ([`crate::work::WriterSplit::fits`]).
+    /// The writer division elementwise `op` inherits from the operands it reads whole (`inputs`):
+    /// `Some` when at least one of them has a recorded writer, every one that has agrees, and that
+    /// writer's division fits the op ([`crate::work::WriterSplit::fits`]).
     pub fn inherited_split<'a>(
         &self,
-        dims: &[crate::superdsc_opspec::ItDim],
+        op: &crate::ir::island::tile_op::TileOp,
         inputs: impl IntoIterator<Item = &'a str>,
     ) -> Option<crate::work::WriterSplit> {
         let writers = self.writers.borrow();
@@ -1360,7 +1360,7 @@ impl BundleLayout {
                 (Some(Some(_)), Some(_)) => return None,
             }
         }
-        found.filter(|s| s.fits(dims))
+        found.filter(|s| s.fits(op))
     }
 
     /// The division a row-wise reduce takes: the scratchpad plan's row groups while it is in force,
@@ -2140,6 +2140,7 @@ mod row_outermost_tests {
 #[cfg(test)]
 mod writer_division_tests {
     use super::BundleLayout;
+    use crate::ir::island::tile_op::{TileOp, TileOpKind};
     use crate::superdsc_opspec::{CoreBudget, Df, ItDim, WorkPlan};
     use crate::wire::Dim;
     use crate::work::{EwDivision, WriterSplit};
@@ -2166,8 +2167,12 @@ mod writer_division_tests {
         WriterSplit::of_contraction(&plan).expect("a whole-output writer")
     }
 
-    fn reader() -> [ItDim; 2] {
-        [dim(Dim::Mb, 512, false, false), dim(Dim::Out, 4096, false, true)]
+    fn reader() -> TileOp {
+        TileOp::new(
+            TileOpKind::PointwiseOrReduce { n_operands: 3 },
+            &[dim(Dim::Mb, 512, false, false), dim(Dim::Out, 4096, false, true)],
+            Df::Fp16,
+        )
     }
 
     #[test]

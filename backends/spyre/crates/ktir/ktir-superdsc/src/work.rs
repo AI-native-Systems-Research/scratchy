@@ -609,7 +609,9 @@ pub enum EwDivision {
     /// slice). torch-spyre plans the division with the residency (`co_optimizing_lx_planning`); a
     /// contraction's division is the one fixed by its own cost model, so its readers take it.
     /// Resolved by [`crate::placement::BundleLayout::ew_law`] only, for a stick-major op whose
-    /// iteration space is the writer's ([`WriterSplit::fits`]).
+    /// iteration space is the writer's and whose bytes pay for the writer's cores
+    /// ([`WriterSplit::fits`]) — a free division like the law's own two, so it spends what they
+    /// spend ([`Self::budget`]).
     Writer(WriterSplit),
 }
 
@@ -644,16 +646,20 @@ impl WriterSplit {
         })
     }
 
-    /// Whether a reader iterating `dims` iterates exactly the writer's output: the same `mb` and
-    /// `out` extents, and no other dim wider than one. Only such a reader's cuts land on the
-    /// writer's slices; any other one keeps its own division.
-    pub fn fits(self, dims: &[ItDim]) -> bool {
+    /// Whether reader `op` takes the writer's division: it iterates exactly the writer's output —
+    /// the same `mb` and `out` extents, no other dim wider than one, so its cuts land on the
+    /// writer's slices — and the writer's cores are no more than its bytes pay for
+    /// ([`EwDivision::budget`], the byte law, which this division spends like the law's own). A
+    /// decode-sized reader of an every-core writer keeps the few cores its fixed cost needs.
+    pub fn fits(self, op: &crate::ir::island::tile_op::TileOp) -> bool {
+        let dims = op.dims.as_slice();
         dims.iter().all(|d| match d.dim {
             Dim::Mb => d.size.get() == self.mb,
             Dim::Out => d.size.get() == self.out,
             _ => d.size.get() == 1,
         }) && dims.iter().any(|d| d.dim == Dim::Mb)
             && dims.iter().any(|d| d.dim == Dim::Out)
+            && self.splits.product() <= EwDivision::Writer(self).budget(op).get()
     }
 
     /// The writer's cuts over a reader's `dims` ([`Self::fits`] holds): each of `mb` and `out` cut
@@ -689,8 +695,9 @@ impl EwDivision {
     /// own [`TileOp`] declaration.
     ///
     /// **The byte law.** The two divisions the elementwise law chooses between
-    /// ([`Self::RowsFirst`], [`Self::SticksFirst`]) are free choices of how to spread the op, so
-    /// they spend the cores its bytes pay for ([`CoreBudget::for_bytes`] on
+    /// ([`Self::RowsFirst`], [`Self::SticksFirst`]) and the writer's ([`Self::Writer`], taken only
+    /// where it fits this budget — [`WriterSplit::fits`]) are free choices of how to spread the op,
+    /// so they spend the cores its bytes pay for ([`CoreBudget::for_bytes`] on
     /// [`TileOp::operand_bytes`]): a decode-sized op runs on the few cores whose fixed cost it
     /// needs, not on all of them. A WINDOWED operand — a row band of a taller parent, the
     /// batched-decode form — spends by the same law: its stride safety is not the budget's to give
@@ -705,10 +712,11 @@ impl EwDivision {
     /// [`TensorArg::with_pitch`]: crate::superdsc_opspec::TensorArg::with_pitch
     pub fn budget(self, op: &crate::ir::island::tile_op::TileOp) -> CoreBudget {
         match self {
-            EwDivision::Law | EwDivision::RowsFirst | EwDivision::SticksFirst => {
-                CoreBudget::for_bytes(op.operand_bytes())
-            }
-            EwDivision::Groups(_) | EwDivision::Writer(_) => CoreBudget::whole(),
+            EwDivision::Law
+            | EwDivision::RowsFirst
+            | EwDivision::SticksFirst
+            | EwDivision::Writer(_) => CoreBudget::for_bytes(op.operand_bytes()),
+            EwDivision::Groups(_) => CoreBudget::whole(),
         }
     }
 
@@ -1893,15 +1901,16 @@ mod byte_law_tests {
 #[cfg(test)]
 mod writer_split_tests {
     use super::{EwDivision, WriterSplit, it};
-    use crate::superdsc_opspec::{CoreBudget, WorkPlan};
+    use crate::ir::island::tile_op::{TileOp, TileOpKind};
+    use crate::superdsc_opspec::{CoreBudget, Df, ItDim, WorkPlan};
     use crate::wire::Dim;
     use crate::work_split::Splits;
 
-    /// granite-3.1-8b's o-proj at tp/4 over a 512-row chunk: `[512, 1024] × [1024, 4096]`, cut
-    /// `mb:4 out:8` as its cost model cut it.
-    fn oproj(cuts: &[(Dim, u32)], y: u32) -> WorkPlan {
+    /// granite-3.1-8b's o-proj at tp/4 over `rows` rows: `[rows, 1024] × [1024, 4096]`, cut as
+    /// its cost model cut it.
+    fn oproj(rows: u32, cuts: &[(Dim, u32)], y: u32) -> WorkPlan {
         let mut dims = vec![
-            it(Dim::Mb, 512, false, false),
+            it(Dim::Mb, rows, false, false),
             it(Dim::Out, 4096, false, true),
             it(Dim::In, 1024, true, true),
         ];
@@ -1912,26 +1921,36 @@ mod writer_split_tests {
         WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| cuts).expect("a lawful cut")
     }
 
+    /// A three-operand fp16 elementwise op over `dims` (the dequant's `raw · scale → out`).
+    fn reader(dims: &[ItDim]) -> TileOp {
+        TileOp::new(
+            TileOpKind::PointwiseOrReduce { n_operands: 3 },
+            dims,
+            Df::Fp16,
+        )
+    }
+
+    /// The 512-row chunk's cut, `mb:4 out:8`.
     const CUT: &[(Dim, u32)] = &[(Dim::Mb, 4), (Dim::Out, 8)];
 
     #[test]
     fn a_reader_of_the_whole_output_takes_the_contractions_cuts() {
-        let w = WriterSplit::of_contraction(&oproj(CUT, 1)).expect("a whole-output writer");
-        let reader = [it(Dim::Mb, 512, false, false), it(Dim::Out, 4096, false, true)];
-        assert!(w.fits(&reader));
-        assert_eq!(EwDivision::Writer(w).split(&reader, 32), Splits::of(CUT));
+        let w = WriterSplit::of_contraction(&oproj(512, CUT, 1)).expect("a whole-output writer");
+        let dims = [it(Dim::Mb, 512, false, false), it(Dim::Out, 4096, false, true)];
+        assert!(w.fits(&reader(&dims)));
+        assert_eq!(EwDivision::Writer(w).split(&dims, 32), Splits::of(CUT));
         // A size-1 `y` (the flat presentation's third dim) is no other extent.
         let with_y = [
             it(Dim::Mb, 512, false, false),
             it(Dim::Out, 4096, false, true),
             it(Dim::Y, 1, false, false),
         ];
-        assert!(w.fits(&with_y));
+        assert!(w.fits(&reader(&with_y)));
     }
 
     #[test]
     fn a_reader_of_another_extent_keeps_its_own_division() {
-        let w = WriterSplit::of_contraction(&oproj(CUT, 1)).expect("a whole-output writer");
+        let w = WriterSplit::of_contraction(&oproj(512, CUT, 1)).expect("a whole-output writer");
         let narrower = [it(Dim::Mb, 512, false, false), it(Dim::Out, 2048, false, true)];
         let taller = [it(Dim::Mb, 1024, false, false), it(Dim::Out, 4096, false, true)];
         let batched = [
@@ -1940,16 +1959,41 @@ mod writer_split_tests {
             it(Dim::Out, 4096, false, true),
         ];
         let rows_only = [it(Dim::Mb, 512, false, false)];
-        for reader in [&narrower[..], &taller, &batched, &rows_only] {
-            assert!(!w.fits(reader), "{reader:?}");
+        for dims in [&narrower[..], &taller, &batched, &rows_only] {
+            assert!(!w.fits(&reader(dims)), "{dims:?}");
         }
+    }
+
+    /// ⭐ THE WRITER'S CORES ARE SPENT ONLY WHERE THE READER'S BYTES PAY FOR THEM: a decode row's
+    /// o-proj writes `[1, 4096]` on every core (`out:32`), but its reader's 24 KiB pay for 8 —
+    /// it keeps the law's few cores, the byte law's spend ([`EwDivision::budget`]). The 512-row
+    /// chunk's reader pays for every core, so it takes its writer's 32.
+    #[test]
+    fn a_reader_whose_bytes_do_not_pay_for_the_writers_cores_keeps_the_law() {
+        let decode = [it(Dim::Mb, 1, false, false), it(Dim::Out, 4096, false, true)];
+        let every_core = WriterSplit::of_contraction(&oproj(1, &[(Dim::Out, 32)], 1))
+            .expect("a whole-output writer");
+        assert_eq!(EwDivision::Writer(every_core).budget(&reader(&decode)).get(), 8);
+        assert!(!every_core.fits(&reader(&decode)));
+        // Cut no wider than the bytes pay for, the same row's writer is taken.
+        let eight = WriterSplit::of_contraction(&oproj(1, &[(Dim::Out, 8)], 1))
+            .expect("a whole-output writer");
+        assert!(eight.fits(&reader(&decode)));
+        let chunk = [it(Dim::Mb, 512, false, false), it(Dim::Out, 4096, false, true)];
+        let w = WriterSplit::of_contraction(&oproj(512, CUT, 1)).expect("a whole-output writer");
+        assert_eq!(
+            EwDivision::Writer(w).budget(&reader(&chunk)).get(),
+            CoreBudget::whole().get()
+        );
     }
 
     #[test]
     fn a_contraction_that_cuts_its_reduction_or_is_batched_states_none() {
         // Two cores hold partial sums of one output slice: no slice a core owns.
-        assert!(WriterSplit::of_contraction(&oproj(&[(Dim::Mb, 4), (Dim::In, 2)], 1)).is_none());
+        assert!(
+            WriterSplit::of_contraction(&oproj(512, &[(Dim::Mb, 4), (Dim::In, 2)], 1)).is_none()
+        );
         // `[y, mb, out]` is no `[mb, out]` reader's space.
-        assert!(WriterSplit::of_contraction(&oproj(&[(Dim::Mb, 4)], 2)).is_none());
+        assert!(WriterSplit::of_contraction(&oproj(512, &[(Dim::Mb, 4)], 2)).is_none());
     }
 }

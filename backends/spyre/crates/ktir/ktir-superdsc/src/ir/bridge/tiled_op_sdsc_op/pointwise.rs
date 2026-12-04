@@ -1444,7 +1444,7 @@ pub fn pointwise_opspec_from_tile(
         l.pointwise_core_local(std::iter::once(o_name).chain(in_names.iter().copied()))
     });
     let division = layout.map_or(EwDivision::Law.resolve(stick_major, core_local), |l| {
-        let writer = l.inherited_split(tile_op.dims.as_slice(), in_names.iter().copied());
+        let writer = l.inherited_split(tile_op, in_names.iter().copied());
         l.ew_law(stick_major, core_local, writer)
     });
     if let (Some(l), EwDivision::Writer(w)) = (layout, division) {
@@ -1772,7 +1772,7 @@ pub fn pointwise_broadcast_opspec_from_tile(
             let d = match (d, layout) {
                 (EwDivision::Law, Some(l)) => {
                     let writer = l.inherited_split(
-                        tile_op.dims.as_slice(),
+                        tile_op,
                         inputs.iter().filter(|i| i.reads_whole()).map(|i| i.name()),
                     );
                     l.ew_law(stickmajor, core_local, writer)
