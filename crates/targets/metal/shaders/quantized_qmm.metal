@@ -128,17 +128,26 @@ SCRATCHY_CONSTANT_OPTIONAL(int, QMM_NUM_EXPERTS, 4);
 // tapes); XOR-ing each loaded byte restores them. Unset: as written.
 // Kernel entries branch on it once, into a loader instantiated for it.
 SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
-// 6 / 8: a matmul per head (`affine_qmm_t_kernel` only; MLA's `embed_q` / `unembed_out` at a
-// matmul-band bucket): QMM_HEADS heads, grid z one each. Head `h` multiplies the first QMM_K
+// 6 / 8: a matmul per head (`affine_qmm_t_kernel`, and `affine_qmm_n_kernel` reading its block
+// untransposed; MLA's `embed_q` / `unembed_out` at a matmul-band bucket): QMM_HEADS heads, grid z one each. Head `h` multiplies the first QMM_K
 // lanes of its QMM_IN_STRIDE-wide part of each input row by its block of the weight (rows
 // `[h N, (h + 1) N)`, MLX's `MultiLinear` `[heads, out, in]`) into its N lanes of the output
 // row: an input row is QMM_HEADS * QMM_IN_STRIDE wide, an output row QMM_HEADS * QMM_N.
+// A QMM_IN_STRIDE of 0 gives every head the whole input row (QMM_K lanes): MLA's un-absorbed
+// prefill decompresses one latent row per token into each head's keys and values.
+// 7: a per-head matmul's output part: head `h` writes its N lanes at
+// `h * QMM_OUT_STRIDE` of a QMM_HEADS * QMM_OUT_STRIDE-wide output row. Unset: N.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_HEADS, 6);
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_STRIDE, 7);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_STRIDE, 8);
 static_assert(QMM_HEADS_SET == QMM_IN_STRIDE_SET, "a per-head matmul states its heads and stride");
-static_assert(!QMM_HEADS_SET || QMM_K <= QMM_IN_STRIDE, "a head's dot stays inside its part");
-constant constexpr int QMM_LDX = QMM_HEADS_SET ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
-constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
+static_assert(!QMM_HEADS_SET || QMM_IN_STRIDE == 0 || QMM_K <= QMM_IN_STRIDE,
+              "a head's dot stays inside its part");
+static_assert(!QMM_OUT_STRIDE_SET || QMM_N <= QMM_OUT_STRIDE, "a head's lanes stay inside its part");
+constant constexpr int QMM_HEAD_OUT = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
+constant constexpr int QMM_LDX =
+    QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
+constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_HEAD_OUT : QMM_N;
 
 // ─────────────────────────────────────────────────────────────────
 // Pack helpers — quantized.h:17-26 (same constants as
@@ -601,7 +610,7 @@ template <typename T_act, typename T_compute, typename T_scale,
   const device T_scale* s_h = scales + s_head;
   const device T_scale* b_h = biases + s_head;
   const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
-  device T_act* y_h = y + size_t(head) * size_t(QMM_N);
+  device T_act* y_h = y + size_t(head) * size_t(QMM_HEAD_OUT);
   threadgroup T_compute Xs[BM * BK_padded];
   threadgroup T_compute Ws[BN * BK_padded];
   threadgroup float out_scratch[BM * BN];
@@ -802,11 +811,15 @@ METAL_FUNC void qmm_n_impl_inline(
     const int              K,
     const int              N,
     const int              M,
+    // The row strides of `x` and `y`: K and N for a dense matrix, wider for a per-head matmul's
+    // head (`affine_qmm_n_kernel` under QMM_HEADS).
+    const int              ldx,
+    const int              ldy,
     uint  simd_group_id,
     uint  simd_lane_id,
     uint3 tgid)
 {
-  static_assert(bits == 4, "qmm_n_impl_inline only instantiated for bits=4");
+  static_assert(bits == 4 || bits == 8, "qmm_n_impl_inline instantiated for bits 4 and 8");
   static_assert(group_size == 32 || group_size == 64 || group_size == 128,
                 "qmm_n_impl_inline expects group_size in {32, 64, 128}");
 
@@ -858,17 +871,17 @@ METAL_FUNC void qmm_n_impl_inline(
   const int N_w = N * bytes_per_pack / pack_factor;       // packed bytes per row of W
   const int N_g = N / group_size;                         // groups per row of W
   const device uint8_t* wl_base = (const device uint8_t*)w;
-  const device T_act* x_block    = x + int64_t(c_row) * K;
+  const device T_act* x_block    = x + int64_t(c_row) * ldx;
   const device uint8_t* w_block  = wl_base + c_col * bytes_per_pack / pack_factor;
   const device T_scale* s_block  = scales + c_col / group_size;
   const device T_scale* b_block  = biases + c_col / group_size;
-  device T_act* y_block          = y + int64_t(c_row) * N + c_col;
+  device T_act* y_block          = y + int64_t(c_row) * ldy + c_col;
 
   // ── Per-thread source/dest pointers (BlockLoader constructor :47-58
   //    and QuantizedBlockLoader<reduction_dim=0> constructor
   //    :605-626) ─────────────────────────────────────────────────
   threadgroup T_act* Xs_dst = Xs + bi_x * BK_padded + bj_x;
-  const device T_act* X_src = x_block + bi_x * K + bj_x;
+  const device T_act* X_src = x_block + bi_x * ldx + bj_x;
 
   threadgroup T_act* Ws_dst = Ws + bi_w * BN_padded + bj_w * pack_factor;
   const device uint8_t* W_src = w_block + bi_w * N_w + bj_w * bytes_per_pack;
@@ -920,15 +933,22 @@ METAL_FUNC void qmm_n_impl_inline(
       // (MLX quantized.h:521-527 keeps it in the kernel's scalar type).
       T_act scale = static_cast<T_act>(*Sc_row);
       T_act bias  = static_cast<T_act>(*Bs_row);
-      T_act s0 = scale;
-      T_act s1 = scale / static_cast<T_act>(16.0f);
-      MLX_MTL_PRAGMA_UNROLL
-      for (int i = 0; i < N_READS; ++i) {
-        uint8_t b = W_src[i * bytes_per_pack];
-        Ws_dst[i * pack_factor + 0] =
-            s0 * static_cast<T_act>(b & 0x0f) + bias;
-        Ws_dst[i * pack_factor + 1] =
-            s1 * static_cast<T_act>(b & 0xf0) + bias;
+      if constexpr (bits == 8) {
+        MLX_MTL_PRAGMA_UNROLL
+        for (int i = 0; i < N_READS; ++i) {
+          Ws_dst[i] = scale * static_cast<T_act>(W_src[i]) + bias;
+        }
+      } else {
+        T_act s0 = scale;
+        T_act s1 = scale / static_cast<T_act>(16.0f);
+        MLX_MTL_PRAGMA_UNROLL
+        for (int i = 0; i < N_READS; ++i) {
+          uint8_t b = W_src[i * bytes_per_pack];
+          Ws_dst[i * pack_factor + 0] =
+              s0 * static_cast<T_act>(b & 0x0f) + bias;
+          Ws_dst[i * pack_factor + 1] =
+              s1 * static_cast<T_act>(b & 0xf0) + bias;
+        }
       }
     }
 
@@ -1015,15 +1035,22 @@ METAL_FUNC void qmm_n_impl_inline(
       // (MLX quantized.h:521-527 keeps it in the kernel's scalar type).
       T_act scale = static_cast<T_act>(*Sc_row);
       T_act bias  = static_cast<T_act>(*Bs_row);
-      T_act s0 = scale;
-      T_act s1 = scale / static_cast<T_act>(16.0f);
-      MLX_MTL_PRAGMA_UNROLL
-      for (int i = 0; i < N_READS; ++i) {
-        uint8_t b = W_src[i * bytes_per_pack];
-        Ws_dst[i * pack_factor + 0] =
-            s0 * static_cast<T_act>(b & 0x0f) + bias;
-        Ws_dst[i * pack_factor + 1] =
-            s1 * static_cast<T_act>(b & 0xf0) + bias;
+      if constexpr (bits == 8) {
+        MLX_MTL_PRAGMA_UNROLL
+        for (int i = 0; i < N_READS; ++i) {
+          Ws_dst[i] = scale * static_cast<T_act>(W_src[i]) + bias;
+        }
+      } else {
+        T_act s0 = scale;
+        T_act s1 = scale / static_cast<T_act>(16.0f);
+        MLX_MTL_PRAGMA_UNROLL
+        for (int i = 0; i < N_READS; ++i) {
+          uint8_t b = W_src[i * bytes_per_pack];
+          Ws_dst[i * pack_factor + 0] =
+              s0 * static_cast<T_act>(b & 0x0f) + bias;
+          Ws_dst[i * pack_factor + 1] =
+              s1 * static_cast<T_act>(b & 0xf0) + bias;
+        }
       }
     } else {
       MLX_MTL_PRAGMA_UNROLL
@@ -1088,14 +1115,14 @@ METAL_FUNC void qmm_n_impl_inline(
     for (uint t = thread_idx; t < uint(BM * BN); t += uint(TGP)) {
       uint r = t / uint(BN);
       uint c = t % uint(BN);
-      y_block[r * N + c] = T_act(out_scratch[t]);
+      y_block[r * ldy + c] = T_act(out_scratch[t]);
     }
   } else {
     for (uint t = thread_idx; t < uint(BM * BN); t += uint(TGP)) {
       uint r = t / uint(BN);
       uint c = t % uint(BN);
       if (r < m_tile) {
-        y_block[r * N + c] = T_act(out_scratch[t]);
+        y_block[r * ldy + c] = T_act(out_scratch[t]);
       }
     }
   }
@@ -1127,10 +1154,19 @@ template <typename T_act, typename T_scale, int group_size, int bits>
   threadgroup T_act Xs[BM * BK_padded];
   threadgroup T_act Ws[BK * BN_padded];
   threadgroup float out_scratch[BM * BN];
+  // A per-head matmul's head (QMM_HEADS, grid z): its `[QMM_K, QMM_N]` block of the weight
+  // (MLX's `MultiLinear` `[heads, K, N]` read untransposed), its part of the input rows and its
+  // N lanes of its QMM_OUT_STRIDE-wide part of the output rows.
+  const uint head = QMM_HEADS_SET ? tgid.z : 0u;
+  const size_t w_head = size_t(head) * size_t(QMM_K)
+      * size_t(QMM_N * get_bytes_per_pack<bits>() / get_pack_factor<bits, 8>());
+  const size_t s_head = size_t(head) * size_t(QMM_K) * size_t(QMM_N / group_size);
   qmm_n_impl_inline<T_act, T_scale, group_size, bits>(
-      w, scales, biases, x, y,
+      (const device uint32_t*)((const device uint8_t*)w + w_head), scales + s_head,
+      biases + s_head, x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0),
+      y + size_t(head) * size_t(QMM_HEAD_OUT),
       Xs, Ws, out_scratch,
-      QMM_K, QMM_N, QMM_M,
+      QMM_K, QMM_N, QMM_M, QMM_LDX, QMM_LDY,
       simd_group_id, simd_lane_id, tgid);
 }
 
@@ -1179,6 +1215,9 @@ template <typename T_act, typename T_scale, int group_size, int bits>
 #define INST_QMM_N(act_tag, act_type, scale_tag, scale_type, gs) \
   SCRATCHY_KERNEL(affine_qmm_n_##act_tag##_s_##scale_tag##_gs_##gs##_b_4_batch_0, affine_qmm_n_kernel<act_type, scale_type, gs, 4>)
 
+#define INST_QMM_N_B8(act_tag, act_type, scale_tag, scale_type, gs) \
+  SCRATCHY_KERNEL(affine_qmm_n_##act_tag##_s_##scale_tag##_gs_##gs##_b_8_batch_0, affine_qmm_n_kernel<act_type, scale_type, gs, 8>)
+
 #define INST_QMM_ALL(act_tag, act_type, scale_tag, scale_type, gs)             \
   INST_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, true,  true)        \
   INST_QMM_T(act_tag, act_type, scale_tag, scale_type, gs, false, false)       \
@@ -1225,6 +1264,10 @@ INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, true,  true)
 INST_QMM_T_B8(bf16, bfloat, bf16, bfloat, 64, false, false)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, true,  true)
 INST_QMM_T_B8(f16,  half,   f16,  half,   64, false, false)
+// MLA's un-absorbed prefill: each head's keys out of the latent, through the 8-bit `embed_q`
+// read untransposed.
+INST_QMM_N_B8(bf16, bfloat, bf16, bfloat, 64)
+INST_QMM_N_B8(f16,  half,   f16,  half,   64)
 
 // 8-bit MoE grouped expert GEMM (non-NAX). OptiQ / mixed-bit Gemma4 ships
 // 8-bit SwitchGLU experts on edge layers; M5 runs them through the NAX gather

@@ -1978,6 +1978,9 @@ fn begin_step<W: CanonicalParams>(
         },
         Relaxed,
     );
+    // The longest sequence's keys: its cached rows and its own (a step with no cache, its rows).
+    let keys = inputs.seq_used_k.and_then(|k| k.iter().max().copied());
+    (worker.worker.max_keys).store(keys.unwrap_or(inputs.num_tokens), Relaxed);
     for (to, bytes) in inputs.deferred.iter().flat_map(|d| &d.host_writes) {
         writes.stage(to, bytes);
     }

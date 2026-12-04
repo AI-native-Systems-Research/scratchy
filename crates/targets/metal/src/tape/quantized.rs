@@ -751,6 +751,45 @@ pub fn qmm_t_kernel_static_name(
     leaked
 }
 
+/// Whether `affine_qmm_n` is instantiated at `bits` and `group` wherever `affine_qmm_t` is, for
+/// each activation and scale dtype pair (`quantized_qmm.metal`'s `INST_QMM_ALL` at 4 bits, its
+/// `INST_QMM_N_B8` beside `INST_QMM_T_B8` at 8).
+pub fn qmm_n_takes(bits: AffineBits, group: AffineGroupSize) -> bool {
+    match bits.get() {
+        4 => true,
+        8 => group.get() == 64,
+        _ => false,
+    }
+}
+
+/// The `affine_qmm_n` symbol (`INST_QMM_N` / `INST_QMM_N_B8`) at a dtype pair, width and group.
+pub fn qmm_n_kernel_static_name(
+    dtype: DequantDtype,
+    scale_dtype: ScaleDtype,
+    bits: AffineBits,
+    group: AffineGroupSize,
+) -> &'static str {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (DequantDtype, ScaleDtype, u32, u32);
+    static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
+    let key = (dtype, scale_dtype, bits.get(), group.get());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .expect("qmm_n_kernel_static_name cache poisoned");
+    guard.entry(key).or_insert_with(|| {
+        let name = format!(
+            "affine_qmm_n_{}_s_{}_gs_{}_b_{}_batch_0",
+            dtype.symbol_infix(),
+            scale_dtype.symbol_infix(),
+            group.get(),
+            bits.get()
+        );
+        Box::leak(name.into_boxed_str())
+    })
+}
+
 // ─────────────────────────────────────────────────────────────────
 // Small-M matrix-unit GEMM (NAX) — decode batches.
 // ─────────────────────────────────────────────────────────────────
