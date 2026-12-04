@@ -664,6 +664,9 @@ pub struct MetalWorker<W: CanonicalParams> {
     /// Whether every sequence of the step about to run holds at most a verify lane's rows
     /// (`RuntimeGate::OnlyIfLaneRows`), set from its inputs before it is encoded.
     pub lane_rows: std::sync::atomic::AtomicBool,
+    /// The keys the step about to run's longest sequence attends to (`RuntimeGate::
+    /// OnlyIfKeysWithin`, `SetAxis::Keys`), set from its inputs before it is encoded.
+    pub max_keys: std::sync::atomic::AtomicU32,
     /// Per-dispatch GPU timestamp heap (`SCRATCHY_METAL_KERNEL_TIME`).
     /// `None` unless the env var is set at worker build — the probe is
     /// opt-in and costs nothing otherwise. One timestamp is written
@@ -1162,6 +1165,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             gdn_plain_rows: std::sync::atomic::AtomicBool::new(true),
             draft_cycle: std::sync::atomic::AtomicBool::new(false),
             lane_rows: std::sync::atomic::AtomicBool::new(true),
+            max_keys: std::sync::atomic::AtomicU32::new(0),
             kernel_time_heap: if std::env::var_os("SCRATCHY_METAL_KERNEL_TIME").is_some() {
                 Some(super::mtl4::new_registered_kernel_time_heap(&device))
             } else {
@@ -1321,6 +1325,7 @@ impl<W: CanonicalParams> MetalWorker<W> {
             gdn_plain_rows: (self.gdn_plain_rows).load(std::sync::atomic::Ordering::Relaxed),
             draft_cycle: (self.draft_cycle).load(std::sync::atomic::Ordering::Relaxed),
             lane_rows: (self.lane_rows).load(std::sync::atomic::Ordering::Relaxed),
+            keys: (self.max_keys).load(std::sync::atomic::Ordering::Relaxed),
         };
         // A skipped dispatch's fence, owed to the next one played.
         let mut carried = Fence::None;
@@ -1944,6 +1949,7 @@ pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) 
         gdn_plain_rows,
         draft_cycle,
         lane_rows,
+        keys,
     } = step;
     let decode_step = num_tokens == num_seqs;
     match gate {
@@ -1971,6 +1977,8 @@ pub fn gate_matches(gate: Option<super::lowered::RuntimeGate>, step: StepFacts) 
         Some(super::lowered::RuntimeGate::UnlessLaneRows) => !lane_rows,
         Some(super::lowered::RuntimeGate::OnlyIfDraftCycle) => draft_cycle,
         Some(super::lowered::RuntimeGate::UnlessDraftCycle) => !draft_cycle,
+        Some(super::lowered::RuntimeGate::OnlyIfKeysWithin(n)) => keys <= n,
+        Some(super::lowered::RuntimeGate::UnlessKeysWithin(n)) => keys > n,
         Some(super::lowered::RuntimeGate::All(gates)) => {
             gates.iter().all(|g| gate_matches(Some(*g), step))
         }
@@ -2000,6 +2008,8 @@ pub struct StepFacts {
     /// Every sequence of the step holds at most a verify lane's rows
     /// (`op_abi::METAL_LANE_VERIFY_ROWS`).
     pub lane_rows: bool,
+    /// The keys the step's longest sequence attends to: its cached rows and its own.
+    pub keys: u32,
 }
 
 /// Rewrite the m-axis of a baked threadgroup grid to match the
@@ -2036,6 +2046,9 @@ fn scale_tg_for_num_tokens(
     let set = match s.set_axis {
         Some(super::lowered::SetAxis::Seqs(axis)) => Some((axis, step.num_seqs)),
         Some(super::lowered::SetAxis::SampledRows(axis)) => Some((axis, step.sampled_rows.get())),
+        Some(super::lowered::SetAxis::Keys(axis, per_group)) => {
+            Some((axis, step.keys.div_ceil(per_group.max(1))))
+        }
         None => None,
     };
     if let Some((axis, count)) = set {
@@ -2120,6 +2133,7 @@ mod tests {
             gdn_plain_rows: true,
             draft_cycle: false,
             lane_rows: true,
+            keys: num_tokens,
         };
         for (tokens, seqs, decode) in [
             (1, 1, true),
@@ -2312,6 +2326,7 @@ mod tests {
                 gdn_plain_rows: true,
                 draft_cycle: false,
                 lane_rows: true,
+                keys: num_tokens as u32,
             };
             for cmd in cmds {
                 let key = crate::specialized_pipeline_cache::PipelineKey::new(

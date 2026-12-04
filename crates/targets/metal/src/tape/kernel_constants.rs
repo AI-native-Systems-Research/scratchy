@@ -584,6 +584,9 @@ pub struct AttentionPrefillPagedConstants {
     /// NAX — each reads the slot under its own `ATTN_PAGED_SINKS` /
     /// `NAXP_SINKS` name). `None` → no slot 21, byte-identical.
     pub sinks: Option<u32>,
+    /// Dense keys and values (slot 22, `ATTN_PAGED_DENSE`), steel only: `Some(1)` reads them from
+    /// token-major buffers at bindings 7 and 10 instead of the cache. `None` → byte-identical.
+    pub dense: Option<u32>,
     /// Resolved KV geometry — the compile-time continuation/span witness. Its
     /// type is only constructible via
     /// [`KvGeometry::resolve`](crate::tape::continuation_witness::KvGeometry::resolve),
@@ -614,6 +617,9 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
         }
         if let Some(sinks) = c.sinks {
             v.push(ConstantValue::uint(ConstSlot(21), sinks));
+        }
+        if let Some(dense) = c.dense {
+            v.push(ConstantValue::uint(ConstSlot(22), dense));
         }
         // Per-token `span_ids` index divisor from the KV-geometry witness
         // (slot 13). `== 1` = the per-token contract. Emitted for every
@@ -1302,12 +1308,17 @@ pub struct AffineHeadQmmTConstants {
     pub qmm: AffineQmmTConstants,
     pub heads: NumQHeads,
     pub in_stride: crate::tape::ids::RowStride,
+    /// Slot 7: a head's output lanes, where wider than its `n` (unset: `n`).
+    pub out_stride: Option<crate::tape::ids::RowStride>,
 }
 
 impl From<AffineHeadQmmTConstants> for Vec<ConstantValue> {
     fn from(c: AffineHeadQmmTConstants) -> Self {
         let mut v: Vec<ConstantValue> = c.qmm.into();
         v.push(ConstantValue::int(ConstSlot(6), c.heads.get() as i32));
+        if let Some(out) = c.out_stride {
+            v.push(ConstantValue::int(ConstSlot(7), out.get() as i32));
+        }
         v.push(ConstantValue::int(ConstSlot(8), c.in_stride.get() as i32));
         v
     }

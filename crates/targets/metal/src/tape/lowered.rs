@@ -294,6 +294,9 @@ pub enum KernelId {
     /// The merge of a partitioned MLA attention's partials (`mla_attend_merge_<dtype>`,
     /// `mla.metal`).
     MlaAttendMerge,
+    /// The cached rows of one sequence an un-absorbed MLA prefill decompresses
+    /// (`mla_gather_<dtype>`, `mla.metal`).
+    MlaGather,
     /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
     /// `AffineQmmTSplitK` produces. Maps to
     /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
@@ -644,6 +647,7 @@ impl KernelId {
             | Self::MlaAppend
             | Self::MlaAttend
             | Self::MlaAttendMerge => SeqScope::AllRows,
+            Self::MlaGather => SeqScope::RowZero,
         }
     }
 }
@@ -732,6 +736,9 @@ pub enum SetAxis {
     /// The step's sampled rows: a command over the logits, one row of them a threadgroup row
     /// (the sampled lm_head's matvec, the logit tail's caps and scales).
     SampledRows(MScaleAxis),
+    /// The keys the step's longest sequence attends to, so many a threadgroup: a command over a
+    /// sequence's every cached row (an un-absorbed MLA prefill's gather and decompression).
+    Keys(MScaleAxis, u32),
 }
 
 /// Runtime gate evaluated per dispatch — when `Some`, the worker
@@ -808,6 +815,11 @@ pub enum RuntimeGate {
     OnlyIfDraftCycle,
     /// Run unless the forward is a cycle's commit: a prompt's (`prefill_draft_context_kv`).
     UnlessDraftCycle,
+    /// Run only on a step whose every sequence attends to at most this many keys (its cached rows
+    /// and its own): an un-absorbed MLA prefill, whose decompressed keys fill a bucket's rows.
+    OnlyIfKeysWithin(u32),
+    /// Run on a step one of whose sequences attends to more keys.
+    UnlessKeysWithin(u32),
     /// Run only when every gate in the list matches.
     All(&'static [RuntimeGate]),
     /// Run when some gate in the list matches.
@@ -863,6 +875,8 @@ impl RuntimeGate {
             G::UnlessLaneRows => G::OnlyIfLaneRows,
             G::OnlyIfDraftCycle => G::UnlessDraftCycle,
             G::UnlessDraftCycle => G::OnlyIfDraftCycle,
+            G::OnlyIfKeysWithin(n) => G::UnlessKeysWithin(n),
+            G::UnlessKeysWithin(n) => G::OnlyIfKeysWithin(n),
             G::OnlyIfPlainGdnRows | G::All(_) | G::Any(_) => return None,
         })
     }
