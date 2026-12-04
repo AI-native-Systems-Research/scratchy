@@ -19,7 +19,7 @@ use scratchy_subtile::handoff::{
     ExpansionId, LoweredDecode, SlotMap, SourceBinding, TileId, WeightKind, WeightSlot,
 };
 use scratchy_subtile::kv_codec::CodecGuard;
-use scratchy_subtile::lower::{ExpertWeight, GemmWeight, InputRef};
+use scratchy_subtile::lower::{ExpertQuant, ExpertWeight, GemmWeight, InputRef};
 use scratchy_subtile::subtile_ir::{
     AttnMask, DraftConvStage, EwKind, ExpertBody, ExpertBundle, ExpertProj, GainConvention,
     RopeFormTag, RowScale, SubOp, SubtileIR, SubtileId,
@@ -48,6 +48,23 @@ use crate::canonical::MetalStepFacts;
 pub struct StepRefusal {
     op: Option<(usize, &'static str)>,
     why: Refused,
+}
+
+impl StepRefusal {
+    /// Whether metal has no kernel for what was refused ([`Refused::NonAffineExperts`]): the
+    /// model then bakes no variants and the pool refuses it at load, rather than the build failing.
+    pub fn is_no_kernel(&self) -> bool {
+        matches!(self.why, Refused::NonAffineExperts)
+    }
+}
+
+/// The quant of expert bank `weight`, which metal's expert kernels take only when it is an MLX bank
+/// ([`ExpertWeight::Affine`]: MLX-affine or MXFP4 codes).
+pub fn affine_experts(weight: ExpertWeight) -> Result<ExpertQuant, Refused> {
+    match weight {
+        ExpertWeight::Affine(q) => Ok(q),
+        ExpertWeight::Dense | ExpertWeight::Fp8Dynamic => Err(Refused::NonAffineExperts),
+    }
 }
 
 /// What about an op (or the canonical) metal's step records cannot express.
@@ -118,9 +135,10 @@ pub enum Refused {
     UndeclaredSharedExpert {
         base: String,
     },
-    /// A dense (bf16) expert bank: metal's expert kernels are affine-only. The front end never
-    /// hands metal one (its call sites pass `DenseExperts::Refuse`); refused should one arrive.
-    DenseExperts,
+    /// An expert bank metal has no kernel for, a dense (bf16) or fp8 one: its expert kernels take
+    /// affine banks only ([`affine_experts`]). Like a bank the shared lowering refuses, the model
+    /// then bakes no variants ([`StepRefusal::is_no_kernel`]).
+    NonAffineExperts,
     /// Every step of the construct may drop its commands or not run, so its fence can land on
     /// none: no step of it runs always, and no two run under complementary guards.
     GroupNeverRuns(ExpansionId),
@@ -396,6 +414,8 @@ struct Emission {
 /// its weight.
 struct ExpertRecord {
     step: st::ExpertMatmul,
+    /// The bank's affine quant ([`affine_experts`]).
+    quant: ExpertQuant,
     raw: Option<st::ExpertMatmul>,
     reads: Vec<Slot>,
     weight: (WeightKind, usize),
@@ -825,16 +845,10 @@ impl Recording<'_> {
                 }
                 SubOp::RouteTopK { k: t } => k = Some(st::TopK(t.get())),
                 SubOp::ExpertMatmul {
-                    proj,
-                    n,
-                    weight,
-                    bundle: b,
-                    ..
+                    proj, n, bundle: b, ..
                 } => {
-                    let ExpertWeight::Affine(q) = weight else {
-                        return Err(self.no(j, Refused::DenseExperts));
-                    };
-                    let width = Some(self.expert_matmul(j)?.step.width.bits());
+                    let record = self.expert_matmul(j)?;
+                    let (q, width) = (record.quant, Some(record.step.width.bits()));
                     match proj {
                         ExpertProj::Gate => gate = width,
                         ExpertProj::Up => {
@@ -1017,9 +1031,7 @@ impl Recording<'_> {
         else {
             return Err(self.no(j, Refused::FusionShape));
         };
-        let ExpertWeight::Affine(quant) = weight else {
-            return Err(self.no(j, Refused::DenseExperts));
-        };
+        let quant = affine_experts(weight).map_err(|why| self.no(j, why))?;
         let ((rows, reads, norm), e) = (self.moe_rows(j, 0)?, self.source_arg(j, 2)?);
         let (group_size, op_bits) = self.affine(j, quant.group().get(), quant.bits().get())?;
         let layer = self.layer(e);
@@ -1050,6 +1062,7 @@ impl Recording<'_> {
         };
         Ok(ExpertRecord {
             step,
+            quant,
             raw: declared.map(|_| raw),
             reads,
             weight: (bundle.weight_kind(), e),

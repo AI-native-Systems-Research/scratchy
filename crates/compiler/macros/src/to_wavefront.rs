@@ -263,8 +263,6 @@ struct Builder<'a> {
     prefix: HashMap<(u64, u32), (usize, usize)>,
     eps: f32,
     m: u32,
-    /// Whether a dense expert bank lowers or is refused ([`DenseExperts`]).
-    dense_experts: DenseExperts,
     /// Modeled prefix length for the KV-cache `Source` rows (structural;
     /// the host eval / GPU player binds the real length at run time).
     prefix_len: u32,
@@ -752,21 +750,31 @@ fn moe_counts(tile: TileId, experts: u32, k: u32) -> Result<(NumExperts, TopK), 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixCapacity(std::num::NonZeroU32);
 
-/// Whether a [`lower_decode_to_wavefront`] caller's target realizes DENSE expert banks: a fact
-/// about which banks the canonical's consumer has kernels for, never a target's name.
-///
-/// A dense MoE (its experts the checkpoint's own bf16 tensors, no affine storage) lowers to
-/// [`ExpertWeight::Dense`] expert matmuls only under [`Self::Lower`]; under [`Self::Refuse`] the
-/// bridge refuses it ([`BridgeError::NoKernel`]), as it always has. The `moe_block` and
-/// `gemma_moe` banks read this: under [`Self::Refuse`] a Gemma bank with no affine storage keeps
-/// its `(64, 4)` affine fallback. An fp8 bank lowers to [`ExpertWeight::Fp8Dynamic`] under
-/// [`Self::Lower`] and as before under [`Self::Refuse`]. The gpt-oss bank is affine-only either way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DenseExperts {
-    /// The caller's target has no dense expert kernels: refuse a dense bank.
-    Refuse,
-    /// The caller's target has dense expert kernels: lower a dense bank.
-    Lower,
+/// An expert bank's weight format, as its checkpoint stores it: the checkpoint's own bf16 experts,
+/// dense; affine codes, or a bank in another MLX format (MXFP4) as the MLX bank it is; fp8, its
+/// per-channel scales bound as an affine bank's are. Which of these a target has kernels for is
+/// that target's own lowering's to say, never the shared lowering's. A format no `ExpertWeight`
+/// carries (AWQ, GPTQ, bitsandbytes, ggml, NVFP4) is refused at build, never lowered as dense bytes.
+fn expert_weight(
+    tile: TileId,
+    storage: Option<&StorageFormat>,
+) -> Result<ExpertWeight, BridgeError> {
+    match storage {
+        None | Some(StorageFormat::Dense) => Ok(ExpertWeight::Dense),
+        Some(StorageFormat::Mlx(codes)) => Ok(ExpertWeight::Affine(ExpertQuant::of(*codes))),
+        Some(StorageFormat::Fp8 { .. }) => Ok(ExpertWeight::Fp8Dynamic),
+        Some(
+            StorageFormat::Awq { .. }
+            | StorageFormat::Gptq { .. }
+            | StorageFormat::Bnb4 { .. }
+            | StorageFormat::Ggml
+            | StorageFormat::Nvfp4 { .. },
+        ) => Err(BridgeError::UnsupportedWeight {
+            tile,
+            detail: "an AWQ, GPTQ, bitsandbytes, ggml or NVFP4 expert bank has no expert matmul \
+                     format",
+        }),
+    }
 }
 
 impl PrefixCapacity {
@@ -852,7 +860,6 @@ pub struct BridgeModel<'a> {
 /// (structural only — the real length binds at run time); its rows are the
 /// `Source` segments' baked size. The decode and prefill bundles of one
 /// model MUST share one pool.
-/// `experts` says whether the caller's target realizes dense expert banks ([`DenseExperts`]).
 pub fn lower_decode_to_wavefront(
     fuf: &Fuf,
     inferred: &Inferred,
@@ -860,7 +867,6 @@ pub fn lower_decode_to_wavefront(
     model: &BridgeModel<'_>,
     pool: KvPool,
     num_tokens: u32,
-    experts: DenseExperts,
 ) -> Result<LoweredDecode, BridgeError> {
     // The config params and the typed facts are ONE model — the bake holds them
     // together, so the bridge takes them together.
@@ -935,7 +941,6 @@ pub fn lower_decode_to_wavefront(
         prefix: HashMap::new(),
         eps,
         m,
-        dense_experts: experts,
         prefix_len,
         pool_rows,
         op_expansion: Vec::new(),
@@ -1716,33 +1721,7 @@ pub fn lower_decode_to_wavefront(
                     .get("routed_scaling_factor")
                     .map(|&f| f as f32)
                     .filter(|&f| f != 1.0);
-                let weight = match (
-                    crate::weight_vocab::weight_storage_of(node),
-                    bx.dense_experts,
-                ) {
-                    (Some(crate::quantization::StorageFormat::Mlx(codes)), _)
-                        if codes.is_affine() =>
-                    {
-                        ExpertWeight::Affine(ExpertQuant::of(*codes))
-                    }
-                    // Read as dense, an fp8 bank's bytes would be taken for bf16.
-                    (Some(crate::quantization::StorageFormat::Fp8 { .. }), DenseExperts::Lower) => {
-                        ExpertWeight::Fp8Dynamic
-                    }
-                    // Nor is a bank in another MLX format (MXFP4) dense: it lowers as the MLX
-                    // bank it is, which a target without its kernels refuses in its own lowering.
-                    (Some(crate::quantization::StorageFormat::Mlx(codes)), DenseExperts::Lower) => {
-                        ExpertWeight::Affine(ExpertQuant::of(*codes))
-                    }
-                    (_, DenseExperts::Lower) => ExpertWeight::Dense,
-                    (_, DenseExperts::Refuse) => {
-                        return Err(BridgeError::NoKernel {
-                            tile,
-                            detail: "MoE without affine expert storage has no kernel \
-                                     (no expert kernel takes dense expert storage)",
-                        });
-                    }
-                };
+                let weight = expert_weight(tile, crate::weight_vocab::weight_storage_of(node))?;
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
                 let count = bx.fact(&[count_key], num_experts);
                 let top_k = bx.fact(&["num_experts_per_tok"], top_k);
@@ -2044,22 +2023,11 @@ pub fn lower_decode_to_wavefront(
                     })? as u32;
                 // The EXPERT bundle's storage — the SECOND weight edge in
                 // DSL order (router first, switch_glu second); mixed-bit
-                // presets quantize the router differently. Falls back to
-                // the dense/verbatim config's (`DENSE_CONFIG_EXPERT_CODES`).
-                let codes = match ew.2 {
-                    crate::quantization::StorageFormat::Mlx(codes) if codes.is_affine() => codes,
-                    _ => crate::quantization::DENSE_CONFIG_EXPERT_CODES,
-                };
-                // A bank with no affine storage is the checkpoint's own bf16 experts: dense under
-                // `DenseExperts::Lower`, with no per-channel scale sources (each `ExpertMatmul`
-                // then reads rows, pairs and its weight, as `moe_block`'s dense bank does). Under
-                // `Refuse` it keeps the affine fallback above.
-                // An fp8 bank under `Lower` binds its per-channel scales as an affine bank does.
-                let fp8 = matches!(ew.2, crate::quantization::StorageFormat::Fp8 { .. })
-                    && bx.dense_experts == DenseExperts::Lower;
-                let dense = !matches!(ew.2, crate::quantization::StorageFormat::Mlx(_))
-                    && !fp8
-                    && bx.dense_experts == DenseExperts::Lower;
+                // presets quantize the router differently. A dense bank (the checkpoint's own
+                // bf16 experts) binds no per-channel scale sources: each `ExpertMatmul` then
+                // reads rows, pairs and its weight, as `moe_block`'s dense bank does.
+                let weight = expert_weight(tile, Some(&ew.2))?;
+                let dense = weight == ExpertWeight::Dense;
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over
                 // `expert_in`.
@@ -2130,11 +2098,7 @@ pub fn lower_decode_to_wavefront(
                     top_k,
                     inter,
                     hidden,
-                    weight: match (dense, fp8) {
-                        (true, _) => ExpertWeight::Dense,
-                        (false, true) => ExpertWeight::Fp8Dynamic,
-                        (false, false) => ExpertWeight::Affine(ExpertQuant::of(codes)),
-                    },
+                    weight,
                     bundle: ExpertBundle::SwitchGlu,
                     body: ExpertBody::Gated(GatedAct::Gelu),
                     shared: SharedExpertBound(None),
@@ -2585,5 +2549,31 @@ pub fn stats<E: scratchy_subtile::handoff::EmbedState>(
         op_histogram,
         weight_sources,
         prefix_sources,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An expert bank lowers in its checkpoint's format, and a format no `ExpertWeight` carries is
+    /// refused rather than read as dense bytes.
+    #[test]
+    fn an_expert_bank_without_an_expert_matmul_format_is_refused() {
+        let tile = TileId(0);
+        assert_eq!(expert_weight(tile, None).unwrap(), ExpertWeight::Dense);
+        assert_eq!(
+            expert_weight(tile, Some(&StorageFormat::Dense)).unwrap(),
+            ExpertWeight::Dense
+        );
+        for packed in [StorageFormat::Ggml, StorageFormat::Nvfp4 { group_size: 16 }] {
+            assert!(
+                matches!(
+                    expert_weight(tile, Some(&packed)),
+                    Err(BridgeError::UnsupportedWeight { .. })
+                ),
+                "{packed:?} lowered as an expert bank"
+            );
+        }
     }
 }

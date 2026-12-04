@@ -1501,7 +1501,7 @@ pub fn affine_embed_bits(method: &QuantMethod, embed_role: &str) -> Option<u32> 
     }
 }
 
-/// The expert storage a Dense/verbatim config's op-keyed MoE plans and bridges take (that config
+/// The expert storage a Dense/verbatim config's op-keyed MoE plans take (that config
 /// is never the runtime-selected specialization): MLX-affine 4-bit in groups of 64.
 pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
     match scratchy_tensors::Codes::affine(4, 64) {

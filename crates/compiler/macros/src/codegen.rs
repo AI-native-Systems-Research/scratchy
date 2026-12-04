@@ -9960,16 +9960,14 @@ mod fingerprint_tests {
         }
     }
 
-    /// An fp8 checkpoint's expert banks (Qwen3.6's `moe_block`, Gemma 4's SwitchGLU) lower as
-    /// fp8 expert matmuls, each binding its scale as operand 3, for a target that realizes them
-    /// (`DenseExperts::Lower`); read as dense, their e4m3 bytes would be taken for bf16. A target
-    /// passing `Refuse` (Metal, Spyre) keeps the path it had: the Qwen bank refused, the Gemma one
-    /// the affine fallback.
+    /// An expert bank lowers in the format its checkpoint stores, for every target alike (Qwen3.6's
+    /// `moe_block`, Gemma 4's SwitchGLU): an fp8 checkpoint's as fp8 expert matmuls, each binding
+    /// its scale as operand 3 (read as dense, their e4m3 bytes would be taken for bf16); a bf16
+    /// checkpoint's as dense ones with no scale operand, never an affine fallback that reads bf16
+    /// as 4-bit codes. Which formats a target has kernels for is its own lowering's to say.
     #[test]
-    fn an_fp8_expert_bank_lowers_as_fp8_only_where_its_target_realizes_it() {
-        use crate::to_wavefront::{
-            DenseExperts, KvPool, PrefixCapacity, lower_decode_to_wavefront,
-        };
+    fn an_expert_bank_lowers_in_the_format_its_checkpoint_stores() {
+        use crate::to_wavefront::{KvPool, PrefixCapacity, lower_decode_to_wavefront};
         use scratchy_subtile::lower::ExpertWeight;
         use scratchy_subtile::subtile_ir::SubOp;
         let prefix = KvPool::at_context(PrefixCapacity::new(
@@ -9979,11 +9977,15 @@ mod fingerprint_tests {
             ("qwen3-5-moe", "qwen3.6-35b-a3b"),
             ("gemma4-moe", "gemma-4-26b-a4b-it"),
         ] {
-            let model = variant_of(arch, stem, "fp8-dynamic-per-channel")
+            let fp8 = variant_of(arch, stem, "fp8-dynamic-per-channel")
                 .unwrap_or_else(|| panic!("{stem}: the declared fp8 preset was refused"));
-            let ast = crate::draft_capture::insert(&dsl_of(arch));
-            let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
-            let lower = |experts| {
+            let bf16 = config_of(arch, stem);
+            for (model, want) in [
+                (fp8, (ExpertWeight::Fp8Dynamic, 4)),
+                (bf16, (ExpertWeight::Dense, 3)),
+            ] {
+                let ast = crate::draft_capture::insert(&dsl_of(arch));
+                let (_, fuf, inferred) = crate::fixtures::inferred_fuf_of_ast(arch, &model, &ast);
                 let wp = crate::workload::WorkloadPoint {
                     num_tokens: 1,
                     sk_bucket: 256,
@@ -10004,35 +10006,20 @@ mod fingerprint_tests {
                     params: &model,
                     facts: &facts,
                 };
-                lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1, experts)
-            };
-            let lowered = lower(DenseExperts::Lower).expect("the fp8 model lowers");
-            let banks: Vec<_> = (lowered.input.ops.iter())
-                .filter_map(|o| match o.op {
-                    SubOp::ExpertMatmul { weight, .. } => Some((weight, o.inputs.len())),
-                    _ => None,
-                })
-                .collect();
-            assert!(!banks.is_empty(), "{stem}: no expert matmul");
-            for bank in banks {
-                assert_eq!(bank, (ExpertWeight::Fp8Dynamic, 4), "{stem}");
+                let lowered =
+                    lower_decode_to_wavefront(&fuf, &inferred, &bounds, &bridge, prefix, 1)
+                        .unwrap_or_else(|e| panic!("{stem} ({:?}): {e}", want.0));
+                let banks: Vec<_> = (lowered.input.ops.iter())
+                    .filter_map(|o| match o.op {
+                        SubOp::ExpertMatmul { weight, .. } => Some((weight, o.inputs.len())),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!banks.is_empty(), "{stem}: no expert matmul");
+                for bank in banks {
+                    assert_eq!(bank, want, "{stem}");
+                }
             }
-            let refused = lower(DenseExperts::Refuse);
-            let kept = (refused.iter().flat_map(|l| &l.input.ops)).all(|o| {
-                !matches!(
-                    o.op,
-                    SubOp::ExpertMatmul {
-                        weight: ExpertWeight::Fp8Dynamic | ExpertWeight::Dense,
-                        ..
-                    }
-                )
-            });
-            assert!(kept, "{stem}: an fp8 expert matmul under Refuse");
-            assert_eq!(
-                refused.is_err(),
-                arch == "qwen3-5-moe",
-                "{stem}: Refuse's path"
-            );
         }
     }
 
