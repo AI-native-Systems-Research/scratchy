@@ -164,7 +164,9 @@ for side in a b; do
   if [ -f /root/$side/backends/cuda/crates/models/tests/tape_dump.rs ]; then
     cd /root/$side/backends/cuda
     run tape-$side cargo test --release -p scratchy-target-cuda-models --features "$(tape_features)" \
-      --test tape_dump -- --ignored --nocapture
+      --test tape_dump -- --include-ignored --nocapture
+    # `--include-ignored`: the dump is an `#[ignore]`d tool at an older SHA and a test at a newer
+    # one, which fails on a hash its golden does not pin but prints its lines first either way.
     # TAPE_DUMP_ALL, not TAPE_DUMP_MODEL: the build compiles this one model, and the per-model line
     # names the registry entry (`qwen3.8-27b-fp8-dynamic-per-channel`), not $STEM.
     h=$(grep -h -o "TAPE_DUMP_ALL sha256=[0-9a-f]*" /logs/tape-$side.log | cut -d= -f2)
