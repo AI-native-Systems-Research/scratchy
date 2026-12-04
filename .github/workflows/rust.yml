@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+    # `ready_for_review`: a draft runs no macOS job (macos-scope), so marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
   # The metal round's bot commit (metal-round.yml) starts no workflows by itself, so the bot
   # starts this one on the round's branch.
   workflow_dispatch:
@@ -289,9 +291,10 @@ jobs:
         run: cargo test -p scratchy-serving-api --features serve,guided-decoding --lib
 
   # ---------------------------------------------------------------------------
-  # Whether this run needs the macOS jobs. A PR whose every changed file is in
-  # a crate no macOS job compiles (the Spyre target and its triton re-host
-  # crates) skips both; a push to main always runs them. The list, and the lock
+  # Whether this run needs the macOS jobs. A draft PR skips them, as does a PR
+  # whose every changed file is in a crate no macOS job compiles (the Spyre
+  # target and its triton re-host crates); a push to main always runs them.
+  # GitHub's macOS runners are the scarce pool, and a draft cannot merge. The list, and the lock
   # each macOS job ends with that keeps it true, are in
   # scripts/ci-macos-scope.sh.
   #
@@ -313,7 +316,9 @@ jobs:
           fetch-depth: 2
       - id: scope
         run: |
-          if [ "${{ github.event_name }}" = pull_request ]; then
+          if [ "${{ github.event.pull_request.draft }}" = true ]; then
+            echo macos=false >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = pull_request ]; then
             scripts/ci-macos-scope.sh changed HEAD^1 HEAD >> "$GITHUB_OUTPUT"
           else
             echo macos=true >> "$GITHUB_OUTPUT"
@@ -331,56 +336,17 @@ jobs:
   # MetalPerformancePrimitives framework, which ships only in the Xcode 26 /
   # macOS 26 SDK (absent on macos-14/15).
   #
-  # Two jobs, run in parallel. The whole-catalog clippy is one rustc
-  # invocation over every stem (~13 min), longer than every other step
-  # combined. The two share no build output: clippy writes check metadata,
-  # and every `cargo test` step rebuilds the workspace in the `test` profile
-  # anyway. Both are required checks in the branch rules.
+  # One job: GitHub's macOS runners are the pool CI waits on. The whole-catalog
+  # clippy (one rustc invocation over every stem, ~13 min) runs first, then the
+  # tests. The two share no build output: clippy writes check metadata, and
+  # every `cargo test` step rebuilds the workspace in the `test` profile.
   # ---------------------------------------------------------------------------
-  macos-metal-clippy:
-    name: macos-arm64 (metal clippy, all models)
-    needs: macos-scope
-    if: ${{ !cancelled() && !(needs.macos-scope.result == 'success' && needs.macos-scope.outputs.macos == 'false') }}
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@v7
-      # The card workspace resolves flex-rs by path into the in-tree senlib-rs checkout
-      # (IBM-internal git), synthesized here (scripts/ci-senlib-stub.sh) — before
-      # rust-cache's metadata probe of that workspace, and before the macos-scope
-      # lock() below reads it.
-      - name: Senlib-rs stub (resolution checkout for the card workspace)
-        run: scripts/ci-senlib-stub.sh
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-metal-clippy
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # Clippy is a superset of `cargo check`, so we run only clippy + test.
-      # Every model expands with its int8 KV codec, and the lowering's check
-      # that an int8 model's tape compresses its KV runs across the whole
-      # catalog. `mtp` adds the multi-token-prediction head of every model whose
-      # checkpoint carries one (heads have no configs of their own). `vision`:
-      # `all` selects the vision arches, whose towers need it.
-      - name: Clippy
-        run: cargo clippy -p scratchy-target-metal-models
-          --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings
-
-      # The other half of macos-scope's skip: fails if this job compiled a crate
-      # whose PRs skip it. lock() reads the card workspace's metadata too, against
-      # the senlib-rs stub synthesized after checkout — resolution is all it
-      # needs, and no macOS job compiles a spyre-hw crate.
-      - name: Compiled no crate macos-scope skips for
-        run: scripts/ci-macos-scope.sh lock
-
   # The energy sampler on macOS 27, whose reader (the CLPC counters) differs from 26's. GitHub's
-  # macOS 27 image is the `xcode-27` label (preview).
+  # macOS 27 image is the `xcode-27` label (preview). A push to main (or a dispatch) runs it, never
+  # a PR: a whole macOS runner for one script, whose 26 reader macos-metal-tests runs on every PR.
   power-sampler-macos-27:
     name: macos-arm64 27 (power sampler)
-    needs: macos-scope
-    if: ${{ !cancelled() && !(needs.macos-scope.result == 'success' && needs.macos-scope.outputs.macos == 'false') }}
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v7
@@ -412,7 +378,17 @@ jobs:
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      # `all` is model stems only, so the macos-metal-clippy job never turns
+      # Clippy is a superset of `cargo check`, so we run only clippy + test.
+      # Every model expands with its int8 KV codec, and the lowering's check
+      # that an int8 model's tape compresses its KV runs across the whole
+      # catalog. `mtp` adds the multi-token-prediction head of every model whose
+      # checkpoint carries one (heads have no configs of their own). `vision`:
+      # `all` selects the vision arches, whose towers need it.
+      - name: Clippy (all models)
+        run: cargo clippy -p scratchy-target-metal-models
+          --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings
+
+      # `all` is model stems only, so the all-models clippy above never turns
       # `hf-completions` on and its build-script path (the huggingface.co query
       # in hf_registry_build.rs) would otherwise go entirely unlinted. Scoped to
       # the smallest stem: one arch, one Hub query. Runners have network; a Hub
@@ -536,7 +512,18 @@ jobs:
           cargo clippy -p scratchy-target-metal-cli --features claude,fetch,model/smollm2-135m --all-targets -- -D warnings
           cargo test -p scratchy-target-metal-cli --features model/smollm2-135m --test arch_feature_passthrough
 
-      # See the clippy job's stub step.
+      # scratchy-target-metal's compile_fail error codes, on nightly rustdoc (see
+      # nightly-compile-fail-codes: objc2 keeps this crate's doctests on macOS). Installed, not
+      # made the default: every step above stays on stable, and `+nightly` names it here alone.
+      - name: Doctests (compile_fail error codes, metal)
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly test --doc -p scratchy-target-metal
+
+      # The other half of macos-scope's skip: fails if this job compiled a crate
+      # whose PRs skip it. lock() reads the card workspace's metadata too, against
+      # the senlib-rs stub synthesized after checkout — resolution is all it
+      # needs, and no macOS job compiles a spyre-hw crate.
       - name: Compiled no crate macos-scope skips for
         run: scripts/ci-macos-scope.sh lock
 
@@ -893,7 +880,7 @@ jobs:
   # Covers every crate with a `compile_fail,E` doctest
   # (`git grep -l 'compile_fail,E' -- crates backends`):
   #   scratchy-tensors       src/typed.rs
-  #   scratchy-target-metal  src/tape/typed.rs  (objc2 ⇒ macOS runner)
+  #   scratchy-target-metal  src/tape/typed.rs  (objc2 ⇒ macOS: macos-metal-tests' last doctest step)
   #   scratchy-target-spyre-card  src/runtime.rs
   # ktir-core's former E0080 wrong-copy fixture is deleted: it asserted a
   # `31` it declared inside itself, which proves only that `assert!` fails
@@ -904,12 +891,12 @@ jobs:
   # them: the crate's only runnable doctests are these compile_fail ones.
   #
   # Its own job (not a step in another): a second toolchain step would change the
-  # default toolchain for every later step there. Not gated on macos-scope: that
-  # gate skips spyre/tensors-only PRs, whose pins this job also checks.
+  # default toolchain for every later step there. Linux, and not gated on macos-scope:
+  # that gate skips spyre/tensors-only PRs, whose pins this job checks.
   # ---------------------------------------------------------------------------
   nightly-compile-fail-codes:
-    name: macos-arm64 (nightly compile_fail error codes)
-    runs-on: macos-26
+    name: linux-amd64 (nightly compile_fail error codes)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       # The device compiler's resolution stub (as in linux-spyre-emu), for the spyre workspace below.
@@ -924,7 +911,7 @@ jobs:
             backends/spyre -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Doctests (compile_fail error codes)
-        run: cargo +nightly test --doc -p scratchy-tensors -p scratchy-target-metal
+        run: cargo +nightly test --doc -p scratchy-tensors
       - name: Doctests (compile_fail error codes, spyre workspace)
         working-directory: backends/spyre
         run: cargo +nightly test --doc -p ktir-core --features snt1p0
