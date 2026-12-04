@@ -54,7 +54,9 @@ const SHOWN: usize = 2;
 // --------------------------------------------------------------------- load
 
 /// The run files, read once: every run for Over time, and each Mac's [`SHOWN`] newest for the
-/// rest of the page. Each set borrows earlier cells within itself ([`borrow_earlier`]).
+/// rest of the page. Each set borrows earlier cells within itself ([`borrow_earlier`]). A
+/// rivals-only run ([`data::Config::rivals_only`]) is in both only to lend: it is not a run of
+/// its own on the page.
 struct Loaded {
     shown: Vec<Run>,
     all: Vec<Run>,
@@ -67,17 +69,54 @@ fn load(site: &Site) -> Result<Loaded, String> {
     let mut shown = newest(all.clone(), SHOWN);
     borrow_earlier(&mut shown);
     borrow_earlier(&mut all);
+    shown.retain(|r| !r.config.rivals_only);
+    all.retain(|r| !r.config.rivals_only);
     Ok(Loaded { shown, all })
 }
 
-/// Each machine's `n` newest of `runs`, by when each ran, in the order given.
+/// The oMLX setups the summary maps can be redrawn against, besides the first rival: those any of
+/// `runs` measured.
+const AGAINST: [Engine; 2] = [Engine::OmlxKv8, Engine::OmlxSpec];
+
+/// `runs` as compared against `setup`: wherever a model measured it, the rivals ahead of it in
+/// [`Engine::RIVALS`] are left out of what it measured, its grid or its dataset workloads, so it is
+/// the first rival there. Everything else stays as it is.
+fn against(runs: &[Run], setup: Engine) -> Vec<Run> {
+    let ahead: Vec<Engine> = (Engine::RIVALS.into_iter())
+        .take_while(|&e| e != setup)
+        .collect();
+    let mut runs = runs.to_vec();
+    for m in runs.iter_mut().flat_map(|r| r.models.iter_mut()) {
+        if !setup.cells(m).is_empty() {
+            for &e in &ahead {
+                *e.fields_mut(m).1 = None;
+            }
+        }
+        let workloads: BTreeSet<String> = (setup.tasks(m).iter())
+            .map(|c| c.workload.clone())
+            .collect();
+        for &e in &ahead {
+            if let Some(Some(cells)) = e.tasks_mut(m) {
+                cells.retain(|c| !workloads.contains(&c.workload));
+            }
+        }
+    }
+    runs
+}
+
+/// Each machine's `n` newest of `runs`, by when each ran, in the order given, and every
+/// rivals-only run, to lend to them.
 fn newest(mut runs: Vec<Run>, n: usize) -> Vec<Run> {
     let keep: Vec<bool> = (runs.iter())
         .map(|r| {
-            (runs.iter())
-                .filter(|o| o.machine.chip == r.machine.chip && o.generated_utc > r.generated_utc)
-                .count()
-                < n
+            r.config.rivals_only
+                || (runs.iter())
+                    .filter(|o| !o.config.rivals_only)
+                    .filter(|o| {
+                        o.machine.chip == r.machine.chip && o.generated_utc > r.generated_utc
+                    })
+                    .count()
+                    < n
         })
         .collect();
     let mut keep = keep.into_iter();
@@ -86,11 +125,14 @@ fn newest(mut runs: Vec<Run>, n: usize) -> Vec<Run> {
 }
 
 /// Every run file in [`DATA`]'s machine folders, parsed and marked, with each one's [`Run::file`]
-/// set. A file directly in [`DATA`], a folder inside a Mac's folder, or a file whose folder or
-/// name does not match its run, is an error naming it.
+/// set. A Mac's folder holds whole runs, and, from the split streams on, a tree of one file per
+/// model and server (`<model>/<spec>/<server>/`, `scripts/split_run.py`), whose files are joined
+/// back into their runs ([`join`]). A file directly in [`DATA`], a tree of another depth, or a file
+/// whose folder or name does not match its run, is an error naming it.
 fn read(site: &Site) -> Result<Vec<Run>, String> {
     let data = site.root.join(DATA);
     let (mut files, mut errors) = (Vec::new(), Vec::new());
+    let mut tree: Vec<std::path::PathBuf> = Vec::new();
     let folders = datafile::folders(&data).map_err(|e| format!("{}: {e}", data.display()))?;
     for f in datafile::list(&data).map_err(|e| format!("{}: {e}", data.display()))? {
         errors.push(match f {
@@ -104,11 +146,8 @@ fn read(site: &Site) -> Result<Vec<Run>, String> {
     for folder in folders {
         let nested =
             datafile::folders(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        for sub in nested {
-            errors.push(format!(
-                "{}: a Mac's folder holds its runs directly; move them into {DATA}/<machine>/",
-                sub.strip_prefix(&data).unwrap_or(&sub).display()
-            ));
+        for model in nested {
+            tree_files(&data, &model, 2, &mut tree, &mut errors);
         }
         let listed = datafile::list(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         for f in listed {
@@ -161,6 +200,82 @@ fn read(site: &Site) -> Result<Vec<Run>, String> {
         run.file = Path::new(DATA).join(at);
         runs.push(run);
     }
+    // The tree's files, per Mac and the start of the run they were split from.
+    let mut pieces: BTreeMap<(String, String), Vec<(String, serde_json::Value)>> = BTreeMap::new();
+    for f in tree {
+        let name = f
+            .strip_prefix(&data)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .into_owned();
+        let piece: serde_json::Value = match datafile::read_json_gz(&f)
+            .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let (Some(chip), Some(at), Some(sha), Some([model])) = (
+            piece["machine"]["chip"].as_str(),
+            piece["generated_utc"].as_str(),
+            piece["repo"]["sha"].as_str(),
+            piece["models"].as_array().map(Vec::as_slice),
+        ) else {
+            errors.push(format!(
+                "{name}: a file of the tree holds one model of a run"
+            ));
+            continue;
+        };
+        let stem = model["stem"].as_str().unwrap_or_default();
+        let when: data::Utc = match serde_json::from_value(at.into()) {
+            Ok(w) => w,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        let folders: Vec<&str> = name.split('/').collect();
+        let file = datafile::named(&format!("{}-{}", when.stamp(), &sha[..sha.len().min(8)]));
+        if folders.first() != Some(&slug(chip).as_str())
+            || folders.get(1) != Some(&stem)
+            || folders.last() != Some(&file.as_str())
+        {
+            errors.push(format!(
+                "{name}: name it {}/{stem}/<spec>/<server>/{file}",
+                slug(chip)
+            ));
+            continue;
+        }
+        pieces
+            .entry((slug(chip), at.to_string()))
+            .or_default()
+            .push((name, piece));
+    }
+    for (_, pieces) in pieces {
+        let name = pieces[0].0.clone();
+        let mut run: Run =
+            match serde_json::from_value(join(pieces.into_iter().map(|(_, p)| p).collect())) {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+        for m in run.models.iter().filter(|m| m.weights().is_none()) {
+            errors.push(format!(
+                "{name}: no weights size for {}; add it to WEIGHTS in data.rs",
+                m.model_id
+            ));
+        }
+        run.mark_dead();
+        run.mark_short();
+        run.mark_mem_below_weights();
+        run.mark_ttft_too_soon();
+        run.file = Path::new(DATA).join(name);
+        runs.push(run);
+    }
     data::keep_the_newest_lineup(&mut runs);
     if errors.is_empty() {
         Ok(runs)
@@ -171,6 +286,82 @@ fn read(site: &Site) -> Result<Vec<Run>, String> {
             .collect::<Vec<_>>()
             .join("\n"))
     }
+}
+
+/// The files under `dir`, `depth` folders deeper (`<model>/<spec>/<server>/` below a Mac's folder):
+/// a file above that depth, or a folder at it, is an error naming it.
+fn tree_files(
+    data: &Path,
+    dir: &Path,
+    depth: usize,
+    files: &mut Vec<std::path::PathBuf>,
+    errors: &mut Vec<String>,
+) {
+    let at = |p: &Path| p.strip_prefix(data).unwrap_or(p).display().to_string();
+    let wrong = |p: &Path| {
+        format!(
+            "{}: a Mac's folder holds whole runs, or one file a model and server at {DATA}/<machine>/<model>/<spec>/<server>/",
+            at(p)
+        )
+    };
+    let (listed, nested) = match (datafile::list(dir), datafile::folders(dir)) {
+        (Ok(l), Ok(n)) => (l, n),
+        (Err(e), _) | (_, Err(e)) => return errors.push(format!("{}: {e}", at(dir))),
+    };
+    for f in listed {
+        match (f, depth) {
+            (Ok(f), 0) => files.push(f),
+            (Ok(f), _) => errors.push(wrong(&f)),
+            (Err(e), _) => errors.push(e),
+        }
+    }
+    for sub in nested {
+        match depth {
+            0 => errors.push(wrong(&sub)),
+            _ => tree_files(data, &sub, depth - 1, files, errors),
+        }
+    }
+}
+
+/// One run from its files in the tree, which `scripts/split_run.py` split it into: each model's
+/// fields from every server's file, in the order the run measured its models. A run whose every
+/// file is a rival's is rivals-only ([`data::Config::rivals_only`]); scratchy's file, where there is
+/// one, gives the rest of the run.
+fn join(mut pieces: Vec<serde_json::Value>) -> serde_json::Value {
+    use serde_json::Value;
+    let rival = |p: &Value| p["config"]["rivals_only"] == Value::Bool(true);
+    let rivals_only = pieces.iter().all(rival);
+    pieces.sort_by_key(rival);
+    let mut run = pieces[0].clone();
+    run["config"]["rivals_only"] = rivals_only.into();
+    let mut models: Vec<Value> = Vec::new();
+    for m in pieces
+        .iter()
+        .flat_map(|p| p["models"].as_array().into_iter().flatten())
+    {
+        let Some(have) = models.iter_mut().find(|x| x["stem"] == m["stem"]) else {
+            models.push(m.clone());
+            continue;
+        };
+        for (k, v) in m.as_object().into_iter().flatten() {
+            match (have.get_mut(k), v) {
+                // Keyed by engine (`engine_models`, `engine_declined`): every server's.
+                (Some(Value::Object(a)), Value::Object(b)) => a.extend(b.clone()),
+                (Some(a), _) if !a.is_null() => {}
+                _ => have[k] = v.clone(),
+            }
+        }
+    }
+    let order: Vec<Value> =
+        (run["config"]["current_models"].as_array().cloned()).unwrap_or_default();
+    models.sort_by_key(|m| {
+        order
+            .iter()
+            .position(|s| *s == m["stem"])
+            .unwrap_or(usize::MAX)
+    });
+    run["models"] = models.into();
+    run
 }
 
 /// Prompts, users counts and answer lengths of a run's users × prompt maps, and its base cell.
@@ -211,9 +402,37 @@ fn compared_cells(run: &Run) -> Option<Compared<'_>> {
 /// filled: they are always the run's own, so scratchy is only ever compared with itself across
 /// runs by the previous-run badges. Its frozen launches have no shape and are filled whatever the
 /// grid.
+///
+/// A rivals-only run lends the same way, with two differences. It lends only to a run whose Mac
+/// was in the same state ([`data::Machine::state`]). And it lends backward too: oMLX is timed after
+/// scratchy, so one that ran after the newest scratchy run its Mac matched lends to that run, as
+/// if it ran just before it.
 fn borrow_earlier(runs: &mut [Run]) {
+    type State = (String, Option<u32>, Option<String>);
+    let state = |r: &Run| -> State {
+        let (macos, wired, power) = r.machine.state();
+        (macos.to_string(), wired, power.map(str::to_string))
+    };
+    let lends_at: Vec<(data::Utc, bool)> = (runs.iter())
+        .map(|r| {
+            let paired = (runs.iter())
+                .filter(|s| !s.config.rivals_only && s.machine.chip == r.machine.chip)
+                .filter(|s| s.machine.state() == r.machine.state())
+                .map(|s| &s.generated_utc)
+                .max()
+                .filter(|s| r.config.rivals_only && **s < r.generated_utc);
+            (
+                paired.unwrap_or(&r.generated_utc).clone(),
+                !r.config.rivals_only,
+            )
+        })
+        .collect();
+    // Some(state) for a rivals-only run: whose Mac its numbers may go to.
+    let lender: Vec<Option<State>> = (runs.iter())
+        .map(|r| r.config.rivals_only.then(|| state(r)))
+        .collect();
     let mut order: Vec<usize> = (0..runs.len()).collect();
-    order.sort_by(|&a, &b| runs[a].generated_utc.cmp(&runs[b].generated_utc));
+    order.sort_by(|&a, &b| lends_at[a].cmp(&lends_at[b]));
     let shapes: Vec<_> = runs.iter().map(compared_cells).collect();
     let shape_of: Vec<usize> = (0..runs.len())
         .map(|i| (0..=i).find(|&j| shapes[j] == shapes[i]).unwrap_or(i))
@@ -225,6 +444,7 @@ fn borrow_earlier(runs: &mut [Run]) {
         Option<Vec<data::Cell>>,
         data::Utc,
         usize,
+        Option<State>,
     );
     let mut engines: BTreeMap<(String, String, String, &str), Measured> = BTreeMap::new();
     let mut frozen: BTreeMap<(String, String), (Vec<data::Rep>, data::Utc)> = BTreeMap::new();
@@ -236,9 +456,12 @@ fn borrow_earlier(runs: &mut [Run]) {
         Option<u32>,
         Option<data::TaskSizing>,
         Option<String>,
+        Option<State>,
     );
     let mut task_cells: BTreeMap<(String, String, String, &str), Tasked> = BTreeMap::new();
     for i in order {
+        let mac = state(&runs[i]);
+        let goes_here = |from: &Option<State>| from.as_ref().is_none_or(|s| *s == mac);
         let run = &mut runs[i];
         let (chip, when) = (
             run.machine.chip.as_str().to_string(),
@@ -253,10 +476,17 @@ fn borrow_earlier(runs: &mut [Run]) {
                 let measured = ladder.as_ref().is_some_and(|l| !l.is_empty())
                     || cells.as_ref().is_some_and(|c| !c.is_empty());
                 if measured {
-                    let mine = (ladder.clone(), cells.clone(), when.clone(), shape_of[i]);
+                    let mine = (
+                        ladder.clone(),
+                        cells.clone(),
+                        when.clone(),
+                        shape_of[i],
+                        lender[i].clone(),
+                    );
                     engines.insert(key, mine);
-                } else if let Some((l, c, from, shape)) = engines.get(&key)
+                } else if let Some((l, c, from, shape, lent_by)) = engines.get(&key)
                     && *shape == shape_of[i]
+                    && goes_here(lent_by)
                 {
                     (*ladder, *cells) = (l.clone(), c.clone());
                     m.borrowed.insert(e.key().to_string(), from.clone());
@@ -312,13 +542,15 @@ fn borrow_earlier(runs: &mut [Run]) {
                         // A run with only open-loop cells lends none, and leaves an earlier
                         // stacked run's cells to lend.
                         if !lent.is_empty() {
-                            task_cells.insert(key, (lent, cap, sizing, drawn.clone()));
+                            task_cells
+                                .insert(key, (lent, cap, sizing, drawn.clone(), lender[i].clone()));
                         }
                     }
                     None if open_loop => {}
                     None => {
-                        let Some((cells, _, theirs, lent_drawn)) =
-                            task_cells.get(&key).filter(|(_, c, _, _)| *c == cap)
+                        let Some((cells, _, theirs, lent_drawn, _)) = task_cells
+                            .get(&key)
+                            .filter(|(_, c, _, _, lent_by)| *c == cap && goes_here(lent_by))
                         else {
                             continue;
                         };
@@ -2907,7 +3139,7 @@ pub(super) fn grid_glance(id: &str, machines: &BTreeMap<&str, MachineRuns>) -> E
 }
 
 /// The engines the page compares scratchy with, in [`Engine::RIVALS`] order: those any machine's
-/// shown models measured (oMLX TurboQuant under oMLX), written as a list, or None for none.
+/// shown models measured (every oMLX setup under oMLX), written as a list, or None for none.
 fn rivals_named(machines: &BTreeMap<&str, MachineRuns>) -> Option<String> {
     let shown: Vec<&Model> = (machines.values())
         .flat_map(|mr| mr.models.iter().filter_map(|(_, es)| es.last()))
@@ -2916,7 +3148,7 @@ fn rivals_named(machines: &BTreeMap<&str, MachineRuns>) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for e in Engine::RIVALS {
         let name = match e {
-            Engine::OmlxTq => Engine::Omlx.label(),
+            Engine::OmlxTq | Engine::OmlxKv8 | Engine::OmlxSpec => Engine::Omlx.label(),
             _ => e.label(),
         };
         if shown.iter().any(|m| e.ran(m)) && !names.contains(&name) {
@@ -2943,6 +3175,20 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     } = load(site)?;
     let all_machines = index(&all_runs);
     let machines = index(&runs);
+    // The setups the summary maps are redrawn against, each its own view of the runs.
+    let setups: Vec<(Engine, Vec<Run>, Vec<Run>)> = (AGAINST.into_iter())
+        .filter(|e| {
+            (runs.iter().flat_map(|r| &r.models)).any(|m| e.ran(m) || !e.tasks(m).is_empty())
+        })
+        .map(|e| (e, against(&runs, e), against(&all_runs, e)))
+        .collect();
+    let views: Vec<datasets::Against> = (setups.iter())
+        .map(|(e, shown, all)| datasets::Against {
+            setup: *e,
+            machines: index(shown),
+            all: index(all),
+        })
+        .collect();
     let mut sections: Vec<(String, String)> = Vec::new();
     let body = if machines.is_empty() {
         rsx! {
@@ -2956,7 +3202,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
         let shown = datasets::shown(&machines, &all_machines);
         sections.extend(shown.iter().map(|d| (slug(d), datasets::title(d))));
         rsx! {
-            for d in &shown { {datasets::section(d, &machines, &all_machines)} }
+            for d in &shown { {datasets::section(d, &machines, &all_machines, &views)} }
         }
     };
     let (count, n_machines) = (runs.len(), machines.len());
@@ -3130,7 +3376,7 @@ mod tests {
     fn a_datasets_section_has_its_parts_in_order() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
         assert!(at("multi-document QA, MuSiQue") < at("target=\"rag-summary\""));
         // One run is no timeline: the Over time tab says so.
@@ -3160,7 +3406,7 @@ mod tests {
         use super::datasets::{RANDOM, section};
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines));
+        let html = render(section("rag", &machines, &machines, &[]));
         assert!(!html.contains("speed-up helper") && !html.contains("guesses kept"));
         let drafts = Drafts {
             draft_tokens: 1229,
@@ -3182,7 +3428,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines));
+        let html = render(section("rag", &machines, &machines, &[]));
         assert!(html.contains("speed-up helper: DFlash2, guessing 7 tokens a step"));
         assert!(html.contains(">guesses kept<"), "the detail table's column");
         assert!(html.contains(">23% of 1,229<"), "a cell's guesses kept");
@@ -3194,7 +3440,7 @@ mod tests {
             why: Some("this build compiled no head for qwen3; serving without drafting.".into()),
         });
         let machines = super::index(&runs);
-        let html = render(section("rag", &machines, &machines));
+        let html = render(section("rag", &machines, &machines, &[]));
         assert!(html.contains("speed-up helper: none"));
         assert!(html.contains("The server: this build compiled no head for qwen3"));
         // Random's squares: a grid cell's guesses kept.
@@ -3207,7 +3453,7 @@ mod tests {
             c.spec_decode = Some(drafts);
         }
         let machines = super::index(&runs);
-        let html = render(section(RANDOM, &machines, &machines));
+        let html = render(section(RANDOM, &machines, &machines, &[]));
         assert!(html.contains("helper kept 23% of 1,229 guessed tokens<"));
     }
 
@@ -3246,7 +3492,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("vs oMLX</strong>"), "ratios while all answer");
         assert!(!html.contains("failed most requests"));
         // Each ratio square carries its log2, for charts.js to re-colour when
@@ -3259,7 +3505,7 @@ mod tests {
             c.failed = Some(sent - 1);
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("oMLX failed most requests"));
         assert!(!html.contains("vs oMLX</strong>"), "no square has a ratio");
         // Every data-log2 is empty: no square has a ratio to re-colour.
@@ -3287,7 +3533,7 @@ mod tests {
         }
         let html = |runs: &[Run]| {
             let machines = super::index(runs);
-            render(super::datasets::section("rag", &machines, &machines))
+            render(super::datasets::section("rag", &machines, &machines, &[]))
         };
         assert!(!html(&runs).contains("class=\"hatch-"), "no side gave up");
         let ours = runs[0].models[0].tasks.iter_mut().flatten();
@@ -3350,7 +3596,7 @@ mod tests {
                 }
             }
             let machines = super::index(runs);
-            render(super::datasets::section("rag", &machines, &machines))
+            render(super::datasets::section("rag", &machines, &machines, &[]))
         };
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let html = shape(&mut runs, false, true);
@@ -3390,7 +3636,7 @@ mod tests {
             c.task_joules = None;
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("no energy on one side"));
         assert!(!html.contains("a side kept no joules a request"));
         // A cell's answers cut off at the length limit, every one, are still its answers: its
@@ -3400,7 +3646,7 @@ mod tests {
             c.capped_answers = c.completed;
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("×0.90 vs oMLX"), "cut off, and still scored");
     }
 
@@ -3432,7 +3678,7 @@ mod tests {
                 }
             }
             let machines = super::index(runs);
-            render(super::datasets::section("rag", &machines, &machines))
+            render(super::datasets::section("rag", &machines, &machines, &[]))
         };
         let mut runs = fixtures(&[REQUESTS_FIXTURE]);
         let html = shape(&mut runs, true);
@@ -3480,7 +3726,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains(
             "oMLX kept no decode joules: its numbers are from its 2026-11-25 run, before \
              per-phase energy; timing oMLX again fills it"
@@ -3506,11 +3752,11 @@ mod tests {
         assert!(!shown(&machines, &machines).contains(&RANDOM), "no grid");
         let all = super::index(&both);
         assert_eq!(shown(&machines, &all).last(), Some(&RANDOM));
-        let random = render(section(RANDOM, &machines, &all));
+        let random = render(section(RANDOM, &machines, &all, &[]));
         assert!(random.contains("gpt-oss-20b on Apple M3 Pro"), "drawn");
         // Its detail names the older run its grid is from.
         assert!(random.contains("Run 2026-10-27"), "the grid run, named");
-        let rag = render(section("rag", &machines, &all));
+        let rag = render(section("rag", &machines, &all, &[]));
         assert!(rag.contains("gpt-oss-20b on Apple M3 Pro"));
     }
 
@@ -3546,7 +3792,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let map = &html[..html
             .find("id=\"rag-summary-energy-delay-product-scale\"")
             .expect("the summary map")];
@@ -3622,7 +3868,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         // The summary's first map, Energy-Delay Product: one model's squares, 4 rows by 4 buckets.
         let map = &html[..html
             .find("id=\"rag-summary-energy-delay-product-scale\"")
@@ -3642,7 +3888,7 @@ mod tests {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
         crate::charts::keep_apart();
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let specs = crate::charts::kept();
         assert!(!specs.is_empty(), "charts drawn");
         assert!(!html.contains("data-chart=\"{"), "no spec inline");
@@ -3650,7 +3896,7 @@ mod tests {
         let first: serde_json::Value = serde_json::from_str(&specs[0]).unwrap();
         assert!(first.get("options").is_some(), "a spec");
         // A page that does not keep them apart still carries them inline, as before.
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("data-chart=\"{"));
     }
 
@@ -3669,6 +3915,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         assert!(html.contains(">512/1k<"), "a column of two sizes");
         assert!(html.contains(
@@ -3682,7 +3929,7 @@ mod tests {
     fn a_fold_has_no_title_tooltip() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("This machine and its runs"));
         assert!(
             !html.contains("<cds-accordion-item title="),
@@ -3697,7 +3944,7 @@ mod tests {
     fn latency_and_users_charts_fill_their_panel() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let rag = render(super::datasets::section("rag", &machines, &machines));
+        let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             rag.contains("repeat(auto-fit, minmax(16rem, 1fr))"),
             "ECDFs fill the row"
@@ -3726,7 +3973,7 @@ mod tests {
         m.tasks.as_mut().unwrap().push(cell(0.25, 10));
         m.tasks_omlx.as_mut().unwrap().push(cell(0.1, 331));
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |t: &str| html.find(t).unwrap_or_else(|| panic!("no {t}"));
         assert!(
             at("<strong>MuSiQue accuracy</strong>") < at("rag-latency-machine"),
@@ -3766,6 +4013,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         let labels: Vec<&str> = (html.split("aria-label=\"").skip(1))
             .filter_map(|rest| rest.split('"').next())
@@ -3793,7 +4041,7 @@ mod tests {
             "apple-m5-max-2026-10-14T111352Z-987b06a2.json",
         ]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("value=\"rag-latency-machine-apple-m3-pro\""));
         assert!(html.contains("value=\"rag-latency-machine-apple-m5-max\""));
         assert!(html.contains("on Apple M5 Max: not run yet."));
@@ -3803,7 +4051,12 @@ mod tests {
     fn a_dataset_cell_without_requests_says_so_in_its_latency() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("sharegpt", &machines, &machines));
+        let html = render(super::datasets::section(
+            "sharegpt",
+            &machines,
+            &machines,
+            &[],
+        ));
         assert!(html.contains("this run did not keep its requests."));
         // The rest of the pair still draws: its table and users curves.
         assert!(html.contains("gpt-oss-20b on Apple M3 Pro"));
@@ -4002,7 +4255,10 @@ mod tests {
             .err()
             .expect("a nested run is refused");
         assert!(err.contains("apple-m3-pro/history"), "{err}");
-        assert!(err.contains("holds its runs directly"), "{err}");
+        assert!(
+            err.contains("holds whole runs, or one file a model and server"),
+            "{err}"
+        );
     }
 
     /// A run directly in data/metal, outside any Mac's folder, is refused, naming it.
@@ -4098,7 +4354,7 @@ mod tests {
     fn a_pair_says_what_its_numbers_came_from() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         // The machine.
         assert!(html.contains("12 cores (6P + 6E)"), "its cores");
         assert!(html.contains("36 GB unified memory"), "its memory");
@@ -4132,6 +4388,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         for stem in [
             "gpt-oss-120b-3bit",
@@ -4173,8 +4430,9 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
-        let rag = render(super::datasets::section("rag", &machines, &machines));
+        let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             rag.contains("Over time"),
             "the dataset section has its timeline"
@@ -4187,6 +4445,110 @@ mod tests {
         assert!(
             !random.contains(dataset_chart),
             "a dataset timeline leaked into the grid's"
+        );
+    }
+
+    /// A rivals-only run timed after scratchy's lends it its rivals, backward in time, but only on a
+    /// Mac in the same state; and it is never one of the Mac's shown runs.
+    #[test]
+    fn a_later_rivals_only_run_lends_to_scratchy_on_the_same_mac() {
+        let at =
+            |s: &str| -> super::data::Utc { serde_json::from_value(serde_json::json!(s)).unwrap() };
+        let pair = |macos: &str| -> Vec<Run> {
+            let mut two = fixtures(&[REQUESTS_FIXTURE, REQUESTS_FIXTURE]).into_iter();
+            let mut scratchy = two.next().unwrap();
+            scratchy.generated_utc = at("2026-12-03T00:00:00Z");
+            scratchy.models[0].tasks_omlx = None;
+            let mut omlx = two.next().unwrap();
+            omlx.generated_utc = at("2026-12-04T00:00:00Z");
+            omlx.config.rivals_only = true;
+            omlx.models[0].tasks = None;
+            omlx.machine.macos = macos.to_string().try_into().unwrap();
+            vec![scratchy, omlx]
+        };
+        let mut same = pair("26.6.2 (25G83)");
+        assert_eq!(
+            super::newest(same.clone(), 1).len(),
+            2,
+            "one shown run, and its lender"
+        );
+        super::borrow_earlier(&mut same);
+        let lent = same[0].models[0].tasks_omlx.iter().flatten();
+        assert!(
+            lent.clone().next().is_some()
+                && lent
+                    .clone()
+                    .all(|c| c.borrowed_from == Some(at("2026-12-04T00:00:00Z"))),
+            "scratchy's run took the later oMLX run's cells, dated"
+        );
+        let mut other = pair("27.0 (26A100)");
+        super::borrow_earlier(&mut other);
+        assert!(
+            other[0].models[0].tasks_omlx.is_none(),
+            "a Mac on another macOS lends nothing"
+        );
+    }
+
+    /// A run split into a file a server (`scripts/split_run.py`) joins back into the same run:
+    /// scratchy's fields from its file, the rival's from its own.
+    #[test]
+    fn a_runs_tree_files_join_back_into_the_run() {
+        let whole: serde_json::Value =
+            serde_json::from_str(&fixture_text(REQUESTS_FIXTURE)).unwrap();
+        let (mut scratchy, mut omlx) = (whole.clone(), whole.clone());
+        let model = |p: &mut serde_json::Value| p["models"][0].as_object_mut().unwrap().clone();
+        let mut ours = model(&mut scratchy);
+        ours.remove("tasks_omlx");
+        scratchy["models"] = serde_json::json!([ours]);
+        let theirs = model(&mut omlx);
+        omlx["models"] = serde_json::json!([{
+            "stem": theirs["stem"], "model_id": theirs["model_id"], "built": theirs["built"],
+            "tasks_omlx": theirs["tasks_omlx"],
+        }]);
+        omlx["config"]["rivals_only"] = true.into();
+        let joined = super::join(vec![omlx, scratchy]);
+        assert_eq!(joined["config"]["rivals_only"], false);
+        assert_eq!(
+            joined["models"][0]["tasks_omlx"],
+            whole["models"][0]["tasks_omlx"]
+        );
+        assert_eq!(joined["models"][0]["tasks"], whole["models"][0]["tasks"]);
+        let run: Run = serde_json::from_value(joined).unwrap();
+        assert!(
+            !run.config.rivals_only
+                && !super::numbers::Engine::Omlx
+                    .tasks(&run.models[0])
+                    .is_empty()
+        );
+    }
+
+    /// Drawn against an oMLX setup, a model that ran it has it as its rival; one that did not keeps
+    /// its own.
+    #[test]
+    fn against_a_setup_makes_it_the_rival_where_it_ran() {
+        use super::numbers::Engine;
+        let mut runs = fixtures(&[REQUESTS_FIXTURE]);
+        let m = &runs[0].models[0];
+        assert_eq!(
+            super::tasks::rival_of(m, "rag").map(Engine::key),
+            Some("omlx")
+        );
+        let untouched = super::against(&runs, Engine::OmlxSpec);
+        let m = &untouched[0].models[0];
+        assert_eq!(
+            super::tasks::rival_of(m, "rag").map(Engine::key),
+            Some("omlx")
+        );
+        runs[0].models[0].tasks_omlx_spec = runs[0].models[0].tasks_omlx.clone();
+        let spec = super::against(&runs, Engine::OmlxSpec);
+        let m = &spec[0].models[0];
+        assert_eq!(
+            super::tasks::rival_of(m, "rag").map(Engine::key),
+            Some("omlx_spec")
+        );
+        assert!(
+            Engine::Omlx.tasks(m).iter().all(|c| c.workload != "rag"),
+            "oMLX's own rag cells are left out of that view"
         );
     }
 
@@ -4222,7 +4584,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs[1..]);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             html.contains("vs oMLX (from 10-29)</strong>"),
             "the summary names the run"
@@ -4249,6 +4611,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         assert!(
             !html.contains("Runs of this model"),
@@ -4287,7 +4650,12 @@ mod tests {
             shown.contains(&"new-one") && shown.contains(&"new-two"),
             "{shown:?}"
         );
-        let html = render(super::datasets::section("new-two", &machines, &machines));
+        let html = render(super::datasets::section(
+            "new-two",
+            &machines,
+            &machines,
+            &[],
+        ));
         assert!(html.contains("id=\"new-two\""), "its own section");
     }
 
@@ -4334,7 +4702,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         // A map a scale, Energy-Delay Product and Raw Performance, a tab each, each its own ratio scale.
         for scale in ["energy-delay-product", "raw-performance"] {
             assert!(
@@ -4398,7 +4766,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("oMLX sent no request this long"), "2.3k+");
         let ours = html.contains("scratchy sent no request this long");
         assert!(ours, "2.85k+");
@@ -4419,7 +4787,7 @@ mod tests {
             c.tpots_ms = Some(vec![None; c.ttfts_ms.as_ref().map_or(0, Vec::len)]);
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("oMLX timed none of its"), "decode at 2.85k+");
     }
 
@@ -4429,7 +4797,7 @@ mod tests {
     fn a_summary_of_runs_without_prompt_counts_says_so() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains("by prompt length from runs that kept each request"));
         assert_eq!(html.matches("width: 2.25rem; height: 2.25rem").count(), 0);
     }
@@ -4452,7 +4820,7 @@ mod tests {
         let shown = super::datasets::shown(&machines, &machines);
         assert!(!shown.contains(&"rag-accuracy"), "{shown:?}");
         assert!(shown.contains(&"rag"));
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             !html.contains("Accuracy, 400 tasks at 4 users"),
             "no accuracy line under the map"
@@ -4495,7 +4863,7 @@ mod tests {
             .unwrap(),
         );
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(
             html.contains(">MuSiQue, natural answers<"),
             "the 1-user row"
@@ -4526,7 +4894,7 @@ mod tests {
         .unwrap();
         runs[0].models[0].tasks.as_mut().unwrap().push(cell);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         assert!(html.contains(">MuSiQue, scored<"), "its timings' own row");
         assert!(
             html.contains(">MuSiQue, timed<"),
@@ -4547,7 +4915,7 @@ mod tests {
     fn a_datasets_section_is_three_tabs_and_the_detail_below() {
         let runs = fixtures(&[REQUESTS_FIXTURE]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
         let tab = |t: &str| at(&format!("target=\"rag-{}\"", super::slug(t)));
         assert!(tab("Summary") < tab("Latency distributions"));
@@ -4581,7 +4949,7 @@ mod tests {
             "apple-m5-max-2026-10-14T111352Z-987b06a2.json",
         ]);
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         for which in ["latency", "detail"] {
             for chip in ["apple-m3-pro", "apple-m4-max", "apple-m5-max"] {
                 assert!(
@@ -4637,6 +5005,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         let at = |s: &str| html.find(s).unwrap_or_else(|| panic!("no {s}"));
         assert!(at("Random tokens") < at("Summary"));
@@ -4665,8 +5034,9 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
-        let rag = render(super::datasets::section("rag", &machines, &machines));
+        let rag = render(super::datasets::section("rag", &machines, &machines, &[]));
         // Each section drew, from its own cells.
         assert!(
             random.contains("Random tokens") && random.contains("4096"),
@@ -5046,7 +5416,7 @@ mod tests {
             }
         }
         let machines = super::index(&runs);
-        let html = render(super::datasets::section("rag", &machines, &machines));
+        let html = render(super::datasets::section("rag", &machines, &machines, &[]));
         for a in ["41% ±", "42% ±", "43% ±", "31% ±", "32% ±", "33% ±"] {
             assert!(html.contains(a), "{a}");
         }
@@ -5817,6 +6187,7 @@ mod tests {
             super::datasets::RANDOM,
             &machines,
             &machines,
+            &[],
         ));
         assert!(html.contains("first token timed sooner than its prompt can be read"));
         // A real one is untouched: every other cell of the run.
