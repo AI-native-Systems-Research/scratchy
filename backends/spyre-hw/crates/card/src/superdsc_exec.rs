@@ -37,6 +37,7 @@ use scratchy_target_spyre::bundle_code::{
     self as bundle, KernelWeight, KvBank, NUM_SEGMENTS, Placement, SweptCols,
 };
 use scratchy_target_spyre::fold_plan::{self, OpKv};
+use scratchy_target_spyre::host_buf::{HostBuf, HostBufError};
 use scratchy_target_spyre::sen_convert;
 use scratchy_target_spyre::stage_weight::{
     Element, RetileWalk, WalkArm, stage_weight_per_element, stage_weight_permuted,
@@ -94,44 +95,8 @@ pub const SEG_KV: SegIdx = SegIdx::known::<2>();
 /// without disturbing the running softmax state or any other activation.
 pub const SEG_MASK: SegIdx = SegIdx::known::<3>();
 
-/// ⭐ THE HOST SHADOW'S OWN BUFFER — page-aligned, THP-advised anonymous memory.
-///
-/// Why not a `Vec`: prepare sends these bytes by the PRE-MAPPED door
-/// ([`Stream::pin_h2d`]), and that door's recipe — the vendor's own, stated where
-/// `DmaBuf::setup_dma_buf` skips its shadow copy for a caller-supplied iova — is an
-/// IOMMU-page-ALIGNED, fully-populated host buffer. A `Vec`'s pointer is the allocator's
-/// to place (glibc's huge blocks come back 16 B into their mapping), so alignment cannot be
-/// asked of one; `mmap` gives it by construction.
-///
-/// The huge-page advice is not decoration: the IOMMU pin that pre-mapped send rides walks
-/// the buffer's backing pages, and VFIO pins at the backing page's granularity — 4 KiB
-/// anonymous pages pin at 1.3-2.4 GB/s where THP-backed ones pin at 288 GB/s
-/// (card-measured, `h2d_streams_probe`, 2026-11-10), so a 2.5 GiB weight shadow pins in
-/// ~10 ms THP-backed or over a second not. The pod's THP defrag mode is `madvise`, so an
-/// un-advised mapping's huge pages are best-effort; [`advise_huge_pages`] is what makes
-/// them reliable. Population is the writer's own job: staged bytes are faulted by the
-/// staging walk's writes, and a boot send carries only that staged prefix — the pad
-/// extents past it are never faulted at all (the device fills its side of them; see
-/// `send_prefix_and_fill`).
-///
-/// `len` is the LOGICAL length (the byte count every reader sees through `Deref`); the
-/// mapping itself is [`pages_of`]` (len)` — the page-rounded extent, whose tail bytes past
-/// `len` read as zeros (anonymous `mmap` semantics) and are nobody's to write. The
-/// invariant `len == 0` ⟺ "never mapped" (a dangling pointer) is what [`Drop`] and
-/// [`HostBuf::resize`] both rest on.
-#[derive(Debug)]
-pub(crate) struct HostBuf {
-    ptr: std::ptr::NonNull<u8>,
-    len: usize,
-}
-
-/// A host buffer's page-rounded extent — the size actually mapped for `len` logical bytes.
-fn pages_of(len: usize) -> usize {
-    PageExtent::covering(len).bytes()
-}
-
 /// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole host page
-/// ([`PageExtent`], the bundle's `page_cover`). THE
+/// (the bundle's `page_cover`, spelled here). THE
 /// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the host shadow
 /// ([`HostShadow::staging`]) and the device region (the segment and weight-bank allocs in
 /// `prepare`). [`send_prefix_and_fill`] rounds the staged prefix up to a whole page (the
@@ -148,7 +113,7 @@ fn pages_of(len: usize) -> usize {
 /// zeros past its logical length, and the region's pad past the program-visible bytes is
 /// nobody's to read.
 fn staging_extent(bytes: u64) -> u64 {
-    pages_of(bytes.max(128) as usize) as u64
+    scratchy_spyre_bundle::page_cover(bytes.max(128))
 }
 
 /// ⭐ A WEIGHT REGION ON THE CARD — the weight segment or an extra weight bank, `bytes` logical bytes
@@ -172,223 +137,6 @@ fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
         size: ByteSize(window.size),
         ..bound
     }))
-}
-
-/// Why a host shadow buffer could not be made: the kernel's errno, by stage.
-#[derive(Debug)]
-pub(crate) enum HostBufError {
-    /// `mmap` refused the allocation.
-    Map { errno: std::io::Error },
-    /// `mremap` refused the growth. Linux only: other targets grow by copy, which cannot fail
-    /// this way, so the variant does not exist there.
-    #[cfg(target_os = "linux")]
-    Remap { errno: std::io::Error },
-}
-
-impl std::fmt::Display for HostBufError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Map { errno } => write!(f, "mmap refused the host shadow: {errno}"),
-            #[cfg(target_os = "linux")]
-            Self::Remap { errno } => write!(f, "mremap refused the host shadow's growth: {errno}"),
-        }
-    }
-}
-
-impl std::error::Error for HostBufError {}
-
-/// `MADV_HUGEPAGE` over a mapping we own — see [`HostBuf`]'s doc for the pin-rate law that
-/// makes this load-bearing. Best-effort BY NATURE (it is an advice): a kernel without THP
-/// refuses it, and the buffer is still correct — only the pin's rate suffers, which the
-/// refusal line names when it happens.
-#[cfg(target_os = "linux")]
-fn advise_huge_pages(ptr: *mut std::ffi::c_void, mapped: usize) {
-    // SAFETY: `ptr`/`mapped` are our own live mapping (every caller passes a buffer this
-    // module mmap'd), and `madvise` reads only the VMA metadata.
-    unsafe {
-        if libc::madvise(ptr, mapped, libc::MADV_HUGEPAGE) != 0 {
-            let errno = std::io::Error::last_os_error();
-            debug!(
-                "MADV_HUGEPAGE refused ({errno}) — the shadow's pages will pin at 4 KiB \
-                    granularity"
-            );
-        }
-    }
-}
-
-/// Only Linux has `MADV_HUGEPAGE`, and only Linux drives a card — a shadow on any other
-/// target exists for cardless tests and is never pinned.
-#[cfg(not(target_os = "linux"))]
-fn advise_huge_pages(_ptr: *mut std::ffi::c_void, _mapped: usize) {}
-
-// SAFETY (both): the buffer is plain anonymous memory with no thread affinity — the same
-// statement `RaiiBuffer` makes for the vendor's own aligned host buffers
-// (`flex_rs::host_interface`), and the reason a `Vec<u8>` payload was `Send` and `Sync`
-// too.
-unsafe impl Send for HostBuf {}
-unsafe impl Sync for HostBuf {}
-
-impl HostBuf {
-    /// The empty buffer — no mapping at all. [`Executor::stage_weights`] is what sizes a
-    /// shadow; every other construction site of an empty one is a slot awaiting that.
-    pub(crate) const fn empty() -> Self {
-        Self {
-            ptr: std::ptr::NonNull::dangling(),
-            len: 0,
-        }
-    }
-
-    /// A page-aligned, zero-filled buffer of `len` bytes. "Zero-filled" is the mapping's
-    /// own semantics (anonymous `mmap` reads as zeros until written), so nothing is memset:
-    /// the staging walk's writes fault the pages it touches, and every other page faults at
-    /// the write that first touches it — the kernel zeroes each page exactly once, on first
-    /// touch, either way.
-    pub(crate) fn zeroed(len: usize) -> Result<Self, HostBufError> {
-        if len == 0 {
-            return Ok(Self::empty());
-        }
-        let mapped = pages_of(len);
-        // SAFETY: a nonzero page count, no file, no fixed address — `mmap` has no
-        // preconditions left to violate, and the return is checked against `MAP_FAILED`.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                mapped,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            return Err(HostBufError::Map {
-                errno: std::io::Error::last_os_error(),
-            });
-        }
-        advise_huge_pages(ptr, mapped);
-        Ok(Self {
-            // SAFETY: `mmap` succeeded, so the pointer is non-null.
-            ptr: unsafe { std::ptr::NonNull::new_unchecked(ptr.cast()) },
-            len,
-        })
-    }
-
-    /// `Vec::resize(new_len, 0)`'s contract on this buffer: grow with born-zero tail bytes,
-    /// shrink by dropping them. Growth on Linux is `mremap` — the kernel moves the pages,
-    /// so a weight shadow grown by its region's alignment pad does not copy 2 GiB to add
-    /// 2 MiB (the allocator's own `realloc` plays the same trick for its mmap'd blocks);
-    /// other targets grow by copy, and never run on a card anyway.
-    pub(crate) fn resize(&mut self, new_len: usize) -> Result<(), HostBufError> {
-        if new_len == self.len {
-            return Ok(());
-        }
-        if self.len == 0 || new_len == 0 {
-            // An empty buffer holds no mapping to keep, and a resize to empty drops the
-            // mapping outright — either way the result is a fresh buffer carrying the old
-            // prefix where one exists.
-            let mut next = Self::zeroed(new_len)?;
-            let keep = self.len.min(new_len);
-            if keep > 0 {
-                next[..keep].copy_from_slice(&self[..keep]);
-            }
-            *self = next;
-            return Ok(());
-        }
-        let old_mapped = pages_of(self.len);
-        let new_mapped = pages_of(new_len);
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: `ptr`/`old_mapped` are this buffer's own live mapping; `MREMAP_MAYMOVE`
-            // is the only flag, and the return is checked against `MAP_FAILED`.
-            let grown = unsafe {
-                libc::mremap(
-                    self.ptr.as_ptr().cast(),
-                    old_mapped,
-                    new_mapped,
-                    libc::MREMAP_MAYMOVE,
-                )
-            };
-            if grown == libc::MAP_FAILED {
-                return Err(HostBufError::Remap {
-                    errno: std::io::Error::last_os_error(),
-                });
-            }
-            // SAFETY: `mremap` succeeded, so the pointer is non-null.
-            self.ptr = unsafe { std::ptr::NonNull::new_unchecked(grown.cast()) };
-            // The moved mapping carries its VMA flags, but the grown tail is new — advise
-            // the whole range again so it is covered either way.
-            advise_huge_pages(grown, new_mapped);
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut next = Self::zeroed(new_len)?;
-            let keep = self.len.min(new_len);
-            next[..keep].copy_from_slice(&self[..keep]);
-            *self = next;
-            let _ = (old_mapped, new_mapped);
-        }
-        self.len = new_len;
-        Ok(())
-    }
-}
-
-impl std::ops::Deref for HostBuf {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: `ptr` names our own mapping of at least `len` bytes, uniquely held.
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-        }
-    }
-}
-
-impl HostBuf {
-    /// ⭐ THE MAPPING ITSELF — the buffer's whole page cover ([`PageExtent`]`::covering(len)`): its
-    /// `len` bytes, then the mapping's own zeros to the next page. Every host→device send takes its
-    /// bytes off it, at a window the host page law states ([`Self::page_prefix`] at boot, a
-    /// [`flit_run`] at the refill), and the region it lands in is allocated at that same law — so a
-    /// send's window is a window of this slice by construction.
-    fn mapped(&self) -> &[u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: `ptr` names our own mapping of `pages_of(len)` bytes, uniquely held; the
-            // bytes past `len` are the mapping's own zeros, read and never written here.
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), pages_of(self.len)) }
-        }
-    }
-
-    /// ⭐ THE PAGE COVER OF A STAGED PREFIX, off the mapping itself: the first `staged` bytes and
-    /// the zeros past them to the next page ([`PageExtent`]). `staged` is a cursor the staging split
-    /// carved out of this buffer, so it is at most `len`; the mapping is [`pages_of`]`(len)` long
-    /// and reads as zeros past `len`, so the cover is inside it.
-    fn page_prefix(&self, staged: usize) -> &[u8] {
-        &self.mapped()[..PageExtent::covering(staged).bytes()]
-    }
-}
-
-impl std::ops::DerefMut for HostBuf {
-    fn deref_mut(&mut self) -> &mut [u8] {
-        if self.len == 0 {
-            &mut []
-        } else {
-            // SAFETY: as `Deref`, and uniquely held through `&mut self`.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-        }
-    }
-}
-
-impl Drop for HostBuf {
-    fn drop(&mut self) {
-        if self.len == 0 {
-            return;
-        }
-        // SAFETY: `ptr`/`pages_of(len)` are this buffer's own live mapping — the invariant
-        // `len == 0` ⟺ never-mapped is what makes the guard sufficient.
-        unsafe { libc::munmap(self.ptr.as_ptr().cast(), pages_of(self.len)) };
-    }
 }
 
 /// ⭐ ONE SLOT'S HOST SIDE — a real buffer, or the typed statement that the slot's bytes live
@@ -1238,7 +986,7 @@ fn fill_zero_walk_from(stream: &Stream<'_>, addr: &DevAddr, skip: usize, what: &
 /// bytes, then zeros.
 ///
 /// The prefix's end is rounded UP to a page so the DMA's sub-address law holds (the host page
-/// law, [`PageExtent`] — coarser than the flit law [`flit_run`] states for the plain door): the
+/// law, `page_cover` — coarser than the flit law [`flit_run`] states for the plain door): the
 /// send is the staged prefix's page cover off the scratch's own mapping
 /// ([`HostBuf::page_prefix`]), whose bytes past the staged prefix are the walk's born zeros and
 /// the mapping's own. The region is allocated at the same law, so the cover fits it by
@@ -1334,28 +1082,15 @@ fn send_premapped<'a, 'ctx>(
     Ok(())
 }
 
-/// ⭐ THE HOST PAGE LAW — a byte extent rounded up to whole host pages
-/// (`scratchy_spyre_bundle::page_cover`, its ONE statement), its card-side spelling
-/// [`PageExtent`]. A host shadow is mapped at it ([`pages_of`]), the device region a
-/// host-staged slot sends to is allocated at it, and a boot send is the page cover of the
-/// staged prefix taken off the scratch's own mapping ([`HostBuf::page_prefix`]). The staged
-/// prefix is carved out of the scratch, so it is at most the scratch's length, and covering
-/// is monotone: the send fits the mapping and the region by construction, with no clamp and
-/// no refusal between them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct PageExtent(usize);
-
-impl PageExtent {
-    /// The whole pages covering `bytes`.
-    const fn covering(bytes: usize) -> Self {
-        Self(scratchy_spyre_bundle::page_cover(bytes as u64) as usize)
-    }
-
-    /// The extent in bytes.
-    const fn bytes(self) -> usize {
-        self.0
-    }
-}
+// ⭐ THE HOST PAGE LAW — a byte extent rounded up to whole host pages:
+// `scratchy_spyre_bundle::page_cover`, its ONE statement, spelled for this
+// crate by [`staging_extent`] (in `u64`) and by the shared [`HostBuf`]'s own
+// width (in `usize`). A host shadow is mapped at it, the device region a
+// host-staged slot sends to is allocated at it, and a boot send is the page cover of the
+// staged prefix taken off the scratch's own mapping ([`HostBuf::page_prefix`]). The staged
+// prefix is carved out of the scratch, so it is at most the scratch's length, and covering
+// is monotone: the send fits the mapping and the region by construction, with no clamp and
+// no refusal between them.
 
 /// ⭐ THE STAGING WORTH OF ONE THREAD — the byte floor under a staging spawn (see
 /// `stage_weights`' thread count). Pinned, not tuned: it only has to sit far enough above a
@@ -3388,7 +3123,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // A HOST placeholder allowance, NOT the flit (see the host-buffer twin
             // of this loop above): a borrowed bank gets a minimal alloc so the
             // address exists — an owner's region replaces it. Either way the region is at the host
-            // page law ([`PageExtent`]), the extent the bank's shadow is mapped at.
+            // page law (`staging_extent`), the extent the bank's shadow is mapped at.
             let hold = if self.seg_borrowed[SEG_WEIGHT.get()] {
                 scratchy_spyre_bundle::SegmentHold::Borrowed
             } else {
@@ -7184,7 +6919,7 @@ mod tests {
 
     /// The smallest page a host maps — the tests' spelling of
     /// `scratchy_spyre_bundle::HOST_PAGE_BYTES`. The code's own page law goes through
-    /// [`PageExtent`] and `page_cover` and never needs the bare size; the tests assert
+    /// `page_cover` and never needs the bare size; the tests assert
     /// against it (alignment, born zeros past a page edge, the rounded-send property).
     const HOST_PAGE: usize = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;
 
@@ -7204,7 +6939,10 @@ mod tests {
         );
         // Born zeros — every byte, including the mapping's whole page-rounded extent.
         assert!(b.iter().all(|&x| x == 0));
-        assert_eq!(pages_of(b.len()), 4 * HOST_PAGE);
+        assert_eq!(
+            scratchy_spyre_bundle::page_cover(b.len() as u64) as usize,
+            4 * HOST_PAGE
+        );
 
         // Write, then grow: the prefix is carried, the tail is born zeros (Vec::resize's
         // contract, which `shadow_for_read`'s mirror-growth relies on).
@@ -7253,7 +6991,10 @@ mod tests {
         assert_eq!(seg % HOST_PAGE, HOST_PAGE / 2, "…but not 4 KiB-aligned");
         let shadow = HostShadow::staging(seg as u64).expect("mmap of the shadow");
         let shadow = shadow.host().expect("a staging shadow is host-owned");
-        assert_eq!(shadow.len(), pages_of(seg));
+        assert_eq!(
+            shadow.len(),
+            scratchy_spyre_bundle::page_cover(seg as u64) as usize
+        );
         // The region the alloc requests is the SAME page-rounded extent — the device
         // twin. (The allocator may hand back more; `total_size` only grows past this,
         // which only grows the walk's coverage.)

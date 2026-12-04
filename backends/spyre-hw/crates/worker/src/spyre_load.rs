@@ -395,7 +395,7 @@ fn apply_weight_scale_folds(
         // the narrowing pass has already materialized every float target; this copy is
         // the emulator's alone.
         let bytes = bytes.make_owned();
-        // SAFETY-free elementwise scale: every branch below reinterprets the Vec's own bytes as
+        // SAFETY-free elementwise scale: every branch below reinterprets the buffer's own bytes as
         // the dtype it already declares, so the length check is the whole of the guard.
         match *dt {
             SDType::F16 => {
@@ -521,15 +521,21 @@ fn scatter_cut_all_ranks(
                 // One backing serves every rank: a View's handle clones free, the one
                 // non-mmap source copies per rank.
                 AllRanksCut::Whole => (0..ranks).map(|_| bytes.shared_clone()).collect(),
-                // Rank 0 holds the value, every other rank zeros of the same extent.
+                // Rank 0 holds the value, every other rank zeros of the same extent —
+                // born mappings, so the zeros the ranks stage never rest in an arena.
                 AllRanksCut::Partial => {
                     let mut out: Vec<HostBytes> = (0..ranks)
-                        .map(|_| HostBytes::Owned(vec![0u8; bytes.len()]))
-                        .collect();
+                        .map(|_| {
+                            Ok(HostBytes::Mapped(
+                                scratchy_target_spyre::host_buf::HostBuf::zeroed(bytes.len())
+                                    .map_err(|e| werr(format!("the scatter cut: {e}")))?,
+                            ))
+                        })
+                        .collect::<ExecutorResult<Vec<_>>>()?;
                     out[0] = bytes.shared_clone();
                     out
                 }
-                AllRanksCut::Split(v) => v.into_iter().map(HostBytes::Owned).collect(),
+                AllRanksCut::Split(v) => v,
             })
         })
         .collect();
@@ -748,10 +754,10 @@ pub(crate) fn stage_bound_weights(
                     // In `[n, k]` the padded axis `n` is the OUTER one, so widening it is appending
                     // zero rows at the end -- `resize`, not a strided rebuild. (Transposed it was the
                     // inner axis and every row had to be copied to a wider stride.) Same padded bytes,
-                    // and the only weight that needs any is lm_head.
-                    let mut padded = t.into_vec();
-                    padded.resize(n_dev * rows * elem, 0);
-                    HostBytes::Owned(padded)
+                    // and the only weight that needs any is lm_head. A mapping's growth is `mremap`
+                    // (born-zero tail, no copy), so the pad keeps its provenance.
+                    t.resized(n_dev * rows * elem)
+                        .map_err(|e| werr(format!("the N-pad: {e}")))?
                 } else {
                     t
                 };
@@ -781,7 +787,12 @@ pub(crate) fn stage_bound_weights(
                             )));
                         }
                         // Post-N-pad the buffer is `[n_dev, k]` row-major (k inner, `rows` = k).
-                        let mut padded = vec![0u8; n_dev * k_pad as usize * elem];
+                        // The rebuild's zero tails are the mapping's own — only the real rows
+                        // are written.
+                        let mut padded = scratchy_target_spyre::host_buf::HostBuf::zeroed(
+                            n_dev * k_pad as usize * elem,
+                        )
+                        .map_err(|e| werr(format!("the K-pad: {e}")))?;
                         let n_padded = n_padded.as_slice();
                         for n_row in 0..n_dev {
                             let src_off = n_row * k * elem;
@@ -789,7 +800,7 @@ pub(crate) fn stage_bound_weights(
                             padded[dst_off..dst_off + k * elem]
                                 .copy_from_slice(&n_padded[src_off..src_off + k * elem]);
                         }
-                        (HostBytes::Owned(padded), vec![k_pad as usize, n_dev])
+                        (HostBytes::Mapped(padded), vec![k_pad as usize, n_dev])
                     }
                     None => (n_padded, vec![rows, n_dev]),
                 }
@@ -818,48 +829,62 @@ pub(crate) fn stage_bound_weights(
         let _t_cvt = std::time::Instant::now();
         // DIRECT bf16/f32 → f16, no intermediate f32 Vec (per /tmp/zoo). The SOURCE is
         // read byte-wise (`as_chunks` + `from_le_bytes`) and the DESTINATION is a fresh
-        // Vec, converted with a SIMD-friendly parallel zip ACROSS ELEMENTS — so the two
+        // mapping, converted with a SIMD-friendly parallel zip ACROSS ELEMENTS — so the two
         // huge embed/lm_head tensors get all cores too, not one core each. Byte-wise
         // source reads are the law, not a nicety: a bf16 weight can be a VIEW of its
         // mmap (the zero-copy load), whose tensor offsets carry no alignment guarantee;
         // on LE the byte-wise read is the aligned cast, byte-identical. The rewrite
         // MATERIALIZES (a transform's product is owned — a `View` cannot be written
-        // through), so every bf16 weight leaves this pass an `Owned` f16 buffer.
+        // through), so every bf16 weight leaves this pass a `Mapped` f16 buffer: the
+        // wave's products die by `munmap`, never into an allocator's arenas.
         // Byte-identical to half::f16::from_f32(x.to_f32()).
         weights
             .par_iter_mut()
-            .for_each(|(_, bytes, dt, _)| match *dt {
-                SDType::F16 => {}
-                SDType::BF16 => {
-                    let n = bytes.len() / 2;
-                    let mut out = vec![0u8; n * 2];
-                    let src = bytes.as_slice();
-                    let dst = unsafe {
-                        std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut half::f16, n)
-                    };
-                    dst.par_iter_mut()
-                        .zip(src.as_chunks::<2>().0.par_iter())
-                        .for_each(|(o, c)| {
-                            *o = half::f16::from_f32(half::bf16::from_le_bytes(*c).to_f32());
-                        });
-                    *bytes = HostBytes::Owned(out);
-                    *dt = SDType::F16;
-                }
-                // fp8 weight STAYS 1 byte — do NOT narrow to f16. The `other` arm's bytes_to_f32→f16
-                // would DEQUANT the fp8 weight on load (the reward-hack: fp16 inference mislabeled as
-                // fp8, zero bandwidth win). The 1-byte fp8 weight is staged verbatim at the 128-lane
-                // stick and read 1-byte by matmulfp8 — the real W8A8 win. (byte-identical for dense.)
-                SDType::Fp8E4m3 => {}
-                other => {
-                    let f32v = bytes_to_f32(bytes.as_slice(), other);
-                    let mut f16 = Vec::with_capacity(f32v.len() * 2);
-                    for &v in &f32v {
-                        f16.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            .try_for_each(|(_, bytes, dt, _)| -> ExecutorResult<()> {
+                match *dt {
+                    SDType::F16 => {}
+                    SDType::BF16 => {
+                        let n = bytes.len() / 2;
+                        let mut out = scratchy_target_spyre::host_buf::HostBuf::zeroed(n * 2)
+                            .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
+                        let src = bytes.as_slice();
+                        {
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    out.as_mut_ptr() as *mut half::f16,
+                                    n,
+                                )
+                            };
+                            dst.par_iter_mut()
+                                .zip(src.as_chunks::<2>().0.par_iter())
+                                .for_each(|(o, c)| {
+                                    *o =
+                                        half::f16::from_f32(half::bf16::from_le_bytes(*c).to_f32());
+                                });
+                        }
+                        *bytes = HostBytes::Mapped(out);
+                        *dt = SDType::F16;
                     }
-                    *bytes = HostBytes::Owned(f16);
-                    *dt = SDType::F16;
+                    // fp8 weight STAYS 1 byte — do NOT narrow to f16. The `other` arm's bytes_to_f32→f16
+                    // would DEQUANT the fp8 weight on load (the reward-hack: fp16 inference mislabeled as
+                    // fp8, zero bandwidth win). The 1-byte fp8 weight is staged verbatim at the 128-lane
+                    // stick and read 1-byte by matmulfp8 — the real W8A8 win. (byte-identical for dense.)
+                    SDType::Fp8E4m3 => {}
+                    other => {
+                        let f32v = bytes_to_f32(bytes.as_slice(), other);
+                        let mut out =
+                            scratchy_target_spyre::host_buf::HostBuf::zeroed(f32v.len() * 2)
+                                .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
+                        for (i, &v) in f32v.iter().enumerate() {
+                            out[i * 2..i * 2 + 2]
+                                .copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                        }
+                        *bytes = HostBytes::Mapped(out);
+                        *dt = SDType::F16;
+                    }
                 }
-            });
+                Ok(())
+            })?;
         tracing::debug!(
             "[timing]   ↳ bf16→f16 narrow took {:.2}s",
             _t_cvt.elapsed().as_secs_f64()

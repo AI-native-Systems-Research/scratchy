@@ -144,6 +144,9 @@ inventory = { workspace = true }
 # The tests that write dxp's input (`write_dxp_input`, `emit_bundle_mlir`) build only with the dump
 # (`--features superdsc-dump`), which links deeptools-rs; every other test builds without it.
 scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
+# The host-buffer tests cut shares over a world (`TpWorld<4>`), the same type the
+# slice law's own tests use.
+scratchy-tp-world = { path = "../../../../crates/core/tp-world" }
 # The allocator tests' read-only file mappings — the store's own backing kind.
 tempfile = { workspace = true }
 # A fixture states one program's LX scope (`LxScope::for_test`) without a lowering door.

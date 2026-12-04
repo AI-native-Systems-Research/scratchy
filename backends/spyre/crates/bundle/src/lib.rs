@@ -142,7 +142,8 @@ pub const MAX_SEGMENT_BYTES: u64 =
 
 /// ⭐ THE HOST PAGE — the smallest page a host maps, and so the grain the card allocates every segment
 /// region and weight bank at ([`page_cover`]); a region's host shadow is mapped at the same cover. The
-/// ONE statement of the page; the card's `PageExtent` covers by it.
+/// ONE statement of the page — every card-side spelling (the card's
+/// `staging_extent`, the shared `HostBuf`) covers by it.
 pub const HOST_PAGE_BYTES: u64 = 4096;
 
 /// `bytes` rounded up to whole [`HOST_PAGE_BYTES`] — the host page law.

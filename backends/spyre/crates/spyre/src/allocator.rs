@@ -5,8 +5,9 @@ use anyhow::Result;
 use scratchy_tensors::{DeviceAllocator, PoolMemory};
 use std::sync::Arc;
 
-/// Host-resident bytes by PROVENANCE: owned outright, or a view into a
-/// weight store's safetensors mmap.
+/// Host-resident bytes by PROVENANCE: owned outright — on the heap or on a
+/// mapping whose drop returns its pages — or a view into a weight store's
+/// safetensors mmap.
 ///
 /// ⭐ THE LOAD'S ONLY HOST COPY LIVES OR DIES HERE. The weight chain is
 /// store mmap → (this type) → staging walk → THP shadow → card: staging reads
@@ -16,17 +17,32 @@ use std::sync::Arc;
 /// that needs its bytes REWRITTEN (a cast at load, a pad, a fold) materializes
 /// via [`HostBytes::make_owned`] — the transform's own law, not a fallback.
 ///
+/// ⭐ THE BOOT WAVE'S CARRIERS ARE MAPPINGS. A value born in the load wave —
+/// a rank's cut share, a pad product, a narrowing output — is read once by
+/// staging and dead after its send. Born a `Mapped` it dies by `munmap`: its
+/// pages leave with the value and never rest in a glibc arena (measured at
+/// tp/8 granite-3.1-8b: the wave's freed Vec chunks — 0.5–54 MiB across ~300
+/// arenas — left ~2 GiB resident for the process life, because the arenas'
+/// mid-block free pages are never returned; `malloc_trim` recovered 2.03 GiB
+/// that this provenance never strands). Small synchronous products (a
+/// per-step activation bind, a test fixture) stay `Owned`: the arena's price
+/// on a buffer that outlives the wave is nothing.
+///
 /// A `View` keeps its shard's `Arc<Mmap>` alive for as long as the value
 /// lives, so handing one out of the allocator (staging's take) leaves every
 /// `GpuTensor` viewing the same bytes VALID — the opposite of the `Owned`
 /// handover, which orphans its viewers.
 ///
-/// `Send + Sync`: both backings are (`Arc<Mmap>`, `Vec<u8>`); staging's
-/// scoped threads share `&bound` across them.
+/// `Send + Sync`: all three backings are (`Arc<Mmap>`, `Vec<u8>`,
+/// [`HostBuf`]); staging's scoped threads share `&bound` across them.
 pub enum HostBytes {
-    /// Bytes this value owns outright: a load-time cast's output, a pad or
-    /// fold product, a built table, a per-step activation bind.
+    /// Bytes this value owns outright on the heap: a built table, a per-step
+    /// activation bind, a product that outlives the boot wave.
     Owned(Vec<u8>),
+    /// Bytes this value owns outright on a mapping whose drop returns its
+    /// pages: a boot-wave carrier (a rank's cut share, a pad or narrowing
+    /// product), born through [`HostBuf::zeroed`] or the slice law's sink.
+    Mapped(crate::host_buf::HostBuf),
     /// The store's own bytes, viewed. `offset`/`len` index `backing`; the
     /// `Arc` is the keepalive — it moves with the value, so the mmap outlives
     /// the allocator and the weight store that first held it.
@@ -38,7 +54,7 @@ pub enum HostBytes {
 }
 
 impl HostBytes {
-    /// The bytes themselves, either way. Every read of staged weight bytes
+    /// The bytes themselves, whichever provenance. Every read of staged weight bytes
     /// goes through here — byte slices only; no reader may cast these to a
     /// wider type (the mmap's tensor offsets carry no alignment guarantee,
     /// unlike the GPU target's alias, whose GPU reads SIMD-wide and which therefore
@@ -46,6 +62,7 @@ impl HostBytes {
     pub fn as_slice(&self) -> &[u8] {
         match self {
             HostBytes::Owned(v) => v,
+            HostBytes::Mapped(m) => m,
             HostBytes::View {
                 backing,
                 offset,
@@ -58,6 +75,7 @@ impl HostBytes {
     pub fn len(&self) -> usize {
         match self {
             HostBytes::Owned(v) => v.len(),
+            HostBytes::Mapped(m) => m.len(),
             HostBytes::View { len, .. } => *len,
         }
     }
@@ -67,13 +85,14 @@ impl HostBytes {
         self.len() == 0
     }
 
-    /// Materialize in place: a `View` becomes an `Owned` copy of itself, an
-    /// `Owned` stays. Returns the owned buffer for the rewrite the caller is
-    /// about to perform — the ONE way a `View` becomes writable (the mmap is
-    /// a read-only mapping; writing through it is not expressible here).
-    pub fn make_owned(&mut self) -> &mut Vec<u8> {
+    /// Writable bytes for the rewrite the caller is about to perform — the ONE
+    /// way a `View` becomes writable (the mmap is a read-only mapping; writing
+    /// through it is not expressible here, so the view materializes a copy). An
+    /// `Owned` and a `Mapped` are already this value's own buffer.
+    pub fn make_owned(&mut self) -> &mut [u8] {
         let copy = match self {
-            HostBytes::Owned(v) => return v,
+            HostBytes::Owned(v) => return v.as_mut_slice(),
+            HostBytes::Mapped(m) => return m,
             HostBytes::View {
                 backing,
                 offset,
@@ -87,11 +106,41 @@ impl HostBytes {
         v
     }
 
-    /// Take the bytes as an owned buffer, consuming the handle. The one-copy
-    /// price of a `View` a caller must own (a TP rank's slice, a pad).
+    /// A pad's ONE door: the buffer widened to `new_len`, its tail born zero —
+    /// `Vec::resize(new_len, 0)`'s contract over every provenance. A `Mapped`
+    /// grows by `mremap` (the kernel moves the pages; no copy), an `Owned` by
+    /// the heap's own realloc, a `View` materializes first (the rewrite is the
+    /// transform's own law).
+    pub fn resized(self, new_len: usize) -> Result<HostBytes, crate::host_buf::HostBufError> {
+        match self {
+            HostBytes::Owned(mut v) => {
+                v.resize(new_len, 0);
+                Ok(HostBytes::Owned(v))
+            }
+            HostBytes::Mapped(mut m) => {
+                m.resize(new_len)?;
+                Ok(HostBytes::Mapped(m))
+            }
+            HostBytes::View {
+                backing,
+                offset,
+                len,
+            } => {
+                let mut copy = backing[offset..offset + len].to_vec();
+                copy.resize(new_len, 0);
+                Ok(HostBytes::Owned(copy))
+            }
+        }
+    }
+
+    /// The bytes as an owned `Vec` — the consuming door at an ownership
+    /// boundary. An `Owned` moves out, its bytes never copying; a `Mapped` and
+    /// a `View` pay one copy, the carrier's own pages or keepalive leaving with
+    /// the value.
     pub fn into_vec(self) -> Vec<u8> {
         match self {
             HostBytes::Owned(v) => v,
+            HostBytes::Mapped(m) => m.to_vec(),
             HostBytes::View {
                 backing,
                 offset,
@@ -101,12 +150,14 @@ impl HostBytes {
     }
 
     /// The SAME bytes as another handle: a `View` clones its keepalive (free — the
-    /// backing is shared, never copied), an `Owned` copies. THE PER-RANK HANDLE OF A
-    /// `Whole` SOURCE: every rank of a sharded world holds all of it, so one backing
-    /// serves every rank's handle and the copy is only ever the non-mmap source's own.
+    /// backing is shared, never copied), an owned-outright value copies. THE
+    /// PER-RANK HANDLE OF A `Whole` SOURCE: every rank of a sharded world holds
+    /// all of it, so one backing serves every rank's handle and the copy is only
+    /// ever the non-mmap source's own.
     pub fn shared_clone(&self) -> HostBytes {
         match self {
             HostBytes::Owned(v) => HostBytes::Owned(v.clone()),
+            HostBytes::Mapped(m) => HostBytes::Owned(m.to_vec()),
             HostBytes::View {
                 backing,
                 offset,
@@ -223,7 +274,7 @@ impl SpyreAllocator {
                 offset: *offset,
                 len: *len,
             }),
-            HostBytes::Owned(_) => None,
+            HostBytes::Owned(_) | HostBytes::Mapped(_) => None,
         }
     }
 }
@@ -505,8 +556,8 @@ mod tests {
         );
     }
 
-    /// `make_owned` is the one way a view becomes writable, and `into_vec`
-    /// owns what a caller must own.
+    /// `make_owned` is the one way a view becomes writable, and the mapping
+    /// provenance reads and pads under the same doors.
     #[test]
     fn a_view_materializes_only_through_make_owned() {
         let mut alloc = SpyreAllocator::new();
@@ -524,6 +575,59 @@ mod tests {
         let v = view.make_owned();
         v.iter_mut().for_each(|b| *b += 1);
         assert_eq!(view.as_slice(), &[10u8; 24]);
-        assert_eq!(view.into_vec(), vec![10u8; 24]);
+    }
+
+    /// The mapping provenance: born zero, read through the same door, widened
+    /// by the pad's one door with a born-zero tail, and copied — never
+    /// handle-shared — by `shared_clone`.
+    #[test]
+    fn a_mapped_carrier_reads_and_pads_and_copies() {
+        use crate::host_buf::HostBuf;
+        let mut m = HostBytes::Mapped(HostBuf::zeroed(32).unwrap());
+        m.make_owned().copy_from_slice(&[5u8; 32]);
+        assert_eq!(m.as_slice(), &[5u8; 32]);
+
+        // The pad widens with a born-zero tail, keeping the provenance.
+        let widened = m.resized(64).unwrap();
+        assert_eq!(widened.len(), 64);
+        assert_eq!(&widened.as_slice()[..32], &[5u8; 32]);
+        assert_eq!(&widened.as_slice()[32..], &[0u8; 32]);
+
+        // An owned-outright value copies; the original keeps its bytes.
+        let copy = widened.shared_clone();
+        assert_eq!(copy.as_slice(), widened.as_slice());
+    }
+
+    /// The ownership boundary's consuming door: an `Owned` moves its own
+    /// allocation, a `Mapped` and a `View` pay their one copy.
+    #[test]
+    fn the_ownership_boundary_moves_an_owned_carrier_and_copies_the_rest() {
+        // The Owned door moves: the returned Vec is the same allocation.
+        let v = vec![7u8; 24];
+        let ptr = v.as_ptr();
+        let owned = HostBytes::Owned(v);
+        let moved = owned.into_vec();
+        assert_eq!(moved.as_ptr(), ptr);
+
+        // A Mapped pays its one copy.
+        let mut m = HostBytes::Mapped(crate::host_buf::HostBuf::zeroed(24).unwrap());
+        m.make_owned().copy_from_slice(&[5u8; 24]);
+        assert_eq!(m.into_vec(), vec![5u8; 24]);
+
+        // A View pays its one copy of the viewed window, its keepalive released
+        // with the value.
+        let mut alloc = SpyreAllocator::new();
+        let backing = mapped(&[9u8; 48]);
+        alloc
+            .register_mmap(std::path::Path::new("/dev/null"), Arc::clone(&backing))
+            .unwrap();
+        let src = unsafe { backing.as_ptr().add(8) };
+        // SAFETY: 24 valid bytes at `src` inside the mapping.
+        unsafe { alloc.alloc_and_copy_host(src, 24) }.unwrap();
+        // SAFETY: the alias pointer is the entry's own.
+        let view = unsafe { alloc.take(src, 24) }.unwrap();
+        drop(alloc);
+        drop(backing);
+        assert_eq!(view.into_vec(), &[9u8; 24]);
     }
 }
