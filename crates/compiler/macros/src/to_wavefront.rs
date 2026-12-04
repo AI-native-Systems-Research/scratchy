@@ -754,7 +754,7 @@ pub struct PrefixCapacity(std::num::NonZeroU32);
 /// dense; affine codes, or a bank in another MLX format (MXFP4) as the MLX bank it is; fp8, its
 /// per-channel scales bound as an affine bank's are. Which of these a target has kernels for is
 /// that target's own lowering's to say, never the shared lowering's. A format no `ExpertWeight`
-/// carries (AWQ, GPTQ, bitsandbytes, ggml) is refused at build, never lowered as dense bytes.
+/// carries (AWQ, GPTQ, bitsandbytes, ggml, NVFP4) is refused at build, never lowered as dense bytes.
 fn expert_weight(
     tile: TileId,
     storage: Option<&StorageFormat>,
@@ -763,9 +763,16 @@ fn expert_weight(
         None | Some(StorageFormat::Dense) => Ok(ExpertWeight::Dense),
         Some(StorageFormat::Mlx(codes)) => Ok(ExpertWeight::Affine(ExpertQuant::of(*codes))),
         Some(StorageFormat::Fp8 { .. }) => Ok(ExpertWeight::Fp8Dynamic),
-        Some(_) => Err(BridgeError::UnsupportedWeight {
+        Some(
+            StorageFormat::Awq { .. }
+            | StorageFormat::Gptq { .. }
+            | StorageFormat::Bnb4 { .. }
+            | StorageFormat::Ggml
+            | StorageFormat::Nvfp4 { .. },
+        ) => Err(BridgeError::UnsupportedWeight {
             tile,
-            detail: "an AWQ, GPTQ, bitsandbytes or ggml expert bank has no expert matmul format",
+            detail: "an AWQ, GPTQ, bitsandbytes, ggml or NVFP4 expert bank has no expert matmul \
+                     format",
         }),
     }
 }
@@ -2542,5 +2549,31 @@ pub fn stats<E: scratchy_subtile::handoff::EmbedState>(
         op_histogram,
         weight_sources,
         prefix_sources,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An expert bank lowers in its checkpoint's format, and a format no `ExpertWeight` carries is
+    /// refused rather than read as dense bytes.
+    #[test]
+    fn an_expert_bank_without_an_expert_matmul_format_is_refused() {
+        let tile = TileId(0);
+        assert_eq!(expert_weight(tile, None).unwrap(), ExpertWeight::Dense);
+        assert_eq!(
+            expert_weight(tile, Some(&StorageFormat::Dense)).unwrap(),
+            ExpertWeight::Dense
+        );
+        for packed in [StorageFormat::Ggml, StorageFormat::Nvfp4 { group_size: 16 }] {
+            assert!(
+                matches!(
+                    expert_weight(tile, Some(&packed)),
+                    Err(BridgeError::UnsupportedWeight { .. })
+                ),
+                "{packed:?} lowered as an expert bank"
+            );
+        }
     }
 }

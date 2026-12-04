@@ -58,7 +58,8 @@ impl StepRefusal {
     }
 }
 
-/// The quant of expert bank `weight`, which metal's expert kernels take only when it is affine.
+/// The quant of expert bank `weight`, which metal's expert kernels take only when it is an MLX bank
+/// ([`ExpertWeight::Affine`]: MLX-affine or MXFP4 codes).
 pub fn affine_experts(weight: ExpertWeight) -> Result<ExpertQuant, Refused> {
     match weight {
         ExpertWeight::Affine(q) => Ok(q),
