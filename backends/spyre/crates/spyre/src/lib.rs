@@ -65,6 +65,10 @@ pub mod subtile_tape_to_tile_ir {
 /// body: which host kernels run, what each fills, and where the single device
 /// launch sits. The LAUNCHER is the worker's (it owns the session).
 pub mod forward_tape;
+/// ⭐ THE ONE HOST MAPPING TYPE — page-aligned, born zero, its pages returned at
+/// drop. The card's staging shadows and the load's boot-wave weight carriers are
+/// the same law: bytes whose scope is their use, leaving with the value.
+pub mod host_buf;
 pub mod manifest;
 pub mod paged_step;
 /// ⭐ THE POOL-PAGES LAW — how many pages of KV pool a card's budget holds: the budget over

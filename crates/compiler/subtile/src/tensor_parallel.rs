@@ -1426,84 +1426,135 @@ pub fn slice_source_all_ranks<E: SliceElement, T: World>(
     shape: SourceShape,
     shard: SourceShard,
 ) -> Vec<Vec<E>> {
+    match slice_source_all_ranks_into::<E, T, Vec<E>>(full, shape, shard) {
+        Ok(out) => out,
+        // `Vec::zeroed` cannot fail: its error type has no value.
+        Err(e) => match e {},
+    }
+}
+
+/// ⭐ WHERE A CUT'S SHARES LAND — the slice law's destination, as the two operations
+/// every share needs: a buffer of a known element count born zeros, and the copy of a
+/// run of the source's elements into it at an offset. `Vec<E>` is the sink the
+/// reference reads; a loader whose weight carriers must not die into an allocator's
+/// arenas supplies its own — a mapping whose drop returns its pages — and the cut
+/// LAW (one walk, source order, every element read once) stays this function's
+/// alone, never the sink's: a sink states where bytes land, nothing about how they
+/// are chosen.
+pub trait SliceSink<E: SliceElement>: Sized {
+    /// Why a share could not be born: the sink's own allocation refusal.
+    type Error;
+    /// A buffer of `len` elements reading as `E::ZERO` until written.
+    fn zeroed(len: usize) -> Result<Self, Self::Error>;
+    /// Copy `run` — a range of the source — to `at`, its offset in elements. The
+    /// law that issues the write computed the share's extent, so every write stays
+    /// inside the buffer `zeroed` made.
+    fn write(&mut self, at: usize, run: &[E]);
+}
+
+impl<E: SliceElement> SliceSink<E> for Vec<E> {
+    type Error = std::convert::Infallible;
+    fn zeroed(len: usize) -> Result<Self, Self::Error> {
+        Ok(vec![E::ZERO; len])
+    }
+    fn write(&mut self, at: usize, run: &[E]) {
+        self[at..at + run.len()].copy_from_slice(run);
+    }
+}
+
+/// The slice law over any [`SliceSink`]. Each share is BORN at its full extent —
+/// the count its law computes — and only REAL runs are written into it: the block
+/// laws' zero tails come from the birth, never a write, so a sink whose zeros are
+/// the mapping's own pays nothing for them.
+pub fn slice_source_all_ranks_into<E: SliceElement, T: World, B: SliceSink<E>>(
+    full: &[E],
+    shape: SourceShape,
+    shard: SourceShard,
+) -> Result<Vec<B>, B::Error> {
     let (rows, cols) = (shape.rows.len() as usize, shape.cols.len() as usize);
     let w = T::RANKS as usize;
     debug_assert_eq!(full.len(), rows * cols, "source buffer vs its shape");
-    let mut out = vec![Vec::new(); w];
+    /// Every rank's share, born zeroed at one extent.
+    fn born<E: SliceElement, B: SliceSink<E>>(w: usize, len: usize) -> Result<Vec<B>, B::Error> {
+        (0..w).map(|_| B::zeroed(len)).collect()
+    }
     match shard {
-        SourceShard::Whole => out.iter_mut().for_each(|v| *v = full.to_vec()),
+        SourceShard::Whole => {
+            let mut out = born::<E, B>(w, full.len())?;
+            out.iter_mut().for_each(|v| v.write(0, full));
+            Ok(out)
+        }
         SourceShard::Partial => {
-            out[0] = full.to_vec();
-            for v in &mut out[1..] {
-                *v = vec![E::ZERO; full.len()];
-            }
+            let mut out = born::<E, B>(w, full.len())?;
+            out[0].write(0, full);
+            Ok(out)
         }
         // Contiguous row blocks: each rank's share is one range of the source.
         SourceShard::Rows => {
             let lr = rows / w * cols;
+            let mut out = born::<E, B>(w, lr)?;
             for (r, v) in out.iter_mut().enumerate() {
-                *v = full[r * lr..(r + 1) * lr].to_vec();
+                v.write(0, &full[r * lr..(r + 1) * lr]);
             }
+            Ok(out)
         }
         // One row at a time, each rank's contiguous column block in rank order.
         SourceShard::Cols => {
             let lc = cols / w;
-            out.iter_mut()
-                .for_each(|v| *v = Vec::with_capacity(rows * lc));
+            let mut out = born::<E, B>(w, rows * lc)?;
             for i in 0..rows {
                 let row = &full[i * cols..(i + 1) * cols];
                 for (r, v) in out.iter_mut().enumerate() {
-                    v.extend_from_slice(&row[r * lc..(r + 1) * lc]);
+                    v.write(i * lc, &row[r * lc..(r + 1) * lc]);
                 }
             }
+            Ok(out)
         }
         // One token's head rows at a time, each rank's head block in rank order.
         SourceShard::HeadRows { heads } => {
             let h = heads.get() as usize;
             let lh = h / w;
-            out.iter_mut()
-                .for_each(|v| *v = Vec::with_capacity(rows * cols / w));
+            // The share's extent is the TOKENS the law walks (`rows / h`), each rank's
+            // head block of `lh` rows — the per-rank cut's own final length.
+            let mut out = born::<E, B>(w, (rows / h) * lh * cols)?;
             for t in 0..rows / h {
                 for (r, v) in out.iter_mut().enumerate() {
                     let first = t * h + r * lh;
-                    v.extend_from_slice(&full[first * cols..(first + lh) * cols]);
+                    v.write(t * lh * cols, &full[first * cols..(first + lh) * cols]);
                 }
             }
+            Ok(out)
         }
         SourceShard::ColBlocks { block } => {
             let b = block.get() as usize;
-            out.iter_mut()
-                .for_each(|v| *v = Vec::with_capacity(rows * b));
+            let mut out = born::<E, B>(w, rows * b)?;
             for i in 0..rows {
                 let row = &full[i * cols..(i + 1) * cols];
                 for (r, v) in out.iter_mut().enumerate() {
                     // Rank r's block `[r·b, (r+1)·b)`, its tail past the width ZERO — the
-                    // block laws' own zero is WRITTEN, never read out of the source.
+                    // block laws' own zero is the birth's, never read out of the source.
                     let start = r * b;
                     let real = cols.saturating_sub(start).min(b);
                     if real > 0 {
-                        v.extend_from_slice(&row[start..start + real]);
+                        v.write(i * b, &row[start..start + real]);
                     }
-                    v.resize(v.len() + b - real, E::ZERO);
                 }
             }
+            Ok(out)
         }
         SourceShard::RowBlocks { block } => {
             let b = block.get() as usize;
-            out.iter_mut()
-                .for_each(|v| *v = Vec::with_capacity(b * cols));
+            let mut out = born::<E, B>(w, b * cols)?;
             for (r, v) in out.iter_mut().enumerate() {
                 for i in r * b..(r + 1) * b {
                     if i < rows {
-                        v.extend_from_slice(&full[i * cols..(i + 1) * cols]);
-                    } else {
-                        v.resize(v.len() + cols, E::ZERO);
+                        v.write((i - r * b) * cols, &full[i * cols..(i + 1) * cols]);
                     }
                 }
             }
+            Ok(out)
         }
     }
-    out
 }
 
 /// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's

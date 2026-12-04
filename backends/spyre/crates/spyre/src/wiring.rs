@@ -2290,6 +2290,14 @@ pub enum SliceRefusal {
     },
     /// A head-block split of a gemm weight — a law the analysis gives caches, not weights.
     HeadSplitGemm { id: u32 },
+    /// The kernel refused the mapping a share is born on. NOT a decision about the
+    /// model or its shapes — the errno of an `mmap`, an operational failure like an
+    /// I/O error, carried in the cut's own channel because the share's birth is the
+    /// cut's.
+    Backing {
+        id: u32,
+        source: crate::host_buf::HostBufError,
+    },
 }
 
 impl std::fmt::Display for SliceRefusal {
@@ -2317,6 +2325,9 @@ impl std::fmt::Display for SliceRefusal {
             ),
             Self::HeadSplitGemm { id } => {
                 write!(f, "source {id} is a gemm weight with a head-block split")
+            }
+            Self::Backing { id, source } => {
+                write!(f, "source {id}'s share could not be mapped: {source}")
             }
         }
     }
@@ -2471,14 +2482,14 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
 /// is the SAME bytes (all of it, or the value on rank 0 and zeros elsewhere), so the
 /// caller can hand every rank one shared backing instead of the `W` copies the per-rank
 /// cut builds; `Split` carries each rank's own buffer.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AllRanksCut {
     /// Every rank holds all of it — one backing serves every rank.
     Whole,
     /// Rank 0 holds the value and every other rank zeros (as many bytes as the source).
     Partial,
-    /// `shares[r]` is rank `r`'s share.
-    Split(Vec<Vec<u8>>),
+    /// `shares[r]` is rank `r`'s share, each born on a mapping whose drop returns
+    /// its pages — the boot wave's carriers never rest in an allocator arena.
+    Split(Vec<crate::allocator::HostBytes>),
 }
 
 /// [`TpForward::slice_source_bytes_all_ranks`] once the source's law is known.
@@ -2491,7 +2502,7 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
     is_gemm: bool,
 ) -> Result<AllRanksCut, SliceRefusal> {
     use scratchy_subtile::subtile_ir::SourceShape;
-    use scratchy_subtile::tensor_parallel::slice_source_all_ranks;
+    use scratchy_subtile::tensor_parallel::slice_source_all_ranks_into;
     if shard == SourceShard::Whole {
         return Ok(AllRanksCut::Whole);
     }
@@ -2545,20 +2556,25 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
         (SourceShape::lit(rows, cols), shard)
     };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
+        id: u32,
         full: &[u8],
         shape: SourceShape,
         shard: SourceShard,
-    ) -> Vec<Vec<u8>> {
+    ) -> Result<Vec<crate::allocator::HostBytes>, SliceRefusal> {
         let (elems, _) = full.as_chunks::<N>();
-        slice_source_all_ranks::<[u8; N], T>(elems, shape, shard)
-            .into_iter()
-            .map(Vec::into_flattened)
-            .collect()
+        slice_source_all_ranks_into::<[u8; N], T, crate::host_buf::HostBuf>(elems, shape, shard)
+            .map_err(|source| SliceRefusal::Backing { id, source })
+            .map(|shares| {
+                shares
+                    .into_iter()
+                    .map(crate::allocator::HostBytes::Mapped)
+                    .collect()
+            })
     }
     let split = match elem {
-        1 => cut::<1, T>(full, shape, shard),
-        2 => cut::<2, T>(full, shape, shard),
-        4 => cut::<4, T>(full, shape, shard),
+        1 => cut::<1, T>(id, full, shape, shard)?,
+        2 => cut::<2, T>(id, full, shape, shard)?,
+        4 => cut::<4, T>(id, full, shape, shard)?,
         bytes => return Err(SliceRefusal::Element { id, bytes }),
     };
     Ok(AllRanksCut::Split(split))
@@ -3438,7 +3454,9 @@ mod tp_slice_tests {
                     for r in ranks::<$t>() {
                         let per = cut_source_bytes::<$t>(shard, r, 7, bytes, elem, whole, is_gemm);
                         let got = match &all {
-                            Ok(AllRanksCut::Split(v)) => Ok(v[r.get() as usize].clone()),
+                            Ok(AllRanksCut::Split(v)) => {
+                                Ok(v[r.get() as usize].as_slice().to_vec())
+                            }
                             Ok(AllRanksCut::Whole) => Ok(bytes.to_vec()),
                             Ok(AllRanksCut::Partial) => Ok(if r.get() == 0 {
                                 bytes.to_vec()

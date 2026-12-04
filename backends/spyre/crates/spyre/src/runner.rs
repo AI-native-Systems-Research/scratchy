@@ -250,11 +250,11 @@ impl SpyreSession {
             funcs.push(progs.iter().map(|p| p.func).collect());
             specs.push(build_spec(&progs, results));
         }
-        // Weights moved in once (no clone); shared across all programs by tensor id, and
-        // moved AGAIN into the session so they reach HBM without a copy. The emulator's
-        // runtime OWNS its resident buffers (`Arg::Tensor`), so a viewed weight — the
-        // zero-copy load's product — materializes HERE, at the boundary that needs the
-        // ownership; the one copy this leg pays is the one its session's lifetime demands.
+        // Weights moved in once (no clone) and shared across all programs by tensor id.
+        // The emulator's runtime OWNS its resident buffers (`Arg::Tensor`), so each
+        // weight crosses this boundary as an owned value: an `Owned` carrier moves its
+        // bytes (no copy), a `Mapped` or `View` carrier pays its one copy here — the
+        // price of the ownership the session's lifetime demands.
         let args: Vec<(u64, Arg)> = weights
             .into_iter()
             .map(|(id, data, dt, shape)| (id as u64, weight_arg(data.into_vec(), dt, shape)))
