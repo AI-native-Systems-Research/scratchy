@@ -10,6 +10,9 @@ use scratchy_core_model::weight::HfModelConfig;
 use scratchy_layers::weights::GpuWeights;
 use scratchy_target_spyre::HostBytes;
 use scratchy_target_spyre::SpyreAllocator;
+// The narrowing pass below is the card path's own (`spyre-hw`); the emulator
+// stages the checkpoint's bytes verbatim.
+#[cfg(feature = "spyre-hw")]
 use scratchy_target_spyre::manifest::bytes_to_f32;
 // `--target sendnn` swaps the KTIR emulator runner for the on-silicon sendnn
 // runner; the bundle type + session type are cfg-selected, everything else
