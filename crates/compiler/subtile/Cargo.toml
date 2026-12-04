@@ -34,6 +34,9 @@ half = { workspace = true }
 # config loader uses, one compilation earlier — which is the only place a const generic for a
 # model's geometry can be monomorphised, since the lowering runs inside the macro's expansion.
 serde_json = { workspace = true }
+# Which files in an arch's configs directory are model configs (`hf_config::ConfigFile`), the one
+# rule every scan of that directory reads.
+scratchy-forward-compiler-frontend = { workspace = true }
 
 [dev-dependencies]
 # `cpu_golden` is the host calculator the VALIDATION tests compute with

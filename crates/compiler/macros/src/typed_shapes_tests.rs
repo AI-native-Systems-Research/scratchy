@@ -124,11 +124,19 @@ fn arch_and_model_names(arch: &std::path::Path) -> Vec<String> {
     .map(|e| e.path())
     .filter(|p| p.is_dir())
     {
-        names.extend(
-            stems(dir, "json")
-                .into_iter()
-                .filter(|s| !matches!(s.as_str(), "weights" | "quantizations" | "arch")),
-        );
+        use crate::hf_config::ConfigFile;
+        for file in std::fs::read_dir(dir).expect("dir").flatten() {
+            let name = file.file_name();
+            // A model's, a variant's drift and a variant's checkpoint copy each name a model.
+            if let Some(
+                ConfigFile::Model(stem)
+                | ConfigFile::Overrides(stem)
+                | ConfigFile::CheckpointQuantization(stem),
+            ) = name.to_str().and_then(ConfigFile::of)
+            {
+                names.push(stem.to_string());
+            }
+        }
     }
     names
 }

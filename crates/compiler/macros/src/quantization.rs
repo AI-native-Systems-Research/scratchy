@@ -3265,22 +3265,18 @@ mod tests {
         assert!(sym.same_storage_format(&sym.clone()));
     }
 
-    /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, verbatim: each regex keeps what the
-    /// checkpoint stores bf16 dense and leaves every fp8 projection quantized, on the paths the
-    /// compiled loader reads (`language_model.model.…`) and on HF's own (`model.language_model.…`).
+    /// axteam/Qwen3.8-27B-FP8-dynamic's whole `ignore` list, as the build reads it (its checked-in
+    /// checkpoint copy): each regex keeps what the checkpoint stores bf16 dense and leaves every
+    /// fp8 projection quantized, on the paths the compiled loader reads (`language_model.model.…`)
+    /// and on HF's own (`model.language_model.…`).
     #[test]
     fn axteams_regex_ignores_match_as_compressed_tensors_does() {
-        let ignore: Vec<String> = serde_json::from_str(
-            r#"["lm_head", "re:.*embed_tokens.*", "re:(model\\.)?visual\\..*",
-                "re:.*\\bmtp\\..*", "re:.*mtp\\.layers\\..*", "re:.*\\.gate$",
-                "re:.*shared_expert_gate$", "re:.*norm.*", "re:.*linear_attn\\.conv1d.*",
-                "re:.*linear_attn\\.A_log$", "re:.*linear_attn\\.dt_bias$"]"#,
-        )
-        .unwrap();
+        let copy = checked_in(
+            "../../models/arch/configs/qwen3-5/\
+             qwen3.8-27b-fp8-dynamic-per-channel.checkpoint-quantization.json",
+        );
+        let ignore = (QuantizationConfig::parse(&copy).unwrap().unwrap()).modules_to_not_convert;
         assert_eq!(ignore.len(), 11);
-        let ignore: Vec<IgnoreEntry> = (ignore.iter())
-            .map(|e| IgnoreEntry::parse(e).unwrap())
-            .collect();
         let ignored = |dotted: &str, module: &str| {
             (ignore.iter()).any(|e| e.names(dotted, || module.to_string()))
         };

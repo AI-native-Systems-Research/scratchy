@@ -3324,6 +3324,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "scratchy-forward-compiler",
+ "scratchy-forward-compiler-frontend",
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
