@@ -836,11 +836,13 @@ enum ZipLoss {
     },
 }
 
-/// One card's RB zip state: the completed op entries no whole forward has claimed yet, the
-/// launch sequences in launch order, and whether a loss has put the two out of step.
+/// One card's RB zip state: the completed op entries no forward has claimed yet, the launch
+/// sequences still owed entries, the forwards zipped but not yet billed, and whether a loss has
+/// put the card out of step.
 struct RbZip<E> {
     pending: Vec<E>,
     queue: VecDeque<QueuedSeq>,
+    provisional: Vec<(Vec<E>, RbSeq)>,
     out_of_step: bool,
 }
 
@@ -850,27 +852,41 @@ impl<E> Default for RbZip<E> {
         RbZip {
             pending: Vec::new(),
             queue: VecDeque::new(),
+            provisional: Vec::new(),
             out_of_step: false,
         }
     }
 }
 
+impl<E> RbZip<E> {
+    /// Drop everything unbilled after a loss; with forwards still on the card, stay out of step.
+    fn drop_unbilled(&mut self, all_retired: bool) {
+        self.pending.clear();
+        self.queue.clear();
+        self.provisional.clear();
+        self.out_of_step = !all_retired;
+    }
+}
+
 /// ⭐ THE RB ZIP'S BOOKKEEPING, over one card's [`RbZip`]. `drained` joins the pending entries
 /// (sorted by `id`); then, oldest first, each queued sequence whose count of entries has
-/// completed takes them and leaves the queue (the compute pipeline retires in submission order,
-/// so the oldest sequence owns the oldest entries).
+/// completed takes them provisionally (the compute pipeline retires in submission order, so the
+/// oldest sequence owns the oldest entries).
 ///
-/// Both ways the zip can go wrong are caught, never zipped:
-/// - more entries than every queued forward launched;
-/// - at a pick (`retired`, the place of the forward it waited for), a sequence at or before that
-///   place still queued: that forward has landed, so all its CBs are in and some were lost.
-///   Completing it with the next forward's entries would bill every later op wrongly.
+/// ⭐ NOTHING IS BILLED UNTIL NOTHING IS OWED. A lost entry and the next forward's first entry
+/// are the same to a count: with forwards overlapping on the card, a forward short by one takes
+/// the next forward's first entry and looks whole, and the shortfall moves to the newest forward.
+/// Only a pick whose `retired` is `last_opened` (every forward the card opened has landed) can
+/// tell: then every owed entry is in, so the queue and the pending entries must both be empty.
+/// At that pick the provisional forwards are returned, to be billed; until then, none are.
 ///
-/// ⭐ A LOSS PUTS THE CARD OUT OF STEP UNTIL EVERYTHING HAS RETIRED. The forwards behind the one
-/// that lost entries may already have CBs in the ring or pending, mixed in with the loss, so no
-/// later forward can be trusted to own the entries in front of it. Every drain then drops what it
-/// drained, the pending entries and the queue, and zips nothing, until a pick whose `retired` is
-/// `last_opened`: every forward the card opened has landed, so nothing is owed, and the next
+/// Every way the zip can go wrong drops everything unbilled, never bills it:
+/// - more entries than every queued forward launched, at any drain;
+/// - at a pick, a sequence at or before the forward it waited for still queued;
+/// - at a pick of the last opened forward, anything left queued or pending.
+///
+/// A loss with forwards still on the card puts the card out of step: every drain then drops what
+/// it drained and zips nothing, until a pick of the last opened forward, after which the next
 /// forward starts in step.
 fn zip_whole<E, K: Ord>(
     zip: &mut RbZip<E>,
@@ -881,48 +897,42 @@ fn zip_whole<E, K: Ord>(
 ) -> Result<Vec<(Vec<E>, RbSeq)>, ZipLoss> {
     let all_retired = retired == Some(last_opened);
     if zip.out_of_step {
-        zip.pending.clear();
-        zip.queue.clear();
-        zip.out_of_step = !all_retired;
+        zip.drop_unbilled(all_retired);
         return Ok(Vec::new());
     }
     zip.pending.extend(drained);
     zip.pending.sort_unstable_by_key(&id);
     let owed: usize = zip.queue.iter().map(|q| q.seq.len()).sum();
-    let loss = if zip.pending.len() > owed {
-        Some(ZipLoss::TooMany {
+    if zip.pending.len() > owed {
+        let loss = ZipLoss::TooMany {
             entries: zip.pending.len(),
             owed,
-        })
-    } else {
-        None
-    };
-    let mut whole = Vec::new();
-    if loss.is_none() {
-        while let Some(n) = zip.queue.front().map(|q| q.seq.len())
-            && zip.pending.len() >= n
-            && let Some(q) = zip.queue.pop_front()
-        {
-            whole.push((zip.pending.drain(..n).collect(), q.seq));
-        }
+        };
+        zip.drop_unbilled(all_retired);
+        return Err(loss);
     }
-    let loss = loss.or_else(|| match (retired, zip.queue.front()) {
-        (Some(retired), Some(front)) if front.forward <= retired => Some(ZipLoss::TooFew {
+    while let Some(n) = zip.queue.front().map(|q| q.seq.len())
+        && zip.pending.len() >= n
+        && let Some(q) = zip.queue.pop_front()
+    {
+        let taken = zip.pending.drain(..n).collect();
+        zip.provisional.push((taken, q.seq));
+    }
+    if let (Some(retired), Some(front)) = (retired, zip.queue.front())
+        && front.forward <= retired
+    {
+        let loss = ZipLoss::TooFew {
             forward: front.forward,
             entries: zip.pending.len(),
             owed: front.seq.len(),
-        }),
-        _ => None,
-    });
-    match loss {
-        None => Ok(whole),
-        Some(loss) => {
-            zip.pending.clear();
-            zip.queue.clear();
-            zip.out_of_step = !all_retired;
-            Err(loss)
-        }
+        };
+        zip.drop_unbilled(all_retired);
+        return Err(loss);
     }
+    if all_retired {
+        return Ok(std::mem::take(&mut zip.provisional));
+    }
+    Ok(Vec::new())
 }
 
 /// Accumulators the timing modes write into. Process-wide, like the C++ statics.
@@ -4790,11 +4800,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     //  Predict
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Attribute the harvested RB timings of every forward whose CBs have all completed to the
-    /// ops that launched them, and report on the same cadence `group_time` does. The completion
-    /// thread records every CB's five device cycle counts as it completes
-    /// (`flex_rs::rb_telemetry`); this drains them at a pick and at each forward's start, so a
-    /// pipelined prefill's middle chunks, which no pick drains, are attributed too. Op compute
+    /// Attribute the harvested RB timings to the ops that launched them, and report on the same
+    /// cadence `group_time` does. The completion thread records every CB's five device cycle
+    /// counts as it completes (`flex_rs::rb_telemetry`); this drains them at a pick and at each
+    /// forward's start, so a pipelined prefill's middle chunks, which no pick drains, are
+    /// attributed too. Forwards are billed at a pick that leaves nothing owed ([`zip_whole`]),
+    /// the one point where a lost entry cannot pass for the next forward's. Op compute
     /// entries (DMA crossings excluded by [`flex_rs::rb_telemetry::RbTiming::dma`]) sorted by
     /// submission id zip 1:1 against the oldest queued [`Timers::rb_seq`], which the launch loop
     /// filled in the same order. This is the attribution `group_time`/`prefix_time` pay ~11% of
@@ -7030,32 +7041,33 @@ mod tests {
     }
 
     /// ⭐ TWO PIPELINED FORWARDS WHOSE CBS ARRIVE ACROSS TWO DRAINS: the first drain holds all of
-    /// forward 1 and part of forward 2, so forward 1 zips and forward 2 waits; the second drain
-    /// brings forward 2's rest, and it zips with exactly its own ids, in id order whatever order
+    /// forward 1 and part of forward 2, so forward 1 zips provisionally and forward 2 waits, and
+    /// nothing is billed while forward 2 is still owed; the pick of forward 2 (the last opened)
+    /// brings its rest, and both are billed with exactly their own ids, in id order whatever order
     /// the ring handed them in.
     #[test]
-    fn two_pipelined_forwards_zip_whole_across_two_drains() {
+    fn two_pipelined_forwards_bill_at_the_pick_that_leaves_nothing_owed() {
         let mut zip = zip_of(&[(1, 3), (2, 2)]);
         let first = zip_whole(&mut zip, vec![12, 10, 11, 13], |&e| e, None, RbForward(2));
-        assert_eq!(ids(first), Ok(vec![vec![10, 11, 12]]));
+        assert_eq!(ids(first), Ok(vec![]));
         assert_eq!(
             zip.pending,
             vec![13],
             "forward 2's first CB waits for its second"
         );
-        let second = zip_whole(&mut zip, vec![14], |&e| e, None, RbForward(2));
-        assert_eq!(ids(second), Ok(vec![vec![13, 14]]));
-        assert!(zip.pending.is_empty() && zip.queue.is_empty());
+        let second = zip_whole(&mut zip, vec![14], |&e| e, Some(RbForward(2)), RbForward(2));
+        assert_eq!(ids(second), Ok(vec![vec![10, 11, 12], vec![13, 14]]));
+        assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.provisional.is_empty());
     }
 
     /// ⭐ A FORWARD STILL PARTLY ON THE CARD STAYS QUEUED: a drain at a forward's start proves
     /// nothing retired, so a short forward waits rather than being skipped, and a pick of an
-    /// EARLIER forward does not condemn it either.
+    /// EARLIER forward does not condemn it either. Nothing is billed while it is owed.
     #[test]
     fn a_forward_still_on_the_card_stays_queued() {
         let mut zip = zip_of(&[(1, 2), (2, 3)]);
         let at_start = zip_whole(&mut zip, vec![1, 2, 3], |&e| e, None, RbForward(2));
-        assert_eq!(ids(at_start), Ok(vec![vec![1, 2]]));
+        assert_eq!(ids(at_start), Ok(vec![]));
         let at_pick_of_1 = zip_whole(&mut zip, vec![], |&e| e, Some(RbForward(1)), RbForward(2));
         assert_eq!(ids(at_pick_of_1), Ok(vec![]));
         assert_eq!(
@@ -7063,11 +7075,12 @@ mod tests {
             (1, 1),
             "forward 2 is owed two CBs"
         );
+        assert_eq!(zip.provisional.len(), 1);
         assert!(!zip.out_of_step);
     }
 
     /// ⭐ TOO MANY ENTRIES SKIP LOUDLY: a completed CB no launch recorded means attribution
-    /// would be wrong, so nothing zips, and with forwards still open the card is out of step.
+    /// would be wrong, so nothing is billed, and with forwards still open the card is out of step.
     #[test]
     fn more_entries_than_launches_skips_loudly() {
         let mut zip = zip_of(&[(1, 2)]);
@@ -7082,17 +7095,58 @@ mod tests {
         assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.out_of_step);
     }
 
-    /// ⭐ TOO FEW AT A PICK SKIP LOUDLY, AND STAY OUT OF STEP UNTIL EVERYTHING HAS RETIRED.
-    /// Forward 1 has landed (its pick says so) but one of its CBs never reached the ring, and
-    /// forward 2, running behind it, already has its first CBs pending. Those cannot be told from
-    /// the loss, so nothing is attributed — not at forward 3's start, not at forward 2's pick —
-    /// until the pick of forward 3, the last one opened. The forward after it zips in step.
+    /// ⭐ A LOST ENTRY IS NEVER BILLED AS THE NEXT FORWARD'S. Forward 1 lost a CB (3 is gone) and
+    /// forward 2's first CB (4) is already in, so at forward 1's pick forward 1 looks whole with
+    /// `[1, 2, 4]`: a count cannot tell. Nothing is billed there. At forward 2's pick, the last
+    /// opened, forward 2 is owed a CB that will never come, so the loss is found and nothing from
+    /// either forward is billed. The forward after it bills in step.
+    #[test]
+    fn a_lost_entry_is_never_billed_as_the_next_forwards() {
+        let mut zip = zip_of(&[(1, 3), (2, 2)]);
+        let at_1s_pick = zip_whole(
+            &mut zip,
+            vec![1, 2, 4],
+            |&e| e,
+            Some(RbForward(1)),
+            RbForward(2),
+        );
+        assert_eq!(
+            ids(at_1s_pick),
+            Ok(vec![]),
+            "nothing is billed while forward 2 is owed"
+        );
+        let at_2s_pick = zip_whole(&mut zip, vec![5], |&e| e, Some(RbForward(2)), RbForward(2));
+        assert_eq!(
+            at_2s_pick.map(|_| ()),
+            Err(ZipLoss::TooFew {
+                forward: RbForward(2),
+                entries: 1,
+                owed: 2
+            })
+        );
+        assert!(!zip.out_of_step, "every opened forward has retired");
+        assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.provisional.is_empty());
+        zip.queue.push_back(queued(3, 2));
+        let next = zip_whole(
+            &mut zip,
+            vec![6, 7],
+            |&e| e,
+            Some(RbForward(3)),
+            RbForward(3),
+        );
+        assert_eq!(ids(next), Ok(vec![vec![6, 7]]));
+    }
+
+    /// ⭐ A LOSS WITH FORWARDS STILL ON THE CARD ATTRIBUTES NOTHING UNTIL EVERY OPENED FORWARD HAS
+    /// RETIRED: at forward 1's pick, forward 1 is short and forward 2 is still running, so the
+    /// card is out of step; forward 3's start and forward 2's pick bill nothing; the pick of
+    /// forward 3, the last opened, resumes, and forward 4 bills in step.
     #[test]
     fn a_loss_attributes_nothing_until_every_opened_forward_has_retired() {
         let mut zip = zip_of(&[(1, 3), (2, 2)]);
         let lost = zip_whole(
             &mut zip,
-            vec![1, 2, 4],
+            vec![1, 2],
             |&e| e,
             Some(RbForward(1)),
             RbForward(2),
@@ -7101,7 +7155,7 @@ mod tests {
             lost.map(|_| ()),
             Err(ZipLoss::TooFew {
                 forward: RbForward(1),
-                entries: 1,
+                entries: 2,
                 owed: 3
             })
         );
@@ -7125,6 +7179,12 @@ mod tests {
         );
         assert_eq!(ids(next), Ok(vec![vec![8, 9]]));
     }
+
+    /// The smallest page a host maps — the tests' spelling of
+    /// `scratchy_spyre_bundle::HOST_PAGE_BYTES`. The code's own page law goes through
+    /// [`PageExtent`] and `page_cover` and never needs the bare size; the tests assert
+    /// against it (alignment, born zeros past a page edge, the rounded-send property).
+    const HOST_PAGE: usize = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;
 
     /// ⭐ THE SHADOW BUFFER'S OWN LAWS — everything the pre-mapped send rests on that a card
     /// is not needed for: page alignment (the vendor's pre-mapped contract), born zeros
