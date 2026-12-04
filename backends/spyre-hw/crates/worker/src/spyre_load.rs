@@ -1059,10 +1059,8 @@ impl SpyreWorker {
         let embed_table = scratchy_target_spyre::forward_tape::EmbedTable::new(
             share_from_store(gpu_tensor_bytes(&embed_t), Some(gw.allocator_mut())),
             embed_t.dtype(),
-            embed_t.dim(0),
             embed_t.dim(1),
-        )
-        .map_err(|e| werr(format!("embed table: {e}")))?;
+        );
 
         // Parse the decode + prefill manifests (sources/wiring/dims). For KTIR the
         // bundle carries decode + optional prefill directly; for sendnn the

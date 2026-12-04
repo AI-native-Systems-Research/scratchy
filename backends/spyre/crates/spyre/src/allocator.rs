@@ -327,9 +327,14 @@ impl Drop for SpyreAllocator {
     /// faulting its own page back from the cache. The last `Arc` drops here
     /// too and `memmap2` unmaps, on every exit path.
     fn drop(&mut self) {
-        let backings = self.backings.lock().expect("SpyreAllocator backings Mutex");
-        for m in backings.iter() {
-            dont_need(m.as_ptr() as *mut std::ffi::c_void, m.len());
+        // `get_mut`: the allocator owns the lock outright at its own death, so the
+        // pages release without taking it — and a mutex poisoned by an earlier panic
+        // cannot abort the process mid-unwind; the pages then leave with the
+        // mapping's own drop instead.
+        if let Ok(backings) = self.backings.get_mut() {
+            for m in backings.iter() {
+                dont_need(m.as_ptr() as *mut std::ffi::c_void, m.len());
+            }
         }
     }
 }

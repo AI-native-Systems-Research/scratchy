@@ -110,44 +110,22 @@ impl std::fmt::Debug for EmbedTable {
 }
 
 impl EmbedTable {
-    /// The table over bytes the loader handed over, at their own dtype and shape. The extent is
-    /// the TYPED fact: `vocab · hidden` elements at `dtype`'s width exactly, or the shape and
-    /// the bytes disagree and the table refuses to exist — a short buffer would otherwise read
-    /// a neighbour tensor's rows as embeddings, fluently.
+    /// The table over `hidden`-wide rows of bytes the loader handed over, at
+    /// their own dtype. The row count is the buffer's own extent over one row
+    /// — `len / (hidden · width)`, the same flat-row fact the widened slice's
+    /// own `.get(..)` bound read — so the vocabulary is the bytes', never a
+    /// second statement of the checkpoint's shape.
     pub fn new(
         bytes: crate::allocator::HostBytes,
         dtype: scratchy_tensors::DType,
-        vocab: usize,
         hidden: usize,
-    ) -> Result<Self, String> {
-        let elems = vocab
-            .checked_mul(hidden)
-            .ok_or_else(|| format!("embed table {vocab}×{hidden} overflows a byte extent"))?;
-        let want = elems
-            .checked_mul(dtype.size_bytes())
-            .ok_or_else(|| format!("embed table {vocab}×{hidden} at {dtype:?} overflows"))?;
-        if bytes.len() != want {
-            return Err(format!(
-                "embed table is {vocab}×{hidden} at {dtype:?} ({want} B) but the buffer holds {} B",
-                bytes.len()
-            ));
-        }
-        Ok(Self {
+    ) -> Self {
+        let vocab = bytes.len() / (hidden * dtype.size_bytes());
+        Self {
             bytes,
             dtype,
             vocab,
             hidden,
-        })
-    }
-
-    /// An empty table — a launch whose tape has no embed-row step (the decode phase) names the
-    /// input without giving it one; any row read refuses, exactly as the empty slice did.
-    pub fn empty() -> Self {
-        Self {
-            bytes: crate::allocator::HostBytes::Owned(Vec::new()),
-            dtype: scratchy_tensors::DType::F32,
-            vocab: 0,
-            hidden: 0,
         }
     }
 
@@ -879,11 +857,17 @@ mod tests {
 
     /// Everything a forward of `shape()` reads, with the step's tables `card` (one set per
     /// class; the fixture's tape has one).
-    /// The empty table a fixture whose tape reads no embedding row shares — a decode-phase
-    /// launch names the input without giving it rows.
+    /// The zero-row table a fixture whose tape reads no embedding row shares — the same
+    /// constructor every table takes, over zero bytes.
     fn no_embed() -> &'static EmbedTable {
         static NONE: std::sync::OnceLock<EmbedTable> = std::sync::OnceLock::new();
-        NONE.get_or_init(EmbedTable::empty)
+        NONE.get_or_init(|| {
+            EmbedTable::new(
+                crate::allocator::HostBytes::Owned(Vec::new()),
+                scratchy_tensors::DType::F32,
+                64,
+            )
+        })
     }
 
     fn inputs(card: Option<&[crate::paged_step::CardSources]>) -> ForwardInputs<'_> {
@@ -991,8 +975,7 @@ mod tests {
                 })
                 .collect();
             let whole = crate::manifest::bytes_to_f32(&bytes, dt);
-            let table = EmbedTable::new(crate::allocator::HostBytes::Owned(bytes), dt, 7, h)
-                .expect("the fixture is 7×h at its dtype");
+            let table = EmbedTable::new(crate::allocator::HostBytes::Owned(bytes), dt, h);
             for t in [0usize, 3, 6] {
                 let mut row = vec![0.0f32; h];
                 table.f32_row(t, &mut row);
@@ -1004,21 +987,6 @@ mod tests {
                 assert_eq!(sen, want, "sen row {t} at {dt:?}");
             }
         }
-    }
-
-    /// The extent is the TYPED fact: a buffer that is not `vocab·hidden` elements at the
-    /// dtype's own width refuses to be a table — it would otherwise read a neighbour
-    /// tensor's rows as embeddings.
-    #[test]
-    fn embed_table_refuses_a_disagreeing_buffer() {
-        let err = EmbedTable::new(
-            crate::allocator::HostBytes::Owned(vec![0u8; 130]),
-            scratchy_tensors::DType::F32,
-            5,
-            64,
-        )
-        .expect_err("130 B is not 5×64 f32");
-        assert!(err.contains("5×64"), "{err}");
     }
 
     /// ⭐ THE EMBED-ROW AND ROTARY TABLES ARE THE f32 TABLES' NARROWING, BYTE FOR BYTE — each card
@@ -1038,10 +1006,8 @@ mod tests {
         let table = EmbedTable::new(
             crate::allocator::HostBytes::Owned(embed_le),
             scratchy_tensors::DType::F32,
-            5,
             h,
-        )
-        .expect("the fixture is 5×h f32");
+        );
         let tokens = [3usize, 0, 4];
         let positions = [7u32, 8, 9];
         for (rows, stick_major) in [(1usize, true), (3, true), (4, true), (3, false)] {

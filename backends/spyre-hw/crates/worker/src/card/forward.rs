@@ -2008,8 +2008,13 @@ mod pad_clamp_tests {
         let ftape = tape_steps(&steps, &ops);
 
         // (the hand-off list, whether the seeds staged, and the tape's own launch flag)
-        // The empty table: this launch's tape has no embed-row step, so no row is read.
-        let no_embed = scratchy_target_spyre::forward_tape::EmbedTable::empty();
+        // The zero-row table — the same constructor every table takes, over zero bytes:
+        // this launch's tape has no embed-row step, so no row is read.
+        let no_embed = scratchy_target_spyre::forward_tape::EmbedTable::new(
+            scratchy_target_spyre::HostBytes::Owned(Vec::new()),
+            scratchy_tensors::DType::F32,
+            2048,
+        );
         let play_with = |chain_seeds: Option<&'static [usize]>| {
             let inputs = ForwardInputs {
                 hidden: 2048,
