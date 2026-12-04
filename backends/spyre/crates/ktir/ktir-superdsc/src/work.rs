@@ -1906,7 +1906,7 @@ mod writer_split_tests {
     use crate::wire::Dim;
     use crate::work_split::Splits;
 
-    /// granite-3.1-8b's o-proj at tp/4 over `rows` rows: `[rows, 1024] × [1024, 4096]`, cut as
+    /// A `[rows, 1024] × [1024, 4096]` contraction, cut as
     /// its cost model cut it.
     fn oproj(rows: u32, cuts: &[(Dim, u32)], y: u32) -> WorkPlan {
         let mut dims = vec![

@@ -242,6 +242,15 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// How a tensor's writers divided it ([`BundleLayout::writers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Every op that wrote it wrote it under this division.
+    Under(crate::work::WriterSplit),
+    /// Two ops wrote it under different divisions: no slice is one core's.
+    Divergently,
+}
+
 /// The whole-bundle memory plan: every tensor → (segment, offset, size, role),
 /// plus each segment's total packed bytes. Exported as `bundle_layout.json` for
 /// the resident executor (which allocates one region per occupied segment).
@@ -387,13 +396,11 @@ pub struct BundleLayout {
     pub lx_division: std::cell::Cell<Option<WalkDivision>>,
     /// ⭐ EACH TENSOR'S WRITER DIVISION — `name → how its writer's cores wrote it`, for the tensors a
     /// whole-output contraction wrote and those an elementwise op wrote under such a writer's
-    /// division ([`Self::record_writer`]); `None` for a tensor two writers wrote differently. The
-    /// elementwise ops that read one whole take that division ([`Self::inherited_split`]), so the
-    /// scratchpad plan can keep the value in LX. Lowering scratch, like the planner's state.
+    /// division ([`Self::record_writer`]). The elementwise ops that read one whole take that
+    /// division ([`Self::inherited_split`]), so the scratchpad plan can keep the value in LX.
+    /// Lowering scratch, like the planner's state.
     #[serde(skip)]
-    pub writers: std::cell::RefCell<
-        std::collections::BTreeMap<String, Option<crate::work::WriterSplit>>,
-    >,
+    pub writers: std::cell::RefCell<std::collections::BTreeMap<String, Written>>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -1327,18 +1334,15 @@ impl BundleLayout {
     /// ([`crate::work::WriterSplit`]), made where the writer is emitted: a whole-output contraction
     /// ([`crate::emit::emit_sdsc_tiled`]) or an elementwise op that took such a writer's division
     /// ([`crate::work::EwDivision::Writer`]). A tensor two writers wrote under different divisions
-    /// has none, so no reader inherits either.
+    /// was written [`Written::Divergently`], so no reader inherits either.
     pub fn record_writer(&self, name: &str, split: crate::work::WriterSplit) {
         let mut writers = self.writers.borrow_mut();
-        match writers.get(name) {
-            None => {
-                writers.insert(name.to_string(), Some(split));
-            }
-            Some(Some(s)) if *s == split => {}
-            Some(_) => {
-                writers.insert(name.to_string(), None);
-            }
-        }
+        let written = match writers.get(name) {
+            None => Written::Under(split),
+            Some(Written::Under(s)) if *s == split => return,
+            Some(_) => Written::Divergently,
+        };
+        writers.insert(name.to_string(), written);
     }
 
     /// The writer division elementwise `op` inherits from the operands it reads whole (`inputs`):
@@ -1354,10 +1358,10 @@ impl BundleLayout {
         for name in inputs {
             match (writers.get(name), found) {
                 (None, _) => {}
-                (Some(None), _) => return None,
-                (Some(Some(s)), None) => found = Some(*s),
-                (Some(Some(s)), Some(f)) if *s == f => {}
-                (Some(Some(_)), Some(_)) => return None,
+                (Some(Written::Divergently), _) => return None,
+                (Some(Written::Under(s)), None) => found = Some(*s),
+                (Some(Written::Under(s)), Some(f)) if *s == f => {}
+                (Some(Written::Under(_)), Some(_)) => return None,
             }
         }
         found.filter(|s| s.fits(op))
