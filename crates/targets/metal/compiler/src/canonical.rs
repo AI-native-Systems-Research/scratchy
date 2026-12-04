@@ -39,8 +39,8 @@ use scratchy_target_metal::tape::step::{
 use scratchy_target_metal::tape::lowering::TapeHalf;
 
 use crate::steps_from_tape::{
-    Assembled, MoeBits, OpColours, Recording, RowOperand, StepRefusal, UnrolledSteps, WeightRead,
-    assemble, proves,
+    Assembled, MoeBits, OpColours, Recording, Refused, RowOperand, StepRefusal, UnrolledSteps,
+    WeightRead, affine_experts, assemble, proves,
 };
 
 /// A model's SOURCE MANIFEST: every weight family its tapes bind — a `(kind, accessor)` bundle on
@@ -759,6 +759,18 @@ pub struct ClassedCanonical {
 /// target chip decides — its per-threadgroup routing hides behind cores a Max-scale M5 has and a
 /// 10-core one does not (PR #847's A/B and its base-M5 review). A model with no routing ops
 /// cannot tell the bands apart, so it lowers once.
+/// The refusal of the first expert bank in `l` that metal has no kernel for ([`affine_experts`]).
+/// The model's caller then bakes it no variants, as for a canonical the shared lowering refused,
+/// and the pool refuses it at load.
+pub fn non_affine_experts(l: &LoweredDecode) -> Option<Refused> {
+    l.input.ops.iter().find_map(|od| match od.op {
+        scratchy_subtile::subtile_ir::SubOp::ExpertMatmul { weight, .. } => {
+            affine_experts(weight).err()
+        }
+        _ => None,
+    })
+}
+
 pub fn lower_canonical_classed(
     l: &LoweredDecode,
     facts: &MetalStepFacts<'_>,

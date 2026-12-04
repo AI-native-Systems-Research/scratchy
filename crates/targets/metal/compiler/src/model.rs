@@ -455,8 +455,12 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     ),
                 ),
                 wp.num_tokens as u32,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
             ) {
+                // An expert bank metal has no kernel for is refused as the shared lowering's own
+                // refusals are (`non_affine_experts`).
+                Ok(l) if crate::canonical::non_affine_experts(&l).is_some() => {
+                    "REFUSED:NonAffineExperts".to_string()
+                }
                 Ok(l) => {
                     let m = wp.num_tokens as u32;
                     // A canonical realizes its codec guards at its own rows
@@ -736,12 +740,18 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             &bridge_model,
             prefix,
             m as u32,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
         ) {
-            Ok(l) => l,
-            // METAL HAS NO KERNEL (dense MoE) is not a front-end gap: the canonical gets no steps,
-            // so the bake bakes NO variants and the pool refuses at load. Anything else has no
-            // fallback.
+            // METAL HAS NO KERNEL for a non-affine expert bank (dense or fp8): as below, the
+            // canonical gets no steps, so the bake bakes NO variants and the pool refuses at load.
+            Ok(l) => match mc3::non_affine_experts(&l) {
+                None => l,
+                Some(why) => {
+                    eprintln!("[m2-eq] {stem} m={m} wavefront REFUSED: {why:?}");
+                    continue;
+                }
+            },
+            // METAL HAS NO KERNEL is not a front-end gap: the canonical gets no steps, so the
+            // bake bakes NO variants and the pool refuses at load. Anything else has no fallback.
             Err(e) => {
                 assert!(
                     e.is_no_kernel(),

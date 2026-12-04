@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Gemma 4 26B-A4B's sparse MoE block at a small geometry (#885), as the shared bridge's
-//! `GemmaMoe` arm expands it under `DenseExperts::Lower`: the router's own pre-norm into the MoE
+//! `GemmaMoe` arm expands a dense (bf16) bank: the router's own pre-norm into the MoE
 //! scratch, its 128-expert projection, the Gemma routing (top-k of the raw logits, the gathered
 //! scores times `hidden^-0.5`, a softmax over the picks, the per-expert scale), the dense
 //! SwitchGLU bank's GeGLU experts, and the combine.
