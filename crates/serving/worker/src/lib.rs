@@ -5,8 +5,6 @@
 //!
 //! This crate provides:
 //!
-//! * [`worker`] -- The `Worker` trait defining the device-level execution interface.
-//!   Port of `vllm/v1/worker/worker_base.py`.
 //! * [`uniproc`] -- `UniProcExecutor`: single-process executor wrapping one worker.
 //!   Port of `vllm/v1/executor/uniproc_executor.py`.
 //! * [`threadpool`] -- `ThreadPoolExecutor`: thread-pool executor for multi-GPU TP.
@@ -17,4 +15,6 @@ pub mod parallel;
 pub mod step_segs;
 pub mod threadpool;
 pub mod uniproc;
-pub mod worker;
+
+#[cfg(test)]
+mod test_support;

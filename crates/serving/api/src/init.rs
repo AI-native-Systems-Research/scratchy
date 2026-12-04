@@ -21,8 +21,8 @@ use scratchy_serving_engine::gpu_budget::{MaxNumSeqsFacts, resolve_default_max_n
 use scratchy_serving_engine::spec_decode::{
     DraftBudget, DraftModelProposerConfig, MtpProposerConfig, NgramProposerConfig, ProposerConfig,
 };
+use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_worker::uniproc::UniProcExecutor;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
 use tracing::info;
 
 use crate::chat_template::ChatTemplate;

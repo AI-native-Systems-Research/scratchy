@@ -14,8 +14,8 @@ use scratchy_serving_engine::executor::{Executor, ModelRunnerOutput};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use tracing::info;
 
-use crate::worker::Worker;
 use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker::Worker;
 
 // ---------------------------------------------------------------------------
 // UniProcExecutor
@@ -252,7 +252,7 @@ impl Executor for UniProcExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::worker::NoopWorker;
+    use scratchy_serving_engine::worker::NoopWorker;
     use std::collections::HashMap;
 
     fn make_test_executor() -> UniProcExecutor {
@@ -265,9 +265,9 @@ mod tests {
     fn the_stop_tokens_reach_the_worker() {
         let handed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let worker = NoopWorker::with_defaults(16 * 1024 * 1024);
-        let recording = crate::worker::StopRecordingWorker(worker, handed.clone());
+        let recording = crate::test_support::StopRecordingWorker(worker, handed.clone());
         let mut exec = UniProcExecutor::new(Box::new(recording));
-        exec.set_grammar_vocab(crate::worker::test_grammar_vocab(&[2, 0]).as_ref());
+        exec.set_grammar_vocab(crate::test_support::test_grammar_vocab(&[2, 0]).as_ref());
         assert_eq!(*handed.lock().unwrap(), [2, 0]);
     }
 

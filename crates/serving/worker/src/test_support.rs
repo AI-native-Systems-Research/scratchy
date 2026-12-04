@@ -1,21 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright contributors to the vLLM project
 
-//! The `Worker` trait + `NoopWorker` moved down into `scratchy-serving-engine`
-//! (below `compiler` and the target crates) so backend worker impls in
-//! `targets/*` can implement the trait without a dependency cycle.
+//! The executors' test fixtures: a three-token grammar vocabulary, and a worker that records the
+//! stop tokens it is handed.
 
-pub use scratchy_serving_engine::worker::*;
-
-#[cfg(test)]
 use scratchy_serving_engine::error::ExecutorResult;
-#[cfg(test)]
 use scratchy_serving_engine::executor::ModelRunnerOutput;
-#[cfg(test)]
+use scratchy_serving_engine::worker::{NoopWorker, SequenceState, Worker};
 use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 
 /// A grammar vocabulary of three tokens, ending on `stop_token_ids`.
-#[cfg(test)]
 pub(crate) fn test_grammar_vocab(
     stop_token_ids: &[u32],
 ) -> Option<scratchy_serving_engine::grammar_vocab::GrammarVocab> {
@@ -36,13 +30,11 @@ pub(crate) fn test_grammar_vocab(
 }
 
 /// A [`NoopWorker`] that keeps the stop tokens it is handed.
-#[cfg(test)]
 pub(crate) struct StopRecordingWorker(
     pub(crate) NoopWorker,
     pub(crate) std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 );
 
-#[cfg(test)]
 impl Worker for StopRecordingWorker {
     fn init_device(&mut self) -> ExecutorResult<()> {
         self.0.init_device()

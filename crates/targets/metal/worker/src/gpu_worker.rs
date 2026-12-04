@@ -49,8 +49,8 @@ use scratchy_serving_engine::error::{ExecutorError, ExecutorResult};
 use scratchy_serving_engine::input_batch::InputBatch;
 #[cfg(feature = "vision")]
 use scratchy_serving_engine::input_batch::PreparedInputs;
+use scratchy_serving_engine::worker::{SequenceState, Worker};
 use scratchy_serving_engine::worker_factory::Draft;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
 
 // ---------------------------------------------------------------------------
 // Configuration
