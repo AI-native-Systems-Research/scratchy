@@ -1,0 +1,62 @@
+{
+  "_comment": "`quantization_config` is `axteam/Qwen3.8-27B-FP8-dynamic`'s own, copied verbatim from its config.json at revision 6349d56f935f2ecc3e3627606b6a77f5b5a47a40: nothing added, dropped or folded. The fp8 variant compiles with it in place of the preset's `quantization_config`, whole (`apply_checkpoint_quantization`). Its `ignore` list (11 entries) is matched as compressed-tensors matches it (`IgnoreEntry::names`). `every_checkpoint_quantization_copy_is_its_pinned_checkpoints` checks that it hashes to the pinned checkpoint's, and `fp8_storage_follows_each_checkpoints_header` checks it against that checkpoint's safetensors headers (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`). To move the pin, copy the new revision's `quantization_config` whole and refresh the fixture with it.",
+  "quantization_config": {
+    "config_groups": {
+      "FP8_DYNAMIC": {
+        "format": "float-quantized",
+        "input_activations": {
+          "actorder": null,
+          "block_structure": null,
+          "dynamic": true,
+          "group_size": null,
+          "num_bits": 8,
+          "observer": null,
+          "observer_kwargs": {},
+          "scale_dtype": null,
+          "strategy": "token",
+          "symmetric": true,
+          "type": "float",
+          "zp_dtype": null
+        },
+        "output_activations": null,
+        "targets": [
+          "Linear"
+        ],
+        "weights": {
+          "actorder": null,
+          "block_structure": null,
+          "dynamic": false,
+          "group_size": null,
+          "num_bits": 8,
+          "observer": null,
+          "observer_kwargs": {},
+          "scale_dtype": null,
+          "strategy": "channel",
+          "symmetric": true,
+          "type": "float",
+          "zp_dtype": null
+        }
+      }
+    },
+    "format": "float-quantized",
+    "global_compression_ratio": null,
+    "ignore": [
+      "lm_head",
+      "re:.*embed_tokens.*",
+      "re:(model\\.)?visual\\..*",
+      "re:.*\\bmtp\\..*",
+      "re:.*mtp\\.layers\\..*",
+      "re:.*\\.gate$",
+      "re:.*shared_expert_gate$",
+      "re:.*norm.*",
+      "re:.*linear_attn\\.conv1d.*",
+      "re:.*linear_attn\\.A_log$",
+      "re:.*linear_attn\\.dt_bias$"
+    ],
+    "kv_cache_scheme": null,
+    "quant_method": "compressed-tensors",
+    "quantization_status": "compressed",
+    "transform_config": {},
+    "version": "0.19.0"
+  }
+}

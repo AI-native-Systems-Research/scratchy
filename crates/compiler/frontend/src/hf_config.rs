@@ -7,6 +7,57 @@
 
 use std::collections::BTreeMap;
 
+/// The file name ending of a quant variant's checked-in copy of its checkpoint's own
+/// `quantization_config` (`<stem>-<preset>.checkpoint-quantization.json`, which replaces the
+/// preset's whole).
+pub const CHECKPOINT_QUANTIZATION_SUFFIX: &str = ".checkpoint-quantization.json";
+
+/// ⭐ WHAT A FILE IN AN ARCH'S CONFIGS DIRECTORY IS, BY ITS NAME: the one rule every scan of that
+/// directory reads, so a new kind of file is one arm here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigFile<'a> {
+    /// A checkpoint's verbatim `config.json`, one model of the arch: `<stem>.json`.
+    Model(&'a str),
+    /// Hand-written drift onto a model or a quant variant: `<stem>.overrides.json`.
+    Overrides(&'a str),
+    /// A quant variant's checkpoint's own `quantization_config`, verbatim at a pinned revision:
+    /// `<stem>-<preset>.checkpoint-quantization.json`.
+    CheckpointQuantization(&'a str),
+    /// The arch's own declarations: `arch.json`.
+    Arch,
+    /// Its weights' shapes: `weights.json`.
+    Weights,
+    /// The quant presets it declares: `quantizations.json`.
+    Quantizations,
+}
+
+impl<'a> ConfigFile<'a> {
+    /// The kind of the file named `file_name`, with its stem; `None` for a file that is not JSON.
+    pub fn of(file_name: &'a str) -> Option<Self> {
+        Some(match file_name {
+            "arch.json" => Self::Arch,
+            "weights.json" => Self::Weights,
+            "quantizations.json" => Self::Quantizations,
+            _ => match file_name.strip_suffix(CHECKPOINT_QUANTIZATION_SUFFIX) {
+                Some(stem) => Self::CheckpointQuantization(stem),
+                None => match file_name.strip_suffix(".overrides.json") {
+                    Some(stem) => Self::Overrides(stem),
+                    None => Self::Model(file_name.strip_suffix(".json")?),
+                },
+            },
+        })
+    }
+}
+
+impl ConfigFile<'_> {
+    /// Whether `path` names a model config (`<stem>.json`).
+    pub fn is_model(path: &std::path::Path) -> bool {
+        (path.file_name().and_then(|n| n.to_str()))
+            .and_then(ConfigFile::of)
+            .is_some_and(|f| matches!(f, ConfigFile::Model(_)))
+    }
+}
+
 /// Dotted-path lookup into a JSON value: segments descend objects; numeric segments index arrays.
 pub fn json_path<'a>(root: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
     let mut cur = root;

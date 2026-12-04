@@ -35,6 +35,13 @@ vs the dense base's 32000), or completes the preset with a map of its own
 top-level fields deep-merge last, after the preset. A preset whose recipe
 only such a map completes lists its `configs`.
 
+When the checkpoint states its own `quantization_config` (e.g. an FP8
+checkpoint's own list of the modules it left unquantized), copy that
+object verbatim, at a pinned revision, into
+`<arch>/<size>-<preset>.checkpoint-quantization.json` instead of
+restating it by hand: it replaces the preset's `quantization_config`
+whole.
+
 Adding a new quant method: drop a new `<preset>.json` here + one
 entry in each applicable arch's `quantizations.json`. No per-variant
 full-config copies needed.

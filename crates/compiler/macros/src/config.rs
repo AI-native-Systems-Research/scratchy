@@ -540,6 +540,8 @@ impl std::error::Error for ConfigError {}
 ///   [`load_arch_json`]), not a checkpoint.
 /// - `*.overrides.json` — per-(size, preset) drift overrides
 ///   applied during synthesis.
+/// - `*.checkpoint-quantization.json` — a variant's checkpoint's own
+///   `quantization_config`, replacing the preset's during synthesis.
 ///
 /// Overlay presets are looked up under `<dir>/../quantizations/`
 /// (sibling of the arch directory). Each preset's JSON fragment
@@ -1196,11 +1198,7 @@ fn model_configs(dir: &Path) -> Result<Vec<PathBuf>, ConfigError> {
     let mut configs = Vec::new();
     for entry in fs::read_dir(dir).map_err(io)? {
         let path = entry.map_err(io)?.path();
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let declaration = matches!(name, "weights.json" | "quantizations.json" | ARCH_JSON);
-        if name.ends_with(".json") && !declaration && !name.ends_with(".overrides.json") {
+        if crate::hf_config::ConfigFile::is_model(&path) {
             configs.push(path);
         }
     }
@@ -1288,23 +1286,38 @@ fn apply_overrides_file(
     json: &mut serde_json::Value,
     tracked: &mut Vec<PathBuf>,
 ) -> Result<(), ConfigError> {
-    let path = dir.join(format!("{stem}.overrides.json"));
-    if path.exists() {
-        let (_, override_json) = read_json_file(&path)?;
-        deep_merge(json, &override_json);
-        tracked.push(path);
+    if let Some((_, drift)) = read_overrides_file(dir, stem, tracked)? {
+        deep_merge(json, &drift);
     }
     Ok(())
+}
+
+/// `<stem>.overrides.json`'s path and drift when the file exists, its path pushed onto `tracked`
+/// so cargo rebuilds on override edits.
+fn read_overrides_file(
+    dir: &Path,
+    stem: &str,
+    tracked: &mut Vec<PathBuf>,
+) -> Result<Option<(PathBuf, serde_json::Value)>, ConfigError> {
+    let path = dir.join(format!("{stem}.overrides.json"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    let (_, drift) = read_json_file(&path)?;
+    tracked.push(path.clone());
+    Ok(Some((path, drift)))
 }
 
 /// Build the config a synthesized `(stem, preset)` variant compiles from, in
 /// precedence order: `base_json` (the verbatim checkpoint config with its own
 /// `<stem>.overrides.json` already applied) → the preset fragment → the
+/// checkpoint's own `quantization_config`, when one is checked in beside its
+/// config (`base_dir`, [`apply_checkpoint_quantization`]) → the
 /// per-`(stem, preset)` `<variant_stem>.overrides.json` of the checkpoint's own
 /// arch (`base_dir`, the dir its config sits in) → that of `dir`, when the
 /// variant is an in-checkpoint head's (`dir` the head's, `base_dir` its
 /// target's): a head ships in its target's checkpoint, so that checkpoint's
-/// drift and per-module map are the head's config too, stated once.
+/// quantization, drift and per-module map are the head's config too, stated once.
 ///
 /// ⛔ ONE definition, called by both [`load_dir_mode`]'s overlay loop and
 /// [`load_file_with_preset`]. A test that rebuilt this sequence by hand could
@@ -1320,11 +1333,56 @@ fn merge_variant_config(
 ) -> Result<serde_json::Value, ConfigError> {
     let mut merged = base_json.clone();
     deep_merge(&mut merged, preset_json);
-    if base_dir != dir {
-        apply_overrides_file(base_dir, variant_stem, &mut merged, tracked)?;
+    let copied = apply_checkpoint_quantization(base_dir, variant_stem, &mut merged, tracked)?;
+    let dirs: &[&Path] = if base_dir == dir {
+        &[dir]
+    } else {
+        &[base_dir, dir]
+    };
+    for d in dirs {
+        if let Some((path, drift)) = read_overrides_file(d, variant_stem, tracked)? {
+            // A copied `quantization_config` is the checkpoint's, checked against its pinned hash:
+            // drift merged over it would compile something the hash does not cover.
+            if copied && drift.get("quantization_config").is_some() {
+                return Err(ConfigError::BadQuantizations {
+                    path,
+                    reason: "overrides the `quantization_config` its variant's \
+                             `.checkpoint-quantization.json` copies from the checkpoint",
+                });
+            }
+            deep_merge(&mut merged, &drift);
+        }
     }
-    apply_overrides_file(dir, variant_stem, &mut merged, tracked)?;
     Ok(merged)
+}
+
+/// Replace `json`'s `quantization_config` WHOLE with the one in
+/// `<variant_stem>.checkpoint-quantization.json` when that file exists: the
+/// checkpoint's own, copied verbatim at a pinned revision, so the variant
+/// compiles from exactly what its checkpoint states rather than from the preset
+/// merged with it. Pushes the path onto `tracked` so cargo rebuilds on edits; whether a copy
+/// was applied.
+fn apply_checkpoint_quantization(
+    dir: &Path,
+    variant_stem: &str,
+    json: &mut serde_json::Value,
+    tracked: &mut Vec<PathBuf>,
+) -> Result<bool, ConfigError> {
+    let suffix = crate::hf_config::CHECKPOINT_QUANTIZATION_SUFFIX;
+    let path = dir.join(format!("{variant_stem}{suffix}"));
+    if !path.exists() {
+        return Ok(false);
+    }
+    let (_, copy) = read_json_file(&path)?;
+    let qc = (copy.get("quantization_config").cloned()).ok_or(ConfigError::BadQuantizations {
+        path: path.clone(),
+        reason: "a checkpoint's quantization copy holds no `quantization_config`",
+    })?;
+    if let Some(obj) = json.as_object_mut() {
+        obj.insert("quantization_config".to_string(), qc);
+    }
+    tracked.push(path);
+    Ok(true)
 }
 
 /// Load a single config.json with one quant preset deep-merged onto it —
@@ -3227,6 +3285,180 @@ fn stem_to_ident(stem: &str) -> Result<String, &'static str> {
 mod tests {
     use super::*;
     use crate::target::Shared;
+
+    /// A checked-in copy of a checkpoint's `quantization_config` replaces the preset's WHOLE: the
+    /// qwen3.8-27b fp8 variant compiles from the checkpoint's one config group (`FP8_DYNAMIC`),
+    /// not from it merged beside the preset's (`group_0`).
+    #[test]
+    fn a_checkpoint_quantization_copy_replaces_the_presets_whole() {
+        let dir = repo_model_archs("qwen3-5");
+        let variant = "qwen3.8-27b-fp8-dynamic-per-channel";
+        let read = |p: &Path| read_json_file(p).unwrap().1;
+        let preset = read(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../models/quantization/presets/fp8-dynamic-per-channel.json"),
+        );
+        let copy = read(&dir.join(format!(
+            "{variant}{}",
+            crate::hf_config::CHECKPOINT_QUANTIZATION_SUFFIX
+        )));
+        let base = read(&dir.join("qwen3.8-27b.json"));
+        let mut tracked = Vec::new();
+        let merged =
+            merge_variant_config(&dir, &dir, &base, variant, &preset, &mut tracked).unwrap();
+        assert_eq!(merged["quantization_config"], copy["quantization_config"]);
+        assert!(preset["quantization_config"]["config_groups"]["group_0"].is_object());
+        assert_eq!(
+            tracked.len(),
+            1,
+            "{tracked:?}: the copy is tracked for rebuilds"
+        );
+    }
+
+    /// A variant's overrides file may drift anything but the `quantization_config` its checkpoint
+    /// copy states: that is a load error, so the copy's pinned hash covers what compiles. An
+    /// in-checkpoint head (its own dir beside its target's) compiles from its target checkpoint's
+    /// copy, under the same rule for its own overrides file.
+    #[test]
+    fn an_overrides_file_may_not_touch_a_copied_quantization_config() {
+        let root = std::env::temp_dir().join("scratchy_forward_compiler_checkpoint_copy_test");
+        let _ = fs::remove_dir_all(&root);
+        let (dir, head) = (root.join("target"), root.join("head"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&head).unwrap();
+        let variant = "m-fp8";
+        let write = |d: &Path, name: String, v: serde_json::Value| {
+            fs::write(d.join(name), serde_json::to_string(&v).unwrap()).unwrap()
+        };
+        let suffix = crate::hf_config::CHECKPOINT_QUANTIZATION_SUFFIX;
+        let copy = serde_json::json!({"ignore": ["lm_head"]});
+        write(
+            &dir,
+            format!("{variant}{suffix}"),
+            serde_json::json!({ "quantization_config": copy }),
+        );
+        let merge = |d: &Path| {
+            let (base, preset) = (serde_json::json!({}), serde_json::json!({}));
+            merge_variant_config(d, &dir, &base, variant, &preset, &mut Vec::new())
+        };
+        for d in [&dir, &head] {
+            write(
+                d,
+                format!("{variant}.overrides.json"),
+                serde_json::json!({"vocab_size": 7}),
+            );
+            let merged = merge(d).unwrap();
+            assert_eq!(
+                (&merged["vocab_size"], &merged["quantization_config"]),
+                (&7.into(), &copy)
+            );
+        }
+        for d in [&dir, &head] {
+            write(
+                d,
+                format!("{variant}.overrides.json"),
+                serde_json::json!({"quantization_config": {"ignore": []}}),
+            );
+            let err = merge(&head).expect_err("the overrides file edits the copy");
+            assert!(
+                matches!(&err, ConfigError::BadQuantizations { path, .. }
+                    if *path == d.join(format!("{variant}.overrides.json"))),
+                "{err:?}"
+            );
+            fs::remove_file(d.join(format!("{variant}.overrides.json"))).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// ⭐ EVERY checked-in checkpoint quantization copy (`<stem>-<preset>.checkpoint-quantization.json`,
+    /// found under `configs/` by `ConfigFile`) is its pinned checkpoint's `quantization_config`,
+    /// verbatim: it hashes, as canonical JSON, to the hash the fixture records for its repo and
+    /// revision (`tests/fixtures/fp8_checkpoint_layer_dtypes.json`, with the command that computed
+    /// it). A copy the fixture pins no hash for fails, and so does a fixture entry naming no copy.
+    #[test]
+    fn every_checkpoint_quantization_copy_is_its_pinned_checkpoints() {
+        use crate::hf_config::ConfigFile;
+        let fixture: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/fp8_checkpoint_layer_dtypes.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut pinned: BTreeMap<String, &serde_json::Value> = (fixture["models"].as_object())
+            .unwrap()
+            .values()
+            .map(|m| {
+                (
+                    m["checkpoint_quantization"].as_str().unwrap().to_string(),
+                    m,
+                )
+            })
+            .collect();
+        let configs = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/arch/configs");
+        let mut copies = Vec::new();
+        for arch in fs::read_dir(&configs).unwrap().flatten() {
+            for file in fs::read_dir(arch.path()).unwrap().flatten() {
+                let name = file.file_name();
+                if let Some(ConfigFile::CheckpointQuantization(stem)) =
+                    name.to_str().and_then(ConfigFile::of)
+                {
+                    let arch = arch.file_name().to_string_lossy().to_string();
+                    copies.push((format!("{arch}/{stem}"), file.path()));
+                }
+            }
+        }
+        copies.sort();
+        assert!(
+            !copies.is_empty(),
+            "no checkpoint quantization copy under {}",
+            configs.display()
+        );
+        for (key, path) in &copies {
+            let pin = pinned.remove(key).unwrap_or_else(|| {
+                panic!("{}: the fixture pins no hash for `{key}`", path.display())
+            });
+            let copy: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(
+                canonical_sha256(&copy["quantization_config"]),
+                pin["quantization_config_sha256"].as_str().unwrap(),
+                "{} is not {}@{}'s quantization_config",
+                path.display(),
+                pin["repo"],
+                pin["revision"],
+            );
+        }
+        assert!(
+            pinned.is_empty(),
+            "fixture entries naming no copy: {:?}",
+            pinned.keys()
+        );
+    }
+
+    /// SHA-256 of `v` as canonical JSON: object keys sorted, no whitespace, UTF-8 (Python's
+    /// `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
+    fn canonical_sha256(v: &serde_json::Value) -> String {
+        use sha2::Digest as _;
+        fn sorted(v: &serde_json::Value) -> serde_json::Value {
+            match v {
+                serde_json::Value::Object(m) => {
+                    let mut entries: Vec<_> = m.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    (entries.into_iter())
+                        .map(|(k, v)| (k.clone(), sorted(v)))
+                        .collect()
+                }
+                serde_json::Value::Array(a) => a.iter().map(sorted).collect(),
+                other => other.clone(),
+            }
+        }
+        let canonical = serde_json::to_string(&sorted(v)).unwrap();
+        (sha2::Sha256::digest(canonical.as_bytes()).iter())
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
 
     /// Absolute path to `crates/models/arch/<arch>/configs/` from
     /// this crate's manifest dir, for tests that load real configs.

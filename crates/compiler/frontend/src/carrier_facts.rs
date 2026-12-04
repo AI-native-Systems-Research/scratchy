@@ -39,12 +39,7 @@ pub fn carrier_facts(
         read_files.push(dir.to_path_buf());
         let mut paths: Vec<_> = (std::fs::read_dir(dir).into_iter().flatten().flatten())
             .map(|e| e.path())
-            .filter(|p| {
-                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                name.ends_with(".json")
-                    && !name.ends_with(".overrides.json")
-                    && !matches!(name, "weights.json" | "quantizations.json" | "arch.json")
-            })
+            .filter(|p| hf_config::ConfigFile::is_model(p))
             .collect();
         paths.sort();
         paths

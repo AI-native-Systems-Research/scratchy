@@ -63,6 +63,8 @@ serde_json = { workspace = true }
 # The front end's test fixtures, for this crate's tests.
 [dev-dependencies]
 scratchy-forward-compiler-frontend = { workspace = true, features = ["test-support"] }
+# The fp8 checkpoint test hashes each checked-in `quantization_config` copy against its pin.
+sha2 = "0.11"
 
 # Emits through `target::Shared`, the test-support target.
 [[example]]

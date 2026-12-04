@@ -29,6 +29,8 @@ crates/models/arch/
                            #   arch that isn't derivable from a verbatim config.json)
     quantizations.json     # optional — preset names this arch supports
     <size>-<preset>.overrides.json  # optional — per-(size, preset) drift
+    <size>-<preset>.checkpoint-quantization.json  # optional — the checkpoint's own
+                           #   quantization_config, verbatim at a pinned revision
 ```
 
 - **`<size>.json`** — the upstream HuggingFace `config.json` for one
@@ -136,6 +138,19 @@ crates/models/arch/
   base in non-quantization fields (e.g. TinyLlama-GPTQ has
   `vocab_size=32003` vs. the dense base's `32000`). The overlay
   deep-merges last on top of the dense base + preset.
+
+- **`<size>-<preset>.checkpoint-quantization.json`** (optional) — the
+  checkpoint's own `quantization_config`, copied verbatim from its
+  `config.json` at a pinned revision (named in the file's `_comment`).
+  It replaces the preset's `quantization_config` whole, before the
+  overrides file merges (an overrides file for that variant may not touch
+  `quantization_config`: a load error), so the variant compiles from
+  exactly what its checkpoint states: e.g. an FP8 checkpoint's own `ignore` list, which
+  can name hundreds of modules by full path or by `re:` regex. Every
+  copy needs a pinned hash in the macro crate's
+  `tests/fixtures/fp8_checkpoint_layer_dtypes.json`:
+  `every_checkpoint_quantization_copy_is_its_pinned_checkpoints` finds
+  every copy and fails on one without it, or with a different hash.
 
 ## Shared quantization presets
 
