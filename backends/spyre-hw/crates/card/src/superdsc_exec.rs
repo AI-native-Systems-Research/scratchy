@@ -635,6 +635,8 @@ struct Diag {
     /// CB's five cycle counts (`flex_rs::rb_telemetry`) — so this knob costs nothing but the
     /// printing, and needs NO drain beyond the one `synchronize` a step already performs. It is
     /// the drain-free answer to what `group_time`/`prefix_time` pay ~11% of decode to estimate.
+    /// Forwards are billed only at a pick with nothing still on the card ([`zip_whole`]), so a
+    /// serve that never goes idle holds every forward's entries and prints nothing until it does.
     rb_time: bool,
     /// `SCRATCHY_SDSC_BODY_TRACE`: which body a step actually selected.
     body_trace: bool,
