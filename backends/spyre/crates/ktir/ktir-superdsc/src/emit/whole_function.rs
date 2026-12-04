@@ -2105,6 +2105,38 @@ enum Lowering {
         batch: crate::extent::Extent,
         input: super::lower_ktir_to_superdsc::BatchFrame,
     },
+    /// `ktdp.topk_values` / `ktdp.topk_indices` — a row tile's `k` largest, or their lanes, on the
+    /// device's top-k pair member it names. See [`super::lower_ktir_to_superdsc::topk`].
+    TopK(crate::superdsc_opspec::OpFunc),
+    /// `ktdp.keep_by_index` — a row tile's values at the lanes the pair's indices name, the fill
+    /// it states elsewhere, on the device's `keepbyindex`. See
+    /// [`super::lower_ktir_to_superdsc::keep_by_index`].
+    KeepByIndex(f32),
+}
+
+/// The fill a `ktdp.keep_by_index` op states, where `op` is one.
+fn keep_of(op: &ktir_core::ir::Operation<'_>) -> Option<f32> {
+    match (op.op_type, op.attr(AttrKey::Value)) {
+        (OpKind::KtdpKeepByIndex, Some(Attr::Float(f))) => Some(*f as f32),
+        _ => None,
+    }
+}
+
+/// Whether `program` is a max or min over the axis its operand is broadcast along (`bcast`, the
+/// operands' axes): each row holds one value `n` times, and `max`/`min` of equal values is that
+/// value, so the result IS the column. (A sum is not: it is `n` times it.)
+fn reduces_its_broadcast_axis(program: Lowering, bcast: &[Option<BcastAxis>]) -> bool {
+    matches!(program, Lowering::Reduce(ReduceKind::Max | ReduceKind::Min))
+        && matches!(bcast.first(), Some(Some(BcastAxis::Col)))
+}
+
+/// The device top-k pair member a `ktdp.topk_*` op is.
+fn topk_member_of(op: OpKind) -> Option<crate::superdsc_opspec::OpFunc> {
+    match op {
+        OpKind::KtdpTopkValues => Some(crate::superdsc_opspec::OpFunc::TopKValue),
+        OpKind::KtdpTopkIndices => Some(crate::superdsc_opspec::OpFunc::TopKIndex),
+        _ => None,
+    }
 }
 
 /// THE `Elementwise(Mul)` / `ScalarMul` TIEBREAK, read off ONE op rather than the whole function.
@@ -3970,6 +4002,9 @@ impl FrameLaw {
             Lowering::BatchMatmul { .. } => FrameLaw::OwnLaw,
             // rows collapse — a reduction writes one value per row.
             Lowering::Reduce(_) => FrameLaw::OwnLaw,
+            // each row's candidates become its `k` slots — the output frame is `[rows, k]`; and
+            // the keep reads those slots against the rows' own values.
+            Lowering::TopK(_) | Lowering::KeepByIndex(_) => FrameLaw::OwnLaw,
             // a fused reduction chain — the mean collapses rows inside the fusion. The UNIT
             // form (the identity gain, #1112) is the same reduce-then-scale with the multiply
             // elided: the mean still collapses rows, so it keeps this class.
@@ -4702,18 +4737,31 @@ impl<'a> OpScratch<'a> {
         which: Scratch,
         spelled: crate::place::SynthId,
     ) -> Result<crate::place::SynthId, crate::superdsc_error::SuperDscError> {
-        let Some(m) = self.mint else {
-            return Ok(spelled);
-        };
-        let result = m.result.ok_or_else(|| {
-            crate::superdsc_error::SuperDscError(format!(
+        match self.minted(which) {
+            None => Ok(spelled),
+            Some(minted) => minted.map(|(tid, _)| crate::place::SynthId::Act(tid)),
+        }
+    }
+
+    /// The op's own tensor `which` minted into the layout, and that layout — `None` without one.
+    ///
+    /// # Errors
+    /// A placed op that states no result value, which no scratch can be keyed on.
+    pub(crate) fn minted(
+        self,
+        which: Scratch,
+    ) -> Option<Result<(u32, &'a BundleLayout), crate::superdsc_error::SuperDscError>> {
+        let m = self.mint?;
+        Some(match m.result {
+            Some(result) => Ok((
+                mint_scratch(m.node, m.layout, m.floor, result, which),
+                m.layout,
+            )),
+            None => Err(crate::superdsc_error::SuperDscError(format!(
                 "{}: an op mints its own {which:?} on its result value, and this one states none",
                 m.node.func.name
-            ))
-        })?;
-        Ok(crate::place::SynthId::Act(mint_scratch(
-            m.node, m.layout, m.floor, result, which,
-        )))
+            ))),
+        })
     }
 }
 
@@ -4810,6 +4858,26 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
 
     for op in f.operations.iter() {
         if is_plumbing(op.op_type) {
+            // ⭐ A VIEW CARRIES ITS OPERAND'S ARRANGEMENT: it lowers to nothing, so its result is
+            // the operand's buffer, read in the operand's order — and every law below (the store,
+            // the non-pointwise reader) judges it as such.
+            if let (Some(r), Some(&v)) = (op.result, op.operands.first())
+                && let Some(&a) = arr.get(&v)
+            {
+                arr.insert(r, a);
+                if a == ElementArrangement::Dl16ToFp32
+                    && f.operations.iter().any(|s| {
+                        s.op_type == OpKind::KtdpStore && s.operands.first().copied() == Some(r)
+                    })
+                {
+                    return err(format!(
+                        "{}: a staggered value is stored through a view ({:?}) — the store \
+                         reads standard order, so it would answer permuted. Reduce before the \
+                         store (the arrangement ends at a reduction)",
+                        f.name, op.result
+                    ));
+                }
+            }
             continue;
         }
         // ⭐ A FLOAT8 PAGE'S WIDEN IS NEVER A TABLE VALUE — a float8 page's `gather → reshape →
@@ -4880,6 +4948,8 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             .or(bound_scale.map(Lowering::BoundScalarMul))
             .or(equal.map(|_| Lowering::Node(Program::Elementwise(Elementwise::Equal))))
             .or(convert.map(Lowering::Convert))
+            .or(topk_member_of(op.op_type).map(Lowering::TopK))
+            .or(keep_of(op).map(Lowering::KeepByIndex))
             .or_else(|| program_of(op.op_type).map(Lowering::Node))
         else {
             // An op the walk cannot lower is the walk's own by-name refusal — the bake fails
@@ -4906,6 +4976,8 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             Lowering::ScalarBinary(..) => 1,
             Lowering::BatchMatmul { .. } => 2,
             Lowering::BatchTranspose { .. } => 1,
+            Lowering::TopK(_) => 1,
+            Lowering::KeepByIndex(_) => 2,
             Lowering::Node(_) => op.operands.len(),
         };
         // The recognised chains ride the scrutinee so their arms BIND them — a guard plus an
@@ -5257,6 +5329,27 @@ fn lower_function_folded<T: crate::collective::Tp>(
     // THE BROADCAST PLUMBING, read before the walk for the same reason: these ops lower to NOTHING and
     // the consumer carries the broadcast as an operand mode. See [`program_broadcast_chains`].
     let (bcasts, bcast_consumed) = program_broadcast_chains(f)?;
+    // The chains' shape ops that an op outside every chain also reads: the chain is consumed for
+    // its broadcast readers, and the other reader needs the value's own buffer, which the shape op
+    // names when it lowers as one.
+    let outside_read: std::collections::HashSet<Ssa> = {
+        let deep = f.ops_deep();
+        deep.iter()
+            .filter(|o| {
+                matches!(
+                    o.op_type,
+                    OpKind::TensorExpandShape | OpKind::TensorCollapseShape | OpKind::TensorReshape
+                ) && o.result.is_some_and(|r| bcast_consumed.contains(&r))
+            })
+            .filter_map(|o| o.result)
+            .filter(|&r| {
+                deep.iter().any(|u| {
+                    u.operands.contains(&r) && u.result.is_some_and(|x| !bcast_consumed.contains(&x))
+                })
+            })
+            .collect()
+    };
+    let read_outside_its_chain = |r: Ssa| outside_read.contains(&r);
     // THE EQUALITY MASKS, read before the walk for the same reason the silus are: the device's
     // `OpFunc::Equal` is ONE op and KTIR spells it as two (`cmpf` + `uitofp`), so the comparison
     // is chain-interior and the RETYPE is the terminal this walk lowers. See
@@ -5509,7 +5602,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 // divide below stands for IS the chain.
                 || gelus.iter().any(|c| c.consumed.contains(&r))
                 // The expand/collapse/broadcast chain itself: no descriptor, the consumer states it.
-                || bcast_consumed.contains(&r)
+                // A shape op of the chain that an op outside it also reads lowers as the shape op
+                // it is (below), so that reader finds the value's buffer.
+                || (bcast_consumed.contains(&r) && !read_outside_its_chain(r))
                 // An equality mask's `arith.cmpf`: the fold destroyed the i1, and the `uitofp`
                 // terminal below stands for the pair.
                 || equal_masks.consumed.contains(&r)
@@ -5618,6 +5713,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // moves-bytes gate below and claim the reframe preserved bytes nobody proved.
             let (mut from, to) = (stated_dims(f, src)?, stated_dims(f, res)?);
             let (mut from_e, to_e) = (stated_exts(k, src)?, stated_exts(k, res)?);
+            // A rank-1 value the frame solve holds as a COLUMN — one value per row, a reduction's
+            // result — is its `[n, 1]` frame on the card, so its expand to `[n, 1]` moves no byte.
+            if let (&[n], &[m, 1]) = (&from[..], &to[..])
+                && n == m
+                && frames.world_of(f, src)? == World::Column
+            {
+                from = to.clone();
+                from_e = to_e.clone();
+            }
             // A GATHER FROM A ROW-OUTERMOST BUFFER (the paged cache's allocation,
             // [`BundleLayout::allocate_row_outermost`]) is held as the page gather lands it —
             // one-stick sub-rows, its slabs' own row-major bytes — whatever shape the load states.
@@ -6360,6 +6464,81 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // refusal) are chunked one op a run by the frame's own leg iterator, each
                     // at its own entry base and landing offset: no entry count or size is
                     // refused.
+                    // ⭐ ROWS OF KERNEL BLOCKS ARE THE BATCHED CONTRACTION'S KERNEL WHERE THEY LAND —
+                    // a table allocated as rows of `[k, n]` kernel blocks
+                    // ([`crate::placement::RowOrder::KernelBlock`]), its gathered rows reshaped
+                    // `[b, n, k]` and read only by the `[0, 2, 1]` transpose into `[b, k, n]`: each
+                    // gathered row's bytes ARE batch `i`'s `[k, n]` kernel block, so the rows land
+                    // as they lie (one-stick rows, the plane's sticks in order) and the two shape
+                    // ops move no byte — the blocks a batched contraction reads ([`batch_blocks`]).
+                    if let Some(crate::placement::RowOrder::KernelBlock(block)) =
+                        layout.row_order(gathers[gi].value_tid)
+                    {
+                        let (bk, bn) = (block.rows as i64, block.cols as i64);
+                        let deep = f.ops_deep();
+                        let transpose = sole_reader_in(&deep, res).filter(|o| {
+                            o.op_type == OpKind::LinalgTranspose
+                                && o.attributes.iter().any(|(key, v)| {
+                                    matches!(
+                                        (key, v),
+                                        (AttrKey::Permutation, Attr::IntList(p)) if *p == [0, 2, 1]
+                                    )
+                                })
+                        });
+                        let b = i64::from(entries.get());
+                        let (Some(t_res), true, Some(DType::F16)) = (
+                            transpose.and_then(|t| t.result),
+                            to == [b, bn, bk],
+                            super::lower_ktir_to_superdsc::indirect_view_elem(f, g.tile),
+                        ) else {
+                            return err(format!(
+                                "{}: a gather of t{}'s rows of `[{bk}, {bn}]` f16 kernel blocks is \
+                                 read as {to:?} — rows of kernel blocks are read as the `[{b}, \
+                                 {bn}, {bk}]` f16 reshape the `[0, 2, 1]` transpose alone reads, \
+                                 the batched contraction's kernel",
+                                f.name, gathers[gi].value_tid
+                            ));
+                        };
+                        let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
+                        let frame = crate::superdsc_opspec::LandingFrame::of(
+                            &[b * bk * bn / stick, stick],
+                            plane,
+                            entries,
+                        )
+                        .map_err(|e| Error {
+                            message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
+                        })?;
+                        land_page::<crate::superdsc_opspec::Fp16, T>(
+                            PageCx {
+                                k,
+                                layout,
+                                floor,
+                                sym_id_base: &mut *sym_id_base,
+                                out: &mut out,
+                                inter: &mut inter,
+                                batch_blocks: &mut batch_blocks,
+                                widened: &mut widened,
+                            },
+                            &g,
+                            frame,
+                            res,
+                        )?;
+                        let Some(&landed) = inter.get(&res) else {
+                            return err(format!(
+                                "{}: the gathered kernel rows landed in no buffer",
+                                f.name
+                            ));
+                        };
+                        let blocks = reframed(
+                            landed,
+                            lit_frame([entries.get() * block.rows as u32, block.cols as u32]),
+                        );
+                        batch_blocks.insert(blocks.tid, block.cols as u32);
+                        inter.insert(t_res, blocks);
+                        head_major_skip.insert(t_res);
+                        gather_carried[gi] = true;
+                        continue;
+                    }
                     let frame = crate::superdsc_opspec::LandingFrame::of(&to, plane, entries)
                         .map_err(|e| Error {
                             message: format!("{}: `{:?}` {}", f.name, op.op_type, e),
@@ -6818,12 +6997,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // OPERAND — which is some other op's result, so a discriminator another arm already uses
             // on a result (`0` at the shape and gather mints) could hand both the same buffer. `10`
             // is this arm's alone.
+            // The fold's format is its result's: every level it writes is reserved, and every
+            // combine is asked, at it.
+            let df = result_df_of(f.name, op)?;
             let wide = (halving && blocks > 2).then(|| {
                 let t = mint_scratch(k, layout, floor, data, Scratch::FoldTreeWide);
                 let half = src.v_rows.per(lit(2));
-                layout.synth(
+                layout.synth_df(
                     crate::place::SynthId::Act(t),
                     &[half.get(), src.v_cols.get()],
+                    df,
                 );
                 (t, half)
             });
@@ -6831,7 +7014,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 Some(o) => Region { is_out: true, ..o },
                 None => {
                     let tid = mint_inter(k, layout, floor, res);
-                    layout.synth(crate::place::SynthId::Act(tid), &[rows, src.v_cols.get()]);
+                    layout.synth_df(
+                        crate::place::SynthId::Act(tid),
+                        &[rows, src.v_cols.get()],
+                        df,
+                    );
                     Region {
                         c_len: src.c_len,
                         ..Region::whole(tid, [rows_e, src.v_cols], true)
@@ -6904,11 +7091,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         Some((t, r)) => span(t, r, 0, half, true),
                         None => sticks(acc),
                     };
-                    out.extend(super::lower_ktir_to_superdsc::elementwise(
+                    out.extend(super::lower_ktir_to_superdsc::elementwise_df(
                         f.name,
                         combine,
                         &[lhs, rhs, dst],
                         &[],
+                        super::lower_ktir_to_superdsc::EwTile { df },
                         sym_id_base,
                         Some(layout),
                     )?);
@@ -6925,11 +7113,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                             ..acc
                         })
                     };
-                    out.extend(super::lower_ktir_to_superdsc::elementwise(
+                    out.extend(super::lower_ktir_to_superdsc::elementwise_df(
                         f.name,
                         combine,
                         &[lhs, window(j), sticks(acc)],
                         &[],
+                        super::lower_ktir_to_superdsc::EwTile { df },
                         sym_id_base,
                         Some(layout),
                     )?);
@@ -7092,6 +7281,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .or(int_binary)
             .or(scalar_binary.map(|(e, v, _)| Lowering::ScalarBinary(e, v)))
             .or(batched)
+            .or(topk_member_of(op.op_type).map(Lowering::TopK))
+            .or(keep_of(op).map(Lowering::KeepByIndex))
             .or_else(|| program_of(op.op_type).map(Lowering::Node))
         else {
             return err(format!(
@@ -7163,6 +7354,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // A batched contraction's `outs` init is no input, exactly as the 2-D one's.
             Lowering::BatchMatmul { .. } => 2,
             Lowering::BatchTranspose { .. } => 1,
+            // The candidates; `k` is the result's own extent.
+            Lowering::TopK(_) => 1,
+            // The values and the lanes.
+            Lowering::KeepByIndex(_) => 2,
             Lowering::Node(_) => op.operands.len(),
         };
 
@@ -7375,11 +7570,17 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         }
                         None => {
                             return err(format!(
-                                "{}: `{:?}` input {i} is neither a load of a parameter nor an \
-                                 intermediate this function produced, nor a splatted float \
-                                 constant (a splat of anything else names no one value to \
-                                 fill)",
-                                f.name, op.op_type
+                                "{}: `{:?}` input {i} (`%{}`, from `{:?}`) is neither a load of a \
+                                 parameter nor an intermediate this function produced, nor a \
+                                 splatted float constant (a splat of anything else names no one \
+                                 value to fill)",
+                                f.name,
+                                op.op_type,
+                                v.0,
+                                f.ops_deep()
+                                    .iter()
+                                    .find(|o| o.result == Some(*v))
+                                    .map(|o| o.op_type)
                             ));
                         }
                     },
@@ -7950,6 +8151,21 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name, op.op_type
                 ));
             };
+            // The column ([`reduces_its_broadcast_axis`]): unstored, the result names the column's
+            // own buffer, and nothing is emitted.
+            if reduces_its_broadcast_axis(program, &bcast_axes)
+                && let Some(&column) = per_op.first()
+            {
+                inter.insert(
+                    res,
+                    Region {
+                        is_out: false,
+                        ..column
+                    },
+                );
+                lowered += 1;
+                continue;
+            }
             // ⭐⭐⭐ THE MINT ASKS THE FRAME TABLE — read through `Frames::frame_of_exts`, the one derivation of
             // whether this result is a column. A per-row scalar of a rank-N tile is a COLUMN: a reduction over a rank-N
             // tile's last axis writes one value per row of its `[rows, cols]` flat frame, i.e. the
@@ -10455,8 +10671,95 @@ struct WalkProof<'a> {
     /// arms whose formats ride other facts (the convert's ride its `OpFunc`).
     df: Df,
     /// Where THIS op's own tensors are minted ([`OpScratch`]): the walk's node, layout and floor,
-    /// keyed on the op's result. Read by the fp8 matmul's door.
+    /// keyed on the op's result. Read by the fp8 matmul's door and the top-k family's.
     scratch: OpScratch<'a>,
+}
+
+/// One scratch of an op's lowering: minted as `which` of the op's own tensors ([`OpScratch`]),
+/// declared `dims` in its layout, and read at `view`. A scratch lives in a layout, so an op that
+/// takes one without one is refused by name.
+fn placed_scratch(
+    name: &str,
+    scratch: OpScratch<'_>,
+    which: Scratch,
+    dims: [u32; 2],
+    view: [u32; 2],
+) -> Result<Region, Error> {
+    let Some(minted) = scratch.minted(which) else {
+        return err(format!(
+            "{name}: its lowering takes a {which:?} scratch, which needs a `BundleLayout` to hold it"
+        ));
+    };
+    let (tid, layout) = minted?;
+    layout.synth(crate::place::SynthId::Act(tid), &dims);
+    let lit = crate::extent::Extent::lit;
+    Ok(Region::whole(tid, [lit(view[0]), lit(view[1])], true))
+}
+
+/// The scratch a row top-k `[rows, n] → [rows, k]` lowers through
+/// ([`super::lower_ktir_to_superdsc::topk`]), minted at the slot count the device pair runs at.
+fn topk_scratch(
+    name: &str,
+    scratch: OpScratch<'_>,
+    x: Region,
+    out: Region,
+) -> Result<super::lower_ktir_to_superdsc::TopkScratch, Error> {
+    let (rows, n, k) = (x.r_len.get(), x.c_len.get(), out.c_len.get());
+    let (padded, slots) = token_stick_extents(name, rows, n, k)?;
+    let at = |which, dims, view| placed_scratch(name, scratch, which, dims, view);
+    Ok(super::lower_ktir_to_superdsc::TopkScratch {
+        rows_in: at(Scratch::TopkRowsIn, [padded, n], [padded, n])?,
+        // The transpose writes the covered rows' view; the buffer holds the padded tokens.
+        scan: at(Scratch::TopkScan, [n, padded], [n, rows])?,
+        // The pair's `k` slots, then their whole-stick landing (the transpose back reads its
+        // covered `k` rows) and the slots per row the transpose writes, read at `[Rpad, k]`.
+        slots: at(Scratch::TopkSlots, [k, padded], [k, padded])?,
+        landing: at(Scratch::TopkLanding, [slots, padded], [slots, padded])?,
+        rows_out: at(Scratch::TopkRowsOut, [padded, slots], [padded, k])?,
+    })
+}
+
+/// The top-k family's extents on the device's token stick, for `rows` tokens of `n` candidates
+/// and `k` slots: the tokens at whole sticks, and the slots at whole sticks
+/// ([`ktir_core::ddl_binds::topk_slots`]) — refused by name where the device pair cannot run.
+fn token_stick_extents(name: &str, rows: u32, n: u32, k: u32) -> Result<(u32, u32), Error> {
+    let word = u64::from(<crate::superdsc_opspec::Fp16 as crate::superdsc_opspec::DataFormat>::WORD_LENGTH);
+    let Some(slots) = ktir_core::ddl_binds::topk_slots(n, k, word) else {
+        return err(format!(
+            "{name}: a top-{k} over {n} candidates — the device pair runs at whole sticks of both \
+             the candidates and the slots, and {k} slots at whole sticks must fit in {n}"
+        ));
+    };
+    let padded = crate::superdsc_opspec::StickExtent::<crate::superdsc_opspec::Fp16>::padding(rows)
+        .map_err(|message| Error {
+            message: format!("{name}: {message}"),
+        })?
+        .elems();
+    Ok((padded, slots))
+}
+
+/// The scratch a keep-by-index lowers through ([`super::lower_ktir_to_superdsc::KeepScratch`]),
+/// for its values `v [R, N]` and lanes `i [R, k]`: each on the device's token stick, and the kept
+/// values off it again.
+fn keep_scratch(
+    name: &str,
+    scratch: OpScratch<'_>,
+    v: Region,
+    i: Region,
+) -> Result<super::lower_ktir_to_superdsc::KeepScratch, Error> {
+    let (rows, n, k) = (v.r_len.get(), v.c_len.get(), i.c_len.get());
+    let (padded, slots) = token_stick_extents(name, rows, n, k)?;
+    let at = |which, dims, view| placed_scratch(name, scratch, which, dims, view);
+    Ok(super::lower_ktir_to_superdsc::KeepScratch {
+        rows_in: at(Scratch::TopkRowsIn, [padded, n], [padded, n])?,
+        // The transposes write the covered tokens' view; the buffers hold the padded tokens.
+        scan: at(Scratch::TopkScan, [n, padded], [n, rows])?,
+        lane_rows: at(Scratch::KeepLaneRows, [padded, slots], [padded, slots])?,
+        lane_scan: at(Scratch::KeepLaneScan, [slots, padded], [slots, rows])?,
+        lanes: at(Scratch::KeepLanes, [k, padded], [k, rows])?,
+        kept: at(Scratch::KeepKept, [n, padded], [n, padded])?,
+        rows_out: at(Scratch::KeepRowsOut, [padded, n], [padded, n])?,
+    })
 }
 
 /// What the BUNDLE states to one op of the walk — facts no program carries, threaded from the door
@@ -10504,6 +10807,44 @@ fn emit_one<T: crate::collective::Tp>(
     let program = match program {
         Lowering::Silu => {
             return super::lower_ktir_to_superdsc::silumul(name, per_op, sym_id_base, layout);
+        }
+        // A ROW TOP-K, on the device pair member the op names, through the scratch it mints.
+        Lowering::TopK(member) => {
+            let (ins, out) = super::lower_ktir_to_superdsc::split_out(name, per_op, layout, 1)?;
+            let scratch = topk_scratch(name, scratch, ins[0], out)?;
+            return super::lower_ktir_to_superdsc::topk(
+                name,
+                member,
+                per_op,
+                scratch,
+                sym_id_base,
+                layout,
+            );
+        }
+        // A KEEP BY INDEX, on the device's `keepbyindex`, through the scratch it mints.
+        Lowering::KeepByIndex(fill) => {
+            let (ins, _) = super::lower_ktir_to_superdsc::split_out(name, per_op, layout, 2)?;
+            let scratch = keep_scratch(name, scratch, ins[0], ins[1])?;
+            return super::lower_ktir_to_superdsc::keep_by_index(
+                name,
+                per_op,
+                fill,
+                scratch,
+                sym_id_base,
+                layout,
+            );
+        }
+        // The column ([`reduces_its_broadcast_axis`]), copied to the result's buffer.
+        p if reduces_its_broadcast_axis(p, bcast) => {
+            return super::lower_ktir_to_superdsc::elementwise_df(
+                name,
+                Elementwise::Identity,
+                per_op,
+                &[None],
+                super::lower_ktir_to_superdsc::EwTile { df },
+                sym_id_base,
+                layout,
+            );
         }
         // A BARE ROW REDUCTION. The entry point refuses a multi-row `max` by name — see its doc for
         // the measured device defect that makes that a correctness matter rather than a limitation.

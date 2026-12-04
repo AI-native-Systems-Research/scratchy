@@ -112,6 +112,158 @@ fn a_ramp_read_at_two_types_is_staged_at_each() {
     assert_eq!(elems, ["Some(F16)", "Some(F32)"], "one lane buffer per type the ramp is read at");
 }
 
+/// The relayout a row reduction read as a vector takes: the identity multiply, then the fold of
+/// its rows (a sum walks, one add a row past the first).
+fn relaid(rows: usize) -> Vec<&'static str> {
+    let mut want = vec!["mul"];
+    want.extend(std::iter::repeat_n("add", rows - 1));
+    want
+}
+
+/// A row reduction's result stored as a vector: the per-row values relaid as a row.
+#[test]
+fn a_row_reduction_stored_as_a_vector_is_relaid_as_a_row() {
+    let (_, ops) = lowered("row_max_vector", &["x", "out"], &[("R", 8), ("N", 64)]);
+    let mut want = vec!["max"];
+    want.extend(relaid(8));
+    assert_eq!(funcs(&ops), want);
+}
+
+/// A row reduction's result cast to int32 and read as a gather's index: relaid as a row before
+/// the cast, so the index the gather reads is the vector in order.
+#[test]
+fn a_row_reduction_indexes_a_gather() {
+    let (m, ops) = lowered(
+        "row_max_gather",
+        &["x", "t", "out"],
+        &[("R", 8), ("N", 64), ("V", 128)],
+    );
+    // The widen, the row max, its relayout, the index cast, the gathered rows, the add.
+    let mut want = vec!["dl16tofp32", "max"];
+    want.extend(relaid(8));
+    want.extend(["fp32toint32", "identity", "add"]);
+    assert_eq!(funcs(&ops), want);
+    let identities = m
+        .compiler_buffers
+        .iter()
+        .filter(|b| matches!(b.contents(), triton_ktir::ir::BufferContents::Identity(_)))
+        .count();
+    assert_eq!(identities, 1, "one identity relays the reduced vector");
+}
+
+/// A row top-k's ops on the device pair member `member`: the rows copied to whole sticks,
+/// transposed onto the device's token stick, the member at the `K` slots, its slots copied to a
+/// whole-stick landing, transposed back and copied to the `[R, K]` store.
+fn topk_member(member: &'static str) -> [&'static str; 6] {
+    [
+        "identity",
+        "ReStickifyOpHBM",
+        member,
+        "identity",
+        "ReStickifyOpHBM",
+        "identity",
+    ]
+}
+
+/// A row top-k stated as its rounds is the device's top-k pair: the values and the indices.
+#[test]
+fn a_row_topk_is_the_devices_topk_pair() {
+    let (_, ops) = lowered(
+        "row_topk",
+        &["x", "vals", "idxs"],
+        &[("R", 64), ("N", 128), ("K", 8)],
+    );
+    let want: Vec<&str> = [topk_member("topkvalue"), topk_member("topkindex")].concat();
+    assert_eq!(funcs(&ops), want);
+}
+
+/// One row: the same pair, its rows padded to a stick of tokens.
+#[test]
+fn a_one_row_topk_is_the_devices_topk_pair() {
+    let (_, ops) = lowered("row_topk", &["x", "vals", "idxs"], &[("R", 1), ("N", 128), ("K", 8)]);
+    let want: Vec<&str> = [topk_member("topkvalue"), topk_member("topkindex")].concat();
+    assert_eq!(funcs(&ops), want);
+}
+
+/// The near misses lower op by op: rounds that take the highest lane among equals (another tie
+/// rule), and rounds whose lanes taken are read outside them (an interior the pair would destroy).
+#[test]
+fn rounds_that_are_not_the_devices_topk_lower_op_by_op() {
+    let shape: &[(&str, i128)] = &[("R", 64), ("N", 128), ("K", 2)];
+    for (kernel, ptrs) in [
+        ("row_topk_highest_lane", ["x", "vals", "idxs"]),
+        ("row_topk_taken_read", ["x", "vals", "used"]),
+    ] {
+        let f = funcs(&lowered(kernel, &ptrs, shape).1);
+        assert!(
+            f.iter().all(|g| !g.starts_with("topk")) && f.iter().any(|g| g == "max"),
+            "{kernel}: {f:?}"
+        );
+    }
+}
+
+/// Rounds read only through their last marking are the device's indices and `keepbyindex`: the
+/// pair member, then the keep — its values and lanes onto the token stick, the kept values off it.
+#[test]
+fn a_keep_of_the_lanes_taken_is_the_devices_keepbyindex() {
+    let (_, ops) = lowered("row_topk_keep", &["x", "out"], &[("R", 64), ("N", 128), ("K", 8)]);
+    let want: Vec<&str> = [
+        &topk_member("topkindex")[..],
+        &[
+            "identity",
+            "ReStickifyOpHBM",
+            "identity",
+            "ReStickifyOpHBM",
+            "identity",
+            "keepbyindex",
+            "ReStickifyOpHBM",
+            "identity",
+        ],
+    ]
+    .concat();
+    assert_eq!(funcs(&ops), want);
+}
+
+/// A keep at another constant than the rounds mark is no keep of the lanes taken: op by op.
+#[test]
+fn a_keep_at_another_mark_lowers_op_by_op() {
+    let f = funcs(&lowered("row_topk_keep_other_mark", &["x", "out"], &[("R", 64), ("N", 128), ("K", 2)]).1);
+    assert!(
+        f.iter().all(|g| !g.starts_with("topk") && g != "keepbyindex") && f.iter().any(|g| g == "max"),
+        "{f:?}"
+    );
+}
+
+/// A select on a ramp compare that holds at every lane is its true operand: the sum alone.
+#[test]
+fn a_select_on_a_ramp_compare_true_at_every_lane_is_its_operand() {
+    let (_, ops) = lowered("ramp_mask_uniform", &["x", "out"], RN);
+    assert_eq!(funcs(&ops), ["add"]);
+}
+
+/// A row reduction expanded to the `[R, 1]` column it is held as moves no byte: the sum, then the
+/// per-row product.
+#[test]
+fn a_row_reduction_expanded_to_its_column_moves_no_byte() {
+    let (_, ops) = lowered("row_sum_column", &["x", "w", "out"], RN);
+    assert_eq!(funcs(&ops), ["sum", "mul"]);
+}
+
+/// A column read through a broadcast and directly: the sum, the broadcast product, the direct one.
+#[test]
+fn a_column_read_through_a_broadcast_and_directly_lowers_both_readers() {
+    let (_, ops) = lowered("column_read_twice", &["x", "w", "out", "col"], RN);
+    assert_eq!(funcs(&ops), ["sum", "mul", "mul"]);
+}
+
+/// A max over the axis its operand is broadcast along is the column: nothing for it, then the
+/// per-row product.
+#[test]
+fn a_max_over_a_broadcast_axis_is_the_column() {
+    let (_, ops) = lowered("max_of_broadcast_column", &["x", "c", "out"], RN);
+    assert_eq!(funcs(&ops), ["mul"]);
+}
+
 #[test]
 fn a_row_minimum_is_the_devices_min() {
     let (_, ops) = lowered("row_min", &["x", "out"], RN);

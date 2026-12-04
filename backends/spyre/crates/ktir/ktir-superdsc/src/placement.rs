@@ -242,6 +242,22 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// The order of each row of a buffer allocated row-outermost — what a row's bytes are, which every
+/// reader of the row takes from here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowOrder {
+    /// The row's elements in order — the paged KV cache's rows.
+    Elements,
+    /// The row is one matmul kernel block, stick-blocked on its `n` ([`StickLayout::kernel_df`]) —
+    /// a dense weight's staged tile, one a row.
+    KernelBlock(StickLayout),
+}
+
+/// Every row-outermost buffer's [`RowOrder`], written only by its allocation
+/// ([`BundleLayout::allocate_row_outermost`], [`BundleLayout::allocate_kernel_rows`]).
+#[derive(Clone, Debug, Default)]
+pub struct RowOrders(std::cell::RefCell<std::collections::BTreeMap<u32, RowOrder>>);
+
 /// The whole-bundle memory plan: every tensor → (segment, offset, size, role),
 /// plus each segment's total packed bytes. Exported as `bundle_layout.json` for
 /// the resident executor (which allocates one region per occupied segment).
@@ -393,6 +409,10 @@ pub struct BundleLayout {
     /// Interior-mutable so the `&layout`-threaded `emit_sdsc` can declare on first sight.
     #[serde(skip)]
     pub arrangements: std::cell::RefCell<std::collections::BTreeMap<String, StickLayout>>,
+    /// The order of each row of every buffer allocated row-outermost — stated with its arrangement,
+    /// by the one allocation ([`Self::row_order`]); empty where a layout is built.
+    #[serde(skip)]
+    pub row_orders: RowOrders,
     /// BYTES BETWEEN TWO REQUESTS' KV inside one page+layer — [`PagedKvPool::request_stride`] in
     /// bytes, or 0 when this bundle has no paged KV.
     ///
@@ -990,6 +1010,7 @@ impl std::hash::Hash for BundleLayout {
             lx_probe: _,
             lx_division: _,
             arrangements: _,
+            row_orders: _,
             kv_request_stride_bytes,
             num_sources,
             resident_source_tids,
@@ -1818,9 +1839,82 @@ impl BundleLayout {
     /// arrangement authority and before any op addresses it, so an op that then addresses it
     /// stick-major is the authority's build `Err`.
     pub fn allocate_row_outermost<DF: DataFormat>(&self, tid: u32) -> Result<(), SuperDscError> {
+        self.allocate_rows::<DF>(tid, RowOrder::Elements)
+    }
+
+    /// ⭐ A BUFFER ALLOCATED AS ROWS OF MATMUL KERNEL BLOCKS — row-outermost
+    /// ([`Self::allocate_row_outermost`]: each row one contiguous run, so a gather of a row is one
+    /// copy), each row one `[k, n]` kernel block stick-blocked on `n` ([`StickLayout::kernel_df`]):
+    /// the layout a dense weight is staged in ([`crate::superdsc_opspec::DeviceTileLayout`]'s
+    /// `["in", "out"]` tile), one block a row. A contraction reads a row where it lies, as its kernel,
+    /// and a gather of rows lands the blocks a batched contraction reads. The buffer's elements must
+    /// be whole blocks, and `n` whole `DF` sticks.
+    pub fn allocate_kernel_rows<DF: DataFormat>(
+        &self,
+        tid: u32,
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    ) -> Result<(), SuperDscError> {
+        let block = StickLayout::kernel_df(k.get() as usize, n.get() as usize, DF::DF);
+        let held = self.row_outermost_layout(tid, DF::DF)?;
+        let elems = (held.rows * held.cols) as u64;
+        let block_elems = u64::from(k.get()) * u64::from(n.get());
+        if !n.get().is_multiple_of(DF::ELEMS_PER_STICK) || !elems.is_multiple_of(block_elems) {
+            return Err(SuperDscError(format!(
+                "t{tid}: {elems} {} elements as rows of `[{k}, {n}]` kernel blocks — a block's `n` \
+                 must be whole {}-element sticks and the buffer whole blocks",
+                DF::DF.dataformat(),
+                DF::ELEMS_PER_STICK
+            )));
+        }
+        self.allocate_rows::<DF>(tid, RowOrder::KernelBlock(block))
+    }
+
+    /// The one statement of a row-outermost allocation: the arrangement, and the order of each row.
+    fn allocate_rows<DF: DataFormat>(&self, tid: u32, order: RowOrder) -> Result<(), SuperDscError> {
         let want = self.row_outermost_layout(tid, DF::DF)?;
-        self.declare_arrangement(&crate::place::act_name(tid), want)
-            .map(drop)
+        self.declare_arrangement(&crate::place::act_name(tid), want)?;
+        let mut orders = self.row_orders.0.borrow_mut();
+        match orders.get(&tid) {
+            Some(held) if *held != order => Err(SuperDscError(format!(
+                "t{tid}: its rows are allocated {held:?} and then {order:?} — a buffer's rows have \
+                 ONE order"
+            ))),
+            _ => {
+                orders.insert(tid, order);
+                Ok(())
+            }
+        }
+    }
+
+    /// Every buffer allocated as rows of kernel blocks ([`Self::allocate_kernel_rows`]): its tid,
+    /// its `[k, n]` block, and its row count — the placement's elements over the block's, whole by
+    /// the allocation.
+    pub fn kernel_row_banks(&self) -> Result<Vec<(u32, StickLayout, u32)>, SuperDscError> {
+        let mut banks = Vec::new();
+        for (&tid, order) in self.row_orders.0.borrow().iter() {
+            let RowOrder::KernelBlock(block) = order else {
+                continue;
+            };
+            let held = self.row_outermost_layout(tid, block.df)?;
+            let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols))
+                .map_err(|_| {
+                    SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts"))
+                })?;
+            banks.push((tid, *block, rows));
+        }
+        Ok(banks)
+    }
+
+    /// The order of each row of `tid`, where it is allocated row-outermost
+    /// ([`Self::allocate_row_outermost`], [`Self::allocate_kernel_rows`]); `None` otherwise.
+    pub fn row_order(&self, tid: u32) -> Option<RowOrder> {
+        self.row_orders
+            .0
+            .borrow()
+            .get(&tid)
+            .copied()
+            .filter(|_| self.is_row_outermost(tid))
     }
 
     /// ⭐ A ROW-OUTERMOST BUFFER RE-PLACED — `tid`'s arrangement re-stated at its placement's present

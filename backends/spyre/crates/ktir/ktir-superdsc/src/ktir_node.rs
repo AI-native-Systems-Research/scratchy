@@ -865,6 +865,27 @@ pub enum Scratch {
     /// `[⌈mb⌉₆₄, cols]` so the device transposes whole sticks (`emit::whole_function`'s padded
     /// transpose). Its own variant: the buffer is the input's value at another row count.
     TransposeRowPad,
+    /// A row top-k's rows at whole sticks, `[Rpad, N]` (`emit::lower_ktir_to_superdsc::topk`).
+    TopkRowsIn,
+    /// A row top-k's candidates on the device's token stick, `[N, Rpad]`.
+    TopkScan,
+    /// The device top-k pair's `k` slots, `[k, Rpad]`.
+    TopkSlots,
+    /// Those slots in the first rows of a whole-stick landing, `[S, Rpad]`.
+    TopkLanding,
+    /// The slots per row, `[Rpad, S]`.
+    TopkRowsOut,
+    /// A keep-by-index's lanes at whole sticks of rows, `[Rpad, S]`
+    /// (`emit::lower_ktir_to_superdsc::keep_by_index`; its values ride `TopkRowsIn`/`TopkScan`).
+    KeepLaneRows,
+    /// Its lanes on the device's token stick, `[S, Rpad]`.
+    KeepLaneScan,
+    /// Its lanes' `k` slots, `[k, Rpad]`.
+    KeepLanes,
+    /// The values it keeps, on the token stick, `[N, Rpad]`.
+    KeepKept,
+    /// The kept values per row, `[Rpad, N]`.
+    KeepRowsOut,
 }
 
 impl Clone for KtirNode {

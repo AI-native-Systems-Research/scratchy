@@ -377,7 +377,7 @@ impl RoutedBlocks {
         })
     }
 
-    /// ⭐ EVERY FOLDED BLOCK'S BANKS ALLOCATED ROW-OUTERMOST, through the splice's one allocation
+    /// ⭐ EVERY FOLDED BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS, through the splice's one allocation
     /// ([`scratchy_triton_splice::allocate_routed_block_banks`]) against the block's own kernel.
     pub fn allocate_banks<F: RopeForm>(
         &self,
@@ -392,6 +392,7 @@ impl RoutedBlocks {
             let tensors = Self::operands(ir, driver, nodes)?;
             scratchy_triton_splice::allocate_routed_block_banks(
                 &node,
+                g,
                 |op| Ok(tensors.get(op).tensor.index() as u32),
                 layout,
             )?;

@@ -2786,6 +2786,97 @@ pub fn node_output_on_f16_stick<F: RopeForm>(
     matches!(df, ktir_superdsc::superdsc_opspec::Df::Fp16)
 }
 
+/// ⭐ A MATMUL KERNEL WEIGHT'S RE-TILE — the `[in_k, out_n]` kernel, stick-blocked on `out`, read
+/// from the `[out, in]` disk order its checkpoint stores, at the weight's device format `df`: the
+/// shim's host re-tile, built SOLELY from the same tile witness the per-core address takes, so the
+/// two cannot diverge. Every kernel weight the manifest stages takes it — a dense projection's, and
+/// a bank of kernel blocks' (the dense `[k, rows·n]` kernel its bytes are).
+fn kernel_retile(
+    w_tid: u32,
+    in_k: u32,
+    out_n: u32,
+    df: Df,
+) -> Result<RetileDescriptor, SuperDscError> {
+    match df {
+        Df::Fp8 => {
+            // fp8 W8A8 weight = the AIU matmulfp8 PACKED tile. Each 128-byte stick holds 64 N-cols each
+            // carrying its 2 K-bytes BYTE-ADJACENT — the matmulfp8 in-fold (gen_fp8_kernel_in_fold) reads the
+            // 2-pack as "2 fp8 per fp16-width slot, CONTIGUOUS". Device order (outer→inner):
+            // [N/64 n-sticks, K/2 k-pairs, 64 n-inner, 2 k-inner]; device[n_stick][k_outer][n_in][k_inner] =
+            // host[64·n_stick + 2N·k_outer + n_in + N·k_inner] = weight[2·k_outer+k_inner][64·n_stick+n_in].
+            // The [.,.,2,64] order (2 K-rows as two separate 64-N blocks) and a FLAT 128-stick layout BOTH
+            // scramble the weights → garbage; only this [.,.,64,2] order runs coherent (on-card 2026-07-16,
+            // `scr chat` → "Paris"). (K even + N%64==0 hold for every granite fp8 proj.)
+            // ⭐ THE fp8 K-PAD (`work::fp8_k_pad`) — the whole-stick law, ONE authority: the
+            // activation quantize's tail, the worker's staged rebuild, the placement's reserved
+            // rows, and this packed retile's K all take the SAME pad. A dense fp8 weight whose k
+            // is not a whole 128-elem stick (gemma-4-26b's dense GeGLU DOWN: k=2112 = 16.5
+            // sticks) widens to 2176 — the extra 64 K-rows are ZERO on the host, real staged
+            // bytes, inert to the contraction. Without the pad the retile enumerates n·k elements
+            // against the worker's n·k_pad staged rebuild, and the matmul's k_pad-wide tile read
+            // overruns the staged buffer. A no-op at every 128-aligned k (granite, g8b, g12b —
+            // byte-identical staging).
+            let k = fp8_k_pad(in_k) as u64;
+            let n = out_n as u64;
+            if !k.is_multiple_of(2) || !n.is_multiple_of(64) {
+                return Err(SuperDscError(format!(
+                    "fp8 W8A8 weight t{w_tid}: packed tile needs K({k})%2==0 and N({n})%64==0"
+                )));
+            }
+            Ok(RetileDescriptor {
+                device_size: vec![n / 64, k / 2, 64, 2],
+                // DISK ORDER, like the fp16 tile below. The worker no longer transposes, so this map
+                // reads the `[out, in]` buffer safetensors stores. Converting it is mechanical: a term
+                // that stepped an IN index by `x` was `x*n` against `[in, out]` and becomes `x*1`; a
+                // term that stepped an OUT index by `y` was `y*1` and becomes `y*k`. So
+                // `[64, 2n, 1, n]` → `[64k, 2, k, 1]`, which resolves `host[o*k + i]` for every
+                // coordinate (checked exhaustively against the transposed map's `host[i*n + o]`).
+                //
+                // MISSING THIS BRANCH is what made granite-3.1-8b emit garbage: it is fp8, so its
+                // GEMM weights come through here and not the fp16 path, and they were still being read
+                // as though something had transposed them.
+                stride_map: vec![64 * k, 2, k, 1],
+                stick_size: Fp8::ELEMS_PER_STICK,
+                word_length: Fp8::WORD_LENGTH,
+            })
+        }
+        Df::Fp16 => {
+            let tile =
+                DeviceTileLayout::<Fp16>::new(&["in", "out"], "out", &[in_k as u64, out_n as u64])?;
+            Ok(RetileDescriptor {
+                device_size: tile.device_size(),
+                // DISK ORDER: the worker binds a GEMM weight in the `[out, in]` orientation
+                // safetensors stores it, so the re-tile reads it there rather than from a transposed
+                // copy. Same elements, one fewer pass over the model at load.
+                stride_map: tile.stride_map_disk_order(),
+                stick_size: Fp16::ELEMS_PER_STICK,
+                word_length: Fp16::WORD_LENGTH,
+            })
+        }
+        other => Err(SuperDscError(format!(
+            "kernel weight t{w_tid}: a matmul kernel is staged at fp16 or fp8, not {other:?}"
+        ))),
+    }
+}
+
+/// The bytes a re-tile stages: `prod(device_size) · word_length`.
+fn retile_bytes(desc: &RetileDescriptor) -> u64 {
+    desc.device_size.iter().product::<u64>() * u64::from(desc.word_length)
+}
+
+/// ⛔ THE RESERVATION LAW — a kernel weight's slot holds at least the bytes its re-tile stages
+/// ([`retile_bytes`]); over-reservation is the safe direction, under-reservation aliases the next
+/// placement. `Err` names which way it broke.
+fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result<(), &'static str> {
+    match slot {
+        None => Err("the bake reserved no placement for the weight"),
+        Some(p) if p.size < retile_bytes(desc) => Err(
+            "the placement under-reserves the manifest's tile (aliases the next placement)",
+        ),
+        Some(_) => Ok(()),
+    }
+}
+
 /// RE-ROLLED tape-driven SuperDSC lowering — the mirror of `lower_subtile_tape_to_tk_tape`
 /// for SuperDSC (the fix for the 40-min unrolled-bundle compile). Walks the rerolled
 /// `tape` (`subtile_tape::reroll_subtile_tape`): pre-loop Computes → `prefix`; the
@@ -3554,63 +3645,12 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         .map(|t| t.index() as u32)
         .collect();
     for (w_tid, in_k, out_n) in &kernel0 {
-        let desc = if fp8_weight_tids.contains(w_tid) {
-            // fp8 W8A8 weight = the AIU matmulfp8 PACKED tile. Each 128-byte stick holds 64 N-cols each
-            // carrying its 2 K-bytes BYTE-ADJACENT — the matmulfp8 in-fold (gen_fp8_kernel_in_fold) reads the
-            // 2-pack as "2 fp8 per fp16-width slot, CONTIGUOUS". Device order (outer→inner):
-            // [N/64 n-sticks, K/2 k-pairs, 64 n-inner, 2 k-inner]; device[n_stick][k_outer][n_in][k_inner] =
-            // host[64·n_stick + 2N·k_outer + n_in + N·k_inner] = weight[2·k_outer+k_inner][64·n_stick+n_in].
-            // The [.,.,2,64] order (2 K-rows as two separate 64-N blocks) and a FLAT 128-stick layout BOTH
-            // scramble the weights → garbage; only this [.,.,64,2] order runs coherent (on-card 2026-07-16,
-            // `scr chat` → "Paris"). (K even + N%64==0 hold for every granite fp8 proj.)
-            // ⭐ THE fp8 K-PAD (`work::fp8_k_pad`) — the whole-stick law, ONE authority: the
-            // activation quantize's tail, the worker's staged rebuild, the placement's reserved
-            // rows, and this packed retile's K all take the SAME pad. A dense fp8 weight whose k
-            // is not a whole 128-elem stick (gemma-4-26b's dense GeGLU DOWN: k=2112 = 16.5
-            // sticks) widens to 2176 — the extra 64 K-rows are ZERO on the host, real staged
-            // bytes, inert to the contraction. Without the pad the retile enumerates n·k elements
-            // against the worker's n·k_pad staged rebuild, and the matmul's k_pad-wide tile read
-            // overruns the staged buffer. A no-op at every 128-aligned k (granite, g8b, g12b —
-            // byte-identical staging).
-            let k = fp8_k_pad(*in_k) as u64;
-            let n = *out_n as u64;
-            if !k.is_multiple_of(2) || !n.is_multiple_of(64) {
-                return Err(SuperDscError(format!(
-                    "fp8 W8A8 weight t{w_tid}: packed tile needs K({k})%2==0 and N({n})%64==0"
-                )));
-            }
-            RetileDescriptor {
-                device_size: vec![n / 64, k / 2, 64, 2],
-                // DISK ORDER, like the fp16 tile below. The worker no longer transposes, so this map
-                // reads the `[out, in]` buffer safetensors stores. Converting it is mechanical: a term
-                // that stepped an IN index by `x` was `x*n` against `[in, out]` and becomes `x*1`; a
-                // term that stepped an OUT index by `y` was `y*1` and becomes `y*k`. So
-                // `[64, 2n, 1, n]` → `[64k, 2, k, 1]`, which resolves `host[o*k + i]` for every
-                // coordinate (checked exhaustively against the transposed map's `host[i*n + o]`).
-                //
-                // MISSING THIS BRANCH is what made granite-3.1-8b emit garbage: it is fp8, so its
-                // GEMM weights come through here and not the fp16 path, and they were still being read
-                // as though something had transposed them.
-                stride_map: vec![64 * k, 2, k, 1],
-                stick_size: Fp8::ELEMS_PER_STICK,
-                word_length: Fp8::WORD_LENGTH,
-            }
+        let df = if fp8_weight_tids.contains(w_tid) {
+            Df::Fp8
         } else {
-            let tile = DeviceTileLayout::<Fp16>::new(
-                &["in", "out"],
-                "out",
-                &[*in_k as u64, *out_n as u64],
-            )?;
-            RetileDescriptor {
-                device_size: tile.device_size(),
-                // DISK ORDER: the worker binds a GEMM weight in the `[out, in]` orientation
-                // safetensors stores it, so the re-tile reads it there rather than from a transposed
-                // copy. Same elements, one fewer pass over the model at load.
-                stride_map: tile.stride_map_disk_order(),
-                stick_size: Fp16::ELEMS_PER_STICK,
-                word_length: Fp16::WORD_LENGTH,
-            }
+            Df::Fp16
         };
+        let desc = kernel_retile(*w_tid, *in_k, *out_n, df)?;
         // ⛔⛔⛔ THE THREE WIDTH LAWS, HELD EQUAL AT BAKE (the staging-consistency guard, W29).
         //
         // For every gemm weight the manifest declares — the entry AND each of its per-layer
@@ -3644,7 +3684,6 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         //      the bake's own placements and descriptors; it needs no emulator run (and the
         //      emulator could not witness it — see the gate at the collection above).
         {
-            let wl = desc.word_length as u64;
             // ⛔ THE DESYNC GUARD — the collection pushes only MatmulTile-consumed
             // primaries, and the map's key set is exactly that same set (the two walks
             // share one gate), so a primary missing from the map is a two-walk
@@ -3658,7 +3697,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                      the walk disagree, and the host pair law has no region to read"
                 )));
             }
-            let manifest_bytes = desc.device_size.iter().product::<u64>() * wl;
+            let manifest_bytes = retile_bytes(&desc);
             let mut tids = std::iter::once(*w_tid)
                 .chain(per_layer.get(w_tid).into_iter().flatten().copied())
                 .collect::<Vec<u32>>();
@@ -3711,17 +3750,7 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         "the gemm's output width and the weight tensor's own cols disagree",
                     ));
                 }
-                match slot {
-                    None => {
-                        return Err(refuse("the bake reserved no placement for the weight"));
-                    }
-                    Some(p) if p.size < manifest_bytes => {
-                        return Err(refuse(
-                            "the placement under-reserves the manifest's tile (aliases the next placement)",
-                        ));
-                    }
-                    Some(_) => {}
-                }
+                slot_holds(slot, &desc).map_err(refuse)?;
             }
         }
         bundle_layout.kernel_weights.insert(*w_tid, desc.clone());
@@ -3730,6 +3759,24 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 bundle_layout.kernel_weights.insert(t, desc.clone());
             }
         }
+    }
+    // ⭐ A BANK OF KERNEL BLOCKS IS STAGED AS THE DENSE WEIGHT ITS BYTES ARE — rows of `[k, n]`
+    // kernel blocks ([`ktir_superdsc::placement::RowOrder::KernelBlock`], the allocation every
+    // reader of the bank takes) are the `[k, rows·n]` kernel's tile, and its checkpoint's
+    // `[rows·n, k]` weights that kernel's `[out, in]` disk order: the dense weight's re-tile
+    // ([`kernel_retile`]) over those extents, read off the allocation, never restated.
+    for (tid, block, rows) in bundle_layout.kernel_row_banks()? {
+        let (k, n) = (block.rows as u32, rows * block.cols as u32);
+        let desc = kernel_retile(tid, k, n, block.df)?;
+        slot_holds(bundle_layout.placements.get(&tid), &desc).map_err(|what| {
+            SuperDscError(format!(
+                "reroll-superdsc: bank t{tid} of `[{k}, {}]` kernel blocks re-tiles as a `[{k}, \
+                 {n}]` kernel of {} bytes — {what}",
+                block.cols,
+                retile_bytes(&desc)
+            ))
+        })?;
+        bundle_layout.kernel_weights.insert(tid, desc);
     }
     let seg3 = SegRole::Intermediate.segment();
     let synth_high = bundle_layout.synth.borrow().high_water();

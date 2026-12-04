@@ -214,7 +214,7 @@ fn group_by_block(module: &Module, out: &mut Vec<Vec<OpPath>>) {
 /// carry chains of dead index arithmetic thousands of links long, and this pass
 /// was the dominant cost of the 2b bake. Same result as the loop — a value is live
 /// iff a live op reads it — computed in O(ops + edges) instead of O(rounds × ops).
-fn dce(module: &mut Module) -> bool {
+pub(crate) fn dce(module: &mut Module) -> bool {
     // value -> the flat index of the op that DEFINES it, so liveness can flow
     // backwards from a reader to its producers. Built in one walk that also
     // collects the candidate set (pure, region-free, has results).

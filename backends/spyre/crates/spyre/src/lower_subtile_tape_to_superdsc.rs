@@ -1711,6 +1711,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         lx_probe: Default::default(),
         lx_division: Default::default(),
         arrangements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        row_orders: Default::default(),
         kv_request_stride_bytes,
         // ⛔ THE CLASS REGISTRIES, filled where their tables are placed above — the door resolves
         // a rope/attention program's class off these lists and the worker's load-time bind builds
@@ -7860,6 +7861,10 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // otherwise). Its verdict is that the bundle compiled; there is nothing for the runtime to do
         // with the table.
         arrangements: _,
+        // EMIT-ONLY: a row-outermost buffer's row order is what the lowering reads its rows by; a
+        // bank of kernel blocks reaches the runtime as its re-tile (`kernel_weights` above), which
+        // the manifest states from the same order (`lower_subtile_tape_to_ktir`).
+        row_orders: _,
         // EMIT-ONLY, deliberately not baked AS PLACEMENTS: pinned-LX intermediates have no HBM
         // placement by construction (their `memOrg_` is lx-only and no L3 movement is generated for
         // them), so there is no address for the runtime to stage — the pin lives in the compiled
@@ -9881,6 +9886,11 @@ mod tests {
             "SEN169 0.5 (cf. SFP fastSigmoidConst)"
         );
         assert_eq!(sen169_bits(0.0), 0x0000, "SEN169 +0");
+        // The reserved exponent field 63: ±inf with a zero mantissa (`topk.ddl:51`, host -inf is
+        // 0xFE00; the keep's -inf fill, card-measured by `keep_probe`), NaN with a non-zero one.
+        assert_eq!(sen169_bits(f32::NEG_INFINITY), 0xFE00, "SEN169 -inf");
+        assert_eq!(sen169_bits(f32::INFINITY), 0x7E00, "SEN169 +inf");
+        assert_eq!(sen169_bits(f32::NAN) & 0x7FFF, 0x7FFF, "SEN169 NaN");
         // The reduce scale that was the bug: must NOT equal the IEEE f16 bits.
         let inv576 = 1.0f32 / 576.0;
         assert_ne!(

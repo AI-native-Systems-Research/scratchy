@@ -152,6 +152,17 @@ pub enum OpKind {
     KtdpConstructIndirectAccessTile,
     KtdpLoad,
     KtdpStore,
+    /// `ktdp.topk_values` — each row's `k` largest along the operand's last axis, descending,
+    /// `k` the result's last extent. No ttir text spells it: [`crate::passes::select_topk`] mints
+    /// it from the rounds that state it.
+    KtdpTopkValues,
+    /// `ktdp.topk_indices` — the lanes of [`OpKind::KtdpTopkValues`]'s values, slot for slot,
+    /// ties to the lower lane, held in the operand's element type.
+    KtdpTopkIndices,
+    /// `ktdp.keep_by_index(%v, %i) {value = fill}` — each row of `v` where its lane is one of the
+    /// row's `i` (the lanes [`OpKind::KtdpTopkIndices`] holds), and `fill` elsewhere. No ttir text
+    /// spells it: [`crate::passes::select_topk`] mints it from the rounds' last marking.
+    KtdpKeepByIndex,
 
     // --- ktdf
     KtdfCoreletPlan,
@@ -239,6 +250,9 @@ impl OpKind {
             KtdpConstructIndirectAccessTile => "ktdp.construct_indirect_access_tile",
             KtdpLoad => "ktdp.load",
             KtdpStore => "ktdp.store",
+            KtdpTopkValues => "ktdp.topk_values",
+            KtdpTopkIndices => "ktdp.topk_indices",
+            KtdpKeepByIndex => "ktdp.keep_by_index",
             KtdfCoreletPlan => "ktdf.corelet_plan",
             KtdfCorelet => "ktdf.corelet",
             Other(s) => s,
@@ -329,6 +343,9 @@ impl OpKind {
             "ktdp.construct_indirect_access_tile" => KtdpConstructIndirectAccessTile,
             "ktdp.load" => KtdpLoad,
             "ktdp.store" => KtdpStore,
+            "ktdp.topk_values" => KtdpTopkValues,
+            "ktdp.topk_indices" => KtdpTopkIndices,
+            "ktdp.keep_by_index" => KtdpKeepByIndex,
             "ktdf.corelet_plan" => KtdfCoreletPlan,
             "ktdf.corelet" => KtdfCorelet,
             other => Other(other.to_string()),
@@ -402,6 +419,9 @@ impl OpKind {
                 | UnrealizedConversionCast
                 | KtdpConstructMemoryView
                 | KtdpConstructAccessTile
+                | KtdpTopkValues
+                | KtdpTopkIndices
+                | KtdpKeepByIndex
                 | LinalgMatmul
         )
     }

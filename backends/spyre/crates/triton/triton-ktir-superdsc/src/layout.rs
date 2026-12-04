@@ -119,31 +119,55 @@ pub fn allocate_paged_cache(node: &KtirNode, layout: &BundleLayout) -> Result<()
                 node.bindings.len()
             ));
         };
-        allocate_param_row_outermost(node, i, b.get(), layout)?;
+        allocate_param_row_outermost(node, i, b.get(), ParamRows::Elements, layout)?;
     }
     Ok(())
+}
+
+/// What each row of a row-outermost parameter's buffer holds
+/// ([`ktir_superdsc::placement::RowOrder`], at the parameter's own format).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamRows {
+    /// Its elements in order (a paged cache's rows).
+    Elements,
+    /// One `[k, n]` matmul kernel block (a bank of dense weights, one a row).
+    KernelBlocks {
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    },
 }
 
 /// ⭐ A KERNEL PARAMETER'S BUFFER ALLOCATED ROW-OUTERMOST — `tid`, the buffer bound at parameter
 /// `param` of `node`, at the format the data→type door reads off the parameter's own view element
 /// type: each format a row-outermost buffer is allocated at by name, anything else refused by name.
 /// The one statement every row-gathered buffer's allocation takes (a paged cache, any bank a kernel
-/// gathers whole rows of).
+/// gathers whole rows of), its rows' order `rows`.
 pub fn allocate_param_row_outermost(
     node: &KtirNode,
     param: usize,
     tid: u32,
+    rows: ParamRows,
     layout: &BundleLayout,
 ) -> Result<(), String> {
+    fn at<DF: ktir_superdsc::superdsc_opspec::DataFormat>(
+        layout: &BundleLayout,
+        tid: u32,
+        rows: ParamRows,
+    ) -> Result<(), ktir_superdsc::superdsc_error::SuperDscError> {
+        match rows {
+            ParamRows::Elements => layout.allocate_row_outermost::<DF>(tid),
+            ParamRows::KernelBlocks { k, n } => layout.allocate_kernel_rows::<DF>(tid, k, n),
+        }
+    }
     let ptr = node.func.arguments.get(param).map(|(p, _)| *p);
     let allocated = match ptr
         .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
     {
         Some(ktir_core::dtypes::DType::F16) => {
-            layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(tid)
+            at::<ktir_superdsc::superdsc_opspec::Fp16>(layout, tid, rows)
         }
         Some(ktir_core::dtypes::DType::Fp8E4m3) => {
-            layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp8>(tid)
+            at::<ktir_superdsc::superdsc_opspec::Fp8>(layout, tid, rows)
         }
         other => {
             return Err(format!(
@@ -764,6 +788,8 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // the FIRST op to address a tensor fixes its device layout and a later disagreement is a
         // build error. Pre-seeding it would pre-decide arrangements no descriptor has stated.
         arrangements: Default::default(),
+        // No row-outermost buffer yet: each is allocated, its rows' order with it, by its caller.
+        row_orders: Default::default(),
         // No paged KV in a single Triton kernel's parameter list; 0 is the documented "no paged KV"
         // value, not a placeholder.
         kv_request_stride_bytes: 0,

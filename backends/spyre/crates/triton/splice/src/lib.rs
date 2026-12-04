@@ -3025,8 +3025,9 @@ pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
 };
 
 /// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
-/// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), so each bank is allocated
-/// row-outermost, as a paged cache is.
+/// its bank (`moe_gathered`'s `g_rows`/`u_rows`/`d_rows`), and as a contraction's kernel
+/// (`moe_persistent`'s `g_tiles`/`u_tiles`/`d_tiles`), so each bank is allocated as rows of the
+/// projection's kernel blocks ([`RoutedBlockGeometry::bank_block`]).
 pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
     [RoutedOperand::Gate, RoutedOperand::Up, RoutedOperand::Down];
 
@@ -3038,6 +3039,27 @@ impl RoutedBlockGeometry {
     /// Whether the block's kernel takes a route scratch (the persistent form does).
     pub fn takes_route_scratch(&self) -> bool {
         !self.gathered()
+    }
+
+    /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
+    /// contraction, `x · Wᵀ` over `W [n, k]`: the gate and up `[inter, hidden]`, the down
+    /// `[hidden, inter]`. `None` for an operand that is no bank.
+    pub fn bank_block(
+        &self,
+        op: RoutedOperand,
+    ) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
+        let (k, n) = match op {
+            RoutedOperand::Gate | RoutedOperand::Up => (self.hidden, self.inter),
+            RoutedOperand::Down => (self.inter, self.hidden),
+            RoutedOperand::X
+            | RoutedOperand::RouterLogits
+            | RoutedOperand::PerExpertScale
+            | RoutedOperand::Out => return None,
+        };
+        Some((
+            std::num::NonZeroU32::new(k)?,
+            std::num::NonZeroU32::new(n)?,
+        ))
     }
 }
 
@@ -3071,23 +3093,44 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
             ("E", int(g.experts)),
             ("TOP_K", int(g.top_k)),
             ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
+            // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
+            (
+                "STICK",
+                int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
+            ),
         ],
     )
 }
 
-/// ⭐ THE BLOCK'S BANKS ALLOCATED ROW-OUTERMOST — each operand the kernel `node` gathers whole rows
-/// of ([`ROUTED_BLOCK_ROW_GATHERED`]), at the tensor `tid_of` names for it, at the format the
-/// kernel's own parameter states, as a paged cache is allocated ([`allocate_paged_cache`]).
+/// ⭐ THE BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS — each operand the kernel `node` gathers
+/// whole rows of ([`ROUTED_BLOCK_ROW_GATHERED`]), at the tensor `tid_of` names for it, at the
+/// format the kernel's own parameter states, each row one expert's `[k, n]` kernel block
+/// ([`RoutedBlockGeometry::bank_block`]) — the layout both forms read: a row gathered whole, a
+/// row read as a contraction's kernel.
 pub fn allocate_routed_block_banks(
     node: &KtirNode,
+    g: RoutedBlockGeometry,
     tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
     for op in ROUTED_BLOCK_ROW_GATHERED {
-        let Some(at) = ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op) else {
-            return Err(format!("{}: `{}` is not a stated operand", node.func.name, op.name()));
+        let (Some(at), Some((k, n))) = (
+            ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op),
+            g.bank_block(op),
+        ) else {
+            return Err(format!(
+                "{}: `{}` is not a stated bank of the block at {g:?}",
+                node.func.name,
+                op.name()
+            ));
         };
-        triton_ktir_superdsc::layout::allocate_param_row_outermost(node, at, tid_of(op)?, layout)?;
+        triton_ktir_superdsc::layout::allocate_param_row_outermost(
+            node,
+            at,
+            tid_of(op)?,
+            triton_ktir_superdsc::layout::ParamRows::KernelBlocks { k, n },
+            layout,
+        )?;
     }
     Ok(())
 }
@@ -5739,6 +5782,19 @@ mod production_ktir_dump {
     const MATMUL: &str = include_str!("../../../../kernels/matmul.py");
     const MATMUL_FP8: &str = include_str!("../../../../kernels/matmul_fp8.py");
     const MOE_PREFILL: &str = include_str!("../../../../kernels/moe_prefill.py");
+    /// `moe.py`'s two forms, each at the token count the splice picks it at.
+    const MOE_FORMS: [(&str, u32); 2] = [("moe_gathered", 1), ("moe_persistent", 64)];
+    /// The routed block at the emulator tests' small geometry, `tokens` rows.
+    fn moe_geometry(tokens: u32) -> RoutedBlockGeometry {
+        RoutedBlockGeometry {
+            tokens,
+            hidden: 128,
+            inter: 64,
+            experts: 64,
+            top_k: 8,
+            route_scale: 0.25,
+        }
+    }
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");
     const SAMPLE: &str = include_str!("../../../../kernels/sample_fwd.py");
     const RMSNORM: &str = include_str!("../../../../kernels/rmsnorm.py");
@@ -6329,16 +6385,9 @@ mod production_ktir_dump {
         // `moe.py`: both entry points as the splice binds them (`routed_block_kernel`), at the
         // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
         // persistent.
-        for (name, tokens) in [("moe_gathered", 1), ("moe_persistent", 64)] {
-            let k = routed_block_kernel(RoutedBlockGeometry {
-                tokens,
-                hidden: 128,
-                inter: 64,
-                experts: 64,
-                top_k: 8,
-                route_scale: 0.25,
-            })
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (name, tokens) in MOE_FORMS {
+            let k = routed_block_kernel(moe_geometry(tokens))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(k.spec.kernel, name, "the splice picks the entry by token count");
             v.push((name, k.src, k.spec, vec![1]));
         }
@@ -6562,7 +6611,7 @@ mod production_ktir_dump {
         if matches!(program_of(name), Program::PagedAttn | Program::PagedKvWrite) {
             allocate_paged_cache(node, &layout)?;
         }
-        if matches!(name, "moe_gathered" | "moe_persistent") {
+        if let Some(&(_, tokens)) = MOE_FORMS.iter().find(|(form, _)| *form == name) {
             // The block's banks at the kernel's own parameters, allocated as the bake does.
             let at = |op: RoutedOperand| {
                 ROUTED_BLOCK_OPERANDS
@@ -6572,7 +6621,7 @@ mod production_ktir_dump {
                     .map(|b| b.get())
                     .ok_or_else(|| format!("{name}: no binding for `{}`", op.name()))
             };
-            allocate_routed_block_banks(node, at, &layout)?;
+            allocate_routed_block_banks(node, moe_geometry(tokens), at, &layout)?;
         }
         let windowed = |ops: Result<
             Vec<ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,

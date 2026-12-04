@@ -2011,7 +2011,13 @@ fn note_lx_touches(
             crate::placement::LxShare::Indirect
         } else if op.time_tile().is_some() {
             crate::placement::LxShare::TimeTiled
-        } else if v.offset_elems != 0 && stick_plane(op, v).is_none() {
+        } else if (v.offset_elems != 0 && stick_plane(op, v).is_none())
+            || v.device_extent
+                .iter()
+                .any(|a| matches!(a, crate::superdsc_opspec::DeviceAxis::Pitch(_)))
+        {
+            // A view from an offset, or with a pitch, is part of its tensor; and an LX view holds
+            // no pitch (`Allocation::carries_pitch_on`), so the plan leaves the tensor in HBM.
             crate::placement::LxShare::Partial
         } else if Allocation::LxCoreLocal
             .carries_pitch_on(v.name, &v.pitched_dims())
@@ -4182,6 +4188,7 @@ pub fn emit_sdsc(
             OpInfo::Exx2Scale(bits) => exx2_consts(bits),
             // A `clip`'s bounds are its own data, written exactly as a table's constants are.
             OpInfo::Clip(bounds) => named_sen169_consts(bounds.named_words().into_iter()),
+            OpInfo::MaskValue(word) => named_sen169_consts([("maskval", word)].into_iter()),
             OpInfo::None | OpInfo::FusedEpilogue { .. } => Vec::new(),
         }
     };
@@ -6249,21 +6256,21 @@ pub struct TopKGeom {
 /// the scan would need the partial-reduce collision machinery the pair's fixtures never exercise).
 ///
 /// THE LAW, from the two fixtures plus the structure they expose:
-///   1. the ring = the largest divisor of `slots` that is ≤ 8 — BOTH fixtures carry
-///      `numWkSlicesPerDim_ {"out": 8}`, the only ring size any accepted top-k descriptor
-///      demonstrates, and the size that keeps the per-core `k_loop` ripple (the insertion sort
-///      over the core's k-vectorized internal tensors — `current_max`/`current_idx` are
-///      `internal_tensor`s of the OUTPUT's layout, so N slots per core is the vectorized ripple)
-///      at the depth the fixtures themselves run;
+///   1. the ring = [`ktir_core::ddl_binds::topk_ring`]: the smallest divisor of `slots` that
+///      leaves at most [`ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE`] slots a core — the per-core
+///      `k_loop` ripple (the insertion sort over the core's k-vectorized internal tensors,
+///      `current_max`/`current_idx`) holds that many, and a deeper one is MEASURED wrong on the
+///      card (see the constant);
 ///   2. then fill with the token-stick instances (`y` split at whole sticks) up to the budget —
 ///      the fixtures' `mb: 2, i: 2` played exactly this role (instance parallelism outside the
 ///      ring: the `core_to_core_communication` is scoped to the k dim, so cores in different
 ///      `y` slices never communicate and each runs its own ring);
 ///   3. NEVER `in` — the scan axis.
 ///
-/// At the fixtures' own geometry (candidates 64, slots 8, tokens 64 = one stick) this yields
-/// `{"out": 8}` against their `{"in": 1, "out": 8, "mb": 2, "y": 1, "i": 2}`: the ring matches
-/// verbatim, and the `mb`/`i` instance splits are the documented divergence — this builder has no
+/// At the pair fixtures' own geometry (candidates 64, slots 8, tokens 64 = one stick) this yields
+/// `{"out": 2}` against their hand-built `{"in": 1, "out": 8, "mb": 2, "y": 1, "i": 2}` (one slot
+/// a core, also within the limit); at the by-index fixture's 100 slots it yields its `{"out": 25}`
+/// verbatim. The `mb`/`i` instance splits are the documented divergence — this builder has no
 /// `mb`/`i` dims, because its `y` is already the multi-stick token axis those dims instanced.
 /// Pinned by `the_split_is_the_ring_first_then_token_sticks` in
 /// `tests/zz_the_topk_pair_matches_the_vendor_fixture.rs`.
@@ -6275,11 +6282,9 @@ fn topk_core_split(dims: &[ItDim], max_cores: u32) -> crate::work_split::Splits 
     };
     let slots = dim(crate::wire::Dim::Out).size.get();
     let sticks = dim(crate::wire::Dim::Y).size.get() / FP16_ELEMS_PER_STICK;
-    // (1) the ring: largest divisor of the slot count that is ≤ 8 (and inside the budget).
-    let ring = (1..=max_cores.min(8))
-        .filter(|d| slots.is_multiple_of(*d))
-        .max()
-        .unwrap_or(1);
+    // (1) the ring (none where no ring of the budget holds the slots: [`topk_template_plan`]
+    // refuses that plan by name).
+    let ring = ktir_core::ddl_binds::topk_ring(slots, max_cores).unwrap_or(1);
     // (2) the token instances: the LARGEST stick-count divisor that fits beside the ring — not a
     // power-of-two climb, because stick counts are often odd (a 320-token prefill is 5 sticks, and
     // `y: 3` at 192 tokens is as legal as `y: 2` at 128).
@@ -6346,6 +6351,47 @@ fn topk_opspec(
             geom
         ));
     }
+    let tiled = topk_template_plan(geom, 2)?;
+    let (plan, time_tile) = (tiled.plan, tiled.time_tile);
+    let input = TensorArg::<2>::new(
+        true,
+        in_name.to_string(),
+        Role::Input,
+        [Scale::Active, Scale::Active],
+        plan.iter_syms(["in", "y"]),
+        ["in", "y"],
+        "y",
+        Allocation::Hbm,
+    )
+    .map_err(|e| e.0)?;
+    let output = TensorArg::<2>::new(
+        false,
+        o_name.to_string(),
+        Role::Output,
+        [Scale::Active, Scale::Active],
+        plan.iter_syms(["out", "y"]),
+        ["out", "y"],
+        "y",
+        Allocation::Hbm,
+    )
+    .map_err(|e| e.0)?;
+    Ok(OpSpec::new(
+        member,
+        plan,
+        vec![AnyTensorArg::R2(input)],
+        AnyTensorArg::R2(output),
+    )
+    .map_err(|e| e.0)?
+    .with_time_tile(time_tile))
+}
+
+/// The work plan `topk.ddl` runs at over `geom`, for an op of `n_operands` resident tiles: the
+/// pair's dims and stick law, its ring split ([`topk_core_split`]) and its scan footprint guard.
+/// Every op the template serves ([`OpFunc::in_topk_template`]) runs at this plan.
+fn topk_template_plan(
+    geom: TopKGeom,
+    n_operands: u32,
+) -> Result<crate::ir::island::tiled_op::TiledOp, String> {
     let TopKGeom {
         candidates: in_elems,
         slots: out_elems,
@@ -6387,20 +6433,30 @@ fn topk_opspec(
             df: Df::Fp16,
         },
     ];
-    // LOWER to TileIR: the resident set is the 1 input + 1 output tile (n_operands = 2), tiled
-    // over the `y` token dim if it overflows LX — every y tile is an independent top-k over its
-    // own tokens, so time-tiling is semantically free. ⛔ THE SPLITTER IS THE PAIR'S OWN
-    // (`topk_core_split`), NOT `distribute_cores`: the ring-over-k law and the never-split-the-
-    // scan law are both outside `distribute_cores`' vocabulary.
+    // LOWER to TileIR: the resident set is the op's `n_operands` tiles (the pair's one input and
+    // one output; the keep's values, indices and output), tiled over the `y` token dim if it
+    // overflows LX — every y tile is an independent op over its own tokens, so time-tiling is
+    // semantically free. ⛔ THE SPLITTER IS THE TEMPLATE'S OWN (`topk_core_split`), NOT
+    // `distribute_cores`: the ring-over-k law and the never-split-the-scan law are both outside
+    // `distribute_cores`' vocabulary.
     let tile_op = crate::ir::island::tile_op::TileOp::new(
-        crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands: 2 },
+        crate::ir::island::tile_op::TileOpKind::PointwiseOrReduce { n_operands },
         &dims,
         Df::Fp16,
     );
     let tiled = tile_op
         .tile(crate::device_gen::whole(), topk_core_split, "y")
         .map_err(|e| e.0)?;
-    let (plan, time_tile) = (tiled.plan, tiled.time_tile);
+    let plan = &tiled.plan;
+    let per_core = out_elems / plan.split_of(crate::wire::Dim::Out).max(1);
+    if per_core > ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE {
+        return Err(format!(
+            "topk [in {in_elems}, out {out_elems}, y {y_elems}]: {per_core} slots a core — the \
+             template's ring holds at most {} a core (`TOPK_SLOTS_PER_CORE`), and no ring of the \
+             core budget leaves that few",
+            ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE
+        ));
+    }
     // ⛔ THE MIN-DATASTAGE FOOTPRINT GUARD — a runtime allocation refusal is a
     // build error (the user's law). The emitter pins the pair's datastage
     // minimum on `out` at ONE slot (the vendor fixtures' own per-core geometry;
@@ -6428,36 +6484,75 @@ fn topk_opspec(
             crate::superdsc_opspec::VENDOR_LX_SCHED_BYTES
         ));
     }
-    let input = TensorArg::<2>::new(
-        true,
-        in_name.to_string(),
-        Role::Input,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["in", "y"]),
-        ["in", "y"],
-        "y",
-        Allocation::Hbm,
-    )
-    .map_err(|e| e.0)?;
-    let output = TensorArg::<2>::new(
-        false,
-        o_name.to_string(),
-        Role::Output,
-        [Scale::Active, Scale::Active],
-        plan.iter_syms(["out", "y"]),
-        ["out", "y"],
-        "y",
-        Allocation::Hbm,
-    )
-    .map_err(|e| e.0)?;
+    Ok(tiled)
+}
+
+/// ⭐ THE BY-INDEX KEEP AS A DESCRIPTOR — `topk.ddl`'s masking leg (`OpFunc::KeepByIndex`) over a
+/// top-k pair's own indices: the values `[in, y]` and the pair's indices `[out, y]` in, the kept
+/// values `[in, y]` out, every operand sticked on the tokens `y`, at the template's plan
+/// ([`topk_template_plan`]). Every element the indices do not name is `maskval`.
+fn keepbyindex_opspec(geom: TopKGeom, t: KeepByIndexTensors<'_>, maskval: f32) -> Result<OpSpec, String> {
+    let KeepByIndexTensors {
+        values,
+        indices,
+        out: o_name,
+    } = t;
+    let tiled = topk_template_plan(geom, 3)?;
+    let (plan, time_tile) = (tiled.plan, tiled.time_tile);
+    let arg = |input: bool, name: &str, role: Role, dims: [&'static str; 2]| {
+        TensorArg::<2>::new(
+            input,
+            name.to_string(),
+            role,
+            [Scale::Active, Scale::Active],
+            plan.iter_syms(dims),
+            dims,
+            "y",
+            Allocation::Hbm,
+        )
+        .map_err(|e| e.0)
+    };
+    // THE ROLES ARE THE LAYOUTS', NOT THE DATA'S DIRECTION — the vendor's own descriptor
+    // (`ddc/ddl_templates/test/sdsc_maskbyindex.json`, the same template's sibling): the indices
+    // ride the OUTPUT role (`[out, mb]`, the pair's output layout they were written in), and the
+    // kept values ride the INPUT role (`[in, mb]`, `topk.ddl:25`'s `%global_layout_input`). Its
+    // ring is over `out` (`numWkSlicesPerDim_ {"out": 25}` at 100 slots), which the kept values do
+    // not carry: the template's ring end core alone writes them (`topk.ddl:292-293`).
+    let values = arg(true, values, Role::Input, ["in", "y"])?;
+    let indices = arg(true, indices, Role::Output, ["out", "y"])?;
+    let output = arg(false, o_name, Role::Input, ["in", "y"])?;
     Ok(OpSpec::new(
-        member,
+        OpFunc::KeepByIndex,
         plan,
-        vec![AnyTensorArg::R2(input)],
+        vec![AnyTensorArg::R2(values), AnyTensorArg::R2(indices)],
         AnyTensorArg::R2(output),
     )
     .map_err(|e| e.0)?
-    .with_time_tile(time_tile))
+    .with_time_tile(time_tile)
+    .with_op_info(OpInfo::MaskValue(sen169_bits(maskval))))
+}
+
+/// The three tensors of a by-index keep, each named for its role so they cannot be handed over
+/// swapped: the values `[in, y]`, the pair's indices `[out, y]`, the kept values `[in, y]`.
+#[derive(Clone, Copy, Debug)]
+pub struct KeepByIndexTensors<'a> {
+    pub values: &'a str,
+    pub indices: &'a str,
+    pub out: &'a str,
+}
+
+/// [`keepbyindex_opspec`] assembled, as a `Result` naming the producer's op.
+pub fn try_assemble_keepbyindex<T: crate::collective::Tp>(
+    op_name: &str,
+    geom: TopKGeom,
+    tensors: KeepByIndexTensors<'_>,
+    maskval: f32,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<EmittedOp<T>, String> {
+    let op = keepbyindex_opspec(geom, tensors, maskval)?;
+    let folds = SdscFoldSet::new(op.iter.cores_used());
+    emit_sdsc_tiled(op_name, &op, &folds, sym_id_base, layout).map_err(|e| e.0)
 }
 
 /// [`topk_opspec`] assembled — the `#[forward]` form, for callers inside an expansion where a
@@ -7078,6 +7173,7 @@ pub fn op_func_from_str(s: &str) -> OpFunc {
         "where3" => OpFunc::Where3,
         "topkindex" => OpFunc::TopKIndex,
         "topkvalue" => OpFunc::TopKValue,
+        "keepbyindex" => OpFunc::KeepByIndex,
         other => panic!(
             "op_func_from_str: unknown op name {other:?} — would have silently become `add` \
              (wrong op). Add an explicit arm or fix the caller."
@@ -7127,7 +7223,17 @@ pub(crate) mod bmm_site {
 /// clamp ever fires for the reduce path. The result is used as the LOW 16 bits of a u32
 /// (NOT replicated — the const element type is fp16; see the call site).
 pub fn sen169_bits(v: f32) -> u16 {
-    if v == 0.0 || !v.is_finite() {
+    // ±∞ is SEN169's reserved exponent field 63 with a zero mantissa (`topk.ddl:51`: "fp16 host
+    // -inf is 0xFE00"); a finite value saturates to field 62 below.
+    if v.is_infinite() {
+        return (u16::from(v.is_sign_negative()) << 15) | (63 << 9);
+    }
+    // NaN is the same reserved field with a non-zero mantissa (`topk.ddl:55`: `0xFFFF`, the NaN
+    // that "fails every compare").
+    if v.is_nan() {
+        return (u16::from(v.is_sign_negative()) << 15) | (63 << 9) | 0x1FF;
+    }
+    if v == 0.0 {
         return 0;
     }
     // INTEGER-BITS encoder (no libm log2/powi — that was a float leaf Kani could not verify AND needed
