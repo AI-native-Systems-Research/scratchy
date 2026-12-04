@@ -17,7 +17,7 @@
 //! surface is [`crate::runtime`]'s. This module is the sequencing: what to allocate, what to launch, in what
 //! order, with which base.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
@@ -842,6 +842,8 @@ struct Timers {
     rb_dmai: RbCycles,
     rb_dmao: RbCycles,
     rb_steps: u64,
+    /// Forwards whose every CB was attributed to its op ([`rb_attribute`]'s whole forwards).
+    rb_forwards: u64,
     rb_cbs: u64,
     /// Cumulative `rb_cbs` at the last periodic report — the count jumps a whole forward at a
     /// time (~162 CBs), so a plain `is_multiple_of` would skip its own thresholds and never fire.
@@ -855,10 +857,17 @@ struct Timers {
     /// a sharded world launches in this one process, and a single list interleaved all four
     /// ranks' launches and handed them to whichever rank drained first. Lives here, not on the
     /// executor, because the launch loop holds `self` immutably across the stream reference.
-    /// Cleared at the start of every step and zipped against the telemetry ring's id-sorted
-    /// op entries (compute CBs minus the DMA crossings) after the step's synchronize; see
+    /// ⭐ ONE SEQUENCE PER FORWARD, QUEUED IN LAUNCH ORDER. A pipelined prefill launches the
+    /// next chunk while the last is still on the card, and a middle chunk has no pick to drain
+    /// at, so a forward's CBs complete after the next forward has opened its own sequence. Each
+    /// forward pushes its sequence at [`forward_half`](Executor::forward_half); every
+    /// drain zips the oldest sequence against the oldest completed op entries once all of its
+    /// CBs have completed (the compute pipeline retires in submission order), and pops it. See
     /// [`rb_attribute`].
-    rb_seq: BTreeMap<usize, RbSeq>,
+    rb_seq: BTreeMap<usize, VecDeque<RbSeq>>,
+    /// One card's completed op entries (compute CBs minus the DMA crossings) that no whole
+    /// forward has claimed yet, id-sorted: the front of a forward still on the card.
+    rb_pending: BTreeMap<usize, Vec<flex_rs::rb_telemetry::RbTiming>>,
     forwards: i64,
     // ── #603 PR2 2c — the replay player's own decomposition. Recorded
     // UNCONDITIONALLY (a handful of Instants and counters per STEP, not per
@@ -3991,14 +4000,19 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     // average into each other. Recorded before the collect branch so a batched
                     // rung's CBs land here in the same submission order its single doorbell emits.
                     let mut t = timers();
-                    let seq = t.rb_seq.entry(self.card.telemetry_key()).or_default();
-                    for cb in &cbs {
-                        seq.push(match cb {
-                            BatchedCb::Compute(_) | BatchedCb::Consume(_) => {
-                                Some(((ops.len(), oi), op.label()))
-                            }
-                            BatchedCb::Send(_) | BatchedCb::Wait { .. } => None,
-                        });
+                    let queue = t.rb_seq.entry(self.card.telemetry_key()).or_default();
+                    if queue.is_empty() {
+                        queue.push_back(RbSeq::new());
+                    }
+                    if let Some(seq) = queue.back_mut() {
+                        for cb in &cbs {
+                            seq.push(match cb {
+                                BatchedCb::Compute(_) | BatchedCb::Consume(_) => {
+                                    Some(((ops.len(), oi), op.label()))
+                                }
+                                BatchedCb::Send(_) | BatchedCb::Wait { .. } => None,
+                            });
+                        }
                     }
                 }
                 if collect {
@@ -4654,21 +4668,18 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     //  Predict
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Attribute this forward's harvested RB timings to the ops that launched them, and report on
-    /// the same cadence `group_time` does. The completion thread records every CB's five device
-    /// cycle counts as it completes (`flex_rs::rb_telemetry`), so after the step's `synchronize`
-    /// — the one the step already performs, no extra drain — the ring holds exactly this
-    /// forward's CBs. Op compute entries (DMA crossings excluded by
-    /// [`flex_rs::rb_telemetry::RbTiming::dma`]) sorted by
-    /// submission id zip 1:1 against [`Timers::rb_seq`], which the launch loop filled in the same
-    /// order. This is the attribution `group_time`/`prefix_time` pay ~11% of decode to estimate,
-    /// read for free instead.
+    /// Attribute the harvested RB timings of every forward whose CBs have all completed to the
+    /// ops that launched them, and report on the same cadence `group_time` does. The completion
+    /// thread records every CB's five device cycle counts as it completes
+    /// (`flex_rs::rb_telemetry`); this drains them at a pick and at each forward's start, so a
+    /// pipelined prefill's middle chunks, which no pick drains, are attributed too. Op compute
+    /// entries (DMA crossings excluded by [`flex_rs::rb_telemetry::RbTiming::dma`]) sorted by
+    /// submission id zip 1:1 against the oldest queued [`Timers::rb_seq`], which the launch loop
+    /// filled in the same order. This is the attribution `group_time`/`prefix_time` pay ~11% of
+    /// decode to estimate, read for free instead.
     fn rb_attribute(&mut self) {
-        let seq = timers()
-            .rb_seq
-            .remove(&self.card.telemetry_key())
-            .unwrap_or_default();
-        let mut entries = flex_rs::rb_telemetry::drain_source(self.card.telemetry_key());
+        let key = self.card.telemetry_key();
+        let mut entries = flex_rs::rb_telemetry::drain_source(key);
         let mut t = timers();
         t.rb_steps += 1;
         // The DMA crossings belong to no op — the preamble-H2D and logits-D2H — so they
@@ -4815,52 +4826,77 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         entries.retain(|e| {
             matches!(e.pipeline, flex_rs::scheduler::PipelineId::Compute) && e.dma.is_none()
         });
-        entries.sort_unstable_by_key(|e| e.id);
-        if entries.len() != seq.len() {
-            // LOUD, NOT SILENT: a mismatch means per-op attribution would be WRONG, not merely
-            // missing — a rotated ring loses launches from its front. (The DMA crossings
-            // are NOT a mismatch source anymore: `dma` excludes them above.) Skip the
-            // attribution entirely; the DMA totals above stay honest either way.
-            eprintln!(
-                "[sdsc-rbtime] sequence mismatch: {} completed compute CBs vs {} recorded \
-                 launches — per-op attribution SKIPPED for this forward",
-                entries.len(),
-                seq.len()
-            );
-            return;
-        }
-        let zipped: Vec<_> = entries.iter().zip(seq).collect();
-        if t.rb_steps <= 3 {
-            let n = zipped.len();
-            for (i, (e, launch)) in zipped
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i < 20 || *i + 8 >= n)
-            {
-                let at = match launch {
-                    Some(((rung, oi), label)) => format!("op ({rung},{oi})  {label}"),
-                    None => "collective send/wait".to_string(),
-                };
+        // ⭐ EVERY WHOLE FORWARD, OLDEST FIRST. The drained entries join the ones an earlier drain
+        // left (a forward still on the card then); the compute pipeline retires in submission
+        // order, so the oldest queued sequence owns the oldest entries, and it is whole once its
+        // own count of them has completed.
+        let mut whole: Vec<(Vec<flex_rs::rb_telemetry::RbTiming>, RbSeq)> = Vec::new();
+        {
+            let Timers {
+                rb_seq, rb_pending, ..
+            } = &mut *t;
+            let pending = rb_pending.entry(key).or_default();
+            pending.extend(entries);
+            pending.sort_unstable_by_key(|e| e.id);
+            let queue = rb_seq.entry(key).or_default();
+            let owed: usize = queue.iter().map(Vec::len).sum();
+            if pending.len() > owed {
+                // LOUD, NOT SILENT: more completed compute CBs than every queued forward launched
+                // means a CB no launch recorded, so per-op attribution would be WRONG, not merely
+                // missing. Skip it and start over; the DMA totals above stay honest either way.
                 eprintln!(
-                    "[sdsc-rbtime] fwd {} rec {i} id {} slots {:?} power {}  {at}",
-                    t.rb_steps,
-                    e.id,
-                    e.rb.timestamps(),
-                    e.rb.power(),
+                    "[sdsc-rbtime] sequence mismatch: {} completed compute CBs vs {owed} recorded \
+                     launches over {} forwards — per-op attribution SKIPPED for them",
+                    pending.len(),
+                    queue.len()
                 );
+                pending.clear();
+                queue.clear();
+                return;
+            }
+            while let Some(n) = queue.front().map(Vec::len)
+                && pending.len() >= n
+                && let Some(seq) = queue.pop_front()
+            {
+                whole.push((pending.drain(..n).collect(), seq));
             }
         }
         let mut new_cbs = 0u64;
-        // A collective's send or wait is no op's: its CB kept the zip aligned and is billed nowhere.
-        for (e, ((rung, oi), label)) in zipped
-            .into_iter()
-            .filter_map(|(e, launch)| launch.map(|l| (e, l)))
-        {
-            let acc = t.rb_cycles.entry((rung, oi)).or_default();
-            acc.cycles.add_compute(e.rb);
-            new_cbs += 1;
-            if acc.label.is_empty() {
-                acc.label = label;
+        for (done, seq) in whole {
+            t.rb_forwards += 1;
+            let zipped: Vec<_> = done.iter().zip(seq).collect();
+            if t.rb_forwards <= 3 {
+                let n = zipped.len();
+                for (i, (e, launch)) in zipped
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i < 20 || *i + 8 >= n)
+                {
+                    let at = match launch {
+                        Some(((rung, oi), label)) => format!("op ({rung},{oi})  {label}"),
+                        None => "collective send/wait".to_string(),
+                    };
+                    eprintln!(
+                        "[sdsc-rbtime] fwd {} rec {i} id {} slots {:?} power {}  {at}",
+                        t.rb_forwards,
+                        e.id,
+                        e.rb.timestamps(),
+                        e.rb.power(),
+                    );
+                }
+            }
+            // A collective's send or wait is no op's: its CB kept the zip aligned and is billed
+            // nowhere.
+            for (e, ((rung, oi), label)) in zipped
+                .into_iter()
+                .filter_map(|(e, launch)| launch.map(|l| (e, l)))
+            {
+                let acc = t.rb_cycles.entry((rung, oi)).or_default();
+                acc.cycles.add_compute(e.rb);
+                new_cbs += 1;
+                if acc.label.is_empty() {
+                    acc.label = label;
+                }
             }
         }
         t.rb_cbs += new_cbs;
@@ -4892,13 +4928,25 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         self.require_sources_filled()?;
 
-        // RB timing: start the forward's window empty. What is left in the ring now is
-        // pre-forward history (prepare's weight uploads belong to no op), and the launch
-        // sequence starts at zero.
+        // RB timing: open this forward's launch sequence behind every forward still owed its
+        // CBs. With a forward still on the card (a pipelined prefill's previous chunk), what the
+        // ring holds is that forward's, so it is attributed, not dropped. With none, what is left
+        // in the ring is pre-forward history (prepare's weight uploads belong to no op).
         if d.rb_time {
-            let _ = flex_rs::rb_telemetry::drain_source(self.card.telemetry_key());
+            let key = self.card.telemetry_key();
+            let owed = timers().rb_seq.get(&key).is_some_and(|q| !q.is_empty());
+            if owed {
+                self.rb_attribute();
+            } else {
+                let _ = flex_rs::rb_telemetry::drain_source(key);
+                timers().rb_pending.remove(&key);
+            }
+            timers()
+                .rb_seq
+                .entry(key)
+                .or_default()
+                .push_back(RbSeq::new());
         }
-        timers().rb_seq.remove(&self.card.telemetry_key());
 
         // The launch stream is the CARD'S, persistent for the process: the scheduler retires each
         // op's fence from its per-stream deque the moment that fence resolves
