@@ -21,7 +21,7 @@ use crate::OwnedTensor;
 use crate::kv_cache::KvCachePool;
 use scratchy_vision::{
     VisionConfig, bf16_slice_as_bytes, build_cu_seqlens_i32, i32_slice_as_bytes,
-    permute_rows_block_grouped_bf16, u32_slice_as_bytes,
+    permute_rows_block_grouped, u32_slice_as_bytes,
 };
 
 use crate::{EmbedPatch, ForwardCtx};
@@ -184,14 +184,14 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let (cos_to_upload, sin_to_upload);
         let (cos_buf, sin_buf);
         if let Some(wd) = window_dispatch.as_ref() {
-            cos_buf = permute_rows_block_grouped_bf16(
+            cos_buf = permute_rows_block_grouped(
                 &cos_host,
                 total_l,
                 half_rot,
                 cfg.spatial_merge_size as usize,
                 &wd.window_index,
             );
-            sin_buf = permute_rows_block_grouped_bf16(
+            sin_buf = permute_rows_block_grouped(
                 &sin_host,
                 total_l,
                 half_rot,
@@ -224,7 +224,7 @@ impl<W: VisionArchWeights> MultimodalForward for VisionWrapper<W> {
         let freqs_buf: Option<GpuTensor> = {
             let freqs_nat = cfg.build_rope_freqs_f32(&grid_thw, total_l);
             let freqs_final = match window_dispatch.as_ref() {
-                Some(wd) => scratchy_vision::permute_rows_block_grouped_f32(
+                Some(wd) => scratchy_vision::permute_rows_block_grouped(
                     &freqs_nat,
                     total_l,
                     half_rot,
