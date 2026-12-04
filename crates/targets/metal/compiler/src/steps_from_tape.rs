@@ -2728,7 +2728,7 @@ fn offset(gain: GainConvention) -> st::GainOffset {
 /// The MLX qmv batch limit for an affine-quantized matmul, from the target's table — fixed at M4
 /// whatever the generation class the bake targets.
 fn affine_qmm_vector_limit(k: u32, n: u32) -> u32 {
-    use scratchy_target_metal::targets::AppleSiliconGen;
+    use scratchy_target_metal::tape::targets::AppleSiliconGen;
     scratchy_target_metal::quantized::get_qmv_batch_limit(k, n, AppleSiliconGen::M4)
 }
 

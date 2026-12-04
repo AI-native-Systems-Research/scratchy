@@ -126,9 +126,14 @@ kernel void moe_group_offsets(
 // indices_pad[p]=e, and gather the token's x row into x_pad[p].
 // x is [bucket_m, K]; the token of pair i is i / MG_TOP_K. One
 // threadgroup row-block per pair (grid.y = MG_M), threads cover K.
+//
+// `Q8`: the rows the W4A8 grouped GEMM reads, already quantized
+// (`affine_w4a8_quant` layout: int8 xq[rows][K] then float2 qa[rows][K/64]),
+// so the tokens are quantized once, not once per expert copy. x holds the
+// bucket's MG_M / MG_TOP_K token rows; x_pad holds MG_MPAD_MAX padded rows.
 SCRATCHY_CONSTANT_OPTIONAL(int, MG_K, 4);
 
-template <typename T>
+template <typename T, bool Q8 = false>
 kernel void moe_group_scatter(
     const device uint* topk_inds [[buffer(0)]],
     const device uint* offset    [[buffer(1)]],
@@ -156,10 +161,24 @@ kernel void moe_group_scatter(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint p = p_shared;
   const uint token = i / uint(MG_TOP_K);
-  const device T* x_row = x + size_t(token) * uint(MG_K);
-  device T* xp_row = x_pad + size_t(p) * uint(MG_K);
-  for (uint d = tid.x; d < uint(MG_K); d += tgsz.x) {
-    xp_row[d] = x_row[d];
+  if constexpr (Q8) {
+    const uint K = uint(MG_K), KC = K / 64, rows = uint(MG_M) / uint(MG_TOP_K);
+    const device uint4* src = (const device uint4*)(x + size_t(token) * K);
+    device uint4* dst = (device uint4*)(x_pad + size_t(p) * K);
+    for (uint d = tid.x; d < K / 16; d += tgsz.x) {
+      dst[d] = src[d];
+    }
+    const device float2* qa = (const device float2*)(x + size_t(rows) * K) + size_t(token) * KC;
+    device float2* qa_pad = (device float2*)(x_pad + size_t(uint(MG_MPAD_MAX)) * K) + size_t(p) * KC;
+    for (uint c = tid.x; c < KC; c += tgsz.x) {
+      qa_pad[c] = qa[c];
+    }
+  } else {
+    const device T* x_row = x + size_t(token) * uint(MG_K);
+    device T* xp_row = x_pad + size_t(p) * uint(MG_K);
+    for (uint d = tid.x; d < uint(MG_K); d += tgsz.x) {
+      xp_row[d] = x_row[d];
+    }
   }
 }
 
@@ -169,50 +188,4 @@ kernel void moe_group_scatter(
 INST_MG_SCATTER(float16, half)
 INST_MG_SCATTER(bfloat16, bfloat)
 INST_MG_SCATTER(float32, float)
-
-// ── moe_group_scatter_q8 ───────────────────────────────────────────
-// `moe_group_scatter` for the W4A8 grouped GEMM: places each pair's
-// token row already quantized (`affine_w4a8_quant` layout: int8 xq[rows][K]
-// then float2 qa[rows][K/64]) at its padded slot, so the tokens are
-// quantized once, not once per expert copy. x holds the bucket's
-// MG_M / MG_TOP_K token rows; x_pad holds MG_MPAD_MAX padded rows.
-#if SCRATCHY_COMPILES(moe_group_scatter_q8)
-kernel void moe_group_scatter_q8(
-    const device uint* topk_inds [[buffer(0)]],
-    const device uint* offset    [[buffer(1)]],
-    const device uchar* x        [[buffer(2)]],
-    device atomic_uint* fill     [[buffer(3)]],
-    device uint*       pos       [[buffer(4)]],
-    device uint*       indices_pad [[buffer(5)]],
-    device uchar*      x_pad     [[buffer(6)]],
-    uint2 tid  [[thread_position_in_threadgroup]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tgsz [[threads_per_threadgroup]]) {
-  const uint i = tgid.y;
-  if (i >= uint(MG_M)) return;
-  threadgroup uint p_shared;
-  if (tid.x == 0) {
-    uint e = topk_inds[i];
-    uint p = (e < uint(MG_NUM_EXPERTS))
-        ? offset[e] + atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed)
-        : 0u;
-    pos[i] = p;
-    indices_pad[p] = e;
-    p_shared = p;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint p = p_shared;
-  const uint token = i / uint(MG_TOP_K);
-  const uint K = uint(MG_K), KC = K / 64, rows = uint(MG_M) / uint(MG_TOP_K);
-  const device uint4* src = (const device uint4*)(x + size_t(token) * K);
-  device uint4* dst = (device uint4*)(x_pad + size_t(p) * K);
-  for (uint d = tid.x; d < K / 16; d += tgsz.x) {
-    dst[d] = src[d];
-  }
-  const device float2* qa = (const device float2*)(x + size_t(rows) * K) + size_t(token) * KC;
-  device float2* qa_pad = (device float2*)(x_pad + size_t(uint(MG_MPAD_MAX)) * K) + size_t(p) * KC;
-  for (uint c = tid.x; c < KC; c += tgsz.x) {
-    qa_pad[c] = qa[c];
-  }
-}
-#endif
+SCRATCHY_KERNEL(moe_group_scatter_q8, moe_group_scatter<uchar, true>)

@@ -758,7 +758,7 @@ fn nax_paged_sinks_f16() {
         eprintln!("nax paged sinks: no Metal device, skipped");
         return;
     };
-    if !scratchy_target_metal::targets::is_nax_capable(di.profile.generation) {
+    if !scratchy_target_metal::tape::targets::is_nax_capable(di.profile.generation) {
         eprintln!(
             "nax paged sinks: non-NAX GPU ({:?}), skipped",
             di.profile.generation

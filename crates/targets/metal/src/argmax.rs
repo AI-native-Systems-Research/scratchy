@@ -56,7 +56,15 @@ pub fn encode_argmax_into_mtl4(
     arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_argmax_into_mtl4_inner(&kernels.argmax, encoder, arg_table, batch, "argmax")
+    encode_after_forward_into_mtl4(
+        &kernels.argmax,
+        encoder,
+        arg_table,
+        batch,
+        ARGMAX_DEFAULT_TG_SIZE,
+        "argmax",
+        "batch",
+    )
 }
 
 /// Phase 6 dual-write argmax — writes argmax to TWO buffers in one
@@ -72,21 +80,28 @@ pub fn encode_argmax_dual_write_into_mtl4(
     arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
     batch: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_argmax_into_mtl4_inner(
+    encode_after_forward_into_mtl4(
         &kernels.dual_write,
         encoder,
         arg_table,
         batch,
+        ARGMAX_DEFAULT_TG_SIZE,
         "argmax_dual_write",
+        "batch",
     )
 }
 
-fn encode_argmax_into_mtl4_inner(
+/// Appends one row-parallel pass over the forward's logits onto its MTL4 compute encoder:
+/// `rows` threadgroups of `threads` each, behind a barrier on the forward's last write. Argmax
+/// and the grammar mask share it; `name` and `rows_name` spell the refusal of zero rows.
+pub(crate) fn encode_after_forward_into_mtl4(
     pipeline: &ComputePipelineState,
     encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
     arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
-    batch: u32,
+    rows: u32,
+    threads: usize,
     name: &'static str,
+    rows_name: &'static str,
 ) -> Result<(), MetalStreamError> {
     use objc2_metal::{
         MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
@@ -95,29 +110,25 @@ fn encode_argmax_into_mtl4_inner(
     // is on the `MTL4CommandEncoder` super-trait; the `as _`
     // imports above bring its methods into scope on the
     // `&ProtocolObject<dyn MTL4ComputeCommandEncoder>` we received.
-    if batch == 0 {
+    if rows == 0 {
         return Err(MetalStreamError::ShaderCompilationFailed(format!(
-            "{name} encode: batch=0"
+            "{name} encode: {rows_name}=0"
         )));
     }
-    // **Barrier before argmax** — this kernel reads the lm_head output
-    // (the forward encoder's last write). MTL4 compute encoders do
-    // NOT auto-serialize same-encoder dispatches; without this
-    // barrier argmax can fire concurrently with the forward's tail
-    // dispatches and read stale logits. Pre-fusion (when argmax ran
-    // on a separate command buffer with host wait) the host
-    // wait_until_completed acted as the barrier; once argmax was
-    // fused onto the forward encoder
-    // (`scratchy-serving-worker::gpu_worker::execute_model` followup hook),
-    // the implicit cross-CB sync was lost and the race surfaced as
-    // wrong first tokens for any forward whose tail writes target
-    // the lm_head output slot — most visibly the lm_head slice
+    // **Barrier before the pass** — it reads the lm_head output (the
+    // forward encoder's last write; the grammar mask also writes it, and
+    // the argmax after it then orders mask-write -> argmax-read with its
+    // own barrier). MTL4 compute encoders do NOT auto-serialize
+    // same-encoder dispatches: without this barrier the pass can fire
+    // concurrently with the forward's tail dispatches and read stale
+    // logits — wrong first tokens for any forward whose tail writes
+    // target the lm_head output slot, most visibly the lm_head slice
     // (`put_sampled_rows_back`) at single-seq prefill.
     //
     // `Device` visibility (cache-coherent): the forward's last
-    // store may live in L2 only; argmax loads from `device` address
+    // store may live in L2 only; the pass loads from `device` address
     // space and needs the store visible. Unlike the worker's
-    // intra-tape barriers (execution-only `None` wins there), argmax
+    // intra-tape barriers (execution-only `None` wins there), the pass
     // always needs Device because it crosses the implicit
     // producer/consumer boundary the worker's intra-tape
     // `barrier_before` flags don't model.
@@ -129,12 +140,12 @@ fn encode_argmax_into_mtl4_inner(
     encoder.setComputePipelineState(pipeline);
     encoder.setArgumentTable(Some(arg_table));
     let threadgroups = MTLSize {
-        width: batch as usize,
+        width: rows as usize,
         height: 1,
         depth: 1,
     };
     let threads_per_tg = MTLSize {
-        width: ARGMAX_DEFAULT_TG_SIZE,
+        width: threads,
         height: 1,
         depth: 1,
     };

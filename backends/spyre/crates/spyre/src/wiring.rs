@@ -2390,21 +2390,19 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
     }
 }
 
-/// [`TpForward::slice_source_bytes`] once the source's law is known.
-fn cut_source_bytes<T: crate::bundle_code::collective::World>(
+/// The checks and the byte layout both cuts share, for every law but `Whole` (which
+/// each cut serves before reading a byte): the source holds `rows × cols` elements of
+/// `elem` bytes, the world divides the split, and a gemm weight's disk order is the
+/// transpose of its logical one, so its row and column laws swap.
+fn source_layout<T: crate::bundle_code::collective::World>(
     shard: SourceShard,
-    me: crate::bundle_code::collective::Rank<T>,
     id: u32,
     full: &[u8],
     elem: usize,
     whole: (u32, u32),
     is_gemm: bool,
-) -> Result<Vec<u8>, SliceRefusal> {
+) -> Result<(scratchy_subtile::subtile_ir::SourceShape, SourceShard), SliceRefusal> {
     use scratchy_subtile::subtile_ir::SourceShape;
-    use scratchy_subtile::tensor_parallel::slice_source;
-    if shard == SourceShard::Whole {
-        return Ok(full.to_vec());
-    }
     let (rows, cols) = whole;
     let want = rows as usize * cols as usize * elem;
     if full.len() != want {
@@ -2434,21 +2432,37 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             cols,
         });
     }
-    // The bytes' own layout: a gemm weight's disk order is the transpose of its logical one.
-    let (shape, shard) = if is_gemm {
-        let disk = SourceShape::lit(cols, rows);
-        match shard {
-            SourceShard::Rows => (disk, SourceShard::Cols),
-            SourceShard::Cols => (disk, SourceShard::Rows),
-            SourceShard::ColBlocks { block } => (disk, SourceShard::RowBlocks { block }),
-            SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
-            // Rank 0 holds the value and every other rank zeros, in either byte order.
-            SourceShard::Whole | SourceShard::Partial => (disk, shard),
-            SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
-        }
-    } else {
-        (SourceShape::lit(rows, cols), shard)
-    };
+    if !is_gemm {
+        return Ok((SourceShape::lit(rows, cols), shard));
+    }
+    let disk = SourceShape::lit(cols, rows);
+    match shard {
+        SourceShard::Rows => Ok((disk, SourceShard::Cols)),
+        SourceShard::Cols => Ok((disk, SourceShard::Rows)),
+        SourceShard::ColBlocks { block } => Ok((disk, SourceShard::RowBlocks { block })),
+        SourceShard::RowBlocks { block } => Ok((disk, SourceShard::ColBlocks { block })),
+        // Rank 0 holds the value and every other rank zeros, in either byte order.
+        SourceShard::Whole | SourceShard::Partial => Ok((disk, shard)),
+        SourceShard::HeadRows { .. } => Err(SliceRefusal::HeadSplitGemm { id }),
+    }
+}
+
+/// [`TpForward::slice_source_bytes`] once the source's law is known.
+fn cut_source_bytes<T: crate::bundle_code::collective::World>(
+    shard: SourceShard,
+    me: crate::bundle_code::collective::Rank<T>,
+    id: u32,
+    full: &[u8],
+    elem: usize,
+    whole: (u32, u32),
+    is_gemm: bool,
+) -> Result<Vec<u8>, SliceRefusal> {
+    use scratchy_subtile::subtile_ir::SourceShape;
+    use scratchy_subtile::tensor_parallel::slice_source;
+    if shard == SourceShard::Whole {
+        return Ok(full.to_vec());
+    }
+    let (shape, shard) = source_layout::<T>(shard, id, full, elem, whole, is_gemm)?;
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         full: &[u8],
         shape: SourceShape,
@@ -2495,55 +2509,11 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
     if shard == SourceShard::Whole {
         return Ok(AllRanksCut::Whole);
     }
-    let (rows, cols) = whole;
-    let want = rows as usize * cols as usize * elem;
-    if full.len() != want {
-        return Err(SliceRefusal::Size {
-            id,
-            bytes: full.len(),
-            want,
-        });
-    }
-    let w = T::RANKS;
-    let divides = match shard {
-        SourceShard::Whole
-        | SourceShard::Partial
-        | SourceShard::ColBlocks { .. }
-        | SourceShard::RowBlocks { .. } => true,
-        SourceShard::Rows => rows.is_multiple_of(w),
-        SourceShard::Cols => cols.is_multiple_of(w),
-        SourceShard::HeadRows { heads } => {
-            heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
-        }
-    };
-    if !divides {
-        return Err(SliceRefusal::Indivisible {
-            id,
-            shard,
-            rows,
-            cols,
-        });
-    }
+    let (shape, shard) = source_layout::<T>(shard, id, full, elem, whole, is_gemm)?;
+    // The caller serves Partial from one shared backing, in either byte order.
     if shard == SourceShard::Partial {
         return Ok(AllRanksCut::Partial);
     }
-    // The bytes' own layout: a gemm weight's disk order is the transpose of its logical
-    // one — the same mapping the per-rank cut applies, rank-independent.
-    let (shape, shard) = if is_gemm {
-        let disk = SourceShape::lit(cols, rows);
-        match shard {
-            SourceShard::Rows => (disk, SourceShard::Cols),
-            SourceShard::Cols => (disk, SourceShard::Rows),
-            SourceShard::ColBlocks { block } => (disk, SourceShard::RowBlocks { block }),
-            SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
-            // The caller serves Whole and Partial from one shared backing, in either
-            // byte order.
-            SourceShard::Whole | SourceShard::Partial => (disk, shard),
-            SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
-        }
-    } else {
-        (SourceShape::lit(rows, cols), shard)
-    };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         full: &[u8],
         shape: SourceShape,

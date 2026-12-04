@@ -29,6 +29,8 @@ crates/models/arch/
                            #   arch that isn't derivable from a verbatim config.json)
     quantizations.json     # optional — preset names this arch supports
     <size>-<preset>.overrides.json  # optional — per-(size, preset) drift
+    README.md              # optional — the prose on what this dir's arch.json
+                           #   and drift files state, and why (JSON carries none)
 ```
 
 - **`<size>.json`** — the upstream HuggingFace `config.json` for one

@@ -1,5 +1,4 @@
 {
-  "_comment": "MLX conversions of Google's drafter at 4-bit g32 (`mlx_lm.convert --q-group-size 32`, e.g. guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit) quantize its 23 linear and embedding modules at 4/32; the embedding its target lends is the target's 4/64. A per-module map is authoritative, so every module is listed.",
   "quantization_config": {
     "model.embed_tokens": {
       "bits": 4,

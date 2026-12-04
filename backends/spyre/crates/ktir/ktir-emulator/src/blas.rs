@@ -38,15 +38,33 @@ pub fn sgemm_rowmajor(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec
     feature = "blis"
 ))]
 pub fn sgemm_rowmajor(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
+    cblas_gemm::<KByN>(m, k, n, a, b)
+}
+
+/// `C(m×n) = A(m×k) · op(B)` through `cblas_sgemm`, `op(B)` being `B` stored `[k, n]` or
+/// `Bᵀ` of a `B` stored `[n, k]` (`transB = CblasTrans`, leading dimension `k`).
+#[cfg(any(
+    target_os = "macos",
+    feature = "openblas",
+    feature = "mkl",
+    feature = "blis"
+))]
+fn cblas_gemm<L: BLayout>(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     use cblas_sys::{CBLAS_LAYOUT, CBLAS_TRANSPOSE, cblas_sgemm};
+    let (trans_b, ldb) = if L::IS_NK {
+        (CBLAS_TRANSPOSE::CblasTrans, k)
+    } else {
+        (CBLAS_TRANSPOSE::CblasNoTrans, n)
+    };
     let mut c = vec![0.0f32; m * n];
-    // SAFETY: a has m*k elements, b has k*n, c has m*n; leading dimensions match
-    // the row-major contiguous layout (lda=k, ldb=n, ldc=n). All non-negative.
+    // SAFETY: a has m*k elements, b has k*n (stored [k,n], ldb=n, or [n,k] under
+    // CblasTrans, ldb=k), c has m*n; lda=k and ldc=n match the row-major contiguous
+    // layout. All non-negative.
     unsafe {
         cblas_sgemm(
             CBLAS_LAYOUT::CblasRowMajor,
             CBLAS_TRANSPOSE::CblasNoTrans,
-            CBLAS_TRANSPOSE::CblasNoTrans,
+            trans_b,
             m as i32,
             n as i32,
             k as i32,
@@ -54,7 +72,7 @@ pub fn sgemm_rowmajor(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec
             a.as_ptr(),
             k as i32,
             b.as_ptr(),
-            n as i32,
+            ldb as i32,
             0.0,
             c.as_mut_ptr(),
             n as i32,
@@ -66,12 +84,73 @@ pub fn sgemm_rowmajor(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec
 /// Portable reference GEMM — always available (also the oracle for the
 /// accelerate path's parity test).
 pub fn naive_sgemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
+    naive_gemm::<KByN>(m, k, n, a, b)
+}
+
+/// How a GEMM's `B` is stored: `[k, n]`, the product's own orientation ([`KByN`]), or `[n, k]`
+/// (the on-disk PyTorch `Linear` `[out, in]` layout, [`NByK`]), read as `Bᵀ` with no transpose
+/// of the data. Sealed: these two are the layouts.
+trait BLayout: sealed::Sealed {
+    /// `op(B)[kk, j]`'s index into `B`'s storage.
+    fn b_index(kk: usize, j: usize, k: usize, n: usize) -> usize;
+    /// Whether `B` is stored `[n, k]`, which picks cblas's transpose flag and leading dimension.
+    #[cfg(any(
+        target_os = "macos",
+        feature = "openblas",
+        feature = "mkl",
+        feature = "blis"
+    ))]
+    const IS_NK: bool;
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::KByN {}
+    impl Sealed for super::NByK {}
+}
+
+/// `B` stored `[k, n]`. A layout is a type, never a value.
+enum KByN {}
+/// `B` stored `[n, k]`, read as `Bᵀ`.
+enum NByK {}
+
+impl BLayout for KByN {
+    #[inline(always)]
+    fn b_index(kk: usize, j: usize, _k: usize, n: usize) -> usize {
+        kk * n + j
+    }
+    #[cfg(any(
+        target_os = "macos",
+        feature = "openblas",
+        feature = "mkl",
+        feature = "blis"
+    ))]
+    const IS_NK: bool = false;
+}
+
+impl BLayout for NByK {
+    #[inline(always)]
+    fn b_index(kk: usize, j: usize, k: usize, _n: usize) -> usize {
+        j * k + kk
+    }
+    #[cfg(any(
+        target_os = "macos",
+        feature = "openblas",
+        feature = "mkl",
+        feature = "blis"
+    ))]
+    const IS_NK: bool = true;
+}
+
+/// `C(m×n) = A(m×k) · op(B)`, the naive loop both reference GEMMs run: each output
+/// is one `A` row dotted with one column of `op(B)`, accumulated over `k` in order.
+fn naive_gemm<L: BLayout>(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     let mut c = vec![0.0f32; m * n];
     for i in 0..m {
         for j in 0..n {
             let mut acc = 0.0f32;
             for kk in 0..k {
-                acc += a[i * k + kk] * b[kk * n + j];
+                acc += a[i * k + kk] * b[L::b_index(kk, j, k, n)];
             }
             c[i * n + j] = acc;
         }
@@ -103,45 +182,12 @@ pub fn sgemm_rowmajor_bt(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> 
     feature = "blis"
 ))]
 pub fn sgemm_rowmajor_bt(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
-    use cblas_sys::{CBLAS_LAYOUT, CBLAS_TRANSPOSE, cblas_sgemm};
-    let mut c = vec![0.0f32; m * n];
-    // SAFETY: a has m*k, b has n*k, c has m*n. B is transposed (op = CblasTrans),
-    // stored row-major [n,k] so its leading dimension is k. lda=k, ldb=k, ldc=n —
-    // all non-negative and matching the buffers.
-    unsafe {
-        cblas_sgemm(
-            CBLAS_LAYOUT::CblasRowMajor,
-            CBLAS_TRANSPOSE::CblasNoTrans,
-            CBLAS_TRANSPOSE::CblasTrans,
-            m as i32,
-            n as i32,
-            k as i32,
-            1.0,
-            a.as_ptr(),
-            k as i32,
-            b.as_ptr(),
-            k as i32,
-            0.0,
-            c.as_mut_ptr(),
-            n as i32,
-        );
-    }
-    c
+    cblas_gemm::<NByK>(m, k, n, a, b)
 }
 
 /// Portable reference for the transpose-B GEMM (oracle for the cblas path).
 pub fn naive_sgemm_bt(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
-    let mut c = vec![0.0f32; m * n];
-    for i in 0..m {
-        for j in 0..n {
-            let mut acc = 0.0f32;
-            for kk in 0..k {
-                acc += a[i * k + kk] * b[j * k + kk];
-            }
-            c[i * n + j] = acc;
-        }
-    }
-    c
+    naive_gemm::<NByK>(m, k, n, a, b)
 }
 
 // ===========================================================================
@@ -180,20 +226,38 @@ pub fn sgemv_rowmajor(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     feature = "blis"
 ))]
 pub fn sgemv_rowmajor(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
+    cblas_gemv::<KByN>(k, n, a, b)
+}
+
+/// `y(n) = a(k) · op(B)` through `cblas_sgemv`. A `B` stored `[k, n]` is the
+/// transposed product of the `k × n` matrix (`CblasTrans`, lda = n); one stored
+/// `[n, k]` is the plain product of the `n × k` matrix (`CblasNoTrans`, lda = k).
+#[cfg(any(
+    target_os = "macos",
+    feature = "openblas",
+    feature = "mkl",
+    feature = "blis"
+))]
+fn cblas_gemv<L: BLayout>(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     use cblas_sys::{CBLAS_LAYOUT, CBLAS_TRANSPOSE, cblas_sgemv};
+    let (trans, rows, cols) = if L::IS_NK {
+        (CBLAS_TRANSPOSE::CblasNoTrans, n, k)
+    } else {
+        (CBLAS_TRANSPOSE::CblasTrans, k, n)
+    };
     let mut y = vec![0.0f32; n];
-    // SAFETY: B is row-major [k, n] (lda = n), a has k elems, y has n. With
-    // CblasTrans the routine computes y = Bᵀ·a (the [k,n]→[n] contraction over
-    // the leading axis), matching sgemm_rowmajor's m=1 row. All dims non-negative.
+    // SAFETY: B is row-major [rows, cols] (lda = cols) with rows·cols = k·n, a has k
+    // elems, y has n: CblasTrans computes y = Bᵀ·a over [k,n], CblasNoTrans y = B·a
+    // over [n,k] — the m=1 row of the matching GEMM either way. All dims non-negative.
     unsafe {
         cblas_sgemv(
             CBLAS_LAYOUT::CblasRowMajor,
-            CBLAS_TRANSPOSE::CblasTrans,
-            k as i32,
-            n as i32,
+            trans,
+            rows as i32,
+            cols as i32,
             1.0,
             b.as_ptr(),
-            n as i32,
+            cols as i32,
             a.as_ptr(),
             1,
             0.0,
@@ -241,28 +305,7 @@ pub fn sgemv_rowmajor_bt(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
     feature = "blis"
 ))]
 pub fn sgemv_rowmajor_bt(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
-    use cblas_sys::{CBLAS_LAYOUT, CBLAS_TRANSPOSE, cblas_sgemv};
-    let mut y = vec![0.0f32; n];
-    // SAFETY: B is row-major [n, k] (lda = k), a has k elems, y has n. CblasNoTrans
-    // computes y = B·a — each y[j] is the dot of a with B's row j — exactly the
-    // m=1 row of sgemm_rowmajor_bt. All dims non-negative.
-    unsafe {
-        cblas_sgemv(
-            CBLAS_LAYOUT::CblasRowMajor,
-            CBLAS_TRANSPOSE::CblasNoTrans,
-            n as i32,
-            k as i32,
-            1.0,
-            b.as_ptr(),
-            k as i32,
-            a.as_ptr(),
-            1,
-            0.0,
-            y.as_mut_ptr(),
-            1,
-        );
-    }
-    y
+    cblas_gemv::<NByK>(k, n, a, b)
 }
 
 /// Portable reference for the transpose-B GEMV (oracle for the cblas path).

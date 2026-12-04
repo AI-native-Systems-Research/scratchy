@@ -144,6 +144,68 @@ fn irtype<'a>(t: &IrType, a: &'a Arena) -> Result<KIrType<'a>> {
 // Affine
 //===----------------------------------------------------------------------===//
 
+/// The wrapper an `affine_map<...>` or `affine_set<...>` attribute is written in: its
+/// prefix, the separator between the dimension list and the terms, and the name a
+/// refusal calls it by.
+struct AffineSyntax {
+    prefix: &'static str,
+    separator: &'static str,
+    noun: &'static str,
+}
+
+/// An affine attribute's dimension count and its non-empty, trimmed terms.
+struct AffineText<'t> {
+    num_dims: usize,
+    terms: Vec<&'t str>,
+}
+
+impl AffineSyntax {
+    /// `affine_map<(d0, ..) -> (results)>`.
+    const MAP: Self = Self {
+        prefix: "affine_map<",
+        separator: "->",
+        noun: "affine map",
+    };
+    /// `affine_set<(d0, ..) : (clauses)>`.
+    const SET: Self = Self {
+        prefix: "affine_set<",
+        separator: ":",
+        noun: "affine set",
+    };
+
+    /// Split `text` into its dimension count and its comma-separated terms. The
+    /// wrapper is optional; a missing separator is refused with the text.
+    fn read<'t>(&self, text: &'t str) -> Result<AffineText<'t>> {
+        let body = text
+            .trim()
+            .strip_prefix(self.prefix)
+            .and_then(|s| s.strip_suffix('>'))
+            .unwrap_or(text.trim());
+        let (dims, terms) = body.split_once(self.separator).ok_or_else(|| {
+            refuse(format!(
+                "{} `{text}` has no `{}`",
+                self.noun, self.separator
+            ))
+        })?;
+        let num_dims = dims
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        let terms = terms
+            .trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        Ok(AffineText { num_dims, terms })
+    }
+}
+
 /// The bare-`dN` result list our passes emit, as their `AffineMap`.
 ///
 /// # THE SUBSET IS DELIBERATE AND IT IS CHECKED
@@ -155,34 +217,9 @@ fn irtype<'a>(t: &IrType, a: &'a Arena) -> Result<KIrType<'a>> {
 /// test covers. Their `affine.rs` is 1,378 lines; a partial reimplementation of it here
 /// that silently mishandles a `floordiv` would be the worst of the options.
 pub fn affine_map<'a>(text: &str, a: &'a Arena) -> Result<KMap<'a>> {
-    let body = text
-        .trim()
-        .strip_prefix("affine_map<")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(text.trim());
-    let (dims, results) = body
-        .split_once("->")
-        .ok_or_else(|| refuse(format!("affine map `{text}` has no `->`")))?;
-
-    let num_dims = dims
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .count();
-
+    let AffineText { num_dims, terms } = AffineSyntax::MAP.read(text)?;
     let mut exprs = Vec::new();
-    for r in results
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-    {
-        let r = r.trim();
-        if r.is_empty() {
-            continue;
-        }
+    for r in terms {
         exprs.push(affine_result(r, text, num_dims, a)?);
     }
     Ok(KMap {
@@ -252,34 +289,9 @@ fn affine_result<'a>(term: &str, whole: &str, num_dims: usize, a: &'a Arena) -> 
 /// >= 0`, the same convention, so each clause maps one-to-one. Anything else -- an
 /// > equality, a symbol, a product -- is refused by name.
 pub fn affine_set<'a>(text: &str, a: &'a Arena) -> Result<KSet<'a>> {
-    let body = text
-        .trim()
-        .strip_prefix("affine_set<")
-        .and_then(|s| s.strip_suffix('>'))
-        .unwrap_or(text.trim());
-    let (dims, clauses) = body
-        .split_once(':')
-        .ok_or_else(|| refuse(format!("affine set `{text}` has no `:`")))?;
-
-    let num_dims = dims
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-        .filter(|s| !s.trim().is_empty())
-        .count();
-
+    let AffineText { num_dims, terms } = AffineSyntax::SET.read(text)?;
     let mut out = Vec::new();
-    for c in clauses
-        .trim()
-        .trim_start_matches('(')
-        .trim_end_matches(')')
-        .split(',')
-    {
-        let c = c.trim();
-        if c.is_empty() {
-            continue;
-        }
+    for c in terms {
         let lhs = c.strip_suffix(">= 0").map(str::trim).ok_or_else(|| {
             refuse(format!(
                 "affine set `{text}`: clause `{c}` is not `<expr> >= 0`. These passes emit \

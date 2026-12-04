@@ -163,8 +163,8 @@ fn spilled_weight_spans(
 use crate::card::pool::*;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
-use scratchy_serving_worker::worker_factory::resolve_model_path;
+use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker_factory::resolve_model_path;
 
 /// Parsed per-program metadata + the owned manifest (kept alive for the shared
 /// session) + model-level dims. No weights, no session — the caller builds those

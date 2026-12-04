@@ -17,8 +17,8 @@ use ::objc2::runtime::ProtocolObject;
 use ::objc2_metal::{MTL4ArgumentTable, MTLBuffer};
 
 use super::__re::{ComputePipelineState, Device, MTL4ArgumentTableDescriptor, MTLDevice, MTLSize};
-use super::lowered::Fence;
 use super::worker::BucketStep;
+use crate::tape::lowered::Fence;
 
 /// MTL4 argument-table buffer-binding slot cap. The Metal runtime
 /// enforces 31; we exit baking with `None` if any kernel asks for
@@ -37,17 +37,17 @@ pub struct Mtl4Step {
     /// Kernel id of this step's dispatches (one kernel per Dispatch step;
     /// coalescing requires same pipeline = same kernel). Used for
     /// the per-dispatch timing print label.
-    pub kernel: super::lowered::StepKernel,
+    pub kernel: crate::tape::lowered::StepKernel,
     pub pipeline: ComputePipelineState,
     pub tables: Vec<Retained<ProtocolObject<dyn MTL4ArgumentTable>>>,
     pub dispatches: Vec<(MTLSize, MTLSize)>,
     /// Parallel to `dispatches`: optional per-dispatch m-axis scaling
     /// hint. When `Some`, the runtime patches the named axis of
     /// `dispatches[i].0` proportionally with actual `num_tokens`
-    /// (see [`super::lowered::MScaling`]), shrinking the grid from
+    /// (see [`crate::tape::lowered::MScaling`]), shrinking the grid from
     /// the `bucket_m`-baked baseline down to the actual M of this
     /// forward.
-    pub m_scaling: Vec<Option<super::lowered::MScaling>>,
+    pub m_scaling: Vec<Option<crate::tape::lowered::MScaling>>,
     /// The fence before each sub-dispatch (parallel to `tables` /
     /// `dispatches`). Sourced from the macro-emitted
     /// `LoweredMetalTape::barrier_before` — no runtime analysis. The
@@ -61,7 +61,7 @@ pub struct Mtl4Step {
     /// when the live `num_seqs` doesn't match — used by the
     /// lm_head slice + fallback pair so the right path fires
     /// based on whether the bucket holds one sequence or many.
-    pub runtime_gate: Vec<Option<super::lowered::RuntimeGate>>,
+    pub runtime_gate: Vec<Option<crate::tape::lowered::RuntimeGate>>,
 }
 
 // Mtl4Step holds `Retained<ProtocolObject<dyn MTL4ArgumentTable>>`s,
@@ -106,7 +106,7 @@ pub struct KernelTimeHeap {
     /// dispatches (pushing entries) on one thread while another command
     /// buffer's wait prints this heap — a `RefCell` there is a data race
     /// that panics ("already borrowed", measured mid-run).
-    entries: std::sync::Mutex<Vec<(super::lowered::StepKernel, String, bool)>>,
+    entries: std::sync::Mutex<Vec<(crate::tape::lowered::StepKernel, String, bool)>>,
     /// Registration label ("heap 0", "heap 1", ...), so a print names which
     /// worker's — and so which model's — tape it is.
     label: String,
@@ -161,10 +161,10 @@ impl KernelTimeHeap {
     pub fn write_timestamp(
         &self,
         enc: &ProtocolObject<dyn ::objc2_metal::MTL4ComputeCommandEncoder>,
-        kernel: super::lowered::StepKernel,
+        kernel: crate::tape::lowered::StepKernel,
         grid: MTLSize,
         threads: MTLSize,
-        fence: super::lowered::Fence,
+        fence: crate::tape::lowered::Fence,
     ) {
         let logical = self
             .written
@@ -190,7 +190,7 @@ impl KernelTimeHeap {
         self.entries
             .lock()
             .expect("kernel-time entries mutex")
-            .push((kernel, grid_str, fence != super::lowered::Fence::None));
+            .push((kernel, grid_str, fence != crate::tape::lowered::Fence::None));
     }
 
     /// Resolve the heap and print the per-kernel deltas of the logical stamps
@@ -245,7 +245,7 @@ impl KernelTimeHeap {
         let mut agg: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
         // Slowest single dispatches, for the grid-shape question: (ticks,
         // kernel, grid string), printed top-first.
-        let mut slowest: Vec<(u64, super::lowered::StepKernel, String)> = Vec::new();
+        let mut slowest: Vec<(u64, crate::tape::lowered::StepKernel, String)> = Vec::new();
         // Per (kernel, grid@threadgroup) aggregates, for the occupancy question: (count, ticks).
         let mut shapes: BTreeMap<(String, String), (u64, u64)> = BTreeMap::new();
         // The window's dispatches in order, `|` where a barrier precedes one

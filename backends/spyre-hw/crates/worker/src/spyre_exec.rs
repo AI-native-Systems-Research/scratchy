@@ -11,8 +11,8 @@ use scratchy_serving_scheduler::scheduler::output::SchedulerOutput;
 use crate::spyre_forward::*;
 use crate::spyre_types::*;
 use crate::spyre_worker::*;
-use scratchy_serving_worker::error::ExecutorResult;
-use scratchy_serving_worker::worker::{SequenceState, Worker};
+use scratchy_serving_engine::error::ExecutorResult;
+use scratchy_serving_engine::worker::{SequenceState, Worker};
 
 /// One scheduled token is a DECODE step when the row it runs is the prompt's FINAL
 /// row or beyond (`num_computed + 1 >= prompt_len`) — that row's logits sample the

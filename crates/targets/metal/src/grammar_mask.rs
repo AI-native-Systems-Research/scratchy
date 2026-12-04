@@ -20,10 +20,10 @@
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLBuffer, MTLSize};
+use objc2_metal::MTLBuffer;
 
 use crate::off_tape::OffTapePipeline;
-use crate::shader_cache::{ComputePipelineState, Device};
+use crate::shader_cache::Device;
 use crate::stream::MetalStreamError;
 use crate::tape::lowered::BakedKernel;
 
@@ -70,52 +70,15 @@ pub fn encode_grammar_mask_into_mtl4(
     arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
     num_rows: u32,
 ) -> Result<(), MetalStreamError> {
-    encode_grammar_mask_into_mtl4_inner(&kernels.mask, encoder, arg_table, num_rows, "grammar_mask")
-}
-
-fn encode_grammar_mask_into_mtl4_inner(
-    pipeline: &ComputePipelineState,
-    encoder: &ProtocolObject<dyn objc2_metal::MTL4ComputeCommandEncoder>,
-    arg_table: &ProtocolObject<dyn objc2_metal::MTL4ArgumentTable>,
-    num_rows: u32,
-    name: &'static str,
-) -> Result<(), MetalStreamError> {
-    use objc2_metal::{
-        MTL4CommandEncoder as _, MTL4ComputeCommandEncoder as _, MTL4VisibilityOptions, MTLStages,
-    };
-    if num_rows == 0 {
-        return Err(MetalStreamError::ShaderCompilationFailed(format!(
-            "{name} encode: num_rows=0"
-        )));
-    }
-    // **Barrier before the mask** — this kernel reads+writes the lm_head
-    // output (the forward encoder's last write). MTL4 compute encoders do
-    // NOT auto-serialize same-encoder dispatches, so without this barrier
-    // the mask could fire concurrently with the forward's tail dispatches
-    // and read stale logits. The argmax encode that follows emits its own
-    // pre-barrier, which then orders mask-write -> argmax-read. `Device`
-    // visibility (cache-coherent) mirrors the argmax path: the forward's
-    // last store may live in L2 only and the mask loads from `device`
-    // address space. See `argmax::encode_argmax_into_mtl4_inner`.
-    encoder.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-        MTLStages::Dispatch,
-        MTLStages::Dispatch,
-        MTL4VisibilityOptions::Device,
-    );
-    encoder.setComputePipelineState(pipeline);
-    encoder.setArgumentTable(Some(arg_table));
-    let threadgroups = MTLSize {
-        width: num_rows as usize,
-        height: 1,
-        depth: 1,
-    };
-    let threads_per_tg = MTLSize {
-        width: GRAMMAR_MASK_TG_SIZE,
-        height: 1,
-        depth: 1,
-    };
-    encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_tg);
-    Ok(())
+    crate::argmax::encode_after_forward_into_mtl4(
+        &kernels.mask,
+        encoder,
+        arg_table,
+        num_rows,
+        GRAMMAR_MASK_TG_SIZE,
+        "grammar_mask",
+        "num_rows",
+    )
 }
 
 /// Build a dense allow-bitset row (`words_per_row(vocab)` u32 words) from

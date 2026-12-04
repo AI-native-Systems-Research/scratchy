@@ -465,9 +465,9 @@ pub fn build_mrope_cos_sin_override(
     rot_dim: usize,
     rope_theta: f64,
     mrope_section: [u32; 3],
-    dtype: super::lowered::MetalDtype,
+    dtype: crate::tape::lowered::MetalDtype,
 ) -> Vec<u8> {
-    use super::lowered::MetalDtype;
+    use crate::tape::lowered::MetalDtype;
     let half = rot_dim / 2;
     // `[3, n]` (band-split) vs `[n]` (broadcast all bands to one position).
     let is_3d = positions.len() == 3 * n_tokens;

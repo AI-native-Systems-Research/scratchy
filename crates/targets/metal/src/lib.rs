@@ -26,6 +26,15 @@ pub mod steel_paged {
         "/steel_paged_kernels_generated.rs"
     ));
 
+    /// The member of a kernel's `[f16, bf16]` symbol pair that `dtype_tag` names: the bf16
+    /// instantiation at `"bf16"`, the f16 one otherwise.
+    fn by_dtype_tag(dtype_tag: &str, [f16, bf16]: [&'static str; 2]) -> &'static str {
+        match dtype_tag {
+            "bf16" => bf16,
+            _ => f16,
+        }
+    }
+
     /// The head dims one warp of the NAX paged attention holds of O: eight 16-dim NAX fragments.
     /// A hand-picked constant (measured on a base M5: head_dim 256 at two warps a Q-row block,
     /// 512 at four).
@@ -97,10 +106,7 @@ pub mod steel_paged {
 
         /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
         pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_nax_bf16",
-                _ => "rope_once_nax_f16",
-            }
+            by_dtype_tag(dtype_tag, ["rope_once_nax_f16", "rope_once_nax_bf16"])
         }
 
         /// The threads its warps make.
@@ -173,18 +179,21 @@ pub mod steel_paged {
 
         /// The kernel's symbol at `dtype_tag`.
         pub fn symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "attention_steel_wide_paged_bf16",
-                _ => "attention_steel_wide_paged_f16",
-            }
+            by_dtype_tag(
+                dtype_tag,
+                [
+                    "attention_steel_wide_paged_f16",
+                    "attention_steel_wide_paged_bf16",
+                ],
+            )
         }
 
         /// The rope-once kernel's symbol at `dtype_tag` (its head dim and page the bake's).
         pub fn rope_once_symbol(dtype_tag: &str) -> &'static str {
-            match dtype_tag {
-                "bf16" => "rope_once_steel_wide_bf16",
-                _ => "rope_once_steel_wide_f16",
-            }
+            by_dtype_tag(
+                dtype_tag,
+                ["rope_once_steel_wide_f16", "rope_once_steel_wide_bf16"],
+            )
         }
 
         /// The threads its warps make.
@@ -318,8 +327,6 @@ pub mod stream;
 /// The pure tape-construction layer (no objc) — shared with the
 /// `#[forward]` macro, which constructs these values at expansion.
 pub mod tape;
-/// Apple Silicon target profiles and cost models.
-pub mod targets;
 pub mod vocab_suffix;
 
 // The bake: AoT metallib compiles.
@@ -408,13 +415,14 @@ pub mod kv_cache;
 // crates — the metal copy lives here next to the cuda copy in targets/cuda.
 pub mod forward_ctx;
 #[cfg(feature = "vision")]
-pub mod mm_dispatch;
-#[cfg(feature = "vision")]
 pub mod vision_arch;
 pub use forward_ctx::{EmbedPatch, ForwardCtx, HiddenRowsOut};
 pub use interpreter::metal::ForwardReads;
+/// [`PixelInput`] / [`MultimodalForward`] are backend-neutral compiler types;
+/// re-exported at the root so the macro's emissions under the `__gpu` alias
+/// name them through this crate.
 #[cfg(feature = "vision")]
-pub use mm_dispatch::{MultimodalForward, PixelInput};
+pub use scratchy_forward_compiler::{MultimodalForward, PixelInput};
 #[cfg(feature = "vision")]
 pub use vision_arch::{VisionArchWeights, VisionWrapper};
 
