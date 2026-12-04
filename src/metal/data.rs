@@ -274,6 +274,25 @@ pub struct Machine {
     pub cores_efficiency: Option<u32>,
     pub memory_gb: u32,
     pub macos: NonEmpty,
+    /// The GPU's wired-memory limit the run set, 0 for the macOS default; absent in older runs.
+    #[serde(default)]
+    pub gpu_wired_limit_mb: Option<u32>,
+    /// The power source, as `pmset` said it; absent in older runs.
+    #[serde(default)]
+    pub power: Option<String>,
+}
+
+impl Machine {
+    /// What a rival's numbers depend on besides the cells: the macOS, the GPU's wired-memory limit
+    /// and the power source. A rivals-only run lends only to a run whose Mac matched it
+    /// ([`Config::rivals_only`]).
+    pub fn state(&self) -> (&str, Option<u32>, Option<&str>) {
+        (
+            self.macos.as_str(),
+            self.gpu_wired_limit_mb,
+            self.power.as_deref(),
+        )
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -297,6 +316,10 @@ pub struct Skipped {
 #[derive(Clone, Deserialize)]
 pub struct Config {
     pub scenarios: Vec<String>,
+    /// The run timed only the rivals it named, no scratchy (`--rivals-only`): it is not a run of
+    /// its own on the page, but lends its rivals' numbers to scratchy's runs.
+    #[serde(default)]
+    pub rivals_only: bool,
     pub cold_priming_launches: Option<u32>,
     pub kv_cache_dtype: Option<String>,
     pub scratchy_serve_args: Option<String>,
@@ -510,6 +533,10 @@ pub struct Model {
     #[serde(default)]
     pub cache_ladder_omlx_tq: Option<Vec<Rep>>,
     #[serde(default)]
+    pub cache_ladder_omlx_kv8: Option<Vec<Rep>>,
+    #[serde(default)]
+    pub cache_ladder_omlx_spec: Option<Vec<Rep>>,
+    #[serde(default)]
     pub cache_ladder_vllm_metal: Option<Vec<Rep>>,
     #[serde(default)]
     pub cache_ladder_llama_cpp: Option<Vec<Rep>>,
@@ -525,6 +552,10 @@ pub struct Model {
     #[serde(default)]
     pub scaling_omlx_tq: Option<Vec<Cell>>,
     #[serde(default)]
+    pub scaling_omlx_kv8: Option<Vec<Cell>>,
+    #[serde(default)]
+    pub scaling_omlx_spec: Option<Vec<Cell>>,
+    #[serde(default)]
     pub scaling_vllm_metal: Option<Vec<Cell>>,
     #[serde(default)]
     pub scaling_llama_cpp: Option<Vec<Cell>>,
@@ -539,6 +570,10 @@ pub struct Model {
     pub tasks_omlx: Option<Vec<TaskCell>>,
     #[serde(default)]
     pub tasks_omlx_tq: Option<Vec<TaskCell>>,
+    #[serde(default)]
+    pub tasks_omlx_kv8: Option<Vec<TaskCell>>,
+    #[serde(default)]
+    pub tasks_omlx_spec: Option<Vec<TaskCell>>,
     #[serde(default)]
     pub tasks_mlx_lm: Option<Vec<TaskCell>>,
     #[serde(default)]

@@ -251,16 +251,26 @@ fn ran<'a>(
         .collect()
 }
 
+/// The runs as compared against one oMLX setup (`super::against`): its summary maps are drawn
+/// from them, a tab each beside the first rival's.
+pub(super) struct Against<'a> {
+    pub(super) setup: Engine,
+    pub(super) machines: BTreeMap<&'a str, MachineRuns<'a>>,
+    pub(super) all: BTreeMap<&'a str, MachineRuns<'a>>,
+}
+
 /// One dataset's section: its summary map, its timelines where two or more runs measured it, then
 /// one tab strip of machine and model, each pair its latency distributions, what its numbers came
 /// from, its numbers and its users curves. The random-token grid's is laid out the same way, from
 /// its own cells: its summary map, timelines, request plots and grid maps. Each pair is its
 /// model's newest run that measured the dataset ([`measured`]). Nothing when no shown machine ran
-/// it.
+/// it. Its summary maps are also drawn against each of `setups` that measured this dataset,
+/// behind a tab strip: the first rival's first, as the page has always drawn them.
 pub(super) fn section(
     dataset: &str,
     machines: &BTreeMap<&str, MachineRuns>,
     all: &BTreeMap<&str, MachineRuns>,
+    setups: &[Against],
 ) -> Element {
     let view = measured(dataset, machines, all);
     let machines = &view;
@@ -279,9 +289,56 @@ pub(super) fn section(
         })
         .filter(|(_, cs)| !cs.is_empty())
         .collect();
-    let summary = match random {
-        true => grid_glance(&id, machines),
-        false => dataset_summary(dataset, &id, &ran, machines),
+    let summary_of = |id: &str, machines: &BTreeMap<&str, MachineRuns>| match random {
+        true => grid_glance(id, machines),
+        false => dataset_summary(dataset, id, &ran, machines),
+    };
+    let summary = summary_of(&id, machines);
+    // The setups that measured this dataset on a model the section shows.
+    let others: Vec<(Engine, Element)> = (setups.iter())
+        .filter_map(|a| {
+            let view = measured(dataset, &a.machines, &a.all);
+            let drew = (ran.iter()).any(|(chip, stems)| {
+                (stems.iter()).any(|stem| {
+                    (view.get(chip).and_then(|mr| mr.latest(stem))).is_some_and(|e| {
+                        a.setup.ran(e.m)
+                            || (a.setup.tasks(e.m).iter()).any(|c| c.workload == dataset)
+                    })
+                })
+            });
+            drew.then(|| {
+                (
+                    a.setup,
+                    summary_of(&format!("{id}-{}", a.setup.key()), &view),
+                )
+            })
+        })
+        .collect();
+    let summary = if others.is_empty() {
+        summary
+    } else {
+        let tab = |key: &str| format!("{id}-against-{key}");
+        rsx! {
+            div {
+                Tabs { selected: tab("first"), id: "{id}-against",
+                    TabItem { value: tab("first"), target: Some(tab("first")), selected: true, "First rival" }
+                    for (e, _) in &others {
+                        TabItem { value: tab(e.key()), target: Some(tab(e.key())), selected: false, "{e.label()}" }
+                    }
+                }
+                div { style: "padding-top: var(--cds-spacing-05)",
+                    ContentPanel { id: tab("first"), shown: true, {summary} }
+                    for (e, map) in others {
+                        ContentPanel { id: tab(e.key()), shown: false,
+                            Stack { gap: 4,
+                                p { "Against {e.label()} wherever a model ran it; a model that did not is against its first rival, as the hover says." }
+                                {map}
+                            }
+                        }
+                    }
+                }
+            }
+        }
     };
     rsx! {
         Section { id: "{id}", level: 2,
