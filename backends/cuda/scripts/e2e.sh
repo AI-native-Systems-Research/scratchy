@@ -155,7 +155,7 @@ for side in a b; do
     >/results/binary-$side.json
 done
 # What could move bits between A and B: each side's tape dump (backends/cuda/crates/models/tests/
-# tape_dump.rs, no GPU), its TAPE_DUMP_MODEL hash and whether A's and B's are equal; and whether
+# tape_dump.rs, no GPU), its TAPE_DUMP_ALL hash and whether A's and B's are equal; and whether
 # the CUDA backend's own source (its kernels and runtime, which no tape holds) changed. Equal tapes
 # and the same source launch the same steps, so the token gate in step 4 must PASS; otherwise the
 # change may move bits on purpose, and the gate is a report.
@@ -165,8 +165,10 @@ for side in a b; do
     cd /root/$side/backends/cuda
     run tape-$side cargo test --release -p scratchy-target-cuda-models --features "$(tape_features)" \
       --test tape_dump -- --ignored --nocapture
-    h=$(grep -h -o "TAPE_DUMP_MODEL $STEM sha256=[0-9a-f]*" /logs/tape-$side.log | cut -d= -f2)
-    [ -n "$h" ] || echo "WARN tape-$side: no TAPE_DUMP_MODEL line for $STEM (/logs/tape-$side.log)" | tee -a /logs/exits.txt
+    # TAPE_DUMP_ALL, not TAPE_DUMP_MODEL: the build compiles this one model, and the per-model line
+    # names the registry entry (`qwen3.8-27b-fp8-dynamic-per-channel`), not $STEM.
+    h=$(grep -h -o "TAPE_DUMP_ALL sha256=[0-9a-f]*" /logs/tape-$side.log | cut -d= -f2)
+    [ -n "$h" ] || echo "WARN tape-$side: no TAPE_DUMP_ALL line (/logs/tape-$side.log)" | tee -a /logs/exits.txt
   fi
   echo "TAPE $side ${h:-missing}" | tee -a /logs/exits.txt
   eval "TAPE_$side=\$h"

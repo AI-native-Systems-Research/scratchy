@@ -110,7 +110,7 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
 - `K_DONE` (`kernels.sh`), `MODEL_DONE` (`e2e.sh`): the script's last line, which `drive.sh` waits
   for;
 - `TAPE <side> <sha256>|missing` and `TAPES A vs B: equal|differ|not compared` (`e2e.sh`): each
-  side's `TAPE_DUMP_MODEL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
+  side's `TAPE_DUMP_ALL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
   `CUDA SOURCE A vs B: same|changed`: whether `backends/cuda` outside `scripts/` (the kernels and
   the runtime, which no tape holds) differs between the SHAs;
 - `GATE A vs B tokens identical: <n>/<m> prompts PASS|FAIL` (`e2e.sh`): whether A's and B's
