@@ -3344,23 +3344,31 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // declared them in, so every synthetic's first-one-wins offset is fixed identically.
     let pools = crate::lower_subtile_tape_to_superdsc::kv_pool_tids(ir);
     let body_op_lists: Vec<&Vec<EmittedOp<T>>> = bodies.iter().map(|b| &b.ops).collect();
-    for ops in std::iter::once(&prefix)
-        .chain(body_op_lists.iter().copied())
-        .chain(std::iter::once(&suffix))
-    {
+    // ⭐ THE PROGRAMS THE DECLARE PASS LOWERS, bundle by bundle in its order — the one walk the
+    // declare pass and the bundles' scratchpad probe below both take. An emulator bake leaves the
+    // KV cache to the emulator — the KTIR's own buffers
+    // ([`crate::lower_subtile_tape_to_superdsc::kv_pool_tids`], placed on a card bake only) — so a
+    // program binding it has no card plan to declare into there. A card bake declares every program.
+    let declared: Vec<Vec<(&EmittedOp<T>, &ktir_superdsc::ktir_node::KtirNode)>> =
+        std::iter::once(&prefix)
+            .chain(body_op_lists.iter().copied())
+            .chain(std::iter::once(&suffix))
+            .map(|ops| {
+                ops.iter()
+                    .filter_map(|e| {
+                        let k = e.ktir.as_ref()?;
+                        (cfg!(feature = "spyre-lower")
+                            || !k.bindings.iter().any(|b| pools.contains(&b.get())))
+                        .then_some((e, k))
+                    })
+                    .collect()
+            })
+            .collect();
+    for programs in &declared {
         let mut declare_syms: i64 = 0;
         // The declaring pass mints what the real one will, so it threads the same per-bundle set.
         let mut declare_fp8 = ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
-        for e in ops.iter() {
-            let Some(k) = e.ktir.as_ref() else { continue };
-            // An emulator bake leaves the KV cache to the emulator — the KTIR's own buffers
-            // ([`crate::lower_subtile_tape_to_superdsc::kv_pool_tids`], placed on a card bake
-            // only) — so a program binding it has no card plan to declare into there. A card
-            // bake declares every program.
-            if !cfg!(feature = "spyre-lower") && k.bindings.iter().any(|b| pools.contains(&b.get()))
-            {
-                continue;
-            }
+        for &(e, k) in programs {
             crate::ktir_superdsc_door::lower::<T>(
                 k,
                 &mut declare_syms,
@@ -3385,29 +3393,20 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
     // so nothing any program lowers lands on one while it lives; the real pass then reads and
     // writes them in LX.
     {
+        use ktir_superdsc::emit::lx_plan::{Access, ProgramProbe};
+        use ktir_superdsc::place::{PlaceId, SynthId};
         let probe = bundle_layout.clone();
         *probe.lx_probe.borrow_mut() = Some(Vec::new());
         // A send reads its collective's operand from HBM, so no operand is a candidate.
-        let mut apart: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
-        let mut bundles_probed: Vec<Vec<ktir_superdsc::emit::lx_plan::ProgramProbe>> = Vec::new();
-        for ops in std::iter::once(&prefix)
-            .chain(body_op_lists.iter().copied())
-            .chain(std::iter::once(&suffix))
-        {
+        let mut apart: std::collections::BTreeSet<PlaceId> = std::collections::BTreeSet::new();
+        let mut bundles_probed: Vec<Vec<ProgramProbe>> = Vec::new();
+        for programs in &declared {
             let mut probe_syms: i64 = 0;
             let mut probe_fp8 =
                 ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
-            let mut programs = Vec::new();
-            for e in ops.iter() {
-                apart.extend(e.tp_consume.map(|c| c.operand.tid()));
-                let Some(k) = e.ktir.as_ref() else { continue };
-                // The declare pass's own skip: an emulator bake declares no program binding the KV
-                // cache.
-                if !cfg!(feature = "spyre-lower")
-                    && k.bindings.iter().any(|b| pools.contains(&b.get()))
-                {
-                    continue;
-                }
+            let mut probed = Vec::new();
+            for &(e, k) in programs {
+                apart.extend(e.tp_consume.map(|c| c.operand));
                 let logged = probe.lx_probe.borrow().as_ref().map_or(0, Vec::len);
                 let lowered = crate::ktir_superdsc_door::lower::<T>(
                     k,
@@ -3421,52 +3420,59 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                         e.op_name, err.message
                     ))
                 })?;
-                let touches = probe
+                // Each operand by the identity its spelling was minted for.
+                let shares = probe
                     .lx_probe
                     .borrow()
                     .as_ref()
-                    .map(|log| log[logged..].to_vec())
+                    .map(|log| {
+                        log[logged..]
+                            .iter()
+                            .filter_map(|t| Some((probe.id_of(&t.tensor)?, t.share.clone())))
+                            .collect()
+                    })
                     .unwrap_or_default();
-                programs.push(ktir_superdsc::emit::lx_plan::ProgramProbe {
+                probed.push(ProgramProbe {
                     ops: lowered
                         .iter()
                         .map(|o| {
                             o.arg_bindings
                                 .iter()
-                                .map(|a| (a.buffer.clone(), a.is_input))
+                                .filter_map(|a| {
+                                    let access = if a.is_input {
+                                        Access::Reads
+                                    } else {
+                                        Access::Writes
+                                    };
+                                    Some((probe.id_of(&a.buffer)?, access))
+                                })
                                 .collect()
                         })
                         .collect(),
-                    touches,
+                    shares,
                 });
             }
-            bundles_probed.push(programs);
+            bundles_probed.push(probed);
         }
-        // The bundle's own intermediates, by the name its programs bind them under.
-        let intermediates: std::collections::HashMap<String, u32> = bundle_layout
+        // The bundle's own intermediates — every other tensor (inputs, outputs, weights, KV pages,
+        // the window) is no candidate.
+        let intermediates: std::collections::BTreeSet<u32> = bundle_layout
             .placements
             .iter()
             .filter(|(_, p)| p.role == ktir_superdsc::placement::SegRole::Intermediate)
-            .map(|(&tid, _)| (ktir_superdsc::place::act_name(tid), tid))
+            .map(|(&tid, _)| tid)
             .collect();
-        let plan = ktir_superdsc::emit::lx_plan::plan_bundle(
+        ktir_superdsc::emit::lx_plan::plan_bundle(
             &bundles_probed,
-            |name| intermediates.get(name).copied(),
-            &apart,
-            bundle_layout.lx_unused_room(),
-        );
-        if !plan.pins.is_empty() {
-            let window = bundle_layout.reserve_lx_above_peak(plan.reach);
-            for pin in &plan.pins {
-                bundle_layout.synth_lx_planned(
-                    ktir_superdsc::place::SynthId::Act(pin.tid),
-                    ktir_superdsc::placement::LxPin {
-                        per_core: pin.per_core,
-                        at: window.base() + pin.at,
-                    },
-                );
-            }
-        }
+            |id| match id {
+                PlaceId::Act(tid) if intermediates.contains(&tid) && !apart.contains(&id) => {
+                    Some(SynthId::Act(tid))
+                }
+                _ => None,
+            },
+            &bundle_layout,
+        )
+        .declare(&bundle_layout);
     }
     // Device re-tile manifest: each matmul kernel weight (layer 0) + its per-layer
     // copies → a RetileDescriptor built SOLELY from the DeviceTileLayout witness (the

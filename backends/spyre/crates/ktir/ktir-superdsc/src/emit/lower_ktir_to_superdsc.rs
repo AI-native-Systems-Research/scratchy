@@ -5903,6 +5903,8 @@ pub fn matmul<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
     quantized: &mut super::ktir_matmul_fp8::QuantizedActivations,
     headmajor: Option<HeadmajorOproj>,
+    // Where the fp8 chain's own tensors are minted ([`super::whole_function::OpScratch`]).
+    scratch: super::whole_function::OpScratch<'_>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     matmul_oriented(
         name,
@@ -5915,8 +5917,7 @@ pub fn matmul<T: crate::collective::Tp>(
             origin: OperandOrigin::Staged,
             headmajor,
         },
-        // The per-`Program` door runs no scratchpad plan.
-        super::whole_function::OpScratch::unplaced(),
+        scratch,
     )
 }
 

@@ -4468,48 +4468,66 @@ pub(super) fn mint_scratch(
 }
 
 /// ⭐ WHERE ONE OP'S OWN TENSORS ARE MINTED — for a door below the walk that writes tensors only its
-/// own descriptors read back (the fp8 W8A8 chain's, [`super::ktir_matmul_fp8`]). Each is minted on
-/// first ask as a scratch of the op's result ([`mint_scratch`]), exactly as the walk mints its
-/// intermediates: the plan's probe and the real lowering ask in one order and so name one tensor,
-/// and the scratchpad plan may keep it in LX ([`super::lx_plan`] plans every tensor its program
-/// minted). [`Self::unplaced`] is a door no plan runs over — the per-`Program` door, a unit test —
-/// where the door's own spelling stands and the tensor stays in HBM.
+/// own descriptors read back (the fp8 W8A8 chain's, [`super::ktir_matmul_fp8`]). With a layout, each
+/// is minted on first ask as a scratch of the op's result ([`mint_scratch`]), exactly as the walk
+/// mints its intermediates: the plan's probe and the real lowering ask in one order and so name one
+/// tensor, and the scratchpad plan may keep it in LX ([`super::lx_plan`] plans every tensor its
+/// program minted). Without a layout nothing is placed, so the door's own spelling only renders.
 #[derive(Clone, Copy)]
 pub struct OpScratch<'a> {
-    mint: Option<(&'a KtirNode, &'a BundleLayout, u32, Ssa)>,
+    mint: Option<Mint<'a>>,
+}
+
+/// What minting one op's own tensors into a layout reads: the program's node, the layout, the
+/// node's mint floor ([`mint_floor`]) and the op's result, which keys every scratch it mints.
+#[derive(Clone, Copy)]
+struct Mint<'a> {
+    node: &'a KtirNode,
+    layout: &'a BundleLayout,
+    floor: u32,
+    result: Option<Ssa>,
 }
 
 impl<'a> OpScratch<'a> {
-    /// The tensors op `result` of `node` mints into `layout` above `floor` ([`mint_floor`]);
-    /// [`Self::unplaced`] with no layout to mint into or no result to key them on.
-    pub(super) fn of(
-        node: &'a KtirNode,
-        layout: Option<&'a BundleLayout>,
-        floor: u32,
-        result: Option<Ssa>,
-    ) -> Self {
+    /// The tensors op `result` of `node` mints into `layout`.
+    pub fn of(node: &'a KtirNode, layout: Option<&'a BundleLayout>, result: Option<Ssa>) -> Self {
         OpScratch {
-            mint: layout.zip(result).map(|(l, r)| (node, l, floor, r)),
+            mint: layout.map(|layout| Mint {
+                node,
+                layout,
+                floor: mint_floor(node),
+                result,
+            }),
         }
     }
 
-    /// A door no scratchpad plan runs over: every tensor keeps the door's own spelling.
-    pub fn unplaced() -> Self {
+    /// No layout: the unit tests of a door's descriptors, where nothing is placed.
+    #[cfg(test)]
+    pub(crate) fn unplaced() -> Self {
         OpScratch { mint: None }
     }
 
     /// The op's own tensor `which`: minted where there is a layout to mint into, else `spelled`.
+    ///
+    /// # Errors
+    /// A placed op that states no result value, which no scratch can be keyed on.
     pub(crate) fn id(
         self,
         which: Scratch,
         spelled: crate::place::SynthId,
-    ) -> crate::place::SynthId {
-        match self.mint {
-            Some((node, layout, floor, result)) => {
-                crate::place::SynthId::Act(mint_scratch(node, layout, floor, result, which))
-            }
-            None => spelled,
-        }
+    ) -> Result<crate::place::SynthId, crate::superdsc_error::SuperDscError> {
+        let Some(m) = self.mint else {
+            return Ok(spelled);
+        };
+        let result = m.result.ok_or_else(|| {
+            crate::superdsc_error::SuperDscError(format!(
+                "{}: an op mints its own {which:?} on its result value, and this one states none",
+                m.node.func.name
+            ))
+        })?;
+        Ok(crate::place::SynthId::Act(mint_scratch(
+            m.node, m.layout, m.floor, result, which,
+        )))
     }
 }
 
@@ -8053,7 +8071,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     gather: op_gather.map(|(g, _, _)| g),
                     bcast: &bcast_axes,
                     df: op_df,
-                    scratch: OpScratch::of(k, Some(layout), floor, op.result),
+                    scratch: OpScratch::of(k, Some(layout), op.result),
                 },
                 BundleFacts {
                     headmajor,
@@ -8168,7 +8186,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 gather: op_gather.map(|(g, _, _)| g),
                 bcast: &bcast_axes,
                 df: op_df,
-                scratch: OpScratch::of(k, layout, floor, op.result),
+                scratch: OpScratch::of(k, layout, op.result),
             },
             BundleFacts {
                 headmajor,

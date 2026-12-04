@@ -244,9 +244,9 @@ pub(crate) fn fp8_quantize_descriptors<T: crate::collective::Tp>(
             // covers.
             let own = |which: Scratch, spelled: R| facts.scratch.id(which, a_id.synth(spelled));
             let (invs_id, sc_id, cl_id) = (
-                own(Scratch::Fp8InvScale, R::FqInvS),
-                own(Scratch::Fp8Scaled, R::FqSc),
-                own(Scratch::Fp8Clamped, R::FqCl),
+                own(Scratch::Fp8InvScale, R::FqInvS)?,
+                own(Scratch::Fp8Scaled, R::FqSc)?,
+                own(Scratch::Fp8Clamped, R::FqCl)?,
             );
             if let Some(l) = layout {
                 l.synth(sc_id, &[m, k]);
@@ -667,10 +667,10 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     let afp8 = syn(layout, a_id.synth(R::FqAfp8));
     let ascale = syn(layout, a_id.synth(R::FqAscale));
     let (raw_id, dqa_id) = (
-        facts.scratch.id(Scratch::Fp8Raw, out_id.synth(R::FqRaw)),
+        facts.scratch.id(Scratch::Fp8Raw, out_id.synth(R::FqRaw))?,
         facts
             .scratch
-            .id(Scratch::Fp8Dequant, out_id.synth(R::FqDqA)),
+            .id(Scratch::Fp8Dequant, out_id.synth(R::FqDqA))?,
     );
     if let Some(l) = layout {
         l.synth(raw_id, &[m, n]);
