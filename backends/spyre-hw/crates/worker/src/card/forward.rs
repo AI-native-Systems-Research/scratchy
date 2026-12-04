@@ -252,7 +252,10 @@ impl LaunchEnd for Forwards {
         // ⭐ READLESS: THE LANDING IS THE FORWARD'S OWN LATCH — the queue's depth counts this
         // step until a later collect pops through its own landing behind it, and the busy
         // probe holds its peek across the next submit.
-        if let scratchy_target_spyre_card::superdsc_exec::ForwardLatch::Queued(s) = step.lead() {
+        if let scratchy_target_spyre_card::superdsc_exec::ForwardLatch::Queued {
+            landing: s, ..
+        } = step.lead()
+        {
             pf.lead_steps().arm(s.landing());
             *PRIOR_LANDING.lock().expect("the busy probe's own lock") = Some(s.peek_handle());
         }

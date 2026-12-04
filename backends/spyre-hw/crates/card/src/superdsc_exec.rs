@@ -17,7 +17,7 @@
 //! surface is [`crate::runtime`]'s. This module is the sequencing: what to allocate, what to launch, in what
 //! order, with which base.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
@@ -635,6 +635,8 @@ struct Diag {
     /// CB's five cycle counts (`flex_rs::rb_telemetry`) — so this knob costs nothing but the
     /// printing, and needs NO drain beyond the one `synchronize` a step already performs. It is
     /// the drain-free answer to what `group_time`/`prefix_time` pay ~11% of decode to estimate.
+    /// Forwards are billed only at a pick with nothing still on the card ([`zip_whole`]), so a
+    /// serve that never goes idle holds every forward's entries and prints nothing until it does.
     rb_time: bool,
     /// `SCRATCHY_SDSC_BODY_TRACE`: which body a step actually selected.
     body_trace: bool,
@@ -810,6 +812,131 @@ type RbLaunch = ((usize, usize), String);
 /// One card's [`Timers::rb_seq`]: a launch, or a collective's send or wait (`None`, no op's).
 type RbSeq = Vec<Option<RbLaunch>>;
 
+/// ⭐ A FORWARD'S PLACE IN ITS CARD'S LAUNCH ORDER, as `SCRATCHY_SDSC_RB_TIME` counts forwards
+/// ([`Timers::rb_launched`]). A pick carries the place of the forward it waited for: the compute
+/// pipeline retires in submission order, so once that forward has landed, every forward at or
+/// before its place has too, and each one's CBs are all in the ring. Zero with RB_TIME unset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct RbForward(u64);
+
+/// One forward's launch sequence, queued behind the forwards before it.
+struct QueuedSeq {
+    forward: RbForward,
+    seq: RbSeq,
+}
+
+/// How a drain of the RB zip went wrong ([`zip_whole`]).
+#[derive(Debug, PartialEq, Eq)]
+enum ZipLoss {
+    /// More completed CBs than every queued forward launched: a CB no launch recorded.
+    TooMany { entries: usize, owed: usize },
+    /// A forward the pick proves retired still lacks CBs: the ring lost entries.
+    TooFew {
+        forward: RbForward,
+        entries: usize,
+        owed: usize,
+    },
+}
+
+/// One card's RB zip state: the completed op entries no forward has claimed yet, the launch
+/// sequences still owed entries, the forwards zipped but not yet billed, and whether a loss has
+/// put the card out of step.
+struct RbZip<E> {
+    pending: Vec<E>,
+    queue: VecDeque<QueuedSeq>,
+    provisional: Vec<(Vec<E>, RbSeq)>,
+    out_of_step: bool,
+}
+
+/// Empty and in step, whatever the entry (a derive would ask the entry for a default).
+impl<E> Default for RbZip<E> {
+    fn default() -> Self {
+        RbZip {
+            pending: Vec::new(),
+            queue: VecDeque::new(),
+            provisional: Vec::new(),
+            out_of_step: false,
+        }
+    }
+}
+
+impl<E> RbZip<E> {
+    /// Drop everything unbilled after a loss; with forwards still on the card, stay out of step.
+    fn drop_unbilled(&mut self, all_retired: bool) {
+        self.pending.clear();
+        self.queue.clear();
+        self.provisional.clear();
+        self.out_of_step = !all_retired;
+    }
+}
+
+/// ⭐ THE RB ZIP'S BOOKKEEPING, over one card's [`RbZip`]. `drained` joins the pending entries
+/// (sorted by `id`); then, oldest first, each queued sequence whose count of entries has
+/// completed takes them provisionally (the compute pipeline retires in submission order, so the
+/// oldest sequence owns the oldest entries).
+///
+/// ⭐ NOTHING IS BILLED UNTIL NOTHING IS OWED. A lost entry and the next forward's first entry
+/// are the same to a count: with forwards overlapping on the card, a forward short by one takes
+/// the next forward's first entry and looks whole, and the shortfall moves to the newest forward.
+/// Only a pick whose `retired` is `last_opened` (every forward the card opened has landed) can
+/// tell: then every owed entry is in, so the queue and the pending entries must both be empty.
+/// At that pick the provisional forwards are returned, to be billed; until then, none are.
+///
+/// Every way the zip can go wrong drops everything unbilled, never bills it:
+/// - more entries than every queued forward launched, at any drain;
+/// - at a pick, a sequence at or before the forward it waited for still queued;
+/// - at a pick of the last opened forward, anything left queued or pending.
+///
+/// A loss with forwards still on the card puts the card out of step: every drain then drops what
+/// it drained and zips nothing, until a pick of the last opened forward, after which the next
+/// forward starts in step.
+fn zip_whole<E, K: Ord>(
+    zip: &mut RbZip<E>,
+    drained: Vec<E>,
+    id: impl Fn(&E) -> K,
+    retired: Option<RbForward>,
+    last_opened: RbForward,
+) -> Result<Vec<(Vec<E>, RbSeq)>, ZipLoss> {
+    let all_retired = retired == Some(last_opened);
+    if zip.out_of_step {
+        zip.drop_unbilled(all_retired);
+        return Ok(Vec::new());
+    }
+    zip.pending.extend(drained);
+    zip.pending.sort_unstable_by_key(&id);
+    let owed: usize = zip.queue.iter().map(|q| q.seq.len()).sum();
+    if zip.pending.len() > owed {
+        let loss = ZipLoss::TooMany {
+            entries: zip.pending.len(),
+            owed,
+        };
+        zip.drop_unbilled(all_retired);
+        return Err(loss);
+    }
+    while let Some(n) = zip.queue.front().map(|q| q.seq.len())
+        && zip.pending.len() >= n
+        && let Some(q) = zip.queue.pop_front()
+    {
+        let taken = zip.pending.drain(..n).collect();
+        zip.provisional.push((taken, q.seq));
+    }
+    if let (Some(retired), Some(front)) = (retired, zip.queue.front())
+        && front.forward <= retired
+    {
+        let loss = ZipLoss::TooFew {
+            forward: front.forward,
+            entries: zip.pending.len(),
+            owed: front.seq.len(),
+        };
+        zip.drop_unbilled(all_retired);
+        return Err(loss);
+    }
+    if all_retired {
+        return Ok(std::mem::take(&mut zip.provisional));
+    }
+    Ok(Vec::new())
+}
+
 /// Accumulators the timing modes write into. Process-wide, like the C++ statics.
 #[derive(Default)]
 struct Timers {
@@ -842,6 +969,8 @@ struct Timers {
     rb_dmai: RbCycles,
     rb_dmao: RbCycles,
     rb_steps: u64,
+    /// Forwards whose every CB was attributed to its op ([`rb_attribute`]'s whole forwards).
+    rb_forwards: u64,
     rb_cbs: u64,
     /// Cumulative `rb_cbs` at the last periodic report — the count jumps a whole forward at a
     /// time (~162 CBs), so a plain `is_multiple_of` would skip its own thresholds and never fire.
@@ -855,10 +984,16 @@ struct Timers {
     /// a sharded world launches in this one process, and a single list interleaved all four
     /// ranks' launches and handed them to whichever rank drained first. Lives here, not on the
     /// executor, because the launch loop holds `self` immutably across the stream reference.
-    /// Cleared at the start of every step and zipped against the telemetry ring's id-sorted
-    /// op entries (compute CBs minus the DMA crossings) after the step's synchronize; see
+    /// ⭐ ONE SEQUENCE PER FORWARD, QUEUED IN LAUNCH ORDER. A pipelined prefill launches the
+    /// next chunk while the last is still on the card, and a middle chunk has no pick to drain
+    /// at, so a forward's CBs complete after the next forward has opened its own sequence. Each
+    /// forward pushes its sequence at [`forward_half`](Executor::forward_half); every
+    /// drain zips the oldest sequence against the oldest completed op entries once all of its
+    /// CBs have completed (the compute pipeline retires in submission order), and pops it. See
     /// [`rb_attribute`].
-    rb_seq: BTreeMap<usize, RbSeq>,
+    rb_seq: BTreeMap<usize, RbZip<flex_rs::rb_telemetry::RbTiming>>,
+    /// Forwards each card has opened under RB_TIME: the last one's [`RbForward`].
+    rb_launched: BTreeMap<usize, u64>,
     forwards: i64,
     // ── #603 PR2 2c — the replay player's own decomposition. Recorded
     // UNCONDITIONALLY (a handful of Instants and counters per STEP, not per
@@ -1619,6 +1754,9 @@ pub struct DeferredRead {
     /// whole-stream wait retired every op behind the read, including the step
     /// the pipelined loop had just submitted for overlap.
     done: crate::runtime::ReadSignal,
+    /// The place of the last forward opened before this read was enqueued ([`RbForward`]): the
+    /// stream is in order, so once the read lands, that forward and every one before it have too.
+    rb: RbForward,
 }
 
 impl DeferredRead {
@@ -3991,14 +4129,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     // average into each other. Recorded before the collect branch so a batched
                     // rung's CBs land here in the same submission order its single doorbell emits.
                     let mut t = timers();
-                    let seq = t.rb_seq.entry(self.card.telemetry_key()).or_default();
-                    for cb in &cbs {
-                        seq.push(match cb {
-                            BatchedCb::Compute(_) | BatchedCb::Consume(_) => {
-                                Some(((ops.len(), oi), op.label()))
-                            }
-                            BatchedCb::Send(_) | BatchedCb::Wait { .. } => None,
+                    let key = self.card.telemetry_key();
+                    let forward = RbForward(t.rb_launched.get(&key).copied().unwrap_or(0));
+                    let queue = &mut t.rb_seq.entry(key).or_default().queue;
+                    if queue.is_empty() {
+                        queue.push_back(QueuedSeq {
+                            forward,
+                            seq: RbSeq::new(),
                         });
+                    }
+                    if let Some(QueuedSeq { seq, .. }) = queue.back_mut() {
+                        for cb in &cbs {
+                            seq.push(match cb {
+                                BatchedCb::Compute(_) | BatchedCb::Consume(_) => {
+                                    Some(((ops.len(), oi), op.label()))
+                                }
+                                BatchedCb::Send(_) | BatchedCb::Wait { .. } => None,
+                            });
+                        }
                     }
                 }
                 if collect {
@@ -4654,21 +4802,19 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     //  Predict
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Attribute this forward's harvested RB timings to the ops that launched them, and report on
-    /// the same cadence `group_time` does. The completion thread records every CB's five device
-    /// cycle counts as it completes (`flex_rs::rb_telemetry`), so after the step's `synchronize`
-    /// — the one the step already performs, no extra drain — the ring holds exactly this
-    /// forward's CBs. Op compute entries (DMA crossings excluded by
-    /// [`flex_rs::rb_telemetry::RbTiming::dma`]) sorted by
-    /// submission id zip 1:1 against [`Timers::rb_seq`], which the launch loop filled in the same
-    /// order. This is the attribution `group_time`/`prefix_time` pay ~11% of decode to estimate,
-    /// read for free instead.
-    fn rb_attribute(&mut self) {
-        let seq = timers()
-            .rb_seq
-            .remove(&self.card.telemetry_key())
-            .unwrap_or_default();
-        let mut entries = flex_rs::rb_telemetry::drain_source(self.card.telemetry_key());
+    /// Attribute the harvested RB timings to the ops that launched them, and report on the same
+    /// cadence `group_time` does. The completion thread records every CB's five device cycle
+    /// counts as it completes (`flex_rs::rb_telemetry`); this drains them at a pick and at each
+    /// forward's start, so a pipelined prefill's middle chunks, which no pick drains, are
+    /// attributed too. Forwards are billed at a pick that leaves nothing owed ([`zip_whole`]),
+    /// the one point where a lost entry cannot pass for the next forward's. Op compute
+    /// entries (DMA crossings excluded by [`flex_rs::rb_telemetry::RbTiming::dma`]) sorted by
+    /// submission id zip 1:1 against the oldest queued [`Timers::rb_seq`], which the launch loop
+    /// filled in the same order. This is the attribution `group_time`/`prefix_time` pay ~11% of
+    /// decode to estimate, read for free instead.
+    fn rb_attribute(&mut self, retired: Option<RbForward>) {
+        let key = self.card.telemetry_key();
+        let mut entries = flex_rs::rb_telemetry::drain_source(key);
         let mut t = timers();
         t.rb_steps += 1;
         // The DMA crossings belong to no op — the preamble-H2D and logits-D2H — so they
@@ -4815,52 +4961,64 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         entries.retain(|e| {
             matches!(e.pipeline, flex_rs::scheduler::PipelineId::Compute) && e.dma.is_none()
         });
-        entries.sort_unstable_by_key(|e| e.id);
-        if entries.len() != seq.len() {
-            // LOUD, NOT SILENT: a mismatch means per-op attribution would be WRONG, not merely
-            // missing — a rotated ring loses launches from its front. (The DMA crossings
-            // are NOT a mismatch source anymore: `dma` excludes them above.) Skip the
-            // attribution entirely; the DMA totals above stay honest either way.
-            eprintln!(
-                "[sdsc-rbtime] sequence mismatch: {} completed compute CBs vs {} recorded \
-                 launches — per-op attribution SKIPPED for this forward",
-                entries.len(),
-                seq.len()
-            );
-            return;
-        }
-        let zipped: Vec<_> = entries.iter().zip(seq).collect();
-        if t.rb_steps <= 3 {
-            let n = zipped.len();
-            for (i, (e, launch)) in zipped
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| *i < 20 || *i + 8 >= n)
-            {
-                let at = match launch {
-                    Some(((rung, oi), label)) => format!("op ({rung},{oi})  {label}"),
-                    None => "collective send/wait".to_string(),
-                };
-                eprintln!(
-                    "[sdsc-rbtime] fwd {} rec {i} id {} slots {:?} power {}  {at}",
-                    t.rb_steps,
-                    e.id,
-                    e.rb.timestamps(),
-                    e.rb.power(),
-                );
+        // ⭐ EVERY WHOLE FORWARD, OLDEST FIRST ([`zip_whole`]). LOUD, NOT SILENT on a loss: per-op
+        // attribution would be WRONG, not merely missing, so it is skipped; the DMA totals above
+        // stay honest either way.
+        let whole = {
+            let last_opened = RbForward(t.rb_launched.get(&key).copied().unwrap_or(0));
+            match zip_whole(
+                t.rb_seq.entry(key).or_default(),
+                entries,
+                |e| e.id,
+                retired,
+                last_opened,
+            ) {
+                Ok(whole) => whole,
+                Err(loss) => {
+                    eprintln!(
+                        "[sdsc-rbtime] sequence mismatch: {loss:?} — per-op attribution SKIPPED \
+                         for the forwards it reaches"
+                    );
+                    return;
+                }
             }
-        }
+        };
         let mut new_cbs = 0u64;
-        // A collective's send or wait is no op's: its CB kept the zip aligned and is billed nowhere.
-        for (e, ((rung, oi), label)) in zipped
-            .into_iter()
-            .filter_map(|(e, launch)| launch.map(|l| (e, l)))
-        {
-            let acc = t.rb_cycles.entry((rung, oi)).or_default();
-            acc.cycles.add_compute(e.rb);
-            new_cbs += 1;
-            if acc.label.is_empty() {
-                acc.label = label;
+        for (done, seq) in whole {
+            t.rb_forwards += 1;
+            let zipped: Vec<_> = done.iter().zip(seq).collect();
+            if t.rb_forwards <= 3 {
+                let n = zipped.len();
+                for (i, (e, launch)) in zipped
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i < 20 || *i + 8 >= n)
+                {
+                    let at = match launch {
+                        Some(((rung, oi), label)) => format!("op ({rung},{oi})  {label}"),
+                        None => "collective send/wait".to_string(),
+                    };
+                    eprintln!(
+                        "[sdsc-rbtime] fwd {} rec {i} id {} slots {:?} power {}  {at}",
+                        t.rb_forwards,
+                        e.id,
+                        e.rb.timestamps(),
+                        e.rb.power(),
+                    );
+                }
+            }
+            // A collective's send or wait is no op's: its CB kept the zip aligned and is billed
+            // nowhere.
+            for (e, ((rung, oi), label)) in zipped
+                .into_iter()
+                .filter_map(|(e, launch)| launch.map(|l| (e, l)))
+            {
+                let acc = t.rb_cycles.entry((rung, oi)).or_default();
+                acc.cycles.add_compute(e.rb);
+                new_cbs += 1;
+                if acc.label.is_empty() {
+                    acc.label = label;
+                }
             }
         }
         t.rb_cbs += new_cbs;
@@ -4892,13 +5050,32 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         self.require_sources_filled()?;
 
-        // RB timing: start the forward's window empty. What is left in the ring now is
-        // pre-forward history (prepare's weight uploads belong to no op), and the launch
-        // sequence starts at zero.
+        // RB timing: open this forward's launch sequence behind every forward still owed its
+        // CBs. With a forward still on the card (a pipelined prefill's previous chunk), what the
+        // ring holds is that forward's, so it is attributed, not dropped. With none, what is left
+        // in the ring is pre-forward history (prepare's weight uploads belong to no op).
         if d.rb_time {
-            let _ = flex_rs::rb_telemetry::drain_source(self.card.telemetry_key());
+            let key = self.card.telemetry_key();
+            let owed = timers()
+                .rb_seq
+                .get(&key)
+                .is_some_and(|z| !z.queue.is_empty());
+            if owed {
+                // Later CBs may still be in flight here, so no forward is proven retired.
+                self.rb_attribute(None);
+            } else {
+                let _ = flex_rs::rb_telemetry::drain_source(key);
+                timers().rb_seq.entry(key).or_default().pending.clear();
+            }
+            let mut t = timers();
+            let n = t.rb_launched.entry(key).or_default();
+            *n += 1;
+            let forward = RbForward(*n);
+            t.rb_seq.entry(key).or_default().queue.push_back(QueuedSeq {
+                forward,
+                seq: RbSeq::new(),
+            });
         }
-        timers().rb_seq.remove(&self.card.telemetry_key());
 
         // The launch stream is the CARD'S, persistent for the process: the scheduler retires each
         // op's fence from its per-stream deque the moment that fence resolves
@@ -5050,9 +5227,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             "the forward of a pick on a peer card",
         )?;
         self.quiet_shadow()?;
-        // A peer's RB records — whatever of its steps has completed (`[sdsc-rbkind]`).
+        // A peer's RB records — whatever of its steps has completed (`[sdsc-rbkind]`). The forward
+        // waited for has landed, and every one before it.
         if Diag::get().rb_time {
-            self.rb_attribute();
+            self.rb_attribute(match forward {
+                ForwardLatch::Queued { rb, .. } => Some(*rb),
+                ForwardLatch::Nothing => None,
+            });
         }
         Ok(())
     }
@@ -5399,7 +5580,25 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         let landing = ReadSignal::new();
         self.launch_list(last, last_where, Some(&landing))?;
-        Ok(ForwardLatch::Queued(landing))
+        Ok(ForwardLatch::Queued {
+            landing,
+            rb: self.rb_forward_now(),
+        })
+    }
+
+    /// The place of the last forward this card opened under RB_TIME ([`RbForward`]); the default
+    /// with RB_TIME unset, which takes no lock.
+    fn rb_forward_now(&self) -> RbForward {
+        if !Diag::get().rb_time {
+            return RbForward::default();
+        }
+        RbForward(
+            timers()
+                .rb_launched
+                .get(&self.card.telemetry_key())
+                .copied()
+                .unwrap_or(0),
+        )
     }
 
     /// ⭐ ONE FORWARD'S LAUNCH ROWS, IN ORDER — the one statement of what a forward launches, read
@@ -5550,7 +5749,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         if t.replay_steps == 1 || t.replay_steps.is_multiple_of(256) {
             report_replay(&t);
         }
-        Ok(Some(ForwardLatch::Queued(landing)))
+        Ok(Some(ForwardLatch::Queued {
+            landing,
+            rb: self.rb_forward_now(),
+        }))
     }
 
     /// Derive one step image at its first use — the row sequence is
@@ -5959,6 +6161,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             cap: cap_bytes,
             ring: ring_slot,
             done,
+            rb: self.rb_forward_now(),
         })
     }
 
@@ -6022,9 +6225,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // HANDS the quiet point to the next writer by taking it.
         self.quiet_shadow()?;
         // The pipelined step's RB records — its one decomposition, since a replayed step records
-        // no launch sequence (`[sdsc-rbkind]`).
+        // no launch sequence (`[sdsc-rbkind]`). The read has landed, and every forward before it.
         if Diag::get().rb_time {
-            self.rb_attribute();
+            self.rb_attribute(Some(read.rb));
         }
         // May only hand the visitor the bytes the transfer actually brought back.
         let avail = (read.end - read.offset) as usize;
@@ -6424,8 +6627,9 @@ enum ListSel {
 /// through it ([`Executor::settle_peer_pick`]).
 pub enum ForwardLatch {
     /// The latch the forward's last submission carries; it fires when the card retires the
-    /// forward (the launch stream is in order, so the whole forward with it).
-    Queued(ReadSignal),
+    /// forward (the launch stream is in order, so the whole forward with it). `rb` is the
+    /// forward's place in RB_TIME's count ([`RbForward`]).
+    Queued { landing: ReadSignal, rb: RbForward },
     /// The forward launched nothing — nothing of it is on the card.
     Nothing,
 }
@@ -6435,7 +6639,7 @@ impl ForwardLatch {
     /// in-flight probe. The waiter stays here ([`Executor::settle_peer_pick`]).
     pub fn peek_handle(&self) -> Option<ReadPeek> {
         match self {
-            ForwardLatch::Queued(s) => Some(s.peek_handle()),
+            ForwardLatch::Queued { landing, .. } => Some(landing.peek_handle()),
             ForwardLatch::Nothing => None,
         }
     }
@@ -6445,7 +6649,7 @@ impl ForwardLatch {
     /// nothing has landed by that fact.
     pub fn wait_or(&self, dead: impl Fn() -> bool) -> bool {
         match self {
-            ForwardLatch::Queued(s) => s.wait_or(dead),
+            ForwardLatch::Queued { landing, .. } => landing.wait_or(dead),
             ForwardLatch::Nothing => true,
         }
     }
@@ -6816,6 +7020,167 @@ fn report_phase_timers(compute_ms: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A queued forward at `place` that launched `n` op CBs.
+    fn queued(place: u64, n: usize) -> QueuedSeq {
+        QueuedSeq {
+            forward: RbForward(place),
+            seq: (0..n).map(|i| Some(((n, i), format!("op{i}")))).collect(),
+        }
+    }
+
+    /// A zip state with `forwards` queued, as `(place, CBs)`.
+    fn zip_of(forwards: &[(u64, usize)]) -> RbZip<u32> {
+        RbZip {
+            queue: forwards.iter().map(|&(p, n)| queued(p, n)).collect(),
+            ..RbZip::default()
+        }
+    }
+
+    /// The ids each whole forward took, in the order the zip handed them out.
+    fn ids(whole: Result<Vec<(Vec<u32>, RbSeq)>, ZipLoss>) -> Result<Vec<Vec<u32>>, ZipLoss> {
+        whole.map(|w| w.into_iter().map(|(e, _)| e).collect())
+    }
+
+    /// ⭐ TWO PIPELINED FORWARDS WHOSE CBS ARRIVE ACROSS TWO DRAINS: the first drain holds all of
+    /// forward 1 and part of forward 2, so forward 1 zips provisionally and forward 2 waits, and
+    /// nothing is billed while forward 2 is still owed; the pick of forward 2 (the last opened)
+    /// brings its rest, and both are billed with exactly their own ids, in id order whatever order
+    /// the ring handed them in.
+    #[test]
+    fn two_pipelined_forwards_bill_at_the_pick_that_leaves_nothing_owed() {
+        let mut zip = zip_of(&[(1, 3), (2, 2)]);
+        let first = zip_whole(&mut zip, vec![12, 10, 11, 13], |&e| e, None, RbForward(2));
+        assert_eq!(ids(first), Ok(vec![]));
+        assert_eq!(
+            zip.pending,
+            vec![13],
+            "forward 2's first CB waits for its second"
+        );
+        let second = zip_whole(&mut zip, vec![14], |&e| e, Some(RbForward(2)), RbForward(2));
+        assert_eq!(ids(second), Ok(vec![vec![10, 11, 12], vec![13, 14]]));
+        assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.provisional.is_empty());
+    }
+
+    /// ⭐ A FORWARD STILL PARTLY ON THE CARD STAYS QUEUED: a drain at a forward's start proves
+    /// nothing retired, so a short forward waits rather than being skipped, and a pick of an
+    /// EARLIER forward does not condemn it either. Nothing is billed while it is owed.
+    #[test]
+    fn a_forward_still_on_the_card_stays_queued() {
+        let mut zip = zip_of(&[(1, 2), (2, 3)]);
+        let at_start = zip_whole(&mut zip, vec![1, 2, 3], |&e| e, None, RbForward(2));
+        assert_eq!(ids(at_start), Ok(vec![]));
+        let at_pick_of_1 = zip_whole(&mut zip, vec![], |&e| e, Some(RbForward(1)), RbForward(2));
+        assert_eq!(ids(at_pick_of_1), Ok(vec![]));
+        assert_eq!(
+            (zip.pending.len(), zip.queue.len()),
+            (1, 1),
+            "forward 2 is owed two CBs"
+        );
+        assert_eq!(zip.provisional.len(), 1);
+        assert!(!zip.out_of_step);
+    }
+
+    /// ⭐ TOO MANY ENTRIES SKIP LOUDLY: a completed CB no launch recorded means attribution
+    /// would be wrong, so nothing is billed, and with forwards still open the card is out of step.
+    #[test]
+    fn more_entries_than_launches_skips_loudly() {
+        let mut zip = zip_of(&[(1, 2)]);
+        let r = zip_whole(&mut zip, vec![1, 2, 3], |&e| e, None, RbForward(1));
+        assert_eq!(
+            r.map(|_| ()),
+            Err(ZipLoss::TooMany {
+                entries: 3,
+                owed: 2
+            })
+        );
+        assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.out_of_step);
+    }
+
+    /// ⭐ A LOST ENTRY IS NEVER BILLED AS THE NEXT FORWARD'S. Forward 1 lost a CB (3 is gone) and
+    /// forward 2's first CB (4) is already in, so at forward 1's pick forward 1 looks whole with
+    /// `[1, 2, 4]`: a count cannot tell. Nothing is billed there. At forward 2's pick, the last
+    /// opened, forward 2 is owed a CB that will never come, so the loss is found and nothing from
+    /// either forward is billed. The forward after it bills in step.
+    #[test]
+    fn a_lost_entry_is_never_billed_as_the_next_forwards() {
+        let mut zip = zip_of(&[(1, 3), (2, 2)]);
+        let at_1s_pick = zip_whole(
+            &mut zip,
+            vec![1, 2, 4],
+            |&e| e,
+            Some(RbForward(1)),
+            RbForward(2),
+        );
+        assert_eq!(
+            ids(at_1s_pick),
+            Ok(vec![]),
+            "nothing is billed while forward 2 is owed"
+        );
+        let at_2s_pick = zip_whole(&mut zip, vec![5], |&e| e, Some(RbForward(2)), RbForward(2));
+        assert_eq!(
+            at_2s_pick.map(|_| ()),
+            Err(ZipLoss::TooFew {
+                forward: RbForward(2),
+                entries: 1,
+                owed: 2
+            })
+        );
+        assert!(!zip.out_of_step, "every opened forward has retired");
+        assert!(zip.pending.is_empty() && zip.queue.is_empty() && zip.provisional.is_empty());
+        zip.queue.push_back(queued(3, 2));
+        let next = zip_whole(
+            &mut zip,
+            vec![6, 7],
+            |&e| e,
+            Some(RbForward(3)),
+            RbForward(3),
+        );
+        assert_eq!(ids(next), Ok(vec![vec![6, 7]]));
+    }
+
+    /// ⭐ A LOSS WITH FORWARDS STILL ON THE CARD ATTRIBUTES NOTHING UNTIL EVERY OPENED FORWARD HAS
+    /// RETIRED: at forward 1's pick, forward 1 is short and forward 2 is still running, so the
+    /// card is out of step; forward 3's start and forward 2's pick bill nothing; the pick of
+    /// forward 3, the last opened, resumes, and forward 4 bills in step.
+    #[test]
+    fn a_loss_attributes_nothing_until_every_opened_forward_has_retired() {
+        let mut zip = zip_of(&[(1, 3), (2, 2)]);
+        let lost = zip_whole(
+            &mut zip,
+            vec![1, 2],
+            |&e| e,
+            Some(RbForward(1)),
+            RbForward(2),
+        );
+        assert_eq!(
+            lost.map(|_| ()),
+            Err(ZipLoss::TooFew {
+                forward: RbForward(1),
+                entries: 2,
+                owed: 3
+            })
+        );
+        assert!(zip.out_of_step);
+        zip.queue.push_back(queued(3, 2));
+        let at_3s_start = zip_whole(&mut zip, vec![5], |&e| e, None, RbForward(3));
+        assert_eq!(ids(at_3s_start), Ok(vec![]));
+        let at_2s_pick = zip_whole(&mut zip, vec![6], |&e| e, Some(RbForward(2)), RbForward(3));
+        assert_eq!(ids(at_2s_pick), Ok(vec![]));
+        assert!(zip.out_of_step, "forward 3 is still owed");
+        let at_3s_pick = zip_whole(&mut zip, vec![7], |&e| e, Some(RbForward(3)), RbForward(3));
+        assert_eq!(ids(at_3s_pick), Ok(vec![]));
+        assert!(!zip.out_of_step && zip.pending.is_empty() && zip.queue.is_empty());
+        zip.queue.push_back(queued(4, 2));
+        let next = zip_whole(
+            &mut zip,
+            vec![8, 9],
+            |&e| e,
+            Some(RbForward(4)),
+            RbForward(4),
+        );
+        assert_eq!(ids(next), Ok(vec![vec![8, 9]]));
+    }
 
     /// The smallest page a host maps — the tests' spelling of
     /// `scratchy_spyre_bundle::HOST_PAGE_BYTES`. The code's own page law goes through
