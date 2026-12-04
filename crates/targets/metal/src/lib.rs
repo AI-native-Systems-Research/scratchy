@@ -26,17 +26,14 @@ pub mod steel_paged {
         "/steel_paged_kernels_generated.rs"
     ));
 
-    /// The head dims one warp of the NAX paged attention holds of O: eight 16-dim NAX fragments.
-    /// A hand-picked constant (measured on a base M5: head_dim 256 at two warps a Q-row block,
-    /// 512 at four).
-    pub const NAX_WARP_HEAD_DIMS: u32 = 128;
+    use crate::tape::targets::{AppleSilicon, MetalTarget};
 
     /// The NAX (matrix-accelerator) paged attention's tile at a head dim and page
     /// (`attention_steel_nax_paged.metal`): four warps along a 64-row Q block, each a 16-row NAX
     /// fragment, two 16-key fragments of keys a step, and the head dims in slices of at most
-    /// [`NAX_WARP_HEAD_DIMS`] a warp. One slice runs `attention_nax_paged`, which takes one
-    /// fragment a page (16-token pages); several run `attention_nax_paged_wide` over whole-page
-    /// `matmul2d`s, a step whole K-tiles of whole pages.
+    /// [`MetalTarget::NAX_WARP_HEAD_DIMS`] a warp. One slice runs `attention_nax_paged`, which
+    /// takes one fragment a page (16-token pages); several run `attention_nax_paged_wide` over
+    /// whole-page `matmul2d`s, a step whole K-tiles of whole pages.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct NaxTile {
         bq: u32,
@@ -54,7 +51,7 @@ pub mod steel_paged {
         /// not tile).
         pub fn of(head_dim: u32, block_size: u32) -> Option<Self> {
             let f = Self::FRAGMENT;
-            let wn = head_dim.div_ceil(NAX_WARP_HEAD_DIMS).max(1);
+            let wn = head_dim.div_ceil(AppleSilicon::NAX_WARP_HEAD_DIMS).max(1);
             let tile = Self {
                 bq: 4 * f,
                 bk: 2 * f,
@@ -125,21 +122,14 @@ pub mod steel_paged {
         }
     }
 
-    /// The head dims one warp of the simdgroup wide paged attention holds of O. A hand-picked
-    /// constant, measured on an M1 Max at head_dim 512 (m 4096, 8 query heads over 2): eight
-    /// slices of 64 ran 1.64 TFLOP/s against four's 1.30 and sixteen's 1.54 — every doubling of
-    /// the slices halves a warp's V/Q fragment loads a key (loads, not the MMA, bound the kernel)
-    /// and doubles the slice-duplicated softmax.
-    pub const STEEL_WIDE_WARP_HEAD_DIMS: u32 = 64;
-
     /// The most head dims one warp of the classic simdgroup paged attention holds of O whole
     /// (`attention_steel_paged`): its widest instantiation. A wider head takes the wide kernel.
     pub const STEEL_WARP_O_HEAD_DIMS: u32 = 256;
 
     /// The simdgroup (pre-NAX) wide paged attention's tile at a head dim and page
     /// (`attention_steel_wide_paged.metal`): two 16-row Q blocks a threadgroup, the head dims in
-    /// slices of [`STEEL_WIDE_WARP_HEAD_DIMS`] a warp, a step one page group (at most 32 keys) a
-    /// warp. It takes the head dims one warp's whole-head O cannot hold (past
+    /// slices of [`MetalTarget::STEEL_WIDE_WARP_HEAD_DIMS`] a warp, a step one page group (at
+    /// most 32 keys) a warp. It takes the head dims one warp's whole-head O cannot hold (past
     /// [`STEEL_WARP_O_HEAD_DIMS`]).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct SteelWideTile {
@@ -157,7 +147,7 @@ pub mod steel_paged {
         /// take the shape (a head the classic kernel holds whole, a head dim not of whole
         /// fragments a slice, or a page its page groups do not tile).
         pub fn of(head_dim: u32, block_size: u32) -> Option<Self> {
-            let wn = head_dim / STEEL_WIDE_WARP_HEAD_DIMS;
+            let wn = head_dim / AppleSilicon::STEEL_WIDE_WARP_HEAD_DIMS;
             let group = block_size.min(32);
             let tile = Self {
                 bq: 2 * 16,

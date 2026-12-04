@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use ktir_superdsc::ktir_node::{Elementwise, Program};
+use ktir_superdsc::superdsc_opspec::{DataFormat, SenUint32};
 use triton_frontend::codegen::{ArgSpec, KernelSpec};
 use triton_frontend::semantic::Val;
 
@@ -667,6 +668,10 @@ pub fn case(name: &str) -> Option<(KernelSpec, Vec<i64>, Program)> {
                     ("NUM_BLOCKS", Val::Int(1)),
                     ("PADDED_QUERY_LEN", Val::Int(20)),
                     ("SCALE", Val::Float(0.125)),
+                    (
+                        "INT32_ELEMS_PER_STICK",
+                        Val::Int(i128::from(<SenUint32 as DataFormat>::ELEMS_PER_STICK)),
+                    ),
                 ],
             ),
             vec![1],

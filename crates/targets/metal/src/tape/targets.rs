@@ -37,11 +37,123 @@ pub struct MetalTargetProfile {
     /// Unified memory size in GB
     pub unified_memory_gb: u32,
 
-    /// Maximum threadgroup memory in bytes (32KB for all Apple Silicon)
+    /// Maximum threadgroup memory in bytes ([`THREADGROUP_MEMORY_BYTES`])
     pub threadgroup_memory_bytes: u32,
 
     /// Maximum threads per threadgroup
     pub max_threads_per_threadgroup: u32,
+}
+
+/// The threadgroup memory every Apple Silicon GPU holds, in bytes.
+pub const THREADGROUP_MEMORY_BYTES: u32 = 32768;
+
+/// The most threads a threadgroup runs on every Apple Silicon GPU: a pipeline's default
+/// `maxTotalThreadsPerThreadgroup`.
+pub const MAX_THREADS_PER_THREADGROUP: u32 = 1024;
+
+/// A Metal target's hand-set constants: the facts the lowering reads of the chip it bakes for,
+/// as `<T as MetalTarget>::…`. [`AppleSilicon`] is the one implementation.
+pub trait MetalTarget {
+    /// The head dims one warp of the NAX paged attention holds of O: eight 16-dim NAX fragments.
+    /// A hand-picked constant (measured on a base M5: head_dim 256 at two warps a Q-row block,
+    /// 512 at four).
+    const NAX_WARP_HEAD_DIMS: u32;
+
+    /// The head dims one warp of the simdgroup wide paged attention holds of O. A hand-picked
+    /// constant, measured on an M1 Max at head_dim 512 (m 4096, 8 query heads over 2): eight
+    /// slices of 64 ran 1.64 TFLOP/s against four's 1.30 and sixteen's 1.54 — every doubling of
+    /// the slices halves a warp's V/Q fragment loads a key (loads, not the MMA, bound the kernel)
+    /// and doubles the slice-duplicated softmax.
+    const STEEL_WIDE_WARP_HEAD_DIMS: u32;
+
+    /// The floats one lane of the int8 decode holds of its Q and O fragments, at most. A
+    /// hand-picked register budget, measured on a base M5. In the kernel alone (an 8192-key
+    /// context, 16 query heads over 2, µs a call) 128 floats spill — head_dim 256 at a key group
+    /// of one ran 1498 against two's 293, 512 at two 2890 against four's 404 — and 64 run: 128 at
+    /// one ran 93 against two's 146. Serving (8192-token prompts, batch 1, TPOT, two interleaved
+    /// runs) sets it below that: Gemma 4 26B-A4B (head_dim 512) ran 3-4% slower at four (64
+    /// floats) than at eight in both runs, gpt-oss-20b (64) 1.5% faster at one (32 floats) than at
+    /// two, and Nemotron-3-Nano (128) and Qwen3.6-35B-A3B (256) the same at one or two and two or
+    /// four.
+    const DECODE_LANE_FRAGMENT_FLOATS: u32;
+
+    /// The most simdgroups the decode's combine (`attention_via_cache_v2_combine`) sums a query
+    /// head's partials over. A hand-picked constant.
+    const COMBINE_MAX_SIMDGROUPS: u32;
+
+    /// The keys of the rung's KV cap one threadgroup of the int8 decode takes: a hand-picked
+    /// constant.
+    const DECODE_SPLIT_KEYS: u32;
+
+    /// At most this many threadgroups a KV head's keys spread over: a hand-picked constant.
+    const DECODE_MAX_SPLITS: u32;
+
+    /// The rows of the matrix units' fragments the int8 decode serves its query heads in.
+    const DECODE_FRAGMENT_ROWS: u32;
+
+    /// The threadgroups a split-K qmm_t grid aims for (MLX `qmm_splitk`, `quantized.cpp:788-805`):
+    /// its `split_k` is this over the grid's output tiles.
+    const QMM_SPLIT_K_THREADGROUPS: u32;
+
+    /// The simdgroups a W4A8 GEMM's grid keeps in flight before it stops splitting K: 16 a core
+    /// of the fewest the wide class holds. The tiled GEMM runs one simdgroup a 32 x 32 output
+    /// tile over all of K, so a narrow N or a long K at one row tile leaves a 40-core M5 Max
+    /// short of loads in flight (Qwen3.8-27B's 32-row verify, `w4a8_splitk_probe_test`, µs tiled
+    /// / split: MLP down 5120 x 17408, 160 simdgroups, 340 / 123 at 4 ways; o_proj 5120 x 6144
+    /// 100 / 50; k and v 1024 x 5120, 32 simdgroups, 80 / 18 at 8 ways; gate/up 17408 x 5120,
+    /// 544, 140 / 140 at 2).
+    const W4A8_SPLIT_K_MIN_SIMDGROUPS: u32;
+
+    /// The MLX-affine GEMM's vector-vs-matrix limit at `(K, N, arch_gen)` (MLX
+    /// `get_qmv_batch_limit`, `quantized.cpp:84`): M below it routes to `qmv*`, M at or above it
+    /// to `qmm*` (P4).
+    ///
+    /// MLX models the `arch_size` ('d' for desktop variants like M3 Ultra vs. anything else) —
+    /// scratchy's `MetalTargetProfile` doesn't track it, so this takes the non-'d' branch
+    /// (smaller limits, more aggressive matvec routing). This matches MacBook Pro M3/M4 Pro/Max
+    /// behavior; M3/M4 Ultra over-route to matvec versus MLX, which is correct (qmv kernels
+    /// handle small M fine — just slightly less efficient than qmm at the high-M boundary).
+    fn qmv_batch_limit(k: u32, n: u32, arch_gen: AppleSiliconGen) -> u32;
+}
+
+/// Every Apple Silicon GPU scratchy bakes for: the one [`MetalTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppleSilicon {}
+
+impl MetalTarget for AppleSilicon {
+    const NAX_WARP_HEAD_DIMS: u32 = 128;
+    const STEEL_WIDE_WARP_HEAD_DIMS: u32 = 64;
+    const DECODE_LANE_FRAGMENT_FLOATS: u32 = 32;
+    const COMBINE_MAX_SIMDGROUPS: u32 = 4;
+    const DECODE_SPLIT_KEYS: u32 = 256;
+    const DECODE_MAX_SPLITS: u32 = 16;
+    const DECODE_FRAGMENT_ROWS: u32 = 8;
+    const QMM_SPLIT_K_THREADGROUPS: u32 = 512;
+    const W4A8_SPLIT_K_MIN_SIMDGROUPS: u32 = 16 * crate::tape::lowered::M5_WIDE_MIN_CORES;
+
+    fn qmv_batch_limit(k: u32, n: u32, arch_gen: AppleSiliconGen) -> u32 {
+        use AppleSiliconGen as G;
+        match arch_gen {
+            G::M1 | G::M2 => {
+                if k <= 2048 && n <= 2048 {
+                    14
+                } else if k <= 4096 && n <= 4096 {
+                    10
+                } else {
+                    6
+                }
+            }
+            G::M3 | G::M4 | G::M5 => {
+                if k <= 2048 && n <= 2048 {
+                    18
+                } else if k <= 4096 && n <= 4096 {
+                    12
+                } else {
+                    10
+                }
+            }
+        }
+    }
 }
 
 /// M1 device profile (base model, 8 GPU cores)
@@ -50,8 +162,8 @@ pub const M1_8CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 2.6,
     memory_bandwidth_gbps: 68.25,
     unified_memory_gb: 16,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M1 Max device profile (32 GPU cores)
@@ -60,8 +172,8 @@ pub const M1_MAX: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 10.4,
     memory_bandwidth_gbps: 400.0,
     unified_memory_gb: 64,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M2 device profile (10 GPU cores)
@@ -70,8 +182,8 @@ pub const M2_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 3.6,
     memory_bandwidth_gbps: 100.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M3 device profile (base model, 10 GPU cores)
@@ -80,8 +192,8 @@ pub const M3_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 4.0,
     memory_bandwidth_gbps: 100.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M4 device profile (10 GPU cores)
@@ -90,8 +202,8 @@ pub const M4_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 4.5,
     memory_bandwidth_gbps: 120.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// M5 device profile (base model, 10 GPU cores).
@@ -106,8 +218,8 @@ pub const M5_10CORE: MetalTargetProfile = MetalTargetProfile {
     peak_tflops_fp16: 5.0,
     memory_bandwidth_gbps: 150.0,
     unified_memory_gb: 24,
-    threadgroup_memory_bytes: 32768,
-    max_threads_per_threadgroup: 1024,
+    threadgroup_memory_bytes: THREADGROUP_MEMORY_BYTES,
+    max_threads_per_threadgroup: MAX_THREADS_PER_THREADGROUP,
 };
 
 /// Returns `true` if the given generation has the NAX (Neural Accelerator

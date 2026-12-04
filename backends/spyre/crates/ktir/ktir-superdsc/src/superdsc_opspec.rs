@@ -89,13 +89,13 @@ pub const DXP_LX_FRAC_AVAIL: f64 = 0.2;
 
 /// LX bytes the frontend may PLAN a per-core tile into. A clearly-named TUNABLE
 /// const so a future double-buffer ping-pong (halve) or 1× start (full pad) is a
-/// one-line change, not a scattered float at the call site. Today =
+/// one-line change, not a scattered float at the call site:
 /// `floor(LX_CAPACITY_BYTES * (1 - DXP_LX_FRAC_AVAIL))` = `floor(2 MiB * 0.8)` =
 /// `1_677_721` B, mirroring torch-spyre `allocator.py:305` exactly. (Start the
 /// fit check at this 0.8× value; if on-card still hits 1535, halve it for the
 /// double-buffer overlap — a tunable, not a structural change. See design risk
 /// #3.)
-pub const USABLE_LX_BYTES: u64 = 1_677_721;
+pub const USABLE_LX_BYTES: u64 = (LX_CAPACITY_BYTES as f64 * (1.0 - DXP_LX_FRAC_AVAIL)) as u64;
 
 /// ⭐ THE KERNEL'S MUTABLE SPAN — the L3 address range one whole-dxp matmul's kernel load walks, in
 /// elements of its operand format: the core's `out` extent times the WHOLE `in`. The kernel is laid
