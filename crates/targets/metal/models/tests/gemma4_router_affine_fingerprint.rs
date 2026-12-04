@@ -4,8 +4,8 @@
 //! `FieldLoad::GemmaRouter` resolves `router.proj` through
 //! `affine_role_widths` — the same resolution the fingerprint's affine
 //! bit map is built from — so a variant whose merged config leaves the router
-//! dense (the fp8 26b's drift file lists `router.proj` in the
-//! checkpoint-style `ignore`) lists NO affine row for it and emits NO
+//! dense (the fp8 26b compiles from its checkpoint's own `ignore`, which
+//! names every `router.proj`) lists NO affine row for it and emits NO
 //! positive sniff, while the MLX variant keeps its `router.proj` row at the
 //! drift-declared 8 bits over the 4-bit section default. The fabrication
 //! this replaces (an `unwrap_or(8)` width for every layout) put a row in
@@ -15,8 +15,8 @@
 //! matches this checkpoint").
 //!
 //! This pins the WIRING end-to-end — config + preset + per-(stem, preset)
-//! overrides merged, forward-expanded, emitted — by reading the emission
-//! this very build produced (the build script writes
+//! overrides or checkpoint quantization copy merged, forward-expanded,
+//! emitted — by reading the emission this very build produced (the build script writes
 //! `$OUT_DIR/gemma4_moe.rs`, which `src/arch/gemma4_moe.rs` includes). Each leg asserts
 //! only the variant modules this build actually carries, but at least one
 //! 26b variant must be present: a build selecting the stem with every variant
@@ -47,8 +47,8 @@ fn variant_module<'a>(src: &'a str, variant: &str) -> Option<&'a str> {
 fn router_affine_rows_follow_the_config_not_a_default() {
     let src = emission();
 
-    // The fp8 variant (quant/fp8-dynamic-per-channel in scope): the drift
-    // file's `ignore` leaves the router dense, so NO affine bit map at all —
+    // The fp8 variant (quant/fp8-dynamic-per-channel in scope): the
+    // checkpoint's `ignore` leaves the router dense, so NO affine bit map at all —
     // neither the `__AFFINE_WIDTHS` const nor the `ships_affine_row` sniff
     // may appear anywhere in the module. (Pre-fix both appear, fabricated
     // from the `unwrap_or(8)` default.)

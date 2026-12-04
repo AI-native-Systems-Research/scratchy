@@ -214,55 +214,15 @@ fn load_shard_into_map(path: &Path) -> Result<(HashMap<String, CpuTensorRef>, Ar
         );
     }
 
-    // VL-wrapper prefix aliasing. MLX-community repacks store the text
-    // decoder under `language_model.model.<key>`, while the official VL
-    // checkpoints use `model.language_model.<key>` — the same logical
-    // tensor in a swapped on-disk ordering. A compiled scratchy variant
-    // bakes ONE ordering (from its `decoder_safetensors_prefix`), so
-    // without this a checkpoint in the other ordering fails to load
-    // (`weight not found: model.language_model.embed_tokens.weight`).
-    // Insert an alias under the swapped ordering so a single variant
-    // loads either layout. Cheap (clones an mmap-backed ref: Arc + a
-    // small shape Vec) and collision-free (no checkpoint ships both
-    // orderings of the same tensor; we skip if the target already exists).
+    // Prefix aliasing: a compiled variant bakes ONE spelling of each tensor's path, and checkpoints
+    // of one model disagree on it (`scratchy_tensors::SAFETENSORS_PREFIX_ALIASES` says which). Insert
+    // an alias under the other spelling so a single variant loads either layout. Cheap (clones an
+    // mmap-backed ref: Arc + a small shape Vec) and collision-free (no checkpoint ships both
+    // spellings of the same tensor; we skip if the target already exists).
     let alias_pairs: Vec<(String, CpuTensorRef)> = tensors
         .iter()
         .filter_map(|(name, t)| {
-            let alt = name
-                .strip_prefix("language_model.model.")
-                .map(|rest| format!("model.language_model.{rest}"))
-                .or_else(|| {
-                    name.strip_prefix("model.language_model.")
-                        .map(|rest| format!("language_model.model.{rest}"))
-                })
-                // VL-tower prefix aliasing. Qwen3.5-VL ships under
-                // `model.visual.*` on the official HF repo (`Qwen/Qwen3.5-9B`),
-                // but the qwen3-5-vl scratchy variant config bakes
-                // `vision_tower.*` (matching the mlx-community 4bit repack
-                // the vision green-gate tests load from). A compiled variant
-                // bakes ONE ordering, so without this alias `try_load_mm`'s
-                // fingerprint key `vision_tower.merger.linear_fc2.weight` is
-                // absent on the HF repo and `try_load_mm` returns Ok(None).
-                // Same shape as the `language_model` swap above; cheap
-                // (Arc-clones an mmap-backed ref) and collision-free.
-                .or_else(|| {
-                    name.strip_prefix("model.visual.")
-                        .map(|rest| format!("vision_tower.{rest}"))
-                })
-                .or_else(|| {
-                    name.strip_prefix("vision_tower.")
-                        .map(|rest| format!("model.visual.{rest}"))
-                })
-                // lm_head prefix aliasing. Compiled variants always bake the
-                // root `lm_head.*` key (codegen's safetensors_prefix keeps
-                // lm_head outside the decoder prefix), and official VL repos
-                // store it there — but mlx-community repacks nest it under
-                // `language_model.lm_head.*` (e.g. Qwen3.5-9B-4bit /
-                // Qwen3.5-35B-A3B-4bit). Alias it back to the root.
-                .or_else(|| {
-                    name.strip_prefix("language_model.lm_head.")
-                        .map(|rest| format!("lm_head.{rest}"))
-                })?;
+            let alt = scratchy_tensors::safetensors_alias(name)?;
             if tensors.contains_key(&alt) {
                 return None;
             }

@@ -44,6 +44,8 @@ pub use parse_python::{PythonCarrier, parse_python_file};
 // decides what a checkpoint means at compile time — not a second,
 // drifting copy of "what counts as e.g. 4-bit affine".
 pub use quantization::{ParseError, QuantMethod, QuantizationConfig};
+/// What a file in an arch's configs directory is, for the scans outside this crate.
+pub use scratchy_forward_compiler_frontend::hf_config::ConfigFile;
 mod render;
 /// The build script's other half: `compile_carrier` makes the tokens,
 /// `render_tokens` turns them into the text rustc reads.
@@ -601,14 +603,15 @@ pub fn compile_carrier(
         // weren't selected at all. Only a genuinely empty configs
         // dir (no *.json at all — a misconfigured arch, not a filtering
         // outcome) is a real error.
+        // A head's carrier directory holds its `arch.json` and no model of its own.
         let has_any_config = std::fs::read_dir(models_dir).is_ok_and(|rd| {
             rd.flatten().any(|e| {
+                use crate::hf_config::ConfigFile;
                 let name = e.file_name();
-                let name = name.to_string_lossy();
-                name.ends_with(".json")
-                    && name != "quantizations.json"
-                    && name != "weights.json"
-                    && !name.ends_with(".overrides.json")
+                matches!(
+                    name.to_str().and_then(ConfigFile::of),
+                    Some(ConfigFile::Model(_) | ConfigFile::Arch)
+                )
             })
         });
         if has_any_config {

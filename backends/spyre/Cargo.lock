@@ -1759,6 +1759,7 @@ name = "scratchy-subtile"
 version = "0.1.0"
 dependencies = [
  "half",
+ "scratchy-forward-compiler-frontend",
  "scratchy-ir",
  "scratchy-tensors",
  "scratchy-tp-world",
