@@ -1806,9 +1806,8 @@ pub struct PublishedDrafter {
     pub target_num_hidden_layers: u64,
 }
 
-/// What a head knows of its target: the architectures it drafts for — its target config's, named
-/// by its arch's `head_targets` when it has a config of its own (`source_path`'s stem: a quant
-/// variant's base, whose own stem carries its preset); else its config's own (it is its target's,
+/// What a head knows of its target: the architectures it drafts for — its target config's
+/// ([`TargetConfig`]) when it has a config of its own; else its config's own (it is its target's,
 /// verbatim) — for the variant `source_stem` of the drafter its target drafts with by default
 /// (`published_as`), where it is published and its target's shape, and the experts its target
 /// routes each row through ([`routed_experts`]).
@@ -1816,38 +1815,89 @@ fn head_target(
     spec: &crate::arch_spec::DeclaredArchSpec,
     json: &serde_json::Value,
     source_stem: &str,
-    source_path: &Path,
+    target: Option<&TargetConfig>,
 ) -> Result<(Vec<String>, Option<PublishedDrafter>, u64), ConfigError> {
-    let stem = stem_of(source_path)?;
-    let Some((_, target)) = spec.head_targets.iter().find(|(s, _)| *s == stem) else {
+    let Some(target) = target else {
         return Ok((parse_architectures(json), None, routed_experts(json)));
-    };
-    let configs = (source_path.parent().and_then(Path::parent))
-        .ok_or_else(|| ConfigError::NotADirectory(source_path.to_path_buf()))?;
-    let path = configs.join(format!("{target}.json"));
-    let (_, target_json) = read_json_file(&path)?;
-    // A composite checkpoint config (gemma4's) nests its text backbone's fields under
-    // `text_config`.
-    let backbone = |key: &str| {
-        (target_json.get(key))
-            .or_else(|| target_json.get("text_config")?.get(key))
-            .and_then(|v| v.as_u64())
-            .ok_or_else(|| ConfigError::ArchJson {
-                path: path.clone(),
-                reason: format!("the target of `{stem}` declares no `{key}`"),
-            })
     };
     let published = (spec.published_as.iter().find(|p| p.variant == source_stem))
         .map(|p| -> Result<_, ConfigError> {
             Ok(PublishedDrafter {
                 repo: p.repo.clone(),
-                target_hidden_size: backbone("hidden_size")?,
-                target_num_hidden_layers: backbone("num_hidden_layers")?,
+                target_hidden_size: target.backbone("hidden_size")?,
+                target_num_hidden_layers: target.backbone("num_hidden_layers")?,
             })
         })
         .transpose()?;
-    let experts = routed_experts(&target_json);
-    Ok((parse_architectures(&target_json), published, experts))
+    let experts = routed_experts(&target.json);
+    Ok((parse_architectures(&target.json), published, experts))
+}
+
+/// The target config a drafter with a config of its own names (`head_targets`), read once for
+/// every fact the drafter takes from it.
+struct TargetConfig {
+    path: PathBuf,
+    /// The drafter's config stem, which names it in an error.
+    stem: String,
+    json: serde_json::Value,
+}
+
+impl TargetConfig {
+    /// The target `head_targets` names for `source_path`'s stem (a quant variant's base, whose own
+    /// stem carries its preset); `None` for a model with no such target.
+    fn of(
+        spec: &crate::arch_spec::DeclaredArchSpec,
+        source_path: &Path,
+    ) -> Result<Option<Self>, ConfigError> {
+        let stem = stem_of(source_path)?;
+        let Some((_, target)) = spec.head_targets.iter().find(|(s, _)| *s == stem) else {
+            return Ok(None);
+        };
+        let configs = (source_path.parent().and_then(Path::parent))
+            .ok_or_else(|| ConfigError::NotADirectory(source_path.to_path_buf()))?;
+        let path = configs.join(format!("{target}.json"));
+        let (_, json) = read_json_file(&path)?;
+        Ok(Some(Self { path, stem, json }))
+    }
+
+    /// A text backbone field: a composite checkpoint config (gemma4's) nests it under
+    /// `text_config`.
+    fn field(&self, key: &str) -> Option<&serde_json::Value> {
+        (self.json.get(key)).or_else(|| self.json.get("text_config")?.get(key))
+    }
+
+    fn missing(&self, what: &str) -> ConfigError {
+        ConfigError::ArchJson {
+            path: self.path.clone(),
+            reason: format!("the target of `{}` declares no {what}", self.stem),
+        }
+    }
+
+    fn backbone(&self, key: &str) -> Result<u64, ConfigError> {
+        (self.field(key).and_then(|v| v.as_u64())).ok_or_else(|| self.missing(&format!("`{key}`")))
+    }
+
+    /// What a drafter that reads its target's KV (`reads_target_kv`) states of its target, as
+    /// config fields: the target's layer count (`target_num_hidden_layers`: the KV pool it reads
+    /// is the target's, so its KV codec is decided at the target's count), and for each attention
+    /// class the target's last layer of it (`target_kv_sliding_layer`, `target_kv_full_layer`, off
+    /// the target's `layer_types`), whose KV that class reads.
+    fn kv_fields(&self) -> Result<[(&'static str, u64); 3], ConfigError> {
+        let last = |class: &str| -> Result<u64, ConfigError> {
+            (self.field("layer_types").and_then(|v| v.as_array()))
+                .and_then(|types| types.iter().rposition(|t| t.as_str() == Some(class)))
+                .map(|l| l as u64)
+                .ok_or_else(|| self.missing(&format!("`{class}` layer in `layer_types`")))
+        };
+        Ok([
+            (
+                "target_num_hidden_layers",
+                self.backbone("num_hidden_layers")?,
+            ),
+            ("target_kv_sliding_layer", last("sliding_attention")?),
+            ("target_kv_full_layer", last("full_attention")?),
+        ])
+    }
 }
 
 /// The experts a target config's MoE layers route among (`num_experts`, under a composite
@@ -2040,10 +2090,18 @@ fn model_params_from_json(
     json: &serde_json::Value,
     source_stem: &str,
     source_path: &Path,
-    extra_tracked_paths: Vec<PathBuf>,
+    mut extra_tracked_paths: Vec<PathBuf>,
     spec: &crate::arch_spec::DeclaredArchSpec,
 ) -> Result<ModelParams, ConfigError> {
-    let json = &normalize_hf_config(json, &spec.config_aliases);
+    let target = TargetConfig::of(spec, source_path)?;
+    let mut json = normalize_hf_config(json, &spec.config_aliases);
+    if let (Some(target), true, Some(obj)) = (&target, spec.reads_target_kv, json.as_object_mut()) {
+        for (k, v) in target.kv_fields()? {
+            obj.insert(k.to_string(), v.into());
+        }
+        extra_tracked_paths.push(target.path.clone());
+    }
+    let json = &json;
     let name = parse_name(source_stem, source_path)?;
     let mut bounds = extract_bounds(json);
     derive_sliding_window_pattern(json, &mut bounds);
@@ -2122,7 +2180,7 @@ fn model_params_from_json(
             true => (parse_architectures(json), (Vec::new(), None, 0)),
             false => (
                 spec.hf_architectures.clone(),
-                head_target(spec, json, source_stem, source_path)?,
+                head_target(spec, json, source_stem, target.as_ref())?,
             ),
         };
     // A head's verify budget prices the expert routes of the rows its target verifies.
@@ -2575,9 +2633,7 @@ fn reject_unknown_keys(path: &Path, json: &serde_json::Value) -> Result<(), Conf
         });
     };
     for k in obj.keys() {
-        // `_comment` is the established escape hatch in the existing
-        // `.overrides.json` files; keep it valid here too.
-        if k == "_comment" || ARCH_JSON_KEYS.contains(&k.as_str()) {
+        if ARCH_JSON_KEYS.contains(&k.as_str()) {
             continue;
         }
         return Err(ConfigError::ArchJson {
