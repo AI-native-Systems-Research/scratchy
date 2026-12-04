@@ -654,14 +654,14 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// Join phase 1's open threads, in rank order.
     ///
     /// # Errors
-    /// The first rank whose card did not open — named.
+    /// The first rank whose card did not open — named ([`OpenFailure`]).
     pub fn join_opens(
         open: PerRank<T, std::thread::JoinHandle<Result<flex_rs::card::Card, BringUpError>>>,
-    ) -> Result<PerRank<T, flex_rs::card::Card>, String> {
-        open.try_map_into(|r, h| {
+    ) -> Result<PerRank<T, flex_rs::card::Card>, OpenFailure<T>> {
+        open.try_map_into(|rank, h| {
             h.join()
-                .map_err(|_| format!("card of rank {}: open thread panicked", r.get()))?
-                .map_err(|e| format!("open the card of rank {}: {e}", r.get()))
+                .map_err(|_| OpenFailure::Panicked { rank })?
+                .map_err(|error| OpenFailure::Refused { rank, error })
         })
     }
 
@@ -858,11 +858,52 @@ impl<T: ktir_superdsc::collective::Tp> Drop for ServeSpan<T> {
     }
 }
 
+/// Why [`WorldCards::join_opens`] could not hand back a world's cards: the first rank whose
+/// card did not open.
+pub enum OpenFailure<T: ktir_superdsc::collective::Tp> {
+    /// The rank's open thread panicked.
+    Panicked { rank: Rank<T> },
+    /// The rank's open refused, in the refusing layer's own error.
+    Refused { rank: Rank<T>, error: BringUpError },
+}
+
+impl<T: ktir_superdsc::collective::Tp> fmt::Display for OpenFailure<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Panicked { rank } => {
+                write!(f, "card of rank {}: open thread panicked", rank.get())
+            }
+            Self::Refused { rank, error } => {
+                write!(f, "open the card of rank {}: {error}", rank.get())
+            }
+        }
+    }
+}
+
+impl<T: ktir_superdsc::collective::Tp> fmt::Debug for OpenFailure<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Panicked { rank } => f
+                .debug_struct("Panicked")
+                .field("rank", &rank.get())
+                .finish(),
+            Self::Refused { rank, error } => f
+                .debug_struct("Refused")
+                .field("rank", &rank.get())
+                .field("error", error)
+                .finish(),
+        }
+    }
+}
+
+impl<T: ktir_superdsc::collective::Tp> std::error::Error for OpenFailure<T> {}
+
 /// Why a card's runtime could not be constructed — the refusing layer's own error.
 #[derive(Debug)]
 pub enum BringUpError {
-    /// `Card::open` refused: senlib could not open the card, or opened a different one.
-    Open(String),
+    /// `Card::open` refused: senlib could not open the card, opened a different one, or found
+    /// it held by another open ([`flex_rs::card::OpenRefusal::Held`]).
+    Open(flex_rs::card::OpenRefusal),
     /// The open card could not report its memory capacity.
     Memory(String),
     /// `FlexAllocator::new` refused the domain topology.

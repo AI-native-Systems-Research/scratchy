@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::sysfs::{Holder, PciFacts, VfioHolders};
-use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card::{GroupNo, OpenRefusal};
+use flex_rs::card_claim::pci::{Bdf, DecodeFault, Unclaimable};
 use flex_rs::card_claim::topo::{Metadata, PeerTier, TopoError, TopoFile};
+use flex_rs::card_claim::{Excluded, Health as Judged};
+use flex_rs::card_info::CardInfo;
+use flex_rs::card_info::sysfs::{Holder, PciFacts};
 
 /// A fact that was read, or why it could not be. JSON carries the value itself, or
 /// `{"unread": "<why>"}`.
@@ -201,12 +204,13 @@ impl ProbeLog {
 pub enum Verdict {
     /// Probed, and every step passed.
     Ok,
-    /// Known bad: it does not decode its memory, or a probe refused or went silent.
+    /// senlib-rs judged it healthy: idle at rest, and its open's DMA check answered.
+    Healthy,
+    /// Known bad: it does not decode its memory, its open's DMA check went unanswered, or a
+    /// probe refused or went silent.
     Unhealthy,
-    /// A process holds it; the static read found nothing wrong.
+    /// A process holds it — found at rest, or by its open — and nothing found it wrong.
     InUse,
-    /// Nobody holds it and it decodes; not opened.
-    Idle,
     /// Its sysfs facts did not read.
     Unread,
 }
@@ -216,9 +220,9 @@ impl Verdict {
     pub const fn style(self) -> Style {
         match self {
             Verdict::Ok => Style::Good,
+            Verdict::Healthy => Style::Good,
             Verdict::Unhealthy => Style::Bad,
             Verdict::InUse => Style::Warn,
-            Verdict::Idle => Style::Plain,
             Verdict::Unread => Style::Dim,
         }
     }
@@ -228,54 +232,80 @@ impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Verdict::Ok => "ok",
+            Verdict::Healthy => "healthy",
             Verdict::Unhealthy => "UNHEALTHY",
             Verdict::InUse => "in use",
-            Verdict::Idle => "idle",
             Verdict::Unread => "unread",
         })
     }
 }
 
-/// A card's health.
+/// A card's health: senlib-rs's judgment ([`flex_rs::card_info::card_info`]), as this report
+/// states it, or what `--probe` found on a card senlib-rs judged healthy.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum Health {
     /// Its sysfs facts could not be read, so nothing is known and nothing opened it.
     Unread { why: String },
     /// It does not decode its memory: no process can reach its registers.
-    NoDecode { fault: DecodeFault },
+    NoDecode {
+        #[serde(serialize_with = "super::json::fault")]
+        fault: DecodeFault,
+    },
     /// A process has it enabled. It is not opened: the static read is the whole answer.
-    InUse { holders: Vec<Holder> },
-    /// No process has it, and it decodes; it was not opened (no `--probe`).
-    Idle,
-    /// It was idle, and opened and exercised.
+    InUse {
+        #[serde(serialize_with = "super::json::holders")]
+        holders: Vec<Holder>,
+    },
+    /// It was idle, and its open found it held by another open: a process took it since it was
+    /// read. Not opened, and nothing found it wrong.
+    Taken {
+        #[serde(serialize_with = "super::json::group")]
+        group: GroupNo,
+    },
+    /// It was idle, and its open refused: the card never completed the open's DMA, or the open
+    /// failed — the open's own words.
+    NoDma { why: String },
+    /// It was idle, and its open's DMA check answered.
+    Healthy,
+    /// It was healthy, and opened and exercised.
     Probed { probe: Probe },
 }
 
 impl Health {
-    /// The health sysfs alone gives: a decode fault first, then whether a process holds it.
-    pub fn at_rest(pci: &Fact<PciFacts>, holders: &VfioHolders) -> Self {
-        let pci = match pci {
-            Fact::Known(pci) => pci,
-            Fact::Unread { unread } => {
-                return Health::Unread {
-                    why: unread.clone(),
-                };
-            }
-        };
-        match &pci.at_rest {
-            AtRest::NoDecode { fault } => Health::NoDecode { fault: *fault },
-            AtRest::InUse => Health::InUse {
-                holders: pci.iommu_group.map_or(&[][..], |g| holders.of(g)).to_vec(),
+    /// senlib-rs's judgment of the card, as this report states it — every judgment its own
+    /// state, so a judgment senlib-rs adds is a build error here until it is stated.
+    pub fn of(info: &CardInfo) -> Self {
+        match &info.health {
+            Judged::Healthy => Health::Healthy,
+            Judged::Refused(Excluded::Open(refusal)) => Health::opened(refusal),
+            Judged::Refused(Excluded::AtRest(refusal)) => match refusal {
+                Unclaimable::Unread { why } => Health::Unread { why: why.clone() },
+                Unclaimable::NoDecode { fault } => Health::NoDecode { fault: *fault },
+                Unclaimable::InUse => Health::InUse {
+                    holders: info.holders.clone(),
+                },
             },
-            AtRest::Idle => Health::Idle,
-            AtRest::Unread { why } => Health::Unread { why: why.clone() },
         }
     }
 
-    /// Is the card one a probe may open — idle, decoding, held by nobody?
+    /// A refused open of an idle card, as this report states it: a held card is taken, every
+    /// other refusal is the open's words.
+    pub fn opened(refusal: &OpenRefusal) -> Self {
+        match refusal {
+            OpenRefusal::Held { group } => Health::taken(*group),
+            OpenRefusal::Door(why) => Health::NoDma { why: why.clone() },
+        }
+    }
+
+    /// An idle card whose open found its vfio group `group` held: taken since it was read.
+    pub fn taken(group: GroupNo) -> Self {
+        Health::Taken { group }
+    }
+
+    /// Is the card one a probe may open — healthy by senlib-rs's judgment?
     pub fn probe_may_open(&self) -> bool {
-        matches!(self, Health::Idle)
+        matches!(self, Health::Healthy)
     }
 
     /// The verdict — the one place a health state is judged.
@@ -283,8 +313,9 @@ impl Health {
         match self {
             Health::Unread { .. } => Verdict::Unread,
             Health::NoDecode { .. } => Verdict::Unhealthy,
-            Health::InUse { .. } => Verdict::InUse,
-            Health::Idle => Verdict::Idle,
+            Health::InUse { .. } | Health::Taken { .. } => Verdict::InUse,
+            Health::NoDma { .. } => Verdict::Unhealthy,
+            Health::Healthy => Verdict::Healthy,
             Health::Probed { probe } => match probe.end {
                 ProbeEnd::Passed { .. } => Verdict::Ok,
                 ProbeEnd::Refused { .. } | ProbeEnd::Silent { .. } => Verdict::Unhealthy,
@@ -309,7 +340,15 @@ impl Health {
                 let who: Vec<String> = holders.iter().map(Holder::to_string).collect();
                 format!("held by {}; not opened", who.join(", "))
             }
-            Health::Idle => "idle; not opened (--probe opens it)".to_string(),
+            Health::Taken { group } => {
+                format!(
+                    "taken since it was read: its open found vfio group {group} held; not opened"
+                )
+            }
+            Health::NoDma { why } => format!("its open refused: {why}"),
+            Health::Healthy => {
+                "opened, and its DMA check answered (--probe exercises it)".to_string()
+            }
             Health::Probed { probe } => {
                 let secs = |s: Option<f64>| s.map_or("-".to_string(), |s| format!("{s:.1} s"));
                 let steps = format!(
@@ -344,16 +383,20 @@ impl Health {
 pub struct CardReport {
     /// Its index in senlib's enumeration.
     pub index: u32,
+    #[serde(serialize_with = "super::json::bdf")]
     pub bdf: Bdf,
+    #[serde(serialize_with = "super::json::pci_facts")]
     pub pci: Fact<PciFacts>,
     pub root: Fact<Root>,
     pub numa: Fact<Numa>,
     pub health: Health,
     /// What the device plugin probed off the card (its topology file's `metadata`).
+    #[serde(serialize_with = "super::json::metadata")]
     pub plugin: Option<Metadata>,
     /// The link bandwidth the plugin states.
     pub plugin_linkspeed: Option<String>,
     /// Its peers among this report's cards, tier by tier, from the plugin's file.
+    #[serde(serialize_with = "super::json::peers")]
     pub peers: Vec<PeerTier>,
 }
 
@@ -386,9 +429,11 @@ impl CardReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RootGroup {
     pub root: Root,
+    #[serde(serialize_with = "super::json::bdfs")]
     pub cards: Vec<Bdf>,
-    /// The cards a world could take NOW: probed and passed, or idle (no process holds it and it
-    /// decodes). A card another process holds, or whose state did not read, is not counted.
+    /// The cards a world could take NOW: healthy by senlib-rs's judgment, or probed and passed.
+    /// A card another process holds, or whose state did not read, is not counted.
+    #[serde(serialize_with = "super::json::bdfs")]
     pub usable: Vec<Bdf>,
     /// The largest world a build can name ([`scratchy_tp_world::WORLDS`]) whose every rank fits
     /// on this root's usable cards; `None` when not even one card is usable.
@@ -398,7 +443,7 @@ pub struct RootGroup {
 impl Verdict {
     /// Can a world take this card now? The one place "usable" is judged.
     pub const fn usable(self) -> bool {
-        matches!(self, Verdict::Ok | Verdict::Idle)
+        matches!(self, Verdict::Ok | Verdict::Healthy)
     }
 }
 
@@ -476,6 +521,7 @@ pub struct HostReport {
     /// holds even one usable card.
     pub largest_world_on_one_root: Option<u32>,
     /// The cards known bad, in report order.
+    #[serde(serialize_with = "super::json::bdfs")]
     pub unhealthy: Vec<Bdf>,
 }
 
