@@ -494,6 +494,12 @@ fn emit_regions<T: ktir_superdsc::collective::Tp>(
                     // so its matmul takes no head-major handoff.
                     headmajor: None,
                 },
+                // The fp8 chain's own tensors, minted on the contraction's result.
+                emit::whole_function::OpScratch::of(
+                    node,
+                    layout,
+                    mms.first().and_then(|op| op.result),
+                ),
             )
         }
         // THE NOT-YET-LOWERED VOCABULARY, REFUSED BY NAME — enumerated, never `_`, so a new

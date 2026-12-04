@@ -6352,14 +6352,14 @@ mod production_ktir_dump {
     /// Emit one dumped kernel's SDSC through the SAME dispatch the production door
     /// (`scratchy-target-spyre`'s `ktir_superdsc_door::lower`) states, arm for arm:
     /// the pointwise kinds, the matmuls, the sampler and LmLast through
-    /// `whole_function::lower_function`; the leaf kinds through their own
+    /// `whole_function::lower_planned`; the leaf kinds through their own
     /// `lower_ktir_to_superdsc` bodies; the column-window guard on exactly the kinds
     /// the door wraps it around. This crate cannot call that door (the dependency runs
     /// the other way — the target crate depends on the splice), so the arms are
     /// mirrored here and the mirror is the dump's own cited limitation.
     fn emit_sdsc(name: &str, node: &KtirNode) -> Result<Vec<String>, String> {
         use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
-        use ktir_superdsc::emit::whole_function::lower_function;
+        use ktir_superdsc::emit::whole_function::lower_planned;
 
         let lk_name = node.func.name;
         // A WALKING program's windows are its trip-0 windows (`loop_fold::flatten`), the reading
@@ -6386,7 +6386,7 @@ mod production_ktir_dump {
         let ops = match program_of(name) {
             // The door's walk, whatever the program computes: the body at trip 0, marked for the
             // card's relaunch.
-            _ if flat.is_some() => Ok(ktir_superdsc::emit::whole_function::lower_walk(
+            _ if flat.is_some() => Ok(ktir_superdsc::emit::whole_function::lower_planned(
                 node,
                 Some(&layout),
                 &mut sym,
@@ -6401,19 +6401,17 @@ mod production_ktir_dump {
             | Program::Sample
             | Program::PagedAttn
             | Program::PagedKvWrite
-            | Program::KvQuantize => windowed(lower_function(
+            | Program::KvQuantize => windowed(lower_planned(
                 node,
                 Some(&layout),
                 &mut sym,
-                None,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )),
             // The door's unwrapped whole-function kinds.
-            Program::Matmul | Program::LmLast => Ok(lower_function(
+            Program::Matmul | Program::LmLast => Ok(lower_planned(
                 node,
                 Some(&layout),
                 &mut sym,
-                None,
                 &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
             )
             .map_err(|e| format!("{name}: {e:?}"))?),
@@ -6591,7 +6589,7 @@ mod production_ktir_dump {
 
 /// ⭐ THE PAGE WALK ON THE CARD — spyre-inference's page walk at granite-3.1-2b's own pool (2048 pages of
 /// [`SchedulerBlockTokens::REFERENCE`] slots, 32 query heads over 8 kv heads at head dim 64), through the card's walk lowering
-/// (`whole_function::lower_walk`): the loop becomes ONE body built at trip 0 that the card relaunches
+/// (`whole_function::lower_planned`): the loop becomes ONE body built at trip 0 that the card relaunches
 /// once per trip, and every fact of that relaunch is read off the program.
 #[cfg(test)]
 mod walk_on_the_card {
@@ -6665,7 +6663,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -6718,7 +6716,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -6752,7 +6750,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -6788,7 +6786,7 @@ mod walk_on_the_card {
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk(
+        let ops = ktir_superdsc::emit::whole_function::lower_planned(
             &node,
             Some(&layout),
             &mut sym,
@@ -6872,7 +6870,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -6989,7 +6987,7 @@ mod walk_on_the_card {
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             &node,
@@ -7042,7 +7040,7 @@ mod walk_on_the_card {
                     .unwrap_or_else(|e| panic!("{at}: {e:?}"));
                 allocate_paged_cache(&node, &layout).expect("the cache allocates");
                 let mut sym = 0i64;
-                let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                     ktir_superdsc::collective::TpWorld<1>,
                 >(
                     &node,
@@ -7077,7 +7075,7 @@ mod walk_on_the_card {
                         .unwrap_or_else(|e| panic!("{at}: {e:?}"));
                     allocate_paged_cache(&node, &layout).expect("the cache allocates");
                     let mut sym = 0i64;
-                    ktir_superdsc::emit::whole_function::lower_walk::<
+                    ktir_superdsc::emit::whole_function::lower_planned::<
                         ktir_superdsc::collective::TpWorld<1>,
                     >(
                         &node,
@@ -7185,7 +7183,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7243,7 +7241,7 @@ mod walk_on_the_card {
                     triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
                 allocate_paged_cache(&node, &layout).expect("the cache allocates");
                 let mut sym = 0i64;
-                let ops = ktir_superdsc::emit::whole_function::lower_walk(
+                let ops = ktir_superdsc::emit::whole_function::lower_planned(
                     &node,
                     Some(&layout),
                     &mut sym,
@@ -7304,7 +7302,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7376,7 +7374,7 @@ mod walk_on_the_card {
                         triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
                     allocate_paged_cache(&node, &layout).expect("the cache allocates");
                     let mut sym = 0i64;
-                    let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+                    let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                         ktir_superdsc::collective::TpWorld<1>,
                     >(
                         &node,
@@ -7455,7 +7453,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7505,7 +7503,7 @@ mod walk_on_the_card {
             layout.frames.insert(0, [seqs, 32 * hd]);
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk(
+            let ops = ktir_superdsc::emit::whole_function::lower_planned(
                 &node,
                 Some(&layout),
                 &mut sym,
@@ -7551,7 +7549,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7610,7 +7608,7 @@ mod walk_on_the_card {
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             &node,
@@ -7642,7 +7640,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7745,7 +7743,7 @@ mod walk_on_the_card {
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk(
+        let ops = ktir_superdsc::emit::whole_function::lower_planned(
             &node,
             Some(&layout),
             &mut sym,
@@ -7832,7 +7830,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk(
+            let ops = ktir_superdsc::emit::whole_function::lower_planned(
                 &node,
                 Some(&layout),
                 &mut sym,
@@ -7910,7 +7908,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+            let ops = ktir_superdsc::emit::whole_function::lower_planned::<
                 ktir_superdsc::collective::TpWorld<1>,
             >(
                 &node,
@@ -7942,7 +7940,7 @@ mod walk_on_the_card {
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let lower = || {
                 let mut sym = 0i64;
-                ktir_superdsc::emit::whole_function::lower_walk(
+                ktir_superdsc::emit::whole_function::lower_planned(
                     &node,
                     Some(&layout),
                     &mut sym,
@@ -8017,7 +8015,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk(
+            let ops = ktir_superdsc::emit::whole_function::lower_planned(
                 &node,
                 Some(&layout),
                 &mut sym,
@@ -8088,7 +8086,7 @@ mod walk_on_the_card {
             let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
             allocate_paged_cache(&node, &layout).expect("the cache allocates");
             let mut sym = 0i64;
-            let ops = ktir_superdsc::emit::whole_function::lower_walk(
+            let ops = ktir_superdsc::emit::whole_function::lower_planned(
                 &node,
                 Some(&layout),
                 &mut sym,
@@ -8219,7 +8217,7 @@ mod walk_on_the_card {
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("the walk places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             &node,
@@ -8408,7 +8406,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
         let layout = triton_ktir_superdsc::layout::for_node(&node).expect("places");
         allocate_paged_cache(&node, &layout).expect("the cache allocates");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             &node,
@@ -8445,7 +8443,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
         let layout = triton_ktir_superdsc::layout::for_node(&node).map_err(|e| e.to_string())?;
         allocate_paged_cache(&node, &layout)?;
         let mut sym = 0i64;
-        ktir_superdsc::emit::whole_function::lower_walk(
+        ktir_superdsc::emit::whole_function::lower_planned(
             &node,
             Some(&layout),
             &mut sym,
@@ -8544,7 +8542,7 @@ def two_pages(k_index, v_index, k_pages, v_pages, out, NUM_PAGES: tl.constexpr):
             triton_ktir_superdsc::layout::for_node(placed_from).map_err(|e| format!("{e:?}"))?;
         allocate_paged_cache(node, &layout)?;
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             node,
@@ -8690,7 +8688,7 @@ mod kv_pool_formats {
         let layout = triton_ktir_superdsc::layout::for_node(node).expect("the program places");
         allocate_paged_cache(node, &layout).expect("the pools allocate");
         let mut sym = 0i64;
-        let ops = ktir_superdsc::emit::whole_function::lower_walk::<
+        let ops = ktir_superdsc::emit::whole_function::lower_planned::<
             ktir_superdsc::collective::TpWorld<1>,
         >(
             node,

@@ -4467,6 +4467,70 @@ pub(super) fn mint_scratch(
     )
 }
 
+/// ⭐ WHERE ONE OP'S OWN TENSORS ARE MINTED — for a door below the walk that writes tensors only its
+/// own descriptors read back (the fp8 W8A8 chain's, [`super::ktir_matmul_fp8`]). With a layout, each
+/// is minted on first ask as a scratch of the op's result ([`mint_scratch`]), exactly as the walk
+/// mints its intermediates: the plan's probe and the real lowering ask in one order and so name one
+/// tensor, and the scratchpad plan may keep it in LX ([`super::lx_plan`] plans every tensor its
+/// program minted). Without a layout nothing is placed, so the door's own spelling only renders.
+#[derive(Clone, Copy)]
+pub struct OpScratch<'a> {
+    mint: Option<Mint<'a>>,
+}
+
+/// What minting one op's own tensors into a layout reads: the program's node, the layout, the
+/// node's mint floor ([`mint_floor`]) and the op's result, which keys every scratch it mints.
+#[derive(Clone, Copy)]
+struct Mint<'a> {
+    node: &'a KtirNode,
+    layout: &'a BundleLayout,
+    floor: u32,
+    result: Option<Ssa>,
+}
+
+impl<'a> OpScratch<'a> {
+    /// The tensors op `result` of `node` mints into `layout`.
+    pub fn of(node: &'a KtirNode, layout: Option<&'a BundleLayout>, result: Option<Ssa>) -> Self {
+        OpScratch {
+            mint: layout.map(|layout| Mint {
+                node,
+                layout,
+                floor: mint_floor(node),
+                result,
+            }),
+        }
+    }
+
+    /// No layout: the unit tests of a door's descriptors, where nothing is placed.
+    #[cfg(test)]
+    pub(crate) fn unplaced() -> Self {
+        OpScratch { mint: None }
+    }
+
+    /// The op's own tensor `which`: minted where there is a layout to mint into, else `spelled`.
+    ///
+    /// # Errors
+    /// A placed op that states no result value, which no scratch can be keyed on.
+    pub(crate) fn id(
+        self,
+        which: Scratch,
+        spelled: crate::place::SynthId,
+    ) -> Result<crate::place::SynthId, crate::superdsc_error::SuperDscError> {
+        let Some(m) = self.mint else {
+            return Ok(spelled);
+        };
+        let result = m.result.ok_or_else(|| {
+            crate::superdsc_error::SuperDscError(format!(
+                "{}: an op mints its own {which:?} on its result value, and this one states none",
+                m.node.func.name
+            ))
+        })?;
+        Ok(crate::place::SynthId::Act(mint_scratch(
+            m.node, m.layout, m.floor, result, which,
+        )))
+    }
+}
+
 fn mint(k: &KtirNode, layout: &BundleLayout, floor: u32, key: crate::ktir_node::MintKey) -> u32 {
     let mut minted = k.minted.lock().unwrap_or_else(|p| p.into_inner());
     // Declared by this layout either way: an HBM synthetic, or a core-local LX one the scratchpad
@@ -4483,7 +4547,7 @@ fn mint(k: &KtirNode, layout: &BundleLayout, floor: u32, key: crate::ktir_node::
 }
 
 /// The node-derived FLOOR [`mint_inter`] honors: above the highest non-reserved tensor the node
-/// binds (see the law at [`lower_walk`]'s use).
+/// binds (see the law at [`lower_planned`]'s use).
 pub(super) fn mint_floor(k: &KtirNode) -> u32 {
     k.bindings
         .iter()
@@ -4835,17 +4899,22 @@ pub fn lower_function<T: crate::collective::Tp>(
     lower_function_folded(k, layout, sym_id_base, headmajor, None, quantized)
 }
 
-/// ⭐ A PROGRAM THAT WALKS — one constant-trip `scf.for`, the paged attention's page walk — through
-/// the SAME per-op walk as every straight-line program: [`super::loop_fold::flatten`] states the
-/// body inline at trip 0, the walk lowers it op by op, and the ops the body emitted are marked as the
-/// walk's ([`super::EmittedOp::walk`]) — the descriptors the card relaunches once per trip. The
-/// loop-carried values are buffers seeded before the walk with the values the program initialises
-/// them to and overwritten by each trip's yielded values.
+/// ⭐ ONE PROGRAM, UNDER THE SCRATCHPAD PLAN — every program a bundle lowers, straight-line or
+/// walking, as torch-spyre plans LX for every buffer of its graph and not for one kind of op: a
+/// probe lowering learns how each op slices each tensor the program mints, and the plan keeps in LX
+/// the ones every op hands out alike ([`super::lx_plan`]), so an intermediate never makes an HBM
+/// round trip between the op that writes it and the ops that read it. A program that mints nothing
+/// the plan can keep lowers exactly as [`lower_function`] lowers it.
 ///
-/// A ONE-TRIP walk states no loop at all — the front end promotes it to its body (MLIR's
-/// `SimplifyTrivialLoops`), the carried values read as their splatted inits — and lowers as the
-/// straight-line program it is.
-pub fn lower_walk<T: crate::collective::Tp>(
+/// A PROGRAM THAT WALKS — one constant-trip `scf.for`, the paged attention's page walk — goes
+/// through the SAME per-op walk as every straight-line program: [`super::loop_fold::flatten`]
+/// states the body inline at trip 0, the walk lowers it op by op, and the ops the body emitted are
+/// marked as the walk's ([`super::EmittedOp::walk`]) — the descriptors the card relaunches once per
+/// trip. The loop-carried values are buffers seeded before the walk with the values the program
+/// initialises them to and overwritten by each trip's yielded values. A ONE-TRIP walk states no
+/// loop at all — the front end promotes it to its body (MLIR's `SimplifyTrivialLoops`), the carried
+/// values read as their splatted inits — and lowers as the straight-line program it is.
+pub fn lower_planned<T: crate::collective::Tp>(
     k: &KtirNode,
     layout: Option<&BundleLayout>,
     sym_id_base: &mut i64,
@@ -4856,12 +4925,10 @@ pub fn lower_walk<T: crate::collective::Tp>(
         Some(flat) => (&flat.node, Some(&flat.fold)),
         None => (k, None),
     };
-    // ⭐ torch-spyre plans LX before it emits ([`super::lx_plan`]): a probe lowering learns how every
-    // op slices every tensor, and the plan keeps in LX what every op hands out alike.
     let Some(layout) = layout else {
         return lower_function_folded(node, None, sym_id_base, None, fold, quantized);
     };
-    super::lx_plan::plan(node, layout, |probe| {
+    let window = super::lx_plan::plan(node, layout, |probe| {
         // The probe is a dry run: it learns the slicing from the set as the real lowering will
         // see it, and leaves the bundle's set as it found it.
         let mut sym = *sym_id_base;
@@ -4901,6 +4968,11 @@ pub fn lower_walk<T: crate::collective::Tp>(
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+    }
+    // Every tensor the plan kept is this program's own, dead once its last op has run: the next
+    // program's plan may take the same bytes.
+    if let Some(window) = window {
+        layout.release_lx_plan(window);
     }
     Ok(ops)
 }
@@ -7999,6 +8071,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     gather: op_gather.map(|(g, _, _)| g),
                     bcast: &bcast_axes,
                     df: op_df,
+                    scratch: OpScratch::of(k, Some(layout), op.result),
                 },
                 BundleFacts {
                     headmajor,
@@ -8113,6 +8186,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 gather: op_gather.map(|(g, _, _)| g),
                 bcast: &bcast_axes,
                 df: op_df,
+                scratch: OpScratch::of(k, layout, op.result),
             },
             BundleFacts {
                 headmajor,
@@ -10117,6 +10191,9 @@ struct WalkProof<'a> {
     /// the `Elementwise` arm, which states it on the tile and every `TensorArg`; unread by the
     /// arms whose formats ride other facts (the convert's ride its `OpFunc`).
     df: Df,
+    /// Where THIS op's own tensors are minted ([`OpScratch`]): the walk's node, layout and floor,
+    /// keyed on the op's result. Read by the fp8 matmul's door.
+    scratch: OpScratch<'a>,
 }
 
 /// What the BUNDLE states to one op of the walk — facts no program carries, threaded from the door
@@ -10151,6 +10228,7 @@ fn emit_one<T: crate::collective::Tp>(
         gather,
         bcast,
         df,
+        scratch,
     } = proof;
     let BundleFacts {
         headmajor,
@@ -10328,6 +10406,7 @@ fn emit_one<T: crate::collective::Tp>(
                     // weight, byte-identical to what this arm always emitted.
                     headmajor,
                 },
+                scratch,
             )?
         }
         Program::Elementwise(e) => super::lower_ktir_to_superdsc::elementwise_df(

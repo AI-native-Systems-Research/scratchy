@@ -686,7 +686,7 @@ pub struct KtirNode {
     /// `KtirNode` in a process-wide `static` and requires `Sync`. The clone the memo hands
     /// each rung carries the record BY CONTENTS — see the manual `Clone` below.
     pub minted: std::sync::Mutex<std::collections::HashMap<MintKey, u32>>,
-    /// The scratchpad plan this walking program was lowered under ([`WalkPlan`]), once it has been.
+    /// The scratchpad plan this program was lowered under ([`WalkPlan`]), once it has been.
     pub lx_plan: std::sync::Mutex<Option<WalkPlan>>,
 }
 
@@ -755,7 +755,7 @@ impl KtirNode {
     }
 }
 
-/// The scratchpad plan a walking program was lowered under ([`crate::emit::lx_plan`]): the division
+/// The scratchpad plan a program was lowered under ([`crate::emit::lx_plan`]): the division
 /// it chose and the tensors it pinned. A card bake lowers each program twice into one layout — the
 /// pass that declares the bundle's synthetics, then the real one — and the second lowers under the
 /// first's plan, with the first's tensors, rather than planning again around the first's own pins.
@@ -801,7 +801,7 @@ pub enum Scratch {
     /// the first would win — SPLITTING them is therefore a real change, not a rename, and it needs
     /// its own evidence: a before/after descriptor diff of the FULL-MODEL bakes, since two of the
     /// four (the scatter's rows, the block relayout's middle) are reached by the forward and not by
-    /// `lower_walk`, which is all the walk-level diff covers.
+    /// the walking programs, which are all the walk-level diff covers.
     RelayoutMid,
     /// A gathered index table, permuted stick-to-row.
     GatherTableRowMajor,
@@ -828,6 +828,20 @@ pub enum Scratch {
     /// see one value — the exact silent-aliasing shape this enum exists to close. No existing key
     /// changes: this variant is minted by one site that had no key of its own.
     GatherLanding,
+    /// ⭐ THE fp8 W8A8 CHAIN'S OWN TENSORS (`emit::ktir_matmul_fp8`) — what one fp8 matmul's
+    /// program writes and reads back and nothing else reads, minted by that program rather than
+    /// keyed by the activation or the output: two programs of one bundle can quantize one buffer
+    /// (a colored slot holds two values), and a name they shared would resolve in one of them to
+    /// the LX pin the scratchpad plan gave the other. This one is the per-token reciprocal scale.
+    Fp8InvScale,
+    /// The activation times its reciprocal scale.
+    Fp8Scaled,
+    /// The scaled activation clamped to the fp8 range — the convert's input.
+    Fp8Clamped,
+    /// The contraction's raw output, before the dequant.
+    Fp8Raw,
+    /// The raw output times the per-token scale, before the per-channel one.
+    Fp8Dequant,
 }
 
 impl Clone for KtirNode {

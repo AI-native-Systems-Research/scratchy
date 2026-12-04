@@ -378,7 +378,7 @@ pub struct BundleLayout {
     /// emits. `None` on every real lowering.
     #[serde(skip)]
     pub lx_probe: std::cell::RefCell<Option<Vec<LxTouch>>>,
-    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a walking program is lowered under a plan
+    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a program is lowered under a plan
     /// that divides its elementwise and reduce ops into row groups, one a core
     /// ([`crate::work::EwDivision::Groups`]); `None` otherwise. [`Self::ew_law`] and
     /// [`Self::reduce_rows`] read it where those ops resolve their default division, and the walk's
@@ -558,8 +558,14 @@ pub const LX_PIN_BASE: u64 = 128 * 1024;
 #[derive(Clone, Debug)]
 pub struct LxAlloc {
     /// Next free pin byte for CORE-LOCAL pins (starts at [`LX_PIN_BASE`]; bumps by each
-    /// tensor's 128-aligned footprint so pinned tensors never overlap each other).
+    /// tensor's 128-aligned footprint so pinned tensors never overlap each other). It falls back
+    /// only when a scratchpad plan's program has lowered and nothing was pinned above the plan's
+    /// window ([`BundleLayout::release_lx_plan`]).
     pub next: u64,
+    /// The highest [`Self::next`] has reached: every byte a core-local pin has held. The op-local
+    /// slots stay above it, so a slot never lands on bytes a plan held, and the bundle's recorded
+    /// pin window ([`BundleLayout::lx_window_bytes`]) is measured to it.
+    pub peak: u64,
     /// Next free byte for OP-LOCAL shared slots, bumping DOWN from [`LX_PIN_END`]. The two
     /// cursors are independent by construction — only [`lx_window_fits`] asserts they never
     /// meet — so a chunk pin landing later in walk order can never eat a slot reserved earlier.
@@ -600,6 +606,7 @@ impl Default for LxAlloc {
     fn default() -> Self {
         LxAlloc {
             next: LX_PIN_BASE,
+            peak: LX_PIN_BASE,
             next_down: LX_PIN_END,
             op_local_bytes: 0,
             prob_pin_bytes: 0,
@@ -713,7 +720,24 @@ pub struct LxPin {
     pub at: u64,
 }
 
-/// How the scratchpad plan divides a walking program ([`BundleLayout::lx_division`]) — the two
+/// The bytes one scratchpad plan holds in the core-local pin window, `[base, end)`: reserved before
+/// its program lowers ([`BundleLayout::reserve_lx_plan`]) and handed back after it has
+/// ([`BundleLayout::release_lx_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub struct LxPlanWindow {
+    base: u64,
+    end: u64,
+}
+
+impl LxPlanWindow {
+    /// The window's first byte: a planned tensor's pin is this plus its offset in the plan.
+    pub const fn base(self) -> u64 {
+        self.base
+    }
+}
+
+/// How the scratchpad plan divides a program ([`BundleLayout::lx_division`]) — the two
 /// divisions torch-spyre's compiled walks take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDivision {
@@ -745,6 +769,35 @@ impl WalkDivision {
     }
 }
 
+/// ⭐ WHETHER A CORE-LOCAL TENSOR TAKES THIS WINDOW. Each core's slice sits at the pin, so the views
+/// into it are the whole tensor and whole stick planes of its rows: a STICK-PLANE window sits at that
+/// plane of every core's slice (`emit::stick_plane`), which the read law bounds by the pin. The law
+/// [`BundleLayout::check_window`] refuses a core-local operand by, and the scratchpad probe logs a
+/// tensor by, so no plan keeps in LX a tensor some op windows otherwise.
+///
+/// ⭐ A ROW BLOCK OF A ONE-STICK TENSOR IS A PLANE TOO. One stick wide, a stick-major tensor's bytes
+/// are its rows in order, so a window of whole rows at a whole-row offset is the same kind of view a
+/// stick plane is: the tensor cut into equal blocks of `rows` rows, the window block
+/// `off / (rows · stick)` of them. Each core holding every block's share of its rows holds that
+/// block's share at block · per-core rows · stick into its slice — the offset `emit::stick_plane`
+/// computes from the op's own division, which the core-local read law then holds every op of the
+/// tensor to.
+fn core_local_window(layout: StickLayout, off_elems: u64, rows: u32, cols: u32) -> bool {
+    let stick = layout.df.elems_per_stick() as u64;
+    let plane = u64::from(layout.rows as u32) * stick;
+    let plane_window = layout.kind == StickKind::RowBlocked
+        && rows as usize == layout.rows
+        && off_elems.is_multiple_of(plane.max(1));
+    let block = u64::from(rows) * stick;
+    let row_block = layout.kind == StickKind::RowBlocked
+        && layout.cols as u64 == stick
+        && cols as u64 == stick
+        && rows > 0
+        && (layout.rows as u64).is_multiple_of(u64::from(rows))
+        && off_elems.is_multiple_of(block);
+    off_elems == 0 || plane_window || row_block
+}
+
 /// One op's touch of one tensor, as the planner's probe records it ([`BundleLayout::lx_probe`]): how
 /// the op hands the tensor out to its cores, or why it cannot share it core-locally at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -768,6 +821,9 @@ pub enum LxShare {
     /// The op views the tensor from an offset — part of it (torch-spyre's "partial/offset read"). A
     /// core-local tensor's slices all start at its pin, so no view into it has an offset to take.
     Partial,
+    /// The op views the tensor with a pitch — a gap between its rows — and no LX view carries one
+    /// ([`crate::superdsc_opspec::Allocation`]'s back-gap law): the tensor lives in HBM.
+    Pitched,
     /// The op's form needs the tensor core-local — an all-heads contraction's kernel, which the
     /// reference keeps in each core's LX and which faults read from HBM per core. A plan that does not
     /// keep it there cannot take the form ([`crate::emit::lx_plan`]).
@@ -1053,6 +1109,12 @@ impl BundleLayout {
         let end_bytes = end_elems * word;
         // 1. THE DECLARED SHAPE — the window fits the tensor the HANDLE declares.
         window_fits_declared(name, layout, off_elems, rows, cols, what)?;
+        // The scratchpad probe reads the core-local window law here, where it is stated: a tensor
+        // some op windows in a way no core-local tensor takes is no candidate for LX.
+        let core_local_view = core_local_window(layout, off_elems, rows, cols);
+        if !core_local_view {
+            self.note_lx_touch(what, name, LxShare::Partial);
+        }
         // 2. THE PLACEMENT FOOTPRINT — `resolve_seg_base`'s three arms, same numbers, so the mint
         //    and the bake-time guard read ONE window model.
         if let Some((_pin, fp)) = self.lx_pin(name) {
@@ -1061,28 +1123,7 @@ impl BundleLayout {
             // its declared shape may be the full tensor's — the same early return the bake-time
             // guard takes. But it has no addressable offset: every core's slice starts AT the pin.
             if self.lx_core_local(name) {
-                // A STICK-PLANE window — whole planes of the tensor's own rows — sits at that plane
-                // of every core's slice (`emit::stick_plane`), which the read law bounds by the pin.
-                let stick = layout.df.elems_per_stick() as u64;
-                let plane = u64::from(layout.rows as u32) * stick;
-                let plane_window = layout.kind == StickKind::RowBlocked
-                    && rows as usize == layout.rows
-                    && off_elems.is_multiple_of(plane.max(1));
-                // ⭐ A ROW BLOCK OF A ONE-STICK TENSOR IS A PLANE TOO. One stick wide, a stick-major
-                // tensor's bytes are its rows in order, so a window of whole rows at a whole-row
-                // offset is the same kind of view a stick plane is: the tensor cut into equal blocks
-                // of `rows` rows, the window block `off / (rows · stick)` of them. Each core holding
-                // every block's share of its rows holds that block's share at block · per-core rows ·
-                // stick into its slice — the offset `emit::stick_plane` computes from the op's own
-                // division, which the core-local read law then holds every op of the tensor to.
-                let block = u64::from(rows) * stick;
-                let row_block = layout.kind == StickKind::RowBlocked
-                    && layout.cols as u64 == stick
-                    && cols as u64 == stick
-                    && rows > 0
-                    && (layout.rows as u64).is_multiple_of(u64::from(rows))
-                    && off_elems.is_multiple_of(block);
-                if off_elems != 0 && !plane_window && !row_block {
+                if !core_local_view {
                     return Err(format!(
                         "{what}: core-local LX tensor '{name}' windowed at element {off_elems} — \
                          each core's slice sits at the pin, and only a whole stick plane of its \
@@ -1320,7 +1361,7 @@ impl BundleLayout {
             None => (a.next_down - fp, fp),
         };
         assert!(
-            lx_window_fits(a.next - LX_PIN_BASE, a.op_local_bytes + added),
+            lx_window_fits(a.peak - LX_PIN_BASE, a.op_local_bytes + added),
             "op-local LX slots meet the core-local pins inside the frontend's LX window: the \
              {fp}-byte class of '{name}' slots at {slot}, with core-local pins through {} and \
              {} B of op-local slots against the {LX_PIN_END} boundary. The op-local classes are \
@@ -1328,7 +1369,7 @@ impl BundleLayout {
              rows shrank a class away, or a chunk form this bundle also declares leaves no room \
              for it. The `lx_form` witness reads the same budget (`lx_window_fits`), so it \
              refusing a chunk form here is the designed alternative, not this panic.",
-            a.next,
+            a.peak,
             a.op_local_bytes + added
         );
         if added > 0 {
@@ -1428,17 +1469,18 @@ impl BundleLayout {
             a.op_local_bytes
         );
         a.next = o + fp;
+        a.peak = a.peak.max(a.next);
         a.map.insert(name.clone(), o);
         a.sizes.insert(name.clone(), fp);
         a.core_local.insert(name);
     }
 
-    /// Reserve `bytes` of the core-local pin window for one scratchpad plan and return where they
-    /// start: the plan places its tensors at offsets within them ([`LxPin::at`] is this base plus the
-    /// offset), and every pin declared after it lands past them.
+    /// Reserve `bytes` of the core-local pin window for one scratchpad plan and return them: the
+    /// plan places its tensors at offsets within them ([`LxPin::at`] is the window's base plus the
+    /// offset), and every pin declared while its program lowers lands past them.
     ///
     /// ⛔ PANICS past [`LX_PIN_END`], as [`Self::synth_lx_core_local`] does.
-    pub fn reserve_lx_plan(&self, bytes: u64) -> u64 {
+    pub fn reserve_lx_plan(&self, bytes: u64) -> LxPlanWindow {
         let mut a = self.lx.borrow_mut();
         let base = a.next;
         assert!(
@@ -1449,7 +1491,67 @@ impl BundleLayout {
             a.op_local_bytes
         );
         a.next = base + bytes;
-        base
+        a.peak = a.peak.max(a.next);
+        LxPlanWindow {
+            base,
+            end: base + bytes,
+        }
+    }
+
+    /// ⭐ HAND A PLAN'S WINDOW BACK once its program has lowered. A plan keeps only what its own
+    /// program mints and reads ([`crate::emit::lx_plan`]), and a bundle's programs run one after
+    /// another, so every tensor in the window is dead before the next program's first op: the next
+    /// plan may take the same bytes, as the op-local slots are one per class for every program
+    /// ([`Self::synth_lx_op_local`]). Without it every program's plan would hold its bytes for the
+    /// whole bundle, and the window would run out a few programs in.
+    ///
+    /// The cursor falls back only when nothing was pinned above the window while the program
+    /// lowered (a walk's chunk pins are), so a pin outside the plan is never handed out twice.
+    pub fn release_lx_plan(&self, window: LxPlanWindow) {
+        let mut a = self.lx.borrow_mut();
+        if a.next == window.end {
+            a.next = window.base;
+        }
+    }
+
+    /// The bytes a scratchpad plan may take now: from the core-local cursor up to the op-local
+    /// slots.
+    pub fn lx_plan_room(&self) -> u64 {
+        let a = self.lx.borrow();
+        a.next_down - a.next
+    }
+
+    /// The bytes no core-local pin and no op-local slot has ever held: from the highest the cursor
+    /// reached ([`LxAlloc::peak`]) up to the op-local slots. What the bundle's scratchpad plan
+    /// ([`crate::emit::lx_plan::plan_bundle`]) may take once every program has lowered into the
+    /// layout.
+    pub fn lx_unused_room(&self) -> u64 {
+        let a = self.lx.borrow();
+        a.next_down - a.peak
+    }
+
+    /// Reserve `bytes` above every byte a program's pin, plan or slot has held
+    /// ([`Self::lx_unused_room`]) for the bundle's scratchpad plan. No program lowered so far lands
+    /// there, so a value kept from one program to a later one is never overwritten while it lives;
+    /// every pin declared after it lands past it.
+    ///
+    /// ⛔ PANICS past the op-local slots, as [`Self::reserve_lx_plan`] does.
+    pub fn reserve_lx_above_peak(&self, bytes: u64) -> LxPlanWindow {
+        let mut a = self.lx.borrow_mut();
+        let base = a.peak;
+        assert!(
+            lx_window_fits(base + bytes - LX_PIN_BASE, a.op_local_bytes),
+            "the bundle's scratchpad plan of {bytes} B per core overflows the frontend's LX window at \
+             {base}, meeting the {} B of op-local slots reserved against the {LX_PIN_END} boundary — \
+             it sized itself against the room no program held (`lx_unused_room`)",
+            a.op_local_bytes
+        );
+        a.next = base + bytes;
+        a.peak = a.next;
+        LxPlanWindow {
+            base,
+            end: base + bytes,
+        }
     }
 
     /// Declare a PLANNED tensor core-local at its pin ([`Self::lx_planned`]), inside the window the
@@ -1487,7 +1589,7 @@ impl BundleLayout {
 
     /// ⭐ THE PIN WINDOW ITSELF, as one number — the exact budget the bake's own
     /// [`lx_window_fits`] guard proved for this layout: the core-local pin bytes
-    /// ([`Self::lx_core_local_bytes`], the up-cursor's whole distance from
+    /// ([`Self::lx_core_local_bytes`], the up-cursor's highest reach above
     /// [`LX_PIN_BASE`]) plus the op-local slot bytes
     /// ([`Self::lx_op_local_slot_bytes`]). This is the number the emulator's
     /// resident fused path charges per segment (auditor ruling 2026-10-27): the
@@ -1517,10 +1619,10 @@ impl BundleLayout {
         self.lx.borrow().prob_pin_bytes
     }
 
-    /// The core-local pin bytes declared so far (the up-cursor's distance from
-    /// [`LX_PIN_BASE`]) — the other [`lx_window_fits`] term.
+    /// The core-local pin bytes the layout has held at most (the up-cursor's highest reach above
+    /// [`LX_PIN_BASE`], [`LxAlloc::peak`]) — the other [`lx_window_fits`] term.
     pub fn lx_core_local_bytes(&self) -> u64 {
-        self.lx.borrow().next - LX_PIN_BASE
+        self.lx.borrow().peak - LX_PIN_BASE
     }
 
     /// Whether `name` was declared OP-LOCAL ([`Self::synth_lx_op_local`]) — a same-class

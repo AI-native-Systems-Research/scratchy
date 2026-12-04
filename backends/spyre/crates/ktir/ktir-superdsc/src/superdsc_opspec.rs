@@ -1843,8 +1843,13 @@ impl Allocation {
     /// No LX view carries a pitch: dxp takes an LX gap only uniform across cores
     /// (`dsc/dsc2.cpp:3938-3955`) and none is card-proven. Both writers of the two facts
     /// ([`TensorArg::with_pitch`], [`AnyTensorArg::set_allocation`]) refuse the pair, so an LX view
-    /// with a pitch cannot be built in either order.
-    fn carries_pitch_on(self, view: &str, pitched: &[&'static str]) -> Result<(), SuperDscError> {
+    /// with a pitch cannot be built in either order — and the scratchpad plan's probe reads the
+    /// same statement, so it never plans a pitched tensor into LX (`emit::note_lx_touches`).
+    pub(crate) fn carries_pitch_on(
+        self,
+        view: &str,
+        pitched: &[&'static str],
+    ) -> Result<(), SuperDscError> {
         if self.is_lx() && !pitched.is_empty() {
             return Err(SuperDscError(format!(
                 "tensor '{view}' is LX-resident and states a pitch on {pitched:?} — no LX back-gap \
@@ -3198,16 +3203,6 @@ impl<const D: usize> TensorArg<D> {
         self.device_extent[idx] = pitch.map_or(DeviceAxis::Swept, DeviceAxis::Pitch);
         Ok(())
     }
-
-    /// The dims this view states a pitch on — what the residency half of the law reads.
-    fn pitched_dims(&self) -> Vec<&'static str> {
-        self.layout
-            .iter()
-            .zip(&self.device_extent)
-            .filter(|(_, a)| matches!(a, DeviceAxis::Pitch(_)))
-            .map(|(&d, _)| d)
-            .collect()
-    }
 }
 
 /// Rank-erased tensor arg (ranks ≤ 4 in practice), so `OpSpec.args` can hold a
@@ -3277,6 +3272,17 @@ impl ArgView<'_> {
                 DeviceAxis::Window(p) => Some(p as usize),
                 DeviceAxis::Swept | DeviceAxis::Pitch(_) => None,
             })
+            .collect()
+    }
+
+    /// The dims this view states a pitch on — what the residency half of the back-gap law reads
+    /// ([`Allocation::carries_pitch_on`]).
+    pub fn pitched_dims(&self) -> Vec<&'static str> {
+        self.layout
+            .iter()
+            .zip(self.device_extent)
+            .filter(|(_, a)| matches!(a, DeviceAxis::Pitch(_)))
+            .map(|(&d, _)| d)
             .collect()
     }
 
@@ -3381,20 +3387,17 @@ impl AnyTensorArg {
     /// the residency half of the back-gap law, read from its one statement on [`Allocation`]
     /// ([`TensorArg::with_pitch`] reads the same statement from the other side).
     pub fn set_allocation(&mut self, allocation: Allocation) -> Result<(), SuperDscError> {
-        fn set<const D: usize>(
-            t: &mut TensorArg<D>,
-            allocation: Allocation,
-        ) -> Result<(), SuperDscError> {
-            allocation.carries_pitch_on(&t.name, &t.pitched_dims())?;
-            t.allocation = allocation;
-            Ok(())
+        {
+            let view = self.view();
+            allocation.carries_pitch_on(view.name, &view.pitched_dims())?;
         }
         match self {
-            AnyTensorArg::R1(t) => set(t, allocation),
-            AnyTensorArg::R2(t) => set(t, allocation),
-            AnyTensorArg::R3(t) => set(t, allocation),
-            AnyTensorArg::R4(t) => set(t, allocation),
+            AnyTensorArg::R1(t) => t.allocation = allocation,
+            AnyTensorArg::R2(t) => t.allocation = allocation,
+            AnyTensorArg::R3(t) => t.allocation = allocation,
+            AnyTensorArg::R4(t) => t.allocation = allocation,
         }
+        Ok(())
     }
 
     /// Rank-erased device-buffer NAME setter — for cloning an EXISTING arg's whole shape (scale/
