@@ -51,13 +51,14 @@ use crate::op_abi::GuardRun;
 use crate::quantized::{
     DequantDtype, NaxDequant, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
     W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8Tile,
-    get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
-    pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
-    qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
-    qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
-    w4a8_act_quant_static_name, w4a8_quant_static_name, w4a8_scratch_bytes,
+    narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel, pick_qmv_kernel,
+    pick_qmv_kernel_wide, qmm_t_dispatch_shape, qmm_t_kernel_static_name_with_compute,
+    qmm_w4a8_static_name, qmv_dispatch_shape, qmv_kernel_static_name, small_m_kernel_static_name,
+    splitk_reduce_kernel_static_name, w4a8_act_quant_static_name, w4a8_quant_static_name,
+    w4a8_scratch_bytes,
 };
 use crate::specialized_pipeline_cache::ConstantValue;
+use crate::tape::targets::{AppleSilicon, MetalTarget};
 
 use crate::tape::lowered::{
     Activation, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm, GemmDims,
@@ -3253,7 +3254,7 @@ fn lower_one(
         //     C3 alongside its downstream sum-reduce.
         //
         // `vector_limit` (`QmvBatchLimit`) rides on the step, baked from
-        // `get_qmv_batch_limit(K, N, arch_gen)`.
+        // `MetalTarget::qmv_batch_limit(K, N, arch_gen)`.
         //
         // Bindings match the kernel signatures in `quantized_qmv.metal`
         // and `quantized_qmm.metal`:
@@ -7157,9 +7158,9 @@ fn qmm_t_symbol(
 }
 
 /// A per-head matmul's command: the affine kernel over packed blocks, or the dense one. From an
-/// affine weight's matvec/matmul boundary on (the device's `get_qmv_batch_limit` at a head's
-/// shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip has one —,
-/// its weight block read once a row tile rather than once a row.
+/// affine weight's matvec/matmul boundary on (the device's `MetalTarget::qmv_batch_limit` at a
+/// head's shape), the matmul: `qmm_t`'s tile a head (grid z) — the matrix unit's where the chip
+/// has one —, its weight block read once a row tile rather than once a row.
 fn lower_head_matmul(
     p: &ModelFacts,
     profile: Option<&crate::targets::MetalTargetProfile>,
@@ -7178,7 +7179,7 @@ fn lower_head_matmul(
     let k = hm.lanes.k().get();
     if let HeadWeight::Affine { group_size, bits } = hm.weight
         && let Some(profile) = profile
-        && bucket_m >= get_qmv_batch_limit(k, n_head, profile.generation)
+        && bucket_m >= AppleSilicon::qmv_batch_limit(k, n_head, profile.generation)
         // The standard tile's K loop takes whole 32-lane steps.
         && k.is_multiple_of(32)
     {
@@ -10319,8 +10320,7 @@ mod tests {
             assert!(bound(i), "binding {i}");
         }
         assert!(!bound(20) && !bound(22));
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(split.dispatch.threadgroups.2, splits + 1);
         assert!(matches!(
             lower_subtile_tape_to_metal(&tape, &p, bake_point(2, None)),
@@ -10919,8 +10919,7 @@ mod tests {
         // A threadgroup a (query-head group, split) of head_dim threads — the fixture's group of
         // 8 a KV head's — its combine one a query head of two simdgroups — head_dim 64's share
         // of every lane's elements.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(
             (
                 split.dispatch.threadgroups,
@@ -11233,8 +11232,7 @@ mod tests {
         );
         let dense = &tape.commands.get(1).lowered();
         // 128 blocks of 16 keys: eight threadgroups of `ATTN_SPLIT_KEYS`.
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(
             (
@@ -11438,8 +11436,7 @@ mod tests {
             &tape.commands.get(2).lowered(),
             &tape.commands.get(3).lowered(),
         );
-        let splits =
-            (128 * a(&p).global().page().get()).div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS);
+        let splits = (128 * a(&p).global().page().get()).div_ceil(AppleSilicon::DECODE_SPLIT_KEYS);
         assert_eq!(splits, 8);
         assert_eq!(gqa.dispatch.threadgroups, (1, 4, splits));
         assert_eq!(gqa.dispatch.threads_per_threadgroup, (128, 1, 1));
@@ -11545,8 +11542,9 @@ mod tests {
     }
 
     /// The NAX paged attention's tile law: four warps along a 64-row Q block, two 16-key
-    /// fragments a step, the head dims in slices of `NAX_WARP_HEAD_DIMS` a warp — one slice the
-    /// narrow kernel, which takes one fragment a page (16-token pages), several the wide one.
+    /// fragments a step, the head dims in slices of `MetalTarget::NAX_WARP_HEAD_DIMS` a warp — one
+    /// slice the narrow kernel, which takes one fragment a page (16-token pages), several the wide
+    /// one.
     #[test]
     fn the_nax_tile_follows_the_head_dim_and_page() {
         use crate::steel_paged::NaxTile;
@@ -11759,8 +11757,8 @@ mod tests {
         assert_eq!(constant(2), Some(ConstantValue::uint(2, 4)));
         assert_eq!(constant(7), Some(ConstantValue::int(7, 1024)));
         let window_splits = 1024u32
-            .div_ceil(crate::kv_int8::DECODE_SPLIT_KEYS)
-            .clamp(1, crate::kv_int8::DECODE_MAX_SPLITS);
+            .div_ceil(AppleSilicon::DECODE_SPLIT_KEYS)
+            .clamp(1, AppleSilicon::DECODE_MAX_SPLITS);
         assert_eq!(sliding_split.dispatch.threadgroups.2, window_splits);
 
         let global_attention = attention(MetalStep::AttentionPrefillPaged, 0, NeoX);
