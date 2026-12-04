@@ -88,6 +88,7 @@ fn split_verify_attention_matches_the_plain_tile() {
             ConstantValue::uint(6, (seqs * pages) as u32),
             ConstantValue::int(7, 0),
             ConstantValue::uint(99, 0),
+            scratchy_target_metal::tape::kernel_constants::AttentionPrefillPagedConstants::threadgroup_bytes(),
         ];
         let tile = scratchy_target_metal::steel_paged::NaxTile::of(HD as u32, BS as u32)
             .expect("NAX bd256");

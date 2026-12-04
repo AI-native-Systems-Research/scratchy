@@ -593,6 +593,21 @@ pub struct AttentionPrefillPagedConstants {
     pub geom: crate::tape::continuation_witness::KvGeometry,
 }
 
+impl AttentionPrefillPagedConstants {
+    /// `ATTN_PAGED_TG_BYTES` / `NAXP_TG_BYTES` (slot 23): the threadgroup memory the steel-family
+    /// kernels fit their double-buffered layouts to.
+    pub const THREADGROUP_BYTES: ConstSlot = ConstSlot(23);
+
+    /// The command's [`Self::THREADGROUP_BYTES`]: the target's
+    /// [`THREADGROUP_MEMORY_BYTES`](crate::tape::targets::THREADGROUP_MEMORY_BYTES).
+    pub fn threadgroup_bytes() -> ConstantValue {
+        ConstantValue::uint(
+            Self::THREADGROUP_BYTES,
+            crate::tape::targets::THREADGROUP_MEMORY_BYTES,
+        )
+    }
+}
+
 impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
     fn from(c: AttentionPrefillPagedConstants) -> Self {
         let mut v = vec![
@@ -620,6 +635,9 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
         // paged-attention dispatch; kernels that don't declare slot 13 tolerate
         // the extra constant.
         v.push(ConstantValue::uint(ConstSlot(13), c.geom.span_index_unit()));
+        // The threadgroup budget (slot 23), emitted for every paged-attention dispatch like slot
+        // 13; the kernels that don't declare it tolerate the extra constant.
+        v.push(AttentionPrefillPagedConstants::threadgroup_bytes());
         if let Some(dm) = c.debug_mode {
             v.push(ConstantValue::uint(ConstSlot(99), dm.get()));
         }
