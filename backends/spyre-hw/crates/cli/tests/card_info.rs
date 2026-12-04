@@ -7,23 +7,26 @@
 //!
 //! The host it builds is the one the inspector was written against: eight cards over three
 //! PCIe roots — five under the first, two under the second, one under the third — where two
-//! have no BAR0 address, one has its memory decode switched off, one decodes but loses its
-//! completions (only a probe sees it), and three are held by a running process. Its facts' types
-//! are flex-rs's, so it builds under `spyre-hw`.
+//! have no BAR0 address, one has its memory decode switched off, one decodes but never completes
+//! a DMA (senlib-rs's check refuses its open), and three are held by a running process. The facts
+//! and the health are senlib-rs's ([`flex_rs::card_info::card_info_among`] over these trees, its
+//! DMA check stood in for); this file tests the report scratchy renders from them, so it builds
+//! under `spyre-hw`.
 
 #![cfg(feature = "spyre-hw")]
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use flex_rs::card_claim::pci::{AtRest, Bdf, DecodeFault};
+use flex_rs::card::{GroupNo, OpenRefusal};
+use flex_rs::card_claim::pci::{Bdf, DecodeFault};
 use flex_rs::card_claim::topo::TopoFile;
+use flex_rs::card_info::sysfs::{Holder, kernel_release};
+use flex_rs::card_info::{CardInfo, card_info_among};
+use flex_rs::card_table::{CardTable, EnumeratedCard};
 use scratchy_target_spyre_cli::card_info::report::{
     CardReport, Fact, Health, HostReport, Numa, Paint, ProbeEnd, ProbeLog, ProbeStage, Root,
     Verdict, deployment_env, largest_world,
-};
-use scratchy_target_spyre_cli::card_info::sysfs::{
-    Holder, IommuGroup, PciFacts, VfioHolders, kernel_release,
 };
 
 /// A directory tree under this test's own target directory, never `/tmp`.
@@ -73,7 +76,7 @@ const HOST: [Card; 8] = [
     card("11", "pci0000:10", 0x0140, 0, 0, 189),
     // memory decode switched off
     card("14", "pci0000:10", 0x0000, 0x1eee_8200_0000, 0, 192),
-    // decodes at rest, loses its completions under a probe
+    // decodes at rest, never completes a DMA: senlib-rs's check refuses its open
     card("13", "pci0000:10", 0x0142, 0x1eed_8200_0000, 0, 193),
 ];
 
@@ -113,11 +116,6 @@ fn card_row<'t>(table: &'t str, bdf: &str) -> &'t str {
                 && l.contains(bdf)
         })
         .unwrap_or_else(|| panic!("no row for {bdf} in\n{table}"))
-}
-
-/// IOMMU group `n`, minted the one way a group is: from the `/dev/vfio/<n>` path naming it.
-fn group(n: u32) -> IommuGroup {
-    IommuGroup::of_vfio_path(Path::new(&format!("/dev/vfio/{n}"))).unwrap()
 }
 
 /// The command register at its offset in a config-space head.
@@ -191,8 +189,28 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/topo.json")
 }
 
-/// What the probe reports for the two idle cards that decode: `32` passes, `13` opens and
-/// builds and then never reports its round trips done.
+/// The open's refusal senlib-rs's DMA check gives `13` in these tests, carried through verbatim.
+const NO_DMA: &str = "card does not complete a DMA";
+
+/// senlib-rs's report over the host's trees, its DMA check stood in for: `13` never completes
+/// a DMA, every other card it opens answers.
+fn card_info(sys: &Tree, proc: &Tree) -> Vec<CardInfo> {
+    let table = CardTable::of(
+        HOST.iter()
+            .zip(0u32..)
+            .map(|(c, i)| (i, format!("0000:{}:00.0", c.bus))),
+    );
+    card_info_among(&table, &sys.0, &proc.0, |c: &EnumeratedCard| {
+        if c.pci() == "0000:13:00.0" {
+            Err(OpenRefusal::Door(NO_DMA.to_string()))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// What the probe reports for a healthy card: `32` passes; any other card opens and builds and
+/// then never reports its round trips done.
 fn probe(bus: &str) -> Health {
     let t0 = Instant::now();
     let mut log = ProbeLog::start(t0);
@@ -205,20 +223,21 @@ fn probe(bus: &str) -> Health {
     Health::Probed { probe }
 }
 
-/// The report over the whole host, every card read from the tree, the idle ones probed.
+/// The report over the whole host, senlib-rs's report of every card rendered, the healthy ones
+/// probed.
 fn host(name: &str) -> HostReport {
     let sys = Tree::new(&format!("{name}-sys"));
     let proc = Tree::new(&format!("{name}-proc"));
     HOST.iter().for_each(|c| write_card(&sys, c));
     write_proc(&proc);
-    let holders = VfioHolders::scan(&proc.0);
     let cards = HOST
         .iter()
-        .zip(0u32..)
-        .map(|(card, index)| {
+        .zip(card_info(&sys, &proc))
+        .map(|(card, info)| {
+            let index = info.card.index();
             let bdf = bdf(card.bus);
-            let pci = Fact::of(PciFacts::read(&sys.0, bdf));
-            let mut health = Health::at_rest(&pci, &holders);
+            let mut health = Health::of(&info);
+            let pci = Fact::of(info.facts);
             if health.probe_may_open() {
                 health = probe(card.bus);
             }
@@ -250,73 +269,37 @@ fn host(name: &str) -> HostReport {
     )
 }
 
+/// ⭐ THE REPORT STATES SENLIB-RS'S JUDGMENT, EACH AS ITS OWN STATE: a card refused at rest
+/// with that reason, a card whose open's DMA check went unanswered with the open's words, and
+/// only the healthy ones probed.
 #[test]
-fn reads_a_card_as_sysfs_files_it() {
-    let sys = Tree::new("reads_a_card");
-    write_card(&sys, &HOST[7]);
-    let facts = PciFacts::read(&sys.0, bdf("13")).unwrap();
-    assert_eq!(facts.vendor.to_string(), "1014");
-    assert_eq!(facts.device.to_string(), "abcd");
-    assert_eq!(facts.revision, 2);
-    assert_eq!(facts.iommu_group, Some(group(193)));
-    assert_eq!(facts.driver.as_deref(), Some("vfio-pci"));
-    assert_eq!(facts.at_rest, AtRest::Idle);
-    assert!(!facts.in_use());
-    assert_eq!(facts.aer.unwrap().correctable, 1);
-    assert!(!facts.link.as_ref().unwrap().downtrained());
-    assert_eq!(facts.power_state.as_deref(), Some("D0"));
-}
-
-#[test]
-fn a_card_missing_its_command_register_is_unread_by_path() {
-    let sys = Tree::new("missing_config");
-    write_card(&sys, &HOST[5]);
-    std::fs::remove_file(sys.0.join("0000:11:00.0/config")).unwrap();
-    let err = PciFacts::read(&sys.0, bdf("11")).unwrap_err();
-    assert!(err.path.ends_with("config"), "{err}");
-    let health = Health::at_rest(&Fact::of(Err::<PciFacts, _>(err)), &VfioHolders::default());
-    assert_eq!(health.verdict(), Verdict::Unread);
-    assert!(!health.probe_may_open());
-}
-
-#[test]
-fn holders_are_the_processes_with_a_vfio_group_open() {
-    let proc = Tree::new("holders");
-    write_proc(&proc);
-    let holders = VfioHolders::scan(&proc.0);
-    let spyre = [Holder {
-        pid: 7652,
-        command: "spyre".to_string(),
-    }];
-    assert_eq!(holders.of(group(195)), &spyre);
-    assert_eq!(holders.of(group(158)), &spyre);
-    assert!(holders.of(group(193)).is_empty());
-    assert_eq!(kernel_release(&proc.0).unwrap(), "6.0.0-example");
-    assert!(kernel_release(&proc.0.join("absent")).is_err());
-}
-
-#[test]
-fn the_health_at_rest_names_each_card_and_opens_only_the_idle_ones() {
-    let sys = Tree::new("at_rest_sys");
-    let proc = Tree::new("at_rest_proc");
+fn the_health_is_senlib_rss_and_only_healthy_cards_are_probed() {
+    let sys = Tree::new("judged_sys");
+    let proc = Tree::new("judged_proc");
     HOST.iter().for_each(|c| write_card(&sys, c));
     write_proc(&proc);
-    let holders = VfioHolders::scan(&proc.0);
-    let at_rest = |bus| Health::at_rest(&Fact::of(PciFacts::read(&sys.0, bdf(bus))), &holders);
+    let info = card_info(&sys, &proc);
+    let health = |bus: &str| {
+        Health::of(
+            info.iter()
+                .find(|c| c.card.pci() == format!("0000:{bus}:00.0"))
+                .unwrap(),
+        )
+    };
     assert_eq!(
-        at_rest("11"),
+        health("11"),
         Health::NoDecode {
             fault: DecodeFault::Bar0Unassigned
         }
     );
     assert_eq!(
-        at_rest("14"),
+        health("14"),
         Health::NoDecode {
             fault: DecodeFault::MemoryDecodeOff
         }
     );
     assert_eq!(
-        at_rest("12"),
+        health("12"),
         Health::InUse {
             holders: vec![Holder {
                 pid: 7652,
@@ -324,13 +307,58 @@ fn the_health_at_rest_names_each_card_and_opens_only_the_idle_ones() {
             }]
         }
     );
-    assert_eq!(at_rest("13"), Health::Idle);
+    assert_eq!(
+        health("13"),
+        Health::NoDma {
+            why: NO_DMA.to_string()
+        }
+    );
+    assert!(health("13").unhealthy());
+    assert_eq!(health("32"), Health::Healthy);
     let may_open: Vec<&str> = HOST
         .iter()
-        .filter(|c| at_rest(c.bus).probe_may_open())
+        .filter(|c| health(c.bus).probe_may_open())
         .map(|c| c.bus)
         .collect();
-    assert_eq!(may_open, ["32", "13"]);
+    assert_eq!(may_open, ["32"]);
+}
+
+/// ⭐ A CARD TAKEN BETWEEN SENLIB-RS'S READ AND ITS OPEN IS IN USE, NOT UNHEALTHY: its open
+/// found the group held ([`OpenRefusal::Held`]), so it is reported taken, never probed, and never
+/// named known bad.
+#[test]
+fn a_card_held_at_its_open_is_taken_not_unhealthy() {
+    let sys = Tree::new("taken_sys");
+    let proc = Tree::new("taken_proc");
+    HOST.iter().for_each(|c| write_card(&sys, c));
+    write_proc(&proc);
+    let table = CardTable::of(
+        HOST.iter()
+            .zip(0u32..)
+            .map(|(c, i)| (i, format!("0000:{}:00.0", c.bus))),
+    );
+    let group = GroupNo::new(42);
+    let info = card_info_among(&table, &sys.0, &proc.0, |c: &EnumeratedCard| {
+        if c.pci() == "0000:32:00.0" {
+            Err(OpenRefusal::Held { group })
+        } else {
+            Ok(())
+        }
+    });
+    let taken = Health::of(
+        info.iter()
+            .find(|c| c.card.pci() == "0000:32:00.0")
+            .unwrap(),
+    );
+    assert_eq!(taken, Health::taken(group));
+    assert_eq!(taken, Health::Taken { group });
+    assert_eq!(
+        serde_json::to_value(&taken).unwrap(),
+        serde_json::json!({"state": "taken", "group": 42})
+    );
+    assert_eq!(taken.verdict(), Verdict::InUse);
+    assert!(!taken.unhealthy());
+    assert!(!taken.probe_may_open());
 }
 
 #[test]
@@ -438,7 +466,7 @@ fn the_table_states_every_card_and_the_summary() {
     for text in [
         "held by pid 7652 (spyre); not opened",
         "memory decode off; not opened",
-        "probe heard nothing from the round trips within 60 s",
+        "its open refused: card does not complete a DMA",
         "probe passed: open 5.6 s, bring-up 0.4 s",
         "AIU_WORLD_RANK_0=0000:32:00.0",
         "v2.0 · device-plugin-example",
@@ -528,8 +556,8 @@ fn the_json_carries_the_same_report() {
     assert_eq!(card("11")["health"]["fault"], "bar0_unassigned");
     assert_eq!(card("11")["pci"]["command"], "0x0140");
     assert_eq!(card("12")["health"]["holders"][0]["pid"], 7652);
-    assert_eq!(card("13")["health"]["probe"]["end"]["result"], "silent");
-    assert_eq!(card("13")["health"]["probe"]["end"]["at"], "round_trips");
+    assert_eq!(card("13")["health"]["state"], "no_dma");
+    assert_eq!(card("13")["health"]["why"], NO_DMA);
     assert_eq!(card("32")["health"]["probe"]["end"]["result"], "passed");
     assert_eq!(card("32")["health"]["probe"]["memory_bytes"], 112u64 << 30);
     assert_eq!(card("32")["pci"]["vendor"], "1014");

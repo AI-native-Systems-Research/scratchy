@@ -14,10 +14,13 @@
 //! own close.
 
 use flex_rs::address::ByteSize;
+use flex_rs::card::OpenRefusal;
 use flex_rs::memory_region::MemoryType;
 use scratchy_target_spyre::bundle_code::collective::TpWorld;
 
-use crate::runtime::{CardMemory, CardRuntime, DevAddr, EnumeratedCard, WorldCards};
+use crate::runtime::{
+    BringUpError, CardMemory, CardRuntime, DevAddr, EnumeratedCard, OpenFailure, WorldCards,
+};
 
 /// The bytes each round trip moves each way: 16 MiB, one device allocation reused by every
 /// round.
@@ -29,10 +32,14 @@ pub const PROBE_BYTES: u64 = 16 << 20;
 pub const PROBE_ROUNDS: u32 = 32;
 
 /// One step of a probe, in the order the probe takes them. A probe ends with
-/// [`ProbeStep::RoundTrips`] or [`ProbeStep::Refused`]; a caller that hears neither within its
-/// own window has a card that stopped answering.
+/// [`ProbeStep::RoundTrips`], [`ProbeStep::Held`] or [`ProbeStep::Refused`]; a caller that hears
+/// none of them within its own window has a card that stopped answering.
 #[derive(Debug)]
 pub enum ProbeStep {
+    /// The card's open found its vfio group held by another open
+    /// ([`flex_rs::card::OpenRefusal::Held`]): another process took the card. Nothing was probed,
+    /// and nothing is wrong with the card.
+    Held { group: flex_rs::card::GroupNo },
     /// The card opened through senlib's door.
     Opened,
     /// The card's runtime built over it, with the capacity the card reports.
@@ -77,7 +84,11 @@ pub fn probe(card: EnumeratedCard, mut step: impl FnMut(ProbeStep)) {
     let world = WorldCards::<TpWorld<1>>::one(card);
     let cards = match WorldCards::join_opens(world.open_cards()) {
         Ok(cards) => cards,
-        Err(why) => return step(ProbeStep::Refused(ProbeRefusal::Open(why))),
+        Err(OpenFailure::Refused {
+            error: BringUpError::Open(OpenRefusal::Held { group }),
+            ..
+        }) => return step(ProbeStep::Held { group }),
+        Err(why) => return step(ProbeStep::Refused(ProbeRefusal::Open(why.to_string()))),
     };
     step(ProbeStep::Opened);
     // The probe's serve span is the probe itself, as `examples/fill_zero_probe.rs`'s is: the

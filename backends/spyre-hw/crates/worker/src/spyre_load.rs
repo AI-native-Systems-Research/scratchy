@@ -941,7 +941,8 @@ impl SpyreWorker {
                     > {
                         let open = world.open_cards();
                         let opened =
-                            scratchy_target_spyre_card::runtime::WorldCards::join_opens(open)?;
+                            scratchy_target_spyre_card::runtime::WorldCards::join_opens(open)
+                                .map_err(|e| e.to_string())?;
                         // ⭐ OPENED ONCE, FOR THE PROCESS — the leak's law is stated in full at
                         // the join block below, where the runtimes are leaked to match.
                         let opened_cards: &'static OpenedCards = Box::leak(Box::new(opened));

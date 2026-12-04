@@ -12,10 +12,11 @@ What to know before you trust a card number or chase one. Each item has gone wro
   A manifest-only CI stub there instead of the real senlib-rs dies in bare unresolved-import
   errors.
 - **Check the cards with `spyre card info` before a card run.** It reports every card the host
-  exposes: identity, PCIe root and NUMA placement, health and versions. It reads sysfs and the
-  device plugin's topology file without opening a card. `--probe` opens each card no process
-  holds, booting it if needed, and runs DMA round trips. `--json` prints the report as JSON. It
-  exits non-zero when a card is known bad.
+  exposes: identity, PCIe root and NUMA placement, health and versions. Health is senlib-rs's
+  judgment, the same one the boot claim makes: a card no process holds is opened once, booting it
+  if needed, and must answer a 4 KiB DMA read within 100 ms; a card a process holds is never
+  opened. `--probe` also runs a burst of DMA round trips on each healthy card. `--json` prints
+  the report as JSON. It exits non-zero when a card is known bad.
   - A failing card has killed an A/B leg before.
   - The pod has 4 cards, so a tp/8 chat can't run there.
   - `spyre card info` says both before a run is spent on them.
