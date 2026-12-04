@@ -75,10 +75,12 @@
 #               on first use, ignores ignore_eos
 #   llama.cpp   `llama-server`, plain Q4_K_M GGUF
 #   vllm-metal  `vllm serve`, the same MLX checkpoint as scratchy
-#   oMLX        `omlx serve` over the downloaded MLX checkpoint, twice:
-#               as installed (FP16 KV), and with its TurboQuant KV turned on
-#               (4-bit), so scratchy's TurboQuant default meets a like-for-like
-#               rival as well as oMLX's own default. From jundot/omlx 0.7.3 on,
+#   oMLX        `omlx serve` over the downloaded MLX checkpoint: as installed
+#               (FP16 KV, no drafting), and as named variants, each one per-model
+#               setting away (omlx_settings): omlx_tq (4-bit TurboQuant KV),
+#               omlx_kv8 (8-bit affine KV, against scratchy's int8 KV codec) and
+#               omlx_spec (its DFlash2 speculative decoding, on the models it has a
+#               draft for, as scratchy drafts with its own). From jundot/omlx 0.7.3 on,
 #               its HTTP API takes ignore_eos and answers to length
 #               (jundot/omlx#4978); earlier releases drop it and stop at EOS
 #               (§ on the page, #479)
@@ -116,12 +118,16 @@
 # whole-run energy counts both runs. Without it a rerun measures, and overwrites, every cell. The JSON records it. --resume refuses a
 # directory whose cells were loaded the other way (stacked against --open-loop): the two name their
 # cells alike.
-# A --full run times its default rivals for a model only where something that decides their
+# A --full run times scratchy alone: oMLX runs on its own (--rivals-only, the omlx-bench skill), and
+# the page pairs the two. A full run given default rivals would time them for a model only where something that decides their
 # numbers changed since the newest run of this Mac on the site branch that timed them for it: the
 # rival's version or pin, the model's checkpoint, what the rival serves, or the cells and tasks the
 # page compares. Otherwise it prints that it reuses that run's numbers, records it per model
 # (rivals_reused), and the page shows them beside this run's, dated. Offline, open loop, or with
 # no site data to read, it times them; --retime-rivals always does, as does naming them in --engines.
+# --rivals-only times only the engines --engines names, for a run of their own (the omlx-bench
+# skill): no scratchy build per model, parity gate or scratchy cells. It builds the `scr` client
+# they are timed with once, for the first model. The JSON records it (config.rivals_only).
 # --open-loop times the cells open loop, on a Poisson schedule at fixed rates, instead of stacked
 # users (docs/BENCHMARKING.md): each dataset workload at fractions of scratchy's own 1-user rate,
 # and the grid above 1 user at scratchy's 1-user rate at each shape. Off by default: every cell
@@ -289,6 +295,8 @@ FAIL_FAST=0
 RESUME=0
 OPEN_LOOP=0             # --open-loop: Poisson arrivals at fixed rates, not stacked users
 PARITY_GIVEN=0          # --parity: force the mlx-lm parity gate in a scratchy-only run
+RIVALS_ONLY=0           # --rivals-only: time the named rivals alone, no scratchy
+client_built=0          # --rivals-only builds the scr client once
 RETIME_RIVALS=0         # --retime-rivals: a full run times its rivals even where nothing changed
 OUT_DIR=""
 KV_CACHE_DTYPE=""
@@ -309,11 +317,8 @@ OLLAMA_AUTO=1
 ENGINES=""               # --engines: unset for DEFAULT_ENGINES, all for every installed one
 ENGINES_GIVEN=0          # --engines was passed (even as "": scratchy alone)
 LEGACY_NO=0              # --no-mlx / --no-ollama was passed
-DEFAULT_ENGINES=""       # scratchy alone; --full: oMLX
-# oMLX TurboQuant is not in a full run: its behaviour is an ablation of its own (--engines names it).
-# Splash is not a default either: it adds about an hour to each Mac's full run, on the Qwen models alone.
-# --engines all runs it, as does naming it (--engines omlx,omlx_tq,splash).
-(( FULL )) && DEFAULT_ENGINES="omlx"
+DEFAULT_ENGINES=""       # scratchy alone, a --full run too: the rivals run on their own (--rivals-only)
+# --engines all runs every installed one, as does naming them (--engines omlx,omlx_tq,omlx_kv8,omlx_spec,splash).
 PINS=()
 UNPINNED=0
 SCALING=1
@@ -473,6 +478,7 @@ while [[ $# -gt 0 ]]; do
         --open-loop)         OPEN_LOOP=1; shift ;;
         --parity)            PARITY_GIVEN=1; shift ;;
         --retime-rivals)     RETIME_RIVALS=1; shift ;;
+        --rivals-only)       RIVALS_ONLY=1; shift ;;
         --full)              shift ;;   # read before the defaults above
         --out-dir)           OUT_DIR="$2"; shift 2 ;;
         -h|--help)           awk 'NR>1 && !/^#/{exit} NR>1{sub(/^# ?/,""); print}' "$0"; exit 0 ;;
@@ -548,6 +554,8 @@ ENGINE_ROWS=(
     "vllm_metal|vllm-metal|VLLM_BIN"
     "omlx|oMLX|OMLX_BIN"
     "omlx_tq|oMLX TurboQuant|OMLX_BIN"
+    "omlx_kv8|oMLX 8-bit KV|OMLX_BIN"
+    "omlx_spec|oMLX speculative|OMLX_BIN"
     "mistralrs|mistral.rs|MISTRALRS_BIN"
     "splash|Splash|SPLASH_BIN"
 )
@@ -601,11 +609,17 @@ engine_on() { # key binvar: does this row run? Installed, and selected.
 }
 # The parity gate's mlx-lm side reloads the whole checkpoint once per prompt,
 # which on the large models can outlast a scratchy-only run, and its verdict
-# only guards a comparison. So it runs when a comparison engine is timed (the
-# --full run's default pair) or --parity forces it; the quick form, scratchy
-# alone, skips it.
+# only guards numbers that are compared or published. So it runs when a
+# comparison engine is timed, on a --full run, or when --parity forces it; the
+# quick form, scratchy alone, skips it.
 PARITY=${PARITY_GIVEN}
-if [[ -n "${ENGINES_ON}" ]]; then PARITY=1; fi
+if [[ -n "${ENGINES_ON}" ]] || (( FULL )); then PARITY=1; fi
+# Rivals alone: the gate guards scratchy's numbers, and there are none.
+if (( RIVALS_ONLY )); then
+    [[ -n "${ENGINES_ON}" ]] || { echo "--rivals-only needs --engines naming at least one installed rival" >&2; exit 2; }
+    (( ! OPEN_LOOP )) || { echo "--rivals-only can't run --open-loop: its rival rates are scratchy's own" >&2; exit 2; }
+    PARITY=0
+fi
 
 BIN="${ROOT}/target/release/scr"
 chip="$(sysctl -n machdep.cpu.brand_string)"
@@ -680,7 +694,7 @@ engine_version() { # key
 engine_runtime() { # key
     local -a py
     case "$1" in
-        omlx|omlx_tq) read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')" ;;
+        omlx|omlx_*) read -r -a py <<<"$(head -1 "${OMLX_BIN}" | sed 's/^#!//')" ;;
         mlx_lm)       py=("${MLX_PYTHON}") ;;
         *)            return 0 ;;
     esac
@@ -716,13 +730,13 @@ check_pin scratchy "${V_scratchy}"
 known="scratchy"
 for row in "${ENGINE_ROWS[@]}"; do
     IFS='|' read -r key label binvar <<<"${row}"
-    # Both oMLX rows run the one installed oMLX: one version, one pin, named
-    # oMLX. A pin for oMLX TurboQuant is refused as unknown below, not ignored.
-    [[ "${key}" == omlx_tq ]] || known+=",${label}"
+    # Every oMLX row runs the one installed oMLX: one version, one pin, named
+    # oMLX. A pin for a variant (oMLX TurboQuant, ...) is refused as unknown below, not ignored.
+    [[ "${key}" == omlx_* ]] || known+=",${label}"
     engine_on "${key}" "${binvar}" || continue
-    if [[ "${key}" == omlx_tq ]]; then
-        printf -v V_omlx_tq '%s' "$(engine_version omlx)"
-        engine_on omlx OMLX_BIN || check_pin oMLX "${V_omlx_tq}"
+    if [[ "${key}" == omlx_* ]]; then
+        printf -v "V_${key}" '%s' "$(engine_version omlx)"
+        v="V_${key}"; engine_on omlx OMLX_BIN || check_pin oMLX "${!v}"
         continue
     fi
     printf -v "V_${key}" '%s' "$(engine_version "${key}")"
@@ -786,14 +800,14 @@ ENGINE_INFO="scratchy|scratchy|1|${V_scratchy}|$(pin_for scratchy)|"
 for row in "${ENGINE_ROWS[@]}"; do
     IFS='|' read -r key label binvar <<<"${row}"
     v="V_${key}"
-    pl="${label}"; [[ "${key}" == omlx_tq ]] && pl=oMLX
+    pl="${label}"; [[ "${key}" == omlx_* ]] && pl=oMLX
     on=0; engine_on "${key}" "${binvar}" && on=1
     rt=; (( on )) && rt="$(engine_runtime "${key}")"
     ENGINE_INFO+=$'\n'"${key}|${label}|${on}|${!v:-}|$(pin_for "${pl}")|${rt}"
 done
 PIN_PROBLEMS="$(printf '%s\n' ${pin_problems[@]+"${pin_problems[@]}"})"
 CLASS_TABLE="$(printf '%s\n' "${CLASSES[@]}")"
-export ENGINE_INFO PIN_PROBLEMS UNPINNED CLASS_TABLE LARGE_GB MODELS_GIVEN
+export ENGINE_INFO PIN_PROBLEMS UNPINNED CLASS_TABLE LARGE_GB MODELS_GIVEN RIVALS_ONLY
 TASK_MAX_PROMPT=$(tr ',' '\n' <<<"${SCALE_GRID_INPUT}" | sort -n | tail -1)
 export WORKLOADS WORKLOADS_SCRATCHY TASK_MAX_PROMPT TASK_MIN_PROMPTS OPEN_LOOP TASK_RATE_STEPS GRID_DATASET GRID_LOAD ACCURACY_TASKS SHAREGPT_URL TASK_TEMPLATE_KWARGS
 export STARTED_UTC PERCENTILES PRIME_LAUNCHES INPUT_LEN OUTPUT_LEN WARM_REQUESTS SCENARIOS SCALING SCALE_AXES SCALE_CONC SCALE_INPUT SCALE_OUTPUT SCALE_GRID_INPUT \
@@ -829,6 +843,8 @@ json.dump({
            "branch": sh("git", "rev-parse", "--abbrev-ref", "HEAD"),
            "dirty": bool(sh("git", "status", "--porcelain"))},
   "config": {"scenarios": e["SCENARIOS"].split(","),
+             # --rivals-only: the named rivals alone, no scratchy numbers.
+             "rivals_only": e["RIVALS_ONLY"] == "1",
              # Every model this version of the runner measures (--models full),
              # so the page retires a dropped one while a subset (the MoE-only
              # default round, or any --models list) hides none.
@@ -921,7 +937,7 @@ srv=""
 serve_up() { # log ready_path cmd...
     local log="$1" path="$2"; shift 2
     "$@" >>"${log}" 2>&1 &
-    srv=$!
+    srv=$!; srv_log="${log}"
     local deadline=$(( $(date +%s) + READY_TIMEOUT_S ))
     while (( $(date +%s) < deadline )); do
         curl -fsS -m 2 "http://127.0.0.1:${PORT}${path}" >/dev/null 2>&1 && return 0
@@ -933,7 +949,8 @@ serve_up() { # log ready_path cmd...
 scratchy_up() { # the scratchy server every scratchy measurement after the ladder uses
     # --enable-metrics: its /metrics, whose speculative-decoding counters each cell reads.
     serve_up "${RAW}/serve-${stem}.log" /v1/models "${model_bin}" serve "${id}" --port "${PORT}" --enable-metrics \
-        ${KV_CACHE_DTYPE:+--kv-cache-dtype "${KV_CACHE_DTYPE}"} ${SERVE_ARGS}
+        ${KV_CACHE_DTYPE:+--kv-cache-dtype "${KV_CACHE_DTYPE}"} ${SERVE_ARGS} || return 1
+    srv_log=""   # its counters come from /metrics only: a missed read must not fall back to its log
 }
 serve_down() {
     [[ -n "${srv}" ]] || return 0
@@ -1073,30 +1090,63 @@ vllm_metal_ready() { echo /v1/models; }
 # variant's own --base-path, so nothing outlives the run.
 # Each variant keeps its data in its own --base-path under the run's output, so
 # the reader's ~/.omlx is never read or written, and its per-model settings are
-# exactly what the variant set. TurboQuant is one of those per-model settings
-# (model_settings.json), not a flag, so omlx_tq writes it before it starts.
+# exactly what the variant set. A variant is one of those per-model settings
+# (model_settings.json), not a flag, so each writes its own before it starts
+# (omlx_settings); a variant with nothing to set for a model does not serve it.
 omlx_model()    { echo "$2"; }
 omlx_tq_model() { echo "$2"; }
+omlx_kv8_model() { echo "$2"; }
+omlx_spec_model() { if [[ -n "$(omlx_draft "$1")" ]]; then echo "$2"; fi; }
 omlx_serve() { # base-dir PAR
     local x=""; (( $2 )) && x=" --max-concurrent-requests $2"
     # Prefill keepalives as SSE comments: since 0.7.3 (jundot/omlx#4797) its default keepalive
     # chunks carry the real model name, and bench serve would time the first one as the first token.
     echo "${OMLX_BIN} serve --base-path $1 --model-dir ${RAW}/omlx-models --host 127.0.0.1 --port ${PORT} --paged-ssd-cache-dir $1/ssd-cache --sse-keepalive-mode comment${x}"
 }
-omlx_home()   { [[ "$1" == omlx_tq ]] && echo "${RAW}/omlx-home-tq" || echo "${RAW}/omlx-home"; }
+omlx_home()   { [[ "$1" == omlx_* ]] && echo "${RAW}/omlx-home-${1#omlx_}" || echo "${RAW}/omlx-home"; }
 # A variant's home once its model is done: its SSD cache is that model's prompts alone, and reached
 # 87 GB in one full run on a 36 GB M3 Pro, so it goes then, not at the next model's start.
-omlx_clear() { [[ "$1" == omlx || "$1" == omlx_tq ]] && rm -rf "$(omlx_home "$1")"; return 0; }
+omlx_clear() { [[ "$1" == omlx || "$1" == omlx_* ]] && rm -rf "$(omlx_home "$1")"; return 0; }
 omlx_cmd()    { omlx_serve "$(omlx_home omlx)" "$2"; }
 omlx_tq_cmd() { omlx_serve "$(omlx_home omlx_tq)" "$2"; }
+omlx_kv8_cmd() { omlx_serve "$(omlx_home omlx_kv8)" "$2"; }
+omlx_spec_cmd() { omlx_serve "$(omlx_home omlx_spec)" "$2"; }
 omlx_ready()    { echo /v1/models; }
 omlx_tq_ready() { echo /v1/models; }
-omlx_turboquant() { # model name as oMLX lists it
-    mkdir -p "${RAW}/omlx-home-tq"
-    python3 - "${RAW}/omlx-home-tq/model_settings.json" "$1" <<'PY'
-import json, sys
-json.dump({"version": 1, "models": {sys.argv[2]: {"turboquant_kv_enabled": True, "turboquant_kv_bits": 4}}},
-          open(sys.argv[1], "w"), indent=2)
+omlx_kv8_ready() { echo /v1/models; }
+omlx_spec_ready() { echo /v1/models; }
+# The DFlash2 draft oMLX drafts a model with, as <repo>@<revision> in the local Hugging Face cache
+# (omlx_write_settings gives oMLX its snapshot path), or nothing where it has none. scratchy
+# drafts qwen3.6 with mlx-community's 4-bit conversion, whose config oMLX's DFlash2 loader (mlx-vlm)
+# refuses (it lacks num_target_layers), so oMLX gets incoai's bf16 original of those weights and
+# quantizes it at load as that conversion is: 4-bit, groups of 64. GLM-4.7-Flash has no oMLX draft:
+# its MTP path does not take glm4_moe_lite.
+omlx_draft() { # stem
+    local repo snap
+    case "$1" in qwen3.6-35b-a3b) repo=incoai/Qwen3.6-35B-A3B-DFlash2 ;; *) return 0 ;; esac
+    snap="${HF_HOME:-${HOME}/.cache/huggingface}/hub/models--${repo//\//--}"
+    if [[ -f "${snap}/refs/main" ]]; then echo "${repo}@$(cat "${snap}/refs/main")"; fi
+}
+# A variant's per-model settings, as JSON: what it changes from oMLX as installed.
+omlx_settings() { # key stem
+    case "$1" in
+        omlx_tq)  echo '{"turboquant_kv_enabled": true, "turboquant_kv_bits": 4}' ;;
+        omlx_kv8) echo '{"turboquant_kv_enabled": true, "turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 8}' ;;
+        omlx_spec)
+            local d; d="$(omlx_draft "$2")"; [[ -n "${d}" ]] || return 0
+            printf '{"dflash_enabled": true, "dflash_draft_model": "%s", "dflash_draft_quant_enabled": true, "dflash_draft_quant_weight_bits": 4, "dflash_draft_quant_group_size": 64}\n' "${d}" ;;
+    esac
+}
+omlx_write_settings() { # key name-as-oMLX-lists-it
+    local home; home="$(omlx_home "$1")"; mkdir -p "${home}"
+    python3 - "${home}/model_settings.json" "$2" "$(omlx_settings "$1" "${stem}")" <<'PY'
+import json, os, sys
+s = json.loads(sys.argv[3])
+if "dflash_draft_model" in s:  # <repo>@<revision>, as the snapshot it names
+    repo, rev = s["dflash_draft_model"].split("@")
+    hub = os.path.join(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "hub")
+    s["dflash_draft_model"] = os.path.join(hub, "models--" + repo.replace("/", "--"), "snapshots", rev)
+json.dump({"version": 1, "models": {sys.argv[2]: s}}, open(sys.argv[1], "w"), indent=2)
 PY
 }
 
@@ -1187,12 +1237,20 @@ footprint_bytes() { # pid -> bytes, or nothing if it has gone
 # every repeat, so a cell measured on a throttled Mac can be told from one that was not.
 # A pmset that fails prints "unread" instead, so it is not taken for a cool Mac.
 # Then the server's speculative-decoding counters, where it serves them (scratchy's /metrics, its
-# registry prefixing each with vllm_): draft tokens proposed and accepted so far, a line each. An
-# engine with no such counters adds none.
+# registry prefixing each with vllm_): draft tokens proposed and accepted so far, a line each. oMLX
+# serves none, but logs each finished request's drafting (MTP[i] ... accept=<accepted>/<drafted>),
+# so its log, summed so far, gives the same two lines. An engine with neither adds none.
 therm_now() {
     pmset -g therm 2>/dev/null || echo unread
-    curl -fsS -m 2 "http://127.0.0.1:${PORT}/metrics" 2>/dev/null \
-        | grep -E '^vllm_spec_decode_num_(draft|accepted)_tokens(_total)? ' || true
+    local m
+    m="$(curl -fsS -m 2 "http://127.0.0.1:${PORT}/metrics" 2>/dev/null \
+        | grep -E '^vllm_spec_decode_num_(draft|accepted)_tokens(_total)? ' || true)"
+    [[ -z "${m}" ]] || { echo "${m}"; return 0; }
+    [[ -n "${srv_log:-}" && -f "${srv_log}" ]] || return 0
+    awk 'match($0, /MTP\[[0-9]+\] .*accept=[0-9]+\/[0-9]+/) {
+             split(substr($0, RSTART), f, "accept="); split(f[2], a, "[/ ]"); acc += a[1]; dr += a[2]; n++ }
+         END { if (n) { print "vllm_spec_decode_num_draft_tokens_total " dr; print "vllm_spec_decode_num_accepted_tokens_total " acc } }' \
+        "${srv_log}"
 }
 # Write a cell's thermal state into its JSON ($1), before ($2) and after ($3) it, as numbers, each
 # "Name = N" line: {} where pmset reports no warning, null where it could not be read. Where the
@@ -1200,9 +1258,9 @@ therm_now() {
 # counters' rise over it) as "spec_decode", and their ratio.
 therm_record() { # json before after
     [[ -f "$1" ]] || return 0
-    python3 - "$1" "$2" "$3" <<'PY' || true
+    python3 - "$1" "$2" "$3" "${srv_log:-}" <<'PY' || true
 import json, re, sys
-p, before, after = sys.argv[1:4]
+p, before, after, from_log = sys.argv[1:5]
 SPEC = re.compile(r"^vllm_spec_decode_num_(draft|accepted)_tokens(?:_total)? (\d+(?:\.\d+)?)\s*$", re.M)
 def therm(text):
     text = SPEC.sub("", text)
@@ -1214,6 +1272,10 @@ def spec(text):
 j = json.load(open(p))
 j["thermal"] = {"before": therm(before), "after": therm(after)}
 a, b = spec(before), spec(after)
+# Counters summed from a log that first appear during the cell started it at zero (oMLX logs none
+# before its first request). Counters from /metrics that were not read before it give no count.
+if from_log and not a:
+    a = dict.fromkeys(b, 0)
 if a.keys() == b.keys() == {"draft", "accepted"}:
     drafted, accepted = b["draft"] - a["draft"], b["accepted"] - a["accepted"]
     j["spec_decode"] = {"draft_tokens": drafted, "accepted_tokens": accepted,
@@ -1663,7 +1725,7 @@ prepare_failed() { serve_down; rm -rf "${RAW}/omlx-home-probe"; return 1; }
 engine_prepare() { # key label model -> prints the name requests carry; fails if it cannot serve
     local key="$1" label="$2" model="$3" log="${RAW}/serve-$1-${stem}.log" name="" snap
     local up; up="$("${key}_cmd" "${model}" 0 0)"
-    if [[ "${key}" == omlx || "${key}" == omlx_tq ]]; then
+    if [[ "${key}" == omlx || "${key}" == omlx_* ]]; then
         # Each variant starts from an empty home of its own; the name is learned
         # in a third, throwaway one, so nothing it writes (SSD cache, registry)
         # is in either variant's home when that variant is measured.
@@ -1695,7 +1757,7 @@ print(next((m["digest"] for m in json.load(sys.stdin)["models"] if m["name"]==t)
         *)  name="$(served_name "${model}")" ;;
     esac
     [[ -n "${name}" ]] || { echo "    ${label} does not list ${model} — not serving it" >&2; prepare_failed; return 1; }
-    if [[ "${key}" == omlx || "${key}" == omlx_tq ]]; then
+    if [[ "${key}" == omlx || "${key}" == omlx_* ]]; then
         # /v1/models naming the model proves nothing: oMLX loads lazily, so its
         # memory guard has not been asked yet. One tiny request makes it try,
         # against this throwaway home, so a model the guard will not admit is
@@ -1717,7 +1779,7 @@ print(next((m["digest"] for m in json.load(sys.stdin)["models"] if m["name"]==t)
     fi
     serve_down
     rm -rf "${RAW}/omlx-home-probe"
-    [[ "${key}" == omlx_tq && -n "${name}" ]] && omlx_turboquant "${name}"
+    [[ "${key}" == omlx_* && -n "${name}" ]] && omlx_write_settings "${key}" "${name}"
     [[ -n "${name}" ]] && echo "${name}"
 }
 # Whether a full run can leave this rival out for this model: the newest run of this Mac on the
@@ -1728,11 +1790,12 @@ print(next((m["digest"] for m in json.load(sys.stdin)["models"] if m["name"]==t)
 rival_reused() { # key label model
     (( REUSE_RIVALS )) || return 1
     [[ -n "${SITE_REF}" ]] || { echo "--- $2: timing ${stem}: ${REUSE_OFF}"; return 1; }
-    local v="V_$1" pl="$2"; [[ "$1" == omlx_tq ]] && pl=oMLX
+    local v="V_$1" pl="$2"; [[ "$1" == omlx_* ]] && pl=oMLX
     python3 - "${ROOT}" "${SITE_REF}" "data/metal/${slug}/" "${JSON}" "${stem}" "${id}" "$1" "$2" "$3" \
-        "${!v:-}" "$(pin_for "${pl}")" "${RAW}/reused-$1-${stem}" "$(engine_runtime "$1")" <<'PY' || return 1
+        "${!v:-}" "$(pin_for "${pl}")" "${RAW}/reused-$1-${stem}" "$(engine_runtime "$1")" \
+        "$([[ "$1" == omlx_* ]] && omlx_settings "$1" "${stem}")" <<'PY' || return 1
 import gzip, json, subprocess, sys
-root, ref, folder, js, stem, mid, key, label, served, version, pin, out, runtime = sys.argv[1:14]
+root, ref, folder, js, stem, mid, key, label, served, version, pin, out, runtime, settings = sys.argv[1:15]
 SAME = ("axes", "grid_input", "grid_conc", "grid_users_output", "grid_output", "base", "workloads",
         "task_max_prompt", "task_min_prompts", "min_rounds_per_cell", "accuracy_tasks", "task_sample",
         "grid_dataset", "sharegpt", "task_template_kwargs")
@@ -1758,7 +1821,7 @@ def timing(why):
     print(f"--- {label}: timing {stem}: {why}")
     sys.exit(1)
 # An engine on MLX whose runtime could not be read is timed: an unknown runtime matches nothing.
-if key in ("omlx", "omlx_tq", "mlx_lm") and not runtime:
+if (key == "mlx_lm" or key.startswith("omlx")) and not runtime:
     timing("its MLX runtime could not be read")
 try:
     runs = [json.loads(gzip.decompress(git("show", f"{ref}:{p}")))
@@ -1782,6 +1845,8 @@ try:
          snapshot(served)),
         ("bench code since " + (r.get("repo") or {}).get("sha", "?")[:9], None, bench_code((r.get("repo") or {}).get("sha"))),
         ("served", ((m.get("engine_models") or {}).get(key) or {}).get("model"), served),
+        ("settings", ((m.get("engine_models") or {}).get(key) or {}).get("settings"),
+         json.loads(settings) if settings else None),
         ("scenarios", then.get("scenarios"), now.get("scenarios")),
         *((f, old.get(f), new.get(f)) for f in SAME)] if a != b]
 except Exception as e:
@@ -1813,6 +1878,7 @@ run_engine() { # key label
         return 0
     fi
     printf -v "M_${key}" '%s' "${model}"; export "M_${key}"
+    [[ "${key}" == omlx_* ]] && { printf -v "S_${key}" '%s' "$(omlx_settings "${key}" "${stem}")"; export "S_${key}"; }
     if [[ -f "${RAW}/served-${key}-${stem}" ]]; then
         { read -r "Q_${key}" || true; read -r "R_${key}" || true; } <"${RAW}/served-${key}-${stem}"
         export "Q_${key}" "R_${key}"
@@ -1954,13 +2020,14 @@ PY
     # metrics: scratchy's /metrics, whose speculative-decoding counters each cell reads (therm_now).
     feats="fetch,serve,metrics,bench-datasets,model/$(model_preset "${stem}")${quant:+,quant/${quant}}"
     build_secs=""; bytes=""; built=1
-    if (( ! SKIP_BUILD )); then
+    if (( ! SKIP_BUILD )) && ! (( RIVALS_ONLY && client_built )); then
         echo "--- build -F ${feats}"
         t0=$(date +%s)
         if cargo build --release -p scratchy-target-metal-cli --features "${feats}" >"${RAW}/build-${stem}.log" 2>&1; then
             build_secs=$(( $(date +%s) - t0 ))
             bytes=$(stat -f%z "${BIN}")
             echo "    ${build_secs}s · $((bytes/1024/1024)) MiB"
+            client_built=1
         else
             built=0
             echo "    BUILD FAILED — ${RAW}/build-${stem}.log" >&2
@@ -2085,12 +2152,12 @@ PY
             grep -E " (OK|TIE|FAIL) +(agree|every) |^ +token +[0-9]+:| a: | b: |crashed|Error" "${RAW}/parity-${stem}.log" | head -16 | sed 's/^/    /' >&2
             (( FAIL_FAST )) && die "--fail-fast: stopping at ${stem}'s parity-gate failure"
         fi
-    elif (( built )) && [[ -n "${MLX_PYTHON}" ]]; then
+    elif (( built && ! RIVALS_ONLY )) && [[ -n "${MLX_PYTHON}" ]]; then
         echo "--- parity gate vs mlx-lm: skipped (scratchy alone; --parity forces it)"
     fi
 
     # ---- scratchy
-    if (( built && parity_ok )); then
+    if (( built && parity_ok && ! RIVALS_ONLY )); then
         run_ladder scratchy "${id}" \
             "${model_bin} serve ${id} --port ${PORT}${KV_CACHE_DTYPE:+ --kv-cache-dtype ${KV_CACHE_DTYPE}}${SERVE_ARGS:+ ${SERVE_ARGS}}" \
             scratchy "${RAW}/exec-${stem}.json"
@@ -2371,8 +2438,10 @@ def files(k, model):
     if env.get(f"R_{k}"):                       # ollama: the tag's manifest digest
         return {"revision": env[f"R_{k}"], "from": "ollama digest"}
     return revision(model.split(":", 1)[0])     # GGUF engines name repo:file
+# An oMLX variant's per-model settings (omlx_settings): what it ran as, beside what it served.
 served = {k: {"model": env[f"M_{k}"], "quantization": env.get(f"Q_{k}") or None,
-              "files": files(k, env[f"M_{k}"])}
+              "files": files(k, env[f"M_{k}"]),
+              **({"settings": json.loads(env[f"S_{k}"])} if env.get(f"S_{k}") else {})}
           for k in keys if env.get(f"M_{k}")}
 # Engines whose own memory guard refused the model outright (oMLX declining a
 # load), with the engine's message; their cells are absent by refusal.
@@ -2425,12 +2494,23 @@ done
 echo; echo "================================================================"
 summary
 fold_power
+# The run as the site keeps it, one file a model and server (split_run.py), in a folder of its own:
+# <run>.tree/<machine>/<model>/<spec>/<server>/<start>-<sha8>.json.gz, to copy into the site
+# branch's data/metal/ as it is.
+TREE="${JSON%.json}.tree"
+if python3 "${HERE}/split_run.py" "${JSON}" "${TREE}/${slug}" >/dev/null; then
+    echo "tree -> ${TREE}"
+else
+    echo "    the site's tree was not written; see split_run.py" >&2
+fi
 
 # A model scratchy never served must fail the run, not sit in the table as a
 # row of dashes: a preset that matches no checkpoint looks exactly like that.
 python3 - "${JSON}" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
+if d["config"].get("rivals_only"):
+    sys.exit(0)
 bad = [e["stem"] for e in d["models"] if not e["built"]
        or (not e.get("cache_ladder") and not e.get("warm_serving") and not e.get("scaling"))]
 if bad:

@@ -34,11 +34,10 @@ runs everything else.
   run, each tagged with its date. Its length is not measured yet in this
   form: an estimated 1.5 hours on a base M5 (scratchy's share of the full
   run's grid, plus builds and startup). Report the run's length.
-- A **full run** renews every number: `--full` adds the comparison engines
-  (oMLX; oMLX TurboQuant is an ablation of its own, run by name), except a
-  rival nothing changed for (**Rivals timed before** under step 3), frozen
-  (needs `sudo purge`) and three reps of the startup ladder, on the same
-  grid as a quick run. On a base M5 that is an estimated 3 hours (50
+- A **full run** renews scratchy's numbers: `--full` adds the mlx-lm parity
+  gate, frozen (needs `sudo purge`) and three reps of the startup ladder, on
+  the same grid as a quick run. It times scratchy alone; oMLX runs on its own
+  (`omlx-bench`), and the page pairs the two. On a base M5 that is an estimated 3 hours (50
   requests a cell, measured per request in an earlier full run); a 64 GB
   Mac's 8k prompts add more, not yet measured. It takes hours; run it when the engines or the grid change, or
   for a published study. It's pinned (`--pin`) and goes through every
@@ -46,6 +45,8 @@ runs everything else.
 - A **smoke run** checks the setup: `--models gpt-oss-20b --no-scaling
   --parity --out-dir /tmp/metal-smoke`. Its JSON never goes on the site, so after
   step 4 you're done.
+- **oMLX alone** (as shipped, 8-bit KV, speculative decoding), without
+  rerunning scratchy: the `omlx-bench` skill.
 
 **The rounds:** one model per class, the small set on every Mac by default,
 so each overview column is one model across every chip; the large set (64 GB
@@ -230,7 +231,7 @@ its version. llama.cpp's is its build number:
 ```bash
 source ~/.venvs/mlx/bin/activate
 ./scripts/bench_metal_matrix.sh --full --fail-fast [--models full] \
-  --pin scratchy=<sha> --pin oMLX=9de79bc3 2>&1 | tee ~/metal-matrix-run.log
+  --pin scratchy=<sha> 2>&1 | tee ~/metal-matrix-run.log
 echo "exit ${PIPESTATUS[0]}"
 ```
 
@@ -238,7 +239,8 @@ echo "exit ${PIPESTATUS[0]}"
 run under the pins: scratchy alone, no frozen rung, one rep, and step 4
 reports its scope as `quick`.
 
-**Rivals timed before.** For each model, a full run first reads the site
+**Rivals timed before.** A full run has no default rival now, so this
+applies only if one is added back to `DEFAULT_ENGINES`. For each model, a full run first reads the site
 branch's runs of this Mac (it fetches upstream `site`) and leaves a default
 rival out where the newest run that timed it there had the same version and
 pin, checkpoint, served files and cells and tasks. It prints one line per
@@ -249,17 +251,8 @@ numbers dated, as for a quick run. The parity gate still runs. Offline, open
 loop, or with no site data, every rival is timed; `--retime-rivals` times
 them anyway, and a rival named in `--engines` is always timed.
 
-**A full run of scratchy alone** keeps everything else a full run does (the
-frozen rung, three reps, the longer grid answers, the larger MuSiQue sets) and
-times no comparison engine. It needs only scratchy's pin. With no engine to
-compare, the mlx-lm parity gate is skipped; `--parity` runs it anyway:
-
-```bash
-./scripts/bench_metal_matrix.sh --full --engines scratchy --fail-fast [--models full] \
-  --pin scratchy=<sha> [--parity] 2>&1 | tee ~/metal-matrix-run.log
-```
-
-With `--engines all`, pin the others too: `--pin mlx-lm=<v> --pin ollama=<v>
+**A full run with rivals in it,** as before the streams split, names them:
+`--engines omlx` (and pins them). With `--engines all`, pin the others too: `--pin mlx-lm=<v> --pin ollama=<v>
 --pin llama.cpp=b<build> --pin vllm-metal=<v> --pin mistral.rs=<v> --pin
 Splash=<v>`. oMLX
 TurboQuant shares oMLX's pin.
@@ -290,7 +283,7 @@ each token scratchy picked: one within a logit of mlx-lm's top is a near-tie
 A token further behind, or more than a few near-ties, fails. A model that fails the
 gate isn't timed on any engine, because there would be no scratchy numbers
 to compare against. The gate needs mlx-lm, and runs wherever a comparison
-engine is timed — every full run — or wherever `--parity` forces it (the
+engine is timed, on every full run, or wherever `--parity` forces it (the
 smoke run passes it). A scratchy-only quick run skips it — the mlx-lm side
 reloads the whole checkpoint once per gate prompt, which on the large models
 can outlast the run — and records `parity_mlx_lm: null` with `parity_skipped`
@@ -303,7 +296,7 @@ act on each one as it appears:
 
 - the engine lines in the header, one per engine (`llama.cpp : <path>
   (<version>)`): a `skipped` line under one means it isn't installed or
-  isn't selected (by default a full run times only oMLX). If it's an
+  isn't selected (by default a full run times scratchy alone). If it's an
   engine the user meant to run, stop the run and go back to step 1.
 - `skipped: needs N GB`: expected for glm-4.5-air on a Mac under 64 GB.
 - `--- mistral.rs: nothing to serve`: expected for every MoE model; it runs
@@ -502,24 +495,22 @@ block says `site/ is a plain folder`, stop: show the user `ls -A site`, ask
 them to check that it holds only `target/` and `_site/`, and once they have
 removed it (`rm -rf site`), run the block again.
 
-The site keeps every run of a Mac in that Mac's folder, `data/metal/<machine>/`,
-named `<stamp>-<sha8>.json.gz`. The page shows each chip's two newest runs, by
+The site keeps every run of a Mac in that Mac's folder, `data/metal/<machine>/`:
+older runs whole, as `<stamp>-<sha8>.json.gz`, and new runs as a tree of one file
+a model and server, `<model>/<spec>/<server>/<stamp>-<sha8>.json.gz`, which the
+page joins back into the run. The page shows each chip's two newest runs, by
 when they ran, as current and previous, and computes the ▲/▼ change badges from
-them; its Over time section reads every run. Add the new run, gzipped
-(`gzip -9 -n`: no name or time in the header, so the same gzip makes the same
-bytes from the same run, though another tool may not; the site refuses a plain
-`.json` in `data/`), to its Mac's folder. Nothing else moves: a run that has the
-same name is not overwritten.
+them; its Over time section reads every run. The run wrote its tree beside its
+JSON (`tree -> <run>.tree`, at the end of the log). Copy that folder into
+`data/metal/` as it is. Nothing else moves: `cp -n` overwrites no file already there.
 
 ```bash
 m=$(basename "$f" | sed -E 's/-[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{6}Z)?-[0-9a-f]{8}\.json$//')   # e.g. apple-m3-pro
-g="data/metal/$m/$(basename "$f" | sed "s/^$m-//").gz"   # data/metal/<machine>/<stamp>-<sha8>.json.gz
-mkdir -p "site/data/metal/$m"
-if [ ! -e "site/$g" ] && gzip -9 -n -c "$f" > "site/$g" && git -C site add "$g"; then
-  echo "added $g"
-else
-  echo "$g is already in the site's data/metal; nothing copied"
-fi
+t="${f%.json}.tree"
+(cd "$t" && find . -name '*.json.gz') | sed 's|^\./||' | while read -r p; do
+  if [ -e "site/data/metal/$p" ]; then echo "already there, not copied: $p"
+  else mkdir -p "site/data/metal/$(dirname "$p")" && cp -n "$t/$p" "site/data/metal/$p" && git -C site add "data/metal/$p" && echo "added $p"; fi
+done
 ```
 
 If it says the file is already there, show the user both files and let them
@@ -528,9 +519,9 @@ decide which one to keep.
 Don't delete a run. The one exception is a Mac retired from the round, whose
 runs can be removed with `git rm`.
 
-**Done when:** `ls site/data/metal/$m/` lists `$(basename "$g")` as its newest
-file, and `git -C site status --short data/metal` shows the new run as added
-and nothing else.
+**Done when:** it printed `added` for a file a model it ran (scratchy's, and each
+rival's it timed), and `git -C site status --short data/metal` shows those files
+as added and nothing else.
 
 ## 6. Preview
 
