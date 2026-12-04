@@ -82,6 +82,100 @@ impl ChainSeed {
     }
 }
 
+/// ⭐ THE EMBED TABLE, BY PROVENANCE — `[vocab, hidden]` at its ON-DISK dtype, held as the loader
+/// handed it: a view of the shard's mapping when the load aliased one (the common case — a view
+/// faults no page and costs no byte until a prompted token's row is read), an owned copy when it
+/// did not. NEVER widened whole: the gather reads ONE row per prompted token
+/// ([`Self::sen_row`] / [`Self::f32_row`]), both composing the ONE widening
+/// ([`crate::manifest::bytes_to_f32`]) and the ONE narrowing
+/// ([`crate::sen_convert::f32_to_sen_slice`]) — a whole-vocabulary f32 image (768 MiB resident
+/// for the process life at granite-8b) is a form this type cannot express.
+pub struct EmbedTable {
+    bytes: crate::allocator::HostBytes,
+    dtype: scratchy_tensors::DType,
+    vocab: usize,
+    hidden: usize,
+}
+
+impl std::fmt::Debug for EmbedTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The bytes are the shard's mapping — never printed, only their extent.
+        f.debug_struct("EmbedTable")
+            .field("dtype", &self.dtype)
+            .field("vocab", &self.vocab)
+            .field("hidden", &self.hidden)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+impl EmbedTable {
+    /// The table over bytes the loader handed over, at their own dtype and shape. The extent is
+    /// the TYPED fact: `vocab · hidden` elements at `dtype`'s width exactly, or the shape and
+    /// the bytes disagree and the table refuses to exist — a short buffer would otherwise read
+    /// a neighbour tensor's rows as embeddings, fluently.
+    pub fn new(
+        bytes: crate::allocator::HostBytes,
+        dtype: scratchy_tensors::DType,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<Self, String> {
+        let elems = vocab
+            .checked_mul(hidden)
+            .ok_or_else(|| format!("embed table {vocab}×{hidden} overflows a byte extent"))?;
+        let want = elems
+            .checked_mul(dtype.size_bytes())
+            .ok_or_else(|| format!("embed table {vocab}×{hidden} at {dtype:?} overflows"))?;
+        if bytes.len() != want {
+            return Err(format!(
+                "embed table is {vocab}×{hidden} at {dtype:?} ({want} B) but the buffer holds {} B",
+                bytes.len()
+            ));
+        }
+        Ok(Self {
+            bytes,
+            dtype,
+            vocab,
+            hidden,
+        })
+    }
+
+    /// An empty table — a launch whose tape has no embed-row step (the decode phase) names the
+    /// input without giving it one; any row read refuses, exactly as the empty slice did.
+    pub fn empty() -> Self {
+        Self {
+            bytes: crate::allocator::HostBytes::Owned(Vec::new()),
+            dtype: scratchy_tensors::DType::F32,
+            vocab: 0,
+            hidden: 0,
+        }
+    }
+
+    /// The vocabulary the table's own bytes state — the gather's refusal bound.
+    pub fn vocab(&self) -> usize {
+        self.vocab
+    }
+
+    /// ONE row narrowed to the card's fp16 — [`EmbedRows`]'s read. The row's own
+    /// extent is the bound: a `t` past the table indexes past the buffer and the
+    /// slice refuses.
+    pub fn sen_row(&self, t: usize, row: &mut [crate::sen_convert::SenF16]) {
+        crate::sen_convert::f32_to_sen_slice(&self.row_f32(t), row);
+    }
+
+    /// ONE row widened to f32 — the emulator gather's read.
+    pub fn f32_row(&self, t: usize, out: &mut [f32]) {
+        out.copy_from_slice(&self.row_f32(t));
+    }
+
+    /// Token `t`'s row, widened through the ONE widening door — never the whole table.
+    fn row_f32(&self, t: usize) -> Vec<f32> {
+        let esz = self.dtype.size_bytes();
+        let row = t * self.hidden * esz..(t + 1) * self.hidden * esz;
+        crate::manifest::bytes_to_f32(&self.bytes.as_slice()[row], self.dtype)
+    }
+}
+
 /// A forward's ARGUMENTS — the data its kernels compute FROM.
 ///
 /// ⛔ NOT WHAT THEY PRODUCE. The tokens, the positions and the request's KV blocks are a forward's
@@ -90,8 +184,8 @@ impl ChainSeed {
 /// and pushed them — so there was nothing to name and nothing to reorder.
 pub struct ForwardInputs<'a> {
     pub hidden: usize,
-    /// The whole embedding table.
-    pub embed_tokens: &'a [f32],
+    /// The embedding table, by provenance ([`EmbedTable`]).
+    pub embed_table: &'a EmbedTable,
     /// Token id per row.
     pub tokens: &'a [usize],
     /// ⭐ THE CHAIN'S SEED DECISION — `Some(per-row token ids)` when this launch RE-SEEDS the
@@ -254,13 +348,13 @@ pub fn kernel_values<'a>(
                 .tokens
                 .iter()
                 .take(rows)
-                .find(|&&t| inp.embed_tokens.get(t * h..(t + 1) * h).is_none())
+                .find(|&&t| t >= inp.embed_table.vocab())
             {
                 return Err(format!("token {tok} is past the embedding table"));
             }
             Box::new(EmbedRows {
                 layout: layout(h),
-                table: inp.embed_tokens,
+                table: inp.embed_table,
                 tokens: inp.tokens,
             })
         }
@@ -381,7 +475,7 @@ pub fn fill_card(table: &dyn CardTable, dst: &mut [u8]) {
 /// [`kernel_values`], which refuses a token past the table first, so every row it reads is there.
 struct EmbedRows<'a> {
     layout: StickLayout,
-    table: &'a [f32],
+    table: &'a EmbedTable,
     tokens: &'a [usize],
 }
 
@@ -390,9 +484,8 @@ impl CardTable for EmbedRows<'_> {
         self.layout
     }
     fn sen_row(&self, r: usize, row: &mut [crate::sen_convert::SenF16]) {
-        let h = self.layout.cols;
         match self.tokens.get(r) {
-            Some(&t) => crate::sen_convert::f32_to_sen_slice(&self.table[t * h..(t + 1) * h], row),
+            Some(&t) => self.table.sen_row(t, row),
             None => row.fill(crate::sen_convert::f32_to_sen(0.0)),
         }
     }
@@ -786,10 +879,17 @@ mod tests {
 
     /// Everything a forward of `shape()` reads, with the step's tables `card` (one set per
     /// class; the fixture's tape has one).
+    /// The empty table a fixture whose tape reads no embedding row shares — a decode-phase
+    /// launch names the input without giving it rows.
+    fn no_embed() -> &'static EmbedTable {
+        static NONE: std::sync::OnceLock<EmbedTable> = std::sync::OnceLock::new();
+        NONE.get_or_init(EmbedTable::empty)
+    }
+
     fn inputs(card: Option<&[crate::paged_step::CardSources]>) -> ForwardInputs<'_> {
         ForwardInputs {
             hidden: 64,
-            embed_tokens: &[],
+            embed_table: no_embed(),
             tokens: &[],
             chain_seeds: None,
             positions: &[],
@@ -867,6 +967,60 @@ mod tests {
         b
     }
 
+    /// ⭐ THE TABLE'S ROWS ARE THE WHOLE-TABLE WIDENING'S ROWS — at every dtype the loader can
+    /// hand over, a row read through the provenance door is byte-identical to widening the
+    /// whole table and slicing the row out of it: the per-row door composes the SAME widening
+    /// and the SAME narrowing, never a second statement of either.
+    #[test]
+    fn embed_table_rows_are_the_widening_rows() {
+        let h = 64usize;
+        let vals: Vec<f32> = (0..7 * h).map(|i| (i as f32 * 0.11).sin() * 2.0).collect();
+        for dt in [
+            scratchy_tensors::DType::F32,
+            scratchy_tensors::DType::BF16,
+            scratchy_tensors::DType::F16,
+        ] {
+            let bytes: Vec<u8> = vals
+                .iter()
+                .flat_map(|v| match dt {
+                    scratchy_tensors::DType::F32 => v.to_le_bytes().to_vec(),
+                    scratchy_tensors::DType::BF16 => {
+                        half::bf16::from_f32(*v).to_le_bytes().to_vec()
+                    }
+                    _ => half::f16::from_f32(*v).to_le_bytes().to_vec(),
+                })
+                .collect();
+            let whole = crate::manifest::bytes_to_f32(&bytes, dt);
+            let table = EmbedTable::new(crate::allocator::HostBytes::Owned(bytes), dt, 7, h)
+                .expect("the fixture is 7×h at its dtype");
+            for t in [0usize, 3, 6] {
+                let mut row = vec![0.0f32; h];
+                table.f32_row(t, &mut row);
+                assert_eq!(row, whole[t * h..(t + 1) * h], "f32 row {t} at {dt:?}");
+                let mut sen = vec![crate::sen_convert::SenF16::default(); h];
+                table.sen_row(t, &mut sen);
+                let mut want = vec![crate::sen_convert::SenF16::default(); h];
+                crate::sen_convert::f32_to_sen_slice(&whole[t * h..(t + 1) * h], &mut want);
+                assert_eq!(sen, want, "sen row {t} at {dt:?}");
+            }
+        }
+    }
+
+    /// The extent is the TYPED fact: a buffer that is not `vocab·hidden` elements at the
+    /// dtype's own width refuses to be a table — it would otherwise read a neighbour
+    /// tensor's rows as embeddings.
+    #[test]
+    fn embed_table_refuses_a_disagreeing_buffer() {
+        let err = EmbedTable::new(
+            crate::allocator::HostBytes::Owned(vec![0u8; 130]),
+            scratchy_tensors::DType::F32,
+            5,
+            64,
+        )
+        .expect_err("130 B is not 5×64 f32");
+        assert!(err.contains("5×64"), "{err}");
+    }
+
     /// ⭐ THE EMBED-ROW AND ROTARY TABLES ARE THE f32 TABLES' NARROWING, BYTE FOR BYTE — each card
     /// writes them in its own fp16 from their row laws, and the bytes are exactly what narrowing the
     /// f32 tables the tape used to build (the rows gathered / the class's row tiled, stick-scattered)
@@ -875,6 +1029,19 @@ mod tests {
     fn the_host_kernels_tables_are_the_f32_tables_narrowed() {
         let h = 128usize;
         let embed: Vec<f32> = (0..5 * h).map(|i| (i as f32 * 0.37).sin() * 3.0).collect();
+        // The table over the SAME f32 rows, at their on-disk dtype — the row doors
+        // must read what the whole-table widening read, byte for byte.
+        let mut embed_le = Vec::with_capacity(embed.len() * 4);
+        for v in &embed {
+            embed_le.extend_from_slice(&v.to_le_bytes());
+        }
+        let table = EmbedTable::new(
+            crate::allocator::HostBytes::Owned(embed_le),
+            scratchy_tensors::DType::F32,
+            5,
+            h,
+        )
+        .expect("the fixture is 5×h f32");
         let tokens = [3usize, 0, 4];
         let positions = [7u32, 8, 9];
         for (rows, stick_major) in [(1usize, true), (3, true), (4, true), (3, false)] {
@@ -889,7 +1056,7 @@ mod tests {
             };
             let inp = ForwardInputs {
                 hidden: h,
-                embed_tokens: &embed,
+                embed_table: &table,
                 tokens: &tokens,
                 positions: &[positions[0], positions[1], positions[2], 10],
                 stick_major,

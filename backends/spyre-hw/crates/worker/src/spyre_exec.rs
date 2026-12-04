@@ -463,7 +463,7 @@ impl Worker for SpyreWorker {
                     break;
                 };
                 let sh = Shared {
-                    embed_tokens: &model.embed_tokens,
+                    embed_table: &model.embed_table,
                     hidden: model.hidden,
                     vocab: model.vocab,
                 };
@@ -664,7 +664,7 @@ impl Worker for SpyreWorker {
                 // ⭐ STAGED AFTER ANY DRAIN: the churn drain above takes `&mut model` (the
                 // session it collects through), so the shared immutable facts ride below it.
                 let sh = Shared {
-                    embed_tokens: &model.embed_tokens,
+                    embed_table: &model.embed_table,
                     hidden: model.hidden,
                     vocab: model.vocab,
                 };

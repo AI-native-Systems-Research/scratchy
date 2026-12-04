@@ -102,7 +102,7 @@ pub(crate) fn forward_chunk(
         if t >= sh.vocab {
             return Err(werr(format!("token {t} >= vocab {}", sh.vocab)));
         }
-        emb[i * h..(i + 1) * h].copy_from_slice(&sh.embed_tokens[t * h..(t + 1) * h]);
+        sh.embed_table.f32_row(t, &mut emb[i * h..(i + 1) * h]);
         for (ci, &k) in classes.iter().enumerate() {
             let (c, s) = scratchy_target_spyre::manifest::rope_cos_sin_kind(law.pos(i) as u32, k);
             cos_tab[ci].push(c);

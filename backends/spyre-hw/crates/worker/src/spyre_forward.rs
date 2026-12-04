@@ -194,7 +194,7 @@ pub(crate) fn run_request_step(
         .collect::<Result<_, _>>()?;
     // Shared model state (immutable) borrowed disjointly from the chosen bundle.
     let sh = Shared {
-        embed_tokens: &model.embed_tokens,
+        embed_table: &model.embed_table,
         hidden: model.hidden,
         vocab: model.vocab,
     };

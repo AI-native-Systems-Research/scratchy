@@ -187,7 +187,7 @@ impl BundleMeta {
 /// tensors at their own baked shapes ([`LayerWiring`]), written and read on the
 /// device by the layer's paged step.
 pub(crate) struct Shared<'a> {
-    pub(crate) embed_tokens: &'a [f32],
+    pub(crate) embed_table: &'a scratchy_target_spyre::forward_tape::EmbedTable,
     pub(crate) hidden: usize,
     pub(crate) vocab: usize,
     // ⛔ NO `rope_theta` HERE — same law as `kv_dim` below on `Loaded`. A hybrid-
@@ -204,8 +204,10 @@ pub(crate) struct Loaded {
     pub(crate) model_dir: PathBuf,
     /// Parsed HF `config.json` — the engine needs it for scheduling/cache sizing.
     pub(crate) hf_config: HfModelConfig,
-    /// `embed_tokens.weight` `[vocab, hidden]` kept for the per-token gather.
-    pub(crate) embed_tokens: Vec<f32>,
+    /// `embed_tokens.weight` `[vocab, hidden]`, by provenance — the per-token gather
+    /// reads ONE row per prompted token at the table's on-disk dtype, never a
+    /// whole-vocabulary widening.
+    pub(crate) embed_table: scratchy_target_spyre::forward_tape::EmbedTable,
     pub(crate) hidden: usize,
     pub(crate) vocab: usize,
     // ⛔ NO `rope_theta` FIELD. The KTIR path builds every rotary table from the
