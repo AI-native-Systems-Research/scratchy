@@ -750,15 +750,23 @@ fn moe_counts(tile: TileId, experts: u32, k: u32) -> Result<(NumExperts, TopK), 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrefixCapacity(std::num::NonZeroU32);
 
-/// An expert bank's weight format, as its checkpoint stores it: affine codes, or a bank in another
-/// MLX format (MXFP4) as the MLX bank it is; fp8, its per-channel scales bound as an affine bank's
-/// are; else the checkpoint's own bf16 experts, dense. Which of these a target has kernels for is
-/// that target's own lowering's to say, never the shared lowering's.
-fn expert_weight(storage: Option<&StorageFormat>) -> ExpertWeight {
+/// An expert bank's weight format, as its checkpoint stores it: the checkpoint's own bf16 experts,
+/// dense; affine codes, or a bank in another MLX format (MXFP4) as the MLX bank it is; fp8, its
+/// per-channel scales bound as an affine bank's are. Which of these a target has kernels for is
+/// that target's own lowering's to say, never the shared lowering's. A format no `ExpertWeight`
+/// carries (AWQ, GPTQ, bitsandbytes, ggml) is refused at build, never lowered as dense bytes.
+fn expert_weight(
+    tile: TileId,
+    storage: Option<&StorageFormat>,
+) -> Result<ExpertWeight, BridgeError> {
     match storage {
-        Some(StorageFormat::Mlx(codes)) => ExpertWeight::Affine(ExpertQuant::of(*codes)),
-        Some(StorageFormat::Fp8 { .. }) => ExpertWeight::Fp8Dynamic,
-        _ => ExpertWeight::Dense,
+        None | Some(StorageFormat::Dense) => Ok(ExpertWeight::Dense),
+        Some(StorageFormat::Mlx(codes)) => Ok(ExpertWeight::Affine(ExpertQuant::of(*codes))),
+        Some(StorageFormat::Fp8 { .. }) => Ok(ExpertWeight::Fp8Dynamic),
+        Some(_) => Err(BridgeError::UnsupportedWeight {
+            tile,
+            detail: "an AWQ, GPTQ, bitsandbytes or ggml expert bank has no expert matmul format",
+        }),
     }
 }
 
@@ -1706,7 +1714,7 @@ pub fn lower_decode_to_wavefront(
                     .get("routed_scaling_factor")
                     .map(|&f| f as f32)
                     .filter(|&f| f != 1.0);
-                let weight = expert_weight(crate::weight_vocab::weight_storage_of(node));
+                let weight = expert_weight(tile, crate::weight_vocab::weight_storage_of(node))?;
                 let (experts, k) = moe_counts(tile, num_experts, top_k)?;
                 let count = bx.fact(&[count_key], num_experts);
                 let top_k = bx.fact(&["num_experts_per_tok"], top_k);
@@ -2011,7 +2019,7 @@ pub fn lower_decode_to_wavefront(
                 // presets quantize the router differently. A dense bank (the checkpoint's own
                 // bf16 experts) binds no per-channel scale sources: each `ExpertMatmul` then
                 // reads rows, pairs and its weight, as `moe_block`'s dense bank does.
-                let weight = expert_weight(Some(&ew.2));
+                let weight = expert_weight(tile, Some(&ew.2))?;
                 let dense = weight == ExpertWeight::Dense;
                 // Routes off its own pre-norm of `router_in`: logits → top-k → scores at a
                 // `hidden^-0.5` temperature → softmax → × per-expert scale. GeGLU experts over

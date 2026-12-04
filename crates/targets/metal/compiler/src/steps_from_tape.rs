@@ -50,8 +50,15 @@ pub struct StepRefusal {
     why: Refused,
 }
 
+impl StepRefusal {
+    /// Whether metal has no kernel for what was refused ([`Refused::NonAffineExperts`]): the
+    /// model then bakes no variants and the pool refuses it at load, rather than the build failing.
+    pub fn is_no_kernel(&self) -> bool {
+        matches!(self.why, Refused::NonAffineExperts)
+    }
+}
+
 /// The quant of expert bank `weight`, which metal's expert kernels take only when it is affine.
-/// A model with another bank bakes no variants ([`crate::canonical::non_affine_experts`]).
 pub fn affine_experts(weight: ExpertWeight) -> Result<ExpertQuant, Refused> {
     match weight {
         ExpertWeight::Affine(q) => Ok(q),
@@ -127,8 +134,9 @@ pub enum Refused {
     UndeclaredSharedExpert {
         base: String,
     },
-    /// An expert bank that is not affine, dense (bf16) or fp8: metal's expert kernels are
-    /// affine-only ([`affine_experts`]).
+    /// An expert bank metal has no kernel for, a dense (bf16) or fp8 one: its expert kernels take
+    /// affine banks only ([`affine_experts`]). Like a bank the shared lowering refuses, the model
+    /// then bakes no variants ([`StepRefusal::is_no_kernel`]).
     NonAffineExperts,
     /// Every step of the construct may drop its commands or not run, so its fence can land on
     /// none: no step of it runs always, and no two run under complementary guards.
@@ -405,6 +413,8 @@ struct Emission {
 /// its weight.
 struct ExpertRecord {
     step: st::ExpertMatmul,
+    /// The bank's affine quant ([`affine_experts`]).
+    quant: ExpertQuant,
     raw: Option<st::ExpertMatmul>,
     reads: Vec<Slot>,
     weight: (WeightKind, usize),
@@ -834,14 +844,10 @@ impl Recording<'_> {
                 }
                 SubOp::RouteTopK { k: t } => k = Some(st::TopK(t.get())),
                 SubOp::ExpertMatmul {
-                    proj,
-                    n,
-                    weight,
-                    bundle: b,
-                    ..
+                    proj, n, bundle: b, ..
                 } => {
-                    let q = affine_experts(weight).map_err(|why| self.no(j, why))?;
-                    let width = Some(self.expert_matmul(j)?.step.width.bits());
+                    let record = self.expert_matmul(j)?;
+                    let (q, width) = (record.quant, Some(record.step.width.bits()));
                     match proj {
                         ExpertProj::Gate => gate = width,
                         ExpertProj::Up => {
@@ -1055,6 +1061,7 @@ impl Recording<'_> {
         };
         Ok(ExpertRecord {
             step,
+            quant,
             raw: declared.map(|_| raw),
             reads,
             weight: (bundle.weight_kind(), e),
