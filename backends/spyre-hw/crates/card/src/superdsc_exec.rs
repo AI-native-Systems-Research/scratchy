@@ -2312,7 +2312,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// Validated the way [`Self::place_raw`] validates its one product: a whole number of f32
     /// entries, and no longer than the const's own placement (`>` not `!=` — the over-bind law;
     /// a short bind leaves the placement's tail zero, which is a valid constant image).
-    pub fn bind_const_fp32(&mut self, id: bundle::PlaceId, bytes: Vec<u8>) -> Result<()> {
+    pub fn bind_const_fp32(&mut self, id: bundle::PlaceId, bytes: HostBytes) -> Result<()> {
         if self.prepared {
             bail!(
                 "bind_const_fp32({id}): session ALREADY PREPARED — a resident constant must be \
@@ -2345,7 +2345,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         }
         self.weight_ids.insert(id);
         self.const_fp32_ids.insert(id);
-        self.bound.insert(id, HostBytes::Owned(bytes));
+        self.bound.insert(id, bytes);
         Ok(())
     }
 
@@ -2368,7 +2368,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// overwrite it per step do so over these bytes, exactly as the card
     /// behaves.
     ///
-    /// ⭐ THE BYTES ARE THE CARD FORM ([`LoadConst::card_bytes`]): the ten
+    /// ⭐ THE BYTES ARE THE CARD FORM ([`LoadConst::card_bytes`]), derived by
+    /// the bake at this session's seat and copied here from the binary
+    /// ([`scratchy_target_spyre::wiring::BakedLoadConst::card`]) into a mapping the boot wave
+    /// drops: the ten
     /// UNIFORM `[rows, 1]` tables spread to each row's stick head — the seat's
     /// own law — and every other table is verbatim. The emulator's gate legs
     /// stage the dense value form instead; the two memory models are each
@@ -2383,7 +2386,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// multiplier). Refuse it by name, both directions, never serve it.
     pub fn bind_load_consts(
         &mut self,
-        consts: &[(u32, scratchy_target_spyre::wiring::LoadConst)],
+        consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
     ) -> Result<()> {
         if self.prepared {
             bail!(
@@ -2391,9 +2394,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                  staged once at load"
             );
         }
-        for &(tid, kind) in consts {
+        for c in consts {
+            let (tid, kind) = (c.tid(), c.kind());
             // The chain's decompose tables are this rank's vocabulary block's (`chain_block`).
-            let (bytes, dt, _shape) = kind.card_bytes(self.session());
+            let (image, dt) = c.card(self.session());
+            let bytes = HostBytes::Mapped(image.mapped()?);
             let id = bundle::PlaceId::Act(tid);
             if kind.is_uniform_col() {
                 let placed = self.places.get(&id).map(|p| p.size);
@@ -2420,7 +2425,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             ) {
                 self.bind_const_fp32(id, bytes)?;
             } else {
-                self.bind_weight(id, HostBytes::Owned(bytes));
+                self.bind_weight(id, bytes);
             }
         }
         Ok(())

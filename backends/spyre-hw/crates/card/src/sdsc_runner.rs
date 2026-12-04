@@ -273,9 +273,9 @@ struct Staged<'a, T: ktir_superdsc::collective::Tp> {
     /// alias.
     weights: RankWeights<T>,
     /// The wiring's staged-constant list — bound once before prepare (see [`SuperDscSession::new`]).
-    load_consts: &'a [(u32, scratchy_target_spyre::wiring::LoadConst)],
+    load_consts: &'a [scratchy_target_spyre::wiring::BakedLoadConst],
     /// The KV pool's own tables — bound once, verbatim, by each session whose kernels read them.
-    pool_statics: &'a [(u32, Vec<u8>)],
+    pool_statics: &'a [(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
 }
 
 /// ⭐ EVERY RANK'S `f(r, its input)` AT ONCE — one scoped thread per rank, the results in rank
@@ -363,15 +363,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// covers.
     ///
     /// `pool_statics` are the KV pool's own int32 tables
-    /// ([`scratchy_target_spyre::paged_step::card_statics`]) — staged VERBATIM once here by the session whose
-    /// bundles read them (the one-request decode's).
+    /// ([`scratchy_target_spyre::paged_step::card_statics`], derived by the bake and carried on
+    /// each step, [`scratchy_target_spyre::wiring::BakedPagedStep::statics`]) — staged VERBATIM once
+    /// here by the session whose bundles read them (the one-request decode's).
     pub fn new(
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         weights: RankWeights<T>,
-        load_consts: &[(u32, scratchy_target_spyre::wiring::LoadConst)],
-        pool_statics: &[(u32, Vec<u8>)],
+        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
         Self::new_inner(
@@ -431,7 +432,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         borrowed: &[i64],
-        load_consts: &[(u32, scratchy_target_spyre::wiring::LoadConst)],
+        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
         // ⛔ THE POOL'S OWN TABLES, FOR A SESSION WHOSE ATTENTION READS THEM. They are NOT covered by
         // `borrowed`: the pool statics are placed as an INTERMEDIATE colour segment
         // (`CardSeat::Static` -> `SegRole::Intermediate`), and the alias list is the RESIDENT segments
@@ -439,7 +440,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         // through an UNSTAGED buffer. That is a clean launch and garbage from the first token, which
         // is what the prompt trip did on the card the moment it began reading the pool. Same reason
         // `load_consts` is per-session here rather than aliased.
-        pool_statics: &[(u32, Vec<u8>)],
+        pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
         let mut sess = Self::build_borrowing_with_consts(
@@ -465,8 +466,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
         borrowed: &[i64],
-        load_consts: &[(u32, scratchy_target_spyre::wiring::LoadConst)],
-        pool_statics: &[(u32, Vec<u8>)],
+        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
+        pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
         Self::build_inner(
@@ -499,9 +500,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,
         code: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
         dims: SessionDims,
-        load_consts: &[(u32, scratchy_target_spyre::wiring::LoadConst)],
+        load_consts: &[scratchy_target_spyre::wiring::BakedLoadConst],
         // The pool's own tables, for the same reason the borrowing constructor takes them.
-        pool_statics: &[(u32, Vec<u8>)],
+        pool_statics: &[(u32, &'static scratchy_target_spyre::const_image::ConstImage)],
         spilled_tail: &[u32],
     ) -> Result<Self> {
         Self::new_inner(
@@ -646,10 +647,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 exec.bind_load_consts(load_consts)?;
                 // The pool's int32 tables ride the same verbatim channel as an i32 load constant: their LE
                 // words ARE the device's.
-                for (tid, bytes) in pool_statics {
+                for (tid, image) in pool_statics {
                     exec.bind_const_fp32(
                         scratchy_target_spyre::bundle_code::PlaceId::Act(*tid),
-                        bytes.clone(),
+                        scratchy_target_spyre::allocator::HostBytes::Mapped(image.mapped()?),
                     )?;
                 }
                 let n_staged = n_bound + load_consts.len() + pool_statics.len();

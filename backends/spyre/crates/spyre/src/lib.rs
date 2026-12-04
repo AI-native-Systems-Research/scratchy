@@ -61,6 +61,9 @@ pub mod tile_op {
 pub mod subtile_tape_to_tile_ir {
     pub use crate::ir::bridge::subtile_tape_tile_op::*;
 }
+/// ⭐ A LOAD-TIME CONSTANT'S BYTES AS THE BAKE DERIVED THEM — interned rows and their runs, a
+/// `static` a session copies instead of deriving the bytes at boot.
+pub mod const_image;
 /// THE FORWARD TAPE — one decode step as ordered steps rather than a function
 /// body: which host kernels run, what each fills, and where the single device
 /// launch sits. The LAUNCHER is the worker's (it owns the session).

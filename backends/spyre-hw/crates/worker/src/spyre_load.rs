@@ -65,26 +65,25 @@ struct EmuRung {
 /// pool at all — so `card_statics` on the decode step is EMPTY, and deriving a prefill session's
 /// statics from it would leave the defect exactly where it was.
 ///
-/// Empty when this model bakes no prefill bundle, or when its prompt trip reads no pool.
+/// Empty when this model bakes no prefill bundle, or when its prompt trip reads no pool. The bytes
+/// are the bake's (`BakedPagedStep::statics`, `card_statics` of each step).
 #[cfg(feature = "spyre-hw")]
 fn prefill_pool_statics(
     wirings: &'static scratchy_target_spyre::wiring::Wirings,
-) -> ExecutorResult<Vec<(u32, Vec<u8>)>> {
+) -> Vec<(u32, &'static scratchy_target_spyre::const_image::ConstImage)> {
     // ⭐ EVERY CLASS'S OWN STATICS — a hybrid model's classes each read their own
     // `kv_row_pool` (their kv-head counts differ), while the int32 zero stick is one
     // shared tid: staged once, by the first class that names it.
-    let steps = wirings.prefill.as_ref().unwrap_or(&wirings.decode).paged;
-    let mut out: Vec<(u32, Vec<u8>)> = Vec::new();
-    for step in steps {
-        for (tid, bytes) in scratchy_target_spyre::paged_step::card_statics(step)
-            .map_err(|e| werr(format!("the prefill sessions' KV pool statics: {e}")))?
-        {
+    let wiring = wirings.prefill.as_ref().unwrap_or(&wirings.decode);
+    let mut out: Vec<(u32, &'static scratchy_target_spyre::const_image::ConstImage)> = Vec::new();
+    for p in wiring.paged {
+        for &(tid, image) in p.statics {
             if !out.iter().any(|(t, _)| *t == tid) {
-                out.push((tid, bytes));
+                out.push((tid, image));
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// ⭐ EVERYTHING A BORROWING SESSION NEEDS FROM THE OWNER, AS ONE CALL: the resident segments it
@@ -291,7 +290,7 @@ pub(crate) fn wiring_to_parsed(
         #[cfg(not(feature = "spyre-hw"))]
         output_ids: vec![w.result as usize],
         #[cfg(not(feature = "spyre-hw"))]
-        paged: w.paged.to_vec(),
+        paged: w.paged.iter().map(|p| p.step).collect(),
     })
 }
 
@@ -1243,8 +1242,10 @@ impl SpyreWorker {
                 .load_consts
                 .iter()
                 .chain(wirings.prefill.iter().flat_map(|p| p.load_consts.iter()));
-            for &(tid, kind) in consts {
-                // The emulator serves one card: no rank's block, the whole table.
+            for c in consts {
+                let (tid, kind) = (c.tid(), c.kind());
+                // The emulator serves one card: no rank's block, the whole table. It stages the
+                // dense form, which the bake does not carry, so it derives it here.
                 let (bytes, dt, shape) =
                     kind.build::<scratchy_target_spyre::bundle_code::collective::TpWorld<1>>(None);
                 match staged.get(&tid) {
@@ -1542,9 +1543,10 @@ impl SpyreWorker {
                 // allocates the regions once, and every other session aliases them.
                 // The classes share one pool (the mint refuses otherwise), so the FIRST
                 // step's pool facts — pages, page_slots, capacity — are every class's.
-                let step = wirings.decode.paged.first().ok_or_else(|| {
+                let baked_step = wirings.decode.paged.first().ok_or_else(|| {
                     werr("this bundle states no paged step — its attention has no pools")
                 })?;
+                let step = &baked_step.step;
                 let num_blocks = step.pages.get() as usize;
                 let pool_need_bytes = code.layout.kv_pool_bytes();
                 // ⭐ THE CONTEXT THIS RUN SERVES — the declared `--max-model-len`, which the pool must
@@ -1992,7 +1994,7 @@ impl SpyreWorker {
                         let prefill_consts = anchor.wiring.load_consts;
                         // The pool's own tables, staged per prefill session — see
                         // [`prefill_pool_statics`] for why they cannot be aliased.
-                        let anchor_pool = prefill_pool_statics(wirings)?;
+                        let anchor_pool = prefill_pool_statics(wirings);
                         let pss = if anchor_reserves {
                             SuperDscSession::new_reserving(
                                 cards,
@@ -2119,7 +2121,7 @@ impl SpyreWorker {
                     let ladder_spill = spill_tids.clone();
                     // These are PREFILL rungs (`rung_consts = prefill_consts`), so each stages the
                     // pool's tables for itself ([`prefill_pool_statics`]).
-                    let ladder_pool = prefill_pool_statics(wirings)?;
+                    let ladder_pool = prefill_pool_statics(wirings);
                     // The cards are the loader's `&'static` borrow, so the background build takes
                     // the reference itself — nothing to clone, nothing kept alive by the build.
                     std::thread::spawn(move || {
@@ -2197,7 +2199,7 @@ impl SpyreWorker {
                     rung: &'static scratchy_target_spyre::manifest::PrefixChunkRung,
                     wiring: &'static scratchy_target_spyre::wiring::Wiring,
                 }
-                let pool_for_prefix = prefill_pool_statics(wirings)?;
+                let pool_for_prefix = prefill_pool_statics(wirings);
                 // ⭐ EVERY PREFIX-CAPABLE RUNG'S JOB — the continuation family's narrowest FIRST (by
                 // type: it survives every wave below as the list's first element), then its wider
                 // rungs, then the packed ones.
@@ -2314,7 +2316,7 @@ impl SpyreWorker {
                     rn: usize,
                     rung_width: ktir_superdsc::sdsc_abstract::RungWidth,
                     rcode: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, World>,
-                    rung_consts: &'static [(u32, scratchy_target_spyre::wiring::LoadConst)],
+                    rung_consts: &'static [scratchy_target_spyre::wiring::BakedLoadConst],
                     logits: LogitsGeom,
                 }
                 let mut decode_jobs: Vec<DecodeRungJob> = Vec::new();
@@ -2384,10 +2386,11 @@ impl SpyreWorker {
                     // value. Refuse by name, never serve.
                     // `rung_consts` arrives DOUBLE-referenced (the rungs loop
                     // iterates `g0.decode_rungs` by reference, so the tuple's
-                    // `&[(u32, LoadConst)]` field re-borrows) — deref through
+                    // `&[BakedLoadConst]` field re-borrows) — deref through
                     // `.iter()`, the auditor's fix for the E0277 the chat leg's
                     // pod build measured (this arm cannot compile on mac).
-                    for &(tid, kind) in rung_consts.iter() {
+                    for c in rung_consts.iter() {
+                        let (tid, kind) = (c.tid(), c.kind());
                         // The rung-rows law is the SAMPLER tables' own — the
                         // chain's decompose tables are functions of the vocab
                         // alone (`chain_staged_tables`), never the rung's
@@ -2497,9 +2500,9 @@ impl SpyreWorker {
                 // those touch no device state, and this session's allocations are what the ladder's
                 // device half (the prepare wave below) waits for.
                 // ⭐ AND THE POOL'S STATICS — `kv_row_pool` and the int32 zero, which the one-request
-                // decode kernel's walk reads; every other session's kernels read none.
-                let pool_statics = scratchy_target_spyre::paged_step::card_statics(step)
-                    .map_err(|e| werr(format!("the KV pool's statics: {e}")))?;
+                // decode kernel's walk reads; every other session's kernels read none. The first
+                // step's, as the bake derived them (`BakedPagedStep::statics`).
+                let pool_statics = baked_step.statics;
                 let mut ss = SuperDscSession::new(
                     cards,
                     code,
@@ -2510,7 +2513,7 @@ impl SpyreWorker {
                     },
                     Some(weights),
                     wirings.decode.load_consts,
-                    &pool_statics,
+                    pool_statics,
                     &spill_tids,
                 )
                 .map_err(|e| werr_chain("build SuperDSC dxp session", &e))?;

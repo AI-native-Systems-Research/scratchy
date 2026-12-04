@@ -5,6 +5,7 @@
 //! baked programs reach the binary as const tokens (`ktir_tokens`).
 
 mod bake;
+mod consts;
 pub use bake::fill_tape_glue;
 mod ktir_tokens;
 mod weights;
