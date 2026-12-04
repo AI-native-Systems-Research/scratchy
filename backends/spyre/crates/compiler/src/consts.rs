@@ -124,9 +124,11 @@ pub(crate) struct ConstEmitter {
     forms: Vec<DerivedForm>,
     seat_lists: HashMap<Vec<(usize, scratchy_target_spyre::DType)>, Ident>,
     seat_items: Vec<TokenStream>,
-    /// The bytes every distinct image expands to, and the distinct rows' bytes — the report.
+    /// The bytes every distinct image expands to, the distinct rows' bytes, and the wall time
+    /// the emission's derivations and interning took — the report.
     expanded: usize,
     literal: usize,
+    spent: std::time::Duration,
 }
 
 impl ConstEmitter {
@@ -224,6 +226,7 @@ impl ConstEmitter {
         entry: &(u32, LoadConst),
         world: &TokenStream,
     ) -> TokenStream {
+        let start = std::time::Instant::now();
         let &(tid, kind) = entry;
         let forms: Vec<(usize, scratchy_target_spyre::DType)> =
             seats::<W>().map(|me| self.card_form(kind, me)).collect();
@@ -248,6 +251,7 @@ impl ConstEmitter {
             .clone();
         let tid = Literal::u32_unsuffixed(tid);
         let kind = crate::bake::load_const_kind_tokens(&kind);
+        self.spent += start.elapsed();
         quote! {
             ::scratchy_target_spyre::wiring::BakedLoadConst::baked::<#world>(#tid, #kind, &#list)
         }
@@ -257,6 +261,7 @@ impl ConstEmitter {
     /// that call's order: the `statics` of the step's `BakedPagedStep`. A step whose statics do
     /// not derive fails the bake, naming the defect.
     pub(crate) fn step_statics(&mut self, what: &str, step: &PagedStep) -> TokenStream {
+        let start = std::time::Instant::now();
         let statics = card_statics(step)
             .unwrap_or_else(|e| panic!("[spyre-consts] {what}: the KV pool's statics: {e}"));
         let pairs: Vec<TokenStream> = statics
@@ -267,6 +272,7 @@ impl ConstEmitter {
                 quote! { (#tid, &#img) }
             })
             .collect();
+        self.spent += start.elapsed();
         quote! { &[#(#pairs),*] }
     }
 
@@ -274,11 +280,12 @@ impl ConstEmitter {
     pub(crate) fn finish(self, what: &str) -> TokenStream {
         eprintln!(
             "[spyre-consts] {what}: {} image(s) expanding to {:.1} MB, carried as {} distinct \
-             row(s) = {:.2} MB of literal",
+             row(s) = {:.2} MB of literal, derived in {:.3} s",
             self.image_items.len(),
             self.expanded as f64 / 1e6,
             self.row_items.len(),
             self.literal as f64 / 1e6,
+            self.spent.as_secs_f64(),
         );
         let (rows, images, seats) = (self.row_items, self.image_items, self.seat_items);
         quote! {
