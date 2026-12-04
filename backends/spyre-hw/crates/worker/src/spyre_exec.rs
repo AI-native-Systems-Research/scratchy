@@ -46,6 +46,20 @@ impl Worker for SpyreWorker {
     ) {
     }
 
+    /// ⭐ THE MOST PROMPT ROWS ONE LAUNCH CARRIES, the step's token budget: the widest rung of the
+    /// prompt-chunk ladder the bake built. A step's prompt chunks run one launch after another, and
+    /// every first token a step produces returns when the step does. Under a wider budget, a step
+    /// took several concurrent prompts and held each one's first token until the last had
+    /// prefilled: c4-1k's TTFT p50 was the sum of four prefills (4 × 259 ms) and c8-1k's of eight
+    /// (8 × 264 ms). At one launch's rows a step carries one chunk, so each prompt's first token
+    /// returns once its own chunks have run.
+    #[cfg(feature = "spyre-hw")]
+    fn prefill_bucket_max_m(&self) -> Option<u32> {
+        let model = self.model.as_ref()?;
+        let SendnnSession::SuperDsc(sb) = &model.session;
+        Some(sb.chunks.first.widest_rows())
+    }
+
     /// THE CONTEXT THE POOL CAN ADDRESS, so the ENGINE rejects an over-long prompt at admission
     /// instead of the worker killing the whole batch mid-forward — what the run serves
     /// ([`Loaded::served_context`]): the declared context, which the baked pool holds by the load's

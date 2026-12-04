@@ -272,6 +272,11 @@ impl ChunkFamily {
         Self { narrower, widest }
     }
 
+    /// The most prompt rows one launch of this family carries: its widest rung's.
+    pub(crate) fn widest_rows(&self) -> u32 {
+        self.widest.width.get()
+    }
+
     /// ⭐ THE RUNG A CHUNK RUNS ON — the narrowest that holds the `left` rows the prompt still has,
     /// else the widest, which then takes as many rows as it holds and leaves the rest to the next
     /// chunk. The ONE statement of a chunk's width, for both families.
