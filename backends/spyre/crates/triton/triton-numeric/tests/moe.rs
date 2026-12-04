@@ -61,6 +61,12 @@ fn spec(kernel: &str, g: Geometry) -> KernelSpec {
     }
     signature.insert("ROUTE_SCALE".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
     constexprs.insert("ROUTE_SCALE".to_string(), Val::Float(ROUTE_SCALE));
+    // The device's fp16 stick, as the splice binds it.
+    signature.insert("STICK".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+    constexprs.insert(
+        "STICK".to_string(),
+        Val::Int(i128::from(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK)),
+    );
     KernelSpec { kernel: kernel.to_string(), signature, constexprs, file: "moe.py".to_string() }
 }
 
@@ -136,19 +142,25 @@ fn gelu_tanh(x: f64) -> f64 {
     0.5 * x * (1.0 + ((2.0 / std::f64::consts::PI).sqrt() * (x + 0.044715 * x * x * x)).tanh())
 }
 
-/// The f64 model of the tape's block off the CHECKPOINT arrays: the indices sorted by ascending
-/// logit (stable), the last `k` of them in that order; their logits times `ROUTE_SCALE`, a softmax
-/// over the `k`, each weight times its expert's `per_expert_scale`; then
+/// The f64 model of the tape's block off the CHECKPOINT arrays: the top `k` of the logits the
+/// kernel is handed (the f16 ones), in `torch.topk`'s order (descending, ties to the lower index
+/// — the tape states no tie rule, and this is the reference kernel's); their logits times
+/// `ROUTE_SCALE`, a softmax over the `k`, each weight times its expert's `per_expert_scale`; then
 /// Σ_slot w · down_e(gelu(x·gate_e) ⊙ (x·up_e)) in slot order. `shift` moves every selected expert
 /// to its neighbour: the control.
 fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
     let Geometry { tokens, h, i, e, k } = c.g;
     let mut out = vec![0.0; tokens * h];
     for t in 0..tokens {
-        let l = &c.logits[t * e..(t + 1) * e];
+        let l: Vec<f64> = ktir_core::codec::f16_units_to_f32(&ktir_core::codec::f32_to_f16_units(
+            &c.logits[t * e..(t + 1) * e].iter().map(|&v| v as f32).collect::<Vec<_>>(),
+        ))
+        .into_iter()
+        .map(f64::from)
+        .collect();
         let mut order: Vec<usize> = (0..e).collect();
-        order.sort_by(|&a, &b| l[a].partial_cmp(&l[b]).expect("finite"));
-        let chosen = &order[e - k..];
+        order.sort_by(|&a, &b| l[b].total_cmp(&l[a]));
+        let chosen = &order[..k];
         let s: Vec<f64> = chosen.iter().map(|&x| l[x] * ROUTE_SCALE).collect();
         let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let ex: Vec<f64> = s.iter().map(|v| (v - m).exp()).collect();

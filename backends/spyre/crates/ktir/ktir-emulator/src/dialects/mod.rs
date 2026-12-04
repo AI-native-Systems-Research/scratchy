@@ -16,6 +16,7 @@ pub mod func;
 pub mod ktdp;
 pub mod ktdp_comm;
 pub mod ktdp_extra;
+pub mod ktdp_topk;
 pub mod linalg;
 pub mod math;
 pub mod scf;
@@ -64,6 +65,7 @@ impl Dispatch {
         ktdp::register(&mut d);
         ktdp_comm::register(&mut d);
         ktdp_extra::register(&mut d);
+        ktdp_topk::register(&mut d);
         math::register(&mut d);
         linalg::register(&mut d);
         tensor::register(&mut d);

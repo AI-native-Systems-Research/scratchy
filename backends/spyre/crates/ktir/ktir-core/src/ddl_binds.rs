@@ -111,6 +111,16 @@ pub struct ArrangementInverse {
     pub citation: &'static str,
 }
 
+/// ⭐ ONE MEASURED KEEPER — `op`, reading an input whose buffer carries `keeps`, writes its output in
+/// that SAME arrangement: the op moves each element lane for lane, so a staggered input's order
+/// survives it. A generation's rows are its card's measurements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArrangementKeeper {
+    pub op: DeviceOp,
+    pub keeps: ElementArrangement,
+    pub citation: &'static str,
+}
+
 /// The device family an op is asked in — the layout half of the table's
 /// key. The pointwise door, the reduce door and the convert door are three
 /// different asks of the card; `max` at the reduce door and `maximum` at
@@ -123,6 +133,9 @@ pub enum DeviceFamily {
     Reduce,
     /// The convert door (`convert`).
     Convert,
+    /// The top-k door (`topk.ddl`): a scan of the stick axis keeping `k` slots, and the
+    /// by-index keep and mask over a scan's indices.
+    TopK,
 }
 
 /// The device ops, spelled ONCE: the enum and its exhaustive list [`ALL`]
@@ -190,6 +203,11 @@ device_ops!(
     Max,
     Min,
     AbsMax,
+    // ── the top-k family
+    TopkIndex,
+    TopkValue,
+    KeepByIndex,
+    MaskByIndex,
 );
 
 impl DeviceOp {
@@ -233,6 +251,10 @@ impl DeviceOp {
             DeviceOp::Max => "max",
             DeviceOp::Min => "min",
             DeviceOp::AbsMax => "absmax",
+            DeviceOp::TopkIndex => "topkindex",
+            DeviceOp::TopkValue => "topkvalue",
+            DeviceOp::KeepByIndex => "keepbyindex",
+            DeviceOp::MaskByIndex => "maskbyindex",
         }
     }
 
@@ -270,6 +292,10 @@ impl DeviceOp {
             DeviceOp::Sum | DeviceOp::Mean | DeviceOp::Max | DeviceOp::Min | DeviceOp::AbsMax => {
                 DeviceFamily::Reduce
             }
+            DeviceOp::TopkIndex
+            | DeviceOp::TopkValue
+            | DeviceOp::KeepByIndex
+            | DeviceOp::MaskByIndex => DeviceFamily::TopK,
         }
     }
 }
@@ -391,6 +417,10 @@ pub trait DeviceGen {
     /// a staggered input with an op's own stagger that land standard. Read by
     /// [`output_arrangement_over`] alone.
     const ARRANGEMENT_INVERSES: &'static [ArrangementInverse];
+    /// This generation's measured arrangement keepers ([`ArrangementKeeper`]): the ops that carry
+    /// a staggered input's arrangement through to their output. Read by [`output_arrangement_over`]
+    /// alone.
+    const ARRANGEMENT_KEEPERS: &'static [ArrangementKeeper];
     /// ⛔ THE KEY-ORDER PIN, EVERY GENERATION'S — the compile-time half of
     /// the table's law, stated ONCE here over [`Self::DEVICE_OPS`]: entry
     /// `i` MUST state the row for `DeviceOp::ALL[i]`, the variant list the
@@ -569,6 +599,53 @@ pub struct Gen1;
 /// so this alias) to it — a one-line change in one place, not a grep.
 pub type Baked = Chip;
 
+/// Elements of `word_bytes` each in one stick of the baked generation: its flit over the word
+/// (`getNumElemsInStick = (STICK_BYTESIZE << 3) >> bitWidth`, the stick law on
+/// [`DeviceGen::FLIT_BYTES`]).
+pub const fn stick_elems(word_bytes: u64) -> u32 {
+    (<Baked as DeviceGen>::FLIT_BYTES / word_bytes) as u32
+}
+
+/// The width a row top-k's `k` slots land at, `k` at whole sticks, when the device top-k pair
+/// ([`DeviceOp::TopkIndex`], [`DeviceOp::TopkValue`]) lowers `k` slots over `candidates` of
+/// `word_bytes` each: the candidates whole sticks holding at least that width, and `k` on a ring
+/// of the cores ([`topk_ring`]). The pair scans a candidate axis that is not the stick and writes
+/// its slots with the tokens on the stick, so a row top-k transposes whole sticks of both extents
+/// there and back, its `k` slots padded to the landing width. `None` is a top-k the pair does not
+/// lower.
+pub fn topk_slots(candidates: u32, k: u32, word_bytes: u64) -> Option<u32> {
+    let width = stick_padded(k, word_bytes)?;
+    (stick_padded(candidates, word_bytes)? == candidates
+        && width <= candidates
+        && topk_ring(k, <Baked as DeviceGen>::CORES).is_some())
+    .then_some(width)
+}
+
+/// The most slots one core of a `topk.ddl` ring holds, AS THIS CRATE STAGES IT: 1. The emitter pins
+/// the template's datastage minimum on the k dim at ONE slot (the vendor pair fixtures' per-core
+/// geometry, `emit_sdsc_tiled`'s datastage law), so a core holding more runs past its staging.
+/// MEASURED on the card (nickm3, 2026-12-03): the pair at 8 slots on a ring of 8 and the by-index
+/// keep at 8 on 8 are element-exact; the pair at 8 on a ring of 2 (4 a core) and at 64 on 8 (8 a
+/// core) return slot 0 alone right (`topk_probe 64 8`, `topk_probe 128 64`, `keep_probe`).
+/// torch-spyre runs up to 4 a core (`TOPK_MAX_K_PER_CORE`, `work_division_constraints.py:774`)
+/// with a datastage of its own; that is the staging this crate does not state.
+pub const TOPK_SLOTS_PER_CORE: u32 = 1;
+
+/// The ring a `topk.ddl` op runs `slots` slots on within `cores`: the smallest divisor of the
+/// slots that leaves at most [`TOPK_SLOTS_PER_CORE`] a core (torch-spyre's choice for the
+/// by-index ops, which leaves the most cores to the token instances). `None` when no ring of at
+/// most `cores` does.
+pub fn topk_ring(slots: u32, cores: u32) -> Option<u32> {
+    (1..=cores.min(slots)).find(|d| slots.is_multiple_of(*d) && slots / d <= TOPK_SLOTS_PER_CORE)
+}
+
+/// `logical` elements of `word_bytes` each at whole sticks — the storage an axis occupies.
+/// `None` for an empty axis, which occupies no stick.
+pub fn stick_padded(logical: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    (logical > 0).then(|| logical.div_ceil(stick) * stick)
+}
+
 /// The chip this build bakes for, named by its feature — `snt1p0` is Spyre
 /// generation 1, [`Gen1`]. THE ONE SELECTION: a build that names no chip
 /// does not compile (the `compile_error!` beside this), the law senlib-rs
@@ -614,6 +691,15 @@ impl DeviceGen for Gen1 {
         undoes: ElementArrangement::Dl16ToFp32,
         citation: "dl16tofp32 ror (probe-8, 2026-10-26) ∘ fp32todl16 rol (convert-probe, \
                    2026-11-07): inverse rotations of one group index",
+    }];
+    /// GEN1'S ONE MEASURED KEEPER: the integer cast moves its fp32 input lane for lane — over a
+    /// standard input it writes standard, over the widen's stagger it writes that stagger, both
+    /// element-exact (`convert_lanes_probe`, 0000:9f:00.0, 2026-12-03, `[2, 64]`).
+    const ARRANGEMENT_KEEPERS: &'static [ArrangementKeeper] = &[ArrangementKeeper {
+        op: DeviceOp::Fp32ToInt32,
+        keeps: ElementArrangement::Dl16ToFp32,
+        citation: "fp32toint32 over dl16tofp32's output (convert_lanes_probe widen_int, \
+                   2026-12-03, 9f:00.0): the widen's stagger, element-exact",
     }];
     /// GEN1'S TABLE. Every row cites the gen1 vendor templates (read on the
     /// card pod, 2026-11-07) and line; an op gen1 does not bind is a row
@@ -948,6 +1034,41 @@ impl DeviceGen for Gen1 {
             citation: "summeanmaxexx2.ddl:53 absmax (stick) / :54 absmaxnonstick; \
                    summeanmaxexx2_fp32.ddl:54 / :55",
         },
+        // ── topk.ddl — a scan of a NON-stick axis into `k` slots, descending, a STABLE insertion
+        //    (ties keep the lower index, :217-229), and the by-index keep and mask over a scan's
+        //    output. Bound at fp16 and fp32 (:35-38). The pair is admitted at fp16, the format the
+        //    card measured it at: `torch.topk`'s order, element-exact (`topk_probe`,
+        //    0000:9f:00.0, 2026-12-03). The by-index pair and fp32 await a card cell of their own
+        //    (the fp32 `log` precedent).
+        DeviceOpRow {
+            op: DeviceOp::TopkIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:35 topkindex [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
+        },
+        DeviceOpRow {
+            op: DeviceOp::TopkValue,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:36 topkvalue [%type_fp16, %type_fp32]; card: topk_probe 2026-12-03",
+        },
+        DeviceOpRow {
+            op: DeviceOp::KeepByIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[DdlDf::Fp16],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:38 keepbyindex [%type_fp16, %type_fp32]; card: keep_probe \
+                       2026-12-03 (nickm3), fills 0 and -inf element-exact",
+        },
+        DeviceOpRow {
+            op: DeviceOp::MaskByIndex,
+            dfs: &[DdlDf::Fp16, DdlDf::Fp32],
+            admitted: &[],
+            arrangement: ElementArrangement::Standard,
+            citation: "topk.ddl:37 maskbyindex [%type_fp16, %type_fp32]",
+        },
     ];
 
     /// GEN1'S GEOMETRY. Every constant cites the device's own statement —
@@ -1204,18 +1325,25 @@ pub fn output_arrangement<G: DeviceGen>(op: DeviceOp) -> ElementArrangement {
 
 /// The arrangement `op`'s output carries on `G` when its input carries `input`: a standard input
 /// is the op's own row ([`output_arrangement`]); a staggered one lands standard where the
-/// generation measured the op to invert it ([`DeviceGen::ARRANGEMENT_INVERSES`]), and is `None` —
-/// no fact the table states — everywhere else.
+/// generation measured the op to invert it ([`DeviceGen::ARRANGEMENT_INVERSES`]), stays staggered
+/// where it measured the op to keep it ([`DeviceGen::ARRANGEMENT_KEEPERS`]), and is `None` — no
+/// fact the table states — everywhere else.
 pub fn output_arrangement_over<G: DeviceGen>(
     op: DeviceOp,
     input: ElementArrangement,
 ) -> Option<ElementArrangement> {
     match input {
         ElementArrangement::Standard => Some(output_arrangement::<G>(op)),
-        staggered => G::ARRANGEMENT_INVERSES
+        staggered if G::ARRANGEMENT_INVERSES
             .iter()
-            .any(|r| r.op == op && r.undoes == staggered)
-            .then_some(ElementArrangement::Standard),
+            .any(|r| r.op == op && r.undoes == staggered) =>
+        {
+            Some(ElementArrangement::Standard)
+        }
+        staggered => G::ARRANGEMENT_KEEPERS
+            .iter()
+            .any(|r| r.op == op && r.keeps == staggered)
+            .then_some(staggered),
     }
 }
 
@@ -1250,17 +1378,33 @@ mod tests {
         );
     }
 
-    /// The fp32 log is the one row (today) where admission NARROWS the bind.
-    /// The inclusion law itself (`admitted ⊆ dfs`, every row, every
-    /// generation) is the trait's own const — a build error — so this test
-    /// states Gen1's POLICY datum alone.
+    /// The (op, format) pairs where admission NARROWS the bind, each pending a
+    /// card cell: the fp32 log, the top-k pair and the by-index keep at fp32 (the
+    /// card measured both at fp16), and the by-index mask at both formats. The inclusion law
+    /// itself (`admitted ⊆ dfs`, every row, every generation) is the trait's own
+    /// const — a build error — so this test states Gen1's POLICY datum alone.
     #[test]
-    fn the_fp32_log_is_the_one_narrowed_admission() {
-        let mut strict = 0;
-        for r in Gen1::DEVICE_OPS {
-            strict += (r.admitted.len() < r.dfs.len()) as usize;
-        }
-        assert_eq!(strict, 1, "the fp32 log is the one narrowed admission");
+    fn the_narrowed_admissions_are_the_ones_pending_a_card_cell() {
+        let narrowed: Vec<(DeviceOp, DdlDf)> = Gen1::DEVICE_OPS
+            .iter()
+            .flat_map(|r| {
+                r.dfs
+                    .iter()
+                    .filter(|df| !r.admitted.contains(df))
+                    .map(move |&df| (r.op, df))
+            })
+            .collect();
+        assert_eq!(
+            narrowed,
+            [
+                (DeviceOp::Log, DdlDf::Fp32),
+                (DeviceOp::TopkIndex, DdlDf::Fp32),
+                (DeviceOp::TopkValue, DdlDf::Fp32),
+                (DeviceOp::KeepByIndex, DdlDf::Fp32),
+                (DeviceOp::MaskByIndex, DdlDf::Fp16),
+                (DeviceOp::MaskByIndex, DdlDf::Fp32),
+            ]
+        );
     }
 
     /// The two-tensor family and the one-input family collapse to f16 as
@@ -1319,18 +1463,22 @@ mod tests {
         );
     }
 
-    /// The narrow back over the widen's stagger lands standard — the measured inverse — and no
-    /// other op over a staggered input composes to a stated fact: a second widen, or an integer
-    /// cast, of a staggered value stays unstated.
+    /// The narrow back over the widen's stagger lands standard — the measured inverse — the
+    /// integer cast keeps it — the measured keeper — and no other op over a staggered input
+    /// composes to a stated fact: a second widen stays unstated.
     #[test]
-    fn the_narrow_over_the_widens_stagger_is_the_one_stated_inverse() {
+    fn the_widens_stagger_composes_only_through_measured_rows() {
         let st = ElementArrangement::Dl16ToFp32;
         assert_eq!(
             output_arrangement_over::<Gen1>(DeviceOp::Fp32ToDl16, st),
             Some(ElementArrangement::Standard)
         );
         assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, st), None);
-        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Fp32ToInt32, st), None);
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Fp32ToInt32, st),
+            Some(ElementArrangement::Dl16ToFp32)
+        );
+        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Int32ToFp32, st), None);
         // A standard input reads the op's own row.
         assert_eq!(
             output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, ElementArrangement::Standard),

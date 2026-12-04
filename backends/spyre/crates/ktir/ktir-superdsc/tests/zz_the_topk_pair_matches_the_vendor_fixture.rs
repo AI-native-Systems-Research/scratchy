@@ -114,8 +114,9 @@ fn the_fixture_geometry_emits_the_fixture_contract() {
              fixtures' 4-dim N_. A mb_/i_ slot appearing here means someone re-added phantom \
              unit dims, the exact divergence class that collapsed the SFP rsqrt refinement."
         );
-        // The ring: the fixtures' `numWkSlicesPerDim_ {"out": 8}` verbatim, and their `in: 1` —
-        // the scan axis NEVER splits. (numWkSlicesPerDim_ rides the op level, not the dsc body.)
+        // The ring: the fixtures' `numWkSlicesPerDim_ {"out": 8}` verbatim — one slot a core, the
+        // card-measured law (`topk_ring`) — and their `in: 1`: the scan axis NEVER splits.
+        // (numWkSlicesPerDim_ rides the op level, not the dsc body.)
         assert_eq!(d["numWkSlicesPerDim_"]["out"], 8, "{wire}: the ring");
         assert_eq!(
             d["numWkSlicesPerDim_"]["in"], 1,
@@ -249,60 +250,35 @@ fn the_generic_op_keeps_the_truthy_string_and_the_omitted_row() {
     }
 }
 
-/// ⭐ THE SPLIT LAW — the ring first (the largest divisor of the slot count that is ≤ 8, both
-/// fixtures' own ring), then the token sticks to the budget, ODD stick counts included, and the
-/// scan axis NEVER. Every shape in the sweep must EMIT: a refusal here fails the test loudly, so
-/// the sweep cannot pass vacuously.
+/// ⭐ THE SPLIT LAW — the ring first (`topk_ring`: one slot a core, `TOPK_SLOTS_PER_CORE`, the
+/// card-measured staging), then the token sticks to the budget, ODD stick counts included, and
+/// the scan axis NEVER. Every shape in the sweep must EMIT: a refusal here fails the test loudly,
+/// so the sweep cannot pass vacuously.
 #[test]
 fn the_split_is_the_ring_first_then_token_sticks() {
     // (candidates, slots, tokens, expect ring, expect y split, expect cores, label)
     const SWEEP: &[(u32, u32, u32, u64, u64, u64, &str)] = &[
-        (
-            64,
-            8,
-            64,
-            8,
-            1,
-            8,
-            "the fixtures' own geometry — the ring verbatim, one stick",
-        ),
+        (64, 8, 64, 8, 1, 8, "the fixtures' own geometry — the ring verbatim, one stick"),
+        (128, 32, 64, 32, 1, 32, "the most slots a ring of the cores holds"),
+        (128, 8, 128, 8, 2, 16, "two sticks split — 16 cores"),
         (
             128,
-            64,
-            64,
             8,
-            1,
-            8,
-            "the decode shape (one padded token stick)",
-        ),
-        (
-            128,
-            64,
-            320,
-            8,
-            1,
-            8,
-            "the gemma-4 26b prefill: 5 sticks, but 8x5 > 32, so y stays whole",
-        ),
-        (128, 64, 128, 8, 2, 16, "two sticks split — 16 cores"),
-        (
-            128,
-            64,
             192,
             8,
             3,
             24,
             "an ODD stick count splits too (3, not a power of two)",
         ),
-        (128, 64, 256, 8, 4, 32, "the full budget — 32 cores"),
+        (128, 8, 256, 8, 4, 32, "the full budget — 32 cores"),
         (
             128,
             8,
-            128,
+            320,
             8,
-            2,
-            16,
-            "the fixtures' own slot count at a splittable token count",
+            1,
+            8,
+            "a 320-token prefill: 5 sticks, but 8x5 > 32, so y stays whole",
         ),
     ];
     for &(cand, slots, tokens, ring, y, cores, label) in SWEEP {
@@ -327,6 +303,25 @@ fn the_split_is_the_ring_first_then_token_sticks() {
         assert_eq!(b["N_"]["in_"], cand, "{label}");
         assert_eq!(b["N_"]["out_"], slots, "{label}");
         assert_eq!(b["N_"]["y_"], tokens, "{label}");
+    }
+}
+
+/// ⛔ MORE SLOTS THAN A RING OF THE CORES HOLDS IS A NAMED REFUSAL — one slot a core
+/// (`TOPK_SLOTS_PER_CORE`, card-measured: 4 and 8 a core return slot 0 alone right), so 64 slots
+/// on 32 cores never emit a descriptor that would stage past its datastage.
+#[test]
+fn more_slots_than_the_ring_holds_are_refused_by_name() {
+    for slots in [33, 64, 100] {
+        let err = emit(
+            OpFunc::TopKIndex,
+            TopKGeom {
+                candidates: 128,
+                slots,
+                tokens: 64,
+            },
+        )
+        .expect_err("past one slot a core");
+        assert!(err.contains("TOPK_SLOTS_PER_CORE"), "{slots} slots: {err}");
     }
 }
 

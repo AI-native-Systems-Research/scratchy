@@ -569,6 +569,9 @@ fn opkind(k: &OpKind) -> Result<KOpKind> {
         O::KtdpConstructIndirectAccessTile => KOpKind::KtdpConstructIndirectAccessTile,
         O::KtdpLoad => KOpKind::KtdpLoad,
         O::KtdpStore => KOpKind::KtdpStore,
+        O::KtdpTopkValues => KOpKind::KtdpTopkValues,
+        O::KtdpTopkIndices => KOpKind::KtdpTopkIndices,
+        O::KtdpKeepByIndex => KOpKind::KtdpKeepByIndex,
 
         // `math.exp2` is decomposed, not mapped -- see `lower_op`. It should never reach
         // here, and saying so by name beats a wrong mapping.

@@ -242,6 +242,15 @@ crate::with_variant_names! {
         TensorSplat,
         /// `tensor.yield`
         TensorYield,
+        /// `ktdp.topk_values` — each row's `k` largest along the operand's last axis,
+        /// descending, `k` the result's last extent.
+        KtdpTopkValues,
+        /// `ktdp.topk_indices` — the lanes of [`OpKind::KtdpTopkValues`]'s values, slot for
+        /// slot, ties to the lower lane, held in the operand's element type.
+        KtdpTopkIndices,
+        /// `ktdp.keep_by_index(%v, %i) {value = fill}` — each row of `v` where its lane is one
+        /// of the row's `i` (the lanes [`OpKind::KtdpTopkIndices`] holds), `fill` elsewhere.
+        KtdpKeepByIndex,
     }
 }
 
@@ -364,6 +373,9 @@ impl OpKind {
             OpKind::KtdpInterTileReduce => Dialect::Ktdp,
             OpKind::KtdpLoad => Dialect::Ktdp,
             OpKind::KtdpNotYet => Dialect::Ktdp,
+            OpKind::KtdpTopkValues => Dialect::Ktdp,
+            OpKind::KtdpTopkIndices => Dialect::Ktdp,
+            OpKind::KtdpKeepByIndex => Dialect::Ktdp,
             OpKind::KtdpReduce => Dialect::Ktdp,
             OpKind::KtdpStore => Dialect::Ktdp,
             OpKind::KtdpYieldPartial => Dialect::Ktdp,
@@ -505,6 +517,11 @@ impl OpKind {
             }
             // ── CONTRACTIONS AND THE TRANSPOSE: dense outputs. ──
             OpKind::LinalgMatmul | OpKind::LinalgBatchMatmul | OpKind::LinalgTranspose => {
+                FrameStatement::DenseTile
+            }
+            // ── THE TOP-K PAIR: a dense `[rows, k]` tile of its slots; and the keep its indices
+            // select by: a dense `[rows, lanes]` tile of the values it keeps. ──
+            OpKind::KtdpTopkValues | OpKind::KtdpTopkIndices | OpKind::KtdpKeepByIndex => {
                 FrameStatement::DenseTile
             }
             // ── THE REDUCTION: the axis it folds decides the world it writes. ──

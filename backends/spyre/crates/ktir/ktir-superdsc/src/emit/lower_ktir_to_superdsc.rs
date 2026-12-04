@@ -2669,16 +2669,17 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                 layout,
             );
         }
-        if out.c_start != 0
-            || ins.iter().any(|x| x.c_start != 0)
-            || out.r_start != 0
-            || ins.iter().any(|x| x.r_start != 0)
-        {
+        // ⭐ A ROW BAND OF A WHOLE-COLUMN TENSOR IS ADDRESSED AT `df`'s STICK BASIS: its corner is
+        // a row of its parent ([`band_corner`] at `df`), and its columns are the parent's whole
+        // width, so the sweep is the parent's stored row. A COLUMN window — a corner or a width
+        // narrower than its view — is a shape this door has not proven at a non-fp16 format, and
+        // is refused by name rather than mis-addressed.
+        let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+        if !(whole_cols(&out) && ins.iter().all(whole_cols)) {
             return err(format!(
-                "Elementwise({kind:?}) {name}: a CORNERED fp32 op — the window corners are \
-                 addressed on the fp16 element basis ([`chunk_window`]/[`band_corner`] state \
-                 `Df::Fp16` offsets), and an fp32 window is a shape this door has not proven. It \
-                 is refused by name rather than mis-addressed"
+                "Elementwise({kind:?}) {name}: a COLUMN-WINDOWED {df:?} op — a corner or a width \
+                 narrower than its view on the stick axis is a shape this door has not proven at a \
+                 non-fp16 format. It is refused by name rather than mis-addressed"
             ));
         }
         // ⭐ A ROW NARROWER THAN THE POINTWISE UNIT WALKS THE WHOLE UNIT, as an fp16 one walks its
@@ -2694,7 +2695,9 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         // operands borrow them, because an `EwOperand` holds a `&Stk` that must outlive the
         // builder call. All-dense `In::full` — the documented degenerate case of the
         // generalization — with the `df` riding the `TileOp` into every `TensorArg`.
-        let out_h = rb(&out.name(), rows, cols);
+        // Every handle declares its STORAGE — its view's rows at the padded `cols` — so a band's
+        // corner addresses within its parent.
+        let out_h = rb(&out.name(), out.v_rows.get(), cols);
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
         // Every operand is swept at the padded `cols` the output is (their extents agree, above).
         let in_handles: Vec<_> = in_names
@@ -2702,7 +2705,22 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             .zip(ins.iter())
             .map(|(n, x)| rb(n, x.v_rows.get(), cols))
             .collect();
-        let ew: Vec<_> = in_handles.iter().map(|h| In::full(h).ew()).collect();
+        let ew: Vec<_> = in_handles
+            .iter()
+            .zip(ins.iter())
+            .map(|(h, x)| {
+                Ok(if is_whole_view(x, rows) {
+                    In::full(h).ew()
+                } else {
+                    In::row_window(h, band_corner(name, rows, x, df)?).ew()
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let out_off: crate::addr::OutCorner = if is_whole_view(&out, rows) {
+            crate::addr::DevOff::ZERO.into()
+        } else {
+            crate::addr::OutCorner::Row(band_corner(name, rows, &out, df)?)
+        };
         let (mb, out_ext) = (rows_e, Extent::lit(cols));
         let tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), arity as u32 + 1, df);
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
@@ -2713,8 +2731,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             cols,
             &ew,
             &out_h,
-            // WHOLE-TENSOR by the corner refusal above, not by default.
-            crate::addr::DevOff::ZERO,
+            out_off,
             sym_id_base,
             layout,
         )?]);
@@ -2828,6 +2845,23 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         )?;
         return Ok(vec![op]);
     }
+    // ⭐ A WHOLE COLUMN AXIS WALKS ITS STICK-PADDED STORAGE IN A BAND TOO: a row band whose columns
+    // are its tensor's whole width owns each row's stick, pad lanes included, so the band sweeps the
+    // stick as the whole-view arm above does. A sub-stick column window has no pad of its own and
+    // keeps the whole-stick law.
+    let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+    let padded = whole_cols(&out) && ins.iter().all(whole_cols);
+    let stored = |c: u32| -> Result<u32, Error> {
+        if padded {
+            Ok(StickExtent::<Fp16>::padding(c)
+                .map_err(|message| Error { message: format!("Elementwise({kind:?}) {name}: {message}") })?
+                .extent()
+                .get())
+        } else {
+            Ok(c)
+        }
+    };
+    let cols = stored(cols)?;
     check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⛔⛔⛔ THE CORNERS ARE PER-OPERAND, AND THE PAIRING IS THE PROGRAM'S OWN — the rotate-half
     // finding. The old law here required every input's column corner to equal the output's,
@@ -2866,11 +2900,11 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // corner itself past-the-end (chunk 1 of the `[25, 15360]` MLP intermediate: corner 204800
     // against a 179200-element declaration), which the operand mint refuses — the same
     // annotation-only dims the `rbo` comment promises nothing reads but the checks.
-    let out_h = rb(&out.name(), out.v_rows.get(), out.v_cols.get());
+    let out_h = rb(&out.name(), out.v_rows.get(), stored(out.v_cols.get())?);
     let in_handles: Vec<_> = ins
         .iter()
-        .map(|x| rb(&x.name(), x.v_rows.get(), x.v_cols.get()))
-        .collect();
+        .map(|x| Ok(rb(&x.name(), x.v_rows.get(), stored(x.v_cols.get())?)))
+        .collect::<Result<Vec<_>, Error>>()?;
     let ew: Vec<_> = in_handles
         .iter()
         .zip(ins.iter())
@@ -2882,7 +2916,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let (mb, out_ext) = (rows_e, out.c_len);
+    let (mb, out_ext) = (rows_e, Extent::lit(cols));
     let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
         &op_name,
@@ -6375,6 +6409,24 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
             w.tid, n_start, framing,
         ));
     }
+    // ⛔ A WEIGHT IN A ROW-OUTERMOST BUFFER IS READ AS ITS ROWS ARE ALLOCATED. The kernel law above
+    // addresses `[k_full, n_full]` stick-blocked on n. Rows of `[k, n]` kernel blocks
+    // ([`crate::placement::RowOrder::KernelBlock`]), n whole sticks, ARE that law's bytes over
+    // `[k, rows·n]`, so a weight read from them at `k_full == k` lies where the law reads it. Rows
+    // of elements in order ([`crate::placement::RowOrder::Elements`]) are not kernel bytes at all.
+    if let Some(order) = layout.and_then(|l| l.row_order(w.tid)) {
+        match order {
+            crate::placement::RowOrder::KernelBlock(block) if block.rows == k_full as usize => {}
+            other => {
+                return err(format!(
+                    "{name}: weight (W) t{} is read as a `[{k_full}, {n_full}]` kernel, but its \
+                     rows are allocated {other:?} — only rows of `[{k_full}, n]` kernel blocks lie \
+                     where a contraction reads its kernel",
+                    w.tid
+                ));
+            }
+        }
+    }
     let w_off = crate::addr::rc_of(k_full, n_full, k_start, n_start, Df::Fp16);
     let o_off = crate::addr::col_of(m, out.v_cols.get(), out.c_start, Df::Fp16);
     // ⛔⛔⛔ A WHOLE-TENSOR PROGRAM KEEPS THE BASE EMISSION, BYTE-IDENTICAL. Nine fixtures are
@@ -7179,6 +7231,269 @@ pub fn transpose<T: crate::collective::Tp>(
     .map_err(|message| Error {
         message: format!("{name}: {message}"),
     })
+}
+
+/// The scratch a row top-k lowers through, minted by the walk: the rows at whole sticks
+/// (`[Rpad, N]`), the candidates on the device's token stick (`[N, Rpad]`), the `k` slots the pair
+/// writes (`[k, Rpad]`), those slots in the first rows of a whole-stick landing (`[S, Rpad]`, `S`
+/// the slot count at whole sticks) and the slots per row (`[Rpad, S]`, read at `[Rpad, k]`).
+#[derive(Clone, Copy, Debug)]
+pub struct TopkScratch {
+    pub rows_in: Region,
+    pub scan: Region,
+    pub slots: Region,
+    pub landing: Region,
+    pub rows_out: Region,
+}
+
+/// ⭐ A ROW TOP-K — `ktdp.topk_values` / `ktdp.topk_indices` over `x [R, N]`, written to `out
+/// [R, K]` — ON THE DEVICE PAIR (`topk.ddl`), which scans a candidate axis that is NOT the stick
+/// and writes `[slots, tokens]` with the tokens on the stick. So the rows go there and back:
+///
+/// ```text
+///   x [R, N] ─copy→ [Rpad, N] ─transpose→ [N, Rpad] ─pair→ [k, Rpad] ─copy→ [S, Rpad]
+///            ─transpose→ [Rpad, S] ─copy of the [R, k] window→ out
+/// ```
+///
+/// The pad rows are tokens no reader reads; each token's slots are its own. The pair runs at the
+/// `k` slots themselves, one a core ([`ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE`]), and the
+/// landing copy gives the transpose back its whole sticks of rows.
+/// ⭐ ROWS ONTO THE DEVICE'S TOKEN STICK — `x [R, W]` copied into the first `R` rows of
+/// `rows_in [Rpad, W]` (the rows at whole sticks), then transposed into `scan [W, Rpad]` (its view
+/// the `R` covered tokens): the frame the top-k family reads, its candidates on a non-stick axis
+/// and its tokens on the stick.
+fn onto_token_stick<T: crate::collective::Tp>(
+    name: &str,
+    x: Region,
+    rows_in: Region,
+    scan: Region,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let rows = x.r_len.get();
+    let lit = Extent::lit;
+    let mut ops = elementwise(
+        &format!("{name}: the rows at whole sticks"),
+        Elementwise::Identity,
+        &[
+            x,
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                ..rows_in
+            },
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?;
+    let padded_in = Region {
+        r_len: lit(rows),
+        r_cover: (0, rows),
+        is_out: false,
+        ..rows_in
+    };
+    ops.extend(transpose(name, &[padded_in, scan], sym_id_base, layout)?);
+    Ok(ops)
+}
+
+/// ⭐ ROWS OFF THE DEVICE'S TOKEN STICK — `src [W', Rpad]` (`W'` whole sticks of rows) transposed
+/// into `rows_out [Rpad, W']`, read at `[Rpad, W]`, and its `[R, W]` window copied into `out`:
+/// the inverse of [`onto_token_stick`]. `W'` is `W` at whole sticks, so `rows_out` IS a `[Rpad, W]`
+/// tensor's stick-padded storage, and the copy sweeps it and `out` at the one padded width — the
+/// lanes past `W` land in `out`'s own pad.
+fn off_token_stick<T: crate::collective::Tp>(
+    name: &str,
+    src: Region,
+    rows_out: Region,
+    out: Region,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (rows, w) = (out.r_len.get(), out.c_len.get());
+    let mut ops = transpose(
+        name,
+        &[Region { is_out: false, ..src }, rows_out],
+        sym_id_base,
+        layout,
+    )?;
+    let window = Region {
+        r_len: Extent::lit(rows),
+        r_cover: (0, rows),
+        is_out: false,
+        ..rows_out
+    };
+    ops.extend(elementwise(
+        &format!("{name}: the first {w} lanes"),
+        Elementwise::Identity,
+        &[window, out],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+pub fn topk<T: crate::collective::Tp>(
+    name: &str,
+    member: crate::superdsc_opspec::OpFunc,
+    r: &[Region],
+    s: TopkScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (ins, out) = split_out(name, r, layout, 1)?;
+    let x = ins[0];
+    let k = out.c_len.get();
+    let lit = Extent::lit;
+    let mut ops = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
+    let geom = super::TopKGeom {
+        candidates: s.scan.v_rows.get(),
+        slots: s.slots.v_rows.get(),
+        tokens: s.slots.v_cols.get(),
+    };
+    ops.push(
+        super::try_assemble_topk(
+            &format!("topk_o{}", out.tid),
+            member,
+            geom,
+            &s.scan.name(),
+            &s.slots.name(),
+            sym_id_base,
+            layout,
+        )
+        .map_err(|message| Error {
+            message: format!("{name}: {message}"),
+        })?,
+    );
+    let landed = Region {
+        r_len: lit(k),
+        r_cover: (0, k),
+        ..s.landing
+    };
+    ops.extend(elementwise(
+        &format!("{name}: the slots at whole sticks"),
+        Elementwise::Identity,
+        &[Region { is_out: false, ..s.slots }, landed],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(off_token_stick(name, landed, s.rows_out, out, sym_id_base, layout)?);
+    Ok(ops)
+}
+
+/// The scratch a keep-by-index lowers through, minted by the walk: the values onto the token stick
+/// (`rows_in [Rpad, N]`, `scan [N, Rpad]`), the lanes onto it (`[Rpad, S]`, `[S, Rpad]`, `S` the
+/// slot count at whole sticks) and their `[k, Rpad]` slots, the kept values (`[N, Rpad]`), and the
+/// values per row again (`[Rpad, N]`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeepScratch {
+    pub rows_in: Region,
+    pub scan: Region,
+    pub lane_rows: Region,
+    pub lane_scan: Region,
+    pub lanes: Region,
+    pub kept: Region,
+    pub rows_out: Region,
+}
+
+/// ⭐ A KEEP BY INDEX — `ktdp.keep_by_index(v [R, N], i [R, k])`, written to `out [R, N]` — ON THE
+/// DEVICE'S `keepbyindex`, which reads values `[N, tokens]` and the pair's `[k, tokens]` lanes with
+/// the tokens on the stick, and writes `[N, tokens]`. Both go onto the token stick
+/// ([`onto_token_stick`]) — the lanes then cut to their `k` slots — and the kept values come back
+/// off it ([`off_token_stick`]):
+///
+/// ```text
+///   v [R, N] ─→ [N, Rpad] ┐
+///   i [R, k] ─→ [S, Rpad] ─copy of the k slots→ [k, Rpad] ┴keepbyindex→ [N, Rpad] ─→ out [R, N]
+/// ```
+pub fn keep_by_index<T: crate::collective::Tp>(
+    name: &str,
+    r: &[Region],
+    fill: f32,
+    s: KeepScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (ins, out) = split_out(name, r, layout, 2)?;
+    let (v, i) = (ins[0], ins[1]);
+    let (rows, k) = (i.r_len.get(), i.c_len.get());
+    let lit = Extent::lit;
+    let mut ops = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
+    // The lanes, `k` of a whole-stick row: copied at their own width into the padded rows, whose
+    // `[Rpad, S]` storage the transpose reads whole, and cut back to their `k` slots.
+    ops.extend(elementwise(
+        &format!("{name}: the lanes at whole sticks"),
+        Elementwise::Identity,
+        &[
+            i,
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                c_len: lit(k),
+                v_cols: lit(k),
+                ..s.lane_rows
+            },
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(transpose(
+        name,
+        &[
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                is_out: false,
+                ..s.lane_rows
+            },
+            s.lane_scan,
+        ],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(elementwise(
+        &format!("{name}: the {k} slots"),
+        Elementwise::Identity,
+        &[
+            Region {
+                r_len: lit(k),
+                r_cover: (0, k),
+                is_out: false,
+                ..s.lane_scan
+            },
+            s.lanes,
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    let geom = super::TopKGeom {
+        candidates: s.kept.v_rows.get(),
+        slots: s.lanes.v_rows.get(),
+        tokens: s.kept.v_cols.get(),
+    };
+    ops.push(
+        super::try_assemble_keepbyindex(
+            &format!("keep_o{}", out.tid),
+            geom,
+            super::KeepByIndexTensors {
+                values: &s.scan.name(),
+                indices: &s.lanes.name(),
+                out: &s.kept.name(),
+            },
+            fill,
+            sym_id_base,
+            layout,
+        )
+        .map_err(|message| Error {
+            message: format!("{name}: {message}"),
+        })?,
+    );
+    ops.extend(off_token_stick(name, s.kept, s.rows_out, out, sym_id_base, layout)?);
+    Ok(ops)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

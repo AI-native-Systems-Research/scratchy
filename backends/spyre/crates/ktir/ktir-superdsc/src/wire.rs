@@ -550,10 +550,10 @@ impl OpFuncName {
 
     /// One of the ops `topk.ddl` serves, whose core-to-core chain carries the k largest values seen
     /// so far (`isTopkLikeOpFunc`, dsc/dscdefn.cpp:164: `topkindex`, `topkvalue`, `maskbyindex`,
-    /// `keepbyindex`). Of the four, scratchy's op functions have the top-k pair
-    /// ([`OpFunc::is_topk_pair`]).
+    /// `keepbyindex`). Of the four, scratchy's op functions have the pair and the keep
+    /// ([`OpFunc::in_topk_template`]).
     pub fn is_topk_like(self) -> bool {
-        matches!(self.0, FuncName::Op(op) if op.is_topk_pair())
+        matches!(self.0, FuncName::Op(op) if op.in_topk_template())
     }
 }
 

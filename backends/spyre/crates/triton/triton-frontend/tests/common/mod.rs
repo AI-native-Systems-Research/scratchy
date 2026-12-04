@@ -250,6 +250,7 @@ const MOE: &[(&str, &str)] = &[
     ("E", "constexpr"),
     ("TOP_K", "constexpr"),
     ("ROUTE_SCALE", "constexpr"),
+    ("STICK", "constexpr"),
 ];
 
 /// `moe_persistent`'s signature: `MOE`'s pointers, its route buffer, then the geometry.
@@ -268,6 +269,7 @@ const MOE_PERSISTENT: &[(&str, &str)] = &[
     ("E", "constexpr"),
     ("TOP_K", "constexpr"),
     ("ROUTE_SCALE", "constexpr"),
+    ("STICK", "constexpr"),
 ];
 
 /// `kernels/moe.py` at its emulator tests' small geometry (`H = 128`, `I = 64`, `E = 16`, top-8,
@@ -286,6 +288,7 @@ fn moe_case(name: &str, kernel: &str, sig: &[(&str, &str)], tokens: i128, top_k:
             ("E", Val::Int(16)),
             ("TOP_K", Val::Int(top_k)),
             ("ROUTE_SCALE", Val::Float(0.25)),
+            ("STICK", Val::Int(64)),
         ],
     )
 }

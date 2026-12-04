@@ -4,9 +4,9 @@ forms spyre-inference runs it in (`spyre_inference/moe.py`, "R").
 
 THE MATH IS THE TAPE'S, op for op (`crates/compiler/subtile/src/subtile_ir.rs`, each `SubOp`'s doc):
 
-* `RouteArgsort` + `RouteTopK`: each row's indices sorted by ascending score, the last `TOP_K` of
-  them. So the `TOP_K` slots hold the top scores in ASCENDING order, and a tie at the cut goes to
-  the higher index (a stable ascending sort places it later).
+* `RouteArgsort` + `RouteTopK`: each row's `TOP_K` top scores. The tape states no tie rule; the
+  kernel takes the reference's, `torch.topk` (R:296-302): descending, ties to the lower index —
+  the device top-k pair's own order, measured on the card.
 * `RouteGatherScores`: the logits at the chosen indices.
 * `RouteScale`: times `ROUTE_SCALE`, the constant the op states.
 * `RouteSoftmax`: a softmax over the `TOP_K` gathered scores.
@@ -46,72 +46,10 @@ def _gelu_tanh(x):
 
 
 @triton.jit
-def _route(logits, pes, lanes, slots, ROUTE_SCALE: tl.constexpr, TOP_K: tl.constexpr,
-           SLOTS: tl.constexpr):
-    """The routing ops over `logits [R, E]` (fp16), `pes [1, E]` (fp16), the expert `lanes [1, E]`
-    (fp16) and the `slots [1, SLOTS]` (fp32): the `[R, SLOTS]` weights and expert indices, fp32 and
-    standard order, and the dense `[R, E]` route (fp32, in the logits' widened lane order).
-
-    The `TOP_K` picks fill the last `TOP_K` of the `SLOTS >= TOP_K` slots; a slot before them is
-    a pad: score `-inf` (so its softmax weight is exactly 0), expert 0, scale 0.
-
-    THE ROUTING RUNS IN fp32, AND ITS ARRANGEMENT IS ONE. The device widens fp16 to fp32 through
-    `dl16tofp32`, which writes its lanes staggered (a measured device fact); the three `[·, E]`
-    rows are each widened from fp16, so they carry the SAME stagger and stay lane-for-lane with
-    each other, and every value the rounds keep is a reduction over them (order-free) or a slot
-    table the kernel states in fp32 — so the picks, the softmax and the narrowed weights are all
-    standard order. Widening is exact, so every comparison is the fp16 one.
-
-    EVERY REDUCTION RUNS OVER THE `E` LANES, NEVER THE `SLOTS`: the device masks a sub-stick
-    reduction's padding at fp16 alone, so an fp32 reduce over the few slots would fold the pad
-    lanes in. The softmax's max is the top score (the logits' own max), and its sum runs over the
-    lanes the rounds selected.
-
-    `RouteScale` scales the 16-bit scores, as the tape states it: the logits are scaled at fp16
-    and widened beside the others, and each round reads its pick's scaled score at the chosen
-    lane, while the picks themselves compare the unscaled logits."""
-    v = logits.to(tl.float32)
-    scaled = (logits * ROUTE_SCALE).to(tl.float32)
-    lanes32 = lanes.to(tl.float32)
-    pes32 = pes.to(tl.float32)
-    # The lanes the rounds select, 1.0 where chosen (a splat is lane for lane with anything).
-    selected = tl.zeros([logits.shape[0], logits.shape[1]], dtype=tl.float32)
-    scores = tl.zeros([logits.shape[0], SLOTS], dtype=tl.float32) - float("inf")
-    scales = tl.zeros([logits.shape[0], SLOTS], dtype=tl.float32)
-    indices = tl.zeros([logits.shape[0], SLOTS], dtype=tl.float32)
-    for j in tl.static_range(TOP_K):
-        # `RouteArgsort` + `RouteTopK`: round `j` takes the `j`-th largest, into slot
-        # `SLOTS - 1 - j`, the highest lane among equals.
-        mx = tl.max(v, 1)
-        idx = tl.max(tl.where(v == mx[:, None], lanes32, -1.0), 1)
-        slot = slots == SLOTS - 1 - j
-        chosen = lanes32 == idx[:, None]
-        # `RouteGatherScores` then `RouteScale`: the scaled score at the chosen lane.
-        score = tl.max(tl.where(chosen, scaled, float("-inf")), 1)
-        if j == 0:
-            # The softmax's max: the top score.
-            m = score
-        scores = tl.where(slot, score[:, None], scores)
-        indices = tl.where(slot, idx[:, None], indices)
-        # `RouteExpertScale`'s per-expert scale, read at the chosen lane.
-        pick = tl.max(tl.where(chosen, pes32, float("-inf")), 1)
-        scales = tl.where(slot, pick[:, None], scales)
-        selected = tl.where(chosen, 1.0, selected)
-        v = tl.where(chosen, float("-inf"), v)
-    # `RouteSoftmax` over the `TOP_K` scores: each slot's exponent over the sum of the selected
-    # lanes' (a pad's `-inf` score is an exact 0 weight).
-    lane_ex = tl.where(selected == 1.0, tl.exp(scaled - m[:, None]), 0.0)
-    total = tl.sum(lane_ex, 1)
-    weights = tl.fdiv(tl.exp(scores - m[:, None]), total[:, None])
-    # `RouteExpertScale`: the slots' weights, and the same weights at their experts' lanes (zero
-    # elsewhere, lane for lane with the logits) — the dense route.
-    return weights * scales, indices, tl.fdiv(lane_ex, total[:, None]) * pes32
-
-
-@triton.jit
 def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
                  TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
-                 E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr):
+                 E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
+                 STICK: tl.constexpr):
     x_rows = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1], block_shape=[1, H])
     l_rows = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
                                        block_shape=[1, E])
@@ -125,25 +63,52 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
                                        block_shape=[1, I * H])
     d_rows = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
                                        block_shape=[1, H * I])
-    # The expert lanes as fp16 values (widened beside the logits, `_route`) and the top-k slots as
-    # fp32: the device's compare (`equal`) and select (`where3`) are float ops
-    # (`broadcast_ops.ddl:36-42`), and every lane index below 2048 is exact in fp16 — stated, not
-    # assumed. The indices come back fp32, which converts to the gather's int32 directly.
+    # The expert lanes and top-k slots as fp16 values: the device's compare (`equal`) and select
+    # (`where3`) are float ops (`broadcast_ops.ddl:36-42`), and every lane index below 2048 is exact
+    # in fp16 — stated, not assumed.
     tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
     # A descriptor gather takes whole groups of 8 rows (Triton: "descriptor gather must have at
     # least 8 rows"), so the selected experts ride `SLOTS`, `TOP_K` rounded up to them; each pad
     # slot gathers expert 0 at weight 0, which adds an exact 0 to the combine.
     SLOTS: tl.constexpr = ((TOP_K + 7) // 8) * 8
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
-    slots = tl.arange(0, SLOTS)[None, :].to(tl.float32)
+    slots = tl.arange(0, SLOTS)[None, :].to(tl.float16)
     pes = p_desc.load([0, 0])
     # R:625-631: one token at a time.
     for t in tl.static_range(TOKENS):
         x_row = x_rows.load([t, 0])
-        weights, indices, _ = _route(l_rows.load([t, 0]), pes, lanes, slots, ROUTE_SCALE, TOP_K,
-                                     SLOTS)
-        # R:412-413 / R:426: the selected experts' whole blocks.
-        experts = tl.reshape(indices.to(tl.int32), [SLOTS])
+        logits = l_rows.load([t, 0])
+        # `RouteArgsort` + `RouteTopK` (R:296-302, `torch.topk`): round `s` takes the largest logit
+        # among the experts not yet taken, and the lowest expert holding it, into slot `s`.
+        taken = tl.zeros([1, E], dtype=tl.float16)
+        top_v = tl.zeros([1, SLOTS], dtype=tl.float16)
+        indices = tl.zeros([1, SLOTS], dtype=tl.float16)
+        for s in tl.static_range(SLOTS):
+            free = taken == 0.0
+            # In the logits' dtype, as `torch.topk` returns them: exact, each is one of the row's
+            # own values or lanes.
+            m = tl.max(tl.where(free, logits, float("-inf")), 1).to(logits.dtype)
+            i = tl.min(tl.where(free, tl.where(logits == m[:, None], lanes, E), E), 1).to(logits.dtype)
+            top_v = tl.where(slots == s, m[:, None], top_v)
+            indices = tl.where(slots == s, i[:, None], indices)
+            taken = tl.where(lanes == i[:, None], 1.0, taken)
+        # `RouteGatherScores` is the values the rounds took; `RouteScale` scales the 16-bit
+        # scores; `RouteSoftmax` runs over the `TOP_K` picks (a pad slot's `-inf` is weight 0).
+        scores = tl.where(slots < TOP_K, top_v.to(tl.float16) * ROUTE_SCALE, float("-inf"))
+        scores = scores.to(tl.float32)
+        ex = tl.exp(scores - tl.max(scores, 1)[:, None])
+        probs = ex / tl.sum(ex, 1)[:, None]
+        # `RouteExpertScale`: each pick's 16-bit weight (the reference's, in the logits' dtype)
+        # times its expert's own scale.
+        scale = tl.sum(tl.where(tl.reshape(indices, [SLOTS, 1]) == lanes, pes, 0.0), 1)
+        weights = tl.reshape(probs.to(x_row.dtype), [SLOTS, 1]) * scale.to(x_row.dtype)[:, None]
+        # R:412-415: each selected expert's index across one stick (`STICK`, the device's, as the
+        # reference's `spyre_moe_stick`), widened, and taken as the max over the stick — every lane
+        # holds the entry, so the max is the entry whatever order the widen holds the lanes in —
+        # then the int32 index. One chunk: `chunk_scale` is 1 and `chunk_offsets` 0.
+        expert_fp32 = tl.broadcast_to(tl.reshape(indices, [SLOTS, 1]), [SLOTS, STICK]).to(tl.float32)
+        experts = tl.max(expert_fp32, 1).to(tl.int32)
+        # R:426: the selected experts' whole blocks.
         g = tl.reshape(g_rows.gather(experts, 0), [SLOTS, I, H])
         u = tl.reshape(u_rows.gather(experts, 0), [SLOTS, I, H])
         dn = tl.reshape(d_rows.gather(experts, 0), [SLOTS, H, I])
@@ -160,7 +125,7 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
         # `ExpertCombine`: each expert's rows weighted, summed over the experts in slot order, and
         # then the token's row of the 4 — they are equal, and the max of equal values is that
         # value exactly.
-        weighted = parts * tl.reshape(weights.to(parts.dtype), [SLOTS, 1])[:, :, None]
+        weighted = parts * weights[:, :, None]
         rows = tl.sum(weighted, 0).to(parts.dtype)
         row = tl.max(rows, 0).to(x_row.dtype)
         o_rows.store([t, 0], tl.reshape(row, [1, H]))
@@ -169,7 +134,8 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
 @triton.jit
 def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, route_buf,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
-                   E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr):
+                   E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
+                   STICK: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
                                        block_shape=[TOKENS, H])
     l_desc = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
@@ -192,15 +158,26 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, rout
                                       block_shape=[1, TOKENS])
     tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
-    slots = tl.arange(0, TOP_K)[None, :].to(tl.float32)
     xv = x_desc.load([0, 0])
-    # The dense `[TOKENS, E]` route (R:433-446): each selected expert's weight at its lane, zero
-    # elsewhere — `_route`'s own, narrowed to the activations' dtype (the narrow inverts the
-    # widen's lane order, so the stored route is standard).
-    _, _, route = _route(l_desc.load([0, 0]), p_desc.load([0, 0]), lanes, slots,
-                         ROUTE_SCALE, TOP_K, TOP_K)
+    logits = l_desc.load([0, 0])
+    # `RouteArgsort` + `RouteTopK` (R:296-302, `torch.topk`): the `TOP_K` rounds, each taking the
+    # largest logit among the experts not yet taken, and the lowest expert holding it.
+    taken = tl.zeros([TOKENS, E], dtype=tl.float16)
+    for s in tl.static_range(TOP_K):
+        free = taken == 0.0
+        # In the logits' dtype, as `torch.topk` returns them: exact, each is one of the row's own
+        # values or lanes.
+        m = tl.max(tl.where(free, logits, float("-inf")), 1).to(logits.dtype)
+        i = tl.min(tl.where(free, tl.where(logits == m[:, None], lanes, E), E), 1).to(logits.dtype)
+        taken = tl.where(lanes == i[:, None], 1.0, taken)
+    # R:642-655 `_topk_probs`: the softmax over the row with the unselected experts at `-inf` IS
+    # the softmax over the selected ones (`RouteGatherScores`, `RouteScale` at the 16-bit scores,
+    # `RouteSoftmax`), in dense expert order; then `RouteExpertScale`, each expert's own scale.
+    scaled = tl.where(taken == 1.0, logits * ROUTE_SCALE, float("-inf")).to(tl.float32)
+    ex = tl.exp(scaled - tl.max(scaled, 1)[:, None])
+    route = (ex / tl.sum(ex, 1)[:, None]).to(xv.dtype) * p_desc.load([0, 0])
     # R:497 `route.permute(1, 0, 2).contiguous()`: the route, expert-major.
-    r_all.store([0, 0], tl.trans(route.to(xv.dtype)))
+    r_all.store([0, 0], tl.trans(route))
     # R:483-513: every expert over every token, accumulated in the activations' dtype.
     acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
     for e in tl.range(0, E, 1):
