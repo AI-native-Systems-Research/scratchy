@@ -39,7 +39,7 @@ syn = { version = "3", features = ["full"] }
 quote = "1"
 proc-macro2 = "1"
 serde_json = { workspace = true }
-# A compressed-tensors `ignore` entry spelled `re:<pattern>` is a regex (`storage_format_for_weight`).
+# A compressed-tensors `ignore` entry spelled `re:<pattern>` is a regex (`IgnoreEntry`).
 regex = "1"
 # `Implementation::fan_out` returns
 # `Vec<Instruction>` typed at proc-macro time, killing the

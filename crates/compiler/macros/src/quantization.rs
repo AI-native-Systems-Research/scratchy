@@ -205,14 +205,82 @@ pub enum BnbQuantType {
 #[derive(Clone, Debug)]
 pub struct QuantizationConfig {
     pub method: QuantMethod,
-    /// Suffix-match against a weight's dotted path — each entry
-    /// that matches keeps that weight in `StorageFormat::Dense`.
-    /// HF's canonical use: `["lm_head"]` to leave the tied or
-    /// untied output projection unquantized. An entry spelled
-    /// `re:<pattern>` is a regex instead ([`ignore_entry_matches`]).
-    pub modules_to_not_convert: Vec<String>,
+    /// Each entry that names a weight keeps it in `StorageFormat::Dense`
+    /// ([`IgnoreEntry::names`]). HF's canonical use: `["lm_head"]` to
+    /// leave the tied or untied output projection unquantized.
+    pub modules_to_not_convert: Vec<IgnoreEntry>,
     /// Whether the checkpoint quantizes its KV cache ([`KvCacheScheme`]).
     pub kv_cache_scheme: KvCacheScheme,
+}
+
+/// One entry of a checkpoint's list of unquantized modules (`modules_to_not_convert`, `ignore`,
+/// `exclude_modules`), as the checkpoint spells it. [`Self::parse`] is the only way to build one.
+#[derive(Clone, Debug)]
+pub struct IgnoreEntry(IgnoreKind);
+
+#[derive(Clone, Debug)]
+enum IgnoreKind {
+    /// A module name: `lm_head`, `router.proj`, or a whole checkpoint module path.
+    Plain(String),
+    /// A compressed-tensors `re:<pattern>` entry, its pattern compiled at load (`^(?:<pattern>)`).
+    Regex { spelled: String, re: regex::Regex },
+}
+
+impl IgnoreEntry {
+    /// The entry the checkpoint spells `spelled`; a `re:` entry whose pattern does not compile is
+    /// a load error naming it.
+    pub fn parse(spelled: &str) -> Result<Self, ParseError> {
+        let Some(pattern) = spelled.strip_prefix("re:") else {
+            return Ok(Self(IgnoreKind::Plain(spelled.to_string())));
+        };
+        // Python's `re.match`: anchored at the start only.
+        match regex::Regex::new(&format!("^(?:{pattern})")) {
+            Ok(re) => Ok(Self(IgnoreKind::Regex {
+                spelled: spelled.to_string(),
+                re,
+            })),
+            Err(error) => Err(ParseError::BadIgnorePattern {
+                entry: spelled.to_string(),
+                error,
+            }),
+        }
+    }
+
+    /// Whether this entry names a weight, given its dotted DSL path and its checkpoint `module`
+    /// path (as the compiled loader reads it, without `.weight`):
+    /// - a plain entry by suffix of the dotted path (`lm_head`, `router.proj`), or as
+    ///   compressed-tensors names a module, its whole path;
+    /// - a `re:<pattern>` entry as compressed-tensors matches one, `re.match` over the module path.
+    ///
+    /// A module path the loader reads under another spelling (`SAFETENSORS_PREFIX_ALIASES`) is
+    /// named by either, so a checkpoint's entry names the module whichever spelling the variant
+    /// bakes.
+    pub fn names(&self, dotted: &str, module: impl FnOnce() -> String) -> bool {
+        if let IgnoreKind::Plain(name) = &self.0
+            && dotted.ends_with(name.as_str())
+        {
+            return true;
+        }
+        let module = module();
+        let names = |path: &str| match &self.0 {
+            IgnoreKind::Plain(name) => path == name,
+            IgnoreKind::Regex { re, .. } => re.is_match(path),
+        };
+        names(&module)
+            || (scratchy_tensors::SAFETENSORS_PREFIX_ALIASES.iter()).any(|&(on_disk, read_as)| {
+                (module.strip_prefix(read_as))
+                    .is_some_and(|rest| names(&format!("{on_disk}{rest}")))
+            })
+    }
+}
+
+/// An entry is the checkpoint's spelling of it.
+impl PartialEq<String> for IgnoreEntry {
+    fn eq(&self, other: &String) -> bool {
+        match &self.0 {
+            IgnoreKind::Plain(spelled) | IgnoreKind::Regex { spelled, .. } => spelled == other,
+        }
+    }
 }
 
 /// ⭐ THE CHECKPOINT'S KV CACHE SCHEME — compressed-tensors' `quantization_config.kv_cache_scheme`,
@@ -394,6 +462,8 @@ pub enum ParseError {
         field: &'static str,
         reason: &'static str,
     },
+    /// An `ignore` entry spelled `re:<pattern>` whose pattern does not compile.
+    BadIgnorePattern { entry: String, error: regex::Error },
 }
 
 impl std::fmt::Display for ParseError {
@@ -412,6 +482,12 @@ impl std::fmt::Display for ParseError {
             ),
             Self::BadField { field, reason } => {
                 write!(f, "`quantization_config.{field}`: {reason}")
+            }
+            Self::BadIgnorePattern { entry, error } => {
+                write!(
+                    f,
+                    "`quantization_config.ignore` entry `{entry}` is not a valid regex: {error}"
+                )
             }
         }
     }
@@ -488,10 +564,11 @@ impl QuantizationConfig {
             })
             .and_then(|v| v.as_array())
             .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
+                (arr.iter())
+                    .filter_map(|v| v.as_str().map(IgnoreEntry::parse))
+                    .collect::<Result<Vec<_>, _>>()
             })
+            .transpose()?
             .unwrap_or_default();
 
         let kv_cache_scheme = match obj.get("kv_cache_scheme") {
@@ -1513,37 +1590,6 @@ pub const DENSE_CONFIG_EXPERT_CODES: scratchy_tensors::Codes =
 /// storage).
 pub const EXPERT_BANK_OPS: [OpKind; 3] = [OpKind::Moe, OpKind::GemmaMoe, OpKind::GptOssMoe];
 
-/// Whether the `ignore` entry `excl` names a weight: a plain entry by suffix of its dotted DSL path,
-/// a `re:<pattern>` entry (compressed-tensors) by its checkpoint `module` path
-/// ([`ignore_regex_matches`]).
-pub fn ignore_entry_matches(excl: &str, dotted: &str, module: impl FnOnce() -> String) -> bool {
-    match excl.strip_prefix("re:") {
-        Some(pattern) => ignore_regex_matches(pattern, &module()),
-        None => dotted.ends_with(excl),
-    }
-}
-
-/// The checkpoint prefixes the weight loader reads under another's name (`scratchy_layers::weights`'
-/// aliasing): a VL wrapper's decoder in either ordering, and HF's vision tower.
-const LOADER_PREFIX_ALIASES: &[(&str, &str)] = &[
-    ("language_model.model.", "model.language_model."),
-    ("model.language_model.", "language_model.model."),
-    ("vision_tower.", "model.visual."),
-];
-
-/// Whether a compressed-tensors `ignore` entry `re:<pattern>` names `module`, a weight's checkpoint
-/// path as the compiled loader reads it: Python's `re.match`, anchored at the start only. The
-/// pattern may name the module by any of the loader's aliases of it ([`LOADER_PREFIX_ALIASES`]).
-pub fn ignore_regex_matches(pattern: &str, module: &str) -> bool {
-    let re = regex::Regex::new(&format!("^(?:{pattern})")).unwrap_or_else(|e| {
-        panic!("quantization_config.ignore entry `re:{pattern}` is not a valid regex: {e}")
-    });
-    re.is_match(module)
-        || (LOADER_PREFIX_ALIASES.iter()).any(|&(from, to)| {
-            (module.strip_prefix(from)).is_some_and(|rest| re.is_match(&format!("{to}{rest}")))
-        })
-}
-
 pub fn storage_format_for_weight(
     program: &Program,
     fuf: &Fuf,
@@ -1565,11 +1611,16 @@ pub fn storage_format_for_weight(
 
     let dotted: String = program.weights.path(id).join(".");
     let embed_role = embed_table_role(program, fuf);
-    // A regex entry names the module by its full checkpoint path, per unrolled layer.
-    let module =
-        || crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index);
+    // An entry naming the checkpoint module names it per unrolled layer.
+    let module = std::cell::OnceCell::new();
+    let module = || {
+        (module.get_or_init(|| {
+            crate::codegen::safetensors_prefix(program.weight_naming(), &model.arch, id, index)
+        }))
+        .clone()
+    };
     for excl in &qc.modules_to_not_convert {
-        if ignore_entry_matches(excl, &dotted, module) {
+        if excl.names(&dotted, module) {
             return StorageFormat::Dense;
         }
     }
@@ -3227,8 +3278,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ignore.len(), 11);
+        let ignore: Vec<IgnoreEntry> = (ignore.iter())
+            .map(|e| IgnoreEntry::parse(e).unwrap())
+            .collect();
         let ignored = |dotted: &str, module: &str| {
-            (ignore.iter()).any(|e| ignore_entry_matches(e, dotted, || module.to_string()))
+            (ignore.iter()).any(|e| e.names(dotted, || module.to_string()))
         };
         let l = "language_model.model.layers.3";
         for (dotted, module) in [
@@ -3292,29 +3346,58 @@ mod tests {
     /// the head's own modules and no decoder module whose path merely contains `mtp`.
     #[test]
     fn a_regex_ignore_is_anchored_at_the_start() {
-        let mtp = |module: &str| ignore_entry_matches("re:^mtp.*", "", || module.to_string());
+        let entry = |e: &str| IgnoreEntry::parse(e).unwrap();
+        let mtp = |module: &str| entry("re:^mtp.*").names("", || module.to_string());
         assert!(mtp("mtp.fc"));
         assert!(mtp("mtp.layers.0.mlp.experts"));
         assert!(!mtp("language_model.model.layers.0.mlp.gate"));
         assert!(!mtp("language_model.mtp.fc"));
         // `re.match` is not `re.fullmatch`: a prefix match is enough.
-        assert!(ignore_entry_matches("re:lm", "", || "lm_head".to_string()));
+        assert!(entry("re:lm").names("", || "lm_head".to_string()));
     }
 
-    /// A plain entry keeps the suffix rule on the DSL path, never read as a regex, and never
-    /// reads the checkpoint path.
+    /// A `re:` entry whose pattern does not compile is a load error naming it.
+    #[test]
+    fn a_bad_regex_ignore_is_a_load_error() {
+        let bad = QuantizationConfig::parse(&serde_json::json!({"quantization_config": {
+            "quant_method": "fp8", "ignore": ["re:(unclosed"]}}));
+        assert!(
+            matches!(&bad, Err(ParseError::BadIgnorePattern { entry, .. }) if entry == "re:(unclosed"),
+            "{bad:?}"
+        );
+    }
+
+    /// A plain entry keeps the suffix rule on the DSL path, never read as a regex: a suffix hit
+    /// reads no checkpoint path, and a miss reads it only to compare it whole.
     #[test]
     fn a_plain_ignore_keeps_the_suffix_rule() {
-        let unread = || -> String { panic!("a plain entry reads no checkpoint path") };
-        assert!(ignore_entry_matches("router.proj", "router.proj", unread));
-        assert!(ignore_entry_matches("mlp.gate", "mlp.gate", unread));
-        assert!(!ignore_entry_matches(
-            "mlp.gate",
-            "mlp.shared_expert_gate",
-            unread
-        ));
-        assert!(!ignore_entry_matches("mlp.gate", "mlp.gate_proj", unread));
-        assert!(!ignore_entry_matches(".*gate", "mlp.gate", unread));
+        let entry = |e: &str| IgnoreEntry::parse(e).unwrap();
+        let unread = || -> String { panic!("a suffix hit reads no checkpoint path") };
+        assert!(entry("router.proj").names("router.proj", unread));
+        assert!(entry("mlp.gate").names("mlp.gate", unread));
+        let at = |dotted: &str| format!("language_model.model.layers.3.{dotted}");
+        let names = |e: &str, dotted: &str| entry(e).names(dotted, || at(dotted));
+        assert!(!names("mlp.gate", "mlp.shared_expert_gate"));
+        assert!(!names("mlp.gate", "mlp.gate_proj"));
+        assert!(!names(".*gate", "mlp.gate"));
+    }
+
+    /// A plain entry names a weight by its whole checkpoint module path, as compressed-tensors
+    /// names one (RedHatAI's per-layer lists), under either spelling the loader reads, and never by
+    /// part of one.
+    #[test]
+    fn a_plain_ignore_names_a_whole_module() {
+        let module = "language_model.model.layers.3.mlp.gate";
+        let names = |e: &str| {
+            IgnoreEntry::parse(e)
+                .unwrap()
+                .names("", || module.to_string())
+        };
+        assert!(names("model.language_model.layers.3.mlp.gate"));
+        assert!(names("language_model.model.layers.3.mlp.gate"));
+        assert!(!names("model.language_model.layers.4.mlp.gate"));
+        assert!(!names("model.language_model.layers.3.mlp"));
+        assert!(!names("layers.3.mlp.gate"));
     }
 
     #[test]

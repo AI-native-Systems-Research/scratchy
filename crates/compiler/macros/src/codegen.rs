@@ -9880,7 +9880,7 @@ mod fingerprint_tests {
     /// Only a Linear's `.weight` is ever quantized (compressed-tensors `targets: ["Linear"]`).
     #[test]
     fn fp8_storage_follows_each_checkpoints_header() {
-        use crate::quantization::{StorageFormat, ignore_entry_matches, storage_format_for_weight};
+        use crate::quantization::{StorageFormat, storage_format_for_weight};
         use scratchy_subtile::handoff::{BUNDLE_PREFIX_REWRITES, PER_EXPERT_TENSOR_LEAVES};
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/fp8_checkpoint_layer_dtypes.json");
@@ -9941,8 +9941,7 @@ mod fingerprint_tests {
                         }
                         let (role, module) = (format!("{dotted}.{sub}"), format!("{prefix}.{sub}"));
                         matches!(fmt, StorageFormat::Fp8 { .. })
-                            && !(ignore.iter())
-                                .any(|e| ignore_entry_matches(e, &role, || module.clone()))
+                            && !(ignore.iter()).any(|e| e.names(&role, || module.clone()))
                     }
                 };
                 assert_eq!(
