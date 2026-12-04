@@ -1444,8 +1444,12 @@ pub fn pointwise_opspec_from_tile(
         l.pointwise_core_local(std::iter::once(o_name).chain(in_names.iter().copied()))
     });
     let division = layout.map_or(EwDivision::Law.resolve(stick_major, core_local), |l| {
-        l.ew_law(stick_major, core_local)
+        let writer = l.inherited_split(tile_op.dims.as_slice(), in_names.iter().copied());
+        l.ew_law(stick_major, core_local, writer)
     });
+    if let (Some(l), EwDivision::Writer(w)) = (layout, division) {
+        l.record_writer(o_name, w);
+    }
     pointwise_opspec_from_tile_split(
         tile_op,
         op,
@@ -1766,9 +1770,18 @@ pub fn pointwise_broadcast_opspec_from_tile(
             .map_err(|e| e.0)?,
         (CoreDivision::Ew(d), None) => {
             let d = match (d, layout) {
-                (EwDivision::Law, Some(l)) => l.ew_law(stickmajor, core_local),
+                (EwDivision::Law, Some(l)) => {
+                    let writer = l.inherited_split(
+                        tile_op.dims.as_slice(),
+                        inputs.iter().filter(|i| i.reads_whole()).map(|i| i.name()),
+                    );
+                    l.ew_law(stickmajor, core_local, writer)
+                }
                 (d, _) => d.resolve(stickmajor, core_local),
             };
+            if let (Some(l), EwDivision::Writer(w)) = (layout, d) {
+                l.record_writer(o_name, w);
+            }
             tile_op
                 .tile(d.budget(tile_op), d.splitter(), "out")
                 .map_err(|e| e.0)?

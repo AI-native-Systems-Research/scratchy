@@ -694,6 +694,17 @@ impl<'a> EwOperand<'a> {
     pub(crate) fn declared(&self) -> StickLayout {
         self.layout
     }
+    /// Whether the op reads this operand WHOLE — no broadcast, no spray, no window, no offset — so
+    /// its iteration space addresses the tensor exactly as the tensor's writer wrote it, and it may
+    /// inherit that writer's division ([`crate::placement::BundleLayout::inherited_split`]).
+    pub(crate) fn reads_whole(&self) -> bool {
+        !self.mb_broadcast
+            && !self.out_broadcast
+            && self.y_broadcast == 0
+            && self.col_offset == 0
+            && self.col_window.is_none()
+            && self.row_window.is_none()
+    }
     /// The operand's SWEPT device-access window for a `[rows, cols]` op — the per-form law the
     /// family mint (`mint_ew_operands`) checks. `stick_elems` is the op's stick-padded swept
     /// width; `stick_lanes` one stick at the op's df:
@@ -2832,6 +2843,17 @@ pub fn emit_sdsc_tiled<T: crate::collective::Tp>(
         _ => op,
     };
     let inner = emit_sdsc(op_name, op, folds, layout)?;
+    // ⭐ A WHOLE-OUTPUT CONTRACTION STATES HOW ITS CORES WROTE ITS OUTPUT, here on the one emission
+    // path, so every matmul door states it and the elementwise ops that read the output take it
+    // ([`crate::work::EwDivision::Writer`]). A time-tiled one writes a different slice per trip, and
+    // a pin holds one, so it states none.
+    if let Some(l) = layout
+        && matches!(op.op(), OpFunc::Matmul | OpFunc::BatchMatmul)
+        && op.time_tile().is_none()
+        && let Some(w) = crate::work::WriterSplit::of_contraction(&op.iter)
+    {
+        l.record_writer(op.output().arg_name(), w);
+    }
     match op.time_tile() {
         // Concrete-address single-shot path: all-empty strides, no unroll.
         None => {

@@ -385,6 +385,15 @@ pub struct BundleLayout {
     /// contractions take the form it names.
     #[serde(skip)]
     pub lx_division: std::cell::Cell<Option<WalkDivision>>,
+    /// ⭐ EACH TENSOR'S WRITER DIVISION — `name → how its writer's cores wrote it`, for the tensors a
+    /// whole-output contraction wrote and those an elementwise op wrote under such a writer's
+    /// division ([`Self::record_writer`]); `None` for a tensor two writers wrote differently. The
+    /// elementwise ops that read one whole take that division ([`Self::inherited_split`]), so the
+    /// scratchpad plan can keep the value in LX. Lowering scratch, like the planner's state.
+    #[serde(skip)]
+    pub writers: std::cell::RefCell<
+        std::collections::BTreeMap<String, Option<crate::work::WriterSplit>>,
+    >,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -982,6 +991,7 @@ impl std::hash::Hash for BundleLayout {
             lx_planned: _,
             lx_probe: _,
             lx_division: _,
+            writers: _,
             arrangements: _,
             kv_request_stride_bytes,
             num_sources,
@@ -1296,12 +1306,61 @@ impl BundleLayout {
     }
 
     /// The division an elementwise op under the law takes: the scratchpad plan's row groups while it
-    /// is in force ([`Self::lx_division`]), else the law's own resolution.
-    pub fn ew_law(&self, stick_major: bool, core_local: bool) -> crate::work::EwDivision {
-        match self.lx_division.get() {
-            Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
-            None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
+    /// is in force ([`Self::lx_division`]); else, for a stick-major op, the division of the writer
+    /// whose output it reads whole (`writer`, [`Self::inherited_split`]); else the law's own
+    /// resolution. A flat (rank-3) op never takes a writer's `out` cut: an out-split core mis-walks
+    /// a flat operand's rows ([`crate::work::EwDivision`]'s note).
+    pub fn ew_law(
+        &self,
+        stick_major: bool,
+        core_local: bool,
+        writer: Option<crate::work::WriterSplit>,
+    ) -> crate::work::EwDivision {
+        match (self.lx_division.get(), writer) {
+            (Some(d), _) => crate::work::EwDivision::Groups(d.row_groups()),
+            (None, Some(w)) if stick_major => crate::work::EwDivision::Writer(w),
+            (None, _) => crate::work::EwDivision::Law.resolve(stick_major, core_local),
         }
+    }
+
+    /// ⭐ RECORD HOW `name` WAS WRITTEN — the one statement of a tensor's writer division
+    /// ([`crate::work::WriterSplit`]), made where the writer is emitted: a whole-output contraction
+    /// ([`crate::emit::emit_sdsc_tiled`]) or an elementwise op that took such a writer's division
+    /// ([`crate::work::EwDivision::Writer`]). A tensor two writers wrote under different divisions
+    /// has none, so no reader inherits either.
+    pub fn record_writer(&self, name: &str, split: crate::work::WriterSplit) {
+        let mut writers = self.writers.borrow_mut();
+        match writers.get(name) {
+            None => {
+                writers.insert(name.to_string(), Some(split));
+            }
+            Some(Some(s)) if *s == split => {}
+            Some(_) => {
+                writers.insert(name.to_string(), None);
+            }
+        }
+    }
+
+    /// The writer division an op iterating `dims` inherits from the operands it reads whole
+    /// (`inputs`): `Some` when at least one of them has a recorded writer, every one that has agrees,
+    /// and the op iterates exactly that writer's output ([`crate::work::WriterSplit::fits`]).
+    pub fn inherited_split<'a>(
+        &self,
+        dims: &[crate::superdsc_opspec::ItDim],
+        inputs: impl IntoIterator<Item = &'a str>,
+    ) -> Option<crate::work::WriterSplit> {
+        let writers = self.writers.borrow();
+        let mut found: Option<crate::work::WriterSplit> = None;
+        for name in inputs {
+            match (writers.get(name), found) {
+                (None, _) => {}
+                (Some(None), _) => return None,
+                (Some(Some(s)), None) => found = Some(*s),
+                (Some(Some(s)), Some(f)) if *s == f => {}
+                (Some(Some(_)), Some(_)) => return None,
+            }
+        }
+        found.filter(|s| s.fits(dims))
     }
 
     /// The division a row-wise reduce takes: the scratchpad plan's row groups while it is in force,
@@ -2075,5 +2134,72 @@ mod row_outermost_tests {
             (8, 128, Df::Fp8),
             "a float8 pool keeps its format"
         );
+    }
+}
+
+#[cfg(test)]
+mod writer_division_tests {
+    use super::BundleLayout;
+    use crate::superdsc_opspec::{CoreBudget, Df, ItDim, WorkPlan};
+    use crate::wire::Dim;
+    use crate::work::{EwDivision, WriterSplit};
+    use crate::work_split::Splits;
+
+    fn dim(dim: Dim, size: u32, is_reduction: bool, is_stick: bool) -> ItDim {
+        ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
+            is_reduction,
+            is_stick,
+            df: Df::Fp16,
+        }
+    }
+
+    fn writer(cuts: &[(Dim, u32)]) -> WriterSplit {
+        let dims = [
+            dim(Dim::Mb, 512, false, false),
+            dim(Dim::Out, 4096, false, true),
+            dim(Dim::In, 1024, true, true),
+        ];
+        let cuts = Splits::of(cuts);
+        let plan = WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| cuts).expect("a lawful cut");
+        WriterSplit::of_contraction(&plan).expect("a whole-output writer")
+    }
+
+    fn reader() -> [ItDim; 2] {
+        [dim(Dim::Mb, 512, false, false), dim(Dim::Out, 4096, false, true)]
+    }
+
+    #[test]
+    fn a_stick_major_reader_inherits_and_hands_it_on() {
+        let l = BundleLayout::default();
+        let w = writer(&[(Dim::Mb, 4), (Dim::Out, 8)]);
+        l.record_writer("raw", w);
+        let inherited = l.inherited_split(&reader(), ["raw", "unwritten"]);
+        assert_eq!(inherited, Some(w));
+        assert_eq!(l.ew_law(true, false, inherited), EwDivision::Writer(w));
+        // A flat presentation never takes the writer's `out` cut.
+        assert_eq!(l.ew_law(false, false, inherited), EwDivision::RowsFirst);
+        // What the reader wrote under it, its own reader inherits.
+        l.record_writer("dequantized", w);
+        assert_eq!(l.inherited_split(&reader(), ["dequantized"]), Some(w));
+    }
+
+    #[test]
+    fn no_writer_or_disagreeing_writers_leave_the_law() {
+        let l = BundleLayout::default();
+        assert_eq!(l.inherited_split(&reader(), ["unwritten"]), None);
+        assert_eq!(l.ew_law(true, false, None), EwDivision::SticksFirst);
+        let (a, b) = (
+            writer(&[(Dim::Mb, 4), (Dim::Out, 8)]),
+            writer(&[(Dim::Mb, 8), (Dim::Out, 4)]),
+        );
+        // Two operands written under different divisions: the reader keeps the law.
+        l.record_writer("x", a);
+        l.record_writer("y", b);
+        assert_eq!(l.inherited_split(&reader(), ["x", "y"]), None);
+        // One tensor written twice, differently: it has no writer division at all.
+        l.record_writer("x", b);
+        assert_eq!(l.inherited_split(&reader(), ["x"]), None);
     }
 }

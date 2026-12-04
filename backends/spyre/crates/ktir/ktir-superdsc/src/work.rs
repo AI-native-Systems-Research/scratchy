@@ -602,6 +602,72 @@ pub enum EwDivision {
     /// decode trip runs every op on one core per kv head, the head's query rows together, so each
     /// intermediate stays in that core's LX from the op that writes it to the ops that read it.
     Groups(u32),
+    /// ⭐ THE WRITER'S DIVISION ([`WriterSplit`]): an op that reads a contraction's whole output —
+    /// or a value an op divided this way wrote — divides as that writer did, so core `c` reads the
+    /// slice core `c` wrote and the scratchpad plan can keep the value in LX
+    /// ([`crate::emit::lx_plan`]'s residency law: every op touching a tensor hands each core the same
+    /// slice). torch-spyre plans the division with the residency (`co_optimizing_lx_planning`); a
+    /// contraction's division is the one fixed by its own cost model, so its readers take it.
+    /// Resolved by [`crate::placement::BundleLayout::ew_law`] only, for a stick-major op whose
+    /// iteration space is the writer's ([`WriterSplit::fits`]).
+    Writer(WriterSplit),
+}
+
+/// ⭐⭐ HOW A CONTRACTION'S CORES WROTE ITS OUTPUT — the `mb` and `out` cuts of its work plan over
+/// the output's `[mb, out]` extents, carried to the elementwise ops that read that output
+/// ([`EwDivision::Writer`]). A value, not a re-derivation: the contraction's cost model decided the
+/// cuts once ([`WorkPlan`]), and this is that decision read off the plan.
+///
+/// ⛔ ONLY A WHOLE-OUTPUT WRITER HAS ONE ([`Self::of_contraction`]): a contraction that cuts its
+/// reduction dim hands two cores partial sums of ONE output slice, and a batched one writes
+/// `[y, mb, out]`, which no `[mb, out]` reader iterates — neither has a slice per core for a reader
+/// to share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterSplit {
+    splits: Splits,
+    mb: u32,
+    out: u32,
+}
+
+impl WriterSplit {
+    /// The division a contraction's work plan wrote its output under: `Some` exactly when every core
+    /// wrote whole output elements of one unbatched `[mb, out]` output — its reduction dim (`in`)
+    /// uncut and its batch dim (`y`) of one.
+    pub fn of_contraction(plan: &WorkPlan) -> Option<WriterSplit> {
+        (plan.split_of(Dim::In) == 1 && plan.extent(Dim::Y) == 1).then(|| WriterSplit {
+            splits: Splits::of(&[
+                (Dim::Mb, plan.split_of(Dim::Mb)),
+                (Dim::Out, plan.split_of(Dim::Out)),
+            ]),
+            mb: plan.extent(Dim::Mb),
+            out: plan.extent(Dim::Out),
+        })
+    }
+
+    /// Whether a reader iterating `dims` iterates exactly the writer's output: the same `mb` and
+    /// `out` extents, and no other dim wider than one. Only such a reader's cuts land on the
+    /// writer's slices; any other one keeps its own division.
+    pub fn fits(self, dims: &[ItDim]) -> bool {
+        dims.iter().all(|d| match d.dim {
+            Dim::Mb => d.size.get() == self.mb,
+            Dim::Out => d.size.get() == self.out,
+            _ => d.size.get() == 1,
+        }) && dims.iter().any(|d| d.dim == Dim::Mb)
+            && dims.iter().any(|d| d.dim == Dim::Out)
+    }
+
+    /// The writer's cuts over a reader's `dims` ([`Self::fits`] holds): each of `mb` and `out` cut
+    /// as the writer cut it.
+    pub const fn split(self, dims: &[ItDim]) -> Splits {
+        let mut out = Splits::NONE;
+        let mut i = 0;
+        while i < dims.len() {
+            let d = dims[i];
+            out = out.with(d.dim, self.splits.of_dim(d.dim));
+            i += 1;
+        }
+        out
+    }
 }
 
 /// [`EwDivision::Groups`]: `mb` split into `n` groups of `mb / n` rows, one a core — or, past the core
@@ -642,7 +708,7 @@ impl EwDivision {
             EwDivision::Law | EwDivision::RowsFirst | EwDivision::SticksFirst => {
                 CoreBudget::for_bytes(op.operand_bytes())
             }
-            EwDivision::Groups(_) => CoreBudget::whole(),
+            EwDivision::Groups(_) | EwDivision::Writer(_) => CoreBudget::whole(),
         }
     }
 
@@ -675,6 +741,7 @@ impl EwDivision {
             EwDivision::Law | EwDivision::RowsFirst => distribute_cores(dims, max_cores),
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
+            EwDivision::Writer(w) => w.split(dims),
         }
     }
 }
@@ -1820,5 +1887,69 @@ mod byte_law_tests {
             EwDivision::Groups(8).budget(&op(1, 512)).get(),
             CoreBudget::whole().get()
         );
+    }
+}
+
+#[cfg(test)]
+mod writer_split_tests {
+    use super::{EwDivision, WriterSplit, it};
+    use crate::superdsc_opspec::{CoreBudget, WorkPlan};
+    use crate::wire::Dim;
+    use crate::work_split::Splits;
+
+    /// granite-3.1-8b's o-proj at tp/4 over a 512-row chunk: `[512, 1024] × [1024, 4096]`, cut
+    /// `mb:4 out:8` as its cost model cut it.
+    fn oproj(cuts: &[(Dim, u32)], y: u32) -> WorkPlan {
+        let mut dims = vec![
+            it(Dim::Mb, 512, false, false),
+            it(Dim::Out, 4096, false, true),
+            it(Dim::In, 1024, true, true),
+        ];
+        if y > 1 {
+            dims.insert(0, it(Dim::Y, y, false, false));
+        }
+        let cuts = Splits::of(cuts);
+        WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| cuts).expect("a lawful cut")
+    }
+
+    const CUT: &[(Dim, u32)] = &[(Dim::Mb, 4), (Dim::Out, 8)];
+
+    #[test]
+    fn a_reader_of_the_whole_output_takes_the_contractions_cuts() {
+        let w = WriterSplit::of_contraction(&oproj(CUT, 1)).expect("a whole-output writer");
+        let reader = [it(Dim::Mb, 512, false, false), it(Dim::Out, 4096, false, true)];
+        assert!(w.fits(&reader));
+        assert_eq!(EwDivision::Writer(w).split(&reader, 32), Splits::of(CUT));
+        // A size-1 `y` (the flat presentation's third dim) is no other extent.
+        let with_y = [
+            it(Dim::Mb, 512, false, false),
+            it(Dim::Out, 4096, false, true),
+            it(Dim::Y, 1, false, false),
+        ];
+        assert!(w.fits(&with_y));
+    }
+
+    #[test]
+    fn a_reader_of_another_extent_keeps_its_own_division() {
+        let w = WriterSplit::of_contraction(&oproj(CUT, 1)).expect("a whole-output writer");
+        let narrower = [it(Dim::Mb, 512, false, false), it(Dim::Out, 2048, false, true)];
+        let taller = [it(Dim::Mb, 1024, false, false), it(Dim::Out, 4096, false, true)];
+        let batched = [
+            it(Dim::Y, 2, false, false),
+            it(Dim::Mb, 512, false, false),
+            it(Dim::Out, 4096, false, true),
+        ];
+        let rows_only = [it(Dim::Mb, 512, false, false)];
+        for reader in [&narrower[..], &taller, &batched, &rows_only] {
+            assert!(!w.fits(reader), "{reader:?}");
+        }
+    }
+
+    #[test]
+    fn a_contraction_that_cuts_its_reduction_or_is_batched_states_none() {
+        // Two cores hold partial sums of one output slice: no slice a core owns.
+        assert!(WriterSplit::of_contraction(&oproj(&[(Dim::Mb, 4), (Dim::In, 2)], 1)).is_none());
+        // `[y, mb, out]` is no `[mb, out]` reader's space.
+        assert!(WriterSplit::of_contraction(&oproj(&[(Dim::Mb, 4)], 2)).is_none());
     }
 }
