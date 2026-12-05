@@ -31,6 +31,11 @@ pub mod steel_paged {
     /// 512 at four).
     pub const NAX_WARP_HEAD_DIMS: u32 = 128;
 
+    /// The head dims one warp of the NAX paged attention's dense mode holds of O: four 16-dim
+    /// fragments. A hand-picked constant (measured on a base M5 at head dim 256, 2500 causal rows,
+    /// 20 heads: 9.8 ms against 12.3 at [`NAX_WARP_HEAD_DIMS`] and 64-row Q blocks).
+    pub const NAX_DENSE_WARP_HEAD_DIMS: u32 = 64;
+
     /// The NAX (matrix-accelerator) paged attention's tile at a head dim and page
     /// (`attention_steel_nax_paged.metal`): four warps along a 64-row Q block, each a 16-row NAX
     /// fragment, two 16-key fragments of keys a step, and the head dims in slices of at most
@@ -67,6 +72,27 @@ pub mod steel_paged {
                 _ => block_size.is_multiple_of(f) && (wn * block_size).is_multiple_of(tile.bk),
             };
             (slices && pages).then_some(tile)
+        }
+
+        /// The tile of the dense mode (slot 22: an un-absorbed MLA's attention over its own rows)
+        /// at `head_dim` over `block_size`-token pages: the wide kernel at [`NAX_DENSE_WARP_HEAD_DIMS`]
+        /// a warp, eight 16-row Q blocks, and a step one page group of every warp of a block.
+        /// `None` where it does not tile the shape (a threadgroup past 1024 threads, a head dim
+        /// not of whole slices, pages not of whole fragments).
+        pub fn dense(head_dim: u32, block_size: u32) -> Option<Self> {
+            let f = Self::FRAGMENT;
+            let wn = head_dim / NAX_DENSE_WARP_HEAD_DIMS;
+            let keys = block_size.min(2 * f);
+            let tile = Self {
+                bq: 8 * f,
+                bk: wn * keys,
+                wm: 8,
+                wn,
+            };
+            let fits = wn > 1 && tile.threads() <= 1024;
+            let slices = head_dim.is_multiple_of(NAX_DENSE_WARP_HEAD_DIMS);
+            let pages = block_size.is_multiple_of(f) && block_size.is_multiple_of(keys);
+            (fits && slices && pages).then_some(tile)
         }
 
         /// The kernel's symbol at `dtype_tag`.

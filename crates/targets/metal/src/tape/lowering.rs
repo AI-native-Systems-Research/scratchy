@@ -994,8 +994,9 @@ fn route_mla(
     // unit tiles the absorbed attention, that tile stays.
     let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
     let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
-    let tile = (nax.then(|| crate::steel_paged::NaxTile::of(mla.q_head(), cache.block_size.get())))
-        .flatten();
+    let tile = (nax
+        .then(|| crate::steel_paged::NaxTile::dense(mla.q_head(), cache.block_size.get())))
+    .flatten();
     let matrix = super::kernel_constants::MlaTileUnit::Matrix;
     if nax
         && tile.is_none()

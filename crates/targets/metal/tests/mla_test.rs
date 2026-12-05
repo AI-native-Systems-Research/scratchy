@@ -1445,8 +1445,8 @@ fn nax_attention_reads_dense_keys_and_values() {
             }
         }
     }
-    let tile = scratchy_target_metal::steel_paged::NaxTile::of(hd as u32, block_size as u32)
-        .expect("the matrix unit's tile at head dim 256 over 16-token pages");
+    let tile = scratchy_target_metal::steel_paged::NaxTile::dense(hd as u32, block_size as u32)
+        .expect("the dense mode's tile at head dim 256 over 16-token pages");
     let mut constants = vec![
         uint(0, hd),
         uint(1, heads),
