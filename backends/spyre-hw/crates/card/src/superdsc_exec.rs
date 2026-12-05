@@ -1274,9 +1274,15 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// ⭐ BY PROVENANCE, NOT ALWAYS OWNED: a weight staged off the page cache holds a
     /// [`HostBytes::View`] of its mmap (the load's zero-copy alias — see
     /// [`scratchy_target_spyre::allocator::HostBytes`]); built tables hold `Owned` buffers.
-    /// Staging is the weights' last reader and walks byte slices, so a view serves as directly
-    /// as a copy and drops its keepalive when the entry leaves this map.
+    /// Staging is the weights' last reader: it takes this map by value and drops each entry
+    /// the moment its walk into the boot staging ends, so a weight's source and its staged
+    /// image never both outlive that one walk.
     bound: BTreeMap<bundle::PlaceId, HostBytes>,
+    /// ⭐ THE BOOT BINDS' ID SET, for the session's whole life: written only by the one
+    /// boot-bind door ([`Self::bind_boot`]), never consumed by staging (which takes
+    /// [`Self::bound`] by value), so it survives staging. Whether a boot bind landed in a
+    /// resident segment is not a second field beside this one — it is this set read through
+    /// [`Self::places`] ([`Self::binds_resident`]).
     weight_ids: BTreeSet<bundle::PlaceId>,
     /// Ids whose last step bound them as the device's bytes verbatim (an index table, a chain
     /// seed) rather than as fp16 — the tensordump's decode of a placement it reads back. The pack
@@ -1978,6 +1984,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// of its mmap — the move is a keepalive handle, so the page cache the staging walk is
     /// about to read stays alive in `bound` and no private copy of the checkpoint ever exists.
     pub fn bind_weight(&mut self, id: bundle::PlaceId, bytes: HostBytes) {
+        self.bind_boot(id, bytes);
+    }
+
+    /// ⭐ THE ONE BOOT-BIND DOOR — every value staging will walk ([`Self::bind_weight`],
+    /// [`Self::bind_const_fp32`]) enters here, the one writer of [`Self::bound`] and of
+    /// [`Self::weight_ids`].
+    fn bind_boot(&mut self, id: bundle::PlaceId, bytes: HostBytes) {
         self.weight_ids.insert(id);
         self.bound.insert(id, bytes);
     }
@@ -2112,9 +2125,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 p.offset.get()
             );
         }
-        self.weight_ids.insert(id);
         self.const_fp32_ids.insert(id);
-        self.bound.insert(id, bytes);
+        self.bind_boot(id, bytes);
         Ok(())
     }
 
@@ -2256,11 +2268,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// asks. NOT `bound.is_empty()`: a reserving or borrowing session still binds its own staged
     /// constants (the sampler's tables, placed in the never-aliased activation segment), and
     /// counting those made the prefill anchor stage and upload a full weight shadow it then
-    /// aliases away.
+    /// aliases away. The law lives in the facts the session already holds, not a memo: a boot
+    /// bind is resident exactly when its id is a boot bind ([`Self::weight_ids`]) whose
+    /// placement is in a resident segment.
     fn binds_resident(&self) -> bool {
-        self.bound.keys().any(|nm| {
+        self.weight_ids.iter().any(|id| {
             self.places
-                .get(nm)
+                .get(id)
                 .is_some_and(|p| is_resident_seg(p.segment as usize))
         })
     }
@@ -2371,17 +2385,18 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             /// index alone stopped being an address.
             slot: usize,
             offset: usize,
-            src: &'a [u8],
             mode: StageMode<'a>,
         }
-        let mut items: Vec<Item<'_>> = Vec::new();
-        for (nm, src) in &self.bound {
-            if !self.weight_ids.contains(nm) {
-                continue; // activation
-            }
+        // ⭐ THE WALK OWNS ITS SOURCES: the boot binds leave `bound` by value here, each rides
+        // its own task, and its pages return the moment its walk ends — so the sources and the
+        // staged images they become never coexist past one weight. Every entry of `bound` is a
+        // boot bind ([`Self::bind_boot`] is its only writer).
+        let mut items: Vec<(Item<'_>, HostBytes)> = Vec::new();
+        for (nm, bytes) in std::mem::take(&mut self.bound) {
+            let nm = &nm;
             // The bytes themselves, whatever their provenance — the whole walk below reads
             // this slice, so a `View` of the mmap and an `Owned` copy stage identically.
-            let src: &[u8] = src.as_slice();
+            let src: &[u8] = bytes.as_slice();
             // A raw bind (an index table, a seed) is a step's ([`Self::place_step`], after
             // prepare), so none reaches this loop, whose every destination is re-encoded.
             let Some(p) = self.places.get(nm) else {
@@ -2465,13 +2480,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     None => StageMode::Convert,
                 }
             };
-            items.push(Item {
+            let item = Item {
                 name: format!("{nm}"),
                 slot,
                 offset: p.offset.get() as usize,
-                src,
                 mode,
-            });
+            };
+            items.push((item, bytes));
         }
 
         // ── Size the host shadows BY THE BUNDLE'S OWN ROLE STATEMENT
@@ -2521,13 +2536,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //    is what makes the parallel stage safe with no unsafe at all — and it PROVES the
         //    placements are disjoint (an overlap shows up as a backwards cursor, which is a
         //    refusal, where the C++ would simply have raced).
-        /// One weight's staging work: its source bytes, its OWN destination sub-slice, its
-        /// staging transform ([`StageMode`]), and its destination's own address — slot and byte
-        /// offset, the identity the stage-time diagnostic reports a row by.
-        type StageTask<'a> = (&'a [u8], &'a mut [u8], StageMode<'a>, usize, usize);
+        /// One weight's staging work: its source bytes, OWNED (the walk is their last reader,
+        /// so the task drops them when it ends), its OWN destination sub-slice, its staging
+        /// transform ([`StageMode`]), and its destination's own address — slot and byte offset,
+        /// the identity the stage-time diagnostic reports a row by.
+        type StageTask<'a> = (HostBytes, &'a mut [u8], StageMode<'a>, usize, usize);
         let n_items = items.len();
-        items.sort_by_key(|i| (i.slot, i.offset));
+        items.sort_by_key(|(i, _)| (i.slot, i.offset));
         let mut tasks: Vec<StageTask<'_>> = Vec::with_capacity(n_items);
+        // What the stage-time diagnostic names its slowest rows by, once the sources have
+        // moved into their tasks.
+        let mut named: Vec<Item<'_>> = Vec::with_capacity(n_items);
         {
             // ⭐ THE SLOT SPACE IS THE SEGMENTS **THEN** THE EXTRA WEIGHT BANKS, in that order, which
             // is exactly what `slot_of` returns and exactly how [`Self::boot_staging`] is indexed —
@@ -2542,7 +2561,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 .map(|v| (!v.is_empty()).then(|| &mut v[..]))
                 .collect();
             let mut cursor = vec![0usize; rests.len()];
-            for it in &items {
+            for (it, src) in items {
                 let Some(skip) = it.offset.checked_sub(cursor[it.slot]) else {
                     bail!(
                         "stage: placements overlap in slot {} at byte {} — refusing to stage \
@@ -2561,10 +2580,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     )
                 })?;
                 let (_, r) = rest.split_at_mut(skip);
-                let (dst, r2) = r.split_at_mut(it.src.len());
+                let (dst, r2) = r.split_at_mut(src.len());
                 rests[it.slot] = Some(r2);
-                cursor[it.slot] = it.offset + it.src.len();
-                tasks.push((it.src, dst, it.mode, it.slot, it.offset));
+                cursor[it.slot] = it.offset + src.len();
+                tasks.push((src, dst, it.mode, it.slot, it.offset));
+                named.push(it);
             }
             // ⭐ THE CURSOR IS THE STAGED EXTENT — where the walk's output ends per slot.
             // `prepare` sends exactly this and lets the device fill the rest of the region
@@ -2642,8 +2662,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // ⭐ ONE BUCKET RUNS INLINE — a spawn for a walk this small is pure convoy (see
         // `STAGE_THREAD_BYTES`); every larger deal fans as it always did.
         let run_bucket = |bucket: Vec<StageTask<'_>>| {
-            for (src, dst, mode, slot, offset) in bucket {
+            for (bytes, dst, mode, slot, offset) in bucket {
                 let t0 = stage_diag.then(Instant::now);
+                let src = bytes.as_slice();
                 match mode {
                     // ⭐ THE BAKE'S VERDICT DISPATCHES — no analysis at boot, for ANY
                     // arm: each arm's own walker runs directly (no wildcard to re-slot,
@@ -2674,6 +2695,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         nanos: t0.elapsed().as_nanos() as u64,
                     });
                 }
+                // The walk was this source's last reader: its pages return here, one weight
+                // at a time, while the rest of the bucket is still staging.
+                drop(bytes);
             }
         };
         match buckets.len() {
@@ -2737,7 +2761,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let mut rows = rows;
             rows.sort_by_key(|r| std::cmp::Reverse(r.nanos));
             for r in rows.iter().take(10) {
-                let Some(it) = items
+                let Some(it) = named
                     .iter()
                     .find(|i| i.slot == r.slot && i.offset == r.offset)
                 else {
@@ -3075,16 +3099,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // every step of this session rides the card's launch stream from here on.
         drop(load);
         self.prepared = true;
-
-        // ⭐ AND THE BOUND WEIGHT VALUES' SCOPE ENDS HERE — the same law the staging just
-        // enacted for its bytes. Staging was their last reader (it walked them into the
-        // scratch), but their PRESENCE in `bound` is also what `binds_resident` — the
-        // session rule the send loop above routed by — keys on, so they ride until the boot
-        // wave is done and leave with it. After this, nothing boot-staged is reachable from the
-        // session.
-        for nm in &self.weight_ids {
-            self.bound.remove(nm);
-        }
         debug!(
             "[sdsc-superdsc] prepare OK — {n_weights} weight(s) placed into {NUM_SEGMENTS} packed \
              segments"
