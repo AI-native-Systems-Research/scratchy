@@ -66,13 +66,14 @@ pub fn bucketed(c: &TaskCell) -> bool {
         .is_some_and(|p| p.iter().any(Option::is_some))
 }
 
-/// What a right answer typically cost in bucket `at` of `buckets`, for `timing`: the median, over
-/// the bucket's correctly answered requests, of each one's own time times its own energy over that
-/// time's span ([`joules`]: prefill joules for TTFT, decode joules for TPOT, the whole request's
-/// for end-to-end). Every number is one request's: no sum, no count of right answers divided into
-/// a total. A request missing its time or its energy (a one-token answer has no TPOT) is not
-/// counted. None where the cell kept no such energy, no prompt counts or no scores, or no request
-/// there was right.
+/// The bucket's energy-delay product per right answer, for `timing`: the energy its scored
+/// requests spent over that time's span ([`joules`]: prefill joules for TTFT, decode joules for
+/// TPOT, the whole request's for end-to-end; the power log integrated, shared among the requests in
+/// flight), and the time they took, each summed and each divided by how many were right. A wrong
+/// answer's time and joules are spent and buy nothing, so they raise both factors; no average or
+/// median stands in for any request. A request missing its time or its energy (a one-token answer
+/// has no TPOT) is in neither sum nor the count. None where the cell kept no such energy, no prompt
+/// counts or no scores, or no request there was right.
 pub fn time_joules_per_right_in(
     c: &TaskCell,
     buckets: Buckets,
@@ -85,11 +86,14 @@ pub fn time_joules_per_right_in(
         c.task_right.as_deref()?,
         values(c, timing)?,
     );
-    let costs: Vec<f64> = (prompts.iter().zip(&energy).zip(right).zip(times))
-        .filter(|(((p, _), r), _)| p.is_some_and(|p| bucket(buckets, p) == at) && **r == Some(true))
-        .filter_map(|(((_, j), _), t)| Some((*t)? * (*j)?))
-        .collect();
-    median(costs)
+    let (time, energy, rights) = (prompts.iter().zip(&energy).zip(right).zip(times))
+        .filter(|(((p, _), _), _)| p.is_some_and(|p| bucket(buckets, p) == at))
+        .filter_map(|(((_, j), r), t)| Some(((*t)?, (*j)?, (*r)?)))
+        .fold((0.0, 0.0, 0usize), |(time, energy, rights), (t, j, right)| {
+            (time + t, energy + j, rights + usize::from(right))
+        });
+    let rights = rights as f64;
+    (rights > 0.0).then(|| (time / rights) * (energy / rights))
 }
 
 /// How many of a cell's requests in bucket `at` of `buckets` were right: what its joules a
@@ -137,11 +141,12 @@ pub fn joules(c: &TaskCell, timing: RequestTiming) -> Option<Vec<Option<f64>>> {
 mod tests {
     use super::*;
 
-    /// What a right answer typically cost in a bucket: the median, over its correctly answered
-    /// requests, of each one's own time times its own joules — a wrong answer's not counted, nor a
-    /// right one missing its time; none where none was right, or the cell kept no joules a request.
+    /// A bucket's EDP per right answer: its requests' summed time over its right answers, times
+    /// their summed joules over its right answers — a wrong answer's time and joules counted
+    /// against the right ones, a request missing its time in neither; none where none was right,
+    /// or the cell kept no joules a request.
     #[test]
-    fn a_buckets_cost_of_a_right_answer_is_the_median_of_each_ones_own_product() {
+    fn a_buckets_edp_is_its_summed_time_and_energy_over_its_right_answers() {
         let mut c: TaskCell = serde_json::from_value(serde_json::json!({
             "workload": "rag", "conc": 2,
             "prompt_tokens": [2000, 2000, 2000, 2000, 2000, 3000],
@@ -150,12 +155,17 @@ mod tests {
             "e2els_ms": [100.0, 300.0, 1000.0, null, 5000.0, 200.0],
         }))
         .unwrap();
-        // The right answers with a time: 4×100, 2×1000, 1×5000 — the median is 2,000. The wrong
-        // one's 6×300 and the untimed right one are not counted.
+        // The timed requests took 100 + 300 + 1000 + 5000 = 6,400 ms and 4 + 6 + 2 + 1 = 13 J,
+        // three of them right. The wrong one's 300 ms and 6 J count against them; the untimed
+        // right one is in neither.
+        let edp = time_joules_per_right_in(&c, MUSIQUE, RequestTiming::E2el, 0);
+        assert_eq!(edp, Some((6400.0 / 3.0) * (13.0 / 3.0)), "both sums over its right answers");
+        // The same requests, the wrong one right: its time and joules now buy an answer.
+        c.task_right = Some([true, true, true, true, true, false].map(Some).to_vec());
         assert_eq!(
             time_joules_per_right_in(&c, MUSIQUE, RequestTiming::E2el, 0),
-            Some(2000.0),
-            "each right answer's own product, the median of them"
+            Some((6400.0 / 4.0) * (13.0 / 4.0)),
+            "a wrong answer raises the cost of each right one"
         );
         assert_eq!(
             time_joules_per_right_in(&c, MUSIQUE, RequestTiming::E2el, 3),

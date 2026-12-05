@@ -1146,10 +1146,11 @@ fn summary_map(
                 if ours.energy.is_none() || theirs.energy.is_none() {
                     return Err("no energy on one side".into());
                 }
-                // What a right answer typically cost: the median, over the correctly answered
-                // requests, of each one's own time times its own energy over that time's span
-                // ([`buckets::time_joules_per_right_in`], [`buckets::joules`]). A side that kept
-                // no such energy has none to multiply, so no square, and the square says which.
+                // The EDP of a right answer: the scored requests' summed time and summed energy
+                // over that time's span, each over the right answers, so a wrong one counts
+                // against the side ([`buckets::time_joules_per_right_in`], [`buckets::joules`]).
+                // A side that kept no such energy has none to multiply, so no square, and the
+                // square says which.
                 if buckets::joules(ours, timing).is_none()
                     || buckets::joules(theirs, timing).is_none()
                 {
@@ -1416,8 +1417,10 @@ impl Scale {
                     a { href: EDP_SOURCES[0].1, "{EDP_SOURCES[0].0}" }
                     "; "
                     a { href: EDP_SOURCES[1].1, "{EDP_SOURCES[1].0}" }
-                    "). Each square compares the median EDP of scratchy's correctly answered \
-                     requests against oMLX's."
+                    "). Each square compares scratchy's EDP per right answer against oMLX's: the \
+                     time all the answered requests took, over the right answers, times the energy \
+                     they spent, over the right answers. A wrong answer's time and energy are spent \
+                     and buy nothing, so they count against the engine that gave it."
                 }
             },
             Scale::Performance => rsx! {
