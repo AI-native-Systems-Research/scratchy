@@ -20,6 +20,9 @@ pub(crate) mod cb_plan;
 pub mod census;
 /// One card opened alone and exercised once — the probe behind `spyre card info --probe`.
 pub mod inspect;
+/// The host side of every card transfer: a host buffer pinned on its cards and lent with its iova,
+/// or the leading bytes of a page-aligned one.
+pub mod pinned;
 /// The typed card surface over flex-rs: streams, device addresses, launches, and the card's
 /// memory capacity — `Arc<RuntimeContext>`-backed handles, no C ABI. It links the SDK via
 /// flex-rs's cxx-shim.

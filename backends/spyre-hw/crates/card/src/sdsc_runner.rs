@@ -23,7 +23,7 @@ use tracing::debug;
 
 use scratchy_target_spyre::manifest::bytes_to_f32;
 
-use crate::step_stage::{Seat, StepPack, StepSource, StepStage};
+use crate::step_stage::{Seat, StagePack, StageSlot, StepSource, StepStage};
 use ktir_superdsc::collective::{PerRank, Rank};
 use scratchy_target_spyre::sen_convert::f32_to_f16_le;
 
@@ -61,7 +61,7 @@ pub struct StepBinds<'s, 't> {
 /// both — turning block 37 into a different, valid, arbitrary block.
 fn pack_binds<T: ktir_superdsc::collective::Tp>(
     ranks: &PerRank<T, Executor<'_, '_, T>>,
-    pack: &mut StepPack<T>,
+    pack: &mut StagePack<'_, T>,
     b: &StepBinds<'_, '_>,
 ) -> Result<()> {
     // BIND TIMING (SCRATCHY_SDSC_PHASE_TIME, the executor's phase-breakdown flag): the pack runs
@@ -96,7 +96,8 @@ fn pack_binds<T: ktir_superdsc::collective::Tp>(
             binds.push((placed, seat));
         }
     }
-    pack.pack(binds)?;
+    pack.pack(binds)
+        .map_err(|e| anyhow!("the step stage: growing the slot: {e}"))?;
     if std::env::var_os("SCRATCHY_SDSC_PHASE_TIME").is_some() {
         let elems: usize = b
             .tables
@@ -833,7 +834,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// with it, probes what the card still owes, and settles every peer at a pick's collect.
     pub fn submit_bound(
         &mut self,
-        stage: &mut StepStage<T>,
+        stage: &mut StepStage<'a, T>,
         b: &StepBinds<'_, '_>,
         n_new: usize,
         seq_pos: usize,
@@ -841,7 +842,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     ) -> Result<(std::time::Duration, StepLanding<T>)> {
         let t_bind = std::time::Instant::now();
         let ranks = &self.ranks;
-        let (pack, readers) = stage.quiet(|r, sig| {
+        let StageSlot { pack, cards } = stage.quiet(|r, sig| {
             ranks
                 .get(r)
                 .park_on_latch(|dead| sig.wait_or(dead), "the step stage's quiet point")
@@ -852,10 +853,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         // ⭐ EVERY CARD'S DOORBELL BEFORE ANY WAIT — this door waits on nothing, so the ranks' steps
         // are all in flight together and their collectives meet on the cards.
         let t0 = std::time::Instant::now();
-        let landed = self.each_parallel_with("Submit", readers, |e, reader| {
+        let landed = self.each_parallel_with("Submit", cards, |e, card| {
             let landed = e.submit_step(
                 step,
-                reader,
+                card,
                 NewTokens(n_new as i64),
                 SeqPos(seq_pos as i64),
                 suffix,
@@ -900,22 +901,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         }
     }
 
-    /// ⭐ #32 (A) — ENQUEUE THE STEP'S STICK READ, no drain: the D2H rides the
-    /// compute pipeline behind the step's CBs, and the host keeps working until
-    /// the loop's ONE fence (the runner spelling of
-    /// `Executor::defer_read_tensor_raw`).
-    pub fn defer_read_tensor_raw(
-        &mut self,
-        id: scratchy_target_spyre::bundle_code::PlaceId,
-        cap_bytes: usize,
-    ) -> Result<DeferredRead> {
-        self.lead().defer_read_tensor_raw(id, cap_bytes)
-    }
-
-    /// ⭐ #32 (C) — THE RING TWIN, for a pick not consumed until a later drain:
-    /// two outstanding shadow reads for the same stick race, so an in-flight
-    /// step's read lands in its own ring slot (the runner spelling of
-    /// `Executor::defer_read_tensor_ring`).
+    /// ⭐ #32 (A, C) — ENQUEUE THE STEP'S STICK READ, no drain: the D2H rides the compute
+    /// pipeline behind the step's CBs into its own pinned ring slot, and the host keeps working
+    /// until the loop's ONE fence (the runner spelling of `Executor::defer_read_tensor_ring`).
     pub fn defer_read_tensor_ring(
         &mut self,
         id: scratchy_target_spyre::bundle_code::PlaceId,

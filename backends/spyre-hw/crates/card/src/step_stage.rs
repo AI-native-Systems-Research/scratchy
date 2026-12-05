@@ -18,17 +18,26 @@
 //!   same [`SLOTS`] slots in turn, so the stage holds at most that many steps' inputs however many
 //!   sessions the serve has exercised.
 //!
+//! * **A slot is pinned on every card.** Its buffer is mapped into each card's IOMMU once, when
+//!   the slot is made or grows ([`PinnedSlot`]), and each card's refill sends its runs from it by
+//!   iova: no transfer pins, copies or shadows a step's bytes.
+//!
 //! A slot is rewritten only after every card's last send out of it has executed (each card's
 //! latch, recorded by its refill the moment the sends are enqueued). The pipelined loop queues a
 //! step's sends behind the previous step's running compute, so with two slots the slot a step
 //! takes was last read by the step before the previous one, whose sends ran at that step's start.
 
-use crate::runtime::ReadSignal;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
+use crate::pinned::{WorldPinned, world_pinned};
+use crate::runtime::{CardRuntime, HwError, ReadSignal};
 use crate::superdsc_exec::{SegIdx, StepPlaced};
+use flex_rs::iommu::PfIommuMapper;
+use flex_rs::pinned_host::Pinned;
 use ktir_superdsc::collective::{PerRank, Rank, Tp};
 use scratchy_target_spyre::bundle_code::{self as bundle, FlitOffset};
 use scratchy_target_spyre::forward_tape::CardTable;
-use scratchy_target_spyre::host_buf::{HostBuf, HostBufError};
 use scratchy_target_spyre::sen_convert;
 
 /// How many steps the stage holds at once: the one being packed, and the one before it, whose
@@ -111,20 +120,140 @@ pub struct StagedRun<T: Tp> {
     pub(crate) seat: Seat<T>,
 }
 
-/// ⭐ A PACKED STEP, AS EVERY CARD READS IT — the slot's bytes and the runs that name them.
-#[derive(Clone, Copy)]
-pub struct StepView<'s, T: Tp> {
-    bytes: &'s [u8],
+/// ⭐ WHERE A PACK'S BYTES LIVE — a buffer the pack only ever REPLACES with a larger zeroed one,
+/// never resizes in place: a step's bytes are all written after its slot grows, so nothing is
+/// carried across a growth, and a pinned buffer is never moved under its pins.
+pub trait SlotStore {
+    /// Why a larger buffer could not be made.
+    type Error;
+    /// The buffer's bytes.
+    fn bytes(&self) -> &[u8];
+    /// The buffer's bytes, for the pack to write.
+    fn bytes_mut(&mut self) -> &mut [u8];
+    /// Replace the buffer with a zeroed one of `len` bytes.
+    fn regrow(&mut self, len: NonZeroUsize) -> Result<(), Self::Error>;
+}
+
+/// The bytes a slot starts with: one host page, the least a pin maps.
+const ONE_PAGE: NonZeroUsize =
+    match NonZeroUsize::new(scratchy_spyre_bundle::HOST_PAGE_BYTES as usize) {
+        Some(p) => p,
+        None => unreachable!(),
+    };
+
+/// ⭐ THE STAGE'S SLOT — its bytes pinned on every card of the world ([`WorldPinned`]), and the
+/// cards' mappers it pins a grown buffer through. A growth makes the larger buffer and pins it
+/// on every card before the old one is dropped, so the slot is pinned on every card at every
+/// moment it exists.
+pub struct PinnedSlot<'a, T: Tp> {
+    bytes: WorldPinned<'a, T>,
+    mappers: PerRank<T, Arc<PfIommuMapper<'a>>>,
+}
+
+impl<'a, T: Tp> PinnedSlot<'a, T> {
+    /// A one-page slot pinned on the card each mapper maps for, rank by rank.
+    pub(crate) fn on(mappers: PerRank<T, Arc<PfIommuMapper<'a>>>) -> Result<Self, HwError> {
+        Ok(Self {
+            bytes: world_pinned(ONE_PAGE, &mappers)?,
+            mappers,
+        })
+    }
+}
+
+impl<T: Tp> SlotStore for PinnedSlot<'_, T> {
+    type Error = HwError;
+    fn bytes(&self) -> &[u8] {
+        self.bytes.bytes()
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self.bytes.bytes_mut()
+    }
+    fn regrow(&mut self, len: NonZeroUsize) -> Result<(), HwError> {
+        // The new buffer is pinned on every card before the assignment drops the old one (its
+        // pins, then its pages): no card's pin is ever missing.
+        self.bytes = world_pinned(len, &self.mappers)?;
+        Ok(())
+    }
+}
+
+/// A plain host buffer as a slot — the store the pack's layout is tested on without a card.
+#[cfg(test)]
+impl SlotStore for scratchy_target_spyre::host_buf::HostBuf {
+    type Error = scratchy_target_spyre::host_buf::HostBufError;
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+    fn bytes_mut(&mut self) -> &mut [u8] {
+        self
+    }
+    fn regrow(&mut self, len: NonZeroUsize) -> Result<(), Self::Error> {
+        *self = Self::zeroed(len.get())?;
+        Ok(())
+    }
+}
+
+/// ⭐ ONE CARD'S HOLD ON A SLOT — the rank whose card it is, and that card's latch on its last
+/// send out of the slot (`None` once the slot is quiet, until the card sends from it again). The
+/// rank travels with the latch, so a card's refill lends its own card's pin of the slot
+/// ([`StepView::lend`]) with nothing looked up.
+pub struct SlotCard<T: Tp> {
+    rank: Rank<T>,
+    latch: Option<ReadSignal>,
+}
+
+impl<T: Tp> SlotCard<T> {
+    /// Rank `rank`'s hold, with nothing sent.
+    pub(crate) fn new(rank: Rank<T>) -> Self {
+        Self { rank, latch: None }
+    }
+
+    /// The rank whose card this is.
+    pub(crate) fn rank(&self) -> Rank<T> {
+        self.rank
+    }
+
+    /// The card's latest send out of the slot: its latch is the one the slot's quiet point
+    /// waits, since the card's stream retires its transfers in order.
+    pub(crate) fn record(&mut self, latch: ReadSignal) {
+        self.latch = Some(latch);
+    }
+}
+
+/// ⭐ A PACKED STEP, AS EVERY CARD READS IT — the slot and the runs that name its bytes.
+pub struct StepView<'s, T: Tp, S> {
+    slot: &'s S,
     runs: &'s [StagedRun<T>],
 }
 
-impl<'s, T: Tp> StepView<'s, T> {
-    /// A step that binds nothing (a selftest launch over the boot-staged inputs alone).
-    pub const EMPTY: StepView<'static, T> = StepView {
-        bytes: &[],
-        runs: &[],
-    };
+impl<T: Tp, S> Clone for StepView<'_, T, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<T: Tp, S> Copy for StepView<'_, T, S> {}
 
+/// A packed step of the world's stage, as its cards' refills read it.
+pub type StagedStep<'s, 'a, T> = StepView<'s, T, PinnedSlot<'a, T>>;
+
+impl<'s, 'a, T: Tp> StepView<'s, T, PinnedSlot<'a, T>> {
+    /// `len` bytes of the slot from `from`, with their iova on `card`'s card — a run's, or a piece
+    /// of one.
+    pub(crate) fn lend(&self, card: &SlotCard<T>, from: usize, len: usize) -> Pinned<'s> {
+        self.slot
+            .bytes
+            .lend_with(|pins| pins.get(card.rank()), from..from + len)
+    }
+}
+
+impl<'s, T: Tp, S: SlotStore> StepView<'s, T, S> {
+    /// `len` bytes of the slot from `from` — a run's, or a merge of runs laid end to end.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self, from: usize, len: u64) -> &'s [u8] {
+        &self.slot.bytes()[from..from + len as usize]
+    }
+}
+
+impl<'s, T: Tp, S> StepView<'s, T, S> {
     /// Whether this step binds `id` on the card playing `me`.
     pub(crate) fn binds(&self, id: &bundle::PlaceId, me: Option<Rank<T>>) -> bool {
         self.runs_for(me).any(|r| r.id == *id)
@@ -139,39 +268,28 @@ impl<'s, T: Tp> StepView<'s, T> {
             .iter()
             .filter(move |r| matches!(r.seat, Seat::Every) || r.seat == Seat::Own(me))
     }
-
-    /// `len` bytes of the slot from `from` — a run's, or a merge of runs laid end to end.
-    pub(crate) fn bytes(&self, from: usize, len: u64) -> &'s [u8] {
-        &self.bytes[from..from + len as usize]
-    }
 }
 
-/// ⭐ ONE SLOT BEING PACKED — the step's runs, laid end to end in the slot's mapping.
-pub struct StepPack<T: Tp> {
-    bytes: HostBuf,
+/// ⭐ ONE SLOT BEING PACKED — the step's runs, laid end to end in the slot's store `S`.
+pub struct StepPack<T: Tp, S> {
+    slot: S,
     end: usize,
     runs: Vec<StagedRun<T>>,
 }
 
-impl<T: Tp> StepPack<T> {
-    /// An empty pack — made only where its sends' reads are waited before it is rewritten or
+impl<T: Tp, S: SlotStore> StepPack<T, S> {
+    /// A pack over `slot` — made only where its sends' reads are waited before it is rewritten or
     /// dropped: the stage's two slots (rewritten only through [`StepStage::quiet`]), and the one
     /// pack a one-kernel run owns through its stream's wait
-    /// ([`crate::superdsc_exec::Executor::run_prefix_only`]). A card's DMA reads the pack's
-    /// mapping when the card plays it, and a rewrite can move that mapping, so no other holder
-    /// of a pack is expressible outside this crate.
-    pub(crate) fn new() -> Self {
+    /// ([`crate::superdsc_exec::Executor::run_prefix_only`]). A card's DMA reads the slot's
+    /// bytes when the card plays them, and a growth replaces them, so no other holder of a pack
+    /// is expressible outside this crate.
+    pub(crate) fn new(slot: S) -> Self {
         Self {
-            bytes: HostBuf::empty(),
+            slot,
             end: 0,
             runs: Vec::new(),
         }
-    }
-
-    /// Start a new step in this slot: the runs of the step it last held are gone.
-    fn clear(&mut self) {
-        self.end = 0;
-        self.runs.clear();
     }
 
     /// ⭐ PACK THE STEP — every bind of the step, laid into the slot IN THE ORDER THEY LAND ON THE
@@ -185,31 +303,44 @@ impl<T: Tp> StepPack<T> {
     /// re-checks it. A second bind of the same id on the same seat in one step replaces the first,
     /// as a later bind always has: the order is stable, so the step sends the last bytes bound.
     ///
-    /// The slot's mapping grows to hold the step (born zeros: only the bytes written fault a
-    /// page), so the stage costs the largest step's inputs and no more.
+    /// The step is measured before a byte is written — its runs' footprints, summed — and a slot
+    /// too small for it is replaced by one that holds it ([`SlotStore::regrow`]; born zeros, so
+    /// only the bytes written fault a page): the stage costs the largest step's inputs and no
+    /// more, and the slot never moves while it holds a step.
     ///
     /// The call is the whole step: the slot's previous step goes first, so a view is always one
     /// step's binds in that one order.
-    pub fn pack(&mut self, mut binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<(), HostBufError> {
-        self.clear();
+    pub fn pack(&mut self, mut binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<(), S::Error> {
+        self.end = 0;
+        self.runs.clear();
         binds.sort_by_key(|(placed, _)| placed.lands_at());
+        let need: u64 = binds
+            .iter()
+            .map(|(placed, _)| {
+                let (lo, hi) = placed.run();
+                hi - lo
+            })
+            .sum();
+        if let Some(len) =
+            NonZeroUsize::new(need as usize).filter(|n| n.get() > self.slot.bytes().len())
+        {
+            self.slot.regrow(len)?;
+        }
         for (placed, seat) in binds {
-            self.put(placed, seat)?;
+            self.put(placed, seat);
         }
         Ok(())
     }
 
-    /// One bind's bytes at the end of the slot, then the flit pad's zeros.
-    fn put(&mut self, placed: StepPlaced<'_>, seat: Seat<T>) -> Result<(), HostBufError> {
+    /// One bind's bytes at the end of the slot, then the flit pad's zeros — inside the slot,
+    /// which [`Self::pack`] sized to the step.
+    fn put(&mut self, placed: StepPlaced<'_>, seat: Seat<T>) {
+        let (lo, hi) = placed.run();
         let (id, seg, at, src) = placed.into_parts();
         let len = src.len();
-        let (lo, hi) = crate::superdsc_exec::flit_run(at, len);
         let span = hi - lo;
         let need = self.end + span as usize;
-        if need > self.bytes.len() {
-            self.bytes.resize(need)?;
-        }
-        let dst = &mut self.bytes[self.end..need];
+        let dst = &mut self.slot.bytes_mut()[self.end..need];
         let (bind, pad) = dst.split_at_mut(len as usize);
         src.write(bind);
         pad.fill(0);
@@ -224,13 +355,12 @@ impl<T: Tp> StepPack<T> {
             seat,
         });
         self.end = need;
-        Ok(())
     }
 
     /// The packed step, as every card's refill reads it.
-    pub fn view(&self) -> StepView<'_, T> {
+    pub fn view(&self) -> StepView<'_, T, S> {
         StepView {
-            bytes: &self.bytes,
+            slot: &self.slot,
             runs: &self.runs,
         }
     }
@@ -241,54 +371,59 @@ impl<T: Tp> StepPack<T> {
     }
 }
 
-/// Each card's latch on its last send out of one slot — the slot is quiet once every one has
-/// fired. `None` for a card that has sent nothing from it since it was last quiet.
-pub type SlotReaders<T> = PerRank<T, Option<ReadSignal>>;
+/// A pack of the world's stage: its slot pinned on every card.
+pub type StagePack<'a, T> = StepPack<T, PinnedSlot<'a, T>>;
 
-/// One slot: a step's packed inputs, and each card's last send out of them.
-pub struct StageSlot<T: Tp> {
-    pack: StepPack<T>,
-    readers: SlotReaders<T>,
+/// One slot: a step's packed inputs, and each card's hold on them. Reached only through
+/// [`StepStage::quiet`], so its fields are open to the crate.
+pub struct StageSlot<'a, T: Tp> {
+    pub(crate) pack: StagePack<'a, T>,
+    pub(crate) cards: PerRank<T, SlotCard<T>>,
 }
 
 /// ⭐ THE WORLD'S STEP STAGE — [`SLOTS`] slots every session of the world packs its steps into in
 /// turn. Held by the one submitter and lent to each submit by `&mut`, so no two steps pack at once
 /// by the borrow alone.
-pub struct StepStage<T: Tp> {
-    slots: [StageSlot<T>; SLOTS],
+///
+/// The stage outlives every send out of it by its holder's law: it lives as long as the loaded
+/// model, the process's life, and the cards' teardown drains their streams.
+pub struct StepStage<'a, T: Tp> {
+    slots: [StageSlot<'a, T>; SLOTS],
     next: usize,
 }
 
-impl<T: Tp> Default for StepStage<T> {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| StageSlot {
-                pack: StepPack::new(),
-                readers: PerRank::from_fn(|_| None),
-            }),
+impl<'a, T: Tp> StepStage<'a, T> {
+    /// The stage over the world's cards, each slot pinned on every card.
+    pub fn new(cards: &PerRank<T, CardRuntime<'a, T>>) -> Result<Self, HwError> {
+        let slot = || -> Result<StageSlot<'a, T>, HwError> {
+            Ok(StageSlot {
+                pack: StepPack::new(PinnedSlot::on(cards.map(|_, c| c.mapper().clone()))?),
+                cards: PerRank::from_fn(SlotCard::new),
+            })
+        };
+        Ok(Self {
+            slots: [slot()?, slot()?],
             next: 0,
-        }
+        })
     }
-}
 
-impl<T: Tp> StepStage<T> {
     /// ⭐ THE SLOT THE NEXT STEP PACKS INTO, QUIET — `park` waits each card's last send out of it
     /// (the card's own latch, with the card's stream as its escape), and only then does the slot's
     /// pack exist for writing: a pack is unreachable while a card may still be reading its bytes.
-    /// The turn passes to the other slot here. Hands back the pack and the readers the step's
-    /// refills record into.
+    /// The turn passes to the other slot here. Hands back the slot: its pack, and the cards'
+    /// holds the step's refills record into.
     pub(crate) fn quiet(
         &mut self,
         mut park: impl FnMut(Rank<T>, &ReadSignal) -> anyhow::Result<()>,
-    ) -> anyhow::Result<(&mut StepPack<T>, &mut SlotReaders<T>)> {
+    ) -> anyhow::Result<&mut StageSlot<'a, T>> {
         let i = self.next;
         self.next = (i + 1) % SLOTS;
-        let StageSlot { pack, readers } = &mut self.slots[i];
-        for (r, reader) in readers.iter_mut() {
-            if let Some(sig) = reader.take() {
-                park(r, &sig)?;
+        let slot = &mut self.slots[i];
+        for card in slot.cards.values_mut() {
+            if let Some(sig) = card.latch.take() {
+                park(card.rank, &sig)?;
             }
         }
-        Ok((pack, readers))
+        Ok(slot)
     }
 }

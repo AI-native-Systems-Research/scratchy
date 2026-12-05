@@ -36,22 +36,29 @@ fn prepared(bytes: &'static [u8]) -> &'static zstd::dict::DecoderDictionary<'sta
 /// The baked `len` is the check, exactly as metal's is: a frame that decompresses to any other size
 /// names both numbers and refuses.
 pub fn decompress(images: &BakedImages, row: u32) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![0u8; images.frames[row as usize].len as usize];
+    decompress_into(images, row, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// The image at `row`, decompressed into `dst` — exactly its baked length, so the image lands
+/// where its consumer reads it (a pinned staging buffer) with no intermediate allocation.
+pub fn decompress_into(images: &BakedImages, row: u32, dst: &mut [u8]) -> Result<(), String> {
     let frame = &images.frames[row as usize];
     let dictionary = prepared(images.dictionary);
     let mut decompressor = zstd::bulk::Decompressor::with_prepared_dictionary(dictionary)
         .map_err(|e| format!("baked image dictionary: {e}"))?;
-    let bytes = decompressor
-        .decompress(
+    let n = decompressor
+        .decompress_to_buffer(
             &images.blob[frame.offset as usize..frame.offset as usize + frame.frame_len as usize],
-            frame.len as usize,
+            dst,
         )
         .map_err(|e| format!("baked image frame {row}: {e}"))?;
-    if bytes.len() != frame.len as usize {
+    if n != frame.len as usize {
         return Err(format!(
-            "baked image {row}: {} bytes decompressed, {} baked",
-            bytes.len(),
+            "baked image {row}: {n} bytes decompressed, {} baked",
             frame.len
         ));
     }
-    Ok(bytes)
+    Ok(())
 }

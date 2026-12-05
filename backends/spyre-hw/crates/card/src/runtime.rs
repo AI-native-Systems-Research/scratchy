@@ -61,6 +61,7 @@ use flex_rs::flex_config::DeviceKind;
 use flex_rs::iommu::{IommuMapping, PfIommuMapper};
 use flex_rs::memory_region::{DomainId, MemoryType};
 use flex_rs::numa::{CardCpus, PinError, PlacementError};
+use flex_rs::pinned_host::{HostPinError, Pinned, PinnedMut};
 use flex_rs::runtime::{RuntimeContext, RuntimeContextError};
 use flex_rs::scheduler::{
     DeviceAddressResolver, FlexAllocatorAddressResolver, HardwareSubmit, QueueCapacitySource,
@@ -68,13 +69,14 @@ use flex_rs::scheduler::{
     SenlibHardwareSubmit, SenlibQueueCapacity, build_compute_cb, build_rdma_send_cb,
     create_scheduler,
 };
-use flex_rs::shared_host_pool::{SharedHostPool, SharedHostPoolError};
 use flex_rs::stream::{
     DeviceId, RuntimeStream, RuntimeStreamError, RuntimeStreamMode, RuntimeStreamPriority,
     SchedulerError, StreamId, UserCallback,
 };
 use flex_rs::topology::populate_domain_topology;
-use flex_rs::util::Status;
+use scratchy_target_spyre::host_buf::HostBufError;
+
+use crate::pinned::{HostLead, HostLeadMut};
 
 /// ⭐ ONE OPEN SPYRE CARD AND THE FLEX RUNTIME DRIVING IT. Nothing card-scoped is process-global:
 /// every stream, allocation and capacity query goes through the `CardRuntime` it acts on, and a
@@ -97,6 +99,10 @@ pub struct CardRuntime<'a, T: ktir_superdsc::collective::Tp> {
     /// each pin themselves to it first.
     cpus: CardCpus,
     memory: CardMemory,
+    /// ⭐ THE CARD'S ONE IOMMU MAPPER — the scheduler's own, shared with every host buffer pinned
+    /// for this card ([`flex_rs::pinned_host::PinnedHost`], [`Stream::pin_h2d`]), so one table records
+    /// every mapping the card holds.
+    mapper: Arc<PfIommuMapper<'a>>,
     rt: Arc<RuntimeContext<'a>>,
     /// ⭐ THE CARD'S ONE LAUNCH STREAM — minted once here, at bring-up, and
     /// BORROWED by every executor that launches on this card; never a
@@ -195,7 +201,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
         // `SPYRE_CHIP` against what `RuntimeSchedulerFactory` actually supports (`1P0`).
         let scheduler = create_scheduler(
             &DeviceKind::Pf,
-            SchedulerBackendConfig::Real(hw, capacity, addr_resolver, iommu_mapper),
+            SchedulerBackendConfig::Real(hw, capacity, addr_resolver, iommu_mapper.clone()),
             scope,
         )
         .map_err(BringUpError::Scheduler)?;
@@ -218,6 +224,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
             card,
             cpus,
             memory,
+            mapper: iommu_mapper,
             rt,
             launches,
             steps,
@@ -228,6 +235,11 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
     /// The senlib card this runtime drives — borrowed for the card's own `'a`, not refcounted.
     pub fn card(&self) -> &'a flex_rs::card::Card {
         self.card
+    }
+
+    /// The card's one IOMMU mapper — what a host buffer is pinned for this card through.
+    pub fn mapper(&self) -> &Arc<PfIommuMapper<'a>> {
+        &self.mapper
     }
 
     /// The CPUs this card's host threads run on — its NUMA node's, read at [`Self::open`]. A
@@ -437,27 +449,26 @@ pub enum HwError {
     /// encoder cannot express an operand ([`Stream::render_batch`]).
     /// Never a submission: nothing was sent to the device.
     CbRender(SchedulerError),
-    /// A #606 pooled copy ([`Stream::pooled_copy_on_compute`]) was refused by the
-    /// pool's own validation set — slot range, single-chunk device, the
-    /// slot-capacity transfer law — or the submission it built was rejected.
-    PooledCopy(SharedHostPoolError),
-    /// Pinning a host shadow into the IOMMU for a pre-mapped H2D
-    /// ([`Stream::pin_h2d`]) was refused by the vendor mapper. Never a
+    /// Pinning host memory for a pre-mapped transfer ([`Stream::pin_h2d`],
+    /// [`PinnedHost`](flex_rs::pinned_host::PinnedHost)) was refused — by the
+    /// card's mapper, or because the pin does not cover the buffer. Never a
     /// submission: nothing was sent on any stream.
-    IommuPin(Status),
-    /// A pre-mapped H2D ([`H2dPin::send_window`]) was refused before
-    /// submission — the window is not one chunk, the host slice is not
-    /// exactly the window's extent, or the pin does not cover the shadow.
-    PremappedH2d(PremappedH2dRefusal),
+    HostPin(HostPinError),
+    /// A pre-mapped transfer ([`H2dPin::send_window`], the pinned compute
+    /// doors) was refused before submission — the window is not one chunk, or
+    /// the host slice is not exactly the window's extent.
+    Premapped(PremappedRefusal),
+    /// The host buffer a pinned transfer needs could not be mapped
+    /// ([`crate::pinned`]'s constructors). Never a submission.
+    HostBuf(HostBufError),
 }
 
-/// Why a pre-mapped H2D was refused before submission ([`HwError::PremappedH2d`]):
-/// the facts [`H2dPin::send_window`]'s recipe states about the transfer it is
-/// handed — the device window resolves one chunk, the host slice is exactly
-/// that window's extent, the byte range is inside the pinned shadow, and the
-/// pin covers the whole shadow it was asked to map.
+/// Why a pre-mapped transfer was refused before submission ([`HwError::Premapped`]):
+/// the facts the pre-mapped recipe states about the transfer it is handed — the
+/// device window resolves one chunk, the host slice is exactly that window's
+/// extent, and the byte range is inside the pinned buffer.
 #[derive(Debug)]
-pub enum PremappedH2dRefusal {
+pub enum PremappedRefusal {
     /// The window spans more than one chunk. The pre-mapped recipe resolves one
     /// chunk per transfer (the pool's `copyRaw` law); a caller walking a
     /// multi-chunk region must cut it with [`DevAddr::windows`] first.
@@ -466,21 +477,13 @@ pub enum PremappedH2dRefusal {
     /// is the window's total size — the pin's iova maps the slice exactly, so
     /// any other length would DMA pages the mapping does not own.
     LengthMismatch { len: u64, window: u64 },
-    /// The IOMMU mapping the mapper handed back covers fewer bytes than the
-    /// shadow it was asked to pin. A mapping carries its FIRST scatter-gather
-    /// entry's length, not the size asked for (the shim reads only
-    /// `dev_shm_sglist.front()`), so a pin the driver split does not own an
-    /// iova for every byte of the shadow — a window past the split would DMA
-    /// from an iova this mapping does not own, and the unpin would leave the
-    /// rest pinned for the process's life. Refused by name, never sent.
-    ShortPin { asked: u64, pinned: u64 },
     /// The byte range is not inside the pinned shadow: the window walk and the
     /// shadow disagree about the transfer's extent, so the host side and the
     /// iova side of the transfer would not be the same bytes.
     RangeOutsideShadow { start: u64, end: u64, shadow: u64 },
 }
 
-impl fmt::Display for PremappedH2dRefusal {
+impl fmt::Display for PremappedRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotOneChunk { chunks } => write!(
@@ -493,12 +496,6 @@ impl fmt::Display for PremappedH2dRefusal {
                 f,
                 "refused before submission: the {len} B host slice is not the {window} B window — \
                  the pre-mapped transfer length is the window's extent, the span its iova maps"
-            ),
-            Self::ShortPin { asked, pinned } => write!(
-                f,
-                "refused before submission: the mapper pinned {pinned} B of a {asked} B shadow — \
-                 the mapping owns an iova for only part of it, so windows past the split would \
-                 DMA from an iova the mapping does not own"
             ),
             Self::RangeOutsideShadow { start, end, shadow } => write!(
                 f,
@@ -514,15 +511,15 @@ impl fmt::Display for PremappedH2dRefusal {
 /// pair, stated apart from the door so it is checkable without a card: the window
 /// resolves one chunk, and the slice is exactly that window's extent. Everything
 /// past this check needs a live stream; the check itself is a fact about the pair.
-fn premapped_pairing(bytes: &[u8], addr: &DevAddr) -> Result<(), PremappedH2dRefusal> {
+fn premapped_pairing(bytes: &[u8], addr: &DevAddr) -> Result<(), PremappedRefusal> {
     if !addr.is_single_chunk() {
-        return Err(PremappedH2dRefusal::NotOneChunk {
+        return Err(PremappedRefusal::NotOneChunk {
             chunks: addr.0.chunks().len(),
         });
     }
     let window = addr.total_size();
     if bytes.len() as u64 != window.as_u64() {
-        return Err(PremappedH2dRefusal::LengthMismatch {
+        return Err(PremappedRefusal::LengthMismatch {
             len: bytes.len() as u64,
             window: window.as_u64(),
         });
@@ -549,9 +546,9 @@ impl fmt::Display for HwError {
             Self::Alloc(e) => write!(f, "{e}"),
             Self::Reset(e) => write!(f, "{e}"),
             Self::CbRender(e) => write!(f, "CB image render (no submission): {e}"),
-            Self::PooledCopy(e) => write!(f, "pooled copy: {e}"),
-            Self::IommuPin(e) => write!(f, "pinning host memory into the IOMMU: {e}"),
-            Self::PremappedH2d(e) => write!(f, "pre-mapped H2D: {e}"),
+            Self::HostPin(e) => write!(f, "{e}"),
+            Self::Premapped(e) => write!(f, "pre-mapped transfer: {e}"),
+            Self::HostBuf(e) => write!(f, "{e}"),
         }
     }
 }
@@ -1188,10 +1185,14 @@ impl<'a> Stream<'a> {
         self.live()?.drain_for_teardown().map_err(HwError::Stream)
     }
 
-    /// ⛔⛔⛔ ASYNC H2D OF `bytes` INTO `addr`. THE LENGTH IS THE HOST SLICE'S — THERE IS NO OTHER FORM.
+    /// ⛔⛔⛔ ASYNC H2D OF `src` INTO `addr`. THE LENGTH IS THE HOST SLICE'S — THERE IS NO OTHER FORM.
     ///
-    /// A slice is the only form of door — `h2d` and `h2d_on_compute` differ only in which
-    /// hardware queue the transfer rides — and that is the point. A raw pointer plus an
+    /// `src` is a page-aligned buffer's leading bytes ([`HostLead`]), so the vendor's path pins
+    /// them for this one transfer and DMAs them in place; it never copies them through a shadow
+    /// it keeps. The door for a one-time send (a boot prefix, a probe): a transfer that repeats
+    /// rides a buffer pinned once ([`Self::h2d_on_compute_signaled`]).
+    ///
+    /// A slice is the only form of door, and that is the point. A raw pointer plus an
     /// independent length
     /// cannot be made safe by documentation: a caller can source the length from a DIFFERENT
     /// object than the buffer, and when it comes from `addr.total_size()` — the DEVICE region's
@@ -1208,8 +1209,8 @@ impl<'a> Stream<'a> {
     /// trusted: a transfer LONGER than the region would write past what was allocated. That refusal
     /// is [`HwError::OverrunsRegion`] — a distinct variant, so a caller rendering the error cannot
     /// confuse "we refused" with "the card refused".
-    pub fn h2d(&self, bytes: &[u8], addr: &DevAddr) -> Result<(), HwError> {
-        self.h2d_shaped(bytes, addr, DmaShaping::default(), None)
+    pub fn h2d(&self, src: HostLead<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        self.h2d_shaped(src.bytes(), addr, DmaShaping::default(), None)
     }
 
     /// ⭐ DEVICE-SIDE ZERO FILL of `addr` — the vendor's `RuntimeOperationFill`
@@ -1234,52 +1235,39 @@ impl<'a> Stream<'a> {
         stream.launch_fill(params).map_err(HwError::Stream)
     }
 
-    /// ⭐ H2D ON THE COMPUTE PIPELINE — same transfer, same slice-length law, different hardware
-    /// queue. Port of the vendor's `DmaParams::use_compute_pipeline = true` submission shape:
-    /// the DMA rides `PipelineId::COMPUTE` with the step's compute ops instead of `ASYNC_DMAI`
-    /// (`runtime_scheduler.cpp:440-461`). The CB itself is unchanged — flex-rs's DMA control
-    /// block has always been the compute-path `CreateComputeDataTransfer` shape; only the queue
-    /// and its bookkeeping move.
+    /// ⭐ A STEP'S H2D: PRE-MAPPED, ON THE COMPUTE PIPELINE, ITS LANDING ARMED.
     ///
-    /// For the player's per-step preamble this buys two things. The step's `[preamble H2D,
-    /// compute...]` junction stops being a pipeline switch at all (the H2D records `Compute` as
-    /// the stream's last pipeline), so the compute submission no longer auto-barriers — and no
-    /// longer HOST-BLOCKS — on the preamble's fence. And the cross-step barrier that remains
-    /// (prev `D2H` → this `H2D`, still a switch by tag) fences COMPUTE, so it drains the
-    /// DMAI/DMAO deques — empty once every DMA rides COMPUTE — instead of waiting out the
-    /// previous step's readback. Ordering itself is carried by the COMPUTE queue's FIFO: the
-    /// preamble CB is submitted ahead of the step's compute CBs on the same queue.
-    pub fn h2d_on_compute(&self, bytes: &[u8], addr: &DevAddr) -> Result<(), HwError> {
-        self.h2d_shaped(
-            bytes,
-            addr,
-            DmaShaping {
-                pipeline_shape: DmaPipelineShape::ComputePipeline,
-                ..Default::default()
-            },
-            None,
-        )
-    }
-
-    /// ⭐ #32 — THE H2D TWIN of [`Self::d2h_on_compute_signaled`]: the same
-    /// compute-pipeline transfer with the op's completion callback armed. The
-    /// caller this exists for is a step's refill: an H2D reads its host bytes
-    /// at device-execution time, so the step stage's slot those bytes sit in
-    /// may be rewritten only once every in-flight H2D out of it has executed.
-    /// The LAST H2D a card enqueues out of a slot is the one the slot's quiet
-    /// point waits — FIFO retires the whole prefix behind it — so no
-    /// whole-stream synchronize is needed, and the steps' compute behind those
-    /// DMAs keeps executing.
+    /// **Pre-mapped.** `src` is bytes of a buffer pinned on this card once
+    /// ([`flex_rs::pinned_host::PinnedHost`]), lent with its iova, so the transfer DMAs them where they
+    /// lie: no per-call pin and no shadow copy. The pairing is the pre-mapped recipe's, refused
+    /// before submission: `addr` is one chunk, and `src` is exactly its extent.
+    ///
+    /// **On the compute pipeline.** Port of the vendor's `DmaParams::use_compute_pipeline = true`
+    /// submission shape: the DMA rides `PipelineId::COMPUTE` with the step's compute ops instead
+    /// of `ASYNC_DMAI` (`runtime_scheduler.cpp:440-461`). The step's `[preamble H2D, compute...]`
+    /// junction stops being a pipeline switch at all, so the compute submission no longer
+    /// HOST-BLOCKS on the preamble's fence, and the cross-step barrier that remains fences
+    /// COMPUTE, draining the DMAI/DMAO deques (empty once every DMA rides COMPUTE) instead of
+    /// waiting out the previous step's readback. The COMPUTE queue's FIFO carries the ordering.
+    ///
+    /// **Its landing armed** (#32). An H2D reads its host bytes at device-execution time, so the
+    /// step stage's slot those bytes sit in may be rewritten only once every in-flight H2D out of
+    /// it has executed. The LAST H2D a card enqueues out of a slot is the one the slot's quiet
+    /// point waits — FIFO retires the whole prefix behind it — so no whole-stream synchronize is
+    /// needed, and the steps' compute behind those DMAs keeps executing.
     pub fn h2d_on_compute_signaled(
         &self,
-        bytes: &[u8],
+        src: Pinned<'_>,
         addr: &DevAddr,
     ) -> Result<ReadSignal, HwError> {
+        let (bytes, iova) = src.parts();
+        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
         let signal = ReadSignal::new();
         self.h2d_shaped(
             bytes,
             addr,
             DmaShaping {
+                iova: Some(IovaAddress(iova)),
                 pipeline_shape: DmaPipelineShape::ComputePipeline,
                 // ⭐ #32 (E) — THE CB BARRIER BIT, SET. ⛔ CARD-OBSERVED
                 // HARDWARE FACT (the v4/E1/E2 isolation triple, 2026-10-26,
@@ -1310,8 +1298,8 @@ impl<'a> Stream<'a> {
         Ok(signal)
     }
 
-    /// The one body behind [`Self::h2d`], [`Self::h2d_on_compute`], and
-    /// [`Self::h2d_on_compute_signaled`]: the slice-length law and the
+    /// The one body behind [`Self::h2d`] and [`Self::h2d_on_compute_signaled`]: the slice-length
+    /// law and the
     /// `DmaParams` construction, parameterized by the shaping the door names
     /// and the per-op completion hook (`None` leaves the op silent, the doors'
     /// behavior before #32). One body, so a new guard cannot land on one
@@ -1363,7 +1351,7 @@ impl<'a> Stream<'a> {
     /// multi-GiB transfer from a THP-backed region, wants this door.
     ///
     /// A mapping that does not cover the whole slice is refused BY NAME before any window
-    /// is sent ([`PremappedH2dRefusal::ShortPin`]): the shim's mapping carries its first
+    /// is sent ([`HostPinError::ShortPin`]): the shim's mapping carries its first
     /// scatter-gather entry's length, not the size asked for, so a pin the driver split
     /// does not own an iova for every byte of the shadow.
     pub fn pin_h2d<'p>(
@@ -1371,18 +1359,7 @@ impl<'a> Stream<'a> {
         mapper: &std::sync::Arc<PfIommuMapper<'a>>,
         src: &'p [u8],
     ) -> Result<H2dPin<'p, 'a>, HwError> {
-        let mapping = mapper
-            .map(src.as_ptr() as usize, src.len(), true)
-            .map_err(HwError::IommuPin)?;
-        if (mapping.size_bytes() as u64) < src.len() as u64 {
-            // Nothing was submitted from this mapping, so its drop-side unpin
-            // races no transfer — other pins' transfers are guarded by their
-            // own guards.
-            return Err(HwError::PremappedH2d(PremappedH2dRefusal::ShortPin {
-                asked: src.len() as u64,
-                pinned: mapping.size_bytes() as u64,
-            }));
-        }
+        let mapping = flex_rs::pinned_host::pin_span(mapper, src).map_err(HwError::HostPin)?;
         Ok(H2dPin {
             src,
             stream: self,
@@ -1390,57 +1367,45 @@ impl<'a> Stream<'a> {
         })
     }
 
-    /// Async D2H into `bytes` from the device window `addr`.
-    pub fn d2h(&self, bytes: &mut [u8], addr: &DevAddr) -> Result<(), HwError> {
-        self.d2h_shaped(bytes, addr, DmaShaping::default(), None)
+    /// Async D2H into `dst`, a page-aligned buffer's leading bytes ([`HostLeadMut`]), from the
+    /// device window `addr` — the one-time readback twin of [`Self::h2d`], DMA'd in place.
+    pub fn d2h(&self, dst: HostLeadMut<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        self.d2h_shaped(dst.bytes(), addr, DmaShaping::default(), None)
     }
 
-    /// ⭐ D2H ON THE COMPUTE PIPELINE — the readback twin of [`Self::h2d_on_compute`]: same
-    /// transfer on `PipelineId::COMPUTE` instead of `ASYNC_DMAO`
-    /// (`runtime_scheduler.cpp:519-540`). The `[compute..., logits D2H]` junction is still a
-    /// pipeline switch by tag (the D2H's own tag vs the recorded `Compute`), so an
-    /// auto-barrier still fires — but it fences COMPUTE, draining the DMAI/DMAO deques (empty
-    /// once every DMA rides COMPUTE) instead of HOST-BLOCKING on the step's compute fences
-    /// before the readback can even be submitted. The readback CB then rides the same
-    /// COMPUTE queue, FIFO-behind the step's compute CBs — the queue carries the ordering the
-    /// host-side wait used to.
-    pub fn d2h_on_compute(&self, bytes: &mut [u8], addr: &DevAddr) -> Result<(), HwError> {
-        self.d2h_shaped(
-            bytes,
-            addr,
-            DmaShaping {
-                pipeline_shape: DmaPipelineShape::ComputePipeline,
-                ..Default::default()
-            },
-            None,
-        )
-    }
-
-    /// ⭐ #32 — THE READ-SCOPED TWIN of [`Self::d2h_on_compute`]: the same
-    /// compute-pipeline transfer (same slice-length law, same FIFO-behind-the-
-    /// step's-compute-CBs ordering), with the op's completion callback ARMED —
-    /// the seat's first user of the hook every `launch_*` has carried and every
-    /// door until now passed `None`. The returned [`ReadSignal`] parks the
-    /// finish half on THIS transfer's own retirement, so a drain waits the one
-    /// read it asked for and not the whole stream — the whole-stream
-    /// synchronize behind it waited out the very step the pipelined loop had
-    /// just submitted for overlap, which is why depth 2 measured as queue
-    /// structure and bought nothing (fence mean = one full step).
+    /// ⭐ A STEP'S READBACK: PRE-MAPPED, ON THE COMPUTE PIPELINE, ITS LANDING ARMED — the twin of
+    /// [`Self::h2d_on_compute_signaled`].
     ///
-    /// ⛔ THE HOST BUFFER OUTLIVES THIS CALL while the DMA is in flight — same
-    /// law the unsignaled door already rides (the caller's ring slot or shadow
-    /// window stays put until the finish half returns it), now with the
-    /// callback as the proof of landing instead of a stream synchronize.
+    /// **Pre-mapped.** `dst` is bytes of a buffer pinned on this card once, lent with its iova
+    /// ([`flex_rs::pinned_host::PinnedHost::lend_mut`]), so the card writes them where they lie: no
+    /// per-call pin, no shadow, no copy back. `addr` is one chunk and `dst` exactly its extent.
+    ///
+    /// **On the compute pipeline** (`runtime_scheduler.cpp:519-540`). The `[compute..., logits
+    /// D2H]` junction is still a pipeline switch by tag, so an auto-barrier still fires — but it
+    /// fences COMPUTE, draining the DMAI/DMAO deques (empty once every DMA rides COMPUTE) instead
+    /// of HOST-BLOCKING on the step's compute fences before the readback can even be submitted.
+    /// The readback CB rides the same COMPUTE queue, FIFO-behind the step's compute CBs.
+    ///
+    /// **Its landing armed** (#32). The returned [`ReadSignal`] parks the finish half on THIS
+    /// transfer's own retirement, so a drain waits the one read it asked for and not the whole
+    /// stream — the whole-stream synchronize behind it waited out the very step the pipelined
+    /// loop had just submitted for overlap (fence mean = one full step).
+    ///
+    /// ⛔ THE HOST BUFFER OUTLIVES THIS CALL while the DMA is in flight: the caller's ring slot
+    /// stays put until the finish half returns it, the callback the proof of landing.
     pub fn d2h_on_compute_signaled(
         &self,
-        bytes: &mut [u8],
+        dst: PinnedMut<'_>,
         addr: &DevAddr,
     ) -> Result<ReadSignal, HwError> {
+        let (bytes, iova) = dst.parts();
+        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
         let signal = ReadSignal::new();
         self.d2h_shaped(
             bytes,
             addr,
             DmaShaping {
+                iova: Some(IovaAddress(iova)),
                 pipeline_shape: DmaPipelineShape::ComputePipeline,
                 ..Default::default()
             },
@@ -1459,42 +1424,10 @@ impl<'a> Stream<'a> {
         self.live().map(|s| s.needs_shutdown()).unwrap_or(true)
     }
 
-    /// ⭐ #603 PR3b — a #606-POOLED, pre-mapped copy on the COMPUTE pipeline: the decode
-    /// window's idx-stick D2H into (and any future preamble H2D out of) a
-    /// [`SharedHostPool`] slot. The compute shaping is [`Self::d2h_on_compute`]'s own law
-    /// (#544: the copy is the step's LAST op, FIFO-behind the step's compute CBs, its
-    /// barrier draining the empty DMA deques instead of host-blocking on compute); the
-    /// slot's STABLE IOVA is the pool's whole point — the copy rides the scheduler's
-    /// pre-mapped path with no per-step pin, no fresh mapping, no shadow buffer, which is
-    /// what keeps the per-step DMA a replay candidate instead of a re-render.
-    ///
-    /// The transfer length is the device object's own `total_size` (the pool door's law),
-    /// so the caller passes the PLACEMENT WINDOW, never the whole segment — a window that
-    /// cannot form must be refused by the caller, not papered over with the region.
-    ///
-    /// # Errors
-    /// [`HwError`]: [`HwError::StreamGone`] when the stream is no longer live, or
-    /// [`HwError::PooledCopy`] carrying the pool's own validation set (slot range,
-    /// single-chunk device, the slot-capacity transfer law) or the submission's
-    /// rejection.
-    pub fn pooled_copy_on_compute(
-        &self,
-        pool: &SharedHostPool,
-        slot: usize,
-        addr: &DevAddr,
-        to_device: bool,
-    ) -> Result<(), HwError> {
-        let stream = self.live()?;
-        pool.enqueue_copy_on_compute(&stream, slot, Some(addr.0.clone()), to_device)
-            .map_err(HwError::PooledCopy)
-    }
-
-    /// The one body behind [`Self::d2h`], [`Self::d2h_on_compute`], and
-    /// [`Self::d2h_on_compute_signaled`] — `signal` is the only difference
-    /// between the doors, and it is the per-op completion hook: `None` leaves
-    /// the op silent (the doors' behavior until #32), `Some` arms the read's
-    /// own landing signal. One body, so a new guard cannot land on one door's
-    /// shape and skip the others.
+    /// The one body behind [`Self::d2h`] and [`Self::d2h_on_compute_signaled`]: the shaping and
+    /// the per-op completion hook are the doors' only differences (`None` leaves the op silent,
+    /// `Some` arms the read's own landing signal). One body, so a new guard cannot land on one
+    /// door's shape and skip the other.
     fn d2h_shaped(
         &self,
         bytes: &mut [u8],
@@ -1715,7 +1648,7 @@ impl Drop for Stream<'_> {
 /// (already-drained) sync per guard, never a race.
 ///
 /// Built by [`Stream::pin_h2d`], which refuses a mapping that does not cover
-/// the whole slice ([`PremappedH2dRefusal::ShortPin`] — the shim's mapping
+/// the whole slice ([`HostPinError::ShortPin`] — the shim's mapping
 /// carries its first scatter-gather entry's length, not the size asked for).
 pub struct H2dPin<'a, 'ctx> {
     src: &'a [u8],
@@ -1742,14 +1675,14 @@ impl H2dPin<'_, '_> {
         window: &DevAddr,
         range: std::ops::Range<usize>,
     ) -> Result<(), HwError> {
-        let bytes = self.src.get(range.clone()).ok_or(HwError::PremappedH2d(
-            PremappedH2dRefusal::RangeOutsideShadow {
+        let bytes = self.src.get(range.clone()).ok_or(HwError::Premapped(
+            PremappedRefusal::RangeOutsideShadow {
                 start: range.start as u64,
                 end: range.end as u64,
                 shadow: self.src.len() as u64,
             },
         ))?;
-        premapped_pairing(bytes, window).map_err(HwError::PremappedH2d)?;
+        premapped_pairing(bytes, window).map_err(HwError::Premapped)?;
         // The mapping's iova maps `src[0]` (the constructor refused a shorter
         // pin), so `iova + range.start` maps `bytes` — the mapping's iova
         // advanced by the host offset. `bytes.len()` equals the window's
@@ -2026,6 +1959,32 @@ impl DevAddr {
                 offset: c.addr.offset,
                 size: c.size,
                 domain: c.domain_id,
+            })
+        })
+    }
+
+    /// ⭐ THE REGION'S BYTES `span` (region-absolute), CLIPPED TO ITS CHUNKS — one single-chunk
+    /// window per chunk the span touches, in region order, each with the region-absolute bytes it
+    /// carries. The one statement of how a transfer over part of a region goes on the wire: a
+    /// single-chunk region yields exactly the span's sub-window, an interleaved one the span's
+    /// slice per chunk, so no transfer ever crosses a chunk boundary.
+    pub fn clip(
+        &self,
+        span: std::ops::Range<u64>,
+    ) -> impl Iterator<Item = (std::ops::Range<u64>, DevAddr)> + '_ {
+        let mut end = 0u64;
+        self.0.chunks().iter().filter_map(move |c| {
+            let start = end;
+            end += c.size.0;
+            let (a, b) = (span.start.max(start), span.end.min(end));
+            (a < b).then(|| {
+                let win = DevAddr::from_chunk(Chunk0 {
+                    region: c.addr.region_id,
+                    offset: ByteOffset(c.addr.offset.0 + (a - start)),
+                    size: ByteSize(b - a),
+                    domain: c.domain_id,
+                });
+                (a..b, win)
             })
         })
     }
@@ -2463,13 +2422,13 @@ mod tests {
         ])));
         let bytes = vec![0u8; 28];
         match premapped_pairing(&bytes, &multi) {
-            Err(PremappedH2dRefusal::NotOneChunk { chunks }) => assert_eq!(chunks, 2),
+            Err(PremappedRefusal::NotOneChunk { chunks }) => assert_eq!(chunks, 2),
             other => panic!("a 2-chunk window is refused by name, got {other:?}"),
         }
 
         let one = DevAddr(Arc::new(CompositeAddress::from_chunk(chunk(5, 256, 17, 0))));
         match premapped_pairing(&bytes, &one) {
-            Err(PremappedH2dRefusal::LengthMismatch { len, window }) => {
+            Err(PremappedRefusal::LengthMismatch { len, window }) => {
                 assert_eq!((len, window), (28, 17));
             }
             other => panic!("a 28 B slice into a 17 B window is refused by name, got {other:?}"),
@@ -2479,30 +2438,15 @@ mod tests {
         assert!(premapped_pairing(&bytes, &one28).is_ok());
     }
 
-    /// The two refusals that need a live mapper to fire — a pin that came back
-    /// shorter than the shadow it was asked to map, and a byte range outside
-    /// the pinned shadow — still NAME their facts when they do: the numbers a
-    /// split pin or an overruning walk would have to be diagnosed from are in
-    /// the refusal's own text. The refusals themselves are constructed by the
-    /// card ([`Stream::pin_h2d`], [`H2dPin::send_window`]); their words are a
-    /// fact about the types, checkable cardlessly.
+    /// The refusal that needs a live stream to fire — a byte range outside the
+    /// pinned shadow — still NAMES its facts when it does: the numbers an
+    /// overrunning walk would have to be diagnosed from are in the refusal's own
+    /// text. The refusal itself is constructed by the card
+    /// ([`H2dPin::send_window`]); its words are a fact about the type, checkable
+    /// cardlessly.
     #[test]
-    fn premapped_refusals_name_a_short_pin_and_an_outside_range() {
-        let short = PremappedH2dRefusal::ShortPin {
-            asked: 5_130_000_000,
-            pinned: 4_294_967_296,
-        };
-        let text = short.to_string();
-        assert!(
-            text.contains("5130000000"),
-            "names the bytes asked for: {text}"
-        );
-        assert!(
-            text.contains("4294967296"),
-            "names the bytes pinned: {text}"
-        );
-
-        let outside = PremappedH2dRefusal::RangeOutsideShadow {
+    fn premapped_refusal_names_an_outside_range() {
+        let outside = PremappedRefusal::RangeOutsideShadow {
             start: 64,
             end: 128,
             shadow: 96,

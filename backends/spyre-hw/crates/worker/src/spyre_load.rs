@@ -3037,15 +3037,18 @@ impl SpyreWorker {
                 }
                 decode_ladder.sort_by_key(|r| r.seqs);
                 // ⭐ NO SESSION HOLDS A STEP'S HOST BYTES. Every session's steps pack into the
-                // world's one step stage (`stage` below, two slots taken in turn), so its pages
-                // fault at the first steps that write them and every later step reuses them; the
-                // load faults nothing per session for a request's binds.
+                // world's one step stage (`stage` below, two slots taken in turn, each pinned on
+                // every card), so its pages fault at the first steps that write them and every
+                // later step reuses them; the load faults nothing per session for a request's
+                // binds.
+                let stage = crate::card::types::StepStage::new(cards)
+                    .map_err(|e| werr(format!("the step stage: pinning its slots: {e}")))?;
                 let sb = SuperDscBundle {
                     decode: ss,
                     decode_rungs: decode_ladder,
                     chunks,
                     packed,
-                    stage: Default::default(),
+                    stage,
                 };
                 SendnnSession::SuperDsc(sb)
             } else {

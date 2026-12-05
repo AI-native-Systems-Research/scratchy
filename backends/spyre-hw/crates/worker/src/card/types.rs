@@ -14,8 +14,8 @@ pub(crate) type SuperDscSession =
     scratchy_target_spyre_card::sdsc_runner::SuperDscSession<'static, 'static, World>;
 
 /// The world's step stage — every session's step inputs, packed once and sent to every card
-/// from the same bytes ([`scratchy_target_spyre_card::step_stage::StepStage`]).
-pub(crate) type StepStage = scratchy_target_spyre_card::step_stage::StepStage<World>;
+/// from the same bytes, pinned on every card ([`scratchy_target_spyre_card::step_stage::StepStage`]).
+pub(crate) type StepStage = scratchy_target_spyre_card::step_stage::StepStage<'static, World>;
 
 /// A submitted step's landing over the build's world — rank `r`'s forward latch,
 /// one per card the step spans BY TYPE ([`PerRank`] behind a private field).
