@@ -708,7 +708,7 @@ const F_ROUTED_NARROW: FoldPattern<MetalFusion> = FoldPattern::RoutedExperts {
 };
 
 /// A prefill-shaped bucket's MLA attention un-absorbs its own rows: past the verify rows (whole
-/// steel query tiles, and enough rows that decompressing them pays), at a head dim the steel paged
+/// steel query tiles), at a head dim the steel paged
 /// attention is instantiated at, over whole 32-lane tiles of the per-head matmuls, of the formats
 /// `affine_qmm_n` is instantiated at (its keys'; the values' `qmm_t` takes every affine format).
 const F_UNABSORBED_MLA: FoldPattern<MetalFusion> = FoldPattern::UnabsorbedMla {

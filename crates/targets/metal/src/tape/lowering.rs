@@ -6270,45 +6270,21 @@ fn lower_one(
                 splitk_scratch_bytes,
             )?);
         }
-        // ── MLA's un-absorbed form: the writer, the prefix's absorbed attention and its
-        // unembedding, then the step's own rows' keys, values and dense attention ──
+        // ── MLA's un-absorbed form: the prefix's absorbed attention and its unembedding, then
+        // the step's own rows' keys, values and dense attention ──
         I::MlaUnabsorbed(f) => {
-            let shape = || LoweringError::RopedAttentionShape { index: w.index };
-            let (
-                I::MlaAppend(Slot(latent), _, Slot(k_pe), ..),
-                I::MlaAttend(Slot(q_latent), Slot(q), Slot(attended), LayerId(layer), mla),
-            ) = (&f.writer, &f.attention)
+            let I::MlaAttend(Slot(q_latent), Slot(q), Slot(attended), LayerId(layer), mla) =
+                &f.attention
             else {
-                return Err(shape());
+                return Err(LoweringError::RopedAttentionShape { index: w.index });
             };
-            let (writer_site, weights) = w.site.split_at(f.writer_sources.min(w.site.len()));
-            let weights = RowSources { site: weights, ..w };
-            let (values, keys) = (
-                weights.of(WeightKind::Linear, 0)?,
-                weights.of(WeightKind::Linear, 1)?,
-            );
-            let mut commands = lower_one(
-                p,
-                chunked,
-                &f.writer,
-                RowSources {
-                    site: writer_site,
-                    ..w
-                },
-                bucket_m,
-                layer_offset,
-                splitk_scratch_bytes,
-                moe_scratch_bytes,
-                roped_k_scratch_bytes,
-                block_cap,
-                profile,
-                gen_class,
-                as_stored,
-                m_divisor,
-            )?;
+            let (Slot(latent), Slot(k_pe)) = (f.latent, f.k_pe);
+            let (values, keys) = (w.of(WeightKind::Linear, 0)?, w.of(WeightKind::Linear, 1)?);
             let kv_layer = super::ids::LayerId(*layer + layer_offset);
-            // The log-sum-exps lead the op scratch.
-            let lse_at = 0;
+            // Where the bucket's rows are too few for their decompression to pay (the geometry's
+            // own law), the absorbed attention reaches them too and the form ends at its
+            // unembedding. Else the prefix's log-sum-exps lead the op scratch.
+            let lse_at = mla.unabsorbing_pays(bucket_m).then_some(0);
             let prefix = mla_attend(
                 p,
                 chunked,
@@ -6316,39 +6292,34 @@ fn lower_one(
                 (*q_latent, *q, *attended),
                 (mla, kv_layer),
                 (bucket_m, eff_m),
-                Some(lse_at),
+                lse_at,
                 splitk_scratch_bytes,
             )?;
             let unembedding = f.unembedding();
-            let unembed = lower_head_matmul(
-                p,
-                profile,
-                &unembedding,
-                weights,
-                eff_m,
-                bucket_m,
-                layer_offset,
-            )?;
+            let unembed =
+                lower_head_matmul(p, profile, &unembedding, w, eff_m, bucket_m, layer_offset)?;
             let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
-            let own = mla_own_rows(
-                p,
-                profile,
-                f,
-                (*latent, *k_pe, *q, f.unembed.output.0),
-                (*mla, kv_layer, cache),
-                (values, keys),
-                bucket_m,
-                layer_offset,
-                lse_at,
-                moe_scratch_bytes,
-            )?;
-            commands.extend(dispatched(
+            let own = match lse_at {
+                Some(lse_at) => mla_own_rows(
+                    p,
+                    profile,
+                    f,
+                    (latent, k_pe, *q, f.unembed.output.0),
+                    (*mla, kv_layer, cache),
+                    (values, keys),
+                    bucket_m,
+                    layer_offset,
+                    lse_at,
+                    moe_scratch_bytes,
+                )?,
+                None => Vec::new(),
+            };
+            return dispatched(
                 prefix
                     .into_iter()
                     .chain(std::iter::once(unembed))
                     .chain(own),
-            )?);
-            return Ok(commands);
+            );
         }
         // ── Qwen3.5 Gated-DeltaNet: conv1d → gating → scan → gated-RMSNorm ──
         //

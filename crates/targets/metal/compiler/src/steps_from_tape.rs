@@ -1225,6 +1225,16 @@ impl Recording<'_> {
     /// Source op `i`'s record: nothing when a fold computes it elsewhere or it is elided.
     fn record(&self, i: usize, head: Option<usize>) -> Result<Option<Emission>, StepRefusal> {
         let mut e = match self.folds.role(self.steps.slot[i]) {
+            // An un-absorbed MLA's cache writer is its own row: the form reads its operands, and
+            // a play that reads the cache alone runs the write without the attention.
+            StepRole::Absorbed { into }
+                if matches!(
+                    self.folds.role(into),
+                    StepRole::Drives(f) if f.kernel == MetalFusion::UnabsorbedMla
+                ) =>
+            {
+                self.kept(i)?
+            }
             StepRole::Absorbed { .. } | StepRole::Epilogue { .. } => None,
             _ if head == Some(i) => None,
             StepRole::Drives(f) => Some(self.fused(i, f)?),
@@ -1503,9 +1513,11 @@ impl Recording<'_> {
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 Ok(roped_attention(rope, attention))
             }
-            // The MLA attention's un-absorbed form: its writer, its attention over the prefix and
-            // its unembedding as each lowers on its own, then the step's own rows' keys and values
+            // The MLA attention's un-absorbed form: its attention over the prefix and its
+            // unembedding as each lowers on its own, then the step's own rows' keys and values
             // (through the query embedding's weight and the unembedding's) and their attention.
+            // Its cache writer keeps its own row ([`Recording::record`]); this one reads the
+            // writer's latents and its rotated keys.
             (
                 F::UnabsorbedMla,
                 Sh::UnabsorbedMla {
@@ -1520,9 +1532,9 @@ impl Recording<'_> {
                     self.op_at(i, embed)?,
                     self.op_at(i, unembed)?,
                 );
-                let writer = self.kept(w)?.ok_or_else(shape)?;
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 let unembedding = self.kept(u)?.ok_or_else(shape)?;
+                let (latent, k_pe) = (self.read(w, 0)?, self.colour(w)?);
                 let MetalStep::HeadMatmul(st::HeadMatmul {
                     input,
                     output,
@@ -1547,8 +1559,9 @@ impl Recording<'_> {
                 let ew = self.weight_of(e)?;
                 let embed_site = self.site(e, WeightKind::Linear, ew)?;
                 let step = MetalStep::MlaUnabsorbed(Box::new(st::MlaUnabsorbed {
-                    writer: writer.step,
                     attention: attention.step,
+                    latent,
+                    k_pe,
                     unembed: st::MlaUnembed {
                         input,
                         output,
@@ -1560,11 +1573,11 @@ impl Recording<'_> {
                     values: st::AffineHead { group_size, bits },
                     keys,
                     embed: self.layer(ew),
-                    writer_sources: writer.sites.len(),
                 }));
                 let group = attention.sig.group;
-                let mut sig = joined(joined(writer.sig, attention.sig), unembedding.sig);
+                let mut sig = joined(attention.sig, unembedding.sig);
                 sig.group = group;
+                sig.reads.push(latent);
                 // Its own rows' keys, values and log-sum-exps pass through the op scratch.
                 sig.op_scratch = Access::Write;
                 Ok(Emission {
@@ -1572,9 +1585,9 @@ impl Recording<'_> {
                     gate: attention.gate,
                     raw: None,
                     sig,
-                    sites: [writer.sites, unembedding.sites, embed_site].concat(),
-                    operands: [writer.operands, attention.operands, unembedding.operands].concat(),
-                    weights: [writer.weights, attention.weights, unembedding.weights].concat(),
+                    sites: [unembedding.sites, embed_site].concat(),
+                    operands: [attention.operands, unembedding.operands].concat(),
+                    weights: [attention.weights, unembedding.weights].concat(),
                     lm_head: false,
                 })
             }

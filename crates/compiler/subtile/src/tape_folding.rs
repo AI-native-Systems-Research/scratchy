@@ -219,7 +219,8 @@ pub enum FoldPattern<K: 'static> {
     /// operand 0), and values, through the weight of the output unembedding (the `matmul` that
     /// alone reads it), and a dense attention over them whose softmax starts from the absorbed
     /// attention's over the cached prefix alone. The attention absorbs its `writer` (the producer
-    /// of its operand 2, read by it alone), so the latent rows are read where its command runs; the
+    /// of its operand 2, read by it alone), so the latent rows are read where its command runs (a
+    /// target may still run the cache write as a command of its own, at the writer's step); the
     /// unembedding is its epilogue: the command unembeds the prefix's attention into the
     /// unembedding's buffer, and the dense attention finishes there. The query embedding stays its
     /// own command: the prefix's attention reads its latent queries. Only where the target takes
@@ -256,8 +257,10 @@ pub struct AffineFormat {
 /// facts, each its kernels' own.
 #[derive(Clone, Copy, Debug)]
 pub struct MlaForm {
-    /// The bucket rows past which the form runs: below, the step's own rows are too few for their
-    /// decompression to pay.
+    /// The rows past which a tape is of the buckets the target's kernels take the form at. Which
+    /// of those buckets it pays at is the geometry's own law
+    /// ([`Mla::unabsorbing_pays`](scratchy_ir::model_facts::Mla::unabsorbing_pays)), each bucket's
+    /// lowering's to read.
     pub rows_past: u32,
     /// The head dims the dense attention is instantiated at: a query head (its un-rotated and
     /// rotated parts) as wide as a value head is one of them.
