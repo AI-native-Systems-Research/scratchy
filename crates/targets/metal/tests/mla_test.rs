@@ -414,14 +414,32 @@ fn head_qmm_matches_reference() {
 /// An un-absorbed MLA prefill's decompression: every head's matmul over one shared latent row
 /// (QMM_IN_STRIDE 0) into its lanes of an `out_stride`-wide part (QMM_OUT_STRIDE), `qmm_n`
 /// reading each head's `[k, n]` block untransposed (the keys' un-rotated parts) and `qmm_t` its
-/// `[n, k]` block (the values), at the widths the decompression takes.
+/// `[n, k]` block (the values), at the widths the decompression takes: on the simdgroup tile
+/// everywhere, and on the matrix unit's where the chip has one (its `qmm_t` writes a head's own
+/// `n` lanes, the values' part).
 #[test]
 fn head_qmm_decompresses_a_shared_latent() {
     let Some((device, cache)) = setup() else {
         return;
     };
-    let (rows, heads, k, n, out_stride) = (37, 3, 128, 192, 256);
-    for transposed in [false, true] {
+    let (rows, heads, k, n) = (37, 3, 128, 192);
+    let nax = detect_device().is_some_and(|di| is_nax_capable(di.profile.generation));
+    // (the matrix unit's, transposed, library, symbol stem, rows a tile, a head's output part)
+    let kernels = [
+        (false, false, "quantized_qmm", "affine_qmm_n", 32, 256),
+        (false, true, "quantized_qmm", "affine_qmm_t", 32, 256),
+        (
+            true,
+            false,
+            "quantized_qmm_nax",
+            "affine_qmm_n_nax",
+            64,
+            256,
+        ),
+        (true, true, "quantized_qmm_nax", "affine_qmm_t_nax", 64, n),
+    ];
+    let kernels = kernels.into_iter().filter(|k| nax || !k.0);
+    for (_, transposed, library, stem, tile, out_stride) in kernels {
         for (bits, group) in [(4usize, 64usize), (8, 64)] {
             // A block's rows: `n` of `k` codes a head transposed, else `k` of `n`.
             let (block_rows, codes) = if transposed { (n, k) } else { (k, n) };
@@ -449,19 +467,21 @@ fn head_qmm_decompresses_a_shared_latent() {
                 }
             }
             let symbol = match transposed {
-                true => format!("affine_qmm_t_bf16_s_bf16_gs_{group}_b_{bits}_alN_true_batch_0"),
-                false => format!("affine_qmm_n_bf16_s_bf16_gs_{group}_b_{bits}_batch_0"),
+                true => format!("{stem}_bf16_s_bf16_gs_{group}_b_{bits}_alN_true_batch_0"),
+                false => format!("{stem}_bf16_s_bf16_gs_{group}_b_{bits}_batch_0"),
             };
             let symbol: &'static str = Box::leak(symbol.into_boxed_str());
-            let constants = vec![
+            let mut constants = vec![
                 ConstantValue::int(0, k as i32),
                 ConstantValue::int(1, n as i32),
                 ConstantValue::int(2, rows as i32),
                 ConstantValue::int(6, heads as i32),
-                ConstantValue::int(7, out_stride as i32),
                 ConstantValue::int(8, 0),
             ];
-            let key = PipelineKey::new("quantized_qmm", symbol, constants);
+            if out_stride != n {
+                constants.push(ConstantValue::int(7, out_stride as i32));
+            }
+            let key = PipelineKey::new(library, symbol, constants);
             let pso = baked_build(&cache, &key).expect("per-head decompression pipeline");
             let y = common::shared_zeroed(&device, rows * width * 2);
             if !common::dispatch_threadgroups(
@@ -474,13 +494,13 @@ fn head_qmm_decompresses_a_shared_latent() {
                     &bf16_buf(&device, &x),
                     &y,
                 ],
-                size(n.div_ceil(32), rows.div_ceil(32), heads),
+                size(n.div_ceil(tile), rows.div_ceil(tile), heads),
                 size(32, 2, 2),
             ) {
                 return;
             }
             assert_close(
-                &format!("decompression transposed={transposed} bits={bits}"),
+                &format!("decompression {stem} bits={bits}"),
                 &BF16.decode(&y, rows * width),
                 &want,
             );
@@ -1382,4 +1402,90 @@ fn steel_attention_reads_dense_keys_and_values() {
         return;
     }
     assert_close("steel dense", &BF16.decode(&out, want.len()), &want);
+}
+
+/// The matrix unit's paged attention over dense keys and values (NAXP_DENSE): one sequence's
+/// token-major `[keys, heads, head_dim]` buffers at bindings 7 and 11, its last rows this step's,
+/// at the head dim and page MLA's un-absorbed prefill takes it.
+#[test]
+fn nax_attention_reads_dense_keys_and_values() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    if !detect_device().is_some_and(|di| is_nax_capable(di.profile.generation)) {
+        return;
+    }
+    let (heads, hd, block_size) = (4usize, 256usize, 16usize);
+    let (kv_len, rows) = (150usize, 90usize);
+    let max_blocks = kv_len.div_ceil(block_size) + 1;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let round = |v: Vec<f32>| v.into_iter().map(|x| BF16.round(x)).collect::<Vec<_>>();
+    let q = round(fill(rows * heads * hd, 61));
+    let k = round(fill(kv_len * heads * hd, 63));
+    let v = round(fill(kv_len * heads * hd, 67));
+    let mut want = vec![0.0f32; rows * heads * hd];
+    for r in 0..rows {
+        let seen = kv_len - rows + r + 1;
+        for h in 0..heads {
+            let qh = &q[(r * heads + h) * hd..][..hd];
+            let s: Vec<f32> = (0..seen)
+                .map(|j| {
+                    scale
+                        * (0..hd)
+                            .map(|d| qh[d] * k[(j * heads + h) * hd + d])
+                            .sum::<f32>()
+                })
+                .collect();
+            let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let p: Vec<f32> = s.iter().map(|x| (x - m).exp()).collect();
+            let sum: f32 = p.iter().sum();
+            for d in 0..hd {
+                let o: f32 = (0..seen).map(|j| p[j] * v[(j * heads + h) * hd + d]).sum();
+                want[(r * heads + h) * hd + d] = o / sum;
+            }
+        }
+    }
+    let tile = scratchy_target_metal::steel_paged::NaxTile::of(hd as u32, block_size as u32)
+        .expect("the matrix unit's tile at head dim 256 over 16-token pages");
+    let mut constants = vec![
+        uint(0, hd),
+        uint(1, heads),
+        uint(2, heads),
+        ConstantValue::float(3, scale),
+        uint(4, block_size),
+        uint(5, max_blocks),
+        uint(6, 128),
+        ConstantValue::int(7, 0),
+        uint(13, 1),
+        uint(22, 1),
+        uint(99, 0),
+    ];
+    constants.extend(tile.constants());
+    let key = PipelineKey::new("attention_steel_nax_paged", tile.symbol("bf16"), constants);
+    let pso = baked_build(&cache, &key).expect("NAX pipeline");
+    let out = common::shared_zeroed(&device, rows * heads * hd * 2);
+    let unused = common::shared_zeroed(&device, 16);
+    if !common::dispatch_threadgroups(
+        &device,
+        &pso,
+        &[
+            &out,
+            &bf16_buf(&device, &q),
+            &common::shared_slice(&device, &[0u32, rows as u32]),
+            &common::shared_slice(&device, &[kv_len as u32]),
+            &common::shared_slice(&device, &vec![0u32; max_blocks]),
+            &unused,
+            &unused,
+            &bf16_buf(&device, &k),
+            &unused,
+            &unused,
+            &unused,
+            &bf16_buf(&device, &v),
+        ],
+        size(rows.div_ceil(tile.bq() as usize), heads, 1),
+        size(tile.threads() as usize, 1, 1),
+    ) {
+        return;
+    }
+    assert_close("NAX dense", &BF16.decode(&out, want.len()), &want);
 }

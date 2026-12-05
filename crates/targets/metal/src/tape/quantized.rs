@@ -519,6 +519,17 @@ pub enum QmmTKernel {
     Nax(NaxDequant),
 }
 
+impl QmmTKernel {
+    /// The output rows (and columns) one threadgroup's tile takes: the matrix unit's 64, the
+    /// simdgroup kernels' 32.
+    pub fn tile(self) -> u32 {
+        match self {
+            QmmTKernel::Nax(_) => 64,
+            QmmTKernel::Standard | QmmTKernel::SplitK { .. } => 32,
+        }
+    }
+}
+
 /// Compute the splitk plan per MLX `qmm_splitk` (`quantized.cpp:788-805`):
 ///   bm=bn=32, target ~512 active threadgroups → split_k = max(1, 512 / (n_tiles*m_tiles))
 ///   cap by K/group_size, ensure K % (split_k * group_size) == 0
@@ -639,22 +650,15 @@ pub fn qmm_t_dispatch_shape(
     n: u32,
     b: u32,
 ) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let (n_tiles, m_tiles) = (n.div_ceil(kernel.tile()), m.div_ceil(kernel.tile()));
     match kernel {
-        QmmTKernel::Nax(dequant) => {
-            // BM=BN=64 tile; the threads follow the W-dequant schedule.
-            let n_tiles = n.div_ceil(64);
-            let m_tiles = m.div_ceil(64);
-            ((n_tiles, m_tiles, b), dequant.threads())
-        }
-        _ => {
-            let n_tiles = n.div_ceil(32);
-            let m_tiles = m.div_ceil(32);
-            match kernel {
-                QmmTKernel::Standard => ((n_tiles, m_tiles, b), (32, 2, 2)),
-                QmmTKernel::SplitK { split_k, .. } => ((n_tiles, m_tiles, split_k), (32, 2, 2)),
-                QmmTKernel::Nax(_) => unreachable!(),
-            }
-        }
+        // The threads follow the W-dequant schedule.
+        QmmTKernel::Nax(dequant) => ((n_tiles, m_tiles, b), dequant.threads()),
+        _ => match kernel {
+            QmmTKernel::Standard => ((n_tiles, m_tiles, b), (32, 2, 2)),
+            QmmTKernel::SplitK { split_k, .. } => ((n_tiles, m_tiles, split_k), (32, 2, 2)),
+            QmmTKernel::Nax(_) => unreachable!(),
+        },
     }
 }
 
@@ -788,6 +792,58 @@ pub fn qmm_n_kernel_static_name(
         );
         Box::leak(name.into_boxed_str())
     })
+}
+
+/// `affine_qmm_n_nax` (`quantized_qmm_nax.metal`): `affine_qmm_n` on the matrix unit, the weight
+/// read untransposed (`[K, N]`, groups along N) a 64×64×64 tile at a time, dequantized by the
+/// loader schedule. Takes whole tiles along N and K, groups the tile's columns sit inside, and
+/// the widths `affine_qmm_n` takes.
+pub struct QmmNNax;
+
+impl QmmNNax {
+    /// The output rows and columns one threadgroup's tile takes, and the K a step reduces.
+    pub const TILE: u32 = 64;
+
+    /// Whether the kernel takes an `n`-wide, `k`-deep matmul of `bits`-wide codes in groups of
+    /// `group`.
+    pub fn takes(n: u32, k: u32, group: AffineGroupSize, bits: AffineBits) -> bool {
+        group.nax().is_some()
+            && n.is_multiple_of(Self::TILE)
+            && k.is_multiple_of(Self::TILE)
+            && matches!(bits.get(), 4 | 8)
+    }
+
+    /// Its grid over `m` rows, `n` columns and `heads` heads (grid z), and its threads.
+    pub fn dispatch(m: u32, n: u32, heads: u32) -> ((u32, u32, u32), (u32, u32, u32)) {
+        let grid = (n / Self::TILE, m.div_ceil(Self::TILE), heads);
+        (grid, NaxDequant::Loader.threads())
+    }
+
+    /// `affine_qmm_n_nax_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0` (`INST_QMM_N_NAX`).
+    pub fn symbol(
+        dtype: DequantDtype,
+        scale_dtype: ScaleDtype,
+        bits: AffineBits,
+        group: AffineGroupSize,
+    ) -> &'static str {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        type Key = (DequantDtype, ScaleDtype, u32, u32);
+        static CACHE: OnceLock<Mutex<HashMap<Key, &'static str>>> = OnceLock::new();
+        let key = (dtype, scale_dtype, bits.get(), group.get());
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().expect("QmmNNax::symbol cache poisoned");
+        guard.entry(key).or_insert_with(|| {
+            let name = format!(
+                "affine_qmm_n_nax_{}_s_{}_gs_{}_b_{}_batch_0",
+                dtype.symbol_infix(),
+                scale_dtype.symbol_infix(),
+                group.get(),
+                bits.get()
+            );
+            Box::leak(name.into_boxed_str())
+        })
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────

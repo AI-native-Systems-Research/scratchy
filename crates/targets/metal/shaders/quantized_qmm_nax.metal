@@ -84,12 +84,16 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, AFFINE_CODES_OFFSET8, 5);
 // 6 / 8: a matmul per head (`affine_qmm_t_nax_kernel` only), as `quantized_qmm.metal`'s
 // `affine_qmm_t_kernel` takes it: QMM_HEADS heads, grid z one each, head `h` the first QMM_K
 // lanes of its QMM_IN_STRIDE-wide part of each input row times its QMM_N-row weight block, into
-// its QMM_N lanes of the output row.
+// its QMM_N lanes of the output row. A QMM_IN_STRIDE of 0 gives every head the whole input row
+// (QMM_K lanes): MLA's un-absorbed prefill decompresses one latent row per token into each head's
+// values.
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_HEADS, 6);
 SCRATCHY_CONSTANT_OPTIONAL(int, QMM_IN_STRIDE, 8);
 static_assert(QMM_HEADS_SET == QMM_IN_STRIDE_SET, "a per-head matmul states its heads and stride");
-static_assert(!QMM_HEADS_SET || QMM_K <= QMM_IN_STRIDE, "a head's dot stays inside its part");
-constant constexpr int QMM_LDX = QMM_HEADS_SET ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
+static_assert(!QMM_HEADS_SET || QMM_IN_STRIDE == 0 || QMM_K <= QMM_IN_STRIDE,
+              "a head's dot stays inside its part");
+constant constexpr int QMM_LDX =
+    QMM_HEADS_SET && QMM_IN_STRIDE != 0 ? QMM_HEADS * QMM_IN_STRIDE : QMM_K;
 constant constexpr int QMM_LDY = QMM_HEADS_SET ? QMM_HEADS * QMM_N : QMM_N;
 // The fused act+quant (`affine_gather_w4a8_quant_<act>_*`) only: gpt-oss's grouped
 // bake — the pair's expert adds its gate and up LINEAR biases before the activation
@@ -527,6 +531,152 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
 }
 
 // ─────────────────────────────────────────────────────────────────
+// affine_qmm_n_nax kernel — `y = x @ W`, the weight read untransposed
+// (`[K, N]` row-major, its groups along N: MLX's `qmm_n`), on the
+// matrix unit: the 64×64×64 tile of `qmm_t_nax_impl`, its W tile
+// dequantized K-major by MLX's QuantizedBlockLoader at reduction_dim 0
+// and multiplied untransposed. N is whole tiles; K whole BK steps.
+//
+// A matmul per head (QMM_HEADS, grid z; `affine_qmm_n_kernel`'s): head
+// `h` reads its `[QMM_K, QMM_N]` block of the weight (MLX's
+// `MultiLinear` `[heads, K, N]`), its QMM_IN_STRIDE-wide part of each
+// input row (0: the whole row) and writes its N lanes at
+// `h * QMM_OUT_STRIDE` of each output row. MLA's un-absorbed prefill
+// decompresses each head's keys with it.
+// ─────────────────────────────────────────────────────────────────
+
+// 7: a per-head matmul's output part (`affine_qmm_n_nax_kernel` only; slot 7 is the fused
+// act+quant's W4A8GQ_LINEAR_BIAS in the kernels that read that, never both in one kernel).
+SCRATCHY_CONSTANT_OPTIONAL(int, QMM_OUT_STRIDE, 7);
+
+template <typename T_act, typename T_scale, int group_size, int bits, bool offset8>
+METAL_FUNC void qmm_n_nax_impl(
+    const device uint8_t*   w,
+    const device T_scale*   scales,
+    const device T_scale*   biases,
+    const device T_act*     x,
+    device T_act*           y,
+    threadgroup T_act*      Ws,
+    const int K,
+    const int N,
+    const int M,
+    const int ldx,
+    const int ldy,
+    uint  simd_gid,
+    uint  simd_lid,
+    uint3 tgid)
+{
+    constexpr int BM = 64;
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    constexpr int WM = 2;
+    constexpr int WN = 2;
+    constexpr int TGP = WM * WN * NAX_SIMD_SIZE;
+    constexpr int SM = BM / WM;
+    constexpr int SN = BN / WN;
+    constexpr int SK = 32;
+    constexpr int TM = SM / 16;
+    constexpr int TN = SN / 16;
+    constexpr int TK = SK / 16;
+    constexpr int BN_padded = BN + 16 / int(sizeof(T_act));
+    constexpr int pack_factor = get_pack_factor<bits, 8>();
+    constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+    static_assert(group_size % BN == 0, "a W tile's columns sit inside one group");
+
+    const int tm = SM * int(simd_gid / WN);
+    const int tn = SN * int(simd_gid % WN);
+    const int y_row = int(tgid.y) * BM;
+    const int y_col = int(tgid.x) * BN;
+    if (y_row >= M || y_col >= N) return;
+    const short sgp_sm = short(min(int(SM), M - (y_row + tm)));
+
+    const device T_act* x_ptr = x + int64_t(y_row + tm) * ldx;
+    device T_act* y_block = y + int64_t(y_row) * ldy + y_col;
+
+    using loader_w_t = mlx::steel::QuantizedBlockLoader<
+        T_act, T_scale, BK, BN, BN_padded, /*reduction_dim=*/0,
+        TGP, group_size, bits, offset8>;
+    loader_w_t loader_w(
+        w + y_col * bytes_per_pack / pack_factor,
+        scales + y_col / group_size,
+        biases + y_col / group_size,
+        N, Ws, simd_gid, simd_lid);
+
+    NAXTile<float, TM, TN> Dtile;
+    Dtile.clear();
+    dispatch_bool(sgp_sm == short(SM), [&](auto kAlignedM) {
+        for (int k = 0; k < K; k += BK) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            loader_w.load_unsafe();
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            MLX_MTL_PRAGMA_NO_UNROLL
+            for (int kk1 = 0; kk1 < BK; kk1 += SK) {
+                NAXTile<T_act, TM, TK> Atile;
+                NAXTile<T_act, TK, TN> Btile;
+                volatile int compiler_barrier;
+                if constexpr (kAlignedM.value) {
+                    Atile.load(x_ptr + kk1, ldx);
+                } else {
+                    Atile.load_safe(x_ptr + kk1, ldx, short2(SK, sgp_sm));
+                }
+                Btile.template load<T_act, BN_padded, 1>(Ws + kk1 * BN_padded + tn);
+                tile_matmad_nax(
+                    Dtile,
+                    Atile, metal::bool_constant<false>{},
+                    Btile, metal::bool_constant<false>{});
+                (void)compiler_barrier;
+            }
+            x_ptr += BK;
+            loader_w.next();
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if constexpr (kAlignedM.value) {
+            Dtile.store(y_block + tm * ldy + tn, ldy);
+        } else {
+            Dtile.store_safe(y_block + tm * ldy + tn, ldy, short2(SN, sgp_sm));
+        }
+    });
+}
+
+template <typename T_act, typename T_scale, int group_size, int bits>
+[[kernel]] void affine_qmm_n_nax_kernel(
+    const device uint8_t*   w        [[buffer(0)]],
+    const device T_scale*   scales   [[buffer(1)]],
+    const device T_scale*   biases   [[buffer(2)]],
+    const device T_act*     x        [[buffer(3)]],
+    device T_act*           y        [[buffer(4)]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  simd_lid [[thread_index_in_simdgroup]],
+    uint3 tgid     [[threadgroup_position_in_grid]])
+{
+    constexpr int BN = 64;
+    constexpr int BK = 64;
+    threadgroup T_act Ws[BK * (BN + 16 / int(sizeof(T_act)))];
+    // Checked where this kernel is instantiated alone (`bits` makes them dependent): another
+    // kernel's bake sets slots 1 and 7 to its own facts.
+    static_assert(bits == 0 || (QMM_N % BN == 0 && QMM_K % BK == 0), "whole tiles along N and K");
+    static_assert(!QMM_HEADS_SET || !(AFFINE_CODES_PLANES && bits == 4),
+                  "a per-head matmul's codes are row-major");
+    static_assert(bits == 0 || !QMM_OUT_STRIDE_SET || QMM_N <= QMM_OUT_STRIDE,
+                  "a head's lanes stay inside its part");
+    constexpr int head_out = QMM_OUT_STRIDE_SET ? QMM_OUT_STRIDE : QMM_N;
+    constexpr int ldy = QMM_HEADS_SET ? QMM_HEADS * head_out : QMM_N;
+    constexpr int pack_factor = get_pack_factor<bits, 8>();
+    constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
+    const uint head = QMM_HEADS_SET ? tgid.z : 0u;
+    const size_t w_head = size_t(head) * size_t(QMM_K) * size_t(QMM_N * bytes_per_pack / pack_factor);
+    const size_t s_head = size_t(head) * size_t(QMM_K) * size_t(QMM_N / group_size);
+    const device T_act* x_h = x + size_t(head) * size_t(QMM_HEADS_SET ? QMM_IN_STRIDE : 0);
+    device T_act* y_h = y + size_t(head) * size_t(head_out);
+    dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
+    qmm_n_nax_impl<T_act, T_scale, group_size, bits, kOffset8.value>(
+        w + w_head, scales + s_head, biases + s_head, x_h, y_h, Ws,
+        QMM_K, QMM_N, QMM_M, QMM_LDX, ldy,
+        simd_gid, simd_lid, tgid);
+    });
+}
+
+// ─────────────────────────────────────────────────────────────────
 // affine_gather_qmm_t_nax kernel — the MoE grouped expert GEMM on the
 // M5 matrix accelerator. Identical to affine_qmm_t_nax_kernel except
 // the per-expert weight slab is selected by `indices[tile_row]` (the
@@ -611,6 +761,22 @@ INST_MXFP4_GATHER_QMM_T_NAX(bf16, bfloat)
 #define INST_QMM_T_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits, aln_tag, aln_val) \
   SCRATCHY_KERNEL(affine_qmm_t_nax_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, affine_qmm_t_nax_kernel<act_type, scale_type, gs, bits, aln_val, false>) \
   SCRATCHY_KERNEL(affine_qmm_t_nax_producer_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_alN_##aln_tag##_batch_0, affine_qmm_t_nax_kernel<act_type, scale_type, gs, bits, aln_val, true>)
+
+// `affine_qmm_n_nax_<dtype>_s_<scale_dtype>_gs_<gs>_b_<bits>_batch_0`: `qmm_n` on the matrix unit,
+// at the widths `affine_qmm_n` takes (4 and 8), whole N tiles.
+#define INST_QMM_N_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits) \
+  SCRATCHY_KERNEL(affine_qmm_n_nax_##act_tag##_s_##scale_tag##_gs_##gs##_b_##bits##_batch_0, affine_qmm_n_nax_kernel<act_type, scale_type, gs, bits>)
+#define INST_QMM_N_NAX_ALL(bits) \
+  INST_QMM_N_NAX(f16,  half,   f16,  half,    64, bits) \
+  INST_QMM_N_NAX(f16,  half,   f16,  half,   128, bits) \
+  INST_QMM_N_NAX(bf16, bfloat, f16,  half,    64, bits) \
+  INST_QMM_N_NAX(bf16, bfloat, f16,  half,   128, bits) \
+  INST_QMM_N_NAX(f16,  half,   bf16, bfloat,  64, bits) \
+  INST_QMM_N_NAX(f16,  half,   bf16, bfloat, 128, bits) \
+  INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat,  64, bits) \
+  INST_QMM_N_NAX(bf16, bfloat, bf16, bfloat, 128, bits)
+INST_QMM_N_NAX_ALL(4)
+INST_QMM_N_NAX_ALL(8)
 
 #define INST_QMM_T_NAX_ALL(act_tag, act_type, scale_tag, scale_type, gs, bits) \
     INST_QMM_T_NAX(act_tag, act_type, scale_tag, scale_type, gs, bits, true,  true)  \

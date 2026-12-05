@@ -49,9 +49,9 @@ fn attention_blocks_per_chunk(chunked: bool) -> u32 {
 }
 use crate::op_abi::GuardRun;
 use crate::quantized::{
-    DequantDtype, NaxDequant, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
-    W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8Tile,
-    get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
+    DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
+    SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
+    W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
     pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
     qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
     qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
@@ -885,7 +885,6 @@ fn roped_k_bytes(dims: [u32; 5], block_cap: u32) -> Result<u32, LoweringError> {
 
 /// `input`'s `width` columns from `offset` of each `in_width`-wide row of its `eff_m` rows, into
 /// `out`.
-#[allow(clippy::too_many_arguments)]
 fn slice_cols_command(
     p: &ModelFacts,
     input: Slot,
@@ -965,9 +964,10 @@ pub fn mla_unabsorbs(
 /// gathered, their latents decompressed per head through the query embedding (the keys' un-rotated
 /// parts) and the output unembedding (the values), and the dense steel attention over them, into
 /// the already unembedded output that the unembedding's place copies on. Every other step runs the
-/// absorbed form, as does every step where the chip's matrix unit tiles the absorbed attention.
+/// absorbed form. Where the chip has a matrix unit, the un-absorbed form runs on it (the matrix
+/// unit's paged attention in its dense mode, the values' decompression its `qmm_t`) when its
+/// attention tiles the query head; where it does not, the matrix unit's absorbed tile stays.
 /// Every other command is left as it is.
-#[allow(clippy::too_many_arguments)]
 fn route_mla(
     p: &ModelFacts,
     chunked: bool,
@@ -990,11 +990,17 @@ fn route_mla(
         }) => *mla,
         _ => return Ok(cmds),
     };
-    // The matrix unit's absorbed tile stays: the un-absorbed form runs on the simdgroup kernels.
+    // The matrix unit's paged attention where it tiles the query head; else, where the matrix
+    // unit tiles the absorbed attention, that tile stays.
     let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
     let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+    let tile = (nax.then(|| crate::steel_paged::NaxTile::of(mla.q_head(), cache.block_size.get())))
+        .flatten();
     let matrix = super::kernel_constants::MlaTileUnit::Matrix;
-    if nax && super::kernel_constants::MlaAttendTiles::new(matrix, &mla, &cache).is_some() {
+    if nax
+        && tile.is_none()
+        && super::kernel_constants::MlaAttendTiles::new(matrix, &mla, &cache).is_some()
+    {
         return Ok(cmds);
     }
     let row = cmds.first().and_then(|c| c.gate);
@@ -1016,6 +1022,8 @@ fn route_mla(
         MetalStep::MlaAttend(_, Slot(q), Slot(o), LayerId(layer), _, Some(u)) => {
             let attend = unabsorbed_mla(
                 p,
+                profile.filter(|_| tile.is_some()),
+                tile,
                 *q,
                 *o,
                 *layer,
@@ -1036,10 +1044,13 @@ fn route_mla(
 /// The un-absorbed form of an MLA attention reading the roped queries in `q` (`heads * q_head`
 /// lanes a row) into `out` (`heads * value` lanes a row): the gather of sequence 0's cached rows,
 /// the keys' and values' per-head decompression and the dense steel attention, their keys,
-/// values and latents in the MoE scratch, sized for a bucket's keys.
-#[allow(clippy::too_many_arguments)]
+/// values and latents in the MoE scratch, sized for a bucket's keys. With the matrix unit's
+/// `tile` (and its chip's `nax` profile), the attention is the matrix unit's and so is the values'
+/// decompression where its `qmm_t` takes the shape.
 fn unabsorbed_mla(
     p: &ModelFacts,
+    nax: Option<&crate::targets::MetalTargetProfile>,
+    tile: Option<crate::steel_paged::NaxTile>,
     q: u32,
     out: u32,
     layer: u32,
@@ -1114,9 +1125,27 @@ fn unabsorbed_mla(
             unreachable!("an un-absorbing MLA's weights are affine (`mla_unabsorbs`)")
         };
         let ix = w.of(WeightKind::Linear, slot)?;
-        let (library, function) = match transposed {
-            true => qmm_t_symbol(p, None, QmmTKernel::Standard, bits, group_size, n),
-            false => (
+        // The matrix unit's matmul where the chip has one and it takes the shape: the values'
+        // `qmm_t`, the keys' `qmm_n`.
+        let (library, function, (tg, tpg), rows) = match (transposed, nax) {
+            (true, _) => {
+                let kernel = match nax {
+                    Some(_) => QmmTKernel::from(pick_qmm_t_batch_kernel(
+                        bucket_m, n, latent, group_size, true,
+                    )),
+                    None => QmmTKernel::Standard,
+                };
+                let (library, function) = qmm_t_symbol(p, nax, kernel, bits, group_size, n);
+                let shape = qmm_t_dispatch_shape(kernel, bucket_m, n, heads);
+                (library, function, shape, kernel.tile())
+            }
+            (false, Some(_)) if QmmNNax::takes(n, latent, group_size, bits) => (
+                "quantized_qmm_nax",
+                QmmNNax::symbol(dequant_dtype_for(p), scale_dtype_for(p), bits, group_size),
+                QmmNNax::dispatch(bucket_m, n, heads),
+                QmmNNax::TILE,
+            ),
+            (false, _) => (
                 "quantized_qmm",
                 crate::quantized::qmm_n_kernel_static_name(
                     dequant_dtype_for(p),
@@ -1124,9 +1153,10 @@ fn unabsorbed_mla(
                     bits,
                     group_size,
                 ),
+                qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, n, heads),
+                QmmTKernel::Standard.tile(),
             ),
         };
-        let (tg, tpg) = qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, n, heads);
         let mut bindings = affine_weight_bindings(ix, weights).to_vec();
         bindings.extend([scratch(l_at, 3), scratch(out_at, 4)]);
         Ok::<_, LoweringError>(LoweredCommand {
@@ -1148,7 +1178,7 @@ fn unabsorbed_mla(
             dispatch: DispatchShape {
                 threadgroups: tg,
                 threads_per_threadgroup: tpg,
-                m_scaling: by_keys(MScaleAxis::Y, 32),
+                m_scaling: by_keys(MScaleAxis::Y, rows),
             },
             bindings: baked(bindings),
         })
@@ -1159,33 +1189,57 @@ fn unabsorbed_mla(
         MetalDtype::Bf16 => "bf16",
         _ => "f16",
     };
+    // The matrix unit's paged attention, its tile's constants after the family's, its dense values
+    // at binding 11 (binding 10 is its split partials'); else the simdgroup steel one's.
+    let (library, function, bq, threads, v_binding) = match tile {
+        Some(t) => (
+            "attention_steel_nax_paged",
+            t.symbol(tag),
+            t.bq(),
+            t.threads(),
+            11,
+        ),
+        None => (
+            "attention_steel_paged",
+            crate::steel_paged::steel_paged_symbol(tag, head)
+                .expect("the steel attention is instantiated at the head dim (`mla_unabsorbs`)"),
+            BQ_STEEL,
+            128,
+            10,
+        ),
+    };
+    let constants: Vec<ConstantValue> = super::kernel_constants::AttentionPrefillPagedConstants {
+        geom: super::continuation_witness::KvGeometry::resolve(
+            super::continuation_witness::KvAxis::FullSeqUsed,
+        ),
+        head_dim: super::ids::HeadDim(head),
+        num_q_heads: NumQHeads(heads),
+        num_kv_heads: super::ids::NumKvHeads(heads),
+        attn_scale: super::ids::AttnScale(mla.scale().get()),
+        block_size: cache.block_size,
+        blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
+        window: super::ids::AttnWindow(0),
+        debug_mode: Some(super::ids::AttnDebugMode(0)),
+        rot_dim: None,
+        pair_off: None,
+        rope_on_read: None,
+        k_scratch: None,
+        self_only: None,
+        sinks: None,
+        dense: Some(1),
+    }
+    .into();
     let attend = LoweredCommand {
         kernel: KernelId::AttentionPrefillSdpaPaged,
-        library: "attention_steel_paged",
-        function: crate::steel_paged::steel_paged_symbol(tag, head)
-            .expect("the steel attention is instantiated at the head dim (`mla_unabsorbs`)"),
-        constants: super::kernel_constants::AttentionPrefillPagedConstants {
-            geom: super::continuation_witness::KvGeometry::resolve(
-                super::continuation_witness::KvAxis::FullSeqUsed,
-            ),
-            head_dim: super::ids::HeadDim(head),
-            num_q_heads: NumQHeads(heads),
-            num_kv_heads: super::ids::NumKvHeads(heads),
-            attn_scale: super::ids::AttnScale(mla.scale().get()),
-            block_size: cache.block_size,
-            blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
-            window: super::ids::AttnWindow(0),
-            debug_mode: Some(super::ids::AttnDebugMode(0)),
-            rot_dim: None,
-            pair_off: None,
-            rope_on_read: None,
-            k_scratch: None,
-            self_only: None,
-            sinks: None,
-            dense: Some(1),
-        }
-        .into_baked(),
-        dispatch: steel_paged_dispatch(heads, bucket_m, BQ_STEEL, 128),
+        library,
+        function,
+        constants: baked(
+            constants
+                .into_iter()
+                .chain(tile.map(|t| t.constants()).into_iter().flatten())
+                .collect(),
+        ),
+        dispatch: steel_paged_dispatch(heads, bucket_m, bq, threads),
         bindings: baked(vec![
             Binding::ArenaSlot {
                 slot: out,
@@ -1201,7 +1255,7 @@ fn unabsorbed_mla(
             runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
             runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
             scratch(k_at, 7),
-            scratch(v_at, 10),
+            scratch(v_at, v_binding),
         ]),
     };
     Ok(vec![gather, k, v, attend])
@@ -7432,8 +7486,8 @@ fn qmm_t_symbol(
 ) -> (&'static str, &'static str) {
     let dtype = dequant_dtype_for(p);
     let (library, tile) = match kernel {
-        QmmTKernel::Nax(_) => ("quantized_qmm_nax", 64),
-        QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", 32),
+        QmmTKernel::Nax(_) => ("quantized_qmm_nax", kernel.tile()),
+        QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", kernel.tile()),
     };
     let f16_compute = profile
         .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))

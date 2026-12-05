@@ -128,6 +128,14 @@ constant uint  NAXP_ROR = NAXP_ROR_DEFINED ? NAXP_ROPE_ON_READ : 0u;
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_SINKS, 21);
 constant bool  NAXP_SINKS_ON = NAXP_SINKS_SET;
 
+// 22  NAXP_DENSE — the keys and values come from dense buffers, not the cache: K at buffer 7 and V
+//     at buffer 11, each `[keys, NAXP_NUM_KV_HEADS, BD]` from the sequence's first key (MLA's
+//     un-absorbed prefill, which decompresses one sequence's every key into them), as
+//     ATTN_PAGED_DENSE in the simdgroup steel kernel. A page is then BLOCK_SIZE_ such rows. Unset:
+//     the cache, byte-identical.
+SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_DENSE, 22);
+constant constexpr bool NAXP_DENSE_ON = NAXP_DENSE_SET;
+
 struct NMaxOp {
   template <typename T> METAL_FUNC static constexpr T apply(T x, T y) { return metal::max(x, y); }
 };
@@ -277,6 +285,8 @@ void attention_nax_paged(
     // gpt-oss attention sinks (NAXP_SINKS): the layer's [num_q_heads] sink
     // logits, model dtype. Only dereferenced when set.
     const device T*    sinks        [[buffer(9)]],
+    // The dense values (NAXP_DENSE): `[keys, num_kv_heads, BD]`.
+    const device T*    v_dense      [[buffer(11)]],
     uint simd_lane_id  [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -306,10 +316,13 @@ void attention_nax_paged(
   Q += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
   O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
 
+  static_assert(!(NAXP_DENSE_ON && NAXP_ROPE_ON_READ_SET), "dense keys are never roped on read");
+  // Dense keys and values are token-major: a page's rows `NUM_KV_HEADS * BD` apart, a head's
+  // lanes at `kv_head_idx * BD` of each; a page as many lanes as the cache's.
   const int kv_blk_stride  = int(NAXP_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_stride = BLOCK_SIZE_ * BD;
+  const int kv_head_stride = NAXP_DENSE_ON ? BD : BLOCK_SIZE_ * BD;
   const int kv_head_off    = int(kv_head_idx) * kv_head_stride;
-  const int per_token_stride = BD; // row stride inside a block
+  const int per_token_stride = NAXP_DENSE_ON ? int(NAXP_NUM_KV_HEADS) * BD : BD;
   const device uint* row_block_table =
       block_table + seq_idx * NAXP_MAX_BLOCKS_PER_SEQ;
   const int num_pages = int((kv_len + uint(BLOCK_SIZE_) - 1u) / uint(BLOCK_SIZE_));
@@ -415,7 +428,7 @@ void attention_nax_paged(
   // straight from the paged cache. The branch is on the baked ROR,
   // so the compiler keeps only one path per pipeline variant.
   auto resolve_k = [&](int lb) -> const device T* {
-    if (NAXP_ROR != 0u) {
+    if (NAXP_ROR != 0u || NAXP_DENSE_ON) {
       return paged_resolve_scratch<T>(
           k_scratch, lb, num_pages, kv_blk_stride, kv_head_off);
     }
@@ -591,9 +604,11 @@ void attention_nax_paged(
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ik++) {
           const int lb = kb_ * TK + ik;
-          const device T* Vp = paged_resolve_block<T>(
-              v_cache, row_block_table, lb, num_pages,
-              int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off);
+          const device T* Vp = NAXP_DENSE_ON
+              ? paged_resolve_scratch<T>(v_dense, lb, num_pages, kv_blk_stride, kv_head_off)
+              : paged_resolve_block<T>(
+                    v_cache, row_block_table, lb, num_pages,
+                    int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off);
           const short vlim = short(lim_rows_k - ik * kU);
 
           NAXTile<T, 1, 2> Vtile;
@@ -696,6 +711,8 @@ void attention_nax_paged_wide(
     // SPLITS: the partials `attention_via_cache_v2_combine` merges, [token][q_head][SPLITS][2 + BD]
     // floats — the row's max (natural-log units), its exp sum, its unnormalized O.
     device float*      partials     [[buffer(10)]],
+    // The dense values (NAXP_DENSE): `[keys, num_kv_heads, BD]`.
+    const device T*    v_dense      [[buffer(11)]],
     uint simd_lane_id  [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]]) { // clang-format on
@@ -740,8 +757,13 @@ void attention_nax_paged_wide(
     O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
   }
 
+  static_assert(!(NAXP_DENSE_ON && (NAXP_ROPE_ON_READ_SET || PACKED)),
+                "dense keys are never roped on read, nor a verify step's");
+  // Dense keys and values are token-major, as in `attention_nax_paged`: a page's rows
+  // `kv_ld` apart, a head's lanes at `kv_head_idx * BD` of each.
+  constexpr int kv_ld = NAXP_DENSE_ON ? int(NAXP_NUM_KV_HEADS) * BD : BD;
   const int kv_blk_stride  = int(NAXP_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_off    = int(kv_head_idx) * (BLOCK_SIZE_ * BD);
+  const int kv_head_off    = int(kv_head_idx) * (NAXP_DENSE_ON ? BD : BLOCK_SIZE_ * BD);
   const device uint* row_block_table =
       block_table + seq_idx * NAXP_MAX_BLOCKS_PER_SEQ;
   const int num_pages = int((kv_len + uint(BLOCK_SIZE_) - 1u) / uint(BLOCK_SIZE_));
@@ -826,8 +848,8 @@ void attention_nax_paged_wide(
   // cache: one path per pipeline, on the baked ROR) and V (always the cache, never roped).
   auto resolve_k = [&](int g) -> const device T* {
     const int lb = g / (BLOCK_SIZE_ / KQ);
-    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * BD;
-    if (NAXP_ROR != 0u) {
+    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * kv_ld;
+    if (NAXP_ROR != 0u || NAXP_DENSE_ON) {
       return paged_resolve_scratch<T>(
           k_scratch, lb, num_pages, kv_blk_stride, kv_head_off) + rows;
     }
@@ -836,10 +858,15 @@ void attention_nax_paged_wide(
         int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off) + rows;
   };
   auto resolve_v = [&](int g) -> const device T* {
+    const int lb = g / (BLOCK_SIZE_ / KQ);
+    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * kv_ld;
+    if (NAXP_DENSE_ON) {
+      return paged_resolve_scratch<T>(v_dense, lb, num_pages, kv_blk_stride, kv_head_off) + rows;
+    }
     return paged_resolve_block<T>(
-        v_cache, row_block_table, g / (BLOCK_SIZE_ / KQ), num_pages,
+        v_cache, row_block_table, lb, num_pages,
         int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off)
-        + (g % (BLOCK_SIZE_ / KQ)) * KQ * BD;
+        + rows;
   };
 
   constexpr auto qk_desc = matmul2d_descriptor(
@@ -854,11 +881,11 @@ void attention_nax_paged_wide(
       (device T*)Qw, Ext(q_stride, max(min(int(lim_rows_q), int(kU)), 1)));
   auto q_slice = [&](int d) { return q_rows.template slice<DW, dynamic_extent>(d, 0); };
   auto k_slice = [&](int g, int d) {
-    tensor<device T, Ext, tensor_inline> k((device T*)(resolve_k(g) + d), Ext(BD, KQ));
+    tensor<device T, Ext, tensor_inline> k((device T*)(resolve_k(g) + d), Ext(kv_ld, KQ));
     return k.template slice<DW, KQ>(0, 0);
   };
   auto v_slice = [&](int g, int rows) {
-    tensor<device T, Ext, tensor_inline> v((device T*)(resolve_v(g) + wn * DW), Ext(BD, rows));
+    tensor<device T, Ext, tensor_inline> v((device T*)(resolve_v(g) + wn * DW), Ext(kv_ld, rows));
     return v.template slice<DW, dynamic_extent>(0, 0);
   };
   using sq_t = decltype(q_slice(0));
