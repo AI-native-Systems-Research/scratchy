@@ -3384,8 +3384,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         }
     }
     // ⭐ THE BUNDLES' SCRATCHPAD PLAN — the values one program writes and a later program of the
-    // same bundle reads, which no program's own plan can keep in LX
-    // ([`ktir_superdsc::emit::lx_plan::plan_bundle`]). Every program has now lowered into the layout,
+    // same bundle reads, and the synthetics a lowering invents inside one program, which no
+    // program's own plan can keep in LX ([`ktir_superdsc::emit::lx_plan::plan_bundle`]). Every program has now lowered into the layout,
     // so its own plans, pins and slots are fixed: the probe lowers each program again, over a copy
     // of the declared layout with the scratchpad probe on (every program replays the plan it
     // declared, so this is one more walk, not a plan per program), and logs how every op slices
@@ -3454,8 +3454,8 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             }
             bundles_probed.push(probed);
         }
-        // The bundle's own intermediates — every other tensor (inputs, outputs, weights, KV pages,
-        // the window) is no candidate.
+        // The bundle's own intermediates and the synthetics the lowering declared — every other
+        // tensor (inputs, outputs, weights, KV pages, the window) is no candidate.
         let intermediates: std::collections::BTreeSet<u32> = bundle_layout
             .placements
             .iter()
@@ -3467,6 +3467,9 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             |id| match id {
                 PlaceId::Act(tid) if intermediates.contains(&tid) && !apart.contains(&id) => {
                     Some(SynthId::Act(tid))
+                }
+                PlaceId::Synth { of, role } if !apart.contains(&id) => {
+                    Some(SynthId::Synth { of, role })
                 }
                 _ => None,
             },

@@ -409,14 +409,16 @@ impl BundlePlan {
 }
 
 /// ⭐ THE BUNDLE'S SCRATCHPAD PLAN — torch-spyre plans every buffer of its graph, and [`plan`] sees
-/// one program at a time, so a value one program writes and a LATER program of the same bundle reads
-/// (a norm's output into the fp8 quantize, a dequantized matmul into silu·mul) made an HBM round trip
-/// between them. This plans those, over every program of every bundle in program order, by the same
-/// law as within a program. A value is kept when:
-/// - `keepable` names it: an intermediate the bundle places, never a step input, an output, a
-///   weight, a KV page or the receive window, and never a collective's operand, which a send reads
-///   from HBM;
-/// - exactly one bundle touches it, and in it more than one program;
+/// one program at a time and only the tensors that program mints, so a value one program writes and
+/// a LATER program of the same bundle reads (a norm's output into the fp8 quantize, a dequantized
+/// matmul into silu·mul), and an intermediate the lowering invents inside one program (silu·mul's
+/// `silu(gate)`), made an HBM round trip. This plans those, over every program of every bundle in
+/// program order, by the same law as within a program. A value is kept when:
+/// - `keepable` names it: an intermediate the bundle places or a synthetic the lowering declared,
+///   never a step input, an output, a weight, a KV page or the receive window, and never a
+///   collective's operand, which a send reads from HBM;
+/// - it is not core-local already (a program's own plan or form put it in LX);
+/// - exactly one bundle touches it;
 /// - the first op to touch it writes it and the last one reads it, so it is born and dies inside the
 ///   bundle — a value carried from one layer's replay to the next, or read by the host or by a later
 ///   bundle, is not;
@@ -432,7 +434,6 @@ pub fn plan_bundle(
     /// What the walk below learns of one tensor.
     struct Seen {
         bundles: BTreeSet<usize>,
-        programs: BTreeSet<usize>,
         first_writes: bool,
         last_reads: bool,
         life: Lifetime,
@@ -445,7 +446,6 @@ pub fn plan_bundle(
             for &(id, access) in program.ops.iter().flatten() {
                 let s = seen.entry(id).or_insert_with(|| Seen {
                     bundles: BTreeSet::new(),
-                    programs: BTreeSet::new(),
                     first_writes: access == Access::Writes,
                     last_reads: access == Access::Reads,
                     life: Lifetime {
@@ -454,7 +454,6 @@ pub fn plan_bundle(
                     },
                 });
                 s.bundles.insert(b);
-                s.programs.insert(step);
                 s.last_reads = access == Access::Reads;
                 s.life.end = step + 1;
             }
@@ -466,8 +465,11 @@ pub fn plan_bundle(
     }
     let candidates: Vec<(SynthId, u64, Lifetime)> = seen
         .iter()
-        .filter(|(_, s)| {
-            s.bundles.len() == 1 && s.programs.len() > 1 && s.first_writes && s.last_reads
+        .filter(|(id, s)| {
+            s.bundles.len() == 1
+                && s.first_writes
+                && s.last_reads
+                && !layout.lx_core_local(&id.to_string())
         })
         .filter_map(|(&id, s)| {
             let kept = keepable(id)?;
@@ -709,13 +711,14 @@ mod tests {
         }
     }
 
-    /// ⭐ THE BUNDLE'S VERDICTS, one value each: kept when one program writes it, a later program of
-    /// the same bundle reads it last, and every op slices it alike; left in HBM when it is not
-    /// keepable (a collective's operand, or no intermediate the bundle places), touched by a second
-    /// bundle, read before it is written (a value one layer hands the next), written last (read by the
-    /// host or a later bundle), sliced two ways, or touched by one program only.
+    /// ⭐ THE BUNDLE'S VERDICTS, one value each: kept when its first op writes it, its last op reads
+    /// it, one bundle touches it and every op slices it alike — across programs, or inside one
+    /// program whose own plan never saw it; left in HBM when it is not keepable (a collective's
+    /// operand, or no intermediate the bundle places), touched by a second bundle, read before it is
+    /// written (a value one layer hands the next), written last (read by the host or a later bundle),
+    /// sliced two ways; and never planned twice when it is core-local already.
     #[test]
-    fn a_value_stays_in_lx_across_programs_only_when_it_lives_and_dies_in_one_bundle() {
+    fn a_value_stays_in_lx_only_when_it_lives_and_dies_in_one_bundle() {
         use Access::{Reads as R, Writes as W};
         let even = slices(128, &[0, 64, 128, 192]);
         let body = vec![
@@ -741,24 +744,38 @@ mod tests {
                     (7, even.clone()),
                 ],
             ),
-            program(&[&[(8, W), (8, R)]], &[(8, even.clone())]),
+            program(
+                &[&[(8, W), (9, W)], &[(8, R), (9, R)]],
+                &[(8, even.clone()), (9, even.clone())],
+            ),
         ];
         let suffix = vec![program(&[&[(4, R)]], &[(4, even.clone())])];
         // t3 is a collective's operand and t7 no intermediate: neither is keepable.
         let keepable = |id: PlaceId| match id {
-            PlaceId::Act(t) if [1, 2, 4, 5, 6, 8].contains(&t) => Some(SynthId::Act(t)),
+            PlaceId::Act(t) if [1, 2, 4, 5, 6, 8, 9].contains(&t) => Some(SynthId::Act(t)),
             _ => None,
         };
-        let plan = plan_bundle(&[body, suffix], keepable, &BundleLayout::default());
+        // t9 is core-local already: its program's own form put it in LX.
+        let layout = BundleLayout::default();
+        layout.synth_lx_core_local(9u32, 128);
+        let plan = plan_bundle(&[body, suffix], keepable, &layout);
         assert_eq!(
             plan.pins
                 .iter()
                 .map(|&(id, pin)| (id, pin.per_core))
                 .collect::<Vec<_>>(),
-            [(SynthId::Act(2), 128), (SynthId::Act(6), 128)],
-            "t2 and t6 kept; t1 read before it is written, t3 and t7 not keepable, t4 read by a \
-             second bundle, t5 sliced two ways, t8 one program's own"
+            [
+                (SynthId::Act(2), 128),
+                (SynthId::Act(6), 128),
+                (SynthId::Act(8), 128)
+            ],
+            "t2 and t6 kept across programs, t8 inside its one program; t1 read before it is \
+             written, t3 and t7 not keepable, t4 read by a second bundle, t5 sliced two ways, t9 \
+             core-local already"
         );
-        assert_eq!(plan.reach, 256, "t2 and t6 live together, one slot each");
+        assert_eq!(
+            plan.reach, 256,
+            "t2 and t6 live together, one slot each; t8 is born after both die and takes t2's"
+        );
     }
 }
