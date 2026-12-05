@@ -166,8 +166,8 @@ fn split_stick(s: &str) -> Result<(u32, u64)> {
 /// values and rewrites both mantissas, so row 37 does not become "roughly 37" — it becomes a
 /// different, VALID, arbitrary row. The output is then a fluent embedding of the wrong tokens, with
 /// no fault, no shape error, and nothing downstream that compares the two.
-/// [`crate::superdsc_exec::Executor::bind_input_raw`] is the door production's own KV block table
-/// already goes through; this is the spelling that reaches it from a bundle directory.
+/// A step's raw bind ([`crate::step_stage::StepSource::Raw`]) is the channel production's own KV
+/// block table already goes through; this is the spelling that reaches it from a bundle directory.
 ///
 /// ⛔ IT IS A MARKER, NOT A BINDING. The bytes still come from this tensor's own `t<id>=<path>`
 /// entry — `raw:` only says how to stage them — so it carries no `=`, and a spelling that has one is
@@ -272,39 +272,40 @@ impl Payload {
     }
 }
 
-/// Stage a `raw:t<id>` bind — the bytes into the shadow VERBATIM, through the one constructor that
-/// can mint the value [`crate::superdsc_exec::Executor::bind_input_raw`] accepts.
+/// Place one input of the run — `raw` bytes VERBATIM, every other input re-encoded from IEEE f16
+/// to SEN169 — through the one constructor that can mint the value a step pack accepts
+/// ([`crate::superdsc_exec::Executor::place_step`]).
 ///
-/// ⛔ REACHED ONLY FROM THE POST-PREPARE SOURCE LOOP, never from weight staging: `refill_activations`
-/// is the loop that consults `raw_ids` and copies instead of converting, and `stage_weights` refuses a
-/// raw id outright. The weight arm refuses it earlier, where the caller's spelling is still in hand.
+/// ⛔ REACHED ONLY FROM THE POST-PREPARE SOURCE LOOP, never from weight staging: a raw bind is a
+/// step's, and the weight arm refuses one earlier, where the caller's spelling is still in hand.
 ///
-/// ⭐ THE PAYLOAD CHECK IS `place_raw`'s AND NOT A SECOND ONE HERE. Its `Option` is the whole guard:
-/// a payload longer than its own placement, or one that is not a whole number of 4-byte entries, has
-/// no `RawBind` value to arrive in. Restating the rule here would be a copy of it to drift from.
-///
-/// ⛔ SHORT IS LEGITIMATE for a raw bind where it is not for an fp16 one, so this does NOT demand the
-/// exact size the arms below do — `place_raw`'s own doc records the activations that bind less than
-/// their placement on purpose (a pmask's one broadcast row, the index table's one pass block).
-fn bind_raw<T: ktir_superdsc::collective::Tp>(
-    exec: &mut crate::superdsc_exec::Executor<'_, '_, T>,
+/// ⭐ THE PAYLOAD CHECK IS `place_step`'s AND NOT A SECOND ONE HERE: a raw payload longer than its
+/// own placement, or one that is not a whole number of 4-byte entries, is refused there. Restating
+/// the rule here would be a copy of it to drift from. SHORT IS LEGITIMATE for a raw bind where it
+/// is not for an fp16 one (a pmask's one broadcast row, the index table's one pass block), so this
+/// does NOT demand the exact size the fp16 arm does.
+fn place_input<'b, T: ktir_superdsc::collective::Tp>(
+    exec: &crate::superdsc_exec::Executor<'_, '_, T>,
     tid: u32,
-    bytes: Vec<u8>,
+    bytes: &'b [u8],
+    raw: bool,
     how: &str,
-    want: u64,
-) -> Result<()> {
-    let n = bytes.len();
-    let Some(rb) = exec.place_raw(ktir_superdsc::place::PlaceId::Act(tid), bytes) else {
-        bail!(
-            "--input t{tid}={how} raw:t{tid}: {n} B cannot be bound verbatim into a {want} B \
-             placement. A raw payload must be a whole number of 4-byte entries — a partial trailing \
-             entry is a truncated address — and must not exceed its own placement, because past it \
-             lie the next tensor's bytes and an index table reads those as row numbers."
-        );
+) -> Result<Option<crate::superdsc_exec::StepPlaced<'b>>> {
+    let src = if raw {
+        crate::step_stage::StepSource::Raw(bytes)
+    } else {
+        crate::step_stage::StepSource::F16(bytes)
     };
-    exec.bind_input_raw(rb);
-    println!("  bound t{tid} RAW: {n} B verbatim, no IEEE→SEN conversion");
-    Ok(())
+    let placed = exec
+        .place_step(ktir_superdsc::place::PlaceId::Act(tid), src)
+        .map_err(|e| anyhow!("--input t{tid}={how}: {e}"))?;
+    if placed.is_some() && raw {
+        println!(
+            "  bound t{tid} RAW: {} B verbatim, no IEEE→SEN conversion",
+            bytes.len()
+        );
+    }
+    Ok(placed)
 }
 
 // Tensor ids at or above the reserved floor are the producer's RESERVED DEVICE
@@ -814,19 +815,17 @@ fn run_loaded(
             .find(|p| p.tid == *tid)
             .ok_or_else(|| anyhow!("--input t{tid}: no such tensor in placements.json"))?
             .size;
-        // ⛔⛔⛔ A RAW BIND CANNOT BE A WEIGHT, and the executor says so first: `stage_weights` refuses
-        // a raw id by name, because every destination in that loop goes through `ieee_to_sen_bytes` or
-        // the retile walk and neither may touch int32 entries. Raw bytes are honoured only on the
-        // per-step activation path (`refill_activations`, which `run_prefix_only` calls). Refused HERE,
-        // where the caller's own spelling is in hand, so the message can name the spelling rather than
-        // arriving later as an executor-internal complaint about a name.
+        // ⛔⛔⛔ A RAW BIND CANNOT BE A WEIGHT: every destination of the weight staging loop goes
+        // through `ieee_to_sen_bytes` or the retile walk, and neither may touch int32 entries. Raw
+        // bytes are honoured only on the per-step path (a step's pack, which `run_prefix_only`
+        // sends). Refused HERE, where the caller's own spelling is in hand.
         if raws.contains(tid) {
             bail!(
                 "raw:t{tid}: t{tid} is a WEIGHT here — the placement's role is `Weight`, or the id is \
                  at/above the reserved-constant floor {RESERVED_TID_FLOOR} — and a weight is staged \
-                 once, before prepare, through a loop that re-encodes fp16. `stage_weights` refuses a \
-                 raw id there by name. Raw bytes are only honoured on the per-step activation path, so \
-                 a tensor that must be bound verbatim has to be a plain kernel argument."
+                 once, before prepare, through a loop that re-encodes fp16. Raw bytes are only \
+                 honoured on the per-step activation path, so a tensor that must be bound verbatim \
+                 has to be a plain kernel argument."
             );
         }
         if bytes.len() as u64 != want {
@@ -918,13 +917,10 @@ fn run_loaded(
         }
     }
 
-    // ⛔⛔⛔ AFTER `prepare`, AND THAT ORDER IS THE WHOLE CONTRACT. `bind_input`'s own doc: "a name
-    // bound before prepare is recorded as a WEIGHT instead". A weight is staged once and its host
-    // bytes are reclaimed — `prepare` then frees the host shadow of every segment holding no
-    // activation, so binding first made all four of this kernel's tensors weights, freed segments 3
-    // and 4, and left the read-back with no shadow to read. MEASURED, shadows per segment:
-    //   after stage_weights   128 128 128 532608 524288 128 128
-    //   after prepare (bound first)   0   0 128      0      0   0   0
+    // ⛔⛔⛔ AFTER `prepare`: a step binds into a prepared session (`place_step` refuses one that is
+    // not). The run's inputs are one step, packed here and sent by `run_prefix_only`, which waits
+    // its stream out before it returns — so the pack outlives its sends by that wait.
+    let mut sources: Vec<(u32, Vec<u8>, bool, String)> = Vec::new();
     for (tid, payload) in inputs.iter().filter(|(t, _)| !is_weight(**t)) {
         let bytes = payload.bytes(*tid)?;
         let want = pf
@@ -934,7 +930,7 @@ fn run_loaded(
             .ok_or_else(|| anyhow!("--input t{tid}: no such tensor in placements.json"))?
             .size;
         if raws.contains(tid) {
-            bind_raw(&mut exec, *tid, bytes, &payload.how(), want)?;
+            sources.push((*tid, bytes, true, payload.how()));
             continue;
         }
         if bytes.len() as u64 != want {
@@ -950,8 +946,16 @@ fn run_loaded(
             Some((rows, cols)) => restick(&bytes, rows, cols, true),
             None => bytes,
         };
-        exec.bind_input(ktir_superdsc::place::PlaceId::Act(*tid), bytes);
+        sources.push((*tid, bytes, false, payload.how()));
     }
+    let mut binds = Vec::new();
+    for (tid, bytes, raw, how) in &sources {
+        if let Some(placed) = place_input(&exec, *tid, bytes, *raw, how)? {
+            binds.push((placed, crate::step_stage::Seat::Every));
+        }
+    }
+    let mut pack = crate::step_stage::StepPack::<Alone>::new();
+    pack.pack(binds)?;
 
     // ⛔ BEFORE `prepare`, AND NOT OPTIONAL EVEN WITH NO WEIGHTS. `stage_weights` is where the HOST
     // SHADOWS are sized (`seg_host[i] = vec![0; segment_bytes[i]]`), and a read-back goes through the
@@ -964,7 +968,7 @@ fn run_loaded(
     // exactly what this launcher measured first (segments unsized, an empty read-back, exit 0).
     // `run_prefix_only` takes `ListSel::Body` for an unrolled bundle, which is what a single-kernel
     // bundle IS: one body, no prefix/suffix seams, no per-layer advance.
-    exec.run_prefix_only()?;
+    exec.run_prefix_only(pack.view())?;
 
     // ⭐ ALSO READ THE INTERMEDIATES. Which STAGE diverges is not visible in the final tensor, and the
     // producer's `placements.json` now lists every synthetic with its segment and offset — so a

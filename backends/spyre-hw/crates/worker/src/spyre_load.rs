@@ -3053,6 +3053,7 @@ impl SpyreWorker {
                     decode_rungs: decode_ladder,
                     chunks,
                     packed,
+                    stage: Default::default(),
                 };
                 SendnnSession::SuperDsc(sb)
             } else {

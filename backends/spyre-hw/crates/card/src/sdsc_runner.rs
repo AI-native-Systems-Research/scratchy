@@ -23,18 +23,18 @@ use tracing::debug;
 
 use scratchy_target_spyre::manifest::bytes_to_f32;
 
+use crate::step_stage::{Seat, StepPack, StepSource, StepStage};
 use ktir_superdsc::collective::{PerRank, Rank};
 use scratchy_target_spyre::sen_convert::f32_to_f16_le;
 
-/// ⭐ ONE STEP'S HOST INPUTS — every channel a launch writes into each card's shadow, borrowed for
-/// the step:
-/// * `tables` — the host kernels' tables (embedding rows, rotary tables, the mask stack), each in
-///   the card's own fp16 ([`scratchy_target_spyre::forward_tape::CardTable`]), written by each card
-///   straight into its own slot;
-/// * `f32` — the constants, narrowed to SEN169 at the bind;
-/// * `f16` — already-IEEE-f16 bytes, as-is;
-/// * `i32` — the index tables, RAW LE words through `bind_input_raw`;
-/// * `seeds` — the chained head's seeds, the one input NOT the same on every card: rank `r` binds
+/// ⭐ ONE STEP'S HOST INPUTS — every channel a launch binds, borrowed for the step and packed
+/// once for the whole world into the step stage ([`crate::step_stage::StepStage`]):
+/// * `tables` — the host kernels' tables (embedding rows, rotary tables, the mask stack), each
+///   written in the card's own fp16 ([`scratchy_target_spyre::forward_tape::CardTable`]);
+/// * `f32` — the constants, narrowed to SEN169 at the pack;
+/// * `f16` — IEEE-f16 bytes, re-encoded to SEN169 at the pack;
+/// * `i32` — the index tables, RAW LE words, copied verbatim;
+/// * `seeds` — the chained head's seeds, the one input NOT the same on every card: rank `r` sends
 ///   the words of ITS OWN vocabulary block ([`scratchy_target_spyre::forward_tape::ChainSeed::words`]).
 pub struct StepBinds<'s, 't> {
     pub tables: &'s [(
@@ -50,75 +50,53 @@ pub struct StepBinds<'s, 't> {
     )],
 }
 
-impl StepBinds<'static, 'static> {
-    /// A step that binds nothing — its shadow already holds every input.
-    pub const NONE: StepBinds<'static, 'static> = StepBinds {
-        tables: &[],
-        f32: &[],
-        f16: &[],
-        i32: &[],
-        seeds: &[],
-    };
-}
-
-/// ⭐ ONE CARD'S BINDS OF A STEP, INTO ITS OWN SHADOW — the one bind body every door runs
-/// ([`SuperDscSession::bind_all`], card after card on the caller, before any doorbell). One body,
-/// so a new channel or a new guard cannot land on one step shape and skip the other.
-fn bind_rank<T: ktir_superdsc::collective::Tp>(
-    e: &mut Executor<'_, '_, T>,
+/// ⭐ ONE STEP'S BINDS, PACKED ONCE FOR THE WORLD — the one pack body every door runs. Every
+/// bind is measured against its placement by the one door that mints what a pack accepts
+/// ([`Executor::place_step`]): the lead's for an input every card shares (every card places a
+/// step's inputs identically — one bundle, SPMD), each card's own for its seed. One body, so a
+/// new channel or a new guard cannot land on one step shape and skip the other.
+///
+/// ⛔ An index table and a seed ride [`StepSource::Raw`] / [`StepSource::Words`], NEVER the fp16
+/// re-encode: `ieee_to_sen_bytes` reads each 4-byte index entry as two fp16 values and rewrites
+/// both — turning block 37 into a different, valid, arbitrary block.
+fn pack_binds<T: ktir_superdsc::collective::Tp>(
+    ranks: &PerRank<T, Executor<'_, '_, T>>,
+    pack: &mut StepPack<T>,
     b: &StepBinds<'_, '_>,
 ) -> Result<()> {
-    // BIND-LOOP TIMING (SCRATCHY_SDSC_PHASE_TIME, the executor's phase-breakdown flag): the binds
-    // run BEFORE the forward's doorbells, so the preamble_h2d/compute/read split cannot see them.
+    // BIND TIMING (SCRATCHY_SDSC_PHASE_TIME, the executor's phase-breakdown flag): the pack runs
+    // BEFORE the forward's doorbells, so the preamble_h2d/compute/read split cannot see it.
     let t_bind = std::time::Instant::now();
-    // ⭐ A HOST KERNEL'S TABLE IS WRITTEN IN THE CARD'S OWN FORMAT, at its own slot — no f32 table,
-    // no clone of it, no per-card convert of one.
-    for (id, t) in b.tables {
-        e.bind_input_table(*id, &**t)?;
+    // Each card's own seed words, held for the pack (the only source converted per card).
+    let seeds: Vec<_> = b
+        .seeds
+        .iter()
+        .flat_map(|(id, seed)| {
+            ranks.values().map(move |e| {
+                let me = e.tp_identity();
+                (e, *id, me, seed.words(me))
+            })
+        })
+        .collect();
+    let lead = ranks.first();
+    let every = b
+        .tables
+        .iter()
+        .map(|(id, t)| (*id, StepSource::Table(&**t)))
+        .chain(b.f32.iter().map(|(id, v)| (*id, StepSource::F32(&v[..]))))
+        .chain(b.f16.iter().map(|(id, v)| (*id, StepSource::F16(v))))
+        .chain(b.i32.iter().map(|(id, v)| (*id, StepSource::Raw(v))))
+        .map(|(id, src)| (lead, id, src, Seat::Every));
+    let own = seeds
+        .iter()
+        .map(|(e, id, me, words)| (*e, *id, StepSource::Words(words), Seat::Own(*me)));
+    let mut binds = Vec::new();
+    for (e, id, src, seat) in every.chain(own) {
+        if let Some(placed) = e.place_step(id, src)? {
+            binds.push((placed, seat));
+        }
     }
-    // ⭐ ONE PASS, STRAIGHT INTO THE SHADOW: f32 → SEN169 at the activation's own slot.
-    for (id, vals) in b.f32 {
-        e.bind_input_f32(*id, vals)?;
-    }
-    for (id, bytes) in b.f16 {
-        e.bind_input(*id, bytes.clone());
-    }
-    // ⛔ `bind_input_raw`, NOT `bind_input`. See `Executor::raw_ids`: the shadow write applies
-    // `ieee_to_sen_bytes` to every ordinary bind, which reads each 4-byte index entry as two fp16
-    // values and rewrites both — turning block 37 into a different, valid, arbitrary block.
-    // ⛔ AND THE PAYLOAD ARRIVES PAIRED WITH ITS PLACEMENT. `place_raw` is the only constructor of
-    // the value `bind_input_raw` takes, so the three ways a raw bind used to go wrong — a byte
-    // count that is not whole int32 entries, a payload longer than its own placement, and a name
-    // this bundle never placed (silently SKIPPED, and a skipped index reads as entry 0, a real
-    // address) — are one refusal at one door.
-    for (id, bytes) in b.i32 {
-        let bind = e.place_raw(*id, bytes.clone()).ok_or_else(|| {
-            anyhow!(
-                "bind: raw tensor '{id}' ({} B) has no placement in this bundle, does not fit the \
-                 one it has, or is not a whole number of int32 entries — a partial trailing entry \
-                 is a truncated address, an over-long bind overwrites the next tensor, and an \
-                 unplaced one would be skipped in silence (entry 0 is page 0's first block, a REAL \
-                 address)",
-                bytes.len()
-            )
-        })?;
-        e.bind_input_raw(bind);
-    }
-    for (id, seed) in b.seeds {
-        let bytes: Vec<u8> = seed
-            .words(e.tp_identity())
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
-        let n = bytes.len();
-        let bind = e.place_raw(*id, bytes).ok_or_else(|| {
-            anyhow!(
-                "bind: the chain seed '{id}' ({n} B) has no placement in this bundle or does not \
-                 fit the one it has — an unstaged stick gathers the wrong row"
-            )
-        })?;
-        e.bind_input_raw(bind);
-    }
+    pack.pack(binds)?;
     if std::env::var_os("SCRATCHY_SDSC_PHASE_TIME").is_some() {
         let elems: usize = b
             .tables
@@ -126,13 +104,13 @@ fn bind_rank<T: ktir_superdsc::collective::Tp>(
             .map(|(_, t)| scratchy_target_spyre::forward_tape::card_elems(t.layout()))
             .sum();
         eprintln!(
-            "[sdsc-host] bind_loop={:.2} ms  rank {:?}  ({} tables, {elems} sen written; {} f32 \
-             acts, {} f16 acts)",
+            "[sdsc-host] bind_loop={:.2} ms  ({} tables, {elems} sen written; {} f32 acts, {} f16 \
+             acts; {} KB packed for the world)",
             t_bind.elapsed().as_secs_f64() * 1e3,
-            e.tp_identity().map(|r| r.get()),
             b.tables.len(),
             b.f32.len(),
             b.f16.len(),
+            pack.packed_bytes() >> 10,
         );
     }
     Ok(())
@@ -143,7 +121,7 @@ fn bind_rank<T: ktir_superdsc::collective::Tp>(
 /// a pick: the launch stream retires the forward in order, so its latch firing IS the step having
 /// landed. Every peer's is consumed at a pick's collect
 /// ([`SuperDscSession::finish_deferred_read_with`]) — each peer parks its OWN forward of the
-/// step and takes its shadow's quiet point, never a whole-stream drain behind it.
+/// step, never a whole-stream drain behind it.
 ///
 /// A [`PerRank`] behind a private field: minted only over the world's ranks (one latch per card
 /// the step spans, by type — no length to check, no index to agree on), so [`Self::lead`] is
@@ -766,16 +744,34 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         name: &str,
         f: impl Fn(&mut Executor<'a, 'c, T>) -> Result<R> + Sync,
     ) -> Result<Vec<R>> {
+        self.each_parallel_with(name, &mut PerRank::from_fn(|_| ()), |e, ()| f(e))
+    }
+
+    /// [`Self::each_parallel`] with a per-card companion: rank `r`'s thread also holds `with`'s
+    /// rank-`r` entry by `&mut` (a step's submit records its card's latch on the step stage's
+    /// slot there), so each card writes only its own — by the [`PerRank`] pairing, never an index.
+    fn each_parallel_with<C: Send, R: Send>(
+        &mut self,
+        name: &str,
+        with: &mut PerRank<T, C>,
+        f: impl Fn(&mut Executor<'a, 'c, T>, &mut C) -> Result<R> + Sync,
+    ) -> Result<Vec<R>> {
         use ktir_superdsc::collective::World;
         if !<T as World>::SHARDED {
-            return self.each(f);
+            return self
+                .ranks
+                .values_mut()
+                .zip(with.values_mut())
+                .map(|(e, c)| f(e, c))
+                .collect();
         }
         let f = &f;
         std::thread::scope(|scope| {
             let handles = self
                 .ranks
                 .iter_mut()
-                .map(|(r, e)| {
+                .zip(with.values_mut())
+                .map(|((r, e), c)| {
                     // Named `<name>R<rank>`, so the thread's phase and placement can be read per
                     // rank.
                     std::thread::Builder::new()
@@ -786,7 +782,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                                 .pin_current_thread()
                                 .map_err(anyhow::Error::from);
                             pinned
-                                .and_then(|()| f(e))
+                                .and_then(|()| f(e, c))
                                 .map_err(|err| err.context(format!("rank {}", r.get())))
                         })
                         .map_err(|err| anyhow!("rank {}: spawn its submit thread: {err}", r.get()))
@@ -797,15 +793,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
                 .collect()
         })
-    }
-
-    /// ⭐ EVERY CARD'S BINDS OF A STEP, CARD AFTER CARD ON THE CALLER, BEFORE ANY DOORBELL — so no
-    /// card rings for a step another card failed to bind (the first error returns before the
-    /// submit section starts). Returns how long the binds took, the bind row of the step segments.
-    fn bind_all(&mut self, b: &StepBinds<'_, '_>) -> Result<std::time::Duration> {
-        let t = std::time::Instant::now();
-        self.each(|e| bind_rank(e, b))?;
-        Ok(t.elapsed())
     }
 
     /// ⭐⭐⭐⭐⭐ WHICH BODY THE NEXT LAUNCH AT `start` WILL RUN, and what it declares — see
@@ -832,39 +819,47 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
             .step_body(crate::superdsc_exec::SeqPos(start as i64))
     }
 
-    /// The [`CausalKey`] this session's staged activation `id` was last bound under, if it was
-    /// bound keyed. A forward whose key equals it has nothing to bind for `id`.
+    /// ⭐ BIND AND SUBMIT ONE PIPELINED STEP — the step's binds packed ONCE for the world into
+    /// the stage's next slot ([`pack_binds`], on the caller, before any doorbell — so no card
+    /// rings for a step that failed to bind), then every card's doorbell in one parallel section,
+    /// waiting on nothing. Each card's refill sends its runs straight out of that slot and records
+    /// its latch on it, so the slot is rewritten only after every card has read it.
     ///
-    /// [`CausalKey`]: ktir_superdsc::sdsc_abstract::CausalKey
-    pub fn keyed_holds(
-        &self,
-        id: scratchy_target_spyre::bundle_code::PlaceId,
-    ) -> Option<ktir_superdsc::sdsc_abstract::CausalKey> {
-        self.ranks.first().keyed_holds(id)
-    }
-
-    /// ⭐ BIND AND SUBMIT ONE PIPELINED STEP — every card's binds ([`Self::bind_all`]), then
-    /// every card's doorbell in one parallel section, waiting on nothing. §3.5's protected
-    /// shape, unchanged: ONE bind pass, ONE parallel submit — problem 1's measured work, byte
-    /// for byte. Returns the binds' time (the bind row of the step segments) and the step's
+    /// The slot is taken QUIET first ([`StepStage::quiet`]): each card's last send out of it —
+    /// the step before the previous one's, which the card played at that step's start — has
+    /// executed. Returns the pack's time (the bind row of the step segments) and the step's
     /// landing: rank `r`'s [`ForwardLatch`] for the forward this step submitted on card `r`,
     /// armed on the forward's last submission, so the caller arms the lead card's step queue
     /// with it, probes what the card still owes, and settles every peer at a pick's collect.
-    /// Every launch binds — a step whose shadow already holds every input binds the empty
-    /// [`StepBinds::NONE`] — which is why there is no second, bindless submit door.
     pub fn submit_bound(
         &mut self,
+        stage: &mut StepStage<T>,
         b: &StepBinds<'_, '_>,
         n_new: usize,
         seq_pos: usize,
         suffix: SuffixLaunch,
     ) -> Result<(std::time::Duration, StepLanding<T>)> {
-        let bind = self.bind_all(b)?;
+        let t_bind = std::time::Instant::now();
+        let ranks = &self.ranks;
+        let (pack, readers) = stage.quiet(|r, sig| {
+            ranks
+                .get(r)
+                .park_on_latch(|dead| sig.wait_or(dead), "the step stage's quiet point")
+        })?;
+        pack_binds(ranks, pack, b)?;
+        let bind = t_bind.elapsed();
+        let step = pack.view();
         // ⭐ EVERY CARD'S DOORBELL BEFORE ANY WAIT — this door waits on nothing, so the ranks' steps
         // are all in flight together and their collectives meet on the cards.
         let t0 = std::time::Instant::now();
-        let landed = self.each_parallel("Submit", |e| {
-            let landed = e.submit_step(NewTokens(n_new as i64), SeqPos(seq_pos as i64), suffix)?;
+        let landed = self.each_parallel_with("Submit", readers, |e, reader| {
+            let landed = e.submit_step(
+                step,
+                reader,
+                NewTokens(n_new as i64),
+                SeqPos(seq_pos as i64),
+                suffix,
+            )?;
             Ok((landed, t0.elapsed().as_secs_f64() * 1e3))
         })?;
         if std::env::var_os("SCRATCHY_SDSC_RB_TIME").is_some() {
@@ -930,7 +925,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     }
 
     /// ⭐ #32 (A) — THE LOOP'S ONE FENCE, ZERO-ALLOC: park on this read's own
-    /// completion (and the shadow's quiet point), then hand the landed window
+    /// completion, then hand the landed window
     /// to `f` BY BORROW — no copy, no fresh Vec per step (the runner spelling
     /// of `Executor::finish_deferred_read_with`). `step` is the landing the
     /// step that deferred this read handed back: every PEER settles on its own
@@ -968,69 +963,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
         self.finish_deferred_read_with(read, step, |bytes| bytes.to_vec())
     }
 
-    /// Bind `id` as a function of `key` alone, narrowed to f16 here. The next step uploads it, and
-    /// no later step re-uploads it until another key is bound (see `Executor::bind_input_keyed`).
-    pub fn bind_keyed(
-        &mut self,
-        id: scratchy_target_spyre::bundle_code::PlaceId,
-        key: ktir_superdsc::sdsc_abstract::CausalKey,
-        vals: &[f32],
-    ) -> Result<()> {
-        let bytes = f32_to_f16_le(vals);
-        self.each(|e| e.bind_input_keyed(id, key, bytes.clone()))
-            .map(|_| ())
-    }
-
-    /// [`Self::bind_keyed`], uploaded NOW rather than by the next step — a session's load-time
-    /// staging of what its first launch would bind (see `Executor::stage_keyed`). Returns the bytes
-    /// sent.
-    pub fn stage_keyed(
-        &mut self,
-        id: scratchy_target_spyre::bundle_code::PlaceId,
-        key: ktir_superdsc::sdsc_abstract::CausalKey,
-        vals: &[f32],
-    ) -> Result<u64> {
-        let bytes = f32_to_f16_le(vals);
-        Ok(self
-            .each(|e| e.stage_keyed(id, key, bytes.clone()))?
-            .into_iter()
-            .sum())
-    }
-
     /// ⭐⭐⭐ THE ONCARD HAND-OFF — the sticks a stable decode seating leaves to the card's own
-    /// ChainStage writes. Ends the refill's re-send of a previous `Host` launch's seed bind
-    /// (see `Executor::hand_to_card`); a churned seating's re-bind re-inserts it.
+    /// ChainStage writes: the completeness walk's owner for a stick no step binds (see
+    /// `Executor::hand_to_card`); a churned seating's re-bind takes it back.
     pub fn hand_to_card(&mut self, id: scratchy_target_spyre::bundle_code::PlaceId) {
         for e in self.ranks.values_mut() {
             e.hand_to_card(id);
         }
-    }
-
-    // ── DEBUG numeric bisection (SPYRE_SUPERDSC_SELFTEST). NOT a serving path. ──
-
-    /// Bind an activation source (f32 → f16) before a prefix run.
-    pub fn bind(
-        &mut self,
-        id: scratchy_target_spyre::bundle_code::PlaceId,
-        vals: &[f32],
-    ) -> Result<()> {
-        let bytes = f32_to_f16_le(vals);
-        for e in self.ranks.values_mut() {
-            e.bind_input(id, bytes.clone());
-        }
-        Ok(())
-    }
-
-    /// Run ONLY the prefix program (after binding synthetic activations).
-    pub fn run_prefix_only(&mut self) -> Result<()> {
-        self.each(Executor::run_prefix_only).map(|_| ())
-    }
-
-    /// Run the FULL forward (prefix → body×iters → seam → suffix) after binding synthetic
-    /// activations, leaving every tid resident. `Ok(false)` if the bundle is not the per-op rolled
-    /// path.
-    pub fn run_full(&mut self) -> Result<bool> {
-        Ok(self.each(Executor::run_full)?.into_iter().all(|ok| ok))
     }
 
     /// Read back a tensor (up to `cap` elems) from its resident segment.
