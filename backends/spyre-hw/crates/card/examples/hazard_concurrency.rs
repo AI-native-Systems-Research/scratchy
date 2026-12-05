@@ -162,11 +162,9 @@ fn main() -> anyhow::Result<()> {
         scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
     >::claim(&table)
     .map_err(|e| anyhow!("{e}"))?;
-    let cards = scratchy_target_spyre_card::runtime::WorldCards::join_opens(world.open_cards())
-        .map_err(|e| anyhow!("{e}"))?;
     std::thread::scope(|scope| {
         let card = world
-            .build_all(&cards, scope)
+            .build_all(scope)
             .map_err(|e| anyhow!("{e}"))?
             .into_first();
         rounds(&card)

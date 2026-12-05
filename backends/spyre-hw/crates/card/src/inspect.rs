@@ -85,9 +85,8 @@ impl std::fmt::Display for ProbeRefusal {
 /// never, when the card never completes a transfer; the caller runs this on a thread of its own
 /// and keeps the clock.
 pub fn probe(card: EnumeratedCard, mut step: impl FnMut(ProbeStep)) {
-    let world = WorldCards::<TpWorld<1>>::one(card);
-    let cards = match WorldCards::join_opens(world.open_cards()) {
-        Ok(cards) => cards,
+    let world = match WorldCards::<TpWorld<1>>::one(&card) {
+        Ok(world) => world,
         Err(OpenFailure::Refused {
             error: BringUpError::Open(OpenRefusal::Held { group }),
             ..
@@ -98,7 +97,7 @@ pub fn probe(card: EnumeratedCard, mut step: impl FnMut(ProbeStep)) {
     // The probe's serve span is the probe itself, as `examples/fill_zero_probe.rs`'s is: the
     // card's completion threads ride this scope and join at its close, before the card closes.
     std::thread::scope(|scope| {
-        let runtime = match world.build_all(&cards, scope) {
+        let runtime = match world.build_all(scope) {
             Ok(runtimes) => runtimes.into_first(),
             Err(why) => return step(ProbeStep::Refused(ProbeRefusal::Build(why))),
         };

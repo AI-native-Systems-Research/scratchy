@@ -546,7 +546,23 @@ impl Sid {
     /// The sid `sender`'s message into `slot` signals on.
     pub const fn of<T: Tp>(sender: Rank<T>, slot: LandingSlot<T>) -> Self {
         // `rank < RANKS`, `slot.index() < SLOTS_PER_RANK`, and `RANKS · SLOTS_PER_RANK ≤ MAX_SIDS`.
-        Self((sender.get() * T::SLOTS_PER_RANK + slot.index()) as u8)
+        Self((Self::first_of(sender) + slot.index()) as u8)
+    }
+
+    /// ⭐ EVERY SID `sender`'s MESSAGES SIGNAL ON — its first and its last, every one between them
+    /// its too: a sender's slots take consecutive sids ([`Self::of`]), its whole budget of
+    /// [`Tp::SLOTS_PER_RANK`]. What a cross-root peer route pins of the peer's sid regions.
+    pub const fn span_of<T: Tp>(sender: Rank<T>) -> (Self, Self) {
+        let first = Self::first_of(sender);
+        (
+            Self(first as u8),
+            Self((first + T::SLOTS_PER_RANK - 1) as u8),
+        )
+    }
+
+    /// `sender`'s first sid: the senders' budgets tile the sids in rank order.
+    const fn first_of<T: Tp>(sender: Rank<T>) -> u32 {
+        sender.get() * T::SLOTS_PER_RANK
     }
 
     pub const fn get(self) -> u8 {

@@ -84,7 +84,7 @@ use crate::pinned::{HostLead, HostLeadMut};
 /// nickm5 held 8 open and linked at once, 2026-11-06). A one-card process is the same code with
 /// one `CardRuntime`.
 ///
-/// Built in two phases over a card its owner opened ([`WorldCards::open_cards`] then
+/// Built in two phases over a card its owner opened ([`WorldCards::claim`] then
 /// [`WorldCards::build_all`]): the card BORROWED for `'a` — never cloned — its capacity read from
 /// the card, then a real `RuntimeContext` over a `Pf` backend and a real `FlexAllocator` whose
 /// address resolution is `FlexAllocatorAddressResolver` (production — see the
@@ -142,7 +142,7 @@ impl<'a, T: ktir_superdsc::collective::Tp> fmt::Debug for CardRuntime<'a, T> {
 }
 
 impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
-    /// Build one card's runtime over a card its owner already opened ([`WorldCards::open_cards`])
+    /// Build one card's runtime over a card its owner already opened ([`WorldCards::claim`])
     /// — the card BORROWED for `'a`, its capacity read from the card.
     ///
     /// Single on-card domain (`DomainId(0)`), unconditionally: nothing in this codebase has ever
@@ -160,14 +160,14 @@ impl<'a, T: ktir_superdsc::collective::Tp> CardRuntime<'a, T> {
     /// `'a` (the card's lifetime) must outlive `'scope`: the threads the scope joins borrow the
     /// hardware objects built here.
     fn build<'scope>(
-        index: u32,
-        pci: &str,
-        card: &'a flex_rs::card::Card,
+        open: &'a OpenCard,
         scope: &'scope std::thread::Scope<'scope, '_>,
     ) -> Result<Self, BringUpError>
     where
         'a: 'scope,
     {
+        let OpenCard { index, card } = open;
+        let (index, pci) = (*index, card.pci());
         let cpus = CardCpus::read(pci).map_err(BringUpError::Placement)?;
         cpus.pin_current_thread().map_err(BringUpError::Pin)?;
         tracing::info!("[spyre-card] card {index} ({pci}): host threads on {cpus}");
@@ -554,117 +554,91 @@ impl fmt::Display for HwError {
 }
 impl std::error::Error for HwError {}
 
-/// ⭐ THE WORLD'S CARDS — one distinct card per rank of world `T`, claimed from the host's card table
-/// ([`CardTable`], senlib's enumeration read once) by senlib-rs's claim ([`flex_rs::card_claim`]): the
-/// `RANKS`-card subset with the fewest switch crossings, every card claimable at rest, ties to
-/// the least senlib indices. Rank `r` runs on the subset's `r`-th card in senlib's order: an
-/// index into a value with exactly `T::RANKS` cards, not an integer re-derived per rank.
+/// ⭐ THE WORLD'S CARDS — one open card per rank of world `T`, OWNED: claimed from the host's
+/// card table ([`CardTable`], senlib's enumeration read once) by senlib-rs's claim
+/// ([`flex_rs::card_claim`]): the `RANKS`-card subset with the fewest switch crossings, every
+/// card claimable at rest, ties to the least senlib indices. Rank `r` runs on the subset's
+/// `r`-th card in senlib's order.
+///
+/// An open [`flex_rs::card::Card`] holds its card's VFIO group exclusively, so owning one IS
+/// holding the card: no two ranks hold one card, dropping the world closes every card, and
+/// every runtime borrows its card from here ([`Self::build_all`]).
 ///
 /// ⭐ THE SOURCE, STATED: the world is the `T::RANKS`-card subset of senlib's enumeration with
 /// the fewest switch crossings (see [`flex_rs::card_claim`] for the whole law) — a subset of the
 /// machine's own cards, read from the machine's own files, never chosen by an environment
-/// variable.
-///
-/// The second source, typed: [`WorldCards::one`] — a world of ONE card, named by its table
+/// variable. The second source: [`WorldCards::one`] — a world of ONE card, named by its table
 /// entry (`spyre card info --probe` opens each idle card on its own).
-///
-/// ⭐ DISTINCT BY CONSTRUCTION: [`Self::claim`] refuses a repeated address among the claimable
-/// cards, and a world of one has no second rank to repeat it, so no two ranks hold one card and
-/// nothing downstream checks it again.
 #[derive(Debug)]
 pub struct WorldCards<T: ktir_superdsc::collective::Tp> {
-    ranks: PerRank<T, WorldCard<T>>,
+    cards: PerRank<T, OpenCard>,
     /// Every enumerated card the claim refused, with its reason — the world's own record of
     /// what it skipped, shown beside its ranks ([`Self::describe`]).
     excluded: Vec<(String, flex_rs::card_claim::Excluded)>,
 }
 
 impl WorldCards<TpWorld<1>> {
-    /// The world of one on `card` — any card of the host's table, not only its first.
-    pub fn one(card: EnumeratedCard) -> Self {
-        WorldCards {
-            ranks: PerRank::from_fn(|_| WorldCard(card.clone(), std::marker::PhantomData)),
+    /// The world of one on `card` — any card of the host's table, not only its first — opened
+    /// ([`open_card`], on a thread of its own pinned to the card's node).
+    ///
+    /// # Errors
+    /// The card did not open — named ([`OpenFailure`]).
+    pub fn one(card: &EnumeratedCard) -> Result<Self, OpenFailure<TpWorld<1>>> {
+        let cards = PerRank::try_from_fn(|rank| {
+            let (index, pci) = (card.index(), card.pci().to_string());
+            std::thread::spawn(move || open_card(index, &pci))
+                .join()
+                .map_err(|_| OpenFailure::Panicked { rank })?
+                .map_err(|error| OpenFailure::Refused { rank, error })
+        })?;
+        Ok(WorldCards {
+            cards,
             excluded: Vec::new(),
-        }
-    }
-}
-
-/// One rank's card of a [`WorldCards`] — only a claim mints one, so a card opened as a rank's is a
-/// card its world claimed.
-#[derive(Debug)]
-pub struct WorldCard<T: ktir_superdsc::collective::Tp>(EnumeratedCard, std::marker::PhantomData<T>);
-
-impl<T: ktir_superdsc::collective::Tp> WorldCard<T> {
-    /// The claimed card's PCIe address.
-    pub fn pci(&self) -> &str {
-        self.0.pci()
+        })
     }
 }
 
 impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
-    /// ⭐ THE WORLD'S CARDS, CLAIMED ONCE — senlib-rs's claim ([`flex_rs::card_claim::claim`])
-    /// for this world's `RANKS` cards: the cards claimable at rest with the fewest switch
-    /// crossings, rank `r` on the claim's `r`-th card. A card that cannot open is refused there,
-    /// by name, not at its rank's open.
+    /// ⭐ THE WORLD'S CARDS, CLAIMED AND OPENED ONCE — PHASE 1 of the two-phase bring-up.
+    /// senlib-rs's claim ([`flex_rs::card_claim::claim`]) for this world's `RANKS` cards: the
+    /// cards claimable at rest with the fewest switch crossings, rank `r` on the claim's `r`-th
+    /// card. The claim's open IS the world's open ([`open_card`]: every chosen card at once, each
+    /// on a thread of its own pinned to its card's NUMA node, so the host buffers `Card::open`
+    /// touches first land there) and the claim hands back the cards it opened, so nothing opens
+    /// a claimed card twice — opened, closed and opened again, tp/8's cards spent ~0.9 s of every
+    /// boot on the round trip, tp/4's 0.8 s (nickm4, 2026-12-05). A card whose open refuses is
+    /// refused by the claim, by name, and the claim picks again.
     ///
     /// # Errors
-    /// [`ClaimRefusal`], by name — every refused card named with its reason.
-    pub fn claim(table: &CardTable) -> Result<Self, ClaimRefusal> {
+    /// The claim's refusal, by name — every refused card named with its reason — or the first
+    /// rank whose card's open could not be placed on its node ([`ClaimFailure`]).
+    pub fn claim(table: &CardTable) -> Result<Self, ClaimFailure<T>> {
         let needed = <T as scratchy_target_spyre::bundle_code::collective::World>::RANKS;
-        let claim = flex_rs::card_claim::claim(table, needed)?;
-        Ok(WorldCards {
-            ranks: PerRank::from_fn(|r| {
-                WorldCard(
-                    claim.ranks()[r.get() as usize].clone(),
-                    std::marker::PhantomData,
-                )
-            }),
-            excluded: claim.excluded().to_vec(),
+        // A card's own refusal is the claim's to judge (it refuses the card and picks again);
+        // the rank's placement on its node is not the card's, so it rides out as the open's
+        // answer.
+        let claim =
+            flex_rs::card_claim::claim(table, needed, |c| match open_card(c.index(), c.pci()) {
+                Err(BringUpError::Open(refusal)) => Err(refusal),
+                placed => Ok(placed),
+            })
+            .map_err(ClaimFailure::Refused)?;
+        let (opened, excluded) = claim.into_parts();
+        // The claim hands back exactly `needed` cards, in rank order.
+        let mut opened = opened.into_iter();
+        let cards = PerRank::try_from_fn(|rank| match opened.next() {
+            Some(Ok(card)) => Ok(card),
+            Some(Err(error)) => Err(OpenFailure::Refused { rank, error }),
+            None => Err(OpenFailure::Unclaimed { rank }),
         })
+        .map_err(ClaimFailure::Open)?;
+        Ok(WorldCards { cards, excluded })
     }
 
-    /// Rank by rank, each rank's card.
-    pub fn per_rank(&self) -> &PerRank<T, WorldCard<T>> {
-        &self.ranks
-    }
-
-    /// PHASE 1 of the two-phase bring-up: open the world's cards, each on its own plain thread
-    /// (their ~5.7 s bring-ups overlap). Returns the per-rank open THREADS, unjoined — a caller
-    /// overlaps the opens with its own work (the worker opens the cards while the host loads
-    /// weights) and joins through [`Self::join_opens`], which hands the cards back BY VALUE —
-    /// their owner's to place: the worker leaks them for the process, a function-scoped runner
-    /// keeps them as locals — because phase 2 ([`Self::build_all`]) borrows each card for the
-    /// life of the runtime it builds over it.
-    ///
-    /// ⭐ EACH THREAD PINS ITSELF to its card's NUMA node before opening it, so the host buffers
-    /// `Card::open` touches first land on that node.
-    pub fn open_cards(
-        &self,
-    ) -> PerRank<T, std::thread::JoinHandle<Result<flex_rs::card::Card, BringUpError>>> {
-        PerRank::<T, _>::from_fn(|r| {
-            let claimed = self.ranks.get(r);
-            let (index, pci) = (claimed.0.index(), claimed.0.pci().to_string());
-            std::thread::spawn(move || open_card(index, &pci))
-        })
-    }
-
-    /// Join phase 1's open threads, in rank order.
-    ///
-    /// # Errors
-    /// The first rank whose card did not open — named ([`OpenFailure`]).
-    pub fn join_opens(
-        open: PerRank<T, std::thread::JoinHandle<Result<flex_rs::card::Card, BringUpError>>>,
-    ) -> Result<PerRank<T, flex_rs::card::Card>, OpenFailure<T>> {
-        open.try_map_into(|rank, h| {
-            h.join()
-                .map_err(|_| OpenFailure::Panicked { rank })?
-                .map_err(|error| OpenFailure::Refused { rank, error })
-        })
-    }
-
-    /// PHASE 2 of the two-phase bring-up: build every card's runtime over the cards phase 1
-    /// opened, each on its own scoped thread (per-rank construction parallelism — those threads
-    /// close when this returns; they are NOT the serve span), joined in rank order.
+    /// PHASE 2 of the two-phase bring-up: build every card's runtime over the world's cards,
+    /// each BORROWED for the runtime's life, each on its own scoped thread (per-rank
+    /// construction parallelism — those threads close when this returns; they are NOT the
+    /// serve span), joined in rank order.
     ///
     /// `scope` is the SERVE SPAN's scope — the one `create_scheduler` parks each card's
     /// completion threads on (see [`CardRuntime::build`]), so it must outlive every runtime
@@ -673,8 +647,7 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// # Errors
     /// The first rank whose runtime does not build — named.
     pub fn build_all<'a, 'scope>(
-        &self,
-        cards: &'a PerRank<T, flex_rs::card::Card>,
+        &'a self,
         scope: &'scope std::thread::Scope<'scope, '_>,
     ) -> Result<PerRank<T, CardRuntime<'a, T>>, String>
     where
@@ -682,10 +655,8 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     {
         std::thread::scope(|build| {
             let handles = PerRank::<T, _>::from_fn(|r| {
-                let card = cards.get(r);
-                let claimed = self.ranks.get(r);
-                let (index, pci) = (claimed.0.index(), claimed.0.pci().to_string());
-                build.spawn(move || CardRuntime::build(index, &pci, card, scope))
+                let card = self.cards.get(r);
+                build.spawn(move || CardRuntime::build(card, scope))
             });
             handles.try_map_into(|r, h| {
                 h.join()
@@ -698,24 +669,21 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// PHASE 2 FOR THE WORKER: build the world's runtimes on a serve-span scope a dedicated
     /// thread hosts ([`ServeSpan`] — the worker's serve span has no frame of its own to run a
     /// scope in). The scope that `create_scheduler` parks every card's completion threads on is
-    /// the one this thread's body IS; the runtimes it returns borrow only the leaked `cards`,
+    /// the one this thread's body IS; the runtimes it returns borrow only the leaked `world`,
     /// never the scope, so they may be leaked in turn and outlive the call.
     ///
     /// Returns the span — drop it to stop every card and end the span — together with the build
     /// result. On failure the span is still live and must still be dropped (its [`Drop`] handles
     /// a failed build: the runtimes died with the error, so there is nothing to stop and nothing
     /// parked).
-    pub fn build_on_serve_span(
-        world: WorldCards<T>,
-        cards: &'static PerRank<T, flex_rs::card::Card>,
-    ) -> SpanBuild<T> {
+    pub fn build_on_serve_span(world: &'static WorldCards<T>) -> SpanBuild<T> {
         let (built_tx, built_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let host = std::thread::Builder::new()
             .name("serve-span".to_string())
             .spawn(move || {
                 std::thread::scope(|span| {
-                    let built = world.build_all(cards, span);
+                    let built = world.build_all(span);
                     // The channel-drop law: if the worker died before taking this, the send
                     // fails and DROPS the runtimes — their completion threads see their
                     // scheduler references go and exit — and the park below returns at once,
@@ -751,9 +719,9 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// (A world of one is the same claim: its card is the first senlib enumerates.)
     pub fn describe(&self) -> String {
         let ranks = self
-            .ranks
+            .cards
             .iter()
-            .map(|(r, c)| format!("r{}={}", r.get(), c.pci()))
+            .map(|(r, c)| format!("r{}={}", r.get(), c.card.pci()))
             .collect::<Vec<_>>()
             .join(" ");
         if self.excluded.is_empty() {
@@ -770,15 +738,25 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     }
 }
 
-/// Open ONE card by its PCIe address — [`WorldCards::open_cards`]'s per-rank thread body. The
-/// CALLING THREAD (phase 1's per-rank thread) pins itself to the card's NUMA node first, so the
-/// host buffers `Card::open` touches first land on that node; the card comes back BY VALUE for
-/// the owner to place, because phase 2 borrows it for the life of the runtime built over it.
-fn open_card(index: u32, pci: &str) -> Result<flex_rs::card::Card, BringUpError> {
+/// One rank's card, OPEN: the card, owned, and its index in senlib's enumeration — the
+/// `DeviceId` its runtime's streams carry ([`CardRuntime::build`]).
+#[derive(Debug)]
+pub struct OpenCard {
+    index: u32,
+    card: flex_rs::card::Card,
+}
+
+/// Open ONE card by its PCIe address — the claim's per-card open ([`WorldCards::claim`],
+/// [`WorldCards::one`]). The CALLING THREAD (the claim's per-card thread) pins itself to the
+/// card's NUMA node first, so the host buffers `Card::open` touches first land on that node;
+/// the card comes back BY VALUE for the world to own, because phase 2 borrows it for the life
+/// of the runtime built over it.
+fn open_card(index: u32, pci: &str) -> Result<OpenCard, BringUpError> {
     let cpus = CardCpus::read(pci).map_err(BringUpError::Placement)?;
     cpus.pin_current_thread().map_err(BringUpError::Pin)?;
     tracing::info!("[spyre-card] card {index} ({pci}): opened on {cpus}");
-    flex_rs::card::Card::open(pci).map_err(BringUpError::Open)
+    let card = flex_rs::card::Card::open(pci).map_err(BringUpError::Open)?;
+    Ok(OpenCard { index, card })
 }
 
 /// The pair [`WorldCards::build_on_serve_span`] returns: the span hosting every card's
@@ -855,13 +833,15 @@ impl<T: ktir_superdsc::collective::Tp> Drop for ServeSpan<T> {
     }
 }
 
-/// Why [`WorldCards::join_opens`] could not hand back a world's cards: the first rank whose
-/// card did not open.
+/// Why a world's cards could not be handed back open: the first rank whose card did not open.
 pub enum OpenFailure<T: ktir_superdsc::collective::Tp> {
     /// The rank's open thread panicked.
     Panicked { rank: Rank<T> },
     /// The rank's open refused, in the refusing layer's own error.
     Refused { rank: Rank<T>, error: BringUpError },
+    /// The claim handed back fewer cards than the world has ranks — senlib-rs's claim breaking
+    /// its own count, named at the one door from its list to the world's ranks.
+    Unclaimed { rank: Rank<T> },
 }
 
 impl<T: ktir_superdsc::collective::Tp> fmt::Display for OpenFailure<T> {
@@ -873,6 +853,12 @@ impl<T: ktir_superdsc::collective::Tp> fmt::Display for OpenFailure<T> {
             Self::Refused { rank, error } => {
                 write!(f, "open the card of rank {}: {error}", rank.get())
             }
+            Self::Unclaimed { rank } => write!(
+                f,
+                "rank {}: the claim handed back no card for it (fewer cards than {} ranks)",
+                rank.get(),
+                <T as scratchy_target_spyre::bundle_code::collective::World>::RANKS
+            ),
         }
     }
 }
@@ -889,11 +875,43 @@ impl<T: ktir_superdsc::collective::Tp> fmt::Debug for OpenFailure<T> {
                 .field("rank", &rank.get())
                 .field("error", error)
                 .finish(),
+            Self::Unclaimed { rank } => f
+                .debug_struct("Unclaimed")
+                .field("rank", &rank.get())
+                .finish(),
         }
     }
 }
 
 impl<T: ktir_superdsc::collective::Tp> std::error::Error for OpenFailure<T> {}
+
+/// Why [`WorldCards::claim`] could not hand back a world's cards, open.
+pub enum ClaimFailure<T: ktir_superdsc::collective::Tp> {
+    /// The claim refused, by name — every refused card named with its reason.
+    Refused(ClaimRefusal),
+    /// A claimed card's rank could not be handed back open.
+    Open(OpenFailure<T>),
+}
+
+impl<T: ktir_superdsc::collective::Tp> fmt::Display for ClaimFailure<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => write!(f, "{why}"),
+            Self::Open(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl<T: ktir_superdsc::collective::Tp> fmt::Debug for ClaimFailure<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(why) => f.debug_tuple("Refused").field(why).finish(),
+            Self::Open(why) => f.debug_tuple("Open").field(why).finish(),
+        }
+    }
+}
+
+impl<T: ktir_superdsc::collective::Tp> std::error::Error for ClaimFailure<T> {}
 
 /// Why a card's runtime could not be constructed — the refusing layer's own error.
 #[derive(Debug)]
@@ -2127,7 +2145,10 @@ impl<T: ktir_superdsc::collective::Tp> PeerLink<T> {
 /// route ([`flex_rs::card::Card::p2p_route_peer`], senlib's
 /// `create_iommu_mapping_for_cross_port_p2p_rdma`) for exactly the cross-root peers, at link,
 /// before the entry that names the address is installed. Same-root pairs take the direct route
-/// they have always taken; nothing about their path changes.
+/// they have always taken; nothing about their path changes. A route pins only the peer's sid
+/// regions this card's messages land through: the kernel walks a pin page by page, serially
+/// across cards however many threads ask (linked from eight threads, tp/8's link took 13.7–15.3
+/// s against 7.8 s from one), and the peer's whole aperture was ~0.2 s a pair.
 ///
 /// # Errors
 /// [`AttachRefusal`], by name.
@@ -2154,10 +2175,17 @@ pub fn link_peers<T: ktir_superdsc::collective::Tp>(
         // region-2 PCI address, from senlib's own region-address door (the vendor's
         // `initialize_p2p_address_table` value source), for the card the address names, never an
         // enumeration order. The peer's route to that address is established first: a peer under
-        // another PCIe root is unreachable until its cross-port mapping exists.
+        // another PCIe root is unreachable until its cross-port mapping exists, and the route
+        // covers the peer's sid regions this card's messages land through — every sid of this
+        // rank's ([`Sid::span_of`]) — and nothing else of its aperture.
+        let (first, last) = Sid::span_of(me);
+        let sids = flex_rs::card::SidSpan::new(
+            flex_rs::card::Sid::new(first.get()),
+            flex_rs::card::Sid::new(last.get()),
+        );
         for peer in me.peers() {
             c.card
-                .p2p_route_peer(cards.get(peer).card())
+                .p2p_route_peer(cards.get(peer).card(), sids)
                 .map_err(|why| AttachRefusal::P2pMap {
                     card: c.card.pci().to_string(),
                     peer: cards.get(peer).card.pci().to_string(),
