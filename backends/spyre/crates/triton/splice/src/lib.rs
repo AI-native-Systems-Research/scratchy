@@ -8676,11 +8676,11 @@ mod kv_pool_formats {
 
     /// What a read lowers to: its emitted descriptors, in order, each named by its op kind (its name
     /// without the buffer number it ends in) beside the device op it computes (its first
-    /// `computeOp_`'s `opFuncName`, `None` for a KTIR op), and how the scratchpad plan divided its
-    /// walk.
+    /// `computeOp_`'s `opFuncName`, `None` for a KTIR op), and how the scratchpad plan divided the
+    /// program.
     type Read = (
         Vec<(String, Option<String>)>,
-        Option<ktir_superdsc::placement::WalkDivision>,
+        Option<ktir_superdsc::placement::LxDivision>,
     );
 
     /// A program's [`Read`].

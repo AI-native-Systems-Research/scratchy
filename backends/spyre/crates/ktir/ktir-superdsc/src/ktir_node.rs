@@ -761,7 +761,7 @@ impl KtirNode {
 /// first's plan, with the first's tensors, rather than planning again around the first's own pins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkPlan {
-    pub division: Option<crate::placement::WalkDivision>,
+    pub division: Option<crate::placement::LxDivision>,
     pub pinned: Vec<crate::place::PlaceId>,
 }
 

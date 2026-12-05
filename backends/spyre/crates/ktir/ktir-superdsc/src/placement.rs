@@ -242,6 +242,15 @@ pub struct RetileDescriptor {
     pub word_length: u32,
 }
 
+/// How a tensor's writers divided it ([`BundleLayout::writers`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Written {
+    /// Every op that wrote it wrote it under this division.
+    Under(crate::work::WriterSplit),
+    /// Two ops wrote it under different divisions: no slice is one core's.
+    Divergently,
+}
+
 /// The whole-bundle memory plan: every tensor → (segment, offset, size, role),
 /// plus each segment's total packed bytes. Exported as `bundle_layout.json` for
 /// the resident executor (which allocates one region per occupied segment).
@@ -378,13 +387,19 @@ pub struct BundleLayout {
     /// emits. `None` on every real lowering.
     #[serde(skip)]
     pub lx_probe: std::cell::RefCell<Option<Vec<LxTouch>>>,
-    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a program is lowered under a plan
-    /// that divides its elementwise and reduce ops into row groups, one a core
-    /// ([`crate::work::EwDivision::Groups`]); `None` otherwise. [`Self::ew_law`] and
-    /// [`Self::reduce_rows`] read it where those ops resolve their default division, and the walk's
-    /// contractions take the form it names.
+    /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a program is lowered under a plan that
+    /// divides it ([`LxDivision`]); `None` while every op divides by its own law. [`Self::ew_law`]
+    /// and [`Self::reduce_rows`] read it where those ops resolve their default division, and the
+    /// walk's contractions take the form it names ([`Self::walk_division`]).
     #[serde(skip)]
-    pub lx_division: std::cell::Cell<Option<WalkDivision>>,
+    pub lx_division: std::cell::Cell<Option<LxDivision>>,
+    /// ⭐ EACH TENSOR'S WRITER DIVISION — `name → how its writer's cores wrote it`, for the tensors a
+    /// whole-output contraction wrote and those an elementwise op wrote under such a writer's
+    /// division ([`Self::record_writer`]). The elementwise ops that read one whole take that
+    /// division ([`Self::inherited_split`]), so the scratchpad plan can keep the value in LX.
+    /// Lowering scratch, like the planner's state.
+    #[serde(skip)]
+    pub writers: std::cell::RefCell<std::collections::BTreeMap<String, Written>>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -737,8 +752,25 @@ impl LxPlanWindow {
     }
 }
 
-/// How the scratchpad plan divides a program ([`BundleLayout::lx_division`]) — the two
-/// divisions torch-spyre's compiled walks take.
+/// ⭐ HOW THE SCRATCHPAD PLAN DIVIDES A PROGRAM ([`BundleLayout::lx_division`]) — one of the
+/// candidates [`crate::emit::lx_plan`] probes beside every op's own law, kept when it leaves fewer
+/// bytes in HBM. torch-spyre plans each op's division with the residency
+/// (`co_optimizing_lx_planning`); these are the divisions the plan co-chooses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LxDivision {
+    /// A walk's division ([`WalkDivision`]): its elementwise and reduce ops in row groups, one a
+    /// core ([`crate::work::EwDivision::Groups`]).
+    Walk(WalkDivision),
+    /// Each elementwise op that reads a contraction's output whole divides as the contraction did
+    /// ([`crate::work::EwDivision::Writer`]), so the value can stay in LX between them. Taken only
+    /// where it keeps more in LX than every op's own law: a reader's other operands, or the value's
+    /// other readers, may divide otherwise, and then the writer's division breaks a residency the
+    /// law kept.
+    Writers,
+}
+
+/// How the scratchpad plan divides a walk ([`LxDivision::Walk`]) — the two divisions
+/// torch-spyre's compiled walks take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDivision {
     /// One batch of the walk's batched contractions a core, `n` of them: its decode trip (all-heads
@@ -982,6 +1014,7 @@ impl std::hash::Hash for BundleLayout {
             lx_planned: _,
             lx_probe: _,
             lx_division: _,
+            writers: _,
             arrangements: _,
             kv_request_stride_bytes,
             num_sources,
@@ -1295,20 +1328,76 @@ impl BundleLayout {
         self.lx_probe.borrow().is_some() || names.into_iter().any(|n| self.lx_core_local(n))
     }
 
-    /// The division an elementwise op under the law takes: the scratchpad plan's row groups while it
-    /// is in force ([`Self::lx_division`]), else the law's own resolution.
-    pub fn ew_law(&self, stick_major: bool, core_local: bool) -> crate::work::EwDivision {
+    /// The walk division the scratchpad plan holds the program under, if it holds one.
+    pub fn walk_division(&self) -> Option<WalkDivision> {
         match self.lx_division.get() {
-            Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
-            None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
+            Some(LxDivision::Walk(d)) => Some(d),
+            Some(LxDivision::Writers) | None => None,
         }
+    }
+
+    /// The division an elementwise op under the law takes: the scratchpad plan's row groups under a
+    /// walk division; under [`LxDivision::Writers`], the law offered the division of the writer whose
+    /// output the op reads whole (`writer`, [`Self::inherited_split`];
+    /// [`crate::work::EwDivision::resolve_with`]); else the law's own resolution.
+    pub fn ew_law(
+        &self,
+        stick_major: bool,
+        core_local: bool,
+        writer: Option<crate::work::WriterSplit>,
+    ) -> crate::work::EwDivision {
+        use crate::work::EwDivision;
+        match self.lx_division.get() {
+            Some(LxDivision::Walk(d)) => EwDivision::Groups(d.row_groups()),
+            Some(LxDivision::Writers) => {
+                EwDivision::Law.resolve_with(stick_major, core_local, writer)
+            }
+            None => EwDivision::Law.resolve(stick_major, core_local),
+        }
+    }
+
+    /// ⭐ RECORD HOW `name` WAS WRITTEN — the one statement of a tensor's writer division
+    /// ([`crate::work::WriterSplit`]), made where the writer is emitted: a whole-output contraction
+    /// ([`crate::emit::emit_sdsc_tiled`]) or an elementwise op that took such a writer's division
+    /// ([`crate::work::EwDivision::Writer`]). A tensor two writers wrote under different divisions
+    /// was written [`Written::Divergently`], so no reader inherits either.
+    pub fn record_writer(&self, name: &str, split: crate::work::WriterSplit) {
+        let mut writers = self.writers.borrow_mut();
+        let written = match writers.get(name) {
+            None => Written::Under(split),
+            Some(Written::Under(s)) if *s == split => return,
+            Some(_) => Written::Divergently,
+        };
+        writers.insert(name.to_string(), written);
+    }
+
+    /// The writer division elementwise `op` inherits from the operands it reads whole (`inputs`):
+    /// `Some` when at least one of them has a recorded writer, every one that has agrees, and that
+    /// writer's division fits the op ([`crate::work::WriterSplit::fits`]).
+    pub fn inherited_split<'a>(
+        &self,
+        op: &crate::ir::island::tile_op::TileOp,
+        inputs: impl IntoIterator<Item = &'a str>,
+    ) -> Option<crate::work::WriterSplit> {
+        let writers = self.writers.borrow();
+        let mut found: Option<crate::work::WriterSplit> = None;
+        for name in inputs {
+            match (writers.get(name), found) {
+                (None, _) => {}
+                (Some(Written::Divergently), _) => return None,
+                (Some(Written::Under(s)), None) => found = Some(*s),
+                (Some(Written::Under(s)), Some(f)) if *s == f => {}
+                (Some(Written::Under(_)), Some(_)) => return None,
+            }
+        }
+        found.filter(|s| s.fits(op))
     }
 
     /// The division a row-wise reduce takes: the scratchpad plan's row groups while it is in force,
     /// else rows first.
     pub fn reduce_rows(&self) -> crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision {
         use crate::ir::bridge::tiled_op_sdsc_op::reduce::ReduceDivision;
-        self.lx_division.get().map_or(ReduceDivision::Rows, |d| {
+        self.walk_division().map_or(ReduceDivision::Rows, |d| {
             ReduceDivision::Groups(d.row_groups())
         })
     }
@@ -2075,5 +2164,87 @@ mod row_outermost_tests {
             (8, 128, Df::Fp8),
             "a float8 pool keeps its format"
         );
+    }
+}
+
+#[cfg(test)]
+mod writer_division_tests {
+    use super::{BundleLayout, LxDivision, WalkDivision};
+    use crate::ir::island::tile_op::{TileOp, TileOpKind};
+    use crate::superdsc_opspec::{CoreBudget, Df, ItDim, WorkPlan};
+    use crate::wire::Dim;
+    use crate::work::{EwDivision, WriterSplit};
+    use crate::work_split::Splits;
+
+    fn dim(dim: Dim, size: u32, is_reduction: bool, is_stick: bool) -> ItDim {
+        ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
+            is_reduction,
+            is_stick,
+            df: Df::Fp16,
+        }
+    }
+
+    fn writer(cuts: &[(Dim, u32)]) -> WriterSplit {
+        let dims = [
+            dim(Dim::Mb, 512, false, false),
+            dim(Dim::Out, 4096, false, true),
+            dim(Dim::In, 1024, true, true),
+        ];
+        let cuts = Splits::of(cuts);
+        let plan = WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| cuts).expect("a lawful cut");
+        WriterSplit::of_contraction(&plan).expect("a whole-output writer")
+    }
+
+    fn reader() -> TileOp {
+        TileOp::new(
+            TileOpKind::PointwiseOrReduce { n_operands: 3 },
+            &[dim(Dim::Mb, 512, false, false), dim(Dim::Out, 4096, false, true)],
+            Df::Fp16,
+        )
+    }
+
+    #[test]
+    fn a_stick_major_reader_inherits_and_hands_it_on() {
+        let l = BundleLayout::default();
+        let w = writer(&[(Dim::Mb, 4), (Dim::Out, 8)]);
+        l.record_writer("raw", w);
+        let inherited = l.inherited_split(&reader(), ["raw", "unwritten"]);
+        assert_eq!(inherited, Some(w));
+        // Only under the plan's writers division: every op's own law keeps its own.
+        assert_eq!(l.ew_law(true, false, inherited), EwDivision::SticksFirst);
+        l.lx_division.set(Some(LxDivision::Writers));
+        assert_eq!(l.ew_law(true, false, inherited), EwDivision::Writer(w));
+        // Core-local operands too: the plan probed under the writer's division, so its pins are
+        // that division's slices.
+        assert_eq!(l.ew_law(true, true, inherited), EwDivision::Writer(w));
+        // A walk's row groups are their own division, whoever wrote the operand.
+        l.lx_division.set(Some(LxDivision::Walk(WalkDivision::Batches(8))));
+        assert_eq!(l.ew_law(true, false, inherited), EwDivision::Groups(8));
+        l.lx_division.set(Some(LxDivision::Writers));
+        // A flat presentation never takes the writer's `out` cut.
+        assert_eq!(l.ew_law(false, false, inherited), EwDivision::RowsFirst);
+        // What the reader wrote under it, its own reader inherits.
+        l.record_writer("dequantized", w);
+        assert_eq!(l.inherited_split(&reader(), ["dequantized"]), Some(w));
+    }
+
+    #[test]
+    fn no_writer_or_disagreeing_writers_leave_the_law() {
+        let l = BundleLayout::default();
+        assert_eq!(l.inherited_split(&reader(), ["unwritten"]), None);
+        assert_eq!(l.ew_law(true, false, None), EwDivision::SticksFirst);
+        let (a, b) = (
+            writer(&[(Dim::Mb, 4), (Dim::Out, 8)]),
+            writer(&[(Dim::Mb, 8), (Dim::Out, 4)]),
+        );
+        // Two operands written under different divisions: the reader keeps the law.
+        l.record_writer("x", a);
+        l.record_writer("y", b);
+        assert_eq!(l.inherited_split(&reader(), ["x", "y"]), None);
+        // One tensor written twice, differently: it has no writer division at all.
+        l.record_writer("x", b);
+        assert_eq!(l.inherited_split(&reader(), ["x"]), None);
     }
 }

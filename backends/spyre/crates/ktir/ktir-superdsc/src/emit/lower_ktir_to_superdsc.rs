@@ -6627,7 +6627,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
     if let BatchFrame::HeadsInner { fold } = activation {
         let Some(crate::placement::WalkDivision::HeadsInner { chunks }) =
-            layout.and_then(|l| l.lx_division.get())
+            layout.and_then(|l| l.walk_division())
         else {
             return err(format!(
                 "{name}: a query-row-major contraction outside the plan that holds the walk so"
@@ -6657,7 +6657,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // LX — torch-spyre's own decode trip. The plan takes the division only if it keeps the kernel
     // core-local; the probe says the form needs it, and the real lowering refuses it otherwise.
     if let Some(l) = layout
-        && l.lx_division.get() == Some(crate::placement::WalkDivision::Batches(batch))
+        && l.walk_division() == Some(crate::placement::WalkDivision::Batches(batch))
         && activation == BatchFrame::Flat
     {
         let w_name = w.name();
@@ -6835,7 +6835,7 @@ pub fn batch_transpose<T: crate::collective::Tp>(
     // law ([`super::restickify_batched_serves`]); a batch it cannot serve (the batch-1 transpose
     // under the prompt trip) takes the per-batch loop, one op at one batch.
     if super::restickify_batched_serves(batch)
-        && layout.is_some_and(|l| l.lx_division.get().is_some_and(|d| d.one_op_over(batch)))
+        && layout.is_some_and(|l| l.walk_division().is_some_and(|d| d.one_op_over(batch)))
     {
         return Ok(vec![
             super::try_assemble_restickify_transpose_batched(
@@ -10455,11 +10455,9 @@ mod batch_transpose_tests {
     #[test]
     fn a_batch_of_one_under_the_prompt_plan_is_one_restickify_not_a_refusal() {
         let layout = BundleLayout::default();
-        layout
-            .lx_division
-            .set(Some(crate::placement::WalkDivision::HeadsInner {
-                chunks: 4,
-            }));
+        layout.lx_division.set(Some(crate::placement::LxDivision::Walk(
+            crate::placement::WalkDivision::HeadsInner { chunks: 4 },
+        )));
         // Both sides declared to the layout — the 2-D door mints the whole-buffer window.
         layout.synth(crate::place::SynthId::Act(5), &[64, 128]);
         layout.synth(crate::place::SynthId::Act(6), &[128, 64]);

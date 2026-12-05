@@ -5210,6 +5210,11 @@ impl OpSpec {
     }
 
     /// The output operand — the last arg, which exists because [`Self::new`] took it.
+    pub fn output(&self) -> &AnyTensorArg {
+        &self.args[self.args.len() - 1]
+    }
+
+    /// The output operand, mutably — the same last arg as [`Self::output`].
     pub fn output_mut(&mut self) -> &mut AnyTensorArg {
         let last = self.args.len() - 1;
         &mut self.args[last]

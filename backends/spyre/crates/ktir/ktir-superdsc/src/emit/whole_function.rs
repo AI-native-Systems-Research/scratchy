@@ -5102,7 +5102,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
     let mut head_geom: Option<HeadGeometry> = None;
     let heads_inner = layout.is_some_and(|l| {
         matches!(
-            l.lx_division.get(),
+            l.walk_division(),
             Some(crate::placement::WalkDivision::HeadsInner { .. })
         )
     });
@@ -7988,8 +7988,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
                 } if batch_e.get() > 1
                     && !layout
-                        .lx_division
-                        .get()
+                        .walk_division()
                         .is_some_and(|d| d.one_op_over(batch_e.get()))
                     && per_op
                         .first()
