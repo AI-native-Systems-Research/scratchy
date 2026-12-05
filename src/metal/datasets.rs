@@ -1146,9 +1146,9 @@ fn summary_map(
                 if ours.energy.is_none() || theirs.energy.is_none() {
                     return Err("no energy on one side".into());
                 }
-                // The EDP of a right answer: the scored requests' summed time and summed energy
-                // over that time's span, each over the right answers, so a wrong one counts
-                // against the side ([`buckets::time_joules_per_right_in`], [`buckets::joules`]).
+                // The EDP of a right answer: the scored requests' summed energy over that time's
+                // span over the right answers, so a wrong one counts against the side, times
+                // their time a request ([`buckets::time_joules_per_right_in`], [`buckets::joules`]).
                 // A side that kept no such energy has none to multiply, so no square, and the
                 // square says which.
                 if buckets::joules(ours, timing).is_none()
@@ -1418,9 +1418,9 @@ impl Scale {
                     "; "
                     a { href: EDP_SOURCES[1].1, "{EDP_SOURCES[1].0}" }
                     "). Each square compares scratchy's EDP per right answer against oMLX's: the \
-                     time all the answered requests took, over the right answers, times the energy \
-                     they spent, over the right answers. A wrong answer's time and energy are spent \
-                     and buy nothing, so they count against the engine that gave it."
+                     energy all the answered requests spent, over the right answers, times the time \
+                     a request took. A wrong answer's energy is spent and buys nothing, so it counts \
+                     against the engine that gave it."
                 }
             },
             Scale::Performance => rsx! {
