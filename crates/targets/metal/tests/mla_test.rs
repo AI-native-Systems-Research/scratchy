@@ -908,9 +908,11 @@ fn mla_attend_matches_reference() {
     });
     let shipped: Vec<_> = shipped.collect();
     // GLM-4.7-Flash's decode tiling, the one its decode runs, stated as well as derived.
-    assert!(shipped
-        .iter()
-        .any(|&(g, h, s, p)| g.latent == glm.latent && (h, s, p) == (1, 8, 8)));
+    assert!(
+        shipped
+            .iter()
+            .any(|&(g, h, s, p)| g.latent == glm.latent && (h, s, p) == (1, 8, 8))
+    );
     for (g, heads_per_tg, simdgroups, parts) in shipped.into_iter().chain([
         (small, 2usize, 32usize, 1usize),
         (small, 4, 2, 3),
@@ -991,9 +993,9 @@ fn mla_attend_matches_reference() {
                 }
             }
             let what = format!(
-            "mla_attend {reach:?} heads={} per_tg={heads_per_tg} simdgroups={simdgroups} parts={parts}",
-            g.heads
-        );
+                "mla_attend {reach:?} heads={} per_tg={heads_per_tg} simdgroups={simdgroups} parts={parts}",
+                g.heads
+            );
             assert_close(&what, &BF16.decode(&out, case.want.len()), &case.want);
             if reach == MlaReach::Prefix {
                 assert_lse(&what, &lse, &case.want_lse);

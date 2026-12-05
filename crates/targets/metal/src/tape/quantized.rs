@@ -832,7 +832,11 @@ impl QmmNNax {
         let format = qmm_n::AFFINE_QMM_N_FORMATS[simdgroup.0];
         let whole = n.is_multiple_of(Self::TILE) && k.is_multiple_of(Self::TILE);
         whole
-            .then(|| qmm_n::AFFINE_QMM_N_NAX_FORMATS.iter().position(|f| *f == format))
+            .then(|| {
+                qmm_n::AFFINE_QMM_N_NAX_FORMATS
+                    .iter()
+                    .position(|f| *f == format)
+            })
             .flatten()
             .map(Self)
     }

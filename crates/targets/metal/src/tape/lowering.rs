@@ -1066,11 +1066,7 @@ fn mla_attend(
     let attend = LoweredCommand {
         kernel: KernelId::MlaAttend,
         library: "mla",
-        function: pick_specialized_symbol(
-            "mla_attend_f16",
-            "mla_attend_bf16",
-            p.act_dtype(),
-        ),
+        function: pick_specialized_symbol("mla_attend_f16", "mla_attend_bf16", p.act_dtype()),
         constants: constants(),
         dispatch: DispatchShape {
             threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
@@ -1141,8 +1137,7 @@ fn mla_own_rows(
     let (heads, latent) = (mla.heads().get(), mla.latent().get());
     let (nope, head) = (mla.nope().get(), mla.q_head());
     let nax = profile.filter(|p| crate::targets::is_nax_capable(p.generation));
-    let tile =
-        nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, cache.block_size.get()));
+    let tile = nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, cache.block_size.get()));
     let runtime = |kind, binding_index| Binding::Runtime {
         kind,
         binding_index,
@@ -1197,8 +1192,8 @@ fn mla_own_rows(
                       n: u32,
                       out_at: u32,
                       out_stride| {
-        let mut bindings = affine_weight_bindings(ix, super::ids::LayerId(layer.0 + layer_offset))
-            .to_vec();
+        let mut bindings =
+            affine_weight_bindings(ix, super::ids::LayerId(layer.0 + layer_offset)).to_vec();
         bindings.extend([
             Binding::ArenaSlot {
                 slot: latent_slot,
@@ -1243,7 +1238,15 @@ fn mla_own_rows(
             qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, nope, heads),
         ),
     };
-    let k = decompress(keys, f.embed, k_kernel, k_shape, nope, k_at, Some(RowStride(head)));
+    let k = decompress(
+        keys,
+        f.embed,
+        k_kernel,
+        k_shape,
+        nope,
+        k_at,
+        Some(RowStride(head)),
+    );
     // The values: the output unembedding's own matmul, of the step's latents.
     let crate::tape::step::AffineHead { group_size, bits } = f.values;
     let v_kernel = match nax {
@@ -6317,8 +6320,15 @@ fn lower_one(
                 splitk_scratch_bytes,
             )?;
             let unembedding = f.unembedding();
-            let unembed =
-                lower_head_matmul(p, profile, &unembedding, weights, eff_m, bucket_m, layer_offset)?;
+            let unembed = lower_head_matmul(
+                p,
+                profile,
+                &unembedding,
+                weights,
+                eff_m,
+                bucket_m,
+                layer_offset,
+            )?;
             let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
             let own = mla_own_rows(
                 p,
@@ -6333,7 +6343,10 @@ fn lower_one(
                 moe_scratch_bytes,
             )?;
             commands.extend(dispatched(
-                prefix.into_iter().chain(std::iter::once(unembed)).chain(own),
+                prefix
+                    .into_iter()
+                    .chain(std::iter::once(unembed))
+                    .chain(own),
             )?);
             return Ok(commands);
         }

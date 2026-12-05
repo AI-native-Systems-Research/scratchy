@@ -272,7 +272,12 @@ pub struct MlaForm {
 impl MlaForm {
     /// Whether the form takes an attention of geometry `mla` whose query embedding and output
     /// unembedding are of `embed` and `unembed`.
-    pub fn takes(&self, mla: scratchy_ir::model_facts::Mla, embed: GemmWeight, unembed: GemmWeight) -> bool {
+    pub fn takes(
+        &self,
+        mla: scratchy_ir::model_facts::Mla,
+        embed: GemmWeight,
+        unembed: GemmWeight,
+    ) -> bool {
         let format = |w: GemmWeight| match w {
             GemmWeight::Affine { affine } => self.formats.contains(&AffineFormat {
                 bits: affine.bits().get(),
