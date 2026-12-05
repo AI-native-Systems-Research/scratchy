@@ -977,10 +977,10 @@ pub(crate) struct ForwardLauncher<'a> {
     )>,
     /// ⭐⭐⭐ THE STICKS THIS LAUNCH HANDS TO THE CARD — filled by the ChainSeed skip below.
     /// An `OnCard` launch's sticks are the CARD'S: the previous step's ChainStage writes them,
-    /// and the executor's persistent bind maps must let them go, or every later submit's
-    /// refill re-uploads the last `Host` seed over the card's own pick before the gather
-    /// reads it (the stuck-seed repetition, pinned on card 2026-10-27). The caller walks
-    /// this list through [`SuperDscSession::hand_to_card`] after the tape plays.
+    /// and this launch binds no seed, so its step sends nothing over them. The caller walks
+    /// this list through [`SuperDscSession::hand_to_card`] after the tape plays, which names
+    /// the card as the sticks' writer for the executor's completeness walk — without it the
+    /// launch is refused for a source no step filled.
     pub(crate) card_owned_sticks: Vec<scratchy_target_spyre::bundle_code::PlaceId>,
     /// Set when the tape's device step runs; the caller reads the logits from there.
     pub(crate) launched: bool,
@@ -1001,13 +1001,11 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
         // need the PREVIOUS step's pick before this launch's submit — the drain fence the seed
         // law exists to delete.
         //
-        // ⛔⛔⛔ AND THE SKIP MUST GO FURTHER THAN "STAGE NOTHING". A previous `Host` launch's
-        // seed bind sits in the executor's PERSISTENT maps (`bind_input_raw` lands in `bound`),
-        // and the refill re-sends every unkeyed `bound` entry on EVERY submit — so an `OnCard`
-        // launch that only skips staging would have its preamble H2D overwrite the sticks with
-        // the LAST host seed every step, erasing the card's own ChainStage pick before the
-        // gather reads it. The skip therefore NAMES the two sticks for the caller to hand to
-        // the card ([`Self::card_owned_sticks`]).
+        // ⛔⛔⛔ AND THE SKIP GOES FURTHER THAN "STAGE NOTHING". A step sends only what it binds,
+        // so the skipped seed leaves the card's own ChainStage pick in place; but the executor's
+        // completeness walk must learn who wrote the sticks, or it refuses the launch for a
+        // source no step filled. The skip therefore NAMES the two sticks for the caller to hand
+        // to the card ([`Self::card_owned_sticks`]).
         if step.kernel == scratchy_target_spyre::forward_tape::ForwardKernel::ChainSeed
             && self.inputs.chain_seeds.is_none()
         {
@@ -1077,9 +1075,10 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
                 // output is Owned, a constant table is Borrowed — so it passes straight through.
                 self.acts.push((tensor, v))
             }
-            // ⛔ ITS OWN LIST, AND ITS OWN BIND CALL. Routing int32 entries through `acts` would
+            // ⛔ ITS OWN LIST, AND ITS OWN ENCODING. Routing int32 entries through `acts` would
             // round every address through an f32 and then re-encode it as fp16 — a valid, different
-            // page number, fluent output from another row's keys. See `Executor::bind_input_raw`.
+            // page number, fluent output from another row's keys. The step packs them verbatim
+            // (`StepSource::Raw`).
             scratchy_target_spyre::forward_tape::Staged::I32(bytes) => {
                 self.acts_i32.push((tensor, bytes));
             }
@@ -1980,14 +1979,12 @@ mod pad_clamp_tests {
     }
 
     /// ⭐⭐⭐ THE ONCARD HAND-OFF'S OWN PIN (card-pinned 2026-10-27): an `OnCard` decode
-    /// launch must NAME its two sticks for the caller to hand to the card, because the
-    /// executor's refill re-sends every unkeyed `bound` entry on every submit — a
-    /// previous `Host` launch's seed bind left in the maps would overwrite the card's own
-    /// ChainStage pick before the gather reads it (the stuck-seed repetition: every
-    /// batched text from the third token on was the seed token re-emitted, while solo —
-    /// which re-seeds `Host` every step — stayed byte-identical). The skip is the launch's
-    /// ONE fact about the sticks, exactly as the held causal key is its one fact about
-    /// the mask.
+    /// launch binds no seed (a host seed over the card's own ChainStage pick is the stuck-seed
+    /// repetition: every batched text from the third token on was the seed token re-emitted,
+    /// while solo — which re-seeds `Host` every step — stayed byte-identical), and must NAME
+    /// its two sticks for the caller to hand to the card, so the executor's completeness walk
+    /// knows the card wrote them. A `Host` launch names none. The skip is the launch's ONE fact
+    /// about the sticks.
     #[test]
     fn an_oncard_launch_names_its_sticks_and_a_host_launch_names_none() {
         use scratchy_subtile::host_tape::{HostTape, play};

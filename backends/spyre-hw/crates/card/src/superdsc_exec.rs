@@ -32,7 +32,7 @@ use crate::runtime::{
     BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
     HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
-use crate::step_stage::{StagedRun, StepView};
+use crate::step_stage::{Seat, StagedRun, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
     self as bundle, KernelWeight, KvBank, NUM_SEGMENTS, Placement, SweptCols,
@@ -3080,8 +3080,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // enacted for its bytes. Staging was their last reader (it walked them into the
         // scratch), but their PRESENCE in `bound` is also what `binds_resident` — the
         // session rule the send loop above routed by — keys on, so they ride until the boot
-        // wave is done and leave with it. After this, `bound` holds only what a step can
-        // bind; nothing boot-staged is reachable from the session.
+        // wave is done and leave with it. After this, nothing boot-staged is reachable from the
+        // session.
         for nm in &self.weight_ids {
             self.bound.remove(nm);
         }
@@ -4753,7 +4753,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// line and the submit/prefix/RB timer reports (`SCRATCHY_SDSC_PHASE_TIME`), and the leak
     /// probe (`SCRATCHY_SDSC_RESET_PROBE`). RB attribution rides the pick's collect
     /// ([`Self::finish_deferred_read_with`]), where the forward's records have landed.
-    pub fn submit_step(
+    pub(crate) fn submit_step(
         &mut self,
         step: StepView<'_, T>,
         reader: &mut Option<ReadSignal>,
@@ -5138,35 +5138,46 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     //  Selftest entry points (opt-in bisection; NOT a run path)
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Send `step`'s inputs, then run ONLY the prefix program, leaving every tid resident for
-    /// read-back so the caller can compare each to the `eval_dag` golden. The run waits its whole
-    /// stream out before it returns, so the sends out of `step` have executed by then and its
-    /// pack is the caller's again.
-    pub fn run_prefix_only(&mut self, step: StepView<'_, T>) -> Result<()> {
+    /// Pack `binds` as one step, send them, then run ONLY the prefix program, leaving every tid
+    /// resident for read-back so the caller can compare each to the `eval_dag` golden.
+    ///
+    /// ⭐ THE RUN OWNS THE STEP'S PACK, AND THE PACK DIES ONLY AFTER THE STREAM IS WAITED OUT, ON
+    /// EVERY ARM: a send or a launch that fails can leave earlier sends queued that still read
+    /// the pack's mapping, so the wait comes before the run's own error is handed back. No caller
+    /// ever holds the bytes a card may still be reading, so none can rewrite them.
+    pub fn run_prefix_only(&mut self, binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<()> {
         if !self.prepared {
             bail!("run_prefix_only before prepare");
         }
+        let mut pack = StepPack::new();
+        pack.pack(binds)?;
+        let step = pack.view();
         self.take_step_binds(&step);
         let mut reader = None;
-        self.refill_activations(&step, &mut reader, Diag::get())?;
         let zero = [0u64; NUM_SEGMENTS];
         let (sel, bank) = match self.rolled.as_ref() {
             Some(r) => (ListSel::Prefix, r.prefix_weight_bank),
             None => (ListSel::Body(0), 0),
         };
-        self.launch_list(
-            sel,
-            LaunchWhere {
-                byte_off: zero,
-                weight_bank: bank,
-                kv_bank: KvBank::BASE,
-                requests: fold_plan::Requests::default(),
-            },
-            None,
-        )?;
-        self.launches()
+        let ran = self
+            .refill_activations(&step, &mut reader, Diag::get())
+            .and_then(|_| {
+                self.launch_list(
+                    sel,
+                    LaunchWhere {
+                        byte_off: zero,
+                        weight_bank: bank,
+                        kv_bank: KvBank::BASE,
+                        requests: fold_plan::Requests::default(),
+                    },
+                    None,
+                )
+            });
+        let waited = self
+            .launches()
             .synchronize()
-            .map_err(|e| anyhow!("run_prefix_only sync: {e}"))
+            .map_err(|e| anyhow!("run_prefix_only sync: {e}"));
+        ran.and(waited)
     }
 
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -6736,7 +6747,7 @@ mod tests {
     /// second bind of the same id on the same seat in one step leaves one run, the later bytes.
     #[test]
     fn a_seed_is_its_own_cards_and_a_rebind_replaces() {
-        use crate::step_stage::{Seat, StepPack, StepSource};
+        use crate::step_stage::StepSource;
         use ktir_superdsc::collective::Rank;
         type W = ktir_superdsc::collective::TpWorld<2>;
         let (r0, r1) = (Rank::<W>::of::<0>(), Rank::<W>::of::<1>());

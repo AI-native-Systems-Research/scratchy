@@ -3036,18 +3036,10 @@ impl SpyreWorker {
                     decode_ladder.push(rung);
                 }
                 decode_ladder.sort_by_key(|r| r.seqs);
-                // ⭐ THE ACTIVATION SHADOWS' PAGES FAULT AT THE WRITE THAT FIRST TOUCHES THEM. The
-                // load faults only what it wrote (the staging walks, the keyed binds); a request's
-                // first bind faults its own pages at its own moment, and only those. The eager door
-                // that used to live here (#673) faulted every chunk session's WHOLE shadow at load —
-                // born at 18-38 ms over 115-160 MB, but the ladder's reservations grew ~12x and
-                // rank with the world: measured 2026-11-12 on nickm5, 1.3 GB / 642 ms at k=1 and
-                // 10.9 GB / 3.5 s at tp/8, 86% of it per-request bind space no load-time write ever
-                // touches — and the host fault path is SERIALIZED at ~2 GB/s no matter the thread
-                // count (a 36-thread fault of 10 GB ran at the same 1.5 GB/s one thread does), so
-                // the bytes cannot be faulted faster, only fewer. A first ~1k request binds ~3-5 MB
-                // per session — milliseconds of demand faults — against seconds of every boot and
-                // 10.9 GB of RSS the door cost at tp/8.
+                // ⭐ NO SESSION HOLDS A STEP'S HOST BYTES. Every session's steps pack into the
+                // world's one step stage (`stage` below, two slots taken in turn), so its pages
+                // fault at the first steps that write them and every later step reuses them; the
+                // load faults nothing per session for a request's binds.
                 let sb = SuperDscBundle {
                     decode: ss,
                     decode_rungs: decode_ladder,

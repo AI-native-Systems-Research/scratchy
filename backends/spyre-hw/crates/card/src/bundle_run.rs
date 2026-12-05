@@ -918,8 +918,8 @@ fn run_loaded(
     }
 
     // ⛔⛔⛔ AFTER `prepare`: a step binds into a prepared session (`place_step` refuses one that is
-    // not). The run's inputs are one step, packed here and sent by `run_prefix_only`, which waits
-    // its stream out before it returns — so the pack outlives its sends by that wait.
+    // not). The run's inputs are one step, measured here and packed and sent by `run_prefix_only`,
+    // which owns the pack through its stream's wait.
     let mut sources: Vec<(u32, Vec<u8>, bool, String)> = Vec::new();
     for (tid, payload) in inputs.iter().filter(|(t, _)| !is_weight(**t)) {
         let bytes = payload.bytes(*tid)?;
@@ -954,21 +954,10 @@ fn run_loaded(
             binds.push((placed, crate::step_stage::Seat::Every));
         }
     }
-    let mut pack = crate::step_stage::StepPack::<Alone>::new();
-    pack.pack(binds)?;
 
-    // ⛔ BEFORE `prepare`, AND NOT OPTIONAL EVEN WITH NO WEIGHTS. `stage_weights` is where the HOST
-    // SHADOWS are sized (`seg_host[i] = vec![0; segment_bytes[i]]`), and a read-back goes through the
-    // shadow: without this the output segment's shadow is empty, `d2h_seg_clamped` brings back 0
-    // bytes, and `read_tensor` returns an EMPTY buffer from a launch that otherwise reports success.
-    // Measured exactly that way before this call existed.
-
-    // ⛔ NOT `run_full`: its own doc says "only a ROLLED bundle has those seams, so an unrolled one
-    // reports `false`" — and it reports it by returning `Ok(false)` having launched NOTHING, which is
-    // exactly what this launcher measured first (segments unsized, an empty read-back, exit 0).
-    // `run_prefix_only` takes `ListSel::Body` for an unrolled bundle, which is what a single-kernel
-    // bundle IS: one body, no prefix/suffix seams, no per-layer advance.
-    exec.run_prefix_only(pack.view())?;
+    // `run_prefix_only` launches `ListSel::Body` for an unrolled bundle, which is what a
+    // single-kernel bundle IS: one body, no prefix/suffix seams, no per-layer advance.
+    exec.run_prefix_only(binds)?;
 
     // ⭐ ALSO READ THE INTERMEDIATES. Which STAGE diverges is not visible in the final tensor, and the
     // producer's `placements.json` now lists every synthetic with its segment and offset — so a

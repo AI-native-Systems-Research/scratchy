@@ -154,10 +154,13 @@ pub struct StepPack<T: Tp> {
 }
 
 impl<T: Tp> StepPack<T> {
-    /// An empty pack. The stage's slots are two of these; a launch that waits its own stream out
-    /// before it returns (a one-kernel run) packs into one of its own, which outlives its sends
-    /// by that wait.
-    pub fn new() -> Self {
+    /// An empty pack — made only where its sends' reads are waited before it is rewritten or
+    /// dropped: the stage's two slots (rewritten only through [`StepStage::quiet`]), and the one
+    /// pack a one-kernel run owns through its stream's wait
+    /// ([`crate::superdsc_exec::Executor::run_prefix_only`]). A card's DMA reads the pack's
+    /// mapping when the card plays it, and a rewrite can move that mapping, so no other holder
+    /// of a pack is expressible outside this crate.
+    pub(crate) fn new() -> Self {
         Self {
             bytes: HostBuf::empty(),
             end: 0,
@@ -238,12 +241,6 @@ impl<T: Tp> StepPack<T> {
     }
 }
 
-impl<T: Tp> Default for StepPack<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Each card's latch on its last send out of one slot — the slot is quiet once every one has
 /// fired. `None` for a card that has sent nothing from it since it was last quiet.
 pub type SlotReaders<T> = PerRank<T, Option<ReadSignal>>;
@@ -280,7 +277,7 @@ impl<T: Tp> StepStage<T> {
     /// pack exist for writing: a pack is unreachable while a card may still be reading its bytes.
     /// The turn passes to the other slot here. Hands back the pack and the readers the step's
     /// refills record into.
-    pub fn quiet(
+    pub(crate) fn quiet(
         &mut self,
         mut park: impl FnMut(Rank<T>, &ReadSignal) -> anyhow::Result<()>,
     ) -> anyhow::Result<(&mut StepPack<T>, &mut SlotReaders<T>)> {
