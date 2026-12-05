@@ -379,6 +379,8 @@ pub enum MetalStep {
     RowProgram(Box<RowProgram>),
     /// A one-row step's decode attention that runs its KV writer (`MetalFusion::RopedAttention`).
     RopedAttention(Box<RopedAttention>),
+    /// An MLA attention in its un-absorbed form (`MetalFusion::UnabsorbedMla`).
+    MlaUnabsorbed(Box<MlaUnabsorbed>),
 }
 
 /// A multi-head latent attention's geometry: the model facts' own value.
@@ -470,6 +472,68 @@ pub struct RopedAttention {
     pub writer: MetalStep,
     pub attention: MetalStep,
     pub writer_sources: usize,
+}
+
+/// An MLA attention's un-absorbed form: its cache `writer` (a [`MetalStep::MlaAppend`]), its
+/// absorbed `attention` ([`MetalStep::MlaAttend`]) over each sequence's cached prefix alone, and
+/// the output unembedding it ends in, of the prefix's attention into the unembedding's buffer.
+/// Then the step's own rows: their latents (the writer's input) decompressed per head into keys,
+/// through the query embedding's weight (`keys`, at `embed`), whose rope parts are the writer's
+/// rotated keys, and into values, through the unembedding's weight (`values`); and a dense
+/// attention over them, its softmax continuing the prefix's (from its log-sum-exp), into the
+/// unembedding's buffer. The row's first `writer_sources` weight sources are the writer's; the
+/// rest are the unembedding's weight, then the query embedding's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlaUnabsorbed {
+    pub writer: MetalStep,
+    pub attention: MetalStep,
+    pub unembed: MlaUnembed,
+    pub values: AffineHead,
+    pub keys: super::quantized::QmmN,
+    pub embed: LayerId,
+    pub writer_sources: usize,
+}
+
+/// An MLA output unembedding's per-head matmul, its weight's format apart ([`AffineHead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlaUnembed {
+    pub input: Slot,
+    pub output: Slot,
+    pub layer: LayerId,
+    pub heads: super::ids::NumQHeads,
+    pub lanes: HeadLanes,
+    pub n: NDim,
+}
+
+/// An MLX-affine per-head weight's format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffineHead {
+    pub group_size: AffineGroupSize,
+    pub bits: AffineBits,
+}
+
+impl MlaUnabsorbed {
+    /// The unembedding of the prefix's attention, as it lowers on its own.
+    pub fn unembedding(&self) -> HeadMatmul {
+        let MlaUnembed {
+            input,
+            output,
+            layer,
+            heads,
+            lanes,
+            n,
+        } = self.unembed;
+        let AffineHead { group_size, bits } = self.values;
+        HeadMatmul {
+            input,
+            output,
+            layer,
+            heads,
+            lanes,
+            n,
+            weight: HeadWeight::Affine { group_size, bits },
+        }
+    }
 }
 
 /// The instructions a row program holds, at most.
@@ -765,6 +829,12 @@ impl MetalStep {
         if let MetalStep::RopedAttention(f) = &mut self {
             f.writer = f.writer.clone().advanced(by);
         }
+        // So do an un-absorbed MLA's writer and its weights' layers.
+        if let MetalStep::MlaUnabsorbed(f) = &mut self {
+            f.writer = f.writer.clone().advanced(by);
+            f.unembed.layer.0 += by;
+            f.embed.0 += by;
+        }
         // Rows a MoE step normalizes read its norm's own layer's gain.
         if let MetalStep::Moe(
             _,
@@ -798,6 +868,7 @@ impl MetalStep {
         use MetalStep as S;
         match self {
             S::RopedAttention(f) => f.attention.layer_mut(),
+            S::MlaUnabsorbed(f) => f.attention.layer_mut(),
             S::RmsNorm(_, _, l, ..)
             | S::ScalarOffsetRmsNorm(_, _, l, ..)
             | S::MeanSubRmsNorm(_, _, l, _)

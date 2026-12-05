@@ -15,7 +15,7 @@
 // and V stores (HALF is whole slices) — P converted to their left input in
 // registers. Every op reads its operands from device memory itself.
 //
-// Bindings and dispatch as `mla_attend_tiles`'.
+// Bindings, dispatch and PREFIX as `mla_attend_tiles`'.
 // Constants: `mla.h`'s; the tile's shape is `MlaAttendTiles::new`'s, its numbers slots 16 to 22.
 
 #include <metal_stdlib>
@@ -49,6 +49,7 @@ void mla_attend_tiles_nax(
     device const uint64_t* k_cache      [[buffer(5)]],
     device const uint64_t* v_cache      [[buffer(6)]],
     device const uint*     cu_seqlens_q [[buffer(7)]],
+    device       float*    lse          [[buffer(9)]],
     uint  simd_lane_id  [[thread_index_in_simdgroup]],
     uint  simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid           [[threadgroup_position_in_grid]])
@@ -76,8 +77,9 @@ void mla_attend_tiles_nax(
     const uint seq = tid.z;
     const uint seq_start = cu_seqlens_q[seq];
     const uint new_q = cu_seqlens_q[seq + 1u] - seq_start;
-    const uint kv_len = seq_used_k[seq];
-    const uint prefix = kv_len - new_q;
+    const uint prefix = seq_used_k[seq] - new_q;
+    // PREFIX: the cached rows before the step's own, all before every query's position.
+    const uint kv_len = MLA_PREFIX_ON ? prefix : seq_used_k[seq];
     const uint queries = new_q * MLA_HEADS;
     const uint item0 = tid.x * uint(BQ);
     if (item0 >= queries) {
@@ -283,12 +285,23 @@ void mla_attend_tiles_nax(
         }
     }
 
+    // A prefix of no key weighs nothing: its lanes are 0, its log-sum-exp -inf.
     metal::vec<AccumType, kRowsPT> rcp;
     for (short i = 0; i < kRowsPT; ++i) {
-        rcp[i] = 1.f / sum_score[i];
+        rcp[i] = MLA_PREFIX_ON && sum_score[i] == 0.f ? 0.f : 1.f / sum_score[i];
     }
     if (lim_rows <= 0) {
         return;
+    }
+    if (MLA_PREFIX_ON && wn == 0 && sn == 0) {
+        for (short i = 0; i < kRowsPT; ++i) {
+            const int r = int(sm) + i * stile_t::kFragRowsJump;
+            if (r < lim_rows) {
+                lse[seq_start * MLA_HEADS + item0 + uint(tm + r)] = sum_score[i] > 0.f
+                    ? (max_score[i] + log2(sum_score[i])) * M_LN2_F
+                    : -INFINITY;
+            }
+        }
     }
     device T* o = out + (seq_start * MLA_HEADS + item0 + uint(tm)) * MLA_LATENT + uint(wn) * uint(DW);
     STEEL_PRAGMA_UNROLL

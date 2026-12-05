@@ -49,9 +49,9 @@ fn attention_blocks_per_chunk(chunked: bool) -> u32 {
 }
 use crate::op_abi::GuardRun;
 use crate::quantized::{
-    DequantDtype, NaxDequant, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype, SmallMTile,
-    W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows, W4a8Tile,
-    get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
+    DequantDtype, NaxDequant, QmmNNax, QmmTKernel, QmvKernel, SMALL_M_TILE_COLS, ScaleDtype,
+    SmallMTile, W4A8_GROUPED_TILE, W4A8_SMALL_M_ROWS, W4A8_TILE_ROWS, W4a8Act, W4a8Gemm, W4a8Rows,
+    W4a8Tile, get_qmv_batch_limit, narrow_matvec, pick_qmm_t_batch_kernel, pick_qmm_t_kernel,
     pick_qmv_kernel, pick_qmv_kernel_wide, qmm_t_dispatch_shape,
     qmm_t_kernel_static_name_with_compute, qmm_w4a8_static_name, qmv_dispatch_shape,
     qmv_kernel_static_name, small_m_kernel_static_name, splitk_reduce_kernel_static_name,
@@ -60,10 +60,10 @@ use crate::quantized::{
 use crate::specialized_pipeline_cache::ConstantValue;
 
 use crate::tape::lowered::{
-    Activation, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm, GemmDims,
-    GemmWeight, IntoBaked, KernelId, LogitsRows, LoweredCommand, LoweredMetalTape, LoweringError,
-    MScaleAxis, MScaling, MetalDtype, PlayLive, RowTile, RuntimeBindingKind, RuntimeGate, SetAxis,
-    SplitSteps, TapeCommand, WeightTensor, baked, baked_commands,
+    Activation, ActivationWidth, Binding, DecodePartials, DispatchShape, Fence, GatedCommand, Gemm,
+    GemmDims, GemmWeight, IntoBaked, KernelId, LogitsRows, LoweredCommand, LoweredMetalTape,
+    LoweringError, MScaleAxis, MScaling, MetalDtype, PlayLive, RowTile, RuntimeBindingKind,
+    RuntimeGate, SetAxis, SplitSteps, TapeCommand, WeightTensor, baked, baked_commands,
 };
 
 /// Where one bucket's tape is baked: the bucket, its two halves' tape
@@ -881,6 +881,461 @@ fn roped_k_bytes(dims: [u32; 5], block_cap: u32) -> Result<u32, LoweringError> {
         scratch: super::lowered::RungScratch::RopedK,
         block_cap: super::ids::MaxBlocksPerSeq(block_cap),
     })
+}
+
+/// `input`'s `width` columns from `offset` of each `in_width`-wide row of its `eff_m` rows, into
+/// `out`.
+fn slice_cols_command(
+    p: &ModelFacts,
+    input: Slot,
+    out: Slot,
+    offset: crate::tape::step::ColOffset,
+    in_width: ActivationWidth,
+    width: ActivationWidth,
+    eff_m: u32,
+    bucket_m: u32,
+) -> LoweredCommand {
+    let n = eff_m * width.get();
+    LoweredCommand {
+        kernel: KernelId::SliceCols,
+        library: "slice_cols",
+        function: pick_specialized_symbol("slice_cols_f16", "slice_cols_bf16", p.act_dtype()),
+        constants: super::kernel_constants::SliceColsConstants {
+            in_cols: in_width,
+            offset,
+            cols: width,
+            elements: super::ids::ElementCount(n),
+        }
+        .into_baked(),
+        dispatch: {
+            let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
+            d.m_scaling = Some(MScaling {
+                set_axis: None,
+                axis: MScaleAxis::X,
+                bucket_m: super::ids::BucketM(bucket_m),
+            });
+            d
+        },
+        bindings: baked(vec![
+            Binding::ArenaSlot {
+                slot: input.0,
+                binding_index: 0,
+            },
+            Binding::ArenaSlot {
+                slot: out.0,
+                binding_index: 1,
+            },
+        ]),
+    }
+}
+
+/// The simdgroup steel paged attention's Q rows a threadgroup; a NAX instantiation carries its own
+/// (`NaxTile::bq`).
+const BQ_STEEL: u32 = 32;
+
+/// An MLA attention's commands (`mla.metal`, `mla_nax.metal`): the absorbed attention over the
+/// layer's cache into `out`, tiled in a prefill-shaped bucket, else row-parallel (partitioned,
+/// with its merge, where its keys split). With `lse` (a byte offset of the op scratch) it attends
+/// to each sequence's cached prefix alone and writes each (row, head)'s log-sum-exp there: the
+/// un-absorbed form's prefix half.
+fn mla_attend(
+    p: &ModelFacts,
+    chunked: bool,
+    profile: Option<&crate::targets::MetalTargetProfile>,
+    (q_latent, q, out): (u32, u32, u32),
+    (mla, kv_layer): (&crate::tape::step::Mla, super::ids::LayerId),
+    (bucket_m, eff_m): (u32, u32),
+    lse: Option<u32>,
+    splitk_scratch_bytes: &mut u32,
+) -> Result<Vec<LoweredCommand>, LoweringError> {
+    use super::kernel_constants::MlaReach;
+    let reach = match lse {
+        Some(_) => MlaReach::Prefix,
+        None => MlaReach::Causal,
+    };
+    let lse = |binding_index| {
+        lse.map(|byte_offset| Binding::MoeScratch {
+            binding_index,
+            byte_offset,
+        })
+    };
+    let runtime = |kind, binding_index| Binding::Runtime {
+        kind,
+        binding_index,
+    };
+    let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
+    let attend_bindings = || {
+        [
+            Binding::ArenaSlot {
+                slot: q_latent,
+                binding_index: 1,
+            },
+            Binding::ArenaSlot {
+                slot: q,
+                binding_index: 2,
+            },
+            runtime(RuntimeBindingKind::SeqUsedK, 3),
+            runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
+            runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
+            runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
+            runtime(RuntimeBindingKind::CuSeqlensQ, 7),
+        ]
+    };
+    // A prefill-shaped bucket's queries tile: a threadgroup takes a block of a sequence's
+    // queries (its rows' heads, which share every cached row) on the matrix unit where the
+    // chip has one and its kernel takes the shape, else on the simdgroup MMA.
+    let tiles = (bucket_m > crate::op_abi::METAL_VERIFY_ROWS)
+        .then(|| {
+            use super::kernel_constants::MlaTileUnit as U;
+            let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
+            let units = [U::Matrix, U::Simdgroup];
+            (units.into_iter())
+                .filter(|u| nax || *u == U::Simdgroup)
+                .find_map(|u| super::kernel_constants::MlaAttendTiles::new(u, mla, &cache))
+        })
+        .flatten();
+    if let Some(tiles) = tiles {
+        let queries = tiles.queries().get();
+        let (library, function) = tiles.kernel(p.act_dtype());
+        let mut bindings = vec![Binding::ArenaSlot {
+            slot: out,
+            binding_index: 0,
+        }];
+        bindings.extend(attend_bindings());
+        bindings.extend(lse(9));
+        return Ok(vec![LoweredCommand {
+            kernel: KernelId::MlaAttend,
+            library,
+            function,
+            constants: super::kernel_constants::MlaConstants {
+                mla: *mla,
+                cache: Some(cache),
+                attend: Some(super::kernel_constants::MlaAttend {
+                    kernel: super::kernel_constants::MlaAttendKernel::Tiles(tiles),
+                    reach,
+                }),
+                row: None,
+            }
+            .into_baked(),
+            // One grid-Z layer a sequence: a threadgroup's queries never straddle two.
+            dispatch: DispatchShape {
+                threadgroups: ((bucket_m * mla.heads().get()).div_ceil(queries), 1, 1),
+                threads_per_threadgroup: (tiles.threads().get(), 1, 1),
+                m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
+                    set_axis: Some(crate::tape::lowered::SetAxis::Seqs(
+                        crate::interpreter::metal::lowered::MScaleAxis::Z,
+                    )),
+                    axis: crate::tape::lowered::MScaleAxis::X,
+                    bucket_m: super::ids::BucketM(bucket_m),
+                }),
+            },
+            bindings: baked(bindings),
+        }]);
+    }
+    let tiling = mla_attend_tiling(mla.heads().get(), mla.latent().get(), bucket_m)?;
+    let parts = tiling.parts.get();
+    let constants = || {
+        super::kernel_constants::MlaConstants {
+            mla: *mla,
+            cache: Some(cache),
+            attend: Some(super::kernel_constants::MlaAttend {
+                kernel: super::kernel_constants::MlaAttendKernel::Rows(tiling),
+                reach,
+            }),
+            row: None,
+        }
+        .into_baked()
+    };
+    let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
+        set_axis: None,
+        axis: crate::tape::lowered::MScaleAxis::X,
+        bucket_m: super::ids::BucketM(bucket_m),
+    });
+    let output = Binding::ArenaSlot {
+        slot: out,
+        binding_index: 0,
+    };
+    // A partitioned attention writes its partials, a merge reads them into the output.
+    let (written, partials) = match parts {
+        1 => (output, None),
+        _ => (
+            Binding::Scratch { binding_index: 8 },
+            Some(4 * bucket_m * mla.heads().get() * parts * tiling.partial.get()),
+        ),
+    };
+    let attend = LoweredCommand {
+        kernel: KernelId::MlaAttend,
+        library: "mla",
+        function: pick_specialized_symbol(
+            "mla_attend_f16",
+            "mla_attend_bf16",
+            p.act_dtype(),
+        ),
+        constants: constants(),
+        dispatch: DispatchShape {
+            threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
+            threads_per_threadgroup: (32 * tiling.simdgroups.get(), 1, 1),
+            m_scaling,
+        },
+        bindings: baked(
+            std::iter::once(written)
+                .chain(attend_bindings())
+                .chain(lse(9))
+                .collect(),
+        ),
+    };
+    let Some(bytes) = partials else {
+        return Ok(vec![attend]);
+    };
+    *splitk_scratch_bytes = (*splitk_scratch_bytes).max(bytes);
+    let merge = LoweredCommand {
+        kernel: KernelId::MlaAttendMerge,
+        library: "mla",
+        function: pick_specialized_symbol(
+            "mla_attend_merge_f16",
+            "mla_attend_merge_bf16",
+            p.act_dtype(),
+        ),
+        constants: constants(),
+        dispatch: DispatchShape {
+            threadgroups: (eff_m, mla.heads().get(), 1),
+            threads_per_threadgroup: (tiling.merge_threads.get(), 1, 1),
+            m_scaling,
+        },
+        bindings: baked(
+            [output, Binding::Scratch { binding_index: 1 }]
+                .into_iter()
+                .chain(lse(2))
+                .collect(),
+        ),
+    };
+    Ok(vec![attend, merge])
+}
+
+/// The own-rows half of an MLA attention's un-absorbed form
+/// ([`MlaUnabsorbed`](crate::tape::step::MlaUnabsorbed)): each row's rotated shared key into its
+/// heads' rope parts, the step's latents decompressed per head through the query embedding (the
+/// keys' un-rotated parts) and the output unembedding (the values), and the dense attention over
+/// them, its softmax continuing the prefix's from `out` (the prefix's unembedded attention) and
+/// the log-sum-exps at `lse_at` of the op scratch. The keys and values follow in the op scratch,
+/// `heads * head` lanes a row. On a matrix unit the attention is its paged attention's dense mode
+/// where that tiles the head, and the decompressions its matmuls where they take the shape.
+fn mla_own_rows(
+    p: &ModelFacts,
+    profile: Option<&crate::targets::MetalTargetProfile>,
+    f: &crate::tape::step::MlaUnabsorbed,
+    (latent_slot, k_pe, q, out): (u32, u32, u32, u32),
+    (mla, kv_layer, cache): (
+        crate::tape::step::Mla,
+        super::ids::LayerId,
+        super::kernel_constants::MlaCacheConstants,
+    ),
+    (values, keys): (SourceIx, SourceIx),
+    bucket_m: u32,
+    layer_offset: u32,
+    lse_at: u32,
+    moe_scratch_bytes: &mut u32,
+) -> Result<Vec<LoweredCommand>, LoweringError> {
+    use super::ids::{KDimI32, MDimI32, NDimI32, NumQHeads};
+    use super::kernel_constants::{AffineCodes, AffineHeadQmmTConstants, AffineQmmTConstants};
+    let (heads, latent) = (mla.heads().get(), mla.latent().get());
+    let (nope, head) = (mla.nope().get(), mla.q_head());
+    let nax = profile.filter(|p| crate::targets::is_nax_capable(p.generation));
+    let tile =
+        nax.and_then(|_| crate::steel_paged::NaxTile::dense(head, cache.block_size.get()));
+    let runtime = |kind, binding_index| Binding::Runtime {
+        kind,
+        binding_index,
+    };
+    // The op scratch past the log-sum-exps: the keys, then the values.
+    let rows = bucket_m.next_multiple_of(BQ_STEEL);
+    let align = |b: u32| b.next_multiple_of(256);
+    let k_at = align(lse_at + 4 * rows * heads);
+    let v_at = k_at + align(2 * rows * heads * head);
+    *moe_scratch_bytes = (*moe_scratch_bytes).max(v_at + 2 * rows * heads * head);
+    let scratch = |byte_offset, binding_index| Binding::MoeScratch {
+        binding_index,
+        byte_offset,
+    };
+    let by_rows = |axis| {
+        Some(MScaling {
+            set_axis: None,
+            axis,
+            bucket_m: super::ids::BucketM(bucket_m),
+        })
+    };
+    let threads = mla_row_threads(heads * mla.rope().get());
+    let own_keys = LoweredCommand {
+        kernel: KernelId::MlaOwnKeys,
+        library: "mla",
+        function: pick_specialized_symbol("mla_own_keys_f16", "mla_own_keys_bf16", p.act_dtype()),
+        constants: super::kernel_constants::MlaConstants {
+            mla,
+            cache: None,
+            attend: None,
+            row: Some(mla_row(p, threads)?),
+        }
+        .into_baked(),
+        dispatch: DispatchShape {
+            threadgroups: (bucket_m, 1, 1),
+            threads_per_threadgroup: (threads.get(), 1, 1),
+            m_scaling: by_rows(MScaleAxis::X),
+        },
+        bindings: baked(vec![
+            Binding::ArenaSlot {
+                slot: k_pe,
+                binding_index: 0,
+            },
+            scratch(k_at, 1),
+        ]),
+    };
+    // A head's decompression: every head reads the whole latent row (stride 0).
+    let decompress = |ix: SourceIx,
+                      layer: LayerId,
+                      (library, function): (&'static str, &'static str),
+                      (tg, tpg): ((u32, u32, u32), (u32, u32, u32)),
+                      n: u32,
+                      out_at: u32,
+                      out_stride| {
+        let mut bindings = affine_weight_bindings(ix, super::ids::LayerId(layer.0 + layer_offset))
+            .to_vec();
+        bindings.extend([
+            Binding::ArenaSlot {
+                slot: latent_slot,
+                binding_index: 3,
+            },
+            scratch(out_at, 4),
+        ]);
+        LoweredCommand {
+            kernel: KernelId::HeadMatmul,
+            library,
+            function,
+            constants: AffineHeadQmmTConstants {
+                qmm: AffineQmmTConstants {
+                    k: KDimI32(latent as i32),
+                    n: NDimI32(n as i32),
+                    m: MDimI32(bucket_m as i32),
+                    codes: AffineCodes::AsWritten,
+                },
+                heads: NumQHeads(heads),
+                in_stride: RowStride(0),
+                out_stride,
+            }
+            .into_baked(),
+            dispatch: DispatchShape {
+                threadgroups: tg,
+                threads_per_threadgroup: tpg,
+                m_scaling: by_rows(MScaleAxis::Y),
+            },
+            bindings: baked(bindings),
+        }
+    };
+    // The keys' un-rotated parts: the query embedding's weight read untransposed, on the matrix
+    // unit where it takes the shape.
+    let (dequant, scale) = (dequant_dtype_for(p), scale_dtype_for(p));
+    let (k_kernel, k_shape) = match nax.and_then(|_| QmmNNax::at(nope, latent, f.keys)) {
+        Some(kernel) => (
+            ("quantized_qmm_nax", kernel.symbol(dequant, scale)),
+            QmmNNax::dispatch(bucket_m, nope, heads),
+        ),
+        None => (
+            ("quantized_qmm", f.keys.symbol(dequant, scale)),
+            qmm_t_dispatch_shape(QmmTKernel::Standard, bucket_m, nope, heads),
+        ),
+    };
+    let k = decompress(keys, f.embed, k_kernel, k_shape, nope, k_at, Some(RowStride(head)));
+    // The values: the output unembedding's own matmul, of the step's latents.
+    let crate::tape::step::AffineHead { group_size, bits } = f.values;
+    let v_kernel = match nax {
+        Some(_) => QmmTKernel::from(pick_qmm_t_batch_kernel(
+            bucket_m, head, latent, group_size, true,
+        )),
+        None => QmmTKernel::Standard,
+    };
+    let v = decompress(
+        values,
+        f.unembed.layer,
+        qmm_t_symbol(p, nax, v_kernel, bits, group_size, head),
+        qmm_t_dispatch_shape(v_kernel, bucket_m, head, heads),
+        head,
+        v_at,
+        None,
+    );
+    let tag = match p.act_dtype() {
+        MetalDtype::Bf16 => "bf16",
+        _ => "f16",
+    };
+    // The matrix unit's paged attention, its tile's constants after the family's, its dense values
+    // at binding 11 and the log-sum-exps at 12; else the simdgroup steel one's, at 10 and 11.
+    let steel = || LoweringError::UnstagedHeadDim { head_dim: head };
+    let (library, function, bq, threads, v_binding) = match tile {
+        Some(t) => (
+            "attention_steel_nax_paged",
+            t.symbol(tag),
+            t.bq(),
+            t.threads(),
+            11,
+        ),
+        None => (
+            "attention_steel_paged",
+            crate::steel_paged::steel_paged_symbol(tag, head).ok_or_else(steel)?,
+            BQ_STEEL,
+            128,
+            10,
+        ),
+    };
+    let constants: Vec<ConstantValue> = super::kernel_constants::AttentionPrefillPagedConstants {
+        geom: super::continuation_witness::KvGeometry::resolve(
+            super::continuation_witness::KvAxis::FullSeqUsed,
+        ),
+        head_dim: super::ids::HeadDim(head),
+        num_q_heads: NumQHeads(heads),
+        num_kv_heads: super::ids::NumKvHeads(heads),
+        attn_scale: super::ids::AttnScale(mla.scale().get()),
+        block_size: cache.block_size,
+        blocks_per_chunk: super::ids::BlocksPerChunk(crate::BLOCKS_PER_CHUNK),
+        window: super::ids::AttnWindow(0),
+        debug_mode: Some(super::ids::AttnDebugMode(0)),
+        rot_dim: None,
+        pair_off: None,
+        rope_on_read: None,
+        k_scratch: None,
+        self_only: None,
+        sinks: None,
+        dense: Some(1),
+    }
+    .into();
+    let attend = LoweredCommand {
+        kernel: KernelId::AttentionPrefillSdpaPaged,
+        library,
+        function,
+        constants: baked(
+            constants
+                .into_iter()
+                .chain(tile.map(|t| t.constants()).into_iter().flatten())
+                .collect(),
+        ),
+        dispatch: steel_paged_dispatch(heads, bucket_m, bq, threads),
+        bindings: baked(vec![
+            Binding::ArenaSlot {
+                slot: out,
+                binding_index: 0,
+            },
+            Binding::ArenaSlot {
+                slot: q,
+                binding_index: 1,
+            },
+            runtime(RuntimeBindingKind::CuSeqlensQ, 2),
+            runtime(RuntimeBindingKind::SeqUsedK, 3),
+            runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
+            runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
+            runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
+            scratch(k_at, 7),
+            scratch(v_at, v_binding),
+            scratch(lse_at, v_binding + 1),
+        ]),
+    };
+    Ok(vec![own_keys, k, v, attend])
 }
 
 /// A command that computes batch row 0 only ([`SeqScope::RowZero`]: the
@@ -1983,7 +2438,8 @@ fn lower(
                     }
                 }
                 let cmds = row_gate(cmds, *gate, i)?;
-                let mut cmds = route_by_sequence_count(i, cmds)?;
+                let cmds = route_by_sequence_count(i, cmds)?;
+                let mut cmds = cmds;
                 update_shape_state(step, &mut m_divisor);
                 let reuses = cmds.first().is_some_and(|c| Some(*c) == quantized);
                 let mut fused_norm = false;
@@ -4929,9 +5385,6 @@ fn lower_one(
             use crate::steel_paged::steel_paged_symbol;
             // Spans rope-on-read, the class's. All-None when !ROPE_ON_READ.
             let (ror_rd, ror_po, ror_on, ror_bind) = rope_on_read_params(p, !sliding);
-            // The simdgroup steel kernel's Q rows a threadgroup; a NAX instantiation carries its own
-            // (`NaxTile::bq`).
-            const BQ_STEEL: u32 = 32;
             // Steel attention paged needs an instantiation in
             // `attention_steel_paged.metal` for the model's HEAD_DIM
             // (BD template arg). The instantiation list is owned by
@@ -5059,6 +5512,7 @@ fn lower_one(
                 // their per-row twins, via the `..constants` spreads below)
                 // inherits.
                 sinks: w.sinks().map(|_| 1),
+                dense: None,
             };
             // Spans (rope-once-to-scratch): when a steel-family kernel (NAX
             // matrix-accel OR simdgroup steel) OR the GQA-cooperative shared
@@ -5701,43 +6155,8 @@ fn lower_one(
         }
 
         // ── Multi-head latent attention, its column window and its per-head matmul ──
-        I::SliceCols(Slot(input), Slot(out), offset, in_width, width) => {
-            let n = eff_m * width.get();
-            LoweredCommand {
-                kernel: KernelId::SliceCols,
-                library: "slice_cols",
-                function: pick_specialized_symbol(
-                    "slice_cols_f16",
-                    "slice_cols_bf16",
-                    p.act_dtype(),
-                ),
-                constants: super::kernel_constants::SliceColsConstants {
-                    in_cols: *in_width,
-                    offset: *offset,
-                    cols: *width,
-                    elements: super::ids::ElementCount(n),
-                }
-                .into_baked(),
-                dispatch: {
-                    let mut d = DispatchShape::dispatch_1d(n, THREADS_PER_GROUP);
-                    d.m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
-                        set_axis: None,
-                        axis: crate::tape::lowered::MScaleAxis::X,
-                        bucket_m: super::ids::BucketM(bucket_m),
-                    });
-                    d
-                },
-                bindings: baked(vec![
-                    Binding::ArenaSlot {
-                        slot: *input,
-                        binding_index: 0,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *out,
-                        binding_index: 1,
-                    },
-                ]),
-            }
+        I::SliceCols(input, out, offset, in_width, width) => {
+            slice_cols_command(p, *input, *out, *offset, *in_width, *width, eff_m, bucket_m)
         }
         I::HeadMatmul(hm) => lower_head_matmul(p, profile, hm, w, eff_m, bucket_m, layer_offset)?,
         I::MlaRopeQ(Slot(q), Slot(out), mla) => {
@@ -5837,140 +6256,86 @@ fn lower_one(
         }
         I::MlaAttend(Slot(q_latent), Slot(q), Slot(out), LayerId(layer), mla) => {
             let kv_layer = super::ids::LayerId(*layer + layer_offset);
-            let runtime = |kind, binding_index| Binding::Runtime {
-                kind,
-                binding_index,
+            return dispatched(mla_attend(
+                p,
+                chunked,
+                profile,
+                (*q_latent, *q, *out),
+                (mla, kv_layer),
+                (bucket_m, eff_m),
+                None,
+                splitk_scratch_bytes,
+            )?);
+        }
+        // ── MLA's un-absorbed form: the writer, the prefix's absorbed attention and its
+        // unembedding, then the step's own rows' keys, values and dense attention ──
+        I::MlaUnabsorbed(f) => {
+            let shape = || LoweringError::RopedAttentionShape { index: w.index };
+            let (
+                I::MlaAppend(Slot(latent), _, Slot(k_pe), ..),
+                I::MlaAttend(Slot(q_latent), Slot(q), Slot(attended), LayerId(layer), mla),
+            ) = (&f.writer, &f.attention)
+            else {
+                return Err(shape());
             };
+            let (writer_site, weights) = w.site.split_at(f.writer_sources.min(w.site.len()));
+            let weights = RowSources { site: weights, ..w };
+            let (values, keys) = (
+                weights.of(WeightKind::Linear, 0)?,
+                weights.of(WeightKind::Linear, 1)?,
+            );
+            let mut commands = lower_one(
+                p,
+                chunked,
+                &f.writer,
+                RowSources {
+                    site: writer_site,
+                    ..w
+                },
+                bucket_m,
+                layer_offset,
+                splitk_scratch_bytes,
+                moe_scratch_bytes,
+                roped_k_scratch_bytes,
+                block_cap,
+                profile,
+                gen_class,
+                as_stored,
+                m_divisor,
+            )?;
+            let kv_layer = super::ids::LayerId(*layer + layer_offset);
+            // The log-sum-exps lead the op scratch.
+            let lse_at = 0;
+            let prefix = mla_attend(
+                p,
+                chunked,
+                profile,
+                (*q_latent, *q, *attended),
+                (mla, kv_layer),
+                (bucket_m, eff_m),
+                Some(lse_at),
+                splitk_scratch_bytes,
+            )?;
+            let unembedding = f.unembedding();
+            let unembed =
+                lower_head_matmul(p, profile, &unembedding, weights, eff_m, bucket_m, layer_offset)?;
             let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
-            let attend_bindings = || {
-                [
-                    Binding::ArenaSlot {
-                        slot: *q_latent,
-                        binding_index: 1,
-                    },
-                    Binding::ArenaSlot {
-                        slot: *q,
-                        binding_index: 2,
-                    },
-                    runtime(RuntimeBindingKind::SeqUsedK, 3),
-                    runtime(RuntimeBindingKind::BlockTable { layer: kv_layer }, 4),
-                    runtime(RuntimeBindingKind::KvCacheK { layer: kv_layer }, 5),
-                    runtime(RuntimeBindingKind::KvCacheV { layer: kv_layer }, 6),
-                    runtime(RuntimeBindingKind::CuSeqlensQ, 7),
-                ]
-            };
-            // A prefill-shaped bucket's queries tile: a threadgroup takes a block of a sequence's
-            // queries (its rows' heads, which share every cached row) on the matrix unit where the
-            // chip has one and its kernel takes the shape, else on the simdgroup MMA.
-            let tiles = (bucket_m > crate::op_abi::METAL_VERIFY_ROWS)
-                .then(|| {
-                    use super::kernel_constants::MlaTileUnit as U;
-                    let nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
-                    let units = [U::Matrix, U::Simdgroup];
-                    (units.into_iter())
-                        .filter(|u| nax || *u == U::Simdgroup)
-                        .find_map(|u| super::kernel_constants::MlaAttendTiles::new(u, mla, &cache))
-                })
-                .flatten();
-            if let Some(tiles) = tiles {
-                let queries = tiles.queries().get();
-                let (library, function) = tiles.kernel(p.act_dtype());
-                let mut bindings = vec![Binding::ArenaSlot {
-                    slot: *out,
-                    binding_index: 0,
-                }];
-                bindings.extend(attend_bindings());
-                return dispatched(vec![LoweredCommand {
-                    kernel: KernelId::MlaAttend,
-                    library,
-                    function,
-                    constants: super::kernel_constants::MlaConstants {
-                        mla: *mla,
-                        cache: Some(cache),
-                        attend: Some(super::kernel_constants::MlaAttendKernel::Tiles(tiles)),
-                        row: None,
-                    }
-                    .into_baked(),
-                    // One grid-Z layer a sequence: a threadgroup's queries never straddle two.
-                    dispatch: DispatchShape {
-                        threadgroups: ((bucket_m * mla.heads().get()).div_ceil(queries), 1, 1),
-                        threads_per_threadgroup: (tiles.threads().get(), 1, 1),
-                        m_scaling: Some(crate::interpreter::metal::lowered::MScaling {
-                            set_axis: Some(crate::tape::lowered::SetAxis::Seqs(
-                                crate::interpreter::metal::lowered::MScaleAxis::Z,
-                            )),
-                            axis: crate::tape::lowered::MScaleAxis::X,
-                            bucket_m: super::ids::BucketM(bucket_m),
-                        }),
-                    },
-                    bindings: baked(bindings),
-                }]);
-            }
-            let tiling = mla_attend_tiling(mla.heads().get(), mla.latent().get(), bucket_m)?;
-            let parts = tiling.parts.get();
-            let constants = || {
-                super::kernel_constants::MlaConstants {
-                    mla: *mla,
-                    cache: Some(cache),
-                    attend: Some(super::kernel_constants::MlaAttendKernel::Rows(tiling)),
-                    row: None,
-                }
-                .into_baked()
-            };
-            let m_scaling = Some(crate::interpreter::metal::lowered::MScaling {
-                set_axis: None,
-                axis: crate::tape::lowered::MScaleAxis::X,
-                bucket_m: super::ids::BucketM(bucket_m),
-            });
-            let output = Binding::ArenaSlot {
-                slot: *out,
-                binding_index: 0,
-            };
-            // A partitioned attention writes its partials, a merge reads them into the output.
-            let (written, partials) = match parts {
-                1 => (output, None),
-                _ => (
-                    Binding::Scratch { binding_index: 8 },
-                    Some(4 * bucket_m * mla.heads().get() * parts * tiling.partial.get()),
-                ),
-            };
-            let attend = LoweredCommand {
-                kernel: KernelId::MlaAttend,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_attend_f16",
-                    "mla_attend_bf16",
-                    p.act_dtype(),
-                ),
-                constants: constants(),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, mla.heads().get() / tiling.heads_per_tg.get(), parts),
-                    threads_per_threadgroup: (32 * tiling.simdgroups.get(), 1, 1),
-                    m_scaling,
-                },
-                bindings: baked(std::iter::once(written).chain(attend_bindings()).collect()),
-            };
-            let Some(bytes) = partials else {
-                return dispatched(vec![attend]);
-            };
-            *splitk_scratch_bytes = (*splitk_scratch_bytes).max(bytes);
-            let merge = LoweredCommand {
-                kernel: KernelId::MlaAttendMerge,
-                library: "mla",
-                function: pick_specialized_symbol(
-                    "mla_attend_merge_f16",
-                    "mla_attend_merge_bf16",
-                    p.act_dtype(),
-                ),
-                constants: constants(),
-                dispatch: DispatchShape {
-                    threadgroups: (eff_m, mla.heads().get(), 1),
-                    threads_per_threadgroup: (tiling.merge_threads.get(), 1, 1),
-                    m_scaling,
-                },
-                bindings: baked(vec![output, Binding::Scratch { binding_index: 1 }]),
-            };
-            return dispatched(vec![attend, merge]);
+            let own = mla_own_rows(
+                p,
+                profile,
+                f,
+                (*latent, *k_pe, *q, f.unembed.output.0),
+                (*mla, kv_layer, cache),
+                (values, keys),
+                bucket_m,
+                layer_offset,
+                lse_at,
+                moe_scratch_bytes,
+            )?;
+            commands.extend(dispatched(
+                prefix.into_iter().chain(std::iter::once(unembed)).chain(own),
+            )?);
+            return Ok(commands);
         }
         // ── Qwen3.5 Gated-DeltaNet: conv1d → gating → scan → gated-RMSNorm ──
         //
@@ -7135,8 +7500,8 @@ fn qmm_t_symbol(
 ) -> (&'static str, &'static str) {
     let dtype = dequant_dtype_for(p);
     let (library, tile) = match kernel {
-        QmmTKernel::Nax(_) => ("quantized_qmm_nax", 64),
-        QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", 32),
+        QmmTKernel::Nax(_) => ("quantized_qmm_nax", kernel.tile()),
+        QmmTKernel::Standard | QmmTKernel::SplitK { .. } => ("quantized_qmm", kernel.tile()),
     };
     let f16_compute = profile
         .is_some_and(|p| crate::targets::bf16_simdgroup_is_slow_path(p.generation))
@@ -7207,6 +7572,7 @@ fn lower_head_matmul(
                 },
                 heads: super::ids::NumQHeads(heads),
                 in_stride: hm.lanes.stride(),
+                out_stride: None,
             }
             .into_baked(),
             dispatch: DispatchShape {

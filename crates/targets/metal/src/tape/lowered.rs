@@ -294,6 +294,9 @@ pub enum KernelId {
     /// The merge of a partitioned MLA attention's partials (`mla_attend_merge_<dtype>`,
     /// `mla.metal`).
     MlaAttendMerge,
+    /// The rope parts of the keys an un-absorbed MLA attention's own rows read: each row's rotated
+    /// shared key into each of its heads (`mla_own_keys_<dtype>`, `mla.metal`).
+    MlaOwnKeys,
     /// Sum-along-axis-0 reduce for the `[split_k, M, N]` intermediate
     /// `AffineQmmTSplitK` produces. Maps to
     /// `splitk_reduce_sum_<dtype>` in `quantized_splitk_reduce.metallib`.
@@ -643,7 +646,8 @@ impl KernelId {
             | Self::MlaRopeQ
             | Self::MlaAppend
             | Self::MlaAttend
-            | Self::MlaAttendMerge => SeqScope::AllRows,
+            | Self::MlaAttendMerge
+            | Self::MlaOwnKeys => SeqScope::AllRows,
         }
     }
 }

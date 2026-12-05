@@ -34,10 +34,13 @@ SCRATCHY_CONSTANT_OPTIONAL(uint, MLA_BLOCK_ROWS, 20);
 SCRATCHY_CONSTANT_OPTIONAL(uint, MLA_SLICE, 21);
 SCRATCHY_CONSTANT_OPTIONAL(uint, MLA_TG_BYTES, 22);
 SCRATCHY_CONSTANT_OPTIONAL(uint, MLA_BLOCK_MASK, 23);
+SCRATCHY_CONSTANT_OPTIONAL(uint, MLA_PREFIX, 24);
 
 constant constexpr uint MLA_Q_HEAD = MLA_NOPE + MLA_ROPE;
 constant constexpr uint MLA_ROW = MLA_LATENT + MLA_ROPE;
 constant constexpr uint MLA_HALF = MLA_HALF_ROW;
+// The attentions attend to the cached prefix alone, and write each (row, head)'s log-sum-exp.
+constant constexpr bool MLA_PREFIX_ON = MLA_PREFIX_SET;
 
 // The tiled attentions' (`mla_attend_tiles`, `mla_attend_tiles_nax`) shape: BLOCKS blocks of
 // BLOCK_ROWS queries a threadgroup, each LATENT / WARP_LANES warps. Unset (another kernel's

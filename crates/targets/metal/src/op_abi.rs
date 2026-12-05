@@ -484,6 +484,10 @@ pub enum MetalFusion {
     /// A one-row step's gathered expert combine that adds a shared expert's gated rows and the
     /// residual as it stores each row.
     CombineEpilogue,
+    /// An MLA attention in its un-absorbed form: its writer, its attention over each sequence's
+    /// cached prefix and its output unembedding, then its own rows' keys and values decompressed
+    /// per head and a dense attention over them that continues the prefix's softmax.
+    UnabsorbedMla,
 }
 
 /// The KV writers a decode attention runs itself (`MetalFusion::RopedAttention`): the plain rope
@@ -703,6 +707,23 @@ const F_ROUTED_NARROW: FoldPattern<MetalFusion> = FoldPattern::RoutedExperts {
     kernel: MetalFusion::MoeRouted,
 };
 
+/// A prefill-shaped bucket's MLA attention un-absorbs its own rows: past the verify rows (whole
+/// steel query tiles, and enough rows that decompressing them pays), at a head dim the steel paged
+/// attention is instantiated at, over whole 32-lane tiles of the per-head matmuls, of the formats
+/// `affine_qmm_n` is instantiated at (its keys'; the values' `qmm_t` takes every affine format).
+const F_UNABSORBED_MLA: FoldPattern<MetalFusion> = FoldPattern::UnabsorbedMla {
+    attention: SubOpKind::MlaAttend,
+    writer: SubOpKind::MlaAppend,
+    matmul: SubOpKind::HeadMatmul,
+    form: scratchy_subtile::tape_folding::MlaForm {
+        rows_past: METAL_VERIFY_ROWS,
+        head_dims: crate::steel_paged::STEEL_PAGED_HEAD_DIMS,
+        lanes: 32,
+        formats: crate::tape::quantized::qmm_n::AFFINE_QMM_N_FORMATS,
+    },
+    kernel: MetalFusion::UnabsorbedMla,
+};
+
 const SWEEP_AFTER_ROPE_WIDE: &[FoldPattern<MetalFusion>] = &[
     F_KV_ENCODED_ROPE,
     F_KV_ENCODED_APPEND,
@@ -711,6 +732,7 @@ const SWEEP_AFTER_ROPE_WIDE: &[FoldPattern<MetalFusion>] = &[
     // `attention_via_cache_v2`'s `ATTN_FOLD`: the plain writer, encoding or not.
     F_ROPED_DECODE,
     F_ROPED_PACKED,
+    F_UNABSORBED_MLA,
     F_COMBINE_EPILOGUE,
 ];
 
@@ -722,6 +744,7 @@ const SWEEP_AFTER_ROPE_NARROW: &[FoldPattern<MetalFusion>] = &[
     // `attention_via_cache_v2`'s `ATTN_FOLD`: the plain writer, encoding or not.
     F_ROPED_DECODE,
     F_ROPED_PACKED,
+    F_UNABSORBED_MLA,
     F_COMBINE_EPILOGUE,
 ];
 
