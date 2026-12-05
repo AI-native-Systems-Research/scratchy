@@ -30,6 +30,8 @@ use anyhow::{Context, Result, anyhow};
 
 use flex_rs::address::ByteSize;
 use flex_rs::memory_region::MemoryType;
+use scratchy_target_spyre::host_buf::HostBuf;
+use scratchy_target_spyre_card::pinned::{HostLead, HostLeadMut};
 use scratchy_target_spyre_card::runtime::{CardRuntime as AnyCard, DevAddr, Stream};
 
 /// A one-card probe: the card's runtime is a world of one's.
@@ -41,20 +43,17 @@ const WINDOW: u64 = 64 << 20;
 /// A short tail past one window, so the walk and the fill cross a boundary.
 const TAIL: u64 = 4 << 12;
 
-/// Deterministic pattern (xorshift64*) — no `rand` dep, and a fixed seed makes a
-/// mismatch reproducible byte for byte.
-fn pattern_bytes(len: usize) -> Vec<u8> {
+/// Deterministic pattern (xorshift64*) written over `out` — no `rand` dep, and a
+/// fixed seed makes a mismatch reproducible byte for byte.
+fn pattern_into(out: &mut [u8]) {
     let mut state = 0x1016u64;
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
+    for chunk in out.chunks_mut(8) {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
-        let word = state.wrapping_mul(0x2545F4914F6CDD1D);
-        out.extend_from_slice(&word.to_le_bytes());
+        let word = state.wrapping_mul(0x2545F4914F6CDD1D).to_le_bytes();
+        chunk.copy_from_slice(&word[..chunk.len()]);
     }
-    out.truncate(len);
-    out
 }
 
 fn main() -> Result<()> {
@@ -87,13 +86,15 @@ fn probe_body(card: &CardRuntime<'_>) -> Result<()> {
         DevAddr::alloc(card, ByteSize(total), MemoryType::Tensor).context("device buffer alloc")?;
 
     // --- 1. not-X: the region really holds non-zero bytes before the fill ---
-    let poison = pattern_bytes(total as usize);
+    let len = total as usize;
+    let mut poison = HostBuf::zeroed(len).context("the pattern's host buffer")?;
+    pattern_into(&mut poison);
     stream
-        .h2d(&poison, &dev)
+        .h2d(HostLead::of(&poison, len), &dev)
         .context("H2D of the non-zero pattern")?;
-    let mut before = vec![0u8; total as usize];
+    let mut before = HostBuf::zeroed(len).context("the readback's host buffer")?;
     stream
-        .d2h(&mut before, &dev)
+        .d2h(HostLeadMut::of(&mut before, len), &dev)
         .context("D2H of the poisoned region")?;
     stream.synchronize().context("synchronize")?;
     let nonzero = before.iter().filter(|&&b| b != 0).count();
@@ -119,9 +120,10 @@ fn probe_body(card: &CardRuntime<'_>) -> Result<()> {
         total as f64 / fill_secs / 1e9
     );
     anyhow::ensure!(windows >= 2, "the walk must cross a window boundary");
-    let mut after = vec![0xFFu8; total as usize];
+    let mut after = HostBuf::zeroed(len).context("the fill's readback host buffer")?;
+    after.fill(0xFF);
     stream
-        .d2h(&mut after, &dev)
+        .d2h(HostLeadMut::of(&mut after, len), &dev)
         .context("D2H of the filled region")?;
     stream.synchronize().context("synchronize")?;
     if let Some(off) = after.iter().position(|&b| b != 0) {

@@ -18,8 +18,12 @@ use flex_rs::card::OpenRefusal;
 use flex_rs::memory_region::MemoryType;
 use scratchy_target_spyre::bundle_code::collective::TpWorld;
 
+use scratchy_target_spyre::host_buf::HostBuf;
+
+use crate::pinned::{HostLead, HostLeadMut};
 use crate::runtime::{
-    BringUpError, CardMemory, CardRuntime, DevAddr, EnumeratedCard, OpenFailure, WorldCards,
+    BringUpError, CardMemory, CardRuntime, DevAddr, EnumeratedCard, HwError, OpenFailure,
+    WorldCards,
 };
 
 /// The bytes each round trip moves each way: 16 MiB, one device allocation reused by every
@@ -121,30 +125,36 @@ fn round_trips(runtime: &CardRuntime<'_, TpWorld<1>>) -> Result<(), ProbeRefusal
         DevAddr::alloc(runtime, ByteSize(PROBE_BYTES), MemoryType::Tensor).map_err(transfer(0))?;
     let stream = runtime.launches();
     let len = PROBE_BYTES as usize;
-    let mut back = vec![0u8; len];
+    // Page-aligned host buffers, as every one-time transfer's host side is ([`HostLead`]).
+    let buf = || HostBuf::zeroed(len).map_err(|e| transfer(0)(HwError::HostBuf(e)));
+    let mut sent = buf()?;
+    let mut back = buf()?;
     for round in 0..PROBE_ROUNDS {
-        let sent = pattern(round, len);
-        stream.h2d(&sent, &device).map_err(transfer(round))?;
-        stream.d2h(&mut back, &device).map_err(transfer(round))?;
+        pattern(round, &mut sent);
+        stream
+            .h2d(HostLead::of(&sent, len), &device)
+            .map_err(transfer(round))?;
+        stream
+            .d2h(HostLeadMut::of(&mut back, len), &device)
+            .map_err(transfer(round))?;
         stream.synchronize().map_err(transfer(round))?;
-        if let Some(offset) = sent.iter().zip(&back).position(|(s, b)| s != b) {
+        if let Some(offset) = sent.iter().zip(back.iter()).position(|(s, b)| s != b) {
             return Err(ProbeRefusal::Mismatch { round, offset });
         }
     }
     Ok(())
 }
 
-/// A deterministic pattern per round (xorshift64*, seeded by the round), so consecutive rounds
-/// never send the bytes the buffer already holds and a stale readback cannot pass.
-fn pattern(round: u32, len: usize) -> Vec<u8> {
+/// A deterministic pattern per round (xorshift64*, seeded by the round) written over `out`, so
+/// consecutive rounds never send the bytes the buffer already holds and a stale readback cannot
+/// pass.
+fn pattern(round: u32, out: &mut [u8]) {
     let mut state = 0x5eed_0000_0000_0001u64 ^ (u64::from(round) << 32);
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
+    for word in out.chunks_mut(8) {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;
-        out.extend_from_slice(&state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+        let bytes = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
+        word.copy_from_slice(&bytes[..word.len()]);
     }
-    out.truncate(len);
-    out
 }

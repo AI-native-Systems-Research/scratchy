@@ -18,7 +18,7 @@
 //! order, with which base.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
@@ -28,11 +28,12 @@ use flex_rs::stream::RuntimeStreamError;
 use tracing::{debug, info};
 
 use crate::cb_plan;
+use crate::pinned::{CardPinned, HostLead, HostLeadMut, card_pinned};
 use crate::runtime::{
     BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
     HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
-use crate::step_stage::{Seat, StagedRun, StepPack, StepView};
+use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedRun, StagedStep, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
     self as bundle, KernelWeight, KvBank, NUM_SEGMENTS, Placement, SweptCols,
@@ -987,7 +988,7 @@ fn send_prefix_and_fill<'a, 'ctx>(
 /// ⭐ THE PRE-MAPPED SEND OF ONE WHOLE SHADOW — the boot-weight door's consumer side. The
 /// shadow's pages are faulted by the writes that staged them; here the buffer
 /// is pinned ONCE for its whole extent ([`Stream::pin_h2d`], which refuses a mapping that
-/// does not cover the shadow BY NAME — `PremappedH2dRefusal::ShortPin`) and the transfer
+/// does not cover the shadow BY NAME — `HostPinError::ShortPin`) and the transfer
 /// goes out window by window through [`H2dPin::send_window`], each window's host slice AND
 /// iova derived from the pin itself — the same linear arithmetic the #606 pool's slot
 /// resolution rides and the law the scheduler states by advancing a caller iova with its
@@ -1026,7 +1027,7 @@ fn send_premapped<'a, 'ctx>(
         let win = w.total_size().as_u64() as usize;
         let take = win.min(src.len() - off);
         // ⭐ THE PAIRING LAW HOLDS ON THE PREFIX PATH TOO: `send_window` refuses a slice that
-        // is not its window's extent (the pool's `copyRaw` law, `PremappedH2dRefusal::
+        // is not its window's extent (the pool's `copyRaw` law, `PremappedRefusal::
         // LengthMismatch`) — a WHOLE-shadow send satisfies it structurally because every
         // window's extent is the shadow slice over the same range, but a prefix's last window
         // carries fewer bytes than the region shows past it. So that window is CUT to the
@@ -1250,15 +1251,13 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// statement that the slot is device-only. Sized by [`Executor::stage_weights`] from the
     /// bundle's own role statement (see [`Executor::host_owned_seg`]).
     seg_host: [HostShadow; NUM_SEGMENTS],
-    /// ⭐ #32 (C) — THE DEFERRED PICKS' LANDING RING: one slot per outstanding deferred
-    /// read, allocated ONCE at first use at the read's own length and reused forever.
-    /// The shadow slice a deferred read lands in today is the PLACEMENT's own window in
-    /// `seg_host`, so two outstanding reads for the same stick race — the later transfer
-    /// clobbers the earlier pick before the host slices it out. The ring gives every
-    /// in-flight step its own bytes; the slot returns to `read_ring_free` at the finish
-    /// half, so the ring's live size IS the number of reads in flight, bounded by the
-    /// pipeline's own depth.
-    read_ring: Vec<Vec<u8>>,
+    /// ⭐ #32 (C) — THE READS' LANDING RING: one slot per outstanding read, each pinned on this
+    /// card when it is made, at the read's own length, and reused forever. Two outstanding reads
+    /// of the same stick into one place would race — the later transfer clobbers the earlier
+    /// pick before the host slices it out — so every in-flight read has its own bytes; the slot
+    /// returns to `read_ring_free` at the finish half, so the ring's live size IS the number of
+    /// reads in flight, bounded by the pipeline's own depth.
+    read_ring: Vec<CardPinned<'a>>,
     read_ring_free: Vec<usize>,
     /// This segment's device region is BORROWED from another session, so `seg_host` is NOT its
     /// authoritative shadow and must never be H2D'd over it.
@@ -1372,6 +1371,12 @@ impl<'b> StepPlaced<'b> {
         (self.seg.get(), self.at.get())
     }
 
+    /// The bind's flit footprint in its segment ([`flit_run`]) — the run it takes on the card
+    /// and in the step's slot alike.
+    pub(crate) fn run(&self) -> (u64, u64) {
+        flit_run(self.at, self.src.len())
+    }
+
     /// The bind, its segment, its placement's offset, and its bytes — the pack's one read of it.
     pub(crate) fn into_parts(
         self,
@@ -1386,20 +1391,17 @@ impl<'b> StepPlaced<'b> {
 }
 
 /// ⭐ #32 — ONE DEFERRED READ, IN FLIGHT: the enqueue half
-/// ([`Executor::defer_read_tensor_raw`] / [`Executor::defer_read_tensor_ring`]) hands this
-/// back instead of the bytes, and the finish half ([`Executor::finish_deferred_read_raw`])
-/// parks on `done` and slices the landed bytes out. The pipelined decode loop holds the
-/// enqueue across its prep-ahead and drains at the token's own deadline.
+/// ([`Executor::defer_read_tensor_ring`]) hands this back instead of the bytes, and the finish
+/// half ([`Executor::finish_deferred_read_with`]) parks on `done` and slices the landed bytes out
+/// of the read's ring slot. The pipelined decode loop holds the enqueue across its prep-ahead and
+/// drains at the token's own deadline.
 pub struct DeferredRead {
     id: bundle::PlaceId,
-    seg: SegIdx,
     /// The placement's offset into its segment.
     offset: u64,
     /// The window's END — the placement's offset plus the transfer's flit-rounded length on the
-    /// own-window arm, the whole region's size on the fallback. The shadow read never needs it
-    /// (its slice indexes the placement offset into the whole segment); the RING read does (its
-    /// slot holds only the window, so the placement's bytes start `offset − win_start` into the
-    /// slot).
+    /// own-window arm, the whole region's size on the fallback. The slot holds only the window,
+    /// so the placement's bytes start `offset − win_start` into it.
     end: u64,
     /// The window's start — the placement's offset on the own-window arm,
     /// 0 on the whole-region fallback.
@@ -1408,12 +1410,10 @@ pub struct DeferredRead {
     size: u64,
     /// The caller's cap — the return clamp.
     cap: usize,
-    /// ⭐ #32 (C) — THE LANDING SLOT, when this read was deferred into the ring
-    /// (the in-flight spelling; `None` for the shadow spelling). The finish
-    /// half slices the slot and returns it to the free list — one slot out
-    /// per outstanding read, one slot back per finish, so the two lists can
-    /// never disagree about what is in flight.
-    ring: Option<usize>,
+    /// ⭐ #32 (C) — THE LANDING SLOT in the executor's read ring. The finish half slices the
+    /// slot and returns it to the free list — one slot out per outstanding read, one slot back
+    /// per finish, so the two lists can never disagree about what is in flight.
+    ring: usize,
     /// ⭐ #32 — THE READ'S OWN COMPLETION, armed at the enqueue (the D2H op's
     /// user callback — the per-op hook the seat's `d2h_on_compute_signaled`
     /// arms). The finish half parks on THIS, not on a stream synchronize: the
@@ -1881,7 +1881,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ran. Both exist because the gap between them is invisible: `superdsc_bake` refuses a plan
     /// with no device programs for the same reason — a binary that links, serves, and does
     /// nothing is worse than one that fails.
-    fn require_sources_filled(&self, step: &StepView<'_, T>) -> Result<()> {
+    fn require_sources_filled<S>(&self, step: &StepView<'_, T, S>) -> Result<()> {
         let Some(n) = self.num_sources else {
             bail!(
                 "submit_step: no source count was declared, so the executor cannot check that every \
@@ -1933,7 +1933,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// are enumerated once, `Nobody` is one named case among them rather than the absence of all the
     /// others, and every consumer matches EXHAUSTIVELY — so a new variant is a compile error at
     /// every site that has to account for it.
-    fn filler_of(&self, id: &bundle::PlaceId, step: &StepView<'_, T>) -> SourceFiller {
+    fn filler_of<S>(&self, id: &bundle::PlaceId, step: &StepView<'_, T, S>) -> SourceFiller {
         // Not in this bundle at all ⇒ not this session's source and not its problem.
         if !self.places.contains_key(id) {
             return SourceFiller::NotPlaced;
@@ -3119,9 +3119,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     fn alloc_ops_at(&mut self, sel: ListSel, load: &Stream<'a>) -> Result<()> {
         // The list is taken out so the stream (also `&self`) can be borrowed alongside it.
         let mut ops = std::mem::take(self.list_mut(sel));
-        // Heap copies of any `.rodata`-backed program bytes, kept alive until the async H2Ds have
-        // been synchronized at the end of the loop. See the `Cow` match below for why.
-        let mut pinnable: Vec<Vec<u8>> = Vec::new();
+        // The list's images, staged end to end in one anonymous mapping and kept until their
+        // pre-mapped sends have been synchronized at the end of the loop (see the copy below for
+        // why every image is staged), and each image's send: its bytes there, and its window.
+        let mut staged = HostBuf::empty();
+        let mut sends: Vec<(std::ops::Range<usize>, DevAddr)> = Vec::new();
         // ⭐ THE PROGRAM PATH'S CROSSINGS, TIMED SEPARATELY (`SCRATCHY_SDSC_PREP_TIME`, the same
         //    flag as the prepare laps): the device alloc, the staging copy, the H2D send, and the
         //    list's closing sync — each summed over the list's ops, printed per list. The
@@ -3189,50 +3191,59 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 // out of its ladder.
                 //
                 // ⚠️ WHAT IS *NOT* ESTABLISHED: that pinning `.rodata` always fails. It plainly does
-                // not — the `debug!` below counts EVERY program as `Cow::Borrowed` (3 of 3, 66 of
-                // 66, every list), so this path DMA'd hundreds of programs out of the executable and
-                // exactly one pin failed, deterministically, on the 8b and never on the 2b. Why that
-                // one is open. What is certain is that the whole class is avoidable for the price of
-                // a load-time copy, so the fix does not depend on the answer.
+                // not — hundreds of programs were once DMA'd out of the executable and exactly one
+                // pin failed, deterministically, on the 8b and never on the 2b. Why that one is
+                // open. What is certain is that the whole class is avoidable for the price of a
+                // load-time copy, so the fix does not depend on the answer.
                 //
-                // The `BakedImage` variant IS the provenance: `Raw(Owned)` is a heap `Vec`
-                // (anonymous, private, always pinnable); `Raw(Borrowed)` is the executable's pages;
-                // `Baked` is the executable's pages of the FRAME, which is not the program at all
-                // until decoded. So copy exactly the borrowed case, and decode the baked case into
-                // the same staging — a decompressed image is a fresh heap `Vec`, the identical
-                // class the copy above exists to produce. The staging buffers must outlive the
-                // ASYNC transfer, hence the sync below.
+                // So EVERY image is copied — the executable's raw bytes, an owned image, or a
+                // frame decoded in place — into the list's one staging mapping (`staged`,
+                // anonymous and page-aligned), each image starting on a flit, the host grid
+                // every pre-mapped send rides (a step's slot packs its runs on it too); the
+                // list's sends go out of it below, pinned once.
                 let t = Instant::now();
-                let staged: &[u8] = match &op.code.init_binary {
-                    bundle::BakedImage::Raw(std::borrow::Cow::Owned(v)) => v,
-                    bundle::BakedImage::Raw(std::borrow::Cow::Borrowed(b)) => {
-                        pinnable.push(b.to_vec());
-                        pinnable.last().expect("just pushed")
-                    }
+                let len = op.code.init_binary.len();
+                let from = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(
+                    staged.len() as u64,
+                ) as usize;
+                staged
+                    .resize(from + len)
+                    .map_err(|e| anyhow!("op {}: staging its {len} B image: {e}", op.label()))?;
+                match &op.code.init_binary {
+                    bundle::BakedImage::Raw(raw) => staged[from..].copy_from_slice(raw),
                     bundle::BakedImage::Baked { images, row } => {
-                        let bytes = crate::baked_image::decompress(images, *row)
-                            .map_err(|e| anyhow!("op {}: {e}", op.label()))?;
-                        pinnable.push(bytes);
-                        pinnable.last().expect("just pushed")
+                        crate::baked_image::decompress_into(images, *row, &mut staged[from..])
+                            .map_err(|e| anyhow!("op {}: {e}", op.label()))?
                     }
-                };
+                }
                 // ⛔ THE PROGRAM'S OWN BYTES, NOT THE REGION'S PADDED EXTENT. `DevAddr::alloc`
                 // rounds up, so `addr.total_size()` can exceed the binary — sending that many bytes
                 // reads past its end. The pad needs no content: nothing executes past the program.
                 let dst = addr
-                    .window(ByteOffset(head), ByteSize(op.code.init_binary.len() as u64))
+                    .window(ByteOffset(head), ByteSize(len as u64))
                     .ok_or_else(|| anyhow!("program window at {head} B unaddressable"))?;
                 crossings[1] += t.elapsed();
-                let t = Instant::now();
-                load.h2d(staged, &dst)
-                    .map_err(|e| anyhow!("program H2D: {e}"))?;
-                crossings[2] += t.elapsed();
+                // A group dxp compiled to a job plan alone carries no image, and has nothing to send.
+                if len > 0 {
+                    sends.push((from..from + len, dst));
+                }
                 op.addr = Some(addr);
             }
-            // ⛔ BEFORE `pinnable` DROPS. The H2Ds above are asynchronous, so the staging buffers
-            // must still exist when the DMA reads them. Programs are uploaded once per list at
-            // load, so this sync costs nothing per step.
-            if !pinnable.is_empty() {
+            // ⭐ THE LIST'S IMAGES, PRE-MAPPED: the staging mapping pinned once, each image sent
+            // from the pin by its own window ([`H2dPin::send_window`]) — DMA'd where it lies, with
+            // no per-image pin and no shadow copy. The pin's guard synchronizes the stream before
+            // it unpins, and the sync below retires the sends before `staged` drops. Programs are
+            // uploaded once per list at load, so the sync costs nothing per step.
+            if !sends.is_empty() {
+                let t = Instant::now();
+                let pin = load
+                    .pin_h2d(self.card.mapper(), staged.mapped())
+                    .map_err(|e| anyhow!("program H2D: pinning the list's images: {e}"))?;
+                for (range, dst) in &sends {
+                    pin.send_window(dst, range.clone())
+                        .map_err(|e| anyhow!("program H2D: {e}"))?;
+                }
+                crossings[2] += t.elapsed();
                 let t = Instant::now();
                 load.synchronize()
                     .map_err(|e| anyhow!("program H2D sync: {e}"))?;
@@ -3251,14 +3262,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     );
                 }
             }
-            // How much of a list is `.rodata`-backed says how much of the program set the copy above
-            // is load-bearing for — 1-of-many and all-of-many are different stories about the bake,
-            // and the difference is invisible without counting.
             debug!(
-                "[sdsc-superdsc] program H2D {sel:?}: {} of {} op(s) staged through a heap copy \
-                 (Cow::Borrowed ⇒ possibly .rodata ⇒ unpinnable for DMA)",
-                pinnable.len(),
+                "[sdsc-superdsc] program H2D {sel:?}: {} of {} op(s) sent, {} B staged",
+                sends.len(),
                 ops.len(),
+                staged.len(),
             );
             Ok(())
         })();
@@ -3986,8 +3994,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let Some(win) = prog.window(ByteOffset(head), ByteSize(baked.len() as u64)) else {
             return "progimg: program window unaddressable".to_string();
         };
-        let mut host = vec![0u8; baked.len()];
-        if let Err(e) = stream.d2h(&mut host, &win) {
+        let mut host = match HostBuf::zeroed(baked.len()) {
+            Ok(h) => h,
+            Err(e) => return format!("progimg: readback buffer: {e} — no verdict"),
+        };
+        let len = host.len();
+        if let Err(e) = stream.d2h(HostLeadMut::of(&mut host, len), &win) {
             return format!("progimg: D2H: {e} — THE READBACK ITSELF FAILED, no verdict");
         }
         if let Err(e) = stream.synchronize() {
@@ -4524,8 +4536,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ([`Self::launch_forward`]), which fires when the card has retired the forward.
     fn forward_half(
         &mut self,
-        step: &StepView<'_, T>,
-        reader: &mut Option<ReadSignal>,
+        step: &StagedStep<'_, 'a, T>,
+        card: &mut SlotCard<T>,
         n_new: NewTokens,
         seq_pos: SeqPos,
         suffix: SuffixLaunch,
@@ -4571,7 +4583,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // wait its sends ask for.
         let t_stream0 = Instant::now();
         let t0 = t_stream0;
-        let (h2d_note, h2d_bytes) = self.refill_activations(step, reader, d)?;
+        let (h2d_note, h2d_bytes) = self.refill_activations(step, card, d)?;
         let t0b = Instant::now();
         // ⛔ A SHARDED RANK NEVER DRAINS MID-SUBMIT. Its forward's collectives wait on every peer's
         // sends, and a peer submits only after this rank returns: a drain here waits on a send that
@@ -4734,11 +4746,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     ///
     /// `step` is the step's packed inputs — the ONLY bytes this submit sends: the runs this card
     /// plays (every run seated on every card, and the runs seated on its own rank), each
-    /// straight out of the world's slot. `reader` is
-    /// this card's latch on that slot, recorded the moment each send is enqueued, so the slot is
-    /// rewritten only after the card has read it. A source this step leaves alone keeps what the
-    /// device holds, and the step must say who wrote it ([`Self::filler_of`]): a stick a stable
-    /// seating handed to the card stays the card's until a step binds it again, here.
+    /// straight out of the world's slot by this card's pin of it. `card` is this card's hold on
+    /// that slot — its rank, whose pin the sends lend, and its latch, recorded the moment each
+    /// send is enqueued, so the slot is rewritten only after the card has read it. A source this
+    /// step leaves alone keeps what the device holds, and the step must say who wrote it
+    /// ([`Self::filler_of`]): a stick a stable seating handed to the card stays the card's until
+    /// a step binds it again, here.
     ///
     /// `suffix` is the caller's: [`SuffixLaunch::Launched`] for a step whose pick somebody will
     /// read, [`SuffixLaunch::Skipped`] for one whose pick nobody reads. It is the only step door:
@@ -4755,15 +4768,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ([`Self::finish_deferred_read_with`]), where the forward's records have landed.
     pub(crate) fn submit_step(
         &mut self,
-        step: StepView<'_, T>,
-        reader: &mut Option<ReadSignal>,
+        step: StagedStep<'_, 'a, T>,
+        card: &mut SlotCard<T>,
         n_new: NewTokens,
         seq_pos: SeqPos,
         suffix: SuffixLaunch,
     ) -> Result<ForwardLatch> {
         let d = Diag::get();
         self.take_step_binds(&step);
-        let (half, landed) = self.forward_half(&step, reader, n_new, seq_pos, suffix, d)?;
+        let (half, landed) = self.forward_half(&step, card, n_new, seq_pos, suffix, d)?;
         if d.phase_time {
             Self::print_forward_phase(&half, n_new.0);
             report_phase_timers((half.t2 - half.t1).as_secs_f64() * 1e3);
@@ -4776,7 +4789,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// read off the step that carries them: a stick this step binds is the
     /// host's again (it leaves [`Self::card_owned`]), and each bound id's encoding is the one the
     /// tensordump decodes it by ([`Self::raw_ids`]).
-    fn take_step_binds(&mut self, step: &StepView<'_, T>) {
+    fn take_step_binds<S>(&mut self, step: &StepView<'_, T, S>) {
         for r in step.runs_for(self.tp_identity()) {
             self.card_owned.remove(&r.id);
             if r.raw {
@@ -4790,17 +4803,18 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ⭐ SEND THIS STEP'S INPUTS — every run this card plays, straight out of the world's step
     /// slot, each to its own placement. Weights (seg1) and KV (seg2) stay RESIDENT — never
     /// re-uploaded, which is the whole perf point — and a source this step does not bind keeps
-    /// what the device holds.
+    /// what the device holds. Every send is pre-mapped: its bytes are lent with their iova by
+    /// this card's pin of the slot ([`StagedStep::lend`]), so the card DMAs them where they lie.
     ///
-    /// `reader` takes each send's latch the moment it is enqueued: the stream retires its
+    /// `card` takes each send's latch the moment it is enqueued: the stream retires its
     /// transfers in order, so the last one firing is every send of this card out of the slot
     /// having executed — the slot's quiet point ([`crate::step_stage::StepStage::quiet`]). It is
     /// written per send, so a send that fails to enqueue still leaves the latch of the one before
     /// it for the slot to wait.
     fn refill_activations(
         &self,
-        step: &StepView<'_, T>,
-        reader: &mut Option<ReadSignal>,
+        step: &StagedStep<'_, 'a, T>,
+        card: &mut SlotCard<T>,
         d: &Diag,
     ) -> Result<(String, u64)> {
         // ⛔ A WHOLE-SEGMENT H2D IS THE O(cap) DECODE CLIFF. seg3 is 8425 KB and a bs=8 decode step
@@ -4855,33 +4869,23 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 hi += next.len;
                 at += 1;
             }
-            let bytes = step.bytes(from, hi - lo);
             let addr = self.seg_addr[i]
                 .as_ref()
                 .ok_or_else(|| anyhow!("preamble: seg{i} has no region"))?;
-            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `chunk_windows` yields each chunk
-            // exactly once in region order, so a single-chunk region sends exactly the sub-window
-            // the run is (the one window IS the chunk) and an interleaved one sends the run's
-            // slice per chunk — no run ever crosses a chunk boundary on the wire.
-            let mut off = 0u64;
-            for w in addr.chunk_windows() {
-                let wlen = w.total_size().as_u64();
-                let (a, b) = (lo.max(off), hi.min(off + wlen));
-                if a < b {
-                    let win = w
-                        .window(ByteOffset(a - off), ByteSize(b - a))
-                        .ok_or_else(|| anyhow!("seg{i} run {a}..{b} unaddressable"))?;
-                    *reader = Some(
-                        stream
-                            .h2d_on_compute_signaled(
-                                &bytes[(a - lo) as usize..(b - lo) as usize],
-                                &win,
-                            )
-                            .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
-                    );
-                    sends += 1;
-                }
-                off += wlen;
+            // ⭐ CHUNK-CLIPPED ([`DevAddr::clip`]): no run ever crosses a chunk boundary on the
+            // wire.
+            for (piece, win) in addr.clip(lo..hi) {
+                let src = step.lend(
+                    card,
+                    from + (piece.start - lo) as usize,
+                    (piece.end - piece.start) as usize,
+                );
+                card.record(
+                    stream
+                        .h2d_on_compute_signaled(src, &win)
+                        .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
+                );
+                sends += 1;
             }
             sent[i] += hi - lo;
         }
@@ -5137,30 +5141,42 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     // ──────────────────────────────────────────────────────────────────────────────────────────
     //  Selftest entry points (opt-in bisection; NOT a run path)
     // ──────────────────────────────────────────────────────────────────────────────────────────
+}
 
+impl<'a, 'c> Executor<'a, 'c, ktir_superdsc::collective::TpWorld<1>> {
     /// Pack `binds` as one step, send them, then run ONLY the prefix program, leaving every tid
-    /// resident for read-back so the caller can compare each to the `eval_dag` golden.
+    /// resident for read-back so the caller can compare each to the `eval_dag` golden. A run of
+    /// one card, so a world of one by type: the run's pack is pinned on this card, its rank the
+    /// world's only one.
     ///
     /// ⭐ THE RUN OWNS THE STEP'S PACK, AND THE PACK DIES ONLY AFTER THE STREAM IS WAITED OUT, ON
     /// EVERY ARM: a send or a launch that fails can leave earlier sends queued that still read
-    /// the pack's mapping, so the wait comes before the run's own error is handed back. No caller
+    /// the pack's bytes, so the wait comes before the run's own error is handed back. No caller
     /// ever holds the bytes a card may still be reading, so none can rewrite them.
-    pub fn run_prefix_only(&mut self, binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<()> {
+    pub fn run_prefix_only(
+        &mut self,
+        binds: Vec<(StepPlaced<'_>, Seat<ktir_superdsc::collective::TpWorld<1>>)>,
+    ) -> Result<()> {
         if !self.prepared {
             bail!("run_prefix_only before prepare");
         }
-        let mut pack = StepPack::new();
-        pack.pack(binds)?;
+        let slot = PinnedSlot::on(bundle::collective::PerRank::from_fn(|_| {
+            self.card.mapper().clone()
+        }))
+        .map_err(|e| anyhow!("run_prefix_only: pinning the step's slot: {e}"))?;
+        let mut pack = StepPack::new(slot);
+        pack.pack(binds)
+            .map_err(|e| anyhow!("run_prefix_only: growing the step's slot: {e}"))?;
         let step = pack.view();
         self.take_step_binds(&step);
-        let mut reader = None;
+        let mut card = SlotCard::new(bundle::collective::Rank::of::<0>());
         let zero = [0u64; NUM_SEGMENTS];
         let (sel, bank) = match self.rolled.as_ref() {
             Some(r) => (ListSel::Prefix, r.prefix_weight_bank),
             None => (ListSel::Body(0), 0),
         };
         let ran = self
-            .refill_activations(&step, &mut reader, Diag::get())
+            .refill_activations(&step, &mut card, Diag::get())
             .and_then(|_| {
                 self.launch_list(
                     sel,
@@ -5179,7 +5195,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             .map_err(|e| anyhow!("run_prefix_only sync: {e}"));
         ran.and(waited)
     }
+}
 
+impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     // ──────────────────────────────────────────────────────────────────────────────────────────
     //  Read-back / segment surgery
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -5225,7 +5243,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let host = shadow.len() as u64;
         if host >= dev {
             stream
-                .d2h(&mut shadow[..dev as usize], addr)
+                .d2h(HostLeadMut::of(shadow, dev as usize), addr)
                 .map_err(|e| anyhow!("seg{i} D2H: {e}"))?;
             stream
                 .synchronize()
@@ -5243,7 +5261,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 .window(ByteOffset(0), ByteSize(host))
                 .ok_or_else(|| anyhow!("seg{i} window unaddressable"))?;
             stream
-                .d2h(&mut shadow[..host as usize], &win)
+                .d2h(HostLeadMut::of(shadow, host as usize), &win)
                 .map_err(|e| anyhow!("seg{i} D2H: {e}"))?;
             stream
                 .synchronize()
@@ -5342,48 +5360,27 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// CB queues behind the step's compute CBs and the FIFO carries the
     /// ordering the host-side wait used to.
     pub fn read_tensor_raw(&mut self, id: bundle::PlaceId, cap_bytes: usize) -> Result<Vec<u8>> {
-        let read = self.defer_read_tensor_raw(id, cap_bytes)?;
+        let read = self.defer_read_tensor_ring(id, cap_bytes)?;
         self.finish_deferred_read_raw(&read)
     }
 
-    /// ⭐ #32 — THE ENQUEUE HALF of [`Self::read_tensor_raw`]: the same
-    /// placement law, the same window, but the transfer is ARMED
-    /// (`d2h_on_compute_signaled`) and the handle comes back UNRESOLVED — the
-    /// one-shot caller resolves it immediately (the pair above composes into
-    /// exactly the old one-shot contract), while the pipelined loop holds the
-    /// enqueue across its prep-ahead and drains at the token's own deadline.
-    pub fn defer_read_tensor_raw(
-        &mut self,
-        id: bundle::PlaceId,
-        cap_bytes: usize,
-    ) -> Result<DeferredRead> {
-        self.defer_read_into(id, cap_bytes, false)
-    }
-
-    /// ⭐ #32 (C) — THE RING TWIN of [`Self::defer_read_tensor_raw`]: the same
-    /// placement law, the same enqueue, a DIFFERENT landing — a persistent ring slot
-    /// instead of the placement's shadow window. The in-flight spelling: a step whose
-    /// pick is not consumed until a later drain lands here, because two outstanding
-    /// shadow reads for the same stick would race (the later transfer clobbers the
-    /// earlier pick before the host slices it out). The one-shot and the ring compose
-    /// into the SAME finish half — `finish_deferred_read_raw` reads whichever site the
-    /// handle names — so the two doors cannot drift apart.
+    /// ⭐ #32 — THE ENQUEUE HALF of [`Self::read_tensor_raw`]: the same placement law, the same
+    /// window, but the transfer is ARMED (`d2h_on_compute_signaled`) and the handle comes back
+    /// UNRESOLVED — the one-shot caller resolves it immediately (the pair composes into the
+    /// one-shot contract), while the pipelined loop holds the enqueue across its prep-ahead and
+    /// drains at the token's own deadline.
+    ///
+    /// ⭐ #32 (C) — EVERY READ LANDS IN ITS OWN RING SLOT, never a window of the segment's host
+    /// shadow: two outstanding reads of the same stick would race there (the later transfer
+    /// clobbers the earlier pick before the host slices it out). Each slot is pinned on this card
+    /// when it is made ([`CardPinned`]), so the read DMAs straight into it — no per-read pin, no
+    /// shadow, no copy back. A slot is made at the first read that finds none free, at that read's
+    /// length, and replaced by a larger one only when a wider read takes it free; the ring's live
+    /// size is the number of reads in flight, bounded by the pipeline's own depth.
     pub fn defer_read_tensor_ring(
         &mut self,
         id: bundle::PlaceId,
         cap_bytes: usize,
-    ) -> Result<DeferredRead> {
-        self.defer_read_into(id, cap_bytes, true)
-    }
-
-    /// The ONE body behind the two read doors: the placement table lookup, the bank
-    /// law, the flit round-up, the whole-region fallback — everything except WHERE the
-    /// transfer lands, which is the doors' only difference.
-    fn defer_read_into(
-        &mut self,
-        id: bundle::PlaceId,
-        cap_bytes: usize,
-        ring: bool,
     ) -> Result<DeferredRead> {
         let p = self
             .places
@@ -5415,83 +5412,77 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // 128-aligned and offset+size stays inside the region.
         let len = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(want)
             .min(tot - p.offset.get());
-        // A multi-chunk region has no addressable sub-window; fall back to the
-        // whole-region read, exactly as the logits row's read does.
-        let win = (len < tot)
-            .then(|| addr.window(ByteOffset(p.offset.get()), ByteSize(len)))
-            .flatten();
-        let (src, a, b) = match win.as_ref() {
-            Some(w) => (w, p.offset.get(), p.offset.get() + len),
-            None => (addr, 0, tot),
-        };
-        // The landing: the shadow window (one-shot law) or a ring slot (in-flight
-        // law). Field-direct on purpose — `addr`/`win` hold the shared borrow of
-        // `seg_addr` this whole body is written under, and the slot's take/grow is
-        // field moves on `seg_host`/`read_ring`, disjoint from that borrow.
-        let (host, ring_slot) = if ring {
-            let need = (b - a) as usize;
-            let slot = match self.read_ring_free.pop() {
-                Some(s) => s,
-                None => {
-                    self.read_ring.push(Vec::new());
-                    self.read_ring.len() - 1
-                }
-            };
-            let s = &mut self.read_ring[slot];
-            if s.len() < need {
-                // A wider stick than the slot has seen (a different bundle's cap):
-                // grow IN PLACE — the slot stays the same index, so outstanding
-                // handles naming it stay valid, and the allocation is paid once
-                // per width, not per read.
-                s.resize(need, 0);
-            }
-            (&mut s[..need], Some(slot))
+        // The read's extent in its region: the placement's own window, or the whole region when
+        // the window would be the region.
+        let (a, b) = if len < tot {
+            (p.offset.get(), p.offset.get() + len)
         } else {
-            // ⭐ A ONE-SHOT READ MAY NAME A DEVICE-ONLY SLOT — an intermediate, when the
-            // answer re-point reads the idx stick — and its landing window does not exist
-            // until this read asks for it; indexing it was a PANIC. Materialized to the
-            // window's END and never the whole region: this door sits on the token path,
-            // and the bytes past the window are nobody's.
-            if matches!(self.seg_host[seg.get()], HostShadow::DeviceOnly) {
-                self.seg_host[seg.get()] =
-                    HostShadow::Host(HostBuf::zeroed(b as usize).map_err(|e| {
-                        anyhow!(
-                            "read_tensor_raw('{id}'): materializing seg{}: {e}",
-                            seg.get()
-                        )
-                    })?);
-            } else if let Some(v) = self.seg_host[seg.get()].host_buf_mut()
-                && v.len() < b as usize
-            {
-                v.resize(b as usize).map_err(|e| {
-                    anyhow!("read_tensor_raw('{id}'): growing seg{}: {e}", seg.get())
-                })?;
-            }
-            let HostShadow::Host(v) = &mut self.seg_host[seg.get()] else {
-                bail!(
-                    "read_tensor_raw('{id}'): seg{} lost its host mirror mid-read",
-                    seg.get()
-                );
-            };
-            (&mut v[a as usize..b as usize], None)
+            (0, tot)
         };
-        // Field-direct on purpose — `host` holds a live `&mut` into `seg_host`/`read_ring`
-        // here, so the stream comes by field path off the card, never through a method
-        // on `self` (which would borrow the whole executor).
-        let done = self
-            .card
-            .launches()
-            .d2h_on_compute_signaled(host, src)
-            .map_err(|e| anyhow!("read_tensor_raw({id}) D2H: {e}"))?;
+        let need = (b - a) as usize;
+        // The landing slot. Field-direct on purpose — `addr` holds the shared borrow of
+        // `seg_addr` this whole body is written under, and the slot's take and replacement are
+        // moves on `read_ring`/`read_ring_free`, disjoint from it and from the card.
+        let fit = |len: usize| {
+            card_pinned(
+                NonZeroUsize::new(len).unwrap_or(NonZeroUsize::MIN),
+                self.card.mapper(),
+            )
+        };
+        let slot = match self.read_ring_free.pop() {
+            Some(s) if self.read_ring[s].len() >= need => s,
+            // A wider read than the slot has held (a different bundle's cap): a larger pinned
+            // slot replaces it at the same index. The slot is free, so no transfer is landing in
+            // the one it drops, and outstanding handles name other slots.
+            Some(s) => match fit(need) {
+                Ok(wider) => {
+                    self.read_ring[s] = wider;
+                    s
+                }
+                Err(e) => {
+                    self.read_ring_free.push(s);
+                    bail!("read_tensor_raw({id}): pinning a {need} B ring slot: {e}");
+                }
+            },
+            None => {
+                self.read_ring.push(fit(need).map_err(|e| {
+                    anyhow!("read_tensor_raw({id}): pinning a {need} B ring slot: {e}")
+                })?);
+                self.read_ring.len() - 1
+            }
+        };
+        // ⭐ CHUNK-CLIPPED ([`DevAddr::clip`], the refill's own walk): each chunk the read covers
+        // goes out as its own pre-mapped transfer into its piece of the slot. The stream retires
+        // in order, so the LAST piece's latch is the read's landing. The stream comes by field
+        // path off the card: `ring` holds a live `&mut` into `read_ring`, so no method on `self`
+        // may borrow the whole executor here.
+        let stream = self.card.launches();
+        let ring = &mut self.read_ring[slot];
+        let mut done = None;
+        for (piece, win) in addr.clip(a..b) {
+            done = Some(
+                stream
+                    .d2h_on_compute_signaled(
+                        ring.lend_mut((piece.start - a) as usize..(piece.end - a) as usize),
+                        &win,
+                    )
+                    .map_err(|e| anyhow!("read_tensor_raw({id}) D2H: {e}"))?,
+            );
+        }
+        let done = done.ok_or_else(|| {
+            anyhow!(
+                "read_tensor_raw({id}): bytes {a}..{b} of seg{} cover no chunk of its region",
+                seg.get()
+            )
+        })?;
         Ok(DeferredRead {
             id,
-            seg,
             offset: p.offset.get(),
             end: b,
             win_start: a,
             size: p.size,
             cap: cap_bytes,
-            ring: ring_slot,
+            ring: slot,
             done,
             rb: self.rb_forward_now(),
         })
@@ -5555,38 +5546,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // May only hand the visitor the bytes the transfer actually brought back.
         let avail = (read.end - read.offset) as usize;
         let n = (read.size as usize).min(read.cap).min(avail);
-        if n == 0 {
-            if let Some(slot) = read.ring {
-                self.read_ring_free.push(slot);
-            }
-            return Ok(f(&[])); // a wholly-unreadable placement also has no valid base
-        }
-        match read.ring {
-            Some(slot) => {
-                // The slot holds the WINDOW; the placement's bytes start
-                // `offset − win_start` into it (0 on the own-window arm — the
-                // placement IS the window's start). The visitor runs while the
-                // slot is still held; the free-list push is a different field,
-                // so the borrows are disjoint.
-                let start = (read.offset - read.win_start) as usize;
-                let out = f(&self.read_ring[slot][start..][..n]);
-                self.read_ring_free.push(slot);
-                Ok(out)
-            }
-            None => {
-                // The one-shot landing's window — materialized by the enqueue half
-                // (a device-only slot grows its shadow there); refuse rather than
-                // index if something tore it down in between.
-                let host = self.seg_host[read.seg.get()].host().ok_or_else(|| {
-                    anyhow!(
-                        "read_tensor_raw({}): seg{} lost its host mirror mid-read",
-                        read.id,
-                        read.seg.get()
-                    )
-                })?;
-                Ok(f(&host[read.offset as usize..][..n]))
-            }
-        }
+        // The slot holds the WINDOW; the placement's bytes start `offset − win_start` into it (0
+        // on the own-window arm — the placement IS the window's start). The visitor runs while
+        // the slot is still held; the free-list push is a different field, so the borrows are
+        // disjoint.
+        let start = (read.offset - read.win_start) as usize;
+        let out = f(&self.read_ring[read.ring].bytes()[start..][..n]);
+        self.read_ring_free.push(read.ring);
+        Ok(out)
     }
 
     /// The stick read's finish half COMPOSED WITH A COPY — the one-shot
@@ -5705,6 +5672,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // The one materialize rule, at prefix scale: a Host slot shorter than the
         // prefix grows; a DeviceOnly slot becomes one.
         self.shadow_for_read(seg, data.len())?;
+        // Field-direct: `dst` holds a live `&mut` into `seg_host`, so the region and the stream
+        // come by field path, disjoint from it, never through a method on `self`.
         let dst = self.seg_host[i]
             .host_buf_mut()
             .ok_or_else(|| anyhow!("write_seg_prefix(seg{i}): lost the host mirror"))?;
@@ -5715,15 +5684,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         let win = addr
             .window(ByteOffset(0), ByteSize(data.len() as u64))
             .ok_or_else(|| anyhow!("seg{i} window 0..{} unaddressable", data.len()))?;
-        let stream = self.launches();
+        let stream = self.card.launches();
         stream
-            .h2d(
-                self.seg_host[i]
-                    .host()
-                    .and_then(|h| h.get(..data.len()))
-                    .ok_or_else(|| anyhow!("write_seg_prefix(seg{i}): lost the host mirror"))?,
-                &win,
-            )
+            .h2d(HostLead::of(dst, data.len()), &win)
             .map_err(|e| anyhow!("write_seg_prefix H2D seg{i}: {e}"))?;
         stream
             .synchronize()
@@ -6669,7 +6632,7 @@ mod tests {
     fn a_packed_bind_goes_out_as_its_flit_footprint() {
         type W = ktir_superdsc::collective::TpWorld<2>;
         let vals: Vec<f32> = (0..3000).map(|i| (i as f32 - 1500.0) * 0.37).collect();
-        let mut pack = crate::step_stage::StepPack::<W>::new();
+        let mut pack = crate::step_stage::StepPack::<W, HostBuf>::new(HostBuf::empty());
         let cases = [
             (0u64, 1usize),
             (128, 2048),
@@ -6757,7 +6720,7 @@ mod tests {
             at: bundle::FlitOffset::mint(at),
             src,
         };
-        let mut pack = StepPack::<W>::new();
+        let mut pack = StepPack::<W, HostBuf>::new(HostBuf::empty());
         pack.pack(vec![
             (place(1, 0, StepSource::Words(&[1, 2])), Seat::Every),
             (place(2, 128, StepSource::Words(&[10])), Seat::Own(Some(r0))),
