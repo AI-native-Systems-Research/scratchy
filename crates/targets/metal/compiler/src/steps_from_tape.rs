@@ -53,8 +53,6 @@ pub struct StepRefusal {
 /// What about an op (or the canonical) metal's step records cannot express.
 #[derive(Debug)]
 pub enum Refused {
-    /// A gated feed-forward on a model whose facts state no feed-forward width.
-    NoIntermediate,
     /// An MLX-affine weight of a width or group no affine kernel is instantiated for
     /// (`ids::AffineBits`, `ids::AffineGroupSize`).
     UninstantiatedAffine {
@@ -471,8 +469,6 @@ pub struct Recording<'a> {
     pub folds: &'a TapeFolds<MetalFusion>,
     pub facts: &'a MetalStepFacts<'a>,
     pub hidden: W,
-    /// The feed-forward's inner width, for a model with one.
-    pub intermediate: Option<Inter>,
     /// The canonical's rows: its codec guards' realization.
     pub bucket_m: u32,
     /// The arena operands the op being recorded has named so far: each slot its step reads or
@@ -1890,11 +1886,10 @@ impl Recording<'_> {
                 let step = MetalStep::GeluMul(gate_slot, up_slot, out);
                 Ok(em(step, &[gate_slot, up_slot], &[out], Vec::new()))
             }
+            // Over the product's own width: a shared expert's or a dense layer's, never the
+            // model's one feed-forward width.
             _ => {
-                let inter = self
-                    .intermediate
-                    .ok_or_else(|| self.no(i, Refused::NoIntermediate))?;
-                let step = MetalStep::SiluMul(gate_slot, up_slot, out, inter);
+                let step = MetalStep::SiluMul(gate_slot, up_slot, out, Inter(self.width(i).get()));
                 Ok(em(step, &[gate_slot, up_slot], &[out], Vec::new()))
             }
         }
