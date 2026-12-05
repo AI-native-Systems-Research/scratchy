@@ -32,8 +32,8 @@ use scratchy_target_metal::op_abi::{
 use scratchy_target_metal::tape::ids::{ArenaSlotIdx, SourceIx};
 use scratchy_target_metal::tape::lowered::Fence;
 use scratchy_target_metal::tape::step::{
-    AffineBits, AffineGroupSize, HiddenSize, IntermediateSize, LayerId, MetalStep, MetalStepTape,
-    RotaryTables, RowSource, StepRow,
+    AffineBits, AffineGroupSize, HiddenSize, LayerId, MetalStep, MetalStepTape, RotaryTables,
+    RowSource, StepRow,
 };
 
 use scratchy_target_metal::tape::lowering::TapeHalf;
@@ -569,7 +569,6 @@ pub fn lower_canonical(
         folds: &folds,
         facts,
         hidden: HiddenSize(consts.hidden().get() as u32),
-        intermediate: (consts.intermediate()).map(|i| IntermediateSize(i.get() as u32)),
         bucket_m: m as u32,
         named: Default::default(),
         read: Default::default(),
