@@ -1337,24 +1337,22 @@ impl BundleLayout {
     }
 
     /// The division an elementwise op under the law takes: the scratchpad plan's row groups under a
-    /// walk division; under [`LxDivision::Writers`], for a stick-major op, the division of the writer
-    /// whose output it reads whole (`writer`, [`Self::inherited_split`]); else the law's own
-    /// resolution. A flat (rank-3) op never takes a writer's `out` cut: an out-split core mis-walks
-    /// a flat operand's rows ([`crate::work::EwDivision`]'s note).
+    /// walk division; under [`LxDivision::Writers`], the law offered the division of the writer whose
+    /// output the op reads whole (`writer`, [`Self::inherited_split`];
+    /// [`crate::work::EwDivision::resolve_with`]); else the law's own resolution.
     pub fn ew_law(
         &self,
         stick_major: bool,
         core_local: bool,
         writer: Option<crate::work::WriterSplit>,
     ) -> crate::work::EwDivision {
-        match (self.lx_division.get(), writer) {
-            (Some(LxDivision::Walk(d)), _) => crate::work::EwDivision::Groups(d.row_groups()),
-            (Some(LxDivision::Writers), Some(w)) if stick_major => {
-                crate::work::EwDivision::Writer(w)
+        use crate::work::EwDivision;
+        match self.lx_division.get() {
+            Some(LxDivision::Walk(d)) => EwDivision::Groups(d.row_groups()),
+            Some(LxDivision::Writers) => {
+                EwDivision::Law.resolve_with(stick_major, core_local, writer)
             }
-            (Some(LxDivision::Writers) | None, _) => {
-                crate::work::EwDivision::Law.resolve(stick_major, core_local)
-            }
+            None => EwDivision::Law.resolve(stick_major, core_local),
         }
     }
 
@@ -2218,6 +2216,9 @@ mod writer_division_tests {
         assert_eq!(l.ew_law(true, false, inherited), EwDivision::SticksFirst);
         l.lx_division.set(Some(LxDivision::Writers));
         assert_eq!(l.ew_law(true, false, inherited), EwDivision::Writer(w));
+        // Core-local operands too: the plan probed under the writer's division, so its pins are
+        // that division's slices.
+        assert_eq!(l.ew_law(true, true, inherited), EwDivision::Writer(w));
         // A walk's row groups are their own division, whoever wrote the operand.
         l.lx_division.set(Some(LxDivision::Walk(WalkDivision::Batches(8))));
         assert_eq!(l.ew_law(true, false, inherited), EwDivision::Groups(8));
