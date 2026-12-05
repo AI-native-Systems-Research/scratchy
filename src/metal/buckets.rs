@@ -89,9 +89,12 @@ pub fn time_joules_per_right_in(
     let (time, energy, rights) = (prompts.iter().zip(&energy).zip(right).zip(times))
         .filter(|(((p, _), _), _)| p.is_some_and(|p| bucket(buckets, p) == at))
         .filter_map(|(((_, j), r), t)| Some(((*t)?, (*j)?, (*r)?)))
-        .fold((0.0, 0.0, 0usize), |(time, energy, rights), (t, j, right)| {
-            (time + t, energy + j, rights + usize::from(right))
-        });
+        .fold(
+            (0.0, 0.0, 0usize),
+            |(time, energy, rights), (t, j, right)| {
+                (time + t, energy + j, rights + usize::from(right))
+            },
+        );
     let rights = rights as f64;
     (rights > 0.0).then(|| (time / rights) * (energy / rights))
 }
@@ -159,7 +162,11 @@ mod tests {
         // three of them right. The wrong one's 300 ms and 6 J count against them; the untimed
         // right one is in neither.
         let edp = time_joules_per_right_in(&c, MUSIQUE, RequestTiming::E2el, 0);
-        assert_eq!(edp, Some((6400.0 / 3.0) * (13.0 / 3.0)), "both sums over its right answers");
+        assert_eq!(
+            edp,
+            Some((6400.0 / 3.0) * (13.0 / 3.0)),
+            "both sums over its right answers"
+        );
         // The same requests, the wrong one right: its time and joules now buy an answer.
         c.task_right = Some([true, true, true, true, true, false].map(Some).to_vec());
         assert_eq!(
