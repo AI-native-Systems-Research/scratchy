@@ -32,12 +32,13 @@ use crate::runtime::{
     BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
     HwError, PeerLink, ReadPeek, ReadSignal, Stream,
 };
+use crate::step_stage::{Seat, StagedRun, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
 use scratchy_target_spyre::bundle_code::{
     self as bundle, KernelWeight, KvBank, NUM_SEGMENTS, Placement, SweptCols,
 };
 use scratchy_target_spyre::fold_plan::{self, OpKv};
-use scratchy_target_spyre::host_buf::{HostBuf, HostBufError};
+use scratchy_target_spyre::host_buf::HostBuf;
 use scratchy_target_spyre::sen_convert;
 use scratchy_target_spyre::stage_weight::{
     Element, RetileWalk, WalkArm, stage_weight_per_element, stage_weight_permuted,
@@ -97,8 +98,8 @@ pub const SEG_MASK: SegIdx = SegIdx::known::<3>();
 
 /// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole host page
 /// (the bundle's `page_cover`, spelled here). THE
-/// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the host shadow
-/// ([`HostShadow::staging`]) and the device region (the segment and weight-bank allocs in
+/// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the boot staging
+/// ([`Executor::stage_weights`]) and the device region (the segment and weight-bank allocs in
 /// `prepare`). [`send_prefix_and_fill`] rounds the staged prefix up to a whole page (the
 /// pre-mapped DMA's sub-address law) and covers it by walking the REGION's own windows, so
 /// a twin born at the raw byte count stops the coverage one page short of the rounded
@@ -151,17 +152,13 @@ fn alloc_weight_region<T: ktir_superdsc::collective::Tp>(
 /// refuses.
 #[derive(Debug)]
 enum HostShadow {
-    /// A real host buffer for a slot the STEP can write ([`Executor::step_bound_segs`]): the
-    /// per-step mirror of the activation and logits segments. Sized by
-    /// [`Executor::stage_weights`] to the page-rounded extent, but **born zero and never
-    /// boot-staged** — mapping is free (an anonymous `mmap` faults no page), so the shadow
-    /// costs exactly the bytes the step's own binds write, and the boot send's bytes for this
-    /// slot live in the dying [`Executor::boot_staging`] instead. Read doors may also
-    /// materialize a `Host` on demand.
+    /// A real host buffer, materialized by a read door for the window it reads
+    /// ([`Executor::shadow_for_read`], `read_tensor_raw`), or by the spilled tail's copy
+    /// ([`Executor::write_seg_prefix`]).
     Host(HostBuf),
-    /// No host bytes, ever: the slot's boot content (weights, load consts, pool statics) is
-    /// staged into and sent from [`Executor::boot_staging`], which dies at `prepare`'s end.
-    /// Materialized only when a read asks (through [`Executor::shadow_for_read`]).
+    /// No host bytes: the slot's boot content (weights, load consts, pool statics) is staged into
+    /// and sent from [`Executor::boot_staging`], which dies at `prepare`'s end, and a step's binds
+    /// are sent from the world's [`crate::step_stage::StepStage`]. Every slot is born this way.
     DeviceOnly,
 }
 
@@ -172,31 +169,9 @@ impl Default for HostShadow {
 }
 
 impl HostShadow {
-    /// ⭐ THE SHADOW A STEP-BOUND SLOT IS BORN WITH ([`Executor::step_bound_segs`]) — the HOST
-    /// TWIN of [`staging_extent`]'s law: the page-rounded extent, whose bytes past the logical
-    /// length read as born zeros (anonymous `mmap` semantics), so every run a step's refill
-    /// sends ([`flit_run`], inside the placement footprints) lands inside it structurally.
-    /// Born zero and never boot-staged: only the bytes the steps' own binds write ever fault
-    /// a page. The read doors' on-demand materializations ([`Executor::shadow_for_read`],
-    /// `read_tensor_raw`) do not boot-send either and keep their exact window sizes.
-    fn staging(bytes: u64) -> Result<Self, HostBufError> {
-        Ok(HostShadow::Host(HostBuf::zeroed(
-            staging_extent(bytes) as usize
-        )?))
-    }
-
     /// The buffer, or `None` on a device-only slot — the answer every reader must give a
     /// reason for.
     fn host(&self) -> Option<&[u8]> {
-        match self {
-            HostShadow::Host(v) => Some(v),
-            HostShadow::DeviceOnly => None,
-        }
-    }
-
-    /// The buffer itself, or `None` on a device-only slot — what a boot send reads its page cover
-    /// off ([`HostBuf::page_prefix`]).
-    fn host_buf(&self) -> Option<&HostBuf> {
         match self {
             HostShadow::Host(v) => Some(v),
             HostShadow::DeviceOnly => None,
@@ -906,11 +881,10 @@ struct BoundRung<T: ktir_superdsc::collective::Tp> {
 /// The card's DMA control-block fields are flit-granular — chip's `set_dev_len_at` refuses a
 /// length that is not a 128-multiple — and every placement's allocated footprint is `align128`
 /// of its size, so the flit run lands INSIDE the placement's own footprint: the pad it adds
-/// is the placement's own pad, born zeros in the step-bound shadow and zeroed on the device
-/// by the boot fill, byte-identical on both sides, and no run can touch a byte of a
-/// NEIGHBORING placement. One law both refill sources take — a `bound` activation converted
-/// at the refill and one `bind_input_f32` converted at bind — so they go out alike.
-fn flit_run(offset: bundle::FlitOffset, len: u64) -> (u64, u64) {
+/// is the placement's own pad, zeros in the step's stage slot ([`crate::step_stage::StepPack::pack`])
+/// and zeroed on the device by the boot fill, byte-identical on both sides, and no run can touch a
+/// byte of a NEIGHBORING placement. One law for every bind a step packs.
+pub(crate) fn flit_run(offset: bundle::FlitOffset, len: u64) -> (u64, u64) {
     (
         offset.get(),
         scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset.get() + len),
@@ -1097,24 +1071,6 @@ fn send_premapped<'a, 'ctx>(
 /// spawn's own cost that a walk smaller than it never pays one.
 const STAGE_THREAD_BYTES: usize = 16 << 20;
 
-/// One keyed activation's state: the [`CausalKey`] its staged bytes are a function of, and whether
-/// the current step re-bound it (so `refill_activations` converts and uploads it this step, and only
-/// this step). See [`Executor::keyed`].
-///
-/// [`CausalKey`]: ktir_superdsc::sdsc_abstract::CausalKey
-#[derive(Clone, Copy, Debug)]
-struct Keyed {
-    key: ktir_superdsc::sdsc_abstract::CausalKey,
-    fresh: bool,
-}
-
-/// Whether `refill_activations` sends bound activation `id` this step: every unkeyed activation, every
-/// step (today's re-upload, unchanged), and a keyed one only in the step that bound it. The one rule
-/// both refill loops ask, so they cannot disagree about which binds go out.
-fn refill_sends(keyed: &BTreeMap<bundle::PlaceId, Keyed>, id: &bundle::PlaceId) -> bool {
-    keyed.get(id).is_none_or(|k| k.fresh)
-}
-
 /// ⛔⛔⛔ EVERY WAY A SOURCE TENSOR'S BYTES CAN GET THERE — THE COMPLETE LIST.
 ///
 /// The device cannot report an unfilled source: it reads whatever the segment happens to hold, or it
@@ -1131,7 +1087,8 @@ enum SourceFiller {
     /// The generated weight loader bound it before `prepare`, and `stage_weights` wrote it into a
     /// resident segment.
     WeightLoader,
-    /// A forward-tape step bound it this step (`bind_input`) — activations, masks, block tables.
+    /// A forward-tape step bound it THIS step (a run of the step's
+    /// [`crate::step_stage::StepView`]) — activations, masks, block tables.
     TapeStep,
     /// Declared device-resident by the LOADER: a source BY ID that nothing binds per step, because
     /// its bytes were put there once and persist. Two populations, and they arrive differently — the
@@ -1144,9 +1101,9 @@ enum SourceFiller {
     /// decode seating, handed over by [`Executor::hand_to_card`]. Not [`SourceFiller::DeclaredResident`]:
     /// that is a LOADER's permanent statement about a source no launch ever binds, while this is a
     /// PER-SEATING hand-off — the host takes the stick back the moment a `Host`-seeded launch
-    /// re-binds it (a churned seating's re-seed), which is why [`Executor::bind_input_raw`]
-    /// clears it. Baking it resident instead would mask exactly the refusal that catches a
-    /// forgotten seed bind on the first step of a seating.
+    /// re-binds it (a churned seating's re-seed), which is why a step that binds it clears it
+    /// ([`Executor::submit_step`]). Baking it resident instead would mask exactly the refusal that
+    /// catches a forgotten seed bind on the first step of a seating.
     ChainStage,
     /// Its segment is ALIASED onto another session's region, so the OWNER filled it. The prefill
     /// ladder rungs and the batched-prefill session are entirely this case for seg1 (weights) and
@@ -1224,12 +1181,12 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     num_sources: Option<u32>,
     /// ⛔ SOURCES THE HOST DOES NOT WRITE PER STEP. The prefix-KV cache lives in seg2 and is
     /// filled by the pool and by the device's own cachewr — it is a caller-filled source by id,
-    /// but no `bind_input` ever names it, so a completeness check that does not know this refuses
+    /// but no step ever binds it, so a completeness check that does not know this refuses
     /// EVERY launch.
     resident_sources: std::collections::BTreeSet<u32>,
     /// ⭐ THE STICKS A STABLE SEATING HANDED TO THE CARD ([`Executor::hand_to_card`]) — the chain's
     /// s/l sources, written by the previous step's ChainStage on the device. A PER-SEATING set, not
-    /// a loader declaration: [`Executor::bind_input_raw`] clears an id from it the moment the host
+    /// a loader declaration: [`Executor::submit_step`] clears an id from it the moment a step
     /// binds that stick again.
     card_owned: std::collections::BTreeSet<bundle::PlaceId>,
 
@@ -1303,18 +1260,6 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// pipeline's own depth.
     read_ring: Vec<Vec<u8>>,
     read_ring_free: Vec<usize>,
-    /// ⭐ #32 — THE LAST H2D A SUBMIT ENQUEUED, signaled: the shadow's quiet
-    /// point. An H2D reads the HOST SHADOW at device-execution time, so a host
-    /// thread may only overwrite the shadow once every in-flight H2D has
-    /// executed; FIFO retires the whole prefix behind the last-enqueued one, so
-    /// waiting IT is waiting them all. EVERY door that writes the shadow takes
-    /// this latch first through [`Executor::quiet_shadow`] — the drain
-    /// ([`Executor::finish_deferred_read_raw`]) beside the read's own signal,
-    /// and every bind/write door on its own — so no writer and no drain can
-    /// disagree about when the shadow went quiet. In the pipelined cadence the
-    /// drain took the latch one message ago and the next door's take is free;
-    /// at startup and between back-to-back submits it costs one H2D.
-    last_h2d: Option<crate::runtime::ReadSignal>,
     /// This segment's device region is BORROWED from another session, so `seg_host` is NOT its
     /// authoritative shadow and must never be H2D'd over it.
     seg_aliased: [bool; NUM_SEGMENTS],
@@ -1323,50 +1268,21 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     seg_borrowed: [bool; NUM_SEGMENTS],
 
     // ── Host binds ──
-    /// Bound host inputs. Ids bound BEFORE prepare are resident WEIGHTS (uploaded once); ids
-    /// bound per step are ACTIVATIONS (uploaded each step).
+    /// The BOOT binds: the resident weights and the load-time constants, bound before prepare and
+    /// staged once into the resident segments. A step's binds never land here: they are a value
+    /// whose scope is the step ([`crate::step_stage::StepView`]).
     ///
     /// ⭐ BY PROVENANCE, NOT ALWAYS OWNED: a weight staged off the page cache holds a
     /// [`HostBytes::View`] of its mmap (the load's zero-copy alias — see
-    /// [`scratchy_target_spyre::allocator::HostBytes`]); activations and built tables hold `Owned` buffers.
+    /// [`scratchy_target_spyre::allocator::HostBytes`]); built tables hold `Owned` buffers.
     /// Staging is the weights' last reader and walks byte slices, so a view serves as directly
     /// as a copy and drops its keepalive when the entry leaves this map.
     bound: BTreeMap<bundle::PlaceId, HostBytes>,
     weight_ids: BTreeSet<bundle::PlaceId>,
-    /// ⭐⭐⭐⭐⭐ IDS WHOSE BYTES ARE **NOT** IEEE-fp16 — copied into the shadow verbatim instead of
-    /// going through [`sen_convert::ieee_to_sen_bytes`].
-    ///
-    /// ⛔ WITHOUT THIS, A GATHER'S INDEX TABLE IS DESTROYED BY THE BIND LOOP. Every staging path in
-    /// this file ends in `ieee_to_sen_bytes(src, dst)` — unconditionally, for weights at prepare and
-    /// for activations at every step — because until now every bound tensor genuinely WAS a
-    /// magnitude the card holds in SEN169 fp16. The KV block index is int32 addresses-in-waiting
-    /// (`Staged::I32`): running them through an fp16 re-encoding reads each 4-byte entry as two fp16
-    /// values and rewrites both mantissas. Block 37 does not become "roughly 37"; it becomes a
-    /// different, valid, arbitrary block — fluent output from another request's keys, with no fault.
-    ///
-    /// ⛔ NOT A FLAG ON THE BIND CALL, A SET KEYED BY ID, because there are TWO convert loops
-    /// (`stage_weights`, the step door) and a per-call flag would have to be remembered by both anyway.
-    /// One set, consulted by both, is the only arrangement in which they cannot disagree.
+    /// Ids whose last step bound them as the device's bytes verbatim (an index table, a chain
+    /// seed) rather than as fp16 — the tensordump's decode of a placement it reads back. The pack
+    /// itself carries each bind's encoding ([`crate::step_stage::StepSource`]).
     raw_ids: BTreeSet<bundle::PlaceId>,
-    /// ⭐ ACTIVATIONS STAGED BY KEY — the key their bytes are a function of, and whether this
-    /// step re-bound them. Today exactly one: the new-block causal mask
-    /// ([`ktir_superdsc::sdsc_abstract::CausalKey`]).
-    ///
-    /// A keyed bind is written to the shadow and uploaded in the step that binds it, and NOT
-    /// re-uploaded by a step that does not: segment 3, where every activation lives, is written by
-    /// no device op (measured over every compute op of the 252 granite-2b bundles), so the device
-    /// keeps the bytes of the last bind. Every UNKEYED activation is re-uploaded every step exactly
-    /// as before. That arrangement is deliberate: an input someone forgets to re-bind must still be
-    /// caught by today's path, not hidden by this one.
-    keyed: BTreeMap<bundle::PlaceId, Keyed>,
-    /// ⭐ ACTIVATIONS ALREADY IN THE SHADOW — the byte length of each f32 activation that
-    /// [`Self::bind_input_f32`] converted straight into its placement's slot of `seg_host`. The
-    /// refill sends that range exactly as it sends a [`Self::bound`] one, without converting it a
-    /// second time: the bytes are already the device's.
-    ///
-    /// Disjoint from `bound` by construction: every bind door removes its id from the other map, so
-    /// one id has one source of bytes.
-    staged: BTreeMap<bundle::PlaceId, u64>,
     /// ⭐⭐⭐⭐⭐ IDS BOUND THROUGH [`Executor::bind_const_fp32`] — fp32 constants whose LE host
     /// bytes ARE the device encoding (`Df::Fp32` is IEEE_FP32), so staging copies them VERBATIM:
     /// no IEEE→SEN re-encode, no tile walk. The spliced argmax kernel's staged f32 constants
@@ -1426,32 +1342,47 @@ fn dump_prog_index(fp: &str) -> usize {
     *reg.entry(fp.to_string()).or_insert(n)
 }
 
-/// ⭐⭐⭐⭐⭐ A RAW (device-format) PAYLOAD **AND THE PLACEMENT IT FITS**, as one value — the only thing
-/// [`Executor::bind_input_raw`] accepts, and the reason a raw bind can no longer overrun its tensor.
+/// ⭐⭐⭐⭐⭐ A STEP'S BIND **AND THE PLACEMENT IT FITS**, as one value — the only thing a
+/// [`crate::step_stage::StepPack`] accepts, and the reason no bind can overrun its tensor.
 ///
-/// 🛑 **IT WAS TWO ARGUMENTS SIDE BY SIDE.** `bind_input_raw(id, bytes)` took a byte vector with no
-/// relation to the tensor it would be written into; the relation was re-established far away and at
-/// RUNTIME, by `refill_activations`'s over-bind `bail!` and by its `let Some(p) = places.get(nm) else
-/// { continue }`. Those two arms are different failures wearing one shape:
+/// A bind measured anywhere else would be two failures wearing one shape:
 ///
-/// * **Too long.** The shadow write is `seg_host[seg][offset..][..src.len()]`, so a payload past its
-///   own placement overwrites the tensors the layout put after it. For the gather's index table the
-///   tensor after it is read as BLOCK NUMBERS, and a block number is a valid address — a clean bake,
-///   no fault, another page's keys.
-/// * **Not placed at all.** `continue` — the bind was SKIPPED, in silence. An index table nobody
-///   staged reads as entry 0 on every row, which is page 0's first block: a real address, so the whole
-///   batch answers fluently from row 0's history. `assemble_attn` states this exact hazard ("a name no
-///   placement matches is a bind the launcher skips in silence") and had nothing to enforce it with.
+/// * **Too long.** A payload past its own placement overwrites the tensors the layout put after
+///   it. For the gather's index table the tensor after it is read as BLOCK NUMBERS, and a block
+///   number is a valid address — a clean bake, no fault, another page's keys.
+/// * **Not placed at all.** For a raw bind (an index table, a seed) a skip is silent corruption:
+///   an index table nobody staged reads as entry 0 on every row, which is page 0's first block —
+///   a real address, so the whole batch answers fluently from row 0's history.
 ///
-/// ⛔ THERE IS NO PUBLIC CONSTRUCTOR AND NO PUBLIC FIELD. [`Executor::place_raw`] is the only way to
-/// make one, it consults the session's own placement table, and it returns `None` for either case
-/// above — so neither is expressible at the bind, which is what makes the runtime checks redundant
-/// rather than merely duplicated. The placement is CONSUMED by the constructor rather than carried:
-/// a value that exists has already been measured against it, and keeping a second copy here would be
-/// the same "one quantity, two declarations" the type removes.
-pub struct RawBind {
+/// ⛔ THERE IS NO PUBLIC CONSTRUCTOR AND NO PUBLIC FIELD. [`Executor::place_step`] is the only way
+/// to make one, against the session's own placement table, so a value that exists has already
+/// been measured and the pack carries the placement it was measured against — never a second
+/// statement of it.
+pub struct StepPlaced<'b> {
     id: bundle::PlaceId,
-    bytes: Vec<u8>,
+    seg: SegIdx,
+    at: bundle::FlitOffset,
+    src: crate::step_stage::StepSource<'b>,
+}
+
+impl<'b> StepPlaced<'b> {
+    /// Where the bind lands on the card: its segment and its placement's offset — the order the
+    /// pack lays a step out in.
+    pub(crate) fn lands_at(&self) -> (usize, u64) {
+        (self.seg.get(), self.at.get())
+    }
+
+    /// The bind, its segment, its placement's offset, and its bytes — the pack's one read of it.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        bundle::PlaceId,
+        SegIdx,
+        bundle::FlitOffset,
+        crate::step_stage::StepSource<'b>,
+    ) {
+        (self.id, self.seg, self.at, self.src)
+    }
 }
 
 /// ⭐ #32 — ONE DEFERRED READ, IN FLIGHT: the enqueue half
@@ -1749,14 +1680,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             seg_host: [const { HostShadow::Host(HostBuf::empty()) }; NUM_SEGMENTS],
             read_ring: Vec::new(),
             read_ring_free: Vec::new(),
-            last_h2d: None,
             seg_aliased: [false; NUM_SEGMENTS],
             seg_borrowed: [false; NUM_SEGMENTS],
             bound: BTreeMap::new(),
             weight_ids: BTreeSet::new(),
             raw_ids: BTreeSet::new(),
-            keyed: BTreeMap::new(),
-            staged: BTreeMap::new(),
             const_fp32_ids: BTreeSet::new(),
             prepared: false,
             staged_host: false,
@@ -1953,7 +1881,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ran. Both exist because the gap between them is invisible: `superdsc_bake` refuses a plan
     /// with no device programs for the same reason — a binary that links, serves, and does
     /// nothing is worse than one that fails.
-    fn require_sources_filled(&self) -> Result<()> {
+    fn require_sources_filled(&self, step: &StepView<'_, T>) -> Result<()> {
         let Some(n) = self.num_sources else {
             bail!(
                 "submit_step: no source count was declared, so the executor cannot check that every \
@@ -1966,7 +1894,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // ⛔ SPELLED OUT, NOT `== Nobody`. A sixth fill mechanism added to `SourceFiller` fails
             // to compile HERE until someone says whether it counts as filled — which is the only
             // reason the classification is a type instead of a boolean.
-            .filter(|id| match self.filler_of(id) {
+            .filter(|id| match self.filler_of(id, step) {
                 SourceFiller::Nobody => true,
                 SourceFiller::NotPlaced
                 | SourceFiller::WeightLoader
@@ -2005,17 +1933,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// are enumerated once, `Nobody` is one named case among them rather than the absence of all the
     /// others, and every consumer matches EXHAUSTIVELY — so a new variant is a compile error at
     /// every site that has to account for it.
-    fn filler_of(&self, id: &bundle::PlaceId) -> SourceFiller {
+    fn filler_of(&self, id: &bundle::PlaceId, step: &StepView<'_, T>) -> SourceFiller {
         // Not in this bundle at all ⇒ not this session's source and not its problem.
         if !self.places.contains_key(id) {
             return SourceFiller::NotPlaced;
         }
-        // ⭐ ORDER IS DELIBERATE: an id can be reachable by more than one mechanism (a weight is in
-        // both `weight_ids` and `bound`), and the FIRST match is the one that actually wrote the
-        // bytes. Any of them ⇒ filled, so the order changes only the label, never the verdict.
+        // ⭐ ORDER IS DELIBERATE: an id can be reachable by more than one mechanism, and the FIRST
+        // match is the one that actually wrote the bytes. Any of them ⇒ filled, so the order
+        // changes only the label, never the verdict.
         if self.weight_ids.contains(id) {
             SourceFiller::WeightLoader
-        } else if self.bound.contains_key(id) || self.staged.contains_key(id) {
+        } else if step.binds(id, self.tp_identity()) {
             SourceFiller::TapeStep
         } else if self.resident_sources.contains(&id.tid()) {
             SourceFiller::DeclaredResident
@@ -2054,74 +1982,51 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         self.bound.insert(id, bytes);
     }
 
-    /// Bind an ACTIVATION by name (IEEE-fp16 bytes) — re-bound every step. A name bound before
-    /// prepare is recorded as a weight instead, matching the C++ contract.
-    pub fn bind_input(&mut self, id: bundle::PlaceId, bytes: Vec<u8>) {
-        if !self.prepared {
-            self.weight_ids.insert(id);
-        }
-        // A previously-raw id re-bound as fp16 must stop being raw, or the shadow would take an
-        // unconverted fp16 buffer. Cleared here rather than left to the caller.
-        self.raw_ids.remove(&id);
-        // An id re-bound UNKEYED goes back to the per-step re-upload, so a keyed bind can never
-        // shadow a later plain one.
-        self.keyed.remove(&id);
-        self.staged.remove(&id);
-        self.bound.insert(id, HostBytes::Owned(bytes));
-    }
-
-    /// ⭐ Bind an f32 ACTIVATION by converting it STRAIGHT INTO ITS SLOT OF THE SHADOW — f32 →
-    /// SEN169 in one pass ([`sen_convert::f32_to_sen_bytes`]), the same bytes
-    /// `bind_input(f32_to_f16_le(vals))` and the refill's `ieee_to_sen_bytes` produce between them,
-    /// without the IEEE-f16 buffer in between or the refill's second convert pass. Re-bound every
-    /// step, and the refill sends its range every step, exactly like [`Self::bind_input`]: only
-    /// WHERE the conversion happens moves. The write is [`Self::write_activation`]'s.
-    pub fn bind_input_f32(&mut self, id: bundle::PlaceId, vals: &[f32]) -> Result<()> {
-        self.write_activation(id, vals.len() as u64 * 2, |dst| {
-            sen_convert::f32_to_sen_bytes(vals, dst)
-        })
-    }
-
-    /// ⭐ Bind a HOST KERNEL'S TABLE IN THE CARD'S OWN FORMAT — the table writes its SEN169 bytes at
-    /// its card layout straight into the activation's own slot of THIS card's shadow
-    /// ([`scratchy_target_spyre::forward_tape::fill_card`]): no f32 buffer, no per-card convert of
-    /// one. The same door as [`Self::bind_input_f32`] — one placement law for both.
-    pub fn bind_input_table(
-        &mut self,
+    /// ⭐⭐⭐⭐⭐ MEASURE ONE OF A STEP'S BINDS AGAINST ITS PLACEMENT — the only constructor of the
+    /// value a [`crate::step_stage::StepPack`] accepts ([`StepPlaced`]), by the session that owns
+    /// the placement table. Every card of a world places a step's inputs identically (one bundle,
+    /// SPMD), so the lead's measure is every card's.
+    ///
+    /// * A RESIDENT WEIGHT is never sent by a step, so a per-step bind of one places nothing
+    ///   (`Ok(None)`), and so does an fp16 bind of a name this bundle never placed (not a program
+    ///   input of this bundle).
+    /// * A RAW bind (an index table, a seed) this bundle never placed, or that is not a whole
+    ///   number of int32 entries, is refused: a skipped index table reads as entry 0, which is a
+    ///   REAL address (page 0's first block), and a partial trailing entry is a truncated one.
+    /// * A bind LONGER than its own placement is refused — past it is the next tensor's bytes.
+    ///   SHORT IS LEGITIMATE, which is why this is `>` and not `!=`: several activations bind less
+    ///   than their placement on purpose (pmask reserves `[nqh*mq, cap]` and binds one broadcast
+    ///   row).
+    /// * A placement in a segment no step writes from the host ([`Self::step_bound_segs`]) is
+    ///   refused: the bundle's own role statement says no step binds there.
+    pub fn place_step<'b>(
+        &self,
         id: bundle::PlaceId,
-        table: &dyn scratchy_target_spyre::forward_tape::CardTable,
-    ) -> Result<()> {
-        let elems = scratchy_target_spyre::forward_tape::card_elems(table.layout());
-        self.write_activation(id, elems as u64 * 2, |dst| {
-            scratchy_target_spyre::forward_tape::fill_card(table, dst)
-        })
-    }
-
-    /// THE ONE SHADOW WRITE OF A PER-STEP fp16 ACTIVATION — `len` SEN169 bytes `write` lays at the
-    /// activation's own slot, re-sent by every step's refill. The placement checks the refill makes
-    /// for a `bound` activation are made here, where the write happens: a name this bundle never
-    /// placed is skipped (as the refill skips it), and a bind longer than its own placement, or past
-    /// its segment's shadow, is refused.
-    fn write_activation(
-        &mut self,
-        id: bundle::PlaceId,
-        len: u64,
-        write: impl FnOnce(&mut [u8]),
-    ) -> Result<()> {
+        src: crate::step_stage::StepSource<'b>,
+    ) -> Result<Option<StepPlaced<'b>>> {
         if !self.prepared {
-            bail!("bind '{id}' before prepare — the shadow is sized at prepare");
+            bail!("bind '{id}' before prepare — a step binds into a prepared session");
         }
-        // A RESIDENT WEIGHT is never re-sent by a step (the refill skips it), so a per-step bind of
-        // one writes nothing — as before, where the refill skipped its `bound` entry.
         if self.weight_ids.contains(&id) {
-            return Ok(());
+            return Ok(None);
         }
+        let len = src.len();
+        let raw = src.is_raw();
         let Some(p) = self.places.get(&id) else {
-            return Ok(()); // no placement → not a program input, as the refill treats it
+            if raw {
+                bail!(
+                    "bind: raw tensor '{id}' ({len} B) has no placement in this bundle — an \
+                     unstaged index reads as entry 0, page 0's first block, a REAL address"
+                );
+            }
+            return Ok(None);
         };
-        let Some(seg) = SegIdx::checked(p.segment as i64) else {
-            return Ok(());
-        };
+        if raw && !len.is_multiple_of(4) {
+            bail!(
+                "bind: raw tensor '{id}' ({len} B) is not a whole number of int32 entries — a \
+                 partial trailing entry is a truncated address"
+            );
+        }
         if len > p.size {
             bail!(
                 "bind: activation '{id}' binds {len} B into a {} B placement (seg{} off {}) — \
@@ -2131,169 +2036,34 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 p.offset.get()
             );
         }
-        // The shadow's quiet point, at the door: this write can arrive with no
-        // drain behind it (a request switch's fresh binds, a k>1 iteration).
-        // `p`'s fields copy out FIRST — the placement's borrow of `self` cannot
-        // live across a `&mut self` call.
-        let (segi, off) = (seg.get(), p.offset.get());
-        self.quiet_shadow()?;
-        // An activation placement names the ACTIVATION segment, whose shadow is real by the
-        // role statement — a device-only slot here means the placement and the bundle's own
-        // role statement disagree, which is a refusal, never a write into nothing.
-        let dst = self.seg_host[segi]
-            .host_buf_mut()
-            .ok_or_else(|| {
-                anyhow!("bind: activation '{id}' names seg{segi}, which is DEVICE-ONLY")
-            })?
-            .get_mut(off as usize..(off + len) as usize)
-            .ok_or_else(|| anyhow!("bind: activation '{id}' overflows seg{}", segi))?;
-        write(dst);
-        self.raw_ids.remove(&id);
-        self.keyed.remove(&id);
-        self.bound.remove(&id);
-        self.staged.insert(id, len);
-        Ok(())
-    }
-
-    /// The key this session's KEYED activation `id` holds — the [`CausalKey`] the bytes on the
-    /// device are a function of — or `None` when `id` was never bound keyed. A launch whose key
-    /// equals this binds nothing for `id`.
-    ///
-    /// [`CausalKey`]: ktir_superdsc::sdsc_abstract::CausalKey
-    pub fn keyed_holds(
-        &self,
-        id: bundle::PlaceId,
-    ) -> Option<ktir_superdsc::sdsc_abstract::CausalKey> {
-        self.keyed.get(&id).map(|k| k.key)
-    }
-
-    /// ⭐ Bind an ACTIVATION whose bytes are a function of `key` alone (IEEE-fp16 bytes). It is
-    /// converted and uploaded by the NEXT step and not again: until a launch re-binds it under a
-    /// different key, the device keeps these bytes (segment 3 is never written on card). Every
-    /// other activation stays on [`Self::bind_input`]'s per-step re-upload.
-    pub fn bind_input_keyed(
-        &mut self,
-        id: bundle::PlaceId,
-        key: ktir_superdsc::sdsc_abstract::CausalKey,
-        bytes: Vec<u8>,
-    ) -> Result<()> {
-        if !self.prepared {
+        let Some(seg) = SegIdx::checked(p.segment as i64) else {
+            return Ok(None);
+        };
+        if !self.step_bound_segs()[seg.get()] {
             bail!(
-                "bind_input_keyed('{id}') before prepare — a keyed activation is a per-step bind"
+                "bind: activation '{id}' names seg{}, which no step writes from the host — the \
+                 placement and the bundle's own role statement disagree",
+                p.segment
             );
         }
-        self.raw_ids.remove(&id);
-        self.staged.remove(&id);
-        self.keyed.insert(id, Keyed { key, fresh: true });
-        self.bound.insert(id, HostBytes::Owned(bytes));
-        Ok(())
-    }
-
-    /// ⭐ [`Self::bind_input_keyed`], UPLOADED NOW — a session's load-time staging of the keyed
-    /// activation its first launch would otherwise bind. The upload is the refill a step runs
-    /// first, so a launch under `key` then finds it held ([`Self::keyed_holds`]) and sends nothing for
-    /// `id`, and a launch under any other key re-binds over it exactly as it would over a key a
-    /// previous launch left.
-    ///
-    /// ⛔ A STAGED CONSTANT FILLS ITS PLACEMENT EXACTLY. The refill guard refuses only OVER-binds,
-    /// because several per-step activations bind less than they reserve; an under-bind of an ADDITIVE
-    /// mask leaves a tail the ops read as ZERO, i.e. as "no mask". Staging is done once, at load, for
-    /// a buffer whose size is a law of the rung, so a size that is not the placement's is a
-    /// wiring/layout desync, refused here rather than served.
-    ///
-    /// Returns the bytes the upload sent.
-    pub fn stage_keyed(
-        &mut self,
-        id: bundle::PlaceId,
-        key: ktir_superdsc::sdsc_abstract::CausalKey,
-        bytes: Vec<u8>,
-    ) -> Result<u64> {
-        let placed = self
-            .places
-            .get(&id)
-            .ok_or_else(|| anyhow!("stage_keyed('{id}'): this bundle places no such tensor"))?
-            .size;
-        if bytes.len() as u64 != placed {
-            bail!(
-                "stage_keyed('{id}', {key:?}): {} B staged into a {placed} B placement — a staged \
-                 constant must fill its placement exactly",
-                bytes.len()
-            );
-        }
-        self.bind_input_keyed(id, key, bytes)?;
-        let (_, sent) = self.refill_activations(Diag::get())?;
-        self.launches()
-            .synchronize()
-            .map_err(|e| anyhow!("stage_keyed('{id}'): sync: {e}"))?;
-        Ok(sent)
-    }
-
-    /// ⭐⭐⭐⭐⭐ MINT THE ONLY VALUE [`Self::bind_input_raw`] ACCEPTS — the payload measured against
-    /// the placement it will be written into, in one step, by the session that owns both.
-    ///
-    /// `None` on every shape a raw bind cannot have: a name this bundle never PLACED (a bind the
-    /// refill loop used to skip in silence — and a skipped index table reads as entry 0, which is a
-    /// REAL address: page 0's first block, i.e. the whole batch on row 0's keys), a payload LONGER
-    /// than its own placement (past it is the next tensor's bytes, and for the index table those
-    /// bytes are read as block numbers), or a byte count that is not a whole number of int32
-    /// entries (a partial trailing entry is a truncated address).
-    ///
-    /// ⛔ SHORT IS LEGITIMATE AND LONG IS NOT, which is why this is `>` and not `!=` — several
-    /// activations bind less than their placement on purpose (pmask reserves `[nqh*mq, cap]` and
-    /// binds one broadcast row; the index table's own pass block is the MASK's stride, of which one
-    /// pass fills the head).
-    pub fn place_raw(&self, id: bundle::PlaceId, bytes: Vec<u8>) -> Option<RawBind> {
-        let p = self.places.get(&id)?;
-        (bytes.len().is_multiple_of(4) && bytes.len() as u64 <= p.size)
-            .then_some(RawBind { id, bytes })
-    }
-
-    /// ⭐⭐⭐⭐⭐ Bind an ACTIVATION whose bytes are **ALREADY THE DEVICE'S** — copied into the shadow
-    /// verbatim, with no IEEE→SEN conversion. The gather's int32 index table, and nothing else today.
-    ///
-    /// ⛔ THIS IS NOT AN OPTIMISATION OF [`Self::bind_input`]. The f16 fast path
-    /// (`run_step_no_logits_f16`) also hands over device-format bytes, and it still routes them
-    /// through `bind_input` — which is sound only because `ieee_to_sen_bytes` is applied to them
-    /// too, so "already narrowed" means "already f16", not "already staged". An int32 tensor has no
-    /// fp16 encoding to survive that pass: see [`Self::raw_ids`] for what it does to a block number.
-    ///
-    /// ⛔⛔⛔ IT TAKES A [`RawBind`], NOT `(id, bytes)`, AND THAT IS THE WHOLE GUARD. The signature
-    /// used to be `(PlaceId, Vec<u8>)` — bytes with NO relation to the placement they land in — and
-    /// the relation was re-checked, far away and at runtime, by `refill_activations`'s over-bind
-    /// `bail!`. A length that exceeds its placement now has no value to arrive in: see
-    /// [`Self::place_raw`], the only constructor.
-    pub fn bind_input_raw(&mut self, b: RawBind) {
-        if !self.prepared {
-            self.weight_ids.insert(b.id);
-        }
-        self.raw_ids.insert(b.id);
-        self.staged.remove(&b.id);
-        self.bound.insert(b.id, HostBytes::Owned(b.bytes));
-        // ⭐ THE HOST TAKES THE STICK BACK. A bind is the opposite of [`Self::hand_to_card`]:
-        // a churned seating re-seeds from the collected picks, so the id leaves the card-owned
-        // set and counts as a `TapeStep` fill from here on.
-        self.card_owned.remove(&b.id);
+        Ok(Some(StepPlaced {
+            id,
+            seg,
+            at: p.offset,
+            src,
+        }))
     }
 
     /// ⭐⭐⭐ HAND AN ACTIVATION TO THE CARD — the sticks of a stable decode seating. The
     /// previous step's ChainStage writes them on the device, and this step's gather reads
-    /// them there; a `Host`-seeded launch's raw seed bind sits in [`Self::bound`], and the
-    /// refill re-sends every unkeyed `bound` entry on EVERY submit — so without this door
-    /// each stable step's preamble H2D would overwrite the card's own pick with the last
-    /// host seed before the gather reads it (the stuck-seed repetition, pinned on card
-    /// 2026-10-27: every batched text from the third token on was the seed token
-    /// re-emitted). Removing the id from all three maps ends the re-send; a later `Host`
-    /// launch re-binds it (a churned seating re-seeds from the collected picks), which
-    /// re-inserts it exactly as a fresh bind would.
+    /// them there. A step sends only what it bound, so a stable step that binds no seed sends
+    /// nothing over the card's own pick; what this door adds is the stick's OWNER for the
+    /// completeness walk: without it `filler_of` would read the stick as `Nobody`-filled and
+    /// refuse every stable launch (`submit_step: caller-filled source(s) were never written`).
+    /// Declaring it here, per seating, keeps the first step's refusal — the one that catches a
+    /// forgotten `Host` seed bind — intact. A later step that binds the stick (a churned
+    /// seating re-seeds from the collected picks) takes it back ([`Self::submit_step`]).
     pub fn hand_to_card(&mut self, id: bundle::PlaceId) {
-        self.raw_ids.remove(&id);
-        self.staged.remove(&id);
-        self.bound.remove(&id);
-        // ⭐ AND THE COMPLETENESS WALK LEARNS THE NEW OWNER. Dropping the binds alone would
-        // leave `filler_of` reading the stick as `Nobody`-filled and refusing every stable
-        // launch (`submit_step: caller-filled source(s) were never written`); declaring it here,
-        // per seating, is what keeps the first step's refusal — the one that catches a
-        // forgotten `Host` seed bind — intact.
         self.card_owned.insert(id);
     }
 
@@ -2301,15 +2071,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// The spliced argmax kernel's staged f32 constants (the one-request rung's
     /// exactness island), and nothing else today.
     ///
-    /// ⛔ THIS IS NOT [`Self::bind_input_raw`], AND NOT A LAZIER [`Self::bind_weight`]. The raw
-    /// channel is PER-STEP (a raw id bound before prepare is exactly the raw+weight combination
-    /// the staging loop refuses); the weight channel re-encodes every byte through
-    /// `ieee_to_sen_bytes`, which reads a 4-byte fp32 as two fp16s and rewrites both mantissas.
-    /// A const bound here is a WEIGHT — resident, skipped by every per-step refill — whose bytes
-    /// need no conversion at all, because `Df::Fp32` IS IEEE fp32 and the host's LE bytes are
-    /// the device's own.
+    /// ⛔ THIS IS NOT A STEP'S RAW BIND, AND NOT A LAZIER [`Self::bind_weight`]. The raw channel
+    /// is PER-STEP ([`Self::place_step`], after prepare); the weight channel re-encodes every
+    /// byte through `ieee_to_sen_bytes`, which reads a 4-byte fp32 as two fp16s and rewrites
+    /// both mantissas. A const bound here is a WEIGHT — resident, never sent by a step — whose
+    /// bytes need no conversion at all, because `Df::Fp32` IS IEEE fp32 and the host's LE bytes
+    /// are the device's own.
     ///
-    /// Validated the way [`Self::place_raw`] validates its one product: a whole number of f32
+    /// Validated the way [`Self::place_step`] validates a raw bind: a whole number of f32
     /// entries, and no longer than the const's own placement (`>` not `!=` — the over-bind law;
     /// a short bind leaves the placement's tail zero, which is a valid constant image).
     pub fn bind_const_fp32(&mut self, id: bundle::PlaceId, bytes: HostBytes) -> Result<()> {
@@ -2529,10 +2298,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// — for the KV pool alone that is ~10 GB of wire time), which deletes the ~10 GB a 2b
     /// model allocated, memset, and held in RSS for the session's whole life.
     ///
-    /// This is the SEND-side statement only. Which slots keep a host SHADOW after prepare is
-    /// a different question with a different law — [`Self::step_bound_segs`] — and the two
-    /// must not be conflated: the weight segment's boot content is host-staged, yet it holds
-    /// no shadow, because no step ever writes into it from the host.
+    /// This is the BOOT-send statement only. Which segments a STEP writes from the host is a
+    /// different question with a different law — [`Self::step_bound_segs`] — and the two must
+    /// not be conflated: the weight segment's boot content is host-staged, yet no step ever
+    /// writes into it from the host.
     fn host_owned_seg(&self, i: usize) -> bool {
         use scratchy_target_spyre::lower_subtile_tape_to_superdsc::SegRole;
         i == SegRole::Weight.segment()
@@ -2541,21 +2310,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             || (self.code.layout.weight_tail.holds_weights(i) && self.stages_weights())
     }
 
-    /// ⭐ THE SEGMENTS A STEP CAN WRITE FROM THE HOST — the one law that decides which slots
-    /// keep a host shadow after prepare, READ off the bundle the bake packed (the layout's own
-    /// fold over its placements, [`bundle::StepBoundSegs`]): a segment is step-bound iff it
+    /// ⭐ THE SEGMENTS A STEP CAN WRITE FROM THE HOST — the one law that decides where a step's
+    /// bind may land ([`Self::place_step`]), READ off the bundle the bake packed (the layout's
+    /// own fold over its placements, [`bundle::StepBoundSegs`]): a segment is step-bound iff it
     /// holds a placement whose role is not the weight segment's — the packed weights, the
     /// banks, a spilled tail and the tp-recv window blocks minted into it AS weights are the
     /// only placements the host never writes per step. The bake states the verdict once; this
-    /// never re-derives it (the deleted walk reconstructed it from the session's bind history
-    /// and a reserved-tid predicate, a compile-time fact re-derived at load).
-    ///
-    /// Those segments — and ONLY those — are born with a sized shadow ([`HostShadow::staging`]):
-    /// mapping is free (an anonymous `mmap` faults no page), so the shadow costs exactly the
-    /// bytes the steps' own binds write, and the step's refill sends read back exactly those
-    /// bytes. Every other host-staged slot is [`HostShadow::DeviceOnly`]: its boot content
-    /// lives in [`Self::boot_staging`], which dies at prepare's end, so no boot-staged byte
-    /// is resident past the boot wave.
+    /// never re-derives it.
     fn step_bound_segs(&self) -> [bool; NUM_SEGMENTS] {
         self.code.layout.step_bound_segs.0
     }
@@ -2621,18 +2382,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // The bytes themselves, whatever their provenance — the whole walk below reads
             // this slice, so a `View` of the mmap and an `Owned` copy stage identically.
             let src: &[u8] = src.as_slice();
-            // ⛔ A RAW BIND CANNOT BE A WEIGHT. This loop's every destination goes through
-            // `ieee_to_sen_bytes` or the retile walk, neither of which may touch int32 index entries
-            // (see [`Self::raw_ids`]) — and a raw id lands here only by having been bound BEFORE
-            // prepare, which `bind_input_raw` records as a weight like any other. Refuse rather than
-            // stage it through a converter that would rewrite every entry.
-            if self.raw_ids.contains(nm) {
-                bail!(
-                    "stage: '{nm}' was bound RAW but is a WEIGHT (bound before prepare) — raw bytes \
-                     are only honoured on the per-step activation path, and this loop would re-encode \
-                     them as fp16. Bind it after prepare."
-                );
-            }
+            // A raw bind (an index table, a seed) is a step's ([`Self::place_step`], after
+            // prepare), so none reaches this loop, whose every destination is re-encoded.
             let Some(p) = self.places.get(nm) else {
                 // ⛔ WAS `eprintln!` + `continue` — a weight the bake never placed was SKIPPED, so
                 // the device read whatever the segment happened to hold and the model produced
@@ -2737,29 +2488,22 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //     session-lifetime shadow was, because the boot send's page cover lands inside it
         //     structurally. The scratch is the value whose scope is its send: `prepare` moves
         //     it into its own scope and it dies — munmap, every page — at prepare's end.
-        // (2) WHICH SLOTS KEEP A SHADOW AFTER PREPARE — [`Self::step_bound_segs`], and only
-        //     those: a sized mapping born zero (mapping faults no page), costing exactly the
-        //     bytes the steps' own binds write. Every other host-staged slot is
-        //     [`HostShadow::DeviceOnly`]: its boot bytes live in the dying scratch, so no
-        //     boot-staged page outlives the boot wave.
-        let step_bound = self.step_bound_segs();
+        // (2) WHICH SLOTS KEEP A SHADOW AFTER PREPARE — none: every slot is born
+        //     [`HostShadow::DeviceOnly`]. Its boot bytes live in the dying scratch, and a step's
+        //     inputs live in the world's step stage ([`crate::step_stage::StepStage`]) for the
+        //     step that sends them, so no host page of a segment outlives the boot wave; a read
+        //     door materializes the window it reads.
         for i in 0..NUM_SEGMENTS {
             // A BORROWED segment is never staged or H2D'd by this session, so its host side is
             // dead too (an alias repoints the region at the owner's). ...but ONLY for the
             // segments an alias replaces ([`scratchy_spyre_bundle::RESIDENT_SEGMENTS`]). The ACTIVATION segment is bound
             // per-forward by this very session and must keep its real size.
             let aliased_later = reserve_only && is_resident_seg(i);
-            if self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i) {
-                self.seg_host[i] = HostShadow::DeviceOnly;
-            } else {
+            if !(self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i)) {
                 self.boot_staging[i] =
                     HostBuf::zeroed(staging_extent(self.segment_bytes[i]) as usize)?;
-                self.seg_host[i] = if step_bound[i] {
-                    HostShadow::staging(self.segment_bytes[i])?
-                } else {
-                    HostShadow::DeviceOnly
-                };
             }
+            self.seg_host[i] = HostShadow::DeviceOnly;
         }
         // ⭐ AND ONE SCRATCH PER EXTRA WEIGHT BANK: a bank holds only weights, so it follows the
         // weight segment's own session rule exactly ([`Self::stages_weights`]) — a session
@@ -3336,8 +3080,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // enacted for its bytes. Staging was their last reader (it walked them into the
         // scratch), but their PRESENCE in `bound` is also what `binds_resident` — the
         // session rule the send loop above routed by — keys on, so they ride until the boot
-        // wave is done and leave with it. After this, `bound` holds only what a step can
-        // bind; nothing boot-staged is reachable from the session.
+        // wave is done and leave with it. After this, nothing boot-staged is reachable from the
+        // session.
         for nm in &self.weight_ids {
             self.bound.remove(nm);
         }
@@ -4780,6 +4524,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// ([`Self::launch_forward`]), which fires when the card has retired the forward.
     fn forward_half(
         &mut self,
+        step: &StepView<'_, T>,
+        reader: &mut Option<ReadSignal>,
         n_new: NewTokens,
         seq_pos: SeqPos,
         suffix: SuffixLaunch,
@@ -4788,7 +4534,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         if !self.prepared {
             bail!("submit_step before prepare");
         }
-        self.require_sources_filled()?;
+        self.require_sources_filled(step)?;
 
         // RB timing: open this forward's launch sequence behind every forward still owed its
         // CBs. With a forward still on the card (a pipelined prefill's previous chunk), what the
@@ -4821,10 +4567,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // op's fence from its per-stream deque the moment that fence resolves
         // (SchedulerState::retire_fence), so nothing per-forward accumulates on it. Nothing here
         // waits on the forward before this one — it may still be on the card, this session's or
-        // another's; the refill's own quiet point is the one wait the shadow law asks for.
+        // another's; the step stage's quiet point, taken before the step was packed, is the one
+        // wait its sends ask for.
         let t_stream0 = Instant::now();
         let t0 = t_stream0;
-        let (h2d_note, h2d_bytes) = self.refill_activations(d)?;
+        let (h2d_note, h2d_bytes) = self.refill_activations(step, reader, d)?;
         let t0b = Instant::now();
         // ⛔ A SHARDED RANK NEVER DRAINS MID-SUBMIT. Its forward's collectives wait on every peer's
         // sends, and a peer submits only after this rank returns: a drain here waits on a send that
@@ -4931,7 +4678,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// underneath it surfaces the stream's deferred error through the synchronize (which does not
     /// wait a dead stream, it rethrows); if that returns anyway, what the latch guarded never
     /// happened, and nothing may be handed back as if it had.
-    fn park_on_latch(
+    pub(crate) fn park_on_latch(
         &self,
         wait: impl FnOnce(&dyn Fn() -> bool) -> bool,
         what: impl std::fmt::Display,
@@ -4947,9 +4694,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     }
 
     /// ⭐ A PEER RANK'S HALF OF A PICK'S COLLECT — what a sharded step's non-lead card does when
-    /// the lead's stick read lands: wait its own `forward` of that step out, take its shadow's
-    /// quiet point ([`Self::quiet_shadow`], the same door every shadow writer passes through), and
-    /// nothing else. Its stream may hold the step the pipelined loop already submitted behind
+    /// the lead's stick read lands: wait its own `forward` of that step out, and nothing else.
+    /// Its stream may hold the step the pipelined loop already submitted behind
     /// this one, so a whole-stream synchronize here would fence that step too and serialize the
     /// pipeline; the forward's own latch waits this step and nothing behind it.
     ///
@@ -4966,7 +4712,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             |dead| forward.wait_or(dead),
             "the forward of a pick on a peer card",
         )?;
-        self.quiet_shadow()?;
         // A peer's RB records — whatever of its steps has completed (`[sdsc-rbkind]`). The forward
         // waited for has landed, and every one before it.
         if Diag::get().rb_time {
@@ -4984,8 +4729,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// on the card — not on this session's previous step, not on another session's: the stream's
     /// order is the device's, so a step submitted behind another runs behind it. The one host wait
     /// on the whole path is a pick's read ([`Self::finish_deferred_read_with`]), taken where the
-    /// token is needed; the refill's quiet point ([`Self::quiet_shadow`]) is the shadow law's, and
-    /// it waits an H2D, never a forward.
+    /// token is needed; the step stage's quiet point ([`crate::step_stage::StepStage::quiet`]),
+    /// taken before the step was packed, waits a slot's H2Ds, never a forward.
+    ///
+    /// `step` is the step's packed inputs — the ONLY bytes this submit sends: the runs this card
+    /// plays (every run seated on every card, and the runs seated on its own rank), each
+    /// straight out of the world's slot. `reader` is
+    /// this card's latch on that slot, recorded the moment each send is enqueued, so the slot is
+    /// rewritten only after the card has read it. A source this step leaves alone keeps what the
+    /// device holds, and the step must say who wrote it ([`Self::filler_of`]): a stick a stable
+    /// seating handed to the card stays the card's until a step binds it again, here.
     ///
     /// `suffix` is the caller's: [`SuffixLaunch::Launched`] for a step whose pick somebody will
     /// read, [`SuffixLaunch::Skipped`] for one whose pick nobody reads. It is the only step door:
@@ -5000,14 +4753,17 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// line and the submit/prefix/RB timer reports (`SCRATCHY_SDSC_PHASE_TIME`), and the leak
     /// probe (`SCRATCHY_SDSC_RESET_PROBE`). RB attribution rides the pick's collect
     /// ([`Self::finish_deferred_read_with`]), where the forward's records have landed.
-    pub fn submit_step(
+    pub(crate) fn submit_step(
         &mut self,
+        step: StepView<'_, T>,
+        reader: &mut Option<ReadSignal>,
         n_new: NewTokens,
         seq_pos: SeqPos,
         suffix: SuffixLaunch,
     ) -> Result<ForwardLatch> {
         let d = Diag::get();
-        let (half, landed) = self.forward_half(n_new, seq_pos, suffix, d)?;
+        self.take_step_binds(&step);
+        let (half, landed) = self.forward_half(&step, reader, n_new, seq_pos, suffix, d)?;
         if d.phase_time {
             Self::print_forward_phase(&half, n_new.0);
             report_phase_timers((half.t2 - half.t1).as_secs_f64() * 1e3);
@@ -5016,286 +4772,127 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         Ok(landed)
     }
 
-    /// ⭐ #32 — THE SHADOW'S QUIET POINT, TAKEN BY EVERY DOOR THAT WRITES IT.
-    /// An H2D reads the host shadow at DEVICE-EXECUTION time (the CB DMAs from
-    /// the shadow pointer when the card plays it), so a host write into
-    /// `seg_host` may only happen once every in-flight H2D has executed; FIFO
-    /// retires the whole prefix behind the last-enqueued one, so waiting IT is
-    /// waiting them all. The doors that write the shadow —
-    /// [`Self::bind_input_f32`], the refill's convert loop,
-    /// [`Self::write_seg_prefix`] (and through the convert
-    /// loop, every door whose bytes it writes: `stage_keyed`, the keyed and raw
-    /// bind channels) — all pass through here first. A wait in the drain alone
-    /// does not close the law: a bind can arrive with NO drain behind it
-    /// (a k>1 loop iteration, a request switch), and those writes race exactly
-    /// the same H2Ds.
-    ///
-    /// In the pipelined cadence this is FREE — the drain took the latch one
-    /// message ago and the take finds `None`; at startup and between
-    /// back-to-back submits it costs exactly one H2D's execution, which is the
-    /// price of the card not reading bytes the host already replaced.
-    ///
-    /// Device-side landings need no such wait: a D2H writes its host buffer
-    /// when IT executes, FIFO behind every earlier H2D, so the queue itself
-    /// orders those writes — only the HOST's own copies race, and only those
-    /// go through this door. `prepare`/`stage_weights` write the shadow before
-    /// any refill exists to arm a latch, so they are exempt by construction
-    /// (and the first refill re-sends every per-step range regardless).
-    ///
-    /// The dead arm is the one escape every fence here runs
-    /// ([`Self::park_on_latch`]): a failed op never fires its callback, the
-    /// latch's timeout tick hands the park back, the synchronize rethrows the
-    /// stream's deferred error, and a stream that died is REFUSED rather than
-    /// written past — an in-flight H2D may still read the bytes.
-    fn quiet_shadow(&mut self) -> Result<()> {
-        // The take is the one mutable touch, sequenced before the park's
-        // immutable borrow of `self`.
-        let Some(h2d) = self.last_h2d.take() else {
-            return Ok(()); // nothing was ever enqueued — nothing to wait
-        };
-        self.park_on_latch(|dead| h2d.wait_or(dead), "shadow quiet point")
+    /// ⭐ WHAT A STEP'S BINDS TELL THE SESSION — the two facts the session keeps past the step,
+    /// read off the step that carries them: a stick this step binds is the
+    /// host's again (it leaves [`Self::card_owned`]), and each bound id's encoding is the one the
+    /// tensordump decodes it by ([`Self::raw_ids`]).
+    fn take_step_binds(&mut self, step: &StepView<'_, T>) {
+        for r in step.runs_for(self.tp_identity()) {
+            self.card_owned.remove(&r.id);
+            if r.raw {
+                self.raw_ids.insert(r.id);
+            } else {
+                self.raw_ids.remove(&r.id);
+            }
+        }
     }
 
-    /// Refill per-step ACTIVATIONS into their segment's host staging at the baked offset
-    /// (IEEE→sen), and re-H2D the dirtied segments. Weights (seg1) and KV (seg2) stay RESIDENT —
-    /// never re-uploaded, which is the whole perf point.
-    fn refill_activations(&mut self, d: &Diag) -> Result<(String, u64)> {
+    /// ⭐ SEND THIS STEP'S INPUTS — every run this card plays, straight out of the world's step
+    /// slot, each to its own placement. Weights (seg1) and KV (seg2) stay RESIDENT — never
+    /// re-uploaded, which is the whole perf point — and a source this step does not bind keeps
+    /// what the device holds.
+    ///
+    /// `reader` takes each send's latch the moment it is enqueued: the stream retires its
+    /// transfers in order, so the last one firing is every send of this card out of the slot
+    /// having executed — the slot's quiet point ([`crate::step_stage::StepStage::quiet`]). It is
+    /// written per send, so a send that fails to enqueue still leaves the latch of the one before
+    /// it for the slot to wait.
+    fn refill_activations(
+        &self,
+        step: &StepView<'_, T>,
+        reader: &mut Option<ReadSignal>,
+        d: &Diag,
+    ) -> Result<(String, u64)> {
         // ⛔ A WHOLE-SEGMENT H2D IS THE O(cap) DECODE CLIFF. seg3 is 8425 KB and a bs=8 decode step
         // writes a small fraction of it, so nearly every byte uploaded is unchanged — a flat
         // ~1.5 ms no amount of shrinking the mask could reach, because the transfer is sized by the
-        // SEGMENT and not by the content.
+        // SEGMENT and not by the content. Each bind goes out in its own FLIT FOOTPRINT
+        // ([`flit_run`], the pack's run), and runs that sit end to end on BOTH sides — in the
+        // placement and in the slot — go out as one send.
         //
-        // Each bind goes out in its own FLIT FOOTPRINT ([`flit_run`]) — the placement's own
-        // 128-aligned extent, never wider: the step-bound shadow holds only what the steps'
-        // binds wrote, so a wider send would push born-zero bytes over the device's
-        // boot-staged constants.
-        let mut seg_dirty = [false; NUM_SEGMENTS];
-        // ⛔ ONE COVERING WINDOW IS NOT ENOUGH — MEASURED. The bound tensors are SCATTERED across
-        // seg3 (model constants low, masks high), so min-to-max spanned the whole 8425 KB and
-        // narrowed nothing. Keep each tensor's own range and merge only what actually overlaps.
-        let mut seg_runs: [Vec<(u64, u64)>; NUM_SEGMENTS] = [const { Vec::new() }; NUM_SEGMENTS];
-
-        // Collect first (the borrow of `bound` and the mutation of `seg_host` cannot overlap).
-        let mut writes: Vec<(usize, u64, &[u8])> = Vec::new();
-        for (nm, src) in &self.bound {
-            if self.weight_ids.contains(nm) {
-                continue; // weight, resident
-            }
-            // An activation is always an `Owned` bind, so this is its own buffer's slice —
-            // stated through the provenance type like every other bound read.
-            let src: &[u8] = src.as_slice();
-            if !refill_sends(&self.keyed, nm) {
-                continue; // keyed, and the device already holds this key's bytes
-            }
-            let Some(p) = self.places.get(nm) else {
-                continue; // no placement → not a program input, skip
-            };
-            let Some(seg) = SegIdx::checked(p.segment as i64) else {
-                continue;
-            };
-            // OVER-BIND GUARD: the host must never write more bytes into a tensor than its OWN
-            // placement reserves. Checking the SEGMENT bound alone passes happily while silently
-            // overwriting the NEXT tensors — which is exactly how a one-stick ATTN_ZERO reservation
-            // vs an [mq_pad,hd] bind zeroed the fp8 clamp constants at mq_pad=128 and made every
-            // fp8 projection emit 0 (all-zero prefill KV, fluent but off-topic output). MUST be `>`
-            // and not `!=`: several activations legitimately bind LESS than their placement (pmask
-            // reserves [nqh*mq, cap] but binds a single broadcast row).
-            if src.len() as u64 > p.size {
-                bail!(
-                    "submit_step: activation '{nm}' binds {} B into a {} B placement (seg{} off {}) — \
-                     REFUSING, this would corrupt the following tensors",
-                    src.len(),
-                    p.size,
-                    p.segment,
-                    p.offset.get()
-                );
-            }
-            match self.seg_host[seg.get()].host() {
-                None => bail!(
-                    "submit_step: activation '{nm}' names seg{}, which is DEVICE-ONLY — the \
-                     placement and the bundle's own role statement disagree",
-                    p.segment
-                ),
-                Some(h) if p.offset.get() as usize + src.len() > h.len() => {
-                    bail!("submit_step: activation '{nm}' overflows seg{}", p.segment);
-                }
-                _ => {}
-            }
-            writes.push((seg.get(), p.offset.get(), src));
-            seg_dirty[seg.get()] = true;
-            seg_runs[seg.get()].push(flit_run(p.offset, src.len() as u64));
-            if d.phase_time {
-                eprintln!(
-                    "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB",
-                    p.segment,
-                    p.offset.get(),
-                    src.len() as f64 / 1048576.0
-                );
-            }
-        }
-        // ⭐ AND EVERY ACTIVATION ALREADY CONVERTED INTO THE SHADOW (`bind_input_f32`): its range
-        // goes out this step exactly as a `bound` one's does — same window law, every step — and
-        // nothing converts it again. Its placement was checked where it was written.
-        for (nm, &len) in &self.staged {
-            let Some(p) = self.places.get(nm) else {
-                continue;
-            };
-            let Some(seg) = SegIdx::checked(p.segment as i64) else {
-                continue;
-            };
-            seg_dirty[seg.get()] = true;
-            seg_runs[seg.get()].push(flit_run(p.offset, len));
-            if d.phase_time {
-                eprintln!(
-                    "[sdsc-bind] '{nm}' -> seg{} off={} inputsize={:.3} MB (converted at bind)",
-                    p.segment,
-                    p.offset.get(),
-                    len as f64 / 1048576.0
-                );
-            }
-        }
-        // The convert cannot borrow `self.bound` and `self.seg_host` at once, so the sources move
-        // out for the duration — a `Vec` swap, not a copy of the bytes.
+        // NEVER H2D a BORROWED segment: its device region belongs to another session, so a send
+        // into it would overwrite the owner's live data (for seg2 that is the whole KV cache).
         //
-        // ⭐ AND THE QUIET POINT IS TAKEN AT THE DOOR, not assumed of the caller:
-        // a refill can run with the previous submit's H2Ds still in flight
-        // (a k>1 loop iteration with no drain between submits, or a request
-        // switch's fresh binds). The latch is free in the drained cadence (the
-        // drain took it one message ago) and costs one H2D otherwise.
-        self.quiet_shadow()?;
-        let bound = std::mem::take(&mut self.bound);
-        for (nm, src) in &bound {
-            if self.weight_ids.contains(nm) {
-                continue;
-            }
-            let src: &[u8] = src.as_slice();
-            if !refill_sends(&self.keyed, nm) {
-                continue;
-            }
-            let Some(p) = self.places.get(nm) else {
-                continue;
-            };
-            let Some(seg) = SegIdx::checked(p.segment as i64) else {
-                continue;
-            };
-            // The convert loop's destinations are the ACTIVATION segment the collect pass just
-            // bounds-checked above — a device-only slot there is a role-statement mismatch, not
-            // a condition to carry on from (the convert would be writing into nothing).
-            let dst = self.seg_host[seg.get()]
-                .host_buf_mut()
-                .ok_or_else(|| anyhow!("submit_step: seg{} is DEVICE-ONLY", p.segment))?
-                .get_mut(p.offset.get() as usize..p.offset.get() as usize + src.len())
-                .ok_or_else(|| {
-                    anyhow!("submit_step: activation '{nm}' overflows seg{}", p.segment)
-                })?;
-            // ⛔ A RAW BIND IS COPIED, NOT RE-ENCODED. `ieee_to_sen_bytes` treats its source as fp16
-            // pairs; for the gather's int32 index table that rewrites every entry into a different
-            // valid block number. See [`Self::raw_ids`].
-            if self.raw_ids.contains(nm) {
-                dst.copy_from_slice(src);
-            } else {
-                sen_convert::ieee_to_sen_bytes(src, dst);
+        // The runs arrive in the order they land on the card — the pack's layout
+        // ([`crate::step_stage::StepPack::pack`], the only maker of a step's view) — so runs that
+        // touch on the card are neighbours here.
+        let runs: Vec<&StagedRun<T>> = step
+            .runs_for(self.tp_identity())
+            .filter(|r| !self.seg_aliased[r.seg.get()])
+            .collect();
+        if d.phase_time {
+            for r in &runs {
+                eprintln!(
+                    "[sdsc-bind] '{}' -> seg{} off={} slot={} inputsize={:.3} MB",
+                    r.id,
+                    r.seg.get(),
+                    r.at.get(),
+                    r.from,
+                    r.len as f64 / 1048576.0
+                );
             }
         }
-        self.bound = bound;
-        // This step's keyed binds are in the shadow and in the runs below; the next step that does
-        // not re-bind them sends nothing for them.
-        for k in self.keyed.values_mut() {
-            k.fresh = false;
-        }
-
-        let mut note = String::new();
-        let mut total = 0u64;
-        // ⭐ #32 — THE LAST-ENQUEUED H2D'S SIGNAL, kept for the drain: FIFO
-        // retires every earlier H2D behind it, so this one latch is the whole
-        // submit's shadow-quiet point (see the `last_h2d` field's law). Every
-        // window is armed and the final overwrite wins — the dropped latches
-        // fire harmlessly into nothing (their own `Arc` keeps the callback
-        // sound), and tracking "only the last call" would re-derive the same
-        // fact the enqueue order already states.
-        let mut last_h2d: Option<crate::runtime::ReadSignal> = None;
-        for i in 0..NUM_SEGMENTS {
-            if !seg_dirty[i] {
-                continue; // only re-upload activation segments
-            }
-            // NEVER H2D a BORROWED segment: its device region belongs to another session and this
-            // session's shadow is a stale zero-fill, so uploading it would wipe the owner's live
-            // data (for seg2 that is the whole KV cache).
-            if self.seg_aliased[i] {
-                continue;
-            }
-            let addr = self.seg_addr[i].as_ref().unwrap();
-            // THE MERGED FLIT RUNS — this step's dirty footprints, unioned where they overlap.
-            // There is no whole-segment fallback and no cover-collapse: the step-bound shadow
-            // holds ONLY the bytes the steps' own binds wrote (its boot content lived in the
-            // dying staging), so a send wider than the dirty footprints would push born-zero
-            // shadow bytes over the device's boot-staged constants — the run is the footprint,
-            // always.
-            let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut sent = [0u64; NUM_SEGMENTS];
+        let mut sends = 0usize;
+        // ON THE COMPUTE PIPELINE (#544): the preamble is the FIRST op of every step with the
+        // step's COMPUTE ops right behind it. Riding ASYNC_DMAI made the compute submission
+        // HOST-BLOCK on the preamble's fence (its switch barrier drained the DMAI deque), and made
+        // the preamble itself block on the PREVIOUS step's readback (its own barrier drained the
+        // DMAO deque). On COMPUTE the junction isn't a switch at all, the remaining cross-step
+        // barrier drains deques that hold nothing, and the queue's own FIFO orders the preamble CB
+        // ahead of the step's compute CBs — the whole step submits with no host-side waits.
+        let stream = self.card.launches();
+        let mut at = 0;
+        while let Some(first) = runs.get(at) {
+            let (i, lo, from) = (first.seg.get(), first.at.get(), first.from);
+            let mut hi = lo + first.len;
+            at += 1;
+            while let Some(next) = runs.get(at)
+                && next.seg.get() == i
+                && next.at.get() == hi
+                && next.from == from + (hi - lo) as usize
             {
-                let mut r = seg_runs[i].clone();
-                r.sort_unstable();
-                for (a, b) in r {
-                    if b <= a {
-                        continue;
-                    }
-                    match runs.last_mut() {
-                        Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                        _ => runs.push((a, b)),
-                    }
-                }
+                hi += next.len;
+                at += 1;
             }
-            let sent: u64 = runs.iter().map(|(a, b)| b - a).sum();
-            total += sent;
-            if d.phase_time {
-                note.push_str(&format!(" seg{i}={}KB", sent >> 10));
-            }
-            let stream = self.card.launches();
-            // ON THE COMPUTE PIPELINE (#544): the preamble is the FIRST op of every step with
-            // the step's COMPUTE ops right behind it. Riding ASYNC_DMAI made the compute
-            // submission HOST-BLOCK on the preamble's fence (its switch barrier drained the
-            // DMAI deque), and made the preamble itself block on the PREVIOUS step's readback
-            // (its own barrier drained the DMAO deque). On COMPUTE the junction isn't a
-            // switch at all, the remaining cross-step barrier drains deques that hold
-            // nothing, and the queue's own FIFO orders the preamble CB ahead of the step's
-            // compute CBs — the whole step submits with no host-side waits.
-            // The run's bytes off the shadow's mapping ([`HostBuf::mapped`]): a run is a
-            // placement footprint inside the shadow, so it is a window of the mapping.
-            let shadow = self.seg_host[i]
-                .host_buf()
-                .ok_or_else(|| anyhow!("preamble: seg{i} is dirty but DEVICE-ONLY"))?;
-            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `chunk_windows` yields each
-            // chunk exactly once in region order, so a single-chunk region sends exactly the
-            // sub-window it always did (the one window IS the chunk) and an interleaved one
-            // sends each run's slice per chunk — no run ever crosses a chunk boundary on the
-            // wire. The region's being non-empty is the allocation door's fact
-            // (`SegmentHold::alloc_bytes`: at least the 128 B placeholder), not a step minted
-            // here.
+            let bytes = step.bytes(from, hi - lo);
+            let addr = self.seg_addr[i]
+                .as_ref()
+                .ok_or_else(|| anyhow!("preamble: seg{i} has no region"))?;
+            // ⭐ CHUNK-CLIPPED, ONE LAW FOR EVERY REGION SHAPE: `chunk_windows` yields each chunk
+            // exactly once in region order, so a single-chunk region sends exactly the sub-window
+            // the run is (the one window IS the chunk) and an interleaved one sends the run's
+            // slice per chunk — no run ever crosses a chunk boundary on the wire.
             let mut off = 0u64;
             for w in addr.chunk_windows() {
                 let wlen = w.total_size().as_u64();
-                for &(a, b) in &runs {
-                    let (lo, hi) = (a.max(off), b.min(off + wlen));
-                    if lo >= hi {
-                        continue;
-                    }
+                let (a, b) = (lo.max(off), hi.min(off + wlen));
+                if a < b {
                     let win = w
-                        .window(ByteOffset(lo - off), ByteSize(hi - lo))
-                        .ok_or_else(|| anyhow!("seg{i} run {lo}..{hi} unaddressable"))?;
-                    last_h2d = Some(
+                        .window(ByteOffset(a - off), ByteSize(b - a))
+                        .ok_or_else(|| anyhow!("seg{i} run {a}..{b} unaddressable"))?;
+                    *reader = Some(
                         stream
                             .h2d_on_compute_signaled(
-                                &shadow.mapped()[lo as usize..hi as usize],
+                                &bytes[(a - lo) as usize..(b - lo) as usize],
                                 &win,
                             )
                             .map_err(|e| anyhow!("preamble H2D seg{i} window: {e}"))?,
                     );
+                    sends += 1;
                 }
                 off += wlen;
             }
+            sent[i] += hi - lo;
         }
-        self.last_h2d = last_h2d;
-        Ok((note, total))
+        let mut note = String::new();
+        if d.phase_time {
+            for (i, s) in sent.iter().enumerate().filter(|(_, s)| **s > 0) {
+                note.push_str(&format!(" seg{i}={}KB", s >> 10));
+            }
+            note.push_str(&format!(" sends={sends}"));
+        }
+        Ok((note, sent.iter().sum()))
     }
 
     /// The forward itself: prefix → body×iters → suffix (rolled), or the single body — the rows
@@ -5541,51 +5138,46 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     //  Selftest entry points (opt-in bisection; NOT a run path)
     // ──────────────────────────────────────────────────────────────────────────────────────────
 
-    /// Bind synthetic activations, then run ONLY the prefix program, leaving every tid resident for
-    /// read-back so the caller can compare each to the `eval_dag` golden.
-    pub fn run_prefix_only(&mut self) -> Result<()> {
+    /// Pack `binds` as one step, send them, then run ONLY the prefix program, leaving every tid
+    /// resident for read-back so the caller can compare each to the `eval_dag` golden.
+    ///
+    /// ⭐ THE RUN OWNS THE STEP'S PACK, AND THE PACK DIES ONLY AFTER THE STREAM IS WAITED OUT, ON
+    /// EVERY ARM: a send or a launch that fails can leave earlier sends queued that still read
+    /// the pack's mapping, so the wait comes before the run's own error is handed back. No caller
+    /// ever holds the bytes a card may still be reading, so none can rewrite them.
+    pub fn run_prefix_only(&mut self, binds: Vec<(StepPlaced<'_>, Seat<T>)>) -> Result<()> {
         if !self.prepared {
             bail!("run_prefix_only before prepare");
         }
-        self.refill_activations(Diag::get())?;
+        let mut pack = StepPack::new();
+        pack.pack(binds)?;
+        let step = pack.view();
+        self.take_step_binds(&step);
+        let mut reader = None;
         let zero = [0u64; NUM_SEGMENTS];
         let (sel, bank) = match self.rolled.as_ref() {
             Some(r) => (ListSel::Prefix, r.prefix_weight_bank),
             None => (ListSel::Body(0), 0),
         };
-        self.launch_list(
-            sel,
-            LaunchWhere {
-                byte_off: zero,
-                weight_bank: bank,
-                kv_bank: KvBank::BASE,
-                requests: fold_plan::Requests::default(),
-            },
-            None,
-        )?;
-        self.launches()
+        let ran = self
+            .refill_activations(&step, &mut reader, Diag::get())
+            .and_then(|_| {
+                self.launch_list(
+                    sel,
+                    LaunchWhere {
+                        byte_off: zero,
+                        weight_bank: bank,
+                        kv_bank: KvBank::BASE,
+                        requests: fold_plan::Requests::default(),
+                    },
+                    None,
+                )
+            });
+        let waited = self
+            .launches()
             .synchronize()
-            .map_err(|e| anyhow!("run_prefix_only sync: {e}"))
-    }
-
-    /// The FULL forward for the selftest: prefix → body×iters (per-layer advance + in-place hidden
-    /// threading) → suffix, leaving every tid resident. Exercises what prefix-only cannot: the
-    /// per-layer weight/KV advance, the body→suffix seam, and the suffix ops (final norm + tiled
-    /// lm_head). Only a ROLLED bundle has those seams, so an unrolled one reports `false`.
-    pub fn run_full(&mut self) -> Result<bool> {
-        if !self.prepared {
-            bail!("run_full before prepare");
-        }
-        if self.rolled.is_none() {
-            return Ok(false);
-        }
-        self.refill_activations(Diag::get())?;
-        // The selftest waits the whole stream below, so the forward's landing has no reader.
-        let _landed = self.launch_forward(SeqPos(0), SuffixLaunch::Launched)?;
-        self.launches()
-            .synchronize()
-            .map_err(|e| anyhow!("run_full sync: {e}"))?;
-        Ok(true)
+            .map_err(|e| anyhow!("run_prefix_only sync: {e}"));
+        ran.and(waited)
     }
 
     // ──────────────────────────────────────────────────────────────────────────────────────────
@@ -5915,19 +5507,14 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// IS this pair — so the one-shot caller keeps its behavior byte-for-byte
     /// while the pipelined loop holds the enqueue across its prep-ahead.
     ///
-    /// ⛔ THE WAIT IS TWO-SIGNALS, NOT THE STREAM. The whole-stream synchronize
-    /// this replaces retired EVERY op the stream held — including the step the
-    /// pipelined loop had just submitted for overlap — so each per-step drain
-    /// fenced a full step anyway and the depth-2 queue bought nothing
-    /// (measured 2026-10-25: fence mean = one step ≈ 23.8 ms, ≈ serial tok/s).
-    /// The two signals are the read's own D2H (the bytes this call hands the
-    /// visitor) and the LAST H2D a submit enqueued — the shadow's quiet point,
-    /// taken here through the SAME door ([`Self::quiet_shadow`]) every writer
-    /// of the shadow passes through, so the drain and any later bind cannot
-    /// disagree about when the shadow went quiet. Both sit adjacent in the
-    /// queue at depth 2 — the DMAs of the next step's preamble, microseconds
-    /// behind this read — so the park costs the read and not the step, and the
-    /// steps' COMPUTE behind them runs through the drain.
+    /// ⛔ THE WAIT IS THE READ'S OWN SIGNAL, NOT THE STREAM. The whole-stream
+    /// synchronize this replaces retired EVERY op the stream held — including
+    /// the step the pipelined loop had just submitted for overlap — so each
+    /// per-step drain fenced a full step anyway and the depth-2 queue bought
+    /// nothing (measured 2026-10-25: fence mean = one step ≈ 23.8 ms, ≈ serial
+    /// tok/s). The read's own D2H is the bytes this call hands the visitor, so
+    /// the park costs the read and not the step, and the steps' COMPUTE behind
+    /// it runs through the drain.
     ///
     /// The dead arm is the error escape, and it surfaces the SAME error the
     /// whole-stream wait did by the SAME door: a failed op never fires its
@@ -5960,10 +5547,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             |dead| read.done.wait_or(dead),
             format_args!("read_tensor_raw({})", read.id),
         )?;
-        // And the shadow half — the shared door. In the drained cadence the
-        // latch has fired (or was never armed); this is where the drain
-        // HANDS the quiet point to the next writer by taking it.
-        self.quiet_shadow()?;
         // The pipelined step's RB records — its one decomposition, since a replayed step records
         // no launch sequence (`[sdsc-rbkind]`). The read has landed, and every forward before it.
         if Diag::get().rb_time {
@@ -6107,7 +5690,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // materializes to the prefix and only the prefix is H2D'd, exactly the window
         // the doc above promises.
         // (The region is re-borrowed below: the address borrows `self` immutably, and the
-        // quiet point + the copy in between need it mutably.)
+        // copy in between needs it mutably.)
         let dev = self.seg_addr[i]
             .as_ref()
             .ok_or_else(|| anyhow!("seg{i} has no region"))?
@@ -6119,9 +5702,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 data.len()
             );
         }
-        // The shadow's quiet point, at the door — this copy overwrites the whole
-        // prefix while an earlier H2D may still be reading the shadow.
-        self.quiet_shadow()?;
         // The one materialize rule, at prefix scale: a Host slot shorter than the
         // prefix grows; a DeviceOnly slot becomes one.
         self.shadow_for_read(seg, data.len())?;
@@ -6994,8 +6574,8 @@ mod tests {
             "the fixture's premise: 2 KiB-aligned"
         );
         assert_eq!(seg % HOST_PAGE, HOST_PAGE / 2, "…but not 4 KiB-aligned");
-        let shadow = HostShadow::staging(seg as u64).expect("mmap of the shadow");
-        let shadow = shadow.host().expect("a staging shadow is host-owned");
+        // The host twin as `stage_weights` births it.
+        let shadow = HostBuf::zeroed(staging_extent(seg as u64) as usize).expect("mmap");
         assert_eq!(
             shadow.len(),
             scratchy_spyre_bundle::page_cover(seg as u64) as usize
@@ -7025,15 +6605,8 @@ mod tests {
         // And the pad the rounding adds is born zeros — byte-identical on the device to
         // the fill it replaces.
         assert!(shadow[seg..].iter().all(|&x| x == 0));
-        // A whole-page segment states the same shadow as before the law (no growth).
-        assert_eq!(
-            HostShadow::staging(4 * HOST_PAGE as u64)
-                .expect("mmap")
-                .host()
-                .expect("host")
-                .len(),
-            4 * HOST_PAGE
-        );
+        // A whole-page segment states the same extent as before the law (no growth).
+        assert_eq!(staging_extent(4 * HOST_PAGE as u64) as usize, 4 * HOST_PAGE);
     }
 
     /// The seat law: a bundle runs in a process only when both agree on the world — no window and
@@ -7085,86 +6658,139 @@ mod tests {
     /// value exists only if the assert held.
     const _SEG6: SegIdx = SegIdx::known::<6>();
 
-    /// ⭐ ONLY A KEYED BIND IS SPARED THE PER-STEP RE-UPLOAD, AND ONLY AFTER ITS FIRST STEP. An
-    /// unkeyed activation is sent every step (an input someone forgets to re-bind must keep being
-    /// caught by today's path); a keyed one is sent in the step that bound it and not again until a
-    /// new key re-binds it.
-    #[test]
-    fn a_keyed_bind_goes_out_once_and_an_unkeyed_one_every_step() {
-        use ktir_superdsc::sdsc_abstract::{CausalKey, RungWidth};
-        let key =
-            CausalKey::chunk(RungWidth::of_baked_rows(512).expect("a width"), 512).expect("a key");
-        let (mask, rope) = (bundle::PlaceId::Act(7), bundle::PlaceId::Act(8));
-        let mut keyed = BTreeMap::new();
-        assert!(refill_sends(&keyed, &rope), "unkeyed: sent");
-        keyed.insert(mask, Keyed { key, fresh: true });
-        assert!(refill_sends(&keyed, &mask), "keyed, bound this step: sent");
-        assert!(
-            refill_sends(&keyed, &rope),
-            "a keyed neighbour changes nothing for the rest"
-        );
-        // What `refill_activations` does after the convert: every keyed bind is now on the device.
-        for k in keyed.values_mut() {
-            k.fresh = false;
-        }
-        assert!(
-            !refill_sends(&keyed, &mask),
-            "keyed, already uploaded: not sent"
-        );
-        assert!(
-            refill_sends(&keyed, &rope),
-            "unkeyed: still sent every step"
-        );
-    }
-
-    /// ⭐ A BIND CONVERTED AT BIND GOES OUT EXACTLY AS ONE CONVERTED AT THE REFILL: the same run
-    /// (one [`flit_run`] law for both sources), and the same bytes in it — the shadow slot
-    /// `bind_input_f32` writes in one pass is the slot the refill's `ieee_to_sen_bytes` wrote from
-    /// `f32_to_f16_le`'s buffer. Over lengths on both sides of the 128 B flit grid, so the
-    /// end-round-up moves, and at offsets already on the grid, so the start never does (a
+    /// ⭐ A PACKED BIND GOES OUT AS ITS OWN FLIT FOOTPRINT, ITS BYTES THE ONE-PASS CONVERT, ITS PAD
+    /// ZEROS: each run starts at the placement's own offset, covers the bind, and ends at the next
+    /// flit; its bytes in the slot are `f32_to_sen_bytes`' (byte-identical to the two-pass
+    /// `f32_to_f16_le` → `ieee_to_sen_bytes`); the pad past the bind is zeros, as the
+    /// device's boot fill is. Over lengths on both sides of the 128 B flit grid, so the end
+    /// round-up moves, and at offsets already on the grid, so the start never does (a
     /// placement's own offset is a `FlitOffset` — on the grid by its mint).
     #[test]
-    fn a_bind_converted_at_bind_goes_out_as_one_converted_at_refill() {
+    fn a_packed_bind_goes_out_as_its_flit_footprint() {
+        type W = ktir_superdsc::collective::TpWorld<2>;
         let vals: Vec<f32> = (0..3000).map(|i| (i as f32 - 1500.0) * 0.37).collect();
-        for (offset, n) in [
+        let mut pack = crate::step_stage::StepPack::<W>::new();
+        let cases = [
             (0u64, 1usize),
             (128, 2048),
-            (4096, 2048),
             (4224, 3000),
             (8064, 64),
-        ] {
+            (16384, 2048),
+        ];
+        // Bound in the reverse of their placement order: the pack lays them out as they land.
+        let binds = cases
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(k, &(offset, n))| {
+                let placed = StepPlaced {
+                    id: bundle::PlaceId::Act(k as u32),
+                    seg: SEG_MASK,
+                    at: bundle::FlitOffset::mint(offset),
+                    src: crate::step_stage::StepSource::F32(&vals[..n]),
+                };
+                (placed, crate::step_stage::Seat::Every)
+            })
+            .collect();
+        pack.pack(binds).expect("mmap of the slot");
+        let view = pack.view();
+        let runs: Vec<_> = view.runs_for(None).collect();
+        assert_eq!(runs.len(), cases.len(), "one run per bind");
+        // Runs that sit end to end on the card sit end to end in the slot, so they go out as one
+        // send: the binds at 128 (2048 values, 4096 B) and 4224 touch on the card.
+        for w in runs.windows(2) {
+            assert!(
+                w[0].at.get() < w[1].at.get(),
+                "the slot is in placement order"
+            );
+            if w[0].at.get() + w[0].len == w[1].at.get() {
+                assert_eq!(
+                    w[0].from + w[0].len as usize,
+                    w[1].from,
+                    "runs adjacent on the card are adjacent in the slot"
+                );
+            }
+        }
+        assert_eq!(runs[1].at.get() + runs[1].len, runs[2].at.get());
+        for (r, &(offset, n)) in runs.iter().zip(&cases) {
             let len = n as u64 * 2;
             let (a, b) = flit_run(bundle::FlitOffset::mint(offset), len);
-            // The run is the bind's own flit footprint: it starts AT the placement's offset,
-            // covers the bind, ends on the flit grid, and never reaches past the placement's
-            // own `align128` footprint (one flit of pad at most).
             assert_eq!(a, offset, "the run starts at the placement's own offset");
-            assert!(offset + len <= b, "the run covers the bind");
             assert_eq!(
                 b,
                 scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(offset + len),
                 "the run ends at the next flit"
             );
-            assert!(b - a < len + 128, "and no wider than one flit of pad");
-            // The two shadows: the refill's two-pass write, and the one-pass write at bind.
-            let mut two = vec![0u8; b as usize];
+            assert_eq!((r.at.get(), r.len), (a, b - a), "the run is the footprint");
+            let bytes = view.bytes(r.from, r.len);
             let ieee = sen_convert::f32_to_f16_le(&vals[..n]);
-            sen_convert::ieee_to_sen_bytes(&ieee, &mut two[offset as usize..][..ieee.len()]);
-            let mut one = vec![0u8; b as usize];
-            sen_convert::f32_to_sen_bytes(&vals[..n], &mut one[offset as usize..][..len as usize]);
+            let mut two = vec![0u8; ieee.len()];
+            sen_convert::ieee_to_sen_bytes(&ieee, &mut two);
             assert!(
-                one[a as usize..b as usize] == two[a as usize..b as usize],
-                "offset {offset} n {n}: the run's bytes differ"
+                bytes[..len as usize] == two[..],
+                "offset {offset} n {n}: the run's bytes differ from the two-pass convert"
             );
-            // The pad the round-up adds is zeros on both sides — the born-zero shadow byte the
-            // send carries is byte-identical to the device's boot-filled pad byte it lands on.
             assert!(
-                two[offset as usize + len as usize..b as usize]
-                    .iter()
-                    .all(|&x| x == 0),
+                bytes[len as usize..].iter().all(|&x| x == 0),
                 "offset {offset} n {n}: the run's pad is not zeros"
             );
         }
+        // The slot holds the step and no more: the runs laid end to end.
+        assert_eq!(
+            pack.packed_bytes() as u64,
+            runs.iter().map(|r| r.len).sum::<u64>()
+        );
+    }
+
+    /// ⭐ A SEED SITS ON ITS OWN CARD ONLY, AND A LATER BIND OF AN ID REPLACES THE EARLIER — a run
+    /// seated on every card is every card's; one seated on a rank is that rank's alone; and a
+    /// second bind of the same id on the same seat in one step leaves one run, the later bytes.
+    #[test]
+    fn a_seed_is_its_own_cards_and_a_rebind_replaces() {
+        use crate::step_stage::StepSource;
+        use ktir_superdsc::collective::Rank;
+        type W = ktir_superdsc::collective::TpWorld<2>;
+        let (r0, r1) = (Rank::<W>::of::<0>(), Rank::<W>::of::<1>());
+        let place = |id, at, src| StepPlaced {
+            id: bundle::PlaceId::Act(id),
+            seg: SEG_MASK,
+            at: bundle::FlitOffset::mint(at),
+            src,
+        };
+        let mut pack = StepPack::<W>::new();
+        pack.pack(vec![
+            (place(1, 0, StepSource::Words(&[1, 2])), Seat::Every),
+            (place(2, 128, StepSource::Words(&[10])), Seat::Own(Some(r0))),
+            (place(2, 128, StepSource::Words(&[11])), Seat::Own(Some(r1))),
+            (place(1, 0, StepSource::Words(&[3, 4])), Seat::Every),
+        ])
+        .expect("mmap");
+        let view = pack.view();
+        let seen = |me| -> Vec<(bundle::PlaceId, Vec<u8>)> {
+            view.runs_for(Some(me))
+                .map(|r| (r.id, view.bytes(r.from, 8).to_vec()))
+                .collect()
+        };
+        let words = |w: [u32; 2]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        assert_eq!(
+            seen(r0),
+            vec![
+                (bundle::PlaceId::Act(1), words([3, 4])),
+                (bundle::PlaceId::Act(2), words([10, 0])),
+            ],
+            "rank 0: the later bind of the shared input, then its own seed, in placement order"
+        );
+        assert_eq!(
+            seen(r1),
+            vec![
+                (bundle::PlaceId::Act(1), words([3, 4])),
+                (bundle::PlaceId::Act(2), words([11, 0])),
+            ],
+            "rank 1: its own seed, never rank 0's"
+        );
+        assert!(view.binds(&bundle::PlaceId::Act(2), Some(r1)));
+        assert!(!view.binds(&bundle::PlaceId::Act(3), Some(r1)));
+        assert!(view.runs_for(Some(r0)).all(|r| r.raw), "words are raw");
     }
 
     /// Two steps on ONE image key: the first derives, the second hits the cache —

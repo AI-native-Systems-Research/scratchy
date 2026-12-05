@@ -1263,14 +1263,13 @@ impl<'a> Stream<'a> {
 
     /// ⭐ #32 — THE H2D TWIN of [`Self::d2h_on_compute_signaled`]: the same
     /// compute-pipeline transfer with the op's completion callback armed. The
-    /// caller this exists for is the seat's own refill flush: an H2D reads the
-    /// HOST SHADOW at device-execution time (the shadow-write law), so a host
-    /// thread that overwrites the shadow must first know every in-flight H2D
-    /// has executed. The LAST H2D a submit enqueues is the one the drain waits
-    /// — FIFO retires the whole prefix behind it — which is what lets the
-    /// read-scoped drain (no whole-stream synchronize) keep the shadow-write
-    /// law intact: the drain returns when the read landed AND the shadow is
-    /// quiet, and the steps' compute behind those DMAs keeps executing.
+    /// caller this exists for is a step's refill: an H2D reads its host bytes
+    /// at device-execution time, so the step stage's slot those bytes sit in
+    /// may be rewritten only once every in-flight H2D out of it has executed.
+    /// The LAST H2D a card enqueues out of a slot is the one the slot's quiet
+    /// point waits — FIFO retires the whole prefix behind it — so no
+    /// whole-stream synchronize is needed, and the steps' compute behind those
+    /// DMAs keeps executing.
     pub fn h2d_on_compute_signaled(
         &self,
         bytes: &[u8],

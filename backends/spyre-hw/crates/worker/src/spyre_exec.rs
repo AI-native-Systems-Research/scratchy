@@ -469,7 +469,8 @@ impl Worker for SpyreWorker {
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
                 let (group, tail) = rest.split_at(seats);
-                let piece = superdsc_forward_packed(&sh, &mut sb.packed, rung, group)?;
+                let piece =
+                    superdsc_forward_packed(&sh, &mut sb.packed, &mut sb.stage, rung, group)?;
                 // ⭐ THE KV HISTORY AT SUBMIT (c4b) — one rule for every kind of step: each
                 // tail's forward reaches `start + toks.len()` positions, written here for
                 // the whole group whether the wave picks or only forwards (a readless wave
@@ -669,7 +670,7 @@ impl Worker for SpyreWorker {
                     vocab: model.vocab,
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
-                let DecodeSeat { seqs, sess } = sb.decode_seat(ri);
+                let DecodeSeat { seqs, sess, stage } = sb.decode_seat(ri);
                 tracing::debug!(
                     "[spyre-worker] decode: {} live on the {}-row rung",
                     decode_ids.len(),
@@ -731,6 +732,7 @@ impl Worker for SpyreWorker {
                     rows_in,
                     &sh,
                     sess,
+                    stage,
                     // The one-request decode's wiring: every rung is the same tape at its own rows,
                     // binding the same tensor ids.
                     model.decode.widest(),

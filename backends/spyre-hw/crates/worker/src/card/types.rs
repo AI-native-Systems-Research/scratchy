@@ -13,6 +13,10 @@ pub(crate) type World = scratchy_target_spyre::bundle_code::collective::Build;
 pub(crate) type SuperDscSession =
     scratchy_target_spyre_card::sdsc_runner::SuperDscSession<'static, 'static, World>;
 
+/// The world's step stage — every session's step inputs, packed once and sent to every card
+/// from the same bytes ([`scratchy_target_spyre_card::step_stage::StepStage`]).
+pub(crate) type StepStage = scratchy_target_spyre_card::step_stage::StepStage<World>;
+
 /// A submitted step's landing over the build's world — rank `r`'s forward latch,
 /// one per card the step spans BY TYPE ([`PerRank`] behind a private field).
 pub(crate) type StepLanding = scratchy_target_spyre_card::sdsc_runner::StepLanding<World>;
@@ -117,6 +121,8 @@ pub(crate) enum StepSeat {
 pub(crate) struct DecodeSeat<'a> {
     pub(crate) seqs: ktir_superdsc::sdsc_abstract::RungWidth,
     pub(crate) sess: &'a mut SuperDscSession,
+    /// The world's step stage, lent to the step this seat submits.
+    pub(crate) stage: &'a mut StepStage,
 }
 
 /// The sendnn session type. ONE variant: the dxp-compiled SuperDSC bundle is the only thing that
@@ -173,6 +179,12 @@ pub(crate) struct SuperDscBundle {
     /// ⭐ THE PACKED CONTINUATION RUNGS — a wave of continuation tails batched into one launch
     /// ([`PrefixLadder`]). A lone chunk never runs here: its rung is [`Self::chunks`]'s.
     pub(crate) packed: PrefixLadder,
+    /// ⭐ THE WORLD'S STEP STAGE — the one place every session's step inputs live, for the step
+    /// that sends them. Held here because this bundle is the world's one submitter: every
+    /// session's submit borrows it by `&mut`, so no two steps pack at once. It lives as long as
+    /// the bundle — the loaded model's, the process's — so its mapping outlives every send out
+    /// of it.
+    pub(crate) stage: StepStage,
 }
 
 /// ⭐ WHAT A CHUNK'S ATTENTION MUST REACH — which family of rungs can run it, decided by the
@@ -493,12 +505,14 @@ impl SuperDscBundle {
                 seqs: ktir_superdsc::sdsc_abstract::RungWidth::of_baked_rows(1)
                     .expect("1 is a baked width"),
                 sess: &mut self.decode,
+                stage: &mut self.stage,
             },
             RungId::Ladder(i) => {
                 let r = &mut self.decode_rungs[i];
                 DecodeSeat {
                     seqs: r.seqs,
                     sess: &mut r.sess,
+                    stage: &mut self.stage,
                 }
             }
         }

@@ -548,6 +548,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     rows_in: LaunchRows<'_>,
     sh: &Shared<'_>,
     pf: &mut SuperDscSession,
+    step_stage: &mut crate::card::types::StepStage,
     b: &BundleMeta,
     width: ktir_superdsc::sdsc_abstract::RungWidth,
     sampler: SamplerLaws<'_>,
@@ -737,11 +738,11 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     )
     .map_err(|e| werr(format!("card forward tape: {e}")))?;
     debug_assert!(launcher.launched, "the tape must reach its device step");
-    // ⭐⭐⭐ THE ONCARD HAND-OFF, BEFORE THIS LAUNCH'S REFILL. The sticks the skip named are
-    // the card's from this step on: dropping them from the executor's persistent maps here —
-    // ahead of the launch below — is what stops THIS submit's preamble H2D from re-sending the
-    // last `Host` seed over the previous step's ChainStage pick. A later churned seating
-    // re-binds its seeds from the collected picks, re-inserting them.
+    // ⭐⭐⭐ THE ONCARD HAND-OFF, BEFORE THIS LAUNCH'S SUBMIT. The sticks the skip named are
+    // the card's from this step on: the step binds no seed, so it sends nothing over the
+    // previous step's ChainStage pick, and the hand-off names the stick's writer for the
+    // submit's completeness walk. A later churned seating re-binds its seeds from the collected
+    // picks, which takes them back.
     for id in &launcher.card_owned_sticks {
         pf.hand_to_card(*id);
     }
@@ -815,8 +816,8 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         );
     }
     log_binds(&format!("launch mq={mq} at={seq_pos}"), b.wiring, &acts);
-    // ⭐ EVERY CHANNEL OF THE STEP, ONCE — every card binds them into its own shadow on its own
-    // thread, then every card rings its doorbell (`SuperDscSession::submit_bound`).
+    // ⭐ EVERY CHANNEL OF THE STEP, ONCE — packed once for the world into the step stage, then
+    // every card sends its runs out of it and rings its doorbell (`SuperDscSession::submit_bound`).
     let binds = scratchy_target_spyre_card::sdsc_runner::StepBinds {
         tables: &tables,
         f32: &acts,
@@ -845,9 +846,9 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         ),
     };
     // ⭐ THE ONE SUBMIT: stage, ring the doorbells, and hand the end its seat. Nothing below
-    // waits on the card. The stage's own quiet point is the shadow law's — it waits this
-    // session's last preamble H2D, which the card plays at the START of this session's
-    // previous step, so the card is still running that step when the stage returns.
+    // waits on the card. The stage's own quiet point waits each card's last send out of the
+    // slot this step packs into — the step before the previous one's, which the card played at
+    // that step's START, so the card is still running the previous step when the stage returns.
     //
     // ⭐ DEPTH AND BUSY ARE READ BEFORE THE DOORBELLS, as the card's own latches state them:
     // the lead card's step-queue depth is the submissions still outstanding (this launch
@@ -865,7 +866,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
     let stage = t_stage.elapsed();
     let t_submit = std::time::Instant::now();
     let (bind, step) = pf
-        .submit_bound(&binds, mq, seq_pos, E::SUFFIX)
+        .submit_bound(step_stage, &binds, mq, seq_pos, E::SUFFIX)
         .map_err(|e| werr(format!("superdsc submit (mq={mq}, at={seq_pos}): {e}")))?;
     let t_doorbell = std::time::Instant::now();
     let door = t_doorbell.duration_since(t_submit);
@@ -976,10 +977,10 @@ pub(crate) struct ForwardLauncher<'a> {
     )>,
     /// ⭐⭐⭐ THE STICKS THIS LAUNCH HANDS TO THE CARD — filled by the ChainSeed skip below.
     /// An `OnCard` launch's sticks are the CARD'S: the previous step's ChainStage writes them,
-    /// and the executor's persistent bind maps must let them go, or every later submit's
-    /// refill re-uploads the last `Host` seed over the card's own pick before the gather
-    /// reads it (the stuck-seed repetition, pinned on card 2026-10-27). The caller walks
-    /// this list through [`SuperDscSession::hand_to_card`] after the tape plays.
+    /// and this launch binds no seed, so its step sends nothing over them. The caller walks
+    /// this list through [`SuperDscSession::hand_to_card`] after the tape plays, which names
+    /// the card as the sticks' writer for the executor's completeness walk — without it the
+    /// launch is refused for a source no step filled.
     pub(crate) card_owned_sticks: Vec<scratchy_target_spyre::bundle_code::PlaceId>,
     /// Set when the tape's device step runs; the caller reads the logits from there.
     pub(crate) launched: bool,
@@ -1000,13 +1001,11 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
         // need the PREVIOUS step's pick before this launch's submit — the drain fence the seed
         // law exists to delete.
         //
-        // ⛔⛔⛔ AND THE SKIP MUST GO FURTHER THAN "STAGE NOTHING". A previous `Host` launch's
-        // seed bind sits in the executor's PERSISTENT maps (`bind_input_raw` lands in `bound`),
-        // and the refill re-sends every unkeyed `bound` entry on EVERY submit — so an `OnCard`
-        // launch that only skips staging would have its preamble H2D overwrite the sticks with
-        // the LAST host seed every step, erasing the card's own ChainStage pick before the
-        // gather reads it. The skip therefore NAMES the two sticks for the caller to hand to
-        // the card ([`Self::card_owned_sticks`]).
+        // ⛔⛔⛔ AND THE SKIP GOES FURTHER THAN "STAGE NOTHING". A step sends only what it binds,
+        // so the skipped seed leaves the card's own ChainStage pick in place; but the executor's
+        // completeness walk must learn who wrote the sticks, or it refuses the launch for a
+        // source no step filled. The skip therefore NAMES the two sticks for the caller to hand
+        // to the card ([`Self::card_owned_sticks`]).
         if step.kernel == scratchy_target_spyre::forward_tape::ForwardKernel::ChainSeed
             && self.inputs.chain_seeds.is_none()
         {
@@ -1076,9 +1075,10 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
                 // output is Owned, a constant table is Borrowed — so it passes straight through.
                 self.acts.push((tensor, v))
             }
-            // ⛔ ITS OWN LIST, AND ITS OWN BIND CALL. Routing int32 entries through `acts` would
+            // ⛔ ITS OWN LIST, AND ITS OWN ENCODING. Routing int32 entries through `acts` would
             // round every address through an f32 and then re-encode it as fp16 — a valid, different
-            // page number, fluent output from another row's keys. See `Executor::bind_input_raw`.
+            // page number, fluent output from another row's keys. The step packs them verbatim
+            // (`StepSource::Raw`).
             scratchy_target_spyre::forward_tape::Staged::I32(bytes) => {
                 self.acts_i32.push((tensor, bytes));
             }
@@ -1568,6 +1568,7 @@ fn log_seat_tables(
 pub(crate) fn superdsc_forward_chunk(
     sh: &Shared<'_>,
     chunks: &mut ChunkLadder,
+    stage: &mut crate::card::types::StepStage,
     Chunk {
         state: req,
         id,
@@ -1651,7 +1652,7 @@ pub(crate) fn superdsc_forward_chunk(
             // in submission order and the drain owns the pick's bookkeeping. The chunk's
             // debug readbacks — the `dbg_seat` logits line and the `dbg_tables` seat
             // readback — ride the piece's `sub` and print at the drain.
-            let sub = run_card_launch::<Picks>(rows_in, sh, sess, meta, rung, laws)?;
+            let sub = run_card_launch::<Picks>(rows_in, sh, sess, stage, meta, rung, laws)?;
             owed = Some(crate::card::exec::InFlightStep {
                 cell: std::sync::Arc::new(scratchy_serving_engine::executor::DrainCell::new()),
                 sub,
@@ -1659,7 +1660,7 @@ pub(crate) fn superdsc_forward_chunk(
                 owed: crate::card::exec::Owed::Prompt { id: id.to_string() },
             });
         } else {
-            run_card_launch::<Forwards>(rows_in, sh, sess, meta, rung, laws)?;
+            run_card_launch::<Forwards>(rows_in, sh, sess, stage, meta, rung, laws)?;
         }
         tracing::debug!(
             "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} reach={:?}",
@@ -1713,6 +1714,7 @@ pub(crate) struct PackedTail {
 pub(crate) fn superdsc_forward_packed(
     sh: &Shared<'_>,
     prefix: &mut PrefixLadder,
+    stage: &mut crate::card::types::StepStage,
     rung: PrefixRung,
     tails: &[PackedTail],
 ) -> ExecutorResult<Option<crate::card::exec::InFlightStep>> {
@@ -1754,6 +1756,7 @@ pub(crate) fn superdsc_forward_packed(
             },
             sh,
             sess,
+            stage,
             meta,
             width,
             SamplerLaws {
@@ -1788,6 +1791,7 @@ pub(crate) fn superdsc_forward_packed(
             },
             sh,
             sess,
+            stage,
             meta,
             width,
             SamplerLaws {
@@ -1819,7 +1823,7 @@ pub(crate) fn forward_chunk(
     // meta `b` is not a fact this path reads: the ladder picks the rung, and each rung carries its
     // own wiring.
     let _ = b;
-    superdsc_forward_chunk(sh, &mut sb.chunks, chunk)
+    superdsc_forward_chunk(sh, &mut sb.chunks, &mut sb.stage, chunk)
 }
 
 /// ⭐ THE PAD CLAMP'S OWN PIN (auditor ruling 2026-10-27): a pad row's staged
@@ -1975,14 +1979,12 @@ mod pad_clamp_tests {
     }
 
     /// ⭐⭐⭐ THE ONCARD HAND-OFF'S OWN PIN (card-pinned 2026-10-27): an `OnCard` decode
-    /// launch must NAME its two sticks for the caller to hand to the card, because the
-    /// executor's refill re-sends every unkeyed `bound` entry on every submit — a
-    /// previous `Host` launch's seed bind left in the maps would overwrite the card's own
-    /// ChainStage pick before the gather reads it (the stuck-seed repetition: every
-    /// batched text from the third token on was the seed token re-emitted, while solo —
-    /// which re-seeds `Host` every step — stayed byte-identical). The skip is the launch's
-    /// ONE fact about the sticks, exactly as the held causal key is its one fact about
-    /// the mask.
+    /// launch binds no seed (a host seed over the card's own ChainStage pick is the stuck-seed
+    /// repetition: every batched text from the third token on was the seed token re-emitted,
+    /// while solo — which re-seeds `Host` every step — stayed byte-identical), and must NAME
+    /// its two sticks for the caller to hand to the card, so the executor's completeness walk
+    /// knows the card wrote them. A `Host` launch names none. The skip is the launch's ONE fact
+    /// about the sticks.
     #[test]
     fn an_oncard_launch_names_its_sticks_and_a_host_launch_names_none() {
         use scratchy_subtile::host_tape::{HostTape, play};

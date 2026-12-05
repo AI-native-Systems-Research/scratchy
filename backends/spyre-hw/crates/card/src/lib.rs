@@ -26,6 +26,8 @@ pub mod inspect;
 pub mod runtime;
 /// The worker-facing session wrapper over [`superdsc_exec`] (f32 in, f32 logits out).
 pub mod sdsc_runner;
+/// One step's host inputs, packed once for the world and sent to every card from the same bytes.
+pub mod step_stage;
 /// The resident SuperDSC executor: allocate the bundle's program + weights + KV pool once, then
 /// launch each per-op kernel against the shared resident segments. The `--target sendnn` run path.
 pub mod superdsc_exec;
