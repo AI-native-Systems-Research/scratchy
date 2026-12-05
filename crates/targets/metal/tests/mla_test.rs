@@ -411,6 +411,83 @@ fn head_qmm_matches_reference() {
     }
 }
 
+/// An un-absorbed MLA prefill's decompression: every head's matmul over one shared latent row
+/// (QMM_IN_STRIDE 0) into its lanes of an `out_stride`-wide part (QMM_OUT_STRIDE), `qmm_n`
+/// reading each head's `[k, n]` block untransposed (the keys' un-rotated parts) and `qmm_t` its
+/// `[n, k]` block (the values), at the widths the decompression takes.
+#[test]
+fn head_qmm_decompresses_a_shared_latent() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let (rows, heads, k, n, out_stride) = (37, 3, 128, 192, 256);
+    for transposed in [false, true] {
+        for (bits, group) in [(4usize, 64usize), (8, 64)] {
+            // A block's rows: `n` of `k` codes a head transposed, else `k` of `n`.
+            let (block_rows, codes) = if transposed { (n, k) } else { (k, n) };
+            let c = HeadCase {
+                rows,
+                heads,
+                k: codes,
+                stride: codes,
+                n_head: block_rows,
+            };
+            let blocks = AffineBlocks::new(&c, bits, group);
+            let w = |h: usize, i: usize, j: usize| match transposed {
+                true => blocks.weight(h * n + j, i),
+                false => blocks.weight(h * k + i, j),
+            };
+            let x = fill(rows * k, 17);
+            let width = heads * out_stride;
+            let mut want = vec![0.0; rows * width];
+            for t in 0..rows {
+                for h in 0..heads {
+                    for j in 0..n {
+                        let dot = (0..k).map(|i| x[t * k + i] * BF16.round(w(h, i, j)));
+                        want[t * width + h * out_stride + j] = dot.sum();
+                    }
+                }
+            }
+            let symbol = match transposed {
+                true => format!("affine_qmm_t_bf16_s_bf16_gs_{group}_b_{bits}_alN_true_batch_0"),
+                false => format!("affine_qmm_n_bf16_s_bf16_gs_{group}_b_{bits}_batch_0"),
+            };
+            let symbol: &'static str = Box::leak(symbol.into_boxed_str());
+            let constants = vec![
+                ConstantValue::int(0, k as i32),
+                ConstantValue::int(1, n as i32),
+                ConstantValue::int(2, rows as i32),
+                ConstantValue::int(6, heads as i32),
+                ConstantValue::int(7, out_stride as i32),
+                ConstantValue::int(8, 0),
+            ];
+            let key = PipelineKey::new("quantized_qmm", symbol, constants);
+            let pso = baked_build(&cache, &key).expect("per-head decompression pipeline");
+            let y = common::shared_zeroed(&device, rows * width * 2);
+            if !common::dispatch_threadgroups(
+                &device,
+                &pso,
+                &[
+                    &common::shared_bytes(&device, &blocks.codes),
+                    &bf16_buf(&device, &blocks.scales),
+                    &bf16_buf(&device, &blocks.biases),
+                    &bf16_buf(&device, &x),
+                    &y,
+                ],
+                size(n.div_ceil(32), rows.div_ceil(32), heads),
+                size(32, 2, 2),
+            ) {
+                return;
+            }
+            assert_close(
+                &format!("decompression transposed={transposed} bits={bits}"),
+                &BF16.decode(&y, rows * width),
+                &want,
+            );
+        }
+    }
+}
+
 /// Dense blocks in the activation dtype.
 #[test]
 fn head_mv_matches_reference() {
@@ -1139,4 +1216,170 @@ fn mla_attend_tiles_matches_reference() {
             &case.want,
         );
     }
+}
+
+/// An un-absorbed MLA prefill's gather: sequence 0's cached rows, its blocks scattered across
+/// chunks, their latents into a dense buffer and their rope keys into every head's rope part.
+#[test]
+fn mla_gather_takes_sequence_zeros_rows() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let g = Geom {
+        heads: 4,
+        latent: 64,
+        nope: 16,
+        rope: 16,
+    };
+    let (block_size, bpc, blocks, max_blocks) = (4, 2, 10, 6);
+    let tables = [vec![7u32, 2, 9], vec![4, 0]];
+    let case = AttendCase::new(
+        &device,
+        g,
+        (block_size, bpc, blocks, max_blocks),
+        &[9, 6],
+        &[0, 3, 5],
+        &tables,
+    );
+    let threads = 128;
+    let mut c = constants(
+        MlaConstants {
+            mla: g.mla(),
+            cache: Some(case.pool.cache(g)),
+            attend: None,
+            row: None,
+        },
+        max_blocks,
+    );
+    c.push(uint(13, threads));
+    let key = PipelineKey::new("mla", "mla_gather_bf16", c);
+    let pso = baked_build(&cache, &key).expect("mla_gather pipeline");
+    let keys = 9;
+    let latent = common::shared_zeroed(&device, keys * g.latent * 2);
+    let k = common::shared_zeroed(&device, keys * g.heads * g.q_head() * 2);
+    if !common::dispatch_threadgroups(
+        &device,
+        &pso,
+        &[
+            &latent,
+            &k,
+            &case.seq_used,
+            &case.block_table,
+            &case.k_table,
+            &case.v_table,
+            &case.k,
+            &case.v,
+        ],
+        size(keys, 1, 1),
+        size(threads, 1, 1),
+    ) {
+        return;
+    }
+    let n = blocks * block_size * g.half();
+    let (pk, pv) = (BF16.decode(&case.k, n), BF16.decode(&case.v, n));
+    let lane = |t: usize, e: usize| {
+        let slot = tables[0][t / block_size] as usize * block_size + t % block_size;
+        match case.pool.at(g, slot, e) {
+            (true, at) => pv[at],
+            (false, at) => pk[at],
+        }
+    };
+    let want_l: Vec<f32> = (0..keys)
+        .flat_map(|t| (0..g.latent).map(move |e| (t, e)))
+        .map(|(t, e)| lane(t, e))
+        .collect();
+    let mut want_k = vec![0.0; keys * g.heads * g.q_head()];
+    for t in 0..keys {
+        for h in 0..g.heads {
+            for d in 0..g.rope {
+                want_k[(t * g.heads + h) * g.q_head() + g.nope + d] = lane(t, g.latent + d);
+            }
+        }
+    }
+    assert_close(
+        "mla_gather latents",
+        &BF16.decode(&latent, want_l.len()),
+        &want_l,
+    );
+    assert_close("mla_gather keys", &BF16.decode(&k, want_k.len()), &want_k);
+}
+
+/// The steel paged attention over dense keys and values (ATTN_PAGED_DENSE): one sequence's
+/// token-major `[keys, heads, head_dim]` buffers at bindings 7 and 10, its last rows this step's.
+#[test]
+fn steel_attention_reads_dense_keys_and_values() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let (heads, hd, block_size) = (4usize, 256usize, 16usize);
+    let (kv_len, rows) = (70usize, 40usize);
+    let max_blocks = kv_len.div_ceil(block_size) + 1;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let round = |v: Vec<f32>| v.into_iter().map(|x| BF16.round(x)).collect::<Vec<_>>();
+    let q = round(fill(rows * heads * hd, 51));
+    let k = round(fill(kv_len * heads * hd, 53));
+    let v = round(fill(kv_len * heads * hd, 57));
+    let mut want = vec![0.0f32; rows * heads * hd];
+    for r in 0..rows {
+        let seen = kv_len - rows + r + 1;
+        for h in 0..heads {
+            let qh = &q[(r * heads + h) * hd..][..hd];
+            let s: Vec<f32> = (0..seen)
+                .map(|j| {
+                    scale
+                        * (0..hd)
+                            .map(|d| qh[d] * k[(j * heads + h) * hd + d])
+                            .sum::<f32>()
+                })
+                .collect();
+            let m = s.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let p: Vec<f32> = s.iter().map(|x| (x - m).exp()).collect();
+            let sum: f32 = p.iter().sum();
+            for d in 0..hd {
+                let o: f32 = (0..seen).map(|j| p[j] * v[(j * heads + h) * hd + d]).sum();
+                want[(r * heads + h) * hd + d] = o / sum;
+            }
+        }
+    }
+    let symbol = scratchy_target_metal::steel_paged::steel_paged_symbol("bf16", hd as u32)
+        .expect("a steel attention at head dim 256");
+    let constants = vec![
+        uint(0, hd),
+        uint(1, heads),
+        uint(2, heads),
+        ConstantValue::float(3, scale),
+        uint(4, block_size),
+        uint(5, max_blocks),
+        uint(6, 128),
+        ConstantValue::int(7, 0),
+        uint(13, 1),
+        uint(22, 1),
+        uint(99, 0),
+    ];
+    let key = PipelineKey::new("attention_steel_paged", symbol, constants);
+    let pso = baked_build(&cache, &key).expect("steel pipeline");
+    let out = common::shared_zeroed(&device, rows * heads * hd * 2);
+    let unused = common::shared_zeroed(&device, 16);
+    if !common::dispatch_threadgroups(
+        &device,
+        &pso,
+        &[
+            &out,
+            &bf16_buf(&device, &q),
+            &common::shared_slice(&device, &[0u32, rows as u32]),
+            &common::shared_slice(&device, &[kv_len as u32]),
+            &common::shared_slice(&device, &vec![0u32; max_blocks]),
+            &unused,
+            &unused,
+            &bf16_buf(&device, &k),
+            &unused,
+            &unused,
+            &bf16_buf(&device, &v),
+        ],
+        size(rows.div_ceil(32), heads, 1),
+        size(128, 1, 1),
+    ) {
+        return;
+    }
+    assert_close("steel dense", &BF16.decode(&out, want.len()), &want);
 }

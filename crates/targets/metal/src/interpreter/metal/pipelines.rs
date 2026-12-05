@@ -582,6 +582,7 @@ mod tests {
                 | KernelId::MlaAppend
                 | KernelId::MlaAttend
                 | KernelId::MlaAttendMerge
+                | KernelId::MlaGather
                 | KernelId::CaptureRows
                 | KernelId::DraftConv
                 | KernelId::DraftAttentionQkv
@@ -785,6 +786,7 @@ mod tests {
             | KernelId::MlaAppend
             | KernelId::MlaAttend
             | KernelId::MlaAttendMerge
+            | KernelId::MlaGather
             | KernelId::CaptureRows
             | KernelId::DraftConv
             | KernelId::DraftAttentionQkv

@@ -452,6 +452,8 @@ fn decode_barriers(t: &Assembled, flags: &[Fence], m: u64) -> usize {
         draft_cycle: false,
         // A decode step's sequences are one row each.
         lane_rows: true,
+        // A decode step's sequences hold at least their own row.
+        keys: rows,
     };
     let runs = |r: &StepRow| matches!(r, StepRow::Step(_, g) if gate_matches(*g, decode));
     (t.rows.iter().zip(flags))

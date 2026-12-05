@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Multi-head latent attention's kernels: the query rotation
-// (`MetalStep::MlaRopeQ`), the cache write (`MetalStep::MlaAppend`) and the
-// absorbed attention over the cache (`MetalStep::MlaAttend`).
+// (`MetalStep::MlaRopeQ`), the cache write (`MetalStep::MlaAppend`), the
+// absorbed attention over the cache (`MetalStep::MlaAttend`) and the gather of
+// a sequence's cached rows its un-absorbed prefill decompresses.
 //
 // The cache holds one row per token of a layer: the compressed latent
 // (LATENT lanes) then the rotated shared rope key (ROPE lanes), `ROW` wide in
@@ -143,6 +144,47 @@ template <typename T>
             bool in_v;
             const uint at = mla_cache_at(slot_raw & MLA_BLOCK_MASK, e, chunk, in_v);
             ((device T*)(in_v ? v_cache[chunk] : k_cache[chunk]))[at] = v;
+        }
+    }
+}
+
+// ── The un-absorbed prefill's keys ──────────────────────────────────────────
+// buffer(0) = latent [keys, LATENT], buffer(1) = k [keys, HEADS * Q_HEAD] (its
+// rope parts written), buffer(2) = seq_used_k [seqs], buffer(3) = block_table
+// [seqs, MAX_BLOCKS], buffer(4) / (5) = the layer's K / V chunk tables.
+//
+// Cached row `t` of sequence 0 (`t < seq_used_k[0]`): its latent into row `t`
+// of `latent`, its rotated shared key into the rope part of every head of row
+// `t` of `k`; the per-head matmuls decompress the latent into the rest.
+// Dispatch: threadgroups (keys, 1, 1), threads (ROW_THREADS, 1, 1).
+template <typename T>
+[[kernel]] void mla_gather(
+    device       T*        latent       [[buffer(0)]],
+    device       T*        k            [[buffer(1)]],
+    device const uint*     seq_used_k   [[buffer(2)]],
+    device const uint*     block_table  [[buffer(3)]],
+    device const uint64_t* k_cache      [[buffer(4)]],
+    device const uint64_t* v_cache      [[buffer(5)]],
+    uint3 tg  [[threadgroup_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]])
+{
+    const uint t = tg.x;
+    if (t >= seq_used_k[0]) {
+        return;
+    }
+    const uint slot = (block_table[t / MLA_BLOCK_SIZE] & MLA_BLOCK_MASK) * MLA_BLOCK_SIZE
+        + t % MLA_BLOCK_SIZE;
+    for (uint e = tid; e < MLA_ROW; e += MLA_ROW_THREADS) {
+        uint chunk;
+        bool in_v;
+        const uint at = mla_cache_at(slot, e, chunk, in_v);
+        const T v = ((device const T*)(in_v ? v_cache[chunk] : k_cache[chunk]))[at];
+        if (e < MLA_LATENT) {
+            latent[t * MLA_LATENT + e] = v;
+        } else {
+            for (uint h = 0; h < MLA_HEADS; ++h) {
+                k[(t * MLA_HEADS + h) * MLA_Q_HEAD + MLA_NOPE + (e - MLA_LATENT)] = v;
+            }
         }
     }
 }
@@ -660,6 +702,8 @@ SCRATCHY_KERNEL(mla_rope_q_f16, mla_rope_q<half>)
 SCRATCHY_KERNEL(mla_rope_q_bf16, mla_rope_q<bfloat>)
 SCRATCHY_KERNEL(mla_append_f16, mla_append<half>)
 SCRATCHY_KERNEL(mla_append_bf16, mla_append<bfloat>)
+SCRATCHY_KERNEL(mla_gather_f16, mla_gather<half>)
+SCRATCHY_KERNEL(mla_gather_bf16, mla_gather<bfloat>)
 SCRATCHY_KERNEL(mla_attend_f16, mla_attend<half>)
 SCRATCHY_KERNEL(mla_attend_bf16, mla_attend<bfloat>)
 SCRATCHY_KERNEL(mla_attend_tiles_f16, mla_attend_tiles<half>)

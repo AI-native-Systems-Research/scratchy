@@ -672,6 +672,81 @@ impl Recording<'_> {
         })
     }
 
+    /// How per-head matmul `i`'s `weight` blocks are stored.
+    fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
+        match weight {
+            GemmWeight::Dense => Ok(st::HeadWeight::Dense),
+            GemmWeight::Affine { affine } => {
+                let (group_size, bits) =
+                    self.affine(i, affine.group().get(), affine.bits().get())?;
+                Ok(st::HeadWeight::Affine { group_size, bits })
+            }
+            GemmWeight::Fp8Dynamic => Err(self.no(i, Refused::Fp8Gemm)),
+        }
+    }
+
+    /// The source ops reading op `i`'s output.
+    fn readers(&self, i: usize) -> impl Iterator<Item = usize> + '_ {
+        let args = &self.steps.args;
+        (0..args.len()).filter(move |&j| args[j].contains(&InputRef::Op(i)))
+    }
+
+    /// The per-head matmuls on MLA attention `i`'s sides where it has an un-absorbed form
+    /// (`mla_unabsorbs`): the query embedding its latent queries are, of the query's un-rotated
+    /// parts, read by it alone, and the output unembedding that alone reads its output.
+    fn unabsorbing(&self, i: usize) -> Option<(usize, usize)> {
+        let SubOp::MlaAttend { mla, .. } = *self.op(i) else {
+            return None;
+        };
+        fn only(mut it: impl Iterator<Item = usize>) -> Option<usize> {
+            match (it.next(), it.next()) {
+                (Some(j), None) => Some(j),
+                _ => None,
+            }
+        }
+        let embed = match self.steps.args[i].first() {
+            Some(&InputRef::Op(a)) => a,
+            _ => return None,
+        };
+        let unembed = only(self.readers(i))?;
+        let (heads, latent, value) = (mla.heads().get(), mla.latent().get(), mla.value().get());
+        let weight = |j: usize, k_of: u32, n_of: u32| match *self.op(j) {
+            SubOp::HeadMatmul {
+                heads: h,
+                k,
+                n,
+                weight,
+            } => {
+                let shaped = h.get() == heads && k == k_of && n == heads * n_of;
+                (shaped.then(|| self.head_weight(j, weight).ok())).flatten()
+            }
+            _ => None,
+        };
+        let e = weight(embed, mla.nope().get(), latent)?;
+        let u = weight(unembed, latent, value)?;
+        let sole = only(self.readers(embed)) == Some(i);
+        let unabsorbs = scratchy_target_metal::tape::lowering::mla_unabsorbs;
+        (sole && unabsorbs(mla, self.bucket_m, e, u)).then_some((embed, unembed))
+    }
+
+    /// The side of an un-absorbing MLA attention per-head matmul `i` sits on, if it does.
+    fn mla_side(&self, i: usize) -> Option<st::MlaSide> {
+        let attend = |j: usize| match *self.op(j) {
+            SubOp::MlaAttend { mla, .. } => self.unabsorbing(j).map(|sides| (mla, sides)),
+            _ => None,
+        };
+        if let Some(&InputRef::Op(a)) = self.steps.args[i].first()
+            && let Some((mla, (_, unembed))) = attend(a)
+            && unembed == i
+        {
+            return Some(st::MlaSide::Unembed(mla));
+        }
+        let mut readers = self.readers(i).filter_map(attend);
+        readers
+            .find(|(_, (embed, _))| *embed == i)
+            .map(|(mla, _)| st::MlaSide::Embed(mla))
+    }
+
     fn weight_of(&self, i: usize) -> Result<usize, StepRefusal> {
         self.weight(i).ok_or_else(|| self.no(i, Refused::NoWeight))
     }
@@ -2443,17 +2518,7 @@ impl Recording<'_> {
                 let (input, out) = (self.read(i, 0)?, out()?);
                 let in_cols = self.width(self.step_arg(i, 0)?).get();
                 let e = self.weight_of(i)?;
-                let weight = match weight {
-                    GemmWeight::Dense => st::HeadWeight::Dense,
-                    GemmWeight::Affine { affine } => {
-                        let (group_size, bits) =
-                            self.affine(i, affine.group().get(), affine.bits().get())?;
-                        st::HeadWeight::Affine { group_size, bits }
-                    }
-                    GemmWeight::Fp8Dynamic => {
-                        return Err(self.no(i, Refused::Fp8Gemm));
-                    }
-                };
+                let weight = self.head_weight(i, weight)?;
                 let lanes = st::HeadLanes::of(k, in_cols, heads.get()).ok_or_else(|| {
                     self.no(
                         i,
@@ -2472,6 +2537,7 @@ impl Recording<'_> {
                     lanes,
                     n: st::NDim(n),
                     weight,
+                    mla: self.mla_side(i),
                 });
                 em(step, &[input], &[out], self.site(i, WeightKind::Linear, e)?)
             }
@@ -2479,9 +2545,32 @@ impl Recording<'_> {
                 let out = out()?;
                 let (q_latent, q, k_pe) = (self.read(i, 0)?, self.read(i, 1)?, self.read(i, 2)?);
                 let layer = LayerId(layer);
-                let step = S::MlaAttend(q_latent, q, out, layer, mla);
-                let mut e = em(step, &[q_latent, q, k_pe], &[out], Vec::new());
+                // The un-absorbed form reads its sides' weights, through their sites.
+                let (unabsorbed, sites) = match self.unabsorbing(i) {
+                    Some((embed, unembed)) => {
+                        let weight = |j: usize| match *self.op(j) {
+                            L::HeadMatmul { weight, .. } => self.head_weight(j, weight),
+                            _ => unreachable!("an MLA attention's sides are per-head matmuls"),
+                        };
+                        let (ee, ue) = (self.weight_of(embed)?, self.weight_of(unembed)?);
+                        let u = st::MlaUnabsorbed {
+                            embed: weight(embed)?,
+                            unembed: weight(unembed)?,
+                            layer: self.layer(ee),
+                        };
+                        let mut sites = self.site(embed, WeightKind::Linear, ee)?;
+                        sites.extend(self.site(unembed, WeightKind::Linear, ue)?);
+                        (Some(u), sites)
+                    }
+                    None => (None, Vec::new()),
+                };
+                let step = S::MlaAttend(q_latent, q, out, layer, mla, unabsorbed);
+                let mut e = em(step, &[q_latent, q, k_pe], &[out], sites);
                 e.sig.kv_r = Some(layer);
+                if unabsorbed.is_some() {
+                    // Its gathered latents, keys and values pass through the op scratch.
+                    e.sig.op_scratch = Access::Write;
+                }
                 e
             }
             L::GatedDeltaNet => {

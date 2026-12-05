@@ -131,6 +131,13 @@ constant uint  ATTN_PAGED_SELFONLY = ATTN_PAGED_SELFONLY_DEF ? ATTN_PAGED_SELFON
 //     Unset: the column folds away, non-sink pipelines byte-identical.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_SINKS, 21);
 
+// 22  ATTN_PAGED_DENSE — the keys and values come from dense buffers, not the cache: K at buffer 7
+//     and V at buffer 10, each `[keys, NUM_KV_HEADS, head_dim]` from the sequence's first key
+//     (MLA's un-absorbed prefill, which decompresses one sequence's every key into them). Unset:
+//     the cache, byte-identical.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_DENSE, 22);
+constant bool  ATTN_PAGED_DENSE_ON = ATTN_PAGED_DENSE_SET;
+
 // The tile a bake runs a steel paged attention at (`SteelTile` / `SteelWideTile`, the lowering's
 // laws): Q rows a threadgroup, keys a K-tile, warps along the Q rows and along the head dims. The
 // head dim and the page are ATTN_PAGED_HEAD_DIM / ATTN_PAGED_BLOCK_SIZE.
@@ -278,6 +285,8 @@ void attention_paged(
     // gpt-oss attention sinks (ATTN_PAGED_SINKS): the layer's
     // [num_q_heads] sink logits, model dtype. Only dereferenced when set.
     const device T*     sinks                 [[buffer(9)]],
+    // The dense values (ATTN_PAGED_DENSE): `[keys, num_kv_heads, head_dim]`.
+    const device T*     v_dense               [[buffer(10)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -312,8 +321,10 @@ void attention_paged(
   O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
 
   const int kv_blk_stride  = int(ATTN_PAGED_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_stride = BLOCK_SIZE_ * BD;
-  const int per_token_stride = BD;
+  // Dense keys and values are token-major: a page's rows `NUM_KV_HEADS * BD` apart, a head's
+  // lanes at `kv_head_idx * BD` of each.
+  const int kv_head_stride = ATTN_PAGED_DENSE_ON ? BD : BLOCK_SIZE_ * BD;
+  const int per_token_stride = ATTN_PAGED_DENSE_ON ? int(ATTN_PAGED_NUM_KV_HEADS) * BD : BD;
   const device uint* row_block_table = block_table + seq_idx * ATTN_PAGED_MAX_BLOCKS_PER_SEQ;
   // Allocated paged blocks for this sequence — the clamp bound the K/V
   // loaders use so a partial tail K-tile (BK > BLOCK_SIZE) never derefs an
@@ -413,7 +424,7 @@ void attention_paged(
   // + row_col_offset`. The scratch base is null otherwise → the byte-identical
   // chunk_table resolve. The branch folds on the ATTN_PAGED_ROR function const.
   const device T* k_src_scratch =
-      (ATTN_PAGED_ROR != 0u) ? k_scratch : (const device T*)nullptr;
+      (ATTN_PAGED_ROR != 0u || ATTN_PAGED_DENSE_ON) ? k_scratch : (const device T*)nullptr;
   KBlockLoader loader_k(
       k_cache,
       per_token_stride,
@@ -436,7 +447,8 @@ void attention_paged(
       row_block_table,
       Vs,
       simd_group_id,
-      simd_lane_id);
+      simd_lane_id,
+      ATTN_PAGED_DENSE_ON ? v_dense : (const device T*)nullptr);
 
   const AccumType scale = static_cast<AccumType>(ATTN_PAGED_SCALE) * M_LOG2E_F;
 

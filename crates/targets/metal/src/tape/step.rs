@@ -361,8 +361,9 @@ pub enum MetalStep {
     MlaAppend(Slot, Slot, Slot, LayerId, Mla),
     /// A matmul per head ([`HeadMatmul`]).
     HeadMatmul(HeadMatmul),
-    /// `(q_latent, q, out, layer, mla)`: MLA's absorbed attention over the layer's paged cache.
-    MlaAttend(Slot, Slot, Slot, LayerId, Mla),
+    /// `(q_latent, q, out, layer, mla, unabsorbed)`: MLA's absorbed attention over the layer's
+    /// paged cache, and its un-absorbed form where it has one ([`MlaUnabsorbed`]).
+    MlaAttend(Slot, Slot, Slot, LayerId, Mla, Option<MlaUnabsorbed>),
     /// One step of a MoE block.
     Moe(MoeBlock, MoeStep),
     /// `(operand, layer, class)`: the layer's cached `operand` rows staged out of its int8 store
@@ -412,6 +413,28 @@ pub struct HeadMatmul {
     pub lanes: HeadLanes,
     pub n: NDim,
     pub weight: HeadWeight,
+    /// The MLA attention's side this matmul sits on, where that attention has an un-absorbed form.
+    pub mla: Option<MlaSide>,
+}
+
+/// An MLA attention's un-absorbed form: on the steps of one sequence whose keys fit the bucket,
+/// the cached latents are decompressed per head through its query embedding (the keys) and its
+/// output unembedding (the values), and one dense attention reads them. Its weights' sites are
+/// the two per-head matmuls', in that order, at `layer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlaUnabsorbed {
+    pub embed: HeadWeight,
+    pub unembed: HeadWeight,
+    pub layer: LayerId,
+}
+
+/// Which side of an un-absorbing MLA attention (of the geometry it holds) a per-head matmul sits
+/// on: the query embedding runs on the absorbed steps only, the output unembedding's place is
+/// taken on the others by a copy of the attention's already unembedded output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlaSide {
+    Embed(Mla),
+    Unembed(Mla),
 }
 
 /// A head's part of a per-head matmul's input row: its `stride` lanes, the first `k` of them
@@ -761,6 +784,9 @@ impl MetalStep {
                 l.0 += by;
             }
         }
+        if let MetalStep::MlaAttend(.., Some(u)) = &mut self {
+            u.layer.0 += by;
+        }
         // The attention's layer is the step's; its writer's moves with it.
         if let MetalStep::RopedAttention(f) = &mut self {
             f.writer = f.writer.clone().advanced(by);
@@ -824,7 +850,7 @@ impl MetalStep {
             | S::Mamba2(_, _, l)
             | S::MlaAppend(_, _, _, l, _)
             | S::HeadMatmul(HeadMatmul { layer: l, .. })
-            | S::MlaAttend(_, _, _, l, _)
+            | S::MlaAttend(_, _, _, l, ..)
             | S::DraftConv(DraftConv { layer: l, .. })
             | S::DraftAttention(_, _, l)
             | S::DraftContextKv(_, l)
