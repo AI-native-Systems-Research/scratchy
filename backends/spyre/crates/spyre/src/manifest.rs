@@ -114,8 +114,9 @@ pub struct PrefixChunkRung {
 }
 
 /// One decode batch rung's OWN staged constants — `(tid, kind)` at the rung's
-/// own `rows` (see [`SengraphBundleGroup::decode_rungs`]).
-pub type RungLoadConsts = &'static [(u32, crate::wiring::LoadConst)];
+/// own `rows`, with the bake's card bytes for each (see
+/// [`SengraphBundleGroup::decode_rungs`]).
+pub type RungLoadConsts = &'static [crate::wiring::BakedLoadConst];
 
 /// The registry sentinel naming a baked sibling bundle — `"SUPERDSC_BUNDLE:<fingerprint>"`.
 ///

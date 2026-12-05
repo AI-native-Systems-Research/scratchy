@@ -134,13 +134,13 @@ fn defer_seat_tables(
     // A staged table's `(tid, rows)` by its kernel operand number (the doc
     // order in `sample_staged_tables`).
     fn uniform(
-        consts: &'static [(u32, scratchy_target_spyre::wiring::LoadConst)],
+        consts: &'static [scratchy_target_spyre::wiring::BakedLoadConst],
         operand: u8,
     ) -> Option<(u32, usize)> {
-        consts.iter().find_map(|&(tid, k)| match k {
+        consts.iter().find_map(|c| match c.kind() {
             scratchy_target_spyre::wiring::LoadConst::SampleTable {
                 operand: o, rows, ..
-            } if o == operand => Some((tid, rows as usize)),
+            } if o == operand => Some((c.tid(), rows as usize)),
             _ => None,
         })
     }
@@ -603,8 +603,9 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         .wiring
         .paged
         .iter()
+        .map(|p| p.step)
         .zip(walks)
-        .map(|(&s, rung)| -> ExecutorResult<_> {
+        .map(|(s, rung)| -> ExecutorResult<_> {
             Ok(match &rows_in {
                 // One request's list: a sequence launch is one request today — the packing that
                 // widens this list is the concurrent-prefill rung's own step, not this front's.

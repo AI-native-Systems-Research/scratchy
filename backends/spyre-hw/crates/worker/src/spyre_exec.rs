@@ -153,7 +153,7 @@ impl Worker for SpyreWorker {
             .and_then(|b| {
                 #[cfg(feature = "spyre-hw")]
                 {
-                    b.wiring.paged.first()
+                    b.wiring.paged.first().map(|p| &p.step)
                 }
                 #[cfg(not(feature = "spyre-hw"))]
                 {

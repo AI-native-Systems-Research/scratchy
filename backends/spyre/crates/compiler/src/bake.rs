@@ -240,6 +240,7 @@ fn ladder_lits(
     first_cells: &[(u32, proc_macro2::TokenStream)],
     continuation_cells: &[(u32, proc_macro2::TokenStream)],
     packed_cells: &[(u32, u32, proc_macro2::TokenStream)],
+    mut consts: crate::consts::WorldConsts<'_>,
 ) -> (proc_macro2::TokenStream, Vec<proc_macro2::TokenStream>) {
     let sentinel = |fp: &str| proc_macro2::Literal::string(&format!("SUPERDSC_BUNDLE:{fp}"));
     let cell = |cells: &[(u32, proc_macro2::TokenStream)], width: u32, what: &str| {
@@ -326,7 +327,7 @@ fn ladder_lits(
         if rungs.len() > 1 {
             rungs
                 .iter()
-                .map(|(n, swept, fp, consts)| {
+                .map(|(n, swept, fp, rung_consts)| {
                     // ⛔ `RungSeqs`, NOT a bare u32: the decode ladder is keyed by `decode_rows` (the
                     // BATCH WIDTH), while the sibling `sk_bucket_rungs` list is keyed by `active_cap`
                     // (the SWEEP EXTENT). Both were `(u32, String)`, and the worker selects over this
@@ -338,18 +339,18 @@ fn ladder_lits(
                     // ⭐ THE RUNG'S OWN KINDS — staged by the worker into THIS rung's session, never
                     // the single-request wiring's list: the ten uniform `[rows, 1]` tables' stick
                     // heads are per-width (Finding 1's compounding half). Rendered by the ONE
-                    // load-const renderer the wiring static itself uses, so the spellings cannot
-                    // drift.
-                    let consts = consts
+                    // load-const renderer the wiring static itself uses, at the world's own seats,
+                    // so the spellings cannot drift.
+                    let rung_consts = rung_consts
                         .iter()
-                        .map(load_const_entry_tokens)
+                        .map(|entry| consts.entry(entry))
                         .collect::<Vec<_>>();
                     quote! {
                         (
                             ::scratchy_target_spyre::manifest::RungSeqs::new(#n),
                             ::scratchy_target_spyre::manifest::SweptCols::new(#sw),
                             ::scratchy_target_spyre::manifest::BundleSentinel::new(#sfp),
-                            &[#(#consts),*],
+                            &[#(#rung_consts),*],
                         )
                     }
                 })
@@ -395,16 +396,15 @@ fn ladder_lits(
     (prompt, decode)
 }
 
-/// One load-const entry `(tid, kind)` as a token stream — the ONE renderer,
-/// shared by the wiring static (`emit_superdsc_wiring`) and every decode
-/// batch rung's OWN consts in the manifest (`decode_rung_lits`), so the two
-/// can never disagree about how a kind is spelled.
-fn load_const_entry_tokens(
-    entry: &(u32, scratchy_target_spyre::wiring::LoadConst),
+/// One load-const KIND as a token stream — the ONE renderer, shared (through
+/// [`crate::consts::ConstEmitter::load_const`]) by the wiring static
+/// (`emit_superdsc_wiring`) and every decode batch rung's OWN consts in the
+/// manifest (`ladder_lits`), so the two can never disagree about how a kind is
+/// spelled.
+pub(crate) fn load_const_kind_tokens(
+    kind: &scratchy_target_spyre::wiring::LoadConst,
 ) -> proc_macro2::TokenStream {
-    let &(tid, ref kind) = entry;
-    let tid = proc_macro2::Literal::u32_unsuffixed(tid);
-    let kind = match *kind {
+    match *kind {
         scratchy_target_spyre::wiring::LoadConst::SampleTable {
             vocab,
             rows,
@@ -457,8 +457,7 @@ fn load_const_entry_tokens(
                 }
             }
         }
-    };
-    quote! { (#tid, #kind) }
+    }
 }
 
 fn emit_superdsc_wiring(
@@ -466,6 +465,7 @@ fn emit_superdsc_wiring(
     lwd: &BakeTape,
     model: &ModelParams,
     decode_position: u32,
+    mut consts: crate::consts::WorldConsts<'_>,
 ) -> proc_macro2::TokenStream {
     use scratchy_forward_compiler_macro::to_wavefront::SourceBinding;
     let u32l = proc_macro2::Literal::u32_unsuffixed;
@@ -1133,7 +1133,7 @@ fn emit_superdsc_wiring(
                 }
                 None => quote! { ::core::option::Option::None },
             };
-            quote! {
+            let step = quote! {
                 ::scratchy_target_spyre::wiring::PagedStep {
                     view: ::scratchy_target_spyre::wiring::ContextPages::new(
                         match ::core::num::NonZeroU32::new(#view) {
@@ -1177,6 +1177,11 @@ fn emit_superdsc_wiring(
                     window: #window,
                     class: ::scratchy_target_spyre::wiring::AttnClass::of_index(#class),
                 }
+            };
+            // ⭐ THE STEP'S POOL STATICS — `card_statics` of this same step, carried by it.
+            let statics = consts.emitter.step_statics(&model.source_stem, p);
+            quote! {
+                ::scratchy_target_spyre::wiring::BakedPagedStep { step: #step, statics: #statics }
             }
         })
         .collect();
@@ -1275,7 +1280,10 @@ fn emit_superdsc_wiring(
     // (`load_consts_of_ir`, the same list the numeric gate stages), never
     // recomputed here: each entry is `(tid, kind)` and the KIND names the
     // shared builder that makes the bytes, so the worker and the gate stage
-    // identical bytes by construction. The sampler's TWENTY staged tables
+    // identical bytes by construction. Each entry carries the card bytes of
+    // every seat of this wiring's world, derived here through that builder
+    // (`ConstEmitter::load_const`), so no session derives them at boot. The
+    // sampler's TWENTY staged tables
     // ride this list (the selection's f32, the noise section's i32/f32/fp16
     // — each entry's own dtype); its four seed word tables and inv_t do NOT —
     // they are per-step seats the worker binds fresh every decode, and a
@@ -1284,7 +1292,7 @@ fn emit_superdsc_wiring(
     let load_const_toks = gk
         .load_consts
         .iter()
-        .map(load_const_entry_tokens)
+        .map(|entry| consts.entry(entry))
         .collect::<Vec<_>>();
     // ⭐ THE SAMPLER'S PER-STEP SEAT — the named class of the five sources the
     // token draw binds FRESH EVERY DECODE STEP (the seed quadruple's four
@@ -3647,6 +3655,9 @@ pub(crate) fn dump_wavefront_mega(
             wiring: &'w std::cell::RefCell<WiringCells>,
             fold_census: &'w std::cell::RefCell<WeightFoldCensus>,
             weight_seg_ledger: &'w std::cell::RefCell<Vec<(String, u64, Vec<u64>)>>,
+            /// How this world's wirings and rungs render a `load_consts` entry — at this world's
+            /// seats, naming this world's type.
+            render_const: crate::consts::ConstRenderer,
         }
         /// One world's wiring cells: the decode and prefill slots (single, last successful bake
         /// wins) and the packed prefix rungs' OWN cells — one `(width, seqs)` pair each, joined
@@ -3679,6 +3690,12 @@ pub(crate) fn dump_wavefront_mega(
             wiring: &wiring_tokens,
             fold_census: &weight_fold_census,
             weight_seg_ledger: &weight_seg_ledger,
+            render_const: |e, entry| {
+                e.load_const::<scratchy_target_spyre::bundle_code::collective::TpWorld<1>>(
+                    entry,
+                    &quote! { ::scratchy_target_spyre::bundle_code::collective::TpWorld<1> },
+                )
+            },
         };
         // The sharded world's cells (`TP_WORLD`; see the sharded bake below).
         let tp_fp = std::cell::RefCell::new(None);
@@ -3704,7 +3721,16 @@ pub(crate) fn dump_wavefront_mega(
             wiring: &tp_wiring,
             fold_census: &tp_fold_census,
             weight_seg_ledger: &tp_weight_seg_ledger,
+            render_const: |e, entry| {
+                e.load_const::<scratchy_target_spyre::bundle_code::collective::Build>(
+                    entry,
+                    &quote! { ::scratchy_target_spyre::bundle_code::collective::Build },
+                )
+            },
         };
+        // ⭐ EVERY LOAD-TIME CONSTANT'S BYTES, both worlds' — derived as the wirings are rendered
+        // (`commit_bake`, `ladder_lits`, on the expansion's thread) and emitted once, after them.
+        let const_emitter = std::cell::RefCell::new(crate::consts::ConstEmitter::default());
         // ⭐ WHAT ONE BAKE DOES TO THE EXPANSION'S SHARED STATE, recorded in the order it happens and
         // applied by `commit_bake` — so a bake's real pass (`world_bake!`'s second closure) touches no
         // shared state at all, and can run on any thread, while the expansion still sees exactly the
@@ -5341,7 +5367,16 @@ pub(crate) fn dump_wavefront_mega(
                         gk,
                         decode_position,
                     } => {
-                        let w = emit_superdsc_wiring(&gk, lwd, model, decode_position);
+                        let w = emit_superdsc_wiring(
+                            &gk,
+                            lwd,
+                            model,
+                            decode_position,
+                            crate::consts::WorldConsts {
+                                emitter: &mut const_emitter.borrow_mut(),
+                                render: world.render_const,
+                            },
+                        );
                         let mut s = world.wiring.borrow_mut();
                         let mut bound = registry_bound.borrow_mut();
                         match slot {
@@ -6523,6 +6558,10 @@ pub(crate) fn dump_wavefront_mega(
                     &cells.first_chunk,
                     &cells.continuation_chunk,
                     &cells.packed_prefill,
+                    crate::consts::WorldConsts {
+                        emitter: &mut const_emitter.borrow_mut(),
+                        render: one_rank.render_const,
+                    },
                 )
             };
             group_tokens.push(quote! {
@@ -6622,6 +6661,10 @@ pub(crate) fn dump_wavefront_mega(
                         &tp_first_chunk,
                         &tp_continuation_chunk,
                         &tp_packed,
+                        crate::consts::WorldConsts {
+                            emitter: &mut const_emitter.borrow_mut(),
+                            render: sharded_world.render_const,
+                        },
                     );
                     let sources = sources.iter().map(|s| match s {
                         S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
@@ -6703,6 +6746,9 @@ pub(crate) fn dump_wavefront_mega(
                 >] = &[#(#tp_forwards),*];
             });
         }
+        // ⭐ THE LOAD-TIME CONSTANTS' IMAGES — every `static` the wirings and rungs above name.
+        ktir_bundle_out
+            .extend(std::mem::take(&mut *const_emitter.borrow_mut()).finish(&model.source_stem));
         ktir_bundle_out.extend(quote! {
             /// Embedded sendnn LAYER-GROUP bundle — baked by `#[forward]` under
             /// `-Fspyre`. Reached by the `sendnn`-feature spyre worker, which

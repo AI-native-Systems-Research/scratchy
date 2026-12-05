@@ -290,7 +290,7 @@ impl Wiring {
         self.forward_shape_within(
             self.baked_row_capacity(),
             rows,
-            self.paged.to_vec(),
+            self.paged.iter().map(|p| p.step).collect(),
             n_consts,
         )
     }
@@ -1201,7 +1201,8 @@ pub struct Wiring {
     /// first; see [`PagedStep`]) — a hybrid-attention model's geometries each carry their own
     /// tables, the reference's one `SpyreAttentionMetadataBuilder` per kv-cache group. A uniform
     /// model carries exactly one, at class 0's sentinel tids. EMPTY for a graph with no attention.
-    pub paged: &'static [PagedStep],
+    /// Each step carries its own pool statics on the card ([`BakedPagedStep`]).
+    pub paged: &'static [BakedPagedStep],
     /// Baked `valid_len - 1`; a worker overrides per generated token.
     pub decode_position: u32,
     /// `[rows, cols]` per tensor id.
@@ -1285,14 +1286,15 @@ pub struct Wiring {
     /// and g12b stage byte-identically.
     pub fp8_k_pads: &'static [(u32, u32)],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
-    /// graph's own producer minted below the `SourceBinding` layer: staged ONCE
-    /// at load through the kind's builder ([`LoadConst::build`]), never a
-    /// per-step source, never baked as literals. The rope tables' own law,
-    /// stated as a LIST: a second spliced kernel with staged tables adds one
+    /// graph's own producer minted below the `SourceBinding` layer, staged ONCE
+    /// at load, never a per-step source. Each entry carries the card bytes the
+    /// bake derived through the kind's builder ([`LoadConst::card_bytes`]) at
+    /// every seat of the wiring's world ([`BakedLoadConst`]), as interned rows,
+    /// never as expanded literals. A second spliced kernel with staged tables adds one
     /// [`LoadConst`] kind and rides this same field — no new wiring surface, no
     /// per-op field, no consumer that names the op. The ids are the graph's own
     /// tensor ids (the same ids the placement pass places).
-    pub load_consts: &'static [(u32, LoadConst)],
+    pub load_consts: &'static [BakedLoadConst],
     /// ⭐ THE SAMPLER'S PER-STEP SEAT — `Some` exactly when the rung carries the
     /// token draw (the minted `Sample` node), naming the TWO sources the draw
     /// reads FRESH EVERY DECODE STEP. A NAMED CLASS, never a bare tid pair
@@ -1370,9 +1372,10 @@ pub struct ChainWiring {
 
 /// ⭐ THE BLOCK A SESSION'S CHAINED HEAD GATHERS — `width` columns at the origin of the rank `me`
 /// plays as; the whole table for a session that plays no rank of a sharded world (`None`, the
-/// executor's own `RankSeat` alone, in `scratchy_target_spyre_card::superdsc_exec`). Bound at load
-/// from the session's own seat, never baked: one bake serves every rank, and the rank lives only in
-/// the bytes each rank stages (its tables, its seeds).
+/// executor's own `RankSeat` alone, in `scratchy_target_spyre_card::superdsc_exec`). One bake's
+/// bundle serves every rank, and the rank lives only in the bytes each rank stages (its tables,
+/// its seeds). The bake derives the tables once per seat of its world ([`seats`]), and a session
+/// stages its own seat's image ([`BakedLoadConst::card`]).
 pub fn chain_block<T: crate::bundle_code::collective::World>(
     width: u32,
     me: Option<crate::bundle_code::collective::Rank<T>>,
@@ -1405,7 +1408,7 @@ pub enum ChainFact {
 /// generic [`Wiring::load_consts`] list, and everything downstream (the bake's
 /// numeric gate, the worker's load staging) iterates the list op-blind,
 /// choosing fp32-verbatim vs fp16-convert off the ENTRY'S OWN dtype.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadConst {
     /// One of the sampler's twenty operand tables, by the kernel's operand
     /// order (the table's own position among the node's table inputs — the
@@ -1540,8 +1543,9 @@ impl LoadConst {
     /// `[rows, 1]` tables spread to each row's stick head through
     /// [`stage_col_stick_heads`] — the seat's own law, ONE function for every
     /// card stager of the class — and every other table is verbatim (a
-    /// whole-row table places exactly its bytes). The worker's
-    /// `bind_load_consts` stages THIS form; the emulator's legs stage
+    /// whole-row table places exactly its bytes). The bake derives THIS form at
+    /// every seat ([`BakedLoadConst`]) and the worker's `bind_load_consts`
+    /// stages it; the emulator's legs stage
     /// [`Self::build`]'s dense form, the same split the seat already states
     /// (card: stick heads; emulator: packed at `[rows, 1]`).
     ///
@@ -1603,6 +1607,96 @@ impl LoadConst {
         }
         (bytes, dt, shape)
     }
+}
+
+/// ⭐ THE SEATS OF WORLD `T`, IN THE ORDER A BAKED CONST HOLDS ITS IMAGES — the one seat of a
+/// world of one (`None`, the session alone), else every rank, ascending. [`seat_index`] is its
+/// inverse. The bake derives one image per seat over this list, and a session reads its own
+/// through [`seat_index`], so the two cannot disagree.
+pub fn seats<T: crate::bundle_code::collective::World>()
+-> impl Iterator<Item = Option<crate::bundle_code::collective::Rank<T>>> {
+    let alone = (!T::SHARDED).then_some(None);
+    let ranks = T::SHARDED
+        .then(|| crate::bundle_code::collective::ranks::<T>().map(Some))
+        .into_iter()
+        .flatten();
+    alone.into_iter().chain(ranks)
+}
+
+/// The position of seat `me` in [`seats`]' list: rank `r`'s at `r`, the session alone's at 0.
+pub fn seat_index<T: crate::bundle_code::collective::World>(
+    me: Option<crate::bundle_code::collective::Rank<T>>,
+) -> usize {
+    me.map_or(0, |r| r.get() as usize)
+}
+
+/// One seat's card form of a load-time const — its bytes and their true dtype, exactly what
+/// [`LoadConst::card_bytes`] returns at that seat (less the shape, which no card stager reads).
+pub type CardForm = (
+    &'static crate::const_image::ConstImage,
+    scratchy_tensors::DType,
+);
+
+/// ⭐⭐⭐ ONE LOAD-TIME CONSTANT, AS THE BAKE STAGED IT — the wiring's `(tid, kind)` entry, plus
+/// the card's form of it at every seat of the world the wiring was baked for. The forms are
+/// [`LoadConst::card_bytes`] run once per seat ([`seats`]) at expansion. A session copies its
+/// seat's form ([`Self::card`]); nothing derives it at load.
+///
+/// The list's length is the world's rank count, proven by [`Self::baked`]. [`Self::card`] reads
+/// it at a seat of `T`, and `T` is that world because a session reaches a wiring only through its
+/// own world's `Wirings` — the same containment [`chain_block`] already relies on for a chain
+/// kind's block width. A `Wiring` does not carry its world as a type.
+///
+/// Built only by [`Self::baked`], which proves at build that the list holds exactly one form per
+/// seat of the world it names.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedLoadConst {
+    tid: u32,
+    kind: LoadConst,
+    card: &'static [CardForm],
+}
+
+impl BakedLoadConst {
+    /// Graph tensor `tid`, of kind `kind`. `card` holds world `W`'s card forms, one per seat
+    /// ([`seats`]), and a list of any other length fails the build.
+    pub const fn baked<W: crate::bundle_code::collective::World>(
+        tid: u32,
+        kind: LoadConst,
+        card: &'static [CardForm],
+    ) -> Self {
+        assert!(
+            card.len() == W::RANKS as usize,
+            "a baked load-time const holds one card form per seat of its world"
+        );
+        Self { tid, kind, card }
+    }
+
+    /// The graph tensor the const is.
+    pub const fn tid(&self) -> u32 {
+        self.tid
+    }
+
+    /// The kind whose derivation made the bytes.
+    pub const fn kind(&self) -> LoadConst {
+        self.kind
+    }
+
+    /// The card form for the seat `me` that a session of this wiring's world plays.
+    pub fn card<T: crate::bundle_code::collective::World>(
+        &self,
+        me: Option<crate::bundle_code::collective::Rank<T>>,
+    ) -> CardForm {
+        self.card[seat_index(me)]
+    }
+}
+
+/// ⭐ ONE PAGED STEP, AS THE BAKE STAGED IT — the step, plus its pool statics on the card:
+/// [`crate::paged_step::card_statics`] of that step, run once at expansion, as `(tid, image)` in
+/// that function's order. A session binds the statics; nothing derives them at load.
+#[derive(Clone, Copy, Debug)]
+pub struct BakedPagedStep {
+    pub step: PagedStep,
+    pub statics: &'static [(u32, &'static crate::const_image::ConstImage)],
 }
 
 /// ⭐ THE CARD'S ROW STRIDE for a `[rows, 1]` table of dtype `dt` — the
@@ -2592,7 +2686,7 @@ impl Wiring {
     /// pool (refused at the mint), so the first step's capacity is every class's.
     #[inline]
     pub fn capacity(&self) -> Option<usize> {
-        self.paged.first().map(|p| p.capacity())
+        self.paged.first().map(|p| p.step.capacity())
     }
 }
 
