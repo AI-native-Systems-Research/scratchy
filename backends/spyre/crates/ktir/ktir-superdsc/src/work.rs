@@ -608,8 +608,10 @@ pub enum EwDivision {
     /// ([`crate::emit::lx_plan`]'s residency law: every op touching a tensor hands each core the same
     /// slice). torch-spyre plans the division with the residency (`co_optimizing_lx_planning`); a
     /// contraction's division is the one fixed by its own cost model, so its readers take it.
-    /// Resolved by [`crate::placement::BundleLayout::ew_law`] only, for a stick-major op whose
-    /// iteration space is the writer's and whose bytes pay for the writer's cores
+    /// Resolved by [`crate::placement::BundleLayout::ew_law`] only, under the scratchpad plan's
+    /// [`crate::placement::LxDivision::Writers`] — the plan takes it where it keeps more in LX — for
+    /// a stick-major op whose iteration space is the writer's and whose bytes pay for the writer's
+    /// cores
     /// ([`WriterSplit::fits`]) — a free division like the law's own two, so it spends what they
     /// spend ([`Self::budget`]).
     Writer(WriterSplit),

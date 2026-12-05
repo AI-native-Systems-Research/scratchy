@@ -28,7 +28,9 @@ use super::EmittedOp;
 use super::lower_ktir_to_superdsc::{Error, err};
 use crate::ktir_node::KtirNode;
 use crate::place::{PlaceId, SynthId};
-use crate::placement::{BundleLayout, LxPin, LxPlanWindow, LxShare, LxTouch, WalkDivision};
+use crate::placement::{
+    BundleLayout, LxDivision, LxPin, LxPlanWindow, LxShare, LxTouch, WalkDivision,
+};
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
 const PIN_ALIGN: u64 = 128;
@@ -63,9 +65,10 @@ type OpUses<'a> = (bool, Vec<(&'a str, bool)>);
 /// [`check`] then holds to the plan.
 ///
 /// ⭐ THE DIVISION IS PLANNED WITH THE RESIDENCY, as torch-spyre co-optimises them
-/// (`co_optimizing_lx_planning`): each candidate — the ops' own divisions, one row group per batch of
-/// the program's batched contractions (torch-spyre's decode trip, one kv head a core), and the
-/// program's per-head rows held query-row-major and split into chunks (its prompt trip,
+/// (`co_optimizing_lx_planning`): each candidate — the ops' own divisions, the elementwise readers of
+/// a contraction's output dividing as the contraction did ([`LxDivision::Writers`]), one row group
+/// per batch of the program's batched contractions (torch-spyre's decode trip, one kv head a core),
+/// and the program's per-head rows held query-row-major and split into chunks (its prompt trip,
 /// [`crate::placement::WalkDivision::HeadsInner`]) — is probed, and the one that leaves the fewest of
 /// its minted bytes in HBM wins (torch-spyre's `score_leaf`, `exhaustive_search.py`: the whole
 /// footprint of every buffer the placement does not pin); a tie keeps the ops' own.
@@ -112,7 +115,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
-    let mut best: Option<(u64, Option<WalkDivision>, Vec<Candidate>, MintRecord)> = None;
+    let mut best: Option<(u64, Option<LxDivision>, Vec<Candidate>, MintRecord)> = None;
     // A minted tensor's whole footprint, wherever the probe declared it.
     let footprint = |l: &BundleLayout, name: &str| -> u64 {
         l.synth
@@ -121,10 +124,13 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .or(l.lx.borrow().full_sizes.get(name).copied())
             .unwrap_or(0)
     };
-    let candidates = batch_groups(node)
-        .into_iter()
-        .map(WalkDivision::Batches)
-        .chain(heads_inner(node));
+    let candidates = std::iter::once(LxDivision::Writers).chain(
+        batch_groups(node)
+            .into_iter()
+            .map(WalkDivision::Batches)
+            .chain(heads_inner(node))
+            .map(LxDivision::Walk),
+    );
     // Every probe mints from the record the plan started with: a division that mints in another
     // order would otherwise find a key an earlier probe recorded under a tid this probe has since
     // handed to a different value, and address the two as one tensor.
