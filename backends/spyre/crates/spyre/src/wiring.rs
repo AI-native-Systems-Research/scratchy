@@ -30,6 +30,7 @@ pub use ktir_superdsc::element_arrangement::{
 use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 use ktir_superdsc::superdsc_opspec::Df;
 use scratchy_tensors::GpuTensor;
+pub use scratchy_triton_splice::BankRows;
 
 // The query's extent pair and its two halves, re-exported for the wiring's own emission: the
 // models crate (where `#[forward]` expands) names every wiring type through this crate's root,
@@ -243,6 +244,30 @@ impl BakeFacts {
             rms_invcols: w.rms_invcols,
         }
     }
+}
+
+/// ⭐ A BANK'S CHECKPOINT ROWS, STAGED AS ITS KERNEL BINDS THEM ([`Wiring::bank_pads`]) — each of
+/// `rows.experts` experts' stated `[rows, cols]` disk rows (`stated`, `elem` bytes an element) copied
+/// to the head of its staged `[rows, cols]`, every other byte zero: the staged bank's
+/// `[experts · staged rows, staged cols]`.
+pub fn stage_bank_rows(
+    rows: &BankRows,
+    stated: &[u8],
+    elem: usize,
+) -> Result<crate::host_buf::HostBuf, crate::host_buf::HostBufError> {
+    use rayon::prelude::*;
+    let [r, c] = rows.stated().map(|v| v.get() as usize);
+    let [sr, sc] = rows.staged().map(|v| v.get() as usize);
+    let mut out = crate::host_buf::HostBuf::zeroed(rows.staged_elems() as usize * elem)?;
+    // One expert a task: each writes only its own staged rows.
+    out.par_chunks_mut(sr * sc * elem)
+        .zip(stated.par_chunks(r * c * elem))
+        .for_each(|(staged, stated)| {
+            for (to, from) in staged.chunks_mut(sc * elem).zip(stated.chunks(c * elem)) {
+                to[..c * elem].copy_from_slice(from);
+            }
+        });
+    Ok(out)
 }
 
 impl Wiring {
@@ -1285,6 +1310,12 @@ pub struct Wiring {
     /// alone. Empty for every 128-aligned model — granite, g8b
     /// and g12b stage byte-identically.
     pub fp8_k_pads: &'static [(u32, u32)],
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(source id, rows)` for every expert bank
+    /// whose kernel binds more rows than its checkpoint states
+    /// ([`crate::lower_subtile_tape_to_ktir::BundleWiring::bank_pads`]): each expert's stated
+    /// `[rows, cols]` disk rows sit at the head of its staged ones, the rest zero. Empty for every
+    /// model whose banks bind as stated.
+    pub bank_pads: &'static [(u32, BankRows)],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE
     /// at load, never a per-step source. Each entry carries the card bytes the
@@ -3398,6 +3429,47 @@ mod constant_tape_tests {
                 "vocab {vocab}: the chain's tables reach the sentinel's row"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bank_pad_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    fn nz(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    /// Each expert's stated rows land at the head of its staged ones, in their order, and every
+    /// other element is zero — both pads at once: rows within an expert, columns within a row.
+    #[test]
+    fn a_banks_stated_rows_lead_their_staged_ones_and_the_rest_is_zero() {
+        let rows = BankRows::new(nz(2), [nz(2), nz(3)], [nz(3), nz(4)]).unwrap();
+        let stated: Vec<u8> = (1..=12).collect();
+        let staged = stage_bank_rows(&rows, &stated, 1).unwrap();
+        assert_eq!(
+            &staged[..],
+            &[
+                1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, //
+                7, 8, 9, 0, 10, 11, 12, 0, 0, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// A two-byte element is copied whole.
+    #[test]
+    fn a_banks_elements_are_copied_whole() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], 2).unwrap();
+        assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
+    }
+
+    /// Staged rows narrower than the stated ones are no bank.
+    #[test]
+    fn a_staged_extent_narrower_than_its_stated_one_is_no_bank() {
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(1), nz(2)]), None);
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(2), nz(1)]), None);
     }
 }
 

@@ -1347,6 +1347,29 @@ fn emit_superdsc_wiring(
             quote! { (#id, #k) }
         })
         .collect::<Vec<_>>();
+    // ⭐ THE BANK PADS — the wiring's own list (`BundleWiring::bank_pads`, the placement's reading of
+    // each bank), each extent a `NonZeroU32` literal the constant evaluation mints.
+    let bank_pad_toks = gk
+        .bank_pads
+        .iter()
+        .map(|(id, rows)| {
+            let nz = |v: std::num::NonZeroU32| {
+                let v = u32l(v.get());
+                quote! { ::core::num::NonZeroU32::new(#v).unwrap() }
+            };
+            let id = u32l(*id);
+            let experts = nz(rows.experts());
+            let [s0, s1] = rows.stated().map(nz);
+            let [t0, t1] = rows.staged().map(nz);
+            quote! {
+                (#id, ::scratchy_target_spyre::wiring::BankRows::new(
+                    #experts,
+                    [#s0, #s1],
+                    [#t0, #t1],
+                ).unwrap())
+            }
+        })
+        .collect::<Vec<_>>();
     // ⭐ THE LOAD-TIME CONSTANTS — straight off the bake's own one derivation
     // (`load_consts_of_ir`, the same list the numeric gate stages), never
     // recomputed here: each entry is `(tid, kind)` and the KIND names the
@@ -1461,6 +1484,7 @@ fn emit_superdsc_wiring(
             scalarmul_scales: &[#(#scalarmul_scale_lits),*],
             weight_scale_folds: &[#(#weight_scale_fold_lits),*],
             fp8_k_pads: &[#(#fp8_k_pad_toks),*],
+            bank_pads: &[#(#bank_pad_toks),*],
             load_consts: &[#(#load_const_toks),*],
             sample_seat: #sample_seat_tok,
             phase: #phase_tok,

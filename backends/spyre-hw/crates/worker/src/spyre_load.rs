@@ -679,6 +679,23 @@ pub(crate) fn stage_bound_weights(
         #[cfg(not(feature = "spyre-hw"))]
         let bytes = share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut());
         let dt = bw.tensor.dtype();
+        // ⭐ A BANK STAGED WIDER THAN ITS CHECKPOINT ([`Wiring::bank_pads`]) is staged at the rows its
+        // kernel binds — each expert's checkpoint rows at the head of its staged ones, the rest
+        // zero — and every step below reads it at those rows.
+        let (bytes, rows, cols) = match wiring.bank_pads.iter().find(|(id, _)| *id as usize == s_id)
+        {
+            Some((_, bank)) => {
+                let staged = scratchy_target_spyre::wiring::stage_bank_rows(
+                    bank,
+                    bytes.as_slice(),
+                    dt.size_bytes(),
+                )
+                .map_err(|e| werr(format!("the bank pad of source {s_id}: {e}")))?;
+                let (r, c) = bank.staged_shape();
+                (HostBytes::Mapped(staged), r as usize, c.get() as usize)
+            }
+            None => (bytes, rows, cols),
+        };
         // The sengraph emits every GEMM `MatMul` with `transpose_b=false`, so the
         // bound `ModelInput` must be the logical `[in, out] = [k, n]` (= on-disk
         // `Wᵀ`). The on-disk safetensors buffer is `[out, in] = [n, k]`, recorded

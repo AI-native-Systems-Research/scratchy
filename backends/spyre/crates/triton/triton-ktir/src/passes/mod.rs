@@ -17,6 +17,8 @@ pub mod fold_ramp_selects;
 pub mod lane_ramp;
 pub mod legalize_types;
 pub mod plan_corelets;
+/// Each gather of a kernel parameter's rows, recorded for whoever binds the kernel.
+pub mod record_gathered_tables;
 /// A row vector reshaped into a column, lowered to the identity contraction (early in `make_ktir`).
 pub mod relayout_reduced_vectors;
 pub mod relayout_row_vectors;
@@ -24,10 +26,10 @@ pub mod relayout_row_vectors;
 pub mod select_topk;
 /// An op over broadcasts, run once over their sources and broadcast (early in `make_ktir`).
 pub mod sink_broadcasts;
-/// A gathered-block contraction, read in the whole-stick column blocks the cores hold.
-pub mod split_gathered_blocks;
 /// A gather's computed indices, given a compiler-placed index buffer (runs early in `make_ktir`).
 pub mod spill_gather_indices;
+/// A gathered-block contraction, read in the whole-stick column blocks the cores hold.
+pub mod split_gathered_blocks;
 /// A lane ramp (`tl.arange`), given a compiler-placed constant buffer (runs first in `make_ktir`).
 pub mod stage_lane_ramps;
 pub mod to_ktir;

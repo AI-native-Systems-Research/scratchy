@@ -396,13 +396,42 @@ impl RoutedBlocks {
     }
 
     /// The tensors every folded block allocates as rows of kernel blocks
-    /// ([`Self::allocate_banks`]) — the same operands, read the same way.
-    pub fn bank_tensors<F: RopeForm>(&self, ir: &SubtileIR<F>) -> Result<BTreeSet<u32>, String> {
-        let mut banks = BTreeSet::new();
+    /// ([`Self::allocate_banks`]) — the same operands, read the same way — each with its rows as
+    /// the checkpoint states them and as the block's kernel binds them
+    /// ([`scratchy_triton_splice::RoutedBlockGeometry::bank_rows`]). A bank whose tensor is not
+    /// its stated rows is refused at the bake, naming both.
+    pub fn banks<F: RopeForm>(
+        &self,
+        ir: &SubtileIR<F>,
+    ) -> Result<BTreeMap<u32, scratchy_triton_splice::BankRows>, String> {
+        let mut banks = BTreeMap::new();
         for (&driver, nodes) in &self.by_driver {
+            let g = Self::geometry(ir, driver, nodes)?;
             let tensors = Self::operands(ir, driver, nodes)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
-                banks.insert(tensors.get(op).tensor.index() as u32);
+                let tid = tensors.get(op).tensor.index() as u32;
+                let rows = g.bank_rows(op)?.ok_or_else(|| {
+                    format!(
+                        "the routed block at {g:?}: `{}` states no bank rows",
+                        op.name()
+                    )
+                })?;
+                let t = &ir.tensors[tid as usize];
+                let (r, c) = rows.stated_shape();
+                let stated = (r, u64::from(c.get()));
+                if (t.rows.len() as u64, t.cols.len() as u64) != stated {
+                    return Err(format!(
+                        "the routed block at {g:?}: bank `{}` (t{tid}) is [{}, {}], but its \
+                         {} experts' stated rows are [{}, {}]",
+                        op.name(),
+                        t.rows.len(),
+                        t.cols.len(),
+                        rows.experts(),
+                        stated.0,
+                        stated.1
+                    ));
+                }
+                banks.insert(tid, rows);
             }
         }
         Ok(banks)

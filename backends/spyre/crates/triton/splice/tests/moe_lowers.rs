@@ -149,25 +149,51 @@ fn contractions(g: RoutedBlockGeometry) -> Vec<Vec<i64>> {
         .collect()
 }
 
-/// ⭐ A GATHERED BLOCK IS READ IN THE COLUMN BLOCKS THE CORES HOLD — at gemma-4-26b one token's 8
-/// down blocks `[704, 2816]` (44 sticks) are 32 `[704, 704]` column blocks; the gate and up blocks
-/// `[2816, 704]` (11 sticks, no division 8 entries leave room for) are read whole.
+/// ⭐ A GATHERED BLOCK IS READ IN THE COLUMN BLOCKS THE CORES HOLD — at gemma-4-26b the block binds
+/// its intermediate at 768 (704 is 11 sticks, no division 8 entries leave room for; 768 is 12), so
+/// one token's 8 gate and up blocks `[2816, 768]` are 32 `[2816, 192]` column blocks and its 8 down
+/// blocks `[768, 2816]` (44 sticks) 32 `[768, 704]`. Both forms bind the same 768.
 #[test]
 fn a_gathered_down_block_is_read_in_column_blocks() {
     assert_eq!(
         contractions(gemma_4_26b(1)),
-        [vec![8, 1, 704], vec![8, 1, 704], vec![32, 1, 704]]
+        [vec![32, 1, 192], vec![32, 1, 192], vec![32, 1, 704]]
+    );
+    for tokens in [1, 16, 17, 64] {
+        assert_eq!(
+            gemma_4_26b(tokens).bound_inter(),
+            Ok(768),
+            "{tokens} tokens"
+        );
+    }
+}
+
+/// An intermediate already in whole-stick column blocks binds as it is: the small geometry's 64
+/// (one stick) and a 768.
+#[test]
+fn an_intermediate_the_cores_divide_binds_as_it_is() {
+    assert_eq!(small(1).bound_inter(), Ok(64));
+    let g = RoutedBlockGeometry {
+        inter: 768,
+        ..gemma_4_26b(1)
+    };
+    assert_eq!(g.bound_inter(), Ok(768));
+    assert_eq!(
+        contractions(g),
+        [vec![32, 1, 192], vec![32, 1, 192], vec![32, 1, 704]]
     );
 }
 
 /// The near-miss: the widened index carries `E·s` rows through fp16, exact only up to 2^11, so
-/// 1024 experts read in 4 column blocks (4096 rows) leave the down contraction whole.
+/// 1024 experts read in 4 column blocks (4096 rows) leave every contraction whole — and the block,
+/// whose gate the bound width would read no differently, binds at its own 704.
 #[test]
 fn a_gathered_block_past_fp16_exact_rows_is_read_whole() {
     let g = RoutedBlockGeometry {
         experts: 1024,
         ..gemma_4_26b(1)
     };
+    assert_eq!(g.bound_inter(), Ok(704));
     assert_eq!(
         contractions(g),
         [vec![8, 1, 704], vec![8, 1, 704], vec![8, 1, 2816]]
