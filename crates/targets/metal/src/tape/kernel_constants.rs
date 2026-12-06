@@ -25,6 +25,7 @@ use crate::tape::ids::{
     RowStride, SplitK, StagedHeadDim, TopK,
 };
 use crate::tape::lowered::ActivationWidth;
+use crate::tape::quantized::NaxDequant;
 
 /// Append the spans rope-on-read function constants (slot 8 = rotary
 /// dim, slot 9 = NeoX pairing offset, slot 10 = 0/1 master switch) when
@@ -771,7 +772,12 @@ pub enum W4a8Weights {
     Int4Offset8,
     /// Decoded a chunk at a time into a simdgroup's own threadgroup tile of int8s (MXFP4's E2M1
     /// codes doubled, exact but past int4's range), in its format's own groups, split over K
-    /// (`mxfp4_gather_qmm_w4a8_splitk`).
+    /// (`mxfp4_gather_qmm_w4a8_splitk`). Its 32-row tiles stream the experts' weights faster
+    /// than the bf16 GEMM's 64-row ones, but each 32-input group's rescale and the decode cost
+    /// its multiply 1.4x the bf16 producer's: a bucket takes it while a prompt half its rows
+    /// averages under one 64-row tile an expert ([`super::quantized::NAX_QMM_TILE`]). Base M5,
+    /// gpt-oss-20b (32 experts, top 4), TTFT of the bf16 producer against this GEMM: 128 tokens
+    /// +25%, 192 +9%, 256 even, 384 −7%, 512 −6%, 1024 −13%.
     StagedE2m1,
 }
 
@@ -785,7 +791,7 @@ impl MetalCodes {
             },
             scratchy_tensors::CodesFormat::Mxfp4 => Self {
                 rewritable: false,
-                nax: NaxLoader::Inline,
+                nax: NaxLoader::Producer,
                 w4a8: W4a8Weights::StagedE2m1,
             },
         }
@@ -796,12 +802,15 @@ impl MetalCodes {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NaxLoader {
     /// MLX's `QuantizedBlockLoader`: one scale a thread a K step, so a group no smaller than the
-    /// tile's K (a [`super::ids::NaxGroupSize`]); with the producer schedule
-    /// ([`super::quantized::NaxDequant`]).
+    /// tile's K (a [`super::ids::NaxGroupSize`]); or the producer schedule, where
+    /// [`NaxDequant::for_shape`] measured it faster.
     Block,
-    /// The inline FP4 loader: each byte's own group's scale, so any group its format is written
-    /// at; every simdgroup loads W (no producer schedule).
-    Inline,
+    /// The producer schedule at every shape: a fifth simdgroup decodes each half row of 32 E2M1
+    /// codes under its groups' scales (`SK % group == 0`) while the four multiply. FP4 has no
+    /// block loader: its inline one reads each byte's scale on all four simdgroups between two
+    /// barriers. Base M5, gpt-oss-20b's expert shapes (gate/up 5760 x 2880, down 2880 x 2880),
+    /// against that loader: 512 rows −5%, 2048 −30%, 8192 −28%.
+    Producer,
 }
 
 impl NaxLoader {
@@ -809,13 +818,16 @@ impl NaxLoader {
     pub const fn takes(self, group: u32) -> bool {
         match self {
             Self::Block => super::ids::NaxGroupSize::new(group).is_some(),
-            Self::Inline => true,
+            Self::Producer => true,
         }
     }
 
-    /// Whether it has the producer schedule.
-    pub const fn producer(self) -> bool {
-        matches!(self, Self::Block)
+    /// The W dequant schedule of an `m × k` by `k × n` expert GEMM.
+    pub const fn dequant(self, m: u32, n: u32, k: u32) -> NaxDequant {
+        match self {
+            Self::Block => NaxDequant::for_shape(m, n, k),
+            Self::Producer => NaxDequant::Producer,
+        }
     }
 }
 

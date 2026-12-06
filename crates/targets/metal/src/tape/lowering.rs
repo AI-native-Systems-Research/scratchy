@@ -8984,7 +8984,12 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
                     == super::kernel_constants::AffineCodes::Offset8
             }) && super::ids::NaxGroupSize::new(codes.group()).is_some()
         }
-        super::kernel_constants::W4a8Weights::StagedE2m1 => b.quant.widths.uniform().is_some(),
+        // While a prompt half the bucket's rows averages under one tile of the bf16 GEMM an
+        // expert, which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
+        super::kernel_constants::W4a8Weights::StagedE2m1 => {
+            b.quant.widths.uniform().is_some()
+                && at.bucket_m / 2 * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
+        }
     };
     s.grouping == MoeGrouping::Grouped
         && at.is_nax
@@ -9902,10 +9907,9 @@ fn lower_moe_step(
                 // Rows the experts multiply: the bucket's token × expert pairs.
                 let pairs = at.bucket_m * b.top_k.0;
                 let codes = (b.quant.codes.format(), gs, bits);
-                let dequant = match MetalCodes::of(b.quant.codes.format()).nax.producer() {
-                    true => NaxDequant::for_shape(pairs, n_out, k_in),
-                    false => NaxDequant::Loader,
-                };
+                let dequant = MetalCodes::of(b.quant.codes.format())
+                    .nax
+                    .dequant(pairs, n_out, k_in);
                 let nax = (at.is_nax && n_out.is_multiple_of(64))
                     .then(|| gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, codes))
                     .flatten();
