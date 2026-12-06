@@ -681,7 +681,7 @@ fn stage_weight(
                     }
                     HostBytes::Mapped(padded)
                 }
-                scratchy_target_spyre::wiring::RowPad::Own(_) => n_padded,
+                scratchy_target_spyre::wiring::RowPad::Own => n_padded,
             }
         }
     };

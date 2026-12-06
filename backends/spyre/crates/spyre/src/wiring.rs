@@ -464,16 +464,16 @@ impl RowCapacity {
     }
 }
 
-/// ⭐ ONE SOURCE'S STAGED SLAB ROW WIDTH — the wiring's K-pad entry for the weight when its
+/// ⭐ ONE SOURCE'S STAGED ROW WIDTH — the wiring's K-pad entry for the weight when its
 /// contraction k is not a whole 128-elem SEN143_FP8 stick, otherwise the source's own inner
 /// extent. The one door is [`Self::mint`], called only where the wiring row is baked: the
 /// emitted static const-evaluates it, so a pad narrower than the share it pads FAILS THE
-/// BUILD. The law is stated once, at the bake — every reader of a slab's row width takes
-/// this type and never re-checks it.
+/// BUILD. The law is stated once, at the bake — the worker's staging takes this type and
+/// never re-checks it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowPad {
     /// The source's own inner extent: its rows stage as cut.
-    Own(usize),
+    Own,
     /// A gemm weight's contraction k widened to this whole SEN143_FP8 stick: the staging
     /// rebuilds every row to it (strictly wider than the share — [`Self::mint`]).
     KPad(usize),
@@ -486,17 +486,10 @@ impl RowPad {
     /// a staging walk that reads past its slab.
     pub const fn mint(share: usize, entry: Option<core::num::NonZeroU32>) -> Self {
         match entry {
-            None => Self::Own(share),
+            None => Self::Own,
             Some(k) if k.get() as usize > share => Self::KPad(k.get() as usize),
             // A plain literal: a const mint (a baked wiring row) cannot format.
             Some(_) => panic!("the K-pad does not widen the share it pads"),
-        }
-    }
-
-    /// The slab's row width in elements.
-    pub const fn get(self) -> usize {
-        match self {
-            Self::Own(w) | Self::KPad(w) => w,
         }
     }
 }
@@ -1312,7 +1305,7 @@ pub struct Wiring {
     /// `BundleLayout`; this is the copy the emulator path has, on a program it resolved by fingerprint
     /// rather than through a layout it never asks for.
     pub scalarmul_scales: &'static [f32],
-    /// ⭐ EVERY SOURCE'S STAGED SLAB ROW WIDTH — one [`RowPad`] per source, in source id
+    /// ⭐ EVERY SOURCE'S STAGED ROW WIDTH — one [`RowPad`] per source, in source id
     /// order, the same list shape as `tensor_shapes`: a reader takes a source's pad by
     /// position, exactly as it takes its shape. Minted at the bake ([`RowPad::mint`],
     /// const-evaluated in this static: a pad narrower than the share it pads fails the
@@ -1325,8 +1318,7 @@ pub struct Wiring {
     /// gemma-4-26b (dense GeGLU DOWN, k=2112 → 2176); every 128-aligned model stages its
     /// own inner extent byte-identically. Which axis is the inner one is a BAKE fact
     /// (the consuming op's orientation, the same evidence the retile reads), stated here
-    /// once for the worker's staging and the boot stream's slab law alike: neither can
-    /// re-derive it from `tensor_shapes` alone.
+    /// once for the worker's staging, which cannot re-derive it from `tensor_shapes` alone.
     pub row_pads: &'static [RowPad],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE

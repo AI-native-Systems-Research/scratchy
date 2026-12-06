@@ -1238,7 +1238,7 @@ fn emit_superdsc_wiring(
     // The VALUE, not a `static` — the caller composes decode + prefill into one
     // `Wirings` const, because a bundle's tensor ids are per-PROGRAM and the
     // prefill program has its own.
-    // ⭐ EVERY SOURCE'S STAGED SLAB ROW WIDTH — one row per source the binding stages,
+    // ⭐ EVERY SOURCE'S STAGED ROW WIDTH — one row per source the binding stages,
     // minted HERE (the macro is where the wiring literal is rendered) so the emitted static
     // const-evaluates `RowPad::mint` and a pad narrower than the share it pads FAILS THE
     // BUILD. The inner axis — which of the shape's two numbers a slab's rows run over — is

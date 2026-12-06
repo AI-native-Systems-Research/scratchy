@@ -250,7 +250,7 @@ impl SourceShard {
     /// The share's own extents, the plain-number form of the per-rank shape
     /// [`SourceShard::local_shape`] interns: `(local rows, local cols)`, the numbers a
     /// loader cuts by. ONE statement of the plain law — every consumer of the numbers
-    /// (the slice law below, a boot stream's slab writer) takes them from here.
+    /// (the slice law below) takes them from here.
     pub fn local_extents<T: World>(self, s: SourceShape) -> (usize, usize) {
         let (rows, cols) = (s.rows.len() as usize, s.cols.len() as usize);
         let w = T::RANKS as usize;
@@ -1532,28 +1532,6 @@ pub fn slice_source_into<E: SliceElement, T: World, B: SliceSink<E>>(
     Ok(out)
 }
 
-/// ⭐ THE SLICE LAW FOR EVERY RANK AT ONCE, cut in ONE pass over `full` in SOURCE
-/// ORDER: `out[r]` is exactly `slice_source(full, shape, shard, Rank::of::<r>())`
-/// (pinned by test, for every law and world), but each source element is READ exactly
-/// once however wide the world is. The per-rank cuts each walk the whole source, so
-/// `W` of them at once re-read every source page `W` times — a sharded boot's weight
-/// cut over a file-backed checkpoint measured at tp/8 as 8 concurrent strided walks
-/// over the same pages, the weights window's whole residual. Here one walk in source
-/// order feeds every rank's output buffer: for a `Cols` cut each row's bytes are read
-/// left to right once, each rank's contiguous block appended to its own buffer; the
-/// block laws are the same walk with their zero tails written, not read.
-pub fn slice_source_all_ranks<E: SliceElement, T: World>(
-    full: &[E],
-    shape: SourceShape,
-    shard: SourceShard,
-) -> Vec<Vec<E>> {
-    match slice_source_all_ranks_into::<E, T, Vec<E>>(full, shape, shard) {
-        Ok(out) => out,
-        // `Vec::zeroed` cannot fail: its error type has no value.
-        Err(e) => match e {},
-    }
-}
-
 /// ⭐ WHERE A CUT'S SHARES LAND — the slice law's destination, as the two operations
 /// every share needs: a buffer of a known element count born zeros, and the copy of a
 /// run of the source's elements into it at an offset. `Vec<E>` is the sink the
@@ -1581,48 +1559,6 @@ impl<E: SliceElement> SliceSink<E> for Vec<E> {
     fn write(&mut self, at: usize, run: &[E]) {
         self[at..at + run.len()].copy_from_slice(run);
     }
-}
-
-/// The slice law over any [`SliceSink`]. Each share is BORN at its full extent —
-/// the count its law computes — and only REAL runs are written into it: the block
-/// laws' zero tails come from the birth, never a write, so a sink whose zeros are
-/// the mapping's own pays nothing for them. The runs are walked in SOURCE ORDER —
-/// every rank's every row's [`RowRun`], sorted by its source offset — so each
-/// source element is READ exactly once however wide the world is (a `Whole` value
-/// is the one deliberate exception: every rank's share is the same run, read once
-/// per rank, exactly as `W` shares of the whole source).
-pub fn slice_source_all_ranks_into<E: SliceElement, T: World, B: SliceSink<E>>(
-    full: &[E],
-    shape: SourceShape,
-    shard: SourceShard,
-) -> Result<Vec<B>, B::Error> {
-    debug_assert_eq!(
-        full.len(),
-        (shape.rows.len() as usize) * (shape.cols.len() as usize),
-        "source buffer vs its shape"
-    );
-    let (local_rows, local_cols) = shard.local_extents::<T>(shape);
-    let mut out: Vec<B> = Vec::with_capacity(T::RANKS as usize);
-    for _ in 0..T::RANKS {
-        out.push(B::zeroed(local_rows * local_cols)?);
-    }
-    // Every rank's every row's run, with where it lands in that rank's share.
-    let mut runs: Vec<(usize, usize, RowRun)> = Vec::with_capacity(out.len() * local_rows);
-    for r in 0..T::RANKS as usize {
-        for i in 0..local_rows {
-            if let Some(run) = shard.row_run::<T>(shape, Rank::<T>::baked(r as u32), i) {
-                runs.push((r, i * local_cols, run));
-            }
-        }
-    }
-    // Source order: stable by offset, so a source element's readers come in rank order
-    // (a `Whole` row read by every rank) and the block laws' tails never read past it.
-    runs.sort_by_key(|&(_, _, run)| run.offset);
-    for (r, at, run) in runs {
-        let run = run.range();
-        out[r].write(at, &full[run]);
-    }
-    Ok(out)
 }
 
 /// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's
@@ -2613,67 +2549,6 @@ mod tests {
             ),
             Some((&w, SourceShard::Cols, SourceShard::Rows))
         );
-    }
-
-    /// ⭐ THE ALL-RANKS CUT IS THE PER-RANK CUT, for every rank, over every law and world —
-    /// the one-pass scatter cut may change HOW the bytes are read, never WHICH bytes each
-    /// rank holds. Shapes cover every law's arithmetic: even splits, a head split that
-    /// divides, and both padded block laws with a zero tail past the source.
-    #[test]
-    fn the_all_ranks_cut_is_the_per_rank_cut_for_every_rank() {
-        let laws = [
-            SourceShard::Whole,
-            SourceShard::Partial,
-            SourceShard::Rows,
-            SourceShard::Cols,
-            SourceShard::HeadRows {
-                heads: NonZeroU32::new(4).unwrap(),
-            },
-            SourceShard::ColBlocks {
-                block: NonZeroU32::new(3).unwrap(),
-            },
-            SourceShard::RowBlocks {
-                block: NonZeroU32::new(3).unwrap(),
-            },
-        ];
-        // [rows, cols]: 6 rows of 8 columns (even splits at 2 and 4, 4 heads of 2 rows),
-        // and both padded-block orientations ([5, 8] / [8, 5], block 3) so the last
-        // rank's block runs past the source.
-        let cases = [
-            (SourceShape::lit(6, 8), 2),
-            (SourceShape::lit(6, 8), 4),
-            (SourceShape::lit(5, 8), 2),
-            (SourceShape::lit(8, 5), 4),
-        ];
-        for (shape, w) in cases {
-            for law in laws {
-                let full = fill(
-                    (shape.rows.len() * shape.cols.len()) as usize,
-                    shape.cols.len() * 7 + w,
-                );
-                macro_rules! check {
-                    ($t:ty) => {{
-                        let all = slice_source_all_ranks::<f32, $t>(&full, shape, law);
-                        assert_eq!(all.len() as u32, <$t as World>::RANKS);
-                        for r in ranks::<$t>() {
-                            assert_eq!(
-                                all[r.get() as usize],
-                                slice_source(&full, shape, law, r),
-                                "{law:?} at {:?} × {} ranks: rank {}'s share differs",
-                                shape,
-                                <$t as World>::RANKS,
-                                r.get()
-                            );
-                        }
-                    }};
-                }
-                match w {
-                    2 => check!(TpWorld<2>),
-                    4 => check!(TpWorld<4>),
-                    _ => unreachable!(),
-                }
-            }
-        }
     }
 
     /// The padded laws cut whole buffers into blocks and zero what lies past the source.

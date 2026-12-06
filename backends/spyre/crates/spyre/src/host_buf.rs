@@ -333,9 +333,7 @@ mod tests {
     /// The sink form: the same shares a `Vec` cut produces, on mappings.
     #[test]
     fn the_sink_writes_the_same_shares_a_vec_cut_does() {
-        use scratchy_subtile::tensor_parallel::{
-            SourceShard, slice_source_all_ranks, slice_source_all_ranks_into,
-        };
+        use scratchy_subtile::tensor_parallel::{SourceShard, slice_source, slice_source_into};
         type W = scratchy_tp_world::TpWorld<4>;
         let rows = 8;
         let cols = 12;
@@ -355,16 +353,16 @@ mod tests {
                 block: std::num::NonZero::new(3).unwrap(),
             },
         ] {
-            let want = slice_source_all_ranks::<[u8; 2], W>(&full, shape, shard);
-            let got = slice_source_all_ranks_into::<[u8; 2], W, HostBuf>(&full, shape, shard)
-                .expect("mmap of a share");
-            for (r, (w, g)) in want.iter().zip(got.iter()).enumerate() {
+            for r in scratchy_tp_world::ranks::<W>() {
+                let w = slice_source::<[u8; 2], W>(&full, shape, shard, r);
+                let g = slice_source_into::<[u8; 2], W, HostBuf>(&full, shape, shard, r)
+                    .expect("mmap of a share");
                 assert_eq!(
                     g.len(),
                     w.len() * 2,
-                    "rank {r}: the mapping holds the share's whole extent"
+                    "rank {r:?}: the mapping holds the share's whole extent"
                 );
-                assert_eq!(&g[..], w.as_flattened(), "rank {r}, {shard:?}");
+                assert_eq!(&g[..], w.as_flattened(), "rank {r:?}, {shard:?}");
             }
         }
     }

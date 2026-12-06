@@ -2617,8 +2617,8 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// device-filled at boot exactly like its banks.
     ///
     /// The segments named here are the ones whose boot content the host STAGES (weights, the
-    /// spill tail, the activation segment's staged constants) into [`Self::boot_staging`] and
-    /// sends by H2D; every other segment — the KV pool, the intermediates — is device-filled
+    /// spill tail, the activation segment's staged constants) and streams by H2D through the
+    /// boot ring ([`BootRing`]); every other segment — the KV pool, the intermediates — is device-filled
     /// at boot ([`Stream::fill_zero`], ~62 GB/s measured, vs ~6-7 GB/s for host-pushed zeros
     /// — for the KV pool alone that is ~10 GB of wire time), which deletes the ~10 GB a 2b
     /// model allocated, memset, and held in RSS for the session's whole life.
