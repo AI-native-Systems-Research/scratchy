@@ -71,6 +71,17 @@ impl DType {
         }
     }
 
+    /// For a float type, the bound up to which every non-negative integer is exact: `2^p`, with
+    /// `p` the significand's bits (the implicit one included). `None` for an integer type.
+    pub fn exact_integers(self) -> Option<u64> {
+        match self {
+            DType::F16 => Some(1 << 11),
+            DType::F32 => Some(1 << f32::MANTISSA_DIGITS),
+            DType::Fp8E4m3 => Some(1 << 4),
+            DType::Bool | DType::I32 | DType::I64 => None,
+        }
+    }
+
     /// Canonical spelling — mirrors `to_ktir_dtype`'s reverse map.
     pub fn as_str(self) -> &'static str {
         match self {

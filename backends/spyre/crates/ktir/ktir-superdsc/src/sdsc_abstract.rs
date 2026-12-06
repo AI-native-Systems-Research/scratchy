@@ -1471,6 +1471,23 @@ impl StickLayout {
             kind: StickKind::Kernel,
         }
     }
+    /// ⭐ A KERNEL BLOCK'S WHOLE-STICK COLUMN BLOCKS — the `[k, n']` kernel block each run of
+    /// `elems` elements of this `[k, n]` kernel block holds. Stick-blocked on `n`, the block is its
+    /// `n / stick` stick columns of `k` sticks one after another, so each run of `n' / stick` of them
+    /// is a stick-major `[k, n']` block, contiguous: column block `q` is elements `q·k·n'..`. The
+    /// block itself where `elems` is all of it; `None` unless this is a kernel block and `elems` is
+    /// `k · n'` with `n'` whole sticks dividing `n`.
+    pub fn column_block(self, elems: u64) -> Option<StickLayout> {
+        let (k, n, stick) = (self.rows as u64, self.cols as u64, self.lanes() as u64);
+        let cols = (self.kind == StickKind::Kernel && k > 0 && elems.is_multiple_of(k))
+            .then_some(elems / k)
+            .filter(|c| *c > 0 && c.is_multiple_of(stick) && n.is_multiple_of(*c))?;
+        Some(StickLayout::kernel_df(
+            self.rows,
+            usize::try_from(cols).ok()?,
+            self.df,
+        ))
+    }
     /// A FLAT row-major `[rows, cols]` tensor (stick NOT on the last re-tiled dim). fp16.
     pub fn flat(rows: usize, cols: usize) -> Self {
         Self::flat_df(rows, cols, Df::Fp16)

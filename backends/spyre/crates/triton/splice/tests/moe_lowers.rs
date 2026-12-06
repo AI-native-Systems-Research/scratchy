@@ -136,6 +136,44 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
     }
 }
 
+/// Each gathered contraction's `[entries, 1, n]` result, in program order.
+fn contractions(g: RoutedBlockGeometry) -> Vec<Vec<i64>> {
+    let node = routed_block_kernel(g)
+        .and_then(|k| k.program())
+        .unwrap_or_else(|e| panic!("routed block: {e}"));
+    node.func
+        .ops_deep()
+        .into_iter()
+        .filter(|o| o.op_type == ktir_core::opkind::OpKind::LinalgBatchMatmul)
+        .filter_map(|o| o.result_type.and_then(|t| t.dims()).map(<[i64]>::to_vec))
+        .collect()
+}
+
+/// ⭐ A GATHERED BLOCK IS READ IN THE COLUMN BLOCKS THE CORES HOLD — at gemma-4-26b one token's 8
+/// down blocks `[704, 2816]` (44 sticks) are 32 `[704, 704]` column blocks; the gate and up blocks
+/// `[2816, 704]` (11 sticks, no division 8 entries leave room for) are read whole.
+#[test]
+fn a_gathered_down_block_is_read_in_column_blocks() {
+    assert_eq!(
+        contractions(gemma_4_26b(1)),
+        [vec![8, 1, 704], vec![8, 1, 704], vec![32, 1, 704]]
+    );
+}
+
+/// The near-miss: the widened index carries `E·s` rows through fp16, exact only up to 2^11, so
+/// 1024 experts read in 4 column blocks (4096 rows) leave the down contraction whole.
+#[test]
+fn a_gathered_block_past_fp16_exact_rows_is_read_whole() {
+    let g = RoutedBlockGeometry {
+        experts: 1024,
+        ..gemma_4_26b(1)
+    };
+    assert_eq!(
+        contractions(g),
+        [vec![8, 1, 704], vec![8, 1, 704], vec![8, 1, 2816]]
+    );
+}
+
 /// Every decode batch and prompt chunk the bake's ladder asks for lowers in the form its token
 /// count takes (`RoutedBlockGeometry`'s form by the expert bytes it moves): the gathered form one
 /// token after another; the persistent form past it, its route transposed through the padded copy.
