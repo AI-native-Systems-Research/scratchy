@@ -73,6 +73,147 @@ fn tensor(dims: &[i64], elem: DType) -> IrType {
     }
 }
 
+/// A value a split states ONCE A BLOCK, by the block it is stated in (the op prefix of a depth-two
+/// path and the region its last pair names), the value it is derived from, and the extent it is
+/// derived at: the widened index of an index at `s`, the spray of a `[1, 1, k]` row to `b·s` rows.
+/// Every later split of the block deriving the same value reads the first one's.
+type Stated = (((usize, usize), usize), Ssa, i64);
+
+/// The widened index `idx[e]·s + q` at row `e·s + q`, as `[b·s]` i32, in the device's index idiom
+/// over `red` (the max over a stick of the `[b, 1]` entry column spread across it) and `fpto` (its
+/// conversion) — the ops pushed onto `run`.
+fn widened_index(
+    module: &mut Module,
+    red: &Op,
+    fpto: &Op,
+    f32_: DType,
+    [b, s, stick]: [i64; 3],
+    run: &mut Vec<Op>,
+) -> Ssa {
+    let push = |run: &mut Vec<Op>, module: &mut Module, op: Op, d: &[i64]| -> Ssa {
+        let v = module.fresh();
+        run.push(op.with_result(v, tensor(d, f32_)));
+        v
+    };
+    // The entries as the idiom reads them — the max over the stick, a reduction's column (the
+    // stick's lanes are read only through that max) — times `s`, each over its own `s` rows.
+    let e0 = module.fresh();
+    let mut er = red.clone();
+    er.results = vec![e0];
+    er.result_types = vec![tensor(&[b], f32_)];
+    fresh_regions(module, &mut er);
+    run.push(er);
+    // The entries back in the kernel's own type (exact: they came from it), times `s`, each down
+    // its own `s` rows, widened for the add as the idiom widens its column.
+    let half = |run: &mut Vec<Op>, module: &mut Module, op: Op, d: &[i64]| -> Ssa {
+        let v = module.fresh();
+        run.push(op.with_result(v, tensor(d, DType::F16)));
+        v
+    };
+    let h0 = half(
+        run,
+        module,
+        Op::new(OpKind::ArithTruncf).with_operands([e0]),
+        &[b],
+    );
+    let e1 = half(
+        run,
+        module,
+        Op::new(OpKind::TtExpandDims)
+            .with_operands([h0])
+            .with_attr(AttrKey::Axis, Attr::Int(1)),
+        &[b, 1],
+    );
+    let cs = half(
+        run,
+        module,
+        Op::new(OpKind::ArithConstant).with_attr(
+            AttrKey::Value,
+            Attr::SplatFloat(FloatBits::f16_from_f32(s as f32)),
+        ),
+        &[b, 1],
+    );
+    let h1 = half(
+        run,
+        module,
+        Op::new(OpKind::ArithMulf).with_operands([e1, cs]),
+        &[b, 1],
+    );
+    let c2 = half(
+        run,
+        module,
+        Op::new(OpKind::TtExpandDims)
+            .with_operands([h1])
+            .with_attr(AttrKey::Axis, Attr::Int(1)),
+        &[b, 1, 1],
+    );
+    let h3 = half(
+        run,
+        module,
+        Op::new(OpKind::TtBroadcast).with_operands([c2]),
+        &[b, s, stick],
+    );
+    let c3 = push(
+        run,
+        module,
+        Op::new(OpKind::ArithExtf).with_operands([h3]),
+        &[b, s, stick],
+    );
+    let r0 = module.fresh();
+    run.push(
+        Op::new(OpKind::TtMakeRange)
+            .with_result(r0, tensor(&[s], DType::I32))
+            .with_attr(AttrKey::Other("start".into()), Attr::Int(0))
+            .with_attr(AttrKey::Other("end".into()), Attr::Int(s)),
+    );
+    // The ramp down the middle axis (`[1, s, 1]`, the shape it is staged at), then the column
+    // block `q` of each row, the same down every entry.
+    let r1 = module.fresh();
+    run.push(
+        Op::new(OpKind::TtReshape)
+            .with_result(r1, tensor(&[1, s, 1], DType::I32))
+            .with_operands([r0]),
+    );
+    let r2 = push(
+        run,
+        module,
+        Op::new(OpKind::ArithSitofp).with_operands([r1]),
+        &[1, s, 1],
+    );
+    let r3 = push(
+        run,
+        module,
+        Op::new(OpKind::TtBroadcast).with_operands([r2]),
+        &[b, s, stick],
+    );
+    let w1 = push(
+        run,
+        module,
+        Op::new(OpKind::ArithAddf).with_operands([c3, r3]),
+        &[b, s, stick],
+    );
+    let w2 = push(
+        run,
+        module,
+        Op::new(OpKind::TtReshape).with_operands([w1]),
+        &[b * s, stick],
+    );
+    let w3 = module.fresh();
+    let mut nr = red.clone();
+    nr.operands = vec![w2];
+    nr.results = vec![w3];
+    nr.result_types = vec![tensor(&[b * s], f32_)];
+    fresh_regions(module, &mut nr);
+    run.push(nr);
+    let idx2 = module.fresh();
+    let mut conv = fpto.clone();
+    conv.operands = vec![w3];
+    conv.results = vec![idx2];
+    conv.result_types = vec![tensor(&[b * s], DType::I32)];
+    run.push(conv);
+    idx2
+}
+
 /// Split every gathered-block contraction of the kernel's body into its whole-stick column blocks.
 pub fn run(module: &mut Module) -> Result<()> {
     let paths: Vec<walk::OpPath> = walk::paths(module)
@@ -105,6 +246,8 @@ pub fn run(module: &mut Module) -> Result<()> {
         .collect();
     let dims = |v: Ssa| ty.get(&v).and_then(|t| t.dims()).map(<[i64]>::to_vec);
     let mut edits: Vec<(walk::OpPath, Vec<Op>)> = Vec::new();
+    // What each committed split stated once for its block ([`Stated`]).
+    let mut stated: HashMap<Stated, Ssa> = HashMap::new();
     for path in &paths {
         let Some(dot) = walk::at(module, path)
             .filter(|o| o.kind == OpKind::TtDot)
@@ -242,127 +385,14 @@ pub fn run(module: &mut Module) -> Result<()> {
             continue;
         };
         let mut run: Vec<Op> = Vec::new();
-        let push = |run: &mut Vec<Op>, module: &mut Module, op: Op, d: &[i64]| -> Ssa {
-            let v = module.fresh();
-            run.push(op.with_result(v, tensor(d, f32_)));
-            v
+        // ⭐ ONE WIDENED INDEX A BLOCK. Every contraction of a block that gathers by the same index
+        // at the same `s` reads the same rows `idx[e]·s + q`: the first one's run states them, and
+        // every later one reads that value — it precedes them in the block, so it dominates them.
+        let key = ((path.0[0], path.0[1].0), idx, s);
+        let idx2 = match stated.get(&key) {
+            Some(&v) => v,
+            None => widened_index(module, red, fpto, f32_, [b, s, stick], &mut run),
         };
-        // The entries as the idiom reads them — the max over the stick, a reduction's column (the
-        // stick's lanes are read only through that max) — times `s`, each over its own `s` rows.
-        let e0 = module.fresh();
-        let mut er = red.clone();
-        er.results = vec![e0];
-        er.result_types = vec![tensor(&[b], f32_)];
-        fresh_regions(module, &mut er);
-        run.push(er);
-        // The entries back in the kernel's own type (exact: they came from it), times `s`, each down
-        // its own `s` rows, widened for the add as the idiom widens its column.
-        let half = |run: &mut Vec<Op>, module: &mut Module, op: Op, d: &[i64]| -> Ssa {
-            let v = module.fresh();
-            run.push(op.with_result(v, tensor(d, DType::F16)));
-            v
-        };
-        let h0 = half(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithTruncf).with_operands([e0]),
-            &[b],
-        );
-        let e1 = half(
-            &mut run,
-            module,
-            Op::new(OpKind::TtExpandDims)
-                .with_operands([h0])
-                .with_attr(AttrKey::Axis, Attr::Int(1)),
-            &[b, 1],
-        );
-        let cs = half(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithConstant).with_attr(
-                AttrKey::Value,
-                Attr::SplatFloat(FloatBits::f16_from_f32(s as f32)),
-            ),
-            &[b, 1],
-        );
-        let h1 = half(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithMulf).with_operands([e1, cs]),
-            &[b, 1],
-        );
-        let c2 = half(
-            &mut run,
-            module,
-            Op::new(OpKind::TtExpandDims)
-                .with_operands([h1])
-                .with_attr(AttrKey::Axis, Attr::Int(1)),
-            &[b, 1, 1],
-        );
-        let h3 = half(
-            &mut run,
-            module,
-            Op::new(OpKind::TtBroadcast).with_operands([c2]),
-            &[b, s, stick],
-        );
-        let c3 = push(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithExtf).with_operands([h3]),
-            &[b, s, stick],
-        );
-        let r0 = module.fresh();
-        run.push(
-            Op::new(OpKind::TtMakeRange)
-                .with_result(r0, tensor(&[s], DType::I32))
-                .with_attr(AttrKey::Other("start".into()), Attr::Int(0))
-                .with_attr(AttrKey::Other("end".into()), Attr::Int(s)),
-        );
-        // The ramp down the middle axis (`[1, s, 1]`, the shape it is staged at), then the column
-        // block `q` of each row, the same down every entry.
-        let r1 = module.fresh();
-        run.push(
-            Op::new(OpKind::TtReshape)
-                .with_result(r1, tensor(&[1, s, 1], DType::I32))
-                .with_operands([r0]),
-        );
-        let r2 = push(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithSitofp).with_operands([r1]),
-            &[1, s, 1],
-        );
-        let r3 = push(
-            &mut run,
-            module,
-            Op::new(OpKind::TtBroadcast).with_operands([r2]),
-            &[b, s, stick],
-        );
-        let w1 = push(
-            &mut run,
-            module,
-            Op::new(OpKind::ArithAddf).with_operands([c3, r3]),
-            &[b, s, stick],
-        );
-        let w2 = push(
-            &mut run,
-            module,
-            Op::new(OpKind::TtReshape).with_operands([w1]),
-            &[bs, stick],
-        );
-        let w3 = module.fresh();
-        let mut nr = red.clone();
-        nr.operands = vec![w2];
-        nr.results = vec![w3];
-        nr.result_types = vec![tensor(&[bs], f32_)];
-        fresh_regions(module, &mut nr);
-        run.push(nr);
-        let idx2 = module.fresh();
-        let mut conv = fpto.clone();
-        conv.operands = vec![w3];
-        conv.results = vec![idx2];
-        conv.result_types = vec![tensor(&[bs], DType::I32)];
-        run.push(conv);
         // The table read as `[E·s, (n/s)·k]` rows.
         let i32_ = DType::I32;
         let i64_ = DType::I64;
@@ -397,16 +427,26 @@ pub fn run(module: &mut Module) -> Result<()> {
         nt.results = vec![t2];
         nt.result_types = vec![tensor(&[bs, k, ns], elem)];
         run.push(nt);
-        // The activation, each row once per column block.
+        // The activation, each row once per column block. A row stated once for every entry is the
+        // same `[b·s, 1, k]` spray for every contraction of the block that reads it at this `s`:
+        // the first states it, the later ones read it (the index's own law, above).
+        let mut spray: Option<(Stated, Ssa)> = None;
         let a2 = match def.get(&a).filter(|o| o.kind == OpKind::TtBroadcast) {
             Some(bc) if dims(bc.operands[0]).is_some_and(|d| d == [1, 1, k]) => {
-                let v = module.fresh();
-                run.push(
-                    Op::new(OpKind::TtBroadcast)
-                        .with_result(v, tensor(&[bs, 1, k], a_elem))
-                        .with_operands([bc.operands[0]]),
-                );
-                v
+                let key = (key.0, bc.operands[0], bs);
+                match stated.get(&key) {
+                    Some(&v) => v,
+                    None => {
+                        let v = module.fresh();
+                        run.push(
+                            Op::new(OpKind::TtBroadcast)
+                                .with_result(v, tensor(&[bs, 1, k], a_elem))
+                                .with_operands([bc.operands[0]]),
+                        );
+                        spray = Some((key, v));
+                        v
+                    }
+                }
             }
             _ => {
                 let x1 = module.fresh();
@@ -461,6 +501,8 @@ pub fn run(module: &mut Module) -> Result<()> {
         edits.push((pr.clone(), Vec::new()));
         edits.push((pt.clone(), Vec::new()));
         edits.push((path.clone(), run));
+        stated.entry(key).or_insert(idx2);
+        stated.extend(spray);
     }
     if edits.is_empty() {
         return Ok(());

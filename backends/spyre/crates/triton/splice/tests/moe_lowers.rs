@@ -133,6 +133,14 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
             0,
             "{tokens} tokens: a selected expert's block copied out of its bank: {calls:?}"
         );
+        // Gate, up and down gather by the same experts at the same column blocks, so a token
+        // states its index twice and no more: the experts themselves, and the widened rows all
+        // three contractions read.
+        assert_eq!(
+            count("fp32toint32", false),
+            2 * tokens,
+            "{tokens} tokens: one widened index a token, read by all three contractions: {calls:?}"
+        );
     }
 }
 
