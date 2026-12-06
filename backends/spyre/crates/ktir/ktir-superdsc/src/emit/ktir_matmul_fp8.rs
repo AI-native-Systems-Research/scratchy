@@ -724,8 +724,10 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
         let folds = SdscFoldSet::new(spec.iter.cores_used());
         // The dequant reads `raw` as the matmul wrote it: it offers the matmul's split, which the
         // scratchpad plan may take to keep `raw` in LX ([`crate::work::EwDivision::Writer`]).
-        let offer = crate::work::WriterSplit::of(&spec.iter)
-            .map_or(crate::work::EwDivision::Law, crate::work::EwDivision::Writer);
+        let offer = crate::work::WriterSplit::of(&spec.iter).map_or(
+            crate::work::EwDivision::Law,
+            crate::work::EwDivision::Writer,
+        );
         (
             emit_sdsc_tiled(&opn("fq_mm"), &spec, &folds, sym_id_base, layout)?,
             offer,
@@ -953,14 +955,28 @@ mod tests {
         };
         for (k, n) in [(4096, 1536), (1024, 4096), (3200, 4096)] {
             let (mm, dqa, _) = raw_shares(k, n, WriterDivision::Taken);
-            assert_eq!(mm, dqa, "[{k} → {n}]: the dequant slices raw as the matmul wrote it");
+            assert_eq!(
+                mm, dqa,
+                "[{k} → {n}]: the dequant slices raw as the matmul wrote it"
+            );
             let (mm, dqa, offers) = raw_shares(k, n, WriterDivision::Declined);
-            assert_ne!(mm, dqa, "[{k} → {n}]: declined, the dequant divides by the law");
-            assert_eq!(offers, WriterOffers::Made, "[{k} → {n}]: the declined offer is noted");
+            assert_ne!(
+                mm, dqa,
+                "[{k} → {n}]: declined, the dequant divides by the law"
+            );
+            assert_eq!(
+                offers,
+                WriterOffers::Made,
+                "[{k} → {n}]: the declined offer is noted"
+            );
         }
         let (mm, dqa, offers) = raw_shares(4096, 3200, WriterDivision::Taken);
         assert_ne!(mm, dqa, "a split contraction's raw is no one core's");
-        assert_eq!(offers, WriterOffers::None, "a split contraction offers nothing");
+        assert_eq!(
+            offers,
+            WriterOffers::None,
+            "a split contraction offers nothing"
+        );
     }
 
     /// ⭐⭐⭐⭐⭐ THE QUANT-CHAIN REDUCE AT AN LX-OVERFLOWING GEOMETRY STAYS SINGLE-SHOT.
