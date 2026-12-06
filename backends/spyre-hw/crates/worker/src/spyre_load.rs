@@ -37,7 +37,9 @@ use tracing::debug;
 /// cache stays a `View` all the way into the executor's bound map — no private copy of the
 /// checkpoint exists between the store's mmap and the staging walk that reads it. A weight
 /// whose bytes are REWRITTEN before binding (a pad, a fold, a TP rank's cut) arrives
-/// `Owned`, the product of that rewrite.
+/// `Owned`, the product of that rewrite. The emulator's form; the card binds each weight's
+/// boot feed (`weight_feeds`).
+#[cfg(any(test, not(feature = "spyre-hw")))]
 pub(crate) type StagedWeight = (usize, HostBytes, SDType, Vec<usize>);
 
 /// One rung of a bundle's walk ladder, as the emulator loads it: its body's program and each
@@ -374,21 +376,45 @@ fn spilled_weight_tail_tids(
 /// ⛔ REFUSES WHAT THE RECOGNITION DID NOT PREVENT: a fold naming a tensor the binding did not
 /// stage, or a payload a multiply cannot scale in place (fp8 — that is a requantize; integers).
 /// Either is a wiring↔recognition desync, not an input to interpret.
+#[cfg(any(test, not(feature = "spyre-hw")))]
 fn apply_weight_scale_folds(
     weights: &mut [StagedWeight],
     folds: &[(u32, f32)],
 ) -> ExecutorResult<()> {
+    let ids: Vec<usize> = weights.iter().map(|w| w.0).collect();
+    for (at, scale) in fold_positions(&ids, folds)? {
+        let (id, bytes, dt, _) = &mut weights[at];
+        scale_in_place(*id, bytes, *dt, scale)?;
+    }
+    Ok(())
+}
+
+/// Each fold's target as a position in `ids` (the staged weights' tensor ids).
+///
+/// ⛔ REFUSES a fold naming a tensor the binding did not stage — a wiring↔binding desync.
+fn fold_positions(ids: &[usize], folds: &[(u32, f32)]) -> ExecutorResult<Vec<(usize, f32)>> {
+    folds
+        .iter()
+        .map(|&(tid, scale)| {
+            ids.iter()
+                .position(|&id| id == tid as usize)
+                .map(|at| (at, scale))
+                .ok_or_else(|| {
+                    werr(format!(
+                        "ScalarMul weight fold names tensor t{tid}, which the generated binding \
+                         did not stage — the wiring and the weight binding disagree about the \
+                         sources"
+                    ))
+                })
+        })
+        .collect()
+}
+
+/// One fold target's staged bytes, scaled by `scale` in place (see
+/// [`apply_weight_scale_folds`]).
+fn scale_in_place(id: usize, bytes: &mut HostBytes, dt: SDType, scale: f32) -> ExecutorResult<()> {
     use rayon::prelude::*;
-    for (tid, scale) in folds {
-        let (id, bytes, dt, _) = weights
-            .iter_mut()
-            .find(|(id, _, _, _)| *id == *tid as usize)
-            .ok_or_else(|| {
-                werr(format!(
-                    "ScalarMul weight fold names tensor t{tid}, which the generated binding did \
-                     not stage — the wiring and the weight binding disagree about the sources"
-                ))
-            })?;
+    {
         // A byte-rewriting fold MATERIALIZES its operand — the mmap a `View` reads is a
         // read-only mapping, so the product must be the weight's own buffer. On the card
         // the narrowing pass has already materialized every float target; this copy is
@@ -396,9 +422,9 @@ fn apply_weight_scale_folds(
         let bytes = bytes.make_owned();
         // SAFETY-free elementwise scale: every branch below reinterprets the buffer's own bytes as
         // the dtype it already declares, so the length check is the whole of the guard.
-        match *dt {
+        match dt {
             SDType::F16 => {
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of f16 elements",
                         bytes.len()
@@ -413,7 +439,7 @@ fn apply_weight_scale_folds(
                     .for_each(|e| *e = half::f16::from_f32(e.to_f32() * scale));
             }
             SDType::BF16 => {
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of bf16 elements",
                         bytes.len()
@@ -428,7 +454,7 @@ fn apply_weight_scale_folds(
                     .for_each(|e| *e = half::bf16::from_f32(e.to_f32() * scale));
             }
             SDType::F32 => {
-                if bytes.len() % 4 != 0 {
+                if !bytes.len().is_multiple_of(4) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of f32 elements",
                         bytes.len()
@@ -456,103 +482,253 @@ fn apply_weight_scale_folds(
 #[cfg(feature = "spyre-hw")]
 type WorldForward = scratchy_target_spyre::wiring::TpForward<World>;
 
-/// ⭐ EVERY BOUND WEIGHT'S BYTES, SHARED FROM THE ALLOCATOR'S STORE — one pass on the owning
-/// thread, before the scatter cut's threads read the views: a VIEW of the weight's mmap
-/// (free), a copy of the one non-mmap source. The share, never a take, is the law the
-/// staging walks already follow: the store's entries outlive every cut and every walk
-/// (the allocator drops with `gw`, after the fan-out joins).
+/// One bound weight's facts its staging reads off the generated binding — the tensor id, its
+/// checkpoint dtype, the order its bytes sit in on disk ([`DiskOrder`], minted from the
+/// loader's own gemm flag at this boundary), and its ScalarMul fold, if the wiring names one.
+///
+/// [`DiskOrder`]: scratchy_target_spyre::wiring::DiskOrder
 #[cfg(feature = "spyre-hw")]
-fn share_bound_weights(
-    bound: &[scratchy_target_spyre::BoundWeight],
-    alloc: &mut SpyreAllocator,
-) -> Vec<HostBytes> {
-    bound
-        .iter()
-        .map(|bw| share_from_store(gpu_tensor_bytes(&bw.tensor), Some(&mut *alloc)))
-        .collect()
+#[derive(Clone, Copy)]
+struct WeightMeta {
+    id: usize,
+    dt: SDType,
+    order: scratchy_target_spyre::wiring::DiskOrder,
+    scale: Option<f32>,
 }
 
-/// ⭐ EVERY RANK'S SHARE OF EVERY BOUND WEIGHT, CUT IN ONE PASS OVER THE CHECKPOINT. The
-/// generated loader binds every weight whole; a rank of a sharded world stages only its
-/// slice of each, by the law the analysis derived for that source
-/// ([`scratchy_target_spyre::wiring::TpForward::slice_source_bytes_all_ranks`]) — cut here
-/// for EVERY rank at once, one thread per weight, each source read exactly once in source
-/// order. The per-rank cuts this replaces each walked the whole source, and every rank
-/// without the allocator's store slot materialized each whole tensor before cutting
-/// (`src.to_vec()` — at tp/8 that was 7 whole-model host copies plus 8 concurrent strided
-/// walks over the same file-backed pages, the weights window's whole residual).
+/// ⭐ EVERY RANK'S BOOT FEED FOR EVERY BOUND WEIGHT. A weight's bytes are SHARED out of the
+/// allocator's store once (a VIEW of its mmap — free — or a copy of the one non-mmap source),
+/// held by every rank's feed through one `Arc`; each feed, run when its rank's boot stream
+/// reaches the weight, cuts the rank's share by the slice law the analysis derived for the
+/// source ([`TpForward::slice_source_host`]; a world of one takes it whole) and stages it
+/// ([`stage_weight`]). So a share exists only from its cut to its walk, and a weight's
+/// checkpoint pages only while a rank is cutting it.
 ///
-/// [`AllRanksCut::Whole`] and [`AllRanksCut::Partial`] keep the SHARED view — every rank's
-/// share is the same bytes, so one backing serves every rank's handle.
+/// [`TpForward::slice_source_host`]: scratchy_target_spyre::wiring::TpForward::slice_source_host
 #[cfg(feature = "spyre-hw")]
-fn scatter_cut_all_ranks(
-    forward: &'static WorldForward,
-    whole: &'static scratchy_target_spyre::wiring::Wiring,
+fn weight_feeds(
     bound: &[scratchy_target_spyre::BoundWeight],
-    shares: Vec<HostBytes>,
-) -> ExecutorResult<scratchy_target_spyre::bundle_code::collective::PerRank<World, Vec<HostBytes>>>
-{
-    use rayon::prelude::*;
-    use scratchy_target_spyre::wiring::AllRanksCut;
-    let cut: ExecutorResult<Vec<Vec<HostBytes>>> = bound
-        .par_iter()
-        .zip(shares)
-        .map(|(bw, bytes)| {
-            let &whole_shape = whole.tensor_shapes.get(bw.id as usize).ok_or_else(|| {
-                werr(format!(
-                    "source {} has no one-rank shape to cut the ranks' shares from",
-                    bw.id
-                ))
-            })?;
-            let elem = bw.tensor.dtype().size_bytes();
-            let cut = forward
-                .slice_source_bytes_all_ranks(
-                    bw.id,
-                    bytes.as_slice(),
-                    elem,
-                    whole_shape,
-                    bw.is_gemm,
-                )
-                .map_err(|e| werr(format!("the scatter cut: {e}")))?;
-            let ranks =
-                <World as scratchy_target_spyre::bundle_code::collective::World>::RANKS as usize;
-            Ok(match cut {
-                // One backing serves every rank: a View's handle clones free, the one
-                // non-mmap source copies per rank.
-                AllRanksCut::Whole => (0..ranks).map(|_| bytes.shared_clone()).collect(),
-                // Rank 0 holds the value, every other rank zeros of the same extent —
-                // born mappings, so the zeros the ranks stage never rest in an arena.
-                AllRanksCut::Partial => {
-                    let mut out: Vec<HostBytes> = (0..ranks)
-                        .map(|_| {
-                            Ok(HostBytes::Mapped(
-                                scratchy_target_spyre::host_buf::HostBuf::zeroed(bytes.len())
-                                    .map_err(|e| werr(format!("the scatter cut: {e}")))?,
-                            ))
-                        })
-                        .collect::<ExecutorResult<Vec<_>>>()?;
-                    out[0] = bytes.shared_clone();
-                    out
-                }
-                AllRanksCut::Split(v) => v,
-            })
-        })
-        .collect();
-    let cut = cut?;
-    // Weight-major → rank-major, moving every share into its rank's walk order.
-    let w = <World as scratchy_target_spyre::bundle_code::collective::World>::RANKS as usize;
-    let mut per_rank: Vec<Vec<HostBytes>> = Vec::with_capacity(w);
-    per_rank.resize_with(w, || Vec::with_capacity(cut.len()));
-    for weight in cut {
-        for (r, share) in weight.into_iter().enumerate() {
-            per_rank[r].push(share);
+    // The rank-local wiring — the staged shapes and pads.
+    wiring: &'static scratchy_target_spyre::wiring::Wiring,
+    // The sharded forward and its one-rank wiring (the whole shapes the cut reads), or `None`
+    // for a world of one.
+    cut: Option<(
+        &'static WorldForward,
+        &'static scratchy_target_spyre::wiring::Wiring,
+    )>,
+    alloc: &mut SpyreAllocator,
+) -> ExecutorResult<
+    scratchy_target_spyre::bundle_code::collective::PerRank<
+        World,
+        scratchy_target_spyre_card::sdsc_runner::CardWeights,
+    >,
+> {
+    use scratchy_target_spyre::wiring::DiskOrder;
+    use scratchy_target_spyre_card::superdsc_exec::{BootFeed, BootSource};
+    use std::sync::Arc;
+    let ids: Vec<usize> = bound.iter().map(|bw| bw.id as usize).collect();
+    let mut scale: Vec<Option<f32>> = vec![None; bound.len()];
+    for (at, s) in fold_positions(&ids, wiring.weight_scale_folds)? {
+        scale[at] = Some(s);
+    }
+    let mut per_rank =
+        scratchy_target_spyre::bundle_code::collective::PerRank::<World, _>::from_fn(|_| {
+            scratchy_target_spyre_card::sdsc_runner::CardWeights::with_capacity(bound.len())
+        });
+    for (bw, scale) in bound.iter().zip(scale) {
+        let meta = WeightMeta {
+            id: bw.id as usize,
+            dt: bw.tensor.dtype(),
+            order: if bw.is_gemm {
+                DiskOrder::GemmTransposed
+            } else {
+                DiskOrder::Logical
+            },
+            scale,
+        };
+        // The cut this weight takes: the sharded forward with the whole shape it cuts from.
+        let cut = match cut {
+            Some((forward, one_rank)) => Some((
+                forward,
+                *one_rank.tensor_shapes.get(meta.id).ok_or_else(|| {
+                    werr(format!(
+                        "source {} has no one-rank shape to cut the ranks' shares from",
+                        meta.id
+                    ))
+                })?,
+            )),
+            None => None,
+        };
+        let src = Arc::new(share_from_store(
+            gpu_tensor_bytes(&bw.tensor),
+            Some(&mut *alloc),
+        ));
+        for (me, weights) in per_rank.iter_mut() {
+            let src = Arc::clone(&src);
+            let feed = BootFeed::new(move || {
+                let share = match cut {
+                    Some((forward, whole)) => forward
+                        .slice_source_host(
+                            me,
+                            meta.id as u32,
+                            &src,
+                            meta.dt.size_bytes(),
+                            whole,
+                            meta.order,
+                        )
+                        .map_err(|e| anyhow::anyhow!("the rank cut: {e}"))?,
+                    None => src.shared_clone(),
+                };
+                // The cut is done with the checkpoint pages it read: they leave now, so a
+                // weight's pages are resident only while a rank is cutting it. A rank still
+                // cutting the same tensor, or a share that still views it (`Whole`), faults
+                // its pages back from the page cache.
+                src.release_resident();
+                stage_weight(meta, wiring, share).map_err(|e| anyhow::anyhow!("{e}"))
+            });
+            weights.push((meta.id, BootSource::Feed(feed)));
         }
     }
-    Ok(
-        scratchy_target_spyre::bundle_code::collective::PerRank::from_fn(|me| {
-            std::mem::take(&mut per_rank[me.get() as usize])
-        }),
-    )
+    Ok(per_rank)
+}
+
+/// ⭐ ONE WEIGHT'S DEVICE BYTES FROM ITS RANK'S SHARE — the device-width N-pad and the fp8 K-pad
+/// of a gemm weight, the narrowing of every float payload to f16 (fp8 stays 1 byte), then the
+/// ScalarMul fold over the narrowed bytes.
+#[cfg(feature = "spyre-hw")]
+fn stage_weight(
+    meta: WeightMeta,
+    wiring: &scratchy_target_spyre::wiring::Wiring,
+    bytes: HostBytes,
+) -> ExecutorResult<HostBytes> {
+    use rayon::prelude::*;
+    let WeightMeta {
+        id: s_id,
+        dt,
+        order,
+        scale,
+    } = meta;
+    // ⭐⭐⭐ `[rows, cols]` COMES FROM THE BAKE, NOT FROM THE TENSOR'S OWN DIMS — the LOGICAL
+    // `[rows = k, cols = n]` the bundle's convention states (`wiring.tensor_shapes`). ⛔ NOT the
+    // tensor's ON-DISK dims, which for a GEMM weight are `[n, k]` — the same two numbers in the
+    // other order: padding `for_output(1, k, n)` once staged granite's lm_head (n = 49155 → 769
+    // PRIME sticks, padded to 51200) unpadded into a placement sized for the pad.
+    let Some(&(rows, cols)) = wiring.tensor_shapes.get(s_id) else {
+        return Err(werr(format!(
+            "sendnn stage: weight source {s_id} has no baked shape in the wiring ({} entries) — \
+             the generated loader and the generated wiring disagree about which sources exist; \
+             refusing rather than guessing from the tensor's dims.",
+            wiring.tensor_shapes.len(),
+        )));
+    };
+    let (rows, cols) = (rows as usize, cols as usize);
+    // The sengraph emits every GEMM `MatMul` with `transpose_b=false` over the logical
+    // `[in, out] = [k, n]`; the on-disk buffer is `[out, in] = [n, k]` and STAYS in that order —
+    // the re-tile reads it there via `stride_map_disk_order`, which resolves the same logical
+    // element a transpose would (proven in `sdsc_df_width`), so no pass over the model
+    // transposes it. Norms (`[1, hidden]`) stay verbatim. A weight's DEVICE layout is a
+    // card-side contract (the kernel0 manifest + the N-pad below); the emulator cannot see it.
+    let bytes = match order {
+        scratchy_target_spyre::wiring::DiskOrder::Logical => bytes,
+        scratchy_target_spyre::wiring::DiskOrder::GemmTransposed => {
+            let elem = dt.size_bytes();
+            // ⛔ LOAD-TIME GUARD: the on-disk GEMM buffer MUST be exactly `[n,k] = [cols,rows]`
+            // elements, or the re-tile's disk-order stride map indexes outside it.
+            if bytes.len() != rows * cols * elem {
+                return Err(werr(format!(
+                    "sendnn load_weights: GEMM weight '{}' is {} bytes but the manifest \
+                     declares rows*cols*elem = {rows}*{cols}*{elem} = {}; cannot stage \
+                     [n,k] (orientation contract) — manifest/disk shape mismatch.",
+                    scratchy_target_spyre::bundle_code::PlaceId::Act(s_id as u32),
+                    bytes.len(),
+                    rows * cols * elem
+                )));
+            }
+            // DEVICE stick padding — `DeviceWidth::for_pointwise`, the SOLE padding rule (the
+            // emitter's kernel0 manifest and the slot reservation state the same law), so the
+            // staged width is the emitted device width by construction. The pad columns are ZERO
+            // logits the host never reads. In `[n, k]` the padded axis `n` is the OUTER one: a
+            // mapping's growth (`mremap`, a born-zero tail, no copy).
+            let n_dev =
+                scratchy_target_spyre::lower_subtile_tape_to_superdsc::DeviceWidth::for_pointwise(
+                    cols as u32,
+                )
+                .get() as usize;
+            let n_padded = if n_dev != cols {
+                bytes
+                    .resized(n_dev * rows * elem)
+                    .map_err(|e| werr(format!("the N-pad: {e}")))?
+            } else {
+                bytes
+            };
+            // ⭐ THE DENSE fp8 K-PAD (gemma-4-26b's GeGLU DOWN, k=2112 → 2176): the wiring's baked
+            // `row_pads` entry says whether this weight's contraction k widens to a whole
+            // SEN143_FP8 stick. K is INNER in `[n, k]`, so a `KPad` is a STRIDED REBUILD — each of
+            // the `n_dev` rows copies its `k` real elements into a zero-tailed row. The pad rows
+            // are ZERO, which the contraction makes inert.
+            match wiring.row_pads[s_id] {
+                scratchy_target_spyre::wiring::RowPad::KPad(pad) => {
+                    let k = rows;
+                    let mut padded =
+                        scratchy_target_spyre::host_buf::HostBuf::zeroed(n_dev * pad * elem)
+                            .map_err(|e| werr(format!("the K-pad: {e}")))?;
+                    let n_padded = n_padded.as_slice();
+                    for n_row in 0..n_dev {
+                        let src_off = n_row * k * elem;
+                        let dst_off = n_row * pad * elem;
+                        padded[dst_off..dst_off + k * elem]
+                            .copy_from_slice(&n_padded[src_off..src_off + k * elem]);
+                    }
+                    HostBytes::Mapped(padded)
+                }
+                scratchy_target_spyre::wiring::RowPad::Own => n_padded,
+            }
+        }
+    };
+    // ── NARROW bf16/f32 → f16 (fp8 stays 1 byte — do NOT dequant: the 1-byte weight is read by
+    //    matmulfp8, the real W8A8 win). The SOURCE is read byte-wise (a VIEW of the mmap carries
+    //    no alignment guarantee; on LE the byte-wise read is the aligned cast, byte-identical) and
+    //    the DESTINATION is a fresh mapping, converted in parallel across elements. Byte-identical
+    //    to half::f16::from_f32(x.to_f32()). ──
+    let (mut bytes, dt) = match dt {
+        SDType::F16 | SDType::Fp8E4m3 => (bytes, dt),
+        SDType::BF16 => {
+            let n = bytes.len() / 2;
+            let mut out = scratchy_target_spyre::host_buf::HostBuf::zeroed(n * 2)
+                .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
+            {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut half::f16, n)
+                };
+                dst.par_iter_mut()
+                    .zip(bytes.as_slice().as_chunks::<2>().0.par_iter())
+                    .for_each(|(o, c)| {
+                        *o = half::f16::from_f32(half::bf16::from_le_bytes(*c).to_f32());
+                    });
+            }
+            // The narrowed copy replaces the share: the share's pages go now, not with the
+            // walk that reads the copy.
+            bytes.release_resident();
+            drop(bytes);
+            (HostBytes::Mapped(out), SDType::F16)
+        }
+        other => {
+            let f32v = bytes_to_f32(bytes.as_slice(), other);
+            bytes.release_resident();
+            drop(bytes);
+            let mut out = scratchy_target_spyre::host_buf::HostBuf::zeroed(f32v.len() * 2)
+                .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
+            for (i, &v) in f32v.iter().enumerate() {
+                out[i * 2..i * 2 + 2].copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
+            }
+            (HostBytes::Mapped(out), SDType::F16)
+        }
+    };
+    // ── THE SCALARMUL WEIGHT FOLD'S RUNTIME HALF, over the narrowed bytes (one rounding). ──
+    if let Some(scale) = scale {
+        scale_in_place(s_id, &mut bytes, dt, scale)?;
+    }
+    Ok(bytes)
 }
 
 /// The sharded forward `f`, in the shape the card loader reads a model's bundle in: its decode
@@ -606,29 +782,17 @@ fn share_from_store(src: &[u8], alloc: Option<&mut SpyreAllocator>) -> HostBytes
     }
 }
 
+/// The emulator's weights: each bound tensor whole, shared out of the allocator's store, in
+/// its shape, with the ScalarMul folds applied. The card stages through `weight_feeds`.
+#[cfg(not(feature = "spyre-hw"))]
 pub(crate) fn stage_bound_weights(
     bound: &[scratchy_target_spyre::BoundWeight],
-    // ⛔ FOR PLACEMENT EXISTENCE ONLY — never for names. The K-split branches
-    // below must ask whether the BAKED bundle actually placed its block tids
-    // (on a quantized model the emitter returns before the split, leaving the
-    // tid with a zero-byte placement). That is a fact about the TAPE, not about
-    // a weight, and reading it from the environment instead is what silently
-    // emptied every completion in `22a8f469`. Asked of the GENERATED wiring
-    // now, which carries the same per-id extents the manifest did.
+    // ⛔ FOR PLACEMENT EXISTENCE ONLY — never for names: the GENERATED wiring carries the
+    // per-id extents the manifest did.
     wiring: &scratchy_target_spyre::wiring::Wiring,
-    // ⭐ THIS RANK'S PRE-CUT SHARE OF EACH BOUND WEIGHT, in bound order, one entry per weight,
-    // moved as the walk reaches it: the scatter cut ([`scatter_cut_all_ranks`]) built every
-    // rank's share in ONE pass over the checkpoint, before this walk. `None` (a one-rank
-    // world, the emulator) stages each weight whole out of the allocator's store.
-    #[cfg(feature = "spyre-hw")] mut shares: Option<std::vec::IntoIter<HostBytes>>,
-    // The allocator that owns the bound tensors' buffers, for the `shares = None` whole
-    // staging: staging SHARES each buffer — a VIEW clones its keepalive handle (free), an
-    // OWNED buffer copies. The share, never a take, is the LAW: a take removes the store's
-    // entry and the buffer frees at this binding, which is sound only if staging is that
-    // buffer's last reader — an ordering the serial rank walk once guaranteed and
-    // [`each_rank_parallel`] removed. The share leaves the entry in the store, where it
-    // outlives every walk: the allocator drops with `gw`, after the fan-out joins. A rank
-    // walking its pre-cut shares passes `None` — its bytes are already in hand.
+    // The allocator that owns the bound tensors' buffers: staging SHARES each buffer — a
+    // VIEW clones its keepalive handle (free), an OWNED buffer copies. The share, never a
+    // take, is the LAW: the share leaves the entry in the store, where it outlives every walk.
     mut alloc: Option<&mut SpyreAllocator>,
 ) -> ExecutorResult<Vec<StagedWeight>> {
     let _t_load = std::time::Instant::now();
@@ -663,231 +827,21 @@ pub(crate) fn stage_bound_weights(
             }
         };
         // The tensor's own bytes and dtype — the generated binding already
-        // resolved WHICH tensor, so this is a copy out of the field's buffer
-        // and nothing else. `raw_name` survives only for the card path's size diagnostic below.
-        #[cfg(feature = "spyre-hw")]
-        let raw_name = scratchy_target_spyre::bundle_code::PlaceId::Act((s_id) as u32);
-        // ⭐ THE PRE-CUT SHARE FIRST — the scatter cut already read the checkpoint once and
-        // built this rank's share; the walk never touches the whole tensor again. A walk
-        // with no pre-cut (a one-rank world, the emulator) stages the tensor whole out of
-        // the allocator's store.
-        #[cfg(feature = "spyre-hw")]
-        let bytes = match shares.as_mut().and_then(Iterator::next) {
-            Some(b) => b,
-            None => share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut()),
-        };
-        #[cfg(not(feature = "spyre-hw"))]
+        // resolved WHICH tensor, so this is a share out of the field's buffer
+        // and nothing else.
         let bytes = share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut());
         let dt = bw.tensor.dtype();
-        // The sengraph emits every GEMM `MatMul` with `transpose_b=false`, so the
-        // bound `ModelInput` must be the logical `[in, out] = [k, n]` (= on-disk
-        // `Wᵀ`). The on-disk safetensors buffer is `[out, in] = [n, k]`, recorded
-        // in the manifest as `[rows=k, cols=n]` (the LOGICAL `[in,out]`). The KTIR
-        // emulator path keeps the buffer VERBATIM as `[n, k]` and reads it with a
-        // transpose-B `indexing_maps` (Arg shape `[cols=n, rows=k]`). The sendnn
-        // path has NO transpose-B (the graph optimizer's static SDPA needs plain
-        // MatMul), so we must PHYSICALLY transpose `[n, k]` → `[k, n]` here to match
-        // the dd2-PROVEN M5 graph (which binds each weight `.T`). Norms (`[1, hidden]`,
-        // `is_gemm=false`) stay verbatim. lm_head reuses the embed buffer and is a
-        // GEMM weight, so it is transposed to `embed.T = [hidden, vocab]` here too.
-        // ⭐ EMU-BLINDNESS (W29, on-card 2026-10-13): that verbatim + transpose-B
-        // read is layout-preserving, so the emulator CANNOT see a staging-layout
-        // defect — the router W's missing stick-tile (staged verbatim into a
-        // stick-tiled slot → `A @ perm(W)` → junk) was emu-green at every suite
-        // while the card was garbage. A weight's DEVICE layout is a card-side
-        // contract (the kernel0 manifest + the N-pad below); pin it there, never
-        // expect the emulator to catch it.
-        #[cfg(feature = "spyre-hw")]
-        let (bytes, shape) = if is_gemm {
-            // on-disk `[n, k]` = `[cols, rows]`; transpose to `[k, n]` = `[rows, cols]`.
-            let elem = dt.size_bytes();
-            // ⛔ LOAD-TIME GUARD: the on-disk GEMM buffer MUST be exactly
-            // `[n,k] = [cols,rows]` elements, or the re-tile's disk-order stride map indexes
-            // outside it and produces silent corruption. Catches a manifest↔disk dim mismatch (wrong
-            // file / quant mismatch / a lowering dim error) before it becomes garbage
-            // tokens. (A pure byte-ORDER flip preserves the count `k*n==n*k` and is NOT
-            // caught here — that orientation is locked lowering-side by
-            // `validate_default_mode_matmul_orientation`.)
-            if bytes.len() != rows * cols * elem {
-                return Err(werr(format!(
-                    "sendnn load_weights: GEMM weight '{raw_name}' is {} bytes but the manifest \
-                     declares rows*cols*elem = {rows}*{cols}*{elem} = {}; cannot transpose \
-                     [n,k]->[k,n] (orientation contract) — manifest/disk shape mismatch.",
-                    bytes.len(),
-                    rows * cols * elem
-                )));
-            }
-            // NO TRANSPOSE. The buffer stays in its on-disk `[n, k] = [cols, rows]` orientation and
-            // the re-tile reads it there, via `stride_map_disk_order`. That map resolves the same
-            // logical element as the transposed one (proven in `sdsc_df_width`), so this deletes a
-            // whole pass over the model -- 4.4s of the 6.94s `load_weights` on granite-3.1-8b, plus
-            // the full second copy it wrote. The bytes keep their provenance: a VIEW stays a view
-            // through every no-op below, and each pad — whose product is a fresh buffer —
-            // materializes only itself.
-            let t = bytes;
-            {
-                // DEVICE stick padding — the shared `bump_sticks_to_splittable` rule: round to a
-                // whole 64-stick, then bump a prime/awkward stick count (granite lm_head
-                // 49216/64=769 ⇒ <8 cores) to a multiple of 8 (→ 49664). Zero-pad this GEMM
-                // weight's N columns to the SAME width so the staged host buffer equals the
-                // kernel RetileDescriptor's device_size; the shim's `prod(device_size)` staging
-                // guard then matches. The pad columns are ZERO logits the host never reads (the
-                // read uses the LOGICAL `vocab = n`). No-op for every already-splittable weight.
-                // TYPE-SAFE shared device width: `DeviceWidth` is the SOLE padding rule (the same
-                // law as the emitter's kernel0 manifest and the slot reservation), so the staged
-                // buffer width == the emitted device width by construction — no shim mismatch
-                // possible.
-                //
-                // ⭐ `for_pointwise`, NOT `for_output(1,·)`: this buffer is ONE per model — it must
-                // satisfy the OWNING session's manifest, and the owner is the prefill (m = the
-                // chunk width), never m=1. For every weight crossing the util floor at m=1 (all
-                // dense weights) the two laws are IDENTICAL — both bump. The pointwise floor
-                // (512) is the max any bucket reads; each bucket's gemm takes
-                // its own stick-prefix of the one buffer.
-                let n_dev =
-                    scratchy_target_spyre::lower_subtile_tape_to_superdsc::DeviceWidth::for_pointwise(
-                        cols as u32,
-                    )
-                    .get() as usize;
-                let n_padded = if n_dev != cols {
-                    // In `[n, k]` the padded axis `n` is the OUTER one, so widening it is appending
-                    // zero rows at the end -- `resize`, not a strided rebuild. (Transposed it was the
-                    // inner axis and every row had to be copied to a wider stride.) Same padded bytes,
-                    // and the only weight that needs any is lm_head. A mapping's growth is `mremap`
-                    // (born-zero tail, no copy), so the pad keeps its provenance.
-                    t.resized(n_dev * rows * elem)
-                        .map_err(|e| werr(format!("the N-pad: {e}")))?
-                } else {
-                    t
-                };
-                // ⭐ THE DENSE fp8 K-PAD (gemma-4-26b's GeGLU DOWN, k=2112 → 2176): the quantize
-                // chain and the packed fp8 retile both run at `fp8_k_pad(k)` — a whole 128-elem
-                // SEN143_FP8 stick, the convert's own law — so the staged buffer's INNER axis (the
-                // contraction k, `rows` in the manifest's `[k, n]` pair) must widen to match
-                // `prod(device_size)` or the retile's staging guard refuses. Unlike the N-pad above,
-                // the K axis is INNER in the on-disk `[n, k]` order: a `resize` would only append
-                // zeros after the LAST row, so this is a STRIDED REBUILD — each of the `n_dev` rows
-                // copies its `k` real elements and zero-fills its `k_pad − k` tail. The pad rows are
-                // ZERO, which the contraction makes inert (0·w contributes nothing); the amax never
-                // sees them (it reads the activation's logical width). Baked in the wiring because
-                // WHICH axis is k is a bake fact.
-                match wiring
-                    .fp8_k_pads
-                    .iter()
-                    .find(|&&(id, _)| id as usize == s_id)
-                {
-                    Some(&(_, k_pad)) => {
-                        let k = rows;
-                        if k_pad as usize <= k {
-                            return Err(werr(format!(
-                                "sendnn load_weights: fp8 K-pad for source {s_id} says k_pad={k_pad} \
-                                     but the manifest declares k={rows} — the pad must widen, never narrow \
-                                     (wiring/manifest desync)."
-                            )));
-                        }
-                        // Post-N-pad the buffer is `[n_dev, k]` row-major (k inner, `rows` = k).
-                        // The rebuild's zero tails are the mapping's own — only the real rows
-                        // are written.
-                        let mut padded = scratchy_target_spyre::host_buf::HostBuf::zeroed(
-                            n_dev * k_pad as usize * elem,
-                        )
-                        .map_err(|e| werr(format!("the K-pad: {e}")))?;
-                        let n_padded = n_padded.as_slice();
-                        for n_row in 0..n_dev {
-                            let src_off = n_row * k * elem;
-                            let dst_off = n_row * k_pad as usize * elem;
-                            padded[dst_off..dst_off + k * elem]
-                                .copy_from_slice(&n_padded[src_off..src_off + k * elem]);
-                        }
-                        (HostBytes::Mapped(padded), vec![k_pad as usize, n_dev])
-                    }
-                    None => (n_padded, vec![rows, n_dev]),
-                }
-            }
-        } else {
-            (bytes, vec![rows, cols])
-        };
-        #[cfg(not(feature = "spyre-hw"))]
+        // The KTIR emulator keeps every buffer VERBATIM — a gemm weight as its on-disk
+        // `[n, k]`, read with a transpose-B `indexing_maps` (Arg shape `[cols=n, rows=k]`).
+        // ⭐ EMU-BLINDNESS (W29, on-card 2026-10-13): that read is layout-preserving, so the
+        // emulator CANNOT see a staging-layout defect; a weight's DEVICE layout is the card's
+        // contract (`stage_weight`'s N-pad and K-pad), pinned there.
         let shape = if is_gemm {
             vec![cols, rows]
         } else {
             vec![rows, cols]
         };
         weights.push((s_id, bytes, dt, shape));
-    }
-    // ── NARROW bf16/f32 → f16 IN PARALLEL (all cores). This is the SAME conversion
-    //    `SuperDscSession::new`'s bind loop did — but SERIALLY, on the startup critical
-    //    path (~15s for a 2B bf16 model). Fanning it here makes the bind a pure memcpy
-    //    (its F16 branch), so the conversion cost is amortized across cores instead of
-    //    single-threaded. Byte-identical: the exact `f32_to_f16_le(bytes_to_f32(..))`
-    //    the bind used, just relocated + parallelized. The host-weight DBG dump above
-    //    ran on the pre-narrowing bytes, so its numbers are unchanged. ──
-    #[cfg(feature = "spyre-hw")]
-    {
-        use rayon::prelude::*;
-        let _t_cvt = std::time::Instant::now();
-        // DIRECT bf16/f32 → f16, no intermediate f32 Vec (per /tmp/zoo). The SOURCE is
-        // read byte-wise (`as_chunks` + `from_le_bytes`) and the DESTINATION is a fresh
-        // mapping, converted with a SIMD-friendly parallel zip ACROSS ELEMENTS — so the two
-        // huge embed/lm_head tensors get all cores too, not one core each. Byte-wise
-        // source reads are the law, not a nicety: a bf16 weight can be a VIEW of its
-        // mmap (the zero-copy load), whose tensor offsets carry no alignment guarantee;
-        // on LE the byte-wise read is the aligned cast, byte-identical. The rewrite
-        // MATERIALIZES (a transform's product is owned — a `View` cannot be written
-        // through), so every bf16 weight leaves this pass a `Mapped` f16 buffer: the
-        // wave's products die by `munmap`, never into an allocator's arenas.
-        // Byte-identical to half::f16::from_f32(x.to_f32()).
-        weights
-            .par_iter_mut()
-            .try_for_each(|(_, bytes, dt, _)| -> ExecutorResult<()> {
-                match *dt {
-                    SDType::F16 => {}
-                    SDType::BF16 => {
-                        let n = bytes.len() / 2;
-                        let mut out = scratchy_target_spyre::host_buf::HostBuf::zeroed(n * 2)
-                            .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
-                        let src = bytes.as_slice();
-                        {
-                            let dst = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    out.as_mut_ptr() as *mut half::f16,
-                                    n,
-                                )
-                            };
-                            dst.par_iter_mut()
-                                .zip(src.as_chunks::<2>().0.par_iter())
-                                .for_each(|(o, c)| {
-                                    *o =
-                                        half::f16::from_f32(half::bf16::from_le_bytes(*c).to_f32());
-                                });
-                        }
-                        *bytes = HostBytes::Mapped(out);
-                        *dt = SDType::F16;
-                    }
-                    // fp8 weight STAYS 1 byte — do NOT narrow to f16. The `other` arm's bytes_to_f32→f16
-                    // would DEQUANT the fp8 weight on load (the reward-hack: fp16 inference mislabeled as
-                    // fp8, zero bandwidth win). The 1-byte fp8 weight is staged verbatim at the 128-lane
-                    // stick and read 1-byte by matmulfp8 — the real W8A8 win. (byte-identical for dense.)
-                    SDType::Fp8E4m3 => {}
-                    other => {
-                        let f32v = bytes_to_f32(bytes.as_slice(), other);
-                        let mut out =
-                            scratchy_target_spyre::host_buf::HostBuf::zeroed(f32v.len() * 2)
-                                .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
-                        for (i, &v) in f32v.iter().enumerate() {
-                            out[i * 2..i * 2 + 2]
-                                .copy_from_slice(&half::f16::from_f32(v).to_le_bytes());
-                        }
-                        *bytes = HostBytes::Mapped(out);
-                        *dt = SDType::F16;
-                    }
-                }
-                Ok(())
-            })?;
-        tracing::debug!(
-            "[timing]   ↳ bf16→f16 narrow took {:.2}s",
-            _t_cvt.elapsed().as_secs_f64()
-        );
     }
     // ── THE SCALARMUL WEIGHT FOLD'S RUNTIME HALF. Runs AFTER the narrowing on the card (so the
     //    multiply lands on the final f16 bytes — one rounding) and on the source dtype on the
@@ -1176,49 +1130,18 @@ impl SpyreWorker {
         );
         // ⭐ ONE WEIGHT SET PER CARD: a world of one stages every weight whole; rank `r` of a sharded
         // world stages its share of each, by the slice law the analysis derived for that source.
+        // Each rank's weights are FEEDS ([`weight_feeds`]): its boot stream cuts and stages each
+        // share when it reaches the weight, so no share exists ahead of its walk.
         #[cfg(feature = "spyre-hw")]
-        let weights: scratchy_target_spyre::bundle_code::collective::PerRank<
-            World,
-            Vec<StagedWeight>,
-        > = match sharded {
-            None => {
-                let mut whole = Some(stage_bound_weights(
-                    &bound,
-                    &wirings.decode,
-                    None,
-                    Some(gw.allocator_mut()),
-                )?);
-                // A world with no sharded forward is a world of one: its one rank takes it.
-                scratchy_target_spyre::bundle_code::collective::PerRank::from_fn(|_| {
-                    whole.take().unwrap_or_default()
-                })
-            }
-            Some(forward) => {
-                // ⭐ ONE PASS OVER THE CHECKPOINT, THEN EVERY RANK'S WALK AT ONCE. The scatter
-                // cut reads each source exactly once, in source order, one thread per weight,
-                // and hands every rank its shares ([`scatter_cut_all_ranks`] — the per-rank
-                // cuts it replaces each walked the whole source, and the ranks without the
-                // allocator's store slot materialized each whole tensor first). Each rank's
-                // walk then stages its own shares into its own shadow — independent (measured
-                // at tp/8: 4.0 s as eight sequential walks, each ~the single-card wall) — one
-                // thread per rank (`each_rank_parallel`), its shares crossing as its own
-                // input, never a shared `&mut`.
-                let shares = share_bound_weights(&bound, gw.allocator_mut());
-                let t_cut = std::time::Instant::now();
-                let cut = scatter_cut_all_ranks(forward, &one_rank.decode, &bound, shares)?;
-                tracing::info!(
-                    "[weights] scatter cut every rank's share of {} weight(s) took {:.2}s",
-                    bound.len(),
-                    t_cut.elapsed().as_secs_f64()
-                );
-                scratchy_target_spyre_card::sdsc_runner::each_rank_parallel(cut, |_me, shares| {
-                    stage_bound_weights(&bound, &wirings.decode, Some(shares.into_iter()), None)
-                })?
-            }
-        };
+        let weights = weight_feeds(
+            &bound,
+            &wirings.decode,
+            sharded.map(|forward| (forward, &one_rank.decode)),
+            gw.allocator_mut(),
+        )?;
         #[cfg(feature = "spyre-hw")]
         tracing::info!(
-            "[weights] staged {} weight(s) on each of {} card(s)",
+            "[weights] fed {} weight(s) on each of {} card(s)",
             weights.first().len(),
             <World as scratchy_target_spyre::bundle_code::collective::World>::RANKS
         );

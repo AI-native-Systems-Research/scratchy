@@ -10,10 +10,9 @@
 //! stride_map `[64, out, 1]` → device(t,i,s) = host(i, t·64+s), the contiguous out-stick-tile
 //! layout. No hardcoded geometry.
 //!
-//! 🛑 THIS IS A PORT, so it reproduces the original walk exactly, including the run-length fast path:
-//! when the INNERMOST device axis is contiguous in the source (`stride_map[rank-1] == 1`), a whole
-//! row is one contiguous source run — the offset is computed once per ROW and the row is a
-//! `memcpy`/row-convert, so the odometer turns over `total/inner` times instead of `total`.
+//! The output is the original walk's byte for byte, for every stride map: one law (device
+//! element `lin` reads host `Σ coord·stride`), walked in device order a row at a time with the
+//! host offset carried, the rows cut into pieces that run in parallel ([`stage_weight`]).
 
 use crate::sen_convert::{IeeeF16, ieee_to_sen};
 
@@ -39,6 +38,14 @@ impl Element {
             _ => None,
         }
     }
+
+    /// The bytes one element of this width occupies, on both sides of the walk.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Element::Fp8 => 1,
+            Element::F16 => 2,
+        }
+    }
 }
 
 /// One weight's device-tile walk: (device extent, host-element stride) per device axis —
@@ -51,122 +58,20 @@ pub struct RetileWalk<'a> {
     pub axes: &'a [(u64, u64)],
 }
 
-/// The staging-arm verdict, stated per weight by the bake — see [`crate::bundle_code::WalkArm`].
-/// Re-exported here so the walker's law and the artifact's field name one type.
-pub use crate::bundle_code::WalkArm;
-
 impl<'a> RetileWalk<'a> {
     /// Total device elements = prod(extents).
     pub fn total_elems(&self) -> usize {
         self.axes.iter().map(|&(e, _)| e).product::<u64>() as usize
     }
 
-    fn inner(&self) -> usize {
-        self.axes.last().map(|&(e, _)| e).unwrap_or(1) as usize
-    }
-
-    /// The walk's own contiguity statement: the innermost device axis is a run of consecutive
-    /// host elements (innermost stride 1, extent > 1), so the walk can copy whole rows.
-    pub(crate) fn inner_contig(&self) -> bool {
-        let inner = self.inner();
-        !self.axes.is_empty() && self.axes.last().map(|&(_, s)| s) == Some(1) && inner > 1
-    }
-
-    /// Host element offset for the device coordinate `coord` (dot with the strides, excluding
-    /// the last `skip_tail` axes — the fast path computes per-row offsets with the innermost
-    /// axis at 0).
-    fn host_off(&self, coord: &[u64], skip_tail: usize) -> usize {
-        coord
-            .iter()
-            .zip(self.axes.iter().map(|&(_, s)| s))
-            .take(coord.len() - skip_tail)
-            .map(|(&c, s)| c * s)
-            .sum::<u64>() as usize
-    }
-
-    /// Odometer increment over the leading `rank - skip_tail` axes; the C++ walk's carry loop.
-    fn advance(&self, coord: &mut [u64], skip_tail: usize) {
-        for r in (0..coord.len() - skip_tail).rev() {
-            coord[r] += 1;
-            if coord[r] < self.axes[r].0 {
-                break;
-            }
-            coord[r] = 0;
+    /// The walk as rows: the innermost device axis's (extent, host stride) — a row — and the
+    /// outer axes the rows step over. A rank-0 walk is one row of one element at host 0.
+    fn rows(&self) -> ((usize, usize), &'a [(u64, u64)]) {
+        match self.axes.split_last() {
+            Some((&(run, hstep), outer)) => ((run as usize, hstep as usize), outer),
+            None => ((1, 1), &[]),
         }
     }
-
-    /// The walk's axes in HOST-SCAN order (ascending stride), when the stride map is a
-    /// mixed-radix PERMUTATION: each axis's stride equals the product of the extents of every
-    /// smaller-stride axis. Positional notation then makes the host offsets EXACTLY `0..total`
-    /// in that order — the whole tensor is one linear host scan, and only the device side
-    /// needs coordinate math (incremental; no per-element dot product, no per-row odometer
-    /// over the full rank). This is the boot walks' own law, not a special case: the measured
-    /// table (`SCRATCHY_SDSC_STAGE_TIME`, 2b fp8) shows every slow walk — the 280 fp8 items
-    /// at 0.33 GB/s/thread whose "row copy" is TWO BYTES (`[128,1024,64,2]` /
-    /// `[131072,2,2048,1]`) and the 200 MiB f16 embedding walked per-element
-    /// (`[800,2048,64]` / `[131072,1,2048]`) — satisfies strides==products exactly. A walk
-    /// with gather/broadcast structure (repeated or gapped strides) is NOT a permutation and
-    /// takes the arms below.
-    pub fn permutation(&self) -> Option<Vec<usize>> {
-        if self.axes.is_empty() {
-            return None; // rank-0: one element, host[0] → dev[0]; the per-element arm's case
-        }
-        let mut order: Vec<usize> = (0..self.axes.len()).collect();
-        order.sort_by_key(|&i| self.axes[i].1);
-        let mut run = 1u64;
-        for &ax in &order {
-            if self.axes[ax].1 != run {
-                return None;
-            }
-            run = run.saturating_mul(self.axes[ax].0);
-        }
-        Some(order)
-    }
-
-    /// Which arm stages this walk — ONE statement, and it carries its own order: the bake
-    /// reads it to state [`crate::bundle_code::KernelWeight::arm`], and the boot dispatches on
-    /// it. `stage_weight_tiled` follows it too, for callers that hold a walk but not a bundle.
-    pub fn arm(&self) -> WalkArm<'static> {
-        if let Some(order) = self.permutation() {
-            assert!(
-                order.len() <= u8::MAX as usize,
-                "a rank-{} walk exceeds the axis order's u8",
-                order.len()
-            );
-            WalkArm::Permutation {
-                order: std::borrow::Cow::Owned(order.iter().map(|&i| i as u8).collect()),
-            }
-        } else if self.inner_contig() {
-            WalkArm::InnerContig
-        } else {
-            WalkArm::PerElement
-        }
-    }
-}
-
-/// Increment the odometer over the OUTER axes (host-scan order, `order[1..]`), adjusting the
-/// device offset INCREMENTALLY: `dev_stride[ax]` per step, minus the axis's whole span on
-/// carry. Returns false when every axis has wrapped — the walk is complete. `d` is always
-/// the device offset of the current outer coordinate at inner coordinate 0, so the caller's
-/// block/stride loop can key off it directly.
-fn advance_outer(
-    coord: &mut [u64],
-    d: &mut usize,
-    order: &[u8],
-    dev_stride: &[u64],
-    axes: &[(u64, u64)],
-) -> bool {
-    for &ax in order.iter().skip(1) {
-        let ax = ax as usize;
-        coord[ax] += 1;
-        *d += dev_stride[ax] as usize;
-        if coord[ax] < axes[ax].0 {
-            return true;
-        }
-        coord[ax] = 0;
-        *d -= dev_stride[ax] as usize * axes[ax].0 as usize;
-    }
-    false
 }
 
 /// Fixtures and harnesses spell walks the way the emitter does — an extent list, then a
@@ -176,160 +81,77 @@ fn axes_of(ds: &[u64], sm: &[u64]) -> Vec<(u64, u64)> {
     ds.iter().zip(sm).map(|(&d, &s)| (d, s)).collect()
 }
 
-/// Stage one weight through the walk-holder's entry: read `host` (the on-disk layout, IEEE-fp16
-/// or fp8 bytes) and write `dev` (the device tile layout, SEN bytes) via the descriptor's pure
-/// walk, on the arm the walk's own law states. The BOOT does not come through here — it holds
-/// the bake's stated arm and dispatches each arm's walker directly; this entry is for callers
-/// that hold a walk but not a bundle (fixtures, proofs).
+/// The device bytes one parallel piece of a walk writes, at most — a hand-tuned constant: a
+/// piece is whole device rows, and a row wider than this is a piece of its own. Small enough
+/// that one weight's walk spreads over every core, large enough that a piece's start (one
+/// mixed-radix decode of its first row) is noise against its copy.
+const WALK_PIECE_BYTES: usize = 1 << 20;
+
+/// ⭐ THE STAGING WALK: read `host` (the on-disk layout, IEEE-fp16 or fp8 bytes) and write `dev`
+/// (the device tile layout, SEN bytes), element `lin` of the device reading host element
+/// `Σ coord·stride` — every stride map, one law. The device is written in order, ROW by row (a
+/// row is the innermost device axis): a row whose host elements are consecutive (innermost
+/// stride 1) is one block copy/convert, any other a strided gather, and the host offset of the
+/// next row is carried incrementally (a stride per step, an axis's whole span on carry) — no
+/// dot product per row or element. The rows are cut into pieces of [`WALK_PIECE_BYTES`] and
+/// the pieces run in parallel ([`walk_rows`]): each piece is a contiguous run of `dev`, so the
+/// pieces' writes are disjoint by construction.
 ///
-/// `host` and `dev` are in ELEMENTS of `elem` width: both must hold `walk.total_elems()`
-/// elements (the caller has already validated the host size against prod(extents), which for
-/// a permutation walk bounds every host offset).
-pub fn stage_weight_tiled(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
-    match walk.arm() {
-        WalkArm::Permutation { order } => stage_weight_permuted(host, dev, walk.axes, &order, elem),
-        WalkArm::InnerContig => stage_weight_rows(host, dev, walk, elem),
-        WalkArm::PerElement => stage_weight_per_element(host, dev, walk, elem),
-    }
+/// `host` and `dev` are in ELEMENTS of `elem` width: `dev` holds `walk.total_elems()` of them
+/// and `host` every offset the walk reaches (the caller has measured it against its fit).
+pub fn stage_weight(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
+    use rayon::prelude::*;
+    let ((run, _), _) = walk.rows();
+    let row = run * elem.bytes();
+    let piece_rows = (WALK_PIECE_BYTES / row.max(1)).max(1);
+    dev[..walk.total_elems() * elem.bytes()]
+        .par_chunks_mut((piece_rows * row).max(1))
+        .enumerate()
+        .for_each(|(i, out)| walk_rows(host, out, walk, i * piece_rows, elem));
 }
 
-/// The inner-contiguous arm ([`RetileWalk::inner_contig`]): the innermost device axis is a run
-/// of consecutive host elements, so the walk computes one host offset per ROW (dot product
-/// excluding the innermost axis) and copies/converts the whole row — an odometer step per row,
-/// not per element.
-pub fn stage_weight_rows(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
-    let total = walk.total_elems();
-    let inner = walk.inner();
-    let mut coord = vec![0u64; walk.axes.len()];
-    match elem {
-        Element::Fp8 => {
-            let mut lin = 0;
-            while lin < total {
-                let hoff = walk.host_off(&coord, 1);
-                dev[lin..lin + inner].copy_from_slice(&host[hoff..hoff + inner]);
-                walk.advance(&mut coord, 1);
-                lin += inner;
-            }
-        }
-        Element::F16 => {
-            // Reinterpret both buffers as 16-bit elements (the FFI hands byte pointers; the safe
-            // callers hand properly-sized slices).
-            let h: Vec<u16> = host
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
-            let mut lin = 0;
-            while lin < total {
-                let hoff = walk.host_off(&coord, 1);
-                for j in 0..inner {
-                    let v = conv(h[hoff + j]).to_le_bytes();
-                    dev[(lin + j) * 2..(lin + j) * 2 + 2].copy_from_slice(&v);
-                }
-                walk.advance(&mut coord, 1);
-                lin += inner;
-            }
-        }
+/// The walk's rows from device row `first` on, written into `out` (exactly the rows it holds):
+/// the first row's coordinate over the outer axes is `first` in their mixed radix, its host
+/// offset the dot product of that coordinate once, and every later row's offset carried
+/// incrementally. [`stage_weight`] runs it over each of its pieces; a whole walk is the piece
+/// that starts at row 0.
+fn walk_rows(host: &[u8], out: &mut [u8], walk: RetileWalk<'_>, first: usize, elem: Element) {
+    let ((run, hstep), outer) = walk.rows();
+    let mut coord = vec![0u64; outer.len()];
+    let mut rest = first as u64;
+    for (c, &(extent, _)) in coord.iter_mut().zip(outer).rev() {
+        *c = rest % extent;
+        rest /= extent;
     }
-}
-
-/// The per-element arm — the reference walk: a dot product and an odometer step per element.
-/// What every walk reduces to when no faster law holds (gather/broadcast structure, gapped or
-/// repeated strides).
-pub fn stage_weight_per_element(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
-    let total = walk.total_elems();
-    let mut coord = vec![0u64; walk.axes.len()];
-    match elem {
-        Element::Fp8 => {
-            for d in dev.iter_mut().take(total) {
-                let hoff = walk.host_off(&coord, 0);
-                *d = host[hoff];
-                walk.advance(&mut coord, 0);
-            }
-        }
-        Element::F16 => {
-            let h: Vec<u16> = host
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| u16::from_le_bytes(*c))
-                .collect();
-            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
-            for lin in 0..total {
-                let hoff = walk.host_off(&coord, 0);
-                let v = conv(h[hoff]).to_le_bytes();
-                dev[lin * 2..lin * 2 + 2].copy_from_slice(&v);
-                walk.advance(&mut coord, 0);
-            }
-        }
-    }
-}
-
-/// The permutation walk ([`RetileWalk::permutation`]): the host is ONE linear scan (offsets
-/// `0..total` in `order`'s mixed-radix order), and the device offset is carried incrementally
-/// by [`advance_outer`] — `dev_stride[ax]` per outer step, the axis's whole span subtracted on
-/// carry. The host-innermost axis (`order[0]`) is the inner run: when its device stride is 1
-/// the run is contiguous on BOTH sides and copies/converts as one block; otherwise the run's
-/// device positions step by `dev_stride[order[0]]` and the loop writes them element-wise —
-/// still no dot product, still no full-rank odometer.
-///
-/// `order` is the arm's own host-scan axis order ([`crate::bundle_code::WalkArm::Permutation`],
-/// u8 axis indices); `stage_weight_tiled` derives it for callers without a bundle.
-pub fn stage_weight_permuted(
-    host: &[u8],
-    dev: &mut [u8],
-    axes: &[(u64, u64)],
-    order: &[u8],
-    elem: Element,
-) {
-    let rank = axes.len();
-    // Device row-major stride per axis: the last axis is 1, each earlier axis the product of
-    // the extents after it.
-    let mut dev_stride = vec![1u64; rank];
-    for i in (0..rank.saturating_sub(1)).rev() {
-        dev_stride[i] = dev_stride[i + 1] * axes[i + 1].0;
-    }
-    let inner = order[0] as usize;
-    let run = axes[inner].0 as usize;
-    let block = dev_stride[inner] == 1;
-    let dstep = dev_stride[inner] as usize;
-    let mut coord = vec![0u64; rank];
-    let mut h = 0usize; // host ELEMENT offset — linear
-    let mut d = 0usize; // device ELEMENT offset — incremental, base of the inner run
-    loop {
-        if block {
-            match elem {
-                Element::Fp8 => dev[d..d + run].copy_from_slice(&host[h..h + run]),
-                Element::F16 => {
-                    for j in 0..run {
-                        let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
-                        let v = ieee_to_sen(IeeeF16(x)).0;
-                        dev[(d + j) * 2..(d + j) * 2 + 2].copy_from_slice(&v.to_le_bytes());
-                    }
+    let mut h: usize = coord
+        .iter()
+        .zip(outer)
+        .map(|(&c, &(_, stride))| (c * stride) as usize)
+        .sum();
+    for row in out.chunks_exact_mut(run * elem.bytes()) {
+        match (elem, hstep) {
+            (Element::Fp8, 1) => row.copy_from_slice(&host[h..h + run]),
+            (Element::Fp8, _) => {
+                for (j, d) in row.iter_mut().enumerate() {
+                    *d = host[h + j * hstep];
                 }
             }
-        } else {
-            match elem {
-                Element::Fp8 => {
-                    for j in 0..run {
-                        dev[d + j * dstep] = host[h + j];
-                    }
-                }
-                Element::F16 => {
-                    for j in 0..run {
-                        let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
-                        let v = ieee_to_sen(IeeeF16(x)).0;
-                        let at = (d + j * dstep) * 2;
-                        dev[at..at + 2].copy_from_slice(&v.to_le_bytes());
-                    }
+            (Element::F16, _) => {
+                for (j, d) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let at = (h + j * hstep) * 2;
+                    let x = u16::from_le_bytes([host[at], host[at + 1]]);
+                    *d = ieee_to_sen(IeeeF16(x)).0.to_le_bytes();
                 }
             }
         }
-        h += run;
-        if !advance_outer(&mut coord, &mut d, order, &dev_stride, axes) {
-            break;
+        for (c, &(extent, stride)) in coord.iter_mut().zip(outer).rev() {
+            *c += 1;
+            h += stride as usize;
+            if *c < extent {
+                break;
+            }
+            *c = 0;
+            h -= (stride * extent) as usize;
         }
     }
 }
@@ -343,13 +165,9 @@ mod kani_proofs {
 
     /// Reference walk: per-element dot-product offset, no fast path — definitionally the layout.
     fn naive(host: &[u8], walk: RetileWalk<'_>, elem: Element) -> Vec<u8> {
-        let wl = match elem {
-            Element::Fp8 => 1,
-            Element::F16 => 2,
-        };
         let total = walk.total_elems();
-        let mut dev = vec![0u8; total * wl];
-        let rank = walk.device_size.len();
+        let mut dev = vec![0u8; total * elem.bytes()];
+        let rank = walk.axes.len();
         let mut coord = vec![0u64; rank];
         for lin in 0..total {
             let hoff: usize = coord
@@ -367,7 +185,7 @@ mod kani_proofs {
             }
             for r in (0..rank).rev() {
                 coord[r] += 1;
-                if coord[r] < walk.device_size[r] {
+                if coord[r] < walk.axes[r].0 {
                     break;
                 }
                 coord[r] = 0;
@@ -376,10 +194,25 @@ mod kani_proofs {
         dev
     }
 
-    /// The run-length fast path (`stride_map[last]==1` ⇒ per-ROW offset + contiguous run) produces
-    /// BYTE-IDENTICAL output to the per-element definition, for every rank-3 shape/stride within
-    /// bounds — including shapes that don't take the fast path at all, and with no OOB access
-    /// (an OOB index would be a Kani failure). fp8 exercises the memcpy run.
+    /// The walk cut at device row `cut` — `walk_rows` over rows `[0, cut)` from row 0, then over
+    /// the rest from row `cut` — exactly as [`stage_weight`] runs its pieces (rayon aside, which
+    /// Kani does not model: the pieces are disjoint `dev` chunks, so their order is not in the
+    /// claim).
+    fn cut_walk(host: &[u8], walk: RetileWalk<'_>, elem: Element, cut: usize) -> Vec<u8> {
+        let ((run, _), _) = walk.rows();
+        let row = run * elem.bytes();
+        let mut dev = vec![0u8; walk.total_elems() * elem.bytes()];
+        let (head, tail) = dev.split_at_mut(cut * row);
+        walk_rows(host, head, walk, 0, elem);
+        walk_rows(host, tail, walk, cut, elem);
+        dev
+    }
+
+    /// The row walk, cut at ANY row, produces BYTE-IDENTICAL output to the per-element
+    /// definition, for every rank-3 shape/stride within bounds — a piece's start decoded from
+    /// its row number lands where the carried walk would have, and no stride map reads out of
+    /// bounds (an OOB index would be a Kani failure). fp8 exercises the block copy (innermost
+    /// stride 1) and the gather (any other).
     #[kani::proof]
     #[kani::unwind(30)]
     fn fast_path_equals_naive_fp8() {
@@ -399,13 +232,16 @@ mod kani_proofs {
         let host: Vec<u8> = (0..max_off as u8).collect();
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
-        let mut dev = vec![0u8; walk.total_elems()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
-        assert_eq!(dev, naive(&host, walk, Element::Fp8));
+        let cut: usize = kani::any();
+        kani::assume(cut <= (ds[0] * ds[1]) as usize);
+        assert_eq!(
+            cut_walk(&host, walk, Element::Fp8, cut),
+            naive(&host, walk, Element::Fp8)
+        );
     }
 
-    /// Same equivalence for the f16 branch (row-convert fast path vs per-element convert), over
-    /// symbolic rank-2 shapes and symbolic element bits.
+    /// Same equivalence for the f16 branch (row convert vs per-element convert), over symbolic
+    /// rank-2 shapes, a symbolic cut and symbolic element bits.
     #[kani::proof]
     #[kani::unwind(12)]
     fn fast_path_equals_naive_f16() {
@@ -427,9 +263,12 @@ mod kani_proofs {
         }
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
-        let mut dev = vec![0u8; walk.total_elems() * 2];
-        stage_weight_tiled(&host, &mut dev, walk, Element::F16);
-        assert_eq!(dev, naive(&host, walk, Element::F16));
+        let cut: usize = kani::any();
+        kani::assume(cut <= ds[0] as usize);
+        assert_eq!(
+            cut_walk(&host, walk, Element::F16, cut),
+            naive(&host, walk, Element::F16)
+        );
     }
 }
 
@@ -486,7 +325,7 @@ mod tests {
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::F16);
+        stage_weight(&host, &mut dev, walk, Element::F16);
         assert_eq!(dev, naive(&host, walk, Element::F16));
         // spot-check the permutation itself: device(t=1, i=2, s=3) = host(i=2, o=1·4+3=7)
         let lin = ((inn + 2) * stick + 3) as usize;
@@ -495,120 +334,105 @@ mod tests {
         assert_eq!(u16::from_le_bytes([dev[lin * 2], dev[lin * 2 + 1]]), want);
     }
 
-    /// ⭐ THE PERMUTATION SCAN — the 2b boot walks' own law, pinned at the measured shape's
-    /// structure: the fp8 packed-tile walk `[n/64, k/2, 64, 2]` / `[64k, 2, k, 1]` whose
-    /// "row copy" was TWO BYTES (a dot product and a 4-axis odometer per 2 bytes, 0.33 GB/s
-    /// per thread, 280 items / 2320 MiB on the card). Strides==products exactly ⇒ the host is
-    /// one linear scan; the scan must equal the naive walk. Scaled to keep the test fast —
-    /// the stride law is the claim, not the magnitude.
+    /// The fp8 packed-tile walk `[n/64, k/2, 64, 2]` / `[64k, 2, k, 1]` — the boot's commonest
+    /// walk, a row of TWO BYTES (innermost stride 1: a block copy per row). Scaled to keep the
+    /// test fast — the stride law is the claim, not the magnitude.
     #[test]
-    fn permutation_scan_matches_naive_fp8() {
+    fn packed_tile_walk_matches_naive_fp8() {
         let ds = [4u64, 8, 4, 2];
         let sm = [64u64, 2, 16, 1];
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
-        assert_eq!(
-            walk.arm(),
-            WalkArm::Permutation {
-                order: std::borrow::Cow::Owned(vec![3, 1, 2, 0])
-            }
-        );
         // Distinct bytes: identity is host offset — a wrong law reads a different byte.
         let host: Vec<u8> = (0..ds.iter().product::<u64>() as usize)
             .map(|x| (x % 251) as u8)
             .collect();
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
         assert_eq!(dev, naive(&host, walk, Element::Fp8));
     }
 
-    /// The STRIDED permutation arm — the f16 embedding's shape (`t726`, 200 MiB walked
-    /// per-element on the card): `[800, 2048, 64]` / `[131072, 1, 2048]`, where the
-    /// host-innermost axis (stride 1, extent 2048) has DEVICE stride 64, so the scan writes
-    /// a strided run. Scaled; both element widths.
+    /// The f16 embedding's shape `[800, 2048, 64]` / `[131072, 1, 2048]`: the innermost device
+    /// axis has host stride 2048, so every row is a strided gather. Scaled; both widths.
     #[test]
-    fn strided_permutation_scan_matches_naive() {
+    fn strided_row_walk_matches_naive() {
         let ds = [3u64, 4, 2];
         let sm = [8u64, 1, 4];
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
-        assert_eq!(
-            walk.arm(),
-            WalkArm::Permutation {
-                order: std::borrow::Cow::Owned(vec![1, 2, 0])
-            }
-        );
-        // device stride of the host-innermost axis (axis 1) is 2 ≠ 1 ⇒ the strided arm.
         let host8: Vec<u8> = (0..24u8).collect();
         let mut dev8 = vec![0u8; 24];
-        stage_weight_tiled(&host8, &mut dev8, walk, Element::Fp8);
+        stage_weight(&host8, &mut dev8, walk, Element::Fp8);
         assert_eq!(dev8, naive(&host8, walk, Element::Fp8));
 
         let host16: Vec<u8> = (0..24u16)
             .flat_map(|i| (0x4000 + i).to_le_bytes())
             .collect();
         let mut dev16 = vec![0u8; 48];
-        stage_weight_tiled(&host16, &mut dev16, walk, Element::F16);
+        stage_weight(&host16, &mut dev16, walk, Element::F16);
         assert_eq!(dev16, naive(&host16, walk, Element::F16));
     }
 
-    /// The CONTIGUOUS-BLOCK f16 arm — the scan's other half: the host-innermost axis (stride 1,
-    /// extent 2) is also the DEVICE-LAST axis (`dev_stride == 1`), so each inner run is contiguous
-    /// on both sides and converts as one block. The fp8 packed tile's shape with f16 elements:
-    /// no granite-2b walk lands here (measured: its f16 permutation items are all the strided
-    /// arm — the shapes are in the stage-time table), so this fixture is the arm's coverage.
+    /// The packed tile's shape with f16 elements: every row converts through `ieee_to_sen`
+    /// exactly as the naive walk converts it.
     #[test]
-    fn contiguous_block_permutation_scan_matches_naive_f16() {
+    fn packed_tile_walk_matches_naive_f16() {
         let ds = [4u64, 8, 4, 2];
         let sm = [64u64, 2, 16, 1];
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
-        assert_eq!(
-            walk.arm(),
-            WalkArm::Permutation {
-                order: std::borrow::Cow::Owned(vec![3, 1, 2, 0])
-            }
-        );
-        // Distinct finite fp16 values: the convert is in the claim, so every element must
-        // round-trip through ieee_to_sen exactly as the naive walk converts it.
         let host: Vec<u8> = (0..ds.iter().product::<u64>() as u16)
             .flat_map(|i| (0x3C00 + i).to_le_bytes())
             .collect();
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::F16);
+        stage_weight(&host, &mut dev, walk, Element::F16);
         assert_eq!(dev, naive(&host, walk, Element::F16));
     }
 
-    /// A NEAR-MISS is LEFT UNCLAIMED: one stride off the mixed-radix law and the walk is not
-    /// a permutation — it must fall to the older arms (here the inner-contig row-copy, and
-    /// with a non-1 tail stride the per-element walk) and still equal the naive walk. A walk
-    /// with gather/broadcast structure can never take the scan.
+    /// Stride maps that are no permutation of the host — a gapped stride, a broadcast (two
+    /// axes at stride 1), a non-1 innermost stride — are the same law and stage exactly the
+    /// naive walk. The host stays whole: such a walk can reach offsets past its total, so
+    /// neither the walker nor the naive reference may be handed a slice.
     #[test]
-    fn a_near_miss_permutation_falls_to_the_older_arms() {
+    fn gapped_broadcast_and_strided_tail_walks_match_naive() {
         let ds = [4u64, 8, 4, 2];
-        // Off by one on axis 2: 17 where the mixed-radix law says 16.
-        let miss_sm = [64u64, 2, 17, 1];
-        let miss_axes = axes_of(&ds, &miss_sm);
-        let miss = RetileWalk { axes: &miss_axes };
-        assert_eq!(miss.arm(), WalkArm::InnerContig);
-        // A broadcast stride (two axes at stride 1) is not a permutation either.
+        let miss_axes = axes_of(&ds, &[64u64, 2, 17, 1]);
         let bcast_axes = axes_of(&[4u64, 8, 4], &[32u64, 1, 1]);
-        let bcast = RetileWalk { axes: &bcast_axes };
-        assert_eq!(bcast.arm(), WalkArm::InnerContig);
-        // A non-1 innermost stride: per-element.
         let tail_axes = axes_of(&[4u64, 8, 4, 2], &[64u64, 2, 16, 3]);
-        let tail = RetileWalk { axes: &tail_axes };
-        assert_eq!(tail.arm(), WalkArm::PerElement);
-        // And each of them still stages exactly the naive walk. The host stays whole: a
-        // near-miss walk can reach offsets past total (that is exactly what makes it not a
-        // permutation), so neither the walker nor the naive reference may be handed a slice.
         let host: Vec<u8> = (0..1024usize).map(|x| (x % 251) as u8).collect();
-        for walk in [&miss, &bcast, &tail] {
-            let total = walk.total_elems();
-            let mut dev = vec![0u8; total];
-            stage_weight_tiled(&host, &mut dev, *walk, Element::Fp8);
-            assert_eq!(dev, naive(&host, *walk, Element::Fp8));
+        for axes in [&miss_axes, &bcast_axes, &tail_axes] {
+            let walk = RetileWalk { axes };
+            let mut dev = vec![0u8; walk.total_elems()];
+            stage_weight(&host, &mut dev, walk, Element::Fp8);
+            assert_eq!(dev, naive(&host, walk, Element::Fp8));
         }
+    }
+
+    /// A walk of many pieces: 4 MiB of fp8 packed tiles, so [`stage_weight`] cuts it into
+    /// several [`WALK_PIECE_BYTES`] pieces whose first rows fall mid-axis on every outer axis —
+    /// each piece's decoded start must land where the carried walk would have.
+    #[test]
+    fn a_walk_of_many_pieces_matches_naive() {
+        let (n, k) = (64u64 * 16, 4096u64);
+        let ds = [n / 64, k / 2, 64, 2];
+        let sm = [64 * k, 2, k, 1];
+        let walk_axes = axes_of(&ds, &sm);
+        let walk = RetileWalk { axes: &walk_axes };
+        assert!(walk.total_elems() > 3 * WALK_PIECE_BYTES);
+        let host: Vec<u8> = (0..walk.total_elems()).map(|x| (x % 251) as u8).collect();
+        let mut dev = vec![0u8; host.len()];
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
+        assert_eq!(dev, naive(&host, walk, Element::Fp8));
+    }
+
+    /// A rank-0 walk is one element: host 0 → device 0.
+    #[test]
+    fn a_rank_zero_walk_stages_its_one_element() {
+        let walk = RetileWalk { axes: &[] };
+        let host = 0x3C00u16.to_le_bytes();
+        let mut dev = [0u8; 2];
+        stage_weight(&host, &mut dev, walk, Element::F16);
+        assert_eq!(dev, ieee_to_sen(IeeeF16(0x3C00)).0.to_le_bytes());
     }
 
     /// fp8 is a VERBATIM byte gather — no conversion.
@@ -620,7 +444,7 @@ mod tests {
         let walk_axes = axes_of(&ds, &sm);
         let walk = RetileWalk { axes: &walk_axes };
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
         assert_eq!(dev, naive(&host, walk, Element::Fp8));
         let mut sorted = dev.clone();
         sorted.sort_unstable();
@@ -639,14 +463,14 @@ mod tests {
         let walk = RetileWalk { axes: &walk_axes };
         let host8: Vec<u8> = (0..16u8).collect();
         let mut dev8 = vec![0u8; 16];
-        stage_weight_tiled(&host8, &mut dev8, walk, Element::Fp8);
+        stage_weight(&host8, &mut dev8, walk, Element::Fp8);
         assert_eq!(dev8, naive(&host8, walk, Element::Fp8));
 
         let host16: Vec<u8> = (0..16u16)
             .flat_map(|i| (0x4000 + i).to_le_bytes())
             .collect();
         let mut dev16 = vec![0u8; 32];
-        stage_weight_tiled(&host16, &mut dev16, walk, Element::F16);
+        stage_weight(&host16, &mut dev16, walk, Element::F16);
         assert_eq!(dev16, naive(&host16, walk, Element::F16));
     }
 
@@ -687,8 +511,8 @@ mod tests {
         assert_eq!(norm.total_elems(), perm.total_elems());
         let mut norm_dev = vec![0u8; norm.total_elems()];
         let mut perm_dev = vec![0u8; perm.total_elems()];
-        stage_weight_tiled(&host, &mut norm_dev, norm, Element::Fp8);
-        stage_weight_tiled(&host, &mut perm_dev, perm, Element::Fp8);
+        stage_weight(&host, &mut norm_dev, norm, Element::Fp8);
+        stage_weight(&host, &mut perm_dev, perm, Element::Fp8);
 
         // The KERNEL-VIEW linear offset — the same addressing for both buffers, which is the
         // "the device program is untouched" half of the claim.
@@ -764,8 +588,8 @@ mod tests {
         let perm = RetileWalk { axes: &perm_axes };
         let mut norm_dev = vec![0u8; norm.total_elems()];
         let mut perm_dev = vec![0u8; perm.total_elems()];
-        stage_weight_tiled(&host, &mut norm_dev, norm, Element::Fp8);
-        stage_weight_tiled(&host, &mut perm_dev, perm, Element::Fp8);
+        stage_weight(&host, &mut norm_dev, norm, Element::Fp8);
+        stage_weight(&host, &mut perm_dev, perm, Element::Fp8);
         assert_eq!(perm_dev, norm_dev);
     }
 
@@ -810,7 +634,7 @@ mod tests {
         // map cannot pass by permutation luck; every element's identity is its own host offset.
         let host: Vec<u8> = (0..(n * inn) as usize).map(|x| (x % 251) as u8).collect();
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
         assert_eq!(dev, naive(&host, walk, Element::Fp8), "fast path = naive");
         // ⭐ THE CLAIM: expert e's device RANGE is byte-identical to the STANDALONE packed retile
         // of that expert's host rows — same descriptor shape, local n-sticks [0, out/64).
@@ -881,7 +705,7 @@ mod tests {
         // Distinct host bytes: host[o·in + i] = ((o·in + i) mod 251) — identity is offset.
         let host: Vec<u8> = (0..(n * inn) as usize).map(|x| (x % 251) as u8).collect();
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
         assert_eq!(dev, naive(&host, walk, Element::Fp8), "fast path = naive");
         // ⭐ THE CLAIM, both halves: expert e's chunk χ is contiguous at `(χ·E + e)·chunk_elems`
         // and byte-identical to the STANDALONE packed retile of that chunk's host rows — the
@@ -962,7 +786,7 @@ mod tests {
             .flat_map(|i| (0x3C00 + i).to_le_bytes())
             .collect();
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::F16);
+        stage_weight(&host, &mut dev, walk, Element::F16);
         assert_eq!(dev, naive(&host, walk, Element::F16), "fast path = naive");
         // ⭐ THE STICK LAW, both halves: device stick (g, e) is contiguous at (g·E + e)·64
         // and IS expert e's group-g host row — the local form the gather's page reads.
@@ -1042,7 +866,7 @@ mod tests {
             }
         }
         let mut dev = vec![0u8; host.len()];
-        stage_weight_tiled(&host, &mut dev, walk, Element::Fp8);
+        stage_weight(&host, &mut dev, walk, Element::Fp8);
         assert_eq!(dev, naive(&host, walk, Element::Fp8), "fast path = naive");
         // ⭐ CHUNK CONTIGUITY AT THE PADDED CHUNK: expert e's chunk χ is its standalone packed
         // retile of the chunk's PADDED host rows, at `(χ·E + e)·chunk_elems`.

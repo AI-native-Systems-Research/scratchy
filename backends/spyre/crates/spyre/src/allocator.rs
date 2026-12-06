@@ -44,13 +44,29 @@ pub enum HostBytes {
     /// product), born through [`HostBuf::zeroed`] or the slice law's sink.
     Mapped(crate::host_buf::HostBuf),
     /// The store's own bytes, viewed. `offset`/`len` index `backing`; the
-    /// `Arc` is the keepalive — it moves with the value, so the mmap outlives
+    /// [`Shard`] is the keepalive — it moves with the value, so the mmap outlives
     /// the allocator and the weight store that first held it.
     View {
-        backing: Arc<memmap2::Mmap>,
+        backing: Shard,
         offset: usize,
         len: usize,
     },
+}
+
+/// ⭐ A CHECKPOINT SHARD'S FILE MAPPING — minted only by
+/// [`DeviceAllocator::register_mmap`], the door the weight store hands each opened
+/// shard through, so every [`HostBytes::View`] views a file's clean pages and
+/// never an anonymous mapping. That is what makes releasing a view's pages
+/// ([`HostBytes::release_resident`]) a loss of nothing: a released page faults
+/// back from the page cache, unchanged.
+#[derive(Clone)]
+pub struct Shard(Arc<memmap2::Mmap>);
+
+impl std::ops::Deref for Shard {
+    type Target = memmap2::Mmap;
+    fn deref(&self) -> &memmap2::Mmap {
+        &self.0
+    }
 }
 
 impl HostBytes {
@@ -163,10 +179,30 @@ impl HostBytes {
                 offset,
                 len,
             } => HostBytes::View {
-                backing: Arc::clone(backing),
+                backing: backing.clone(),
                 offset: *offset,
                 len: *len,
             },
+        }
+    }
+
+    /// ⭐ A VIEW'S READER IS DONE WITH ITS PAGES — they leave this process's
+    /// resident set now rather than at the allocator's death. The view stays
+    /// valid: its pages are a shard's clean file pages ([`Shard`]), so a later
+    /// read faults each back from the page cache. The page cover is the view's
+    /// own range rounded out to whole pages; a neighbour's page it takes along
+    /// faults back the same way. Owned bytes leave with their own drop.
+    pub fn release_resident(&self) {
+        if let HostBytes::View {
+            backing,
+            offset,
+            len,
+        } = self
+        {
+            let page = scratchy_spyre_bundle::HOST_PAGE_BYTES as usize;
+            let start = backing.as_ptr() as usize + offset;
+            let lo = start - start % page;
+            dont_need(lo as *mut std::ffi::c_void, start + len - lo);
         }
     }
 }
@@ -198,7 +234,7 @@ pub struct SpyreAllocator {
     /// alias path classifies sources against these; each `View` it hands out
     /// clones its `Arc`, so a taken view outlives this list and the allocator.
     /// `Mutex` because [`DeviceAllocator::register_mmap`] takes `&self`.
-    backings: std::sync::Mutex<Vec<Arc<memmap2::Mmap>>>,
+    backings: std::sync::Mutex<Vec<Shard>>,
 }
 
 impl SpyreAllocator {
@@ -209,7 +245,7 @@ impl SpyreAllocator {
     /// The registered backing containing `src_host..src_host+bytes`, with the
     /// range's offset into it. `None` when the bytes are not aliasable (they
     /// live in a cast scratch, a synthesized buffer, an unregistered file).
-    fn alias_of(&self, src_host: *const u8, bytes: usize) -> Option<(Arc<memmap2::Mmap>, usize)> {
+    fn alias_of(&self, src_host: *const u8, bytes: usize) -> Option<(Shard, usize)> {
         let backings = self.backings.lock().expect("SpyreAllocator backings Mutex");
         backings
             .iter()
@@ -219,7 +255,7 @@ impl SpyreAllocator {
                 // Containment with no wraparound: the range must sit whole
                 // inside the mapping.
                 if base <= src && src.checked_add(bytes)? <= base + m.len() {
-                    Some((Arc::clone(m), src - base))
+                    Some((m.clone(), src - base))
                 } else {
                     None
                 }
@@ -270,7 +306,7 @@ impl SpyreAllocator {
                 offset,
                 len,
             } => Some(HostBytes::View {
-                backing: Arc::clone(backing),
+                backing: backing.clone(),
                 offset: *offset,
                 len: *len,
             }),
@@ -318,7 +354,7 @@ impl DeviceAllocator for SpyreAllocator {
         self.backings
             .lock()
             .expect("SpyreAllocator backings Mutex")
-            .push(mmap);
+            .push(Shard(mmap));
         prefetch_shard(path);
         Ok(())
     }
