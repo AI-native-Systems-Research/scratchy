@@ -3384,56 +3384,66 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
         }
     }
     // ⭐ THE BUNDLES' SCRATCHPAD PLAN — the values one program writes and a later program of the
-    // same bundle reads, which no program's own plan can keep in LX
-    // ([`ktir_superdsc::emit::lx_plan::plan_bundle`]). Every program has now lowered into the layout,
+    // same bundle reads, and the synthetics a lowering invents inside one program, which no
+    // program's own plan can keep in LX ([`ktir_superdsc::emit::lx_plan::plan_bundle`]). Every program has now lowered into the layout,
     // so its own plans, pins and slots are fixed: the probe lowers each program again, over a copy
     // of the declared layout with the scratchpad probe on (every program replays the plan it
-    // declared, so this is one more walk, not a plan per program), and logs how every op slices
-    // every tensor. The values kept go in the bytes no program held ([`BundleLayout::lx_unused_room`]),
-    // so nothing any program lowers lands on one while it lives; the real pass then reads and
-    // writes them in LX.
+    // declared, so this is one more walk per division a kept value can bind, not a plan per
+    // program), and logs how every op slices every tensor under each. The values kept go in the
+    // bytes no program held ([`BundleLayout::lx_unused_room`]), so nothing any program lowers
+    // lands on one while it lives; the real pass then reads and writes them in LX.
     {
-        use ktir_superdsc::emit::lx_plan::{Access, ProgramProbe};
+        use ktir_superdsc::emit::lx_plan::{Access, ProbeShares, ProgramProbe};
         use ktir_superdsc::place::{PlaceId, SynthId};
-        let probe = bundle_layout.clone();
-        *probe.lx_probe.borrow_mut() = Some(Vec::new());
+        use ktir_superdsc::placement::{LxProbe, PinDivision};
         // A send reads its collective's operand from HBM, so no operand is a candidate.
-        let mut apart: std::collections::BTreeSet<PlaceId> = std::collections::BTreeSet::new();
-        let mut bundles_probed: Vec<Vec<ProgramProbe>> = Vec::new();
-        for programs in &declared {
-            let mut probe_syms: i64 = 0;
-            let mut probe_fp8 =
-                ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
-            let mut probed = Vec::new();
-            for &(e, k) in programs {
-                apart.extend(e.tp_consume.map(|c| c.operand));
-                let logged = probe.lx_probe.borrow().as_ref().map_or(0, Vec::len);
-                let lowered = crate::ktir_superdsc_door::lower::<T>(
-                    k,
-                    &mut probe_syms,
-                    Some(&probe),
-                    &mut probe_fp8,
-                )
-                .map_err(|err| {
-                    SuperDscError(format!(
-                        "{}: probing the bundle's scratchpad plan: {}",
-                        e.op_name, err.message
-                    ))
-                })?;
-                // Each operand by the identity its spelling was minted for.
-                let shares = probe
-                    .lx_probe
-                    .borrow()
-                    .as_ref()
-                    .map(|log| {
-                        log[logged..]
-                            .iter()
-                            .filter_map(|t| Some((probe.id_of(&t.tensor)?, t.share.clone())))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                probed.push(ProgramProbe {
-                    ops: lowered
+        let apart: std::collections::BTreeSet<PlaceId> = declared
+            .iter()
+            .flatten()
+            .filter_map(|&(e, _)| e.tp_consume.map(|c| c.operand))
+            .collect();
+        // One probe per division a kept value can bind: every program lowered again, each op's
+        // tensors with how it touches them, and how it hands each one out to its cores.
+        type Probed = (
+            Vec<Vec<(PlaceId, Access)>>,
+            Vec<(PlaceId, ktir_superdsc::placement::LxShare)>,
+        );
+        let probe_under = |binds: PinDivision| -> Result<Vec<Vec<Probed>>, SuperDscError> {
+            let probe = bundle_layout.clone();
+            *probe.lx_probe.borrow_mut() = Some(LxProbe::binding(binds));
+            let mut bundles_probed = Vec::new();
+            for programs in &declared {
+                let mut probe_syms: i64 = 0;
+                let mut probe_fp8 =
+                    ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default();
+                let mut probed = Vec::new();
+                for &(e, k) in programs {
+                    let logged = probe.lx_probe.borrow().as_ref().map_or(0, |p| p.log.len());
+                    let lowered = crate::ktir_superdsc_door::lower::<T>(
+                        k,
+                        &mut probe_syms,
+                        Some(&probe),
+                        &mut probe_fp8,
+                    )
+                    .map_err(|err| {
+                        SuperDscError(format!(
+                            "{}: probing the bundle's scratchpad plan: {}",
+                            e.op_name, err.message
+                        ))
+                    })?;
+                    // Each operand by the identity its spelling was minted for.
+                    let shares = probe
+                        .lx_probe
+                        .borrow()
+                        .as_ref()
+                        .map(|p| {
+                            p.log[logged..]
+                                .iter()
+                                .filter_map(|t| Some((probe.id_of(&t.tensor)?, t.share.clone())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let ops = lowered
                         .iter()
                         .map(|o| {
                             o.arg_bindings
@@ -3448,14 +3458,31 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                                 })
                                 .collect()
                         })
-                        .collect(),
-                    shares,
-                });
+                        .collect();
+                    probed.push((ops, shares));
+                }
+                bundles_probed.push(probed);
             }
-            bundles_probed.push(probed);
-        }
-        // The bundle's own intermediates — every other tensor (inputs, outputs, weights, KV pages,
-        // the window) is no candidate.
+            Ok(bundles_probed)
+        };
+        let own = probe_under(PinDivision::Own)?;
+        let rows_first = probe_under(PinDivision::RowsFirst)?;
+        let bundles_probed: Vec<Vec<ProgramProbe>> = rows_first
+            .into_iter()
+            .zip(own)
+            .map(|(rows_first, own)| {
+                rows_first
+                    .into_iter()
+                    .zip(own)
+                    .map(|((ops, rows_first), (_, own))| ProgramProbe {
+                        ops,
+                        shares: ProbeShares { own, rows_first },
+                    })
+                    .collect()
+            })
+            .collect();
+        // The bundle's own intermediates and the synthetics the lowering declared — every other
+        // tensor (inputs, outputs, weights, KV pages, the window) is no candidate.
         let intermediates: std::collections::BTreeSet<u32> = bundle_layout
             .placements
             .iter()
@@ -3467,6 +3494,9 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
             |id| match id {
                 PlaceId::Act(tid) if intermediates.contains(&tid) && !apart.contains(&id) => {
                     Some(SynthId::Act(tid))
+                }
+                PlaceId::Synth { of, role } if !apart.contains(&id) => {
+                    Some(SynthId::Synth { of, role })
                 }
                 _ => None,
             },
