@@ -1464,20 +1464,17 @@ fn lower_one<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_ir::
         // refuses them before the splice — the MoE lowers only from
         // `kernels/moe.py` through KTIR.
         SubOp::ScalarWeightMul => 2,
-        // ⭐ THE SAMPLER'S ARITY IS 26: the logits row, its per-row seed
-        // quadruple's FOUR `[rows, 1]` word tables and its per-row temperature
-        // reciprocals, then the twenty staged tables (two decreasing ramps,
-        // two increasing index tables, two widen tables, the pad law's offset
-        // row, the two-level ramp's group pair, then the noise section's own
-        // eleven — the four i32 hash/fold constants, the lane table, the
-        // fold's five f32 constants, the fp16 clamp) — every kernel parameter
-        // but the output is a tape operand, per the splice's own positional
-        // law. (Four word tables, not one `[rows, 4]` table: the Col operand
-        // mode addresses the stick head alone — the int-bcast leg's measured
-        // law — so each word rides its own corner-free table, the auditor's
-        // wall-4 ruling (a); the row word is GONE from the key — the P3
-        // localization ruling, 2026-10-27, request-owned noise alone.)
-        SubOp::Sample { .. } => 26,
+        // ⭐ THE SAMPLER'S ARITY IS THE MINT'S (`SAMPLE_ARITY`): the logits
+        // row, its per-row seed quadruple's FOUR `[rows, 1]` word tables and
+        // its per-row temperature reciprocals, then every staged
+        // `SampleTable` — every kernel parameter but the output is a tape
+        // operand, per the splice's own positional law. (Four word tables,
+        // not one `[rows, 4]` table: the Col operand mode addresses the stick
+        // head alone — the int-bcast leg's measured law — so each word rides
+        // its own corner-free table, the auditor's wall-4 ruling (a); the row
+        // word is GONE from the key — the P3 localization ruling, 2026-10-27,
+        // request-owned noise alone.)
+        SubOp::Sample { .. } => scratchy_subtile::subtile_ir::SAMPLE_ARITY,
         SubOp::TanhSoftCap { .. }
         | SubOp::RmsNormUnit { .. }
         | SubOp::Reshape { .. }
@@ -4948,29 +4945,22 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
         (SubOp::Sample { vocab, rows: _ }, "sample_fwd") => {
             // The token draw's own facts, all derived from the node's vocab and
             // row count — never a model name: PAD_V is the power-of-two padded
-            // row, STRICTLY above the vocab (the descriptor block's law and the
-            // sentinel's — a power-of-two vocab still needs pad lanes), ONE
-            // derivation shared with the host reference and the load-time table
-            // staging), NB its block count, BLOCK the stick (the two-level
-            // ramp's lane width and the output stick), B the row count this
-            // rung serves (the grid's own width). The signature states every
-            // kernel parameter's dtype: the fp16 row, the PER-ROW SEED WORD
-            // TABLES in i32 — four `[rows, 1]` tables, one per word of the
-            // quadruple (seed_lo, seed_hi, step, greedy_gate), each
-            // loaded corner-free at `[pid, 0]` (the Col operand mode reads
-            // the stick head alone — the int-bcast leg's measured law — so
-            // no word rides a windowed column; the auditor's wall-4 ruling
-            // (a); the row word is gone from the key — the P3 localization
-            // ruling, request-owned noise alone); the noise is computed on
-            // the card, no f32 noise staging
-            // rides — then the per-row temperature reciprocals in f32,
-            // the nine selection tables in f32 (the selection is f32 — a sum
-            // the f16 grid would round), the noise section's own tables — the
-            // hash multipliers and the wrap-fold's 2^8 in i32, the lane and the
-            // fold's five f32 constants, the FEST-domain clamp in fp16 — and
-            // the i32 output stick (the index-ingestion law).
-            let pad_v = scratchy_subtile::subtile_ir::sample_pad_vocab(*vocab);
-            let nb = pad_v / scratchy_subtile::subtile_ir::SAMPLE_BLOCK;
+            // row (`sample_pad_vocab`, ONE derivation shared with the host
+            // reference and the load-time table staging), BLOCK the output
+            // stick, B the row count this rung serves (the grid's own width).
+            // The signature states every kernel parameter's dtype: the fp16
+            // row, the PER-ROW SEED WORD TABLES in i32 — four `[rows, 1]`
+            // tables, one per word of the quadruple (seed_lo, seed_hi, step,
+            // greedy_gate), each loaded corner-free at `[pid, 0]` (the Col
+            // operand mode reads the stick head alone — the int-bcast leg's
+            // measured law — so no word rides a windowed column; the
+            // auditor's wall-4 ruling (a); the row word is gone from the key
+            // — the P3 localization ruling, request-owned noise alone); the
+            // noise is computed on the card, no f32 noise staging rides —
+            // then the per-row temperature reciprocals in f32, every staged
+            // `SampleTable` at its own dtype (the selection is f32 — a sum the
+            // f16 grid would round), and the i32 output stick (the
+            // index-ingestion law).
             signature.insert(
                 "logits_ptr".to_string(),
                 ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
@@ -4981,46 +4971,21 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
                     ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
                 );
             }
-            for p in [
-                "invt_ptr",
-                "bramp_ptr",
-                "lramp_ptr",
-                "binc_ptr",
-                "linc_ptr",
-                "ones_ptr",
-                "sixtyfour_ptr",
-                "padoff_ptr",
-                "gramp_ptr",
-                "ginc_ptr",
-            ] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
-                );
-            }
-            for p in ["hc1_ptr", "hc2_ptr", "hc3_ptr", "c256_ptr"] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
-                );
-            }
-            for p in [
-                "lane_ptr",
-                "fm8_ptr",
-                "ftop_ptr",
-                "fzero_ptr",
-                "fhalf_ptr",
-                "fm22_ptr",
-            ] {
-                signature.insert(
-                    p.to_string(),
-                    ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
-                );
-            }
             signature.insert(
-                "cmin_ptr".to_string(),
-                ArgSpec::parse("*fp16").map_err(|e| e.to_string())?,
+                "invt_ptr".to_string(),
+                ArgSpec::parse("*fp32").map_err(|e| e.to_string())?,
             );
+            for t in scratchy_subtile::subtile_ir::SampleTable::ALL {
+                let ty = match t.elem() {
+                    scratchy_subtile::subtile_ir::SampleElem::F32 => "*fp32",
+                    scratchy_subtile::subtile_ir::SampleElem::I32 => "*i32",
+                    scratchy_subtile::subtile_ir::SampleElem::F16 => "*fp16",
+                };
+                signature.insert(
+                    t.param().to_string(),
+                    ArgSpec::parse(ty).map_err(|e| e.to_string())?,
+                );
+            }
             signature.insert(
                 "idx_ptr".to_string(),
                 ArgSpec::parse("*i32").map_err(|e| e.to_string())?,
@@ -5034,7 +4999,6 @@ fn kernel_spec<F: scratchy_subtile::subtile_ir::RopeForm>(
             let logits = &node.inputs[0].region;
             ce("V", Bound::Int(lit(*vocab)))?;
             ce("PAD_V", Bound::Int(declared_extent(logits.cols.extent())))?;
-            ce("NB", Bound::Int(lit(nb)))?;
             ce(
                 "BLOCK",
                 Bound::Int(lit(scratchy_subtile::subtile_ir::SAMPLE_BLOCK)),
@@ -6624,8 +6588,8 @@ mod production_ktir_dump {
         // proof guards, and the ONE kernel the grid-[B] fix is allowed to move. The
         // spec mirrors the `SubOp::Sample` arm of `kernel_spec`'s registry row: the
         // logits row, its per-row seed quadruple's four word tables and temperature
-        // reciprocal, the twenty staged tables (the nine of the selection cascade and
-        // the noise section's own eleven), and the `[B, 64]` idx stick out. ──
+        // reciprocal, the fifteen staged tables (the four of the selection and the
+        // noise section's own eleven), and the `[B, 64]` idx stick out. ──
         {
             let sample_ptrs: &[(&str, &str)] = &[
                 ("logits_ptr", "*fp16"),
@@ -6634,15 +6598,10 @@ mod production_ktir_dump {
                 ("stp_ptr", "*i32"),
                 ("sgate_ptr", "*i32"),
                 ("invt_ptr", "*fp32"),
-                ("bramp_ptr", "*fp32"),
-                ("lramp_ptr", "*fp32"),
-                ("binc_ptr", "*fp32"),
-                ("linc_ptr", "*fp32"),
-                ("ones_ptr", "*fp32"),
-                ("sixtyfour_ptr", "*fp32"),
+                ("rramp_ptr", "*fp32"),
+                ("negones_ptr", "*fp32"),
+                ("padv_ptr", "*fp32"),
                 ("padoff_ptr", "*fp32"),
-                ("gramp_ptr", "*fp32"),
-                ("ginc_ptr", "*fp32"),
                 ("hc1_ptr", "*i32"),
                 ("hc2_ptr", "*i32"),
                 ("hc3_ptr", "*i32"),
@@ -6671,7 +6630,6 @@ mod production_ktir_dump {
                         &[
                             ("V", Val::Int(49155)),
                             ("PAD_V", Val::Int(65536)),
-                            ("NB", Val::Int(1024)),
                             ("BLOCK", Val::Int(64)),
                             ("B", Val::Int(b)),
                         ],

@@ -400,7 +400,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     }
 
     /// [`new_borrowing`](Self::new_borrowing) for a session that ALSO binds its own staged
-    /// constants — every BATCHED DECODE rung. The sampler's nine tables are SOURCES placed in
+    /// constants — every BATCHED DECODE rung. The sampler's staged tables are SOURCES placed in
     /// the ACTIVATION segment, which is never aliased (each session's seg3 is its own region,
     /// and the tables' offsets are rung-local: the `[rows, PAD_V]` noise block packs ahead of
     /// them at THIS rung's row count), so a borrower that binds nothing reads ZEROS where its
@@ -473,7 +473,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
     /// drops the bind + stage (6.97s of startup for granite-3.1-8b, measured).
     ///
     /// `load_consts` — the prefill wiring's own staged-constant list. The general mint puts the
-    /// sampler's nine tables in EVERY prefill rung too, and they sit in the session's own seg3
+    /// sampler's staged tables in EVERY prefill rung too, and they sit in the session's own seg3
     /// (never aliased), so the anchor stages its own copy exactly as a borrowing rung does.
     pub fn new_reserving(
         cards: &'c PerRank<T, crate::runtime::CardRuntime<'a, T>>,

@@ -257,22 +257,17 @@ impl Render {
 fn regenerate_sampler_fixture() {
     // The one-request lm-head shape the mint admits: `[1, 1] x [1, vocab]`.
     let input = LoweringInput {
+        dims: scratchy_subtile::extent::Dims::default(),
         exported: None,
-        sources: vec![
-            SourceShape { rows: 1, cols: 1 },
-            SourceShape {
-                rows: 1,
-                cols: VOCAB,
-            },
-        ],
-        ops: vec![OpDesc {
-            op: SubOp::MatmulTile {
+        sources: vec![SourceShape::lit(1, 1), SourceShape::lit(1, VOCAB)],
+        ops: vec![OpDesc::literal(
+            SubOp::MatmulTile {
                 n: VOCAB,
                 weight: GemmWeight::Dense,
             },
-            m: 1,
-            inputs: vec![InputRef::Ext(0), InputRef::Ext(1)],
-        }],
+            1,
+            vec![InputRef::Ext(0), InputRef::Ext(1)],
+        )],
         result: 0,
     };
     let mut ir = lower_region(&input, std::num::NonZeroU32::new(64).unwrap());
@@ -282,7 +277,11 @@ fn regenerate_sampler_fixture() {
         .iter()
         .find(|n| matches!(n.op, SubOp::Sample { .. }))
         .expect("the mint appends a Sample node");
-    let spliced = scratchy_triton_splice::lower(node, &ir, false).expect("the sampler splices");
+    let spliced = scratchy_triton_splice::lower::<
+        scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
+        _,
+    >(node, &ir, false)
+    .expect("the sampler splices");
     let k = spliced
         .ktir
         .as_ref()
@@ -310,9 +309,13 @@ fn regenerate_sampler_fixture() {
         ktir_superdsc::sdsc_abstract::RungCap::ONE,
     )
     .expect("the single-request graph's extents hold a u32");
-    let staggered =
-        scratchy_target_spyre::lower_subtile_tape_to_ktir::staggered_of_ir(&ir, query_rows)
-            .expect("arrangements");
+    let query_rows = scratchy_triton_splice::GraphExtent::of(&ir, query_rows, false)
+        .expect("one request of one row describes the graph");
+    let staggered = scratchy_target_spyre::lower_subtile_tape_to_ktir::staggered_of_ir::<
+        scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
+        _,
+    >(&ir, query_rows)
+    .expect("arrangements");
     let consts = scratchy_target_spyre::lower_subtile_tape_to_ktir::load_consts_of_ir(
         &ir,
         &staggered,
@@ -325,26 +328,24 @@ fn regenerate_sampler_fixture() {
             let LoadConst::SampleTable {
                 vocab,
                 rows,
-                operand,
+                table,
                 arrangement,
             } = kind
             else {
                 panic!("the sampler binds only its own tables, got {kind:?}");
             };
-            let (_, dt, shape) =
+            let operand = table.operand();
+            let (_, _, shape) =
                 kind.build::<scratchy_target_spyre::bundle_code::collective::TpWorld<1>>(None);
-            // The production staging's bytes for this operand in LOGICAL order (before any
+            // The production staging's bytes for this table in LOGICAL order (before any
             // stagger), pinned by hash: the test's own table must hash to exactly this.
-            let (logical, _, _) = scratchy_target_spyre::wiring::sample_staged_tables(vocab, rows)
-                .into_iter()
-                .nth((operand - 1) as usize)
-                .expect("the mint emits operand 1..=20");
+            let (logical, _, _) =
+                scratchy_target_spyre::wiring::sample_staged_table(table, vocab, rows);
             let hash = fnv1a64(&logical);
-            let dt = match dt {
-                scratchy_tensors::DType::F32 => ktir_core::dtypes::DType::F32,
-                scratchy_tensors::DType::I32 => ktir_core::dtypes::DType::I32,
-                scratchy_tensors::DType::F16 => ktir_core::dtypes::DType::F16,
-                other => panic!("operand {operand} stages as {other:?}"),
+            let dt = match table.elem() {
+                scratchy_subtile::subtile_ir::SampleElem::F32 => ktir_core::dtypes::DType::F32,
+                scratchy_subtile::subtile_ir::SampleElem::I32 => ktir_core::dtypes::DType::I32,
+                scratchy_subtile::subtile_ir::SampleElem::F16 => ktir_core::dtypes::DType::F16,
             };
             let stag = arrangement == ElementArrangement::Dl16ToFp32;
             format!(
@@ -371,7 +372,7 @@ fn regenerate_sampler_fixture() {
     };
 
     let row_tid = node.inputs[0].tensor.index();
-    let pad_vocab = ir.tensors[row_tid].cols;
+    let pad_vocab = ir.tensors[row_tid].cols.len();
     // The function itself is always named; every other type only when the text uses it.
     r.used.insert("IRFunction");
     let mut uses = String::new();
@@ -444,7 +445,7 @@ fn regenerate_sampler_fixture() {
          pub struct Table {{\n\
          \x20   /// The tensor it is bound to.\n\
          \x20   pub tid: u64,\n\
-         \x20   /// Which of the sampler's twenty operand tables it is.\n\
+         \x20   /// Which of the sampler's operand tables it is (1-based, the kernel's order).\n\
          \x20   pub operand: u8,\n\
          \x20   pub dtype: DType,\n\
          \x20   /// `[rows, cols]`.\n\

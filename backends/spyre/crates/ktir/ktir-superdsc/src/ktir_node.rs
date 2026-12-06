@@ -238,17 +238,15 @@ pub enum Program {
     Matmul,
     /// The token draw — `kernels/sample_fwd.py`: the FIRST-maximum index of
     /// `xm·inv_T + g·gate` over each row's `[1, PAD_V]` padded span, as that
-    /// row's `[1, 64]` i32 idx stick. TWENTY-SEVEN tensor parameters — the row,
+    /// row's `[1, 64]` i32 idx stick. Its tensor parameters are the row,
     /// its SEED quadruple's four word tables and its temperature reciprocal
     /// (the per-row operand classes: `[B, PAD_V]` f32, four `[B, 1]` si32
     /// words — request-owned alone, no row word, the P3 localization ruling —
-    /// and `[B, 1]` f32), the twenty
-    /// staged tables that are functions of the vocab alone (the pad law's
-    /// offset row, the two-level ramp's three decreasing tables, the three
-    /// increasing index tables, the ones and sixtyfour widen tables, then the
-    /// noise section's own eleven — the four i32 hash/fold constants, the
-    /// lane table, the fold's five f32 constants, the fp16 island's clamp),
-    /// and the output stick. The body is whole-row `tt.reduce` maxima,
+    /// and `[B, 1]` f32), the staged tables that are functions of the vocab
+    /// alone (the first-max's flat ramp and its two widen tables, the pad
+    /// law's offset row, then the noise section's own eleven — the four i32
+    /// hash/fold constants, the lane table, the fold's five f32 constants,
+    /// the fp16 island's clamp), and the output stick. The body is whole-row `tt.reduce` maxima,
     /// equality compares and staged-table multiplies over generic ops, with
     /// the whole selection IN F32 (the score is a sum; f16's 10-bit mantissa
     /// would round near-ties into ties the reference never sees), the noise
@@ -412,11 +410,10 @@ pub enum Program {
     ///
     /// `pad_vocab` — the table range's derivation, stated once at the mint from the pick's
     /// own argmax (`sample_pad_vocab`) so producer and consumer can never disagree on the
-    /// range the decompose is exact over. The mint asserts the group law on it (a whole
-    /// multiple of the sampler group) beside the extent; nothing derives it twice.
+    /// range the decompose is exact over; nothing derives it twice.
     ///
     /// `table_rows` — the tables' OWN row count, stated ONCE at the mint as
-    /// `pad_vocab + SAMPLE_SENTINEL_OFFSET + 1` (the sentinel row included). The door's
+    /// `sample_sentinel + 1` (the sentinel row included). The door's
     /// extent check reads THIS payload, never a re-derivation: this leaf crate carries no
     /// sentinel arithmetic, and the one mint that computed the extent is the one statement
     /// of it.
