@@ -976,24 +976,13 @@ impl SpyreWorker {
                     scratchy_target_spyre::bundle_code::registered_fps::<World>(),
                 ))
             })?;
-        // The boot traversal and its weights' bound sources, one list from the bake.
+        // The boot traversal of this binary's world and its weights' bound sources, one list from
+        // the bake.
         #[cfg(feature = "spyre-hw")]
-        let scratchy_target_spyre::BootBinding { traversal, sources } =
-            model.superdsc_boot().ok_or_else(|| {
-                werr(
-                    "this binary baked no boot traversal for the matched model — the emit \
-                     compiled no decode bundle (a cardless build)",
-                )
-            })?;
-        #[cfg(feature = "spyre-hw")]
-        let boot = traversal
-            .downcast_ref::<scratchy_target_spyre::boot_plan::BootTraversal<World>>()
-            .ok_or_else(|| {
-                werr(format!(
-                    "the baked boot traversal is not of this binary's {}-rank world",
-                    <World as scratchy_target_spyre::bundle_code::collective::World>::RANKS
-                ))
-            })?;
+        let scratchy_target_spyre::BootBinding {
+            traversal: boot,
+            sources,
+        } = model.superdsc_boot();
         #[cfg(feature = "spyre-hw")]
         let bound = sources.map_err(|e| werr(format!("weight binding: {e}")))?;
         #[cfg(feature = "spyre-hw")]

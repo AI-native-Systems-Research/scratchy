@@ -1443,6 +1443,7 @@ fn emit_superdsc_wiring(
 }
 
 /// One world's decode facts its boot traversal composes: the decode wiring's own values.
+#[derive(Clone)]
 struct BootFacts {
     /// Per source: its rank-local `[rows, cols]`, as the wiring's `tensor_shapes` states it.
     shapes: Vec<(u32, u32)>,
@@ -1861,16 +1862,16 @@ fn boot_traversal_tokens<T: scratchy_target_spyre::bundle_code::collective::Worl
         };
 
         /// The boot traversal with each of its weights' bound source, in its order.
-        pub fn superdsc_boot(w: &Weights) -> ::core::option::Option<::scratchy_target_spyre::BootBinding> {
+        pub fn superdsc_boot(w: &Weights) -> ::scratchy_target_spyre::BootBinding {
             fn sources(
                 w: &Weights,
             ) -> ::anyhow::Result<::std::vec::Vec<::scratchy_target_spyre::BoundWeight>> {
                 Ok(::std::vec![#(#sources),*])
             }
-            ::core::option::Option::Some(::scratchy_target_spyre::BootBinding {
+            ::scratchy_target_spyre::BootBinding {
                 traversal: &SUPERDSC_BOOT,
                 sources: sources(w),
-            })
+            }
         }
     }
 }
@@ -4126,8 +4127,6 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &'w std::cell::RefCell<Vec<DecodeRungEntry>>,
             wiring: &'w std::cell::RefCell<WiringCells>,
             fold_census: &'w std::cell::RefCell<WeightFoldCensus>,
-            /// The decode bake's facts this world's boot traversal composes.
-            boot: &'w std::cell::RefCell<Option<BootFacts>>,
             weight_seg_ledger: &'w std::cell::RefCell<Vec<(String, u64, Vec<u64>)>>,
             /// How this world's wirings and rungs render a `load_consts` entry — at this world's
             /// seats, naming this world's type.
@@ -4138,7 +4137,7 @@ pub(crate) fn dump_wavefront_mega(
         /// by pair (a second bake of a pair must be the same wiring, never a silent overwrite).
         #[derive(Clone)]
         struct WiringCells {
-            decode: Option<proc_macro2::TokenStream>,
+            decode: Option<DecodeCell>,
             prefill: Option<proc_macro2::TokenStream>,
             packed_prefill: Vec<(u32, u32, proc_macro2::TokenStream)>,
             /// Each solo prompt-chunk rung's OWN cell, by width — a first chunk's (prefix-free)
@@ -4146,6 +4145,13 @@ pub(crate) fn dump_wavefront_mega(
             /// pair: a second bake of one width must be the same wiring.
             first_chunk: Vec<(u32, proc_macro2::TokenStream)>,
             continuation_chunk: Vec<(u32, proc_macro2::TokenStream)>,
+        }
+        /// One world's decode bake: its wiring, and the facts of it the world's boot traversal
+        /// composes — one cell, so a world has both or neither.
+        #[derive(Clone)]
+        struct DecodeCell {
+            wiring: proc_macro2::TokenStream,
+            boot: BootFacts,
         }
         /// Which family of solo prompt-chunk rungs a prefill bake's wiring cell joins.
         #[derive(Clone, Copy)]
@@ -4155,7 +4161,6 @@ pub(crate) fn dump_wavefront_mega(
             /// A prefix-capable rung (`ActiveCap::FULL`): every chunk past the first.
             Continuation,
         }
-        let one_rank_boot = std::cell::RefCell::new(None);
         let one_rank = WorldBake {
             fp: &superdsc_fp,
             prefill_fp: &superdsc_prefill_fp,
@@ -4164,7 +4169,6 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &superdsc_decode_rungs,
             wiring: &wiring_tokens,
             fold_census: &weight_fold_census,
-            boot: &one_rank_boot,
             weight_seg_ledger: &weight_seg_ledger,
             render_const: |e, entry| {
                 e.load_const::<scratchy_target_spyre::bundle_code::collective::TpWorld<1>>(
@@ -4188,7 +4192,6 @@ pub(crate) fn dump_wavefront_mega(
         });
         let tp_fold_census = std::cell::RefCell::new(None);
         let tp_weight_seg_ledger = std::cell::RefCell::new(Vec::new());
-        let tp_boot = std::cell::RefCell::new(None);
         let sharded_world = WorldBake {
             fp: &tp_fp,
             prefill_fp: &tp_prefill_fp,
@@ -4197,7 +4200,6 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &tp_decode_rungs,
             wiring: &tp_wiring,
             fold_census: &tp_fold_census,
-            boot: &tp_boot,
             weight_seg_ledger: &tp_weight_seg_ledger,
             render_const: |e, entry| {
                 e.load_const::<scratchy_target_spyre::bundle_code::collective::Build>(
@@ -5882,9 +5884,11 @@ pub(crate) fn dump_wavefront_mega(
                                 bound.1 = Some(gk.scalarmul_scales.clone());
                             }
                             Some(WiringSlot::Decode) => {
-                                s.decode = Some(w);
+                                s.decode = Some(DecodeCell {
+                                    wiring: w,
+                                    boot: BootFacts::of(&gk, lwd),
+                                });
                                 bound.0 = Some(gk.scalarmul_scales.clone());
-                                world.boot.replace(Some(BootFacts::of(&gk, lwd)));
                             }
                             // ⭐ THE PAIR'S CELL, JOINED — a second bake of the same pair must be
                             // the SAME wiring (the pair names one graph), never a silent
@@ -7072,7 +7076,9 @@ pub(crate) fn dump_wavefront_mega(
         // `wm.q_proj`, instead of a disk-key string resolved at load.
         {
             let cells = wiring_tokens.borrow();
-            if let (Some(dec), Some(pool)) = (&cells.decode, one_rank_pool) {
+            if let (Some(DecodeCell { wiring: dec, .. }), Some(pool)) =
+                (&cells.decode, one_rank_pool)
+            {
                 let pool = baked_pool_tokens(pool);
                 let pre = match &cells.prefill {
                     Some(p) => quote! { ::core::option::Option::Some(#p) },
@@ -7103,7 +7109,7 @@ pub(crate) fn dump_wavefront_mega(
                 (
                     Some(fp),
                     WiringCells {
-                        decode: Some(wiring),
+                        decode: Some(DecodeCell { wiring, .. }),
                         prefill: prefill_wiring,
                         packed_prefill: tp_packed,
                         first_chunk: tp_first_chunk,
@@ -7188,56 +7194,83 @@ pub(crate) fn dump_wavefront_mega(
         // ⭐ THE BUILD'S BOOT TRAVERSAL — every weight the binding stages, walked onto every card of
         // the binary's world from one read of the checkpoint, composed and planned HERE over the
         // decode bundle that stages them and its world's decode facts ([`boot_traversal`]). A
-        // sharded build cuts each source by its slice law; a world of one stages each whole. A
-        // traversal the laws refuse fails this build; a bake that compiled no decode bundle (a
-        // cardless one) has none to state.
-        {
+        // sharded build cuts each source by its slice law; a world of one stages each whole. It is
+        // the card bake's (`spyre-lower`, which states the target's `boot-traversal` beside it): a
+        // card bake that cannot compose it — no decode wiring, no decode bundle of the world —
+        // fails this build, by what it lacks.
+        if cfg!(feature = "spyre-lower") {
             use scratchy_target_spyre::bundle_code::collective::{Build, World};
             let stem = model.source_stem.as_str();
-            let one = one_rank_boot.borrow();
-            let boot = match one.as_ref() {
-                None => None,
-                Some(one) if <Build as World>::SHARDED => {
-                    let (fp, facts) = (tp_fp.borrow().clone(), tp_boot.borrow());
-                    match (fp, facts.as_ref(), tp_sources.as_deref()) {
-                        (Some(fp), Some(facts), Some(laws)) => {
-                            drained.sharded.iter().find(|b| b.code.fp == fp).map(|b| {
-                                let (t, inputs) = boot_traversal::<Build>(
-                                    stem,
-                                    &one.weights,
-                                    facts,
-                                    &b.code,
-                                    Some(BootCut {
-                                        laws,
-                                        whole: &one.shapes,
-                                    }),
-                                );
-                                boot_traversal_tokens(&t, &inputs)
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-                Some(one) => superdsc_fp.borrow().clone().and_then(|fp| {
-                    drained.alone.iter().find(|b| b.code.fp == fp).map(|b| {
-                        let (t, inputs) =
-                            boot_traversal::<
-                                scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
-                            >(stem, &one.weights, one, &b.code, None);
-                        boot_traversal_tokens(&t, &inputs)
-                    })
-                }),
+            let one = wiring_tokens.borrow();
+            let one = one.decode.as_ref().map_or_else(
+                || refuse(stem, "the bake staged no decode wiring to boot".to_string()),
+                |d| &d.boot,
+            );
+            let boot = if <Build as World>::SHARDED {
+                let fp = tp_fp.borrow().clone().unwrap_or_else(|| {
+                    refuse(
+                        stem,
+                        format!(
+                            "the bake sharded no {}-rank decode bundle to boot (its \
+                             `[spyre-tp]` warning names why)",
+                            <Build as World>::RANKS
+                        ),
+                    )
+                });
+                let facts = tp_wiring.borrow();
+                let facts = facts.decode.as_ref().map_or_else(
+                    || {
+                        refuse(
+                            stem,
+                            "the sharded world staged no decode wiring".to_string(),
+                        )
+                    },
+                    |d| &d.boot,
+                );
+                let laws = tp_sources.as_deref().unwrap_or_else(|| {
+                    refuse(stem, "the sharded world states no slice laws".to_string())
+                });
+                let b = drained
+                    .sharded
+                    .iter()
+                    .find(|b| b.code.fp == fp)
+                    .unwrap_or_else(|| {
+                        refuse(
+                            stem,
+                            format!("the sharded decode bundle {fp} never compiled"),
+                        )
+                    });
+                let (t, inputs) = boot_traversal::<Build>(
+                    stem,
+                    &one.weights,
+                    facts,
+                    &b.code,
+                    Some(BootCut {
+                        laws,
+                        whole: &one.shapes,
+                    }),
+                );
+                boot_traversal_tokens(&t, &inputs)
+            } else {
+                let fp = superdsc_fp.borrow().clone().unwrap_or_else(|| {
+                    refuse(
+                        stem,
+                        "the bake compiled no decode bundle to boot".to_string(),
+                    )
+                });
+                let b = drained
+                    .alone
+                    .iter()
+                    .find(|b| b.code.fp == fp)
+                    .unwrap_or_else(|| {
+                        refuse(stem, format!("the decode bundle {fp} never compiled"))
+                    });
+                let (t, inputs) = boot_traversal::<
+                    scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
+                >(stem, &one.weights, one, &b.code, None);
+                boot_traversal_tokens(&t, &inputs)
             };
-            ktir_bundle_out.extend(boot.unwrap_or_else(|| {
-                quote! {
-                    /// No boot traversal: the bake compiled no decode bundle to stage from.
-                    pub fn superdsc_boot(
-                        _w: &Weights,
-                    ) -> ::core::option::Option<::scratchy_target_spyre::BootBinding> {
-                        ::core::option::Option::None
-                    }
-                }
-            }));
+            ktir_bundle_out.extend(boot);
         }
         // ⭐ THE LOAD-TIME CONSTANTS' IMAGES — every `static` the wirings and rungs above name.
         ktir_bundle_out

@@ -180,18 +180,12 @@ impl ElementStep {
 
     /// The bytes one source element occupies in the checkpoint.
     pub const fn source_bytes(self) -> usize {
-        match self {
-            Self::Fp8 => 1,
-            Self::Sen16 { src, .. } => src.bytes(),
-        }
+        self.source().bytes()
     }
 
     /// The bytes one device element occupies.
     pub const fn device_bytes(self) -> usize {
-        match self {
-            Self::Fp8 => 1,
-            Self::Sen16 { .. } => 2,
-        }
+        self.device().device_bytes()
     }
 
     /// The device element of the source element at the head of `src`, into the head of `dst`.

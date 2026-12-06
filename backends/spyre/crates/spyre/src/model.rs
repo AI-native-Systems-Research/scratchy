@@ -66,9 +66,10 @@ pub trait StagedSource<const ID: u32> {
 
 /// The build's boot traversal and its weights' bound sources, in the traversal's order: one list
 /// the bake emits ([`SpyreWeights::superdsc_boot`]).
+#[cfg(feature = "boot-traversal")]
 pub struct BootBinding {
-    /// The [`crate::boot_plan::BootTraversal`] of the build's world, typed `Any`.
-    pub traversal: &'static (dyn core::any::Any + Send + Sync),
+    /// The boot traversal of the build's world.
+    pub traversal: &'static crate::boot_plan::BootTraversal<crate::bundle_code::collective::Build>,
     /// Each of the traversal's weights' bound source, in its order.
     pub sources: ::anyhow::Result<Vec<BoundWeight>>,
 }
@@ -117,9 +118,10 @@ pub trait SpyreWeights: ScratchyWeights {
     /// card and the read plan over them ([`crate::boot_plan::BootTraversal`]), as the bake composed
     /// it — with each of its weights' bound source, in the traversal's own order. The bake emits
     /// the two from one list: each binding is that source's [`StagedSource`] impl, so a weight the
-    /// binding does not stage is a compile error in generated code. `None` when the bake composed
-    /// no traversal (a cardless build).
-    fn superdsc_boot(&self) -> Option<BootBinding>;
+    /// binding does not stage is a compile error in generated code. A bake that composes no
+    /// traversal fails the build.
+    #[cfg(feature = "boot-traversal")]
+    fn superdsc_boot(&self) -> BootBinding;
 
     /// The embedding table, for the host-side token gather.
     ///

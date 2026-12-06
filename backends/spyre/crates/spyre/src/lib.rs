@@ -102,9 +102,9 @@ pub mod wiring;
 pub use allocator::{HostBytes, SpyreAllocator};
 /// A loaded model as spyre runs it (`SpyreWeights`), and the registry its loaders live in.
 pub mod model;
-pub use model::{
-    BootBinding, BoundWeight, SpyreArchRegistration, SpyreWeights, StagedSource, try_load,
-};
+#[cfg(feature = "boot-traversal")]
+pub use model::BootBinding;
+pub use model::{BoundWeight, SpyreArchRegistration, SpyreWeights, StagedSource, try_load};
 
 // ── `__gpu` facade for the `#[forward]` macro's spyre path ──
 //

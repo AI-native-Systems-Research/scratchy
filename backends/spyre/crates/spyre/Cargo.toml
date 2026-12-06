@@ -54,6 +54,12 @@ spyre-hw = ["spyre-lower"]
 #                  disagree does not compile — the emitted initializer names a field the struct
 #                  lacks, or vice versa (#1524: E0063 in the generated granite tape).
 prompt-ladders = ["spyre"]
+#   boot-traversal — the loaded model's boot traversal (`SpyreWeights::superdsc_boot`), which the
+#                  models crate's card bake composes. On its own feature for `prompt-ladders`'
+#                  reason: the bake's own `spyre-lower` (`scratchy-target-spyre-models`) forwards
+#                  it beside the compiler's, so the trait states the method exactly when the bake
+#                  emits it, and a build where the two disagree does not compile.
+boot-traversal = ["spyre"]
 # THE DUMP: each bundle's dxp input written beside its identity, under the directory the build
 # passes in — dxp's own renderers of its input boundaries (`write_dxp_input`), so this alone links
 # dxp into the front. A debugging build asks for it by name (`superdsc-dump` on the models crate);
