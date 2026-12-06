@@ -103,7 +103,7 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
 /// copied out of its bank (a landing copy is an indirect `identity`).
 #[test]
 fn the_gathered_form_reads_its_experts_where_they_lie() {
-    for tokens in [1usize, 2, 4] {
+    for tokens in [1usize, 2, 4, 8, 16] {
         let ops = lowered(gemma_4_26b(tokens as u32))
             .unwrap_or_else(|e| panic!("moe_gathered at {tokens} tokens: {e}"));
         let calls: Vec<(String, bool)> = ops
@@ -137,9 +137,8 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
 }
 
 /// Every decode batch and prompt chunk the bake's ladder asks for lowers in the form its token
-/// count takes: the gathered form through `3 · tokens · top_k <= experts` (5 tokens here), one
-/// token after another; the persistent form past it, its route transposed through the padded
-/// copy.
+/// count takes (`RoutedBlockGeometry`'s form by the expert bytes it moves): the gathered form one
+/// token after another; the persistent form past it, its route transposed through the padded copy.
 #[test]
 fn every_batch_lowers_at_gemma_4_26b_geometry() {
     let failed: Vec<String> = [2, 4, 8, 16, 25, 32, 35, 64, 71, 80, 88, 96, 112, 128]

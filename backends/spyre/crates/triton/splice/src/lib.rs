@@ -3081,12 +3081,12 @@ impl RoutedBlockGeometry {
     /// nothing else it moves comes near them. The persistent form (`moe_persistent`) contracts
     /// against every expert's block where the bank holds it: `experts` blocks, each read once. The
     /// gathered form (`moe_gathered`, one token after another in one program, as the reference's
-    /// `_gathered_tokens` loops its gathered kernel inside one compiled region) states each token's
-    /// `top_k` selected blocks as a VALUE (`g_rows.gather`), which its contractions then read: each
-    /// of the `tokens · top_k` blocks read by the gather, written as the value and read again —
-    /// three passes. The block takes the gathered form while it moves no more.
+    /// `_gathered_tokens` loops its gathered kernel inside one compiled region) contracts each
+    /// token against its `top_k` selected blocks where the bank holds them (the walk lowers the
+    /// gather its contraction reads as the contraction's own indexed kernel read): `tokens ·
+    /// top_k` blocks, each read once. The block takes the gathered form while it moves no more.
     fn gathered(&self) -> bool {
-        3 * u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
+        u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
     }
 
     /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
