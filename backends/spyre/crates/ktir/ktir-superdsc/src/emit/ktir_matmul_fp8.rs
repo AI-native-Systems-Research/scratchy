@@ -14,9 +14,9 @@
 //! through the KTIR, from facts the KTIR itself states.
 
 use super::{
-    ClipOp, EmittedOp, In, assemble_clip, assemble_convert, assemble_convert_col,
-    assemble_pointwise_broadcast_off, bmm_site, emit_sdsc_tiled, op_func_from_str, pw1, pw2, rb,
-    rb_df, rbo, whole_function::OpScratch,
+    ClipOp, EmittedOp, In, PointwiseDivided, assemble_clip, assemble_convert, assemble_convert_col,
+    assemble_pointwise_broadcast_divided, assemble_pointwise_broadcast_off, bmm_site,
+    emit_sdsc_tiled, op_func_from_str, pw1, pw2, rb, rb_df, rbo, whole_function::OpScratch,
 };
 use crate::extent::Extent;
 use crate::ir::bridge::tiled_op_sdsc_op::reduce::{
@@ -680,7 +680,7 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     // matmulfp8: raw = act_fp8 @ W_fp8 → fp16. Build the plain matmul opspec, then declare both operands
     // (A = quantized act, W = kernel) fp8 via `set_df` — that typed marker is what selects the `matmulfp8`
     // opFunc + the 128-stick / 1-byte operand residency. The output `raw` stays fp16 (the DDL `%ptsum_fp`).
-    ops.push({
+    let (matmul, offer) = {
         // fp8 matmul GEOMETRY = fp16 (`::<Fp16>`): the OUTPUT is fp16 and the KERNEL's N-stick is 64,
         // so the `out` (N) work-division splits on the 64-stick — fp8-ness does NOT change the N-split.
         // (128 is ONLY the fp8 ACTIVATION's K-stick, which is the reduction axis — never split.) Then
@@ -722,24 +722,36 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
             }
         }
         let folds = SdscFoldSet::new(spec.iter.cores_used());
-        emit_sdsc_tiled(&opn("fq_mm"), &spec, &folds, sym_id_base, layout)?
-    });
+        // The dequant reads `raw` as the matmul wrote it: it offers the matmul's split, which the
+        // scratchpad plan may take to keep `raw` in LX ([`crate::work::EwDivision::Writer`]).
+        let offer = crate::work::WriterSplit::of(&spec.iter)
+            .map_or(crate::work::EwDivision::Law, crate::work::EwDivision::Writer);
+        (
+            emit_sdsc_tiled(&opn("fq_mm"), &spec, &folds, sym_id_base, layout)?,
+            offer,
+        )
+    };
+    ops.push(matmul);
     // dequant: out = raw · a_scale (per-row) · w_scale[n] (per-col). `ascale` is [m,stk] (one scale per
     // query row) read via `col` (out-broadcast over N, row r→row r) — per-row-correct for m>1,
     // byte-identical at decode m=1. `w_scale` is [1,n] per-CHANNEL; for m>1 it broadcasts over the m
     // query rows (`mb`, mirroring rmsnorm's gamma multiply) — a plain `full` would demand m distinct
-    // rows from the 1-row w_scale.
+    // rows from the 1-row w_scale. Both legs make the matmul's offer: the second reads what the first
+    // wrote, so the two take one division, offer taken or declined.
     let ascale_h = rb(&ascale, m, stk);
     let raw_h = rb(&raw, m, n);
     let dqa_h = rb(&dqa, m, n);
-    ops.push(pw2(
-        &opn("fq_dqa_op"),
-        "mul",
-        m_rows,
-        n_cols,
-        In::full(&raw_h),
-        In::col(&ascale_h),
-        &dqa_h,
+    ops.push(assemble_pointwise_broadcast_divided(
+        PointwiseDivided {
+            op_name: &opn("fq_dqa_op"),
+            op_func: "mul",
+            rows: m_rows,
+            cols: n_cols,
+            inputs: &[In::full(&raw_h).ew(), In::col(&ascale_h).ew()],
+            o: &dqa_h,
+            out_offset: crate::addr::DevOff::ZERO.into(),
+            division: offer,
+        },
         sym_id_base,
         layout,
     )?);
@@ -750,14 +762,17 @@ pub(crate) fn matmul_fp8_descriptors<T: crate::collective::Tp>(
     } else {
         In::full(&ws_h)
     };
-    ops.push(pw2(
-        &opn("fq_dqw_op"),
-        "mul",
-        m_rows,
-        n_cols,
-        In::full(&dqa_h),
-        w_scale_in,
-        &out_h,
+    ops.push(assemble_pointwise_broadcast_divided(
+        PointwiseDivided {
+            op_name: &opn("fq_dqw_op"),
+            op_func: "mul",
+            rows: m_rows,
+            cols: n_cols,
+            inputs: &[In::full(&dqa_h).ew(), w_scale_in.ew()],
+            o: &out_h,
+            out_offset: crate::addr::DevOff::ZERO.into(),
+            division: offer,
+        },
         sym_id_base,
         layout,
     )?);
@@ -899,6 +914,53 @@ mod tests {
             "{}",
             refused.0
         );
+    }
+
+    /// ⭐ THE DEQUANT READS `raw` AS THE MATMUL WROTE IT once its program takes the offers: at 512
+    /// rows, a contraction the byte law divides over rows and columns alone hands each core the very
+    /// slice of `raw` the matmul's core wrote, so the plan can keep it in LX. A contraction whose
+    /// reduction the byte law cuts across cores offers nothing, and its dequant divides by the law
+    /// either way. A probe declining an offer notes it, so the plan probes taking it.
+    #[test]
+    fn the_dequant_takes_its_matmuls_split_when_its_plan_takes_the_offers() {
+        use crate::placement::{LxProbe, PinDivision, WriterDivision, WriterOffers};
+        let raw_shares = |k: u32, n: u32, writers: WriterDivision| {
+            let l = fp8_layout(512, k, n);
+            l.lx_writers.set(writers);
+            *l.lx_probe.borrow_mut() = Some(LxProbe::binding(PinDivision::RowsFirst));
+            matmul_fp8_descriptors::<crate::collective::TpWorld<1>>(
+                &facts(),
+                Fp8Dims {
+                    m: Extent::lit(512),
+                    k: Extent::lit(k),
+                    n: Extent::lit(n),
+                },
+                &mut 0,
+                Some(&l),
+                &mut QuantizedActivations::default(),
+            )
+            .expect("the fp8 matmul emits");
+            let probe = l.lx_probe.borrow_mut().take().expect("the probe ran");
+            let of = |op: &str| {
+                probe
+                    .log
+                    .iter()
+                    .find(|t| t.op.ends_with(op) && t.tensor.ends_with("fq_raw"))
+                    .map(|t| t.share.clone())
+                    .expect("the op touches raw")
+            };
+            (of("fq_mm"), of("fq_dqa_op"), probe.offers)
+        };
+        for (k, n) in [(4096, 1536), (1024, 4096), (3200, 4096)] {
+            let (mm, dqa, _) = raw_shares(k, n, WriterDivision::Taken);
+            assert_eq!(mm, dqa, "[{k} → {n}]: the dequant slices raw as the matmul wrote it");
+            let (mm, dqa, offers) = raw_shares(k, n, WriterDivision::Declined);
+            assert_ne!(mm, dqa, "[{k} → {n}]: declined, the dequant divides by the law");
+            assert_eq!(offers, WriterOffers::Made, "[{k} → {n}]: the declined offer is noted");
+        }
+        let (mm, dqa, offers) = raw_shares(4096, 3200, WriterDivision::Taken);
+        assert_ne!(mm, dqa, "a split contraction's raw is no one core's");
+        assert_eq!(offers, WriterOffers::None, "a split contraction offers nothing");
     }
 
     /// ⭐⭐⭐⭐⭐ THE QUANT-CHAIN REDUCE AT AN LX-OVERFLOWING GEOMETRY STAYS SINGLE-SHOT.

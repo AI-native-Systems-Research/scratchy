@@ -2090,11 +2090,13 @@ pub struct PointwiseDivided<'a, O: KindTag> {
     pub division: crate::work::EwDivision,
 }
 
-/// [`assemble_pointwise_broadcast_off`] under a STATED work division instead of the law's. Two callers
+/// [`assemble_pointwise_broadcast_off`] under a STATED work division instead of the law's. Three callers
 /// take this door:
 ///   * a decode batch chunk's `esub` and `exp`, whose shared core-local `cesub` is laid out sticks first
 ///     (`attn`'s `ChunkBufs::sm_division_of` says why). The law alone would divide them rows first,
 ///     because every op touching a core-local pin keeps the division its pin was sized under;
+///   * the fp8 matmul's dequant, which offers the matmul's split ([`crate::work::EwDivision::Writer`]) so
+///     the scratchpad plan can keep the matmul's output in LX;
 ///   * torch-spyre's descriptor parity (`element_torchspyre_parity.rs`). That claim is about the bytes
 ///     torch-spyre emits, and torch-spyre divides every elementwise op rows-first, so it is stated under
 ///     [`crate::work::EwDivision::RowsFirst`]. The law, measured faster on card, ships a different division

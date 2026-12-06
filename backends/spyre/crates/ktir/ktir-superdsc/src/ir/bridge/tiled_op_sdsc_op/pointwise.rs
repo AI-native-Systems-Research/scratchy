@@ -1767,6 +1767,11 @@ pub fn pointwise_broadcast_opspec_from_tile(
         (CoreDivision::Ew(d), None) => {
             let d = match (d, layout) {
                 (EwDivision::Law, Some(l)) => l.ew_law(stickmajor, core_local),
+                (EwDivision::Writer(w), Some(l)) => l
+                    .ew_writer(*w)
+                    .unwrap_or_else(|| l.ew_law(stickmajor, core_local)),
+                // An offer with no plan to take it is the law's division.
+                (EwDivision::Writer(_), None) => EwDivision::Law.resolve(stickmajor, core_local),
                 (d, _) => d.resolve(stickmajor, core_local),
             };
             tile_op

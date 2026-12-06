@@ -385,6 +385,11 @@ pub struct BundleLayout {
     /// contractions take the form it names.
     #[serde(skip)]
     pub lx_division: std::cell::Cell<Option<WalkDivision>>,
+    /// ⭐ THE SCRATCHPAD PLAN'S OTHER CHOICE — whether the program's ops take the divisions their
+    /// writers offer ([`crate::work::EwDivision::Writer`]), read by [`Self::ew_writer`]. Set and
+    /// cleared with [`Self::lx_division`]; [`WriterDivision::Declined`] outside a planned program.
+    #[serde(skip)]
+    pub lx_writers: std::cell::Cell<WriterDivision>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -815,21 +820,44 @@ fn core_local_window(layout: StickLayout, off_elems: u64, rows: u32, cols: u32) 
 }
 
 /// One probe of the scratchpad planner ([`BundleLayout::lx_probe`]): the lowering it runs takes every
-/// candidate as a pin binding `binds`, and `log` is how each op then slices each tensor.
+/// candidate as a pin binding `binds`, and `log` is how each op then slices each tensor. `offers` is
+/// whether an op of the lowering offered its writer's division and was declined
+/// ([`BundleLayout::ew_writer`]): the plan probes taking the offers only for a program that made one.
 #[derive(Clone, Debug)]
 pub struct LxProbe {
     pub binds: PinDivision,
     pub log: Vec<LxTouch>,
+    pub offers: WriterOffers,
 }
 
 impl LxProbe {
-    /// A probe whose candidates bind `binds`, with nothing logged yet.
+    /// A probe whose candidates bind `binds`, with nothing logged and no offer seen yet.
     pub fn binding(binds: PinDivision) -> LxProbe {
         LxProbe {
             binds,
             log: Vec::new(),
+            offers: WriterOffers::None,
         }
     }
+}
+
+/// Whether a probed lowering's ops offered their writers' divisions ([`crate::work::EwDivision::Writer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterOffers {
+    None,
+    Made,
+}
+
+/// Whether a program's elementwise ops take the divisions their writers offer
+/// ([`BundleLayout::lx_writers`]) — the scratchpad plan's choice, with its row groups
+/// ([`BundleLayout::lx_division`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WriterDivision {
+    /// Every op divides by the law, offer or none.
+    #[default]
+    Declined,
+    /// An op offering its writer's division takes it.
+    Taken,
 }
 
 /// One op's touch of one tensor, as the planner's probe records it ([`BundleLayout::lx_probe`]): how
@@ -1016,6 +1044,7 @@ impl std::hash::Hash for BundleLayout {
             lx_planned: _,
             lx_probe: _,
             lx_division: _,
+            lx_writers: _,
             arrangements: _,
             kv_request_stride_bytes,
             num_sources,
@@ -1340,6 +1369,22 @@ impl BundleLayout {
         match self.lx_division.get() {
             Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
             None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
+        }
+    }
+
+    /// The division an elementwise op offering its writer's split `w` takes: that split while its
+    /// program is lowered under a plan that takes the offers ([`Self::lx_writers`]), `None` — the
+    /// law's ([`Self::ew_law`]) — otherwise. A declined offer is noted on a running probe, so the
+    /// plan knows this program has one to probe ([`LxProbe::offers`]).
+    pub fn ew_writer(&self, w: crate::work::WriterSplit) -> Option<crate::work::EwDivision> {
+        match self.lx_writers.get() {
+            WriterDivision::Taken => Some(crate::work::EwDivision::Writer(w)),
+            WriterDivision::Declined => {
+                if let Some(probe) = self.lx_probe.borrow_mut().as_mut() {
+                    probe.offers = WriterOffers::Made;
+                }
+                None
+            }
         }
     }
 

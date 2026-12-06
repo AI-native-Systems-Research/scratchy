@@ -602,6 +602,38 @@ pub enum EwDivision {
     /// decode trip runs every op on one core per kv head, the head's query rows together, so each
     /// intermediate stays in that core's LX from the op that writes it to the ops that read it.
     Groups(u32),
+    /// ⭐ THE DIVISION THE OP'S WRITER TOOK ([`WriterSplit`]): an op reading the output of the op
+    /// that just wrote it OFFERS that op's split, so each core reads back the very elements its own
+    /// core wrote — which lets the scratchpad plan keep the value in that core's LX instead of
+    /// round-tripping it through HBM (torch-spyre co-plans division with residency). An offer, not a
+    /// statement: the op takes it only while its program is lowered under a plan that takes the
+    /// offers ([`crate::placement::BundleLayout::ew_writer`]), and the law's division otherwise.
+    Writer(WriterSplit),
+}
+
+/// ⭐ A WRITER'S SPLIT A READER CAN TAKE — the cuts of an op's [`WorkPlan`] when they cut none of its
+/// reduction dims. Each core then writes whole elements of the op's output, so a reader divided by the
+/// same cuts holds, on core `c`, exactly what core `c` wrote. A writer whose cores each hold a partial
+/// of a reduction (a contraction split across cores, combined after) mints none: no reader's division
+/// puts its finished elements where one core wrote them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriterSplit(Splits);
+
+impl WriterSplit {
+    /// The split `writer` takes, or `None` when it cuts a reduction dim.
+    pub fn of(writer: &WorkPlan) -> Option<WriterSplit> {
+        let splits = writer.splits();
+        writer
+            .dims()
+            .iter()
+            .all(|d| !(d.is_reduction && splits.cuts(d.dim)))
+            .then_some(WriterSplit(splits))
+    }
+
+    /// The cuts, for the reader's tiler.
+    pub const fn splits(self) -> Splits {
+        self.0
+    }
 }
 
 /// [`EwDivision::Groups`]: `mb` split, and `mb` ALONE, into the most cores that divide both the rows
@@ -658,14 +690,18 @@ impl EwDivision {
     /// and the swept bytes are the bytes. [`Self::Groups`] is a correctness law of its own — one
     /// row group a core, so each core's LX holds the intermediates its group reads — and keeps
     /// every core ([`CoreBudget::whole`]). [`Self::Law`] is not a division until it is resolved,
-    /// and spends what its resolution spends.
+    /// and spends what its resolution spends. [`Self::Writer`] is a free choice too, and spends by
+    /// the byte law: a writer's split needing more cores than the reader's bytes pay for is no
+    /// division of the reader ([`WorkPlan::divide`] refuses the product), so a decode-sized reader
+    /// keeps its own.
     ///
     /// [`TensorArg::with_pitch`]: crate::superdsc_opspec::TensorArg::with_pitch
     pub fn budget(self, op: &crate::ir::island::tile_op::TileOp) -> CoreBudget {
         match self {
-            EwDivision::Law | EwDivision::RowsFirst | EwDivision::SticksFirst => {
-                CoreBudget::for_bytes(op.operand_bytes())
-            }
+            EwDivision::Law
+            | EwDivision::RowsFirst
+            | EwDivision::SticksFirst
+            | EwDivision::Writer(_) => CoreBudget::for_bytes(op.operand_bytes()),
             EwDivision::Groups(_) => CoreBudget::whole(),
         }
     }
@@ -702,6 +738,7 @@ impl EwDivision {
             EwDivision::Law | EwDivision::RowsFirst => distribute_cores(dims, max_cores),
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
+            EwDivision::Writer(w) => w.splits(),
         }
     }
 }
@@ -1801,9 +1838,11 @@ mod layout_first_tests {
 
 #[cfg(test)]
 mod byte_law_tests {
-    use super::EwDivision;
+    use super::{EwDivision, WriterSplit};
     use crate::ir::island::tile_op::{TileOp, TileOpKind};
-    use crate::superdsc_opspec::{CoreBudget, Df, ItDim};
+    use crate::superdsc_opspec::{CoreBudget, Df, ItDim, WorkPlan};
+    use crate::wire::Dim;
+    use crate::work_split::Splits;
 
     /// A binary fp16 op's `[mb, out, y]` declaration — `out` the stick axis, `n_operands` = the two
     /// inputs plus the output.
@@ -1882,6 +1921,41 @@ mod byte_law_tests {
         assert_eq!(
             EwDivision::Groups(32).split(op.dims.as_slice(), 32),
             super::distribute_cores(op.dims.as_slice(), 32)
+        );
+    }
+
+    /// ⭐ A WRITER'S SPLIT IS A READER'S ONLY WHEN EACH CORE WRITES WHOLE ELEMENTS: a contraction
+    /// split over `mb` and `out` mints one, and the same contraction with its reduction cut mints
+    /// none. A reader offered one spends by its own bytes, so the offer never buys a decode-sized
+    /// reader more cores than they pay for.
+    #[test]
+    fn a_writer_split_is_minted_only_when_no_reduction_is_cut() {
+        let it = |dim: Dim, size: u32, is_reduction: bool, is_stick: bool| ItDim {
+            dim,
+            size: crate::extent::Extent::lit(size),
+            is_reduction,
+            is_stick,
+            df: Df::Fp16,
+        };
+        let dims = [
+            it(Dim::Mb, 512, false, false),
+            it(Dim::Out, 1536, false, true),
+            it(Dim::In, 4096, true, true),
+        ];
+        let plan = |cuts: Splits| {
+            WorkPlan::divide(&dims, CoreBudget::whole(), |_, _| cuts).expect("a legal split")
+        };
+        let rows_cols = Splits::of(&[(Dim::Mb, 8), (Dim::Out, 4)]);
+        assert_eq!(
+            WriterSplit::of(&plan(rows_cols)).map(WriterSplit::splits),
+            Some(rows_cols)
+        );
+        let partials = Splits::of(&[(Dim::Mb, 8), (Dim::Out, 2), (Dim::In, 2)]);
+        assert_eq!(WriterSplit::of(&plan(partials)), None);
+        let w = WriterSplit::of(&plan(rows_cols)).expect("minted above");
+        assert_eq!(
+            EwDivision::Writer(w).budget(&op(1, 2048)).get(),
+            EwDivision::Law.budget(&op(1, 2048)).get()
         );
     }
 }
