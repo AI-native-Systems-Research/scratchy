@@ -64,11 +64,25 @@ pub trait World:
 /// let () = <TpWorld<8> as World>::NONEMPTY;
 /// assert!(<TpWorld<8> as World>::SHARDED && !<TpWorld<1> as World>::SHARDED);
 /// ```
+///
+/// `N` is a `usize` so a world's ranks can be an array's length: one value per rank is a `[X; N]`
+/// ([`PerRank::from_array`]), its count the type's own. A world past `u32` does not compile:
+///
+/// ```compile_fail
+/// use scratchy_tp_world::{World, TpWorld};
+/// let _ = <TpWorld<{ u32::MAX as usize + 1 }> as World>::RANKS;
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TpWorld<const N: u32>;
+pub struct TpWorld<const N: usize>;
 
-impl<const N: u32> World for TpWorld<N> {
-    const RANKS: u32 = N;
+impl<const N: usize> World for TpWorld<N> {
+    const RANKS: u32 = {
+        assert!(
+            N <= u32::MAX as usize,
+            "a world's rank count is a u32: a rank is one"
+        );
+        N as u32
+    };
 }
 
 /// ⭐ EVERY WORLD A BUILD CAN NAME, smallest first — one rank (no `tp/N`), then `tp/2`, `tp/4`,
@@ -77,7 +91,7 @@ impl<const N: u32> World for TpWorld<N> {
 pub const WORLDS: [u32; 4] = [1, 2, 4, 8];
 
 /// The rank count of the world this build names — `tp-N`, or one when it names none.
-const BUILD_RANKS: u32 = {
+const BUILD_RANKS: usize = {
     // `named[i]` names `WORLDS[i + 1]`: the one-rank world is the one no feature names.
     let named = [
         cfg!(feature = "tp-2"),
@@ -96,7 +110,7 @@ const BUILD_RANKS: u32 = {
         }
         i += 1;
     }
-    ranks
+    ranks as usize
 };
 
 /// ⭐ THE WORLD THIS BUILD BAKES AND SERVES — the type every top-level instantiation names. The one
@@ -212,7 +226,8 @@ pub fn pairwise_rounds<T: World>() -> impl Iterator<Item = PairwiseRound<T>> {
 }
 
 /// ⭐ ONE `X` PER RANK OF WORLD `T` — minted only by [`PerRank::from_fn`] (or its fallible twin)
-/// over [`ranks`], so it holds exactly `T::RANKS` values by construction and indexing it by a
+/// over [`ranks`], or by [`PerRank::from_array`] from an array of the world's own length, so it
+/// holds exactly `T::RANKS` values by construction and indexing it by a
 /// [`Rank<T>`] is always in bounds. A list of cards, sessions or weight sets per rank is one of
 /// these: no length to check, no index to refuse.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -320,6 +335,18 @@ impl<T: World, X> PerRank<T, X> {
     }
 }
 
+impl<const N: usize, X> PerRank<TpWorld<N>, X> {
+    /// One value per rank from an array whose length IS the world's rank count — rank `r` at
+    /// index `r`. The count is the array's type, so nothing counts.
+    pub fn from_array(items: [X; N]) -> Self {
+        let () = <TpWorld<N> as World>::NONEMPTY;
+        Self {
+            items: alloc::boxed::Box::new(items),
+            world: PhantomData,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +425,20 @@ mod tests {
         check::<TpWorld<3>>();
         check::<TpWorld<8>>();
         check::<TpWorld<32>>();
+    }
+
+    /// An array of the world's own length is one value per rank, rank `r` at index `r`.
+    #[test]
+    fn an_array_of_the_worlds_length_is_one_value_per_rank() {
+        fn check<const N: usize>() {
+            let v = PerRank::<TpWorld<N>, usize>::from_array(core::array::from_fn(|i| i * 10));
+            assert_eq!(v.values().count(), N);
+            for r in ranks::<TpWorld<N>>() {
+                assert_eq!(*v.get(r), r.get() as usize * 10);
+            }
+        }
+        check::<1>();
+        check::<3>();
+        check::<8>();
     }
 }

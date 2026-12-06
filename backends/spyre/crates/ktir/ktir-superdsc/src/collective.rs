@@ -98,6 +98,9 @@ const _: () = assert!(
     "the window's reserved block tids cover exactly the widest world the sids carry"
 );
 
+/// The widest world a card's sids carry ([`MAX_WORLD`] ranks), as its world type.
+pub type WidestWorld = TpWorld<{ MAX_WORLD as usize }>;
+
 /// ⭐ A WORLD THIS CARD CAN CARRY — the world type ([`World`], named once by the build's `tp/N`)
 /// together with the card's own law on it: every rank's landing slots take sids of their own, so a
 /// world no wider than [`MAX_WORLD`]. Every count the protocol derives from the world is an
@@ -113,7 +116,7 @@ const _: () = assert!(
 ///
 /// ```compile_fail
 /// use ktir_superdsc::collective::{MAX_WORLD, Tp, TpWorld};
-/// let () = <TpWorld<{ MAX_WORLD + 1 }> as Tp>::CHECKED;
+/// let () = <TpWorld<{ MAX_WORLD as usize + 1 }> as Tp>::CHECKED;
 /// ```
 ///
 /// ```
@@ -874,7 +877,7 @@ mod tests {
         check::<TpWorld<3>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
-        check::<TpWorld<MAX_WORLD>>();
+        check::<WidestWorld>();
     }
 
     /// ⭐ THE CONSUME LAW, AT EVERY WORLD: an all-reduce is `W · log2(W)` consume groups, a gather
@@ -1004,7 +1007,7 @@ mod tests {
         check::<TpWorld<3>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
-        check::<TpWorld<MAX_WORLD>>();
+        check::<WidestWorld>();
     }
 
     /// A window's blocks sit at their sender's rank in every cut, its slots tile each block message

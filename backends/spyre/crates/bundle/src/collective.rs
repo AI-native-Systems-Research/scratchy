@@ -394,7 +394,7 @@ mod tests {
         check::<TpWorld<2>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
-        check::<TpWorld<MAX_WORLD>>();
+        check::<WidestWorld>();
     }
 
     /// The pipeline law, at every world width: a rank plays its own consume group — a send to
@@ -434,7 +434,7 @@ mod tests {
         check::<TpWorld<3>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
-        check::<TpWorld<MAX_WORLD>>();
+        check::<WidestWorld>();
     }
 
     /// A consume names the window absolutely — shift 0, bank 0 — whatever layer or bank the launch
@@ -534,7 +534,7 @@ mod tests {
         check::<TpWorld<3>>();
         check::<TpWorld<4>>();
         check::<TpWorld<8>>();
-        check::<TpWorld<MAX_WORLD>>();
+        check::<WidestWorld>();
     }
 
     /// ⭐ A SCATTER'S SEND TO A PEER READS THAT PEER'S OWN BLOCK of the operand: at `W = 4` over a
@@ -660,7 +660,7 @@ mod tests {
         past::<TpWorld<2>>();
         past::<TpWorld<4>>();
         past::<TpWorld<8>>();
-        past::<TpWorld<MAX_WORLD>>();
+        past::<WidestWorld>();
     }
 
     /// Every way a send can name no baked bytes refuses by name.
