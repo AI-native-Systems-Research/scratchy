@@ -3109,7 +3109,13 @@ mod tests {
     fn a_routed_block_splits_each_experts_channels_and_reduces_once() {
         let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
         let input = routed_block(128, 176, 4, 2);
-        let sf = shard::<TpWorld<4>>(&input, SplitGranule::of::<64>(), &[]).unwrap();
+        let sf = shard::<TpWorld<4>>(
+            &input,
+            SplitGranule::of::<64>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
         let (group, block) = (nz(176), nz(64));
         use SourceShard::*;
         assert_eq!(
@@ -3150,8 +3156,13 @@ mod tests {
     #[test]
     fn an_even_expert_split_takes_plain_column_blocks() {
         let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
-        let sf = shard::<TpWorld<4>>(&routed_block(128, 256, 4, 2), SplitGranule::of::<64>(), &[])
-            .unwrap();
+        let sf = shard::<TpWorld<4>>(
+            &routed_block(128, 256, 4, 2),
+            SplitGranule::of::<64>(),
+            PartialSettle::AllReduce,
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             sf.sources[2],
             SourceShard::GroupRows {
