@@ -87,7 +87,8 @@ fn spec() -> KernelSpec {
     }
 }
 
-fn lowered() -> IRFunction<'static> {
+/// The lowered kernel and the buffers the compiler appended to its parameters.
+fn lowered() -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
     let mut tt = codegen::compile(SRC, &spec(), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused the kernel: {e}"));
@@ -97,8 +98,9 @@ fn lowered() -> IRFunction<'static> {
         .unwrap_or_else(|e| panic!("make_ktir refused the kernel: {e}"));
     triton_ktir::passes::to_ktir::run(&mut m, &[1])
         .unwrap_or_else(|e| panic!("to_ktir refused the kernel: {e}"));
-    triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
-        .unwrap_or_else(|e| panic!("to_ktir_emit refused the kernel: {e}"))
+    let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
+        .unwrap_or_else(|e| panic!("to_ktir_emit refused the kernel: {e}"));
+    (f, m.compiler_buffers.clone())
 }
 
 // ── the reference: `moe.rs`'s model, at T rows ─────────────────────────────────────────────
@@ -306,7 +308,7 @@ fn executed() -> Vec<f64> {
     use ktir_core::dtypes::DType;
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
-    let f = lowered();
+    let (f, buffers) = lowered();
     let x = inputs();
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
@@ -317,12 +319,7 @@ fn executed() -> Vec<f64> {
             .collect()
     };
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
-    assert_eq!(
-        params.len(),
-        PTRS.len(),
-        "one argument per pointer parameter"
-    );
-    let bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
+    let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&x.xr), vec![T, H], DType::F16),
         (f16b(&x.rg), vec![H], DType::F16),
         (f16b(&x.rw), vec![E, H], DType::F16),
@@ -337,6 +334,13 @@ fn executed() -> Vec<f64> {
         (f16b(&[0.0; T * H]), vec![T, H], DType::F16),
         (f16b(&[0.0; T * E]), vec![T, E], DType::F16),
     ];
+    // The compiler's own buffers, each bound holding its contents, after the kernel's.
+    bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "the kernel's pointer parameters, then the compiler's buffers, each bound once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
@@ -421,7 +425,7 @@ fn a_tokens_prefill_output_is_its_decode_output() {
 /// Every slab is a DIRECT load: the prompt kernel has no data-dependent address at all.
 #[test]
 fn no_slab_is_an_indirect_tile() {
-    let f = lowered();
+    let (f, _) = lowered();
     let n = f
         .ops_deep()
         .into_iter()

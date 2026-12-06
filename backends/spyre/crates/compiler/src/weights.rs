@@ -45,7 +45,7 @@ pub(crate) fn weights_struct(cx: &StructCx<'_>) -> WeightsStruct {
                 std::num::NonZeroU32::new(8192).expect("8192 != 0"),
             )),
             num_tokens,
-            to_wavefront::DenseExperts::Refuse,
+            crate::EXPERT_BANKS,
         )
         .ok()
     });
@@ -284,15 +284,15 @@ fn emit_weight_bindings(
                 ));
             }
         };
-        // ⭐ A BUNDLE TENSOR'S GEMM-NESS IS THE TENSOR'S OWN FACT. `gemm_operands` reads
+        // ⭐ A BUNDLE TENSOR'S ORIENTATION IS THE TENSOR'S OWN FACT. `gemm_operands` reads
         // `MatmulTile` operand-1 positions, which an expansion op never occupies — its matmuls are
-        // `ExpertMatmul`/`RouterLogits`, and their weight operands sit at other positions. A gemm
-        // bundle tensor (the router's `[E,hidden]` projection, the experts' `[E·out,in]` codes) is
-        // staged by the SAME on-disk-`[n,k]`-verbatim + device-width contract every other gemm
-        // weight is, so it must carry the flag its own `BundleTensor::is_gemm_operand()` states —
-        // the same fact the JSON manifest emits for the same source, so the two cannot disagree.
+        // `ExpertMatmul`/`RouterLogits`, and their weight operands sit at other positions. The
+        // router's projection is stated as its disk transpose, as every `MatmulTile` weight is, so
+        // it is staged by the same on-disk-`[n,k]`-verbatim + device-width contract; an expert
+        // bank is stated in its disk order and is staged and cut as the rows it is
+        // (`BundleTensor::stated_transposed`).
         let is_gemm = match bundle_tensor {
-            Some(t) => t.is_gemm_operand(),
+            Some(t) => t.stated_transposed(),
             None => gemm_operands.contains(&i),
         };
         let i = proc_macro2::Literal::u32_unsuffixed(i as u32);

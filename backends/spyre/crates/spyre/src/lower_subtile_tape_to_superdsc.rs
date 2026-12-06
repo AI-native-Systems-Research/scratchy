@@ -596,21 +596,25 @@ pub(crate) fn scalar_registry<F: RopeForm>(ir: &SubtileIR<F>) -> Vec<f32> {
 /// door's refusal, never a silent slot.
 pub fn bundle_registry<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
+    // The routed blocks the fold took whole: each node is read through the walk's own lowering,
+    // so a block's program states its constants here as the walk emits it.
+    blocks: &crate::routed_block::RoutedBlocks,
     paged_rows: scratchy_triton_splice::PagedRows,
     // The graph's query extents, minted by the bake — threaded, never re-derived here:
     // a registry walk that minted its own pair from graph rows would agree with the
     // graph yet state the wrong per-request width the day a packed prefill arrives.
     query_rows: scratchy_triton_splice::GraphExtent,
 ) -> Result<Vec<f32>, SuperDscError> {
-    use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_one_node};
+    use crate::lower_subtile_tape_to_ktir::{NodeLowering, WeightFolds, lower_walked_node};
     let mut registry = scalar_registry(ir);
     let rows_are_requests = paged_rows == scratchy_triton_splice::PagedRows::Batch;
     let folds = WeightFolds::of(ir);
     for node in &ir.nodes {
-        let NodeLowering::Ops(ops) = lower_one_node::<T, F>(
+        let NodeLowering::Ops(ops) = lower_walked_node::<T, F>(
             node,
             ir,
             &folds,
+            blocks,
             ActiveCap::FULL,
             rows_are_requests,
             query_rows,
@@ -782,6 +786,9 @@ impl KernelTableClasses {
 
 pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     ir: &SubtileIR<F>,
+    // The routed blocks the fold took whole: their minted buffers are load constants, resident
+    // like the graph's own ([`crate::lower_subtile_tape_to_ktir::load_consts_of_ir`]).
+    blocks: &crate::routed_block::RoutedBlocks,
     weight_ids: &std::collections::HashSet<u32>,
     // ⭐ THE LAYER STRUCTURE, so the weight segment can be split into BANKS at a LAYER boundary —
     // see [`bank_weight_segment`]. ONE MAP PER ATTENTION CLASS (a hybrid model's classes have
@@ -881,6 +888,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             _ => None,
         }
     };
+    // ⭐ A BANK ALLOCATED AS ROWS OF KERNEL BLOCKS RESERVES ITS TRUE ROW BYTES — its rows sit one
+    // after another and are never core-split ([`row_stick_bytes`]' flat-buffer law, the KV page's),
+    // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
+    // count of elements no whole number of its blocks fills.
+    let bank_tids = blocks.bank_tensors(ir).map_err(SuperDscError)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -920,6 +932,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             return rows as u64
                 * DeviceWidth::for_convert(s.cols.len()).get() as u64
                 * df.word_length() as u64;
+        }
+        if bank_tids.contains(&tid) {
+            return rows as u64 * row_stick_bytes(s.cols.len(), df);
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };
@@ -1609,7 +1624,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //    only the placement: a `[1,1]` worker-bound const per scale in seg0 (ACTIVATION,
     //    exactly like ATTN_SCALE). The pointwise `mul` the door lowers reads the index here →
     //    the const TID it multiplies by; the worker binds each `t{tid}=[scale]`.
-    let scalarmul_scales = bundle_registry::<T, F>(ir, paged_rows, query_rows)?;
+    let scalarmul_scales = bundle_registry::<T, F>(ir, blocks, paged_rows, query_rows)?;
     for i in 0..scalarmul_scales.len() {
         let a = SegRole::Activation.segment();
         let off = seg_bytes[a];
@@ -1704,6 +1719,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         lx_probe: Default::default(),
         lx_division: Default::default(),
         arrangements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+        row_orders: Default::default(),
         kv_request_stride_bytes,
         // ⛔ THE CLASS REGISTRIES, filled where their tables are placed above — the door resolves
         // a rope/attention program's class off these lists and the worker's load-time bind builds
@@ -1729,9 +1745,13 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             tids.extend(
                 // The ARRANGEMENT is irrelevant here — this stamp is the tid SET alone — so the
                 // empty map states no arrangement fact and changes no tid.
-                crate::lower_subtile_tape_to_ktir::load_consts_of_ir(ir, &Default::default())?
-                    .into_iter()
-                    .map(|(tid, _)| tid),
+                crate::lower_subtile_tape_to_ktir::load_consts_of_ir(
+                    ir,
+                    &Default::default(),
+                    blocks,
+                )?
+                .into_iter()
+                .map(|(tid, _)| tid),
             );
             // ⭐ THE CHAIN'S REPLACED ROW — the same `replaces` id `chain_of_ir` reads off the
             // gather's own payload (the one derivation: the wiring's chain fact, the binding
@@ -1768,6 +1788,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .map(|(tid, t)| (tid as u32, [t.rows.len(), t.cols.len()]))
             .collect(),
     };
+    // ⭐ EVERY FOLDED BLOCK'S BANKS ARE ALLOCATED ROW-OUTERMOST — its kernel reads each by whole-row
+    // gathers — before any op addresses them.
+    blocks.allocate_banks(ir, &layout).map_err(SuperDscError)?;
     // ⭐ THE CACHE IS ALLOCATED ROW-OUTERMOST, as spyre-inference's `allocate_pages` allocates it
     // (`head_major_kv_layout`) — before any op addresses it.
     for &(tid, format) in kv_pools.iter().filter(|(p, _)| pools.contains(p)) {
@@ -4431,7 +4454,8 @@ fn stage_gate_probe<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     let staggered = crate::lower_subtile_tape_to_ktir::staggered_of_ir::<T, F>(ir, rung.query_rows)
         .map_err(|e| e.0)?;
     let load_consts =
-        crate::lower_subtile_tape_to_ktir::load_consts_of_ir(ir, &staggered).map_err(|e| e.0)?;
+        crate::lower_subtile_tape_to_ktir::load_consts_of_ir(ir, &staggered, rung.blocks)
+            .map_err(|e| e.0)?;
     let load_const_tids: std::collections::HashSet<u32> =
         load_consts.iter().map(|&(tid, _)| tid).collect();
     let weights_ref = emu_weights.clone();
@@ -4947,6 +4971,9 @@ pub struct GateRung<'a> {
     /// `ShardedForward::sources`) — `None` for a world of one. A sharded rung is gated on both
     /// ranks at once ([`numeric_gate_sharded`]).
     pub shards: Option<&'a [scratchy_subtile::tensor_parallel::SourceShard]>,
+    /// The routed blocks the fold took whole in the graph under test, so the gate stages their
+    /// minted buffers as the bake does ([`crate::lower_subtile_tape_to_ktir::load_consts_of_ir`]).
+    pub blocks: &'a crate::routed_block::RoutedBlocks,
 }
 
 #[cfg(feature = "spyre-emu")]
@@ -5228,6 +5255,7 @@ pub fn numeric_gate<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             active_cap: rung.active_cap,
             query_rows: rung.query_rows,
             shards,
+            blocks: rung.blocks,
             scope,
         });
     }
@@ -6225,6 +6253,7 @@ struct ShardedGate<'a, T: ktir_superdsc::collective::Tp, F: RopeForm> {
     active_cap: ActiveCap,
     query_rows: scratchy_triton_splice::GraphExtent,
     shards: &'a [scratchy_subtile::tensor_parallel::SourceShard],
+    blocks: &'a crate::routed_block::RoutedBlocks,
     scope: String,
 }
 
@@ -6263,6 +6292,7 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         active_cap,
         query_rows,
         shards,
+        blocks,
         scope,
     } = gate;
     // The world the bake sharded the rung for is the rung's type.
@@ -6285,6 +6315,7 @@ fn numeric_gate_sharded<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         active_cap,
         query_rows,
         shards: Some(shards),
+        blocks,
     };
     // ⭐ THE PACKED WINDOW FRAME — the rung's own `QueryExtent` pair for every
     // prefill rung (`R = 1` at a solo chunk, where the frame is the identity);
@@ -7842,6 +7873,10 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // otherwise). Its verdict is that the bundle compiled; there is nothing for the runtime to do
         // with the table.
         arrangements: _,
+        // EMIT-ONLY: a row-outermost buffer's row order is what the lowering reads its rows by; a
+        // bank of kernel blocks reaches the runtime as its re-tile (`kernel_weights` above), which
+        // the manifest states from the same order (`lower_subtile_tape_to_ktir`).
+        row_orders: _,
         // EMIT-ONLY, deliberately not baked AS PLACEMENTS: pinned-LX intermediates have no HBM
         // placement by construction (their `memOrg_` is lx-only and no L3 movement is generated for
         // them), so there is no address for the runtime to stage — the pin lives in the compiled
@@ -9599,7 +9634,7 @@ fn ktir_groups_via_superdsc<T: ktir_superdsc::collective::Tp>(
 /// [`lower_subtile_tape_to_ktir`]: crate::lower_subtile_tape_to_ktir::lower_subtile_tape_to_ktir
 pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     tape: &scratchy_subtile::subtile_tape::SubtileTape,
-    ir: &SubtileIR<F>,
+    graph: crate::routed_block::FoldedGraph<'_, F>,
     weight_ids: &std::collections::HashSet<u32>,
     active_cap: ActiveCap,
     rows_are_requests: bool,
@@ -9608,7 +9643,7 @@ pub fn lower_subtile_tape_to_superdsc<T: ktir_superdsc::collective::Tp, F: RopeF
 ) -> Result<RolledSuperDsc<T>, SuperDscError> {
     crate::lower_subtile_tape_to_ktir::lower_subtile_tape_to_ktir(
         tape,
-        ir,
+        graph,
         weight_ids,
         active_cap,
         rows_are_requests,
@@ -9863,6 +9898,11 @@ mod tests {
             "SEN169 0.5 (cf. SFP fastSigmoidConst)"
         );
         assert_eq!(sen169_bits(0.0), 0x0000, "SEN169 +0");
+        // The reserved exponent field 63: ±inf with a zero mantissa (`topk.ddl:51`, host -inf is
+        // 0xFE00; the keep's -inf fill, card-measured by `keep_probe`), NaN with a non-zero one.
+        assert_eq!(sen169_bits(f32::NEG_INFINITY), 0xFE00, "SEN169 -inf");
+        assert_eq!(sen169_bits(f32::INFINITY), 0x7E00, "SEN169 +inf");
+        assert_eq!(sen169_bits(f32::NAN) & 0x7FFF, 0x7FFF, "SEN169 NaN");
         // The reduce scale that was the bug: must NOT equal the IEEE f16 bits.
         let inv576 = 1.0f32 / 576.0;
         assert_ne!(
@@ -10027,6 +10067,7 @@ mod tests {
         let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10145,6 +10186,7 @@ mod tests {
         mint_sample(&mut minted, SampleRows::All);
         let l_plain = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &plain,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10154,6 +10196,7 @@ mod tests {
         .expect("plain lays out");
         let l_minted = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &minted,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10198,12 +10241,15 @@ mod tests {
         // ⭐ THE ONE-DERIVATION LAW: the stamp's list is `load_consts_of_ir`'s — the same
         // derivation `graph_wiring` reads for the wiring's `load_consts` — so a layout that
         // disagrees with the wiring is a build error here, not a card incident later.
-        let wiring_tids: Vec<u32> =
-            crate::lower_subtile_tape_to_ktir::load_consts_of_ir(&minted, &Default::default())
-                .expect("the minted graph's load-const list derives")
-                .into_iter()
-                .map(|(tid, _)| tid)
-                .collect();
+        let wiring_tids: Vec<u32> = crate::lower_subtile_tape_to_ktir::load_consts_of_ir(
+            &minted,
+            &Default::default(),
+            &crate::routed_block::RoutedBlocks::default(),
+        )
+        .expect("the minted graph's load-const list derives")
+        .into_iter()
+        .map(|(tid, _)| tid)
+        .collect();
         assert_eq!(
             l_minted.resident_source_tids, wiring_tids,
             "the layout's resident stamp and the wiring's load-const list are one derivation"
@@ -10250,6 +10296,7 @@ mod tests {
         mint_sample(&mut minted, SampleRows::All);
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &minted,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10669,6 +10716,7 @@ mod tests {
         let weight_ids: std::collections::HashSet<u32> = [1u32].into_iter().collect();
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10788,6 +10836,7 @@ mod tests {
         let ir = build(GemmWeight::Fp8Dynamic);
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -10804,6 +10853,7 @@ mod tests {
         let ir = build(GemmWeight::Dense);
         let layout = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -11555,6 +11605,7 @@ mod tests {
         // with no layer classes, an over-cap weight segment is un-bankable and un-spillable.
         let err = compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             scratchy_triton_splice::PagedRows::Sequence,
             &[],
@@ -11573,6 +11624,7 @@ mod tests {
             _,
         >(
             &ir,
+            &crate::routed_block::RoutedBlocks::default(),
             &weight_ids,
             ActiveCap::FULL,
             scratchy_triton_splice::PagedRows::Sequence,
@@ -12033,6 +12085,7 @@ mod tests {
         let at = |twins: &std::collections::BTreeMap<u32, u32>| {
             compute_bundle_layout::<ktir_superdsc::collective::TpWorld<1>, _>(
                 &ir,
+                &crate::routed_block::RoutedBlocks::default(),
                 &Default::default(),
                 scratchy_triton_splice::PagedRows::Sequence,
                 &per_layer_ext,

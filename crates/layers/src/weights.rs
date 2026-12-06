@@ -1118,6 +1118,27 @@ impl<A: DeviceAllocator> GpuWeights<A> {
     /// the on-disk dtype (an f16 device), or that narrow typed bytes themselves
     /// (bf16→f16 on ingest). Destructive, like [`take_to_cpu_f32`]; copies the
     /// mmap'd bytes once into an owned `Vec<u8>`.
+    /// Remove `name` and LEND its stored bytes, dtype and shape to `f` — the store's own bytes (an
+    /// mmap'd tensor's mapping pages), never a copy — alongside the store itself, so a loader that
+    /// derives several device tensors from one stored tensor writes each straight from the source
+    /// (e.g. into [`alloc_packed_with`](Self::alloc_packed_with)).
+    pub fn take_lent<R>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Self, &[u8], DType, &[usize]) -> Result<R>,
+    ) -> Result<R> {
+        let cpu_ref = self
+            .tensors
+            .remove(name)
+            .ok_or_else(|| anyhow::anyhow!("weight not found: {name}"))?;
+        f(
+            self,
+            &cpu_ref.data()[..cpu_ref.size_bytes],
+            cpu_ref.dtype,
+            &cpu_ref.shape,
+        )
+    }
+
     pub fn take_to_cpu_bytes(&mut self, name: &str) -> Result<(Vec<u8>, DType, Vec<usize>)> {
         let cpu_ref = self
             .tensors

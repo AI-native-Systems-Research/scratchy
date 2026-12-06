@@ -152,6 +152,17 @@ pub enum OpKind {
     KtdpConstructIndirectAccessTile,
     KtdpLoad,
     KtdpStore,
+    /// `ktdp.topk_values` — each row's `k` largest along the operand's last axis, descending,
+    /// `k` the result's last extent. No ttir text spells it: [`crate::passes::select_topk`] mints
+    /// it from the rounds that state it.
+    KtdpTopkValues,
+    /// `ktdp.topk_indices` — the lanes of [`OpKind::KtdpTopkValues`]'s values, slot for slot,
+    /// ties to the lower lane, held in the operand's element type.
+    KtdpTopkIndices,
+    /// `ktdp.keep_by_index(%v, %i) {value = fill}` — each row of `v` where its lane is one of the
+    /// row's `i` (the lanes [`OpKind::KtdpTopkIndices`] holds), and `fill` elsewhere. No ttir text
+    /// spells it: [`crate::passes::select_topk`] mints it from the rounds' last marking.
+    KtdpKeepByIndex,
 
     // --- ktdf
     KtdfCoreletPlan,
@@ -239,6 +250,9 @@ impl OpKind {
             KtdpConstructIndirectAccessTile => "ktdp.construct_indirect_access_tile",
             KtdpLoad => "ktdp.load",
             KtdpStore => "ktdp.store",
+            KtdpTopkValues => "ktdp.topk_values",
+            KtdpTopkIndices => "ktdp.topk_indices",
+            KtdpKeepByIndex => "ktdp.keep_by_index",
             KtdfCoreletPlan => "ktdf.corelet_plan",
             KtdfCorelet => "ktdf.corelet",
             Other(s) => s,
@@ -329,6 +343,9 @@ impl OpKind {
             "ktdp.construct_indirect_access_tile" => KtdpConstructIndirectAccessTile,
             "ktdp.load" => KtdpLoad,
             "ktdp.store" => KtdpStore,
+            "ktdp.topk_values" => KtdpTopkValues,
+            "ktdp.topk_indices" => KtdpTopkIndices,
+            "ktdp.keep_by_index" => KtdpKeepByIndex,
             "ktdf.corelet_plan" => KtdfCoreletPlan,
             "ktdf.corelet" => KtdfCorelet,
             other => Other(other.to_string()),
@@ -402,6 +419,9 @@ impl OpKind {
                 | UnrealizedConversionCast
                 | KtdpConstructMemoryView
                 | KtdpConstructAccessTile
+                | KtdpTopkValues
+                | KtdpTopkIndices
+                | KtdpKeepByIndex
                 | LinalgMatmul
         )
     }
@@ -1172,6 +1192,263 @@ pub struct Module {
     /// [`Module::hints`]: the descriptor's type holds the block and its operands the numbers.
     /// `convert_ttir_to_ktdp` gives the memory view it builds this shape.
     pub described: HashMap<Ssa, Shape>,
+    /// ⭐ THE BUFFERS THE COMPILER ADDED TO THE KERNEL'S PARAMETERS, in parameter order, after the
+    /// kernel's own — the one statement of them. Whoever binds the kernel binds each from this list
+    /// by its [`BufferContents`], never by counting parameters. Written by
+    /// [`crate::passes::stage_lane_ramps`] and [`crate::passes::spill_gather_indices`].
+    pub compiler_buffers: Vec<CompilerBuffer>,
+}
+
+/// One parameter the compiler appended to a kernel, and what its buffer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompilerBuffer {
+    param: Ssa,
+    contents: BufferContents,
+}
+
+/// What a compiler-appended buffer holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferContents {
+    /// `[entries]` int32 a gather's computed indices are stored to and read back from
+    /// ([`crate::passes::spill_gather_indices`]): the kernel writes it, so it is bound empty.
+    Index(IndexEntries),
+    /// A lane ramp, int32 `start, start + 1, …` ([`crate::passes::stage_lane_ramps`]): a
+    /// compile-time constant the kernel only reads, so it is bound holding exactly these values.
+    Lanes(LaneRamp),
+    /// The `[n, n]` identity of a float element type ([`crate::passes::relayout_row_vectors`]): a
+    /// compile-time constant the kernel only reads.
+    Identity(Identity),
+}
+
+/// A float element type a compiler constant holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatElem {
+    F16,
+    F32,
+}
+
+impl FloatElem {
+    /// `elem`, when it is a float type.
+    pub fn of(elem: DType) -> Option<Self> {
+        match elem {
+            DType::F16 => Some(FloatElem::F16),
+            DType::F32 => Some(FloatElem::F32),
+            _ => None,
+        }
+    }
+
+    pub fn dtype(self) -> DType {
+        match self {
+            FloatElem::F16 => DType::F16,
+            FloatElem::F32 => DType::F32,
+        }
+    }
+}
+
+/// The `[n, n]` identity matrix of a float element type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Identity {
+    n: std::num::NonZeroU32,
+    elem: FloatElem,
+}
+
+impl Identity {
+    /// The `[n, n]` identity of `elem`, when `n` is a positive `u32`. `const`, so a compile-time
+    /// record of one (a generated load-constant list) is minted through this same law.
+    pub const fn new(n: i64, elem: FloatElem) -> Option<Self> {
+        if n <= 0 || n > u32::MAX as i64 {
+            return None;
+        }
+        match std::num::NonZeroU32::new(n as u32) {
+            Some(n) => Some(Self { n, elem }),
+            None => None,
+        }
+    }
+
+    pub const fn n(self) -> std::num::NonZeroU32 {
+        self.n
+    }
+
+    pub const fn elem(self) -> FloatElem {
+        self.elem
+    }
+}
+
+/// A compiler buffer's contents when it is bound: its shape, and its values in row-major order.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Initial {
+    /// int32 values.
+    I32 { shape: Vec<usize>, values: Vec<i32> },
+    /// float values of `elem`.
+    Float {
+        shape: Vec<usize>,
+        elem: FloatElem,
+        values: Vec<f32>,
+    },
+}
+
+impl CompilerBuffer {
+    pub(crate) fn index(param: Ssa, entries: IndexEntries) -> Self {
+        Self {
+            param,
+            contents: BufferContents::Index(entries),
+        }
+    }
+
+    pub(crate) fn lanes(param: Ssa, ramp: LaneRamp) -> Self {
+        Self {
+            param,
+            contents: BufferContents::Lanes(ramp),
+        }
+    }
+
+    pub(crate) fn identity(param: Ssa, id: Identity) -> Self {
+        Self {
+            param,
+            contents: BufferContents::Identity(id),
+        }
+    }
+
+    /// The kernel parameter this buffer binds to.
+    pub fn param(&self) -> Ssa {
+        self.param
+    }
+
+    /// What the buffer holds.
+    pub fn contents(&self) -> BufferContents {
+        self.contents
+    }
+}
+
+impl BufferContents {
+    /// What the buffer is bound holding: an index buffer empty (zeros — the kernel writes it before
+    /// it reads it), a lane ramp its values, an identity its ones on the diagonal. The one statement
+    /// every binder reads.
+    pub fn initial(self) -> Initial {
+        match self {
+            BufferContents::Index(n) => {
+                let n = n.get() as usize;
+                Initial::I32 {
+                    shape: vec![n],
+                    values: vec![0; n],
+                }
+            }
+            BufferContents::Lanes(r) => {
+                let shape = vec![r.count().get() as usize];
+                match r.elem() {
+                    None => Initial::I32 {
+                        shape,
+                        values: r.values().collect(),
+                    },
+                    Some(elem) => Initial::Float {
+                        shape,
+                        elem,
+                        values: r.values().map(|v| v as f32).collect(),
+                    },
+                }
+            }
+            BufferContents::Identity(id) => {
+                let n = id.n().get() as usize;
+                let values = (0..n * n)
+                    .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
+                    .collect();
+                Initial::Float {
+                    shape: vec![n, n],
+                    elem: id.elem(),
+                    values,
+                }
+            }
+        }
+    }
+}
+
+/// The lane ramp `start, start + 1, …, start + len - 1` — `tl.arange(start, start + len)` — held as
+/// int32, or as the float values an exact `sitofp` of it would produce ([`LaneRamp::as_float`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LaneRamp {
+    start: i32,
+    len: std::num::NonZeroU32,
+    elem: Option<FloatElem>,
+}
+
+impl LaneRamp {
+    /// The ramp `start..end`, when it is non-empty and its values fit int32. `const`, so a
+    /// compile-time record of one (a generated load-constant list) is minted through this same law.
+    pub const fn new(start: i64, end: i64) -> Option<Self> {
+        let (lo, hi) = (i32::MIN as i64, i32::MAX as i64);
+        if start < lo || start > hi || end < lo || end > hi || end <= start {
+            return None;
+        }
+        match std::num::NonZeroU32::new((end - start) as u32) {
+            Some(len) => Some(Self {
+                start: start as i32,
+                len,
+                elem: None,
+            }),
+            None => None,
+        }
+    }
+
+    /// The same ramp held as `elem` values — the constant an `arith.sitofp` to `elem` of it IS —
+    /// when every value is EXACT in `elem` (fp16: `|v| <= 2048`; fp32: `|v| <= 2^24`). `None` when
+    /// some value would round: the convert then stays an op.
+    pub const fn as_float(self, elem: FloatElem) -> Option<Self> {
+        let exact: i64 = match elem {
+            FloatElem::F16 => 1 << 11,
+            FloatElem::F32 => 1 << 24,
+        };
+        let first = self.start as i64;
+        let last = first + self.len.get() as i64 - 1;
+        if first.abs() <= exact && last.abs() <= exact {
+            Some(Self {
+                elem: Some(elem),
+                ..self
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The element type the buffer holds: int32, or the float the ramp was folded to.
+    pub const fn elem(self) -> Option<FloatElem> {
+        self.elem
+    }
+
+    pub const fn start(self) -> i32 {
+        self.start
+    }
+
+    /// How many values the ramp holds.
+    pub const fn count(self) -> std::num::NonZeroU32 {
+        self.len
+    }
+
+    /// Its values, in order — the buffer's contents.
+    pub fn values(self) -> impl Iterator<Item = i32> {
+        (0..self.len.get()).map(move |i| self.start.wrapping_add(i as i32))
+    }
+}
+
+/// How many int32 indices a compiler-placed index buffer holds: at least one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexEntries(std::num::NonZeroU32);
+
+impl IndexEntries {
+    /// The count, when it is a positive `u32`. `const`, so a compile-time record of one (a generated
+    /// load-constant list) is minted through this same law.
+    pub const fn new(n: i64) -> Option<Self> {
+        if n <= 0 || n > u32::MAX as i64 {
+            return None;
+        }
+        match std::num::NonZeroU32::new(n as u32) {
+            Some(n) => Some(Self(n)),
+            None => None,
+        }
+    }
+
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
 }
 
 impl Module {

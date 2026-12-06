@@ -869,6 +869,19 @@ pub enum KvOperand {
 /// mis-roll — the failure mode this exists to end is invisible at the tape and only shows up as
 /// wrong tokens on the device.
 impl<F: RopeForm, S: OpStage> SubOp<F, S> {
+    /// Whether the op adds a term no operand states — a combine with an undeclared shared expert
+    /// ([`SharedExpertBound`]), whose term the target owns — so the op is not linear in its
+    /// operands alone.
+    pub const fn adds_an_unstated_term(&self) -> bool {
+        matches!(
+            self,
+            SubOp::ExpertCombine {
+                shared: SharedExpertBound(Some(_)),
+                ..
+            }
+        )
+    }
+
     /// The layer this node belongs to, when it carries one.
     ///
     /// Only the KV-cache writer names its layer on the tape; everything else in a layer is
@@ -2195,6 +2208,38 @@ pub enum SampleRows {
 /// rung mints at the FOLDED rung's own request capacity whatever its `mq` (the
 /// suffix computes S logits rows; a draw at `mq` would read rows nobody wrote
 /// and break the kernel's grid law).
+/// ⭐ SOURCES INSERTED AT THE GRAPH'S SOURCE CEILING — the one statement of the insert every mint of
+/// minted sources makes: `shapes` become sources `[num_sources, num_sources + n)`, every op-output
+/// tid moves up by `n` (the nodes' inputs and outputs, [`SubtileIR::op_output`], the result), and
+/// every source id below the old ceiling stays — the caller's weight ids and bindings among them.
+/// Returns the new sources' ids, in `shapes` order.
+pub fn insert_sources<F: RopeForm>(
+    graph: &mut SubtileIR<F>,
+    shapes: impl IntoIterator<Item = TensorShape>,
+) -> Vec<TensorId> {
+    let shapes: Vec<TensorShape> = shapes.into_iter().collect();
+    let shift = shapes.len() as u32;
+    let n_src = graph.num_sources;
+    let bump = |t: &mut TensorId| {
+        if t.0 >= n_src {
+            t.0 += shift;
+        }
+    };
+    for node in &mut graph.nodes {
+        for inp in &mut node.inputs {
+            bump(&mut inp.tensor);
+        }
+        bump(&mut node.output.tensor);
+    }
+    for t in &mut graph.op_output {
+        bump(t);
+    }
+    bump(&mut graph.result);
+    graph.tensors.splice(n_src as usize..n_src as usize, shapes);
+    graph.num_sources += shift;
+    (n_src..n_src + shift).map(TensorId).collect()
+}
+
 pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) -> SampleMint {
     let result_rows = graph.tensors[graph.result.index()].rows.len();
     let vocab = graph.tensors[graph.result.index()].cols.len();
@@ -2351,34 +2396,11 @@ pub fn mint_sample<F: RopeForm>(graph: &mut SubtileIR<F>, suffix: SampleRows) ->
             cols: Extent::lit(1),
         },
     ];
-    let shift = tables.len() as u32;
     let n_src = graph.num_sources;
-    // 1) Renumber every op-output tid up by `shift`, so the insert below
-    //    leaves sources at [0, num_sources+shift) and op outputs above them.
-    let bump = |tr: &mut TensorRegion| {
-        if tr.tensor.0 >= n_src {
-            tr.tensor.0 += shift;
-        }
-    };
-    for node in &mut graph.nodes {
-        for inp in &mut node.inputs {
-            bump(inp);
-        }
-        bump(&mut node.output);
-    }
-    for t in &mut graph.op_output {
-        if t.0 >= n_src {
-            t.0 += shift;
-        }
-    }
-    if graph.result.0 >= n_src {
-        graph.result.0 += shift;
-    }
-    // 2) Insert the twenty-five sources and widen the RESULT TAIL CHAIN to
-    //    the padded width — the whole chain, per the mint's own law above. The
-    //    ROWS are untouched: the rung keeps its own row count.
-    graph.tensors.splice(n_src as usize..n_src as usize, tables);
-    graph.num_sources += shift;
+    // Insert the twenty-five sources ([`insert_sources`]), then widen the RESULT TAIL CHAIN to the
+    // padded width — the whole chain, per the mint's own law above. The ROWS are untouched: the
+    // rung keeps its own row count.
+    insert_sources(graph, tables);
     let seed_words: [TensorId; SAMPLE_SEED_WORDS as usize] =
         core::array::from_fn(|k| TensorId(n_src + k as u32));
     let invt = TensorId(n_src + SAMPLE_SEED_WORDS);
@@ -3263,28 +3285,9 @@ pub fn mint_embed_chain<F: RopeForm>(
     let hidden = w_rows;
 
     // 3) THE FOUR-SOURCE INSERT — the persistent s/l sticks AND the
-    //    decompose's two staged tables at `[num_sources, +4)`; every
-    //    op-output tid bumps up by four.
+    //    decompose's two staged tables at `[num_sources, +4)` ([`insert_sources`],
+    //    below, where their shapes are stated); every op-output tid bumps up by four.
     let n_src = graph.num_sources;
-    let bump = |tr: &mut TensorRegion| {
-        if tr.tensor.0 >= n_src {
-            tr.tensor.0 += 4;
-        }
-    };
-    for node in &mut graph.nodes {
-        for inp in &mut node.inputs {
-            bump(inp);
-        }
-        bump(&mut node.output);
-    }
-    for ot in &mut graph.op_output {
-        if ot.0 >= n_src {
-            ot.0 += 4;
-        }
-    }
-    if graph.result.0 >= n_src {
-        graph.result.0 += 4;
-    }
     // The tables' row count: every answerable pick `t` up to the sentinel
     // `pad_vocab + SAMPLE_SENTINEL_OFFSET` INCLUSIVE — the pick contract's
     // whole range, one row per pick (the sentinel is the LAST row). THE
@@ -3323,8 +3326,8 @@ pub fn mint_embed_chain<F: RopeForm>(
     let stick_rows = graph.dims.scaled(width, l_sticks, 1);
     // The tables' extents are the chain's laws over the vocabulary, numbers of their own.
     let (table_rows_extent, idx_block) = (Extent::lit(table_rows), Extent::lit(CHAIN_IDX_BLOCK));
-    graph.tensors.splice(
-        n_src as usize..n_src as usize,
+    insert_sources(
+        graph,
         [
             TensorShape {
                 rows: width,
@@ -3358,7 +3361,6 @@ pub fn mint_embed_chain<F: RopeForm>(
     let l_stick = TensorId(n_src + 1);
     let s_tab = TensorId(n_src + 2);
     let l_tab = TensorId(n_src + 3);
-    graph.num_sources += 4;
     // The pick stick is an op output (asserted above), so the bump moved it.
     let pick_stick = TensorId(pick_stick.0 + 4);
 

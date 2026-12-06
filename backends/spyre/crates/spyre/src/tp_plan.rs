@@ -1362,6 +1362,7 @@ mod tests {
             let ir = lower_region(&b.sharded.local, nb);
             compute_bundle_layout::<T, _>(
                 &ir,
+                &crate::routed_block::RoutedBlocks::default(),
                 weight_ids,
                 scratchy_triton_splice::PagedRows::Sequence,
                 &[],

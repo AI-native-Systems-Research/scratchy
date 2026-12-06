@@ -197,7 +197,34 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 7] = [
+    let pipeline: [(&'static str, Pass); 13] = [
+        // FIRST, while the lane ramps are still `tt.make_range`: a row top-k's rounds are proven
+        // over the ramps they read, and the selection leaves none of them behind.
+        ("make_ktir:select_topk", |m, _| passes::select_topk::run(m)),
+        // A select on a ramp compare that holds uniformly is its operand — read off the same
+        // `tt.make_range`.
+        ("make_ktir:fold_ramp_selects", |m, _| {
+            passes::fold_ramp_selects::run(m)
+        }),
+        // Then: a lane ramp is a compile-time constant read from memory, so every later pass —
+        // the gather spill included, whose indices may be computed from one — sees a load.
+        ("make_ktir:stage_lane_ramps", |m, _| {
+            passes::stage_lane_ramps::run(m)
+        }),
+        // A row→column reshape is a relayout; it lowers to ops every later pass already lowers.
+        ("make_ktir:relayout_row_vectors", |m, _| {
+            passes::relayout_row_vectors::run(m)
+        }),
+        // Its mirror: a row reduction read as a vector is a column relaid as a row — before the
+        // gather spill, whose index may be one.
+        ("make_ktir:relayout_reduced_vectors", |m, _| {
+            passes::relayout_reduced_vectors::run(m)
+        }),
+        // Every later pass reads a gather's indices from memory, so a computed index is given its
+        // index buffer before any of them runs.
+        ("make_ktir:spill_gather_indices", |m, _| {
+            passes::spill_gather_indices::run(m)
+        }),
         ("make_ktir:dot_to_linalg", |m, _| {
             passes::dot_to_linalg::run(m)
         }),

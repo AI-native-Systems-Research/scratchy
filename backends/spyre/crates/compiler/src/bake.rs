@@ -210,14 +210,10 @@ fn superdsc_rotary_kind(
     }
 }
 
-/// One decode batch rung as a bake commits it: its request count, its swept extent, its body
-/// fingerprint and its own staged constants.
-type DecodeRungEntry = (
-    u32,
-    u32,
-    String,
-    Vec<(u32, scratchy_target_spyre::wiring::LoadConst)>,
-);
+/// One decode batch rung as a bake commits it: its request count, its swept extent and its body
+/// fingerprint. Its wiring is its own cell ([`WiringCells`]'s `decode_batch`), joined by request
+/// count where the ladder renders.
+type DecodeRungEntry = (u32, u32, String);
 
 /// ⭐ ONE WORLD'S THREE LADDERS, AS TOKENS — `(prefill_rungs, decode_rungs, prefill_prefix)` for a
 /// [`SengraphBundleGroup`](scratchy_target_spyre::manifest::SengraphBundleGroup) or a
@@ -232,7 +228,11 @@ type DecodeRungEntry = (
 /// its row and looks nothing up. A rung whose wiring did not bake fails this build. Every
 /// prefix-free rung ships, a single rung included (it is then the anchor and the top alike). The
 /// decode batch ladder is emitted ONLY when more than one rung baked: a single rung is exactly the
-/// world's own `decode` slot.
+/// world's own `decode` slot. ⭐ A DECODE BATCH RUNG SHIPS AS ONE STATIC TOO
+/// ([`DecodeBatchRung`](scratchy_target_spyre::manifest::DecodeBatchRung)) — its request count, its
+/// sweep, its bundle and its OWN wiring, joined here: a rung's graph is numbered by its own tensor
+/// ids, so a rung whose wiring did not bake fails this build rather than launching under another
+/// rung's.
 fn ladder_lits(
     prefill_rungs: &[(u32, String)],
     decode_rungs: &[DecodeRungEntry],
@@ -240,7 +240,7 @@ fn ladder_lits(
     first_cells: &[(u32, proc_macro2::TokenStream)],
     continuation_cells: &[(u32, proc_macro2::TokenStream)],
     packed_cells: &[(u32, u32, proc_macro2::TokenStream)],
-    mut consts: crate::consts::WorldConsts<'_>,
+    decode_batch_cells: &[(u32, proc_macro2::TokenStream)],
 ) -> (proc_macro2::TokenStream, Vec<proc_macro2::TokenStream>) {
     let sentinel = |fp: &str| proc_macro2::Literal::string(&format!("SUPERDSC_BUNDLE:{fp}"));
     let cell = |cells: &[(u32, proc_macro2::TokenStream)], width: u32, what: &str| {
@@ -322,12 +322,17 @@ fn ladder_lits(
     };
     let decode = {
         let mut rungs = decode_rungs.to_vec();
-        rungs.sort_by_key(|(n, _, _, _)| *n);
-        rungs.dedup_by_key(|(n, _, _, _)| *n);
+        rungs.sort_by_key(|(n, _, _)| *n);
+        rungs.dedup_by_key(|(n, _, _)| *n);
         if rungs.len() > 1 {
             rungs
                 .iter()
-                .map(|(n, swept, fp, rung_consts)| {
+                .map(|(n, swept, fp)| {
+                    // ⭐ THE RUNG'S OWN WIRING — its staged kinds at its own `rows`, its sampler
+                    // seat and its paged steps, all numbered by the graph this rung's bundle was
+                    // emitted from (the one-request rung's cell is the world's `decode` wiring: the
+                    // same bake).
+                    let wiring = cell(decode_batch_cells, *n, "decode batch");
                     // ⛔ `RungSeqs`, NOT a bare u32: the decode ladder is keyed by `decode_rows` (the
                     // BATCH WIDTH), while the sibling `sk_bucket_rungs` list is keyed by `active_cap`
                     // (the SWEEP EXTENT). Both were `(u32, String)`, and the worker selects over this
@@ -336,22 +341,13 @@ fn ladder_lits(
                     let n = proc_macro2::Literal::u32_unsuffixed(*n);
                     let sw = proc_macro2::Literal::u32_unsuffixed(*swept);
                     let sfp = sentinel(fp);
-                    // ⭐ THE RUNG'S OWN KINDS — staged by the worker into THIS rung's session, never
-                    // the single-request wiring's list: the ten uniform `[rows, 1]` tables' stick
-                    // heads are per-width (Finding 1's compounding half). Rendered by the ONE
-                    // load-const renderer the wiring static itself uses, at the world's own seats,
-                    // so the spellings cannot drift.
-                    let rung_consts = rung_consts
-                        .iter()
-                        .map(|entry| consts.entry(entry))
-                        .collect::<Vec<_>>();
                     quote! {
-                        (
-                            ::scratchy_target_spyre::manifest::RungSeqs::new(#n),
-                            ::scratchy_target_spyre::manifest::SweptCols::new(#sw),
-                            ::scratchy_target_spyre::manifest::BundleSentinel::new(#sfp),
-                            &[#(#rung_consts),*],
-                        )
+                        ::scratchy_target_spyre::manifest::DecodeBatchRung {
+                            seqs: ::scratchy_target_spyre::manifest::RungSeqs::new(#n),
+                            swept: ::scratchy_target_spyre::manifest::SweptCols::new(#sw),
+                            bundle: ::scratchy_target_spyre::manifest::BundleSentinel::new(#sfp),
+                            wiring: #wiring,
+                        }
                     }
                 })
                 .collect()
@@ -396,11 +392,9 @@ fn ladder_lits(
     (prompt, decode)
 }
 
-/// One load-const KIND as a token stream — the ONE renderer, shared (through
-/// [`crate::consts::ConstEmitter::load_const`]) by the wiring static
-/// (`emit_superdsc_wiring`) and every decode batch rung's OWN consts in the
-/// manifest (`ladder_lits`), so the two can never disagree about how a kind is
-/// spelled.
+/// One load-const KIND as a token stream — the ONE renderer, used (through
+/// [`crate::consts::ConstEmitter::load_const`]) by every wiring static
+/// (`emit_superdsc_wiring`), each decode batch rung's own included.
 pub(crate) fn load_const_kind_tokens(
     kind: &scratchy_target_spyre::wiring::LoadConst,
 ) -> proc_macro2::TokenStream {
@@ -455,6 +449,83 @@ pub(crate) fn load_const_kind_tokens(
                     block: #block,
                     operand: #operand,
                 }
+            }
+        }
+        scratchy_target_spyre::wiring::LoadConst::CompilerBuffer {
+            contents,
+            rows,
+            cols,
+        } => {
+            let contents = compiler_buffer_tokens(contents);
+            let rows = proc_macro2::Literal::u32_unsuffixed(rows);
+            let cols = proc_macro2::Literal::u32_unsuffixed(cols);
+            quote! {
+                ::scratchy_target_spyre::wiring::LoadConst::CompilerBuffer {
+                    contents: #contents,
+                    rows: #rows,
+                    cols: #cols,
+                }
+            }
+        }
+    }
+}
+
+/// A compiler buffer's record as a `const` expression: each content type's own constructor, so the
+/// generated list is minted through the same law the compiler's pass minted it by (a record no
+/// constructor admits is a `const` panic — a build failure — never a different value).
+fn compiler_buffer_tokens(
+    contents: scratchy_target_spyre::triton_ktir::ir::BufferContents,
+) -> proc_macro2::TokenStream {
+    use scratchy_target_spyre::triton_ktir::ir::{BufferContents, FloatElem};
+    let ir = quote! { ::scratchy_target_spyre::triton_ktir::ir };
+    let elem = |e: FloatElem| match e {
+        FloatElem::F16 => quote! { #ir::FloatElem::F16 },
+        FloatElem::F32 => quote! { #ir::FloatElem::F32 },
+    };
+    let made = quote! { panic!("a compiler buffer record its own constructor refuses") };
+    match contents {
+        BufferContents::Index(n) => {
+            let n = proc_macro2::Literal::i64_unsuffixed(i64::from(n.get()));
+            quote! {
+                #ir::BufferContents::Index(match #ir::IndexEntries::new(#n) {
+                    Some(n) => n,
+                    None => #made,
+                })
+            }
+        }
+        BufferContents::Lanes(r) => {
+            let start = proc_macro2::Literal::i64_unsuffixed(i64::from(r.start()));
+            let end = proc_macro2::Literal::i64_unsuffixed(
+                i64::from(r.start()) + i64::from(r.count().get()),
+            );
+            let ramp = quote! {
+                match #ir::LaneRamp::new(#start, #end) {
+                    Some(r) => r,
+                    None => #made,
+                }
+            };
+            let ramp = match r.elem() {
+                None => ramp,
+                Some(e) => {
+                    let e = elem(e);
+                    quote! {
+                        match #ramp.as_float(#e) {
+                            Some(r) => r,
+                            None => #made,
+                        }
+                    }
+                }
+            };
+            quote! { #ir::BufferContents::Lanes(#ramp) }
+        }
+        BufferContents::Identity(id) => {
+            let n = proc_macro2::Literal::i64_unsuffixed(i64::from(id.n().get()));
+            let e = elem(id.elem());
+            quote! {
+                #ir::BufferContents::Identity(match #ir::Identity::new(#n, #e) {
+                    Some(i) => i,
+                    None => #made,
+                })
             }
         }
     }
@@ -3095,6 +3166,10 @@ struct Declared<T: ktir_superdsc::collective::Tp> {
     #[cfg(feature = "spyre-emu")]
     query_rows: scratchy_triton_splice::GraphExtent,
     krg: scratchy_subtile::subtile_ir::SubtileIR,
+    /// The routed blocks the fold took whole in `krg`, their buffers minted, which the emulator's
+    /// numeric gate stages as the bake does.
+    #[cfg(feature = "spyre-emu")]
+    blocks: scratchy_target_spyre::routed_block::RoutedBlocks,
     weight_ids: std::collections::HashSet<u32>,
     gk: scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     /// The pages the ceiling body walks.
@@ -3364,6 +3439,7 @@ fn pooled<'s, T: ktir_superdsc::collective::Tp + 's>(
 fn pool_world(
     world: &mut [(SessionRole, &mut dyn PooledSession)],
     context: ContextPages,
+    serves: scratchy_target_spyre::pool_pages::Serves,
 ) -> PoolPages {
     let pool = of_bake(
         world
@@ -3371,6 +3447,7 @@ fn pool_world(
             .filter_map(|(role, s)| s.residency(*role))
             .sum(),
         context,
+        serves,
     );
     for (_, s) in world.iter_mut() {
         s.place(pool);
@@ -3478,7 +3555,7 @@ pub(crate) fn dump_wavefront_mega(
                 scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(cap),
             ),
             SOLO_DECODE_ROWS,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+            crate::EXPERT_BANKS,
         )
     };
     let first = lower_at(prefix_len);
@@ -3571,6 +3648,7 @@ pub(crate) fn dump_wavefront_mega(
             packed_prefill: Vec::new(),
             first_chunk: Vec::new(),
             continuation_chunk: Vec::new(),
+            decode_batch: Vec::new(),
         });
         // (label, fold set sorted by tid) of the first program that walked — every
         // later program must reproduce it exactly. See the census doc below.
@@ -3672,6 +3750,10 @@ pub(crate) fn dump_wavefront_mega(
             /// pair: a second bake of one width must be the same wiring.
             first_chunk: Vec<(u32, proc_macro2::TokenStream)>,
             continuation_chunk: Vec<(u32, proc_macro2::TokenStream)>,
+            /// Each decode rung's OWN cell, by request count — the one-request rung's included
+            /// (it is the `decode` slot's wiring). Joined by count: a second bake of one count must
+            /// be the same wiring.
+            decode_batch: Vec<(u32, proc_macro2::TokenStream)>,
         }
         /// Which family of solo prompt-chunk rungs a prefill bake's wiring cell joins.
         #[derive(Clone, Copy)]
@@ -3709,6 +3791,7 @@ pub(crate) fn dump_wavefront_mega(
             packed_prefill: Vec::new(),
             first_chunk: Vec::new(),
             continuation_chunk: Vec::new(),
+            decode_batch: Vec::new(),
         });
         let tp_fold_census = std::cell::RefCell::new(None);
         let tp_weight_seg_ledger = std::cell::RefCell::new(Vec::new());
@@ -3750,16 +3833,12 @@ pub(crate) fn dump_wavefront_mega(
                 fp: String,
             },
             PrefillFp(String),
-            // ⭐ THE RUNG'S OWN KINDS ride the effect: the decode batch rung's
-            // load_consts at ITS OWN `rows`, from THIS bake's wiring (`gk`) —
-            // the one derivation, carried to the manifest so the worker never
-            // stages the single-request wiring's rows=1 kinds into a wider
-            // rung (Finding 1's compounding half).
+            // The rung's own wiring rides this bake's `Wiring` effect, into the rung's cell
+            // (`WiringSlot::Decode { rows }`).
             DecodeRung {
                 rows: u32,
                 cap: u32,
                 fp: String,
-                consts: Vec<(u32, scratchy_target_spyre::wiring::LoadConst)>,
             },
             DecodeFp(String),
             FoldCensus {
@@ -3795,7 +3874,11 @@ pub(crate) fn dump_wavefront_mega(
         type BakeOut = (String, GroupGraphs);
         /// Which of `wiring_tokens`' cells a bake's wiring lands in, if either.
         enum WiringSlot {
-            Decode,
+            /// A decode bake at `rows` requests — its OWN cell in the decode batch ladder, joined
+            /// by `rows`; the one-request bake's is the world's `decode` slot as well.
+            Decode {
+                rows: u32,
+            },
             /// A SOLO prompt-chunk rung — the shared `prefill` slot AND its own `(width, family)`
             /// cell.
             Prefill {
@@ -3883,8 +3966,9 @@ pub(crate) fn dump_wavefront_mega(
                          overflowing count is a bake bug, named here at the mint"
                     )
                 });
-                let fused = scratchy_subtile::lower::fuse_silu_mul(&lwd.input);
+                let (fused, fused_index) = scratchy_subtile::lower::fuse_silu_mul_indexed(&lwd.input);
                 let mut krg = scratchy_subtile::subtile_ir::lower_region(&fused, knb);
+                scratchy_target_spyre::routed_block::plain_router_ops(&mut krg);
                 // ⭐⭐⭐ THE CHAINED HEAD'S WIDENING PASS — ABOVE every mint, tie-gated
                 // at the model: the tied embed weight's STATED cols widen to the pick's
                 // pad (`sample_pad_vocab`), so the gather's stride-`pad` walk and the
@@ -4025,6 +4109,20 @@ pub(crate) fn dump_wavefront_mega(
                         );
                     }
                 }
+                // ⭐ THE FOLD'S BLOCKS — the shared fold pass over the forward, its verdicts
+                // carried onto `krg`, and each block kernel's buffers minted as sources. LAST of
+                // the mints: a later source insert would move the minted ids.
+                let mut blocks =
+                    scratchy_target_spyre::routed_block::RoutedBlocks::of(lwd, &fused_index, &krg)
+                        .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                blocks
+                    .mint(&mut krg)
+                    .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                eprintln!(
+                    "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed",
+                    blocks.count(),
+                    blocks.absorbed_count(),
+                );
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
                     return None;
@@ -4081,6 +4179,7 @@ pub(crate) fn dump_wavefront_mega(
                 .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
                 let gk = match scratchy_target_spyre::lower_subtile_tape_to_superdsc::graph_wiring::<$W, _>(
                     &krg,
+                    &blocks,
                     &weight_ids,
                     active_cap,
                     scratchy_target_spyre::paged_step::PagedRows::of_requests(rows_are_requests),
@@ -4129,9 +4228,13 @@ pub(crate) fn dump_wavefront_mega(
                     active_cap,
                     None,
                 );
+                let folded = scratchy_target_spyre::routed_block::FoldedGraph {
+                    ir: &krg,
+                    blocks: &blocks,
+                };
                 let walked = superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
                     &tape_rolled,
-                    &krg,
+                    folded,
                     &weight_ids,
                     active_cap, // decode: FULL (sk_bucket rungs land below). prefill: NONE for a
                     // start==0 chunk, FULL for the continuation bundle.
@@ -4190,7 +4293,7 @@ pub(crate) fn dump_wavefront_mega(
                         use rayon::prelude::*;
                         ladder.into_par_iter().map(|(rung, rung_swept)| {
                             match superdsc::lower_subtile_tape_to_superdsc::<$W, _>(
-                                &tape_rolled, &krg, &weight_ids, rung, rows_are_requests, query_rows,
+                                &tape_rolled, folded, &weight_ids, rung, rows_are_requests, query_rows,
                                 scratchy_target_spyre::superdsc_bake::ModelName(&model.name),
                             ) {
                                 Ok(rr) => (rung, rung_swept, rr),
@@ -4214,6 +4317,8 @@ pub(crate) fn dump_wavefront_mega(
                     shards: shards.map(<[_]>::to_vec),
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
+                    #[cfg(feature = "spyre-emu")]
+                    blocks,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 })
             },
@@ -4224,6 +4329,8 @@ pub(crate) fn dump_wavefront_mega(
                     shards,
                     #[cfg(feature = "spyre-emu")]
                     query_rows,
+                    #[cfg(feature = "spyre-emu")]
+                    blocks,
                     krg, weight_ids, gk, ceiling_walk, walked,
                 } = declared;
                 let is_prefill = prefill_mq.is_some();
@@ -4999,6 +5106,7 @@ pub(crate) fn dump_wavefront_mega(
                                                         active_cap,
                                                         query_rows,
                                                         shards: shards.as_deref(),
+                                                        blocks: &blocks,
                                                     };
                                                     // The shipped bundle's own pin window, read
                                                     // from its layout, so the twin's programs carry
@@ -5143,13 +5251,6 @@ pub(crate) fn dump_wavefront_mega(
                                                     rows: decode_rows,
                                                     cap,
                                                     fp: bfp.clone(),
-                                                    // THIS rung's own kinds — the wiring `gk`
-                                                    // derived from THIS bake's `krg`, whose
-                                                    // mint ran at `decode_rows`. Not the
-                                                    // single-request wiring's list: the ten
-                                                    // uniform `[rows, 1]` tables stage at the
-                                                    // rung's own rows.
-                                                    consts: gk.load_consts.clone(),
                                                 });
                                             }
                                             // The one-request bundle stays THE decode bundle for
@@ -5226,11 +5327,9 @@ pub(crate) fn dump_wavefront_mega(
                     // own. Keeping only one would bind decode ids into prefill
                     // launches, so both are kept and the worker selects.
                     //
-                    // ⛔ AND THE DECODE SLOT TAKES THE CONCRETE, SINGLE-REQUEST GRAPH ONLY. There is
-                    // one slot but several non-prefill emissions, so a plain `else` is last-write-
-                    // wins. `is_solo_decode` keeps a wider batch-ladder rung out: a rung is the
-                    // same tape baked at B rows and is addressed by FINGERPRINT, not through this
-                    // wiring.
+                    // ⛔ AND THE DECODE SLOT TAKES THE CONCRETE, SINGLE-REQUEST GRAPH ONLY. Every
+                    // decode emission lands in its own rung's cell, keyed by its request count; the
+                    // one-request graph (`is_solo_decode`) also fills the world's `decode` slot.
                     // ⛔ AND A PREFILL WIRING SHIPS ONLY FOR A PREFILL THAT BAKED. The
                     // prefill walk's KTIR emission and wiring stamp survive their own
                     // reroll's failure (a failed reroll panics after the walk has already
@@ -5272,10 +5371,12 @@ pub(crate) fn dump_wavefront_mega(
                                 },
                             })
                         }
-                    } else if is_solo_decode(decode_rows) {
-                        Some(WiringSlot::Decode)
                     } else {
-                        None
+                        // ⭐ EVERY DECODE BAKE'S WIRING IS ITS OWN RUNG'S CELL — a batch rung's graph
+                        // is the tape lowered at `decode_rows` and numbered by its own tensor ids,
+                        // so it ships beside its bundle; only the one-request graph also fills the
+                        // world's `decode` slot (the commit below).
+                        Some(WiringSlot::Decode { rows: decode_rows })
                     };
                     fx.push(BakeEffect::Registry {
                         prefill: is_prefill,
@@ -5320,15 +5421,10 @@ pub(crate) fn dump_wavefront_mega(
                         }
                     }
                     BakeEffect::PrefillFp(fp) => *world.prefill_fp.borrow_mut() = Some(fp),
-                    BakeEffect::DecodeRung {
-                        rows,
-                        cap,
-                        fp,
-                        consts,
-                    } => {
+                    BakeEffect::DecodeRung { rows, cap, fp } => {
                         let mut r = world.decode_rungs.borrow_mut();
-                        if !r.iter().any(|(n, _, _, _)| *n == rows) {
-                            r.push((rows, cap, fp, consts));
+                        if !r.iter().any(|(n, _, _)| *n == rows) {
+                            r.push((rows, cap, fp));
                         }
                     }
                     BakeEffect::DecodeFp(fp) => *world.fp.borrow_mut() = Some(fp),
@@ -5403,9 +5499,44 @@ pub(crate) fn dump_wavefront_mega(
                                 s.prefill = Some(w);
                                 bound.1 = Some(gk.scalarmul_scales.clone());
                             }
-                            Some(WiringSlot::Decode) => {
-                                s.decode = Some(w);
-                                bound.0 = Some(gk.scalarmul_scales.clone());
+                            // ⭐ THE RUNG'S CELL, JOINED BY ITS REQUEST COUNT — a second bake of one
+                            // count must be the same wiring (the count names one graph), never a
+                            // silent overwrite.
+                            Some(WiringSlot::Decode { rows }) => {
+                                // ⛔ A RUNG'S SAMPLER TABLES ARE LAID AT ITS OWN ROWS — a kind of
+                                // any other `rows` would leave that rung's rows past its own
+                                // reading ZERO at their stick heads (a zero hash multiplier folds
+                                // every row's noise to one value). A BUILD failure, naming both.
+                                if let Some((tid, trows)) =
+                                    gk.load_consts.iter().find_map(|&(tid, k)| match k {
+                                        scratchy_target_spyre::wiring::LoadConst::SampleTable {
+                                            rows: r,
+                                            ..
+                                        } if r != rows => Some((tid, r)),
+                                        _ => None,
+                                    })
+                                {
+                                    panic!(
+                                        "[spyre] the decode rung of {rows} request(s) stages t{tid} \
+                                         at rows={trows}, not its own {rows}"
+                                    );
+                                }
+                                match s.decode_batch.iter().find(|(r, _)| *r == rows) {
+                                    Some((_, prev)) => {
+                                        if prev.to_string() != w.to_string() {
+                                            panic!(
+                                                "[spyre] the decode rung of {rows} request(s) baked \
+                                                 two different wirings — the count names one graph, \
+                                                 so one of the bakes lowered another"
+                                            );
+                                        }
+                                    }
+                                    None => s.decode_batch.push((rows, w.clone())),
+                                }
+                                if is_solo_decode(rows) {
+                                    s.decode = Some(w);
+                                    bound.0 = Some(gk.scalarmul_scales.clone());
+                                }
                             }
                             // ⭐ THE PAIR'S CELL, JOINED — a second bake of the same pair must be
                             // the SAME wiring (the pair names one graph), never a silent
@@ -5663,7 +5794,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 seqs,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_b) => {
                     let lwd_b = bake_tape(stem, lwd_b, facts.kv_codec());
@@ -5819,7 +5950,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 pl,
-                to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             );
             match lowered {
                 Ok(lwd_p) => {
@@ -5967,7 +6098,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 m,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
@@ -6042,7 +6173,7 @@ pub(crate) fn dump_wavefront_mega(
                     scratchy_forward_compiler_macro::to_wavefront::PrefixCapacity::new(prefix_len),
                 ),
                 w * s,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
+                crate::EXPERT_BANKS,
             ) {
                 Ok(lwd_p) => {
                     let lwd_p = bake_tape(stem, lwd_p, facts.kv_codec());
@@ -6130,9 +6261,14 @@ pub(crate) fn dump_wavefront_mega(
                     .extend(pooled(SessionRole::Borrower, tp.iter_mut().map(|(_, d)| d)));
             }
             let context = ContextPages::of_slots(prefix_len);
+            use scratchy_target_spyre::pool_pages::Serves;
             (
-                pool_world(&mut one_rank_sessions, context),
-                pool_world(&mut sharded_sessions, context),
+                pool_world(
+                    &mut one_rank_sessions,
+                    context,
+                    Serves::one_rank_of::<scratchy_target_spyre::bundle_code::collective::Build>(),
+                ),
+                pool_world(&mut sharded_sessions, context, Serves::Card),
             )
         };
         // Each world's stamped pool — `None` only for a world whose decode never declared, which commits no decode wiring to stamp.
@@ -6558,10 +6694,7 @@ pub(crate) fn dump_wavefront_mega(
                     &cells.first_chunk,
                     &cells.continuation_chunk,
                     &cells.packed_prefill,
-                    crate::consts::WorldConsts {
-                        emitter: &mut const_emitter.borrow_mut(),
-                        render: one_rank.render_const,
-                    },
+                    &cells.decode_batch,
                 )
             };
             group_tokens.push(quote! {
@@ -6629,6 +6762,7 @@ pub(crate) fn dump_wavefront_mega(
                         packed_prefill: tp_packed,
                         first_chunk: tp_first_chunk,
                         continuation_chunk: tp_continuation_chunk,
+                        decode_batch: tp_decode_batch,
                     },
                     Some(sources),
                     Some(tp_pool),
@@ -6661,10 +6795,7 @@ pub(crate) fn dump_wavefront_mega(
                         &tp_first_chunk,
                         &tp_continuation_chunk,
                         &tp_packed,
-                        crate::consts::WorldConsts {
-                            emitter: &mut const_emitter.borrow_mut(),
-                            render: sharded_world.render_const,
-                        },
+                        &tp_decode_batch,
                     );
                     let sources = sources.iter().map(|s| match s {
                         S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
@@ -6703,6 +6834,33 @@ pub(crate) fn dump_wavefront_mega(
                                         ::core::option::Option::Some(n) => n,
                                         ::core::option::Option::None => panic!("zero heads"),
                                     },
+                                }
+                            }
+                        }
+                        S::GroupRows { group, block } | S::GroupCols { group, block } => {
+                            let nz = |v: u32| {
+                                let v = proc_macro2::Literal::u32_unsuffixed(v);
+                                quote! {
+                                    match ::core::num::NonZeroU32::new(#v) {
+                                        ::core::option::Option::Some(n) => n,
+                                        ::core::option::Option::None => panic!("an empty group"),
+                                    }
+                                }
+                            };
+                            let (group, block) = (nz(group.get()), nz(block.get()));
+                            if matches!(s, S::GroupRows { .. }) {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::GroupRows {
+                                        group: #group,
+                                        block: #block,
+                                    }
+                                }
+                            } else {
+                                quote! {
+                                    ::scratchy_target_spyre::wiring::SourceShard::GroupCols {
+                                        group: #group,
+                                        block: #block,
+                                    }
                                 }
                             }
                         }
@@ -7013,6 +7171,7 @@ mod tests {
             scratchy_target_spyre::pool_pages::of_bake(
                 w.iter().zip(roles).map(|(s, role)| s.at(role)).sum(),
                 context,
+                scratchy_target_spyre::pool_pages::Serves::Card,
             )
         };
         let pool_of = |w: &mut [Fake]| {
@@ -7020,7 +7179,11 @@ mod tests {
                 .into_iter()
                 .zip(w.iter_mut().map(|s| s as &mut dyn PooledSession))
                 .collect();
-            pool_world(&mut sessions, context)
+            pool_world(
+                &mut sessions,
+                context,
+                scratchy_target_spyre::pool_pages::Serves::Card,
+            )
         };
         let check = |sessions: &[Fake], pool: PoolPages| {
             for (s, role) in sessions.iter().zip(roles) {

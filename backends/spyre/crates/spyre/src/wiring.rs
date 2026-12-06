@@ -1458,6 +1458,70 @@ pub enum LoadConst {
         block: u32,
         operand: u8,
     },
+    /// ⭐ A BUFFER A SPLICED KERNEL'S COMPILER PLACED — a lane ramp, an identity, a spilled index
+    /// ([`triton_ktir::ir::BufferContents`]). Its values are the module's own record
+    /// ([`triton_ktir::ir::BufferContents::initial`]), laid in the `[rows, cols]` frame the door
+    /// reads the kernel's parameter at.
+    CompilerBuffer {
+        contents: triton_ktir::ir::BufferContents,
+        rows: u32,
+        cols: u32,
+    },
+}
+
+/// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
+/// the row-blocked address law at the dtype's own stick: the stick-padded rows the door's pad-up law
+/// walks, a per-row column at each stick head, a one-row table its own bytes.
+fn card_frame(bytes: &[u8], dt: scratchy_tensors::DType, rows: u32, cols: u32) -> Vec<u8> {
+    let df = match dt {
+        scratchy_tensors::DType::I32 => ktir_superdsc::superdsc_opspec::Df::SenUint32,
+        scratchy_tensors::DType::F32 => ktir_superdsc::superdsc_opspec::Df::Fp32,
+        _ => ktir_superdsc::superdsc_opspec::Df::Fp16,
+    };
+    let (rows, cols) = (rows as usize, cols as usize);
+    let layout = ktir_superdsc::sdsc_abstract::StickLayout::row_blocked_df(rows, cols, df);
+    let word = dt.size_bytes();
+    let span = layout.dev_off(rows - 1, cols - 1) + 1;
+    let mut out = vec![0u8; span.next_multiple_of(layout.lanes()) * word];
+    for r in 0..rows {
+        for c in 0..cols {
+            let (src, dst) = ((r * cols + c) * word, layout.dev_off(r, c) * word);
+            out[dst..dst + word].copy_from_slice(&bytes[src..src + word]);
+        }
+    }
+    out
+}
+
+/// A compiler buffer's values as its dtype's bytes, row-major.
+fn compiler_buffer_values(
+    contents: triton_ktir::ir::BufferContents,
+) -> (Vec<u8>, scratchy_tensors::DType) {
+    use triton_ktir::ir::{FloatElem, Initial};
+    match contents.initial() {
+        Initial::I32 { values, .. } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            scratchy_tensors::DType::I32,
+        ),
+        Initial::Float {
+            elem: FloatElem::F16,
+            values,
+            ..
+        } => (
+            values
+                .iter()
+                .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+                .collect(),
+            scratchy_tensors::DType::F16,
+        ),
+        Initial::Float {
+            elem: FloatElem::F32,
+            values,
+            ..
+        } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            scratchy_tensors::DType::F32,
+        ),
+    }
 }
 
 impl LoadConst {
@@ -1519,6 +1583,16 @@ impl LoadConst {
                         .expect("the mint emits operand 1..=2 — the registry's own row");
                 (bytes, dt, shape)
             }
+            // The dense form: the record's values, row-major in the frame. The mint proved the
+            // record's count is the frame's (`rows · cols`).
+            LoadConst::CompilerBuffer {
+                contents,
+                rows,
+                cols,
+            } => {
+                let (bytes, dt) = compiler_buffer_values(contents);
+                (bytes, dt, [rows as usize, cols as usize])
+            }
         }
     }
 
@@ -1535,6 +1609,9 @@ impl LoadConst {
             // The chain's decompose tables are whole-row multi-stick ramps —
             // never the seeds' one-word-per-row class.
             LoadConst::ChainStageTable { .. } => false,
+            // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
+            // seeds' spread.
+            LoadConst::CompilerBuffer { .. } => false,
         }
     }
 
@@ -1571,6 +1648,9 @@ impl LoadConst {
                 ..
             } => (rows, operand, arrangement),
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
+            LoadConst::CompilerBuffer { rows, cols, .. } => {
+                return (card_frame(&bytes, dt, rows, cols), dt, shape);
+            }
         };
         if self.is_uniform_col() {
             if matches!(arrangement, ElementArrangement::Dl16ToFp32) {
@@ -2348,12 +2428,7 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
     /// ([`crate::manifest::SengraphBundleGroup`]): the decode batch rungs and the prompt ladders —
     /// every rung the one-rank world serves, baked for this world, so a sharded session serves every
     /// prompt length and live request count on its own world's bundles.
-    pub decode_rungs: &'static [(
-        crate::manifest::RungSeqs,
-        crate::manifest::SweptCols,
-        crate::manifest::BundleSentinel,
-        crate::manifest::RungLoadConsts,
-    )],
+    pub decode_rungs: &'static [crate::manifest::DecodeBatchRung],
     /// The world's prompt ladders (a card bake's field, as the bundle group's is:
     /// `prompt-ladders`, turned on by the models crate's `spyre-lower` alone).
     #[cfg(feature = "prompt-ladders")]
@@ -2530,6 +2605,8 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
+        SourceShard::GroupCols { group, .. } => cols.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2549,6 +2626,12 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
             // Rank 0 holds the value and every other rank zeros, in either byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
+            SourceShard::GroupRows { group, block } => {
+                (disk, SourceShard::GroupCols { group, block })
+            }
+            SourceShard::GroupCols { group, block } => {
+                (disk, SourceShard::GroupRows { group, block })
+            }
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {
@@ -2620,6 +2703,8 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
+        SourceShard::GroupCols { group, .. } => cols.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2644,6 +2729,12 @@ fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
             // The caller serves Whole and Partial from one shared backing, in either
             // byte order.
             SourceShard::Whole | SourceShard::Partial => (disk, shard),
+            SourceShard::GroupRows { group, block } => {
+                (disk, SourceShard::GroupCols { group, block })
+            }
+            SourceShard::GroupCols { group, block } => {
+                (disk, SourceShard::GroupRows { group, block })
+            }
             SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
         }
     } else {

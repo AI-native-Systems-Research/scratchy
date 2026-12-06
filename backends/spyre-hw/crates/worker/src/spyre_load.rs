@@ -1801,8 +1801,8 @@ impl SpyreWorker {
                     .sum::<u64>()
                     + g0.decode_rungs
                         .iter()
-                        .filter(|(rn, _, _, _)| rn.get() > 1)
-                        .filter_map(|(_, _, sent, _)| sent.as_str().strip_prefix(SUPERDSC_SENTINEL))
+                        .filter(|r| r.seqs.get() > 1)
+                        .filter_map(|r| r.bundle.as_str().strip_prefix(SUPERDSC_SENTINEL))
                         .filter_map(scratchy_target_spyre::bundle_code::bundle::<World>)
                         .map(|rc| non_resident(&rc.layout))
                         .sum::<u64>()
@@ -2309,22 +2309,22 @@ impl SpyreWorker {
                 // the same reason the prefix rungs are (see `prefix_join` above); the adoption
                 // runs at the join below, on this thread.
                 // A validated, UNBUILT decode rung: everything the background build needs,
-                // held until the fan-out below. `rcode`/`rung_consts` are static bundle facts;
-                // the rest are this loop's own derived facts, refused above where they were
-                // derived.
+                // held until the fan-out below. `rcode`/`wiring` are static bundle facts — the
+                // rung's bundle and the wiring its graph was baked with, shipped together
+                // (`DecodeBatchRung`); the rest are this loop's own derived facts.
                 struct DecodeRungJob {
                     rn: usize,
                     rung_width: ktir_superdsc::sdsc_abstract::RungWidth,
                     rcode: &'static scratchy_target_spyre::bundle_code::BundleCode<'static, World>,
-                    rung_consts: &'static [scratchy_target_spyre::wiring::BakedLoadConst],
-                    logits: LogitsGeom,
+                    wiring: &'static scratchy_target_spyre::wiring::Wiring,
                 }
                 let mut decode_jobs: Vec<DecodeRungJob> = Vec::new();
-                // ⛔ THE MANIFEST'S `SweptCols` IS DELIBERATELY NOT BOUND. It is the CEILING body's sweep —
-                // one number per BATCH WIDTH — and the two host decisions that used to read it are
-                // per-BODY (see `DecodeRung`). Binding it to `_` rather than to a name is the point: a
-                // named ceiling sitting in this loop is what got copied onto the rung three times.
-                for (rung_n, _ceiling_swept, sentinel, rung_consts) in g0.decode_rungs {
+                // ⛔ THE MANIFEST'S `SweptCols` (`DecodeBatchRung::swept`) IS DELIBERATELY NEVER READ.
+                // It is the CEILING body's sweep — one number per BATCH WIDTH — while every host
+                // decision a sweep feeds is per-BODY (see `DecodeRung`), read off the session's
+                // own walk ladder.
+                for rung in g0.decode_rungs {
+                    let rung_n = rung.seqs;
                     // ⛔ `RungSeqs::get`, so this reads a BATCH WIDTH and says so. The sibling ladder
                     // (`sk_bucket_rungs`) is keyed by the SWEEP EXTENT `active_cap`; selecting over it with
                     // `>= live` would bind a body baked for a 64-column sweep because four requests are
@@ -2342,7 +2342,8 @@ impl SpyreWorker {
                     else {
                         continue;
                     };
-                    let rcode = sentinel
+                    let rcode = rung
+                        .bundle
                         .as_str()
                         .strip_prefix(SUPERDSC_SENTINEL)
                         .and_then(scratchy_target_spyre::bundle_code::bundle::<World>)
@@ -2352,62 +2353,6 @@ impl SpyreWorker {
                                  into this binary — every rung the bake shipped must load"
                             )
                         });
-                    // The rung's own logits placement, read from the bundle it actually runs. Derived,
-                    // never assumed: the width is stick-PADDED above the vocab, and the row count is
-                    // this rung's `seqs`, so both differ per rung. A rung whose placement does not
-                    // describe `rn` whole rows is a LOAD ERROR — a gathered-from guess would read
-                    // rows nobody wrote.
-                    // ⭐ THE LOGITS TID IS THE SEAT'S `row`. The token-draw mint re-points every
-                    // rung's RESULT to the idx stick, so `dparsed.result_id` names the
-                    // `[rows, BLOCK]` pick — the placement exists but is not `seqs` rows of vocab.
-                    // The wiring's `SampleSeat.row` is the Sample node's inputs[0] — the logits
-                    // row the mint deliberately keeps placed and readable by tid — the same fact
-                    // the solo launch reads the pick through.
-                    let logits_tid = wirings.decode.sample_seat.row;
-                    let logits = rcode
-                        .layout
-                        .place_of_tid(logits_tid)
-                        .and_then(|p| LogitsGeom::from_placement(p.size, rung_width, vocab));
-                    let logits = logits.unwrap_or_else(|| {
-                        panic!(
-                            "decode batch rung seqs={rn}: its baked logits placement (t{}) is \
-                             missing or is not {rn} whole rows of >= {vocab} — every rung the \
-                             bake shipped must load",
-                            dparsed.result_id
-                        )
-                    });
-                    // ⛔ THE RUNG'S OWN KINDS, AND EVERY KIND'S ROWS ARE THE RUNG'S OWN —
-                    // the auditor's Finding-1 refusal. A kind whose `rows` is
-                    // not this rung's width is a manifest that describes a
-                    // different rung than the one it rides (the mint's own
-                    // `rows` fact is the rung's bake width), and staging it
-                    // would leave some rows' stick heads reading ZERO — a
-                    // zero hash multiplier folds every row's noise to one
-                    // value. Refuse by name, never serve.
-                    // `rung_consts` arrives DOUBLE-referenced (the rungs loop
-                    // iterates `g0.decode_rungs` by reference, so the tuple's
-                    // `&[BakedLoadConst]` field re-borrows) — deref through
-                    // `.iter()`, the auditor's fix for the E0277 the chat leg's
-                    // pod build measured (this arm cannot compile on mac).
-                    for c in rung_consts.iter() {
-                        let (tid, kind) = (c.tid(), c.kind());
-                        // The rung-rows law is the SAMPLER tables' own — the
-                        // chain's decompose tables are functions of the vocab
-                        // alone (`chain_staged_tables`), never the rung's
-                        // width, so they carry no `rows` to check.
-                        if let scratchy_target_spyre::wiring::LoadConst::SampleTable {
-                            rows, ..
-                        } = kind
-                            && rows != rung_n.get()
-                        {
-                            panic!(
-                                "decode batch rung seqs={rn}: its staged constant t{tid} \
-                                 carries rows={rows}, not the rung's own {rn} — the kind and \
-                                 the rung disagree about the bake width, and the short side's \
-                                 rows would read ZERO at their stick heads. REFUSING"
-                            );
-                        }
-                    }
                     // FANNED OUT BELOW (the prefill ladder's shape): a rung's build is
                     // ~0.2 s of per-BUNDLE work, and the rungs sit on the load's critical
                     // path serially. Adoptions run one thread per session below, the
@@ -2418,8 +2363,7 @@ impl SpyreWorker {
                         rn,
                         rung_width,
                         rcode,
-                        rung_consts,
-                        logits,
+                        wiring: &rung.wiring,
                     });
                 }
                 // ── BUILD THE DECODE RUNGS IN PARALLEL ── one thread per rung, inside a
@@ -2450,7 +2394,7 @@ impl SpyreWorker {
                                                     num_blocks,
                                                 },
                                                 &[1, 2],
-                                                job.rung_consts,
+                                                job.wiring.load_consts,
                                                 // A decode rung's rows are its requests', so its
                                                 // attention reads its pages through `chunk_page_ids`
                                                 // and stages no pool (`PagedStep::reads_kv_row_pool`).
@@ -2977,63 +2921,59 @@ impl SpyreWorker {
                 // owner (see `decode_join` above); their prepare ran in the wave above, and the
                 // adoption below runs one thread per session, reading the owner only —
                 // refusals and "ready" logs land in ladder order on this thread.
-                let decode_adopted: Vec<(usize, usize, usize, Result<DecodeRung, String>)> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = decode_jobs
-                            .into_iter()
-                            .zip(decode_prepared)
-                            .map(|(job, built)| {
-                                let ss = &ss;
-                                let spill = &spill_images;
-                                let rn = job.rn;
-                                let rung_width = job.rung_width;
-                                let (lrows, lwidth) = (job.logits.rows, job.logits.width);
-                                scope.spawn(move || {
-                                    (
-                                        rn,
-                                        lrows,
-                                        lwidth,
-                                        built.map_err(|(_, m)| m).and_then(|mut rs| {
-                                            adopt_from_owner(&mut rs, ss, spill)
-                                                .map_err(|e| {
-                                                    format!(
-                                                        "decode batch rung seqs={rn}: {e} — \
+                type DecodeAdopted = (
+                    usize,
+                    ktir_superdsc::sdsc_abstract::RungWidth,
+                    &'static scratchy_target_spyre::wiring::Wiring,
+                    Result<SuperDscSession, String>,
+                );
+                let decode_adopted: Vec<DecodeAdopted> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = decode_jobs
+                        .into_iter()
+                        .zip(decode_prepared)
+                        .map(|(job, built)| {
+                            let ss = &ss;
+                            let spill = &spill_images;
+                            let rn = job.rn;
+                            scope.spawn(move || {
+                                (
+                                    rn,
+                                    job.rung_width,
+                                    job.wiring,
+                                    built.map_err(|(_, m)| m).and_then(|mut rs| {
+                                        adopt_from_owner(&mut rs, ss, spill)
+                                            .map_err(|e| {
+                                                format!(
+                                                    "decode batch rung seqs={rn}: {e} — \
                                                          every rung the bake shipped must load"
-                                                    )
-                                                })
-                                                .map(|()| DecodeRung {
-                                                    seqs: rung_width,
-                                                    // ⛔ NO `swept` AND NO `gathers_kv` HERE ANY
-                                                    // MORE — both are per-BODY and this is
-                                                    // per-bundle; see `DecodeRung`. The launch
-                                                    // asks `sess.step_body(start)`, which is the
-                                                    // selector itself. And no `logits` — the
-                                                    // geometry's only runtime reader was the host
-                                                    // readback the submit/collect split deleted;
-                                                    // the load-time refusal above is what stays.
-                                                    sess: rs,
-                                                })
-                                        }),
-                                    )
-                                })
+                                                )
+                                            })
+                                            .map(|()| rs)
+                                    }),
+                                )
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| match h.join() {
-                                Ok(r) => r,
-                                Err(p) => std::panic::resume_unwind(p),
-                            })
-                            .collect()
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(r) => r,
+                            Err(p) => std::panic::resume_unwind(p),
+                        })
+                        .collect()
+                });
+                for (rn, seqs, wiring, adopted) in decode_adopted {
+                    let sess = adopted.unwrap_or_else(|m| panic!("{m}"));
+                    info!("[spyre-worker] sendnn: decode batch rung seqs={rn} ready");
+                    decode_ladder.push(DecodeRung {
+                        seqs,
+                        // A rung is per-bundle; its per-BODY facts are the session's own — the
+                        // launch asks `sess.step_body(start)`, which is the selector itself.
+                        sess,
+                        // The rung's OWN wiring's meta, by the one meta mint — every tid its
+                        // launch binds is its own graph's.
+                        meta: mk_meta(wiring_to_parsed(wiring)?, 0, wiring),
                     });
-                for (rn, lrows, lwidth, adopted) in decode_adopted {
-                    let rung = adopted.unwrap_or_else(|m| panic!("{m}"));
-                    info!(
-                        "[spyre-worker] sendnn: decode batch rung seqs={} ready \
-                         (logits [{}, {}])",
-                        rn, lrows, lwidth
-                    );
-                    decode_ladder.push(rung);
                 }
                 decode_ladder.sort_by_key(|r| r.seqs);
                 // ⭐ NO SESSION HOLDS A STEP'S HOST BYTES. Every session's steps pack into the

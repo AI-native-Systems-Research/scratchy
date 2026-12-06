@@ -156,13 +156,26 @@ fn expert_slab_matches_golden() {
     check_case(&common::expert_slab());
 }
 
-/// The fused gemma-4 MoE kernel, router + experts in one program (`kernels/moe.py`): the
-/// slab gather three times per pair, the fp8 activation quantize (`tl.abs`, `tl.minimum`, the
-/// `tt.fp_to_fp` round trip), and the round-form top-k. The golden is real Triton's
-/// `make_ir` of the shipped kernel file.
+/// The routed experts' gathered form (`kernels/moe.py`'s `moe_gathered`): the fp32 softmax, the
+/// round-form top-k over `tl.where`, three gathers by the computed expert ids, the batched dots.
+/// The golden is real triton-spyre's `make_ir` of the shipped kernel file.
 #[test]
-fn moe_matches_golden() {
-    check_case(&common::moe());
+fn moe_gathered_matches_golden() {
+    check_case(&common::moe_gathered());
+}
+
+/// The gathered form at top-2: the selected experts ride one 8-row gather group (Triton's
+/// descriptor-gather floor), the six pad slots scored `-inf` at expert 0.
+#[test]
+fn moe_gathered_top2_matches_golden() {
+    check_case(&common::moe_gathered_top2());
+}
+
+/// The routed experts' persistent form (`kernels/moe.py`'s `moe_persistent`): the dense route, its
+/// expert-major store, and the expert loop's three dots.
+#[test]
+fn moe_persistent_matches_golden() {
+    check_case(&common::moe_persistent());
 }
 
 /// The PROMPT MoE kernel (`kernels/moe_prefill.py`): `moe.py`'s router over a token tile,

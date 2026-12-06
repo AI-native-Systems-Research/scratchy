@@ -113,10 +113,20 @@ pub struct PrefixChunkRung {
     pub wiring: crate::wiring::Wiring,
 }
 
-/// One decode batch rung's OWN staged constants — `(tid, kind)` at the rung's
-/// own `rows`, with the bake's card bytes for each (see
+/// ⭐ ONE DECODE BATCH RUNG, AS THE BAKE SHIPPED IT — its request count, its swept extent, its
+/// bundle and the wiring its session is built and launched under, in one static (see
 /// [`SengraphBundleGroup::decode_rungs`]).
-pub type RungLoadConsts = &'static [crate::wiring::BakedLoadConst];
+///
+/// The wiring is the RUNG'S OWN: its graph is the decode tape lowered at `seqs` rows and numbered by
+/// its own tensor ids, so every tid a launch binds (the sampler seat, the staged constants at the
+/// rung's own `rows`, the paged steps) is read off the graph the rung's bundle was emitted from. A
+/// rung riding another rung's wiring is not representable — there is no shared wiring to ride.
+pub struct DecodeBatchRung {
+    pub seqs: RungSeqs,
+    pub swept: SweptCols,
+    pub bundle: BundleSentinel,
+    pub wiring: crate::wiring::Wiring,
+}
 
 /// The registry sentinel naming a baked sibling bundle — `"SUPERDSC_BUNDLE:<fingerprint>"`.
 ///
@@ -338,13 +348,12 @@ pub struct SengraphBundleGroup {
     ///
     /// EMPTY ⇒ no ladder; the worker decodes one request per forward, as it always did.
     ///
-    /// ⭐ EACH RUNG CARRIES ITS OWN `load_consts` — the kinds staged into THAT
-    /// rung's session at the rung's own `rows`, never the single-request
-    /// wiring's list: the ten uniform `[rows, 1]` tables stage each row's word
-    /// at its stick head, so a rows=1 kind's bytes leave every row past 0
-    /// reading ZERO on a wider rung (Finding 1, 2026-10-27). The worker
-    /// refuses at load if a rung's kind rows ≠ the rung's rows.
-    pub decode_rungs: &'static [(RungSeqs, SweptCols, BundleSentinel, RungLoadConsts)],
+    /// ⭐ EACH RUNG CARRIES ITS OWN WIRING ([`DecodeBatchRung::wiring`]) — the graph the rung's
+    /// bundle was emitted from, so its `load_consts` are the kinds at the rung's own `rows` (the ten
+    /// uniform `[rows, 1]` tables stage each row's word at its stick head, so a rows=1 kind's bytes
+    /// would leave every row past 0 reading ZERO on a wider rung — Finding 1, 2026-10-27) and its
+    /// sampler seat and paged steps are numbered by the rung's own tensor ids.
+    pub decode_rungs: &'static [DecodeBatchRung],
     /// ⭐ THE PROMPT LADDERS — the card's chunk rungs, each family never empty by type
     /// ([`PromptLadders`]). A card bake's field: it exists exactly where the bake emits it —
     /// `prompt-ladders`, which the models crate's own `spyre-lower` turns on beside the bake it

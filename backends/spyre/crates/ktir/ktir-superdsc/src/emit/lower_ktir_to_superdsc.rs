@@ -2290,6 +2290,10 @@ pub fn elementwise_op_func(name: &str, kind: Elementwise) -> Result<(DeviceOp, u
         // emulator's ordered `cmpf oeq` verbatim, so the numeric rung and the card compute the
         // same predicate. Used by the first-max sampler's one-hot selectors.
         Elementwise::Equal => (DeviceOp::Equal, 2),
+        // The device's select: `where3(mask, a, b)` — the mask first, then the chosen-when-nonzero
+        // and the chosen-when-zero operands (`broadcast_ops.ddl:291-296`).
+        Elementwise::Where => (DeviceOp::Where3, 3),
+        Elementwise::Identity => (DeviceOp::Identity, 1),
         // ⛔ THE DDL HAS NO PRIMITIVE FOR THESE TWO, AND SUBSTITUTING THE NEAREST ONE IS THE BUG.
         // `QuickGelu` is x·σ(1.702x) and `GeluErf` is the exact-erf gelu — neither is
         // `OpFunc::Gelu`'s tanh polynomial, so emitting "gelu" for them would run a DIFFERENT
@@ -2447,8 +2451,9 @@ pub enum SprayOf {
     /// The source's whole `[mb, out]` rows.
     Tile,
     /// One value per source row, sprayed along the stick as well — a per-row scalar (`Col`)
-    /// sprayed down a leading axis too: `[B, KV, G] -> [J, B, KV, G, block]`, a decode batch's
-    /// one-chunk running max against its scores. The source is the reduction's `[rows, 1]`
+    /// sprayed down a leading axis too (`[B, KV, G] -> [J, B, KV, G, block]`, a decode batch's
+    /// one-chunk running max against its scores), or repeated in a row down the axis before the
+    /// stick (`[K, 1, 1] -> [K, G, block]`, each of `K` values over its own `G` rows). The source is the reduction's `[rows, 1]`
     /// column at one stick per row, read at `out`'s stride-0 stick and `y`'s stride-0 dim.
     RowScalars,
 }
@@ -2474,6 +2479,14 @@ impl Spray {
         Spray {
             count,
             order: crate::emit::SprayOrder::Outer,
+            of: SprayOf::RowScalars,
+        }
+    }
+
+    pub const fn inner_row_scalars(count: u32) -> Spray {
+        Spray {
+            count,
+            order: crate::emit::SprayOrder::Inner,
             of: SprayOf::RowScalars,
         }
     }
@@ -2552,6 +2565,20 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             ins.len(),
         ));
     }
+    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
+    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
+    // the whole output's worth of work on a descriptor whose only input is one lane per row. The
+    // ONE unary that IS a materialization is the byte move: `identity` over a spray writes the
+    // dense tile the spray states (the walk's spray materializer, the form [`fill`] emits over a
+    // sprayed scalar). Every other unary is named rather than given a meaning here.
+    if arity == 1 && op != DeviceOp::Identity && bcast.iter().any(Option::is_some) {
+        return err(format!(
+            "Elementwise({kind:?}) {name}: the only input of a unary op is marked broadcast, so the \
+             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
+             operand mode of an op that also reads a dense operand; a materialization is the byte \
+             move's, and this door does not invent another"
+        ));
+    }
     // ⛔⛔⛔ THE BROADCAST AND PER-ROW ARMS CANNOT CARRY A CORNER — COLUMN OR ROW — AND ONE NEVER
     // REACHES THEM FROM THIS FRONT END. A broadcast operand is addressed at its OWN extent (`In::col`:
     // one lane per row; `In::mb`: one row of values) and the per-row chain writes LANE 0 of a
@@ -2563,19 +2590,37 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // NAME rather than mis-addressing — the same contract `base_addressed` states for a row corner
     // on every other body. The DENSE arm below carries both corners; this guard is what keeps the
     // other two from silently dropping them.
+    // ⭐ EXCEPT ONE ROW OF A ONE-STICK SOURCE READ AS A ROW VECTOR ([`mb_row_at`]): that row is one
+    // stick at a known element of the stick-major source, which `In::mb_at` places exactly; AND A
+    // ROW OF A WIDER ONE BESIDE A WIDER OUTPUT ([`mb_rows_by_column`]), whose column-wise spray
+    // places the row at each column.
+    let corner_free_or_placed = |(i, x): (usize, &Region)| {
+        let mode = bcast.get(i).copied().flatten();
+        (x.c_start == 0 && x.r_start == 0)
+            || mb_row_at(x, mode, df).is_some()
+            || (x.c_start == 0 && mb_rows_by_column(x, mode, &out, df))
+    };
     if (bcast.iter().any(Option::is_some) || out.c_len.get() == 1)
         && (out.c_start != 0
-            || ins.iter().any(|x| x.c_start != 0)
             || out.r_start != 0
-            || ins.iter().any(|x| x.r_start != 0))
+            || !ins.iter().enumerate().all(corner_free_or_placed))
     {
-        let (who, cs) = ins
+        let (who, corner) = ins
             .iter()
-            .find(|x| x.c_start != 0)
-            .map(|x| (format!("input t{}", x.tid), x.c_start))
-            .unwrap_or_else(|| (format!("the output t{}", out.tid), out.c_start));
+            .map(|x| (format!("input t{}", x.tid), x))
+            .chain(std::iter::once((format!("the output t{}", out.tid), &out)))
+            .find(|(_, x)| x.c_start != 0 || x.r_start != 0)
+            .map(|(who, x)| {
+                let corner = if x.c_start != 0 {
+                    format!("column corner {}", x.c_start)
+                } else {
+                    format!("row corner {}", x.r_start)
+                };
+                (who, corner)
+            })
+            .unwrap_or_default();
         return err(format!(
-            "Elementwise({kind:?}) {name}: {who} states column corner {cs} of its view, and the \
+            "Elementwise({kind:?}) {name}: {who} states {corner} of its view, and the \
              arm this shape routes to (a broadcast operand or the per-row one-stick chain) \
              addresses its operands at the BUFFER BASE or at a broadcast mode — neither can place \
              a column window, and neither a row corner (`base_addressed`'s own argument). A \
@@ -2624,19 +2669,23 @@ pub fn elementwise_df<T: crate::collective::Tp>(
                 layout,
             );
         }
-        if out.c_start != 0
-            || ins.iter().any(|x| x.c_start != 0)
-            || out.r_start != 0
-            || ins.iter().any(|x| x.r_start != 0)
-        {
+        // ⭐ A ROW BAND OF A WHOLE-COLUMN TENSOR IS ADDRESSED AT `df`'s STICK BASIS: its corner is
+        // a row of its parent ([`band_corner`] at `df`), and its columns are the parent's whole
+        // width, so the sweep is the parent's stored row. A COLUMN window — a corner or a width
+        // narrower than its view — is a shape this door has not proven at a non-fp16 format, and
+        // is refused by name rather than mis-addressed.
+        let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+        if !(whole_cols(&out) && ins.iter().all(whole_cols)) {
             return err(format!(
-                "Elementwise({kind:?}) {name}: a CORNERED fp32 op — the window corners are \
-                 addressed on the fp16 element basis ([`chunk_window`]/[`band_corner`] state \
-                 `Df::Fp16` offsets), and an fp32 window is a shape this door has not proven. It \
-                 is refused by name rather than mis-addressed"
+                "Elementwise({kind:?}) {name}: a COLUMN-WINDOWED {df:?} op — a corner or a width \
+                 narrower than its view on the stick axis is a shape this door has not proven at a \
+                 non-fp16 format. It is refused by name rather than mis-addressed"
             ));
         }
-        let cols = out.c_len.get();
+        // ⭐ A ROW NARROWER THAN THE POINTWISE UNIT WALKS THE WHOLE UNIT, as an fp16 one walks its
+        // stick: the buffers it addresses are reserved at the same width
+        // ([`DeviceWidth::for_pointwise_row`]), and the lanes past the row are pad nobody reads.
+        let cols = DeviceWidth::for_pointwise_row(out.c_len.get(), df).get();
         check_pointwise_cols_df(cols, "Elementwise", out.tid, df)?;
         let rows_e = pointwise_rows(name, &out)?;
         let rows = rows_e.get();
@@ -2646,15 +2695,33 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         // operands borrow them, because an `EwOperand` holds a `&Stk` that must outlive the
         // builder call. All-dense `In::full` — the documented degenerate case of the
         // generalization — with the `df` riding the `TileOp` into every `TensorArg`.
-        let out_h = rb(&out.name(), rows, cols);
+        // Every handle declares its STORAGE — its view's rows at the padded `cols` — so a band's
+        // corner addresses within its parent.
+        let out_h = rb(&out.name(), out.v_rows.get(), cols);
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
+        // Every operand is swept at the padded `cols` the output is (their extents agree, above).
         let in_handles: Vec<_> = in_names
             .iter()
             .zip(ins.iter())
-            .map(|(n, x)| rb(n, x.v_rows.get(), x.c_len.get()))
+            .map(|(n, x)| rb(n, x.v_rows.get(), cols))
             .collect();
-        let ew: Vec<_> = in_handles.iter().map(|h| In::full(h).ew()).collect();
-        let (mb, out_ext) = (rows_e, out.c_len);
+        let ew: Vec<_> = in_handles
+            .iter()
+            .zip(ins.iter())
+            .map(|(h, x)| {
+                Ok(if is_whole_view(x, rows) {
+                    In::full(h).ew()
+                } else {
+                    In::row_window(h, band_corner(name, rows, x, df)?).ew()
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        let out_off: crate::addr::OutCorner = if is_whole_view(&out, rows) {
+            crate::addr::DevOff::ZERO.into()
+        } else {
+            crate::addr::OutCorner::Row(band_corner(name, rows, &out, df)?)
+        };
+        let (mb, out_ext) = (rows_e, Extent::lit(cols));
         let tile_op = pointwise_tile_op_df(mb, out_ext, Extent::lit(1), arity as u32 + 1, df);
         return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
             &op_name,
@@ -2664,8 +2731,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             cols,
             &ew,
             &out_h,
-            // WHOLE-TENSOR by the corner refusal above, not by default.
-            crate::addr::DevOff::ZERO,
+            out_off,
             sym_id_base,
             layout,
         )?]);
@@ -2705,7 +2771,6 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // `1/x`, and the fix was to stop shipping it rather than to hand-build the iteration. The DSM fills
     // them. A comment claiming we emit the table describes the bug, not the fix.
     let cols = out.c_len.get();
-    check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⭐ THE SWEEP IS COMPUTED BEFORE THE EXTENTS LAW, because the law is now stated OVER it: a
     // windowed (banded) output's sweep is its window, not its whole view, and the operands are
     // held to that basis ([`pointwise_extents_agree`]'s two-basis law below).
@@ -2749,15 +2814,28 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // program states is the parent's, and the piece's mint is the sweep the program states.
     // Such an operand is a row band of a taller parent and routes to the banded form below,
     // which carries the parent's row count by type.
+    //
+    // ⭐ A WHOLE AXIS WALKS ITS STICK-PADDED STORAGE ([`StickExtent::padding`]): every operand here
+    // is its whole tensor, so a sub-stick width is the axis's whole width, and the allocator's
+    // whole sticks are what the op sweeps — the pad lanes computed unmasked, as the vendor's own
+    // pointwise computes them. A sub-stick COLUMN WINDOW of a wider tensor has no pad of its own
+    // (its next lanes are its neighbour's columns), so the windowed forms below keep the
+    // whole-stick law.
     if out.c_start == 0
         && ins.iter().all(|x| x.c_start == 0)
         && is_whole_view(&out, rows)
         && ins.iter().all(|x| is_whole_view(x, rows))
+        && out.c_len.get() == out.v_cols.get()
+        && ins.iter().all(|x| x.c_len.get() == x.v_cols.get())
     {
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
         let in_refs: Vec<&str> = in_names.iter().map(|s| s.as_str()).collect();
-        let (mb, out_ext) = (rows_e, out.c_len);
-        let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
+        let out_ext = StickExtent::<Fp16>::padding(cols)
+            .map_err(|message| Error {
+                message: format!("Elementwise({kind:?}) {name}: {message}"),
+            })?
+            .extent();
+        let tile_op = pointwise_tile_op(rows_e, out_ext, Extent::lit(1), arity as u32 + 1);
         let op = assemble_pointwise_seeded_from_tile(
             &op_name,
             &tile_op,
@@ -2769,6 +2847,26 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         )?;
         return Ok(vec![op]);
     }
+    // ⭐ A WHOLE COLUMN AXIS WALKS ITS STICK-PADDED STORAGE IN A BAND TOO: a row band whose columns
+    // are its tensor's whole width owns each row's stick, pad lanes included, so the band sweeps the
+    // stick as the whole-view arm above does. A sub-stick column window has no pad of its own and
+    // keeps the whole-stick law.
+    let whole_cols = |x: &Region| x.c_start == 0 && x.c_len.get() == x.v_cols.get();
+    let padded = whole_cols(&out) && ins.iter().all(whole_cols);
+    let stored = |c: u32| -> Result<u32, Error> {
+        if padded {
+            Ok(StickExtent::<Fp16>::padding(c)
+                .map_err(|message| Error {
+                    message: format!("Elementwise({kind:?}) {name}: {message}"),
+                })?
+                .extent()
+                .get())
+        } else {
+            Ok(c)
+        }
+    };
+    let cols = stored(cols)?;
+    check_pointwise_cols(cols, "Elementwise", out.tid)?;
     // ⛔⛔⛔ THE CORNERS ARE PER-OPERAND, AND THE PAIRING IS THE PROGRAM'S OWN — the rotate-half
     // finding. The old law here required every input's column corner to equal the output's,
     // because the tiling front end mints one block per operand set and nothing else was known to
@@ -2806,11 +2904,11 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     // corner itself past-the-end (chunk 1 of the `[25, 15360]` MLP intermediate: corner 204800
     // against a 179200-element declaration), which the operand mint refuses — the same
     // annotation-only dims the `rbo` comment promises nothing reads but the checks.
-    let out_h = rb(&out.name(), out.v_rows.get(), out.v_cols.get());
+    let out_h = rb(&out.name(), out.v_rows.get(), stored(out.v_cols.get())?);
     let in_handles: Vec<_> = ins
         .iter()
-        .map(|x| rb(&x.name(), x.v_rows.get(), x.v_cols.get()))
-        .collect();
+        .map(|x| Ok(rb(&x.name(), x.v_rows.get(), stored(x.v_cols.get())?)))
+        .collect::<Result<Vec<_>, Error>>()?;
     let ew: Vec<_> = in_handles
         .iter()
         .zip(ins.iter())
@@ -2822,7 +2920,7 @@ pub fn elementwise_df<T: crate::collective::Tp>(
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    let (mb, out_ext) = (rows_e, out.c_len);
+    let (mb, out_ext) = (rows_e, Extent::lit(cols));
     let tile_op = pointwise_tile_op(mb, out_ext, Extent::lit(1), arity as u32 + 1);
     Ok(vec![assemble_pointwise_broadcast_off_from_tile(
         &op_name,
@@ -3356,18 +3454,6 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // door holds it from [`elementwise_op_func`] already, and the INTEGER door holds the same
     // class of fact from [`IntBinary::op_func`] — a descriptor name that feeds the bundle
     // fingerprint, so the two doors cannot drift about which op a broadcast arm emits.
-    // ⛔ A UNARY'S ONLY INPUT CANNOT BE THE BROADCAST. `f(vector) -> tile` is not a pointwise op at
-    // all — it is a broadcast MATERIALIZATION with an `f` applied, and emitting it as one would put
-    // the whole output's worth of work on a descriptor whose only input is one lane per row. Nothing
-    // produces it, so it is named rather than given a meaning here.
-    if ins.len() < 2 {
-        return err(format!(
-            "{what} {name}: the only input of a unary op is marked broadcast, so the \
-             output would be a SPRAY of a vector rather than a function of a tile. A broadcast is an \
-             operand mode of an op that also reads a dense operand; a materialization is a different \
-             op and this door does not invent one"
-        ));
-    }
     // EVERY OPERAND'S EXTENT AGAINST WHAT ITS FLAG CLAIMS — the dense ones at the output's extent
     // (the law [`pointwise_extents_agree`] states), the broadcast ones degenerate on the sprayed axis
     // and matching the output on the other. A `Col` operand must still have the output's ROW count:
@@ -3396,10 +3482,10 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // (spyre-inference's prompt mask tile, rows `i · P..(i + 1) · P` of the `[num_blocks · P,
     // block]` stack).
     let lanes = df.elems_per_stick();
-    if out.c_len.get() > lanes
-        && ins.iter().zip(bcast).any(|(x, b)| {
-            matches!(b, Some(BcastAxis::Mb)) && x.v_rows.get() > 1 && x.v_cols.get() > lanes
-        })
+    if ins
+        .iter()
+        .zip(bcast)
+        .any(|(x, b)| mb_rows_by_column(x, *b, out, df))
     {
         let as_rows: Vec<Option<BcastAxis>> = bcast
             .iter()
@@ -3512,7 +3598,16 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
                 },
             ),
         };
-        if (x.v_rows.get(), x.c_len.get()) != want {
+        // ⭐ AN `Mb` OPERAND READS ONE ROW FROM ITS BASE, so a one-row window at row 0 of a taller
+        // view IS the row it reads — a walk's trip-0 row of a table (`rows.load([j, 0])`), which the
+        // relaunch's step moves per trip. Every other mode holds its view.
+        let held = match bcast[i] {
+            Some(BcastAxis::Mb) if x.r_start == 0 || mb_row_at(x, bcast[i], df).is_some() => {
+                x.r_len.get()
+            }
+            _ => x.v_rows.get(),
+        };
+        if (held, x.c_len.get()) != want {
             return err(format!(
                 "{what} {name}: input {i} t{} is `[{}, {}]` but its operand mode \
                  ({:?}) requires `[{}, {}]` against the `[{}, {}]` output t{}. A `Col` operand is one \
@@ -3540,10 +3635,18 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
     // same pad-up a `[rows, 1]` output takes: the mint's footprint already reserved it. The fold is
     // stated at the op's own `df` (an fp16 one-stick is 64, an fp32 one 32), the same basis
     // `synth_footprint_bytes` reserved the intermediate at.
+    //
+    // ⭐ AND A WHOLE SUB-STICK AXIS WALKS ITS STICK-PADDED STORAGE ([`Df::stick_padded`], the dense
+    // arm's own law): the `[rows, 1]` one-stick width is that pad-up at one element, and an
+    // `[rows, 8]` row is the same pad-up at eight — the pad lanes computed unmasked, as the
+    // vendor's pointwise computes them. A window narrower than its view is not the whole axis and
+    // keeps its own width (the whole-stick check below refuses it if it is sub-stick).
     let cols = if let Some(s) = split {
         s.out as u32
-    } else if out.c_len.get() == 1 {
-        df.elems_per_stick()
+    } else if out.c_len.get() == out.v_cols.get() || out.c_len.get() == 1 {
+        df.stick_padded(out.c_len.get()).map_err(|message| Error {
+            message: format!("{what} {name}: {message}"),
+        })?
     } else {
         out.c_len.get()
     };
@@ -3572,26 +3675,42 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
             | Some(BcastAxis::Y(Spray {
                 of: SprayOf::RowScalars,
                 ..
-            })) => rb(n, x.v_rows.get(), df.elems_per_stick()),
+            })) => Ok(rb(n, x.v_rows.get(), df.elems_per_stick())),
             // ⭐⭐⭐ AND IN THE Y MODE EVERY OPERAND IS STICK-WIDE for the same reason: the op's
             // `out` dim IS the one stick the frame law allows, so the dense operand's storage is
             // `[v_rows, 64]` — the footprint its `(v_rows, c_len < 64)` mint already reserved —
             // and the swept window the mint checks (`rows × stick` dense, `rows/y × stick` for
             // the spray) fits it exactly.
-            _ => rb(
+            //
+            // ⭐ AND A WHOLE-AXIS OPERAND STATES ITS STICK-PADDED STORAGE ([`Df::stick_padded`]),
+            // the footprint `synth_footprint_bytes` reserved it at — an `[1, 8]` row is one
+            // stick, which is what the padded sweep reads. A stick-multiple axis pads to itself.
+            _ => Ok(rb(
                 n,
                 x.v_rows.get(),
-                if split.is_some() { cols } else { x.c_len.get() },
-            ),
+                if split.is_some() {
+                    cols
+                } else if x.c_len.get() == x.v_cols.get() {
+                    df.stick_padded(x.c_len.get()).map_err(|message| Error {
+                        message: format!("{what} {name}: input t{}: {message}", x.tid),
+                    })?
+                } else {
+                    x.c_len.get()
+                },
+            )),
         })
-        .collect();
+        .collect::<Result<Vec<_>, Error>>()?;
     let ew: Vec<_> = in_handles
         .iter()
+        .zip(ins)
         .zip(bcast)
-        .map(|(h, b)| match b {
+        .map(|((h, x), b)| match b {
             None => In::full(h).ew(),
             Some(BcastAxis::Col) => In::col(h).ew(),
-            Some(BcastAxis::Mb) => In::mb(h).ew(),
+            Some(BcastAxis::Mb) => match mb_row_at(x, *b, df) {
+                Some(at) => In::mb_at(h, at).ew(),
+                None => In::mb(h).ew(),
+            },
             Some(BcastAxis::Y(sp)) => In::y_broadcast(h, *sp).ew(),
         })
         .collect();
@@ -3639,6 +3758,33 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
         sym_id_base,
         layout,
     )?])
+}
+
+/// ⭐ ONE ROW OF A ONE-STICK SOURCE, READ AS A ROW VECTOR — its element in the stick-major
+/// source. Row `r` of a source one stick wide is the one stick at element `r · stick`, so a
+/// row-vector (`Mb`) operand placed there reads exactly the row the program loads (an unrolled
+/// walk's per-trip row of a table). `None` for any other operand: a row of a wider source
+/// is several sticks a view-height apart, which one row-vector read does not state.
+/// ⭐ A ROW VECTOR SEVERAL STICKS WIDE, READ FROM A MULTI-ROW VIEW, BESIDE AN OUTPUT WIDER THAN ONE
+/// STICK: [`elementwise_broadcast`] sprays it one stick column at a time
+/// ([`elementwise_y_by_column`]), each column's stick read at the row's own offset — so its row
+/// corner is placed there, and that arm checks the operand's window against its own law.
+fn mb_rows_by_column(x: &Region, mode: Option<BcastAxis>, out: &Region, df: Df) -> bool {
+    let lanes = df.elems_per_stick();
+    matches!(mode, Some(BcastAxis::Mb))
+        && out.c_len.get() > lanes
+        && x.v_rows.get() > 1
+        && x.v_cols.get() > lanes
+}
+
+fn mb_row_at(x: &Region, mode: Option<BcastAxis>, df: Df) -> Option<crate::addr::DevOff> {
+    let stick = df.elems_per_stick();
+    (mode == Some(BcastAxis::Mb)
+        && x.r_start != 0
+        && x.r_len.get() == 1
+        && x.c_start == 0
+        && x.v_cols.get() <= stick)
+        .then(|| crate::addr::DevOff::from_view_step(x.r_start * stick))
 }
 
 /// ⭐ THE OPERAND A ROW SPLIT SPRAYS — the `Y` operand, whose rows are one spray's (`mb`: its arm has
@@ -3935,7 +4081,10 @@ fn sprays_outermost(bcast: &[Option<BcastAxis>]) -> bool {
 /// * a `Tile` source of `mb` rows: per spray `j`, the dense operands and the output at rows
 ///   `j · mb..(j + 1) · mb`, the source's own rows read as a dense operand ([`In::sliced`]);
 /// * a `RowScalars` source: per spray `j`, its one stick per row read as a per-row scalar
-///   ([`In::col_at`], main's per-head-block reduced scalar).
+///   ([`In::col_at`], main's per-head-block reduced scalar);
+/// * a `Col` operand — one value per OUTPUT row, every row of the op's: per spray `j`, its own
+///   rows `j · mb..(j + 1) · mb`, one stick a row, read as that op's per-row scalars
+///   ([`In::col_at`]).
 fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     req: BcastReq<'_>,
     (y, rows_e): (u32, Extent),
@@ -3954,13 +4103,13 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     } = req;
     let stick = df.elems_per_stick();
     let cols = out.c_len.get();
-    // A sub-stick row is stored one stick wide (the mint's footprint), and runs as that one stick.
-    let width = if cols < stick { stick } else { cols };
-    if y < 2 || !rows.is_multiple_of(y) || !width.is_multiple_of(stick) || out.c_start != 0 {
+    // A row is stored at whole sticks (the mint's footprint), its last stick padded when its
+    // columns end inside one, and runs at that stored width: the pad lanes compute into the pad.
+    let width = cols.next_multiple_of(stick);
+    if y < 2 || !rows.is_multiple_of(y) || out.c_start != 0 {
         return err(format!(
             "{what} {name}: an outer spray of {y} over the `[{rows}, {cols}]` output t{} — the \
-             spray needs rows == y*mb (whole sprays of rows) and whole {stick}-element stick \
-             columns from column 0",
+             spray needs rows == y*mb (whole sprays of rows) from column 0",
             out.tid
         ));
     }
@@ -3978,6 +4127,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                 of: SprayOf::RowScalars,
                 count,
             })) if *count == y => (mb, 1),
+            Some(BcastAxis::Col) => (rows, 1),
             Some(other) => {
                 return err(format!(
                     "{what} {name}: input {i} t{} is a {other:?} operand beside an outer spray of \
@@ -4018,7 +4168,8 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             Some(BcastAxis::Y(Spray {
                 of: SprayOf::RowScalars,
                 ..
-            })) => rb(&x.name(), x.v_rows.get(), stick),
+            }))
+            | Some(BcastAxis::Col) => rb(&x.name(), x.v_rows.get(), stick),
             _ => rb(
                 &x.name(),
                 x.v_rows.get(),
@@ -4034,9 +4185,10 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     };
     let mut ops = Vec::new();
     let row_vector = mb == 1
-        && bcast
-            .iter()
-            .all(|b| !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars));
+        && bcast.iter().all(|b| {
+            !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars)
+                && *b != Some(BcastAxis::Col)
+        });
     if row_vector {
         let tile_op = pointwise_tile_op_df(rows_e, Extent::lit(stick), Extent::lit(1), n_in, df);
         for c in 0..columns {
@@ -4085,6 +4237,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                         of: SprayOf::RowScalars,
                         ..
                     })) => In::col_at(h, at(x, 0, 0)).ew(),
+                    Some(BcastAxis::Col) => In::col_at(h, at(x, 0, j * mb)).ew(),
                     _ => In::sliced(h, at(x, c, j * mb)).ew(),
                 })
                 .collect();
@@ -4625,6 +4778,8 @@ fn pointwise_width_the_output_holds(
     rows: u32,
     view_cols: u32,
     cols: u32,
+    // The format the op addresses its tensors at: a buffer's bytes are its elements at this word.
+    df: Df,
 ) -> Result<(u32, u32), Error> {
     let Some(l) = layout else {
         // No layout (every unit test; the gate probes): the op keeps its floored width and the
@@ -4657,9 +4812,12 @@ fn pointwise_width_the_output_holds(
         }?;
         // A footprint is `synth_footprint_bytes`: the INNER (column) axis stick-rounded, the outer
         // multiplied. So one row costs a stick-rounded column count, and the width the buffer holds is
-        // its size divided by the rows, in whole fp16 sticks.
+        // its size divided by the rows, in whole pointwise units of the op's own format
+        // ([`DeviceWidth::pointwise_unit`]).
         let row_bytes = (bytes / rows as u64).max(1);
-        Some(((row_bytes / 2) as u32 / FP16_ELEMS_PER_STICK) * FP16_ELEMS_PER_STICK)
+        let elems = (row_bytes / u64::from(df.word_length())) as u32;
+        let unit = DeviceWidth::pointwise_unit(df);
+        Some((elems / unit) * unit)
     };
     let Some(held) = names.iter().filter_map(|n| held_of(n)).min() else {
         return Ok((cols, cols));
@@ -4759,7 +4917,7 @@ mod pointwise_width_caps {
     /// view of `view` columns and a floored ask of `cols`.
     fn width_for(size: u64, view: u32, cols: u32) -> Result<u32, Error> {
         let l = placed(size);
-        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols)
+        pointwise_width_the_output_holds(Some(&l), &[&act_name(1)], ROWS, view, cols, Df::Fp16)
             .map(|(op, _)| op)
     }
 
@@ -4822,7 +4980,7 @@ mod pointwise_width_caps {
         let narrow = narrow.as_str();
         let out = act_name(1);
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out, narrow], ROWS, 64, 512, Df::Fp16)
                 .expect("the narrow input's floor pad drops")
                 .0,
             64,
@@ -4830,7 +4988,7 @@ mod pointwise_width_caps {
              allocator rather than in `placements` — both halves of the bug this once had"
         );
         assert_eq!(
-            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512)
+            pointwise_width_the_output_holds(Some(&l), &[&out], ROWS, 64, 512, Df::Fp16)
                 .expect("the output alone holds the pad")
                 .0,
             512,
@@ -4856,6 +5014,7 @@ mod pointwise_width_caps {
             512,
             512,
             DeviceWidth::for_pointwise(512).get(),
+            Df::Fp16,
         ) else {
             panic!(
                 "the vacuous reproduction was ACCEPTED — the add bakes at [512, 256] and half \
@@ -6261,6 +6420,24 @@ pub fn matmul_oriented<T: crate::collective::Tp>(
             w.tid, n_start, framing,
         ));
     }
+    // ⛔ A WEIGHT IN A ROW-OUTERMOST BUFFER IS READ AS ITS ROWS ARE ALLOCATED. The kernel law above
+    // addresses `[k_full, n_full]` stick-blocked on n. Rows of `[k, n]` kernel blocks
+    // ([`crate::placement::RowOrder::KernelBlock`]), n whole sticks, ARE that law's bytes over
+    // `[k, rows·n]`, so a weight read from them at `k_full == k` lies where the law reads it. Rows
+    // of elements in order ([`crate::placement::RowOrder::Elements`]) are not kernel bytes at all.
+    if let Some(order) = layout.and_then(|l| l.row_order(w.tid)) {
+        match order {
+            crate::placement::RowOrder::KernelBlock(block) if block.rows == k_full as usize => {}
+            other => {
+                return err(format!(
+                    "{name}: weight (W) t{} is read as a `[{k_full}, {n_full}]` kernel, but its \
+                     rows are allocated {other:?} — only rows of `[{k_full}, n]` kernel blocks lie \
+                     where a contraction reads its kernel",
+                    w.tid
+                ));
+            }
+        }
+    }
     let w_off = crate::addr::rc_of(k_full, n_full, k_start, n_start, Df::Fp16);
     let o_off = crate::addr::col_of(m, out.v_cols.get(), out.c_start, Df::Fp16);
     // ⛔⛔⛔ A WHOLE-TENSOR PROGRAM KEEPS THE BASE EMISSION, BYTE-IDENTICAL. Nine fixtures are
@@ -6449,6 +6626,7 @@ pub fn scalar_binary<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let c_name = registry_const(name, value, layout)?;
     let (x_h, out_h, c_h) = (
@@ -6475,11 +6653,12 @@ pub fn scalar_binary<T: crate::collective::Tp>(
 
 /// A buffer SEEDED with one value — a walk's carried state at the value the program initialises it
 /// to (`tensor.splat` of a constant): the registry's bound `[1,1]` const, sprayed over the whole
-/// buffer by an `identity`.
+/// buffer by an `identity`, at the buffer's own format `df`.
 pub fn fill<T: crate::collective::Tp>(
     name: &str,
     value: f32,
     out: &Region,
+    df: Df,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
@@ -6490,9 +6669,10 @@ pub fn fill<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        df,
     )?;
     let c_name = registry_const(name, value, layout)?;
-    let (out_h, c_h) = (rb(&out.name(), rows, store_cols), rbo(&c_name));
+    let (out_h, c_h) = (rb_df(&out.name(), rows, store_cols, df), rbo(&c_name));
     let inputs = [In::scalar(&c_h).ew()];
     // The width the output holds is the region's own, or the device's where it pads.
     let cols_e = if cols == out.c_len.get() {
@@ -6573,10 +6753,13 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // one per batch.
     let kernel_batches = match activation {
         BatchFrame::HeadsInner { fold } => fold.kv_heads(),
-        BatchFrame::Flat | BatchFrame::Blocks => batch,
+        BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::Shared => batch,
     };
+    // The activation's own block count: a shared activation is one block every batch reads.
+    let shared = activation == BatchFrame::Shared;
+    let a_batches = if shared { 1 } else { batch };
     if batch == 0
-        || !a.v_rows.get().is_multiple_of(batch)
+        || !a.v_rows.get().is_multiple_of(a_batches)
         || !w.v_rows.get().is_multiple_of(kernel_batches)
     {
         return err(format!(
@@ -6590,7 +6773,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / batch, a.v_cols.get(), w.v_cols.get());
+    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
     if w.v_rows.get() / kernel_batches != k
         || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
@@ -6617,7 +6800,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // `[b, m, k] × [b, k, n] → [b, m, n]`, each extent the region's it is read from.
     let dims = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::BatchDims {
         batch: batch_e,
-        m: a.v_rows.per(batch_e),
+        m: if shared {
+            a.v_rows
+        } else {
+            a.v_rows.per(batch_e)
+        },
         n: out.v_cols,
         k: a.v_cols,
     };
@@ -6688,23 +6875,24 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         )?]);
     }
     let (a_h, w_h, o_h) = (
-        rb(&a.name(), rows, k),
+        rb(&a.name(), if shared { m } else { rows }, k),
         Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
         rb(&out.name(), rows, n),
     );
-    // One contraction per batch, its activation the flat frame's rows or its own block.
-    let flat = match activation {
-        BatchFrame::Flat => true,
-        BatchFrame::Blocks => false,
-        BatchFrame::HeadsInner { .. } => {
-            return err(format!(
-                "{name}: a query-row-major activation has no per-batch rows of its own"
-            ));
-        }
+    // One contraction per batch, its activation the flat frame's rows, its own block, or the one
+    // block every batch shares: the activation's rows and batch `i`'s offset into them.
+    let a_at = |i: u32| match activation {
+        BatchFrame::Flat => Ok((rows, i * m * stick)),
+        BatchFrame::Blocks => Ok((m, i * m * k)),
+        BatchFrame::Shared => Ok((m, 0)),
+        BatchFrame::HeadsInner { .. } => err(format!(
+            "{name}: a query-row-major activation has no per-batch rows of its own"
+        )),
     };
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
+        let (a_rows, a_off) = a_at(i)?;
         ops.push(
             assemble_matmul_rows(
                 &format!("bmm{i}_o{}", out.tid),
@@ -6713,11 +6901,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                     n: MatN::of_declared_features(dims.n),
                     k: MatK::of_declared_features(dims.k),
                     rows,
-                    a_rows: if flat { rows } else { m },
+                    a_rows,
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: if flat { i * m * stick } else { i * m * k },
+                    off: a_off,
                 },
                 RowsOperand {
                     h: &w_h,
@@ -6747,6 +6935,10 @@ pub enum BatchFrame {
     /// The blocks one after another: block `i` the stick-major `[r, c]` run at `i·r·c` (a page read
     /// `[kv, block, 128]`, permuted per kv head).
     Blocks,
+    /// ONE stick-major `[r, c]` block every batch reads: a source sprayed down the batch axis
+    /// (`[r, c] → [b, r, c]`, [`BcastAxis::Y`] of [`Spray::outer`]`(b)`) — batch `i`'s rows ARE the
+    /// source's rows, so each batch reads the source at its base and the spray is never written.
+    Shared,
     /// The query-row-major frame of the prompt trip ([`crate::placement::WalkDivision::HeadsInner`]):
     /// the stick-major flat frame `[r·b, c]` with batch `i`'s row `p` at flat row `p·b + i`, every
     /// batch's row `p` together — read and written by the row-split contraction
@@ -6970,14 +7162,29 @@ pub fn transpose<T: crate::collective::Tp>(
             },
         ));
     }
-    // The OUTPUT's own view must BE the transpose. Otherwise the descriptor would write a shape the
-    // program never declared — and the two extents would still be stick-aligned, so nothing above
-    // catches it.
-    if (out.v_rows.get(), out.v_cols.get()) != (cols, mb) {
+    // The input's access tiles must cover it from row 0 — `Region::r_len` is block 0's height alone —
+    // and the rows they cover are the rows transposed. The descriptor sweeps the VIEW's rows, so the
+    // view may exceed the covered rows only by the stick pad (`whole_function`'s padded transpose
+    // hands over a `⌈rows⌉`-row copy covering its `rows`); for every other input the cover IS the
+    // view.
+    let held = a.r_cover.1;
+    if a.r_cover.0 != 0 || held == 0 || held.next_multiple_of(stk) != mb {
         return err(format!(
-            "{name}: reads t{} `[{mb}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output view \
-             is its input's, swapped (`[{cols}, {mb}]`). The descriptor iterates the INPUT shape and \
-             carries the reorder on the output's own stick order, so it cannot reshape as well.",
+            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
+             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`, or \
+             `0..rows` of a view that is those rows padded to the {stk}-element stick.",
+            a.tid, a.r_cover.0, a.r_cover.1,
+        ));
+    }
+    // The OUTPUT's own view must BE the transpose of the covered rows. Otherwise the descriptor would
+    // write a shape the program never declared — and the two extents would still be stick-aligned,
+    // so nothing above catches it.
+    if (out.v_rows.get(), out.v_cols.get()) != (cols, held) {
+        return err(format!(
+            "{name}: reads t{} `[{held}, {cols}]` and writes t{} `[{}, {}]` — a transpose's output \
+             view is its input's, swapped (`[{cols}, {held}]`). The descriptor iterates the INPUT \
+             shape and carries the reorder on the output's own stick order, so it cannot reshape as \
+             well.",
             a.tid,
             out.tid,
             out.v_rows.get(),
@@ -7008,15 +7215,7 @@ pub fn transpose<T: crate::collective::Tp>(
     // which is the input's column extent by the check above.
     if node_rows(name, &out)?.get() != cols {
         return err(format!(
-            "{name}: the output's store windows do not cover its `[{cols}, {mb}]` view"
-        ));
-    }
-    // The input's access tiles must likewise cover it — `Region::r_len` is block 0's height alone.
-    if a.r_cover != (0, mb) {
-        return err(format!(
-            "{name}: the program's access tiles over its input t{} cover rows {}..{} of a {mb}-row \
-             view — one descriptor transposes all of it, so the windows must tile `0..{mb}`.",
-            a.tid, a.r_cover.0, a.r_cover.1,
+            "{name}: the output's store windows do not cover its `[{cols}, {held}]` view"
         ));
     }
     // ⛔⛔⛔ THE RELAYOUT GOES OUT ON THE **RESTICKIFY** DOOR, NOT ON `OpFunc::Transpose`.
@@ -7055,6 +7254,295 @@ pub fn transpose<T: crate::collective::Tp>(
     .map_err(|message| Error {
         message: format!("{name}: {message}"),
     })
+}
+
+/// The scratch a row top-k lowers through, minted by the walk: the rows at whole sticks
+/// (`[Rpad, N]`), the candidates on the device's token stick (`[N, Rpad]`), the `k` slots the pair
+/// writes (`[k, Rpad]`), those slots in the first rows of a whole-stick landing (`[S, Rpad]`, `S`
+/// the slot count at whole sticks) and the slots per row (`[Rpad, S]`, read at `[Rpad, k]`).
+#[derive(Clone, Copy, Debug)]
+pub struct TopkScratch {
+    pub rows_in: Region,
+    pub scan: Region,
+    pub slots: Region,
+    pub landing: Region,
+    pub rows_out: Region,
+}
+
+/// ⭐ A ROW TOP-K — `ktdp.topk_values` / `ktdp.topk_indices` over `x [R, N]`, written to `out
+/// [R, K]` — ON THE DEVICE PAIR (`topk.ddl`), which scans a candidate axis that is NOT the stick
+/// and writes `[slots, tokens]` with the tokens on the stick. So the rows go there and back:
+///
+/// ```text
+///   x [R, N] ─copy→ [Rpad, N] ─transpose→ [N, Rpad] ─pair→ [k, Rpad] ─copy→ [S, Rpad]
+///            ─transpose→ [Rpad, S] ─copy of the [R, k] window→ out
+/// ```
+///
+/// The pad rows are tokens no reader reads; each token's slots are its own. The pair runs at the
+/// `k` slots themselves, one a core ([`ktir_core::ddl_binds::TOPK_SLOTS_PER_CORE`]), and the
+/// landing copy gives the transpose back its whole sticks of rows.
+/// ⭐ ROWS ONTO THE DEVICE'S TOKEN STICK — `x [R, W]` copied into the first `R` rows of
+/// `rows_in [Rpad, W]` (the rows at whole sticks), then transposed into `scan [W, Rpad]` (its view
+/// the `R` covered tokens): the frame the top-k family reads, its candidates on a non-stick axis
+/// and its tokens on the stick.
+fn onto_token_stick<T: crate::collective::Tp>(
+    name: &str,
+    x: Region,
+    rows_in: Region,
+    scan: Region,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let rows = x.r_len.get();
+    let lit = Extent::lit;
+    let mut ops = elementwise(
+        &format!("{name}: the rows at whole sticks"),
+        Elementwise::Identity,
+        &[
+            x,
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                ..rows_in
+            },
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?;
+    let padded_in = Region {
+        r_len: lit(rows),
+        r_cover: (0, rows),
+        is_out: false,
+        ..rows_in
+    };
+    ops.extend(transpose(name, &[padded_in, scan], sym_id_base, layout)?);
+    Ok(ops)
+}
+
+/// ⭐ ROWS OFF THE DEVICE'S TOKEN STICK — `src [W', Rpad]` (`W'` whole sticks of rows) transposed
+/// into `rows_out [Rpad, W']`, read at `[Rpad, W]`, and its `[R, W]` window copied into `out`:
+/// the inverse of [`onto_token_stick`]. `W'` is `W` at whole sticks, so `rows_out` IS a `[Rpad, W]`
+/// tensor's stick-padded storage, and the copy sweeps it and `out` at the one padded width — the
+/// lanes past `W` land in `out`'s own pad.
+fn off_token_stick<T: crate::collective::Tp>(
+    name: &str,
+    src: Region,
+    rows_out: Region,
+    out: Region,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (rows, w) = (out.r_len.get(), out.c_len.get());
+    let mut ops = transpose(
+        name,
+        &[
+            Region {
+                is_out: false,
+                ..src
+            },
+            rows_out,
+        ],
+        sym_id_base,
+        layout,
+    )?;
+    let window = Region {
+        r_len: Extent::lit(rows),
+        r_cover: (0, rows),
+        is_out: false,
+        ..rows_out
+    };
+    ops.extend(elementwise(
+        &format!("{name}: the first {w} lanes"),
+        Elementwise::Identity,
+        &[window, out],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+pub fn topk<T: crate::collective::Tp>(
+    name: &str,
+    member: crate::superdsc_opspec::OpFunc,
+    r: &[Region],
+    s: TopkScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (ins, out) = split_out(name, r, layout, 1)?;
+    let x = ins[0];
+    let k = out.c_len.get();
+    let lit = Extent::lit;
+    let mut ops = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
+    let geom = super::TopKGeom {
+        candidates: s.scan.v_rows.get(),
+        slots: s.slots.v_rows.get(),
+        tokens: s.slots.v_cols.get(),
+    };
+    ops.push(
+        super::try_assemble_topk(
+            &format!("topk_o{}", out.tid),
+            member,
+            geom,
+            &s.scan.name(),
+            &s.slots.name(),
+            sym_id_base,
+            layout,
+        )
+        .map_err(|message| Error {
+            message: format!("{name}: {message}"),
+        })?,
+    );
+    let landed = Region {
+        r_len: lit(k),
+        r_cover: (0, k),
+        ..s.landing
+    };
+    ops.extend(elementwise(
+        &format!("{name}: the slots at whole sticks"),
+        Elementwise::Identity,
+        &[
+            Region {
+                is_out: false,
+                ..s.slots
+            },
+            landed,
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(off_token_stick(
+        name,
+        landed,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
+}
+
+/// The scratch a keep-by-index lowers through, minted by the walk: the values onto the token stick
+/// (`rows_in [Rpad, N]`, `scan [N, Rpad]`), the lanes onto it (`[Rpad, S]`, `[S, Rpad]`, `S` the
+/// slot count at whole sticks) and their `[k, Rpad]` slots, the kept values (`[N, Rpad]`), and the
+/// values per row again (`[Rpad, N]`).
+#[derive(Clone, Copy, Debug)]
+pub struct KeepScratch {
+    pub rows_in: Region,
+    pub scan: Region,
+    pub lane_rows: Region,
+    pub lane_scan: Region,
+    pub lanes: Region,
+    pub kept: Region,
+    pub rows_out: Region,
+}
+
+/// ⭐ A KEEP BY INDEX — `ktdp.keep_by_index(v [R, N], i [R, k])`, written to `out [R, N]` — ON THE
+/// DEVICE'S `keepbyindex`, which reads values `[N, tokens]` and the pair's `[k, tokens]` lanes with
+/// the tokens on the stick, and writes `[N, tokens]`. Both go onto the token stick
+/// ([`onto_token_stick`]) — the lanes then cut to their `k` slots — and the kept values come back
+/// off it ([`off_token_stick`]):
+///
+/// ```text
+///   v [R, N] ─→ [N, Rpad] ┐
+///   i [R, k] ─→ [S, Rpad] ─copy of the k slots→ [k, Rpad] ┴keepbyindex→ [N, Rpad] ─→ out [R, N]
+/// ```
+pub fn keep_by_index<T: crate::collective::Tp>(
+    name: &str,
+    r: &[Region],
+    fill: f32,
+    s: KeepScratch,
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    let (ins, out) = split_out(name, r, layout, 2)?;
+    let (v, i) = (ins[0], ins[1]);
+    let (rows, k) = (i.r_len.get(), i.c_len.get());
+    let lit = Extent::lit;
+    let mut ops = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
+    // The lanes, `k` of a whole-stick row: copied at their own width into the padded rows, whose
+    // `[Rpad, S]` storage the transpose reads whole, and cut back to their `k` slots.
+    ops.extend(elementwise(
+        &format!("{name}: the lanes at whole sticks"),
+        Elementwise::Identity,
+        &[
+            i,
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                c_len: lit(k),
+                v_cols: lit(k),
+                ..s.lane_rows
+            },
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(transpose(
+        name,
+        &[
+            Region {
+                r_len: lit(rows),
+                r_cover: (0, rows),
+                is_out: false,
+                ..s.lane_rows
+            },
+            s.lane_scan,
+        ],
+        sym_id_base,
+        layout,
+    )?);
+    ops.extend(elementwise(
+        &format!("{name}: the {k} slots"),
+        Elementwise::Identity,
+        &[
+            Region {
+                r_len: lit(k),
+                r_cover: (0, k),
+                is_out: false,
+                ..s.lane_scan
+            },
+            s.lanes,
+        ],
+        &[None],
+        sym_id_base,
+        layout,
+    )?);
+    let geom = super::TopKGeom {
+        candidates: s.kept.v_rows.get(),
+        slots: s.lanes.v_rows.get(),
+        tokens: s.kept.v_cols.get(),
+    };
+    ops.push(
+        super::try_assemble_keepbyindex(
+            &format!("keep_o{}", out.tid),
+            geom,
+            super::KeepByIndexTensors {
+                values: &s.scan.name(),
+                indices: &s.lanes.name(),
+                out: &s.kept.name(),
+            },
+            fill,
+            sym_id_base,
+            layout,
+        )
+        .map_err(|message| Error {
+            message: format!("{name}: {message}"),
+        })?,
+    );
+    ops.extend(off_token_stick(
+        name,
+        s.kept,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
+    Ok(ops)
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -9197,10 +9685,12 @@ mod elementwise_tests {
             Elementwise::Maximum => 18,
             Elementwise::Minimum => 19,
             Elementwise::Equal => 20,
+            Elementwise::Where => 21,
+            Elementwise::Identity => 22,
         }
     }
 
-    const DECLARED: usize = 21;
+    const DECLARED: usize = 23;
 
     #[test]
     fn all_declares_every_variant_exactly_once() {
@@ -9233,9 +9723,9 @@ mod elementwise_tests {
                         "{k:?} mapped to an empty op-func key"
                     );
                     assert!(
-                        arity == 1 || arity == 2,
+                        arity == 1 || arity == 2 || (arity == 3 && key == DeviceOp::Where3),
                         "{k:?} has arity {arity}; this emitter builds unary and binary pointwise \
-                         ops only"
+                         ops, and the one ternary — the select, `where3`"
                     );
                 }
                 Err(e) => {
@@ -9750,6 +10240,8 @@ mod elementwise_tests {
             (Elementwise::Minimum, 2),
             (Elementwise::Sub, 2),
             (Elementwise::Equal, 2),
+            (Elementwise::Where, 3),
+            (Elementwise::Identity, 1),
         ] {
             assert_eq!(elementwise_op_func("p", k).unwrap().1, want, "{k:?} arity");
         }
@@ -11472,6 +11964,7 @@ fn scalarmul_scaled<T: crate::collective::Tp>(
         rows,
         out.v_cols.get(),
         DeviceWidth::for_pointwise(out.c_len.get()).get(),
+        Df::Fp16,
     )?;
     let scale_name = crate::place::act_name(scale_tid);
     let op_name = format!("scalarmul_o{}", out.tid);

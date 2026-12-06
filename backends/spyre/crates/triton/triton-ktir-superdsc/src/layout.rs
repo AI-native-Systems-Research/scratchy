@@ -119,29 +119,65 @@ pub fn allocate_paged_cache(node: &KtirNode, layout: &BundleLayout) -> Result<()
                 node.bindings.len()
             ));
         };
-        // ⭐ THE CACHE'S FORMAT — the data→type door: the parameter's own view element type, each
-        // format the cache is allocated at by name, anything else refused by name.
-        let ptr = node.func.arguments.get(i).map(|(p, _)| *p);
-        let allocated = match ptr
-            .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
-        {
-            Some(ktir_core::dtypes::DType::F16) => {
-                layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp16>(b.get())
-            }
-            Some(ktir_core::dtypes::DType::Fp8E4m3) => {
-                layout.allocate_row_outermost::<ktir_superdsc::superdsc_opspec::Fp8>(b.get())
-            }
-            other => {
-                return Err(format!(
-                    "{}: the paged cache at parameter {i} states element type {other:?} — a paged \
-                     cache is allocated at f16 or f8E4M3FN",
-                    node.func.name
-                ));
-            }
-        };
-        allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))?;
+        allocate_param_row_outermost(node, i, b.get(), ParamRows::Elements, layout)?;
     }
     Ok(())
+}
+
+/// What each row of a row-outermost parameter's buffer holds
+/// ([`ktir_superdsc::placement::RowOrder`], at the parameter's own format).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParamRows {
+    /// Its elements in order (a paged cache's rows).
+    Elements,
+    /// One `[k, n]` matmul kernel block (a bank of dense weights, one a row).
+    KernelBlocks {
+        k: std::num::NonZeroU32,
+        n: std::num::NonZeroU32,
+    },
+}
+
+/// ⭐ A KERNEL PARAMETER'S BUFFER ALLOCATED ROW-OUTERMOST — `tid`, the buffer bound at parameter
+/// `param` of `node`, at the format the data→type door reads off the parameter's own view element
+/// type: each format a row-outermost buffer is allocated at by name, anything else refused by name.
+/// The one statement every row-gathered buffer's allocation takes (a paged cache, any bank a kernel
+/// gathers whole rows of), its rows' order `rows`.
+pub fn allocate_param_row_outermost(
+    node: &KtirNode,
+    param: usize,
+    tid: u32,
+    rows: ParamRows,
+    layout: &BundleLayout,
+) -> Result<(), String> {
+    fn at<DF: ktir_superdsc::superdsc_opspec::DataFormat>(
+        layout: &BundleLayout,
+        tid: u32,
+        rows: ParamRows,
+    ) -> Result<(), ktir_superdsc::superdsc_error::SuperDscError> {
+        match rows {
+            ParamRows::Elements => layout.allocate_row_outermost::<DF>(tid),
+            ParamRows::KernelBlocks { k, n } => layout.allocate_kernel_rows::<DF>(tid, k, n),
+        }
+    }
+    let ptr = node.func.arguments.get(param).map(|(p, _)| *p);
+    let allocated = match ptr
+        .and_then(|p| ktir_superdsc::emit::lower_ktir_to_superdsc::param_elem(&node.func, p))
+    {
+        Some(ktir_core::dtypes::DType::F16) => {
+            at::<ktir_superdsc::superdsc_opspec::Fp16>(layout, tid, rows)
+        }
+        Some(ktir_core::dtypes::DType::Fp8E4m3) => {
+            at::<ktir_superdsc::superdsc_opspec::Fp8>(layout, tid, rows)
+        }
+        other => {
+            return Err(format!(
+                "{}: parameter {param} states element type {other:?} — a row-outermost buffer is \
+                 allocated at f16 or f8E4M3FN",
+                node.func.name
+            ));
+        }
+    };
+    allocated.map_err(|e| format!("{}: {}", node.func.name, e.0))
 }
 
 pub fn for_node(node: &KtirNode) -> Result<BundleLayout, Error> {
@@ -272,8 +308,10 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
     // The kind set is the DOOR'S OWN (`whole_function`'s `convert kind of` discriminates
     // exactly `ArithExtf | ArithFptosi | ArithSitofp | ArithTruncf`), read off the same
     // load→tile→view→argument chain `bound_scale_of` walks, so the placement and the
-    // descriptor cannot disagree about which buffer a convert reads.
-    let convert_swept = convert_swept_tids(node);
+    // descriptor cannot disagree about which buffer a convert reads — and the parameter a
+    // convert's result is STORED into (a spilled gather index, written at the same width), read
+    // off the door's own store resolution.
+    let convert_swept = convert_swept_tids(node)?;
 
     let mut placements: std::collections::BTreeMap<u32, TensorPlacement> = Default::default();
     // Bytes placed per segment so far — the running high-water [`pack`] appends at.
@@ -750,6 +788,8 @@ pub fn for_regions(node: &KtirNode, r: &[Region]) -> Result<BundleLayout, Error>
         // the FIRST op to address a tensor fixes its device layout and a later disagreement is a
         // build error. Pre-seeding it would pre-decide arrangements no descriptor has stated.
         arrangements: Default::default(),
+        // No row-outermost buffer yet: each is allocated, its rows' order with it, by its caller.
+        row_orders: Default::default(),
         // No paged KV in a single Triton kernel's parameter list; 0 is the documented "no paged KV"
         // value, not a placeholder.
         kv_request_stride_bytes: 0,
@@ -814,7 +854,7 @@ fn param_view_dtype(node: &KtirNode, tid: u32) -> Option<ktir_core::dtypes::DTyp
 /// preservation is NOT re-proved here: the door refuses a dims-changing or
 /// dims-never-stated convert by name, so a program whose convert is not the one-for-one hop
 /// never reaches a placement this set influenced.
-fn convert_swept_tids(node: &KtirNode) -> std::collections::BTreeSet<u32> {
+fn convert_swept_tids(node: &KtirNode) -> Result<std::collections::BTreeSet<u32>, crate::Error> {
     use ktir_core::ir::Ssa;
     use ktir_core::opkind::OpKind;
     let f = &node.func;
@@ -827,37 +867,39 @@ fn convert_swept_tids(node: &KtirNode) -> std::collections::BTreeSet<u32> {
         ) {
             continue;
         }
-        // load → tile → view → argument, each step proved by its op kind — a convert whose
-        // operand chain is anything else reads an intermediate and owns no placement here.
-        let Some(load) = op.operands.first().and_then(|&s| def_of(s)) else {
-            continue;
+        // tile → view → argument, each step proved by its op kind.
+        let param_of_tile = |tile: Option<Ssa>| -> Option<u32> {
+            let tile = def_of(tile?)?;
+            if tile.op_type != OpKind::KtdpConstructAccessTile {
+                return None;
+            }
+            let view = def_of(*tile.operands.first()?)?;
+            if view.op_type != OpKind::KtdpConstructMemoryView {
+                return None;
+            }
+            let ptr = *view.operands.first()?;
+            let idx = f.arguments.iter().position(|(s, _)| *s == ptr)?;
+            node.bindings.get(idx).map(|b| b.get())
         };
-        if load.op_type != OpKind::KtdpLoad {
-            continue;
-        }
-        let Some(tile) = load.operands.first().and_then(|&s| def_of(s)) else {
-            continue;
-        };
-        if tile.op_type != OpKind::KtdpConstructAccessTile {
-            continue;
-        }
-        let Some(view) = tile.operands.first().and_then(|&s| def_of(s)) else {
-            continue;
-        };
-        if view.op_type != OpKind::KtdpConstructMemoryView {
-            continue;
-        }
-        let Some(ptr) = view.operands.first().copied() else {
-            continue;
-        };
-        let Some(idx) = f.arguments.iter().position(|(s, _)| *s == ptr) else {
-            continue;
-        };
-        if let Some(tid) = node.bindings.get(idx).map(|b| b.get()) {
-            out.insert(tid);
-        }
+        // THE READ SIDE: the convert's operand is a load of a parameter's tile.
+        let read = op
+            .operands
+            .first()
+            .and_then(|&s| def_of(s))
+            .filter(|load| load.op_type == OpKind::KtdpLoad)
+            .and_then(|load| param_of_tile(load.operands.first().copied()));
+        // THE WRITE SIDE: the store the door writes the convert's result into — the door's own
+        // answer ([`store_of_result`](ktir_superdsc::emit::whole_function::store_of_result)) — so
+        // the parameter it sweeps at the device width is reserved at it.
+        let written = ktir_superdsc::emit::whole_function::store_of_result(f, op)
+            .map_err(|e| crate::Error {
+                stage: "layout",
+                message: e.message,
+            })?
+            .and_then(|s| param_of_tile(s.store.operands.get(1).copied()));
+        out.extend(read.into_iter().chain(written));
     }
-    out
+    Ok(out)
 }
 
 /// The reserved device constants a `Program`'s entry point names without them being parameters, or
@@ -896,6 +938,8 @@ fn is_per_program_node(f: &IRFunction<'static>) -> bool {
         .filter(|o| {
             W::program_of(o.op_type).is_some()
                 || o.op_type == ktir_core::opkind::OpKind::LinalgReduce
+                // A compare is a compute op: the walk lowers it as the `equal` mask.
+                || o.op_type == ktir_core::opkind::OpKind::ArithCmpf
         })
         .count()
         <= 1
@@ -924,7 +968,9 @@ fn reserved_consts_for(p: Program) -> Option<&'static [&'static str]> {
         // are bound at the paged step's reserved tids (`PAGED_STEP_BASE`), but as parameters: no
         // body names one.
         | Program::PagedAttn
-        | Program::PagedKvWrite => None,
+        | Program::PagedKvWrite
+        // A whole-function body names no reserved constant: its every op is the walk's.
+        | Program::Walk => None,
         // ⭐ NO ENTRY POINT ON THIS LADDER, SO NO CONSTANTS TO NAME. None of these programs has a
         // body this crate's door can reach — the splice's registry produces none of them (its
         // by-name refusals stop their SubOps at the producer), and the door itself refuses them by
@@ -1226,6 +1272,8 @@ fn scales_for(
         // write is a pure scatter; neither reads the registry.
         | Program::PagedAttn
         | Program::PagedKvWrite
+        // A whole-function body's scales are its walk's, never a per-`Program` body's.
+        | Program::Walk
         // `EmbedRowGather` and `ChainStage` are the spyre door's `#603` bodies (see the
         // same note at `reserved_consts_for`); on THIS ladder they are refused at both
         // the splice and the door, so there is no body to ask.

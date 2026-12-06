@@ -283,15 +283,15 @@ macro_rules! for_each_subop {
             ExpertSort [SubOp::ExpertSort { .. }] arity = (|n| n == 2), cols = [pairs in0 k],
                 rows = [m], gemm_w = [none], tp = [whole];
             ExpertMatmul [SubOp::ExpertMatmul { .. }] arity = (|n| n == 3 || n == 4), cols = [pairs n k],
-                rows = [m], gemm_w = [in 2], tp = [whole];
+                rows = [m], gemm_w = [in 2], tp = [group_contract];
             ExpertGatedAct [SubOp::ExpertGatedAct { .. }] arity = (|n| n == 2), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [pointwise];
             ExpertAct [SubOp::ExpertAct { .. }] arity = (|n| n == 1), cols = [in0],
-                rows = [m], gemm_w = [none], tp = [whole];
+                rows = [m], gemm_w = [none], tp = [pointwise];
             ExpertUnsort [SubOp::ExpertUnsort] arity = (|n| n == 2), cols = [in0], rows = [m],
-                gemm_w = [none], tp = [whole];
+                gemm_w = [none], tp = [linear_in_first];
             ExpertCombine [SubOp::ExpertCombine { .. }] arity = (|n| n == 2), cols = [field hidden],
-                rows = [in0], gemm_w = [none], tp = [whole];
+                rows = [in0], gemm_w = [none], tp = [linear_in_first];
             SampleRowsGather [SubOp::SampleRowsGather] arity = (|n| n == 1), cols = [in0],
                 rows = [in0], gemm_w = [none], tp = [whole];
             SampleRowsScatter [SubOp::SampleRowsScatter] arity = (|n| n == 1), cols = [in0],
@@ -488,6 +488,12 @@ macro_rules! __tp_body {
     };
     ([rowwise]) => {
         $crate::tensor_parallel::TpRule::Rowwise
+    };
+    ([group_contract]) => {
+        $crate::tensor_parallel::TpRule::GroupContract
+    };
+    ([linear_in_first]) => {
+        $crate::tensor_parallel::TpRule::LinearInFirst
     };
     ([heads]) => {
         $crate::tensor_parallel::TpRule::Heads

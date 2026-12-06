@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! THE LANE-VECTOR LADDER EXTENSION, EXECUTED: `tl.arange` -> `tt.make_range`
-//! -> `tensor.generate`.
+//! THE LANE VECTOR, EXECUTED: `tl.arange` -> `tt.make_range` -> a load of its
+//! compiler-placed lane buffer.
 //!
-//! `from_ttir`'s `OP_SET` deliberately carried no `tt.make_range` until the MoE
-//! router rows needed it: in every golden the arange is dead code (the attention
-//! mask is host-precomputed, so `make_ttir`'s DCE kills it), and the router
-//! kernels CANNOT precompute their way out -- `rank[i, j]` compares every lane
-//! against every lane, and the lane vector IS the computation.
-//!
-//! The extension is two rewrites, and this file drives the whole value chain
-//! over one kernel that spells both forms:
+//! The card has no op that constructs a lane vector, and a lane vector is a
+//! compile-time constant, so `make_ktir`'s `stage_lane_ramps` gives each distinct
+//! `tt.make_range` one appended `!tt.ptr<i32>` parameter whose buffer HOLDS the
+//! ramp (`Module::compiler_buffers`, `BufferContents::Lanes`), and the arange is a
+//! load of it. This file drives the whole value chain over one kernel that spells
+//! both forms:
 //!
 //! ```text
 //!   codegen::compile   .py -> raw ttir     (`tl.arange` -> `tt.make_range` with
@@ -18,26 +16,16 @@
 //!   opt::make_ttir     inline/fold/cse/dce
 //!   from_ttir          the OP_SET/ATTR_KEYS gate -- `start`/`end` ride
 //!                       `AttrKey::Other`
-//!   to_ktir            `convert_make_range`: the op becomes a `tensor.generate`
-//!                       group (block arg + optional const/addi + `tensor.yield`)
-//!   make_ktir + to_ktir + to_ktir_emit     -> ktir_core::IRFunction, the block
-//!                       arg lifted into a `region.bb0_args` marker op
-//!   ktir_emulator      the executed numbers
+//!   make_ktir          `stage_lane_ramps`: each make_range a load of its lane buffer
+//!   to_ktir + to_ktir_emit     -> ktir_core::IRFunction
+//!   ktir_emulator      the executed numbers, each lane buffer bound holding its ramp
 //! ```
 //!
-//! # WHAT THE TWO TESTS OW
+//! # WHAT THE TWO TESTS OWN
 //!
-//! 1. **The census**: exactly two `TensorGenerate`, each carrying `Shape = [N]`
-//!    and `Dtype = I32` -- the stamp `state_shape_and_dtype` derives from the
-//!    result type, and it is LOAD-BEARING, not cosmetic: the emulator's generate
-//!    handler DEFAULTS a missing `Dtype` to F16, and an f16-typed lane vector is
-//!    a silent dtype change no numbers test at router scale would catch (every
-//!    lane index under 2048 is exact in f16). Each region holds one
-//!    `RegionBb0Args` whose `Names` entry is the grid argument its body reads --
-//!    the wiring the executor's meshgrid binding keys on. The `start == 0` form
-//!    yields that argument directly (the branch's own `index_grid` shape); the
-//!    `start != 0` form holds `arith.constant 4 : i32` + `arith.addi` over it,
-//!    the offset body this extension pins.
+//! 1. **The census**: two lane buffers, holding exactly `0..N` and `4..4+N`,
+//!    appended after the kernel's two parameters, and no op constructing a lane
+//!    vector.
 //! 2. **The numbers, against a host model, EXACTLY**: every value is a small
 //!    integer, so the i32 grid, the offset addi, the i32->f16 cast and the f16
 //!    adds are all exact -- `max|err|` must be ZERO. A WRONG-`start` control
@@ -56,9 +44,8 @@
 use std::collections::HashMap;
 
 use ktir_core::arena::Arena;
-use ktir_core::attrkey::AttrKey;
 use ktir_core::dtypes::DType;
-use ktir_core::ir::{Attr, IRFunction};
+use ktir_core::ir::IRFunction;
 use ktir_core::opkind::OpKind;
 use ktir_emulator::interpreter::Arg;
 use ktir_emulator::latency::HardwareConfig;
@@ -66,6 +53,7 @@ use triton_frontend::codegen::{self, ArgSpec, KernelSpec};
 use triton_frontend::opt;
 use triton_frontend::semantic::Val;
 use triton_frontend::target::Target;
+use triton_ktir::ir::{BufferContents, CompilerBuffer};
 
 /// The kernel: one f16 tile in, both arange forms, one f16 tile out.
 ///
@@ -121,7 +109,7 @@ fn spec() -> KernelSpec {
 /// The whole chain to THEIR `IRFunction`, in the process-wide arena. Panics rather
 /// than returning an error: a kernel that cannot reach the handoff is measuring
 /// nothing, and the stage name in the panic is the finding.
-fn lowered() -> IRFunction<'static> {
+fn lowered() -> (IRFunction<'static>, Vec<CompilerBuffer>) {
     let mut tt = codegen::compile(SRC, &spec(), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused the kernel: {e}"));
@@ -131,131 +119,40 @@ fn lowered() -> IRFunction<'static> {
         .unwrap_or_else(|e| panic!("make_ktir refused the kernel: {e}"));
     triton_ktir::passes::to_ktir::run(&mut m, &[1])
         .unwrap_or_else(|e| panic!("to_ktir refused the kernel: {e}"));
-    triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
-        .unwrap_or_else(|e| panic!("to_ktir_emit refused the kernel: {e}"))
+    let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
+        .unwrap_or_else(|e| panic!("to_ktir_emit refused the kernel: {e}"));
+    (f, m.compiler_buffers.clone())
 }
 
-/// One generate group's region as (bb0 names, body ops), for the census.
-fn region_of<'f>(op: &ktir_core::ir::Operation<'f>) -> &'f [ktir_core::ir::Operation<'f>] {
-    op.regions.first().copied().unwrap_or(&[])
-}
-
-/// The census test: two generate groups, each shaped and typed as the executor
-/// reads them, one bare-arg body and one const+addi body.
+/// The census: the kernel's two aranges are two lane buffers holding exactly `0..N` and `4..4+N`,
+/// appended after the kernel's two parameters, and no op constructs a lane vector.
 #[test]
-fn the_handoff_carries_two_generate_groups_shaped_and_typed() {
-    let f = lowered();
-    let generates: Vec<_> = f
-        .ops_deep()
-        .into_iter()
-        .filter(|op| op.op_type == OpKind::TensorGenerate)
-        .collect();
-    assert_eq!(
-        generates.len(),
-        2,
-        "the kernel spells two aranges, so exactly two tensor.generate groups must \
-         survive the whole chain. A different count means a pass folded or DCE'd one \
-         it must not, or a make_range never became a generate"
-    );
-
-    let yields: usize = f
-        .ops_deep()
+fn each_arange_is_one_lane_buffer_holding_its_ramp() {
+    let (f, buffers) = lowered();
+    let ramps: Vec<Vec<i32>> = buffers
         .iter()
-        .filter(|op| op.op_type == OpKind::TensorYield)
-        .count();
-    assert_eq!(yields, 2, "one tensor.yield per generate body");
-
-    let mut bare_arg = 0;
-    let mut offset_body = 0;
-    for op in &generates {
-        // THE TYPE STAMP IS LOAD-BEARING: the emulator's generate handler defaults
-        // a missing Dtype to F16, so the i32 lane vector must arrive with
-        // `Dtype = I32` and `Shape = [N]` or it silently changes dtype.
-        assert!(
-            matches!(op.attr(AttrKey::Dtype), Some(Attr::Dtype(DType::I32))),
-            "the generate's Dtype must arrive as I32; got {:?}. The emulator defaults \
-             a missing Dtype to F16, which is a silent dtype change on the lane vector",
-            op.attr(AttrKey::Dtype)
-        );
-        assert!(
-            matches!(op.attr(AttrKey::Shape), Some(Attr::IntList(s)) if *s == [N as i64]),
-            "the generate's Shape must arrive as [{N}]; got {:?}",
-            op.attr(AttrKey::Shape)
-        );
-
-        let region = region_of(op);
-        let bb0: Vec<_> = region
-            .iter()
-            .filter(|o| o.op_type == OpKind::RegionBb0Args)
-            .collect();
-        assert_eq!(
-            bb0.len(),
-            1,
-            "exactly one region.bb0_args marker per generate"
-        );
-        let names = match bb0[0].attr(AttrKey::Names) {
-            Some(Attr::Ssas(names)) => *names,
-            other => panic!("the bb0 marker must carry Names = Ssas; got {other:?}"),
-        };
-        assert_eq!(
-            names.len(),
-            1,
-            "tl.arange's grid is rank 1, so one block arg"
-        );
-
-        let body: Vec<_> = region
-            .iter()
-            .filter(|o| o.op_type != OpKind::RegionBb0Args)
-            .collect();
-        let last = body.last().expect("a generate body has a terminator");
-        assert_eq!(
-            last.op_type,
-            OpKind::TensorYield,
-            "the body's last op is the yield"
-        );
-
-        if body.len() == 1 {
-            // THE start==0 FORM yields the block argument the marker names: the
-            // executor binds only the names the marker states, so a yield of any
-            // other SSA is a body whose index has no value.
-            assert_eq!(
-                last.operands,
-                &[names[0]],
-                "the start==0 body yields the block argument the bb0 marker names"
-            );
-            bare_arg += 1;
-        } else {
-            // THE start!=0 FORM: const(start) + addi(arg, const) + yield(addi).
-            assert_eq!(
-                body.len(),
-                3,
-                "the start!=0 body is const + addi + yield; got {} ops",
-                body.len()
-            );
-            assert_eq!(body[0].op_type, OpKind::ArithConstant);
-            assert!(
-                matches!(body[0].attr(AttrKey::Value), Some(Attr::Int(4))),
-                "the offset arange starts at 4; got {:?}",
-                body[0].attr(AttrKey::Value)
-            );
-            assert_eq!(body[1].op_type, OpKind::ArithAddi);
-            assert_eq!(
-                body[1].operands,
-                &[names[0], body[0].result.unwrap()],
-                "the addi reads the grid arg plus the start constant"
-            );
-            assert_eq!(
-                last.operands,
-                &[body[1].result.unwrap()],
-                "the offset body yields the addi's result"
-            );
-            offset_body += 1;
-        }
-    }
+        .map(|b| match b.contents() {
+            BufferContents::Lanes(r) => r.values().collect(),
+            other => panic!("an arange kernel's compiler buffers are lane ramps; got {other:?}"),
+        })
+        .collect();
+    let lanes: Vec<i32> = (0..N as i32).collect();
+    let off: Vec<i32> = (4..4 + N as i32).collect();
     assert_eq!(
-        (bare_arg, offset_body),
-        (1, 1),
-        "one start==0 arange (`lanes`) and one start!=0 arange (`off`)"
+        ramps,
+        [lanes, off],
+        "one buffer per distinct arange, in program order, holding it"
+    );
+    assert_eq!(
+        f.arguments.len(),
+        2 + buffers.len(),
+        "the kernel's two parameters, then one per lane buffer"
+    );
+    assert!(
+        f.ops_deep()
+            .iter()
+            .all(|op| op.op_type != OpKind::TensorGenerate),
+        "no lane vector is constructed: every one is a load of its buffer"
     );
 }
 
@@ -282,7 +179,7 @@ fn model(x: &[f64], wrong_start: bool) -> Vec<f64> {
 /// must differ -- the extension's own control.
 #[test]
 fn the_executed_kernel_computes_the_lane_vectors_exactly() {
-    let f = lowered();
+    let (f, buffers) = lowered();
     let n = M * N;
     let x: Vec<f64> = (0..n).map(|i| X[i % X.len()]).collect();
     let encode = |v: &[f64]| {
@@ -290,27 +187,23 @@ fn the_executed_kernel_computes_the_lane_vectors_exactly() {
     };
 
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
-    assert_eq!(
-        params.len(),
-        2,
-        "desc_x, desc_o -- nothing else becomes an argument"
-    );
     // THE BINDING IS POSITIONAL (the crate's own law): argument i is pointer
-    // parameter i of the kernel, in declaration order -- x, then the output.
-    let bound: [Vec<u8>; 2] = [encode(&x), encode(&vec![0.0; n])];
+    // parameter i of the kernel, in declaration order -- x, then the output --
+    // then each compiler buffer from its record, holding its contents.
+    let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
+        (encode(&x), vec![M, N], DType::F16),
+        (encode(&vec![0.0; n]), vec![M, N], DType::F16),
+    ];
+    bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
-        .map(|(&ssa, bytes)| {
-            (
-                ssa,
-                Arg::TensorBytes {
-                    data: bytes,
-                    shape: vec![M, N],
-                    dtype: DType::F16,
-                },
-            )
-        })
+        .map(|(&ssa, (data, shape, dtype))| (ssa, Arg::TensorBytes { data, shape, dtype }))
         .collect();
 
     let (raw, _latency) = ktir_emulator::interpreter::execute_function_with_latency(

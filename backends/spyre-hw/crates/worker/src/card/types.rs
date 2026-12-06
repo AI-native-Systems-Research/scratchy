@@ -35,46 +35,6 @@ pub(crate) type Cards = scratchy_target_spyre::bundle_code::collective::PerRank<
     scratchy_target_spyre_card::runtime::CardRuntime<'static, World>,
 >;
 
-/// The BAKED logits tensor of a bundle: `[rows, width]`, STICK-BLOCKED on the vocab axis.
-///
-/// Two things about it are not what a reader assumes, and both are silent when `rows == 1`:
-///
-///  * `width` is the PADDED placement width, not the model's vocab. The emitter pads the vocab axis
-///    to a whole number of sticks per core — granite's 49155 is placed as 51200 — so a row spans
-///    `width` elements of which only the leading `vocab` are real.
-///  * A row is NOT contiguous. [`ktir_superdsc::sdsc_abstract::StickLayout::dev_off`] places
-///    element `(r, c)` at `(c/64)·(rows·64) + r·64 + (c%64)`: the vocab axis is cut into 64-wide
-///    blocks and all `rows` rows of a block sit together.
-///
-/// At `rows == 1` that formula collapses to `c`, which is why the one-request path can slice
-/// `..vocab` straight off the buffer — and why the same slice at `r * vocab` for `r > 0` reads
-/// mostly request 0's logits instead of request `r`'s. Fluent, wrong, and per-request.
-pub(crate) struct LogitsGeom {
-    pub(crate) rows: usize,
-    pub(crate) width: usize,
-}
-
-impl LogitsGeom {
-    /// From the result tensor's baked `bundle_layout.json` placement (BYTES) and the rung's row
-    /// count — the BAKED width, because the tail runs unfolded at the rung's `m` whatever is live.
-    /// `None` when the placement is not a whole number of fp16 rows, or is narrower than the
-    /// vocab it must hold — either means this is not the tensor we think it is, and gathering from
-    /// it would read neighbouring placements.
-    pub(crate) fn from_placement(
-        size_bytes: u64,
-        rung: ktir_superdsc::sdsc_abstract::RungWidth,
-        vocab: usize,
-    ) -> Option<LogitsGeom> {
-        let elems = (size_bytes / 2) as usize;
-        let rows = rung.count();
-        if !size_bytes.is_multiple_of(2) || !elems.is_multiple_of(rows) {
-            return None;
-        }
-        let width = elems / rows;
-        (width >= vocab).then_some(LogitsGeom { rows, width })
-    }
-}
-
 /// One rung of the batched-decode ladder: a bundle baked for exactly `seqs` requests, aliasing the
 /// one-request decode session's weights and page pool.
 pub(crate) struct DecodeRung {
@@ -85,6 +45,9 @@ pub(crate) struct DecodeRung {
     /// ladder a step runs is the session's own answer (`SuperDscSession::step_body`), and the step
     /// the host stages is that body's, at the walk its rung records (`RungBody::walk`).
     pub(crate) sess: SuperDscSession,
+    /// The meta of the rung's OWN wiring ([`scratchy_target_spyre::manifest::DecodeBatchRung`]) —
+    /// the graph its bundle was emitted from, so every tid its launch binds is that graph's.
+    pub(crate) meta: crate::spyre_types::BundleMeta,
 }
 
 /// WHICH SESSION A DECODE STEP RUNS ON — the one-request OWNER, or one rung of the ladder.
@@ -115,14 +78,40 @@ pub(crate) enum StepSeat {
     Prefix(PrefixRung),
 }
 
-/// ONE DECODE SEAT: the launch-width facts plus the session they describe, whichever rung
-/// was chosen. The fields are exactly `DecodeRung`'s, so the launch reads one shape and
-/// never re-derives an owner fact it could get wrong — `seqs` is `1` on the owner.
+/// ONE DECODE SEAT: the launch-width facts plus the session they describe and the wiring it
+/// launches under, whichever rung was chosen. The fields are exactly `DecodeRung`'s, so the launch
+/// reads one shape and never re-derives an owner fact it could get wrong — `seqs` is `1` on the
+/// owner.
 pub(crate) struct DecodeSeat<'a> {
     pub(crate) seqs: ktir_superdsc::sdsc_abstract::RungWidth,
     pub(crate) sess: &'a mut SuperDscSession,
     /// The world's step stage, lent to the step this seat submits.
     pub(crate) stage: &'a mut StepStage,
+    pub(crate) meta: SeatMeta<'a>,
+}
+
+/// THE WIRING A DECODE SEAT LAUNCHES UNDER — a ladder rung's own, or the owner's. The owner's
+/// meta is the model's decode front (`DecodeBuckets::widest`), held beside the session rather
+/// than in it, so the seat names it and the launch resolves it ([`SeatMeta::or_owner`]).
+#[derive(Clone, Copy)]
+pub(crate) enum SeatMeta<'a> {
+    /// The one-request owner: its wiring is the model's decode front.
+    Owner,
+    /// A ladder rung: the meta of its own wiring.
+    Rung(&'a crate::spyre_types::BundleMeta),
+}
+
+impl<'a> SeatMeta<'a> {
+    /// The meta this seat launches under, given the owner's.
+    pub(crate) fn or_owner(
+        self,
+        owner: &'a crate::spyre_types::BundleMeta,
+    ) -> &'a crate::spyre_types::BundleMeta {
+        match self {
+            SeatMeta::Owner => owner,
+            SeatMeta::Rung(m) => m,
+        }
+    }
 }
 
 /// The sendnn session type. ONE variant: the dxp-compiled SuperDSC bundle is the only thing that
@@ -506,6 +495,7 @@ impl SuperDscBundle {
                     .expect("1 is a baked width"),
                 sess: &mut self.decode,
                 stage: &mut self.stage,
+                meta: SeatMeta::Owner,
             },
             RungId::Ladder(i) => {
                 let r = &mut self.decode_rungs[i];
@@ -513,6 +503,7 @@ impl SuperDscBundle {
                     seqs: r.seqs,
                     sess: &mut r.sess,
                     stage: &mut self.stage,
+                    meta: SeatMeta::Rung(&r.meta),
                 }
             }
         }
