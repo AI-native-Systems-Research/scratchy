@@ -1347,7 +1347,7 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         }
         // ⭐ THE TOKEN DRAW — one kernel, spliced like every other: the row, its
         // noise and temperature (per-step operands the RUNTIME binds, never load
-        // constants), the nine vocab-derived tables, the [1, 64] idx stick out.
+        // constants), the vocab-derived tables, the [1, 64] idx stick out.
         // The tables are tape sources the expansion stages at load (functions of
         // the vocab alone); the splice binds them positionally, exactly as it
         // binds silumul's gate and up. `lower_all`, not `lower`: a prefill rung's
@@ -2352,8 +2352,8 @@ pub fn load_consts_of_ir<F: RopeForm>(
     // ([`crate::routed_block::RoutedBlocks::mint`]).
     blocks: &crate::routed_block::RoutedBlocks,
 ) -> Result<Vec<(u32, crate::wiring::LoadConst)>, SuperDscError> {
-    // ⭐ THE SAMPLER'S MINT — the twenty operand tables (built by the shared
-    // `sample_staged_tables` derivation the kind names; the ten UNIFORM tables
+    // ⭐ THE SAMPLER'S MINT — its operand tables (built by the shared
+    // `sample_staged_table` derivation the kind names; the UNIFORM tables
     // stage at the rung's own `[rows, 1]` — the seed words' own class — and the
     // per-lane tables are functions of the vocab alone; `padoff` is the pad
     // law's offset row, which the kernel adds
@@ -2382,24 +2382,24 @@ pub fn load_consts_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
-                "the Sample node's arity is the registry's own row (logits + the four seed word \
-                 tables + inv_t + twenty tables)"
+                scratchy_subtile::subtile_ir::SAMPLE_ARITY,
+                "the Sample node's arity is the registry's own row (logits + the seed word \
+                 tables + inv_t + every SampleTable)"
             );
-            node.inputs[6..]
+            node.inputs[scratchy_subtile::subtile_ir::SAMPLE_TABLES_AT..]
                 .iter()
-                .enumerate()
-                .map(|(i, tr)| {
+                .zip(scratchy_subtile::subtile_ir::SampleTable::ALL)
+                .map(|(tr, table)| {
                     (
                         tr.tensor.index() as u32,
                         crate::wiring::LoadConst::SampleTable {
                             vocab,
                             // The rung's own row count — the mint's own fact, so
-                            // the ten uniform tables bake as [rows, 1] (the seed
+                            // the uniform tables bake as [rows, 1] (the seed
                             // words' own class) and the worker writes nothing for
                             // them. The per-lane tables ignore it.
                             rows,
-                            operand: (i + 1) as u8,
+                            table,
                             // The bake's own arrangement fact: a table the sampler's staggered
                             // pointwise island reads lane-for-lane is staged ALREADY permuted —
                             // `build()` is pure in it, so the worker decides nothing.
@@ -2434,7 +2434,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
             ));
         }
         (Some(node), None) => {
-            let SubOp::ChainStage { pad_vocab, k, .. } = node.op else {
+            let SubOp::ChainStage { table_rows, k, .. } = node.op else {
                 unreachable!("the filter matched a ChainStage")
             };
             assert_eq!(
@@ -2465,7 +2465,7 @@ pub fn load_consts_of_ir<F: RopeForm>(
                     (
                         tr.tensor.index() as u32,
                         crate::wiring::LoadConst::ChainStageTable {
-                            pad_vocab,
+                            table_rows,
                             k,
                             hidden,
                             block,
@@ -2645,9 +2645,9 @@ pub fn sample_seat_of_ir<F: RopeForm>(
             };
             assert_eq!(
                 node.inputs.len(),
-                26,
-                "the Sample node's arity is the registry's own row (logits + four seed word \
-                 tables + inv_t + twenty tables)"
+                scratchy_subtile::subtile_ir::SAMPLE_ARITY,
+                "the Sample node's arity is the registry's own row (logits + the seed word \
+                 tables + inv_t + every SampleTable)"
             );
             // ⭐ FOUR SEED WORD TABLES, each `[rows, 1]` i32 — the auditor's
             // wall-4 ruling (a), the row word dropped from the key by the P3

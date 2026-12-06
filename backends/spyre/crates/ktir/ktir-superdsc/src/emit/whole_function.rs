@@ -4193,8 +4193,8 @@ impl FrameLaw {
                 Program::Reshape | Program::Transpose => FrameLaw::OwnLaw,
                 // a contraction.
                 Program::Matmul => FrameLaw::OwnLaw,
-                // rows collapse — the extraction writes one row; the draw's twenty-seven
-                // parameters are staged sticks and whole rows, no windowed tile among them.
+                // rows collapse — the extraction writes one row; the draw's parameters are
+                // staged sticks and whole rows, no windowed tile among them.
                 // BlockCopy is the all-gather consume's leg, a pure copy like LmLast: the whole
                 // source into a column block of the destination, by its own law.
                 Program::LmLast | Program::Sample | Program::BlockCopy => FrameLaw::OwnLaw,
@@ -5240,10 +5240,9 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                                 marked.insert(r.tid, ElementArrangement::Dl16ToFp32);
                                 // ⭐ AND THE VALUE CARRIES IT FROM NOW ON: a marked parameter is
                                 // staged staggered, so every LATER consumer reads it in the
-                                // arrangement — the sampler's `selG = (gramp == jG)` reads the
-                                // same `gramp` the marking op did, and its output must come out
-                                // staggered or the one-hot chain mixes arrangements two ops
-                                // later. Without this, the second read sees a standard value and
+                                // arrangement — a second op reading the same table the marking
+                                // op did must see it staggered too, or a chain over both mixes
+                                // arrangements two ops later. Without this, the second read sees a standard value and
                                 // the mixing refusal fires on a program the device computes
                                 // consistently.
                                 arr.insert(src, ElementArrangement::Dl16ToFp32);

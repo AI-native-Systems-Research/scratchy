@@ -77,18 +77,19 @@ kernel):
 
 * PARAMETERS, IN ORDER: `logits`, the FOUR SEED WORD TABLES `slo`, `shi`,
   `stp`, `sgate` (each `[B, 1]` i32 — one word per row, one per
-  member of the seed quadruple), `invt`, `bramp`, `lramp`, `binc`, `linc`,
-  `ones`, `sixtyfour`, `padoff`, `gramp`, `ginc`, then the noise section's
+  member of the seed quadruple), `invt`, `rramp`, `negones`, `padv`,
+  `padoff`, then the noise section's
   own tables — `hc1`, `hc2`, `hc3`, `c256` (i32: the hash multipliers, the
   signed spellings of 0x9E3779B1 / 0x85EBCA77 / 0xC2B2AE3D, and the
   wrap-fold's 2⁸), `lane` (f32: the per-lane index), `fm8`, `ftop`, `fzero`,
   `fhalf`, `fm22` (f32: the fold's 2⁻⁸ / 2²³−1 / 0 / 0.5 / 2⁻²²), `cmin`
   (fp16: 2⁻¹⁴, the FEST-domain clamp) — then `idx`, the node's operand
-  order then the output. The registry does not permute. The first five are
-  PER-ROW (the row, its seed quadruple, its temperature); the twenty
+  order then the output (`SampleTable`, the order's one statement). The
+  registry does not permute. The first five are
+  PER-ROW (the row, its seed quadruple, its temperature); the fifteen
   tables after them are STAGED buffers the host owns, constant across
-  decode steps, functions of the vocab alone. ⭐ TEN OF THE TWENTY ARE
-  `[1, 1]` ONE-WORD TABLES (the wall-5 measured law): the hash multipliers
+  decode steps, functions of the vocab alone. ⭐ TEN OF THE FIFTEEN ARE
+  `[B, 1]` ONE-WORD TABLES (the wall-5 measured law): the hash multipliers
   `hc1`/`hc2`/`hc3` and the wrap-fold's `c256` (i32), the fold's `fm8`,
   `ftop`, `fzero`, `fhalf`, `fm22` (f32: 2⁻⁸ / 2²³−1 / 0 / 0.5 / 2⁻²²) and
   the FEST-domain clamp `cmin` (fp16: 2⁻¹⁴) are UNIFORM values — one word
@@ -96,9 +97,10 @@ kernel):
   splats: a `[1, PAD_V]` splat burns PAD_V·4 B of local store to carry one
   repeated word, and ten of them tip the 2 MiB LX (the wall-5 measurement).
   The GENUINELY per-lane tables stay whole-row `[1, PAD_V]`: `lane` (f32:
-  the per-lane index), `padoff`, and the cascade's ramps and index tables —
-  their values vary by lane, and only a load can state them (the no-arange
-  law). ⭐ THE SEED WORDS
+  the per-lane index), `padoff`, and the first-max's ramp `rramp` — their
+  values vary by lane, and only a load can state them (the no-arange law);
+  `negones` and `padv` are the output stick's `[1, BLOCK]` widen tables.
+  ⭐ THE SEED WORDS
   RIDE FOUR SEPARATE `[B, 1]` TABLES, NOT ONE `[B, 4]` TABLE: the Col
   operand mode that broadcasts a per-row word reads the STICK HEAD ALONE
   (the int-bcast card leg's measured law — a word at stick word k would be
@@ -109,8 +111,8 @@ kernel):
   door refuses by name. The worker writes the four words of each row at
   the four tables' stick heads and nothing else.
 * CONSTEXPRS: `V` (the model's real vocab), `PAD_V` (V rounded up to a
-  power-of-two whole row, STRICTLY above V — the descriptor block's law and
-  the sentinel's), `NB = PAD_V // BLOCK`, `BLOCK = 64`, `B` (the row count
+  power-of-two whole row, at least one stick — the descriptor block's law;
+  a power-of-two V is its own pad), `BLOCK = 64`, `B` (the row count
   this rung serves — the grid's own width) — stated by the splice from the
   node's vocab and rows, never hardcoded to a model: a different vocab bakes
   its own tables, a different batch width its own grid.
@@ -129,7 +131,7 @@ kernel):
   every step, and `anything + −FLT_MAX` never wins a max a finite lane
   contests. A real lane is untouched (`+ 0.0` exact), NaN rides through (`NaN +
   0.0 = NaN`, the all-NaN sentinel law intact), and an all-real-−FLT_MAX row
-  still answers lane 0 — every lane ties and the staged ramps pick the first,
+  still answers lane 0 — every lane ties and the staged ramp picks the first,
   agreeing with the host reference's first-max. This is why the offset
   table and not a V-constexpr mask: the pad law is a HOST-STAGED fact like
   every other table this kernel reads, never an in-kernel arange.
@@ -159,24 +161,17 @@ measured permutation, and a one-op `fp32todl16` card leg is PLANNED to
 measure the entrance directly (later, not now). No consumer assumes
 either spelling. The score sum `x·invt + g·gate` adds two
 identically-arranged operands (lane-consistent either way); everything
-that meets a STANDARD-arranged staged table (the ramps, the index tables)
+that meets a STANDARD-arranged staged table (the ramp, the pad offset)
 goes through the compile-time arrangement table argmax-coder is landing
 (Front A's fix). This kernel states the requirement; it does not code
 around it.
 
-THE ALGORITHM (equality selection over a TWO-LEVEL ramp, no inversions): the
-block index is split GROUP-major — `G` groups of 64 blocks (4096 lanes) —
-because a single flat decreasing block ramp would need NB in a lane at
-gemma-4's PAD_V 524288, past fp16's exact-integer range (2048). The staged
-DECREASING ramps (gramp group-major, bramp periodic within each group, lramp
-lane-minor) make each `max` land on the FIRST group / FIRST block / FIRST
-lane — #631's first-max law by monotonicity — and the staged INCREASING
-index tables (ginc, binc, linc) read the selected numbers back out through
-the one-hot. Every staged lane value stays ≤ max(64, G) with G ≤ 2048 (the
-admission gate's bound) — an exact integer in f32 at ANY admitted vocab, the
-same numbers the f16 tables carried (the selection widened to f32, the tables
-re-stated at the same values in the wider dtype). The wide combine `g*·4096
-+ b*·64 + l*` stays in f32 (exact below 2^24); everything in this kernel is
+THE ALGORITHM (equality selection over ONE flat ramp): the staged DECREASING
+ramp `rramp = PAD_V − i` on the real lanes (0 on the pads) makes the max of
+`mask · rramp` the FIRST maximal lane's — #631's first-max law by
+monotonicity — and `PAD_V − max` reads that lane back out. Every value is an
+exact f32 integer: the selection is f32, and the mint refuses a PAD_V past
+f32's exact range 2^24 (`SAMPLE_RAMP_EXACT`). Everything in this kernel is
 f32 but the loaded row itself.
 
 ⚠ THE MULTIPLY AND THE ADD ARE TWO OPS, TWO ROUNDINGS — `score = x·inv_t +
@@ -186,13 +181,13 @@ fuses `mul`+`add` into an FMA (no fma anywhere in either crate), so the card
 and the reference agree bit for bit on near-ties — the draw-for-draw bar's
 own precondition.
 
-THE SENTINEL LAW (all-NaN row): a NaN lane never wins an ordered max and
-never satisfies an ordered equality, so an all-NaN row leaves the one-hot on
-the PAD lanes, where the host stages ginc = G, binc = 64 and linc = BLOCK —
-idx = G·4096 + 64·64 + 64 (`sample_sentinel`; PAD_V + 4160 at every pad of
-whole 4096-lane groups), past the last real lane. The worker's readback treats idx >= V as the loud refusal (#666):
-the card's draw is the only pick, so every path refuses the same row. A
-finite row can never reach the pad lanes.
+THE SENTINEL LAW (all-NaN row): a NaN lane never satisfies an ordered
+equality, so on an all-NaN row no real lane is in the mask — and a pad lane
+that is stages ramp 0 — so the masked max is 0 and idx = PAD_V
+(`sample_sentinel`), past the last real lane, with or without pad lanes. The
+worker's readback treats idx >= V as the loud refusal (#666): the card's draw
+is the only pick, so every path refuses the same row. A finite row can never
+reach the pad lanes.
 """
 
 import triton
@@ -202,14 +197,13 @@ import triton.language as tl
 @triton.jit
 def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
                invt_ptr,  #
-               bramp_ptr, lramp_ptr, binc_ptr, linc_ptr,  #
-               ones_ptr, sixtyfour_ptr, padoff_ptr, gramp_ptr, ginc_ptr,  #
+               rramp_ptr, negones_ptr, padv_ptr, padoff_ptr,  #
                hc1_ptr, hc2_ptr, hc3_ptr, c256_ptr,  #
                lane_ptr, fm8_ptr, ftop_ptr, fzero_ptr, fhalf_ptr, fm22_ptr,  #
                cmin_ptr,  #
                idx_ptr,  #
                V: tl.constexpr, PAD_V: tl.constexpr,  #
-               NB: tl.constexpr, BLOCK: tl.constexpr, B: tl.constexpr):
+               BLOCK: tl.constexpr, B: tl.constexpr):
     # ONE PROGRAM PER REQUEST ROW: the grid is [B] — the solo step's single
     # row and every row of a batched step alike. Every shape below is rank 2
     # with a one-row block; the per-row operands load at [pid, 0], the shared
@@ -269,13 +263,9 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     # THE LANE'S OWN INDEX, staged as its own f32 table (0..PAD_V-1, exact
     # in f32 below 2^24) and ingested by the index-cast law -- the f32 value
     # is exact, so the fptosi recovers the lane bit for bit. The no-arange
-    # law's own reading (a per-lane fact is host-staged): the reconstruction
-    # g*4096 + b*64 + l would need the 4096/64 scales in a lane, and a
-    # splatted constant routes its consumer to the fp16 scalar-multiply door
-    # -- unpronounceable for an i32 hash constant, wrong for an f32 multiply
-    # -- so the lane rides its own table, the exact shape the front-b probe
-    # proved on card (bit-exact through u, 0/2^20 lanes). The ginc/binc/linc
-    # tables stay where they belong, at the readback's first use below.
+    # law's own reading (a per-lane fact is host-staged): the lane rides its
+    # own table, the exact shape the front-b probe proved on card (bit-exact
+    # through u, 0/2^20 lanes).
     la_desc = tl.make_tensor_descriptor(lane_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
                                         block_shape=[1, PAD_V])
     lanef = la_desc.load([0, 0])
@@ -449,96 +439,34 @@ def sample_fwd(logits_ptr, slo_ptr, shi_ptr, stp_ptr, sgate_ptr,  #
     m = tl.max(score, axis=1)
     mm = tl.expand_dims(m, 1)
 
-    # LEVEL 0 -- the FIRST GROUP holding the maximum. gramp is the staged
-    # table (host contract): strictly decreasing in the group index, CONSTANT
-    # across each group's 4096 lanes, 0 on the pad lanes, which can never win.
-    # mask * gramp <= G <= 2048: an exact small-integer f32 product (the
-    # admission gate's bound -- a single flat block ramp would need NB in a
-    # lane, past fp16's exact range at wide vocabs).
-    gr_desc = tl.make_tensor_descriptor(gramp_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
+    # THE FIRST MAXIMAL LANE, BY ONE FLAT RAMP. rramp is the staged table
+    # (host contract): PAD_V − i on the real lanes, strictly decreasing, and 0
+    # on the pad lanes, which can never win. mask * rramp is an exact f32
+    # integer (PAD_V <= 2^24, the mint's own refusal), so its max is the
+    # ramp value of the FIRST lane equal to the row's max -- and 0 when no
+    # real lane is (the all-NaN row).
+    rr_desc = tl.make_tensor_descriptor(rramp_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
                                         block_shape=[1, PAD_V])
-    gramp = gr_desc.load([0, 0])
+    rramp = rr_desc.load([0, 0])
     mask = (score == mm).to(tl.float32)
-    w0 = mask * gramp
-    jG = tl.max(w0, axis=1)
-    # The equality inverts the ramp: gramp is CONSTANT per group, so comparing
-    # it against its own value at the first maximal group selects that group
-    # and nothing else. No subtraction anywhere in the kernel.
-    selG = (gramp == tl.expand_dims(jG, 1)).to(tl.float32)
+    r = tl.max(mask * rramp, axis=1)
 
-    # LEVEL 1 -- the FIRST 64-block holding the maximum WITHIN group g*. bramp
-    # is the staged table (host contract): strictly decreasing in the block
-    # index within each group, PERIODIC across groups (the same 64 values in
-    # every group), 0 on the pad lanes, which can never win. mask * selG *
-    # bramp <= 64: an exact small-integer f32 product.
-    br_desc = tl.make_tensor_descriptor(bramp_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
-                                        block_shape=[1, PAD_V])
-    bramp = br_desc.load([0, 0])
-    w1 = mask * selG * bramp
-    jA = tl.max(w1, axis=1)
-    # The equality inverts the ramp: bramp is CONSTANT per block, so comparing
-    # it against its own value at the first maximal block selects that block
-    # and nothing else. No subtraction anywhere in the kernel.
-    sel = (bramp == tl.expand_dims(jA, 1)).to(tl.float32)
-
-    # LEVEL 2 -- the FIRST lane within block b*. lramp is the staged per-lane
-    # table, strictly decreasing within each block; mask * selG * sel * lramp
-    # <= 64.
-    lr_desc = tl.make_tensor_descriptor(lramp_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
-                                        block_shape=[1, PAD_V])
-    lramp = lr_desc.load([0, 0])
-    w2 = mask * selG * sel * lramp
-    jB = tl.max(w2, axis=1)
-    # lramp is PERIODIC (the same 64 values in every block), so this equality
-    # selects lane l* of EVERY block -- and intersected with selG and sel
-    # (group g*, block b*) it is the one-hot at the first maximal lane.
-    selL = (lramp == tl.expand_dims(jB, 1)).to(tl.float32)
-    onehot = selG * sel * selL
-
-    # READ THE NUMBERS OUT through the one-hot: ginc, binc and linc are the
-    # staged INCREASING 0-based index tables (staged here at first use --
-    # the hash reads its own `lane` table now, so these belong to the
-    # readback alone), so the max of the masked product
-    # IS the selected group / block / lane number -- including the g* == 0
-    # case, where an all-zero product row's max is 0 and 0 is the answer.
-    gi_desc = tl.make_tensor_descriptor(ginc_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
-                                        block_shape=[1, PAD_V])
-    ginc = gi_desc.load([0, 0])
-    bi_desc = tl.make_tensor_descriptor(binc_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
-                                        block_shape=[1, PAD_V])
-    binc = bi_desc.load([0, 0])
-    li_desc = tl.make_tensor_descriptor(linc_ptr, shape=[1, PAD_V], strides=[PAD_V, 1],
-                                        block_shape=[1, PAD_V])
-    linc = li_desc.load([0, 0])
-    wG = onehot * ginc
-    gstar = tl.max(wG, axis=1)
-    wB = onehot * binc
-    bstar = tl.max(wB, axis=1)
-    wL = onehot * linc
-    lstar = tl.max(wL, axis=1)
-
-    # WIDEN TO THE OUTPUT STICK through a LOADED ones table: the [1]s
-    # broadcast to [1, BLOCK] as an operand mode of a two-tensor multiply (a
-    # `tl.full` constant would splat and route the op to the scalar-multiply
-    # door; a staged row keeps it `Elementwise(Mul)` -- and the frontend folds
-    # a multiply-by-ones constant away entirely, so the table is load-bearing).
-    # The selection is f32, so the widen tables are too.
-    o_desc = tl.make_tensor_descriptor(ones_ptr, shape=[1, BLOCK], strides=[BLOCK, 1],
-                                       block_shape=[1, BLOCK])
-    ones = o_desc.load([0, 0])
-    g64 = tl.expand_dims(gstar, 1) * ones
-    b64 = tl.expand_dims(bstar, 1) * ones
-    l64 = tl.expand_dims(lstar, 1) * ones
-
-    # THE WIDE INTEGER, ALREADY IN F32: g* * 4096 + b* * 64 + l* reaches past
-    # fp16's exact range, and the f32 selection carries it natively -- the
-    # multiply-adds stay f32 (exact below 2^24) against the staged f32 scale
-    # table (used twice: once for the block term, once squared for the group
-    # term's * 4096), then cast to i32: the index-ingestion law.
-    sf_desc = tl.make_tensor_descriptor(sixtyfour_ptr, shape=[1, BLOCK], strides=[BLOCK, 1],
+    # READ THE LANE OUT ON THE OUTPUT STICK: idx = PAD_V − r, through two
+    # LOADED [1, BLOCK] tables -- −1.0 broadcast against the [B, 1] max as an
+    # operand mode of a two-tensor multiply (a `tl.full` constant would splat
+    # and route the op to the scalar-multiply door; a staged row keeps it
+    # `Elementwise(Mul)`), then PAD_V added as the row-broadcast operand, the
+    # pad law's own add. Exact in f32 (integers below 2^24), then cast to
+    # i32: the index-ingestion law. The all-NaN row answers PAD_V, the
+    # sentinel.
+    ng_desc = tl.make_tensor_descriptor(negones_ptr, shape=[1, BLOCK], strides=[BLOCK, 1],
                                         block_shape=[1, BLOCK])
-    sf = sf_desc.load([0, 0])
-    idx = (g64 * sf * sf + b64 * sf + l64).to(tl.int32)
+    negones = ng_desc.load([0, 0])
+    pv_desc = tl.make_tensor_descriptor(padv_ptr, shape=[1, BLOCK], strides=[BLOCK, 1],
+                                        block_shape=[1, BLOCK])
+    padv = pv_desc.load([0, 0])
+    nr64 = tl.expand_dims(r, 1) * negones
+    idx = (nr64 + padv).to(tl.int32)
     # THE OUTPUT STICK, ONE PER ROW: [B, BLOCK] i32, every lane equal, stored
     # at this program's own row. The host reads ONE word per row.
     i2_desc = tl.make_tensor_descriptor(idx_ptr, shape=[B, BLOCK], strides=[BLOCK, 1],

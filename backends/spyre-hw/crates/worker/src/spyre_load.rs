@@ -1014,7 +1014,7 @@ impl SpyreWorker {
         );
         #[cfg(not(feature = "spyre-hw"))]
         let weights = stage_bound_weights(&bound, &wirings.decode, Some(gw.allocator_mut()))?;
-        // ⭐ THE LOAD CONSTS RIDE IN WITH THE WEIGHTS. The minted draw's twenty staged tables
+        // ⭐ THE LOAD CONSTS RIDE IN WITH THE WEIGHTS. The minted draw's staged tables
         // (and the chained head's decompose tables) are sources the bake states once at load —
         // `Wiring::load_consts` — staged here at their TRUE dtypes exactly as the numeric gate
         // stages them (`LoadConst::build`, the memref-faithful form). Without them the draw reads
@@ -1750,7 +1750,7 @@ impl SpyreWorker {
                         // `adopt_from_owner` onto decode's regions after the owner is built — when
                         // it does not. What that costs is the placement effect, never the run.
                         // ⭐ THE PREFILL WIRING'S OWN CONSTANTS — the general mint puts the
-                        // sampler's nine tables in every prefill rung, and they sit in each
+                        // sampler's staged tables in every prefill rung, and they sit in each
                         // session's own seg3 (never aliased), so every prefill session stages
                         // its own copy through the same load-time channel the decode rungs use —
                         // the anchor's from ITS OWN cell.

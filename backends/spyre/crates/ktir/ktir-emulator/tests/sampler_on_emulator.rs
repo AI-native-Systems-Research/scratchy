@@ -23,57 +23,48 @@ use ktir_superdsc::element_arrangement::dl16tofp32_stagger;
 #[path = "fixtures/sampler_granite/minted.rs"]
 mod minted;
 
-/// The sampler's lane block, the blocks per group of its two-level ramp, and its group count.
+/// The sampler's output stick width, its `[1, BLOCK]` widen tables' own.
 const BLOCK: usize = 64;
-const GROUP_BLOCKS: usize = 64;
-const GROUPS: usize = minted::PAD_VOCAB / (BLOCK * GROUP_BLOCKS);
 
-/// One of the sampler's twenty operand tables in LOGICAL lane order: the host contract
-/// `backends/spyre/kernels/sample_fwd.py` states, as the spyre target's
-/// `sample_staged_tables` builds it. Whole-row tables give lane `i < VOCAB` its value and a pad
-/// lane its pad value; the `[rows, 1]` tables hold one word.
+/// One of the sampler's operand tables in LOGICAL lane order: the host contract
+/// `backends/spyre/kernels/sample_fwd.py` states, as the spyre target's `sample_staged_table`
+/// builds it, by its 1-based operand number. Whole-row tables give lane `i < VOCAB` its value and
+/// a pad lane its pad value; the `[rows, 1]` tables hold one word.
 fn logical_table(operand: u8) -> Vec<u8> {
     let (v, pad) = (minted::VOCAB, minted::PAD_VOCAB);
-    let row = |real: &dyn Fn(usize) -> usize, pad_lane: usize| -> Vec<f32> {
-        (0..pad)
-            .map(|i| if i < v { real(i) } else { pad_lane } as f32)
-            .collect()
-    };
     let f32s = |w: Vec<f32>| -> Vec<u8> { w.iter().flat_map(|x| x.to_le_bytes()).collect() };
     match operand {
-        // bramp, lramp, binc, linc: the block and lane ramps and indices.
-        1 => f32s(row(&|i| GROUP_BLOCKS - (i / BLOCK) % GROUP_BLOCKS, 0)),
-        2 => f32s(row(&|i| BLOCK - i % BLOCK, 0)),
-        3 => f32s(row(&|i| (i / BLOCK) % GROUP_BLOCKS, GROUP_BLOCKS)),
-        4 => f32s(row(&|i| i % BLOCK, BLOCK)),
-        // ones, sixtyfour: `[1, BLOCK]`.
-        5 => f32s(vec![1.0; BLOCK]),
-        6 => f32s(vec![64.0; BLOCK]),
+        // rramp: the first-max ramp, PAD_V − i on the real lanes, 0 on the pads.
+        1 => f32s(
+            (0..pad)
+                .map(|i| if i < v { (pad - i) as f32 } else { 0.0 })
+                .collect(),
+        ),
+        // negones, padv: the `[1, BLOCK]` widen tables.
+        2 => f32s(vec![-1.0; BLOCK]),
+        3 => f32s(vec![pad as f32; BLOCK]),
         // padoff: 0 on the real lanes, f32::MIN on the pads.
-        7 => f32s(
+        4 => f32s(
             (0..pad)
                 .map(|i| if i < v { 0.0 } else { f32::MIN })
                 .collect(),
         ),
-        // gramp, ginc: the group ramp and index.
-        8 => f32s(row(&|i| GROUPS - i / (BLOCK * GROUP_BLOCKS), 0)),
-        9 => f32s(row(&|i| i / (BLOCK * GROUP_BLOCKS), GROUPS)),
         // hc1, hc2, hc3, c256: the counter hash's i32 words.
-        10 => (-1640531535i32).to_le_bytes().to_vec(),
-        11 => (-2048144777i32).to_le_bytes().to_vec(),
-        12 => (-1028477379i32).to_le_bytes().to_vec(),
-        13 => 256i32.to_le_bytes().to_vec(),
+        5 => (-1640531535i32).to_le_bytes().to_vec(),
+        6 => (-2048144777i32).to_le_bytes().to_vec(),
+        7 => (-1028477379i32).to_le_bytes().to_vec(),
+        8 => 256i32.to_le_bytes().to_vec(),
         // lane: every lane its own index, pads included.
-        14 => f32s((0..pad).map(|i| i as f32).collect()),
+        9 => f32s((0..pad).map(|i| i as f32).collect()),
         // fm8, ftop, fzero, fhalf, fm22: the fold's f32 constants.
-        15 => f32s(vec![0.00390625]),
-        16 => f32s(vec![8388607.0]),
-        17 => f32s(vec![0.0]),
-        18 => f32s(vec![0.5]),
-        19 => f32s(vec![2f32.powi(-22)]),
+        10 => f32s(vec![0.00390625]),
+        11 => f32s(vec![8388607.0]),
+        12 => f32s(vec![0.0]),
+        13 => f32s(vec![0.5]),
+        14 => f32s(vec![2f32.powi(-22)]),
         // cmin: the fp16 clamp 2^-14.
-        20 => ktir_emulator::codec::encode(&[2f32.powi(-14)], DType::F16),
-        other => panic!("the sampler has twenty operand tables, not {other}"),
+        15 => ktir_emulator::codec::encode(&[2f32.powi(-14)], DType::F16),
+        other => panic!("the sampler has fifteen operand tables, not {other}"),
     }
 }
 

@@ -132,19 +132,21 @@ fn defer_seat_tables(
         )
         .ok()
     }
-    // A staged table's `(tid, rows)` by its kernel operand number (the doc
-    // order in `sample_staged_tables`).
+    // A staged table's `(tid, rows)` by its table name.
     fn uniform(
         consts: &'static [scratchy_target_spyre::wiring::BakedLoadConst],
-        operand: u8,
+        table: scratchy_target_spyre::wiring::SampleTable,
     ) -> Option<(u32, usize)> {
         consts.iter().find_map(|c| match c.kind() {
-            scratchy_target_spyre::wiring::LoadConst::SampleTable {
-                operand: o, rows, ..
-            } if o == operand => Some((c.tid(), rows as usize)),
+            scratchy_target_spyre::wiring::LoadConst::SampleTable { table: t, rows, .. }
+                if t == table =>
+            {
+                Some((c.tid(), rows as usize))
+            }
             _ => None,
         })
     }
+    use scratchy_target_spyre::wiring::SampleTable;
     let rows = width.get();
     let mut seeds = Vec::with_capacity(seat.seed_words.len());
     for (k, &tid) in seat.seed_words.iter().enumerate() {
@@ -178,12 +180,18 @@ fn defer_seat_tables(
     // leaves rows past 0 reading ZERO.
     let mut hash: [Option<(scratchy_target_spyre_card::superdsc_exec::DeferredRead, u32)>; 4] =
         [None, None, None, None];
-    for (h, operand) in [(0usize, 10u8), (1, 11), (2, 12), (3, 13)] {
-        hash[h] = uniform(b.wiring.load_consts, operand).and_then(|(tid, trows)| {
+    let hash_tables = [
+        SampleTable::Hc1,
+        SampleTable::Hc2,
+        SampleTable::Hc3,
+        SampleTable::C256,
+    ];
+    for (slot, table) in hash.iter_mut().zip(hash_tables) {
+        *slot = uniform(b.wiring.load_consts, table).and_then(|(tid, trows)| {
             defer_words(pf, tid, trows.max(rows) * U32_ELEMS_PER_STICK).map(|r| (r, tid))
         });
     }
-    let lane = uniform(b.wiring.load_consts, 14)
+    let lane = uniform(b.wiring.load_consts, SampleTable::Lane)
         .and_then(|(tid, _)| defer_words(pf, tid, 4).map(|r| (r, tid)));
     Some(SeatTables {
         seeds,

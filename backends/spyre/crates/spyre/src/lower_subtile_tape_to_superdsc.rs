@@ -884,7 +884,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             .iter()
             .filter(|n| matches!(n.op, SubOp::Sample { .. }));
         match (samples.next(), samples.next()) {
-            (Some(n), None) if n.inputs.len() == 26 => Some(n.inputs[4].tensor.index() as u32),
+            (Some(n), None) if n.inputs.len() == scratchy_subtile::subtile_ir::SAMPLE_ARITY => {
+                Some(n.inputs[4].tensor.index() as u32)
+            }
             _ => None,
         }
     };
@@ -1734,8 +1736,8 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         attn_class_hds,
         // ⭐ THE GRAPH'S OWN WIRING FACTS, STAMPED WHERE THE MINT'S RENUMBERING CANNOT REACH THEM
         // (#813 review). `num_sources` and the resident source ids are GRAPH-LOCAL: the sample
-        // mint's twenty-two seats (the per-row seed and temperature plus the twenty tables) sit
-        // at `[num_sources, num_sources+22)` of the MINTED graph, so the minted wiring's numbers
+        // mint's seats (the per-row seed and temperature plus the staged tables) sit past
+        // `num_sources` of the unminted graph, in the MINTED graph, so the minted wiring's numbers
         // name different tensors — or none — in an unminted rung, and a rung handed them walks
         // ids past its own graph that its resident list happens to excuse. Each bundle states
         // its own, the `SegRole::Logits` law: the runtime reads the facts off the bundle it
@@ -10302,13 +10304,12 @@ mod tests {
     }
 
     /// ⭐ THE BUNDLE STATES ITS OWN WIRING FACTS (#813 review) — `num_sources` and the resident
-    /// source ids are GRAPH-LOCAL, and the mint is the graph that proves it: its twenty-two
-    /// seats (the per-row seed and temperature plus the twenty tables) sit at
-    /// `[num_sources, num_sources+22)` of the ONE-REQUEST graph, so a minted bundle's stamp and
-    /// an unminted bundle's stamp differ by exactly those twenty-two. The worker used to hand
-    /// every rung the minted wiring's numbers — the rung's completeness walk then covered ids
-    /// past its own graph, excused by minted table ids that only cancelled by coincidence.
-    /// Pinned from both sides of the mint, plus the one-derivation law: the stamp's resident
+    /// source ids are GRAPH-LOCAL, and the mint is the graph that proves it: its seats (the
+    /// per-row seed and temperature plus the staged tables) sit past the unminted graph's
+    /// `num_sources` in the ONE-REQUEST graph, so a minted bundle's stamp and an unminted
+    /// bundle's stamp differ by exactly those seats. A rung handed another graph's numbers
+    /// would walk ids past its own graph, excused by table ids that cancel only by
+    /// coincidence. Pinned from both sides of the mint, plus the one-derivation law: the stamp's resident
     /// list IS [`load_consts_of_ir`]'s, the same derivation the wiring's `load_consts` reads,
     /// so the layout's list and the wiring's cannot disagree.
     #[test]
@@ -10362,25 +10363,32 @@ mod tests {
         // Each stamp names ITS OWN graph's count — the whole point of the fix.
         assert_eq!(l_plain.num_sources, plain.num_sources);
         assert_eq!(l_minted.num_sources, minted.num_sources);
+        // The mint's seats: every input of the Sample node but the logits row it reads.
+        let seats = scratchy_subtile::subtile_ir::SAMPLE_ARITY as u32 - 1;
+        let per_step = scratchy_subtile::subtile_ir::SAMPLE_TABLES_AT as u32 - 1;
         assert_eq!(
             l_minted.num_sources,
-            l_plain.num_sources + 25,
-            "the mint's twenty-five seats (the per-row seed quadruple's four word tables, the \
-             temperature, and the twenty tables) are the whole difference between the two \
-             graphs' source counts — the ids an unminted rung was handed and did not have"
+            l_plain.num_sources + seats,
+            "the mint's seats (the per-row seed quadruple's four word tables, the temperature, \
+             and the staged tables) are the whole difference between the two graphs' source \
+             counts — the ids an unminted rung was handed and did not have"
         );
         // The unminted graph has no resident source (no prefix-KV, no load-const tables), and
-        // the minted graph's resident list is EXACTLY the twenty tables, at
-        // `[plain's count + 5, minted's count)` — past the seat's per-row word tables and
-        // inv_t, which the worker binds fresh every step and never stages at load.
+        // the minted graph's resident list is EXACTLY the staged tables, past the seat's per-row
+        // word tables and inv_t, which the worker binds fresh every step and never stages at
+        // load.
         assert!(
             l_plain.resident_source_tids.is_empty(),
             "an unminted graph's layout stamps no resident source"
         );
-        let tables: Vec<u32> = (l_plain.num_sources + 5..l_minted.num_sources).collect();
+        let tables: Vec<u32> = (l_plain.num_sources + per_step..l_minted.num_sources).collect();
+        assert_eq!(
+            tables.len(),
+            scratchy_subtile::subtile_ir::SampleTable::ALL.len()
+        );
         assert_eq!(
             l_minted.resident_source_tids, tables,
-            "the minted graph's resident stamp is its twenty tables and nothing else"
+            "the minted graph's resident stamp is its staged tables and nothing else"
         );
         // ⛔ AND EVERY STAMPED ID IS A SOURCE OF ITS OWN GRAPH — the bake asserts this where it
         // stamps (an id at or past the count would excuse a REAL source from the runtime's

@@ -402,12 +402,14 @@ pub(crate) fn load_const_kind_tokens(
         scratchy_target_spyre::wiring::LoadConst::SampleTable {
             vocab,
             rows,
-            operand,
+            table,
             arrangement,
         } => {
             let vocab = proc_macro2::Literal::u32_unsuffixed(vocab);
             let rows = proc_macro2::Literal::u32_unsuffixed(rows);
-            let operand = proc_macro2::Literal::u8_unsuffixed(operand);
+            // The variant's own name — `Debug` on a fieldless enum spells exactly it.
+            let table =
+                proc_macro2::Ident::new(&format!("{table:?}"), proc_macro2::Span::call_site());
             let arrangement = match arrangement {
                 scratchy_target_spyre::wiring::ElementArrangement::Standard => {
                     quote! {
@@ -424,26 +426,26 @@ pub(crate) fn load_const_kind_tokens(
                 ::scratchy_target_spyre::wiring::LoadConst::SampleTable {
                     vocab: #vocab,
                     rows: #rows,
-                    operand: #operand,
+                    table: ::scratchy_target_spyre::wiring::SampleTable::#table,
                     arrangement: #arrangement,
                 }
             }
         }
         scratchy_target_spyre::wiring::LoadConst::ChainStageTable {
-            pad_vocab,
+            table_rows,
             k,
             hidden,
             block,
             operand,
         } => {
-            let pad_vocab = proc_macro2::Literal::u32_unsuffixed(pad_vocab);
+            let table_rows = proc_macro2::Literal::u32_unsuffixed(table_rows);
             let k = proc_macro2::Literal::u32_unsuffixed(k);
             let hidden = proc_macro2::Literal::u32_unsuffixed(hidden);
             let block = proc_macro2::Literal::u32_unsuffixed(block);
             let operand = proc_macro2::Literal::u8_unsuffixed(operand);
             quote! {
                 ::scratchy_target_spyre::wiring::LoadConst::ChainStageTable {
-                    pad_vocab: #pad_vocab,
+                    table_rows: #table_rows,
                     k: #k,
                     hidden: #hidden,
                     block: #block,
@@ -1414,7 +1416,7 @@ fn emit_superdsc_wiring(
     // identical bytes by construction. Each entry carries the card bytes of
     // every seat of this wiring's world, derived here through that builder
     // (`ConstEmitter::load_const`), so no session derives them at boot. The
-    // sampler's TWENTY staged tables
+    // sampler's staged tables (`SampleTable::ALL`)
     // ride this list (the selection's f32, the noise section's i32/f32/fp16
     // — each entry's own dtype); its four seed word tables and inv_t do NOT —
     // they are per-step seats the worker binds fresh every decode, and a
@@ -4565,7 +4567,7 @@ pub(crate) fn dump_wavefront_mega(
                 // host argmax, which is exactly the readback this front deletes).
                 // The splice is the kernel's ONLY entry — the mint appends the node,
                 // its per-row per-step seat (the seed quadruple's four word tables,
-                // inv_t) and its twenty staged-table
+                // inv_t) and its staged-table
                 // sources to the graph, and everything downstream (the splice's row,
                 // the door's whole-function walk, the placement pass, the wiring's
                 // sampler facts) is the same machinery every other Triton kernel
@@ -4597,7 +4599,7 @@ pub(crate) fn dump_wavefront_mega(
                     eprintln!(
                         "[spyre-superdsc] {base}: the token draw minted — vocab {} (padded row \
                          {}), rows {}, the per-row seat (seed words t{}..t{}, inv_t t{}) + \
-                         twenty staged tables appended, and the rung's RESULT re-pointed to the \
+                         {} staged tables appended, and the rung's RESULT re-pointed to the \
                          idx stick (the row stays placed and readable by tid){}",
                         mint.vocab,
                         mint.pad_vocab,
@@ -4605,6 +4607,7 @@ pub(crate) fn dump_wavefront_mega(
                         mint.seed_words[0].index(),
                         mint.seed_words[3].index(),
                         mint.invt.index(),
+                        scratchy_subtile::subtile_ir::SampleTable::ALL.len(),
                         if is_prefill { " (prefill rung)" } else { "" },
                     );
                     // ⭐⭐⭐ THE CHAINED HEAD'S MINT (#603) — the second splice onto the
