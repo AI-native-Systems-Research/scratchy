@@ -144,6 +144,33 @@ fn the_gathered_form_reads_its_experts_where_they_lie() {
     }
 }
 
+/// ⭐ A TOKEN'S ROW IS SPRAYED IN MOVES THAT DO NOT GROW WITH ITS WIDTH. Past one token the row is
+/// one row of the multi-row `x`, its sticks a row-block apart: it is copied out whole and sprayed
+/// from the copy, never moved a stick at a time — so the copies of a batch are the same at any
+/// hidden width the down blocks split alike (2816 and 1536 are 44 and 24 sticks, both read in 4
+/// column blocks).
+#[test]
+fn a_tokens_spray_does_not_grow_with_the_hidden_width() {
+    let copies = |hidden: u32| {
+        let ops = lowered(RoutedBlockGeometry {
+            hidden,
+            ..gemma_4_26b(4)
+        })
+        .unwrap_or_else(|e| panic!("moe_gathered at hidden {hidden}: {e}"));
+        ops.iter()
+            .flat_map(|o| o.dsc().dscs_.dsc().computeOp_.iter())
+            .filter(|c| {
+                c.opFuncName.to_string() == "identity" && c.indirectAccessIndexLabeledDs.is_empty()
+            })
+            .count()
+    };
+    assert_eq!(
+        copies(2816),
+        copies(1536),
+        "4 tokens' copies, at hidden 2816 and 1536"
+    );
+}
+
 /// Each gathered contraction's `[entries, 1, n]` result, in program order.
 fn contractions(g: RoutedBlockGeometry) -> Vec<Vec<i64>> {
     let node = routed_block_kernel(g)

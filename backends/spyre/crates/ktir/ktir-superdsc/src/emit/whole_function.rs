@@ -11592,6 +11592,39 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
             (Region::whole(tid, [lit(rows), lit(cols)], true), df)
         }
     };
+    // ⭐ A ROW OF A MULTI-ROW VIEW IS SPRAYED FROM ITS OWN COPY. Its sticks sit a whole row-block
+    // apart, so the spray reads it one stick column at a time — one move per stick
+    // ([`super::lower_ktir_to_superdsc::mb_rows_by_column`], the door's own predicate for that
+    // form). So the spray is the composition of two forms that take the row whole: the row copied
+    // out of its view into its own `[1, cols]` tile (the dense move over a row window), then that
+    // tile sprayed as the one row vector it now is — two moves for any width.
+    let src = if super::lower_ktir_to_superdsc::mb_rows_by_column(&src, Some(axis), &r, df) {
+        let width = src.c_len.get();
+        let tid = mint_scratch(k, layout, *floor, value, Scratch::SprayedRow);
+        layout.synth_df(crate::place::SynthId::Act(tid), &[1, width], df);
+        let row = Region::whole(tid, [lit(1), lit(width)], true);
+        out.extend(super::lower_ktir_to_superdsc::elementwise_df(
+            &format!("{}: the spray `%{}`'s row copied out", f.name, value.0),
+            Elementwise::Identity,
+            &[
+                Region {
+                    is_out: false,
+                    ..src
+                },
+                row,
+            ],
+            &[None],
+            super::lower_ktir_to_superdsc::EwTile { df },
+            sym_id_base,
+            Some(layout),
+        )?);
+        Region {
+            is_out: false,
+            ..row
+        }
+    } else {
+        src
+    };
     out.extend(super::lower_ktir_to_superdsc::elementwise_df(
         &format!("{}: the spray `%{}` materialized", f.name, value.0),
         Elementwise::Identity,

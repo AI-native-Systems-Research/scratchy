@@ -3769,7 +3769,7 @@ fn elementwise_broadcast<T: crate::collective::Tp>(
 /// STICK: [`elementwise_broadcast`] sprays it one stick column at a time
 /// ([`elementwise_y_by_column`]), each column's stick read at the row's own offset — so its row
 /// corner is placed there, and that arm checks the operand's window against its own law.
-fn mb_rows_by_column(x: &Region, mode: Option<BcastAxis>, out: &Region, df: Df) -> bool {
+pub(crate) fn mb_rows_by_column(x: &Region, mode: Option<BcastAxis>, out: &Region, df: Df) -> bool {
     let lanes = df.elems_per_stick();
     matches!(mode, Some(BcastAxis::Mb))
         && out.c_len.get() > lanes
