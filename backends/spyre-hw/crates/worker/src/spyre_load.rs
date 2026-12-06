@@ -424,7 +424,7 @@ fn scale_in_place(id: usize, bytes: &mut HostBytes, dt: SDType, scale: f32) -> E
         // the dtype it already declares, so the length check is the whole of the guard.
         match dt {
             SDType::F16 => {
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of f16 elements",
                         bytes.len()
@@ -439,7 +439,7 @@ fn scale_in_place(id: usize, bytes: &mut HostBytes, dt: SDType, scale: f32) -> E
                     .for_each(|e| *e = half::f16::from_f32(e.to_f32() * scale));
             }
             SDType::BF16 => {
-                if bytes.len() % 2 != 0 {
+                if !bytes.len().is_multiple_of(2) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of bf16 elements",
                         bytes.len()
@@ -454,7 +454,7 @@ fn scale_in_place(id: usize, bytes: &mut HostBytes, dt: SDType, scale: f32) -> E
                     .for_each(|e| *e = half::bf16::from_f32(e.to_f32() * scale));
             }
             SDType::F32 => {
-                if bytes.len() % 4 != 0 {
+                if !bytes.len().is_multiple_of(4) {
                     return Err(werr(format!(
                         "fold target t{id} holds {} bytes — not a whole number of f32 elements",
                         bytes.len()
