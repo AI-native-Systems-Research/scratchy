@@ -661,9 +661,7 @@ fn device_form(op: &Op, index: &DefIndex) -> Option<DeviceForm> {
         OpKind::TtBroadcast | OpKind::TtExpandDims | OpKind::TtReshape => DeviceForm::MovesData,
         // The compare at `oeq` is the device's `equal`; no other predicate has a device op, so
         // it mints no form.
-        OpKind::ArithCmpf
-            if matches!(op.attr(&AttrKey::Predicate), Some(Attr::Str(p)) if p == "oeq") =>
-        {
+        OpKind::ArithCmpf if matches!(op.attr(&AttrKey::Predicate), Some(Attr::Str(p)) if p == "oeq") => {
             DeviceForm::Op(ddl_binds::DeviceOp::Equal)
         }
         OpKind::ArithSelect => DeviceForm::Op(ddl_binds::DeviceOp::Where3),

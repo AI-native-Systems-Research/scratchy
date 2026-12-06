@@ -263,13 +263,14 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
             //
             // [`OneEntryACore`]: crate::superdsc_opspec::OneEntryACore
             let entries = op.iter.extent(MbAxis::DIM);
-            let one_a_core = crate::superdsc_opspec::OneEntryACore::of(entries).ok_or_else(|| {
-                format!(
-                    "the token-plane gathered contraction divides one entry a core: {entries} \
+            let one_a_core =
+                crate::superdsc_opspec::OneEntryACore::of(entries).ok_or_else(|| {
+                    format!(
+                        "the token-plane gathered contraction divides one entry a core: {entries} \
                      entries on {} cores has no division",
-                    crate::device_gen::BUILD_CORES
-                )
-            })?;
+                        crate::device_gen::BUILD_CORES
+                    )
+                })?;
             let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, one_a_core.get());
             if op.iter.splits() != mb_only {
                 let dims = op.iter.dims().to_vec();
