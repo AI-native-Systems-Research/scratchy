@@ -63,7 +63,7 @@
 //! - What the analysis cannot shard is replicated, never refused. The two refusals
 //!   ([`ShardRefusal`]) are inputs no forward should contain.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use crate::extent::{Dims, Extent};
 use crate::lower::ColsDim;
@@ -194,23 +194,59 @@ pub enum DiskOrder {
     GemmTransposed,
 }
 
-/// ⭐ THE SLICE LAW'S ROW FORM — one LOCAL row of one rank's share, as the run of the
-/// source it reads: a full-tensor element range of REAL length. Minted only by
-/// [`SourceShard::row_run`], which answers `None` for the rows that read nothing (a
-/// `Partial` off rank 0, a block law's rank past the extent); the block laws' zero tails
-/// are a length SHORTER than the block, never a read past the source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RowRun {
-    /// The FULL tensor's element offset the local row reads.
-    offset: usize,
-    /// The real elements in the run — at least one; a row that reads nothing is `None`.
-    len: usize,
+/// ⭐ THE SLICE LAW'S ONE STATEMENT — one rank's share as a box of the source. Local row `i`
+/// of the share reads the source's elements from
+/// `base + (i / group_rows)·group_stride + (i % group_rows)·row_stride`, `cols` of them, for
+/// `i < rows`; the share's rows and columns past the box are zeros (a block law's tail, the
+/// ranks of a `Partial` past rank 0, which hold an empty box) — never a read past the source.
+/// The rows ascend through the source: [`Self::row_offset`] grows with `i` (a group's rows end
+/// before the next group's begin, `group_rows · row_stride ≤ group_stride`). Minted only by [`SourceShard::share_box`]; the cut ([`slice_source_into`]) reads it a row at
+/// a time, and a reader that walks the source directly composes it into its own stride map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShareBox {
+    base: usize,
+    row_stride: usize,
+    group_rows: NonZeroUsize,
+    group_stride: usize,
+    rows: usize,
+    cols: usize,
 }
 
-impl RowRun {
-    /// The run as a range of the full tensor's elements.
-    pub fn range(&self) -> std::ops::Range<usize> {
-        self.offset..self.offset + self.len
+impl ShareBox {
+    /// The source element offset of the share's local row `i`'s first element, inside the box.
+    pub const fn row_offset(&self, i: usize) -> usize {
+        let g = self.group_rows.get();
+        self.base + (i / g) * self.group_stride + (i % g) * self.row_stride
+    }
+
+    /// The source element offset of the share's first element.
+    pub const fn base(&self) -> usize {
+        self.base
+    }
+
+    /// The source elements between consecutive share rows inside a group.
+    pub const fn row_stride(&self) -> usize {
+        self.row_stride
+    }
+
+    /// The share rows per group: every row when the law has no groups.
+    pub const fn group_rows(&self) -> NonZeroUsize {
+        self.group_rows
+    }
+
+    /// The source elements between consecutive groups' first rows.
+    pub const fn group_stride(&self) -> usize {
+        self.group_stride
+    }
+
+    /// The share rows that read the source; the rest are zeros.
+    pub const fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The source elements each real share row reads; the rest of the row is zeros.
+    pub const fn cols(&self) -> usize {
+        self.cols
     }
 }
 
@@ -299,64 +335,47 @@ impl SourceShard {
         Ok((disk, shard))
     }
 
-    /// ⭐ THE SLICE LAW'S ONE STATEMENT, PER ROW: local row `i` of rank `rank`'s share
-    /// reads this run of the full source — `None` for the rows that read nothing (a
-    /// `Partial` off rank 0, a block law's rank past the extent). The share is
-    /// `local_extents` rows of its local cols, row `i` landing at `i · local cols`:
-    /// together the two facts are every cut, share and stream form of the law.
-    pub fn row_run<T: World>(
-        self,
-        s: SourceShape,
-        rank: Rank<T>,
-        local_row: usize,
-    ) -> Option<RowRun> {
+    /// ⭐ THE SLICE LAW, STATED ONCE: rank `rank`'s share of a source of shape `s` as a box of
+    /// the source ([`ShareBox`]). Every cut, share and stream form of the law reads it — a row
+    /// at a time ([`slice_source_into`]) or composed into a walk over the source itself.
+    pub fn share_box<T: World>(self, s: SourceShape, rank: Rank<T>) -> ShareBox {
         let (rows, cols) = (s.rows.len() as usize, s.cols.len() as usize);
         let (w, r) = (T::RANKS as usize, rank.get() as usize);
+        // A box of `rows` share rows, `cols` elements each, one source row apart.
+        let plain = |base: usize, rows: usize, cols_real: usize| ShareBox {
+            base,
+            row_stride: cols,
+            group_rows: NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN),
+            group_stride: 0,
+            rows,
+            cols: cols_real,
+        };
         match self {
-            Self::Whole => Some(RowRun {
-                offset: local_row * cols,
-                len: cols,
-            }),
-            Self::Partial if r > 0 => None,
-            Self::Partial => Some(RowRun {
-                offset: local_row * cols,
-                len: cols,
-            }),
-            Self::Rows => Some(RowRun {
-                offset: (r * (rows / w) + local_row) * cols,
-                len: cols,
-            }),
-            Self::Cols => Some(RowRun {
-                offset: local_row * cols + r * (cols / w),
-                len: cols / w,
-            }),
+            Self::Whole => plain(0, rows, cols),
+            Self::Partial if r > 0 => plain(0, 0, 0),
+            Self::Partial => plain(0, rows, cols),
+            Self::Rows => plain(r * (rows / w) * cols, rows / w, cols),
+            Self::Cols => plain(r * (cols / w), rows, cols / w),
             Self::HeadRows { heads } => {
                 let (h, lh) = (heads.get() as usize, heads.get() as usize / w);
-                let (t, j) = (local_row / lh, local_row % lh);
-                Some(RowRun {
-                    offset: (t * h + r * lh + j) * cols,
-                    len: cols,
-                })
+                ShareBox {
+                    base: r * lh * cols,
+                    row_stride: cols,
+                    group_rows: NonZeroUsize::new(lh).unwrap_or(NonZeroUsize::MIN),
+                    group_stride: h * cols,
+                    rows: rows / h * lh,
+                    cols,
+                }
             }
             Self::ColBlocks { block } => {
                 let start = r * block.get() as usize;
-                if start >= cols {
-                    return None;
-                }
-                Some(RowRun {
-                    offset: local_row * cols + start,
-                    len: (cols - start).min(block.get() as usize),
-                })
+                let real = cols.saturating_sub(start).min(block.get() as usize);
+                plain(start, if real == 0 { 0 } else { rows }, real)
             }
             Self::RowBlocks { block } => {
-                let full_row = r * block.get() as usize + local_row;
-                if full_row >= rows {
-                    return None;
-                }
-                Some(RowRun {
-                    offset: full_row * cols,
-                    len: cols,
-                })
+                let first = r * block.get() as usize;
+                let real = rows.saturating_sub(first).min(block.get() as usize);
+                plain(first * cols, real, cols)
             }
         }
     }
@@ -1494,8 +1513,8 @@ impl<const N: usize> SliceElement for [u8; N] {
 
 /// THE SLICE LAW: rank `rank`'s share of a source of `shape` under `shard`. One function, read
 /// by the loader that stages a rank's weights and by [`eval_ranks`]' reference alike. The law
-/// itself is [`SourceShard::row_run`], stated once per row; this is its share form — a buffer
-/// born zeros, each row's run written at its own row offset.
+/// itself is [`SourceShard::share_box`], stated once; this is its share form — a buffer born
+/// zeros, each of the box's rows written at its own row offset.
 pub fn slice_source<E: SliceElement, T: World>(
     full: &[E],
     shape: SourceShape,
@@ -1524,10 +1543,10 @@ pub fn slice_source_into<E: SliceElement, T: World, B: SliceSink<E>>(
     );
     let (local_rows, local_cols) = shard.local_extents::<T>(shape);
     let mut out = B::zeroed(local_rows * local_cols)?;
-    for i in 0..local_rows {
-        if let Some(run) = shard.row_run(shape, rank, i) {
-            out.write(i * local_cols, &full[run.range()]);
-        }
+    let b = shard.share_box(shape, rank);
+    for i in 0..b.rows {
+        let at = b.row_offset(i);
+        out.write(i * local_cols, &full[at..at + b.cols]);
     }
     Ok(out)
 }

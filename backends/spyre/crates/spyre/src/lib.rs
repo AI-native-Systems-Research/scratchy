@@ -87,6 +87,9 @@ pub mod runner;
 /// Pure bit arithmetic: no SDK dependency, no feature gate, tested on any host.
 pub mod sen_convert;
 pub mod stage_weight;
+/// One rank's device bytes of one weight read straight from the checkpoint: the slice law, the
+/// pads, the narrowing and fold, and the retile, composed into one walk.
+pub mod boot_walk;
 /// The per-model launch wiring as spyre's OWN types, emitted by `#[forward]`
 /// as a `static` — the typed replacement for parsing `manifest.json` at load.
 pub mod wiring;

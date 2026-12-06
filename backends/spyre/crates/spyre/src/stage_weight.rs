@@ -85,7 +85,7 @@ fn axes_of(ds: &[u64], sm: &[u64]) -> Vec<(u64, u64)> {
 /// piece is whole device rows, and a row wider than this is a piece of its own. Small enough
 /// that one weight's walk spreads over every core, large enough that a piece's start (one
 /// mixed-radix decode of its first row) is noise against its copy.
-const WALK_PIECE_BYTES: usize = 1 << 20;
+pub(crate) const WALK_PIECE_BYTES: usize = 1 << 20;
 
 /// ⭐ THE STAGING WALK: read `host` (the on-disk layout, IEEE-fp16 or fp8 bytes) and write `dev`
 /// (the device tile layout, SEN bytes), element `lin` of the device reading host element
