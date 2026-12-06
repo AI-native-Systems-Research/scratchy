@@ -1042,7 +1042,7 @@ impl<T: World> Weave<'_, T> {
         if self.splits(group) {
             return NonZeroU32::new(group / T::RANKS);
         }
-        split_block::<T>(group, SplitGranule(NonZeroU32::new(self.granule)?))
+        split_block::<T>(group, self.granule)
     }
 
     /// `[rows, routing, bank]` — `rows` a group of `k` per row, contracted against `bank`, whose
@@ -2991,7 +2991,12 @@ mod tests {
                 ),
                 op(proj(ExpertProj::Gate, inter), vec![Op(5), Op(5), Ext(2)]),
                 op(proj(ExpertProj::Up, inter), vec![Op(5), Op(5), Ext(3)]),
-                op(SubOp::ExpertGatedAct { act: GatedAct::Gelu }, vec![Op(6), Op(7)]),
+                op(
+                    SubOp::ExpertGatedAct {
+                        act: GatedAct::Gelu,
+                    },
+                    vec![Op(6), Op(7)],
+                ),
                 op(proj(ExpertProj::Down, hidden), vec![Op(8), Op(5), Ext(4)]),
                 op(SubOp::ExpertUnsort, vec![Op(9), Op(5)]),
                 op(
@@ -3037,7 +3042,11 @@ mod tests {
             ]
         );
         for i in [6, 7, 8] {
-            assert_eq!(sf.placements[i], Placement::Split(Axis::Groups { group, block }), "op {i}");
+            assert_eq!(
+                sf.placements[i],
+                Placement::Split(Axis::Groups { group, block }),
+                "op {i}"
+            );
         }
         for i in [9, 10, 11] {
             assert_eq!(sf.placements[i], Placement::Partial, "op {i}");

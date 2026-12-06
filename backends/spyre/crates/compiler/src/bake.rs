@@ -467,16 +467,6 @@ pub(crate) fn load_const_kind_tokens(
                 }
             }
         }
-        scratchy_target_spyre::wiring::LoadConst::KernelScratch { rows, cols } => {
-            let rows = proc_macro2::Literal::u32_unsuffixed(rows);
-            let cols = proc_macro2::Literal::u32_unsuffixed(cols);
-            quote! {
-                ::scratchy_target_spyre::wiring::LoadConst::KernelScratch {
-                    rows: #rows,
-                    cols: #cols,
-                }
-            }
-        }
     }
 }
 
