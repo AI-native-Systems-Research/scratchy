@@ -800,7 +800,7 @@ impl<T: World> Weave<'_, T> {
         if self.splits(group) {
             return NonZeroU32::new(group / T::RANKS);
         }
-        split_block::<T>(group, SplitGranule(NonZeroU32::new(self.granule)?))
+        split_block::<T>(group, self.granule)
     }
 
     /// `[rows, routing, bank]` — `rows` a group of `k` per row, contracted against `bank`, whose
@@ -1521,7 +1521,13 @@ fn cut_row_groups<E: SliceElement>(
     let groups = full.len() / (g * cols);
     let mut out = Vec::with_capacity(groups * b * cols);
     for t in 0..groups {
-        group_block_rows(&full[t * g * cols..(t + 1) * g * cols], cols, b, r, &mut out);
+        group_block_rows(
+            &full[t * g * cols..(t + 1) * g * cols],
+            cols,
+            b,
+            r,
+            &mut out,
+        );
     }
     out
 }
@@ -1577,12 +1583,9 @@ pub fn slice_source<E: SliceElement, T: World>(
         SourceShard::HeadRows { heads } => {
             cut_row_groups(full, cols, SourceShard::head_row_groups::<T>(heads), r)
         }
-        SourceShard::GroupRows { group, block } => cut_row_groups(
-            full,
-            cols,
-            (group.get() as usize, block.get() as usize),
-            r,
-        ),
+        SourceShard::GroupRows { group, block } => {
+            cut_row_groups(full, cols, (group.get() as usize, block.get() as usize), r)
+        }
         SourceShard::GroupCols { group, block } => {
             let (g, b) = (group.get() as usize, block.get() as usize);
             let mut out = Vec::with_capacity(rows * cols / g * b);
@@ -3070,7 +3073,12 @@ mod tests {
                 ),
                 op(proj(ExpertProj::Gate, inter), vec![Op(5), Op(5), Ext(2)]),
                 op(proj(ExpertProj::Up, inter), vec![Op(5), Op(5), Ext(3)]),
-                op(SubOp::ExpertGatedAct { act: GatedAct::Gelu }, vec![Op(6), Op(7)]),
+                op(
+                    SubOp::ExpertGatedAct {
+                        act: GatedAct::Gelu,
+                    },
+                    vec![Op(6), Op(7)],
+                ),
                 op(proj(ExpertProj::Down, hidden), vec![Op(8), Op(5), Ext(4)]),
                 op(SubOp::ExpertUnsort, vec![Op(9), Op(5)]),
                 op(
@@ -3116,7 +3124,11 @@ mod tests {
             ]
         );
         for i in [6, 7, 8] {
-            assert_eq!(sf.placements[i], Placement::Split(Axis::Groups { group, block }), "op {i}");
+            assert_eq!(
+                sf.placements[i],
+                Placement::Split(Axis::Groups { group, block }),
+                "op {i}"
+            );
         }
         for i in [9, 10, 11] {
             assert_eq!(sf.placements[i], Placement::Partial, "op {i}");
