@@ -251,24 +251,26 @@ pub fn matmul_opspec_off_operands_phys_gathered<DF: DataFormat>(
         // bake sets it per group, `superdsc_bake::ChunkExplore`) and
         // the plan splits `mb` only (enforced below), or `skip_addr` shrinks below one expert plane.
         if g.entry_dim == crate::superdsc_opspec::KernelAxis::Batch && g.per_position.is_none() {
-            // ⭐⭐⭐⭐⭐ THE PLAN SPLITS `mb` ONLY, AT THE ENTRY AXIS'S OWN `core_split` —
-            // enforced where the plan is made. The generic splitter pairs with the form,
-            // and at a prefill geometry with a MULTI-STICK `out` (the 26b DOWN chunk's
-            // 704 = 11 sticks) the cost model K- and N-splits — legal and PSUM-accumulated
-            // on an ungathered matmul, but under this gather `skip_addr` is the pin × the
-            // per-core extents of the UNPINNED `in`/`out`, so a split there makes every
-            // index entry step a FRACTION of the expert plane it names (the emit-time
-            // guard refuses that BY NAME — this division never trips it). This IS the
-            // probe's card-proven plan stated as law: {in:1, mb:32, out:1} at mb=96 is
-            // `core_split(96, 32)`, the same expression the single-stick-`out` reduce
-            // branch takes — so at every geometry that emits today (single-stick `out`,
-            // the reduce branch) the division is byte-identical, and the multi-stick
-            // geometries the guard refused now get the probe's own shape instead.
-            let mb_split = crate::work::core_split(
-                op.iter.extent(MbAxis::DIM),
-                crate::device_gen::BUILD_CORES,
-            );
-            let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, mb_split);
+            // ⭐⭐⭐⭐⭐ THE PLAN SPLITS `mb` ONLY, ONE ENTRY A CORE — enforced where the plan is
+            // made. The generic splitter pairs with the form, and at a prefill geometry with a
+            // MULTI-STICK `out` (the 26b DOWN chunk's 704 = 11 sticks) the cost model K- and
+            // N-splits — legal and PSUM-accumulated on an ungathered matmul, but under this gather
+            // `skip_addr` is the pin × the per-core extents of the UNPINNED `in`/`out`, so a split
+            // there makes every index entry step a FRACTION of the expert plane it names (the
+            // emit-time guard refuses that BY NAME — this division never trips it). And `mb`
+            // divides one entry a core ([`OneEntryACore`]'s card table: two or more a core read
+            // the wrong planes), so an entry count past the cores has no plan.
+            //
+            // [`OneEntryACore`]: crate::superdsc_opspec::OneEntryACore
+            let entries = op.iter.extent(MbAxis::DIM);
+            let one_a_core = crate::superdsc_opspec::OneEntryACore::of(entries).ok_or_else(|| {
+                format!(
+                    "the token-plane gathered contraction divides one entry a core: {entries} \
+                     entries on {} cores has no division",
+                    crate::device_gen::BUILD_CORES
+                )
+            })?;
+            let mb_only = crate::work_split::Splits::NONE.with(MbAxis::DIM, one_a_core.get());
             if op.iter.splits() != mb_only {
                 let dims = op.iter.dims().to_vec();
                 op.iter = crate::superdsc_opspec::WorkPlan::divide(

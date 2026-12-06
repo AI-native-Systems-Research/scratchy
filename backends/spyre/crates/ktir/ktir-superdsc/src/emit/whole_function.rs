@@ -1344,9 +1344,10 @@ fn kernel_block_pair(
 /// gathered rows, read only by the reshape `res` into `[b, n, k]` blocks, read only by the
 /// transpose `t` ([`kernel_block_pair`]), read only by a `linalg.batch_matmul` as its kernel over
 /// an activation that states one row a batch (`[b, 1, k]`) — row `i` against the block entry `i`
-/// names. Every interior value has that one reader, since the fold reads the bank where it lies
-/// and none of them is ever written. A chain that does not close lands its rows, and the
-/// contraction reads them ([`land_page`]).
+/// names — whose `b` entries the device divides one a core
+/// ([`crate::superdsc_opspec::OneEntryACore`]). Every interior value has that one reader, since
+/// the fold reads the bank where it lies and none of them is ever written. A chain that does not
+/// close lands its rows, and the contraction reads them ([`land_page`]).
 fn one_row_an_entry(f: &IRFunction<'static>, load: Ssa, res: Ssa, t: Ssa) -> bool {
     let deep = f.ops_deep();
     let read_by = |v: Ssa, by: Ssa| sole_reader_in(&deep, v).and_then(|o| o.result) == Some(by);
@@ -1361,7 +1362,13 @@ fn one_row_an_entry(f: &IRFunction<'static>, load: Ssa, res: Ssa, t: Ssa) -> boo
             .operands
             .first()
             .and_then(|a| stated_dims(f, *a).ok())
-            .is_some_and(|d| matches!(d.as_slice(), [_, 1, _]))
+            .is_some_and(|d| match d.as_slice() {
+                [b, 1, _] => u32::try_from(*b)
+                    .ok()
+                    .and_then(crate::superdsc_opspec::OneEntryACore::of)
+                    .is_some(),
+                _ => false,
+            })
 }
 
 /// ⭐ BATCH BLOCKS SIDE BY SIDE — a reshape of `B·J` stick-major `[R, C]` blocks one after another

@@ -4737,6 +4737,45 @@ impl GatherRun {
     }
 }
 
+/// ⭐⭐⭐ THE TOKEN-PLANE GATHERED CONTRACTION'S ENTRIES — at most ONE A CORE, the division the card
+/// computes it under.
+///
+/// MEASURED on the card (2026-12-06, one gathered contraction a bundle against a bank stick-blocked
+/// as the bake allocates it, every output element checked against the host): one entry a core is
+/// exact — 8, 16 and 32 entries, at `[k, n]` = `[2816, 704]` and `[704, 2816]`. Every division that
+/// puts two or more entries on a core is wrong from a clean bake, at one-stick and multi-stick `n`
+/// alike:
+///
+/// | entries | cores | `[k, n]`      | within 2% |
+/// |---------|-------|---------------|-----------|
+/// | 33      | 11    | `[2816, 704]` | 97.7%     |
+/// | 40      | 20    | `[704, 2816]` | 80.6%     |
+/// | 48      | 24    | `[2816, 704]` | 74.6%     |
+/// | 64      | 32    | `[2816, 64]`  | 67.6%     |
+/// | 96      | 32    | `[2816, 64]`  | 54.5%     |
+///
+/// So an entry count past the machine's cores has no division at all: [`Self::of`] is `None` there,
+/// the walk's fold leaves such a chain to land its rows, and the builder's token-plane arm divides
+/// `mb` by exactly this count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OneEntryACore(NonZeroU32);
+
+impl OneEntryACore {
+    /// `entries` index entries, one a core of the baked generation — `None` for none or for more
+    /// than its cores.
+    pub const fn of(entries: u32) -> Option<OneEntryACore> {
+        match NonZeroU32::new(entries) {
+            Some(e) if entries <= crate::device_gen::BUILD_CORES => Some(OneEntryACore(e)),
+            _ => None,
+        }
+    }
+
+    /// The entries, which are the cores the contraction divides over.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
+}
+
 /// ⭐⭐⭐ A GATHER, AS ONE ARGUMENT — the index operand's name plus the two facts that decide what an
 /// entry MEANS.
 ///
