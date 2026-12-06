@@ -6157,7 +6157,7 @@ fn lower_one(
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let at = MoeBake {
                 bucket_m,
-                fewest_rows: fewest_rows.get(),
+                fewest_rows,
                 layer_offset,
                 is_nax,
                 f16_compute: profile
@@ -8967,7 +8967,7 @@ fn make_moe_command(
 struct MoeBake {
     bucket_m: u32,
     /// The fewest rows a request this bucket runs holds ([`BakePoint::fewest_rows`]).
-    fewest_rows: u32,
+    fewest_rows: std::num::NonZeroU32,
     layer_offset: u32,
     /// M5 matrix accelerator: a grouped projection takes the NAX GEMM (the dominant prefill
     /// lever; the steel grouped GEMM is ~5-10x slower per call).
@@ -9001,7 +9001,7 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
         // which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
         super::kernel_constants::W4a8Weights::StagedE2m1 => {
             b.quant.widths.uniform().is_some()
-                && at.fewest_rows * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
+                && at.fewest_rows.get() * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
         }
     };
     s.grouping == MoeGrouping::Grouped
@@ -14485,7 +14485,7 @@ mod tests {
         let (block, p) = (gptoss_moe_block(), tp());
         let at = MoeBake {
             bucket_m: 512,
-            fewest_rows: 1,
+            fewest_rows: std::num::NonZeroU32::MIN,
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
@@ -14602,7 +14602,7 @@ mod tests {
         let (block, p) = (qwen_moe_block(256), tp());
         let at = MoeBake {
             bucket_m: 512,
-            fewest_rows: 1,
+            fewest_rows: std::num::NonZeroU32::MIN,
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
@@ -14734,7 +14734,7 @@ mod tests {
         for bucket_m in [1, 8, 64] {
             let at = MoeBake {
                 bucket_m,
-                fewest_rows: 1,
+                fewest_rows: std::num::NonZeroU32::MIN,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
@@ -14821,7 +14821,7 @@ mod tests {
         let lower = |step, bucket_m| {
             let at = MoeBake {
                 bucket_m,
-                fewest_rows: 1,
+                fewest_rows: std::num::NonZeroU32::MIN,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
@@ -14900,7 +14900,7 @@ mod tests {
         for bucket_m in [1, 2, 8, 64] {
             let at = MoeBake {
                 bucket_m,
-                fewest_rows: 1,
+                fewest_rows: std::num::NonZeroU32::MIN,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
