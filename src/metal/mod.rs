@@ -47,14 +47,14 @@ use numbers::{
 /// table links to its own.
 pub const DATA: &str = "data/metal";
 
-/// How many of each Mac's newest runs the page shows outside Over time: the current one, and the
+/// How many of each Mac and model's newest runs the page shows outside Over time: the current one, and the
 /// previous one its change badges compare it with.
 const SHOWN: usize = 2;
 
 // --------------------------------------------------------------------- load
 
-/// The run files, read once: every run for Over time, and each Mac's [`SHOWN`] newest for the
-/// rest of the page. Each set borrows earlier cells within itself ([`borrow_earlier`]). A
+/// The run files, read once: every run for Over time, and each Mac and model's [`SHOWN`] newest
+/// for the rest of the page. Each set borrows earlier cells within itself ([`borrow_earlier`]). A
 /// rivals-only run ([`data::Config::rivals_only`]) is in both only to lend: it is not a run of
 /// its own on the page.
 struct Loaded {
@@ -104,23 +104,29 @@ fn against(runs: &[Run], setup: Engine) -> Vec<Run> {
     runs
 }
 
-/// Each machine's `n` newest of `runs`, by when each ran, in the order given, and every
-/// rivals-only run, to lend to them.
+/// Each machine and model's `n` newest of `runs`, by when each ran, in the order given, and every
+/// rivals-only run, to lend to them. A run keeps the models it is among the `n` newest for on its
+/// Mac, so a run of one model alone replaces no other model's runs; a run left with no model is
+/// not kept.
 fn newest(mut runs: Vec<Run>, n: usize) -> Vec<Run> {
-    let keep: Vec<bool> = (runs.iter())
+    let held: Vec<(String, data::Utc, BTreeSet<String>)> = (runs.iter())
+        .filter(|r| !r.config.rivals_only)
         .map(|r| {
-            r.config.rivals_only
-                || (runs.iter())
-                    .filter(|o| !o.config.rivals_only)
-                    .filter(|o| {
-                        o.machine.chip == r.machine.chip && o.generated_utc > r.generated_utc
-                    })
-                    .count()
-                    < n
+            let stems = r.models.iter().map(|m| m.stem.clone()).collect();
+            (r.machine.chip.to_string(), r.generated_utc.clone(), stems)
         })
         .collect();
-    let mut keep = keep.into_iter();
-    runs.retain(|_| keep.next().unwrap_or(false));
+    for r in runs.iter_mut().filter(|r| !r.config.rivals_only) {
+        let chip = r.machine.chip.to_string();
+        let at = r.generated_utc.clone();
+        r.models.retain(|m| {
+            (held.iter())
+                .filter(|(c, t, stems)| *c == chip && *t > at && stems.contains(&m.stem))
+                .count()
+                < n
+        });
+    }
+    runs.retain(|r| r.config.rivals_only || !r.models.is_empty());
     runs
 }
 
@@ -3168,7 +3174,7 @@ pub fn build(site: &Site, assets: &Published) -> Result<String, String> {
     // chart is drawn only once it nears the screen ([`crate::charts::keep_apart`]).
     crate::charts::keep_apart();
     // Over time reads every published run, the ones a newer run replaced too; the rest of the
-    // page shows each Mac's two newest.
+    // page shows each Mac and model's two newest.
     let Loaded {
         shown: runs,
         all: all_runs,
@@ -4283,7 +4289,8 @@ mod tests {
     }
 
     /// Every run the page lists links to a file the site publishes, a replaced run's too: the
-    /// oldest of three of one Mac, which the page reads only for the grid the newer two left out.
+    /// oldest of three of one Mac, whose one model the newer two ran is replaced there, and which the
+    /// page reads for the models and the grid they left out.
     #[test]
     fn every_run_links_to_a_published_file() {
         use std::io::Write;
@@ -4299,9 +4306,12 @@ mod tests {
         let newer =
             (site.root.join(super::DATA)).join("apple-m3-pro/2026-11-03T230545Z-f9dc285a.json.gz");
         std::fs::write(newer, gz.finish().unwrap()).unwrap();
+        let shown = super::load(&site).unwrap().shown;
         assert!(
-            !files_of(&super::load(&site).unwrap().shown).contains(&replaced),
-            "the grid run is replaced"
+            (shown.iter())
+                .filter(|r| files_of(std::slice::from_ref(r)).contains(&replaced))
+                .all(|r| r.models.iter().all(|m| m.stem != "gpt-oss-20b")),
+            "the grid run's gpt-oss-20b is replaced"
         );
         let assets = crate::chrome::Published {
             styles: String::new(),
@@ -4446,6 +4456,24 @@ mod tests {
             !random.contains(dataset_chart),
             "a dataset timeline leaked into the grid's"
         );
+    }
+
+    /// A run of one model alone replaces that model's runs and no other's: the models it left out
+    /// keep their own two newest runs.
+    #[test]
+    fn a_run_of_one_model_replaces_no_other_models_runs() {
+        let at =
+            |s: &str| -> super::data::Utc { serde_json::from_value(serde_json::json!(s)).unwrap() };
+        let grid = "apple-m3-pro-2026-10-27T031941Z-f9739363.json";
+        let mut runs = fixtures(&[grid, grid, REQUESTS_FIXTURE]);
+        runs[1].generated_utc = at("2026-10-28T00:00:00Z");
+        let stems = |r: &Run| -> Vec<String> { r.models.iter().map(|m| m.stem.clone()).collect() };
+        let (every, one) = (stems(&runs[0]), stems(&runs[2]));
+        assert!(one.len() == 1 && every.len() > 1 && every.contains(&one[0]));
+        let rest: Vec<String> = every.iter().filter(|s| **s != one[0]).cloned().collect();
+        let shown = super::newest(runs, super::SHOWN);
+        let held: Vec<Vec<String>> = shown.iter().map(stems).collect();
+        assert_eq!(held, [rest, every, one]);
     }
 
     /// A rivals-only run timed after scratchy's lends it its rivals, backward in time, but only on a
