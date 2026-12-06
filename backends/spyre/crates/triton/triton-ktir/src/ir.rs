@@ -177,6 +177,14 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// ⭐ ELEMENTWISE — MLIR's `ElementwiseMappable`: over shaped operands, an `arith` or `math` op
+    /// computes each result element from the operands' elements at its own position, whatever the
+    /// shape. Read off the dialect, so the set is the dialects' own and no allowlist.
+    pub fn is_elementwise(&self) -> bool {
+        let s = self.spelling();
+        s.starts_with("arith.") || s.starts_with("math.")
+    }
+
     /// The MLIR spelling. The printer and the parser share this table, so a
     /// round trip cannot drift.
     pub fn spelling(&self) -> &str {

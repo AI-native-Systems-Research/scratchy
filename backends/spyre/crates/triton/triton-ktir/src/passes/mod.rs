@@ -22,6 +22,8 @@ pub mod relayout_reduced_vectors;
 pub mod relayout_row_vectors;
 /// A row top-k stated as its rounds, selected as the device's top-k pair (runs first in `make_ktir`).
 pub mod select_topk;
+/// An op over broadcasts, run once over their sources and broadcast (early in `make_ktir`).
+pub mod sink_broadcasts;
 /// A gather's computed indices, given a compiler-placed index buffer (runs early in `make_ktir`).
 pub mod spill_gather_indices;
 /// A lane ramp (`tl.arange`), given a compiler-placed constant buffer (runs first in `make_ktir`).

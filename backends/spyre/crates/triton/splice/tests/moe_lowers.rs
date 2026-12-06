@@ -98,6 +98,44 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
     assert!(!ops.is_empty());
 }
 
+/// ⭐ THE GATHERED FORM READS ITS EXPERTS WHERE THEY LIE — each token's gate, up and down are one
+/// contraction each, its kernel read through the token's expert index, and no selected block is
+/// copied out of its bank (a landing copy is an indirect `identity`).
+#[test]
+fn the_gathered_form_reads_its_experts_where_they_lie() {
+    for tokens in [1usize, 2, 4] {
+        let ops = lowered(gemma_4_26b(tokens as u32))
+            .unwrap_or_else(|e| panic!("moe_gathered at {tokens} tokens: {e}"));
+        let calls: Vec<(String, bool)> = ops
+            .iter()
+            .flat_map(|o| {
+                o.dsc().dscs_.dsc().computeOp_.iter().map(|c| {
+                    (
+                        c.opFuncName.to_string(),
+                        !c.indirectAccessIndexLabeledDs.is_empty(),
+                    )
+                })
+            })
+            .collect();
+        let count = |func: &str, indirect: bool| {
+            calls
+                .iter()
+                .filter(|(f, i)| f == func && *i == indirect)
+                .count()
+        };
+        assert_eq!(
+            (count("batchmatmul", true), count("batchmatmul", false)),
+            (3 * tokens, 0),
+            "{tokens} tokens: one gathered contraction a projection a token: {calls:?}"
+        );
+        assert_eq!(
+            count("identity", true),
+            0,
+            "{tokens} tokens: a selected expert's block copied out of its bank: {calls:?}"
+        );
+    }
+}
+
 /// Every decode batch and prompt chunk the bake's ladder asks for lowers in the form its token
 /// count takes: the gathered form through `3 · tokens · top_k <= experts` (5 tokens here), one
 /// token after another; the persistent form past it, its route transposed through the padded

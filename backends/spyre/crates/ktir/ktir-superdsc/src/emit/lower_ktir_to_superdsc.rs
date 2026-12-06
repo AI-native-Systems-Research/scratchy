@@ -6733,19 +6733,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     let (ins, out) = split_out(name, r, layout, 2)?;
     let (a, w) = (ins[0], ins[1]);
     for (x, role) in [(&a, "activation"), (&w, "kernel"), (&out, "output")] {
-        if x.r_start != 0
-            || x.c_start != 0
-            || x.r_len.get() != x.v_rows.get()
-            || x.c_len.get() != x.v_cols.get()
-        {
-            return err(format!(
-                "{name}: the batched contraction's {role} t{} is a window of its `[{}, {}]` view — \
-                 its per-batch slices are addressed from the buffer base",
-                x.tid,
-                x.v_rows.get(),
-                x.v_cols.get()
-            ));
-        }
+        whole_view(name, role, x)?;
     }
     let stick = Fp16::ELEMS_PER_STICK;
     // The kernel's own block count: under the query-row-major form each KV head's block serves a
@@ -6924,6 +6912,98 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         );
     }
     Ok(ops)
+}
+
+/// A batched contraction's operand is its whole view: its per-batch slices are addressed from the
+/// buffer base, so a window of the view names no batch.
+fn whole_view(name: &str, role: &str, x: &Region) -> Result<(), Error> {
+    if x.r_start != 0
+        || x.c_start != 0
+        || x.r_len.get() != x.v_rows.get()
+        || x.c_len.get() != x.v_cols.get()
+    {
+        return err(format!(
+            "{name}: the batched contraction's {role} t{} is a window of its `[{}, {}]` view — \
+             its per-batch slices are addressed from the buffer base",
+            x.tid,
+            x.v_rows.get(),
+            x.v_cols.get()
+        ));
+    }
+    Ok(())
+}
+
+/// ⭐ A GATHERED KERNEL — the bank of `[k, n]` kernel blocks a gather reads rows of, the index it
+/// reads them through and where its run of entries starts: a batched contraction's kernel, read
+/// where it lies ([`gathered_matmul`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatheredKernel {
+    /// The bank — rows of `[k, n]` kernel blocks ([`crate::placement::RowOrder::KernelBlock`]).
+    pub bank_tid: u32,
+    /// The index whose entry `i` names batch `i`'s block.
+    pub index_tid: u32,
+    /// Where the gather's run of entries starts in the index.
+    pub first_entry: crate::superdsc_opspec::EntryBase,
+}
+
+/// `[b, 1, k] × gather(bank, idx) → [b, 1, n]` — a batched contraction of ONE ROW AN ENTRY whose
+/// kernel is gathered rows of `[k, n]` kernel blocks, on the device's token-plane gathered matmul:
+/// row `i` of the `[b, k]` activation against the block entry `i` of the index names, the kernel
+/// read through the index (`addr = idx · skip + base`) where it lies in the bank, never copied out.
+///
+/// The bank holds each block stick-blocked on `n`, the device's own `[k, n]` kernel layout, and the
+/// form divides `mb` only, so one entry steps exactly one block (`skip_addr` = the op's per-core
+/// `k · n`): an entry is the plain block number the gather's index holds.
+pub fn gathered_matmul<T: crate::collective::Tp>(
+    name: &str,
+    kernel: GatheredKernel,
+    r: &[Region],
+    sym_id_base: &mut i64,
+    layout: Option<&BundleLayout>,
+) -> Result<Vec<EmittedOp<T>>, Error> {
+    use crate::superdsc_opspec::{GatherIndex, KernelAxis, PageExtent};
+    let (ins, out) = split_out(name, r, layout, 2)?;
+    let a = ins[0];
+    for (x, role) in [(&a, "activation"), (&out, "output")] {
+        whole_view(name, role, x)?;
+    }
+    let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::matmul_opspec_off_operands_phys_gathered::<
+        Fp16,
+    >(
+        MatM::of_declared_rows(a.v_rows),
+        MatN::of_declared_features(out.v_cols),
+        MatK::of_declared_features(a.v_cols),
+        crate::sdsc_abstract::MatY::unbatched(),
+        crate::ir::bridge::tiled_op_sdsc_op::SharedKernelBmmForm::batch_inner_proven(
+            bmm_site::TapeLoweringSite::witness(),
+        ),
+        &a.name(),
+        &crate::place::act_name(kernel.bank_tid),
+        &out.name(),
+        0,
+        0,
+        0,
+        Fp16::DF,
+        None,
+        Some(GatherIndex {
+            name: crate::place::act_name(kernel.index_tid),
+            entry_dim: KernelAxis::Batch,
+            page: PageExtent::single_position(),
+            per_position: None,
+            first_entry: kernel.first_entry,
+        }),
+    )
+    .map_err(|message| Error {
+        message: format!("{name}: {message}"),
+    })?;
+    let folds = crate::superdsc_opspec::SdscFoldSet::new(op.iter.cores_used());
+    Ok(vec![emit_sdsc_tiled(
+        &format!("gmm_o{}", out.tid),
+        &op,
+        &folds,
+        sym_id_base,
+        layout,
+    )?])
 }
 
 /// Where a batched operand's `[r, c]` batch blocks sit in its buffer.

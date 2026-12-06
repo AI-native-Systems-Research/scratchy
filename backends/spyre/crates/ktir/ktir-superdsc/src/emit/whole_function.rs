@@ -1339,6 +1339,31 @@ fn kernel_block_pair(
         .flatten()
 }
 
+/// ⭐ GATHERED KERNEL BLOCKS A CONTRACTION OF ONE ROW AN ENTRY READS — the device's token-plane
+/// gathered matmul ([`super::lower_ktir_to_superdsc::gathered_matmul`]) IS that chain: `load` the
+/// gathered rows, read only by the reshape `res` into `[b, n, k]` blocks, read only by the
+/// transpose `t` ([`kernel_block_pair`]), read only by a `linalg.batch_matmul` as its kernel over
+/// an activation that states one row a batch (`[b, 1, k]`) — row `i` against the block entry `i`
+/// names. Every interior value has that one reader, since the fold reads the bank where it lies
+/// and none of them is ever written. A chain that does not close lands its rows, and the
+/// contraction reads them ([`land_page`]).
+fn one_row_an_entry(f: &IRFunction<'static>, load: Ssa, res: Ssa, t: Ssa) -> bool {
+    let deep = f.ops_deep();
+    let read_by = |v: Ssa, by: Ssa| sole_reader_in(&deep, v).and_then(|o| o.result) == Some(by);
+    let Some(dot) = sole_reader_in(&deep, t) else {
+        return false;
+    };
+    read_by(load, res)
+        && read_by(res, t)
+        && dot.op_type == OpKind::LinalgBatchMatmul
+        && dot.operands.get(1) == Some(&t)
+        && dot
+            .operands
+            .first()
+            .and_then(|a| stated_dims(f, *a).ok())
+            .is_some_and(|d| matches!(d.as_slice(), [_, 1, _]))
+}
+
 /// ⭐ BATCH BLOCKS SIDE BY SIDE — a reshape of `B·J` stick-major `[R, C]` blocks one after another
 /// (a batched transpose's output, `C` whole sticks, `c` the blocks' registered width) into
 /// `[B, J, R, C]`, read only by the `[0, 2, 1, 3]` transpose into `[B, R, J, C]`, read only by the
@@ -1765,6 +1790,24 @@ fn stored_region(
     windowed_region(k, o, tile, layout)
 }
 
+/// ⭐ WHERE AN OP WRITES ITS STORED RESULT — the store's own window ([`stored_region`], the main
+/// walk's reading) at its extent ([`at_own_extent`], a pointwise store's law: the parameter's cover
+/// is the hull of every store to it — an unrolled loop's other rows — and only a fold leader may
+/// sweep it), when that window is the `[rows, cols]` the op writes. `None` when the result is not
+/// stored, or is stored in another frame: the op then writes a buffer of its own.
+fn stored_window(
+    k: &KtirNode,
+    op: &Operation<'static>,
+    layout: &BundleLayout,
+    frame: (u32, u32),
+) -> Result<Option<Region>, Error> {
+    Ok(match store_of_result(&k.func, op)? {
+        Some(s) => Some(at_own_extent(stored_region(k, op, s.store, Some(layout))?)),
+        None => None,
+    }
+    .filter(|o| (o.r_len.get(), o.c_len.get()) == frame))
+}
+
 /// The plain store an op's result is written by — its own, or through a shape op that moves no byte
 /// of it ([`stored_through_shape`], whose stated dims ride along as `through`).
 pub struct StoreOfResult<'f> {
@@ -2128,6 +2171,10 @@ enum Lowering {
         batch: crate::extent::Extent,
         activation: super::lower_ktir_to_superdsc::BatchFrame,
     },
+    /// `linalg.batch_matmul` `[b, 1, k] × gather(bank, idx) → [b, 1, n]` — one row an entry against
+    /// the kernel block the entry names, read where it lies ([`one_row_an_entry`]). See
+    /// [`super::lower_ktir_to_superdsc::gathered_matmul`].
+    GatheredMatmul(super::lower_ktir_to_superdsc::GatheredKernel),
     /// A rank-3 `linalg.transpose` `[b, r, c] → [b, c, r]` — one 2-D transpose per batch, whose
     /// output blocks are the `[k, n]` kernels a batched contraction reads, its input in `input`.
     /// See [`super::lower_ktir_to_superdsc::batch_transpose`].
@@ -2153,12 +2200,38 @@ fn keep_of(op: &ktir_core::ir::Operation<'_>) -> Option<f32> {
     }
 }
 
-/// Whether `program` is a max or min over the axis its operand is broadcast along (`bcast`, the
-/// operands' axes): each row holds one value `n` times, and `max`/`min` of equal values is that
-/// value, so the result IS the column. (A sum is not: it is `n` times it.)
-fn reduces_its_broadcast_axis(program: Lowering, bcast: &[Option<BcastAxis>]) -> bool {
-    matches!(program, Lowering::Reduce(ReduceKind::Max | ReduceKind::Min))
-        && matches!(bcast.first(), Some(Some(BcastAxis::Col)))
+/// The axis a reduction folds, as [`reduces_its_broadcast_axis`] reads it.
+#[derive(Clone, Copy)]
+enum Folded {
+    /// The trailing axis: a row reduction, one value per row.
+    Rows,
+    /// The leading axis: the combine of its blocks.
+    Leading,
+}
+
+/// Whether a reduction of `kind` over `folded` is a max or min over the axis its operand is
+/// broadcast along (`bcast`): each position holds one value `n` times, and `max`/`min` of equal
+/// values is that value, so the result IS the broadcast's source — over the rows, the per-row column
+/// sprayed along them; over the leading axis, the row vector sprayed down them. (A sum is not: it
+/// is `n` times it.)
+fn reduces_its_broadcast_axis(
+    kind: Option<ReduceKind>,
+    folded: Folded,
+    bcast: Option<BcastAxis>,
+) -> bool {
+    matches!(kind, Some(ReduceKind::Max | ReduceKind::Min))
+        && matches!(
+            (folded, bcast),
+            (Folded::Rows, Some(BcastAxis::Col)) | (Folded::Leading, Some(BcastAxis::Mb))
+        )
+}
+
+/// The combiner of `program`, where it is a bare reduction.
+fn reduce_of(program: Lowering) -> Option<ReduceKind> {
+    match program {
+        Lowering::Reduce(kind) => Some(kind),
+        _ => None,
+    }
 }
 
 /// The device top-k pair member a `ktdp.topk_*` op is.
@@ -4037,7 +4110,7 @@ impl FrameLaw {
             Lowering::BatchTranspose { .. } => FrameLaw::OwnLaw,
             // a contraction — the output frame is the `[b·m, n]` product, not either
             // operand's sweep.
-            Lowering::BatchMatmul { .. } => FrameLaw::OwnLaw,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => FrameLaw::OwnLaw,
             // rows collapse — a reduction writes one value per row.
             Lowering::Reduce(_) => FrameLaw::OwnLaw,
             // each row's candidates become its `k` slots — the output frame is `[rows, k]`; and
@@ -5012,7 +5085,7 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
             Lowering::Node(Program::Transpose) => 1,
             Lowering::IntBinary(_) => 2,
             Lowering::ScalarBinary(..) => 1,
-            Lowering::BatchMatmul { .. } => 2,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
             Lowering::BatchTranspose { .. } => 1,
             Lowering::TopK(_) => 1,
             Lowering::KeepByIndex(_) => 2,
@@ -5421,6 +5494,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
     let mut gather_carried = vec![false; gathers.len()];
     // The second op of every head-major pair ([`head_major_pair`]), lowered with the first.
     let mut head_major_skip: std::collections::HashSet<Ssa> = std::collections::HashSet::new();
+    // The kernel blocks a contraction of one row an entry reads where they lie ([`one_row_an_entry`]),
+    // under the transpose that names them.
+    let mut gathered_kernels: std::collections::HashMap<
+        Ssa,
+        super::lower_ktir_to_superdsc::GatheredKernel,
+    > = std::collections::HashMap::new();
     // A float8 page's widen ([`PageFormat::held`]), landed with its page by the page arm.
     let mut widened: std::collections::HashSet<Ssa> = std::collections::HashSet::new();
     // Under the prompt trip's division ([`crate::placement::WalkDivision::HeadsInner`]), the rows a
@@ -6568,6 +6647,31 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 f.name, gathers[gi].value_tid
                             ));
                         };
+                        // ⭐ READ ONE ROW AN ENTRY, THE BLOCKS STAY WHERE THEY LIE
+                        // ([`one_row_an_entry`]): the contraction reads the bank through the
+                        // index, so nothing lands. The kernel it names is the bank, in the
+                        // `[b·k, n]` frame the contraction states.
+                        if one_row_an_entry(f, gathers[gi].load, res, t_res) {
+                            gathered_kernels.insert(
+                                t_res,
+                                super::lower_ktir_to_superdsc::GatheredKernel {
+                                    bank_tid: g.value_tid,
+                                    index_tid: g.index_tid,
+                                    first_entry: g.first_entry,
+                                },
+                            );
+                            inter.insert(
+                                t_res,
+                                Region::whole(
+                                    g.value_tid,
+                                    lit_frame([entries.get() * block.rows as u32, block.cols as u32]),
+                                    false,
+                                ),
+                            );
+                            head_major_skip.insert(t_res);
+                            gather_carried[gi] = true;
+                            continue;
+                        }
                         let stick = i64::from(crate::work::FP16_ELEMS_PER_STICK);
                         let frame = crate::superdsc_opspec::LandingFrame::of(
                             &[b * bk * bn / stick, stick],
@@ -6645,9 +6749,34 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     continue;
                 }
                 None => {
-                    match region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied()) {
-                        Some(r) => Region { is_out: false, ..r },
-                        None => {
+                    let held = region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied());
+                    // ⭐ A SPRAY A RE-FRAME READS IS MATERIALIZED. A re-frame names bytes, and a
+                    // spray is addressing — its source read in the spray's mode — so it is written
+                    // once as the dense tile it states ([`sprayed_value_materializes`], the byte
+                    // move a contraction's spray takes), and the re-frame names that tile.
+                    let sprayed = match (held, bcasts.get(&src)) {
+                        (None, Some(b)) => region_for_operand(k, b.src, layout)?
+                            .or_else(|| inter.get(&b.src).copied())
+                            .map(|s| (b.axis, s)),
+                        _ => None,
+                    };
+                    match (held, sprayed) {
+                        (Some(r), _) => Region { is_out: false, ..r },
+                        (None, Some((axis, s))) => {
+                            let r = sprayed_value_materializes(
+                                k,
+                                layout,
+                                &mut GatherEmit {
+                                    sym_id_base: &mut *sym_id_base,
+                                    out: &mut out,
+                                    floor,
+                                    inter: &mut inter,
+                                },
+                                (src, axis, s),
+                            )?;
+                            Region { is_out: false, ..r }
+                        }
+                        (None, None) => {
                             return err(format!(
                                 "{}: `{:?}` re-frames a value this walk holds no buffer for",
                                 f.name, op.op_type
@@ -6982,6 +7111,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     f.name
                 ));
             };
+            // A fold over the axis its operand is broadcast along reads the broadcast's source
+            // ([`reduces_its_broadcast_axis`]): one block, whose bytes the result names below.
+            let data = match bcasts.get(&data) {
+                Some(b) if reduces_its_broadcast_axis(Some(kind), Folded::Leading, Some(b.axis)) => {
+                    b.src
+                }
+                _ => data,
+            };
             let Some(src) =
                 region_for_operand(k, data, Some(layout))?.or_else(|| inter.get(&data).copied())
             else {
@@ -7001,14 +7138,37 @@ fn lower_function_folded<T: crate::collective::Tp>(
             } else {
                 0
             };
+            // The fold's format is its result's: every buffer it writes is reserved, and every
+            // combine and copy is asked, at it.
+            let df = result_df_of(f.name, op)?;
             // ONE block folds nothing: the result is the source's own bytes (a decode batch whose
-            // chunk holds one block slot, `J = 1`), as a shape op that moves no byte names its source.
+            // chunk holds one block slot, `J = 1`; a max down a broadcast's rows), as a shape op that
+            // moves no byte names its source — and, stored, is that block copied to its store
+            // ([`stored_window`]).
             if blocks == 1 && src.r_len.get() == src.v_rows.get() {
+                let named = match stored_window(k, op, layout, (src.v_rows.get(), src.c_len.get()))?
+                {
+                    Some(o) => {
+                        let o = Region { is_out: true, ..o };
+                        out.extend(super::lower_ktir_to_superdsc::elementwise_df(
+                            f.name,
+                            Elementwise::Identity,
+                            &[Region { is_out: false, ..src }, o],
+                            &[],
+                            super::lower_ktir_to_superdsc::EwTile { df },
+                            sym_id_base,
+                            Some(layout),
+                        )?);
+                        lowered += 1;
+                        o
+                    }
+                    None => src,
+                };
                 inter.insert(
                     res,
                     Region {
                         is_out: false,
-                        ..src
+                        ..named
                     },
                 );
                 continue;
@@ -7050,17 +7210,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // `min` is exactly reassociable for the same reason `max` is.
             let halving =
                 matches!(kind, ReduceKind::Max | ReduceKind::Min) && blocks.is_power_of_two();
-            // ⭐ A STORED RESULT IS WRITTEN WHERE IT IS STORED — the store's own window
-            // ([`stored_region`], the main walk's reading), when it is the fold's `[rows, cols]`;
-            // otherwise the fold's own minted buffer. Its combines are pointwise ops, so the window
-            // is its extent ([`at_own_extent`], a pointwise store's law): the parameter's cover is
-            // the hull of every store to it — an unrolled loop's other rows — and only a fold leader
-            // may sweep it.
-            let stored = match store_of_result(f, op)? {
-                Some(s) => Some(at_own_extent(stored_region(k, op, s.store, Some(layout))?)),
-                None => None,
-            }
-            .filter(|o| (o.r_len.get(), o.c_len.get()) == (rows, src.c_len.get()));
+            // A stored result is written where it is stored ([`stored_window`]), its combines being
+            // pointwise ops; otherwise into the fold's own minted buffer.
+            let stored = stored_window(k, op, layout, (rows, src.c_len.get()))?;
             // ⛔ THE TREE'S WIDE LEVELS GET THEIR OWN BUFFER, NOT A TALLER RESULT. A level above the
             // last writes several windows, and the result buffer is ONE window — the shape every
             // consumer of this reduction reads. Widening it instead made the result present as its
@@ -7070,9 +7222,6 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // OPERAND — which is some other op's result, so a discriminator another arm already uses
             // on a result (`0` at the shape and gather mints) could hand both the same buffer. `10`
             // is this arm's alone.
-            // The fold's format is its result's: every level it writes is reserved, and every
-            // combine is asked, at it.
-            let df = result_df_of(f.name, op)?;
             let wide = (halving && blocks > 2).then(|| {
                 let t = mint_scratch(k, layout, floor, data, Scratch::FoldTreeWide);
                 let half = src.v_rows.per(lit(2));
@@ -7290,9 +7439,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         f.name
                     ));
                 };
-                Some(Lowering::BatchMatmul {
-                    batch: rank3_batch_extent(k, op, batch),
-                    activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                Some(match op.operands.get(1).and_then(|w| gathered_kernels.get(w)) {
+                    Some(&kernel) => Lowering::GatheredMatmul(kernel),
+                    None => Lowering::BatchMatmul {
+                        batch: rank3_batch_extent(k, op, batch),
+                        activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                    },
                 })
             }
             OpKind::LinalgTranspose if rank3_batch().is_some() => {
@@ -7425,7 +7577,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // The constant side rides the op as a bound `[1,1]` const, like a scalar multiplier's.
             Lowering::ScalarBinary(..) => 1,
             // A batched contraction's `outs` init is no input, exactly as the 2-D one's.
-            Lowering::BatchMatmul { .. } => 2,
+            Lowering::BatchMatmul { .. } | Lowering::GatheredMatmul(_) => 2,
             Lowering::BatchTranspose { .. } => 1,
             // The candidates; `k` is the result's own extent.
             Lowering::TopK(_) => 1,
@@ -7857,7 +8009,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // contraction reads the tile.
         if matches!(
             program,
-            Lowering::Node(Program::Matmul) | Lowering::BatchMatmul { .. }
+            Lowering::Node(Program::Matmul)
+                | Lowering::BatchMatmul { .. }
+                | Lowering::GatheredMatmul(_)
         ) {
             for i in 0..per_op.len().min(named_values.len()) {
                 let Some(axis) = bcast_axes.get(i).copied().flatten() else {
@@ -8256,8 +8410,11 @@ fn lower_function_folded<T: crate::collective::Tp>(
             };
             // The column ([`reduces_its_broadcast_axis`]): unstored, the result names the column's
             // own buffer, and nothing is emitted.
-            if reduces_its_broadcast_axis(program, &bcast_axes)
-                && let Some(&column) = per_op.first()
+            if reduces_its_broadcast_axis(
+                reduce_of(program),
+                Folded::Rows,
+                bcast_axes.first().copied().flatten(),
+            ) && let Some(&column) = per_op.first()
             {
                 inter.insert(
                     res,
@@ -10949,7 +11106,12 @@ fn emit_one<T: crate::collective::Tp>(
             );
         }
         // The column ([`reduces_its_broadcast_axis`]), copied to the result's buffer.
-        p if reduces_its_broadcast_axis(p, bcast) => {
+        p if reduces_its_broadcast_axis(
+            reduce_of(p),
+            Folded::Rows,
+            bcast.first().copied().flatten(),
+        ) =>
+        {
             return super::lower_ktir_to_superdsc::elementwise_df(
                 name,
                 Elementwise::Identity,
@@ -11073,6 +11235,15 @@ fn emit_one<T: crate::collective::Tp>(
                 name,
                 batch,
                 activation,
+                per_op,
+                sym_id_base,
+                layout,
+            );
+        }
+        Lowering::GatheredMatmul(kernel) => {
+            return super::lower_ktir_to_superdsc::gathered_matmul(
+                name,
+                kernel,
                 per_op,
                 sym_id_base,
                 layout,
@@ -11335,9 +11506,20 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
     let dims = stated_dims(f, value)?;
     let [rows, cols] = flat_frame(&dims);
     let lit = crate::extent::Extent::lit;
-    let tid = mint_inter(k, layout, *floor, value);
-    layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
-    let r = Region::whole(tid, [lit(rows), lit(cols)], true);
+    // A stored spray is written where it is stored ([`stored_window`]); otherwise into a minted
+    // intermediate.
+    let stored = match f.operations.iter().find(|o| o.result == Some(value)) {
+        Some(p) => stored_window(k, p, layout, (rows, cols))?,
+        None => None,
+    };
+    let r = match stored {
+        Some(o) => Region { is_out: true, ..o },
+        None => {
+            let tid = mint_inter(k, layout, *floor, value);
+            layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
+            Region::whole(tid, [lit(rows), lit(cols)], true)
+        }
+    };
     out.extend(super::lower_ktir_to_superdsc::elementwise(
         &format!("{}: the spray `%{}` materialized", f.name, value.0),
         Elementwise::Identity,
