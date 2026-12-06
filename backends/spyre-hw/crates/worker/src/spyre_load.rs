@@ -505,14 +505,15 @@ fn scatter_cut_all_ranks(
                 ))
             })?;
             let elem = bw.tensor.dtype().size_bytes();
+            // The disk order, minted at this boundary from the loader's own gemm flag —
+            // the cut door takes the type, never the bool.
+            let order = if bw.is_gemm {
+                scratchy_target_spyre::wiring::DiskOrder::GemmTransposed
+            } else {
+                scratchy_target_spyre::wiring::DiskOrder::Logical
+            };
             let cut = forward
-                .slice_source_bytes_all_ranks(
-                    bw.id,
-                    bytes.as_slice(),
-                    elem,
-                    whole_shape,
-                    bw.is_gemm,
-                )
+                .slice_source_bytes_all_ranks(bw.id, bytes.as_slice(), elem, whole_shape, order)
                 .map_err(|e| werr(format!("the scatter cut: {e}")))?;
             // The cut was this source's one pass: its checkpoint pages leave the process here,
             // one tensor at a time, instead of all 8 GB at once when the store drops. A share
@@ -774,39 +775,32 @@ pub(crate) fn stage_bound_weights(
                 // zeros after the LAST row, so this is a STRIDED REBUILD — each of the `n_dev` rows
                 // copies its `k` real elements and zero-fills its `k_pad − k` tail. The pad rows are
                 // ZERO, which the contraction makes inert (0·w contributes nothing); the amax never
-                // sees them (it reads the activation's logical width). Baked in the wiring because
-                // WHICH axis is k is a bake fact.
-                match wiring
-                    .fp8_k_pads
-                    .iter()
-                    .find(|&&(id, _)| id as usize == s_id)
-                {
-                    Some(&(_, k_pad)) => {
-                        let k = rows;
-                        if k_pad as usize <= k {
-                            return Err(werr(format!(
-                                "sendnn load_weights: fp8 K-pad for source {s_id} says k_pad={k_pad} \
-                                     but the manifest declares k={rows} — the pad must widen, never narrow \
-                                     (wiring/manifest desync)."
-                            )));
-                        }
-                        // Post-N-pad the buffer is `[n_dev, k]` row-major (k inner, `rows` = k).
-                        // The rebuild's zero tails are the mapping's own — only the real rows
-                        // are written.
-                        let mut padded = scratchy_target_spyre::host_buf::HostBuf::zeroed(
-                            n_dev * k_pad as usize * elem,
-                        )
-                        .map_err(|e| werr(format!("the K-pad: {e}")))?;
-                        let n_padded = n_padded.as_slice();
-                        for n_row in 0..n_dev {
-                            let src_off = n_row * k * elem;
-                            let dst_off = n_row * k_pad as usize * elem;
-                            padded[dst_off..dst_off + k * elem]
-                                .copy_from_slice(&n_padded[src_off..src_off + k * elem]);
-                        }
-                        (HostBytes::Mapped(padded), vec![k_pad as usize, n_dev])
+                // sees them (it reads the activation's logical width). The row width itself is the
+                // wiring's baked `row_pads` entry — a `RowPad` minted where the wiring row is
+                // baked, one per source in id order (the same list shape as `tensor_shapes`,
+                // its count const-asserted at the bake), at least the share it pads by
+                // construction, so the only fact this walk
+                // decides is whether it widens this row: `pad.get() > rows` rebuilds, anything
+                // else stages the share as cut.
+                let pad = wiring.row_pads[s_id].get();
+                if pad > rows {
+                    let k = rows;
+                    // Post-N-pad the buffer is `[n_dev, k]` row-major (k inner, `rows` = k).
+                    // The rebuild's zero tails are the mapping's own — only the real rows
+                    // are written.
+                    let mut padded =
+                        scratchy_target_spyre::host_buf::HostBuf::zeroed(n_dev * pad * elem)
+                            .map_err(|e| werr(format!("the K-pad: {e}")))?;
+                    let n_padded = n_padded.as_slice();
+                    for n_row in 0..n_dev {
+                        let src_off = n_row * k * elem;
+                        let dst_off = n_row * pad * elem;
+                        padded[dst_off..dst_off + k * elem]
+                            .copy_from_slice(&n_padded[src_off..src_off + k * elem]);
                     }
-                    None => (n_padded, vec![rows, n_dev]),
+                    (HostBytes::Mapped(padded), vec![pad, n_dev])
+                } else {
+                    (n_padded, vec![rows, n_dev])
                 }
             }
         } else {

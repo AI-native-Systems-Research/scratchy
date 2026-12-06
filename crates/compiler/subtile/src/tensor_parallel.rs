@@ -177,6 +177,50 @@ pub enum SourceShard {
     RowBlocks { block: NonZeroU32 },
 }
 
+/// A gemm weight whose slice law is a head-block split — a law the analysis gives caches,
+/// not weights, so no byte order exists for it. The cut names it; the bake never states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HeadSplitGemm;
+
+/// Where a weight's bytes sit on disk, stated once for every reader that walks them
+/// ([`SourceShard::disk_order`], a boot stream's source): a gemm weight's bytes are the
+/// transpose of its logical shape — `[n, k]` for a logical `[k, n]` — and every other
+/// weight's bytes are its logical `[rows, cols]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskOrder {
+    /// The bytes sit as the weight's logical `[rows, cols]`.
+    Logical,
+    /// A gemm weight: the bytes sit as `[n, k]`, the transpose of the logical `[k, n]`.
+    GemmTransposed,
+}
+
+/// ⭐ THE SLICE LAW'S ROW FORM — one LOCAL row of one rank's share, as the run of the
+/// source it reads: a full-tensor element range of REAL length. Minted only by
+/// [`SourceShard::row_run`], which answers `None` for the rows that read nothing (a
+/// `Partial` off rank 0, a block law's rank past the extent); the block laws' zero tails
+/// are a length SHORTER than the block, never a read past the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowRun {
+    /// The FULL tensor's element offset the local row reads.
+    offset: usize,
+    /// The real elements in the run — at least one; a row that reads nothing is `None`.
+    len: usize,
+}
+
+impl RowRun {
+    /// The run as a range of the full tensor's elements.
+    pub fn range(&self) -> std::ops::Range<usize> {
+        self.offset..self.offset + self.len
+    }
+
+    /// The run's real length — the local row's width in its share, the count a padded
+    /// slab clips the row's real prefix to (the range's own end is an offset in the
+    /// whole tensor, never a column count).
+    pub fn width(&self) -> usize {
+        self.len
+    }
+}
+
 impl SourceShard {
     fn of_split(axis: Axis) -> Self {
         match axis {
@@ -207,6 +251,120 @@ impl SourceShard {
                 rows: Extent::lit(block.get()),
                 cols: s.cols,
             },
+        }
+    }
+
+    /// The share's own extents, the plain-number form of the per-rank shape
+    /// [`SourceShard::local_shape`] interns: `(local rows, local cols)`, the numbers a
+    /// loader cuts by. ONE statement of the plain law — every consumer of the numbers
+    /// (the slice law below, a boot stream's slab writer) takes them from here.
+    pub fn local_extents<T: World>(self, s: SourceShape) -> (usize, usize) {
+        let (rows, cols) = (s.rows.len() as usize, s.cols.len() as usize);
+        let w = T::RANKS as usize;
+        match self {
+            Self::Whole | Self::Partial => (rows, cols),
+            Self::Rows => (rows / w, cols),
+            Self::HeadRows { heads } => (
+                rows / heads.get() as usize * (heads.get() as usize / w),
+                cols,
+            ),
+            Self::Cols => (rows, cols / w),
+            Self::ColBlocks { block } => (rows, block.get() as usize),
+            Self::RowBlocks { block } => (block.get() as usize, cols),
+        }
+    }
+
+    /// ⭐ THE SOURCE'S OWN BYTE ORDER — the shape its bytes sit in on disk and the slice law
+    /// restated over THAT shape, so a reader that walks the bytes (a cut, a boot stream's
+    /// run reader) works in the order the bytes are in. A gemm weight sits on disk as
+    /// `[n, k]`, the transpose of its logical `[k, n]`, so its row and column laws trade
+    /// places on the bytes; every other source sits as its logical `[rows, cols]`.
+    ///
+    /// # Errors
+    /// [`HeadSplitGemm`] for a head-block split of a gemm weight — a law the analysis
+    /// gives caches, not weights.
+    pub fn disk_order(
+        self,
+        rows: u32,
+        cols: u32,
+        order: DiskOrder,
+    ) -> Result<(SourceShape, Self), HeadSplitGemm> {
+        if order == DiskOrder::Logical {
+            return Ok((SourceShape::lit(rows, cols), self));
+        }
+        let disk = SourceShape::lit(cols, rows);
+        let shard = match self {
+            Self::Rows => Self::Cols,
+            Self::Cols => Self::Rows,
+            // Rank r holds a padded block of rows/cols in either byte order.
+            Self::ColBlocks { block } => Self::RowBlocks { block },
+            Self::RowBlocks { block } => Self::ColBlocks { block },
+            // Rank 0 holds the value and every other rank zeros, in either byte order.
+            Self::Whole | Self::Partial => self,
+            Self::HeadRows { .. } => return Err(HeadSplitGemm),
+        };
+        Ok((disk, shard))
+    }
+
+    /// ⭐ THE SLICE LAW'S ONE STATEMENT, PER ROW: local row `i` of rank `rank`'s share
+    /// reads this run of the full source — `None` for the rows that read nothing (a
+    /// `Partial` off rank 0, a block law's rank past the extent). The share is
+    /// `local_extents` rows of its local cols, row `i` landing at `i · local cols`:
+    /// together the two facts are every cut, share and stream form of the law.
+    pub fn row_run<T: World>(
+        self,
+        s: SourceShape,
+        rank: Rank<T>,
+        local_row: usize,
+    ) -> Option<RowRun> {
+        let (rows, cols) = (s.rows.len() as usize, s.cols.len() as usize);
+        let (w, r) = (T::RANKS as usize, rank.get() as usize);
+        match self {
+            Self::Whole => Some(RowRun {
+                offset: local_row * cols,
+                len: cols,
+            }),
+            Self::Partial if r > 0 => None,
+            Self::Partial => Some(RowRun {
+                offset: local_row * cols,
+                len: cols,
+            }),
+            Self::Rows => Some(RowRun {
+                offset: (r * (rows / w) + local_row) * cols,
+                len: cols,
+            }),
+            Self::Cols => Some(RowRun {
+                offset: local_row * cols + r * (cols / w),
+                len: cols / w,
+            }),
+            Self::HeadRows { heads } => {
+                let (h, lh) = (heads.get() as usize, heads.get() as usize / w);
+                let (t, j) = (local_row / lh, local_row % lh);
+                Some(RowRun {
+                    offset: (t * h + r * lh + j) * cols,
+                    len: cols,
+                })
+            }
+            Self::ColBlocks { block } => {
+                let start = r * block.get() as usize;
+                if start >= cols {
+                    return None;
+                }
+                Some(RowRun {
+                    offset: local_row * cols + start,
+                    len: (cols - start).min(block.get() as usize),
+                })
+            }
+            Self::RowBlocks { block } => {
+                let full_row = r * block.get() as usize + local_row;
+                if full_row >= rows {
+                    return None;
+                }
+                Some(RowRun {
+                    offset: full_row * cols,
+                    len: cols,
+                })
+            }
         }
     }
 }
@@ -1342,73 +1500,30 @@ impl<const N: usize> SliceElement for [u8; N] {
 }
 
 /// THE SLICE LAW: rank `rank`'s share of a source of `shape` under `shard`. One function, read
-/// by the loader that stages a rank's weights and by [`eval_ranks`]' reference alike.
+/// by the loader that stages a rank's weights and by [`eval_ranks`]' reference alike. The law
+/// itself is [`SourceShard::row_run`], stated once per row; this is its share form — a buffer
+/// born zeros, each row's run written at its own row offset.
 pub fn slice_source<E: SliceElement, T: World>(
     full: &[E],
     shape: SourceShape,
     shard: SourceShard,
     rank: Rank<T>,
 ) -> Vec<E> {
-    let (rows, cols) = (shape.rows.len() as usize, shape.cols.len() as usize);
-    let (w, r) = (T::RANKS as usize, rank.get() as usize);
-    debug_assert_eq!(full.len(), rows * cols, "source buffer vs its shape");
-    match shard {
-        SourceShard::Whole => full.to_vec(),
-        SourceShard::Partial if r == 0 => full.to_vec(),
-        SourceShard::Partial => vec![E::ZERO; full.len()],
-        SourceShard::Rows => {
-            let lr = rows / w;
-            full[r * lr * cols..(r + 1) * lr * cols].to_vec()
-        }
-        SourceShard::Cols => {
-            let lc = cols / w;
-            (0..rows)
-                .flat_map(|i| {
-                    full[i * cols + r * lc..i * cols + (r + 1) * lc]
-                        .iter()
-                        .copied()
-                })
-                .collect()
-        }
-        SourceShard::HeadRows { heads } => {
-            let h = heads.get() as usize;
-            let lh = h / w;
-            (0..rows / h)
-                .flat_map(|t| {
-                    let first = t * h + r * lh;
-                    full[first * cols..(first + lh) * cols].iter().copied()
-                })
-                .collect()
-        }
-        SourceShard::ColBlocks { block } => {
-            let b = block.get() as usize;
-            (0..rows)
-                .flat_map(|i| {
-                    (r * b..(r + 1) * b).map(move |c| {
-                        if c < cols {
-                            full[i * cols + c]
-                        } else {
-                            E::ZERO
-                        }
-                    })
-                })
-                .collect()
-        }
-        SourceShard::RowBlocks { block } => {
-            let b = block.get() as usize;
-            (r * b..(r + 1) * b)
-                .flat_map(|i| {
-                    (0..cols).map(move |c| {
-                        if i < rows {
-                            full[i * cols + c]
-                        } else {
-                            E::ZERO
-                        }
-                    })
-                })
-                .collect()
+    debug_assert_eq!(
+        full.len(),
+        (shape.rows.len() as usize) * (shape.cols.len() as usize),
+        "source buffer vs its shape"
+    );
+    let (local_rows, local_cols) = shard.local_extents::<T>(shape);
+    let mut out = vec![E::ZERO; local_rows * local_cols];
+    for i in 0..local_rows {
+        if let Some(run) = shard.row_run(shape, rank, i) {
+            let at = i * local_cols;
+            let run = run.range();
+            out[at..at + run.len()].copy_from_slice(&full[run]);
         }
     }
+    out
 }
 
 /// ⭐ THE SLICE LAW FOR EVERY RANK AT ONCE, cut in ONE pass over `full` in SOURCE
@@ -1465,96 +1580,43 @@ impl<E: SliceElement> SliceSink<E> for Vec<E> {
 /// The slice law over any [`SliceSink`]. Each share is BORN at its full extent —
 /// the count its law computes — and only REAL runs are written into it: the block
 /// laws' zero tails come from the birth, never a write, so a sink whose zeros are
-/// the mapping's own pays nothing for them.
+/// the mapping's own pays nothing for them. The runs are walked in SOURCE ORDER —
+/// every rank's every row's [`RowRun`], sorted by its source offset — so each
+/// source element is READ exactly once however wide the world is (a `Whole` value
+/// is the one deliberate exception: every rank's share is the same run, read once
+/// per rank, exactly as `W` shares of the whole source).
 pub fn slice_source_all_ranks_into<E: SliceElement, T: World, B: SliceSink<E>>(
     full: &[E],
     shape: SourceShape,
     shard: SourceShard,
 ) -> Result<Vec<B>, B::Error> {
-    let (rows, cols) = (shape.rows.len() as usize, shape.cols.len() as usize);
-    let w = T::RANKS as usize;
-    debug_assert_eq!(full.len(), rows * cols, "source buffer vs its shape");
-    /// Every rank's share, born zeroed at one extent.
-    fn born<E: SliceElement, B: SliceSink<E>>(w: usize, len: usize) -> Result<Vec<B>, B::Error> {
-        (0..w).map(|_| B::zeroed(len)).collect()
+    debug_assert_eq!(
+        full.len(),
+        (shape.rows.len() as usize) * (shape.cols.len() as usize),
+        "source buffer vs its shape"
+    );
+    let (local_rows, local_cols) = shard.local_extents::<T>(shape);
+    let mut out: Vec<B> = Vec::with_capacity(T::RANKS as usize);
+    for _ in 0..T::RANKS {
+        out.push(B::zeroed(local_rows * local_cols)?);
     }
-    match shard {
-        SourceShard::Whole => {
-            let mut out = born::<E, B>(w, full.len())?;
-            out.iter_mut().for_each(|v| v.write(0, full));
-            Ok(out)
-        }
-        SourceShard::Partial => {
-            let mut out = born::<E, B>(w, full.len())?;
-            out[0].write(0, full);
-            Ok(out)
-        }
-        // Contiguous row blocks: each rank's share is one range of the source.
-        SourceShard::Rows => {
-            let lr = rows / w * cols;
-            let mut out = born::<E, B>(w, lr)?;
-            for (r, v) in out.iter_mut().enumerate() {
-                v.write(0, &full[r * lr..(r + 1) * lr]);
+    // Every rank's every row's run, with where it lands in that rank's share.
+    let mut runs: Vec<(usize, usize, RowRun)> = Vec::with_capacity(out.len() * local_rows);
+    for r in 0..T::RANKS as usize {
+        for i in 0..local_rows {
+            if let Some(run) = shard.row_run::<T>(shape, Rank::<T>::baked(r as u32), i) {
+                runs.push((r, i * local_cols, run));
             }
-            Ok(out)
-        }
-        // One row at a time, each rank's contiguous column block in rank order.
-        SourceShard::Cols => {
-            let lc = cols / w;
-            let mut out = born::<E, B>(w, rows * lc)?;
-            for i in 0..rows {
-                let row = &full[i * cols..(i + 1) * cols];
-                for (r, v) in out.iter_mut().enumerate() {
-                    v.write(i * lc, &row[r * lc..(r + 1) * lc]);
-                }
-            }
-            Ok(out)
-        }
-        // One token's head rows at a time, each rank's head block in rank order.
-        SourceShard::HeadRows { heads } => {
-            let h = heads.get() as usize;
-            let lh = h / w;
-            // The share's extent is the TOKENS the law walks (`rows / h`), each rank's
-            // head block of `lh` rows — the per-rank cut's own final length.
-            let mut out = born::<E, B>(w, (rows / h) * lh * cols)?;
-            for t in 0..rows / h {
-                for (r, v) in out.iter_mut().enumerate() {
-                    let first = t * h + r * lh;
-                    v.write(t * lh * cols, &full[first * cols..(first + lh) * cols]);
-                }
-            }
-            Ok(out)
-        }
-        SourceShard::ColBlocks { block } => {
-            let b = block.get() as usize;
-            let mut out = born::<E, B>(w, rows * b)?;
-            for i in 0..rows {
-                let row = &full[i * cols..(i + 1) * cols];
-                for (r, v) in out.iter_mut().enumerate() {
-                    // Rank r's block `[r·b, (r+1)·b)`, its tail past the width ZERO — the
-                    // block laws' own zero is the birth's, never read out of the source.
-                    let start = r * b;
-                    let real = cols.saturating_sub(start).min(b);
-                    if real > 0 {
-                        v.write(i * b, &row[start..start + real]);
-                    }
-                }
-            }
-            Ok(out)
-        }
-        SourceShard::RowBlocks { block } => {
-            let b = block.get() as usize;
-            let mut out = born::<E, B>(w, b * cols)?;
-            for (r, v) in out.iter_mut().enumerate() {
-                for i in r * b..(r + 1) * b {
-                    if i < rows {
-                        v.write((i - r * b) * cols, &full[i * cols..(i + 1) * cols]);
-                    }
-                }
-            }
-            Ok(out)
         }
     }
+    // Source order: stable by offset, so a source element's readers come in rank order
+    // (a `Whole` row read by every rank) and the block laws' tails never read past it.
+    runs.sort_by_key(|&(_, _, run)| run.offset);
+    for (r, at, run) in runs {
+        let run = run.range();
+        out[r].write(at, &full[run]);
+    }
+    Ok(out)
 }
 
 /// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's

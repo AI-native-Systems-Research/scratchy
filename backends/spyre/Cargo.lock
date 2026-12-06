@@ -1787,6 +1787,7 @@ dependencies = [
  "scratchy-spyre-bundle",
  "scratchy-subtile",
  "scratchy-tensors",
+ "scratchy-tp-world",
  "scratchy-triton-splice",
  "serde",
  "serde_json",
@@ -1829,6 +1830,7 @@ name = "scratchy-target-spyre-models"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "mimalloc",
  "scratchy-core-model",
  "scratchy-forward-compiler",
