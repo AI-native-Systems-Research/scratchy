@@ -10,18 +10,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use scratchy_subtile::extent::Extent;
 use scratchy_subtile::handoff::{EmbedState, LoweredDecode};
 use scratchy_subtile::ops::SubOpKind;
-use scratchy_subtile::extent::Extent;
 use scratchy_subtile::subtile_ir::{
     RopeForm, SubOp, SubtileIR, SubtileId, TensorId, TensorShape, ValidatedGraph, insert_sources,
     lower_region,
 };
-use scratchy_triton_splice::{RoutedBlockGeometry, RoutedBlockTensors};
 use scratchy_subtile::subtile_tape::lower_dag_to_tape;
 use scratchy_subtile::tape_folding::{
     FoldPattern, FusedShape, FusionTable, ModelFoldFacts, ROUTE_TAIL_STAGES, fold_tape,
 };
+use scratchy_triton_splice::{RoutedBlockGeometry, RoutedBlockTensors};
 
 /// ⭐ THE ROUTER'S NORM AND PROJECTION, STATED AS THE PLAIN OPS THEY ARE — the block's kernel takes
 /// the router logits in (the reference's boundary), so the two router ops ahead of it lower as
@@ -150,11 +150,9 @@ impl RoutedBlocks {
             .map_err(|e| format!("the routed-block fold refused the forward: {e}"))?;
         // A source op of the forward → the node of `ir` writing its output.
         let node_of = |op: usize| -> Result<SubtileId, String> {
-            let fused = fused_index
-                .get(op)
-                .copied()
-                .flatten()
-                .ok_or_else(|| format!("op {op} of a routed block has no op in the fused forward"))?;
+            let fused = fused_index.get(op).copied().flatten().ok_or_else(|| {
+                format!("op {op} of a routed block has no op in the fused forward")
+            })?;
             let tensor = *ir
                 .op_output
                 .get(fused)
@@ -309,8 +307,15 @@ impl RoutedBlocks {
             let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
             for (i, b) in buffers.iter().enumerate() {
                 let (rows, cols) = frame(first + i)?;
-                shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
-                kinds.push(LoadConst::CompilerBuffer { contents: b.contents(), rows, cols });
+                shapes.push(TensorShape {
+                    rows: Extent::lit(rows),
+                    cols: Extent::lit(cols),
+                });
+                kinds.push(LoadConst::CompilerBuffer {
+                    contents: b.contents(),
+                    rows,
+                    cols,
+                });
             }
             layout.push(buffers.len());
         }
@@ -342,10 +347,12 @@ impl RoutedBlocks {
         nodes: &RoutedBlockNodes,
     ) -> Result<RoutedBlockTensors<'a>, String> {
         let input = |id: SubtileId, k: usize| {
-            ir.nodes[id.index()]
-                .inputs
-                .get(k)
-                .ok_or_else(|| format!("the routed block's step {} states no operand {k}", id.index()))
+            ir.nodes[id.index()].inputs.get(k).ok_or_else(|| {
+                format!(
+                    "the routed block's step {} states no operand {k}",
+                    id.index()
+                )
+            })
         };
         let expert_scale = nodes
             .scores

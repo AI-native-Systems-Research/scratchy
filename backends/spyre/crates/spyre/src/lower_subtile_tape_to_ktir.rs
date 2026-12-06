@@ -1091,8 +1091,12 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
             ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
         };
-        let compiler_buffers: Vec<ktir_superdsc::ktir_node::BufferId> =
-            minted.compiler_buffers.iter().copied().map(buffer).collect();
+        let compiler_buffers: Vec<ktir_superdsc::ktir_node::BufferId> = minted
+            .compiler_buffers
+            .iter()
+            .copied()
+            .map(buffer)
+            .collect();
         scratchy_triton_splice::lower_routed_block(
             format!("moe_s{}", node.id.index()),
             g,
@@ -2869,9 +2873,9 @@ fn retile_bytes(desc: &RetileDescriptor) -> u64 {
 fn slot_holds(slot: Option<&TensorPlacement>, desc: &RetileDescriptor) -> Result<(), &'static str> {
     match slot {
         None => Err("the bake reserved no placement for the weight"),
-        Some(p) if p.size < retile_bytes(desc) => Err(
-            "the placement under-reserves the manifest's tile (aliases the next placement)",
-        ),
+        Some(p) if p.size < retile_bytes(desc) => {
+            Err("the placement under-reserves the manifest's tile (aliases the next placement)")
+        }
         Some(_) => Ok(()),
     }
 }

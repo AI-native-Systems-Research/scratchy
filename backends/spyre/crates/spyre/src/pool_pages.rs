@@ -665,7 +665,10 @@ mod tests {
         );
         let pool = of_bake(residency, context, Serves::Card);
         // A world the binary reads on the host alone runs at the context's pages, card or not.
-        assert_eq!(of_bake(residency, context, Serves::Host).get(), context.get());
+        assert_eq!(
+            of_bake(residency, context, Serves::Host).get(),
+            context.get()
+        );
         if cfg!(feature = "spyre-lower") {
             let page = PageBytes::of(residency.page()).expect("two pools cost a page");
             assert_eq!(

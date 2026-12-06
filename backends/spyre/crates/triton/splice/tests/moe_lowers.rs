@@ -90,7 +90,11 @@ fn the_persistent_entry_point_lowers_to_superdsc() {
 #[test]
 fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
     let ops = lowered(gemma_4_26b(1)).unwrap_or_else(|e| panic!("moe_gathered: {e}"));
-    eprintln!("moe_gathered at gemma-4-26b: {} descriptors {:?}", ops.len(), histogram(&ops));
+    eprintln!(
+        "moe_gathered at gemma-4-26b: {} descriptors {:?}",
+        ops.len(),
+        histogram(&ops)
+    );
     assert!(!ops.is_empty());
 }
 
@@ -113,6 +117,10 @@ fn the_persistent_entry_point_lowers_a_batch_at_gemma_4_26b_geometry() {
 #[test]
 fn the_persistent_entry_point_lowers_at_gemma_4_26b_geometry() {
     let ops = lowered(gemma_4_26b(64)).unwrap_or_else(|e| panic!("moe_persistent: {e}"));
-    eprintln!("moe_persistent at gemma-4-26b: {} descriptors {:?}", ops.len(), histogram(&ops));
+    eprintln!(
+        "moe_persistent at gemma-4-26b: {} descriptors {:?}",
+        ops.len(),
+        histogram(&ops)
+    );
     assert!(!ops.is_empty());
 }

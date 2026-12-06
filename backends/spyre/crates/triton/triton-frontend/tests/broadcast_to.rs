@@ -31,7 +31,10 @@ def bcast(x, out, N: tl.constexpr):
 }
 
 fn spec() -> codegen::KernelSpec {
-    let mut s = common::simple_spec("bcast", &[("x", "*fp16"), ("out", "*fp16"), ("N", "constexpr")]);
+    let mut s = common::simple_spec(
+        "bcast",
+        &[("x", "*fp16"), ("out", "*fp16"), ("N", "constexpr")],
+    );
     s.constexprs
         .insert("N".to_string(), triton_frontend::semantic::Val::Int(64));
     s

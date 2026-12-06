@@ -103,7 +103,10 @@ pub(crate) enum SeatMeta<'a> {
 
 impl<'a> SeatMeta<'a> {
     /// The meta this seat launches under, given the owner's.
-    pub(crate) fn or_owner(self, owner: &'a crate::spyre_types::BundleMeta) -> &'a crate::spyre_types::BundleMeta {
+    pub(crate) fn or_owner(
+        self,
+        owner: &'a crate::spyre_types::BundleMeta,
+    ) -> &'a crate::spyre_types::BundleMeta {
         match self {
             SeatMeta::Owner => owner,
             SeatMeta::Rung(m) => m,

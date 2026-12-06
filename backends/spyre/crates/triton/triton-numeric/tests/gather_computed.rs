@@ -34,7 +34,10 @@ fn spec(kernel: &str, ptrs: &[(&str, &str)]) -> KernelSpec {
     }
     let mut constexprs = HashMap::new();
     for (k, v) in [("T", T), ("E", E), ("D", D)] {
-        signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+        signature.insert(
+            k.to_string(),
+            ArgSpec::parse("constexpr").expect("constexpr"),
+        );
         constexprs.insert(k.to_string(), Val::Int(v as i128));
     }
     KernelSpec {
@@ -63,7 +66,10 @@ fn lowered(spec: &KernelSpec) -> Lowered {
         .unwrap_or_else(|e| panic!("{k}: to_ktir refused: {e}"));
     let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
         .unwrap_or_else(|e| panic!("{k}: to_ktir_emit refused: {e}"));
-    Lowered { f, compiler_buffers: m.compiler_buffers.clone() }
+    Lowered {
+        f,
+        compiler_buffers: m.compiler_buffers.clone(),
+    }
 }
 
 struct Inputs {
@@ -76,7 +82,9 @@ fn inputs() -> Inputs {
     // Every index `base + step` lands in `[0, E)`, and they repeat and skip rows.
     let base: Vec<i32> = (0..T).map(|t| ((t * 37) % 32) as i32).collect();
     let step: Vec<i32> = (0..T).map(|t| ((t * 11 + 5) % 32) as i32).collect();
-    let table: Vec<f64> = (0..E * D).map(|i| (((i * 7) % 13) as f64 - 6.0) * 0.25).collect();
+    let table: Vec<f64> = (0..E * D)
+        .map(|i| (((i * 7) % 13) as f64 - 6.0) * 0.25)
+        .collect();
     Inputs { base, step, table }
 }
 
@@ -96,8 +104,9 @@ fn expected(x: &Inputs) -> Vec<f64> {
 fn executed(l: &Lowered, x: &Inputs, own_index_buffer: bool) -> Vec<f64> {
     let f = &l.f;
     let i32b = |v: &[i32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let f16b =
-        |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
+    let f16b = |v: &[f64]| {
+        ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+    };
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let mut bound = vec![
         (i32b(&x.base), vec![T], DType::I32),
@@ -108,26 +117,51 @@ fn executed(l: &Lowered, x: &Inputs, own_index_buffer: bool) -> Vec<f64> {
     if own_index_buffer {
         bound.push((i32b(&[0; T]), vec![T], DType::I32));
     }
-    bound.extend(l.compiler_buffers.iter().map(triton_numeric::bound_compiler_buffer));
-    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
+    bound.extend(
+        l.compiler_buffers
+            .iter()
+            .map(triton_numeric::bound_compiler_buffer),
+    );
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
         .map(|(&ssa, (data, shape, dtype))| (ssa, Arg::TensorBytes { data, shape, dtype }))
         .collect();
-    let (raw, _latency) =
-        ktir_emulator::interpreter::execute_function_with_latency(f, &args, HardwareConfig::default())
-            .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
-    raw.get(&params[3]).expect("`out` is written").data.iter().map(|&v| v as f64).collect()
+    let (raw, _latency) = ktir_emulator::interpreter::execute_function_with_latency(
+        f,
+        &args,
+        HardwareConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
+    raw.get(&params[3])
+        .expect("`out` is written")
+        .data
+        .iter()
+        .map(|&v| v as f64)
+        .collect()
 }
 
 #[test]
 fn a_computed_index_is_given_one_compiler_placed_buffer() {
     let plain = lowered(&spec(
         "gather_computed",
-        &[("base", "*i32"), ("step", "*i32"), ("table", "*fp16"), ("out", "*fp16")],
+        &[
+            ("base", "*i32"),
+            ("step", "*i32"),
+            ("table", "*fp16"),
+            ("out", "*fp16"),
+        ],
     ));
-    assert_eq!(plain.compiler_buffers.len(), 1, "one computed gather, one compiler buffer");
+    assert_eq!(
+        plain.compiler_buffers.len(),
+        1,
+        "one computed gather, one compiler buffer"
+    );
     assert!(
         matches!(
             plain.compiler_buffers[0].contents(),
@@ -163,7 +197,12 @@ fn the_gathered_rows_are_the_computed_indices_rows() {
     let plain = executed(
         &lowered(&spec(
             "gather_computed",
-            &[("base", "*i32"), ("step", "*i32"), ("table", "*fp16"), ("out", "*fp16")],
+            &[
+                ("base", "*i32"),
+                ("step", "*i32"),
+                ("table", "*fp16"),
+                ("out", "*fp16"),
+            ],
         )),
         &x,
         false,
@@ -182,9 +221,18 @@ fn the_gathered_rows_are_the_computed_indices_rows() {
         &x,
         true,
     );
-    assert_eq!(plain, want, "the compiler-spilled gather differs from the host's");
-    assert_eq!(spilled, want, "the hand-spilled gather differs from the host's");
+    assert_eq!(
+        plain, want,
+        "the compiler-spilled gather differs from the host's"
+    );
+    assert_eq!(
+        spilled, want,
+        "the hand-spilled gather differs from the host's"
+    );
     // The control: a gather that read the table at its base (index 0 for every row) is wrong here.
     let at_base: Vec<f64> = (0..T * D).map(|i| 2.0 * x.table[i % D]).collect();
-    assert_ne!(want, at_base, "the inputs cannot tell a real gather from a read at the base");
+    assert_ne!(
+        want, at_base,
+        "the inputs cannot tell a real gather from a read at the base"
+    );
 }

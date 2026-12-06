@@ -767,8 +767,11 @@ pub fn fold_constant_selects(m: &mut Module) -> bool {
     fn compares(ops: &[Op], out: &mut HashMap<ValueId, (&'static str, ValueId, ValueId)>) {
         for op in ops {
             if op.name == "arith.cmpf"
-                && let ([a, b], [r], Some(Attr::Pred(p))) =
-                    (op.operands.as_slice(), op.results.as_slice(), op.attrs.get("predicate"))
+                && let ([a, b], [r], Some(Attr::Pred(p))) = (
+                    op.operands.as_slice(),
+                    op.results.as_slice(),
+                    op.attrs.get("predicate"),
+                )
             {
                 out.insert(*r, (*p, *a, *b));
             }
@@ -803,11 +806,15 @@ pub fn fold_constant_selects(m: &mut Module) -> bool {
     }
     let mut subst: HashMap<ValueId, ValueId> = HashMap::new();
     for (r, c, t, f) in sels {
-        let Some(&(p, a, b)) = cmps.get(&c) else { continue };
+        let Some(&(p, a, b)) = cmps.get(&c) else {
+            continue;
+        };
         let (Some(&(x, _)), Some(&(y, _))) = (consts.get(&a), consts.get(&b)) else {
             continue;
         };
-        let Some(holds) = cmp_predicate(p, x, y) else { continue };
+        let Some(holds) = cmp_predicate(p, x, y) else {
+            continue;
+        };
         let pick = if holds { t } else { f };
         if tys[pick.0 as usize] == tys[r.0 as usize] {
             subst.insert(r, pick);

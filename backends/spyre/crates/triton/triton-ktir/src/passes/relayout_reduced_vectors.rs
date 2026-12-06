@@ -57,9 +57,8 @@ pub fn run(module: &mut Module) -> Result<()> {
             .cloned()
             .collect()
     };
-    let per_row = |o: &Op| {
-        o.kind == OpKind::TtExpandDims && o.attr(&AttrKey::Axis) == Some(&Attr::Int(1))
-    };
+    let per_row =
+        |o: &Op| o.kind == OpKind::TtExpandDims && o.attr(&AttrKey::Axis) == Some(&Attr::Int(1));
     // A reader that takes the `[R]` values as a VECTOR: a store of them, or a gather or scatter
     // they index.
     let sink = |o: &Op| {
@@ -89,7 +88,9 @@ pub fn run(module: &mut Module) -> Result<()> {
                     return false;
                 }
                 match o.results.first() {
-                    Some(r) if o.result_type().and_then(|t| t.dims().map(|d| d.len())) == Some(1) => {
+                    Some(r)
+                        if o.result_type().and_then(|t| t.dims().map(|d| d.len())) == Some(1) =>
+                    {
                         todo.push(*r);
                     }
                     _ => return false,
@@ -117,14 +118,42 @@ pub fn run(module: &mut Module) -> Result<()> {
             appended.push((b, id));
             b
         });
-        let [c0, c_n, c_n64, c1, desc, eye, cols, col, bcast, prod, acc_a, acc_b, sum_s] = [
-            "c0", "n", "n64", "c1", "identity_desc", "identity", "cols", "col", "spread", "masked",
-            "a", "b", "ab",
+        let [
+            c0,
+            c_n,
+            c_n64,
+            c1,
+            desc,
+            eye,
+            cols,
+            col,
+            bcast,
+            prod,
+            acc_a,
+            acc_b,
+            sum_s,
+        ] = [
+            "c0",
+            "n",
+            "n64",
+            "c1",
+            "identity_desc",
+            "identity",
+            "cols",
+            "col",
+            "spread",
+            "masked",
+            "a",
+            "b",
+            "ab",
         ]
         .map(|h| module.fresh_named(h));
         let square = Shape::from(vec![n, n]);
         module.described.insert(desc, square.clone());
-        let tensor = |dims: Vec<i64>| IrType::Tensor { dims: Shape::from(dims), elem };
+        let tensor = |dims: Vec<i64>| IrType::Tensor {
+            dims: Shape::from(dims),
+            elem,
+        };
         let constant = |v: Ssa, ty: DType, x: i64| {
             Op::new(OpKind::ArithConstant)
                 .with_result(v, IrType::Scalar(ty))
@@ -141,7 +170,9 @@ pub fn run(module: &mut Module) -> Result<()> {
                     .with_result(col, tensor(vec![n, 1]))
                     .with_operands([cols])
                     .with_attr(AttrKey::Axis, Attr::Int(1)),
-                Op::new(OpKind::TtBroadcast).with_result(bcast, tensor(vec![n, n])).with_operands([col]),
+                Op::new(OpKind::TtBroadcast)
+                    .with_result(bcast, tensor(vec![n, n]))
+                    .with_operands([col]),
                 constant(c0, DType::I32, 0),
                 constant(c_n, DType::I32, n),
                 constant(c_n64, DType::I64, n),
@@ -152,7 +183,9 @@ pub fn run(module: &mut Module) -> Result<()> {
                 Op::new(OpKind::TtDescriptorLoad)
                     .with_result(eye, tensor(vec![n, n]))
                     .with_operands([desc, c0, c0]),
-                Op::new(OpKind::ArithMulf).with_result(prod, tensor(vec![n, n])).with_operands([eye, bcast]),
+                Op::new(OpKind::ArithMulf)
+                    .with_result(prod, tensor(vec![n, n]))
+                    .with_operands([eye, bcast]),
                 Op::new(OpKind::TtReduce)
                     .with_result(result, tensor(vec![n]))
                     .with_operands([prod])
@@ -182,12 +215,19 @@ pub fn run(module: &mut Module) -> Result<()> {
     };
     let args = &mut func.regions[0].args;
     for &(param, id) in &appended {
-        args.push((param, IrType::Ptr { elem: id.elem().dtype() }));
+        args.push((
+            param,
+            IrType::Ptr {
+                elem: id.elem().dtype(),
+            },
+        ));
     }
     walk::splice_many(module, edits);
-    module
-        .compiler_buffers
-        .extend(appended.into_iter().map(|(param, id)| CompilerBuffer::identity(param, id)));
+    module.compiler_buffers.extend(
+        appended
+            .into_iter()
+            .map(|(param, id)| CompilerBuffer::identity(param, id)),
+    );
     Ok(())
 }
 

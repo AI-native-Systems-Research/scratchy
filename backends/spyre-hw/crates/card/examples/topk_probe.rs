@@ -45,8 +45,11 @@ fn value(r: u32, c: u32) -> f32 {
 fn host_topk(g: Geom, c: u32, lower_first: bool) -> Vec<(f32, u32)> {
     let mut all: Vec<(f32, u32)> = (0..g.candidates).map(|r| (value(r, c), r)).collect();
     all.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then(if lower_first { a.1.cmp(&b.1) } else { b.1.cmp(&a.1) })
+        b.0.total_cmp(&a.0).then(if lower_first {
+            a.1.cmp(&b.1)
+        } else {
+            b.1.cmp(&a.1)
+        })
     });
     all.truncate(g.slots as usize);
     all
@@ -140,14 +143,18 @@ fn main() -> Result<()> {
         .ok_or_else(|| anyhow!("usage: topk_probe <work-dir> [<candidates> <slots>]"))?;
     let num = |i: usize, default: u32| -> Result<u32> {
         args.get(i).map_or(Ok(default), |s| {
-            s.parse().with_context(|| format!("argument {i}: {s:?} is not a count"))
+            s.parse()
+                .with_context(|| format!("argument {i}: {s:?} is not a count"))
         })
     };
     let g = Geom {
         candidates: num(2, 64)?,
         slots: num(3, 8)?,
     };
-    println!("topk_probe: {} candidates, {} slots, {TOKENS} tokens", g.candidates, g.slots);
+    println!(
+        "topk_probe: {} candidates, {} slots, {TOKENS} tokens",
+        g.candidates, g.slots
+    );
     // Row-major `[candidates, TOKENS]`: candidate `r`, token `c` at `r · TOKENS + c`.
     let input: Vec<u8> = (0..g.candidates)
         .flat_map(|r| (0..TOKENS).map(move |c| value(r, c)))
@@ -165,9 +172,14 @@ fn main() -> Result<()> {
                 .all(|(s, &(v, r))| at(&val, s as u32, c) == v && at(&idx, s as u32, c) == r as f32)
         })
     };
-    let card0: Vec<(f32, f32)> = (0..g.slots.min(8)).map(|s| (at(&val, s, 0), at(&idx, s, 0))).collect();
+    let card0: Vec<(f32, f32)> = (0..g.slots.min(8))
+        .map(|s| (at(&val, s, 0), at(&idx, s, 0)))
+        .collect();
     println!("token 0, card (value, index) by slot: {card0:?}");
-    println!("token 0, host lower-first: {:?}", &host_topk(g, 0, true)[..g.slots.min(8) as usize]);
+    println!(
+        "token 0, host lower-first: {:?}",
+        &host_topk(g, 0, true)[..g.slots.min(8) as usize]
+    );
     match (matches(true), matches(false)) {
         (true, _) => println!("topk_probe: descending, ties to the LOWER index (torch.topk)"),
         (false, true) => println!("topk_probe: descending, ties to the LATER index"),

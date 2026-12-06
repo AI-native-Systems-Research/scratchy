@@ -40,7 +40,13 @@ fn host_kept(c: u32, fill: f32) -> Vec<f32> {
     order.sort_by(|&a, &b| value(b, c).total_cmp(&value(a, c)).then(a.cmp(&b)));
     let chosen = &order[..SLOTS as usize];
     (0..CANDIDATES)
-        .map(|r| if chosen.contains(&r) { value(r, c) } else { fill })
+        .map(|r| {
+            if chosen.contains(&r) {
+                value(r, c)
+            } else {
+                fill
+            }
+        })
         .collect()
 }
 
@@ -160,7 +166,10 @@ fn main() -> Result<()> {
                 let got = at(r, c);
                 if got.to_bits() != want[r as usize].to_bits() && !(got == want[r as usize]) {
                     if bad < 4 {
-                        println!("{name}: token {c} candidate {r}: card {got}, host {}", want[r as usize]);
+                        println!(
+                            "{name}: token {c} candidate {r}: card {got}, host {}",
+                            want[r as usize]
+                        );
                     }
                     bad += 1;
                 }

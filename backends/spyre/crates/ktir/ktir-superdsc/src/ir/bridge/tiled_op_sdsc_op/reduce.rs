@@ -48,8 +48,14 @@ fn reduce_tile_kind(op: OpFunc) -> TileOpKind {
 /// `out_ = 576` with `coordinateMasking_: {"out": [[514, 62]]}` (sdsc_max.json).
 pub(crate) fn reduce_stick_elems(cols: u32, df: Df) -> Result<u32, String> {
     // A reduce states its stick on the fp32 or the fp16 basis.
-    let basis = if matches!(df, Df::Fp32) { Df::Fp32 } else { Df::Fp16 };
-    basis.stick_padded(cols).map_err(|e| format!("reduce width {cols}: {e}"))
+    let basis = if matches!(df, Df::Fp32) {
+        Df::Fp32
+    } else {
+        Df::Fp16
+    };
+    basis
+        .stick_padded(cols)
+        .map_err(|e| format!("reduce width {cols}: {e}"))
 }
 
 /// The reduce's SHARED `TileOp` front matter — the `[mb, out(stick), y]` iteration domain

@@ -1783,12 +1783,17 @@ pub fn store_of_result<'f>(
     op: &ktir_core::ir::Operation<'static>,
 ) -> Result<Option<StoreOfResult<'f>>, Error> {
     if let Some(store) = plain_store_of(f, op.result) {
-        return Ok(Some(StoreOfResult { store, through: None }));
+        return Ok(Some(StoreOfResult {
+            store,
+            through: None,
+        }));
     }
-    Ok(stored_through_shape(f, op)?.map(|(store, dims)| StoreOfResult {
-        store,
-        through: Some(dims),
-    }))
+    Ok(
+        stored_through_shape(f, op)?.map(|(store, dims)| StoreOfResult {
+            store,
+            through: Some(dims),
+        }),
+    )
 }
 
 /// ⭐ THE SCATTER A VALUE IS STORED THROUGH — `res`, or a shape op that moves no byte of it, written
@@ -2547,7 +2552,10 @@ fn program_equal_masks(f: &IRFunction<'static>) -> Result<EqualMasks, Error> {
         }
         let [a, b] = op.operands[..] else { continue };
         let readers = |v: Ssa| -> Vec<&ktir_core::ir::Operation<'static>> {
-            deep.iter().copied().filter(|o| o.operands.contains(&v)).collect()
+            deep.iter()
+                .copied()
+                .filter(|o| o.operands.contains(&v))
+                .collect()
         };
         let consumers = readers(res);
         // ⭐ SELECT CONDITIONS: the compare is the terminal, minted at the selects' own float format
@@ -2572,8 +2580,12 @@ fn program_equal_masks(f: &IRFunction<'static>) -> Result<EqualMasks, Error> {
                 }
                 let df = match u.op_type {
                     OpKind::ArithSelect => match u.result_type {
-                        Some(ktir_core::irtype::IrType::Tensor { elem: DType::F16, .. }) => Df::Fp16,
-                        Some(ktir_core::irtype::IrType::Tensor { elem: DType::F32, .. }) => Df::Fp32,
+                        Some(ktir_core::irtype::IrType::Tensor {
+                            elem: DType::F16, ..
+                        }) => Df::Fp16,
+                        Some(ktir_core::irtype::IrType::Tensor {
+                            elem: DType::F32, ..
+                        }) => Df::Fp32,
                         _ => return None,
                     },
                     OpKind::LinalgBroadcast
@@ -5062,12 +5074,13 @@ pub fn staggered_sources<G: ktir_core::ddl_binds::DeviceGen>(
                 let input = match raw_in.first() {
                     Some(&v) => {
                         let (src, _) = resolved(v)?;
-                        arr.get(&src).copied().unwrap_or(ElementArrangement::Standard)
+                        arr.get(&src)
+                            .copied()
+                            .unwrap_or(ElementArrangement::Standard)
                     }
                     None => ElementArrangement::Standard,
                 };
-                match ktir_core::ddl_binds::output_arrangement_over::<G>(kind.device_op(), input)
-                {
+                match ktir_core::ddl_binds::output_arrangement_over::<G>(kind.device_op(), input) {
                     Some(out) => out,
                     None => {
                         return err(format!(
@@ -5370,7 +5383,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .filter_map(|o| o.result)
             .filter(|&r| {
                 deep.iter().any(|u| {
-                    u.operands.contains(&r) && u.result.is_some_and(|x| !bcast_consumed.contains(&x))
+                    u.operands.contains(&r)
+                        && u.result.is_some_and(|x| !bcast_consumed.contains(&x))
                 })
             })
             .collect()
@@ -7034,7 +7048,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // odd window per level, and the pairing that handles it is a second law for a shape this
             // port never bakes (`J = min(32 / seqs, blocks)` over power-of-two buckets is always one).
             // `min` is exactly reassociable for the same reason `max` is.
-            let halving = matches!(kind, ReduceKind::Max | ReduceKind::Min) && blocks.is_power_of_two();
+            let halving =
+                matches!(kind, ReduceKind::Max | ReduceKind::Min) && blocks.is_power_of_two();
             // ⭐ A STORED RESULT IS WRITTEN WHERE IT IS STORED — the store's own window
             // ([`stored_region`], the main walk's reading), when it is the fold's `[rows, cols]`;
             // otherwise the fold's own minted buffer.
@@ -7837,7 +7852,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // is a dense tile. So the spray is written once as that tile, by the device's byte move
         // reading the source in the spray's mode ([`sprayed_value_materializes`]), and the
         // contraction reads the tile.
-        if matches!(program, Lowering::Node(Program::Matmul) | Lowering::BatchMatmul { .. }) {
+        if matches!(
+            program,
+            Lowering::Node(Program::Matmul) | Lowering::BatchMatmul { .. }
+        ) {
             for i in 0..per_op.len().min(named_values.len()) {
                 let Some(axis) = bcast_axes.get(i).copied().flatten() else {
                     continue;
@@ -7899,10 +7917,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 ..src
             };
             out.extend(super::lower_ktir_to_superdsc::elementwise(
-                &format!("{}: the per-row scalars `%{}` repeated", f.name, named_values[i].0),
+                &format!(
+                    "{}: the per-row scalars `%{}` repeated",
+                    f.name, named_values[i].0
+                ),
                 Elementwise::Identity,
                 &[values, column],
-                &[Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::inner(sp.count)))],
+                &[Some(BcastAxis::Y(
+                    super::lower_ktir_to_superdsc::Spray::inner(sp.count),
+                ))],
                 sym_id_base,
                 Some(layout),
             )?);
@@ -10800,7 +10823,9 @@ fn topk_scratch(
 /// and `k` slots: the tokens at whole sticks, and the slots at whole sticks
 /// ([`ktir_core::ddl_binds::topk_slots`]) — refused by name where the device pair cannot run.
 fn token_stick_extents(name: &str, rows: u32, n: u32, k: u32) -> Result<(u32, u32), Error> {
-    let word = u64::from(<crate::superdsc_opspec::Fp16 as crate::superdsc_opspec::DataFormat>::WORD_LENGTH);
+    let word = u64::from(
+        <crate::superdsc_opspec::Fp16 as crate::superdsc_opspec::DataFormat>::WORD_LENGTH,
+    );
     let Some(slots) = ktir_core::ddl_binds::topk_slots(n, k, word) else {
         return err(format!(
             "{name}: a top-{k} over {n} candidates — the device pair runs at whole sticks of both \
@@ -11304,7 +11329,13 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
     out.extend(super::lower_ktir_to_superdsc::elementwise(
         &format!("{}: the spray `%{}` materialized", f.name, value.0),
         Elementwise::Identity,
-        &[Region { is_out: false, ..src }, r],
+        &[
+            Region {
+                is_out: false,
+                ..src
+            },
+            r,
+        ],
         &[Some(axis)],
         sym_id_base,
         Some(layout),

@@ -1280,20 +1280,33 @@ pub enum Initial {
     /// int32 values.
     I32 { shape: Vec<usize>, values: Vec<i32> },
     /// float values of `elem`.
-    Float { shape: Vec<usize>, elem: FloatElem, values: Vec<f32> },
+    Float {
+        shape: Vec<usize>,
+        elem: FloatElem,
+        values: Vec<f32>,
+    },
 }
 
 impl CompilerBuffer {
     pub(crate) fn index(param: Ssa, entries: IndexEntries) -> Self {
-        Self { param, contents: BufferContents::Index(entries) }
+        Self {
+            param,
+            contents: BufferContents::Index(entries),
+        }
     }
 
     pub(crate) fn lanes(param: Ssa, ramp: LaneRamp) -> Self {
-        Self { param, contents: BufferContents::Lanes(ramp) }
+        Self {
+            param,
+            contents: BufferContents::Lanes(ramp),
+        }
     }
 
     pub(crate) fn identity(param: Ssa, id: Identity) -> Self {
-        Self { param, contents: BufferContents::Identity(id) }
+        Self {
+            param,
+            contents: BufferContents::Identity(id),
+        }
     }
 
     /// The kernel parameter this buffer binds to.
@@ -1315,21 +1328,35 @@ impl BufferContents {
         match self {
             BufferContents::Index(n) => {
                 let n = n.get() as usize;
-                Initial::I32 { shape: vec![n], values: vec![0; n] }
+                Initial::I32 {
+                    shape: vec![n],
+                    values: vec![0; n],
+                }
             }
             BufferContents::Lanes(r) => {
                 let shape = vec![r.count().get() as usize];
                 match r.elem() {
-                    None => Initial::I32 { shape, values: r.values().collect() },
-                    Some(elem) => {
-                        Initial::Float { shape, elem, values: r.values().map(|v| v as f32).collect() }
-                    }
+                    None => Initial::I32 {
+                        shape,
+                        values: r.values().collect(),
+                    },
+                    Some(elem) => Initial::Float {
+                        shape,
+                        elem,
+                        values: r.values().map(|v| v as f32).collect(),
+                    },
                 }
             }
             BufferContents::Identity(id) => {
                 let n = id.n().get() as usize;
-                let values = (0..n * n).map(|k| if k / n == k % n { 1.0 } else { 0.0 }).collect();
-                Initial::Float { shape: vec![n, n], elem: id.elem(), values }
+                let values = (0..n * n)
+                    .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
+                    .collect();
+                Initial::Float {
+                    shape: vec![n, n],
+                    elem: id.elem(),
+                    values,
+                }
             }
         }
     }
@@ -1353,7 +1380,11 @@ impl LaneRamp {
             return None;
         }
         match std::num::NonZeroU32::new((end - start) as u32) {
-            Some(len) => Some(Self { start: start as i32, len, elem: None }),
+            Some(len) => Some(Self {
+                start: start as i32,
+                len,
+                elem: None,
+            }),
             None => None,
         }
     }
@@ -1369,7 +1400,10 @@ impl LaneRamp {
         let first = self.start as i64;
         let last = first + self.len.get() as i64 - 1;
         if first.abs() <= exact && last.abs() <= exact {
-            Some(Self { elem: Some(elem), ..self })
+            Some(Self {
+                elem: Some(elem),
+                ..self
+            })
         } else {
             None
         }

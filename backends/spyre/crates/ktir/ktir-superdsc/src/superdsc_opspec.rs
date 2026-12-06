@@ -465,12 +465,14 @@ impl Df {
     /// occupies, in elements — [`StickExtent::padding`]'s law, read where the format is a value.
     /// `Err` only for an empty axis, which occupies no stick.
     pub fn stick_padded(self, logical: u32) -> Result<u32, String> {
-        ktir_core::ddl_binds::stick_padded(logical, u64::from(self.word_length())).ok_or_else(|| {
-            format!(
-                "an axis of 0 elements occupies no {}-element {self:?} stick",
-                self.elems_per_stick()
-            )
-        })
+        ktir_core::ddl_binds::stick_padded(logical, u64::from(self.word_length())).ok_or_else(
+            || {
+                format!(
+                    "an axis of 0 elements occupies no {}-element {self:?} stick",
+                    self.elems_per_stick()
+                )
+            },
+        )
     }
     /// Bytes per element (`wordLength`) — from the type-level [`DataFormat`] impl.
     pub const fn word_length(self) -> u32 {
@@ -2437,11 +2439,7 @@ impl OpFunc {
             // `summeanmaxexx2.ddl` binds the data AND the seeded accumulator — TWO inputs (the reduce
             // fixture: accum is `inputLabeledDs[1]`). The accumulator counts because these rows
             // bind it so ([`OpFunc::reduction_binding`] `Seeded`), so one data operand is the bind.
-            OpFunc::Sum
-            | OpFunc::Max
-            | OpFunc::Min
-            | OpFunc::Mean
-            | OpFunc::Exx2 => Some(2),
+            OpFunc::Sum | OpFunc::Max | OpFunc::Min | OpFunc::Mean | OpFunc::Exx2 => Some(2),
             OpFunc::QuantScalePerTokenFp8 => Some(1),
             // `unary_pipeline.ddl:16` binds clip as `([%type_fp16], [%inptensor], [%outtensor])` —
             // ONE input. Both bounds are external constants, so unlike the seeded reduces there is no
@@ -2468,11 +2466,9 @@ impl OpFunc {
     pub const fn reduction_binding(self) -> ReductionBinding {
         match self {
             // `summeanmaxexx2.ddl`: the accumulator is the output AND `inputLabeledDs[1]`.
-            OpFunc::Sum
-            | OpFunc::Max
-            | OpFunc::Min
-            | OpFunc::Mean
-            | OpFunc::Exx2 => ReductionBinding::Seeded,
+            OpFunc::Sum | OpFunc::Max | OpFunc::Min | OpFunc::Mean | OpFunc::Exx2 => {
+                ReductionBinding::Seeded
+            }
             // The contraction's K, the fused per-token scale (`quant_scale_per_token.ddl:41`, an
             // on-chip `ddl.internal_tensor`) and the top-k ring (`topk.ddl:36-37`): the running
             // state is the template's own, so the output is only the output.

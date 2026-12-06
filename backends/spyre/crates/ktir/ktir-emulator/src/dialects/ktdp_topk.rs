@@ -13,13 +13,21 @@ use crate::opkind::OpKind;
 use crate::tile::Tile;
 
 pub fn register(d: &mut Dispatch) {
-    d.register(OpKind::KtdpTopkValues, LatencyCategory::ComputeFloat, |o, c, e| {
-        topk(o, c, e, Member::Values)
-    });
-    d.register(OpKind::KtdpTopkIndices, LatencyCategory::ComputeFloat, |o, c, e| {
-        topk(o, c, e, Member::Indices)
-    });
-    d.register(OpKind::KtdpKeepByIndex, LatencyCategory::ComputeFloat, keep_by_index);
+    d.register(
+        OpKind::KtdpTopkValues,
+        LatencyCategory::ComputeFloat,
+        |o, c, e| topk(o, c, e, Member::Values),
+    );
+    d.register(
+        OpKind::KtdpTopkIndices,
+        LatencyCategory::ComputeFloat,
+        |o, c, e| topk(o, c, e, Member::Indices),
+    );
+    d.register(
+        OpKind::KtdpKeepByIndex,
+        LatencyCategory::ComputeFloat,
+        keep_by_index,
+    );
 }
 
 /// `ktdp.keep_by_index(%v, %i) {value = fill}` — each row of `v` at the lanes its row of `i` names,
@@ -32,12 +40,18 @@ fn keep_by_index(
 ) -> Result<Option<Value>, String> {
     let tile = |at: usize| match ctx.get_value(op.operands[at]) {
         Ok(Value::Tile(t)) => Ok(t.clone()),
-        other => Err(format!("ktdp.keep_by_index: operand {at} is {other:?}, not a tile")),
+        other => Err(format!(
+            "ktdp.keep_by_index: operand {at} is {other:?}, not a tile"
+        )),
     };
     let (v, i) = (tile(0)?, tile(1)?);
     let fill = match op.attr(AttrKey::Value) {
         Some(Attr::Float(f)) => *f as f32,
-        other => return Err(format!("ktdp.keep_by_index: the fill is {other:?}, not a float")),
+        other => {
+            return Err(format!(
+                "ktdp.keep_by_index: the fill is {other:?}, not a float"
+            ));
+        }
     };
     let (&[rows, n], &[i_rows, k]) = (&v.shape[..], &i.shape[..]) else {
         return Err(format!(

@@ -13,14 +13,24 @@ use triton_frontend::target::Target;
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
 
 /// The kernel's module after the passes, and its ops through the whole-function door.
-fn lowered(kernel: &str, ptrs: &[&str], consts: &[(&str, i128)]) -> (triton_ktir::ir::Module, Vec<Op>) {
+fn lowered(
+    kernel: &str,
+    ptrs: &[&str],
+    consts: &[(&str, i128)],
+) -> (triton_ktir::ir::Module, Vec<Op>) {
     let mut signature = HashMap::new();
     for p in ptrs {
-        signature.insert(p.to_string(), ArgSpec::parse("*fp16").expect("pointer spec"));
+        signature.insert(
+            p.to_string(),
+            ArgSpec::parse("*fp16").expect("pointer spec"),
+        );
     }
     let mut constexprs = HashMap::new();
     for &(k, v) in consts {
-        signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+        signature.insert(
+            k.to_string(),
+            ArgSpec::parse("constexpr").expect("constexpr"),
+        );
         constexprs.insert(k.to_string(), Val::Int(v));
     }
     let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../test-fixtures/ladder_ops.py");
@@ -34,9 +44,11 @@ fn lowered(kernel: &str, ptrs: &[&str], consts: &[(&str, i128)]) -> (triton_ktir
     let mut tt = triton_frontend::codegen::compile(&src, &spec, Target::spyre())
         .unwrap_or_else(|e| panic!("{kernel}: front end: {e}"));
     triton_frontend::opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("{kernel}: make_ttir: {e}"));
-    let mut m = triton_ktir::from_ttir::convert(&tt).unwrap_or_else(|e| panic!("{kernel}: from_ttir: {e}"));
+    let mut m =
+        triton_ktir::from_ttir::convert(&tt).unwrap_or_else(|e| panic!("{kernel}: from_ttir: {e}"));
     triton_ktir::make_ktir(&mut m, &[1]).unwrap_or_else(|e| panic!("{kernel}: make_ktir: {e}"));
-    triton_ktir::passes::to_ktir::run(&mut m, &[1]).unwrap_or_else(|e| panic!("{kernel}: to_ktir: {e}"));
+    triton_ktir::passes::to_ktir::run(&mut m, &[1])
+        .unwrap_or_else(|e| panic!("{kernel}: to_ktir: {e}"));
     // `Program::Sample` is the label the case table's probes ride to the whole-function walk; the
     // walk reads no fact off it.
     let node = triton_ktir_superdsc::node_for(&m, Program::Sample)
@@ -80,7 +92,11 @@ const RN: &[(&str, i128)] = &[("R", 64), ("N", 64)];
 #[test]
 fn a_narrow_over_the_widens_stagger_is_standard() {
     let (_, ops) = lowered("widen_exp_narrow", &["x", "out"], RN);
-    assert_eq!(funcs(&ops), ["exp", "mul"], "the island's exp, then the product");
+    assert_eq!(
+        funcs(&ops),
+        ["exp", "mul"],
+        "the island's exp, then the product"
+    );
 }
 
 /// A transpose of 25 rows copies them into a 64-row buffer and transposes whole sticks; a whole
@@ -88,12 +104,38 @@ fn a_narrow_over_the_widens_stagger_is_standard() {
 #[test]
 fn a_transpose_of_rows_under_a_stick_transposes_a_padded_copy() {
     let count = |f: &[String], op: &str| f.iter().filter(|g| *g == op).count();
-    let short = funcs(&lowered("transpose_short_rows", &["x", "out"], &[("R", 25), ("N", 64)]).1);
+    let short = funcs(
+        &lowered(
+            "transpose_short_rows",
+            &["x", "out"],
+            &[("R", 25), ("N", 64)],
+        )
+        .1,
+    );
     assert_eq!(count(&short, "identity"), 1, "one padded copy: {short:?}");
-    assert_eq!(count(&short, "ReStickifyOpHBM"), 1, "one transpose: {short:?}");
-    let whole = funcs(&lowered("transpose_short_rows", &["x", "out"], &[("R", 64), ("N", 64)]).1);
-    assert_eq!(count(&whole, "identity"), 0, "a whole stick of rows needs no copy: {whole:?}");
-    assert_eq!(count(&whole, "ReStickifyOpHBM"), 1, "one transpose: {whole:?}");
+    assert_eq!(
+        count(&short, "ReStickifyOpHBM"),
+        1,
+        "one transpose: {short:?}"
+    );
+    let whole = funcs(
+        &lowered(
+            "transpose_short_rows",
+            &["x", "out"],
+            &[("R", 64), ("N", 64)],
+        )
+        .1,
+    );
+    assert_eq!(
+        count(&whole, "identity"),
+        0,
+        "a whole stick of rows needs no copy: {whole:?}"
+    );
+    assert_eq!(
+        count(&whole, "ReStickifyOpHBM"),
+        1,
+        "one transpose: {whole:?}"
+    );
 }
 
 /// One ramp read at two types is staged once per type: an fp16 lane buffer and an fp32 one.
@@ -109,7 +151,11 @@ fn a_ramp_read_at_two_types_is_staged_at_each() {
         })
         .collect();
     elems.sort();
-    assert_eq!(elems, ["Some(F16)", "Some(F32)"], "one lane buffer per type the ramp is read at");
+    assert_eq!(
+        elems,
+        ["Some(F16)", "Some(F32)"],
+        "one lane buffer per type the ramp is read at"
+    );
 }
 
 /// The relayout a row reduction read as a vector takes: the identity multiply, then the fold of
@@ -180,7 +226,11 @@ fn a_row_topk_is_the_devices_topk_pair() {
 /// One row: the same pair, its rows padded to a stick of tokens.
 #[test]
 fn a_one_row_topk_is_the_devices_topk_pair() {
-    let (_, ops) = lowered("row_topk", &["x", "vals", "idxs"], &[("R", 1), ("N", 128), ("K", 8)]);
+    let (_, ops) = lowered(
+        "row_topk",
+        &["x", "vals", "idxs"],
+        &[("R", 1), ("N", 128), ("K", 8)],
+    );
     let want: Vec<&str> = [topk_member("topkvalue"), topk_member("topkindex")].concat();
     assert_eq!(funcs(&ops), want);
 }
@@ -206,7 +256,11 @@ fn rounds_that_are_not_the_devices_topk_lower_op_by_op() {
 /// pair member, then the keep — its values and lanes onto the token stick, the kept values off it.
 #[test]
 fn a_keep_of_the_lanes_taken_is_the_devices_keepbyindex() {
-    let (_, ops) = lowered("row_topk_keep", &["x", "out"], &[("R", 64), ("N", 128), ("K", 8)]);
+    let (_, ops) = lowered(
+        "row_topk_keep",
+        &["x", "out"],
+        &[("R", 64), ("N", 128), ("K", 8)],
+    );
     let want: Vec<&str> = [
         &topk_member("topkindex")[..],
         &[
@@ -227,9 +281,18 @@ fn a_keep_of_the_lanes_taken_is_the_devices_keepbyindex() {
 /// A keep at another constant than the rounds mark is no keep of the lanes taken: op by op.
 #[test]
 fn a_keep_at_another_mark_lowers_op_by_op() {
-    let f = funcs(&lowered("row_topk_keep_other_mark", &["x", "out"], &[("R", 64), ("N", 128), ("K", 2)]).1);
+    let f = funcs(
+        &lowered(
+            "row_topk_keep_other_mark",
+            &["x", "out"],
+            &[("R", 64), ("N", 128), ("K", 2)],
+        )
+        .1,
+    );
     assert!(
-        f.iter().all(|g| !g.starts_with("topk") && g != "keepbyindex") && f.iter().any(|g| g == "max"),
+        f.iter()
+            .all(|g| !g.starts_with("topk") && g != "keepbyindex")
+            && f.iter().any(|g| g == "max"),
         "{f:?}"
     );
 }
@@ -267,13 +330,21 @@ fn a_max_over_a_broadcast_axis_is_the_column() {
 #[test]
 fn a_row_minimum_is_the_devices_min() {
     let (_, ops) = lowered("row_min", &["x", "out"], RN);
-    assert_eq!(funcs(&ops), ["min", "sub"], "the row minimum, then the per-row subtract");
+    assert_eq!(
+        funcs(&ops),
+        ["min", "sub"],
+        "the row minimum, then the per-row subtract"
+    );
 }
 
 #[test]
 fn a_lane_ramp_read_as_fp16_is_a_float_constant_buffer() {
     let (m, ops) = lowered("lane_ramp_row", &["x", "out"], RN);
-    assert_eq!(funcs(&ops), ["add"], "the ramp is a load; the convert folded away");
+    assert_eq!(
+        funcs(&ops),
+        ["add"],
+        "the ramp is a load; the convert folded away"
+    );
     assert_eq!(m.compiler_buffers.len(), 1, "one staged ramp");
 }
 
@@ -298,13 +369,21 @@ fn a_broadcast_a_contraction_reads_is_materialized_by_the_byte_move() {
         &[("B", 4), ("M", 4), ("K", 64), ("N", 64)],
     );
     let f = funcs(&ops);
-    assert_eq!(f.first().map(String::as_str), Some("identity"), "the spray, written once: {f:?}");
+    assert_eq!(
+        f.first().map(String::as_str),
+        Some("identity"),
+        "the spray, written once: {f:?}"
+    );
     assert!(f.len() > 1, "then the contraction: {f:?}");
 }
 
 #[test]
 fn a_per_row_scalar_repeated_in_a_row_is_a_repeated_column() {
-    let (_, ops) = lowered("row_scalars_inner", &["v", "w", "out"], &[("K", 8), ("G", 4), ("N", 64)]);
+    let (_, ops) = lowered(
+        "row_scalars_inner",
+        &["v", "w", "out"],
+        &[("K", 8), ("G", 4), ("N", 64)],
+    );
     let f = funcs(&ops);
     assert_eq!(
         f,
@@ -315,7 +394,11 @@ fn a_per_row_scalar_repeated_in_a_row_is_a_repeated_column() {
 
 #[test]
 fn each_trips_table_row_is_a_row_vector_at_its_row() {
-    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 64), ("E", 4), ("N", 64)]);
+    let (_, ops) = lowered(
+        "route_rows",
+        &["x", "r", "out"],
+        &[("T", 64), ("E", 4), ("N", 64)],
+    );
     let f = funcs(&ops);
     // Each trip: its row as a column (`I · v` folded), the per-row multiply, the accumulate (the
     // first trip's accumulate is into the zeros, folded away).
@@ -344,21 +427,33 @@ fn two_stick_route_rows() -> Vec<&'static str> {
 /// column at a time, each column reading the row at its own offset.
 #[test]
 fn each_trips_table_row_wider_than_a_stick_is_read_at_its_row() {
-    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 128), ("E", 4), ("N", 64)]);
+    let (_, ops) = lowered(
+        "route_rows",
+        &["x", "r", "out"],
+        &[("T", 128), ("E", 4), ("N", 64)],
+    );
     assert_eq!(funcs(&ops), two_stick_route_rows());
 }
 
 /// A table row whose last stick is partial: the spray runs at the row's stored, stick-padded width.
 #[test]
 fn each_trips_table_row_ending_inside_a_stick_sprays_its_padded_width() {
-    let (_, ops) = lowered("route_rows", &["x", "r", "out"], &[("T", 80), ("E", 4), ("N", 64)]);
+    let (_, ops) = lowered(
+        "route_rows",
+        &["x", "r", "out"],
+        &[("T", 80), ("E", 4), ("N", 64)],
+    );
     assert_eq!(funcs(&ops), two_stick_route_rows());
 }
 
 #[test]
 fn one_computed_index_has_one_home_for_every_gather_of_it() {
     // The int door's own width: 64 entries, the device width its tiles plan at.
-    let (m, _) = lowered("shared_index", &["a", "b", "out"], &[("V", 128), ("R", 64), ("N", 64)]);
+    let (m, _) = lowered(
+        "shared_index",
+        &["a", "b", "out"],
+        &[("V", 128), ("R", 64), ("N", 64)],
+    );
     let indices = m
         .compiler_buffers
         .iter()
@@ -370,5 +465,9 @@ fn one_computed_index_has_one_home_for_every_gather_of_it() {
 #[test]
 fn a_stored_leading_fold_writes_the_parameter_it_is_stored_to() {
     let (_, ops) = lowered("fold_to_store", &["x", "out"], &[("J", 4), ("N", 64)]);
-    assert_eq!(funcs(&ops), ["maximum", "maximum"], "J = 4 halves in two levels");
+    assert_eq!(
+        funcs(&ops),
+        ["maximum", "maximum"],
+        "J = 4 halves in two levels"
+    );
 }

@@ -1334,9 +1334,10 @@ pub fn output_arrangement_over<G: DeviceGen>(
 ) -> Option<ElementArrangement> {
     match input {
         ElementArrangement::Standard => Some(output_arrangement::<G>(op)),
-        staggered if G::ARRANGEMENT_INVERSES
-            .iter()
-            .any(|r| r.op == op && r.undoes == staggered) =>
+        staggered
+            if G::ARRANGEMENT_INVERSES
+                .iter()
+                .any(|r| r.op == op && r.undoes == staggered) =>
         {
             Some(ElementArrangement::Standard)
         }
@@ -1473,12 +1474,18 @@ mod tests {
             output_arrangement_over::<Gen1>(DeviceOp::Fp32ToDl16, st),
             Some(ElementArrangement::Standard)
         );
-        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, st), None);
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, st),
+            None
+        );
         assert_eq!(
             output_arrangement_over::<Gen1>(DeviceOp::Fp32ToInt32, st),
             Some(ElementArrangement::Dl16ToFp32)
         );
-        assert_eq!(output_arrangement_over::<Gen1>(DeviceOp::Int32ToFp32, st), None);
+        assert_eq!(
+            output_arrangement_over::<Gen1>(DeviceOp::Int32ToFp32, st),
+            None
+        );
         // A standard input reads the op's own row.
         assert_eq!(
             output_arrangement_over::<Gen1>(DeviceOp::Dl16ToFp32, ElementArrangement::Standard),

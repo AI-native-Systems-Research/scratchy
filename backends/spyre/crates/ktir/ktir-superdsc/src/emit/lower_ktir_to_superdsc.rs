@@ -2831,7 +2831,9 @@ pub fn elementwise_df<T: crate::collective::Tp>(
         let in_names: Vec<String> = ins.iter().map(|x| x.name()).collect();
         let in_refs: Vec<&str> = in_names.iter().map(|s| s.as_str()).collect();
         let out_ext = StickExtent::<Fp16>::padding(cols)
-            .map_err(|message| Error { message: format!("Elementwise({kind:?}) {name}: {message}") })?
+            .map_err(|message| Error {
+                message: format!("Elementwise({kind:?}) {name}: {message}"),
+            })?
             .extent();
         let tile_op = pointwise_tile_op(rows_e, out_ext, Extent::lit(1), arity as u32 + 1);
         let op = assemble_pointwise_seeded_from_tile(
@@ -2854,7 +2856,9 @@ pub fn elementwise_df<T: crate::collective::Tp>(
     let stored = |c: u32| -> Result<u32, Error> {
         if padded {
             Ok(StickExtent::<Fp16>::padding(c)
-                .map_err(|message| Error { message: format!("Elementwise({kind:?}) {name}: {message}") })?
+                .map_err(|message| Error {
+                    message: format!("Elementwise({kind:?}) {name}: {message}"),
+                })?
                 .extent()
                 .get())
         } else {
@@ -6796,7 +6800,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // `[b, m, k] × [b, k, n] → [b, m, n]`, each extent the region's it is read from.
     let dims = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::BatchDims {
         batch: batch_e,
-        m: if shared { a.v_rows } else { a.v_rows.per(batch_e) },
+        m: if shared {
+            a.v_rows
+        } else {
+            a.v_rows.per(batch_e)
+        },
         n: out.v_cols,
         k: a.v_cols,
     };
@@ -6880,7 +6888,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         BatchFrame::HeadsInner { .. } => {
             return err(format!(
                 "{name}: a query-row-major activation has no per-batch rows of its own"
-            ))
+            ));
         }
     };
     let mut ops = Vec::with_capacity(batch as usize);
@@ -7330,7 +7338,13 @@ fn off_token_stick<T: crate::collective::Tp>(
     let (rows, w) = (out.r_len.get(), out.c_len.get());
     let mut ops = transpose(
         name,
-        &[Region { is_out: false, ..src }, rows_out],
+        &[
+            Region {
+                is_out: false,
+                ..src
+            },
+            rows_out,
+        ],
         sym_id_base,
         layout,
     )?;
@@ -7391,12 +7405,25 @@ pub fn topk<T: crate::collective::Tp>(
     ops.extend(elementwise(
         &format!("{name}: the slots at whole sticks"),
         Elementwise::Identity,
-        &[Region { is_out: false, ..s.slots }, landed],
+        &[
+            Region {
+                is_out: false,
+                ..s.slots
+            },
+            landed,
+        ],
         &[None],
         sym_id_base,
         layout,
     )?);
-    ops.extend(off_token_stick(name, landed, s.rows_out, out, sym_id_base, layout)?);
+    ops.extend(off_token_stick(
+        name,
+        landed,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
     Ok(ops)
 }
 
@@ -7509,7 +7536,14 @@ pub fn keep_by_index<T: crate::collective::Tp>(
             message: format!("{name}: {message}"),
         })?,
     );
-    ops.extend(off_token_stick(name, s.kept, s.rows_out, out, sym_id_base, layout)?);
+    ops.extend(off_token_stick(
+        name,
+        s.kept,
+        s.rows_out,
+        out,
+        sym_id_base,
+        layout,
+    )?);
     Ok(ops)
 }
 

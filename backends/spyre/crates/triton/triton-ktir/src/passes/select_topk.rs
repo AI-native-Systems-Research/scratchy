@@ -72,19 +72,27 @@ pub fn run(module: &mut Module) -> Result<()> {
     let mut edits: Vec<(OpPath, Vec<Op>)> = Vec::new();
     let mut erased: BTreeSet<OpPath> = BTreeSet::new();
     for c in chains {
-        for (out, kind) in [(c.values, OpKind::KtdpTopkValues), (c.indices, OpKind::KtdpTopkIndices)] {
+        for (out, kind) in [
+            (c.values, OpKind::KtdpTopkValues),
+            (c.indices, OpKind::KtdpTopkIndices),
+        ] {
             let Some((path, ty)) = out else { continue };
             let elem = ty.elem().expect("a slot write is a tensor");
             let dims = ty.dims().expect("a slot write is a tensor").to_vec();
             let result = walk::at(module, &path).expect("path").results[0];
-            let at_x = IrType::Tensor { dims: dims.clone().into(), elem: c.x_elem };
+            let at_x = IrType::Tensor {
+                dims: dims.clone().into(),
+                elem: c.x_elem,
+            };
             let ops = if elem == c.x_elem {
                 vec![Op::new(kind).with_result(result, at_x).with_operands([c.x])]
             } else {
                 let narrow = module.fresh_named("topk");
                 vec![
                     Op::new(kind).with_result(narrow, at_x).with_operands([c.x]),
-                    Op::new(OpKind::ArithExtf).with_result(result, ty.clone()).with_operands([narrow]),
+                    Op::new(OpKind::ArithExtf)
+                        .with_result(result, ty.clone())
+                        .with_operands([narrow]),
                 ]
             };
             erased.insert(path.clone());
@@ -94,10 +102,15 @@ pub fn run(module: &mut Module) -> Result<()> {
         if let Some(kp) = c.keep {
             let rows = kp.ty.dims().expect("a keep is a tensor")[0];
             let lanes = module.fresh_named("topk");
-            let at_lanes = IrType::Tensor { dims: vec![rows, kp.slots].into(), elem: c.x_elem };
+            let at_lanes = IrType::Tensor {
+                dims: vec![rows, kp.slots].into(),
+                elem: c.x_elem,
+            };
             let result = walk::at(module, &kp.path).expect("path").results[0];
             let ops = vec![
-                Op::new(OpKind::KtdpTopkIndices).with_result(lanes, at_lanes).with_operands([c.x]),
+                Op::new(OpKind::KtdpTopkIndices)
+                    .with_result(lanes, at_lanes)
+                    .with_operands([c.x]),
                 Op::new(OpKind::KtdpKeepByIndex)
                     .with_result(result, kp.ty)
                     .with_operands([kp.values, lanes])
@@ -263,7 +276,11 @@ impl<'m> Prog<'m> {
             return None;
         }
         let body = &o.regions.first()?.ops;
-        let combines = body.iter().filter(|b| b.kind != OpKind::TtReduceReturn).count() == 1
+        let combines = body
+            .iter()
+            .filter(|b| b.kind != OpKind::TtReduceReturn)
+            .count()
+            == 1
             && body.iter().any(|b| &b.kind == combine);
         combines.then(|| o.operands[0])
     }
@@ -355,7 +372,14 @@ impl<'m> Prog<'m> {
         };
         let x_ty = self.op(x)?.result_type()?;
         (x_ty.dims()?.len() == 2 && x_ty.dims()?[1] == lanes).then_some(())?;
-        Some(Round { x, lanes, m, i, taken_in, ops })
+        Some(Round {
+            x,
+            lanes,
+            m,
+            i,
+            taken_in,
+            ops,
+        })
     }
 
     /// The slot write of `v`'s row vector, if `w` is one.
@@ -378,7 +402,16 @@ impl<'m> Prog<'m> {
             .into_iter()
             .find_map(|(s, k)| Some((self.ramp(s)?.0, self.splat(k)?)))?;
         ops.extend(spread_ops);
-        Some((v, Write { slot, slots, prev, result: w, ops }))
+        Some((
+            v,
+            Write {
+                slot,
+                slots,
+                prev,
+                result: w,
+                ops,
+            },
+        ))
     }
 
     /// The marking of lane `i`, if `t` is one.
@@ -400,7 +433,15 @@ impl<'m> Prog<'m> {
         ops.extend(wi);
         ops.extend(ramp_ops);
         ops.extend(spread);
-        Some((i, Mark { c, taken_prev, result: t, ops }))
+        Some((
+            i,
+            Mark {
+                c,
+                taken_prev,
+                result: t,
+                ops,
+            },
+        ))
     }
 
     /// The keep of the marking `taken`, if `w` is one: `where(taken == c, v, fill)`, the marking
@@ -408,18 +449,28 @@ impl<'m> Prog<'m> {
     fn keep(&self, w: Ssa) -> Option<(Ssa, Keep)> {
         let (cond, values, fill) = self.select(w)?;
         let (a, b) = self.equal(cond)?;
-        let (t, c) = [(a, b), (b, a)]
-            .into_iter()
-            .find_map(|(t, c)| {
-                let c = self.splat(c)?;
-                self.splat(t).is_none().then_some((t, c))
-            })?;
+        let (t, c) = [(a, b), (b, a)].into_iter().find_map(|(t, c)| {
+            let c = self.splat(c)?;
+            self.splat(t).is_none().then_some((t, c))
+        })?;
         self.splat(fill)?;
-        let fill = self.is(fill, &OpKind::ArithConstant)?.attr(&AttrKey::Value)?.clone();
+        let fill = self
+            .is(fill, &OpKind::ArithConstant)?
+            .attr(&AttrKey::Value)?
+            .clone();
         let (taken, wt) = self.narrow(t);
         let mut ops = vec![cond];
         ops.extend(wt);
-        Some((taken, Keep { c, values, fill, result: w, ops }))
+        Some((
+            taken,
+            Keep {
+                c,
+                values,
+                fill,
+                result: w,
+                ops,
+            },
+        ))
     }
 
     fn chains(&self) -> Vec<Chain> {
@@ -476,7 +527,10 @@ impl<'m> Prog<'m> {
                 return None;
             }
             ops.extend(&round.ops);
-            for (src, out, seen) in [(round.m, &mut vals, &mut v_seen), (round.i, &mut idxs, &mut i_seen)] {
+            for (src, out, seen) in [
+                (round.m, &mut vals, &mut v_seen),
+                (round.i, &mut idxs, &mut i_seen),
+            ] {
                 let Some(ws) = writes.get(&src) else { continue };
                 let [w] = &ws[..] else { return None };
                 if w.slot != r as f64 || *slots.get_or_insert(w.slots) != w.slots {
@@ -494,7 +548,9 @@ impl<'m> Prog<'m> {
             }
             // The next round's `free` reads the marking of this round's lane, which marks the
             // lanes this round's own `free` read as taken: the zeros, at the first round.
-            let Some(mark) = marks.get(&round.i) else { break };
+            let Some(mark) = marks.get(&round.i) else {
+                break;
+            };
             let continues = match round.taken_in {
                 Some(t) => mark.taken_prev == t,
                 None => self.splat(mark.taken_prev) == Some(0.0),
@@ -543,7 +599,10 @@ impl<'m> Prog<'m> {
         }
         // The keep keeps fp16 rows of the rounds' own shape (`keepbyindex`, admitted at fp16).
         if let Some(kp) = keep {
-            let (vt, xt) = (self.op(kp.values)?.result_type()?, self.op(x)?.result_type()?);
+            let (vt, xt) = (
+                self.op(kp.values)?.result_type()?,
+                self.op(x)?.result_type()?,
+            );
             if vt.elem()? != DType::F16 || vt.dims()? != xt.dims()? {
                 return None;
             }
@@ -594,7 +653,13 @@ impl<'m> Prog<'m> {
             keep: match keep {
                 Some(kp) => {
                     let (path, ty) = at(kp.result)?;
-                    Some(Kept { path, ty, values: kp.values, fill: kp.fill.clone(), slots: i64::from(k) })
+                    Some(Kept {
+                        path,
+                        ty,
+                        values: kp.values,
+                        fill: kp.fill.clone(),
+                        slots: i64::from(k),
+                    })
                 }
                 None => None,
             },

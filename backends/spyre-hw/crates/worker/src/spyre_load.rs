@@ -2927,42 +2927,41 @@ impl SpyreWorker {
                     &'static scratchy_target_spyre::wiring::Wiring,
                     Result<SuperDscSession, String>,
                 );
-                let decode_adopted: Vec<DecodeAdopted> =
-                    std::thread::scope(|scope| {
-                        let handles: Vec<_> = decode_jobs
-                            .into_iter()
-                            .zip(decode_prepared)
-                            .map(|(job, built)| {
-                                let ss = &ss;
-                                let spill = &spill_images;
-                                let rn = job.rn;
-                                scope.spawn(move || {
-                                    (
-                                        rn,
-                                        job.rung_width,
-                                        job.wiring,
-                                        built.map_err(|(_, m)| m).and_then(|mut rs| {
-                                            adopt_from_owner(&mut rs, ss, spill)
-                                                .map_err(|e| {
-                                                    format!(
-                                                        "decode batch rung seqs={rn}: {e} — \
+                let decode_adopted: Vec<DecodeAdopted> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = decode_jobs
+                        .into_iter()
+                        .zip(decode_prepared)
+                        .map(|(job, built)| {
+                            let ss = &ss;
+                            let spill = &spill_images;
+                            let rn = job.rn;
+                            scope.spawn(move || {
+                                (
+                                    rn,
+                                    job.rung_width,
+                                    job.wiring,
+                                    built.map_err(|(_, m)| m).and_then(|mut rs| {
+                                        adopt_from_owner(&mut rs, ss, spill)
+                                            .map_err(|e| {
+                                                format!(
+                                                    "decode batch rung seqs={rn}: {e} — \
                                                          every rung the bake shipped must load"
-                                                    )
-                                                })
-                                                .map(|()| rs)
-                                        }),
-                                    )
-                                })
+                                                )
+                                            })
+                                            .map(|()| rs)
+                                    }),
+                                )
                             })
-                            .collect();
-                        handles
-                            .into_iter()
-                            .map(|h| match h.join() {
-                                Ok(r) => r,
-                                Err(p) => std::panic::resume_unwind(p),
-                            })
-                            .collect()
-                    });
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(r) => r,
+                            Err(p) => std::panic::resume_unwind(p),
+                        })
+                        .collect()
+                });
                 for (rn, seqs, wiring, adopted) in decode_adopted {
                     let sess = adopted.unwrap_or_else(|m| panic!("{m}"));
                     info!("[spyre-worker] sendnn: decode batch rung seqs={rn} ready");

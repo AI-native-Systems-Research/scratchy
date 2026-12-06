@@ -892,7 +892,10 @@ fn convert_swept_tids(node: &KtirNode) -> Result<std::collections::BTreeSet<u32>
         // answer ([`store_of_result`](ktir_superdsc::emit::whole_function::store_of_result)) — so
         // the parameter it sweeps at the device width is reserved at it.
         let written = ktir_superdsc::emit::whole_function::store_of_result(f, op)
-            .map_err(|e| crate::Error { stage: "layout", message: e.message })?
+            .map_err(|e| crate::Error {
+                stage: "layout",
+                message: e.message,
+            })?
             .and_then(|s| param_of_tile(s.store.operands.get(1).copied()));
         out.extend(read.into_iter().chain(written));
     }

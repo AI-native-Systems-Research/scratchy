@@ -47,13 +47,13 @@ use ktir_core::arena::Arena;
 use ktir_core::dtypes::DType;
 use ktir_core::ir::IRFunction;
 use ktir_core::opkind::OpKind;
-use triton_ktir::ir::{BufferContents, CompilerBuffer};
 use ktir_emulator::interpreter::Arg;
 use ktir_emulator::latency::HardwareConfig;
 use triton_frontend::codegen::{self, ArgSpec, KernelSpec};
 use triton_frontend::opt;
 use triton_frontend::semantic::Val;
 use triton_frontend::target::Target;
+use triton_ktir::ir::{BufferContents, CompilerBuffer};
 
 /// The kernel: one f16 tile in, both arange forms, one f16 tile out.
 ///
@@ -138,14 +138,20 @@ fn each_arange_is_one_lane_buffer_holding_its_ramp() {
         .collect();
     let lanes: Vec<i32> = (0..N as i32).collect();
     let off: Vec<i32> = (4..4 + N as i32).collect();
-    assert_eq!(ramps, [lanes, off], "one buffer per distinct arange, in program order, holding it");
+    assert_eq!(
+        ramps,
+        [lanes, off],
+        "one buffer per distinct arange, in program order, holding it"
+    );
     assert_eq!(
         f.arguments.len(),
         2 + buffers.len(),
         "the kernel's two parameters, then one per lane buffer"
     );
     assert!(
-        f.ops_deep().iter().all(|op| op.op_type != OpKind::TensorGenerate),
+        f.ops_deep()
+            .iter()
+            .all(|op| op.op_type != OpKind::TensorGenerate),
         "no lane vector is constructed: every one is a load of its buffer"
     );
 }
@@ -189,7 +195,11 @@ fn the_executed_kernel_computes_the_lane_vectors_exactly() {
         (encode(&vec![0.0; n]), vec![M, N], DType::F16),
     ];
     bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
-    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)

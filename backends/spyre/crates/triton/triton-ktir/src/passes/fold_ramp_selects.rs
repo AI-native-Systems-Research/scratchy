@@ -31,7 +31,9 @@ pub fn run(module: &mut Module) -> Result<()> {
         ops.iter()
             .filter(|o| o.kind == OpKind::ArithSelect)
             .filter_map(|s| {
-                let [cond, t, f] = s.operands[..] else { return None };
+                let [cond, t, f] = s.operands[..] else {
+                    return None;
+                };
                 let (holds, compare) = uniform(&op, cond)?;
                 Some((s.results[0], if holds { t } else { f }, compare))
             })
@@ -77,7 +79,10 @@ fn uniform<'m>(op: &impl Fn(Ssa) -> Option<&'m Op>, v: Ssa) -> Option<(bool, Ssa
         return None;
     };
     let [a, b] = c.operands[..] else { return None };
-    let splat = |s: Ssa| match op(s).filter(|o| o.kind == OpKind::ArithConstant)?.attr(&AttrKey::Value)? {
+    let splat = |s: Ssa| match op(s)
+        .filter(|o| o.kind == OpKind::ArithConstant)?
+        .attr(&AttrKey::Value)?
+    {
         Attr::SplatFloat(bits) => Some(bits.as_f64()),
         _ => None,
     };

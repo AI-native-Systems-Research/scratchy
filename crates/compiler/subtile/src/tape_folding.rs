@@ -978,7 +978,12 @@ impl<K: Copy + PartialEq, E: EmbedState> Folder<'_, K, E> {
                 scores,
                 kernel,
                 ..
-            } => self.routed_block(i, [unsort, matmul, act, sort, top_k, argsort, gather], scores, kernel),
+            } => self.routed_block(
+                i,
+                [unsort, matmul, act, sort, top_k, argsort, gather],
+                scores,
+                kernel,
+            ),
             FoldPattern::Route {
                 sort,
                 pre,
@@ -1615,22 +1620,42 @@ impl<K: Copy + PartialEq, E: EmbedState> Folder<'_, K, E> {
                 .in_op(j, k)?
                 .filter(|&p| self.ops.kind(p) == kind && self.absorbed[p].is_none()))
         };
-        let Some(un) = at(i, 0, unsort)? else { return Ok(()) };
-        let Some(d) = at(un, 0, matmul)? else { return Ok(()) };
-        let Some(srt) = at(un, 1, sort)? else { return Ok(()) };
-        let Some(a) = at(d, 0, act)? else { return Ok(()) };
-        let Some(g) = at(a, 0, matmul)? else { return Ok(()) };
-        let Some(u) = at(a, 1, matmul)? else { return Ok(()) };
+        let Some(un) = at(i, 0, unsort)? else {
+            return Ok(());
+        };
+        let Some(d) = at(un, 0, matmul)? else {
+            return Ok(());
+        };
+        let Some(srt) = at(un, 1, sort)? else {
+            return Ok(());
+        };
+        let Some(a) = at(d, 0, act)? else {
+            return Ok(());
+        };
+        let Some(g) = at(a, 0, matmul)? else {
+            return Ok(());
+        };
+        let Some(u) = at(a, 1, matmul)? else {
+            return Ok(());
+        };
         // Every projection reads the one sort, as its operand 1 (the routing the pair rows carry);
         // the gate and up read it as their operand 0 too (their rows).
-        let reads_sort = |j: usize, k: u8| -> Result<bool, FoldError> {
-            Ok(self.ops.in_op(j, k)? == Some(srt))
-        };
-        if !(reads_sort(d, 1)? && reads_sort(g, 0)? && reads_sort(g, 1)? && reads_sort(u, 0)? && reads_sort(u, 1)?) {
+        let reads_sort =
+            |j: usize, k: u8| -> Result<bool, FoldError> { Ok(self.ops.in_op(j, k)? == Some(srt)) };
+        if !(reads_sort(d, 1)?
+            && reads_sort(g, 0)?
+            && reads_sort(g, 1)?
+            && reads_sort(u, 0)?
+            && reads_sort(u, 1)?)
+        {
             return Ok(());
         }
-        let Some(tk) = at(srt, 1, top_k)? else { return Ok(()) };
-        let Some(arg) = at(tk, 0, argsort)? else { return Ok(()) };
+        let Some(tk) = at(srt, 1, top_k)? else {
+            return Ok(());
+        };
+        let Some(arg) = at(tk, 0, argsort)? else {
+            return Ok(());
+        };
         let logits = self.ops.in_op(arg, 0)?;
         // The scores: back from the combine's operand 1 through the `scores` steps, last first.
         let stages: Vec<SubOpKind> = scores.iter().flatten().copied().collect();
@@ -3680,10 +3705,24 @@ mod tests {
             ExpertBundle, ExpertProj, GatedAct, NumExperts, RouterBundle, SharedExpertBound, TopK,
         };
         let nz = |n| std::num::NonZeroU32::new(n).expect("nonzero");
-        let (k, experts, bundle) = (TopK::new(nz(2)), NumExperts::new(nz(4)), ExpertBundle::SwitchGlu);
+        let (k, experts, bundle) = (
+            TopK::new(nz(2)),
+            NumExperts::new(nz(4)),
+            ExpertBundle::SwitchGlu,
+        );
         let matmul = |proj, n, inputs| {
             let weight = ExpertWeight::Dense;
-            op(SubOp::ExpertMatmul { proj, n, k, weight, bundle }, 1, inputs)
+            op(
+                SubOp::ExpertMatmul {
+                    proj,
+                    n,
+                    k,
+                    weight,
+                    bundle,
+                },
+                1,
+                inputs,
+            )
         };
         let mut v = if gemma_routing {
             vec![
@@ -3692,7 +3731,13 @@ mod tests {
                 op(SubOp::RouteGatherScores, 1, vec![Ext(0), Op(1)]),
                 op(SubOp::RouteScale { scale: 0.25 }, 1, vec![Op(2)]),
                 op(SubOp::RouteSoftmax, 1, vec![Op(3)]),
-                op(SubOp::RouteExpertScale { router: RouterBundle::Gemma }, 1, vec![Op(4), Op(1), Ext(1)]),
+                op(
+                    SubOp::RouteExpertScale {
+                        router: RouterBundle::Gemma,
+                    },
+                    1,
+                    vec![Op(4), Op(1), Ext(1)],
+                ),
             ]
         } else {
             // Softmax first, then the picks of the probabilities, renormalized: the block's other
@@ -3709,14 +3754,27 @@ mod tests {
         let pick = if gemma_routing { Op(1) } else { Op(2) };
         let (gate, up, down) = (ExpertProj::Gate, ExpertProj::Up, ExpertProj::Down);
         v.extend([
-            op(SubOp::ExpertSort { experts, k, bundle }, 1, vec![Ext(2), pick]),
+            op(
+                SubOp::ExpertSort { experts, k, bundle },
+                1,
+                vec![Ext(2), pick],
+            ),
             matmul(gate, 32, vec![Op(6), Op(6), Ext(3)]),
             matmul(up, 32, vec![Op(6), Op(6), Ext(4)]),
-            op(SubOp::ExpertGatedAct { act: GatedAct::Gelu }, 1, vec![Op(7), Op(8)]),
+            op(
+                SubOp::ExpertGatedAct {
+                    act: GatedAct::Gelu,
+                },
+                1,
+                vec![Op(7), Op(8)],
+            ),
             matmul(down, 64, vec![Op(9), Op(6), Ext(5)]),
             op(SubOp::ExpertUnsort, 1, vec![Op(10), Op(6)]),
             op(
-                SubOp::ExpertCombine { hidden: 64, shared: SharedExpertBound(None) },
+                SubOp::ExpertCombine {
+                    hidden: 64,
+                    shared: SharedExpertBound(None),
+                },
                 1,
                 vec![Op(11), Op(5)],
             ),
@@ -3730,9 +3788,20 @@ mod tests {
     /// The whole block folds into its combine: every other step absorbed, each named by its role.
     #[test]
     fn a_routed_experts_block_folds_whole_into_its_combine() {
-        let (s, f) = fold(&BLOCK_SOURCES, weights(6), block_ops(true, vec![]), &[], &BLOCK_TABLE, SPLIT);
+        let (s, f) = fold(
+            &BLOCK_SOURCES,
+            weights(6),
+            block_ops(true, vec![]),
+            &[],
+            &BLOCK_TABLE,
+            SPLIT,
+        );
         let absorbed: Vec<_> = f.absorbed().collect();
-        assert_eq!(absorbed.len(), 12, "every step but the combine: {absorbed:?}");
+        assert_eq!(
+            absorbed.len(),
+            12,
+            "every step but the combine: {absorbed:?}"
+        );
         assert!(absorbed.iter().all(|&(_, into)| into == s[12]));
         let block = Fusion {
             kernel: Kern::RoutedBlock,
@@ -3755,7 +3824,14 @@ mod tests {
     /// A routing the row does not state leaves the block unclaimed: every step its own.
     #[test]
     fn a_block_whose_routing_the_row_does_not_state_is_left_unclaimed() {
-        let (s, f) = fold(&BLOCK_SOURCES, weights(6), block_ops(false, vec![]), &[], &BLOCK_TABLE, SPLIT);
+        let (s, f) = fold(
+            &BLOCK_SOURCES,
+            weights(6),
+            block_ops(false, vec![]),
+            &[],
+            &BLOCK_TABLE,
+            SPLIT,
+        );
         assert_eq!(f.absorbed().count(), 0);
         assert_eq!(f.role(s[12]), StepRole::Kept);
     }
@@ -3765,7 +3841,14 @@ mod tests {
     #[test]
     fn a_block_whose_interior_is_read_outside_is_left_unclaimed() {
         let extra = vec![op(ADD, 1, vec![Op(4), Op(4)])];
-        let (s, f) = fold(&BLOCK_SOURCES, weights(6), block_ops(true, extra), &[], &BLOCK_TABLE, SPLIT);
+        let (s, f) = fold(
+            &BLOCK_SOURCES,
+            weights(6),
+            block_ops(true, extra),
+            &[],
+            &BLOCK_TABLE,
+            SPLIT,
+        );
         assert_eq!(f.absorbed().count(), 0);
         assert_eq!(f.role(s[12]), StepRole::Kept);
     }
@@ -3774,10 +3857,20 @@ mod tests {
     /// nothing from them.
     #[test]
     fn the_block_fold_takes_nothing_the_projection_folds_took() {
-        let (s, f) = fold(&BLOCK_SOURCES, weights(6), block_ops(true, vec![]), &[], &NEIGHBOURS, SPLIT);
+        let (s, f) = fold(
+            &BLOCK_SOURCES,
+            weights(6),
+            block_ops(true, vec![]),
+            &[],
+            &NEIGHBOURS,
+            SPLIT,
+        );
         let combined = Fusion {
             kernel: Kern::ExpertCombined,
-            shape: FusedShape::ExpertCombined { unsort: s[11], down: s[10] },
+            shape: FusedShape::ExpertCombined {
+                unsort: s[11],
+                down: s[10],
+            },
         };
         assert_eq!(f.role(s[12]), StepRole::Drives(&combined));
         assert_eq!(f.role(s[0]), StepRole::Kept, "the routing stays its own");

@@ -24,9 +24,15 @@ const N: usize = 64;
 fn lowered() -> (IRFunction<'static>, Vec<CompilerBuffer>) {
     let mut signature = HashMap::new();
     for p in ["x", "y", "out"] {
-        signature.insert(p.to_string(), ArgSpec::parse("*fp16").expect("pointer spec"));
+        signature.insert(
+            p.to_string(),
+            ArgSpec::parse("*fp16").expect("pointer spec"),
+        );
     }
-    signature.insert("N".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+    signature.insert(
+        "N".to_string(),
+        ArgSpec::parse("constexpr").expect("constexpr"),
+    );
     let constexprs = HashMap::from([("N".to_string(), Val::Int(N as i128))]);
     let spec = KernelSpec {
         kernel: "row_as_column".to_string(),
@@ -52,7 +58,9 @@ fn the_reshape_is_one_identity_contraction() {
     );
     assert_eq!(f.arguments.len(), 4, "x, y, out, then the identity buffer");
     assert!(
-        f.ops_deep().iter().any(|o| o.op_type == OpKind::LinalgReduce),
+        f.ops_deep()
+            .iter()
+            .any(|o| o.op_type == OpKind::LinalgReduce),
         "the relayout is a row reduction"
     );
 }
@@ -65,9 +73,13 @@ fn the_column_holds_the_rows_values() {
     let want: Vec<f64> = (0..N * N).map(|k| y[k] * x[k / N]).collect();
     // The control: the row read as if it were already a column — the trap — is different here.
     let read_as_row: Vec<f64> = (0..N * N).map(|k| y[k] * x[k % N]).collect();
-    assert_ne!(want, read_as_row, "the inputs cannot tell a column from the row");
-    let f16b =
-        |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
+    assert_ne!(
+        want, read_as_row,
+        "the inputs cannot tell a column from the row"
+    );
+    let f16b = |v: &[f64]| {
+        ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+    };
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let mut bound = vec![
         (f16b(&x), vec![1, N], DType::F16),
@@ -75,15 +87,31 @@ fn the_column_holds_the_rows_values() {
         (f16b(&vec![0.0; N * N]), vec![N, N], DType::F16),
     ];
     bound.extend(buffers.iter().map(triton_numeric::bound_compiler_buffer));
-    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
         .map(|(&ssa, (data, shape, dtype))| (ssa, Arg::TensorBytes { data, shape, dtype }))
         .collect();
-    let (raw, _latency) =
-        ktir_emulator::interpreter::execute_function_with_latency(&f, &args, HardwareConfig::default())
-            .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
-    let got: Vec<f64> = raw.get(&params[2]).expect("`out` is written").data.iter().map(|&v| v as f64).collect();
-    assert_eq!(got, want, "the relayout's column differs from the row's values");
+    let (raw, _latency) = ktir_emulator::interpreter::execute_function_with_latency(
+        &f,
+        &args,
+        HardwareConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
+    let got: Vec<f64> = raw
+        .get(&params[2])
+        .expect("`out` is written")
+        .data
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    assert_eq!(
+        got, want,
+        "the relayout's column differs from the row's values"
+    );
 }

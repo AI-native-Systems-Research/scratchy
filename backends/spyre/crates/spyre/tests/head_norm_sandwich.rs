@@ -475,23 +475,27 @@ fn a_shared_view_folds_into_one_windowed_program_per_norm() {
             let refs: Vec<&[f32]> = srcs.iter().map(|v| v.as_slice()).collect();
             let bufs = scratchy_subtile::subtile_ir::eval_dag(&ir, &refs);
             let weight_ids = std::collections::HashSet::new();
-            let (ops, _layout) =
-                superdsc::lower_graph_to_ktir::<ktir_superdsc::collective::TpWorld<1>, _>(
-                    &ir,
-                    &weight_ids,
-                    superdsc::ActiveCap::FULL,
-                    false,
-                    superdsc_pair_of_one_request(&ir, m),
-                    scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
-                )
-                .unwrap_or_else(|e| panic!("lower the shared view (m={m}, H={heads}, D={d}): {e:?}"));
+            let (ops, _layout) = superdsc::lower_graph_to_ktir::<
+                ktir_superdsc::collective::TpWorld<1>,
+                _,
+            >(
+                &ir,
+                &weight_ids,
+                superdsc::ActiveCap::FULL,
+                false,
+                superdsc_pair_of_one_request(&ir, m),
+                scratchy_target_spyre::superdsc_bake::ModelName("fixture"),
+            )
+            .unwrap_or_else(|e| panic!("lower the shared view (m={m}, H={heads}, D={d}): {e:?}"));
             let programs: Vec<(&str, ktir_superdsc::ktir_node::Program)> = ops
                 .iter()
                 .filter_map(|e| e.ktir.as_ref().map(|k| (k.func.name, k.program)))
                 .collect();
             let windowed: Vec<&str> = programs
                 .iter()
-                .filter(|(_, p)| matches!(p, ktir_superdsc::ktir_node::Program::WindowedRmsNorm { .. }))
+                .filter(|(_, p)| {
+                    matches!(p, ktir_superdsc::ktir_node::Program::WindowedRmsNorm { .. })
+                })
                 .map(|(n, _)| *n)
                 .collect();
             assert_eq!(
@@ -536,7 +540,11 @@ fn a_shared_view_folds_into_one_windowed_program_per_norm() {
             for tid in outputs {
                 let golden = &bufs[tid as usize];
                 let got = &out[&tid];
-                assert_eq!(got.len(), golden.len(), "t{tid} width (m={m}, H={heads}, D={d})");
+                assert_eq!(
+                    got.len(),
+                    golden.len(),
+                    "t{tid} width (m={m}, H={heads}, D={d})"
+                );
                 for (i, (g, w)) in golden.iter().zip(got).enumerate() {
                     assert!(
                         (g - w).abs() <= 2e-2 * g.abs().max(1.0),
