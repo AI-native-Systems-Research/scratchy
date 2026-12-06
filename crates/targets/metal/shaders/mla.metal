@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Multi-head latent attention's kernels: the query rotation
-// (`MetalStep::MlaRopeQ`), the cache write (`MetalStep::MlaAppend`) and the
-// absorbed attention over the cache (`MetalStep::MlaAttend`).
+// (`MetalStep::MlaRopeQ`), the cache write (`MetalStep::MlaAppend`), the
+// absorbed attention over the cache (`MetalStep::MlaAttend`), and the parts of
+// its un-absorbed form (`MetalStep::MlaUnabsorbed`) this file holds: the
+// attention over the cached prefix alone, and the step's own keys' rope parts.
 //
 // The cache holds one row per token of a layer: the compressed latent
 // (LATENT lanes) then the rotated shared rope key (ROPE lanes), `ROW` wide in
@@ -45,6 +47,11 @@
 //  21 = SLICE       the matrix unit's tiled attention's: the lanes of one P @ V op
 //  22 = TG_BYTES    the tiled attention's: a threadgroup's memory
 //  23 = BLOCK_MASK  a block-table or slot-mapping entry's block index bits
+//  24 = PREFIX      the attentions attend to each sequence's cached prefix alone
+//                   (its rows before the step's own) and write each (row, head)'s
+//                   log-sum-exp of its scaled scores (natural log; -inf over no
+//                   key, whose output lanes are 0). Unset: every row up to the
+//                   query's own, no log-sum-exp.
 
 #include <metal_stdlib>
 #include "baked.h"
@@ -147,6 +154,27 @@ template <typename T>
     }
 }
 
+// ── The un-absorbed form's keys' rope parts ─────────────────────────────────
+// buffer(0) = k_pe [rows, ROPE] (the rotated shared keys `mla_append` wrote),
+// buffer(1) = k [rows, HEADS * Q_HEAD]: row `t`'s rotated key into the rope
+// part of each head of row `t` of `k`; the per-head matmuls decompress the
+// row's latent into the rest.
+// Dispatch: threadgroups (rows, 1, 1), threads (ROW_THREADS, 1, 1).
+template <typename T>
+[[kernel]] void mla_own_keys(
+    device const T* k_pe [[buffer(0)]],
+    device       T* k    [[buffer(1)]],
+    uint3 tg  [[threadgroup_position_in_grid]],
+    uint  tid [[thread_index_in_threadgroup]])
+{
+    const uint t = tg.x;
+    for (uint e = tid; e < MLA_HEADS * MLA_ROPE; e += MLA_ROW_THREADS) {
+        const uint h = e / MLA_ROPE;
+        const uint d = e % MLA_ROPE;
+        k[(t * MLA_HEADS + h) * MLA_Q_HEAD + MLA_NOPE + d] = k_pe[t * MLA_ROPE + d];
+    }
+}
+
 // ── Absorbed attention ──────────────────────────────────────────────────────
 // buffer(0) = out [rows, HEADS * LATENT], buffer(1) = q_latent [rows, HEADS *
 // LATENT], buffer(2) = q [rows, HEADS * Q_HEAD] (rotated: its rope parts are
@@ -154,10 +182,12 @@ template <typename T>
 // MAX_BLOCKS], buffer(5) / (6) = the layer's K / V chunk tables, buffer(7) =
 // cu_seqlens_q [seqs + 1], buffer(8) = the partials (PARTS > 1): per row,
 // head and partition, its softmax max, its sum, then its LATENT weighted
-// lanes, all f32.
+// lanes, all f32. buffer(9) = the log-sum-exps [rows, HEADS] f32 (PREFIX, one
+// partition).
 //
 // Row `t` of sequence `s` attends to the first `seq_used_k[s] - (cu[s + 1] -
-// 1 - t)` cached rows of `s`: its own position and every one before it. A
+// 1 - t)` cached rows of `s`: its own position and every one before it; under
+// PREFIX, the first `seq_used_k[s] - (cu[s + 1] - cu[s])`. A
 // head's score over a cached row is its latent query · the row's latent plus
 // its rope part · the row's rotated key, both scaled by SCALE.
 //
@@ -188,6 +218,7 @@ template <typename T>
     device const uint64_t* v_cache      [[buffer(6)]],
     device const uint*     cu_seqlens_q [[buffer(7)]],
     device       float*    partials     [[buffer(8)]],
+    device       float*    lse          [[buffer(9)]],
     uint3 tg   [[threadgroup_position_in_grid]],
     uint  sg   [[simdgroup_index_in_threadgroup]],
     uint  lane [[thread_index_in_simdgroup]])
@@ -199,7 +230,9 @@ template <typename T>
     while (cu_seqlens_q[seq + 1u] <= row) {
         ++seq;
     }
-    const uint kv_len = seq_used_k[seq] - (cu_seqlens_q[seq + 1u] - 1u - row);
+    const uint kv_len = MLA_PREFIX_ON
+        ? seq_used_k[seq] - (cu_seqlens_q[seq + 1u] - cu_seqlens_q[seq])
+        : seq_used_k[seq] - (cu_seqlens_q[seq + 1u] - 1u - row);
     const uint span = (kv_len + MLA_NPARTS - 1u) / MLA_NPARTS;
     const uint first = part * span;
     const uint last = min(first + span, kv_len);
@@ -293,6 +326,11 @@ template <typename T>
             partial[0] = m_all;
             partial[1] = l_all;
         }
+        if (MLA_PREFIX_ON && MLA_NPARTS == 1u && tid == 0) {
+            lse[row * MLA_HEADS + head] = l_all > 0.0f ? m_all + log(l_all) : -INFINITY;
+        }
+        // A prefix of no key weighs nothing: its lanes are 0.
+        const float rcp = MLA_PREFIX_ON && l_all == 0.0f ? 0.0f : 1.0f / l_all;
         for (uint e = tid; e < MLA_LATENT; e += 32u * MLA_SG) {
             float acc = 0.0f;
             for (uint s = 0; s < MLA_SG; ++s) {
@@ -302,7 +340,7 @@ template <typename T>
             if (MLA_NPARTS > 1u) {
                 partial[2u + e] = acc;
             } else {
-                out[(row * MLA_HEADS + head) * MLA_LATENT + e] = T(acc / l_all);
+                out[(row * MLA_HEADS + head) * MLA_LATENT + e] = T(acc * rcp);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -327,7 +365,8 @@ template <typename T>
 // the two). The heads of a row share its keys and its
 // causal limit; a query attends to the cached rows up to its row's position.
 //
-// Bindings as `mla_attend`'s, less the partials (buffer(8)).
+// Bindings as `mla_attend`'s, less the partials (buffer(8)); PREFIX as
+// `mla_attend`'s, its log-sum-exps at buffer(9).
 // Dispatch: threadgroups (ceil(rows * HEADS / (BLOCK_ROWS * BLOCKS)), 1, seqs), threads
 // (32 * BLOCKS * LATENT / WARP_LANES, 1, 1); threadgroups past a sequence's
 // queries return.
@@ -349,6 +388,7 @@ void mla_attend_tiles(
     device const uint64_t* k_cache      [[buffer(5)]],
     device const uint64_t* v_cache      [[buffer(6)]],
     device const uint*     cu_seqlens_q [[buffer(7)]],
+    device       float*    lse          [[buffer(9)]],
     uint  simd_lane_id  [[thread_index_in_simdgroup]],
     uint  simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid           [[threadgroup_position_in_grid]])
@@ -375,8 +415,9 @@ void mla_attend_tiles(
     const uint seq = tid.z;
     const uint seq_start = cu_seqlens_q[seq];
     const uint new_q = cu_seqlens_q[seq + 1u] - seq_start;
-    const uint kv_len = seq_used_k[seq];
-    const uint prefix = kv_len - new_q;
+    const uint prefix = seq_used_k[seq] - new_q;
+    // PREFIX: the cached rows before the step's own, all before every query's position.
+    const uint kv_len = MLA_PREFIX_ON ? prefix : seq_used_k[seq];
     const uint queries = new_q * MLA_HEADS;
     const uint item0 = tid.x * uint(BQ);
     if (item0 >= queries) {
@@ -600,13 +641,24 @@ void mla_attend_tiles(
         }
     }
 
+    // A prefix of no key weighs nothing: its lanes are 0, its log-sum-exp -inf.
     AccumType rcp[kRowsPT];
     for (short i = 0; i < kRowsPT; ++i) {
-        rcp[i] = 1.f / sum_score[i];
+        rcp[i] = MLA_PREFIX_ON && sum_score[i] == 0.f ? 0.f : 1.f / sum_score[i];
     }
     Otile.template row_bin_op<MulOp>(rcp);
     if (lim_rows <= 0) {
         return;
+    }
+    if (MLA_PREFIX_ON && wn == 0 && sn == 0) {
+        for (short i = 0; i < kRowsPT; ++i) {
+            const int r = int(sm) + i * kU;
+            if (r < lim_rows) {
+                lse[seq_start * MLA_HEADS + item0 + uint(tm + r)] = sum_score[i] > 0.f
+                    ? (max_score[i] + log2(sum_score[i])) * M_LN2_F
+                    : -INFINITY;
+            }
+        }
     }
     device T* o = out + (seq_start * MLA_HEADS + item0 + uint(tm)) * MLA_LATENT
         + uint(wn) * uint(DW) + uint(sm) * MLA_LATENT + uint(sn);
@@ -623,13 +675,15 @@ void mla_attend_tiles(
 
 // ── The partitions' merge ───────────────────────────────────────────────────
 // buffer(0) = out [rows, HEADS * LATENT], buffer(1) = the partials
-// `mla_attend` wrote. Each head's lanes: the PARTS partials' weighted lanes,
-// each rescaled to the head's max over them, over their sums.
+// `mla_attend` wrote, buffer(2) = the log-sum-exps (PREFIX). Each head's lanes:
+// the PARTS partials' weighted lanes, each rescaled to the head's max over them,
+// over their sums.
 // Dispatch: threadgroups (rows, HEADS, 1), threads (MERGE_THREADS, 1, 1).
 template <typename T>
 [[kernel]] void mla_attend_merge(
     device       T*     out      [[buffer(0)]],
     device const float* partials [[buffer(1)]],
+    device       float* lse      [[buffer(2)]],
     uint3 tg [[threadgroup_position_in_grid]],
     uint3 at [[thread_position_in_threadgroup]])
 {
@@ -646,13 +700,18 @@ template <typename T>
         const float mi = p[i * MLA_PARTIAL];
         l_all += mi == -INFINITY ? 0.0f : p[i * MLA_PARTIAL + 1u] * exp(mi - m_all);
     }
+    if (MLA_PREFIX_ON && tid == 0) {
+        lse[row * MLA_HEADS + head] = l_all > 0.0f ? m_all + log(l_all) : -INFINITY;
+    }
+    // A prefix of no key weighs nothing: its lanes are 0.
+    const float rcp = MLA_PREFIX_ON && l_all == 0.0f ? 0.0f : 1.0f / l_all;
     for (uint e = tid; e < MLA_LATENT; e += MLA_MERGE_THREADS) {
         float acc = 0.0f;
         for (uint i = 0; i < MLA_NPARTS; ++i) {
             const float mi = p[i * MLA_PARTIAL];
             acc += mi == -INFINITY ? 0.0f : p[i * MLA_PARTIAL + 2u + e] * exp(mi - m_all);
         }
-        out[(row * MLA_HEADS + head) * MLA_LATENT + e] = T(acc / l_all);
+        out[(row * MLA_HEADS + head) * MLA_LATENT + e] = T(acc * rcp);
     }
 }
 
@@ -660,6 +719,8 @@ SCRATCHY_KERNEL(mla_rope_q_f16, mla_rope_q<half>)
 SCRATCHY_KERNEL(mla_rope_q_bf16, mla_rope_q<bfloat>)
 SCRATCHY_KERNEL(mla_append_f16, mla_append<half>)
 SCRATCHY_KERNEL(mla_append_bf16, mla_append<bfloat>)
+SCRATCHY_KERNEL(mla_own_keys_f16, mla_own_keys<half>)
+SCRATCHY_KERNEL(mla_own_keys_bf16, mla_own_keys<bfloat>)
 SCRATCHY_KERNEL(mla_attend_f16, mla_attend<half>)
 SCRATCHY_KERNEL(mla_attend_bf16, mla_attend<bfloat>)
 SCRATCHY_KERNEL(mla_attend_tiles_f16, mla_attend_tiles<half>)

@@ -584,6 +584,12 @@ pub struct AttentionPrefillPagedConstants {
     /// NAX — each reads the slot under its own `ATTN_PAGED_SINKS` /
     /// `NAXP_SINKS` name). `None` → no slot 21, byte-identical.
     pub sinks: Option<u32>,
+    /// Own-rows mode (slot 22, `ATTN_PAGED_DENSE` / `NAXP_DENSE`): `Some(1)` attends each
+    /// sequence's own rows alone, their keys and values read token-major from the dense buffers
+    /// (keys at binding 7, values at 10 steel / 11 NAX), its softmax seeded per row from the
+    /// output's prefix attention and its log-sum-exp (binding 11 steel / 12 NAX). `None` →
+    /// byte-identical.
+    pub dense: Option<u32>,
     /// Resolved KV geometry — the compile-time continuation/span witness. Its
     /// type is only constructible via
     /// [`KvGeometry::resolve`](crate::tape::continuation_witness::KvGeometry::resolve),
@@ -614,6 +620,9 @@ impl From<AttentionPrefillPagedConstants> for Vec<ConstantValue> {
         }
         if let Some(sinks) = c.sinks {
             v.push(ConstantValue::uint(ConstSlot(21), sinks));
+        }
+        if let Some(dense) = c.dense {
+            v.push(ConstantValue::uint(ConstSlot(22), dense));
         }
         // Per-token `span_ids` index divisor from the KV-geometry witness
         // (slot 13). `== 1` = the per-token contract. Emitted for every
@@ -1302,12 +1311,17 @@ pub struct AffineHeadQmmTConstants {
     pub qmm: AffineQmmTConstants,
     pub heads: NumQHeads,
     pub in_stride: crate::tape::ids::RowStride,
+    /// Slot 7: a head's output lanes, where wider than its `n` (unset: `n`).
+    pub out_stride: Option<crate::tape::ids::RowStride>,
 }
 
 impl From<AffineHeadQmmTConstants> for Vec<ConstantValue> {
     fn from(c: AffineHeadQmmTConstants) -> Self {
         let mut v: Vec<ConstantValue> = c.qmm.into();
         v.push(ConstantValue::int(ConstSlot(6), c.heads.get() as i32));
+        if let Some(out) = c.out_stride {
+            v.push(ConstantValue::int(ConstSlot(7), out.get() as i32));
+        }
         v.push(ConstantValue::int(ConstSlot(8), c.in_stride.get() as i32));
         v
     }
@@ -1639,14 +1653,32 @@ pub enum MlaAttendKernel {
     Tiles(MlaAttendTiles),
 }
 
+/// The keys an MLA attention reads of each sequence's cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlaReach {
+    /// Every row up to its query's own: the absorbed form's whole attention.
+    Causal,
+    /// The cached prefix alone (the rows before the step's own), each `(row, head)`'s log-sum-exp
+    /// of its scaled scores written beside its output (slot 24): the un-absorbed form's attention
+    /// over the prefix, whose softmax its dense attention over the step's own rows continues.
+    Prefix,
+}
+
+/// An MLA attention's kernel and its reach.
+#[derive(Clone, Copy)]
+pub struct MlaAttend {
+    pub kernel: MlaAttendKernel,
+    pub reach: MlaReach,
+}
+
 /// `KernelId::MlaRopeQ` / `MlaAppend` / `MlaAttend` (`mla.metal`): the geometry (slots 0 to 3),
 /// the cache (4 to 6, the writer's and the attention's), and the attention's and its merge's: the
 /// softmax scale (7) and its kernel's tiling (8 to 12 a row-parallel one's, 16 to 22 a tiled
-/// one's); a row kernel's, its threads and pairing (13, 15).
+/// one's) and its reach (24); a row kernel's, its threads and pairing (13, 15).
 pub struct MlaConstants {
     pub mla: crate::tape::step::Mla,
     pub cache: Option<MlaCacheConstants>,
-    pub attend: Option<MlaAttendKernel>,
+    pub attend: Option<MlaAttend>,
     /// A row kernel's: the query rotation's and the cache write's.
     pub row: Option<MlaRowConstants>,
 }
@@ -1709,8 +1741,11 @@ impl From<MlaConstants> for Vec<ConstantValue> {
                 !crate::UNROTATED_BLOCK_BIT,
             ));
         }
-        if let Some(kernel) = c.attend {
+        if let Some(MlaAttend { kernel, reach }) = c.attend {
             v.push(ConstantValue::float(ConstSlot(7), m.scale().get()));
+            if reach == MlaReach::Prefix {
+                v.push(ConstantValue::uint(ConstSlot(24), 1));
+            }
             match kernel {
                 MlaAttendKernel::Rows(t) => {
                     v.push(ConstantValue::uint(ConstSlot(8), t.heads_per_tg.get()));

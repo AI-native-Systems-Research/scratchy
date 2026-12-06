@@ -131,6 +131,16 @@ constant uint  ATTN_PAGED_SELFONLY = ATTN_PAGED_SELFONLY_DEF ? ATTN_PAGED_SELFON
 //     Unset: the column folds away, non-sink pipelines byte-identical.
 SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_SINKS, 21);
 
+// 22  ATTN_PAGED_DENSE — MLA's un-absorbed form (`MetalStep::MlaUnabsorbed`): each sequence attends
+//     to the step's own rows of it alone, causally, their keys and values from dense buffers (K at
+//     buffer 7, V at buffer 10, each `[rows, NUM_KV_HEADS, head_dim]`, a row per row of the step),
+//     and its online softmax starts from its cached prefix's: O holds each (row, head)'s attention
+//     over the prefix, normalized, and buffer 11 its log-sum-exp (f32 `[rows, NUM_Q_HEADS]`,
+//     natural log, -inf over no key). The result is the attention over the prefix and the own rows
+//     together. Unset: the cache, byte-identical.
+SCRATCHY_CONSTANT_OPTIONAL(uint, ATTN_PAGED_DENSE, 22);
+constant constexpr bool ATTN_PAGED_DENSE_ON = ATTN_PAGED_DENSE_SET;
+
 // The tile a bake runs a steel paged attention at (`SteelTile` / `SteelWideTile`, the lowering's
 // laws): Q rows a threadgroup, keys a K-tile, warps along the Q rows and along the head dims. The
 // head dim and the page are ATTN_PAGED_HEAD_DIM / ATTN_PAGED_BLOCK_SIZE.
@@ -278,6 +288,10 @@ void attention_paged(
     // gpt-oss attention sinks (ATTN_PAGED_SINKS): the layer's
     // [num_q_heads] sink logits, model dtype. Only dereferenced when set.
     const device T*     sinks                 [[buffer(9)]],
+    // ATTN_PAGED_DENSE: the step's own rows' values, `[rows, num_kv_heads, head_dim]`, and the
+    // prefix's log-sum-exps, `[rows, num_q_heads]`.
+    const device T*     v_dense               [[buffer(10)]],
+    const device float* prefix_lse            [[buffer(11)]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -296,7 +310,8 @@ void attention_paged(
   const uint seq_start   = cu_seqlens_q[seq_idx];
   const uint seq_end     = cu_seqlens_q[seq_idx + 1];
   const uint new_q_for_seq = seq_end - seq_start;
-  const uint kv_len      = seq_used_k[seq_idx];
+  // ATTN_PAGED_DENSE: the keys are the sequence's own rows of the step (no prefix among them).
+  const uint kv_len      = ATTN_PAGED_DENSE_ON ? new_q_for_seq : seq_used_k[seq_idx];
   const uint prefix_len  = kv_len - new_q_for_seq;
   const uint q_block_base = tid.x * uint(BQ);
   const uint global_q_base = seq_start + q_block_base;
@@ -312,8 +327,14 @@ void attention_paged(
   O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
 
   const int kv_blk_stride  = int(ATTN_PAGED_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_stride = BLOCK_SIZE_ * BD;
-  const int per_token_stride = BD;
+  // Dense keys and values are row-major: a page's rows `NUM_KV_HEADS * BD` apart, a head's lanes
+  // at `kv_head_idx * BD` of each, the sequence's first at its first row of the step.
+  static_assert(!(ATTN_PAGED_DENSE_ON && (ATTN_PAGED_ROPE_ON_READ_SET || ATTN_PAGED_SINKS_SET ||
+                                         ATTN_PAGED_WINDOW > 0)),
+                "the own rows' attention is full, unroped on read and sinkless");
+  const int kv_head_stride = ATTN_PAGED_DENSE_ON ? BD : BLOCK_SIZE_ * BD;
+  const int per_token_stride = ATTN_PAGED_DENSE_ON ? int(ATTN_PAGED_NUM_KV_HEADS) * BD : BD;
+  const int dense_base = ATTN_PAGED_DENSE_ON ? int(seq_start) * per_token_stride : 0;
   const device uint* row_block_table = block_table + seq_idx * ATTN_PAGED_MAX_BLOCKS_PER_SEQ;
   // Allocated paged blocks for this sequence — the clamp bound the K/V
   // loaders use so a partial tail K-tile (BK > BLOCK_SIZE) never derefs an
@@ -412,8 +433,8 @@ void attention_paged(
   // block_table/chunk_table indirection and reads `k_scratch + lb*kv_blk_stride
   // + row_col_offset`. The scratch base is null otherwise → the byte-identical
   // chunk_table resolve. The branch folds on the ATTN_PAGED_ROR function const.
-  const device T* k_src_scratch =
-      (ATTN_PAGED_ROR != 0u) ? k_scratch : (const device T*)nullptr;
+  const device T* k_src_scratch = ATTN_PAGED_DENSE_ON ? k_scratch + dense_base
+      : (ATTN_PAGED_ROR != 0u) ? k_scratch : (const device T*)nullptr;
   KBlockLoader loader_k(
       k_cache,
       per_token_stride,
@@ -436,7 +457,8 @@ void attention_paged(
       row_block_table,
       Vs,
       simd_group_id,
-      simd_lane_id);
+      simd_lane_id,
+      ATTN_PAGED_DENSE_ON ? v_dense + dense_base : (const device T*)nullptr);
 
   const AccumType scale = static_cast<AccumType>(ATTN_PAGED_SCALE) * M_LOG2E_F;
 
@@ -505,6 +527,34 @@ void attention_paged(
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
     max_score[i] = sink_scaled;
+  }
+  // ATTN_PAGED_DENSE: the softmax starts as the prefix's — its normalized O at its max, the
+  // log-sum-exp, with a sum of 1; a prefix of no key starts nothing.
+  if (ATTN_PAGED_DENSE_ON) {
+    const device T* seed = O + (tm + sm) * Q_stride_tok + sn;
+    if (q_tile_full) {
+      Otile.template load<T, 1, 1>(seed, Q_stride_tok);
+    } else {
+      Otile.template load_safe<T, 1, 1>(
+          seed, Q_stride_tok, short2(BD - sn, int(q_tile_rows) - (tm + sm)));
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      const int row = tm + sm + i * kFragSize;
+      const float l = row < int(q_tile_rows)
+          ? prefix_lse[(global_q_base + uint(row)) * ATTN_PAGED_NUM_Q_HEADS + q_head_idx]
+          : -INFINITY;
+      const bool seeded = l != -INFINITY;
+      max_score[i] = seeded ? AccumType(l) * AccumType(M_LOG2E_F) : Limits<AccumType>::finite_min;
+      sum_score[i] = seeded ? AccumType(1) : AccumType(0);
+      STEEL_PRAGMA_UNROLL
+      for (short j = 0; j < decltype(Otile)::kTileCols; j++) {
+        STEEL_PRAGMA_UNROLL
+        for (short e = 0; e < decltype(Otile)::MMAFrag_t::kElemsPerFrag; e++) {
+          Otile.frag_at(i, j)[e] = seeded ? Otile.frag_at(i, j)[e] : AccumType(0);
+        }
+      }
+    }
   }
 
   // KV-block iteration bounds. The Q tile spans rows [q_block_base,

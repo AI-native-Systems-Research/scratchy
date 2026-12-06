@@ -830,6 +830,20 @@ impl Mla {
     pub const fn half_row(self) -> u32 {
         self.row() / 2
     }
+    /// Whether attending to `rows` causal rows of one step un-absorbed (their keys and values
+    /// decompressed per head first) takes fewer multiply-adds than attending to them absorbed. A
+    /// (query, key) pair of a head costs `2 * latent + rope` absorbed (its score over the latent
+    /// and the rotated key, its value over the latent) and `nope + rope + value` un-absorbed; a
+    /// key's decompression costs `latent * (nope + value)` a head, once. Over the step's
+    /// `rows * (rows + 1) / 2` pairs the saving passes the decompression where
+    /// `(rows + 1) * (2 * latent - nope - value) > 2 * latent * (nope + value)`.
+    pub const fn unabsorbing_pays(self, rows: u32) -> bool {
+        let (latent, split) = (
+            self.latent.get() as u64,
+            (self.nope.get() + self.value.get()) as u64,
+        );
+        2 * latent > split && (rows as u64 + 1) * (2 * latent - split) > 2 * latent * split
+    }
 }
 
 /// A DFlash2 drafter's own geometry.

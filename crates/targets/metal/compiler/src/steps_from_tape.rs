@@ -34,7 +34,9 @@ use scratchy_target_metal::op_abi::{
     GuardRun, METAL_ELIDABLE, MetalFusion, MoeWrite, metal_colour_rule, metal_guard_gates,
     moe_write, rope_append_weight_site,
 };
+use scratchy_target_metal::steel_paged::SteelPagedHead;
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
+use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
     self as st, AffineBits as Bits, AffineGroupSize as Gs, ArenaSlotIdx as Slot, HiddenSize as W,
     IntermediateSize as Inter, LayerId, MetalStep, MoeRegion, MoeRows, MoeStep,
@@ -401,11 +403,11 @@ struct ExpertRecord {
     norm: Vec<WeightSlot>,
 }
 
-/// A decode attention running its KV writer's record (`MetalFusion::RopedAttention`): both steps,
-/// touching what either touches, the writer's weight sources first.
-fn roped_attention(rope: Emission, attention: Emission) -> Emission {
-    let (r, a) = (rope.sig, attention.sig);
-    let sig = HazardSig {
+/// Two steps one command runs, `first` then `then`, touching what either touches: `first`'s KV
+/// write, `then`'s KV read and group.
+fn joined(first: HazardSig, then: HazardSig) -> HazardSig {
+    let (r, a) = (first, then);
+    HazardSig {
         reads: [r.reads, a.reads].concat(),
         writes: [r.writes, a.writes].concat(),
         kv_w: r.kv_w.or(a.kv_w),
@@ -418,7 +420,13 @@ fn roped_attention(rope: Emission, attention: Emission) -> Emission {
         group: a.group,
         metadata: false,
         result: r.result || a.result,
-    };
+    }
+}
+
+/// A decode attention running its KV writer's record (`MetalFusion::RopedAttention`): both steps,
+/// touching what either touches, the writer's weight sources first.
+fn roped_attention(rope: Emission, attention: Emission) -> Emission {
+    let sig = joined(rope.sig, attention.sig);
     let step = MetalStep::RopedAttention(Box::new(st::RopedAttention {
         writer: rope.step,
         attention: attention.step,
@@ -666,6 +674,19 @@ impl Recording<'_> {
             }
             _ => None,
         })
+    }
+
+    /// How per-head matmul `i`'s `weight` blocks are stored.
+    fn head_weight(&self, i: usize, weight: GemmWeight) -> Result<st::HeadWeight, StepRefusal> {
+        match weight {
+            GemmWeight::Dense => Ok(st::HeadWeight::Dense),
+            GemmWeight::Affine { affine } => {
+                let (group_size, bits) =
+                    self.affine(i, affine.group().get(), affine.bits().get())?;
+                Ok(st::HeadWeight::Affine { group_size, bits })
+            }
+            GemmWeight::Fp8Dynamic => Err(self.no(i, Refused::Fp8Gemm)),
+        }
     }
 
     fn weight_of(&self, i: usize) -> Result<usize, StepRefusal> {
@@ -1482,6 +1503,76 @@ impl Recording<'_> {
                 let rope = self.fused(w, last)?;
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 Ok(roped_attention(rope, attention))
+            }
+            // The MLA attention's un-absorbed form: its attention over the prefix and its
+            // unembedding, then the step's own rows' keys and values (through the query
+            // embedding's weight and the unembedding's) and their attention, at the rows of
+            // Metal's tables the fold took it at. It reads its cache writer's latents and the
+            // writer's rotated keys (its own operand 2).
+            (
+                F::UnabsorbedMla,
+                Sh::UnabsorbedMla {
+                    latent,
+                    embed,
+                    unembed,
+                    taken,
+                },
+            ) => {
+                let shape = || self.no(i, Refused::FusionShape);
+                let (l, e, u) = (
+                    self.op_at(i, latent)?,
+                    self.op_at(i, embed)?,
+                    self.op_at(i, unembed)?,
+                );
+                let attention = self.kept(i)?.ok_or_else(shape)?;
+                let unembedding = self.kept(u)?.ok_or_else(shape)?;
+                let (
+                    MetalStep::MlaAttend(q_latent, q, attended, layer, mla),
+                    MetalStep::HeadMatmul(um),
+                ) = (attention.step, unembedding.step)
+                else {
+                    return Err(shape());
+                };
+                let (latent, k_pe) = (self.colour(l)?, self.read(i, 2)?);
+                let ew = self.weight_of(e)?;
+                let embed_site = self.site(e, WeightKind::Linear, ew)?;
+                let step = MetalStep::MlaUnabsorbed(Box::new(st::MlaUnabsorbed {
+                    q_latent,
+                    q,
+                    attended,
+                    layer,
+                    mla,
+                    latent,
+                    k_pe,
+                    unembed: st::MlaUnembed {
+                        input: um.input,
+                        output: um.output,
+                        layer: um.layer,
+                        heads: um.heads,
+                        lanes: um.lanes,
+                        n: um.n,
+                    },
+                    values: QmmN::at(taken.values),
+                    keys: QmmN::at(taken.keys),
+                    head: SteelPagedHead::at(taken.head),
+                    embed: self.layer(ew),
+                }));
+                let group = attention.sig.group;
+                let mut sig = joined(attention.sig, unembedding.sig);
+                sig.group = group;
+                sig.reads.push(latent);
+                // Its own rows' keys, values and log-sum-exps pass through the op scratch.
+                sig.op_scratch = Access::Write;
+                Ok(Emission {
+                    step,
+                    gate: attention.gate,
+                    raw: None,
+                    sig,
+                    sites: [unembedding.sites, embed_site].concat(),
+                    operands: [attention.operands, unembedding.operands].concat(),
+                    weights: [attention.weights, unembedding.weights].concat(),
+                    lm_head: false,
+                })
             }
             // The combine's command — its expert fold's — computing the shared expert's gated rows
             // and the residual add as it stores each row, into the chain's last buffer.
@@ -2438,17 +2529,7 @@ impl Recording<'_> {
                 let (input, out) = (self.read(i, 0)?, out()?);
                 let in_cols = self.width(self.step_arg(i, 0)?).get();
                 let e = self.weight_of(i)?;
-                let weight = match weight {
-                    GemmWeight::Dense => st::HeadWeight::Dense,
-                    GemmWeight::Affine { affine } => {
-                        let (group_size, bits) =
-                            self.affine(i, affine.group().get(), affine.bits().get())?;
-                        st::HeadWeight::Affine { group_size, bits }
-                    }
-                    GemmWeight::Fp8Dynamic => {
-                        return Err(self.no(i, Refused::Fp8Gemm));
-                    }
-                };
+                let weight = self.head_weight(i, weight)?;
                 let lanes = st::HeadLanes::of(k, in_cols, heads.get()).ok_or_else(|| {
                     self.no(
                         i,
@@ -2474,8 +2555,12 @@ impl Recording<'_> {
                 let out = out()?;
                 let (q_latent, q, k_pe) = (self.read(i, 0)?, self.read(i, 1)?, self.read(i, 2)?);
                 let layer = LayerId(layer);
-                let step = S::MlaAttend(q_latent, q, out, layer, mla);
-                let mut e = em(step, &[q_latent, q, k_pe], &[out], Vec::new());
+                let mut e = em(
+                    S::MlaAttend(q_latent, q, out, layer, mla),
+                    &[q_latent, q, k_pe],
+                    &[out],
+                    Vec::new(),
+                );
                 e.sig.kv_r = Some(layer);
                 e
             }

@@ -23,8 +23,8 @@ use scratchy_target_metal::specialized_pipeline_cache::{
 };
 use scratchy_target_metal::tape::ids;
 use scratchy_target_metal::tape::kernel_constants::{
-    MlaAttendKernel, MlaAttendTiles, MlaAttendTiling, MlaCacheConstants, MlaConstants,
-    MlaPairing as Pairing, MlaRowConstants, MlaTileUnit,
+    MlaAttend, MlaAttendKernel, MlaAttendTiles, MlaAttendTiling, MlaCacheConstants, MlaConstants,
+    MlaPairing as Pairing, MlaReach, MlaRowConstants, MlaTileUnit,
 };
 use scratchy_target_metal::tape::lowered::MetalDtype;
 use scratchy_target_metal::tape::lowering::mla_attend_tiling;
@@ -405,6 +405,103 @@ fn head_qmm_matches_reference() {
                     c.k, c.n_head
                 ),
                 &BF16.decode(&y, c.rows * n),
+                &want,
+            );
+        }
+    }
+}
+
+/// An un-absorbed MLA prefill's decompression: every head's matmul over one shared latent row
+/// (QMM_IN_STRIDE 0) into its lanes of an `out_stride`-wide part (QMM_OUT_STRIDE), `qmm_n`
+/// reading each head's `[k, n]` block untransposed (the keys' un-rotated parts) and `qmm_t` its
+/// `[n, k]` block (the values), at the widths the decompression takes: on the simdgroup tile
+/// everywhere, and on the matrix unit's where the chip has one (its `qmm_t` writes a head's own
+/// `n` lanes, the values' part).
+#[test]
+fn head_qmm_decompresses_a_shared_latent() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let (rows, heads, k, n) = (37, 3, 128, 192);
+    let nax = detect_device().is_some_and(|di| is_nax_capable(di.profile.generation));
+    // (the matrix unit's, transposed, library, symbol stem, rows a tile, a head's output part)
+    let kernels = [
+        (false, false, "quantized_qmm", "affine_qmm_n", 32, 256),
+        (false, true, "quantized_qmm", "affine_qmm_t", 32, 256),
+        (
+            true,
+            false,
+            "quantized_qmm_nax",
+            "affine_qmm_n_nax",
+            64,
+            256,
+        ),
+        (true, true, "quantized_qmm_nax", "affine_qmm_t_nax", 64, n),
+    ];
+    let kernels = kernels.into_iter().filter(|k| nax || !k.0);
+    for (_, transposed, library, stem, tile, out_stride) in kernels {
+        for (bits, group) in [(4usize, 64usize), (8, 64)] {
+            // A block's rows: `n` of `k` codes a head transposed, else `k` of `n`.
+            let (block_rows, codes) = if transposed { (n, k) } else { (k, n) };
+            let c = HeadCase {
+                rows,
+                heads,
+                k: codes,
+                stride: codes,
+                n_head: block_rows,
+            };
+            let blocks = AffineBlocks::new(&c, bits, group);
+            let w = |h: usize, i: usize, j: usize| match transposed {
+                true => blocks.weight(h * n + j, i),
+                false => blocks.weight(h * k + i, j),
+            };
+            let x = fill(rows * k, 17);
+            let width = heads * out_stride;
+            let mut want = vec![0.0; rows * width];
+            for t in 0..rows {
+                for h in 0..heads {
+                    for j in 0..n {
+                        let dot = (0..k).map(|i| x[t * k + i] * BF16.round(w(h, i, j)));
+                        want[t * width + h * out_stride + j] = dot.sum();
+                    }
+                }
+            }
+            let symbol = match transposed {
+                true => format!("{stem}_bf16_s_bf16_gs_{group}_b_{bits}_alN_true_batch_0"),
+                false => format!("{stem}_bf16_s_bf16_gs_{group}_b_{bits}_batch_0"),
+            };
+            let symbol: &'static str = Box::leak(symbol.into_boxed_str());
+            let mut constants = vec![
+                ConstantValue::int(0, k as i32),
+                ConstantValue::int(1, n as i32),
+                ConstantValue::int(2, rows as i32),
+                ConstantValue::int(6, heads as i32),
+                ConstantValue::int(8, 0),
+            ];
+            if out_stride != n {
+                constants.push(ConstantValue::int(7, out_stride as i32));
+            }
+            let key = PipelineKey::new(library, symbol, constants);
+            let pso = baked_build(&cache, &key).expect("per-head decompression pipeline");
+            let y = common::shared_zeroed(&device, rows * width * 2);
+            if !common::dispatch_threadgroups(
+                &device,
+                &pso,
+                &[
+                    &common::shared_bytes(&device, &blocks.codes),
+                    &bf16_buf(&device, &blocks.scales),
+                    &bf16_buf(&device, &blocks.biases),
+                    &bf16_buf(&device, &x),
+                    &y,
+                ],
+                size(n.div_ceil(tile), rows.div_ceil(tile), heads),
+                size(32, 2, 2),
+            ) {
+                return;
+            }
+            assert_close(
+                &format!("decompression {stem} bits={bits}"),
+                &BF16.decode(&y, rows * width),
                 &want,
             );
         }
@@ -822,78 +919,101 @@ fn mla_attend_matches_reference() {
         (glm, 4, 8, 16),
         (glm, 2, 4, 1),
     ]) {
-        // Sequence 0: 9 cached rows, its last 3 this step's; sequence 1: 6, its last 2.
-        let case = AttendCase::new(
-            &device,
-            g,
-            (4, 2, 10, 6),
-            &[9, 6],
-            &[0, 3, 5],
-            &[vec![7, 2, 9], vec![4, 0]],
-        );
-        let (rows, max_blocks) = (case.rows, case.max_blocks);
-        let tiling = MlaAttendTiling {
-            heads_per_tg: ids::NumQHeads(heads_per_tg as u32),
-            simdgroups: ids::SimdgroupCount(simdgroups as u32),
-            parts: ids::KvPartitions(parts as u32),
-            partial: ids::PartialStride(g.latent as u32 + 2),
-            merge_threads: ids::ThreadCount(256),
-        };
-        let constants = constants(
-            MlaConstants {
-                mla: g.mla(),
-                cache: Some(case.pool.cache(g)),
-                attend: Some(MlaAttendKernel::Rows(tiling)),
-                row: None,
-            },
-            max_blocks,
-        );
-        let key = PipelineKey::new("mla", "mla_attend_bf16", constants.clone());
-        let pso = baked_build(&cache, &key).expect("mla_attend pipeline");
-        let out = common::shared_zeroed(&device, rows * g.heads * g.latent * 2);
-        let partials = common::shared_zeroed(&device, rows * g.heads * parts * (g.latent + 2) * 4);
-        if !common::dispatch_threadgroups(
-            &device,
-            &pso,
-            &[
-                &out,
-                &case.q_latent,
-                &case.q,
-                &case.seq_used,
-                &case.block_table,
-                &case.k_table,
-                &case.v_table,
-                &case.cu,
-                &partials,
-                &case.k,
-                &case.v,
-            ],
-            size(rows, g.heads / heads_per_tg, parts),
-            size(32 * simdgroups, 1, 1),
-        ) {
-            return;
-        }
-        if parts > 1 {
-            let key = PipelineKey::new("mla", "mla_attend_merge_bf16", constants);
-            let merge = baked_build(&cache, &key).expect("mla_attend_merge pipeline");
+        for reach in [MlaReach::Causal, MlaReach::Prefix] {
+            // Sequence 0: 9 cached rows, its last 3 this step's; sequence 1: 2, both this step's (no
+            // prefix).
+            let case = AttendCase::new(
+                &device,
+                g,
+                (4, 2, 10, 6),
+                &[9, 2],
+                &[0, 3, 5],
+                &[vec![7, 2, 9], vec![4, 0]],
+                reach,
+            );
+            let (rows, max_blocks) = (case.rows, case.max_blocks);
+            let tiling = MlaAttendTiling {
+                heads_per_tg: ids::NumQHeads(heads_per_tg as u32),
+                simdgroups: ids::SimdgroupCount(simdgroups as u32),
+                parts: ids::KvPartitions(parts as u32),
+                partial: ids::PartialStride(g.latent as u32 + 2),
+                merge_threads: ids::ThreadCount(256),
+            };
+            let constants = constants(
+                MlaConstants {
+                    mla: g.mla(),
+                    cache: Some(case.pool.cache(g)),
+                    attend: Some(MlaAttend {
+                        kernel: MlaAttendKernel::Rows(tiling),
+                        reach,
+                    }),
+                    row: None,
+                },
+                max_blocks,
+            );
+            let key = PipelineKey::new("mla", "mla_attend_bf16", constants.clone());
+            let pso = baked_build(&cache, &key).expect("mla_attend pipeline");
+            let out = common::shared_zeroed(&device, rows * g.heads * g.latent * 2);
+            let partials =
+                common::shared_zeroed(&device, rows * g.heads * parts * (g.latent + 2) * 4);
+            let lse = common::shared_zeroed(&device, rows * g.heads * 4);
             if !common::dispatch_threadgroups(
                 &device,
-                &merge,
-                &[&out, &partials],
-                size(rows, g.heads, 1),
-                size(256, 1, 1),
+                &pso,
+                &[
+                    &out,
+                    &case.q_latent,
+                    &case.q,
+                    &case.seq_used,
+                    &case.block_table,
+                    &case.k_table,
+                    &case.v_table,
+                    &case.cu,
+                    &partials,
+                    &lse,
+                    &case.k,
+                    &case.v,
+                ],
+                size(rows, g.heads / heads_per_tg, parts),
+                size(32 * simdgroups, 1, 1),
             ) {
                 return;
             }
-        }
-        assert_close(
-            &format!(
-                "mla_attend heads={} per_tg={heads_per_tg} simdgroups={simdgroups} parts={parts}",
+            if parts > 1 {
+                let key = PipelineKey::new("mla", "mla_attend_merge_bf16", constants);
+                let merge = baked_build(&cache, &key).expect("mla_attend_merge pipeline");
+                if !common::dispatch_threadgroups(
+                    &device,
+                    &merge,
+                    &[&out, &partials, &lse],
+                    size(rows, g.heads, 1),
+                    size(256, 1, 1),
+                ) {
+                    return;
+                }
+            }
+            let what = format!(
+                "mla_attend {reach:?} heads={} per_tg={heads_per_tg} simdgroups={simdgroups} parts={parts}",
                 g.heads
-            ),
-            &BF16.decode(&out, case.want.len()),
-            &case.want,
-        );
+            );
+            assert_close(&what, &BF16.decode(&out, case.want.len()), &case.want);
+            if reach == MlaReach::Prefix {
+                assert_lse(&what, &lse, &case.want_lse);
+            }
+        }
+    }
+}
+
+/// A prefix attention's log-sum-exps: each (row, head)'s, -inf over no key.
+fn assert_lse(what: &str, got: &Buffer, want: &[f32]) {
+    let got: &[f32] =
+        unsafe { std::slice::from_raw_parts(got.contents().as_ptr().cast::<f32>(), want.len()) };
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let close = match w.is_finite() {
+            true => (g - w).abs() <= 2e-3 * w.abs().max(1.0),
+            false => g == w,
+        };
+        assert!(close, "{what} lse[{i}]: metal {g}, reference {w}");
     }
 }
 
@@ -914,6 +1034,8 @@ struct AttendCase {
     rows: usize,
     max_blocks: usize,
     want: Vec<f32>,
+    /// Each (row, head)'s log-sum-exp of its scaled scores: a prefix attention's second output.
+    want_lse: Vec<f32>,
 }
 
 impl AttendCase {
@@ -927,6 +1049,7 @@ impl AttendCase {
         seq_used: &[u32],
         cu: &[u32],
         tables: &[Vec<u32>],
+        reach: MlaReach,
     ) -> Self {
         let (block_size, bpc, blocks, max_blocks) = pages;
         let seqs = seq_used.len();
@@ -966,9 +1089,17 @@ impl AttendCase {
         let q = fill(rows * g.heads * g.q_head(), 47);
         let scale = g.scale();
         let mut want = vec![0.0f32; rows * g.heads * g.latent];
+        let mut want_lse = vec![f32::NEG_INFINITY; rows * g.heads];
         for row in 0..rows {
             let s = (1..=seqs).find(|&s| row < cu[s] as usize).unwrap() - 1;
-            let kv_len = seq_used[s] as usize - (cu[s + 1] as usize - 1 - row);
+            // Up to the row's own position, or the rows before the step's own.
+            let kv_len = match reach {
+                MlaReach::Causal => seq_used[s] as usize - (cu[s + 1] as usize - 1 - row),
+                MlaReach::Prefix => (seq_used[s] - (cu[s + 1] - cu[s])) as usize,
+            };
+            if kv_len == 0 {
+                continue;
+            }
             for h in 0..g.heads {
                 let ql = &q_latent[(row * g.heads + h) * g.latent..][..g.latent];
                 let qr = &q[(row * g.heads + h) * g.q_head() + g.nope..][..g.rope];
@@ -983,6 +1114,7 @@ impl AttendCase {
                 let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let p: Vec<f32> = scores.iter().map(|x| (x - m).exp()).collect();
                 let sum: f32 = p.iter().sum();
+                want_lse[row * g.heads + h] = m + sum.ln();
                 for e in 0..g.latent {
                     want[(row * g.heads + h) * g.latent + e] = (0..kv_len)
                         .map(|j| p[j] * cached[s][j * g.row() + e])
@@ -1005,6 +1137,7 @@ impl AttendCase {
             rows,
             max_blocks,
             want,
+            want_lse,
         }
     }
 }
@@ -1038,7 +1171,12 @@ fn mla_attend_tiles_matches_reference() {
     let shapes = units.flat_map(|u| {
         [(small, 16usize), (small, 32), (glm, 16), (glm, 32)].map(|(g, page)| (u, g, page))
     });
-    for (unit, g, block_size) in shapes {
+    let shapes: Vec<_> = shapes.collect();
+    let reaches = [MlaReach::Causal, MlaReach::Prefix];
+    for (reach, (unit, g, block_size)) in reaches
+        .into_iter()
+        .flat_map(|r| shapes.iter().map(move |s| (r, *s)))
+    {
         let mla = g.mla();
         // Two blocks a chunk: a sequence's pages straddle chunks.
         let blocks_per_chunk = 2;
@@ -1088,12 +1226,16 @@ fn mla_attend_tiles_matches_reference() {
             &seq_used,
             &cu,
             &tables,
+            reach,
         );
         let constants = constants(
             MlaConstants {
                 mla,
                 cache: Some(pool),
-                attend: Some(MlaAttendKernel::Tiles(tile)),
+                attend: Some(MlaAttend {
+                    kernel: MlaAttendKernel::Tiles(tile),
+                    reach,
+                }),
                 row: None,
             },
             max_blocks,
@@ -1102,6 +1244,8 @@ fn mla_attend_tiles_matches_reference() {
         let key = PipelineKey::new(library, function, constants);
         let pso = baked_build(&cache, &key).expect("mla_attend_tiles pipeline");
         let out = common::shared_zeroed(&device, case.rows * g.heads * g.latent * 2);
+        let lse = common::shared_zeroed(&device, case.rows * g.heads * 4);
+        let unused = common::shared_zeroed(&device, 16);
         let most = (0..seq_used.len())
             .map(|s| (cu[s + 1] - cu[s]) as usize)
             .max()
@@ -1118,6 +1262,8 @@ fn mla_attend_tiles_matches_reference() {
                 &case.k_table,
                 &case.v_table,
                 &case.cu,
+                &unused,
+                &lse,
                 &case.k,
                 &case.v,
             ],
@@ -1130,11 +1276,267 @@ fn mla_attend_tiles_matches_reference() {
         ) {
             return;
         }
+        let what = format!(
+            "mla_attend_tiles {reach:?} {unit:?} heads={} latent={} page={block_size}",
+            g.heads, g.latent
+        );
+        assert_close(&what, &BF16.decode(&out, case.want.len()), &case.want);
+        if reach == MlaReach::Prefix {
+            assert_lse(&what, &lse, &case.want_lse);
+        }
+    }
+}
+
+/// The un-absorbed form's keys' rope parts: each row's rotated shared key into the rope part of
+/// each of its heads, the rest of the row left for the per-head decompression.
+#[test]
+fn mla_own_keys_copies_each_rows_rotated_key() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let g = Geom {
+        heads: 4,
+        latent: 64,
+        nope: 16,
+        rope: 16,
+    };
+    let rows = 9;
+    let threads = 64;
+    let mut c = constants(
+        MlaConstants {
+            mla: g.mla(),
+            cache: None,
+            attend: None,
+            row: None,
+        },
+        1,
+    );
+    c.push(uint(13, threads));
+    let key = PipelineKey::new("mla", "mla_own_keys_bf16", c);
+    let pso = baked_build(&cache, &key).expect("mla_own_keys pipeline");
+    let k_pe = fill(rows * g.rope, 71);
+    let k = common::shared_zeroed(&device, rows * g.heads * g.q_head() * 2);
+    if !common::dispatch_threadgroups(
+        &device,
+        &pso,
+        &[&bf16_buf(&device, &k_pe), &k],
+        size(rows, 1, 1),
+        size(threads, 1, 1),
+    ) {
+        return;
+    }
+    let mut want = vec![0.0; rows * g.heads * g.q_head()];
+    for t in 0..rows {
+        for h in 0..g.heads {
+            for d in 0..g.rope {
+                want[(t * g.heads + h) * g.q_head() + g.nope + d] = k_pe[t * g.rope + d];
+            }
+        }
+    }
+    assert_close("mla_own_keys", &BF16.decode(&k, want.len()), &want);
+}
+
+/// A step the un-absorbed form's dense attention runs: two sequences' own rows, the first with no
+/// cached prefix, the second after one. Its inputs — the queries, the own rows' keys and values
+/// (`[rows, heads, head_dim]`, a sequence's first at its first row of the step), and the seed (each
+/// (row, head)'s normalized attention over its prefix, and its log-sum-exp; -inf and unread lanes
+/// over no prefix) — and `want`, the attention over each sequence's prefix and own rows together.
+struct SeededCase {
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    seed: Vec<f32>,
+    lse: Vec<f32>,
+    want: Vec<f32>,
+    cu: [u32; 3],
+    seq_used: [u32; 2],
+    rows: usize,
+}
+
+impl SeededCase {
+    fn new(heads: usize, hd: usize, own: [usize; 2], prefix: usize, seed: u32) -> Self {
+        let rows = own[0] + own[1];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let round = |v: Vec<f32>| v.into_iter().map(|x| BF16.round(x)).collect::<Vec<_>>();
+        let q = round(fill(rows * heads * hd, seed));
+        let k = round(fill(rows * heads * hd, seed + 2));
+        let v = round(fill(rows * heads * hd, seed + 4));
+        let (pk, pv) = (
+            round(fill(prefix * heads * hd, seed + 6)),
+            round(fill(prefix * heads * hd, seed + 8)),
+        );
+        // Unread lanes over no prefix: a marker the kernel must not let through.
+        let mut seeded = vec![7.0f32; rows * heads * hd];
+        let mut lse = vec![f32::NEG_INFINITY; rows * heads];
+        let mut want = vec![0.0f32; rows * heads * hd];
+        for r in 0..rows {
+            let (first, cached) = match r < own[0] {
+                true => (0, 0),
+                false => (own[0], prefix),
+            };
+            for h in 0..heads {
+                let qh = &q[(r * heads + h) * hd..][..hd];
+                let dot = |keys: &[f32], j: usize| {
+                    scale
+                        * (0..hd)
+                            .map(|d| qh[d] * keys[(j * heads + h) * hd + d])
+                            .sum::<f32>()
+                };
+                let ps: Vec<f32> = (0..cached).map(|j| dot(&pk, j)).collect();
+                let os: Vec<f32> = (first..=r).map(|j| dot(&k, j)).collect();
+                let m = ps
+                    .iter()
+                    .chain(&os)
+                    .cloned()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let sum: f32 = ps.iter().chain(&os).map(|x| (x - m).exp()).sum();
+                let out = &mut want[(r * heads + h) * hd..][..hd];
+                for (j, x) in ps.iter().enumerate() {
+                    let w = (x - m).exp() / sum;
+                    (0..hd).for_each(|d| out[d] += w * pv[(j * heads + h) * hd + d]);
+                }
+                for (j, x) in os.iter().enumerate() {
+                    let w = (x - m).exp() / sum;
+                    (0..hd).for_each(|d| out[d] += w * v[((first + j) * heads + h) * hd + d]);
+                }
+                if cached > 0 {
+                    let pm = ps.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let psum: f32 = ps.iter().map(|x| (x - pm).exp()).sum();
+                    lse[r * heads + h] = pm + psum.ln();
+                    for d in 0..hd {
+                        let o: f32 = (ps.iter().enumerate())
+                            .map(|(j, x)| (x - pm).exp() * pv[(j * heads + h) * hd + d])
+                            .sum();
+                        seeded[(r * heads + h) * hd + d] = BF16.round(o / psum);
+                    }
+                }
+            }
+        }
+        Self {
+            q,
+            k,
+            v,
+            seed: seeded,
+            lse,
+            want,
+            cu: [0, own[0] as u32, rows as u32],
+            seq_used: [own[0] as u32, (prefix + own[1]) as u32],
+            rows,
+        }
+    }
+}
+
+/// The constants of a dense paged attention at `hd` lanes a head over `heads` heads.
+fn dense_attention_constants(heads: usize, hd: usize, block_size: usize) -> Vec<ConstantValue> {
+    vec![
+        uint(0, hd),
+        uint(1, heads),
+        uint(2, heads),
+        ConstantValue::float(3, 1.0 / (hd as f32).sqrt()),
+        uint(4, block_size),
+        uint(5, 1),
+        uint(6, 128),
+        ConstantValue::int(7, 0),
+        uint(13, 1),
+        uint(22, 1),
+        uint(99, 0),
+    ]
+}
+
+/// The steel paged attention's dense mode (ATTN_PAGED_DENSE): each sequence's own rows of the
+/// step, their keys and values at bindings 7 and 10, its softmax continuing the prefix's from the
+/// output buffer and the log-sum-exps at binding 11 — a sequence with no prefix starts none.
+#[test]
+fn steel_attention_continues_the_prefixs_softmax_over_own_rows() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    let (heads, hd, block_size) = (4usize, 256usize, 16usize);
+    let case = SeededCase::new(heads, hd, [40, 37], 23, 51);
+    let symbol = scratchy_target_metal::steel_paged::steel_paged_symbol("bf16", hd as u32)
+        .expect("a steel attention at head dim 256");
+    let constants = dense_attention_constants(heads, hd, block_size);
+    let key = PipelineKey::new("attention_steel_paged", symbol, constants);
+    let pso = baked_build(&cache, &key).expect("steel pipeline");
+    let out = bf16_buf(&device, &case.seed);
+    let unused = common::shared_zeroed(&device, 16);
+    if !common::dispatch_threadgroups(
+        &device,
+        &pso,
+        &[
+            &out,
+            &bf16_buf(&device, &case.q),
+            &common::shared_slice(&device, &case.cu),
+            &common::shared_slice(&device, &case.seq_used),
+            &unused,
+            &unused,
+            &unused,
+            &bf16_buf(&device, &case.k),
+            &unused,
+            &unused,
+            &bf16_buf(&device, &case.v),
+            &common::shared_slice(&device, &case.lse),
+        ],
+        size(case.rows.div_ceil(32), heads, 2),
+        size(128, 1, 1),
+    ) {
+        return;
+    }
+    assert_close(
+        "steel dense",
+        &BF16.decode(&out, case.want.len()),
+        &case.want,
+    );
+}
+
+/// The matrix unit's paged attention's dense mode (NAXP_DENSE), at the head dim and page MLA's
+/// un-absorbed form takes it: as the steel one's, its values at binding 11 and the log-sum-exps
+/// at 12.
+#[test]
+fn nax_attention_continues_the_prefixs_softmax_over_own_rows() {
+    let Some((device, cache)) = setup() else {
+        return;
+    };
+    if !detect_device().is_some_and(|di| is_nax_capable(di.profile.generation)) {
+        return;
+    }
+    // A head of two slices, of four at the constant's width, and of the four a threadgroup holds.
+    let (heads, block_size) = (4usize, 16usize);
+    for hd in [128usize, 256, 512] {
+        let case = SeededCase::new(heads, hd, [150, 90], 61, 61);
+        let tile = scratchy_target_metal::steel_paged::NaxTile::dense(hd as u32, block_size as u32)
+            .expect("the dense mode's tile over 16-token pages");
+        let mut constants = dense_attention_constants(heads, hd, block_size);
+        constants.extend(tile.constants());
+        let key = PipelineKey::new("attention_steel_nax_paged", tile.symbol("bf16"), constants);
+        let pso = baked_build(&cache, &key).expect("NAX pipeline");
+        let out = bf16_buf(&device, &case.seed);
+        let unused = common::shared_zeroed(&device, 16);
+        if !common::dispatch_threadgroups(
+            &device,
+            &pso,
+            &[
+                &out,
+                &bf16_buf(&device, &case.q),
+                &common::shared_slice(&device, &case.cu),
+                &common::shared_slice(&device, &case.seq_used),
+                &unused,
+                &unused,
+                &unused,
+                &bf16_buf(&device, &case.k),
+                &unused,
+                &unused,
+                &unused,
+                &bf16_buf(&device, &case.v),
+                &common::shared_slice(&device, &case.lse),
+            ],
+            size(case.rows.div_ceil(tile.bq() as usize), heads, 2),
+            size(tile.threads() as usize, 1, 1),
+        ) {
+            return;
+        }
         assert_close(
-            &format!(
-                "mla_attend_tiles {unit:?} heads={} latent={} page={block_size}",
-                g.heads, g.latent
-            ),
+            &format!("NAX dense, head dim {hd}"),
             &BF16.decode(&out, case.want.len()),
             &case.want,
         );

@@ -519,6 +519,21 @@ pub enum QmmTKernel {
     Nax(NaxDequant),
 }
 
+/// The output rows and columns one threadgroup's tile of a matrix-unit `qmm` takes (`BM`, `BN` of
+/// `quantized_qmm_nax.metal`).
+pub const NAX_QMM_TILE: u32 = 64;
+
+impl QmmTKernel {
+    /// The output rows (and columns) one threadgroup's tile takes: the matrix unit's
+    /// [`NAX_QMM_TILE`], the simdgroup kernels' 32.
+    pub fn tile(self) -> u32 {
+        match self {
+            QmmTKernel::Nax(_) => NAX_QMM_TILE,
+            QmmTKernel::Standard | QmmTKernel::SplitK { .. } => 32,
+        }
+    }
+}
+
 /// Compute the splitk plan per MLX `qmm_splitk` (`quantized.cpp:788-805`):
 ///   bm=bn=32, target ~512 active threadgroups → split_k = max(1, 512 / (n_tiles*m_tiles))
 ///   cap by K/group_size, ensure K % (split_k * group_size) == 0
@@ -639,22 +654,12 @@ pub fn qmm_t_dispatch_shape(
     n: u32,
     b: u32,
 ) -> ((u32, u32, u32), (u32, u32, u32)) {
+    let (n_tiles, m_tiles) = (n.div_ceil(kernel.tile()), m.div_ceil(kernel.tile()));
     match kernel {
-        QmmTKernel::Nax(dequant) => {
-            // BM=BN=64 tile; the threads follow the W-dequant schedule.
-            let n_tiles = n.div_ceil(64);
-            let m_tiles = m.div_ceil(64);
-            ((n_tiles, m_tiles, b), dequant.threads())
-        }
-        _ => {
-            let n_tiles = n.div_ceil(32);
-            let m_tiles = m.div_ceil(32);
-            match kernel {
-                QmmTKernel::Standard => ((n_tiles, m_tiles, b), (32, 2, 2)),
-                QmmTKernel::SplitK { split_k, .. } => ((n_tiles, m_tiles, split_k), (32, 2, 2)),
-                QmmTKernel::Nax(_) => unreachable!(),
-            }
-        }
+        // The threads follow the W-dequant schedule.
+        QmmTKernel::Nax(dequant) => ((n_tiles, m_tiles, b), dequant.threads()),
+        QmmTKernel::Standard => ((n_tiles, m_tiles, b), (32, 2, 2)),
+        QmmTKernel::SplitK { split_k, .. } => ((n_tiles, m_tiles, split_k), (32, 2, 2)),
     }
 }
 
@@ -749,6 +754,89 @@ pub fn qmm_t_kernel_static_name(
     let leaked: &'static str = Box::leak(owned.into_boxed_str());
     guard.insert(key, leaked);
     leaked
+}
+
+/// The `qmm_n` instantiation tables `build.rs` generates beside the `.metal` lines it emits
+/// (`QMM_N_FORMATS` / `QMM_N_NAX_FORMATS`): one list, read by the kernels and by Rust.
+pub mod qmm_n {
+    include!(concat!(env!("OUT_DIR"), "/qmm_n_kernels_generated.rs"));
+}
+
+/// The index of a dtype in the generated tables' `QMM_N_DTYPES` order (`f16`, `bf16`).
+const fn act_ix(dtype: DequantDtype) -> usize {
+    match dtype {
+        DequantDtype::F16 => 0,
+        DequantDtype::Bf16 => 1,
+    }
+}
+
+/// The index of a scale dtype in the generated tables' `QMM_N_DTYPES` order.
+const fn scale_ix(scale: ScaleDtype) -> usize {
+    match scale {
+        ScaleDtype::F16 => 0,
+        ScaleDtype::Bf16 => 1,
+    }
+}
+
+/// A format `affine_qmm_n` (`quantized_qmm.metal`, simdgroup) is instantiated at: a row of
+/// [`qmm_n::AFFINE_QMM_N_FORMATS`], so its symbol is total.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct QmmN(usize);
+
+impl QmmN {
+    /// The kernel at a row of [`qmm_n::AFFINE_QMM_N_FORMATS`], the table Metal's un-absorbed MLA
+    /// fold declares its formats by.
+    pub fn at(row: scratchy_subtile::tape_folding::TableRow) -> Self {
+        Self(row.get())
+    }
+
+    /// Its weight's width and group.
+    pub fn format(self) -> (AffineBits, AffineGroupSize) {
+        qmm_n::AFFINE_QMM_N_TYPED[self.0]
+    }
+
+    /// `affine_qmm_n_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
+    pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
+        qmm_n::AFFINE_QMM_N_SYMBOLS[self.0][act_ix(dtype)][scale_ix(scale)]
+    }
+}
+
+/// A `qmm_n` on the matrix unit (`affine_qmm_n_nax`, `quantized_qmm_nax.metal`): the weight read
+/// untransposed (`[K, N]`, groups along N) a 64×64×64 tile at a time, dequantized by the loader
+/// schedule. A value holds a format of [`qmm_n::AFFINE_QMM_N_NAX_FORMATS`] and a matmul of whole
+/// tiles along N and K.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub struct QmmNNax(usize);
+
+impl QmmNNax {
+    /// The output rows and columns one threadgroup's tile takes, and the K a step reduces.
+    pub const TILE: u32 = NAX_QMM_TILE;
+
+    /// The matrix unit's kernel at the simdgroup one's format, for an `n`-wide, `k`-deep matmul;
+    /// `None` where it takes no such matmul.
+    pub fn at(n: u32, k: u32, simdgroup: QmmN) -> Option<Self> {
+        let format = qmm_n::AFFINE_QMM_N_FORMATS[simdgroup.0];
+        let whole = n.is_multiple_of(Self::TILE) && k.is_multiple_of(Self::TILE);
+        whole
+            .then(|| {
+                qmm_n::AFFINE_QMM_N_NAX_FORMATS
+                    .iter()
+                    .position(|f| *f == format)
+            })
+            .flatten()
+            .map(Self)
+    }
+
+    /// Its grid over `m` rows, `n` columns and `heads` heads (grid z), and its threads.
+    pub fn dispatch(m: u32, n: u32, heads: u32) -> ((u32, u32, u32), (u32, u32, u32)) {
+        let grid = (n / Self::TILE, m.div_ceil(Self::TILE), heads);
+        (grid, NaxDequant::Loader.threads())
+    }
+
+    /// `affine_qmm_n_nax_<act>_s_<scale>_gs_<gs>_b_<bits>_batch_0`.
+    pub fn symbol(self, dtype: DequantDtype, scale: ScaleDtype) -> &'static str {
+        qmm_n::AFFINE_QMM_N_NAX_SYMBOLS[self.0][act_ix(dtype)][scale_ix(scale)]
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────

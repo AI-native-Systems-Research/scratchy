@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use crate::handoff::{LoweredDecode, SourceBinding};
-use crate::lower::GemmWeightKind;
+use crate::lower::{GemmWeight, GemmWeightKind};
 use crate::ops::SubOpKind;
 use crate::subtile_ir::{
     ExpertBundle, KvOperand, NumExperts, RowScale, SubOp, SubtileIR, TensorId, TopK,
@@ -213,6 +213,26 @@ pub enum FoldPattern<K: 'static> {
         writers: &'static [K],
         kernel: K,
     },
+    /// A multi-head latent `attention` over more than [`MlaForm::rows_past`] rows, enough of them
+    /// that it pays ([`Mla::unabsorbing_pays`](scratchy_ir::model_facts::Mla::unabsorbing_pays)),
+    /// attends to the step's own rows un-absorbed: their latent rows (its cache `writer`'s operand
+    /// 0) decompressed per head into keys, through the weight of the query embedding (the `matmul`
+    /// producing its operand 0), and values, through the weight of the output unembedding (the
+    /// `matmul` that alone reads it), and a dense attention over them whose softmax starts from the
+    /// absorbed attention's over the cached prefix alone. Its command reads the latent rows beside
+    /// its operands ([`FusedShape::UnabsorbedMla`]'s `latent`, kept live through it); the writer
+    /// (the producer of its operand 2) stays a step of its own. The unembedding is its epilogue:
+    /// the command unembeds the prefix's attention into the unembedding's buffer, and the dense
+    /// attention finishes there. The query embedding stays its own command: the prefix's attention
+    /// reads its latent queries. Only where the target takes the geometry and both weights
+    /// ([`MlaForm::takes`]).
+    UnabsorbedMla {
+        attention: SubOpKind,
+        writer: SubOpKind,
+        matmul: SubOpKind,
+        form: MlaForm,
+        kernel: K,
+    },
     /// Up to `max` free `matmul`s reading the same operand 0 — the q, k and v projections off one
     /// norm — all dense or all fp8, whose output widths fall in the same one of `bands`, fold into the first on
     /// the tape: one command over several weights that shares the input. Each other matmul is the
@@ -225,6 +245,83 @@ pub enum FoldPattern<K: 'static> {
         gated: &'static [SubOpKind],
         kernel: K,
     },
+}
+
+/// An affine weight's format, as a target's table names one: its code width and group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffineFormat {
+    pub bits: u32,
+    pub group: u32,
+}
+
+/// What a target's un-absorbed MLA form ([`FoldPattern::UnabsorbedMla`]) takes: its declared
+/// facts, each its kernels' own.
+#[derive(Clone, Copy, Debug)]
+pub struct MlaForm {
+    /// The rows past which the target's kernels take the form.
+    pub rows_past: u32,
+    /// The head dims the dense attention is instantiated at: a query head (its un-rotated and
+    /// rotated parts) as wide as a value head is one of them.
+    pub head_dims: &'static [u32],
+    /// The lanes the per-head decompressions tile by: the latent, a head's un-rotated part and a
+    /// value head are whole multiples of them.
+    pub lanes: u32,
+    /// The affine formats the per-head decompressions take a weight at.
+    pub formats: &'static [AffineFormat],
+}
+
+/// A row of one of a target's [`MlaForm`] tables, minted by [`MlaForm::takes`] alone: the target
+/// reads its kernel at the row, with nothing left to look up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableRow(usize);
+
+impl TableRow {
+    /// The row's index.
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// What [`MlaForm::takes`] found: the rows of the target's tables the form runs at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MlaTaken {
+    /// The query embedding's format: a row of [`MlaForm::formats`].
+    pub keys: TableRow,
+    /// The output unembedding's format: a row of [`MlaForm::formats`].
+    pub values: TableRow,
+    /// A query head's width (a value head's too): a row of [`MlaForm::head_dims`].
+    pub head: TableRow,
+}
+
+impl MlaForm {
+    /// The rows of the form's tables an attention of geometry `mla` runs at, its query embedding
+    /// and output unembedding of `embed` and `unembed`; `None` where the form does not take it.
+    pub fn takes(
+        &self,
+        mla: scratchy_ir::model_facts::Mla,
+        embed: GemmWeight,
+        unembed: GemmWeight,
+    ) -> Option<MlaTaken> {
+        let format = |w: GemmWeight| match w {
+            GemmWeight::Affine { affine } => {
+                let format = AffineFormat {
+                    bits: affine.bits().get(),
+                    group: affine.group().get(),
+                };
+                self.formats.iter().position(|f| *f == format).map(TableRow)
+            }
+            GemmWeight::Dense | GemmWeight::Fp8Dynamic => None,
+        };
+        let widths = [mla.latent().get(), mla.nope().get(), mla.value().get()];
+        let tiles = mla.q_head() == mla.value().get()
+            && widths.iter().all(|w| w.is_multiple_of(self.lanes));
+        let head = (self.head_dims.iter()).position(|d| *d == mla.q_head());
+        Some(MlaTaken {
+            keys: format(embed)?,
+            values: format(unembed)?,
+            head: head.filter(|_| tiles).map(TableRow)?,
+        })
+    }
 }
 
 /// A band of matmul output widths one [`FoldPattern::SiblingMatmuls`] command takes together: the
@@ -327,6 +424,7 @@ impl<K> FoldPattern<K> {
             Self::MatvecEpilogue { anchor, .. } => *anchor,
             Self::RopedAttention { attention, .. } => *attention,
             Self::SiblingMatmuls { matmul, .. } => *matmul,
+            Self::UnabsorbedMla { attention, .. } => *attention,
         }
     }
 }
@@ -484,6 +582,16 @@ pub enum FusedShape {
     SiblingMatmuls {
         slots: [Option<SlotId>; SIBLING_MATMULS],
     },
+    /// The MLA attention's un-absorbed form: the `latent` rows its command reads beside its
+    /// operands (its cache writer's operand 0), the query `embed`ding whose weight decompresses
+    /// the keys (its own command), the output `unembed`ding whose weight decompresses the values,
+    /// its epilogue, and the rows of the target's tables it runs at.
+    UnabsorbedMla {
+        latent: SlotId,
+        embed: SlotId,
+        unembed: SlotId,
+        taken: MlaTaken,
+    },
 }
 
 /// The sibling matmuls one [`FusedShape::SiblingMatmuls`] fold takes beside its driver, at most.
@@ -577,6 +685,12 @@ impl<K> TapeFolds<K> {
                 .fusions()
                 .filter(|(_, f)| matches!(f.shape, FusedShape::NormedRope { .. }))
                 .map(|(d, _)| d)
+                .collect(),
+            reads: (self.fusions())
+                .filter_map(|(d, f)| match f.shape {
+                    FusedShape::UnabsorbedMla { latent, .. } => Some((d, vec![latent])),
+                    _ => None,
+                })
                 .collect(),
         }
     }
@@ -983,7 +1097,81 @@ impl<K: Copy + PartialEq> Folder<'_, K> {
                 self.sibling_matmuls(i, (matmul, max), (bands, gated), kernel);
                 Ok(())
             }
+            FoldPattern::UnabsorbedMla {
+                writer,
+                matmul,
+                form,
+                kernel,
+                ..
+            } => self.unabsorbed_mla(i, [writer, matmul], form, kernel),
         }
+    }
+
+    /// MLA attention `i` in its un-absorbed form ([`FoldPattern::UnabsorbedMla`]).
+    fn unabsorbed_mla(
+        &mut self,
+        i: usize,
+        [writer, matmul]: [SubOpKind; 2],
+        form: MlaForm,
+        kernel: K,
+    ) -> Result<(), FoldError> {
+        let SubOp::MlaAttend { mla, .. } = *self.ops.op(i) else {
+            return Ok(());
+        };
+        if self.ops.rows[i] <= form.rows_past || !mla.unabsorbing_pays(self.ops.rows[i]) {
+            return Ok(());
+        }
+        // A per-head matmul of `mla`'s heads, `k` lanes a head into `n` a head, and its weight.
+        let head_matmul = |j: usize, k: u32, n: u32| match *self.ops.op(j) {
+            SubOp::HeadMatmul {
+                heads,
+                k: jk,
+                n: jn,
+                weight,
+            } if self.ops.kind(j) == matmul
+                && heads.get() == mla.heads().get()
+                && jk == k
+                && jn == mla.heads().get() * n =>
+            {
+                Some(weight)
+            }
+            _ => None,
+        };
+        let Some(w) = self
+            .ops
+            .in_op(i, 2)?
+            .filter(|&w| self.ops.kind(w) == writer)
+        else {
+            return Ok(());
+        };
+        let (Some(l), Some(e)) = (self.ops.in_op(w, 0)?, self.ops.in_op(i, 0)?) else {
+            return Ok(());
+        };
+        let Some(u) = self.sole_reader(i).filter(|&u| {
+            self.absorbed[u].is_none()
+                && self.epilogue[u].is_none()
+                && self.ops.first_op(u) == Some(i)
+        }) else {
+            return Ok(());
+        };
+        let (nope, latent, value) = (mla.nope().get(), mla.latent().get(), mla.value().get());
+        let (Some(embed), Some(unembed)) =
+            (head_matmul(e, nope, latent), head_matmul(u, latent, value))
+        else {
+            return Ok(());
+        };
+        let Some(taken) = form.takes(mla, embed, unembed) else {
+            return Ok(());
+        };
+        let shape = FusedShape::UnabsorbedMla {
+            latent: self.ops.slot[l],
+            embed: self.ops.slot[e],
+            unembed: self.ops.slot[u],
+            taken,
+        };
+        self.epilogue[u] = Some(i);
+        self.record(i, kernel, shape);
+        Ok(())
     }
 
     /// One-row attention `i` absorbing the `rope` writer its query comes out of

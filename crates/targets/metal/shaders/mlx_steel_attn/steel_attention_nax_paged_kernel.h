@@ -128,6 +128,15 @@ constant uint  NAXP_ROR = NAXP_ROR_DEFINED ? NAXP_ROPE_ON_READ : 0u;
 SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_SINKS, 21);
 constant bool  NAXP_SINKS_ON = NAXP_SINKS_SET;
 
+// 22  NAXP_DENSE — MLA's un-absorbed form, as ATTN_PAGED_DENSE in the simdgroup steel kernel: each
+//     sequence attends to the step's own rows of it alone, causally, their keys and values from
+//     dense buffers (K at buffer 7, V at buffer 11, each `[rows, NAXP_NUM_KV_HEADS, BD]`, a page
+//     BLOCK_SIZE_ such rows), its online softmax starting from its cached prefix's (O holds each
+//     (row, head)'s normalized attention over the prefix, buffer 12 its log-sum-exp, f32
+//     `[rows, NAXP_NUM_Q_HEADS]`, natural log, -inf over no key). Unset: the cache, byte-identical.
+SCRATCHY_CONSTANT_OPTIONAL(uint, NAXP_DENSE, 22);
+constant constexpr bool NAXP_DENSE_ON = NAXP_DENSE_SET;
+
 struct NMaxOp {
   template <typename T> METAL_FUNC static constexpr T apply(T x, T y) { return metal::max(x, y); }
 };
@@ -277,6 +286,10 @@ void attention_nax_paged(
     // gpt-oss attention sinks (NAXP_SINKS): the layer's [num_q_heads] sink
     // logits, model dtype. Only dereferenced when set.
     const device T*    sinks        [[buffer(9)]],
+    // NAXP_DENSE: the step's own rows' values, `[rows, num_kv_heads, BD]`, and the prefix's
+    // log-sum-exps, `[rows, num_q_heads]`.
+    const device T*    v_dense      [[buffer(11)]],
+    const device float* prefix_lse  [[buffer(12)]],
     uint simd_lane_id  [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]],
@@ -292,7 +305,8 @@ void attention_nax_paged(
   const uint seq_start     = cu_seqlens_q[seq_idx];
   const uint seq_end       = cu_seqlens_q[seq_idx + 1];
   const uint new_q_for_seq = seq_end - seq_start;
-  const uint kv_len        = seq_used_k[seq_idx];
+  // NAXP_DENSE: the keys are the sequence's own rows of the step (no prefix among them).
+  const uint kv_len        = NAXP_DENSE_ON ? new_q_for_seq : seq_used_k[seq_idx];
   const uint prefix_len    = kv_len - new_q_for_seq;
   const uint q_block_base  = tid.x * uint(BQ);
   const uint global_q_base = seq_start + q_block_base;
@@ -306,10 +320,16 @@ void attention_nax_paged(
   Q += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
   O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
 
+  static_assert(!(NAXP_DENSE_ON && (NAXP_ROPE_ON_READ_SET || NAXP_SINKS_SET || NAXP_WINDOW > 0)),
+                "the own rows' attention is full, unroped on read and sinkless");
+  // Dense keys and values are row-major: a page's rows `NUM_KV_HEADS * BD` apart, a head's lanes
+  // at `kv_head_idx * BD` of each, the sequence's first at its first row of the step; a page as
+  // many lanes as the cache's.
   const int kv_blk_stride  = int(NAXP_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_stride = BLOCK_SIZE_ * BD;
-  const int kv_head_off    = int(kv_head_idx) * kv_head_stride;
-  const int per_token_stride = BD; // row stride inside a block
+  const int kv_head_stride = NAXP_DENSE_ON ? BD : BLOCK_SIZE_ * BD;
+  const int per_token_stride = NAXP_DENSE_ON ? int(NAXP_NUM_KV_HEADS) * BD : BD;
+  const int kv_head_off    = int(kv_head_idx) * kv_head_stride
+      + (NAXP_DENSE_ON ? int(seq_start) * per_token_stride : 0);
   const device uint* row_block_table =
       block_table + seq_idx * NAXP_MAX_BLOCKS_PER_SEQ;
   const int num_pages = int((kv_len + uint(BLOCK_SIZE_) - 1u) / uint(BLOCK_SIZE_));
@@ -367,6 +387,30 @@ void attention_nax_paged(
   for (short i = 0; i < kRowsPT; ++i) {
     max_score[i] = sink_scaled;
   }
+  const short lim_rows_q = short(int(q_tile_rows) - int(tm));
+  // NAXP_DENSE: the softmax starts as the prefix's — its normalized O at its max, the log-sum-exp,
+  // with a sum of 1; a prefix of no key starts nothing. A lane's rows: sm, then sm + 8.
+  if (NAXP_DENSE_ON) {
+    if (lim_rows_q < BQ) {
+      Otile.load_rows(O, Q_stride_tok, short(max(int(lim_rows_q), 0)));
+    } else {
+      Otile.load(O, Q_stride_tok);
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      const int row = int(sm) + i * otile_t::kFragRowsJump;
+      const float l = row < int(lim_rows_q)
+          ? prefix_lse[(global_q_base + uint(tm + row)) * NAXP_NUM_Q_HEADS + q_head_idx]
+          : -INFINITY;
+      const bool seeded = l != -INFINITY;
+      max_score[i] = seeded ? AccumType(l) * AccumType(NAX_M_LOG2E) : NaxLimits<AccumType>::finite_min;
+      sum_score[i] = seeded ? AccumType(1) : AccumType(0);
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short e = 0; e < otile_t::kElemsPerTile; e++) {
+      Otile.elems()[e] = sum_score[(e % 8) / 4] > 0 ? Otile.elems()[e] : AccumType(0);
+    }
+  }
 
   // Causal/window iteration bounds (absolute K-axis coords). The Q tile
   // rows are [prefix_len + q_block_base + tm, ... + q_tile_rows).
@@ -406,7 +450,6 @@ void attention_nax_paged(
 
   const int kv_aligned_tiles = int(kv_len / uint(BK));
   const uint kv_rem = kv_len % uint(BK);
-  const short lim_rows_q = short(int(q_tile_rows) - int(tm));
 
   using stile_t = NAXTile<AccumType, TQ, TK>;
 
@@ -415,7 +458,7 @@ void attention_nax_paged(
   // straight from the paged cache. The branch is on the baked ROR,
   // so the compiler keeps only one path per pipeline variant.
   auto resolve_k = [&](int lb) -> const device T* {
-    if (NAXP_ROR != 0u) {
+    if (NAXP_ROR != 0u || NAXP_DENSE_ON) {
       return paged_resolve_scratch<T>(
           k_scratch, lb, num_pages, kv_blk_stride, kv_head_off);
     }
@@ -591,9 +634,11 @@ void attention_nax_paged(
         STEEL_PRAGMA_UNROLL
         for (short ik = 0; ik < TK; ik++) {
           const int lb = kb_ * TK + ik;
-          const device T* Vp = paged_resolve_block<T>(
-              v_cache, row_block_table, lb, num_pages,
-              int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off);
+          const device T* Vp = NAXP_DENSE_ON
+              ? paged_resolve_scratch<T>(v_dense, lb, num_pages, kv_blk_stride, kv_head_off)
+              : paged_resolve_block<T>(
+                    v_cache, row_block_table, lb, num_pages,
+                    int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off);
           const short vlim = short(lim_rows_k - ik * kU);
 
           NAXTile<T, 1, 2> Vtile;
@@ -696,6 +741,10 @@ void attention_nax_paged_wide(
     // SPLITS: the partials `attention_via_cache_v2_combine` merges, [token][q_head][SPLITS][2 + BD]
     // floats — the row's max (natural-log units), its exp sum, its unnormalized O.
     device float*      partials     [[buffer(10)]],
+    // NAXP_DENSE: the step's own rows' values, `[rows, num_kv_heads, BD]`, and the prefix's
+    // log-sum-exps, `[rows, num_q_heads]`.
+    const device T*    v_dense      [[buffer(11)]],
+    const device float* prefix_lse  [[buffer(12)]],
     uint simd_lane_id  [[thread_index_in_simdgroup]],
     uint simd_group_id [[simdgroup_index_in_threadgroup]],
     uint3 tid [[threadgroup_position_in_grid]]) { // clang-format on
@@ -716,7 +765,8 @@ void attention_nax_paged_wide(
   const uint seq_start     = cu_seqlens_q[seq_idx];
   const uint seq_end       = cu_seqlens_q[seq_idx + 1];
   const uint new_q_for_seq = seq_end - seq_start;
-  const uint kv_len        = seq_used_k[seq_idx];
+  // NAXP_DENSE: the keys are the sequence's own rows of the step (no prefix among them).
+  const uint kv_len        = NAXP_DENSE_ON ? new_q_for_seq : seq_used_k[seq_idx];
   const uint prefix_len    = kv_len - new_q_for_seq;
   // SPLITS: grid x is the split of the keys, one Q tile a sequence.
   const uint split = SPLITS > 0 ? tid.x : 0u;
@@ -740,8 +790,15 @@ void attention_nax_paged_wide(
     O += int(global_q_base) * Q_stride_tok + int(q_head_idx) * BD;
   }
 
+  static_assert(!(NAXP_DENSE_ON && (NAXP_ROPE_ON_READ_SET || NAXP_SINKS_SET || NAXP_WINDOW > 0 ||
+                                     PACKED)),
+                "the own rows' attention is full, unroped on read, sinkless and unpacked");
+  // Dense keys and values are row-major, as in `attention_nax_paged`: a page's rows `kv_ld` apart,
+  // a head's lanes at `kv_head_idx * BD` of each, the sequence's first at its first row of the step.
+  constexpr int kv_ld = NAXP_DENSE_ON ? int(NAXP_NUM_KV_HEADS) * BD : BD;
   const int kv_blk_stride  = int(NAXP_NUM_KV_HEADS) * BLOCK_SIZE_ * BD;
-  const int kv_head_off    = int(kv_head_idx) * (BLOCK_SIZE_ * BD);
+  const int kv_head_off    = int(kv_head_idx) * (NAXP_DENSE_ON ? BD : BLOCK_SIZE_ * BD)
+      + (NAXP_DENSE_ON ? int(seq_start) * kv_ld : 0);
   const device uint* row_block_table =
       block_table + seq_idx * NAXP_MAX_BLOCKS_PER_SEQ;
   const int num_pages = int((kv_len + uint(BLOCK_SIZE_) - 1u) / uint(BLOCK_SIZE_));
@@ -826,8 +883,8 @@ void attention_nax_paged_wide(
   // cache: one path per pipeline, on the baked ROR) and V (always the cache, never roped).
   auto resolve_k = [&](int g) -> const device T* {
     const int lb = g / (BLOCK_SIZE_ / KQ);
-    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * BD;
-    if (NAXP_ROR != 0u) {
+    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * kv_ld;
+    if (NAXP_ROR != 0u || NAXP_DENSE_ON) {
       return paged_resolve_scratch<T>(
           k_scratch, lb, num_pages, kv_blk_stride, kv_head_off) + rows;
     }
@@ -836,10 +893,15 @@ void attention_nax_paged_wide(
         int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off) + rows;
   };
   auto resolve_v = [&](int g) -> const device T* {
+    const int lb = g / (BLOCK_SIZE_ / KQ);
+    const int rows = (g % (BLOCK_SIZE_ / KQ)) * KQ * kv_ld;
+    if (NAXP_DENSE_ON) {
+      return paged_resolve_scratch<T>(v_dense, lb, num_pages, kv_blk_stride, kv_head_off) + rows;
+    }
     return paged_resolve_block<T>(
-        v_cache, row_block_table, g / (BLOCK_SIZE_ / KQ), num_pages,
+        v_cache, row_block_table, lb, num_pages,
         int(NAXP_BLOCKS_PER_CHUNK), kv_blk_stride, kv_head_off)
-        + (g % (BLOCK_SIZE_ / KQ)) * KQ * BD;
+        + rows;
   };
 
   constexpr auto qk_desc = matmul2d_descriptor(
@@ -854,11 +916,11 @@ void attention_nax_paged_wide(
       (device T*)Qw, Ext(q_stride, max(min(int(lim_rows_q), int(kU)), 1)));
   auto q_slice = [&](int d) { return q_rows.template slice<DW, dynamic_extent>(d, 0); };
   auto k_slice = [&](int g, int d) {
-    tensor<device T, Ext, tensor_inline> k((device T*)(resolve_k(g) + d), Ext(BD, KQ));
+    tensor<device T, Ext, tensor_inline> k((device T*)(resolve_k(g) + d), Ext(kv_ld, KQ));
     return k.template slice<DW, KQ>(0, 0);
   };
   auto v_slice = [&](int g, int rows) {
-    tensor<device T, Ext, tensor_inline> v((device T*)(resolve_v(g) + wn * DW), Ext(BD, rows));
+    tensor<device T, Ext, tensor_inline> v((device T*)(resolve_v(g) + wn * DW), Ext(kv_ld, rows));
     return v.template slice<DW, dynamic_extent>(0, 0);
   };
   using sq_t = decltype(q_slice(0));
@@ -869,6 +931,30 @@ void attention_nax_paged_wide(
   auto Oc = pv_op.template get_destination_cooperative_tensor<pin_t, sv_t, AccumType>();
   STEEL_PRAGMA_UNROLL
   for (uint16_t i = 0; i < Oc.get_capacity(); ++i) Oc[i] = 0;
+  // NAXP_DENSE: the softmax starts as the prefix's — its normalized O at its max, the log-sum-exp,
+  // with a sum of 1; a prefix of no key starts nothing. O's elements lie as S's: fragments of 16
+  // columns, a lane's 4 of row sm then 4 of row sm + 8.
+  if (NAXP_DENSE_ON) {
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      const int row = int(sm) + i * 8;
+      const float l = row < int(lim_rows_q)
+          ? prefix_lse[(global_q_base + uint(tm + row)) * NAXP_NUM_Q_HEADS + q_head_idx]
+          : -INFINITY;
+      const bool seeded = l != -INFINITY;
+      max_score[i] = seeded ? AccumType(l) * AccumType(NAX_M_LOG2E) : NaxLimits<AccumType>::finite_min;
+      sum_score[i] = seeded ? AccumType(1) : AccumType(0);
+      if (seeded) {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < DW / kU; j++) {
+          STEEL_PRAGMA_UNROLL
+          for (short jj = 0; jj < 4; jj++) {
+            Oc[j * 8 + i * 4 + jj] = AccumType(O[row * Q_stride_tok + j * kU + sn + jj]);
+          }
+        }
+      }
+    }
+  }
 
   // The block's S of a step, lane by lane, a buffer a step parity where two fit (a warp writing
   // step s + 2's has met its block at step s + 1, after everyone read step s's), else one buffer
