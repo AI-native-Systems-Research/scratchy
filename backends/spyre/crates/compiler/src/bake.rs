@@ -1238,15 +1238,19 @@ fn emit_superdsc_wiring(
     // The VALUE, not a `static` — the caller composes decode + prefill into one
     // `Wirings` const, because a bundle's tensor ids are per-PROGRAM and the
     // prefill program has its own.
-    // ⭐ THE DENSE fp8 K-PADS — same rule, same tape, as the retile's own `fp8_k_pad` (the
-    // worker rebuilds the on-disk `[n, k]` buffer's inner axis to `k_pad` so the staged bytes
-    // match the packed retile). Computed HERE off `gk`/`lwd.input.ops` because the macro is
-    // where the wiring literal is rendered; the orientation (which axis is k) comes from the
-    // CONSUMING op, the same evidence the retile uses.
-    let fp8_k_pads: Vec<(u32, u32)> = {
+    // ⭐ EVERY SOURCE'S STAGED ROW WIDTH — one row per source the binding stages,
+    // minted HERE (the macro is where the wiring literal is rendered) so the emitted static
+    // const-evaluates `RowPad::mint` and a pad narrower than the share it pads FAILS THE
+    // BUILD. The inner axis — which of the shape's two numbers a slab's rows run over — is
+    // the CONSUMING op's orientation, the same evidence the retile reads: a MatmulTile
+    // operand-1's contraction k (the logical rows), every other source's own column count.
+    // The K-pad rides the same row for a dense fp8 GEMM whose k is not a whole 128-elem
+    // SEN143_FP8 stick; every 128-aligned model mints its own inner extent and stages
+    // byte-identically.
+    let row_pad_toks: Vec<proc_macro2::TokenStream> = {
         use scratchy_subtile::lower::InputRef;
         use scratchy_subtile::subtile_ir::SubOp;
-        let mut pads: Vec<(u32, u32)> = Vec::new();
+        let mut gemm_ids: Vec<u32> = Vec::new();
         for od in &lwd.input.ops {
             let SubOp::MatmulTile { .. } = od.op else {
                 continue;
@@ -1257,25 +1261,46 @@ fn emit_superdsc_wiring(
             let Some(InputRef::Ext(e)) = od.inputs.get(1) else {
                 continue;
             };
-            let Some(&(rows, _cols)) = gk.tensor_shapes.get(*e) else {
-                continue;
-            };
-            let k_pad = scratchy_target_spyre::lower_subtile_tape_to_superdsc::fp8_k_pad(rows);
-            if k_pad > rows {
-                pads.push((*e as u32, k_pad));
+            if (*e as u32) < gk.num_sources {
+                gemm_ids.push(*e as u32);
             }
         }
-        pads.sort();
-        pads.dedup();
-        pads
+        gemm_ids.sort();
+        gemm_ids.dedup();
+        gk.tensor_shapes
+            .iter()
+            .take(gk.num_sources as usize)
+            .enumerate()
+            .map(
+                |(id, &(rows, cols))| match gemm_ids.binary_search(&(id as u32)) {
+                    Ok(_) => {
+                        let share = u32l(rows);
+                        let k_pad =
+                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::fp8_k_pad(rows);
+                        if k_pad > rows {
+                            let k = u32l(k_pad);
+                            quote! {
+                                ::scratchy_target_spyre::wiring::RowPad::mint(
+                                    #share,
+                                    ::core::num::NonZeroU32::new(#k),
+                                )
+                            }
+                        } else {
+                            quote! {
+                                ::scratchy_target_spyre::wiring::RowPad::mint(#share, None)
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        let cols = u32l(cols);
+                        quote! {
+                            ::scratchy_target_spyre::wiring::RowPad::mint(#cols, None)
+                        }
+                    }
+                },
+            )
+            .collect()
     };
-    let fp8_k_pad_toks = fp8_k_pads
-        .iter()
-        .map(|&(id, k)| {
-            let (id, k) = (u32l(id), u32l(k));
-            quote! { (#id, #k) }
-        })
-        .collect::<Vec<_>>();
     // ⭐ THE LOAD-TIME CONSTANTS — straight off the bake's own one derivation
     // (`load_consts_of_ir`, the same list the numeric gate stages), never
     // recomputed here: each entry is `(tid, kind)` and the KIND names the
@@ -1389,7 +1414,15 @@ fn emit_superdsc_wiring(
             rms_invcols: &[#(#rms_invcols_lits),*],
             scalarmul_scales: &[#(#scalarmul_scale_lits),*],
             weight_scale_folds: &[#(#weight_scale_fold_lits),*],
-            fp8_k_pads: &[#(#fp8_k_pad_toks),*],
+            row_pads: const {
+                const PADS: &[::scratchy_target_spyre::wiring::RowPad] = &[#(#row_pad_toks),*];
+                ::core::assert!(
+                    PADS.len() == #num_sources as usize,
+                    "the wiring's row pads are one per source: the emitted pad list is \
+                     not the bake's source count"
+                );
+                PADS
+            },
             load_consts: &[#(#load_const_toks),*],
             sample_seat: #sample_seat_tok,
             phase: #phase_tok,
@@ -1640,12 +1673,6 @@ fn cow_axis_pairs(v: &[(u64, u64)]) -> proc_macro2::TokenStream {
     quote! { ::std::borrow::Cow::Borrowed(&[#(#lits),*]) }
 }
 
-/// A `Cow::Borrowed` slice of unsuffixed `u8` literals — the bake's host-scan axis order.
-fn cow_u8s(v: &[u8]) -> proc_macro2::TokenStream {
-    let lits = v.iter().map(|x| proc_macro2::Literal::u8_unsuffixed(*x));
-    quote! { ::std::borrow::Cow::Borrowed(&[#(#lits),*]) }
-}
-
 /// One [`bundle::Placement`].
 ///
 /// ⛔ THE DESTRUCTURES IN THIS FAMILY OF FUNCTIONS ARE THE GUARD, in both directions: a field ADDED to
@@ -1852,27 +1879,10 @@ fn kernel_weight_tokens(
     let bundle::KernelWeight {
         id,
         axes,
-        arm,
         stick_size,
         word_length,
     } = k;
     let id = place_id_tokens(id);
-    // ⭐ AN EXHAUSTIVE MATCH, NOT A DERIVATION: the bake holds the arm verdict and the macro
-    // emits it verbatim — a variant ADDED to `WalkArm` breaks THIS match at build time, and
-    // the boot receives the statement, never a re-analysis of the axes. The permutation arm
-    // carries its own order, so the macro cannot emit an arm and an order that disagree.
-    let arm = match arm {
-        bundle::WalkArm::Permutation { order } => {
-            let order = cow_u8s(order);
-            quote! { __KArm::Permutation { order: #order } }
-        }
-        bundle::WalkArm::InnerContig => {
-            quote! { __KArm::InnerContig }
-        }
-        bundle::WalkArm::PerElement => {
-            quote! { __KArm::PerElement }
-        }
-    };
     let axes = cow_axis_pairs(axes);
     let (stick_size, word_length) = (
         proc_macro2::Literal::u32_unsuffixed(*stick_size),
@@ -1880,7 +1890,7 @@ fn kernel_weight_tokens(
     );
     quote! {
         __KWeight {
-            id: #id, axes: #axes, arm: #arm,
+            id: #id, axes: #axes,
             stick_size: #stick_size, word_length: #word_length,
         }
     }
@@ -6824,13 +6834,12 @@ mod tests {
     fn a_kernel_weight_list_is_emitted_once() {
         use super::{LayoutInterners, layout_tokens};
         use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::{
-            BundleLayout, KernelWeight, PlaceId, WalkArm,
+            BundleLayout, KernelWeight, PlaceId,
         };
         use std::borrow::Cow;
         let weight = |tid| KernelWeight {
             id: PlaceId::Act(tid),
             axes: Cow::Owned(vec![(4, 64), (64, 1)]),
-            arm: WalkArm::InnerContig,
             stick_size: 64,
             word_length: 2,
         };

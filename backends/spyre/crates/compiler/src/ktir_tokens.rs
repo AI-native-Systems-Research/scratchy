@@ -43,7 +43,7 @@ pub fn preamble() -> proc_macro2::TokenStream {
             LaunchProgram as __KProg,
             OpLocalRole as __KOpLocal, PlaceId as __KPlace, PlaceRow as __KRow, PlaceTable as __KPlaceTable,
             Placement as __KPlacement, Places as __KPlaces, Program as __KProgram,
-            SynthRole as __KRole, WalkArm as __KArm,
+            SynthRole as __KRole,
         };
         #[allow(unused_imports)]
         use ::std::borrow::Cow::Borrowed as __KCow;

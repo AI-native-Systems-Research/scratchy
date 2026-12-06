@@ -464,6 +464,36 @@ impl RowCapacity {
     }
 }
 
+/// ⭐ ONE SOURCE'S STAGED ROW WIDTH — the wiring's K-pad entry for the weight when its
+/// contraction k is not a whole 128-elem SEN143_FP8 stick, otherwise the source's own inner
+/// extent. The one door is [`Self::mint`], called only where the wiring row is baked: the
+/// emitted static const-evaluates it, so a pad narrower than the share it pads FAILS THE
+/// BUILD. The law is stated once, at the bake — the worker's staging takes this type and
+/// never re-checks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowPad {
+    /// The source's own inner extent: its rows stage as cut.
+    Own,
+    /// A gemm weight's contraction k widened to this whole SEN143_FP8 stick: the staging
+    /// rebuilds every row to it (strictly wider than the share — [`Self::mint`]).
+    KPad(usize),
+}
+
+impl RowPad {
+    /// The one mint: the share's own inner extent, and the wiring's K-pad entry for the
+    /// weight when it names one. `const` so a baked wiring row states it in the `static`
+    /// the loader reads: a narrower pad is a BUILD failure of the model that bakes it, never
+    /// a staging walk that reads past its slab.
+    pub const fn mint(share: usize, entry: Option<core::num::NonZeroU32>) -> Self {
+        match entry {
+            None => Self::Own,
+            Some(k) if k.get() as usize > share => Self::KPad(k.get() as usize),
+            // A plain literal: a const mint (a baked wiring row) cannot format.
+            Some(_) => panic!("the K-pad does not widen the share it pads"),
+        }
+    }
+}
+
 /// One layer's KV pools — the K and V cache tensors its paged attention gathers from and its KV
 /// write scatters into (see [`PagedStep`]).
 ///
@@ -1275,16 +1305,21 @@ pub struct Wiring {
     /// `BundleLayout`; this is the copy the emulator path has, on a program it resolved by fingerprint
     /// rather than through a layout it never asks for.
     pub scalarmul_scales: &'static [f32],
-    /// ⭐ THE DENSE fp8 K-PADS — for every arity-3 MatmulTile weight whose contraction k is not a
-    /// whole 128-elem SEN143_FP8 stick: `(source id, k_pad)`. The FIRST fp8 model with a
-    /// non-legal K is gemma-4-26b (dense GeGLU DOWN, k=2112 → 2176): the quantize chain and the
+    /// ⭐ EVERY SOURCE'S STAGED ROW WIDTH — one [`RowPad`] per source, in source id
+    /// order, the same list shape as `tensor_shapes`: a reader takes a source's pad by
+    /// position, exactly as it takes its shape. Minted at the bake ([`RowPad::mint`],
+    /// const-evaluated in this static: a pad narrower than the share it pads fails the
+    /// build), and the emitted list asserts its count is the source count — a build
+    /// failure, never a lookup. For a dense fp8 GEMM whose contraction k is not a whole
+    /// 128-elem SEN143_FP8 stick the width is the K-pad — the quantize chain and the
     /// packed weight both run at `k_pad`, so the worker's staging must WIDEN the on-disk
-    /// `[n, k]` buffer's INNER axis to match the retile — a strided rebuild, not the outer-axis
-    /// `resize` the N-pad uses. Baked here (from the same `ir` the retile reads) because the
-    /// bank/weight orientation is a BAKE fact the worker cannot re-derive from `tensor_shapes`
-    /// alone. Empty for every 128-aligned model — granite, g8b
-    /// and g12b stage byte-identically.
-    pub fp8_k_pads: &'static [(u32, u32)],
+    /// `[n, k]` buffer's inner axis to match the retile (a strided rebuild, not the
+    /// outer-axis `resize` the N-pad uses). The FIRST fp8 model with a non-legal K is
+    /// gemma-4-26b (dense GeGLU DOWN, k=2112 → 2176); every 128-aligned model stages its
+    /// own inner extent byte-identically. Which axis is the inner one is a BAKE fact
+    /// (the consuming op's orientation, the same evidence the retile reads), stated here
+    /// once for the worker's staging, which cannot re-derive it from `tensor_shapes` alone.
+    pub row_pads: &'static [RowPad],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE
     /// at load, never a per-step source. Each entry carries the card bytes the
@@ -2330,7 +2365,9 @@ pub struct Wirings {
 /// How each rank loads a source — the shared analysis's slice law, re-exported so the tokens
 /// `#[forward]` emits name one path and a loader slices through
 /// `scratchy_subtile::tensor_parallel::slice_source`, the one implementation of it.
-pub use scratchy_subtile::tensor_parallel::SourceShard;
+/// [`DiskOrder`] rides it: where a weight's bytes sit on disk, the fact every reader that
+/// walks the bytes takes instead of a gemm flag.
+pub use scratchy_subtile::tensor_parallel::{DiskOrder, SourceShard};
 
 /// ⭐ ONE SHARDED WORLD'S FORWARD, AS `#[forward]` BAKED IT — what a session spanning the cards of
 /// world `T` loads instead of the one-rank wiring.
@@ -2438,8 +2475,9 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
     /// model once per rank here (measured at tp/8: 8 full-model host copies, ~1 s of the boot).
     ///
     /// `whole` is the source's one-rank shape (the one-rank wiring's `tensor_shapes`) and `elem`
-    /// its element width. A gemm weight sits on disk as `[n, k]`, the transpose of its logical
-    /// `[k, n]`, so its row and column laws trade places on the bytes.
+    /// its element width; `order` states where the weight's bytes sit on disk
+    /// ([`DiskOrder`]) — a gemm weight's bytes are the transpose of its logical shape, so
+    /// its row and column laws trade places on the bytes.
     ///
     /// # Errors
     /// [`SliceRefusal`], by name.
@@ -2450,7 +2488,7 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
         full: &[u8],
         elem: usize,
         whole: (u32, u32),
-        is_gemm: bool,
+        order: DiskOrder,
     ) -> Result<Vec<u8>, SliceRefusal> {
         let shard = *self
             .sources
@@ -2459,31 +2497,26 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
                 id,
                 sources: self.sources.len(),
             })?;
-        cut_source_bytes::<T>(shard, me, id, full, elem, whole, is_gemm)
+        cut_source_bytes::<T>(shard, me, id, full, elem, whole, order)
     }
 
-    /// ⭐ EVERY RANK'S SHARE OF SOURCE `id` FROM ONE PASS OVER ITS BYTES — the all-ranks
-    /// form of [`Self::slice_source_bytes`], the same slice law and the same refusals,
-    /// cut by [`scratchy_subtile::tensor_parallel::slice_source_all_ranks`] so each
-    /// source byte is read exactly once however wide the world is. The per-rank cuts each
-    /// walk the whole source (`W` concurrent boots re-read every checkpoint page `W`
-    /// times over — measured at tp/8 as the weights window's whole residual), and the
-    /// ranks without the allocator's store slot had to materialize every whole tensor
-    /// before cutting; this cut reads the mmap view once, in source order, and builds
-    /// every rank's share from that single read. [`AllRanksCut::Whole`] and
-    /// [`AllRanksCut::Partial`] name the shared-backing laws the caller serves from one
-    /// handle instead of `W` copies.
+    /// ⭐ RANK `me`'S SHARE OF SOURCE `id`, BORN AS A HOST HANDLE — [`Self::slice_source_bytes`]'s
+    /// law, the same refusals, cut when the rank's boot stream reaches the source: a `Whole`
+    /// source is the SAME handle (a view's keepalive, free), every other law's share is born on
+    /// a mapping whose drop returns its pages (the slice law's [`crate::host_buf::HostBuf`]
+    /// sink), so a share lives only from its cut to its staging walk.
     ///
     /// # Errors
     /// [`SliceRefusal`], by name.
-    pub fn slice_source_bytes_all_ranks(
+    pub fn slice_source_host(
         &self,
+        me: crate::bundle_code::collective::Rank<T>,
         id: u32,
-        full: &[u8],
+        full: &crate::allocator::HostBytes,
         elem: usize,
         whole: (u32, u32),
-        is_gemm: bool,
-    ) -> Result<AllRanksCut, SliceRefusal> {
+        order: DiskOrder,
+    ) -> Result<crate::allocator::HostBytes, SliceRefusal> {
         let shard = *self
             .sources
             .get(id as usize)
@@ -2491,33 +2524,34 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
                 id,
                 sources: self.sources.len(),
             })?;
-        cut_source_bytes_all_ranks::<T>(shard, id, full, elem, whole, is_gemm)
+        cut_source_host::<T>(shard, me, id, full, elem, whole, order)
     }
 }
 
-/// [`TpForward::slice_source_bytes`] once the source's law is known.
-fn cut_source_bytes<T: crate::bundle_code::collective::World>(
+/// A source's slice law, checked against its bytes: every rank holds all of it, or each
+/// rank's share is cut from the bytes' own `shape` by `shard` (the disk-order law applied).
+enum CutLaw {
+    Whole,
+    Cut(scratchy_subtile::subtile_ir::SourceShape, SourceShard),
+}
+
+/// ⭐ THE CUT'S REFUSALS, STATED ONCE for every form of the cut: the bytes are the one-rank
+/// shape's, the split axis divides by the world, and a gemm weight carries no head split.
+fn cut_law<T: crate::bundle_code::collective::World>(
     shard: SourceShard,
-    me: crate::bundle_code::collective::Rank<T>,
     id: u32,
-    full: &[u8],
+    bytes: usize,
     elem: usize,
     whole: (u32, u32),
-    is_gemm: bool,
-) -> Result<Vec<u8>, SliceRefusal> {
-    use scratchy_subtile::subtile_ir::SourceShape;
-    use scratchy_subtile::tensor_parallel::slice_source;
+    order: DiskOrder,
+) -> Result<CutLaw, SliceRefusal> {
     if shard == SourceShard::Whole {
-        return Ok(full.to_vec());
+        return Ok(CutLaw::Whole);
     }
     let (rows, cols) = whole;
     let want = rows as usize * cols as usize * elem;
-    if full.len() != want {
-        return Err(SliceRefusal::Size {
-            id,
-            bytes: full.len(),
-            want,
-        });
+    if bytes != want {
+        return Err(SliceRefusal::Size { id, bytes, want });
     }
     let w = T::RANKS;
     let divides = match shard {
@@ -2539,20 +2573,29 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
             cols,
         });
     }
-    // The bytes' own layout: a gemm weight's disk order is the transpose of its logical one.
-    let (shape, shard) = if is_gemm {
-        let disk = SourceShape::lit(cols, rows);
-        match shard {
-            SourceShard::Rows => (disk, SourceShard::Cols),
-            SourceShard::Cols => (disk, SourceShard::Rows),
-            SourceShard::ColBlocks { block } => (disk, SourceShard::RowBlocks { block }),
-            SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
-            // Rank 0 holds the value and every other rank zeros, in either byte order.
-            SourceShard::Whole | SourceShard::Partial => (disk, shard),
-            SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
-        }
-    } else {
-        (SourceShape::lit(rows, cols), shard)
+    // The bytes' own layout: the source's disk order, one law
+    // ([`SourceShard::disk_order`]) for every reader that walks the bytes.
+    let (shape, shard) = shard
+        .disk_order(rows, cols, order)
+        .map_err(|_| SliceRefusal::HeadSplitGemm { id })?;
+    Ok(CutLaw::Cut(shape, shard))
+}
+
+/// [`TpForward::slice_source_bytes`] once the source's law is known.
+fn cut_source_bytes<T: crate::bundle_code::collective::World>(
+    shard: SourceShard,
+    me: crate::bundle_code::collective::Rank<T>,
+    id: u32,
+    full: &[u8],
+    elem: usize,
+    whole: (u32, u32),
+    order: DiskOrder,
+) -> Result<Vec<u8>, SliceRefusal> {
+    use scratchy_subtile::subtile_ir::SourceShape;
+    use scratchy_subtile::tensor_parallel::slice_source;
+    let (shape, shard) = match cut_law::<T>(shard, id, full.len(), elem, whole, order)? {
+        CutLaw::Whole => return Ok(full.to_vec()),
+        CutLaw::Cut(shape, shard) => (shape, shard),
     };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         full: &[u8],
@@ -2571,107 +2614,41 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
     }
 }
 
-/// ⭐ EVERY RANK'S SHARE OF A SOURCE, from ONE pass over its bytes — the all-ranks form
-/// of [`SliceRefusal`]'s cut. `Whole` and `Partial` name the laws whose every-rank share
-/// is the SAME bytes (all of it, or the value on rank 0 and zeros elsewhere), so the
-/// caller can hand every rank one shared backing instead of the `W` copies the per-rank
-/// cut builds; `Split` carries each rank's own buffer.
-pub enum AllRanksCut {
-    /// Every rank holds all of it — one backing serves every rank.
-    Whole,
-    /// Rank 0 holds the value and every other rank zeros (as many bytes as the source).
-    Partial,
-    /// `shares[r]` is rank `r`'s share, each born on a mapping whose drop returns
-    /// its pages — the boot wave's carriers never rest in an allocator arena.
-    Split(Vec<crate::allocator::HostBytes>),
-}
-
-/// [`TpForward::slice_source_bytes_all_ranks`] once the source's law is known.
-fn cut_source_bytes_all_ranks<T: crate::bundle_code::collective::World>(
+/// [`TpForward::slice_source_host`] once the source's law is known.
+fn cut_source_host<T: crate::bundle_code::collective::World>(
     shard: SourceShard,
+    me: crate::bundle_code::collective::Rank<T>,
     id: u32,
-    full: &[u8],
+    full: &crate::allocator::HostBytes,
     elem: usize,
     whole: (u32, u32),
-    is_gemm: bool,
-) -> Result<AllRanksCut, SliceRefusal> {
+    order: DiskOrder,
+) -> Result<crate::allocator::HostBytes, SliceRefusal> {
     use scratchy_subtile::subtile_ir::SourceShape;
-    use scratchy_subtile::tensor_parallel::slice_source_all_ranks_into;
-    if shard == SourceShard::Whole {
-        return Ok(AllRanksCut::Whole);
-    }
-    let (rows, cols) = whole;
-    let want = rows as usize * cols as usize * elem;
-    if full.len() != want {
-        return Err(SliceRefusal::Size {
-            id,
-            bytes: full.len(),
-            want,
-        });
-    }
-    let w = T::RANKS;
-    let divides = match shard {
-        SourceShard::Whole
-        | SourceShard::Partial
-        | SourceShard::ColBlocks { .. }
-        | SourceShard::RowBlocks { .. } => true,
-        SourceShard::Rows => rows.is_multiple_of(w),
-        SourceShard::Cols => cols.is_multiple_of(w),
-        SourceShard::HeadRows { heads } => {
-            heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
-        }
-    };
-    if !divides {
-        return Err(SliceRefusal::Indivisible {
-            id,
-            shard,
-            rows,
-            cols,
-        });
-    }
-    if shard == SourceShard::Partial {
-        return Ok(AllRanksCut::Partial);
-    }
-    // The bytes' own layout: a gemm weight's disk order is the transpose of its logical
-    // one — the same mapping the per-rank cut applies, rank-independent.
-    let (shape, shard) = if is_gemm {
-        let disk = SourceShape::lit(cols, rows);
-        match shard {
-            SourceShard::Rows => (disk, SourceShard::Cols),
-            SourceShard::Cols => (disk, SourceShard::Rows),
-            SourceShard::ColBlocks { block } => (disk, SourceShard::RowBlocks { block }),
-            SourceShard::RowBlocks { block } => (disk, SourceShard::ColBlocks { block }),
-            // The caller serves Whole and Partial from one shared backing, in either
-            // byte order.
-            SourceShard::Whole | SourceShard::Partial => (disk, shard),
-            SourceShard::HeadRows { .. } => return Err(SliceRefusal::HeadSplitGemm { id }),
-        }
-    } else {
-        (SourceShape::lit(rows, cols), shard)
+    use scratchy_subtile::tensor_parallel::slice_source_into;
+    let (shape, shard) = match cut_law::<T>(shard, id, full.len(), elem, whole, order)? {
+        CutLaw::Whole => return Ok(full.shared_clone()),
+        CutLaw::Cut(shape, shard) => (shape, shard),
     };
     fn cut<const N: usize, T: crate::bundle_code::collective::World>(
         id: u32,
         full: &[u8],
         shape: SourceShape,
         shard: SourceShard,
-    ) -> Result<Vec<crate::allocator::HostBytes>, SliceRefusal> {
+        rank: crate::bundle_code::collective::Rank<T>,
+    ) -> Result<crate::allocator::HostBytes, SliceRefusal> {
         let (elems, _) = full.as_chunks::<N>();
-        slice_source_all_ranks_into::<[u8; N], T, crate::host_buf::HostBuf>(elems, shape, shard)
+        slice_source_into::<[u8; N], T, crate::host_buf::HostBuf>(elems, shape, shard, rank)
+            .map(crate::allocator::HostBytes::Mapped)
             .map_err(|source| SliceRefusal::Backing { id, source })
-            .map(|shares| {
-                shares
-                    .into_iter()
-                    .map(crate::allocator::HostBytes::Mapped)
-                    .collect()
-            })
     }
-    let split = match elem {
-        1 => cut::<1, T>(id, full, shape, shard)?,
-        2 => cut::<2, T>(id, full, shape, shard)?,
-        4 => cut::<4, T>(id, full, shape, shard)?,
-        bytes => return Err(SliceRefusal::Element { id, bytes }),
-    };
-    Ok(AllRanksCut::Split(split))
+    let src = full.as_slice();
+    match elem {
+        1 => cut::<1, T>(id, src, shape, shard, me),
+        2 => cut::<2, T>(id, src, shape, shard, me),
+        4 => cut::<4, T>(id, src, shape, shard, me),
+        bytes => Err(SliceRefusal::Element { id, bytes }),
+    }
 }
 
 impl Wiring {
@@ -3327,8 +3304,17 @@ mod tp_slice_tests {
         let disk: Vec<u8> = (0..4u8)
             .flat_map(|n| (0..2u8).map(move |k| 10 * n + k))
             .collect();
-        let cut =
-            |shard, me| cut_source_bytes::<W2>(shard, me, 7, disk.as_slice(), 1, (2, 4), true);
+        let cut = |shard, me| {
+            cut_source_bytes::<W2>(
+                shard,
+                me,
+                7,
+                disk.as_slice(),
+                1,
+                (2, 4),
+                DiskOrder::GemmTransposed,
+            )
+        };
         assert_eq!(cut(SourceShard::Rows, r0), Ok(vec![0, 10, 20, 30]));
         assert_eq!(cut(SourceShard::Rows, r1), Ok(vec![1, 11, 21, 31]));
         assert_eq!(cut(SourceShard::Cols, r0), Ok(vec![0, 1, 10, 11]));
@@ -3337,7 +3323,15 @@ mod tp_slice_tests {
         // A two-byte element moves as one: a norm row [1, 4] split by columns.
         let row: Vec<u8> = (0..8).collect();
         assert_eq!(
-            cut_source_bytes::<W2>(SourceShard::Cols, r1, 3, row.as_slice(), 2, (1, 4), false),
+            cut_source_bytes::<W2>(
+                SourceShard::Cols,
+                r1,
+                3,
+                row.as_slice(),
+                2,
+                (1, 4),
+                DiskOrder::Logical
+            ),
             Ok(vec![4, 5, 6, 7])
         );
     }
@@ -3355,7 +3349,17 @@ mod tp_slice_tests {
         let block = SourceShard::ColBlocks {
             block: std::num::NonZeroU32::new(2).unwrap(),
         };
-        let cut = |me| cut_source_bytes::<W2>(block, me, 7, disk.as_slice(), 1, (2, 3), true);
+        let cut = |me| {
+            cut_source_bytes::<W2>(
+                block,
+                me,
+                7,
+                disk.as_slice(),
+                1,
+                (2, 3),
+                DiskOrder::GemmTransposed,
+            )
+        };
         assert_eq!(cut(r0), Ok(vec![0, 1, 10, 11]));
         assert_eq!(cut(r1), Ok(vec![20, 21, 0, 0]));
     }
@@ -3365,7 +3369,15 @@ mod tp_slice_tests {
     fn a_cut_it_cannot_make_is_refused() {
         let r0 = Rank::<W2>::of::<0>();
         assert_eq!(
-            cut_source_bytes::<W2>(SourceShard::Cols, r0, 1, &[0; 6], 1, (2, 4), false),
+            cut_source_bytes::<W2>(
+                SourceShard::Cols,
+                r0,
+                1,
+                &[0; 6],
+                1,
+                (2, 4),
+                DiskOrder::Logical
+            ),
             Err(SliceRefusal::Size {
                 id: 1,
                 bytes: 6,
@@ -3373,7 +3385,15 @@ mod tp_slice_tests {
             })
         );
         assert_eq!(
-            cut_source_bytes::<W2>(SourceShard::Cols, r0, 1, &[0; 3], 1, (1, 3), false),
+            cut_source_bytes::<W2>(
+                SourceShard::Cols,
+                r0,
+                1,
+                &[0; 3],
+                1,
+                (1, 3),
+                DiskOrder::Logical
+            ),
             Err(SliceRefusal::Indivisible {
                 id: 1,
                 shard: SourceShard::Cols,
@@ -3382,14 +3402,22 @@ mod tp_slice_tests {
             })
         );
         assert_eq!(
-            cut_source_bytes::<W2>(SourceShard::Rows, r0, 1, &[0; 24], 3, (2, 4), true),
+            cut_source_bytes::<W2>(
+                SourceShard::Rows,
+                r0,
+                1,
+                &[0; 24],
+                3,
+                (2, 4),
+                DiskOrder::GemmTransposed
+            ),
             Err(SliceRefusal::Element { id: 1, bytes: 3 })
         );
         let heads = SourceShard::HeadRows {
             heads: std::num::NonZeroU32::new(2).unwrap(),
         };
         assert_eq!(
-            cut_source_bytes::<W2>(heads, r0, 1, &[0; 8], 1, (2, 4), true),
+            cut_source_bytes::<W2>(heads, r0, 1, &[0; 8], 1, (2, 4), DiskOrder::GemmTransposed),
             Err(SliceRefusal::HeadSplitGemm { id: 1 })
         );
     }
@@ -3401,8 +3429,16 @@ mod tp_slice_tests {
         let row: Vec<u8> = (0..16).collect();
         let got: Vec<Vec<u8>> = ranks::<W4>()
             .map(|r| {
-                cut_source_bytes::<W4>(SourceShard::Cols, r, 3, row.as_slice(), 1, (2, 8), false)
-                    .unwrap()
+                cut_source_bytes::<W4>(
+                    SourceShard::Cols,
+                    r,
+                    3,
+                    row.as_slice(),
+                    1,
+                    (2, 8),
+                    DiskOrder::Logical,
+                )
+                .unwrap()
             })
             .collect();
         assert_eq!(
@@ -3416,24 +3452,32 @@ mod tp_slice_tests {
         );
         let r0 = Rank::<W4>::of::<0>();
         assert!(matches!(
-            cut_source_bytes::<W4>(SourceShard::Cols, r0, 3, &[0; 12], 1, (2, 6), false),
+            cut_source_bytes::<W4>(
+                SourceShard::Cols,
+                r0,
+                3,
+                &[0; 12],
+                1,
+                (2, 6),
+                DiskOrder::Logical
+            ),
             Err(SliceRefusal::Indivisible { .. })
         ));
     }
 
-    /// ⭐ THE ALL-RANKS CUT IS THE PER-RANK CUT, at the bytes, over the same fixtures the
+    /// ⭐ THE HOST-HANDLE CUT IS THE PER-RANK CUT, at the bytes, over the same fixtures the
     /// per-rank law is pinned on — every law, both orientations, both element widths,
-    /// every world under test. The one-pass scatter cut may change HOW the source is
-    /// read, never WHICH bytes a rank holds.
+    /// every world under test. The boot stream's cut may change WHERE a share is born,
+    /// never WHICH bytes a rank holds.
     #[test]
-    fn the_all_ranks_cut_is_the_per_rank_cut_at_the_bytes() {
-        /// One law over one source: its bytes, element width, one-rank shape, whether it
-        /// is a gemm weight (disk order transposed), and the law itself.
+    fn the_host_handle_cut_is_the_per_rank_cut_at_the_bytes() {
+        /// One law over one source: its bytes, element width, one-rank shape, the disk
+        /// order its bytes sit in ([`DiskOrder`]), and the law itself.
         struct Case<'a> {
             bytes: &'a [u8],
             elem: usize,
             whole: (u32, u32),
-            is_gemm: bool,
+            order: DiskOrder,
             shard: SourceShard,
         }
         // Logical [k=2, n=4] gemm (disk [n=4, k=2]), a [1, 4] two-byte norm row, a
@@ -3457,49 +3501,49 @@ mod tp_slice_tests {
                 bytes: &disk,
                 elem: 1,
                 whole: (2, 4),
-                is_gemm: true,
+                order: DiskOrder::GemmTransposed,
                 shard: SourceShard::Rows,
             },
             Case {
                 bytes: &disk,
                 elem: 1,
                 whole: (2, 4),
-                is_gemm: true,
+                order: DiskOrder::GemmTransposed,
                 shard: SourceShard::Cols,
             },
             Case {
                 bytes: &disk,
                 elem: 1,
                 whole: (2, 4),
-                is_gemm: true,
+                order: DiskOrder::GemmTransposed,
                 shard: SourceShard::Whole,
             },
             Case {
                 bytes: &row,
                 elem: 2,
                 whole: (1, 4),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: SourceShard::Cols,
             },
             Case {
                 bytes: &row,
                 elem: 2,
                 whole: (1, 4),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: SourceShard::Whole,
             },
             Case {
                 bytes: &padded,
                 elem: 1,
                 whole: (2, 3),
-                is_gemm: true,
+                order: DiskOrder::GemmTransposed,
                 shard: block,
             },
             Case {
                 bytes: &padded,
                 elem: 1,
                 whole: (2, 3),
-                is_gemm: true,
+                order: DiskOrder::GemmTransposed,
                 shard: SourceShard::RowBlocks {
                     block: std::num::NonZeroU32::new(2).unwrap(),
                 },
@@ -3508,28 +3552,28 @@ mod tp_slice_tests {
                 bytes: &wide,
                 elem: 1,
                 whole: (2, 8),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: SourceShard::Cols,
             },
             Case {
                 bytes: &wide,
                 elem: 1,
                 whole: (2, 8),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: SourceShard::Rows,
             },
             Case {
                 bytes: &wide,
                 elem: 1,
                 whole: (2, 8),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: SourceShard::Partial,
             },
             Case {
                 bytes: &wide,
                 elem: 1,
                 whole: (4, 4),
-                is_gemm: false,
+                order: DiskOrder::Logical,
                 shard: heads,
             },
         ];
@@ -3537,32 +3581,21 @@ mod tp_slice_tests {
             bytes,
             elem,
             whole,
-            is_gemm,
+            order,
             shard,
         } in cases
         {
             macro_rules! pin {
                 ($t:ty) => {{
-                    let all =
-                        cut_source_bytes_all_ranks::<$t>(shard, 7, bytes, elem, whole, is_gemm);
+                    let full = crate::allocator::HostBytes::Owned(bytes.to_vec());
                     for r in ranks::<$t>() {
-                        let per = cut_source_bytes::<$t>(shard, r, 7, bytes, elem, whole, is_gemm);
-                        let got = match &all {
-                            Ok(AllRanksCut::Split(v)) => {
-                                Ok(v[r.get() as usize].as_slice().to_vec())
-                            }
-                            Ok(AllRanksCut::Whole) => Ok(bytes.to_vec()),
-                            Ok(AllRanksCut::Partial) => Ok(if r.get() == 0 {
-                                bytes.to_vec()
-                            } else {
-                                vec![0u8; bytes.len()]
-                            }),
-                            Err(e) => Err(e.clone()),
-                        };
+                        let per = cut_source_bytes::<$t>(shard, r, 7, bytes, elem, whole, order);
+                        let got = cut_source_host::<$t>(shard, r, 7, &full, elem, whole, order)
+                            .map(|h| h.as_slice().to_vec());
                         assert_eq!(
                             got,
                             per,
-                            "{shard:?} elem {elem} whole {whole:?} gemm {is_gemm}: rank {}",
+                            "{shard:?} elem {elem} whole {whole:?} order {order:?}: rank {}",
                             r.get()
                         );
                     }

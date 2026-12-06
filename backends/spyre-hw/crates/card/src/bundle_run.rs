@@ -841,7 +841,9 @@ fn run_loaded(
         };
         exec.bind_weight(
             ktir_superdsc::place::PlaceId::Act(*tid),
-            scratchy_target_spyre::allocator::HostBytes::Owned(bytes),
+            crate::superdsc_exec::BootSource::Bytes(
+                scratchy_target_spyre::allocator::HostBytes::Owned(bytes),
+            ),
         );
     }
 

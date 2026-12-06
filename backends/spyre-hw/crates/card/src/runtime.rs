@@ -1303,8 +1303,28 @@ impl<'a> Stream<'a> {
         Ok(signal)
     }
 
-    /// The one body behind [`Self::h2d`] and [`Self::h2d_on_compute_signaled`]: the slice-length
-    /// law and the
+    /// ⭐ A BOOT WINDOW'S H2D: PRE-MAPPED, ON THIS STREAM'S OWN DMA PIPELINE. `src` is bytes of a
+    /// buffer pinned on this card once ([`flex_rs::pinned_host::PinnedHost`]), lent with its iova,
+    /// so the transfer DMAs them where they lie — no per-call pin, no shadow. The pairing is the
+    /// pre-mapped recipe's, refused before submission: `addr` is one chunk and `src` exactly its
+    /// extent. The caller's buffer stays put until the stream is synchronized: the ring that lends
+    /// it (`superdsc_exec`'s boot ring) synchronizes before it rewrites a window in flight.
+    pub fn h2d_pinned(&self, src: Pinned<'_>, addr: &DevAddr) -> Result<(), HwError> {
+        let (bytes, iova) = src.parts();
+        premapped_pairing(bytes, addr).map_err(HwError::Premapped)?;
+        self.h2d_shaped(
+            bytes,
+            addr,
+            DmaShaping {
+                iova: Some(IovaAddress(iova)),
+                ..Default::default()
+            },
+            None,
+        )
+    }
+
+    /// The one body behind [`Self::h2d`], [`Self::h2d_pinned`] and
+    /// [`Self::h2d_on_compute_signaled`]: the slice-length law and the
     /// `DmaParams` construction, parameterized by the shaping the door names
     /// and the per-op completion hook (`None` leaves the op silent, the doors'
     /// behavior before #32). One body, so a new guard cannot land on one

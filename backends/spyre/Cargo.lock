@@ -1787,6 +1787,7 @@ dependencies = [
  "scratchy-spyre-bundle",
  "scratchy-subtile",
  "scratchy-tensors",
+ "scratchy-tp-world",
  "scratchy-triton-splice",
  "serde",
  "serde_json",
