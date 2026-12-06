@@ -885,6 +885,11 @@ pub enum Scratch {
     KeepKept,
     /// The kept values per row, `[Rpad, N]`.
     KeepRowsOut,
+    /// ⭐ A SPRAYED ROW OUT OF ITS MULTI-ROW VIEW — the one row a contraction's spray reads,
+    /// copied into its own `[1, cols]` tile (`emit::whole_function`'s spray materializer). Its own
+    /// variant: the buffer is the spray's source at one row, a shape no other site mints under the
+    /// spray's value.
+    SprayedRow,
 }
 
 impl Clone for KtirNode {
