@@ -598,42 +598,43 @@ impl WorldCards<TpWorld<1>> {
     }
 }
 
-impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
+impl<const N: usize> WorldCards<TpWorld<N>>
+where
+    TpWorld<N>: ktir_superdsc::collective::Tp,
+{
     /// ⭐ THE WORLD'S CARDS, CLAIMED AND OPENED ONCE — PHASE 1 of the two-phase bring-up.
-    /// senlib-rs's claim ([`flex_rs::card_claim::claim`]) for this world's `RANKS` cards: the
+    /// senlib-rs's claim ([`flex_rs::card_claim::claim`]) for this world's `N` cards: the
     /// cards claimable at rest with the fewest switch crossings, rank `r` on the claim's `r`-th
     /// card. The claim's open IS the world's open ([`open_card`]: every chosen card at once, each
     /// on a thread of its own pinned to its card's NUMA node, so the host buffers `Card::open`
     /// touches first land there) and the claim hands back the cards it opened, so nothing opens
     /// a claimed card twice. A card whose open refuses is refused by the claim, by name, and the
-    /// claim picks again.
+    /// claim picks again. The claim's count is the world's: it hands back `[_; N]`, one per rank.
     ///
     /// # Errors
     /// The claim's refusal, by name — every refused card named with its reason — or the first
     /// rank whose card's open could not be placed on its node ([`ClaimFailure`]).
-    pub fn claim(table: &CardTable) -> Result<Self, ClaimFailure<T>> {
-        let needed = <T as scratchy_target_spyre::bundle_code::collective::World>::RANKS;
+    pub fn claim(table: &CardTable) -> Result<Self, ClaimFailure<TpWorld<N>>> {
         // A card's own refusal is the claim's to judge (it refuses the card and picks again);
         // the rank's placement on its node is not the card's, so it rides out as the open's
         // answer.
         let claim =
-            flex_rs::card_claim::claim(table, needed, |c| match open_card(c.index(), c.pci()) {
+            flex_rs::card_claim::claim::<N, _>(table, |c| match open_card(c.index(), c.pci()) {
                 Err(BringUpError::Open(refusal)) => Err(refusal),
                 placed => Ok(placed),
             })
             .map_err(ClaimFailure::Refused)?;
         let (opened, excluded) = claim.into_parts();
-        // The claim hands back exactly `needed` cards, in rank order.
-        let mut opened = opened.into_iter();
-        let cards = PerRank::try_from_fn(|rank| match opened.next() {
-            Some(Ok(card)) => Ok(card),
-            Some(Err(error)) => Err(OpenFailure::Refused { rank, error }),
-            None => Err(OpenFailure::Unclaimed { rank }),
-        })
-        .map_err(ClaimFailure::Open)?;
+        let cards = PerRank::from_array(opened)
+            .try_map_into(|rank, opened| {
+                opened.map_err(|error| OpenFailure::Refused { rank, error })
+            })
+            .map_err(ClaimFailure::Open)?;
         Ok(WorldCards { cards, excluded })
     }
+}
 
+impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// PHASE 2 of the two-phase bring-up: build every card's runtime over the world's cards,
     /// each BORROWED for the runtime's life, each on its own scoped thread (per-rank
     /// construction parallelism — those threads close when this returns; they are NOT the
@@ -838,9 +839,6 @@ pub enum OpenFailure<T: ktir_superdsc::collective::Tp> {
     Panicked { rank: Rank<T> },
     /// The rank's open refused, in the refusing layer's own error.
     Refused { rank: Rank<T>, error: BringUpError },
-    /// The claim handed back fewer cards than the world has ranks — senlib-rs's claim breaking
-    /// its own count, named at the one door from its list to the world's ranks.
-    Unclaimed { rank: Rank<T> },
 }
 
 impl<T: ktir_superdsc::collective::Tp> fmt::Display for OpenFailure<T> {
@@ -852,12 +850,6 @@ impl<T: ktir_superdsc::collective::Tp> fmt::Display for OpenFailure<T> {
             Self::Refused { rank, error } => {
                 write!(f, "open the card of rank {}: {error}", rank.get())
             }
-            Self::Unclaimed { rank } => write!(
-                f,
-                "rank {}: the claim handed back no card for it (fewer cards than {} ranks)",
-                rank.get(),
-                <T as scratchy_target_spyre::bundle_code::collective::World>::RANKS
-            ),
         }
     }
 }
@@ -873,10 +865,6 @@ impl<T: ktir_superdsc::collective::Tp> fmt::Debug for OpenFailure<T> {
                 .debug_struct("Refused")
                 .field("rank", &rank.get())
                 .field("error", error)
-                .finish(),
-            Self::Unclaimed { rank } => f
-                .debug_struct("Unclaimed")
-                .field("rank", &rank.get())
                 .finish(),
         }
     }
