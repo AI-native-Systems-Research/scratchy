@@ -6885,11 +6885,9 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         BatchFrame::Flat => Ok((rows, i * m * stick)),
         BatchFrame::Blocks => Ok((m, i * m * k)),
         BatchFrame::Shared => Ok((m, 0)),
-        BatchFrame::HeadsInner { .. } => {
-            return err(format!(
-                "{name}: a query-row-major activation has no per-batch rows of its own"
-            ));
-        }
+        BatchFrame::HeadsInner { .. } => err(format!(
+            "{name}: a query-row-major activation has no per-batch rows of its own"
+        )),
     };
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
