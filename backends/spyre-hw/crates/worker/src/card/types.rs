@@ -21,15 +21,9 @@ pub(crate) type StepStage = scratchy_target_spyre_card::step_stage::StepStage<'s
 /// one per card the step spans BY TYPE ([`PerRank`] behind a private field).
 pub(crate) type StepLanding = scratchy_target_spyre_card::sdsc_runner::StepLanding<World>;
 
-/// The world's OPENED CARDS — phase 1's product, leaked once for the process at the load site, so
-/// every runtime phase 2 builds over them borrows a card for `'static`.
-pub(crate) type OpenedCards = scratchy_target_spyre::bundle_code::collective::PerRank<
-    World,
-    scratchy_target_spyre_card::runtime::Card,
->;
-
 /// The build's card RUNTIMES, one per rank of [`World`] — OWNED here, once, for the process; every
-/// session borrows them, and each of them borrows its opened card.
+/// session borrows them, and each of them borrows its card from the world's claim, leaked once
+/// for the process at the load site.
 pub(crate) type Cards = scratchy_target_spyre::bundle_code::collective::PerRank<
     World,
     scratchy_target_spyre_card::runtime::CardRuntime<'static, World>,

@@ -324,18 +324,16 @@ pub fn run(dir: &Path, input: &[String], output: &[String]) -> Result<()> {
     //
     // ⭐ THE SERVE SPAN OF A ONE-SHOT RUN IS THE RUN ITSELF: the scope below wraps every launch
     // and read-back, so the card's completion thread lives exactly as long as the run and joins
-    // at the scope's close — PLAIN LOCALS (the cards and the runtime over them), nothing
-    // leaked. The cards are opened OUTSIDE the scope because the runtime built over them
-    // borrows them for longer than the scope's threads live (`create_scheduler`'s `'a: 'scope`
-    // law), and the body runs INSIDE it, on the card the runtime drives.
+    // at the scope's close — PLAIN LOCALS (the world's cards and the runtime over them),
+    // nothing leaked. The world is claimed OUTSIDE the scope because the runtime built over its
+    // cards borrows them for longer than the scope's threads live (`create_scheduler`'s
+    // `'a: 'scope` law), and the body runs INSIDE it, on the card the runtime drives.
     let table =
         crate::runtime::CardTable::enumerate().map_err(|e| anyhow!("Spyre card table: {e}"))?;
     let world = crate::runtime::WorldCards::<Alone>::claim(&table).map_err(|e| anyhow!("{e}"))?;
-    let cards =
-        crate::runtime::WorldCards::join_opens(world.open_cards()).map_err(|e| anyhow!("{e}"))?;
     std::thread::scope(|scope| {
         let card = world
-            .build_all(&cards, scope)
+            .build_all(scope)
             .map_err(|e| anyhow!("{e}"))?
             .into_first();
         run_loaded(dir, input, output, &card)

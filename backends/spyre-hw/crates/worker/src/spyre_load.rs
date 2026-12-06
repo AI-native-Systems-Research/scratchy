@@ -911,22 +911,18 @@ impl SpyreWorker {
         // runtime's build) runs on a background thread spawned NOW, so it overlaps the host-side
         // weight load below; the runtimes arrive BUILT at the join, where the first session
         // needs them. Every session of this worker spans all of them.
-        // ⭐ THE WORLD'S CARDS, CLAIMED ONCE: the `World::RANKS`-card subset of senlib's
-        // enumeration with the fewest switch crossings — every card claimable at rest, so a
-        // card that cannot open is refused AT THE CLAIM, by name, not at its rank's open
-        // (`WorldCards::claim`, the law stated in the card crate's `claim` module). Rank r
-        // opens `cards.get(r)` by its PCIe address — no index arithmetic, and nothing in the
-        // environment chooses the set.
+        // ⭐ THE WORLD'S CARDS, CLAIMED AND OPENED ONCE: the `World::RANKS`-card subset of
+        // senlib's enumeration with the fewest switch crossings — every card claimable at rest,
+        // and every card the claim's open refuses is refused AT THE CLAIM, by name
+        // (`WorldCards::claim`, the law stated in senlib-rs's `card_claim`). The claim hands
+        // back the cards it opened, owned — nothing in the environment chooses the set.
         #[cfg(feature = "spyre-hw")]
         let bring_up = {
             let table = scratchy_target_spyre_card::runtime::CardTable::enumerate()
                 .map_err(|e| werr(format!("Spyre card table: {e}")))?;
-            let world = scratchy_target_spyre_card::runtime::WorldCards::<World>::claim(&table)
-                .map_err(|e| werr(e.to_string()))?;
-            info!("[spyre-worker] this world's cards: {}", world.describe());
-            // ⭐ THE WHOLE BRING-UP ON ONE THREAD — open each card on its own per-rank thread,
-            // join them, leak the opened cards for the process, and build every runtime on the
-            // serve span, all inside this thread. Spawned NOW so the cards' ~5.7 s opens AND
+            // ⭐ THE WHOLE BRING-UP ON ONE THREAD — claim the world (every chosen card opened at
+            // once, each on its own thread), leak it for the process, and build every runtime
+            // on the serve span, all inside this thread. Spawned NOW so the cards' opens AND
             // the runtime builds overlap the host-side weight load below (the bring-up is
             // device work and allocator init; the weight load is host work — neither waits for
             // the other). The join block below receives the span and the BUILT runtimes, or
@@ -938,17 +934,20 @@ impl SpyreWorker {
                         scratchy_target_spyre_card::runtime::SpanBuild<World>,
                         String,
                     > {
-                        let open = world.open_cards();
-                        let opened =
-                            scratchy_target_spyre_card::runtime::WorldCards::join_opens(open)
-                                .map_err(|e| e.to_string())?;
-                        // ⭐ OPENED ONCE, FOR THE PROCESS — the leak's law is stated in full at
+                        let world =
+                            scratchy_target_spyre_card::runtime::WorldCards::<World>::claim(
+                                &table,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        info!("[spyre-worker] this world's cards: {}", world.describe());
+                        // ⭐ CLAIMED ONCE, FOR THE PROCESS — the leak's law is stated in full at
                         // the join block below, where the runtimes are leaked to match.
-                        let opened_cards: &'static OpenedCards = Box::leak(Box::new(opened));
+                        let world: &'static scratchy_target_spyre_card::runtime::WorldCards<
+                            World,
+                        > = Box::leak(Box::new(world));
                         Ok(
                             scratchy_target_spyre_card::runtime::WorldCards::build_on_serve_span(
                                 world,
-                                opened_cards,
                             ),
                         )
                     },

@@ -6,7 +6,7 @@
 //! everywhere else; it then F-sends slot `i` to every peer, landing in that peer's slot `i`. When
 //! the run ends, every card's buffer must hold every card's pattern, byte for byte.
 //!
-//! The mechanism, all of it the production path (`WorldCards::open_cards` / `build_all`, the
+//! The mechanism, all of it the production path (`WorldCards::claim` / `build_all`, the
 //! flex scheduler's `launch_p2p_rdma_send` / `launch_p2p_rdma_wait`):
 //! - **link**: on every card, base-address-table entry `tid = peer` holds the peer's region-2 PCI
 //!   address (`SenPci::pciaddr_for_region(peer, 2)`, the vendor's `initialize_p2p_address_table`);
@@ -248,17 +248,31 @@ fn main() -> Result<()> {
     let table =
         scratchy_target_spyre_card::runtime::CardTable::enumerate().map_err(|e| anyhow!("{e}"))?;
     // ── Every enumerated card as its own one-card table, claimed — the claim is the one judge
-    //    of drivability, and its refusal names the card. ──
+    //    of drivability, and its refusal names the card. A claim opens its card (each bring-up
+    //    is ~5.7 s), so every card's claim runs at once, on a thread of its own. ──
+    let t = Instant::now();
+    let claims: Vec<_> = std::thread::scope(|claiming| {
+        let claims: Vec<_> = table
+            .cards()
+            .iter()
+            .map(|card| {
+                let one = CardTable::of([(card.index(), card.pci().to_string())]);
+                claiming.spawn(move || WorldCards::<TpWorld<1>>::claim(&one))
+            })
+            .collect();
+        claims
+            .into_iter()
+            .map(|c| {
+                c.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
     let mut worlds: Vec<WorldCards<TpWorld<1>>> = Vec::new();
-    let mut pcis: Vec<String> = Vec::new();
     let mut refused: Vec<String> = Vec::new();
-    for card in table.cards() {
-        let one = CardTable::of([(card.index(), card.pci().to_string())]);
-        match WorldCards::claim(&one) {
-            Ok(world) => {
-                pcis.push(card.pci().to_string());
-                worlds.push(world);
-            }
+    for claim in claims {
+        match claim {
+            Ok(world) => worlds.push(world),
             Err(why) => refused.push(format!("{why}")),
         }
     }
@@ -287,32 +301,26 @@ fn main() -> Result<()> {
         table.cards().len(),
         refused.len()
     );
+    // A world past the first `n` drops here, which closes its card.
     worlds.truncate(n);
-    pcis.truncate(n);
-
-    // ── Phase 1: open every card, in parallel — each bring-up is ~5.7 s, and every open runs
-    //    on its own thread (`open_cards` spawns, `join_opens` joins only after every open is
-    //    already in flight). ──
-    let t = Instant::now();
-    let opens: Vec<_> = worlds.iter().map(|w| w.open_cards()).collect();
-    let opened: Vec<_> = opens
-        .into_iter()
-        .map(|o| WorldCards::join_opens(o).map_err(|e| anyhow!("{e}")))
-        .collect::<Result<_>>()?;
     println!(
         "opened {n} cards in one process in {:.2}s: {}",
         t.elapsed().as_secs_f64(),
-        pcis.join(" ")
+        worlds
+            .iter()
+            .map(|w| w.describe())
+            .collect::<Vec<_>>()
+            .join(" ")
     );
 
     // ── Phase 2 + the exchange: ONE scope hosts every card's completion threads for exactly
-    //    the probe's span — the runtimes are plain locals borrowing `opened`, built inside it,
-    //    used inside it, and their completion threads join at its close. Nothing is leaked. ──
+    //    the probe's span — the runtimes are plain locals borrowing `worlds`' cards, built
+    //    inside it, used inside it, and their completion threads join at its close. Nothing is
+    //    leaked. ──
     std::thread::scope(|scope| {
         let cards: Vec<CardRuntime<'_>> = worlds
             .iter()
-            .zip(opened.iter())
-            .map(|(w, o)| w.build_all(o, scope).map_err(|e| anyhow!("{e}")))
+            .map(|w| w.build_all(scope).map_err(|e| anyhow!("{e}")))
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .map(|r| r.into_first())
