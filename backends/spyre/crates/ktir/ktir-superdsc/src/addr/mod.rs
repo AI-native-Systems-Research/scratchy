@@ -78,6 +78,9 @@ pub struct Nest {
     df: Df,
     strides: Vec<i64>,
     stick_pos: usize,
+    /// The elements the arrangement occupies — the law's own count beside its strides
+    /// ([`Nest::elems`]).
+    footprint: i64,
 }
 
 impl Nest {
@@ -108,6 +111,7 @@ impl Nest {
             df,
             strides,
             stick_pos: axes.len() - 1,
+            footprint: acc,
         }
     }
 
@@ -144,6 +148,7 @@ impl Nest {
             df,
             strides: l.dense_strides(),
             stick_pos: axes.len() - 1,
+            footprint: l.device_size.iter().product(),
         }
     }
 
@@ -153,9 +158,11 @@ impl Nest {
     pub fn lanes(&self) -> i64 {
         self.df.elems_per_stick() as i64
     }
-    /// Total elements — the footprint any address must stay inside.
+    /// Total elements — the footprint any address must stay inside: the arrangement's own, which
+    /// holds the stick axis in whole sticks (an `[8, 8]` fp16 tensor occupies 8 rows of one
+    /// 64-lane stick, its row 4 at element 256), so it is the count the strides address within.
     pub fn elems(&self) -> i64 {
-        self.extents.iter().product()
+        self.footprint
     }
 
     /// THE evaluation point. This is the only place in the module where `+` and `*` build an
