@@ -187,7 +187,8 @@ fn the_gather_matvec_dequantizes_as_mlx() {
 }
 
 /// Prefill: a grouped bake's expert GEMM over rows sorted by expert, each expert's run padded to
-/// the tile — the simdgroup tile's (32 rows) and, on a NAX chip, the matrix unit's (64).
+/// the tile — the simdgroup tile's (32 rows) and, on a NAX chip, the matrix unit's (64) under the
+/// producer schedule.
 #[test]
 fn the_grouped_gemm_dequantizes_as_mlx() {
     let Some(di) = detect_device() else {
@@ -209,9 +210,9 @@ fn the_grouped_gemm_dequantizes_as_mlx() {
         ),
         (
             "quantized_qmm_nax",
-            "mxfp4_gather_qmm_t_nax",
+            "mxfp4_gather_qmm_t_nax_producer",
             64,
-            (128, 1, 1),
+            (32, 5, 1),
         ),
     ];
     for (library, stem, tile, threads) in kernels.into_iter().filter(|k| nax || k.2 == 32) {

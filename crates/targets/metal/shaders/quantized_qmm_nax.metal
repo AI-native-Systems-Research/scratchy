@@ -4,7 +4,7 @@
 // `affine_qmm_t_nax` from `mlx/backend/metal/kernels/quantized_nax.h`.
 //
 // Tile shape: BM=BN=BK=64, WM=WN=2, SK=32, TGP=128 (4 simdgroups); the
-// affine producer schedule adds a fifth that only dequantizes W.
+// producer schedule adds a fifth that only dequantizes W.
 //   BK=64 matches MLX's production instantiation in
 //   `mlx/backend/metal/kernels/quantized_nax.metal`
 //   (`instantiate_quantized_aligned_batched(affine_qmm_t_nax, ..., 64, 64, 64, 2, 2, ...)`).
@@ -32,9 +32,10 @@
 //   - W-loader is inlined (QuantizedBlockLoader struct not imported);
 //     general-loader path only (gs ≥ 64).
 //   - batched=0 only; no `adjust_matrix_offsets` (B=1).
-//   - A producer schedule (`affine_*qmm_t_nax_producer_*`, `NaxDequant`):
+//   - A producer schedule (`*qmm_t_nax_producer_*`, `NaxDequant`):
 //     a fifth simdgroup dequantizes the next W tile into a second one
-//     while the four multiply, from vector reads, in fp32 rounded once.
+//     while the four multiply, from vector reads, in fp32 rounded once —
+//     affine codes, and FP4's E2M1 codes under their groups' scales.
 //
 // Buffer layout matches the existing quantized_qmm.metal:
 //   w[0], scales[1], biases[2], x[3], y[4]
@@ -132,6 +133,29 @@ SCRATCHY_CONSTANT_OPTIONAL(bool, W4A8GQ_LINEAR_BIAS, 7);
 //     gs=128 → advance every 2 BK steps (group_steps == 2)
 // ─────────────────────────────────────────────────────────────────
 
+// `tile_matmad_nax` (A as stored, B transposed) over C's first FRAGS fragment rows alone: a
+// simdgroup whose rows past them are past M multiplies only the rows it stores.
+template <short FRAGS, class CTile, class ATile, class BTile>
+METAL_FUNC void tile_matmad_nax_leading_rows(thread CTile& C, thread ATile& A, thread BTile& B) {
+    constexpr short TN = CTile::kTileCols;
+    constexpr short TK = BTile::kTileCols;
+    static_assert(FRAGS <= CTile::kTileRows && TN % 2 == 0, "leading rows of an even-N tile");
+    constexpr auto ta = metal::bool_constant<false>{};
+    constexpr auto tb = metal::bool_constant<true>{};
+    STEEL_PRAGMA_UNROLL
+    for (short mm = 0; mm < FRAGS; ++mm) {
+        STEEL_PRAGMA_UNROLL
+        for (short nn = 0; nn < TN; nn += 2) {
+            STEEL_PRAGMA_UNROLL
+            for (short kk = 0; kk < TK; ++kk) {
+                CTile::NAXFrag_t::mma(
+                    C.frag_at(mm, nn), C.frag_at(mm, nn + 1), A.frag_at(mm, kk, ta), ta,
+                    B.frag_at(kk, nn, tb), B.frag_at(kk, nn + 1, tb), tb);
+            }
+        }
+    }
+}
+
 template <typename T_act, typename T_scale, int group_size, int bits, bool aligned_N,
           bool fp4 = false, bool offset8 = false, bool producer = false>
 METAL_FUNC void qmm_t_nax_impl(
@@ -162,7 +186,6 @@ METAL_FUNC void qmm_t_nax_impl(
                   "T_act values either way)");
     // `fp4`: E2M1 codes (`fp4_codes.h`) — NVFP4 in groups of 16, MXFP4 in groups of 32.
     static_assert(!fp4 || bits == 4, "FP4 is 4-bit by definition");
-    static_assert(!(fp4 && producer), "FP4 keeps every simdgroup loading W");
     // Affine NAX requires gs ∈ {64,128} (gs ≥ BK=64, one scale per
     // thread). FP4's groups (NVFP4 16, MXFP4 32) are smaller than BK, handled by the per-byte
     // general scale index in the W-loader below.
@@ -232,6 +255,10 @@ METAL_FUNC void qmm_t_nax_impl(
     // padded rows pass 32,767 (512 experts), and a short of them wrapped negative (#1205).
     const short sgp_sm = is_producer ? short(SM) : short(min(int(SM), M - (y_row + tm)));
     const bool is_unaligned_sm = (sgp_sm != short(SM));
+    // A simdgroup whose rows all lie past M multiplies nothing and stores nothing (it still
+    // loads its share of W, which the others read); one whose rows end in its first fragment
+    // row multiplies that row alone.
+    const bool sg_rows = sgp_sm > 0;
 
     const short tgp_bn = aligned_N ? short(BN) : short(min(BN, N - y_col));
     const bool is_unaligned_bn = aligned_N ? false : (tgp_bn != short(BN));
@@ -287,6 +314,9 @@ METAL_FUNC void qmm_t_nax_impl(
 
           // This simdgroup's MMA over one BK step, against the W tile at `tile`.
           auto multiply = [&](threadgroup T_act* tile) {
+              if (!sg_rows) {
+                  return;
+              }
               MLX_MTL_PRAGMA_NO_UNROLL
               for (int kk1 = 0; kk1 < BK; kk1 += SK) {
                   NAXTile<T_act, TM, TK> Atile;
@@ -300,17 +330,21 @@ METAL_FUNC void qmm_t_nax_impl(
                   }
                   Btile.template load<T_act, BK_padded, 1>(
                       tile + tn * BK_padded + kk1);
-                  tile_matmad_nax(
-                      Dtile,
-                      Atile, metal::bool_constant<false>{},
-                      Btile, metal::bool_constant<true>{});
+                  if (kAlignedM.value || sgp_sm > SM / 2) {
+                      tile_matmad_nax(
+                          Dtile,
+                          Atile, metal::bool_constant<false>{},
+                          Btile, metal::bool_constant<true>{});
+                  } else {
+                      tile_matmad_nax_leading_rows<TM / 2>(Dtile, Atile, Btile);
+                  }
                   (void)compiler_barrier;
               }
               x_ptr += BK;
           };
 
-          if constexpr (!fp4 && producer) {
-            // ── Affine, producer schedule: a fifth simdgroup feeds the four ──
+          if constexpr (producer) {
+            // ── Producer schedule: a fifth simdgroup feeds the four ──
             // Ws holds two W tiles. While the MMA simdgroups multiply step k's,
             // the producer dequantizes step k+1's into the other, and one
             // barrier per step hands the tiles over. The second tile and the
@@ -320,48 +354,93 @@ METAL_FUNC void qmm_t_nax_impl(
             // One W row's half of a BK step: SK codes are one LSB-first
             // bitstream of `bits` words read as one vector (8 codes per 3 bytes
             // at 3 bits, offset-8 codes are the plain codes XOR 8), each code
-            // becomes fma(code, scale, bias) in fp32, rounded once, and leaves
-            // in 16-byte stores.
+            // becomes fma(code, scale, bias) in fp32 — an E2M1 code its value
+            // times its group's scale — rounded once, and leaves in 16-byte
+            // stores.
             static_assert(BK == 2 * SK, "a W row's BK step is two SK halves");
-            auto dequantize_half_row = [&](int k0, int row, int col, threadgroup T_act* tile) {
+            static_assert(!fp4 || SK % group_size == 0, "an FP4 half row is whole groups");
+            // A half row as read: its `bits` words, and its groups' scales (an FP4 half row is
+            // whole groups) or its group's scale and bias. A row past N reads as zeros, which
+            // convert to zeros in every format.
+            constexpr int HALF_GROUPS = fp4 ? SK / group_size : 1;
+            struct HalfRow {
+                uint words[bits];
+                float scale[HALF_GROUPS];
+                float bias;
+            };
+            auto read_half_row = [&](int k0, int row, int col) {
                 constexpr int WVEC = bits < 4 ? bits : 4;
                 using wvec_t = metal::conditional_t<bits == 3, packed_uint3, vec<uint, WVEC>>;
                 constexpr uint flip = offset8 ? 0x88888888u : 0u;
-                constexpr uint mask = (1u << bits) - 1u;
-                threadgroup vec<T_act, 8>* dst =
-                    (threadgroup vec<T_act, 8>*)(tile + row * BK_padded + col);
+                HalfRow h;
                 if (!kAlignedN.value && row >= tgp_bn) {
                     STEEL_PRAGMA_UNROLL
-                    for (int c = 0; c < SK / 8; ++c) {
-                        dst[c] = vec<T_act, 8>(0);
+                    for (int i = 0; i < bits; ++i) {
+                        h.words[i] = 0u;
                     }
-                    return;
+                    STEEL_PRAGMA_UNROLL
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
+                        h.scale[g] = 0.0f;
+                    }
+                    h.bias = 0.0f;
+                    return h;
                 }
                 const device wvec_t* src = (const device wvec_t*)(
-                    (AFFINE_CODES_PLANES && bits == 4)
+                    (AFFINE_CODES_PLANES && bits == 4 && !fp4)
                         ? affine_codes_at(wl_base, y_col + row, k0 + col, N, K)
                         : w_block + row * K_w + (k0 + col) * bits / 8);
-                uint words[bits];
                 STEEL_PRAGMA_UNROLL
                 for (int i = 0; i < bits / WVEC; ++i) {
                     const wvec_t v = src[i];
                     STEEL_PRAGMA_UNROLL
                     for (int j = 0; j < WVEC; ++j) {
-                        words[i * WVEC + j] = v[j] ^ flip;
+                        h.words[i * WVEC + j] = v[j] ^ flip;
                     }
                 }
-                const float scale = float(s_block[row * K_g + k0 / group_size]);
-                const float bias = float(b_block[row * K_g + k0 / group_size]);
+                if constexpr (fp4) {
+                    // Each group's scale carries E2M1_HALF_SCALE, so a code is one multiply.
+                    STEEL_PRAGMA_UNROLL
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
+                        h.scale[g] =
+                            group_scale<float>(s_block[row * K_g + (k0 + col) / group_size + g]) *
+                            E2M1_HALF_SCALE;
+                    }
+                    h.bias = 0.0f;
+                } else {
+                    h.scale[0] = float(s_block[row * K_g + k0 / group_size]);
+                    h.bias = float(b_block[row * K_g + k0 / group_size]);
+                }
+                return h;
+            };
+            auto write_half_row = [&](thread const HalfRow& h, int row, int col,
+                                      threadgroup T_act* tile) {
+                constexpr uint mask = (1u << bits) - 1u;
                 T_act vals[SK];
-                if constexpr (bits == 3) {
+                if constexpr (fp4) {
+                    // A word's eight codes, low nibble first: `e2m1_halves` of the word
+                    // shifted by 4p reads codes p and p + 4.
+                    constexpr int GROUP_WORDS = group_size / 8;
+                    STEEL_PRAGMA_UNROLL
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
+                        STEEL_PRAGMA_UNROLL
+                        for (int i = g * GROUP_WORDS; i < (g + 1) * GROUP_WORDS; ++i) {
+                            STEEL_PRAGMA_UNROLL
+                            for (int p = 0; p < 4; ++p) {
+                                const float2 f = float2(e2m1_halves(h.words[i] >> (4 * p))) * h.scale[g];
+                                vals[i * 8 + p] = T_act(f.x);
+                                vals[i * 8 + p + 4] = T_act(f.y);
+                            }
+                        }
+                    }
+                } else if constexpr (bits == 3) {
                     STEEL_PRAGMA_UNROLL
                     for (int e = 0; e < SK; ++e) {
                         const int bit = e * bits;
                         const int at = bit % 32;
                         const uint code = at + bits <= 32
-                            ? extract_bits(words[bit / 32], at, bits)
-                            : ((words[bit / 32] >> at) | (words[bit / 32 + 1] << (32 - at))) & mask;
-                        vals[e] = T_act(fma(float(code), scale, bias));
+                            ? extract_bits(h.words[bit / 32], at, bits)
+                            : ((h.words[bit / 32] >> at) | (h.words[bit / 32 + 1] << (32 - at))) & mask;
+                        vals[e] = T_act(fma(float(code), h.scale[0], h.bias));
                     }
                 } else {
                     // Codes never straddle a byte: one shift and mask leaves code p
@@ -373,8 +452,8 @@ METAL_FUNC void qmm_t_nax_impl(
                     for (int i = 0; i < bits; ++i) {
                         STEEL_PRAGMA_UNROLL
                         for (int p = 0; p < PER_BYTE; ++p) {
-                            const uchar4 codes = as_type<uchar4>((words[i] >> (bits * p)) & byte_mask);
-                            const float4 f = fma(float4(codes), scale, bias);
+                            const uchar4 codes = as_type<uchar4>((h.words[i] >> (bits * p)) & byte_mask);
+                            const float4 f = fma(float4(codes), h.scale[0], h.bias);
                             STEEL_PRAGMA_UNROLL
                             for (int j = 0; j < 4; ++j) {
                                 vals[i * 4 * PER_BYTE + j * PER_BYTE + p] = T_act(f[j]);
@@ -382,6 +461,8 @@ METAL_FUNC void qmm_t_nax_impl(
                         }
                     }
                 }
+                threadgroup vec<T_act, 8>* dst =
+                    (threadgroup vec<T_act, 8>*)(tile + row * BK_padded + col);
                 STEEL_PRAGMA_UNROLL
                 for (int c = 0; c < SK / 8; ++c) {
                     vec<T_act, 8> out;
@@ -393,20 +474,39 @@ METAL_FUNC void qmm_t_nax_impl(
                 }
             };
             constexpr int WS_TILE = BN * BK_padded;
-            auto produce = [&](int k0, threadgroup T_act* tile, int lane, int lanes) {
-                for (int item = lane; item < 2 * BN; item += lanes) {
-                    dequantize_half_row(k0, item / 2, item % 2 * SK, tile);
-                }
-            };
             // The first tile has nothing to overlap: all five simdgroups
             // dequantize it together.
-            produce(0, Ws, int(thread_idx), (WM * WN + 1) * NAX_SIMD_SIZE);
+            for (int item = int(thread_idx); item < 2 * BN; item += (WM * WN + 1) * NAX_SIMD_SIZE) {
+                write_half_row(read_half_row(0, item / 2, item % 2 * SK), item / 2, item % 2 * SK, Ws);
+            }
+            // The producer reads a step's half rows one step ahead of converting them, so a
+            // step's reads are in flight while it converts the step before.
+            constexpr int ITEMS = 2 * BN / NAX_SIMD_SIZE;
+            HalfRow ahead[ITEMS];
+            auto read_step = [&](int k0) {
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < ITEMS; ++i) {
+                    const int item = int(simd_lid) + i * NAX_SIMD_SIZE;
+                    ahead[i] = read_half_row(k0, item / 2, item % 2 * SK);
+                }
+            };
+            if (is_producer && BK < K) {
+                read_step(BK);
+            }
             for (int k = 0; k < K; k += BK) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (is_producer) {
                     if (k + BK < K) {
-                        produce(k + BK, Ws + ((k / BK + 1) % 2) * WS_TILE,
-                                int(simd_lid), NAX_SIMD_SIZE);
+                        // Each half row converts, then its slot reads the step after's.
+                        threadgroup T_act* tile = Ws + ((k / BK + 1) % 2) * WS_TILE;
+                        STEEL_PRAGMA_UNROLL
+                        for (int i = 0; i < ITEMS; ++i) {
+                            const int item = int(simd_lid) + i * NAX_SIMD_SIZE;
+                            write_half_row(ahead[i], item / 2, item % 2 * SK, tile);
+                            if (k + 2 * BK < K) {
+                                ahead[i] = read_half_row(k + 2 * BK, item / 2, item % 2 * SK);
+                            }
+                        }
                     }
                     continue;
                 }
@@ -469,7 +569,7 @@ METAL_FUNC void qmm_t_nax_impl(
 
             // ── Epilogue: store float accumulator to device ──────────
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (is_producer) {
+            if (is_producer || !sg_rows) {
                 return;
             }
 
@@ -709,6 +809,16 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
     // [N rows × K_w bytes]; scales/biases = [N rows × K_g].
     const uint expert = indices[tgid.y * uint(BM)];
     if (expert >= uint(QMM_NUM_EXPERTS)) return;  // sentinel tile
+    // The tile's rows end where its expert's run does, to a 16-row fragment (every run starts
+    // on a BM-row boundary): a simdgroup multiplies only its fragments of the run's rows.
+    constexpr int FRAG_ROWS = 16;
+    int rows_end = QMM_M;
+    for (int r = FRAG_ROWS; r < BM; r += FRAG_ROWS) {
+        if (indices[tgid.y * uint(BM) + uint(r)] >= uint(QMM_NUM_EXPERTS)) {
+            rows_end = int(tgid.y) * BM + r;
+            break;
+        }
+    }
     const int K_w = (QMM_K * bits) / 8;       // bits=4 → K/2 bytes, bits=8 → K bytes
     const int K_g = QMM_K / group_size;
     const size_t w_stride = size_t(QMM_N) * size_t(K_w);
@@ -723,22 +833,23 @@ template <typename T_act, typename T_scale, int group_size, int bits, bool align
     static_assert(!fp4 || !AFFINE_CODES_OFFSET8, "FP4 codes are read as written");
     qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, true, false, producer>(
         w_e, s_e, b_e, x, y, Ws,
-        QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
+        QMM_K, QMM_N, rows_end, QMM_K, QMM_N,
         simd_gid, simd_lid, tgid);
     } else {
     dispatch_bool(bits == 4 && AFFINE_CODES_OFFSET8, [&](auto kOffset8) {
     qmm_t_nax_impl<T_act, T_scale, group_size, bits, aligned_N, false, kOffset8.value, producer>(
         w_e, s_e, b_e, x, y, Ws,
-        QMM_K, QMM_N, QMM_M, QMM_K, QMM_N,
+        QMM_K, QMM_N, rows_end, QMM_K, QMM_N,
         simd_gid, simd_lid, tgid);
     });
     }
 }
 
 // MXFP4 grouped expert GEMM on NAX (gpt-oss OptiQ's experts): the gather kernel at `fp4`, its
-// scales E8M0 bytes as written (`s_e8m0`), group 32, b4; every simdgroup loads W (no producer).
+// scales E8M0 bytes as written (`s_e8m0`), group 32, b4, under the producer schedule
+// (`NaxLoader::Producer`).
 #define INST_MXFP4_GATHER_QMM_T_NAX(act_tag, act_type) \
-  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_nax_##act_tag##_s_e8m0_gs_32_b_4_alN_true_batch_0, affine_gather_qmm_t_nax_kernel<act_type, uint8_t, 32, 4, true, false, true>)
+  SCRATCHY_KERNEL(mxfp4_gather_qmm_t_nax_producer_##act_tag##_s_e8m0_gs_32_b_4_alN_true_batch_0, affine_gather_qmm_t_nax_kernel<act_type, uint8_t, 32, 4, true, true, true>)
 INST_MXFP4_GATHER_QMM_T_NAX(f16, half)
 INST_MXFP4_GATHER_QMM_T_NAX(bf16, bfloat)
 

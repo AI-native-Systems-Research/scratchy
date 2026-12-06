@@ -1309,6 +1309,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 arena: &wide_arena,
                             }),
                         bucket_m: m as u32,
+                        // The door runs a request in the smallest bucket holding it.
+                        fewest_rows: (num_tokens_points.iter().rfind(|&&below| below < m))
+                            .map_or(std::num::NonZeroU32::MIN, |&below| {
+                                std::num::NonZeroU32::MIN.saturating_add(below as u32)
+                            }),
                         num_arena_slots: *num_slots_b,
                         rotary: metal_rotary,
                         cap_ladder: &metal_cap_ladder,
