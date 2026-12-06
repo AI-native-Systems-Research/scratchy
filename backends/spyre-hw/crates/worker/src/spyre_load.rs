@@ -501,8 +501,8 @@ struct WeightMeta {
 /// held by every rank's feed through one `Arc`; each feed, run when its rank's boot stream
 /// reaches the weight, cuts the rank's share by the slice law the analysis derived for the
 /// source ([`TpForward::slice_source_host`]; a world of one takes it whole) and stages it
-/// ([`stage_weight`]). So a share exists only from its cut to its walk, and the last feed of
-/// a weight returns the checkpoint pages it read.
+/// ([`stage_weight`]). So a share exists only from its cut to its walk, and a weight's
+/// checkpoint pages only while a rank is cutting it.
 ///
 /// [`TpForward::slice_source_host`]: scratchy_target_spyre::wiring::TpForward::slice_source_host
 #[cfg(feature = "spyre-hw")]
@@ -548,17 +548,15 @@ fn weight_feeds(
         };
         // The cut this weight takes: the sharded forward with the whole shape it cuts from.
         let cut = match cut {
-            Some((forward, one_rank)) => {
-                Some((
-                    forward,
-                    *one_rank.tensor_shapes.get(meta.id).ok_or_else(|| {
-                        werr(format!(
-                            "source {} has no one-rank shape to cut the ranks' shares from",
-                            meta.id
-                        ))
-                    })?,
-                ))
-            }
+            Some((forward, one_rank)) => Some((
+                forward,
+                *one_rank.tensor_shapes.get(meta.id).ok_or_else(|| {
+                    werr(format!(
+                        "source {} has no one-rank shape to cut the ranks' shares from",
+                        meta.id
+                    ))
+                })?,
+            )),
             None => None,
         };
         let src = Arc::new(share_from_store(
@@ -581,12 +579,11 @@ fn weight_feeds(
                         .map_err(|e| anyhow::anyhow!("the rank cut: {e}"))?,
                     None => src.shared_clone(),
                 };
-                // The last feed of the weight returns the checkpoint pages its cuts read; a
-                // share that still views them (`Whole`) faults its pages back when its walk
-                // reads it.
-                if let Ok(whole) = Arc::try_unwrap(src) {
-                    whole.release_resident();
-                }
+                // The cut is done with the checkpoint pages it read: they leave now, so a
+                // weight's pages are resident only while a rank is cutting it. A rank still
+                // cutting the same tensor, or a share that still views it (`Whole`), faults
+                // its pages back from the page cache.
+                src.release_resident();
                 stage_weight(meta, wiring, share).map_err(|e| anyhow::anyhow!("{e}"))
             });
             weights.push((meta.id, BootSource::Feed(feed)));
@@ -709,10 +706,16 @@ fn stage_weight(
                         *o = half::f16::from_f32(half::bf16::from_le_bytes(*c).to_f32());
                     });
             }
+            // The narrowed copy replaces the share: the share's pages go now, not with the
+            // walk that reads the copy.
+            bytes.release_resident();
+            drop(bytes);
             (HostBytes::Mapped(out), SDType::F16)
         }
         other => {
             let f32v = bytes_to_f32(bytes.as_slice(), other);
+            bytes.release_resident();
+            drop(bytes);
             let mut out = scratchy_target_spyre::host_buf::HostBuf::zeroed(f32v.len() * 2)
                 .map_err(|e| werr(format!("the narrowing pass: {e}")))?;
             for (i, &v) in f32v.iter().enumerate() {

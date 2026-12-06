@@ -909,7 +909,8 @@ fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()>
 // pool tables) goes to the card through ONE small pinned ring: each region is first born
 // zeros by the device's own fill, then each window of it that holds staged bytes is written
 // into a ring buffer and sent pre-mapped. No session ever holds a host image of a whole
-// region; the host bytes alive at once are the ring and the batch of staged weights in hand.
+// region; the host bytes alive at once are the ring and the staged items the process's boot
+// budget admits ([`BootBudget`]).
 
 /// The bytes one boot H2D carries — measured on the card (8 cards at once, pre-mapped from a
 /// two-window ring synchronized each cycle): 1 MiB windows land at the link's full 14.8 GB/s
@@ -919,9 +920,15 @@ const BOOT_WINDOW: usize = 1 << 20;
 /// The ring's windows: one being written while the other lands.
 const RING_WINDOWS: usize = 2;
 
-/// The staged bytes one batch of a slot's weights may hold before it is sent — the walk runs a
-/// batch's weights on parallel threads, then the batch goes out through the ring and dies.
-const STAGE_BATCH_BYTES: usize = 64 << 20;
+/// ⭐ THE PROCESS'S BOOT BUDGET — the staged bytes every session's boot stream, on every card of
+/// the world, may hold at once ([`BootBudget`]): an item's staged bytes from its walk until the
+/// ring holds them. A hand-tuned constant, sized to the boot's peak-RSS target: an item's source
+/// rides beside its staged bytes while it walks, so the boot's transient is about twice this.
+const BOOT_BUDGET_BYTES: usize = 48 << 20;
+
+/// The threads one session's boot stream stages its items on — a hand-tuned constant: every
+/// card's prepare streams at once, so a world's stagers are this many per card.
+const STAGE_THREADS: usize = 4;
 
 /// One window of a region, as the ring sends it: its single-chunk device window, and the
 /// region bytes it covers (`start .. start + len`). Minted only by [`BootRing::windows`], whose
@@ -1205,7 +1212,7 @@ struct BootItem {
 
 impl BootItem {
     /// The most bytes the item stages — its placement ([`Fit::check`] holds the bytes to it),
-    /// the size the stream batches and deals by before a fed source exists.
+    /// the size its boot-budget grant takes before a fed source exists.
     fn staged(&self) -> usize {
         self.fit.place as usize
     }
@@ -1241,79 +1248,149 @@ fn stage_item(item: BootItem) -> Result<HostBuf> {
     Ok(dst)
 }
 
-/// ⭐ ONE BATCH OF A SLOT'S ITEMS, STAGED — in parallel, sized by the work: a thread is worth a
-/// [`STAGE_THREAD_BYTES`] of source bytes, never more than the cores or the items, dealt
-/// largest-first round-robin (weights differ by orders of magnitude). One bucket runs inline.
-/// The staged buffers come back in the batch's own (offset) order.
-fn stage_batch(items: Vec<BootItem>) -> Result<Vec<(usize, HostBuf)>> {
-    let total: usize = items.iter().map(|it| it.staged()).sum();
-    let nthreads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(items.len().max(1))
-        .min(total.div_ceil(STAGE_THREAD_BYTES).max(1));
-    let mut tasks: Vec<(usize, BootItem)> = items.into_iter().enumerate().collect();
-    tasks.sort_by_key(|(_, it)| std::cmp::Reverse(it.staged()));
-    let mut buckets: Vec<Vec<(usize, BootItem)>> = (0..nthreads).map(|_| Vec::new()).collect();
-    for (i, t) in tasks.into_iter().enumerate() {
-        buckets[i % nthreads].push(t);
-    }
-    let run = |bucket: Vec<(usize, BootItem)>| -> Result<Vec<(usize, usize, HostBuf)>> {
-        bucket
-            .into_iter()
-            .map(|(i, it)| {
-                let offset = it.offset;
-                stage_item(it).map(|buf| (i, offset, buf))
-            })
-            .collect()
-    };
-    let mut done: Vec<(usize, usize, HostBuf)> = match buckets.len() {
-        0 | 1 => run(buckets.into_iter().next().unwrap_or_default())?,
-        _ => std::thread::scope(|scope| {
-            let handles: Vec<_> = buckets
-                .into_iter()
-                .map(|b| scope.spawn(move || run(b)))
-                .collect();
-            let mut all = Vec::new();
-            for h in handles {
-                match h.join() {
-                    Ok(r) => all.extend(r?),
-                    Err(payload) => std::panic::resume_unwind(payload),
-                }
-            }
-            Ok::<_, anyhow::Error>(all)
-        })?,
-    };
-    done.sort_by_key(|(i, _, _)| *i);
-    Ok(done.into_iter().map(|(_, off, buf)| (off, buf)).collect())
+/// ⭐ THE ONE BOOT BUDGET OF THE PROCESS ([`BOOT_BUDGET_BYTES`]) — granted in the order its
+/// tickets were issued (FIFO across every stream), each grant waiting until the bytes fit, or
+/// until nothing is held (an item larger than the budget stages alone). A stream takes its
+/// tickets in its own item order ([`stream_boot_items`]), so every granted item's predecessors
+/// in its stream are granted too: the oldest item a stream waits for always holds its grant,
+/// and every grant returns.
+struct BootBudget {
+    state: std::sync::Mutex<BudgetState>,
+    turn: std::sync::Condvar,
 }
 
-/// A slot's items in batches of at most [`STAGE_BATCH_BYTES`] staged bytes (a larger item is
-/// its own batch), in the items' (slot, offset) order: `(slot, items)` per batch.
-fn boot_batches(items: Vec<BootItem>) -> Vec<(usize, Vec<BootItem>)> {
-    let mut out: Vec<(usize, Vec<BootItem>)> = Vec::new();
-    let mut held = 0usize;
-    for it in items {
-        match out.last_mut() {
-            Some((slot, batch))
-                if *slot == it.slot && held + it.staged() <= STAGE_BATCH_BYTES =>
-            {
-                held += it.staged();
-                batch.push(it);
-            }
-            _ => {
-                held = it.staged();
-                out.push((it.slot, vec![it]));
-            }
+struct BudgetState {
+    held: usize,
+    issued: u64,
+    serving: u64,
+}
+
+static BOOT_BUDGET: BootBudget = BootBudget {
+    state: std::sync::Mutex::new(BudgetState {
+        held: 0,
+        issued: 0,
+        serving: 0,
+    }),
+    turn: std::sync::Condvar::new(),
+};
+
+/// A place in the budget's line — spent by [`BootBudget::grant`], the only reader.
+struct BudgetTicket(u64);
+
+/// Staged bytes the budget granted, returned when the grant drops.
+struct BootGrant(usize);
+
+impl BootBudget {
+    fn state(&self) -> std::sync::MutexGuard<'_, BudgetState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn ticket(&self) -> BudgetTicket {
+        let mut s = self.state();
+        let t = s.issued;
+        s.issued += 1;
+        BudgetTicket(t)
+    }
+
+    fn grant(&self, ticket: BudgetTicket, bytes: usize) -> BootGrant {
+        let mut s = self.state();
+        while s.serving != ticket.0 || (s.held != 0 && s.held + bytes > BOOT_BUDGET_BYTES) {
+            s = self
+                .turn
+                .wait(s)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        s.held += bytes;
+        s.serving += 1;
+        self.turn.notify_all();
+        BootGrant(bytes)
     }
-    out
 }
 
-/// ⭐ THE STAGING WORTH OF ONE THREAD — the byte floor under a staging spawn (see
-/// `stage_weights`' thread count). Pinned, not tuned: it only has to sit far enough above a
-/// spawn's own cost that a walk smaller than it never pays one.
-const STAGE_THREAD_BYTES: usize = 16 << 20;
+impl Drop for BootGrant {
+    fn drop(&mut self) {
+        let mut s = BOOT_BUDGET.state();
+        s.held -= self.0;
+        BOOT_BUDGET.turn.notify_all();
+    }
+}
+
+/// One staged item, as a stager hands it to the stream: its slot and offset, its staged bytes,
+/// and the grant they hold.
+type Staged = (usize, usize, HostBuf, BootGrant);
+
+/// ⭐ A SESSION'S BOOT ITEMS, STAGED ON [`STAGE_THREADS`] THREADS AND HANDED TO `put` IN ORDER.
+/// Each stager takes the next item with its budget ticket, waits for its grant, stages it
+/// ([`stage_item`]) and hands it back; `put` takes the items in their (slot, offset) order,
+/// whatever order they finished in, and the item's grant returns when `put` is done with its
+/// bytes. So the staged bytes alive at once are the budget's, every card's stream together,
+/// and a stager never waits on a batch. The time `put`'s side waited for its next item is
+/// returned.
+fn stream_boot_items(
+    items: Vec<BootItem>,
+    mut put: impl FnMut(usize, usize, &[u8]) -> Result<()>,
+) -> Result<Duration> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let n = items.len();
+    let queue = std::sync::Mutex::new(items.into_iter().enumerate());
+    let stop = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<Staged>)>();
+    std::thread::scope(|scope| {
+        for _ in 0..STAGE_THREADS.min(n) {
+            let (tx, queue, stop) = (tx.clone(), &queue, &stop);
+            scope.spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    // The ticket is issued under the queue's lock: a stream's tickets run in its
+                    // item order.
+                    let next = {
+                        let mut q = queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        q.next().map(|(i, it)| (i, it, BOOT_BUDGET.ticket()))
+                    };
+                    let Some((i, item, ticket)) = next else {
+                        break;
+                    };
+                    let grant = BOOT_BUDGET.grant(ticket, item.staged());
+                    let (slot, offset) = (item.slot, item.offset);
+                    let staged = stage_item(item).map(|buf| (slot, offset, buf, grant));
+                    if tx.send((i, staged)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        // The receiver and every staged item not yet put drop with this call, so a stream that
+        // fails returns every grant it held before the stagers are joined.
+        let consumed = (move || -> Result<Duration> {
+            let mut pending: BTreeMap<usize, Staged> = BTreeMap::new();
+            let mut wait = Duration::ZERO;
+            for next in 0..n {
+                let (slot, offset, buf, grant) = loop {
+                    if let Some(s) = pending.remove(&next) {
+                        break s;
+                    }
+                    let t = Instant::now();
+                    let (i, staged) = rx
+                        .recv()
+                        .map_err(|_| anyhow!("prepare: the boot stream's stagers ended early"))?;
+                    wait += t.elapsed();
+                    pending.insert(i, staged?);
+                };
+                put(slot, offset, &buf)?;
+                drop((buf, grant));
+            }
+            Ok(wait)
+        })();
+        if consumed.is_err() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        consumed
+    })
+}
 
 /// ⛔⛔⛔ EVERY WAY A SOURCE TENSOR'S BYTES CAN GET THERE — THE COMPLETE LIST.
 ///
@@ -1467,7 +1544,7 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// ⭐ THE BOOT ITEMS — every host-staged value of this session, validated against its
     /// placement and ordered by (slot, offset) at [`Executor::stage_weights`], each owning its
     /// source bytes. [`Executor::prepare`] MOVES them out and streams them through its boot
-    /// ring, batch by batch: an item's source dies when its walk ends, its staged bytes when
+    /// ring, item by item: an item's source dies when its walk ends, its staged bytes when
     /// their windows are written, so no host image of a region ever exists.
     boot_items: Vec<BootItem>,
     weight_bank_bytes: Vec<u64>,
@@ -2933,9 +3010,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             .map_err(|e| anyhow!("prepare: sync after the device fills: {e}"))?;
         lap("device-fill", &mut t0);
 
-        // ── THE BOOT STREAM: every boot item, slot by slot in offset order, batch by batch —
-        //    a batch's items staged on parallel threads by the bake's own walkers
-        //    ([`stage_batch`]), then written window by window into the pinned ring and sent
+        // ── THE BOOT STREAM: every boot item, staged by the bake's own walkers on the stream's
+        //    stagers within the process's boot budget ([`stream_boot_items`]), then, slot by slot
+        //    in offset order, written window by window into the pinned ring and sent
         //    ([`SlotStream`]), and dropped. The ring's own drop synchronizes before it unpins,
         //    on every exit. ──
         let items = std::mem::take(&mut self.boot_items);
@@ -2944,9 +3021,12 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let mut ring = BootRing::new(&load, &mapper)?;
             let mut open: Option<(usize, SlotStream)> = None;
             let (mut staged_bytes, mut windows) = (0usize, 0usize);
-            // `SCRATCHY_SDSC_STAGE_TIME`: the walk's share of the stream against the ring's.
-            let (mut t_walk, mut t_ring) = (Duration::ZERO, Duration::ZERO);
-            for (slot, batch) in boot_batches(items) {
+            // `SCRATCHY_SDSC_STAGE_TIME`: the ring's share of the stream against its waits for
+            // the stagers.
+            let mut t_ring = Duration::ZERO;
+            let (seg_addr, bank_addr) = (&self.seg_addr, &self.weight_bank_addr);
+            let t_wait = stream_boot_items(items, |slot, offset, staged| {
+                let t = Instant::now();
                 let mut stream = match open.take() {
                     Some((s, stream)) if s == slot => stream,
                     held => {
@@ -2954,24 +3034,19 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                             windows += stream.finish(&mut ring)?;
                         }
                         let addr = match slot.checked_sub(NUM_SEGMENTS) {
-                            None => self.seg_addr[slot].as_ref(),
-                            Some(b) => self.weight_bank_addr[b].as_ref(),
+                            None => seg_addr[slot].as_ref(),
+                            Some(b) => bank_addr[b].as_ref(),
                         }
                         .ok_or_else(|| anyhow!("prepare: boot slot {slot} has no region"))?;
                         SlotStream::new(addr, format!("prepare: slot {slot}"))
                     }
                 };
-                let t = Instant::now();
-                let staged = stage_batch(batch)?;
-                t_walk += t.elapsed();
-                let t = Instant::now();
-                for (offset, staged) in staged {
-                    staged_bytes += staged.len();
-                    stream.put(&mut ring, offset, &staged)?;
-                }
-                t_ring += t.elapsed();
+                staged_bytes += staged.len();
+                stream.put(&mut ring, offset, staged)?;
                 open = Some((slot, stream));
-            }
+                t_ring += t.elapsed();
+                Ok(())
+            })?;
             if let Some((_, stream)) = open.take() {
                 windows += stream.finish(&mut ring)?;
             }
@@ -2980,9 +3055,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             drop(ring);
             if d.stage_time {
                 eprintln!(
-                    "[sdsc-stage-time] {n_weights} item(s), {:.1} MiB: walks {:.3}s, ring {:.3}s",
+                    "[sdsc-stage-time] {n_weights} item(s), {:.1} MiB: waits {:.3}s, ring {:.3}s",
                     staged_bytes as f64 / (1 << 20) as f64,
-                    t_walk.as_secs_f64(),
+                    t_wait.as_secs_f64(),
                     t_ring.as_secs_f64(),
                 );
             }
@@ -6445,8 +6520,15 @@ mod tests {
         );
         assert_eq!(seg % HOST_PAGE, HOST_PAGE / 2, "…but not 4 KiB-aligned");
         let region = staging_extent(seg as u64) as usize;
-        assert_eq!(region, scratchy_spyre_bundle::page_cover(seg as u64) as usize);
-        assert_eq!(region % HOST_PAGE, 0, "a {region} B region ends on a whole page");
+        assert_eq!(
+            region,
+            scratchy_spyre_bundle::page_cover(seg as u64) as usize
+        );
+        assert_eq!(
+            region % HOST_PAGE,
+            0,
+            "a {region} B region ends on a whole page"
+        );
         assert!(
             (seg..seg + HOST_PAGE).contains(&region),
             "a {region} B region covers the {seg} B slot and adds less than a page"
