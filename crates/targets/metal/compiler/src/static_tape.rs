@@ -1211,6 +1211,8 @@ pub struct BucketLowerInput<'a> {
     /// [`GenClass::M5Wide`] under it and every other class under `steps`.
     pub wide_band: Option<WideBand<'a>>,
     pub bucket_m: u32,
+    /// The fewest rows a request this bucket runs holds: one past the ladder's rung below.
+    pub fewest_rows: std::num::NonZeroU32,
     pub num_arena_slots: u32,
     /// The model's class rotary tables (rope-on-read), from its source manifest.
     pub rotary: Option<RotaryTables>,
@@ -1297,6 +1299,7 @@ fn run_lower(
     let at = tl::BakePoint {
         chunked: rung.addressing == KvAddressing::Chunked,
         bucket_m: input.bucket_m,
+        fewest_rows: input.fewest_rows,
         num_arena_slots: rung.num_arena_slots,
         rotary: input.rotary,
         block_cap: rung.cap.get(),

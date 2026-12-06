@@ -75,6 +75,11 @@ pub struct BakePoint<'a> {
     /// threads, and a global here was a cross-model probe race.
     pub chunked: bool,
     pub bucket_m: u32,
+    /// The fewest rows a request this bucket runs holds: one past the ladder's rung below, since
+    /// the door picks the smallest bucket whose rows hold a request ([`bucket`]).
+    ///
+    /// [`bucket`]: crate::interpreter::metal::bucket
+    pub fewest_rows: std::num::NonZeroU32,
     pub num_arena_slots: u32,
     /// The rotary table each attention class re-ropes cached K with (rope-on-read); `None`
     /// when the model has no rotary.
@@ -2273,6 +2278,7 @@ fn lower(
     let BakePoint {
         chunked,
         bucket_m,
+        fewest_rows,
         num_arena_slots,
         block_cap,
         profile,
@@ -2394,6 +2400,7 @@ fn lower(
                     step,
                     w,
                     bucket_m,
+                    fewest_rows,
                     0,
                     &mut splitk_scratch_bytes,
                     &mut moe_scratch_bytes,
@@ -3051,6 +3058,7 @@ fn lower_one(
     inst: &MetalStep,
     w: RowSources<'_>,
     bucket_m: u32,
+    fewest_rows: std::num::NonZeroU32,
     layer_offset: u32,
     splitk_scratch_bytes: &mut u32,
     moe_scratch_bytes: &mut u32,
@@ -3104,6 +3112,7 @@ fn lower_one(
                 &decode,
                 w,
                 bucket_m,
+                fewest_rows,
                 layer_offset,
                 splitk_scratch_bytes,
                 moe_scratch_bytes,
@@ -3131,6 +3140,7 @@ fn lower_one(
                     step,
                     RowSources { site, ..w },
                     bucket_m,
+                    fewest_rows,
                     layer_offset,
                     splitk_scratch_bytes,
                     moe_scratch_bytes,
@@ -6147,6 +6157,7 @@ fn lower_one(
             let is_nax = profile.is_some_and(|p| crate::targets::is_nax_capable(p.generation));
             let at = MoeBake {
                 bucket_m,
+                fewest_rows: fewest_rows.get(),
                 layer_offset,
                 is_nax,
                 f16_compute: profile
@@ -8955,6 +8966,8 @@ fn make_moe_command(
 #[derive(Clone, Copy)]
 struct MoeBake {
     bucket_m: u32,
+    /// The fewest rows a request this bucket runs holds ([`BakePoint::fewest_rows`]).
+    fewest_rows: u32,
     layer_offset: u32,
     /// M5 matrix accelerator: a grouped projection takes the NAX GEMM (the dominant prefill
     /// lever; the steel grouped GEMM is ~5-10x slower per call).
@@ -8984,11 +8997,11 @@ fn moe_w4a8(b: &MoeBlock, at: MoeBake, s: &MoeScratch) -> bool {
                     == super::kernel_constants::AffineCodes::Offset8
             }) && super::ids::NaxGroupSize::new(codes.group()).is_some()
         }
-        // While a prompt half the bucket's rows averages under one tile of the bf16 GEMM an
-        // expert, which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
+        // While the bucket's shortest prompt averages under one tile of the bf16 GEMM an expert,
+        // which then streams weights it barely multiplies (`W4a8Weights::StagedE2m1`).
         super::kernel_constants::W4a8Weights::StagedE2m1 => {
             b.quant.widths.uniform().is_some()
-                && at.bucket_m / 2 * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
+                && at.fewest_rows * b.top_k.0 < crate::quantized::NAX_QMM_TILE * b.experts.0
         }
     };
     s.grouping == MoeGrouping::Grouped
@@ -10433,6 +10446,7 @@ mod tests {
         BakePoint {
             chunked: false,
             bucket_m,
+            fewest_rows: std::num::NonZeroU32::MIN,
             num_arena_slots: 8,
             rotary: Some(TEST_ROTARY),
             block_cap: 128,
@@ -13815,6 +13829,7 @@ mod tests {
             &scalar_mul,
             row(),
             BUCKET_M,
+            std::num::NonZeroU32::MIN,
             0,
             &mut scratch,
             &mut moe_scratch,
@@ -13859,6 +13874,7 @@ mod tests {
             step,
             row(),
             bucket_m,
+            std::num::NonZeroU32::MIN,
             0,
             &mut scratch,
             &mut moe,
@@ -13904,6 +13920,7 @@ mod tests {
             &inst,
             row(),
             /*bucket_m=*/ 1,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 5,
             &mut scratch,
             &mut moe_scratch,
@@ -13998,6 +14015,7 @@ mod tests {
             &inst,
             row(),
             /*bucket_m=*/ 512,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 0,
             &mut scratch,
             &mut moe_scratch,
@@ -14054,6 +14072,7 @@ mod tests {
             &inst,
             row(),
             /*bucket_m=*/ 64,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 0,
             &mut scratch,
             &mut moe_scratch,
@@ -14140,6 +14159,7 @@ mod tests {
             &inst,
             row(),
             /*bucket_m=*/ 64,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 0,
             &mut scratch,
             &mut moe_scratch,
@@ -14218,6 +14238,7 @@ mod tests {
             &inst,
             row(),
             /*bucket_m=*/ 512,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 0,
             &mut scratch,
             &mut moe_scratch,
@@ -14261,6 +14282,7 @@ mod tests {
             &inst,
             row(),
             bucket_m,
+            std::num::NonZeroU32::MIN,
             /*layer_offset=*/ 5,
             &mut scratch,
             &mut moe_scratch,
@@ -14463,6 +14485,7 @@ mod tests {
         let (block, p) = (gptoss_moe_block(), tp());
         let at = MoeBake {
             bucket_m: 512,
+            fewest_rows: 1,
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
@@ -14579,6 +14602,7 @@ mod tests {
         let (block, p) = (qwen_moe_block(256), tp());
         let at = MoeBake {
             bucket_m: 512,
+            fewest_rows: 1,
             layer_offset: 0,
             is_nax: true,
             f16_compute: false,
@@ -14710,6 +14734,7 @@ mod tests {
         for bucket_m in [1, 8, 64] {
             let at = MoeBake {
                 bucket_m,
+                fewest_rows: 1,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
@@ -14796,6 +14821,7 @@ mod tests {
         let lower = |step, bucket_m| {
             let at = MoeBake {
                 bucket_m,
+                fewest_rows: 1,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
@@ -14874,6 +14900,7 @@ mod tests {
         for bucket_m in [1, 2, 8, 64] {
             let at = MoeBake {
                 bucket_m,
+                fewest_rows: 1,
                 layer_offset: 0,
                 is_nax: false,
                 f16_compute: false,
