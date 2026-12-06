@@ -920,10 +920,13 @@ fn fill_zero_windows<'s>(
 /// The bytes one boot H2D carries — measured on the card (8 cards at once, pre-mapped from a
 /// two-window ring synchronized each cycle): 1 MiB windows land at the link's full 14.8 GB/s
 /// a card, the same as 2, 4, 8, 16 and 64 MiB windows.
-const BOOT_WINDOW: usize = 1 << 20;
+const BOOT_WINDOW: NonZeroUsize = NonZeroUsize::new(1 << 20).unwrap();
 
 /// The ring's windows: one being written while the other lands.
-const RING_WINDOWS: usize = 2;
+const RING_WINDOWS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+
+/// The ring's pinned bytes: its windows end to end, non-zero because both factors are.
+const RING_BYTES: NonZeroUsize = BOOT_WINDOW.checked_mul(RING_WINDOWS).unwrap();
 
 /// ⭐ THE PROCESS'S BOOT BUDGET — the staged bytes every session's boot stream, on every card of
 /// the world, may hold at once ([`BootBudget`]): an item's staged bytes from its walk until the
@@ -952,21 +955,17 @@ struct RingWindow {
 struct BootRing<'s, 'ctx> {
     stream: &'s Stream<'ctx>,
     pin: CardPinned<'ctx>,
-    in_flight: [bool; RING_WINDOWS],
+    in_flight: [bool; RING_WINDOWS.get()],
     next: usize,
 }
 
 impl<'s, 'ctx> BootRing<'s, 'ctx> {
     fn new(stream: &'s Stream<'ctx>, mapper: &std::sync::Arc<PfIommuMapper<'ctx>>) -> Result<Self> {
-        const LEN: NonZeroUsize = match NonZeroUsize::new(RING_WINDOWS * BOOT_WINDOW) {
-            Some(n) => n,
-            None => panic!("the boot ring holds at least one byte"),
-        };
-        let pin = card_pinned(LEN, mapper).map_err(|e| anyhow!("the boot ring: {e}"))?;
+        let pin = card_pinned(RING_BYTES, mapper).map_err(|e| anyhow!("the boot ring: {e}"))?;
         Ok(Self {
             stream,
             pin,
-            in_flight: [false; RING_WINDOWS],
+            in_flight: [false; RING_WINDOWS.get()],
             next: 0,
         })
     }
@@ -974,10 +973,7 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
     /// A region's windows, in region-byte order: [`DevAddr::windows`] at [`BOOT_WINDOW`], each
     /// chunk-bounded and single-chunk, together covering the region's bytes exactly once.
     fn windows(addr: &DevAddr) -> std::vec::IntoIter<RingWindow> {
-        const STEP: NonZeroU64 = match NonZeroU64::new(BOOT_WINDOW as u64) {
-            Some(w) => w,
-            None => panic!("a boot window carries at least one byte"),
-        };
+        const STEP: NonZeroU64 = NonZeroU64::new(BOOT_WINDOW.get() as u64).unwrap();
         let mut start = 0usize;
         addr.windows(STEP)
             .map(|w| {
@@ -1001,21 +997,21 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             self.stream
                 .synchronize()
                 .map_err(|e| anyhow!("the boot ring: sync before reuse: {e}"))?;
-            self.in_flight = [false; RING_WINDOWS];
+            self.in_flight = [false; RING_WINDOWS.get()];
         }
         self.next = (k + 1) % RING_WINDOWS;
-        self.pin.bytes_mut()[k * BOOT_WINDOW..(k + 1) * BOOT_WINDOW].fill(0);
+        self.pin.bytes_mut()[k * BOOT_WINDOW.get()..(k + 1) * BOOT_WINDOW.get()].fill(0);
         Ok(k)
     }
 
     /// Buffer `k`'s bytes for `w` — its first `w.len` bytes.
     fn bytes_mut(&mut self, k: usize, w: &RingWindow) -> &mut [u8] {
-        &mut self.pin.bytes_mut()[k * BOOT_WINDOW..k * BOOT_WINDOW + w.len]
+        &mut self.pin.bytes_mut()[k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len]
     }
 
     /// Send buffer `k` into `w`'s device window.
     fn send(&mut self, k: usize, w: &RingWindow, what: &str) -> Result<()> {
-        let range = k * BOOT_WINDOW..k * BOOT_WINDOW + w.len;
+        let range = k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len;
         self.stream
             .h2d_pinned(self.pin.lend(range), &w.addr)
             .map_err(|e| anyhow!("{what}: the boot window at byte {}: {e}", w.start))?;
