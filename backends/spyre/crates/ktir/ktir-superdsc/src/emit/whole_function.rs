@@ -7055,9 +7055,12 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 matches!(kind, ReduceKind::Max | ReduceKind::Min) && blocks.is_power_of_two();
             // ⭐ A STORED RESULT IS WRITTEN WHERE IT IS STORED — the store's own window
             // ([`stored_region`], the main walk's reading), when it is the fold's `[rows, cols]`;
-            // otherwise the fold's own minted buffer.
+            // otherwise the fold's own minted buffer. Its combines are pointwise ops, so the window
+            // is its extent ([`at_own_extent`], a pointwise store's law): the parameter's cover is
+            // the hull of every store to it — an unrolled loop's other rows — and only a fold leader
+            // may sweep it.
             let stored = match store_of_result(f, op)? {
-                Some(s) => Some(stored_region(k, op, s.store, Some(layout))?),
+                Some(s) => Some(at_own_extent(stored_region(k, op, s.store, Some(layout))?)),
                 None => None,
             }
             .filter(|o| (o.r_len.get(), o.c_len.get()) == (rows, src.c_len.get()));
@@ -10913,26 +10916,35 @@ fn emit_one<T: crate::collective::Tp>(
         Lowering::Silu => {
             return super::lower_ktir_to_superdsc::silumul(name, per_op, sym_id_base, layout);
         }
-        // A ROW TOP-K, on the device pair member the op names, through the scratch it mints.
+        // A ROW TOP-K, on the device pair member the op names, through the scratch it mints. Its
+        // operands move only by the windowed copies onto and off the token stick, so they split
+        // through the windowed split, and its result is written by the pointwise copy off the
+        // stick, at its own extent ([`at_own_extent`], a pointwise store's law): an unrolled
+        // walk's row of the slots, never the hull of every trip's stores.
         Lowering::TopK(member) => {
-            let (ins, out) = super::lower_ktir_to_superdsc::split_out(name, per_op, layout, 1)?;
+            let (ins, out) =
+                super::lower_ktir_to_superdsc::split_regions(name, per_op, layout, 1, &[])?;
+            let out = at_own_extent(out);
             let scratch = topk_scratch(name, scratch, ins[0], out)?;
             return super::lower_ktir_to_superdsc::topk(
                 name,
                 member,
-                per_op,
+                (ins[0], out),
                 scratch,
                 sym_id_base,
                 layout,
             );
         }
-        // A KEEP BY INDEX, on the device's `keepbyindex`, through the scratch it mints.
+        // A KEEP BY INDEX, on the device's `keepbyindex`, through the scratch it mints — its
+        // operands split, and its result written, as a top-k's.
         Lowering::KeepByIndex(fill) => {
-            let (ins, _) = super::lower_ktir_to_superdsc::split_out(name, per_op, layout, 2)?;
+            let (ins, out) =
+                super::lower_ktir_to_superdsc::split_regions(name, per_op, layout, 2, &[])?;
+            let out = at_own_extent(out);
             let scratch = keep_scratch(name, scratch, ins[0], ins[1])?;
             return super::lower_ktir_to_superdsc::keep_by_index(
                 name,
-                per_op,
+                (ins[0], ins[1], out),
                 fill,
                 scratch,
                 sym_id_base,

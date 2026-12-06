@@ -73,6 +73,9 @@ pub enum OpKind {
     ArithMaxnumf,
     ArithMinnumf,
     ArithCmpi,
+    /// A float compare, its predicate the op's `predicate` attribute. Pure, as MLIR's is: a
+    /// compare nothing reads is dead.
+    ArithCmpf,
     ArithAndi,
     ArithExtf,
     ArithTruncf,
@@ -201,6 +204,7 @@ impl OpKind {
             ArithMaxnumf => "arith.maxnumf",
             ArithMinnumf => "arith.minnumf",
             ArithCmpi => "arith.cmpi",
+            ArithCmpf => "arith.cmpf",
             ArithAndi => "arith.andi",
             ArithExtf => "arith.extf",
             ArithTruncf => "arith.truncf",
@@ -288,6 +292,7 @@ impl OpKind {
             "arith.maxnumf" => ArithMaxnumf,
             "arith.minnumf" => ArithMinnumf,
             "arith.cmpi" => ArithCmpi,
+            "arith.cmpf" => ArithCmpf,
             "arith.andi" => ArithAndi,
             "arith.extf" => ArithExtf,
             "arith.truncf" => ArithTruncf,
@@ -396,6 +401,7 @@ impl OpKind {
                 | ArithMaxnumf
                 | ArithMinnumf
                 | ArithCmpi
+                | ArithCmpf
                 | ArithAndi
                 | ArithExtf
                 | ArithTruncf
@@ -1831,5 +1837,14 @@ mod tests {
     fn ktdp_load_is_not_pure_so_dce_leaves_it_where_the_cpp_does() {
         assert!(!OpKind::KtdpLoad.is_pure());
         assert!(OpKind::ArithConstant.is_pure());
+    }
+
+    /// A float compare is its own kind, pure as MLIR's `arith.cmpf` is, so DCE takes a compare
+    /// nothing reads — the slot compares a top-k selection leaves, for one.
+    #[test]
+    fn a_float_compare_is_its_own_pure_kind() {
+        assert_eq!(OpKind::from_spelling("arith.cmpf"), OpKind::ArithCmpf);
+        assert_eq!(OpKind::ArithCmpf.spelling(), "arith.cmpf");
+        assert!(OpKind::ArithCmpf.is_pure());
     }
 }

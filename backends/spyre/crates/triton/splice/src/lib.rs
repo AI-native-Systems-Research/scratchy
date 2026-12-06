@@ -3027,13 +3027,6 @@ pub struct RoutedBlockGeometry {
     pub route_scale: f32,
 }
 
-/// The split of a routed-experts block by its token count: the gathered form through this many
-/// tokens, the persistent form past it. The reference runs its gathered kernel at ONE token
-/// ("The gathered kernel only lowers at one token", spyre-inference `moe.py` `_gathered_tokens`)
-/// and loops it on the host over a batch; here a batch is rows of one program, which is the
-/// persistent form — every expert over every row, as every batched kernel of this ladder runs.
-pub const GATHERED_TOKENS: u32 = 1;
-
 /// One of the block's kernel parameters the graph states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutedOperand {
@@ -3084,8 +3077,16 @@ pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
     [RoutedOperand::Gate, RoutedOperand::Up, RoutedOperand::Down];
 
 impl RoutedBlockGeometry {
+    /// ⭐ THE FORM BY THE EXPERT BYTES IT MOVES — the block streams its experts' weights, and
+    /// nothing else it moves comes near them. The persistent form (`moe_persistent`) contracts
+    /// against every expert's block where the bank holds it: `experts` blocks, each read once. The
+    /// gathered form (`moe_gathered`, one token after another in one program, as the reference's
+    /// `_gathered_tokens` loops its gathered kernel inside one compiled region) states each token's
+    /// `top_k` selected blocks as a VALUE (`g_rows.gather`), which its contractions then read: each
+    /// of the `tokens · top_k` blocks read by the gather, written as the value and read again —
+    /// three passes. The block takes the gathered form while it moves no more.
     fn gathered(&self) -> bool {
-        self.tokens <= GATHERED_TOKENS
+        3 * u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
     }
 
     /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's

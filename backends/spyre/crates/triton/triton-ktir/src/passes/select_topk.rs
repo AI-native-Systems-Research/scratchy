@@ -47,7 +47,11 @@
 //! [`super::stage_lane_ramps`] makes them loads of a staged buffer. Every constant is pinned to the
 //! device op's definition: `-inf` for the taken lanes, a lane fill of at least `N`, a taken mark
 //! other than the zero `free` compares against, and round `r` writing slot `r`. Every interior
-//! value has its readers inside the chain, since the fold destroys it. A chain that does not
+//! value has its readers inside the chain, since the fold destroys it. The interiors are the
+//! values the rounds compute from `x`; the ramps, their spreads and the slot compares `S == r`
+//! read no value of the chain, so they are its CONSTANTS, not its interiors — the same in every
+//! trip of an unrolled walk, which the front end's CSE shares between the trips' chains. The fold
+//! leaves them, and they die with their last reader. A chain that does not
 //! close — a round that writes another slot, the highest lane among equals, a value read outside
 //! the chain, fewer rounds than slots — is LEFT UNCLAIMED and lowers op by op.
 //!
@@ -255,7 +259,7 @@ impl<'m> Prog<'m> {
 
     /// `cmpf oeq`'s two operands.
     fn equal(&self, v: Ssa) -> Option<(Ssa, Ssa)> {
-        let o = self.is(v, &OpKind::Other("arith.cmpf".into()))?;
+        let o = self.is(v, &OpKind::ArithCmpf)?;
         (o.attr(&AttrKey::Predicate) == Some(&Attr::Str("oeq".into())) && o.operands.len() == 2)
             .then(|| (o.operands[0], o.operands[1]))
     }
@@ -294,19 +298,14 @@ impl<'m> Prog<'m> {
     }
 
     /// `v` as the ramp `0..n` along the last axis, cast to a float (a widening and a broadcast
-    /// down the rows allowed): `n`, and the ops above the ramp's own cast.
-    fn ramp(&self, v: Ssa) -> Option<(i64, Vec<Ssa>)> {
-        let mut ops = Vec::new();
+    /// down the rows allowed): `n`. A constant of the chain (THE FOLD LAW), so it names no ops.
+    fn ramp(&self, v: Ssa) -> Option<i64> {
         let mut v = v;
         if self.is(v, &OpKind::TtBroadcast).is_some() {
-            ops.push(v);
             v = self.op(v)?.operands[0];
         }
-        if let (inner, Some(w)) = self.narrow(v) {
-            ops.push(w);
-            v = inner;
-        }
-        super::lane_ramp::float_ramp(|s| self.op(s), v).map(|n| (n, ops))
+        let (v, _) = self.narrow(v);
+        super::lane_ramp::float_ramp(|s| self.op(s), v)
     }
 
     /// One round, read backward from its lane minimum `i`.
@@ -326,7 +325,7 @@ impl<'m> Prog<'m> {
             }
             None => (None, c, v, [fill, fill]),
         };
-        let (lanes, _) = self.ramp(lanes_b)?;
+        let lanes = self.ramp(lanes_b)?;
         for f in fills {
             if self.splat(f)? < lanes as f64 {
                 return None;
@@ -387,20 +386,17 @@ impl<'m> Prog<'m> {
         let (cond, spread, prev) = self.select(w)?;
         let (v, spread_ops) = self.per_row(spread)?;
         let (v, wv) = self.widened(v);
-        // The slot compare, spread down the rows when there is more than one.
-        let mut ops = vec![cond];
-        ops.extend(wv);
+        let mut ops: Vec<Ssa> = wv.into_iter().collect();
+        // The slot compare, spread down the rows when there is more than one: a constant of the
+        // chain (THE FOLD LAW), so not among its ops.
         let compare = match self.is(cond, &OpKind::TtBroadcast) {
-            Some(c) => {
-                ops.push(c.operands[0]);
-                c.operands[0]
-            }
+            Some(c) => c.operands[0],
             None => cond,
         };
         let (a, b) = self.equal(compare)?;
         let (slots, slot) = [(a, b), (b, a)]
             .into_iter()
-            .find_map(|(s, k)| Some((self.ramp(s)?.0, self.splat(k)?)))?;
+            .find_map(|(s, k)| Some((self.ramp(s)?, self.splat(k)?)))?;
         ops.extend(spread_ops);
         Some((
             v,
@@ -422,7 +418,7 @@ impl<'m> Prog<'m> {
             return None;
         }
         let (a, b) = self.equal(cond)?;
-        let ((n, ramp_ops), (i, spread)) = [(a, b), (b, a)]
+        let (n, (i, spread)) = [(a, b), (b, a)]
             .into_iter()
             .find_map(|(l, s)| Some((self.ramp(l)?, self.per_row(s)?)))?;
         if n != lanes {
@@ -431,7 +427,6 @@ impl<'m> Prog<'m> {
         let (i, wi) = self.widened(i);
         let mut ops = vec![t, cond];
         ops.extend(wi);
-        ops.extend(ramp_ops);
         ops.extend(spread);
         Some((
             i,

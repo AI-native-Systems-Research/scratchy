@@ -18,7 +18,7 @@ use crate::passes::walk;
 
 /// Fold every select whose condition is a lane-ramp compare that holds uniformly.
 pub fn run(module: &mut Module) -> Result<()> {
-    let found: Vec<(Ssa, Ssa, Ssa)> = {
+    let folds: HashMap<Ssa, Ssa> = {
         let ops: Vec<&Op> = walk::paths(module)
             .iter()
             .filter_map(|p| walk::at(module, p))
@@ -34,47 +34,28 @@ pub fn run(module: &mut Module) -> Result<()> {
                 let [cond, t, f] = s.operands[..] else {
                     return None;
                 };
-                let (holds, compare) = uniform(&op, cond)?;
-                Some((s.results[0], if holds { t } else { f }, compare))
+                let holds = uniform(&op, cond)?;
+                Some((s.results[0], if holds { t } else { f }))
             })
             .collect()
     };
-    if found.is_empty() {
+    if folds.is_empty() {
         return Ok(());
     }
-    let folds: HashMap<Ssa, Ssa> = found.iter().map(|&(s, to, _)| (s, to)).collect();
     walk::replace_all_uses_many(module, &folds);
-    // DCE takes the selects nothing reads now. Their compares are then unread too, but
-    // `arith.cmpf` rides `Other`, which DCE keeps as a root, so they are erased here, and DCE then
-    // takes what they read.
-    super::canonicalize::dce(module);
-    let used = walk::used_values(module);
-    let compares: std::collections::HashSet<Ssa> = found.iter().map(|&(_, _, c)| c).collect();
-    let unread: Vec<walk::OpPath> = walk::paths(module)
-        .into_iter()
-        .filter(|p| {
-            walk::at(module, p).is_some_and(|o| {
-                o.results
-                    .iter()
-                    .all(|r| compares.contains(r) && !used.contains(r))
-                    && !o.results.is_empty()
-            })
-        })
-        .collect();
-    walk::erase_many(module, &unread);
+    // DCE takes the selects nothing reads now, then their compares, then what those read.
     super::canonicalize::dce(module);
     Ok(())
 }
 
 /// Whether the condition `v` — a compare of the float ramp `0..n` against a splat constant,
-/// spread down the rows or not — holds at every lane (`true`) or at none (`false`), and the
-/// compare.
-fn uniform<'m>(op: &impl Fn(Ssa) -> Option<&'m Op>, v: Ssa) -> Option<(bool, Ssa)> {
+/// spread down the rows or not — holds at every lane (`true`) or at none (`false`).
+fn uniform<'m>(op: &impl Fn(Ssa) -> Option<&'m Op>, v: Ssa) -> Option<bool> {
     let v = match op(v).filter(|o| o.kind == OpKind::TtBroadcast) {
         Some(b) => b.operands[0],
         None => v,
     };
-    let c = op(v).filter(|o| o.kind == OpKind::Other("arith.cmpf".into()))?;
+    let c = op(v).filter(|o| o.kind == OpKind::ArithCmpf)?;
     let Some(Attr::Str(pred)) = c.attr(&AttrKey::Predicate) else {
         return None;
     };
@@ -116,5 +97,5 @@ fn uniform<'m>(op: &impl Fn(Ssa) -> Option<&'m Op>, v: Ssa) -> Option<(bool, Ssa
     (0..n)
         .map(|l| at(l as f64))
         .all(|h| h == Some(first))
-        .then_some((first, v))
+        .then_some(first)
 }

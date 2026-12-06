@@ -21,12 +21,16 @@ router projection already applied, the reference's boundary, R:1122-1128), the e
 `per_expert_scale [1, E]`. The banks are out-major (`[out, in]`), so the kernel contracts against
 their transposes.
 
-Two entry points, chosen by token count (the reference's `apply_monolithic`, R:1153-1176, whose
-gathered kernel runs at one token, `_gathered_tokens`):
+Two entry points, chosen by token count as the reference's `apply_monolithic` chooses
+(R:1153-1176), at the count where the gathered form stops moving fewer expert bytes than the
+persistent one — each gathered block read, written as its value and read again, each persistent
+block read once where the bank holds it (`3 · tokens · TOP_K <= E`, the splice's
+`RoutedBlockGeometry::gathered`):
 
-* `moe_gathered` — one token: the reference's gathered form (R:394-431): the selected experts'
-  blocks gathered, one batched contraction per projection.
-* `moe_persistent` — a batch: a dense route, then every expert over every token (R:483-534).
+* `moe_gathered` — few tokens: the reference's gathered form (R:394-431), one token after another
+  in one program as `_gathered_tokens` runs it (R:622-631): the selected experts' blocks gathered,
+  one batched contraction per projection.
+* `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534).
   The reference's trips over the experts (`for_each_tile`, `tile_size=1`) are the batch axis of
   one batched contraction per projection, and the dense route, expert-major (R:433-448, R:497),
   weights each expert's rows.

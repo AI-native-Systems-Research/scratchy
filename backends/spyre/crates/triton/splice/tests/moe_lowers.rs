@@ -98,11 +98,12 @@ fn the_gathered_entry_point_lowers_at_gemma_4_26b_geometry() {
     assert!(!ops.is_empty());
 }
 
-/// A decode batch and the prompt chunks under a stick: every token count is rows of the one
-/// program, its route transposed through the padded copy.
+/// Every decode batch and prompt chunk the bake's ladder asks for lowers in the form its token
+/// count takes: the gathered form through `3 · tokens · top_k <= experts` (5 tokens here), one
+/// token after another; the persistent form past it, its route transposed through the padded
+/// copy.
 #[test]
-fn the_persistent_entry_point_lowers_a_batch_at_gemma_4_26b_geometry() {
-    // The decode batches and the prompt chunks the bake's ladder asks for.
+fn every_batch_lowers_at_gemma_4_26b_geometry() {
     let failed: Vec<String> = [2, 4, 8, 16, 25, 32, 35, 64, 71, 80, 88, 96, 112, 128]
         .into_iter()
         .filter_map(|tokens| match lowered(gemma_4_26b(tokens)) {
@@ -111,7 +112,7 @@ fn the_persistent_entry_point_lowers_a_batch_at_gemma_4_26b_geometry() {
             Err(e) => Some(format!("{tokens} tokens: {e}")),
         })
         .collect();
-    assert!(failed.is_empty(), "moe_persistent:\n{}", failed.join("\n"));
+    assert!(failed.is_empty(), "routed block:\n{}", failed.join("\n"));
 }
 
 #[test]

@@ -97,6 +97,17 @@ def fold_to_store(x, out, J: tl.constexpr, N: tl.constexpr):
 
 
 @triton.jit
+def fold_to_store_per_trip(x, out, T: tl.constexpr, J: tl.constexpr, N: tl.constexpr):
+    # `fold_to_store` one block per trip of an unrolled walk: trip `t` folds the `[J, N]` rows it
+    # computes (its own rows squared) and stores the result at row `t` of the `[T, N]` output.
+    xd = tl.make_tensor_descriptor(x, shape=[T * J, N], strides=[N, 1], block_shape=[J, N])
+    od = tl.make_tensor_descriptor(out, shape=[T, N], strides=[N, 1], block_shape=[1, N])
+    for t in tl.static_range(T):
+        v = xd.load([t * J, 0])
+        od.store([t, 0], tl.reshape(tl.max(v * v, 0), [1, N]))
+
+
+@triton.jit
 def widen_exp_narrow(x, out, R: tl.constexpr, N: tl.constexpr):
     # A stability-widening island the device cannot collapse (its `exp` is bound at fp32 alone):
     # the widen's output is staggered, the narrow back inverts it.
@@ -212,6 +223,32 @@ def row_topk(x, vals, idxs, R: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
         taken = tl.where(lanes == i[:, None], 1.0, taken)
     vd.store([0, 0], top_v)
     nd.store([0, 0], top_i)
+
+
+@triton.jit
+def row_topk_per_trip(x, vals, idxs, T: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    # `row_topk` one row per trip of an unrolled walk: each trip's rounds over its own row, the
+    # ramps and the slot compares the same in every trip.
+    xd = tl.make_tensor_descriptor(x, shape=[T, N], strides=[N, 1], block_shape=[1, N])
+    vd = tl.make_tensor_descriptor(vals, shape=[T, K], strides=[K, 1], block_shape=[1, K])
+    nd = tl.make_tensor_descriptor(idxs, shape=[T, K], strides=[K, 1], block_shape=[1, K])
+    tl.static_assert(N <= 2048, "the lanes are fp16 values, exact below 2048")
+    lanes = tl.arange(0, N)[None, :].to(tl.float16)
+    slots = tl.arange(0, K)[None, :].to(tl.float16)
+    for t in tl.static_range(T):
+        xv = xd.load([t, 0])
+        taken = tl.zeros([1, N], dtype=tl.float16)
+        top_v = tl.zeros([1, K], dtype=tl.float16)
+        top_i = tl.zeros([1, K], dtype=tl.float16)
+        for s in tl.static_range(K):
+            free = taken == 0.0
+            m = tl.max(tl.where(free, xv, float("-inf")), 1).to(xv.dtype)
+            i = tl.min(tl.where(free, tl.where(xv == m[:, None], lanes, N), N), 1).to(xv.dtype)
+            top_v = tl.where(slots == s, m[:, None], top_v)
+            top_i = tl.where(slots == s, i[:, None], top_i)
+            taken = tl.where(lanes == i[:, None], 1.0, taken)
+        vd.store([t, 0], top_v)
+        nd.store([t, 0], top_i)
 
 
 @triton.jit

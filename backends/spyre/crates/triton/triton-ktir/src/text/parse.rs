@@ -341,9 +341,8 @@ impl Parser {
             }
             // `arith.cmpi slt, %a, %b : i32` / `arith.cmpf oge, ...`. THE PREDICATE IS A
             // BARE KEYWORD, the same shape as `tt.get_program_id`'s axis: no `=`, no
-            // dictionary. `arith.cmpf` has no `OpKind` variant, so it arrives as
-            // `Other("arith.cmpf")` and is matched on its spelling.
-            _ if kind == OpKind::ArithCmpi || kind.spelling() == "arith.cmpf" => {
+            // dictionary.
+            _ if kind == OpKind::ArithCmpi || kind == OpKind::ArithCmpf => {
                 let head = rest.trim_start();
                 let pred: String = head
                     .chars()
