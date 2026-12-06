@@ -639,6 +639,28 @@ pub fn topk_ring(slots: u32, cores: u32) -> Option<u32> {
     (1..=cores.min(slots)).find(|d| slots.is_multiple_of(*d) && slots / d <= TOPK_SLOTS_PER_CORE)
 }
 
+/// ⭐ THE COLUMN BLOCKS A GATHERED CONTRACTION'S BLOCKS ARE READ IN — `s` whole-stick column blocks
+/// of each `[k, n]` block of `word_bytes` elements, when its `entries` entries, one a core (the
+/// device's token-plane gathered contraction), leave cores idle: the most `s` dividing `n`'s sticks
+/// that `entries · s` cores hold. Each column block of a block stick-blocked on `n` is itself a
+/// `[k, n / s]` stick-blocked block, contiguous, so entry `e · s + q` reads block `q` of entry
+/// `e`'s block where it lies. `None` when the entries already hold the cores or `n`'s sticks have no
+/// such division.
+///
+/// MEASURED on the card (nickm4, 2026-12-06, one gathered contraction 512 times in one launch):
+/// `[704, 2816]` blocks at 8 entries ~0.40 ms (8 cores), as 32 `[704, 704]` blocks ~0.27–0.30 ms.
+pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    let cores = <Baked as DeviceGen>::CORES;
+    if entries == 0 || !n.is_multiple_of(stick) {
+        return None;
+    }
+    let sticks = n / stick;
+    (2..=sticks)
+        .filter(|d| sticks.is_multiple_of(*d) && entries.checked_mul(*d).is_some_and(|c| c <= cores))
+        .max()
+}
+
 /// `logical` elements of `word_bytes` each at whole sticks — the storage an axis occupies.
 /// `None` for an empty axis, which occupies no stick.
 pub fn stick_padded(logical: u32, word_bytes: u64) -> Option<u32> {

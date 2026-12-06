@@ -197,7 +197,7 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 14] = [
+    let pipeline: [(&'static str, Pass); 15] = [
         // FIRST, while the lane ramps are still `tt.make_range`: a row top-k's rounds are proven
         // over the ramps they read, and the selection leaves none of them behind.
         ("make_ktir:select_topk", |m, _| passes::select_topk::run(m)),
@@ -210,6 +210,12 @@ pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
         // broadcast shape: the selections above have taken the broadcasts their rounds read.
         ("make_ktir:sink_broadcasts", |m, _| {
             passes::sink_broadcasts::run(m)
+        }),
+        // A gathered-block contraction whose entries leave cores idle reads its blocks' column
+        // blocks, one an entry — over the one-row contraction the sink left, and before the lane
+        // ramp its index adds is staged and the index it computes is spilled.
+        ("make_ktir:split_gathered_blocks", |m, _| {
+            passes::split_gathered_blocks::run(m)
         }),
         // Then: a lane ramp is a compile-time constant read from memory, so every later pass —
         // the gather spill included, whose indices may be computed from one — sees a load.

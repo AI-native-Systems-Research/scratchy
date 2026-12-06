@@ -2526,19 +2526,55 @@ fn convert_kind_of(
 /// annotation, not a fact to refuse, and the only behavior-preserving reading is the fp16 basis
 /// every one of those programs was lowered under before the format became readable here.
 fn result_df_of(name: &str, op: &ktir_core::ir::Operation<'static>) -> Result<Df, Error> {
-    match op.result_type.and_then(|t| t.elem()) {
+    type_df(name, &op.op_type, op.result_type)
+}
+
+/// The buffer format of a value of type `ty` — [`result_df_of`]'s one law, for the value `what`
+/// states (an op's result, or a function argument).
+fn type_df(
+    name: &str,
+    what: &dyn std::fmt::Debug,
+    ty: Option<ktir_core::irtype::IrType<'static>>,
+) -> Result<Df, Error> {
+    match ty.and_then(|t| t.elem()) {
         None => Ok(Df::Fp16),
         Some(DType::F16) => Ok(Df::Fp16),
         Some(DType::F32) => Ok(Df::Fp32),
         Some(DType::Fp8E4m3) => Ok(Df::Fp8),
         Some(DType::I32) => Ok(Df::SenUint32),
         Some(other) => err(format!(
-            "{name}: `{:?}`'s result element type is {other:?}, which has no buffer format this \
+            "{name}: `{what:?}`'s result element type is {other:?}, which has no buffer format this \
              door mints — an intermediate of that dtype has no stick basis to reserve or address. \
              It is refused by name rather than defaulted to fp16, which would reserve the wrong \
-             width and mis-stick every descriptor over it",
-            op.op_type
+             width and mis-stick every descriptor over it"
         )),
+    }
+}
+
+/// ⭐ A TILE WRITTEN FOR A VALUE IS RESERVED AT THE VALUE'S OWN FORMAT, and returned for the move
+/// that writes it: an fp32 value's tile at an fp16 reservation is half the bytes the move writes,
+/// and a move at the fp16 stick addresses each row at twice its lanes.
+fn reserve_value_tile(
+    f: &IRFunction<'static>,
+    layout: &BundleLayout,
+    tid: u32,
+    value: Ssa,
+    dims: [u32; 2],
+) -> Result<Df, Error> {
+    let df = stated_df(f, value)?;
+    layout.synth_df(crate::place::SynthId::Act(tid), &dims, df);
+    Ok(df)
+}
+
+/// The buffer format value `v` states — its defining op's result format, or its argument's.
+fn stated_df(f: &IRFunction<'static>, v: Ssa) -> Result<Df, Error> {
+    match f.ops_deep().into_iter().find(|o| o.result == Some(v)) {
+        Some(op) => result_df_of(f.name, op),
+        None => type_df(
+            f.name,
+            &v,
+            f.arguments.iter().find(|(s, _)| *s == v).map(|(_, t)| *t),
+        ),
     }
 }
 
@@ -6640,9 +6676,24 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // pair [`kernel_block_pair`] states: the rows land as they lie (one-stick rows,
                     // the plane's sticks in order) — the blocks a batched contraction reads
                     // ([`batch_blocks`]).
-                    if let Some(crate::placement::RowOrder::KernelBlock(block)) =
+                    // A gathered row narrower than the bank's block is one of its whole-stick
+                    // column blocks ([`crate::sdsc_abstract::StickLayout::column_block`]): the
+                    // block the gather reads is the one its plane holds.
+                    if let Some(crate::placement::RowOrder::KernelBlock(bank_block)) =
                         layout.row_order(gathers[gi].value_tid)
                     {
+                        let Some(block) = bank_block.column_block(plane.elems()) else {
+                            return err(format!(
+                                "{}: a gather of {}-element rows of t{}'s `[{}, {}]` f16 kernel \
+                                 blocks — a gathered row of kernel blocks is a block's whole-stick \
+                                 column block, `k · n'` elements with `n'` whole sticks dividing `n`",
+                                f.name,
+                                plane.elems(),
+                                gathers[gi].value_tid,
+                                bank_block.rows,
+                                bank_block.cols
+                            ));
+                        };
                         let (bk, bn) = (block.rows as i64, block.cols as i64);
                         let b = i64::from(entries.get());
                         let Some(t_res) = kernel_block_pair(f, res, &to, &block, b) else {
@@ -8066,7 +8117,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             let lit = crate::extent::Extent::lit;
             let rows = src.r_len.get() * src.c_len.get() * sp.count;
             let tid = mint_scratch(k, layout, floor, named_values[i], Scratch::RowScalarColumn);
-            layout.synth(crate::place::SynthId::Act(tid), &[rows, 1]);
+            let df = reserve_value_tile(f, layout, tid, named_values[i], [rows, 1])?;
             let column = Region::whole(tid, [lit(rows), lit(1)], true);
             // The values, one per row: the column the per-row scalars' frame holds them in.
             let n = src.r_len.get() * src.c_len.get();
@@ -8080,7 +8131,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 is_out: false,
                 ..src
             };
-            out.extend(super::lower_ktir_to_superdsc::elementwise(
+            out.extend(super::lower_ktir_to_superdsc::elementwise_df(
                 &format!(
                     "{}: the per-row scalars `%{}` repeated",
                     f.name, named_values[i].0
@@ -8090,6 +8141,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 &[Some(BcastAxis::Y(
                     super::lower_ktir_to_superdsc::Spray::inner(sp.count),
                 ))],
+                super::lower_ktir_to_superdsc::EwTile { df },
                 sym_id_base,
                 Some(layout),
             )?);
@@ -11514,20 +11566,20 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
     let [rows, cols] = flat_frame(&dims);
     let lit = crate::extent::Extent::lit;
     // A stored spray is written where it is stored ([`stored_window`]); otherwise into a minted
-    // intermediate.
+    // intermediate. Either is moved at the value's own format.
     let stored = match f.operations.iter().find(|o| o.result == Some(value)) {
         Some(p) => stored_window(k, p, layout, (rows, cols))?,
         None => None,
     };
-    let r = match stored {
-        Some(o) => Region { is_out: true, ..o },
+    let (r, df) = match stored {
+        Some(o) => (Region { is_out: true, ..o }, stated_df(f, value)?),
         None => {
             let tid = mint_inter(k, layout, *floor, value);
-            layout.synth(crate::place::SynthId::Act(tid), &[rows, cols]);
-            Region::whole(tid, [lit(rows), lit(cols)], true)
+            let df = reserve_value_tile(f, layout, tid, value, [rows, cols])?;
+            (Region::whole(tid, [lit(rows), lit(cols)], true), df)
         }
     };
-    out.extend(super::lower_ktir_to_superdsc::elementwise(
+    out.extend(super::lower_ktir_to_superdsc::elementwise_df(
         &format!("{}: the spray `%{}` materialized", f.name, value.0),
         Elementwise::Identity,
         &[
@@ -11538,6 +11590,7 @@ fn sprayed_value_materializes<T: crate::collective::Tp>(
             r,
         ],
         &[Some(axis)],
+        super::lower_ktir_to_superdsc::EwTile { df },
         sym_id_base,
         Some(layout),
     )?);
