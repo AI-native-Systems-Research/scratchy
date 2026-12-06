@@ -438,7 +438,27 @@ fn write_steel_paged_kernels_rs(out_dir: &std::path::Path) {
             s.push_str(&format!("        ({tag:?}, {bd}) => Some({sym:?}),\n"));
         }
     }
-    s.push_str("        _ => None,\n    }\n}\n");
+    s.push_str("        _ => None,\n    }\n}\n\n");
+
+    s.push_str(&format!(
+        "/// The same symbols, `[head dim][dtype]` in `STEEL_PAGED_HEAD_DIMS` order, `f16` then\n\
+         /// `bf16`.\n\
+         pub const STEEL_PAGED_SYMBOLS: [[&str; {}]; {}] = [\n",
+        STEEL_PAGED_DTYPES.len(),
+        STEEL_PAGED_HEAD_DIMS.len()
+    ));
+    for &(bd, bk) in STEEL_PAGED_HEAD_DIMS {
+        let syms: Vec<String> = (STEEL_PAGED_DTYPES.iter())
+            .map(|(tag, _)| {
+                format!(
+                    "{:?}",
+                    format!("attention_steel_paged_{tag}_bq32_bk{bk}_bd{bd}_wm4_wn1_bs16")
+                )
+            })
+            .collect();
+        s.push_str(&format!("    [{}],\n", syms.join(", ")));
+    }
+    s.push_str("];\n");
 
     std::fs::write(out_dir.join("steel_paged_kernels_generated.rs"), s)
         .expect("write steel_paged_kernels_generated.rs");
@@ -488,6 +508,19 @@ fn write_qmm_n_instantiations(out_dir: &std::path::Path) {
         for &(bits, group) in formats {
             rs.push_str(&format!(
                 "    scratchy_subtile::tape_folding::AffineFormat {{ bits: {bits}, group: {group} }},\n"
+            ));
+        }
+        rs.push_str(&format!(
+            "];\n\n/// `{name}_FORMATS` as the kernels' own types, `(bits, group)`: a format no \
+             affine kernel is instantiated for fails the build here.\n\
+             pub const {name}_TYPED: [(crate::tape::ids::AffineBits, \
+             crate::tape::ids::AffineGroupSize); {n}] = [\n",
+            n = formats.len()
+        ));
+        for &(bits, group) in formats {
+            rs.push_str(&format!(
+                "    (crate::tape::ids::AffineBits::of({bits}), \
+                 crate::tape::ids::AffineGroupSize::of({group})),\n"
             ));
         }
         rs.push_str(&format!(

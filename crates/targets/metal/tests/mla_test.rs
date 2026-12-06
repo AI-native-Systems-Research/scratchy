@@ -1500,38 +1500,45 @@ fn nax_attention_continues_the_prefixs_softmax_over_own_rows() {
     if !detect_device().is_some_and(|di| is_nax_capable(di.profile.generation)) {
         return;
     }
-    let (heads, hd, block_size) = (4usize, 256usize, 16usize);
-    let case = SeededCase::new(heads, hd, [150, 90], 61, 61);
-    let tile = scratchy_target_metal::steel_paged::NaxTile::dense(hd as u32, block_size as u32)
-        .expect("the dense mode's tile at head dim 256 over 16-token pages");
-    let mut constants = dense_attention_constants(heads, hd, block_size);
-    constants.extend(tile.constants());
-    let key = PipelineKey::new("attention_steel_nax_paged", tile.symbol("bf16"), constants);
-    let pso = baked_build(&cache, &key).expect("NAX pipeline");
-    let out = bf16_buf(&device, &case.seed);
-    let unused = common::shared_zeroed(&device, 16);
-    if !common::dispatch_threadgroups(
-        &device,
-        &pso,
-        &[
-            &out,
-            &bf16_buf(&device, &case.q),
-            &common::shared_slice(&device, &case.cu),
-            &common::shared_slice(&device, &case.seq_used),
-            &unused,
-            &unused,
-            &unused,
-            &bf16_buf(&device, &case.k),
-            &unused,
-            &unused,
-            &unused,
-            &bf16_buf(&device, &case.v),
-            &common::shared_slice(&device, &case.lse),
-        ],
-        size(case.rows.div_ceil(tile.bq() as usize), heads, 2),
-        size(tile.threads() as usize, 1, 1),
-    ) {
-        return;
+    // A head of two slices, of four at the constant's width, and of the four a threadgroup holds.
+    let (heads, block_size) = (4usize, 16usize);
+    for hd in [128usize, 256, 512] {
+        let case = SeededCase::new(heads, hd, [150, 90], 61, 61);
+        let tile = scratchy_target_metal::steel_paged::NaxTile::dense(hd as u32, block_size as u32)
+            .expect("the dense mode's tile over 16-token pages");
+        let mut constants = dense_attention_constants(heads, hd, block_size);
+        constants.extend(tile.constants());
+        let key = PipelineKey::new("attention_steel_nax_paged", tile.symbol("bf16"), constants);
+        let pso = baked_build(&cache, &key).expect("NAX pipeline");
+        let out = bf16_buf(&device, &case.seed);
+        let unused = common::shared_zeroed(&device, 16);
+        if !common::dispatch_threadgroups(
+            &device,
+            &pso,
+            &[
+                &out,
+                &bf16_buf(&device, &case.q),
+                &common::shared_slice(&device, &case.cu),
+                &common::shared_slice(&device, &case.seq_used),
+                &unused,
+                &unused,
+                &unused,
+                &bf16_buf(&device, &case.k),
+                &unused,
+                &unused,
+                &unused,
+                &bf16_buf(&device, &case.v),
+                &common::shared_slice(&device, &case.lse),
+            ],
+            size(case.rows.div_ceil(tile.bq() as usize), heads, 2),
+            size(tile.threads() as usize, 1, 1),
+        ) {
+            return;
+        }
+        assert_close(
+            &format!("NAX dense, head dim {hd}"),
+            &BF16.decode(&out, case.want.len()),
+            &case.want,
+        );
     }
-    assert_close("NAX dense", &BF16.decode(&out, case.want.len()), &case.want);
 }

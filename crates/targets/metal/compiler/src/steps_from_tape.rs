@@ -34,6 +34,7 @@ use scratchy_target_metal::op_abi::{
     GuardRun, METAL_ELIDABLE, MetalFusion, MoeWrite, metal_colour_rule, metal_guard_gates,
     moe_write, rope_append_weight_site,
 };
+use scratchy_target_metal::steel_paged::SteelPagedHead;
 use scratchy_target_metal::tape::lowered::{Fence, PlayLive, RuntimeGate};
 use scratchy_target_metal::tape::quantized::QmmN;
 use scratchy_target_metal::tape::step::{
@@ -1225,16 +1226,6 @@ impl Recording<'_> {
     /// Source op `i`'s record: nothing when a fold computes it elsewhere or it is elided.
     fn record(&self, i: usize, head: Option<usize>) -> Result<Option<Emission>, StepRefusal> {
         let mut e = match self.folds.role(self.steps.slot[i]) {
-            // An un-absorbed MLA's cache writer is its own row: the form reads its operands, and
-            // a play that reads the cache alone runs the write without the attention.
-            StepRole::Absorbed { into }
-                if matches!(
-                    self.folds.role(into),
-                    StepRole::Drives(f) if f.kernel == MetalFusion::UnabsorbedMla
-                ) =>
-            {
-                self.kept(i)?
-            }
             StepRole::Absorbed { .. } | StepRole::Epilogue { .. } => None,
             _ if head == Some(i) => None,
             StepRole::Drives(f) => Some(self.fused(i, f)?),
@@ -1514,64 +1505,56 @@ impl Recording<'_> {
                 Ok(roped_attention(rope, attention))
             }
             // The MLA attention's un-absorbed form: its attention over the prefix and its
-            // unembedding as each lowers on its own, then the step's own rows' keys and values
-            // (through the query embedding's weight and the unembedding's) and their attention.
-            // Its cache writer keeps its own row ([`Recording::record`]); this one reads the
-            // writer's latents and its rotated keys.
+            // unembedding, then the step's own rows' keys and values (through the query
+            // embedding's weight and the unembedding's) and their attention, at the rows of
+            // Metal's tables the fold took it at. It reads its cache writer's latents and the
+            // writer's rotated keys (its own operand 2).
             (
                 F::UnabsorbedMla,
                 Sh::UnabsorbedMla {
-                    writer,
+                    latent,
                     embed,
                     unembed,
+                    taken,
                 },
             ) => {
                 let shape = || self.no(i, Refused::FusionShape);
-                let (w, e, u) = (
-                    self.op_at(i, writer)?,
+                let (l, e, u) = (
+                    self.op_at(i, latent)?,
                     self.op_at(i, embed)?,
                     self.op_at(i, unembed)?,
                 );
                 let attention = self.kept(i)?.ok_or_else(shape)?;
                 let unembedding = self.kept(u)?.ok_or_else(shape)?;
-                let (latent, k_pe) = (self.read(w, 0)?, self.colour(w)?);
-                let MetalStep::HeadMatmul(st::HeadMatmul {
-                    input,
-                    output,
-                    layer,
-                    heads,
-                    lanes,
-                    n,
-                    weight: st::HeadWeight::Affine { group_size, bits },
-                }) = unembedding.step
+                let (
+                    MetalStep::MlaAttend(q_latent, q, attended, layer, mla),
+                    MetalStep::HeadMatmul(um),
+                ) = (attention.step, unembedding.step)
                 else {
                     return Err(shape());
                 };
-                let SubOp::HeadMatmul {
-                    weight: GemmWeight::Affine { affine },
-                    ..
-                } = *self.op(e)
-                else {
-                    return Err(shape());
-                };
-                let (eg, eb) = self.affine(e, affine.group().get(), affine.bits().get())?;
-                let keys = QmmN::of(eb, eg).ok_or_else(shape)?;
+                let (latent, k_pe) = (self.colour(l)?, self.read(i, 2)?);
                 let ew = self.weight_of(e)?;
                 let embed_site = self.site(e, WeightKind::Linear, ew)?;
                 let step = MetalStep::MlaUnabsorbed(Box::new(st::MlaUnabsorbed {
-                    attention: attention.step,
+                    q_latent,
+                    q,
+                    attended,
+                    layer,
+                    mla,
                     latent,
                     k_pe,
                     unembed: st::MlaUnembed {
-                        input,
-                        output,
-                        layer,
-                        heads,
-                        lanes,
-                        n,
+                        input: um.input,
+                        output: um.output,
+                        layer: um.layer,
+                        heads: um.heads,
+                        lanes: um.lanes,
+                        n: um.n,
                     },
-                    values: st::AffineHead { group_size, bits },
-                    keys,
+                    values: QmmN::at(taken.values),
+                    keys: QmmN::at(taken.keys),
+                    head: SteelPagedHead::at(taken.head),
                     embed: self.layer(ew),
                 }));
                 let group = attention.sig.group;

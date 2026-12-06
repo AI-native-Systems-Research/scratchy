@@ -1248,7 +1248,7 @@ fn mla_own_rows(
         Some(RowStride(head)),
     );
     // The values: the output unembedding's own matmul, of the step's latents.
-    let crate::tape::step::AffineHead { group_size, bits } = f.values;
+    let (bits, group_size) = f.values.format();
     let v_kernel = match nax {
         Some(_) => QmmTKernel::from(pick_qmm_t_batch_kernel(
             bucket_m, head, latent, group_size, true,
@@ -1270,7 +1270,6 @@ fn mla_own_rows(
     };
     // The matrix unit's paged attention, its tile's constants after the family's, its dense values
     // at binding 11 and the log-sum-exps at 12; else the simdgroup steel one's, at 10 and 11.
-    let steel = || LoweringError::UnstagedHeadDim { head_dim: head };
     let (library, function, bq, threads, v_binding) = match tile {
         Some(t) => (
             "attention_steel_nax_paged",
@@ -1281,7 +1280,7 @@ fn mla_own_rows(
         ),
         None => (
             "attention_steel_paged",
-            crate::steel_paged::steel_paged_symbol(tag, head).ok_or_else(steel)?,
+            f.head.symbol(p.act_dtype() == MetalDtype::Bf16),
             BQ_STEEL,
             128,
             10,
@@ -6273,47 +6272,38 @@ fn lower_one(
         // ── MLA's un-absorbed form: the prefix's absorbed attention and its unembedding, then
         // the step's own rows' keys, values and dense attention ──
         I::MlaUnabsorbed(f) => {
-            let I::MlaAttend(Slot(q_latent), Slot(q), Slot(attended), LayerId(layer), mla) =
-                &f.attention
-            else {
-                return Err(LoweringError::RopedAttentionShape { index: w.index });
-            };
-            let (Slot(latent), Slot(k_pe)) = (f.latent, f.k_pe);
+            let (Slot(q_latent), Slot(q), Slot(attended)) = (f.q_latent, f.q, f.attended);
+            let (Slot(latent), Slot(k_pe), mla) = (f.latent, f.k_pe, &f.mla);
             let (values, keys) = (w.of(WeightKind::Linear, 0)?, w.of(WeightKind::Linear, 1)?);
-            let kv_layer = super::ids::LayerId(*layer + layer_offset);
-            // Where the bucket's rows are too few for their decompression to pay (the geometry's
-            // own law), the absorbed attention reaches them too and the form ends at its
-            // unembedding. Else the prefix's log-sum-exps lead the op scratch.
-            let lse_at = mla.unabsorbing_pays(bucket_m).then_some(0);
+            let kv_layer = super::ids::LayerId(f.layer.0 + layer_offset);
+            // The prefix's log-sum-exps lead the op scratch.
+            let lse_at = 0;
             let prefix = mla_attend(
                 p,
                 chunked,
                 profile,
-                (*q_latent, *q, *attended),
+                (q_latent, q, attended),
                 (mla, kv_layer),
                 (bucket_m, eff_m),
-                lse_at,
+                Some(lse_at),
                 splitk_scratch_bytes,
             )?;
             let unembedding = f.unembedding();
             let unembed =
                 lower_head_matmul(p, profile, &unembedding, w, eff_m, bucket_m, layer_offset)?;
             let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
-            let own = match lse_at {
-                Some(lse_at) => mla_own_rows(
-                    p,
-                    profile,
-                    f,
-                    (latent, k_pe, *q, f.unembed.output.0),
-                    (*mla, kv_layer, cache),
-                    (values, keys),
-                    bucket_m,
-                    layer_offset,
-                    lse_at,
-                    moe_scratch_bytes,
-                )?,
-                None => Vec::new(),
-            };
+            let own = mla_own_rows(
+                p,
+                profile,
+                f,
+                (latent, k_pe, q, f.unembed.output.0),
+                (*mla, kv_layer, cache),
+                (values, keys),
+                bucket_m,
+                layer_offset,
+                lse_at,
+                moe_scratch_bytes,
+            )?;
             return dispatched(
                 prefix
                     .into_iter()

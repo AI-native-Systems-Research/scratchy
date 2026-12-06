@@ -474,30 +474,32 @@ pub struct RopedAttention {
     pub writer_sources: usize,
 }
 
-/// An MLA attention's un-absorbed form: its absorbed `attention` ([`MetalStep::MlaAttend`]) over
-/// each sequence's cached prefix alone, and the output unembedding it ends in, of the prefix's
-/// attention into the unembedding's buffer. Then the step's own rows: their latents (`latent`, its
-/// cache writer's input) decompressed per head into keys, through the query embedding's weight
-/// (`keys`, at `embed`), whose rope parts are the writer's rotated keys (`k_pe`), and into values,
-/// through the unembedding's weight (`values`); and a dense attention over them, its softmax
-/// continuing the prefix's (from its log-sum-exp), into the unembedding's buffer. The cache
-/// writer is its own row before this one: a play that reads the cache alone runs it and not this.
-/// A bucket of too few rows for the decompression to pay
-/// ([`Mla::unabsorbing_pays`](scratchy_ir::model_facts::Mla::unabsorbing_pays)) lowers the absorbed
-/// attention over its own rows too, and nothing after the unembedding. The row's weight sources
-/// are the unembedding's weight, then the query embedding's.
+/// An MLA attention's un-absorbed form: the absorbed attention (its `q_latent` and `q`, into
+/// `attended`, over `layer`'s cache) over each sequence's cached prefix alone, and the output
+/// unembedding it ends in, of the prefix's attention into the unembedding's buffer. Then the
+/// step's own rows: their latents (`latent`, the cache writer's input) decompressed per head into
+/// keys, through the query embedding's weight (`keys`, at `embed`), whose rope parts are the
+/// writer's rotated keys (`k_pe`), and into values, through the unembedding's weight (`values`);
+/// and a dense attention over them at `head`, its softmax continuing the prefix's (from its
+/// log-sum-exp), into the unembedding's buffer. The row's weight sources are the unembedding's
+/// weight, then the query embedding's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlaUnabsorbed {
-    pub attention: MetalStep,
+    pub q_latent: Slot,
+    pub q: Slot,
+    pub attended: Slot,
+    pub layer: LayerId,
+    pub mla: Mla,
     pub latent: Slot,
     pub k_pe: Slot,
     pub unembed: MlaUnembed,
-    pub values: AffineHead,
+    pub values: super::quantized::QmmN,
     pub keys: super::quantized::QmmN,
+    pub head: crate::steel_paged::SteelPagedHead,
     pub embed: LayerId,
 }
 
-/// An MLA output unembedding's per-head matmul, its weight's format apart ([`AffineHead`]).
+/// An MLA output unembedding's per-head matmul, its weight's format apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MlaUnembed {
     pub input: Slot,
@@ -506,13 +508,6 @@ pub struct MlaUnembed {
     pub heads: super::ids::NumQHeads,
     pub lanes: HeadLanes,
     pub n: NDim,
-}
-
-/// An MLX-affine per-head weight's format.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineHead {
-    pub group_size: AffineGroupSize,
-    pub bits: AffineBits,
 }
 
 impl MlaUnabsorbed {
@@ -526,7 +521,7 @@ impl MlaUnabsorbed {
             lanes,
             n,
         } = self.unembed;
-        let AffineHead { group_size, bits } = self.values;
+        let (bits, group_size) = self.values.format();
         HeadMatmul {
             input,
             output,
@@ -870,7 +865,7 @@ impl MetalStep {
         use MetalStep as S;
         match self {
             S::RopedAttention(f) => f.attention.layer_mut(),
-            S::MlaUnabsorbed(f) => f.attention.layer_mut(),
+            S::MlaUnabsorbed(f) => Some(&mut f.layer),
             S::RmsNorm(_, _, l, ..)
             | S::ScalarOffsetRmsNorm(_, _, l, ..)
             | S::MeanSubRmsNorm(_, _, l, _)

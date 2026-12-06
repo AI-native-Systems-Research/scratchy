@@ -26,14 +26,36 @@ pub mod steel_paged {
         "/steel_paged_kernels_generated.rs"
     ));
 
+    /// A head dim the steel paged attention is instantiated at: a row of
+    /// [`STEEL_PAGED_HEAD_DIMS`], so its symbol is total.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SteelPagedHead(usize);
+
+    impl SteelPagedHead {
+        /// The head at a row of [`STEEL_PAGED_HEAD_DIMS`], the table Metal's un-absorbed MLA fold
+        /// declares its head dims by.
+        pub fn at(row: scratchy_subtile::tape_folding::TableRow) -> Self {
+            Self(row.get())
+        }
+
+        /// The kernel's symbol at an activation dtype (bf16, else f16).
+        pub fn symbol(self, bf16: bool) -> &'static str {
+            STEEL_PAGED_SYMBOLS[self.0][usize::from(bf16)]
+        }
+    }
+
     /// The head dims one warp of the NAX paged attention holds of O: eight 16-dim NAX fragments.
     /// A hand-picked constant (measured on a base M5: head_dim 256 at two warps a Q-row block,
     /// 512 at four).
     pub const NAX_WARP_HEAD_DIMS: u32 = 128;
 
-    /// The head dims one warp of the NAX paged attention's dense mode holds of O: four 16-dim
-    /// fragments. A hand-picked constant (measured on a base M5 at head dim 256, 2500 causal rows,
-    /// 20 heads: 9.8 ms against 12.3 at [`NAX_WARP_HEAD_DIMS`] and 64-row Q blocks).
+    /// The head dims one warp of the NAX paged attention's dense mode holds of O, where the
+    /// threadgroup holds that many warps ([`NaxTile::dense`]). A hand-picked constant, from a
+    /// sweep of synthetic shapes with no model in them (a base M5; 8 heads, 4096 causal rows,
+    /// 16-token pages; ms a dispatch at 8 Q blocks a threadgroup): head dim 128 at 64 a warp 4.76
+    /// against 4.78 at 32; 256 at 64 a warp 9.31 against 11.07 at 128; 512 at 128 a warp (its
+    /// four warps, the most a threadgroup holds) 24.04 against 32.19 at 256. Four Q blocks a
+    /// threadgroup ran 4.49 / 10.93 / 25.14 at their best.
     pub const NAX_DENSE_WARP_HEAD_DIMS: u32 = 64;
 
     /// The NAX (matrix-accelerator) paged attention's tile at a head dim and page
@@ -53,6 +75,9 @@ pub mod steel_paged {
     impl NaxTile {
         /// The NAX fragment edge: rows, columns, keys of one fragment.
         const FRAGMENT: u32 = 16;
+
+        /// The threads a Metal threadgroup holds, at most.
+        const MAX_THREADS: u32 = 1024;
 
         /// The tile at `head_dim` over `block_size`-token pages; `None` where neither kernel takes
         /// the shape (a head dim not of whole fragments a slice, or a page the kernel's steps do
@@ -75,24 +100,25 @@ pub mod steel_paged {
         }
 
         /// The tile of the dense mode (slot 22: an un-absorbed MLA's attention over its own rows)
-        /// at `head_dim` over `block_size`-token pages: the wide kernel at [`NAX_DENSE_WARP_HEAD_DIMS`]
-        /// a warp, eight 16-row Q blocks, and a step one page group of every warp of a block.
-        /// `None` where it does not tile the shape (a threadgroup past 1024 threads, a head dim
-        /// not of whole slices, pages not of whole fragments).
+        /// at `head_dim` over `block_size`-token pages: the wide kernel, eight 16-row Q blocks,
+        /// [`NAX_DENSE_WARP_HEAD_DIMS`] a warp or, past the warps a threadgroup holds beside its
+        /// Q blocks, the head in that many slices; a step one page group of every warp of a
+        /// block. `None` where it does not tile the shape (a head of one slice, a head dim not of
+        /// whole fragments a slice, pages not of whole fragments).
         pub fn dense(head_dim: u32, block_size: u32) -> Option<Self> {
             let f = Self::FRAGMENT;
-            let wn = head_dim / NAX_DENSE_WARP_HEAD_DIMS;
+            let wm = 8;
+            let wn = (head_dim / NAX_DENSE_WARP_HEAD_DIMS).min(Self::MAX_THREADS / (32 * wm));
             let keys = block_size.min(2 * f);
             let tile = Self {
-                bq: 8 * f,
+                bq: wm * f,
                 bk: wn * keys,
-                wm: 8,
+                wm,
                 wn,
             };
-            let fits = wn > 1 && tile.threads() <= 1024;
-            let slices = head_dim.is_multiple_of(NAX_DENSE_WARP_HEAD_DIMS);
+            let slices = wn > 1 && head_dim.is_multiple_of(f * wn);
             let pages = block_size.is_multiple_of(f) && block_size.is_multiple_of(keys);
-            (fits && slices && pages).then_some(tile)
+            (slices && pages).then_some(tile)
         }
 
         /// The kernel's symbol at `dtype_tag`.

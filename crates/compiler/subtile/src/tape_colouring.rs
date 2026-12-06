@@ -18,6 +18,7 @@
 //!   smallest first;
 //! - the inputs of a step that reads ACROSS its input stay live through that step;
 //! - a step a fold absorbed reads its operands where its driver's fused command runs;
+//! - a buffer a fused command reads beside its operands stays live through that command;
 //! - a step a fold computes in an EARLIER step's command — its epilogue, or absorbed into it — is
 //!   written there: its colour is taken at that step, free of everything live then;
 //! - the result's colour is never reused;
@@ -205,6 +206,8 @@ pub struct FoldFacts {
     pub epilogue: BTreeMap<SlotId, SlotId>,
     /// Steps leading a normed-rope fold; with every step absorbed into them, one group each.
     pub normed_rope: BTreeSet<SlotId>,
+    /// `reads[w]`: the steps whose buffers step `w`'s fused command reads beside its own operands.
+    pub reads: BTreeMap<SlotId, Vec<SlotId>>,
 }
 
 /// The colour of every slot the tape writes.
@@ -500,6 +503,19 @@ pub fn colour_tape(
                 for &o in if off(*q) { &carried[*q] } else { &own } {
                     last_use[o] = last_use[o].max(r);
                 }
+            }
+        }
+    }
+
+    // A fused command's further reads, where it runs.
+    for (w, read) in &folds.reads {
+        let r = at(w)?;
+        let r = runs_at[r].max(r);
+        for q in read {
+            let q = at(q)?;
+            let own = BTreeSet::from([owner[q]]);
+            for &o in if off(q) { &carried[q] } else { &own } {
+                last_use[o] = last_use[o].max(r);
             }
         }
     }

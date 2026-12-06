@@ -488,7 +488,16 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                                 } else if m <= band {
                                     u32::MAX - 1
                                 } else {
-                                    u32::MAX - 2
+                                    // An MLA attention un-absorbs its own rows only over
+                                    // enough of them to pay (the geometry's law, which the
+                                    // fold reads at the canonical's rows): those buckets are a
+                                    // class of their own.
+                                    let unabsorbs = matches!(
+                                        od.op,
+                                        scratchy_subtile::subtile_ir::SubOp::MlaAttend { mla, .. }
+                                            if mla.unabsorbing_pays(m)
+                                    );
+                                    u32::MAX - 2 - u32::from(unabsorbs)
                                 }
                             } else {
                                 od.m.len()
