@@ -28,7 +28,9 @@ use super::EmittedOp;
 use super::lower_ktir_to_superdsc::{Error, err};
 use crate::ktir_node::KtirNode;
 use crate::place::{PlaceId, SynthId};
-use crate::placement::{BundleLayout, LxPin, LxPlanWindow, LxShare, LxTouch, WalkDivision};
+use crate::placement::{
+    BundleLayout, LxPin, LxPlanWindow, LxProbe, LxShare, LxTouch, PinDivision, WalkDivision,
+};
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
 const PIN_ALIGN: u64 = 128;
@@ -133,7 +135,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = initial.clone();
         let copy = layout.clone();
         copy.lx_division.set(groups);
-        *copy.lx_probe.borrow_mut() = Some(Vec::new());
+        *copy.lx_probe.borrow_mut() = Some(LxProbe::binding(PinDivision::RowsFirst));
         // A division the program cannot take — a form that refuses its shape — is no candidate, as
         // torch-spyre's search drops an illegal split; the ops' own division must lower.
         let ops = match probe(&copy) {
@@ -141,7 +143,12 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             Err(_) if groups.is_some() => continue,
             Err(e) => return Err(e),
         };
-        let touches = copy.lx_probe.borrow_mut().take().unwrap_or_default();
+        let touches = copy
+            .lx_probe
+            .borrow_mut()
+            .take()
+            .map(|p| p.log)
+            .unwrap_or_default();
         let life = lifetimes(ops.iter().map(|e| {
             (
                 e.walk.is_some(),
@@ -195,6 +202,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
                 crate::placement::LxPin {
                     per_core: c.per_core,
                     at: base + c.at,
+                    binds: PinDivision::RowsFirst,
                 },
             )
         }));
@@ -372,11 +380,29 @@ pub enum Access {
     Writes,
 }
 
-/// One program of a bundle, as the bundle's probe lowered it ([`plan_bundle`]): each op's tensors, with
-/// how the op touches each, and how each op hands each tensor out to its cores.
+/// One program of a bundle, as the bundle's probes lowered it ([`plan_bundle`]): each op's tensors,
+/// with how the op touches each, and how each op hands each tensor out to its cores under each
+/// division a kept value can bind.
 pub struct ProgramProbe {
     pub ops: Vec<Vec<(PlaceId, Access)>>,
-    pub shares: Vec<(PlaceId, LxShare)>,
+    pub shares: ProbeShares,
+}
+
+/// How a program's ops hand each tensor out to their cores, once per probe ([`LxProbe::binds`]): with
+/// every candidate a pin binding its ops' own division, and with every candidate binding rows first.
+pub struct ProbeShares {
+    pub own: Vec<(PlaceId, LxShare)>,
+    pub rows_first: Vec<(PlaceId, LxShare)>,
+}
+
+impl ProbeShares {
+    /// The shares the probe binding `binds` logged.
+    fn of(&self, binds: PinDivision) -> &[(PlaceId, LxShare)] {
+        match binds {
+            PinDivision::Own => &self.own,
+            PinDivision::RowsFirst => &self.rows_first,
+        }
+    }
 }
 
 /// What [`plan_bundle`] keeps in LX: each value with its pin at an offset into the bytes the plan
@@ -402,6 +428,7 @@ impl BundlePlan {
                 LxPin {
                     per_core: pin.per_core,
                     at: window.base() + pin.at,
+                    binds: pin.binds,
                 },
             );
         }
@@ -409,18 +436,21 @@ impl BundlePlan {
 }
 
 /// ⭐ THE BUNDLE'S SCRATCHPAD PLAN — torch-spyre plans every buffer of its graph, and [`plan`] sees
-/// one program at a time, so a value one program writes and a LATER program of the same bundle reads
-/// (a norm's output into the fp8 quantize, a dequantized matmul into silu·mul) made an HBM round trip
-/// between them. This plans those, over every program of every bundle in program order, by the same
-/// law as within a program. A value is kept when:
-/// - `keepable` names it: an intermediate the bundle places, never a step input, an output, a
-///   weight, a KV page or the receive window, and never a collective's operand, which a send reads
-///   from HBM;
-/// - exactly one bundle touches it, and in it more than one program;
+/// one program at a time and only the tensors that program mints, so a value one program writes and
+/// a LATER program of the same bundle reads (a norm's output into the fp8 quantize, a dequantized
+/// matmul into silu·mul), and an intermediate the lowering invents inside one program (silu·mul's
+/// `silu(gate)`), made an HBM round trip. This plans those, over every program of every bundle in
+/// program order, by the same law as within a program. A value is kept when:
+/// - `keepable` names it: an intermediate the bundle places or a synthetic the lowering declared,
+///   never a step input, an output, a weight, a KV page or the receive window, and never a
+///   collective's operand, which a send reads from HBM;
+/// - it is not core-local already (a program's own plan or form put it in LX);
+/// - exactly one bundle touches it;
 /// - the first op to touch it writes it and the last one reads it, so it is born and dies inside the
 ///   bundle — a value carried from one layer's replay to the next, or read by the host or by a later
 ///   bundle, is not;
-/// - every op touching it hands each core the same slice ([`one_slice`]).
+/// - every op touching it hands each core the same slice ([`one_slice`]) under the division it binds
+///   ([`bindings`]): its ops' own when they agree there, else rows first.
 ///
 /// The kept values are placed by their lifetimes, in program steps, within the bytes no program held
 /// ([`BundleLayout::lx_unused_room`]).
@@ -432,20 +462,17 @@ pub fn plan_bundle(
     /// What the walk below learns of one tensor.
     struct Seen {
         bundles: BTreeSet<usize>,
-        programs: BTreeSet<usize>,
         first_writes: bool,
         last_reads: bool,
         life: Lifetime,
     }
     let mut seen: BTreeMap<PlaceId, Seen> = BTreeMap::new();
-    let mut shares: BTreeMap<PlaceId, Vec<&LxShare>> = BTreeMap::new();
     let mut step = 0usize;
     for (b, programs) in bundles.iter().enumerate() {
         for program in programs {
             for &(id, access) in program.ops.iter().flatten() {
                 let s = seen.entry(id).or_insert_with(|| Seen {
                     bundles: BTreeSet::new(),
-                    programs: BTreeSet::new(),
                     first_writes: access == Access::Writes,
                     last_reads: access == Access::Reads,
                     life: Lifetime {
@@ -454,40 +481,63 @@ pub fn plan_bundle(
                     },
                 });
                 s.bundles.insert(b);
-                s.programs.insert(step);
                 s.last_reads = access == Access::Reads;
                 s.life.end = step + 1;
-            }
-            for (id, share) in &program.shares {
-                shares.entry(*id).or_default().push(share);
             }
             step += 1;
         }
     }
-    let candidates: Vec<(SynthId, u64, Lifetime)> = seen
+    let shares = |binds: PinDivision| {
+        let mut by_id: BTreeMap<PlaceId, Vec<&LxShare>> = BTreeMap::new();
+        for program in bundles.iter().flatten() {
+            for (id, share) in program.shares.of(binds) {
+                by_id.entry(*id).or_default().push(share);
+            }
+        }
+        by_id
+    };
+    let (own, rows_first) = (shares(PinDivision::Own), shares(PinDivision::RowsFirst));
+    let slice = |id: &PlaceId, binds: PinDivision| match binds {
+        PinDivision::Own => one_slice(own.get(id)?),
+        PinDivision::RowsFirst => one_slice(rows_first.get(id)?),
+    };
+    let eligible: BTreeMap<PlaceId, (SynthId, Lifetime)> = seen
         .iter()
-        .filter(|(_, s)| {
-            s.bundles.len() == 1 && s.programs.len() > 1 && s.first_writes && s.last_reads
+        .filter(|(id, s)| {
+            s.bundles.len() == 1
+                && s.first_writes
+                && s.last_reads
+                && !layout.lx_core_local(&id.to_string())
         })
-        .filter_map(|(&id, s)| {
-            let kept = keepable(id)?;
-            let per_core = one_slice(shares.get(&id)?)?;
-            Some((kept, per_core, s.life))
+        .filter_map(|(&id, s)| Some((id, (keepable(id)?, s.life))))
+        .collect();
+    let binds = bindings(
+        bundles.iter().flatten().flat_map(|p| &p.ops),
+        eligible.keys().copied(),
+        |id, binds| slice(&id, binds),
+    );
+    let candidates: Vec<(SynthId, u64, Lifetime, PinDivision)> = eligible
+        .iter()
+        .filter_map(|(id, &(kept, life))| {
+            let &(b, per_core) = binds.get(id)?;
+            Some((kept, per_core, life, b))
         })
         .collect();
     // [`place`] keys a candidate by a number; here it is the candidate's index.
     let indexed: Vec<(u32, u64, Lifetime)> = (0u32..)
         .zip(&candidates)
-        .map(|(i, &(_, per_core, life))| (i, per_core, life))
+        .map(|(i, &(_, per_core, life, _))| (i, per_core, life))
         .collect();
     let pins: Vec<(SynthId, LxPin)> = place(&indexed, layout.lx_unused_room())
         .into_iter()
         .map(|c| {
+            let (kept, _, _, binds) = candidates[c.tid as usize];
             (
-                candidates[c.tid as usize].0,
+                kept,
                 LxPin {
                     per_core: c.per_core,
                     at: c.at,
+                    binds,
                 },
             )
         })
@@ -498,6 +548,55 @@ pub fn plan_bundle(
         .max()
         .unwrap_or(0);
     BundlePlan { pins, reach }
+}
+
+/// ⭐ THE DIVISION EACH KEPT VALUE BINDS — torch-spyre divides the work first and keeps a buffer only
+/// where its producer and consumers already agree (`core_division`). A value binds its ops' own
+/// division when they agree there (`slice(id, Own)` is one core's slice), and rows first only when
+/// they agree there alone. A pin binding rows first sends every elementwise op touching it rows first
+/// ([`BundleLayout::pointwise_core_local`]), so each value one of those ops touches must agree rows
+/// first too, or stay in HBM — until no value moves. Each value only ever moves from its own division
+/// to rows first or out, so the walk ends. Each kept value comes back with the division it binds and
+/// one core's slice under it.
+///
+/// Keeping a value that binds its ops' own division changes no op's division, and so no op's speed:
+/// at a decode step's few rows, a stick-major op taken rows first reads every stick plane in strided
+/// pieces, which is what a residency that only saves bytes must never cost.
+fn bindings<'a>(
+    ops: impl Iterator<Item = &'a Vec<(PlaceId, Access)>> + Clone,
+    eligible: impl Iterator<Item = PlaceId>,
+    slice: impl Fn(PlaceId, PinDivision) -> Option<u64>,
+) -> BTreeMap<PlaceId, (PinDivision, u64)> {
+    let mut binds: BTreeMap<PlaceId, (PinDivision, u64)> = eligible
+        .filter_map(|id| {
+            [PinDivision::Own, PinDivision::RowsFirst]
+                .into_iter()
+                .find_map(|b| Some((id, (b, slice(id, b)?))))
+        })
+        .collect();
+    let binding = |binds: &BTreeMap<PlaceId, (PinDivision, u64)>, id: &PlaceId| {
+        binds.get(id).map(|&(b, _)| b)
+    };
+    loop {
+        let moved: BTreeSet<PlaceId> = ops
+            .clone()
+            .filter(|op| {
+                op.iter()
+                    .any(|(id, _)| binding(&binds, id) == Some(PinDivision::RowsFirst))
+            })
+            .flat_map(|op| op.iter().map(|&(id, _)| id))
+            .filter(|id| binding(&binds, id) == Some(PinDivision::Own))
+            .collect();
+        if moved.is_empty() {
+            return binds;
+        }
+        for id in moved {
+            match slice(id, PinDivision::RowsFirst) {
+                Some(per_core) => binds.insert(id, (PinDivision::RowsFirst, per_core)),
+                None => binds.remove(&id),
+            };
+        }
+    }
 }
 
 /// torch-spyre's greedy placement (`GreedyLayoutSolver.plan_layout`, `greedy_solver.py`) of each
@@ -697,25 +796,103 @@ mod tests {
     /// One program as the bundle's probe sees it: each op's tensors with how it touches them, and the
     /// slices its ops hand each tensor.
     fn program(ops: &[&[(u32, Access)]], shares: &[(u32, LxShare)]) -> ProgramProbe {
+        probed(ops, shares, shares)
+    }
+
+    /// [`program`] whose ops hand tensors out one way under the probe binding their own division and
+    /// another under the probe binding rows first.
+    fn probed(
+        ops: &[&[(u32, Access)]],
+        own: &[(u32, LxShare)],
+        rows_first: &[(u32, LxShare)],
+    ) -> ProgramProbe {
+        let ids = |shares: &[(u32, LxShare)]| {
+            shares
+                .iter()
+                .map(|(t, share)| (PlaceId::Act(*t), share.clone()))
+                .collect()
+        };
         ProgramProbe {
             ops: ops
                 .iter()
                 .map(|op| op.iter().map(|&(t, a)| (PlaceId::Act(t), a)).collect())
                 .collect(),
-            shares: shares
-                .iter()
-                .map(|(t, share)| (PlaceId::Act(*t), share.clone()))
-                .collect(),
+            shares: ProbeShares {
+                own: ids(own),
+                rows_first: ids(rows_first),
+            },
         }
     }
 
-    /// ⭐ THE BUNDLE'S VERDICTS, one value each: kept when one program writes it, a later program of
-    /// the same bundle reads it last, and every op slices it alike; left in HBM when it is not
-    /// keepable (a collective's operand, or no intermediate the bundle places), touched by a second
-    /// bundle, read before it is written (a value one layer hands the next), written last (read by the
-    /// host or a later bundle), sliced two ways, or touched by one program only.
+    /// ⭐ THE DIVISION EACH VALUE BINDS: a norm's row (t10) that two elementwise ops write and read
+    /// alike under their own division binds that division, so keeping it moves no op; a value (t11)
+    /// an elementwise op writes and a row reduction reads agrees only rows first and binds it; the
+    /// op writing t11 then divides rows first, so t12, which it also writes and which agrees both
+    /// ways, moves to rows first with it, and t13, which agrees only under the ops' own division,
+    /// stays in HBM.
     #[test]
-    fn a_value_stays_in_lx_across_programs_only_when_it_lives_and_dies_in_one_bundle() {
+    fn a_value_binds_its_ops_own_division_unless_only_rows_first_agrees() {
+        use Access::{Reads as R, Writes as W};
+        let sticks = slices(128, &[0, 64, 128, 192]);
+        let rows = slices(128, &[0, 256, 512, 768]);
+        let other = slices(128, &[0, 0, 0, 0]);
+        let decode = probed(
+            &[&[(10, W)], &[(10, R)]],
+            &[(10, sticks.clone()), (10, sticks.clone())],
+            &[(10, rows.clone()), (10, rows.clone())],
+        );
+        let prefill = probed(
+            &[
+                &[(11, W), (12, W), (13, W)],
+                &[(11, R)],
+                &[(12, R)],
+                &[(13, R)],
+            ],
+            &[
+                (11, sticks.clone()),
+                (12, sticks.clone()),
+                (13, sticks.clone()),
+                (11, rows.clone()),
+                (12, sticks.clone()),
+                (13, sticks.clone()),
+            ],
+            &[
+                (11, rows.clone()),
+                (12, rows.clone()),
+                (13, rows.clone()),
+                (11, rows.clone()),
+                (12, rows.clone()),
+                (13, other.clone()),
+            ],
+        );
+        let keepable = |id: PlaceId| match id {
+            PlaceId::Act(t) => Some(SynthId::Act(t)),
+            _ => None,
+        };
+        let plan = plan_bundle(&[vec![decode, prefill]], keepable, &BundleLayout::default());
+        assert_eq!(
+            plan.pins
+                .iter()
+                .map(|&(id, pin)| (id, pin.binds))
+                .collect::<Vec<_>>(),
+            [
+                (SynthId::Act(10), PinDivision::Own),
+                (SynthId::Act(11), PinDivision::RowsFirst),
+                (SynthId::Act(12), PinDivision::RowsFirst),
+            ],
+            "t10 keeps its ops' own division, t11 binds rows first, t12 follows its writer rows \
+             first, t13 agrees only under its ops' own division and stays in HBM"
+        );
+    }
+
+    /// ⭐ THE BUNDLE'S VERDICTS, one value each: kept when its first op writes it, its last op reads
+    /// it, one bundle touches it and every op slices it alike — across programs, or inside one
+    /// program whose own plan never saw it; left in HBM when it is not keepable (a collective's
+    /// operand, or no intermediate the bundle places), touched by a second bundle, read before it is
+    /// written (a value one layer hands the next), written last (read by the host or a later bundle),
+    /// sliced two ways; and never planned twice when it is core-local already.
+    #[test]
+    fn a_value_stays_in_lx_only_when_it_lives_and_dies_in_one_bundle() {
         use Access::{Reads as R, Writes as W};
         let even = slices(128, &[0, 64, 128, 192]);
         let body = vec![
@@ -741,24 +918,38 @@ mod tests {
                     (7, even.clone()),
                 ],
             ),
-            program(&[&[(8, W), (8, R)]], &[(8, even.clone())]),
+            program(
+                &[&[(8, W), (9, W)], &[(8, R), (9, R)]],
+                &[(8, even.clone()), (9, even.clone())],
+            ),
         ];
         let suffix = vec![program(&[&[(4, R)]], &[(4, even.clone())])];
         // t3 is a collective's operand and t7 no intermediate: neither is keepable.
         let keepable = |id: PlaceId| match id {
-            PlaceId::Act(t) if [1, 2, 4, 5, 6, 8].contains(&t) => Some(SynthId::Act(t)),
+            PlaceId::Act(t) if [1, 2, 4, 5, 6, 8, 9].contains(&t) => Some(SynthId::Act(t)),
             _ => None,
         };
-        let plan = plan_bundle(&[body, suffix], keepable, &BundleLayout::default());
+        // t9 is core-local already: its program's own form put it in LX.
+        let layout = BundleLayout::default();
+        layout.synth_lx_core_local(9u32, 128);
+        let plan = plan_bundle(&[body, suffix], keepable, &layout);
         assert_eq!(
             plan.pins
                 .iter()
                 .map(|&(id, pin)| (id, pin.per_core))
                 .collect::<Vec<_>>(),
-            [(SynthId::Act(2), 128), (SynthId::Act(6), 128)],
-            "t2 and t6 kept; t1 read before it is written, t3 and t7 not keepable, t4 read by a \
-             second bundle, t5 sliced two ways, t8 one program's own"
+            [
+                (SynthId::Act(2), 128),
+                (SynthId::Act(6), 128),
+                (SynthId::Act(8), 128)
+            ],
+            "t2 and t6 kept across programs, t8 inside its one program; t1 read before it is \
+             written, t3 and t7 not keepable, t4 read by a second bundle, t5 sliced two ways, t9 \
+             core-local already"
         );
-        assert_eq!(plan.reach, 256, "t2 and t6 live together, one slot each");
+        assert_eq!(
+            plan.reach, 256,
+            "t2 and t6 live together, one slot each; t8 is born after both die and takes t2's"
+        );
     }
 }
