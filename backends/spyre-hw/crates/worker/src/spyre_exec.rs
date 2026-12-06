@@ -742,7 +742,13 @@ impl Worker for SpyreWorker {
                     vocab: model.vocab,
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
-                let DecodeSeat { seqs, sess, stage } = sb.decode_seat(ri);
+                let DecodeSeat {
+                    seqs,
+                    sess,
+                    stage,
+                    meta,
+                } = sb.decode_seat(ri);
+                let meta = meta.or_owner(model.decode.widest());
                 tracing::debug!(
                     "[spyre-worker] decode: {} live on the {}-row rung",
                     decode_ids.len(),
@@ -802,9 +808,9 @@ impl Worker for SpyreWorker {
                     &sh,
                     sess,
                     stage,
-                    // The one-request decode's wiring: every rung is the same tape at its own rows,
-                    // binding the same tensor ids.
-                    model.decode.widest(),
+                    // The seat's own wiring: a ladder rung's graph is numbered by its own tensor
+                    // ids, the owner's is the model's decode front.
+                    meta,
                     seqs,
                     SamplerLaws {
                         seeds: if churned {

@@ -172,11 +172,9 @@ fn defer_seat_tables(
     const U32_ELEMS_PER_STICK: usize =
         <ktir_superdsc::superdsc_opspec::SenUint32 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK
             as usize;
-    // ⭐ THE PLACEMENT IS THE LAUNCH'S ROWS on a batched rung: the wiring's
-    // kind carries the single-request meta while the rung's graph mints the
-    // table at the baked width, so reading the LAUNCH's width (max'd with the
-    // table's own) is what measures whether every stick head the launch
-    // addresses actually holds the constant — a staged one-word stream
+    // ⭐ THE PLACEMENT IS THE LAUNCH'S ROWS: reading the LAUNCH's width (max'd
+    // with the table's own) is what measures whether every stick head the
+    // launch addresses actually holds the constant — a staged one-word stream
     // leaves rows past 0 reading ZERO.
     let mut hash: [Option<(scratchy_target_spyre_card::superdsc_exec::DeferredRead, u32)>; 4] =
         [None, None, None, None];
@@ -569,9 +567,9 @@ pub(crate) struct LaunchScratch {
 /// per trip. The launch is handed the same position, so the body staged for and the body launched
 /// are one body by construction.
 ///
-/// `b` is the wiring the rung runs under — its own for a prompt chunk and the one-request decode,
-/// the one-request decode's for a decode batch rung (the same tape at `width` rows, addressed by
-/// fingerprint; `width` is the rung's own baked row count, which every extent here is sized by).
+/// `b` is the wiring the rung runs under — always its own: a prompt chunk's, the one-request
+/// decode's, a decode batch rung's (`DecodeBatchRung::wiring`); `width` is the rung's own baked row
+/// count, which every extent here is sized by.
 ///
 /// ⭐⭐ EVERY LAUNCH IS SUBMITTED, NONE IS WAITED ON. A decode step, every chunk of a prompt and a
 /// wave of tails all take this one body: stage, submit on the card's launch stream

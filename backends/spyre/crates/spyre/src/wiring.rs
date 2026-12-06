@@ -1479,9 +1479,6 @@ pub enum LoadConst {
         rows: u32,
         cols: u32,
     },
-    /// ⭐ A SPLICED KERNEL'S SCRATCH — an fp16 `[rows, cols]` parameter the kernel writes before it
-    /// reads, staged as zeros once so the device holds a placement for it.
-    KernelScratch { rows: u32, cols: u32 },
 }
 
 /// ⭐ A SPLICED KERNEL'S BUFFER IN THE DOOR'S OWN FRAME — dense row-major `[rows, cols]` bytes laid by
@@ -1608,11 +1605,6 @@ impl LoadConst {
                 let (bytes, dt) = compiler_buffer_values(contents);
                 (bytes, dt, [rows as usize, cols as usize])
             }
-            LoadConst::KernelScratch { rows, cols } => (
-                vec![0u8; rows as usize * cols as usize * 2],
-                scratchy_tensors::DType::F16,
-                [rows as usize, cols as usize],
-            ),
         }
     }
 
@@ -1629,9 +1621,9 @@ impl LoadConst {
             // The chain's decompose tables are whole-row multi-stick ramps —
             // never the seeds' one-word-per-row class.
             LoadConst::ChainStageTable { .. } => false,
-            // A compiler buffer and a kernel scratch are laid by their frame's address law in
-            // `card_bytes`, never the seeds' spread.
-            LoadConst::CompilerBuffer { .. } | LoadConst::KernelScratch { .. } => false,
+            // A compiler buffer is laid by its frame's address law in `card_bytes`, never the
+            // seeds' spread.
+            LoadConst::CompilerBuffer { .. } => false,
         }
     }
 
@@ -1668,7 +1660,7 @@ impl LoadConst {
                 ..
             } => (rows, operand, arrangement),
             LoadConst::ChainStageTable { .. } => return (bytes, dt, shape),
-            LoadConst::CompilerBuffer { rows, cols, .. } | LoadConst::KernelScratch { rows, cols } => {
+            LoadConst::CompilerBuffer { rows, cols, .. } => {
                 return (card_frame(&bytes, dt, rows, cols), dt, shape);
             }
         };
@@ -2476,12 +2468,7 @@ pub struct TpForward<T: crate::bundle_code::collective::World> {
     /// ([`crate::manifest::SengraphBundleGroup`]): the decode batch rungs and the prompt ladders —
     /// every rung the one-rank world serves, baked for this world, so a sharded session serves every
     /// prompt length and live request count on its own world's bundles.
-    pub decode_rungs: &'static [(
-        crate::manifest::RungSeqs,
-        crate::manifest::SweptCols,
-        crate::manifest::BundleSentinel,
-        crate::manifest::RungLoadConsts,
-    )],
+    pub decode_rungs: &'static [crate::manifest::DecodeBatchRung],
     /// The world's prompt ladders (a card bake's field, as the bundle group's is:
     /// `prompt-ladders`, turned on by the models crate's `spyre-lower` alone).
     #[cfg(feature = "prompt-ladders")]
