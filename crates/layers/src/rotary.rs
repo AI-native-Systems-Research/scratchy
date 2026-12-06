@@ -38,6 +38,21 @@ pub struct YarnRopeScaling {
     /// YaRN's attention temperature `yarn_get_mscale(factor, mscale)` whole.
     pub mscale_all_dim: Option<f64>,
     pub original_max_position_embeddings: usize,
+    /// Where the ramp's band begins and ends ([`yarn_find_correction_range`]).
+    pub edges: YarnEdges,
+}
+
+/// Where YaRN's ramp band meets the frequency indices: the config's `rope_scaling.truncate`, as HF's
+/// `_compute_yarn_parameters` and mlx-lm's `YarnRoPE` read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YarnEdges {
+    /// `truncate: true`, and a config that does not say: the band's low edge floored and its high
+    /// edge ceiled, to whole frequency indices.
+    Whole,
+    /// `truncate: false` (gpt-oss): the edges where the betas put them. A whole edge moves every
+    /// ramped frequency, and the angle it turns grows with the position: gpt-oss's band at 8..18
+    /// instead of 8.09..17.40 turns a ramped pair up to a radian off by position 3000.
+    Exact,
 }
 
 /// Phi-3 / Phi-3.5 LongRoPE (su-scaling) parameters. Mirrors the
@@ -278,25 +293,26 @@ pub fn yarn_get_mscale(scale: f64, mscale: f64) -> f64 {
 
 /// YaRN NTK-by-parts correction range: the frequency-index band over
 /// which inv-freqs ramp between the original (extrapolating) frequency
-/// and the fully-interpolated (÷`factor`) one. Returns
-/// `(floor(low), ceil(high))` clamped to `[0, dim/2 - 1]` — Python's
-/// `yarn_find_correction_range`.
+/// and the fully-interpolated (÷`factor`) one, its edges as `edges` says ([`YarnEdges`]), clamped
+/// to `[0, dim/2 - 1]` — Python's `yarn_find_correction_range`.
 pub fn yarn_find_correction_range(
     beta_fast: f64,
     beta_slow: f64,
     dim: usize,
     base: f64,
     original_max_pos: usize,
+    edges: YarnEdges,
 ) -> (f64, f64) {
     let n_orig = original_max_pos as f64;
     let low =
         (n_orig / (beta_fast * 2.0 * std::f64::consts::PI)).ln() / (2.0 / dim as f64 * base.ln());
     let high =
         (n_orig / (beta_slow * 2.0 * std::f64::consts::PI)).ln() / (2.0 / dim as f64 * base.ln());
-    (
-        low.floor().max(0.0),
-        high.ceil().min(dim as f64 / 2.0 - 1.0),
-    )
+    let (low, high) = match edges {
+        YarnEdges::Whole => (low.floor(), high.ceil()),
+        YarnEdges::Exact => (low, high),
+    };
+    (low.max(0.0), high.min(dim as f64 / 2.0 - 1.0))
 }
 
 /// Linear ramp over the first `dim/2` frequency indices: 0 below `low`
@@ -337,6 +353,7 @@ pub fn yarn_cos_sin_table(
         rope_head_dim,
         rope_theta,
         yarn.original_max_position_embeddings,
+        yarn.edges,
     );
     let ramp = yarn_linear_ramp_mask(low, high, rope_head_dim);
     // Python's DeepseekScalingRotaryEmbedding bakes
@@ -642,7 +659,8 @@ mod yarn_tests {
     /// parses to mscale 1 and no mscale_all_dim: the table carries YaRN's
     /// attention temperature, as HF (`get_mscale(factor)` when the pair
     /// is absent), mlx-lm (`YarnRoPE(mscale=1, mscale_all_dim=0)`) and
-    /// vLLM (`yarn_get_mscale(factor)`) compute for gpt-oss.
+    /// vLLM (`yarn_get_mscale(factor)`) compute for gpt-oss. Its config
+    /// states `truncate: false`, so the band's edges stay exact.
     fn gpt_oss_yarn() -> YarnRopeScaling {
         YarnRopeScaling {
             factor: 32.0,
@@ -651,6 +669,7 @@ mod yarn_tests {
             mscale: 1.0,
             mscale_all_dim: None,
             original_max_position_embeddings: 4096,
+            edges: YarnEdges::Exact,
         }
     }
 
@@ -665,16 +684,19 @@ mod yarn_tests {
     const GPT_OSS_MAX_POS: usize = 131_072;
     const GPT_OSS_THETA: f64 = 150_000.0;
 
-    /// The correction range for gpt-oss's parameters. freq indices
-    /// 0..=8 keep the original frequency, 9..=17 ramp, 18..=31 are
-    /// fully interpolated (÷32) — the floor/ceil law of
-    /// `yarn_find_correction_range` decides the band edges, and an
-    /// off-by-one here is a silent numerics bug in every position.
+    /// The correction range for gpt-oss's parameters, each way its edges
+    /// can be read: whole (HF's `truncate: true`, the default), 8 and 18;
+    /// exact (gpt-oss's own `truncate: false`), where the betas put them,
+    /// 8.09 and 17.40 — what HF and mlx-lm ramp gpt-oss over. A band
+    /// edge off here moves every ramped frequency, a silent numerics bug
+    /// that grows with the position.
     #[test]
     fn yarn_correction_range_boundaries() {
-        let (low, high) = yarn_find_correction_range(32.0, 1.0, 64, 150_000.0, 4096);
-        assert_eq!(low, 8.0);
-        assert_eq!(high, 18.0);
+        let range = |edges| yarn_find_correction_range(32.0, 1.0, 64, 150_000.0, 4096, edges);
+        assert_eq!(range(YarnEdges::Whole), (8.0, 18.0));
+        let (low, high) = range(YarnEdges::Exact);
+        assert!((low - 8.092_779).abs() < 1e-5, "low edge {low}");
+        assert!((high - 17.398_025).abs() < 1e-5, "high edge {high}");
     }
 
     /// Independent reference for the YaRN angle at one (position,
@@ -691,8 +713,9 @@ mod yarn_tests {
         const ORIG: f64 = 4096.0;
         let correction =
             |beta: f64| DIM * (ORIG / (beta * 2.0 * std::f64::consts::PI)).ln() / (2.0 * BASE.ln());
-        let low = correction(32.0).floor().max(0.0);
-        let high = correction(1.0).ceil().min(DIM / 2.0 - 1.0);
+        // gpt-oss's `truncate: false`: the edges unrounded.
+        let low = correction(32.0).max(0.0);
+        let high = correction(1.0).min(DIM / 2.0 - 1.0);
         let t = i as f64;
         let ramp = ((t - low) / (high - low)).clamp(0.0, 1.0);
         let freq = BASE.powf(-2.0 * t / DIM);

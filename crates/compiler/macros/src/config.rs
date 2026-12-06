@@ -389,6 +389,10 @@ pub enum RopeScaling {
         /// `None` where the config omits it (gpt-oss).
         mscale_all_dim: Option<f64>,
         original_max_position_embeddings: u64,
+        /// `rope_scaling.truncate`: whether the ramp band's edges are rounded to whole indices
+        /// (HF's default, true) or kept where the betas put them (gpt-oss states false). The
+        /// table's `YarnEdges::Whole` or `YarnEdges::Exact`.
+        truncate: bool,
     },
 }
 
@@ -2812,6 +2816,8 @@ fn extract_rope_scaling(json: &serde_json::Value) -> Option<RopeScaling> {
                 .get("original_max_position_embeddings")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(4096);
+            // HF's `_compute_yarn_parameters`: `truncate` defaults to true; gpt-oss states false.
+            let truncate = rs.get("truncate").and_then(|v| v.as_bool()).unwrap_or(true);
             Some(RopeScaling::Yarn {
                 factor,
                 beta_fast,
@@ -2819,6 +2825,7 @@ fn extract_rope_scaling(json: &serde_json::Value) -> Option<RopeScaling> {
                 mscale,
                 mscale_all_dim,
                 original_max_position_embeddings,
+                truncate,
             })
         }
         _ => None,
@@ -4305,6 +4312,7 @@ mod tests {
                 mscale,
                 mscale_all_dim,
                 original_max_position_embeddings,
+                truncate,
             }) => {
                 assert_eq!(factor, 32.0);
                 assert_eq!(beta_fast, 32.0);
@@ -4312,7 +4320,25 @@ mod tests {
                 assert_eq!(mscale, 1.0);
                 assert_eq!(mscale_all_dim, None);
                 assert_eq!(original_max_position_embeddings, 4096);
+                assert!(
+                    truncate,
+                    "a config that does not say truncates, as HF's default"
+                );
             }
+            other => panic!("expected Yarn scaling, got {other:?}"),
+        }
+    }
+
+    /// gpt-oss's checked-in config states `truncate: false`: the parse keeps it, so its YaRN
+    /// band's edges stay where the betas put them, as HF and mlx-lm ramp it.
+    #[test]
+    fn gpt_oss_config_keeps_its_yarn_band_untruncated() {
+        let json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../models/arch/configs/gpt-oss/gpt-oss-20b.json"
+        ))
+        .unwrap();
+        match extract_rope_scaling(&json) {
+            Some(RopeScaling::Yarn { truncate, .. }) => assert!(!truncate),
             other => panic!("expected Yarn scaling, got {other:?}"),
         }
     }
