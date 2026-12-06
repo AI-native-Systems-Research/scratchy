@@ -897,10 +897,18 @@ const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
 /// device-side fill goes through here (`zero_seg`, `prepare`'s segment and bank fills); a
 /// second copy would drift from this one's window shape.
 fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()> {
-    for w in addr.windows(FILL_WINDOW) {
-        stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}"))?;
-    }
-    Ok(())
+    fill_zero_windows(stream, addr, what).collect()
+}
+
+/// [`fill_zero_walk`], one window at a time: each `next` submits the next window's fill, so a
+/// caller can spread a region's fills over the gaps of other work on the stream.
+fn fill_zero_windows<'s>(
+    stream: &'s Stream<'_>,
+    addr: &'s DevAddr,
+    what: &'s str,
+) -> impl Iterator<Item = Result<()>> + 's {
+    addr.windows(FILL_WINDOW)
+        .map(move |w| stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}")))
 }
 
 // ── THE BOOT RING ──────────────────────────────────────────────────────────────────────────
@@ -1326,13 +1334,20 @@ type Staged = (usize, usize, HostBuf, BootGrant);
 /// ([`stage_item`]) and hands it back; `put` takes the items in their (slot, offset) order,
 /// whatever order they finished in, and the item's grant returns when `put` is done with its
 /// bytes. So the staged bytes alive at once are the budget's, every card's stream together,
-/// and a stager never waits on a batch. The time `put`'s side waited for its next item is
-/// returned.
+/// and a stager never waits on a batch.
+///
+/// ⭐ `idle` IS THE WORK THAT FILLS `put`'S WAITS: whenever the next item is not staged yet,
+/// `put`'s side takes one step of `idle` (in `prepare`, one synchronized device fill window,
+/// [`fill_zero_windows`]) rather than block, and blocks only once `idle` is spent. What `idle`
+/// has left when the items are done is the caller's. The time `put`'s side blocked for its
+/// next item is returned.
 fn stream_boot_items(
     items: Vec<BootItem>,
+    idle: &mut dyn Iterator<Item = Result<()>>,
     mut put: impl FnMut(usize, usize, &[u8]) -> Result<()>,
 ) -> Result<Duration> {
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::TryRecvError;
     let n = items.len();
     let queue = std::sync::Mutex::new(items.into_iter().enumerate());
     let stop = AtomicBool::new(false);
@@ -1368,16 +1383,28 @@ fn stream_boot_items(
         let consumed = (move || -> Result<Duration> {
             let mut pending: BTreeMap<usize, Staged> = BTreeMap::new();
             let mut wait = Duration::ZERO;
+            let ended = || anyhow!("prepare: the boot stream's stagers ended early");
             for next in 0..n {
                 let (slot, offset, buf, grant) = loop {
                     if let Some(s) = pending.remove(&next) {
                         break s;
                     }
-                    let t = Instant::now();
-                    let (i, staged) = rx
-                        .recv()
-                        .map_err(|_| anyhow!("prepare: the boot stream's stagers ended early"))?;
-                    wait += t.elapsed();
+                    let (i, staged) = match rx.try_recv() {
+                        Ok(got) => got,
+                        Err(TryRecvError::Empty) => match idle.next() {
+                            Some(step) => {
+                                step?;
+                                continue;
+                            }
+                            None => {
+                                let t = Instant::now();
+                                let got = rx.recv().map_err(|_| ended())?;
+                                wait += t.elapsed();
+                                got
+                            }
+                        },
+                        Err(TryRecvError::Disconnected) => return Err(ended()),
+                    };
                     pending.insert(i, staged?);
                 };
                 put(slot, offset, &buf)?;
@@ -2974,13 +3001,32 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         //    host-staged slot's staged bytes land on top of its zeros by the boot stream below.
         //    BORROWED: the owner already sent this region and `alias_seg` is about to point us at
         //    it — writing our zeros over the owner's live data would be WRONG. Nothing bound ⇒
-        //    the resident segments are about to be aliased. ──
+        //    the resident segments are about to be aliased.
+        //    ⭐ A REGION THE BOOT STREAM WRITES IS FILLED FIRST, AND SYNCHRONIZED: a fill and an
+        //    H2D ride different DMA pipelines, so nothing but that sync orders its zeros before
+        //    the windows that overwrite them. Every other region's fill (the KV pool, the
+        //    intermediates) is the boot stream's idle work ([`stream_boot_items`]): the stream
+        //    runs at its stagers' pace, so the card fills while they walk. ──
+        let items = std::mem::take(&mut self.boot_items);
+        // The slots the boot stream writes, in `slot_of`'s space (the segments, then the extra
+        // weight banks).
+        let mut streamed = vec![false; NUM_SEGMENTS + self.weight_bank_addr.len()];
+        for it in &items {
+            streamed[it.slot] = true;
+        }
+        let (mut first, mut later) = (Vec::new(), Vec::new());
         for i in 0..NUM_SEGMENTS {
             if self.seg_borrowed[i] || (reserve_only && is_resident_seg(i)) {
                 continue;
             }
-            let addr = self.seg_addr[i].as_ref().unwrap();
-            fill_zero_walk(&load, addr, &format!("prepare: seg{i} zero fill"))?;
+            let fill = (
+                self.seg_addr[i].as_ref().unwrap(),
+                format!("prepare: seg{i} zero fill"),
+            );
+            match streamed[i] {
+                true => first.push(fill),
+                false => later.push(fill),
+            }
         }
         // ⭐ AND EVERY EXTRA WEIGHT BANK, under the weight segment's own session rule
         // ([`Self::stages_weights`]) — a bank holds only weights by construction.
@@ -2989,7 +3035,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 let addr = addr
                     .as_ref()
                     .ok_or_else(|| anyhow!("prepare: weight bank {} has no region", b + 1))?;
-                fill_zero_walk(&load, addr, &format!("prepare: weight bank {}", b + 1))?;
+                let fill = (addr, format!("prepare: weight bank {}", b + 1));
+                match streamed[NUM_SEGMENTS + b] {
+                    true => first.push(fill),
+                    false => later.push(fill),
+                }
             }
         }
         // ⭐ AND EVERY LAYER'S KV REGION IS BORN ZEROS, like seg2 itself, by the device's own fill.
@@ -2997,25 +3047,32 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // session is about to be aliased — the same pass the segment loop gives seg2.
         if !self.seg_borrowed[SEG_KV.get()] && !reserve_only {
             for (b, addr) in self.kv_bank_addr.iter().enumerate() {
-                fill_zero_walk(
-                    &load,
-                    addr,
-                    &format!("prepare: KV bank {} zero fill", b + 1),
-                )?;
+                later.push((addr, format!("prepare: KV bank {} zero fill", b + 1)));
             }
         }
-        // The fills land before any boot window overwrites them: a fill and an H2D ride
-        // different DMA pipelines, so nothing but this sync orders them.
+        for (addr, what) in &first {
+            fill_zero_walk(&load, addr, what)?;
+        }
         load.synchronize()
-            .map_err(|e| anyhow!("prepare: sync after the device fills: {e}"))?;
+            .map_err(|e| anyhow!("prepare: sync after the streamed regions' fills: {e}"))?;
         lap("device-fill", &mut t0);
+        // One idle step is one fill window, synchronized: the card is never queued more than
+        // one window of fill ahead of the boot stream's next H2D.
+        let mut idle = later
+            .iter()
+            .flat_map(|(addr, what)| fill_zero_windows(&load, addr, what))
+            .map(|step| {
+                step.and_then(|()| {
+                    load.synchronize()
+                        .map_err(|e| anyhow!("prepare: sync after a fill window: {e}"))
+                })
+            });
 
         // ── THE BOOT STREAM: every boot item, staged by the bake's own walkers on the stream's
         //    stagers within the process's boot budget ([`stream_boot_items`]), then, slot by slot
         //    in offset order, written window by window into the pinned ring and sent
-        //    ([`SlotStream`]), and dropped. The ring's own drop synchronizes before it unpins,
-        //    on every exit. ──
-        let items = std::mem::take(&mut self.boot_items);
+        //    ([`SlotStream`]), and dropped; the other regions' fills ride its waits. The ring's
+        //    own drop synchronizes before it unpins, on every exit. ──
         if !items.is_empty() {
             let mapper = PfIommuMapper::new(self.card.card());
             let mut ring = BootRing::new(&load, &mapper)?;
@@ -3025,7 +3082,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // the stagers.
             let mut t_ring = Duration::ZERO;
             let (seg_addr, bank_addr) = (&self.seg_addr, &self.weight_bank_addr);
-            let t_wait = stream_boot_items(items, |slot, offset, staged| {
+            let t_wait = stream_boot_items(items, &mut idle, |slot, offset, staged| {
                 let t = Instant::now();
                 let mut stream = match open.take() {
                     Some((s, stream)) if s == slot => stream,
@@ -3068,6 +3125,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 );
             }
         }
+        // The fills the stream's waits left (every one, for a session that streams nothing);
+        // then every window and fill lands before the session is prepared.
+        for step in idle {
+            step?;
+        }
+        load.synchronize()
+            .map_err(|e| anyhow!("prepare: sync after the boot stream: {e}"))?;
         lap("tensor-h2d", &mut t0);
         // The load stream goes with them: drained above, so its destroy waits on nothing, and
         // every step of this session rides the card's launch stream from here on.
