@@ -7978,9 +7978,7 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
                     // ⭐ ONE (EXTENT, STRIDE) SLICE, PAIRED HERE — a device axis's extent and
                     // its stride are ONE fact, and two separate lists could disagree in length.
                     // The bake refuses a descriptor that does, or one that states no axes at
-                    // all, instead of letting the boot find out one walk later. The arm
-                    // verdict is the walk's own law ([`crate::stage_weight::RetileWalk::arm`]),
-                    // stated once here so the boot dispatches on it and does no analysis.
+                    // all, instead of letting the boot find out one walk later.
                     assert_eq!(
                         k.device_size.len(),
                         k.stride_map.len(),
@@ -7996,12 +7994,9 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
                         .copied()
                         .zip(k.stride_map.iter().copied())
                         .collect();
-                    let walk = crate::stage_weight::RetileWalk { axes: &axes };
-                    let arm = walk.arm();
                     bundle::KernelWeight {
                         id: bundle::PlaceId::Act(*tid),
                         axes: std::borrow::Cow::Owned(axes),
-                        arm,
                         stick_size: k.stick_size,
                         word_length: k.word_length,
                     }

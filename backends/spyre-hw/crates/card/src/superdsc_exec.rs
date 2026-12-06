@@ -41,10 +41,7 @@ use scratchy_target_spyre::bundle_code::{
 use scratchy_target_spyre::fold_plan::{self, OpKv};
 use scratchy_target_spyre::host_buf::HostBuf;
 use scratchy_target_spyre::sen_convert;
-use scratchy_target_spyre::stage_weight::{
-    Element, RetileWalk, WalkArm, stage_weight_per_element, stage_weight_permuted,
-    stage_weight_rows,
-};
+use scratchy_target_spyre::stage_weight::{Element, RetileWalk, stage_weight};
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════
 //  Typed quantities. Every number below names WHICH number it is; the executor never takes a bare
@@ -1227,8 +1224,8 @@ impl BootItem {
 }
 
 /// One item's staged device bytes: its source produced, measured against its fit, and the
-/// bake's own arm walker run over it into a buffer of the source's length (every arm is
-/// length-preserving — [`Fit::check`] holds a kernel weight to its device extent). The
+/// staging walk ([`stage_weight`]) run over it into a buffer of the source's length (the walk
+/// is length-preserving — [`Fit::check`] holds a kernel weight to its device extent). The
 /// source's pages return the moment the walk ends.
 fn stage_item(item: BootItem) -> Result<HostBuf> {
     let bytes = item.src.produce()?;
@@ -1236,19 +1233,9 @@ fn stage_item(item: BootItem) -> Result<HostBuf> {
     let src = bytes.as_slice();
     let mut dst = HostBuf::zeroed(src.len())?;
     match item.mode {
-        // ⭐ THE BAKE'S VERDICT DISPATCHES — no analysis at boot, for ANY arm: each arm's own
-        // walker runs directly, the permutation arm playing the order the arm itself carries.
-        StageMode::Retile(k, elem) => match &k.arm {
-            WalkArm::Permutation { order } => {
-                stage_weight_permuted(src, &mut dst, &k.axes, order, elem)
-            }
-            WalkArm::InnerContig => {
-                stage_weight_rows(src, &mut dst, RetileWalk { axes: &k.axes }, elem)
-            }
-            WalkArm::PerElement => {
-                stage_weight_per_element(src, &mut dst, RetileWalk { axes: &k.axes }, elem)
-            }
-        },
+        StageMode::Retile(k, elem) => {
+            stage_weight(src, &mut dst, RetileWalk { axes: &k.axes }, elem)
+        }
         StageMode::Convert => sen_convert::ieee_to_sen_bytes(src, &mut dst),
         StageMode::Verbatim => dst.copy_from_slice(src),
     }
@@ -1519,7 +1506,7 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     places: BTreeMap<bundle::PlaceId, &'static Placement>,
     segment_bytes: [u64; NUM_SEGMENTS],
     /// Matmul KERNEL weights → their device-tile descriptor. The weight is staged into the device
-    /// TILE layout (not row-major flat) by [`stage_weight_tiled`].
+    /// TILE layout (not row-major flat) by [`stage_weight`].
     kernel_weights: BTreeMap<bundle::PlaceId, &'static KernelWeight<'static>>,
     /// The role-`Logits` tensor — read back each step.
     logits_id: bundle::PlaceId,

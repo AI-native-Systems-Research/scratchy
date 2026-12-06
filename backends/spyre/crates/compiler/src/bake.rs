@@ -1673,12 +1673,6 @@ fn cow_axis_pairs(v: &[(u64, u64)]) -> proc_macro2::TokenStream {
     quote! { ::std::borrow::Cow::Borrowed(&[#(#lits),*]) }
 }
 
-/// A `Cow::Borrowed` slice of unsuffixed `u8` literals — the bake's host-scan axis order.
-fn cow_u8s(v: &[u8]) -> proc_macro2::TokenStream {
-    let lits = v.iter().map(|x| proc_macro2::Literal::u8_unsuffixed(*x));
-    quote! { ::std::borrow::Cow::Borrowed(&[#(#lits),*]) }
-}
-
 /// One [`bundle::Placement`].
 ///
 /// ⛔ THE DESTRUCTURES IN THIS FAMILY OF FUNCTIONS ARE THE GUARD, in both directions: a field ADDED to
@@ -1885,27 +1879,10 @@ fn kernel_weight_tokens(
     let bundle::KernelWeight {
         id,
         axes,
-        arm,
         stick_size,
         word_length,
     } = k;
     let id = place_id_tokens(id);
-    // ⭐ AN EXHAUSTIVE MATCH, NOT A DERIVATION: the bake holds the arm verdict and the macro
-    // emits it verbatim — a variant ADDED to `WalkArm` breaks THIS match at build time, and
-    // the boot receives the statement, never a re-analysis of the axes. The permutation arm
-    // carries its own order, so the macro cannot emit an arm and an order that disagree.
-    let arm = match arm {
-        bundle::WalkArm::Permutation { order } => {
-            let order = cow_u8s(order);
-            quote! { __KArm::Permutation { order: #order } }
-        }
-        bundle::WalkArm::InnerContig => {
-            quote! { __KArm::InnerContig }
-        }
-        bundle::WalkArm::PerElement => {
-            quote! { __KArm::PerElement }
-        }
-    };
     let axes = cow_axis_pairs(axes);
     let (stick_size, word_length) = (
         proc_macro2::Literal::u32_unsuffixed(*stick_size),
@@ -1913,7 +1890,7 @@ fn kernel_weight_tokens(
     );
     quote! {
         __KWeight {
-            id: #id, axes: #axes, arm: #arm,
+            id: #id, axes: #axes,
             stick_size: #stick_size, word_length: #word_length,
         }
     }
@@ -6857,13 +6834,12 @@ mod tests {
     fn a_kernel_weight_list_is_emitted_once() {
         use super::{LayoutInterners, layout_tokens};
         use scratchy_target_spyre::lower_subtile_tape_to_superdsc::bundle::{
-            BundleLayout, KernelWeight, PlaceId, WalkArm,
+            BundleLayout, KernelWeight, PlaceId,
         };
         use std::borrow::Cow;
         let weight = |tid| KernelWeight {
             id: PlaceId::Act(tid),
             axes: Cow::Owned(vec![(4, 64), (64, 1)]),
-            arm: WalkArm::InnerContig,
             stick_size: 64,
             word_length: 2,
         };
