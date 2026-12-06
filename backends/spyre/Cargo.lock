@@ -1830,7 +1830,6 @@ name = "scratchy-target-spyre-models"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "half",
  "mimalloc",
  "scratchy-core-model",
  "scratchy-forward-compiler",

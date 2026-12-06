@@ -18,14 +18,10 @@ use crate::superdsc_exec::{
     DeferredRead, Executor, ForwardLatch, KvDim, NewTokens, PoolPages, SegIdx, SeqPos, Vocab,
 };
 use anyhow::{Result, anyhow};
-use scratchy_tensors::DType as SDType;
 use tracing::debug;
-
-use scratchy_target_spyre::manifest::bytes_to_f32;
 
 use crate::step_stage::{Seat, StagePack, StageSlot, StepSource, StepStage};
 use ktir_superdsc::collective::{PerRank, Rank};
-use scratchy_target_spyre::sen_convert::f32_to_f16_le;
 
 /// ⭐ ONE STEP'S HOST INPUTS — every channel a launch binds, borrowed for the step and packed
 /// once for the whole world into the step stage ([`crate::step_stage::StepStage`]):
@@ -228,16 +224,11 @@ pub struct SuperDscSession<'a, 'c, T: ktir_superdsc::collective::Tp> {
     pub pmask_slots: Option<usize>,
 }
 
-/// One card's resident weights, `(source id, bytes, dtype, shape)` each. The bytes are by
-/// provenance ([`scratchy_target_spyre::allocator::HostBytes`]): a weight the load viewed off its mmap stays a
-/// `View` through the bind — the executor's staging walk reads the page cache directly and the
-/// keepalive lives as long as the bound entry does.
-pub type CardWeights = Vec<(
-    usize,
-    scratchy_target_spyre::allocator::HostBytes,
-    SDType,
-    Vec<usize>,
-)>;
+/// One card's resident weights, `(source id, device-dtype source)` each
+/// ([`crate::superdsc_exec::BootSource`]): bytes in hand, by provenance (a weight the load viewed
+/// off its mmap stays a `View` through the bind), or the feed that cuts and stages the rank's
+/// share when the boot stream reaches it.
+pub type CardWeights = Vec<(usize, crate::superdsc_exec::BootSource)>;
 
 /// The resident weights of every card a session spans — one set per rank, rank `r`'s its own shard.
 /// The OWNER session's only; a borrower binds none (`None`), so "one set per card" is a type, never a
@@ -602,18 +593,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 // VIEW moves as its keepalive handle and the staging walk reads the mmap itself.
                 let t_bind = std::time::Instant::now();
                 let n_bound = card_weights.len();
-                for (id, data, dt, _shape) in card_weights {
-                    let bytes = match dt {
-                        // Already the device dtype (the narrowing pass's product, or fp8 verbatim —
-                        // do NOT dequant to f16): the bytes bind as they are, view or owned.
-                        SDType::F16 | SDType::Fp8E4m3 => data,
-                        other => scratchy_target_spyre::allocator::HostBytes::Owned(f32_to_f16_le(
-                            &bytes_to_f32(data.as_slice(), other),
-                        )),
-                    };
+                for (id, src) in card_weights {
                     exec.bind_weight(
                         scratchy_target_spyre::bundle_code::PlaceId::Act(id as u32),
-                        bytes,
+                        src,
                     );
                 }
                 // ⭐ THE STAGED CONSTANTS ride the same law: bound once, before
@@ -626,10 +609,10 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> SuperDscSession<'a, 'c, T> {
                 exec.bind_load_consts(load_consts)?;
                 // The pool's int32 tables ride the same verbatim channel as an i32 load constant: their LE
                 // words ARE the device's.
-                for (tid, image) in pool_statics {
+                for &(tid, image) in pool_statics {
                     exec.bind_const_fp32(
-                        scratchy_target_spyre::bundle_code::PlaceId::Act(*tid),
-                        scratchy_target_spyre::allocator::HostBytes::Mapped(image.mapped()?),
+                        scratchy_target_spyre::bundle_code::PlaceId::Act(tid),
+                        image,
                     )?;
                 }
                 let n_staged = n_bound + load_consts.len() + pool_statics.len();

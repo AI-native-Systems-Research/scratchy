@@ -30,8 +30,8 @@ use tracing::{debug, info};
 use crate::cb_plan;
 use crate::pinned::{CardPinned, HostLead, HostLeadMut, card_pinned};
 use crate::runtime::{
-    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, H2dPin,
-    HwError, PeerLink, ReadPeek, ReadSignal, Stream,
+    BatchedCb, ByteOffset, ByteSize, CardRuntime, Chunk0, ComputeWireBatch, DevAddr, HwError,
+    PeerLink, ReadPeek, ReadSignal, Stream,
 };
 use crate::step_stage::{PinnedSlot, Seat, SlotCard, StagedRun, StagedStep, StepPack, StepView};
 use scratchy_target_spyre::allocator::HostBytes;
@@ -98,22 +98,13 @@ pub const SEG_KV: SegIdx = SegIdx::known::<2>();
 pub const SEG_MASK: SegIdx = SegIdx::known::<3>();
 
 /// ⭐ A STAGING SLOT'S EXTENT — the logical bytes rounded UP to a whole host page
-/// (the bundle's `page_cover`, spelled here). THE
-/// ONE LAW BOTH TWINS OF A HOST-OWNED STAGING SLOT ARE BORN AT: the boot staging
-/// ([`Executor::stage_weights`]) and the device region (the segment and weight-bank allocs in
-/// `prepare`). [`send_prefix_and_fill`] rounds the staged prefix up to a whole page (the
-/// pre-mapped DMA's sub-address law) and covers it by walking the REGION's own windows, so
-/// a twin born at the raw byte count stops the coverage one page short of the rounded
-/// prefix whenever the staged extent is not page-aligned: gemma-4-12b's 17,035,401,216 B
-/// seg1 — 2 KiB into its last page, staged to the brim — refused first at the shadow
-/// ("cannot cover a … B prefix") and then, the shadow born rounded, at the walk's own
-/// cover-each-chunk-once law (`DevAddr::alloc` rounds to the ALLOCATOR's granularity, which
-/// is coarser than nothing and finer than this law needs). Born at this extent on BOTH
-/// twins the round-up is structural — `round_up(x) ≤ staging_extent(slot) = slot` for every
-/// `x ≤ slot`, where the slot's region is at least the bytes requested of it — and the
-/// bytes the rounding adds are zeros on both sides: the shadow's mapping reads as born
-/// zeros past its logical length, and the region's pad past the program-visible bytes is
-/// nobody's to read.
+/// (the bundle's `page_cover`, spelled here): the extent a host-staged slot's device region is
+/// born at (the segment and weight-bank allocs in `prepare`). The boot ring sends the region
+/// window by window ([`BootRing::windows`]), and a pre-mapped send moves whole pages, so the
+/// region's last window must end on a page: a region born at the raw byte count ends 2 KiB
+/// into a page whenever the slot is not page-aligned (gemma-4-12b's 17,035,401,216 B seg1).
+/// Born at this extent every window is whole pages, and the bytes the rounding adds — the
+/// region's pad past the program-visible bytes — are nobody's to read.
 fn staging_extent(bytes: u64) -> u64 {
     scratchy_spyre_bundle::page_cover(bytes.max(128))
 }
@@ -157,8 +148,8 @@ enum HostShadow {
     /// ([`Executor::shadow_for_read`], `read_tensor_raw`), or by the spilled tail's copy
     /// ([`Executor::write_seg_prefix`]).
     Host(HostBuf),
-    /// No host bytes: the slot's boot content (weights, load consts, pool statics) is staged into
-    /// and sent from [`Executor::boot_staging`], which dies at `prepare`'s end, and a step's binds
+    /// No host bytes: the slot's boot content (weights, load consts, pool statics) is staged and
+    /// sent through `prepare`'s boot ring ([`BootRing`]), window by window, and a step's binds
     /// are sent from the world's [`crate::step_stage::StepStage`]. Every slot is born this way.
     DeviceOnly,
 }
@@ -900,14 +891,6 @@ const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
     None => unreachable!(),
 };
 
-/// The window step of a pre-mapped whole-region send ([`send_premapped`]) — the same 64 MiB
-/// the #606 pool's own copies cut, so one window is one DMA control block on the wire and a
-/// multi-GiB region costs tens of submissions, not thousands.
-const H2D_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
-    Some(w) => w,
-    None => unreachable!(),
-};
-
 /// ⭐ THE ONE ZERO-FILL WALK: [`DevAddr::windows`] at [`FILL_WINDOW`], so a multi-chunk
 /// (interleaved) region is filled chunk by chunk — every byte the region owns, none it does
 /// not — and each window is the single-chunk shape the fill control block resolves. Every
@@ -920,152 +903,412 @@ fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()>
     Ok(())
 }
 
-/// [`fill_zero_walk`] OVER THE BYTES PAST `skip` — the pad half of a host-owned slot's boot
-/// send (see `send_prefix_and_fill`). The walk keeps [`FILL_WINDOW`]'s own window shapes; the
-/// one window `skip` straddles is filled from its tail ([`DevAddr::shifted`]), never from its
-/// start, so the fill cannot zero bytes the prefix send already landed. A fill window never
-/// straddles a chunk (`windows` cuts them chunk-bounded), so the shifted tail is a legal
-/// single-chunk window of the same chunk.
-fn fill_zero_walk_from(stream: &Stream<'_>, addr: &DevAddr, skip: usize, what: &str) -> Result<()> {
-    let mut off = 0usize;
-    for w in addr.windows(FILL_WINDOW) {
-        let win = w.total_size().as_u64() as usize;
-        if off + win <= skip {
-            off += win;
-            continue;
-        }
-        if off < skip {
-            let tail = w.shifted(ByteSize((skip - off) as u64)).ok_or_else(|| {
-                anyhow!("{what}: the fill window past byte {skip} does not exist in its own chunk")
-            })?;
-            stream
-                .fill_zero(&tail)
-                .map_err(|e| anyhow!("{what}: {e}"))?;
-        } else {
-            stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}"))?;
-        }
-        off += win;
-    }
-    Ok(())
+// ── THE BOOT RING ──────────────────────────────────────────────────────────────────────────
+//
+// Every host-staged byte a session's prepare sends (its weights, its staged constants, its
+// pool tables) goes to the card through ONE small pinned ring: each region is first born
+// zeros by the device's own fill, then each window of it that holds staged bytes is written
+// into a ring buffer and sent pre-mapped. No session ever holds a host image of a whole
+// region; the host bytes alive at once are the ring and the batch of staged weights in hand.
+
+/// The bytes one boot H2D carries — measured on the card (8 cards at once, pre-mapped from a
+/// two-window ring synchronized each cycle): 1 MiB windows land at the link's full 14.8 GB/s
+/// a card, the same as 2, 4, 8, 16 and 64 MiB windows.
+const BOOT_WINDOW: usize = 1 << 20;
+
+/// The ring's windows: one being written while the other lands.
+const RING_WINDOWS: usize = 2;
+
+/// The staged bytes one batch of a slot's weights may hold before it is sent — the walk runs a
+/// batch's weights on parallel threads, then the batch goes out through the ring and dies.
+const STAGE_BATCH_BYTES: usize = 64 << 20;
+
+/// One window of a region, as the ring sends it: its single-chunk device window, and the
+/// region bytes it covers (`start .. start + len`). Minted only by [`BootRing::windows`], whose
+/// walk steps at [`BOOT_WINDOW`], so `len` never exceeds a ring buffer.
+struct RingWindow {
+    addr: DevAddr,
+    start: usize,
+    len: usize,
 }
 
-/// ⭐ THE BOOT SEND OF ONE HOST-OWNED SLOT: the STAGED PREFIX by pre-mapped H2D, the region's
-/// remainder by the device's own zero fill. The bytes past a slot's staged extent are born
-/// zeros on the host — pages the staging walk never wrote — and pushing them through the host
-/// (grow the shadow to the region, fault every pad page, pin, DMA) is the slow way to say
-/// "zero": measured at tp/8, ~13 GB of pad faults at ~0.5 GB/s was 73% of the boot wave,
-/// where the card's fill door does the same bytes at ~62 GB/s. So the shadow stays at its
-/// staged size, its pad pages are never touched (a page a per-step bind later writes faults
-/// at the bind, on demand, exactly as `shadow_for_read` materializes a read), and the device
-/// region's boot state is byte-identical to what the whole-region send produced: the staged
-/// bytes, then zeros.
-///
-/// The prefix's end is rounded UP to a page so the DMA's sub-address law holds (the host page
-/// law, `page_cover` — coarser than the flit law [`flit_run`] states for the plain door): the
-/// send is the staged prefix's page cover off the scratch's own mapping
-/// ([`HostBuf::page_prefix`]), whose bytes past the staged prefix are the walk's born zeros and
-/// the mapping's own. The region is allocated at the same law, so the cover fits it by
-/// construction.
-fn send_prefix_and_fill<'a, 'ctx>(
-    stream: &'a Stream<'ctx>,
-    shadow: &'a HostBuf,
-    staged: usize,
-    addr: &DevAddr,
-    mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
-    alive: &mut Vec<H2dPin<'a, 'ctx>>,
-    what: &str,
-) -> Result<()> {
-    let src = shadow.page_prefix(staged);
-    if !src.is_empty() {
-        send_premapped(stream, src, addr, mapper, alive, what)?;
-    }
-    if addr.total_size().as_u64() as usize > src.len() {
-        fill_zero_walk_from(stream, addr, src.len(), what)?;
-    }
-    Ok(())
+/// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes, pinned on this card
+/// once. A buffer is handed out born zero and sent pre-mapped ([`Stream::h2d_pinned`]); a
+/// buffer whose send may still be in flight is never handed out again until the stream is
+/// synchronized — the ring is the only writer of its buffers, so that law holds by
+/// construction. Its own [`Drop`] synchronizes before the pin unmaps, on every exit.
+struct BootRing<'s, 'ctx> {
+    stream: &'s Stream<'ctx>,
+    pin: CardPinned<'ctx>,
+    in_flight: [bool; RING_WINDOWS],
+    next: usize,
 }
 
-/// ⭐ THE PRE-MAPPED SEND OF ONE WHOLE SHADOW — the boot-weight door's consumer side. The
-/// shadow's pages are faulted by the writes that staged them; here the buffer
-/// is pinned ONCE for its whole extent ([`Stream::pin_h2d`], which refuses a mapping that
-/// does not cover the shadow BY NAME — `HostPinError::ShortPin`) and the transfer
-/// goes out window by window through [`H2dPin::send_window`], each window's host slice AND
-/// iova derived from the pin itself — the same linear arithmetic the #606 pool's slot
-/// resolution rides and the law the scheduler states by advancing a caller iova with its
-/// host address. One pin, one submit per window, and none of the plain door's per-call
-/// DmaBuf setup and pin: ~59 GB/s against its 6-7 (card-measured, `h2d_streams_probe`,
-/// 2026-11-10), which is the whole point — a 2b model's ~2.5 GiB of weights.
-///
-/// The pin is parked in `alive` until the caller's `synchronize` has retired the transfers
-/// — but that is the happy path only, and not where the safety lives: the guard's own
-/// [`Drop`] synchronizes the stream BEFORE it unpins, so an early return (a refused
-/// window, a failed sync, an unwind) retires the DMA too. The unpin never races a
-/// transfer, on any exit.
-///
-/// `src` may be a PREFIX of the region (`send_prefix_and_fill` sends only a slot's staged
-/// extent): the window walk stops at `src.len()`, and the window the prefix ends inside is
-/// CUT to the bytes it still carries — the pairing law below is why; a partial slice into a
-/// full window is refused, so the window itself is sized to the part. The walk covers the
-/// region front-to-back, so a prefix send lands the first `src.len()` bytes wherever they
-/// fall.
-fn send_premapped<'a, 'ctx>(
-    stream: &'a Stream<'ctx>,
-    src: &'a [u8],
-    addr: &DevAddr,
-    mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
-    alive: &mut Vec<H2dPin<'a, 'ctx>>,
-    what: &str,
-) -> Result<()> {
-    let pin = stream
-        .pin_h2d(mapper, src)
-        .map_err(|e| anyhow!("{what}: pinning the {} B shadow: {e}", src.len()))?;
-    let mut off = 0usize;
-    for w in addr.windows(H2D_WINDOW) {
-        if off >= src.len() {
-            break;
-        }
-        let win = w.total_size().as_u64() as usize;
-        let take = win.min(src.len() - off);
-        // ⭐ THE PAIRING LAW HOLDS ON THE PREFIX PATH TOO: `send_window` refuses a slice that
-        // is not its window's extent (the pool's `copyRaw` law, `PremappedRefusal::
-        // LengthMismatch`) — a WHOLE-shadow send satisfies it structurally because every
-        // window's extent is the shadow slice over the same range, but a prefix's last window
-        // carries fewer bytes than the region shows past it. So that window is CUT to the
-        // bytes it still carries (`DevAddr::window`, the same single-chunk shape `windows`
-        // yields), and the full windows go as they are. The tp/8 boot of 2026-11-12 died on
-        // every rank at exactly this refusal: seg3's 2,162,688 B prefix sent into a
-        // 4,940,416 B window.
-        let target = if take == win {
-            w
-        } else {
-            w.window(ByteOffset(0), ByteSize(take as u64)).ok_or_else(|| {
-                anyhow!("{what}: the prefix's last window of {take} B does not exist in its own chunk")
-            })?
+impl<'s, 'ctx> BootRing<'s, 'ctx> {
+    fn new(stream: &'s Stream<'ctx>, mapper: &std::sync::Arc<PfIommuMapper<'ctx>>) -> Result<Self> {
+        const LEN: NonZeroUsize = match NonZeroUsize::new(RING_WINDOWS * BOOT_WINDOW) {
+            Some(n) => n,
+            None => panic!("the boot ring holds at least one byte"),
         };
-        pin.send_window(&target, off..off + take)
-            .map_err(|e| anyhow!("{what}: pre-mapped window at byte {off}: {e}"))?;
-        off += take;
+        let pin = card_pinned(LEN, mapper).map_err(|e| anyhow!("the boot ring: {e}"))?;
+        Ok(Self {
+            stream,
+            pin,
+            in_flight: [false; RING_WINDOWS],
+            next: 0,
+        })
     }
-    assert_eq!(
-        off,
-        src.len(),
-        "{what}: the window walk covered {off} of {} B — DevAddr::windows' \
-         cover-each-chunk-once law is broken",
-        src.len()
-    );
-    alive.push(pin);
-    Ok(())
+
+    /// A region's windows, in region-byte order: [`DevAddr::windows`] at [`BOOT_WINDOW`], each
+    /// chunk-bounded and single-chunk, together covering the region's bytes exactly once.
+    fn windows(addr: &DevAddr) -> std::vec::IntoIter<RingWindow> {
+        const STEP: NonZeroU64 = match NonZeroU64::new(BOOT_WINDOW as u64) {
+            Some(w) => w,
+            None => panic!("a boot window carries at least one byte"),
+        };
+        let mut start = 0usize;
+        addr.windows(STEP)
+            .map(|w| {
+                let len = w.total_size().as_u64() as usize;
+                let window = RingWindow {
+                    addr: w,
+                    start,
+                    len,
+                };
+                start += len;
+                window
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// The next buffer, born zero — synchronizing first when its last send may be in flight.
+    fn acquire(&mut self) -> Result<usize> {
+        let k = self.next;
+        if self.in_flight[k] {
+            self.stream
+                .synchronize()
+                .map_err(|e| anyhow!("the boot ring: sync before reuse: {e}"))?;
+            self.in_flight = [false; RING_WINDOWS];
+        }
+        self.next = (k + 1) % RING_WINDOWS;
+        self.pin.bytes_mut()[k * BOOT_WINDOW..(k + 1) * BOOT_WINDOW].fill(0);
+        Ok(k)
+    }
+
+    /// Buffer `k`'s bytes for `w` — its first `w.len` bytes.
+    fn bytes_mut(&mut self, k: usize, w: &RingWindow) -> &mut [u8] {
+        &mut self.pin.bytes_mut()[k * BOOT_WINDOW..k * BOOT_WINDOW + w.len]
+    }
+
+    /// Send buffer `k` into `w`'s device window.
+    fn send(&mut self, k: usize, w: &RingWindow, what: &str) -> Result<()> {
+        let range = k * BOOT_WINDOW..k * BOOT_WINDOW + w.len;
+        self.stream
+            .h2d_pinned(self.pin.lend(range), &w.addr)
+            .map_err(|e| anyhow!("{what}: the boot window at byte {}: {e}", w.start))?;
+        self.in_flight[k] = true;
+        Ok(())
+    }
 }
 
-// ⭐ THE HOST PAGE LAW — a byte extent rounded up to whole host pages:
-// `scratchy_spyre_bundle::page_cover`, its ONE statement, spelled for this
-// crate by [`staging_extent`] (in `u64`) and by the shared [`HostBuf`]'s own
-// width (in `usize`). A host shadow is mapped at it, the device region a
-// host-staged slot sends to is allocated at it, and a boot send is the page cover of the
-// staged prefix taken off the scratch's own mapping ([`HostBuf::page_prefix`]). The staged
-// prefix is carved out of the scratch, so it is at most the scratch's length, and covering
-// is monotone: the send fits the mapping and the region by construction, with no clamp and
-// no refusal between them.
+impl Drop for BootRing<'_, '_> {
+    fn drop(&mut self) {
+        // ⭐ THE PIN OUTLIVES ITS DMA, ON EVERY EXIT: synchronize BEFORE the pin unmaps, so an
+        // in-flight window never reads an iova that is already unpinned. Best-effort by
+        // necessity, as `H2dPin`'s own drop.
+        if let Err(e) = self.stream.synchronize() {
+            debug!("the boot ring: sync before unpin refused: {e}");
+        }
+    }
+}
+
+/// ⭐ ONE REGION'S BOOT STREAM — staged bytes `put` at their region offsets, in offset order,
+/// copied into the ring window that holds them; a window is sent when the stream moves past
+/// it, and a window no staged byte lands in is never sent (the device fill already made it
+/// zeros). The cursor is the placements' disjointness law: a `put` that begins before the
+/// previous one ended would land on bytes already written, so it is refused.
+struct SlotStream {
+    windows: std::vec::IntoIter<RingWindow>,
+    cur: Option<(RingWindow, usize)>,
+    cursor: usize,
+    sent: usize,
+    what: String,
+}
+
+impl SlotStream {
+    fn new(addr: &DevAddr, what: String) -> Self {
+        Self {
+            windows: BootRing::windows(addr),
+            cur: None,
+            cursor: 0,
+            sent: 0,
+            what,
+        }
+    }
+
+    fn put(&mut self, ring: &mut BootRing<'_, '_>, offset: usize, mut bytes: &[u8]) -> Result<()> {
+        if offset < self.cursor {
+            bail!(
+                "{}: placements overlap at byte {offset} — the previous weight ends at byte {} \
+                 (a weight would overwrite the previous one)",
+                self.what,
+                self.cursor
+            );
+        }
+        let mut p = offset;
+        while !bytes.is_empty() {
+            let (w, k) = match self.cur.take() {
+                Some((w, k)) if p < w.start + w.len => (w, k),
+                held => {
+                    if let Some((w, k)) = held {
+                        ring.send(k, &w, &self.what)?;
+                        self.sent += 1;
+                    }
+                    let w = loop {
+                        let w = self.windows.next().ok_or_else(|| {
+                            anyhow!("{}: byte {p} lies past the region's last window", self.what)
+                        })?;
+                        if p < w.start + w.len {
+                            break w;
+                        }
+                    };
+                    (w, ring.acquire()?)
+                }
+            };
+            let at = p - w.start;
+            let n = bytes.len().min(w.len - at);
+            ring.bytes_mut(k, &w)[at..at + n].copy_from_slice(&bytes[..n]);
+            bytes = &bytes[n..];
+            p += n;
+            self.cur = Some((w, k));
+        }
+        self.cursor = p;
+        Ok(())
+    }
+
+    /// Send the window in hand; the count of windows this region sent.
+    fn finish(mut self, ring: &mut BootRing<'_, '_>) -> Result<usize> {
+        if let Some((w, k)) = self.cur.take() {
+            ring.send(k, &w, &self.what)?;
+            self.sent += 1;
+        }
+        Ok(self.sent)
+    }
+}
+
+/// How one boot item's bytes become the device's — the bake's verdict for the weight.
+#[derive(Clone, Copy)]
+enum StageMode {
+    /// IEEE f16 → SEN169 f16 — the default for every magnitude the card holds in fp16.
+    Convert,
+    /// Retile into the device tile layout this matmul kernel reads.
+    Retile(&'static KernelWeight<'static>, Element),
+    /// Copy VERBATIM — a resident fp32 constant ([`Executor::bind_const_fp32`]).
+    Verbatim,
+}
+
+/// A boot value's bytes when the boot stream reaches it — the load's deferred work for one
+/// value (a rank's cut, pad, narrowing and fold of one weight), run on the stream's own
+/// staging thread, so the value exists only from this call to its staging walk.
+/// `Sync` because a rank's weights cross the wave's threads by reference before its stream runs
+/// them.
+pub struct BootFeed(Box<dyn FnOnce() -> Result<HostBytes> + Send + Sync>);
+
+impl BootFeed {
+    pub fn new(feed: impl FnOnce() -> Result<HostBytes> + Send + Sync + 'static) -> Self {
+        Self(Box::new(feed))
+    }
+}
+
+/// ⭐ ONE BOOT BIND'S SOURCE: bytes in hand, a baked constant's image (expanded when the boot
+/// stream reaches it), or the feed that makes the bytes then ([`BootFeed`]).
+pub enum BootSource {
+    Bytes(HostBytes),
+    Image(&'static scratchy_target_spyre::const_image::ConstImage),
+    Feed(BootFeed),
+}
+
+impl BootSource {
+    fn produce(self) -> Result<HostBytes> {
+        match self {
+            Self::Bytes(b) => Ok(b),
+            Self::Image(image) => Ok(HostBytes::Mapped(image.mapped()?)),
+            Self::Feed(BootFeed(f)) => f(),
+        }
+    }
+}
+
+/// ⭐ WHAT A BOOT VALUE'S BYTES MUST FIT — its placement, the slot's declared capacity past its
+/// offset, and a kernel weight's exact device extent — measured once the bytes exist
+/// ([`Self::check`], the one statement of the three guards for every source, in hand or fed).
+struct Fit {
+    id: bundle::PlaceId,
+    segment: u32,
+    bank: u32,
+    offset: usize,
+    place: u64,
+    cap: u64,
+    /// A kernel weight's `prod(device_size) · word_length`: its walk is length-preserving.
+    exact: Option<usize>,
+}
+
+impl Fit {
+    fn check(&self, len: usize) -> Result<()> {
+        let Self {
+            id,
+            segment,
+            bank,
+            offset,
+            place,
+            cap,
+            exact,
+        } = self;
+        // OVER-BIND GUARD: a weight whose staged bytes exceed its own placement would
+        // overwrite whatever the layout put after it. `>` not `!=`: a short bind is legitimate.
+        if len as u64 > *place {
+            bail!(
+                "stage: weight '{id}' stages {len} B into a {place} B placement (seg{segment} off \
+                 {offset}) — REFUSING, this would corrupt the following tensors"
+            );
+        }
+        // ⭐ MEASURED AGAINST THE SLOT'S DECLARED CAPACITY, not this session's shadow: the
+        // placement has to fit the segment the bundle DECLARES regardless of who stages it.
+        if (offset + len) as u64 > *cap {
+            bail!(
+                "stage: weight '{id}' off {offset} + {len} B exceeds seg{segment} bank {bank} \
+                 ({cap} B)"
+            );
+        }
+        if let Some(want) = exact
+            && *want != len
+        {
+            bail!(
+                "stage: kernel weight '{id}' host size {len} B != prod(device_size)*word_length \
+                 ({want} B) — manifest/shape mismatch"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// One host-staged value of a session's boot: its slot (a segment, or a weight bank beyond
+/// bank 0 — [`Executor::slot_of`]), its byte offset there, its staging transform, what its
+/// bytes must fit, and its source, OWNED — the walk that stages it is its last reader.
+struct BootItem {
+    slot: usize,
+    offset: usize,
+    mode: StageMode,
+    fit: Fit,
+    src: BootSource,
+}
+
+impl BootItem {
+    /// The most bytes the item stages — its placement ([`Fit::check`] holds the bytes to it),
+    /// the size the stream batches and deals by before a fed source exists.
+    fn staged(&self) -> usize {
+        self.fit.place as usize
+    }
+}
+
+/// One item's staged device bytes: its source produced, measured against its fit, and the
+/// bake's own arm walker run over it into a buffer of the source's length (every arm is
+/// length-preserving — [`Fit::check`] holds a kernel weight to its device extent). The
+/// source's pages return the moment the walk ends.
+fn stage_item(item: BootItem) -> Result<HostBuf> {
+    let bytes = item.src.produce()?;
+    item.fit.check(bytes.len())?;
+    let src = bytes.as_slice();
+    let mut dst = HostBuf::zeroed(src.len())?;
+    match item.mode {
+        // ⭐ THE BAKE'S VERDICT DISPATCHES — no analysis at boot, for ANY arm: each arm's own
+        // walker runs directly, the permutation arm playing the order the arm itself carries.
+        StageMode::Retile(k, elem) => match &k.arm {
+            WalkArm::Permutation { order } => {
+                stage_weight_permuted(src, &mut dst, &k.axes, order, elem)
+            }
+            WalkArm::InnerContig => {
+                stage_weight_rows(src, &mut dst, RetileWalk { axes: &k.axes }, elem)
+            }
+            WalkArm::PerElement => {
+                stage_weight_per_element(src, &mut dst, RetileWalk { axes: &k.axes }, elem)
+            }
+        },
+        StageMode::Convert => sen_convert::ieee_to_sen_bytes(src, &mut dst),
+        StageMode::Verbatim => dst.copy_from_slice(src),
+    }
+    bytes.release_resident();
+    Ok(dst)
+}
+
+/// ⭐ ONE BATCH OF A SLOT'S ITEMS, STAGED — in parallel, sized by the work: a thread is worth a
+/// [`STAGE_THREAD_BYTES`] of source bytes, never more than the cores or the items, dealt
+/// largest-first round-robin (weights differ by orders of magnitude). One bucket runs inline.
+/// The staged buffers come back in the batch's own (offset) order.
+fn stage_batch(items: Vec<BootItem>) -> Result<Vec<(usize, HostBuf)>> {
+    let total: usize = items.iter().map(|it| it.staged()).sum();
+    let nthreads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(items.len().max(1))
+        .min(total.div_ceil(STAGE_THREAD_BYTES).max(1));
+    let mut tasks: Vec<(usize, BootItem)> = items.into_iter().enumerate().collect();
+    tasks.sort_by_key(|(_, it)| std::cmp::Reverse(it.staged()));
+    let mut buckets: Vec<Vec<(usize, BootItem)>> = (0..nthreads).map(|_| Vec::new()).collect();
+    for (i, t) in tasks.into_iter().enumerate() {
+        buckets[i % nthreads].push(t);
+    }
+    let run = |bucket: Vec<(usize, BootItem)>| -> Result<Vec<(usize, usize, HostBuf)>> {
+        bucket
+            .into_iter()
+            .map(|(i, it)| {
+                let offset = it.offset;
+                stage_item(it).map(|buf| (i, offset, buf))
+            })
+            .collect()
+    };
+    let mut done: Vec<(usize, usize, HostBuf)> = match buckets.len() {
+        0 | 1 => run(buckets.into_iter().next().unwrap_or_default())?,
+        _ => std::thread::scope(|scope| {
+            let handles: Vec<_> = buckets
+                .into_iter()
+                .map(|b| scope.spawn(move || run(b)))
+                .collect();
+            let mut all = Vec::new();
+            for h in handles {
+                match h.join() {
+                    Ok(r) => all.extend(r?),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            Ok::<_, anyhow::Error>(all)
+        })?,
+    };
+    done.sort_by_key(|(i, _, _)| *i);
+    Ok(done.into_iter().map(|(_, off, buf)| (off, buf)).collect())
+}
+
+/// A slot's items in batches of at most [`STAGE_BATCH_BYTES`] staged bytes (a larger item is
+/// its own batch), in the items' (slot, offset) order: `(slot, items)` per batch.
+fn boot_batches(items: Vec<BootItem>) -> Vec<(usize, Vec<BootItem>)> {
+    let mut out: Vec<(usize, Vec<BootItem>)> = Vec::new();
+    let mut held = 0usize;
+    for it in items {
+        match out.last_mut() {
+            Some((slot, batch))
+                if *slot == it.slot && held + it.staged() <= STAGE_BATCH_BYTES =>
+            {
+                held += it.staged();
+                batch.push(it);
+            }
+            _ => {
+                held = it.staged();
+                out.push((it.slot, vec![it]));
+            }
+        }
+    }
+    out
+}
 
 /// ⭐ THE STAGING WORTH OF ONE THREAD — the byte floor under a staging spawn (see
 /// `stage_weights`' thread count). Pinned, not tuned: it only has to sit far enough above a
@@ -1221,19 +1464,12 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     /// segment 1); it is a different REGION bound into the same positional slot by the launch that
     /// needs it. See [`bundle::Placement::bank`] and [`Executor::slot_of`].
     weight_bank_addr: Vec<Option<DevAddr>>,
-    /// ⭐ THE BOOT STAGING — every slot's staged bytes as ONE VALUE WHOSE SCOPE IS ITS SEND.
-    /// Indexed by the flat slot space `slot_of` names (the segments, then the extra banks), each
-    /// entry born at [`Executor::stage_weights`] and sized to its slot's staging extent.
-    /// [`Executor::prepare`] MOVES the whole vec into its own scope before it sends
-    /// (`std::mem::take`), so the buffers die at prepare's end — after the pins retire — on
-    /// every exit path, by `HostBuf`'s own `Drop` (the `munmap` it already is). No boot-staged
-    /// byte is reachable after prepare: the value that held it is gone, which is the whole
-    /// difference from a session-lifetime shadow whose dead pages nothing ever released.
-    ///
-    /// The borrows prove the ordering: the send pins borrow these buffers, and a local's
-    /// borrow cannot outlive it, so the compiler itself refuses any path where the pages
-    /// `munmap` under a live DMA.
-    boot_staging: Vec<HostBuf>,
+    /// ⭐ THE BOOT ITEMS — every host-staged value of this session, validated against its
+    /// placement and ordered by (slot, offset) at [`Executor::stage_weights`], each owning its
+    /// source bytes. [`Executor::prepare`] MOVES them out and streams them through its boot
+    /// ring, batch by batch: an item's source dies when its walk ends, its staged bytes when
+    /// their windows are written, so no host image of a region ever exists.
+    boot_items: Vec<BootItem>,
     weight_bank_bytes: Vec<u64>,
     /// Per extra bank: its region is BORROWED from an owner session, so never H2D this session's
     /// shadow over it. Mirrors [`Self::seg_aliased`], which cannot cover banks because it is indexed
@@ -1273,11 +1509,12 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     ///
     /// ⭐ BY PROVENANCE, NOT ALWAYS OWNED: a weight staged off the page cache holds a
     /// [`HostBytes::View`] of its mmap (the load's zero-copy alias — see
-    /// [`scratchy_target_spyre::allocator::HostBytes`]); built tables hold `Owned` buffers.
-    /// Staging is the weights' last reader: it takes this map by value and drops each entry
-    /// the moment its walk into the boot staging ends, so a weight's source and its staged
-    /// image never both outlive that one walk.
-    bound: BTreeMap<bundle::PlaceId, HostBytes>,
+    /// [`scratchy_target_spyre::allocator::HostBytes`]); a baked constant is its `'static`
+    /// image, expanded when the boot stream reaches it; a rank's share of a sharded weight is a
+    /// [`BootFeed`] that cuts it then. Staging is the binds' last reader: it takes this map by
+    /// value and drops each entry the moment its walk ends, so a source and its staged image
+    /// never both outlive that one walk.
+    bound: BTreeMap<bundle::PlaceId, BootSource>,
     /// ⭐ THE BOOT BINDS' ID SET, for the session's whole life: written only by the one
     /// boot-bind door ([`Self::bind_boot`]), never consumed by staging (which takes
     /// [`Self::bound`] by value), so it survives staging. Whether a boot bind landed in a
@@ -1300,12 +1537,6 @@ pub struct Executor<'a, 'c, T: ktir_superdsc::collective::Tp> {
     prepared: bool,
     staged_host: bool,
     n_weights_staged: usize,
-    /// ⭐ THE STAGED EXTENT OF EVERY SLOT (segments, then extra weight banks — `slot_of`'s
-    /// space): where the staging walk's output ENDS. This is the whole of a slot's host bytes
-    /// that `prepare` sends ([`send_prefix_and_fill`]); the bytes past it in the region are
-    /// born zeros the device fills for itself. Set by [`Self::stage_weights`] from the
-    /// disjointness split's own cursor, so it is exactly the walk's footprint, no more.
-    staged_extent: Vec<usize>,
     /// ⭐ TENSORDUMP STATE (`SCRATCHY_SDSC_TENSORDUMP`): this session's last-seen bytes per placed
     /// tensor, its program index (per-fingerprint, first-dumped order — see [`Diag::tensordump`]),
     /// and its own op counter. `None` unless the env gate is set.
@@ -1673,12 +1904,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // regions its weights need at cargo-build; nothing here chooses. Empty (one bank) for
             // every model whose weights fit one region.
             weight_bank_addr: code.layout.weight_bank_bytes.iter().map(|_| None).collect(),
-            // ⭐ born EMPTY — every slot's staging is mapped on demand by `stage_weights`, sized
-            // to its slot's staging extent, and unmapped when `prepare`'s scope ends. An empty
-            // `HostBuf` is no mapping at all (`len == 0 ⟺ never mapped`).
-            boot_staging: (0..NUM_SEGMENTS + code.layout.weight_bank_bytes.len())
-                .map(|_| HostBuf::empty())
-                .collect(),
+            boot_items: Vec::new(),
             weight_bank_bytes: code.layout.weight_bank_bytes.to_vec(),
             weight_bank_aliased: vec![false; code.layout.weight_bank_bytes.len()],
             kv_bank_addr: Vec::new(),
@@ -1695,7 +1921,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             prepared: false,
             staged_host: false,
             n_weights_staged: 0,
-            staged_extent: Vec::new(),
             dump: None,
             step_images: StepImageCache::default(),
             seat,
@@ -1983,16 +2208,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// with no lifetime contract to violate. A staged weight arrives as a [`HostBytes::View`]
     /// of its mmap — the move is a keepalive handle, so the page cache the staging walk is
     /// about to read stays alive in `bound` and no private copy of the checkpoint ever exists.
-    pub fn bind_weight(&mut self, id: bundle::PlaceId, bytes: HostBytes) {
-        self.bind_boot(id, bytes);
+    pub fn bind_weight(&mut self, id: bundle::PlaceId, src: BootSource) {
+        self.bind_boot(id, src);
     }
 
     /// ⭐ THE ONE BOOT-BIND DOOR — every value staging will walk ([`Self::bind_weight`],
     /// [`Self::bind_const_fp32`]) enters here, the one writer of [`Self::bound`] and of
     /// [`Self::weight_ids`].
-    fn bind_boot(&mut self, id: bundle::PlaceId, bytes: HostBytes) {
+    fn bind_boot(&mut self, id: bundle::PlaceId, src: BootSource) {
         self.weight_ids.insert(id);
-        self.bound.insert(id, bytes);
+        self.bound.insert(id, src);
     }
 
     /// ⭐⭐⭐⭐⭐ MEASURE ONE OF A STEP'S BINDS AGAINST ITS PLACEMENT — the only constructor of the
@@ -2094,12 +2319,15 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
     /// Validated the way [`Self::place_step`] validates a raw bind: a whole number of f32
     /// entries, and no longer than the const's own placement (`>` not `!=` — the over-bind law;
     /// a short bind leaves the placement's tail zero, which is a valid constant image).
-    pub fn bind_const_fp32(&mut self, id: bundle::PlaceId, bytes: HostBytes) -> Result<()> {
+    pub fn bind_const_fp32(
+        &mut self,
+        id: bundle::PlaceId,
+        image: &'static scratchy_target_spyre::const_image::ConstImage,
+    ) -> Result<()> {
         if self.prepared {
             bail!(
                 "bind_const_fp32({id}): session ALREADY PREPARED — a resident constant must be \
-                 bound before prepare, where staging copies it into the shadow the H2D ships \
-                 once at load"
+                 bound before prepare, whose boot stream stages it once at load"
             );
         }
         let Some(p) = self.places.get(&id) else {
@@ -2109,24 +2337,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                  staged constants. REFUSING"
             );
         };
-        if !bytes.len().is_multiple_of(4) {
+        if !image.len().is_multiple_of(4) {
             bail!(
                 "bind_const_fp32({id}): {} B is not a whole number of fp32 entries",
-                bytes.len()
+                image.len()
             );
         }
-        if bytes.len() as u64 > p.size {
+        if image.len() as u64 > p.size {
             bail!(
                 "bind_const_fp32({id}): {} B exceeds its own {} B placement (seg{} off {}) — \
                  REFUSING, this would corrupt the following tensors",
-                bytes.len(),
+                image.len(),
                 p.size,
                 p.segment,
                 p.offset.get()
             );
         }
         self.const_fp32_ids.insert(id);
-        self.bind_boot(id, bytes);
+        self.bind_boot(id, BootSource::Image(image));
         Ok(())
     }
 
@@ -2179,17 +2407,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             let (tid, kind) = (c.tid(), c.kind());
             // The chain's decompose tables are this rank's vocabulary block's (`chain_block`).
             let (image, dt) = c.card(self.session());
-            let bytes = HostBytes::Mapped(image.mapped()?);
             let id = bundle::PlaceId::Act(tid);
             if kind.is_uniform_col() {
                 let placed = self.places.get(&id).map(|p| p.size);
                 match placed {
-                    Some(size) if bytes.len() as u64 != size => bail!(
+                    Some(size) if image.len() as u64 != size => bail!(
                         "bind_load_consts(t{tid}): the uniform `[rows, 1]` table stages {} B \
                          against its own {} B placement — the kind's rows and the rung's \
                          placement rows disagree, and the short side's rows read ZERO at their \
                          stick heads (Finding 1). REFUSING",
-                        bytes.len(),
+                        image.len(),
                         size
                     ),
                     None => bail!(
@@ -2204,9 +2431,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 dt,
                 scratchy_tensors::DType::F32 | scratchy_tensors::DType::I32
             ) {
-                self.bind_const_fp32(id, bytes)?;
+                self.bind_const_fp32(id, image)?;
             } else {
-                self.bind_weight(id, bytes);
+                self.bind_weight(id, BootSource::Image(image));
             }
         }
         Ok(())
@@ -2290,13 +2517,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         self.binds_resident() && !self.seg_borrowed[SEG_WEIGHT.get()]
     }
 
-    /// A slot's staged extent — where [`Self::stage_weights`]'s walk ended. `0` before the
-    /// walk or for a slot it wrote nothing into, which is the whole truth a boot send needs:
-    /// nothing staged ⇒ the region is fill-only.
-    fn staged_extent_of(&self, slot: usize) -> usize {
-        self.staged_extent.get(slot).copied().unwrap_or(0)
-    }
-
     /// ⭐ WHETHER A SEGMENT'S BOOT CONTENT IS HOST-STAGED — the bundle's own statement, not a
     /// measurement of what staging wrote. `SegRole` names each segment's job; `WeightTail`
     /// names the one intermediate-colour slot that carries spilled weights (a bare role
@@ -2362,41 +2582,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // BELOW, once the staged extents say which slots carry content at all.
         let reserve_only = !self.binds_resident();
 
-        // ── Collect the weight placements, validating each against its own extent. ──
-        // One bound tensor's staging transform — what the parallel stage loop does to its bytes.
-        // ⭐ VERBATIM IS A THIRD THING, NOT THE ABSENCE OF THE SECOND: this used to be
-        // `Option<(&KernelWeight, Element)>`, where `None` meant "convert", so an fp32 const
-        // had no honest spelling — its bytes are neither retiled nor IEEE-fp16-to-SEN
-        // re-encoded, they are already the device's own (`Df::Fp32` = IEEE_FP32).
-        #[derive(Clone, Copy)]
-        enum StageMode<'a> {
-            /// IEEE f16 → SEN169 f16 — the default for every magnitude the card holds in fp16.
-            Convert,
-            /// Retile into the device tile layout this matmul kernel reads.
-            Retile(&'a KernelWeight<'a>, Element),
-            /// Copy VERBATIM — a resident fp32 constant ([`Executor::bind_const_fp32`]).
-            Verbatim,
-        }
-        struct Item<'a> {
-            /// The weight's own id — what the stage-time diagnostic names a row by.
-            name: String,
-            /// The SHADOW SLOT this weight stages into — a segment, or a weight bank beyond bank 0.
-            /// See [`Executor::slot_of`]: banking gives one segment several regions, so the segment
-            /// index alone stopped being an address.
-            slot: usize,
-            offset: usize,
-            mode: StageMode<'a>,
-        }
-        // ⭐ THE WALK OWNS ITS SOURCES: the boot binds leave `bound` by value here, each rides
-        // its own task, and its pages return the moment its walk ends — so the sources and the
-        // staged images they become never coexist past one weight. Every entry of `bound` is a
-        // boot bind ([`Self::bind_boot`] is its only writer).
-        let mut items: Vec<(Item<'_>, HostBytes)> = Vec::new();
-        for (nm, bytes) in std::mem::take(&mut self.bound) {
+        // ── Collect the boot items, validating each against its own placement. ──
+        // ⭐ THE STREAM OWNS ITS SOURCES: the boot binds leave `bound` by value here, each rides
+        // its own item into prepare's boot ring, and its pages return the moment its walk ends.
+        // Every entry of `bound` is a boot bind ([`Self::bind_boot`] is its only writer).
+        let mut items: Vec<BootItem> = Vec::new();
+        for (nm, src) in std::mem::take(&mut self.bound) {
             let nm = &nm;
-            // The bytes themselves, whatever their provenance — the whole walk below reads
-            // this slice, so a `View` of the mmap and an `Owned` copy stage identically.
-            let src: &[u8] = bytes.as_slice();
             // A raw bind (an index table, a seed) is a step's ([`Self::place_step`], after
             // prepare), so none reaches this loop, whose every destination is re-encoded.
             let Some(p) = self.places.get(nm) else {
@@ -2412,18 +2604,6 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     p.segment
                 );
             };
-            // OVER-BIND GUARD: a weight whose staged bytes exceed its own placement would
-            // overwrite whatever the layout put after it. `>` not `!=`: a short bind is legitimate.
-            if src.len() as u64 > p.size {
-                bail!(
-                    "stage: weight '{nm}' stages {} B into a {} B placement (seg{} off {}) — \
-                     REFUSING, this would corrupt the following tensors",
-                    src.len(),
-                    p.size,
-                    p.segment,
-                    p.offset.get()
-                );
-            }
             let Some(slot) = self.slot_of(seg.get(), p.bank) else {
                 bail!(
                     "stage: weight '{nm}' names seg{} bank {}, which this session has no shadow for \
@@ -2433,24 +2613,11 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     self.weight_bank_bytes.len() + 1
                 );
             };
-            // ⭐ MEASURED AGAINST THE SLOT'S DECLARED CAPACITY, not this session's shadow: the
-            // shadows are sized after this loop (a reserving or borrowing session stages nothing,
-            // so its shadows are placeholders), but the placement has to fit the segment the
-            // bundle DECLARES regardless of who stages it.
             let cap = match slot.checked_sub(NUM_SEGMENTS) {
                 None => self.segment_bytes[slot],
                 Some(b) => self.weight_bank_bytes[b],
             };
-            if p.offset.get() as usize + src.len() > cap as usize {
-                bail!(
-                    "stage: weight '{nm}' off {} + {} B exceeds seg{} bank {} ({} B)",
-                    p.offset.get(),
-                    src.len(),
-                    p.segment,
-                    p.bank,
-                    cap
-                );
-            }
+            let mut exact = None;
             let mode = if self.const_fp32_ids.contains(nm) {
                 // A resident fp32 const — its LE bytes are the device encoding, so nothing
                 // here may touch them. Checked FIRST so the kernel-weight lookup below can
@@ -2461,14 +2628,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 match self.kernel_weights.get(nm) {
                     Some(&k) => {
                         let dev_elems: u64 = k.axes.iter().map(|&(e, _)| e).product();
-                        if dev_elems as usize * k.word_length as usize != src.len() {
-                            bail!(
-                                "stage: kernel weight '{nm}' host size {} B != \
-                                 prod(device_size)*word_length ({} B) — manifest/shape mismatch",
-                                src.len(),
-                                dev_elems as usize * k.word_length as usize
-                            );
-                        }
+                        exact = Some(dev_elems as usize * k.word_length as usize);
                         let Some(elem) = Element::from_word_length(k.word_length) else {
                             bail!(
                                 "stage: kernel weight '{nm}' word_length {} has no tile walk",
@@ -2480,313 +2640,64 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     None => StageMode::Convert,
                 }
             };
-            let item = Item {
-                name: format!("{nm}"),
-                slot,
-                offset: p.offset.get() as usize,
-                mode,
+            let offset = p.offset.get() as usize;
+            let fit = Fit {
+                id: *nm,
+                segment: p.segment,
+                bank: p.bank,
+                offset,
+                place: p.size,
+                cap,
+                exact,
             };
-            items.push((item, bytes));
+            items.push(BootItem {
+                slot,
+                offset,
+                mode,
+                fit,
+                src,
+            });
         }
 
-        // ── Size the host shadows BY THE BUNDLE'S OWN ROLE STATEMENT
-        //    ([`Self::host_owned_seg`]): a slot the host owns gets a real buffer (staged
-        //    weights, the spill tail, the activation segment's staged constants, the logits
-        //    readback mirror); every other slot — the KV pool, the intermediates — is
-        //    DEVICE-ONLY: no host bytes at all, `prepare` fills its region on the device.
-        //    That deletes the ~10 GB KV shadow a 2b model allocated, memset, and kept in RSS
-        //    for the session's whole life. ──
-        // ⭐ TWO DIFFERENT QUESTIONS, ANSWERED BY TWO DIFFERENT LAWS, IN THIS ONE LOOP:
-        // (1) WHERE THE BOOT CONTENT STAGES — every host-staged slot ([`Self::host_owned_seg`],
-        //     not borrowed, not aliased away) gets a scratch buffer in [`Self::boot_staging`],
-        //     sized to the page-rounded staging extent ([`staging_extent`]) exactly as the old
-        //     session-lifetime shadow was, because the boot send's page cover lands inside it
-        //     structurally. The scratch is the value whose scope is its send: `prepare` moves
-        //     it into its own scope and it dies — munmap, every page — at prepare's end.
-        // (2) WHICH SLOTS KEEP A SHADOW AFTER PREPARE — none: every slot is born
-        //     [`HostShadow::DeviceOnly`]. Its boot bytes live in the dying scratch, and a step's
-        //     inputs live in the world's step stage ([`crate::step_stage::StepStage`]) for the
-        //     step that sends them, so no host page of a segment outlives the boot wave; a read
-        //     door materializes the window it reads.
-        for i in 0..NUM_SEGMENTS {
-            // A BORROWED segment is never staged or H2D'd by this session, so its host side is
-            // dead too (an alias repoints the region at the owner's). ...but ONLY for the
-            // segments an alias replaces ([`scratchy_spyre_bundle::RESIDENT_SEGMENTS`]). The ACTIVATION segment is bound
-            // per-forward by this very session and must keep its real size.
+        // ── WHICH SLOTS TAKE BOOT CONTENT, BY THE BUNDLE'S OWN ROLE STATEMENT
+        //    ([`Self::host_owned_seg`]): a host-staged segment (staged weights, the spill tail,
+        //    the activation segment's staged constants) that is neither borrowed nor about to
+        //    be aliased away, and every extra weight bank of a session that stages weights (a
+        //    bank holds only weights, so it follows [`Self::stages_weights`]). Every other slot
+        //    — the KV pool, the intermediates — is device-filled at prepare and takes no item.
+        //    And no slot keeps a host shadow: every slot is born [`HostShadow::DeviceOnly`]; a
+        //    step's inputs live in the world's step stage, and a read door materializes the
+        //    window it reads. ──
+        let mut takes_items = vec![false; NUM_SEGMENTS + self.weight_bank_bytes.len()];
+        for (i, takes) in takes_items.iter_mut().enumerate().take(NUM_SEGMENTS) {
+            // A BORROWED segment is never staged by this session (an alias repoints the region
+            // at the owner's) — but ONLY the segments an alias replaces
+            // ([`scratchy_spyre_bundle::RESIDENT_SEGMENTS`]) are aliased away; the ACTIVATION
+            // segment is bound per-forward by this very session.
             let aliased_later = reserve_only && is_resident_seg(i);
-            if !(self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i)) {
-                self.boot_staging[i] =
-                    HostBuf::zeroed(staging_extent(self.segment_bytes[i]) as usize)?;
-            }
+            *takes = !(self.seg_borrowed[i] || aliased_later || !self.host_owned_seg(i));
             self.seg_host[i] = HostShadow::DeviceOnly;
         }
-        // ⭐ AND ONE SCRATCH PER EXTRA WEIGHT BANK: a bank holds only weights, so it follows the
-        // weight segment's own session rule exactly ([`Self::stages_weights`]) — a session
-        // that stages no weights stages into no bank at all. A bank is never step-bound (no
-        // step writes a bank from the host), so it keeps no shadow at all: its staged bytes
-        // live in the dying scratch and nowhere else.
-        for b in 0..self.weight_bank_bytes.len() {
-            if self.stages_weights() {
-                self.boot_staging[NUM_SEGMENTS + b] =
-                    HostBuf::zeroed(staging_extent(self.weight_bank_bytes[b]) as usize)?;
-            }
+        let stages_weights = self.stages_weights();
+        for takes in takes_items.iter_mut().skip(NUM_SEGMENTS) {
+            *takes = stages_weights;
         }
-
-        // ── Hand each item its OWN destination sub-slice. Splitting the segment buffers this way
-        //    is what makes the parallel stage safe with no unsafe at all — and it PROVES the
-        //    placements are disjoint (an overlap shows up as a backwards cursor, which is a
-        //    refusal, where the C++ would simply have raced).
-        /// One weight's staging work: its source bytes, OWNED (the walk is their last reader,
-        /// so the task drops them when it ends), its OWN destination sub-slice, its staging
-        /// transform ([`StageMode`]), and its destination's own address — slot and byte offset,
-        /// the identity the stage-time diagnostic reports a row by.
-        type StageTask<'a> = (HostBytes, &'a mut [u8], StageMode<'a>, usize, usize);
-        let n_items = items.len();
-        items.sort_by_key(|(i, _)| (i.slot, i.offset));
-        let mut tasks: Vec<StageTask<'_>> = Vec::with_capacity(n_items);
-        // What the stage-time diagnostic names its slowest rows by, once the sources have
-        // moved into their tasks.
-        let mut named: Vec<Item<'_>> = Vec::with_capacity(n_items);
-        {
-            // ⭐ THE SLOT SPACE IS THE SEGMENTS **THEN** THE EXTRA WEIGHT BANKS, in that order, which
-            // is exactly what `slot_of` returns and exactly how [`Self::boot_staging`] is indexed —
-            // one flat list of destinations, so the split-and-advance below (and its disjointness
-            // proof) is unchanged by banking. A slot that stages nothing holds an EMPTY scratch
-            // (`len == 0 ⟺ never mapped`), which maps to `None` here — no item may land in one
-            // (items stage boot content, and boot content only stages into host-staged slots), so
-            // the take below refuses instead of silently staging into nothing.
-            let mut rests: Vec<Option<&mut [u8]>> = self
-                .boot_staging
-                .iter_mut()
-                .map(|v| (!v.is_empty()).then(|| &mut v[..]))
-                .collect();
-            let mut cursor = vec![0usize; rests.len()];
-            for (it, src) in items {
-                let Some(skip) = it.offset.checked_sub(cursor[it.slot]) else {
-                    bail!(
-                        "stage: placements overlap in slot {} at byte {} — refusing to stage \
-                         (a weight would overwrite the previous one)",
-                        it.slot,
-                        it.offset
-                    );
-                };
-                let rest = rests[it.slot].take().ok_or_else(|| {
-                    anyhow!(
-                        "stage: a weight would land in slot {}, which is DEVICE-ONLY — weights \
-                         only stage into host-owned slots (the weight segment, its banks, the \
-                         spill slot), so the placement and the bundle's own role statement \
-                         disagree",
-                        it.slot
-                    )
-                })?;
-                let (_, r) = rest.split_at_mut(skip);
-                let (dst, r2) = r.split_at_mut(src.len());
-                rests[it.slot] = Some(r2);
-                cursor[it.slot] = it.offset + src.len();
-                tasks.push((src, dst, it.mode, it.slot, it.offset));
-                named.push(it);
-            }
-            // ⭐ THE CURSOR IS THE STAGED EXTENT — where the walk's output ends per slot.
-            // `prepare` sends exactly this and lets the device fill the rest of the region
-            // (see `staged_extent`), so it is recorded here, from the split's own arithmetic.
-            self.staged_extent = cursor;
-        }
-
-        // ── LPT deal across the cores: sort by size descending and deal round-robin, which is
-        //    better balanced than equal chunking (weights differ by orders of magnitude) and needs
-        //    no shared counter — the C++ used an atomic work-stealing index for the same reason.
-        tasks.sort_by_key(|(src, _, _, _, _)| std::cmp::Reverse(src.len()));
-        // ⭐ THREADS SIZED BY THE WORK, NOT BY THE MACHINE: a staging thread is worth a
-        // [`STAGE_THREAD_BYTES`] of source bytes to walk, and never more than the cores or
-        // the tasks. One per core regardless (the old law) convoyed the ladder's fan-out
-        // measured at tp/8: 280 staging calls spawned 144 threads each — 40k thread spawns
-        // against 33 fan-out threads — and a 2 MiB walk of 2 ms summed work measured a 0.7 s
-        // wall waiting for its own spawn storm. A byte-sized cap keeps the owner's ~426 MiB
-        // walk wide and runs a rung's 2 MiB walk inline.
-        let staged_bytes: usize = tasks.iter().map(|(src, ..)| src.len()).sum();
-        let nthreads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(tasks.len().max(1))
-            .min(staged_bytes.div_ceil(STAGE_THREAD_BYTES).max(1));
-        let mut buckets: Vec<Vec<_>> = (0..nthreads).map(|_| Vec::new()).collect();
-        for (i, t) in tasks.into_iter().enumerate() {
-            buckets[i % nthreads].push(t);
-        }
-
-        // ── STAGE-TIME DIAGNOSTIC (`SCRATCHY_SDSC_STAGE_TIME`): the boot layer this loop is
-        //    runs BEFORE prepare, off its laps — the silent multi-second gap between "staged N
-        //    weights" and the device opening. This instrument states which transform arm each
-        //    weight's bytes took (row-copy vs per-element walk, by the walk's own
-        //    [`RetileWalk::inner_contig`] statement), what each arm cost in aggregate, and the
-        //    slowest items by name and walk shape. Off by default; on, it costs one
-        //    `Instant::now` and one mutex push per weight. ──
-        let stage_diag = Diag::get().stage_time;
-        /// Which arm of the staging transforms a weight's bytes took.
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum ArmKind {
-            PermFp8,
-            PermF16,
-            RowCopyFp8,
-            RowConvertF16,
-            PerElementFp8,
-            PerElementF16,
-            Convert,
-            Verbatim,
-        }
-        /// One weight's measured staging: its destination address, its arm, its bytes, its time.
-        struct StageRow {
-            slot: usize,
-            offset: usize,
-            arm: ArmKind,
-            bytes: usize,
-            nanos: u64,
-        }
-        let rows: std::sync::Mutex<Vec<StageRow>> = std::sync::Mutex::new(Vec::new());
-        let t_stage = stage_diag.then(Instant::now);
-        let stage_arm = |mode: StageMode<'_>| match mode {
-            // The arm label reads the BAKE'S verdict (`k.arm`), not a re-derivation — the
-            // table is the record of what the boot dispatched on.
-            StageMode::Retile(k, elem) => match (&k.arm, elem) {
-                (WalkArm::Permutation { .. }, Element::Fp8) => ArmKind::PermFp8,
-                (WalkArm::Permutation { .. }, Element::F16) => ArmKind::PermF16,
-                (WalkArm::InnerContig, Element::Fp8) => ArmKind::RowCopyFp8,
-                (WalkArm::InnerContig, Element::F16) => ArmKind::RowConvertF16,
-                (WalkArm::PerElement, Element::Fp8) => ArmKind::PerElementFp8,
-                (WalkArm::PerElement, Element::F16) => ArmKind::PerElementF16,
-            },
-            StageMode::Convert => ArmKind::Convert,
-            StageMode::Verbatim => ArmKind::Verbatim,
-        };
-
-        // ⭐ ONE BUCKET RUNS INLINE — a spawn for a walk this small is pure convoy (see
-        // `STAGE_THREAD_BYTES`); every larger deal fans as it always did.
-        let run_bucket = |bucket: Vec<StageTask<'_>>| {
-            for (bytes, dst, mode, slot, offset) in bucket {
-                let t0 = stage_diag.then(Instant::now);
-                let src = bytes.as_slice();
-                match mode {
-                    // ⭐ THE BAKE'S VERDICT DISPATCHES — no analysis at boot, for ANY
-                    // arm: each arm's own walker runs directly (no wildcard to re-slot,
-                    // no `stage_weight_tiled` to re-derive the walk's law), the
-                    // permutation arm playing the order the arm itself carries.
-                    StageMode::Retile(k, elem) => match &k.arm {
-                        WalkArm::Permutation { order } => {
-                            stage_weight_permuted(src, dst, &k.axes, order, elem)
-                        }
-                        WalkArm::InnerContig => {
-                            stage_weight_rows(src, dst, RetileWalk { axes: &k.axes }, elem)
-                        }
-                        WalkArm::PerElement => {
-                            stage_weight_per_element(src, dst, RetileWalk { axes: &k.axes }, elem)
-                        }
-                    },
-                    StageMode::Convert => sen_convert::ieee_to_sen_bytes(src, dst),
-                    StageMode::Verbatim => dst.copy_from_slice(src),
-                }
-                if let Some(t0) = t0
-                    && let Ok(mut rows) = rows.lock()
-                {
-                    rows.push(StageRow {
-                        slot,
-                        offset,
-                        arm: stage_arm(mode),
-                        bytes: src.len(),
-                        nanos: t0.elapsed().as_nanos() as u64,
-                    });
-                }
-                // The walk was this source's last reader: its pages return here, one weight
-                // at a time, while the rest of the bucket is still staging — a view's
-                // checkpoint pages included.
-                bytes.release_resident();
-                drop(bytes);
-            }
-        };
-        match buckets.len() {
-            0 | 1 => run_bucket(buckets.into_iter().next().unwrap_or_default()),
-            _ => std::thread::scope(|scope| {
-                for bucket in buckets {
-                    scope.spawn(move || run_bucket(bucket));
-                }
-            }),
-        }
-
-        if stage_diag {
-            let rows = rows.into_inner().unwrap_or_default();
-            let wall = t_stage.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
-            let work = rows.iter().map(|r| r.nanos as f64).sum::<f64>() / 1e9;
-            let bytes = rows.iter().map(|r| r.bytes).sum::<usize>();
-            eprintln!(
-                "[sdsc-stage-time] {} weights, {:.1} MiB staged in {:.3}s wall across {} threads \
-                 ({:.3}s summed work, {:.2} GB/s wall, {:.2} GB/s single-thread)",
-                rows.len(),
-                bytes as f64 / (1 << 20) as f64,
-                wall,
-                nthreads,
-                work,
-                if wall > 0.0 {
-                    bytes as f64 / wall / 1e9
-                } else {
-                    0.0
-                },
-                if work > 0.0 {
-                    bytes as f64 / work / 1e9
-                } else {
-                    0.0
-                },
-            );
-            for (arm, name) in [
-                (ArmKind::PermFp8, "retile fp8 permutation scan"),
-                (ArmKind::PermF16, "retile f16 permutation scan"),
-                (ArmKind::RowCopyFp8, "retile fp8 row-copy"),
-                (ArmKind::RowConvertF16, "retile f16 row-convert"),
-                (ArmKind::PerElementFp8, "retile fp8 per-element"),
-                (ArmKind::PerElementF16, "retile f16 per-element"),
-                (ArmKind::Convert, "ieee-f16 -> sen convert"),
-                (ArmKind::Verbatim, "verbatim"),
-            ] {
-                let rs: Vec<&StageRow> = rows.iter().filter(|r| r.arm == arm).collect();
-                if rs.is_empty() {
-                    continue;
-                }
-                let b = rs.iter().map(|r| r.bytes).sum::<usize>();
-                let s = rs.iter().map(|r| r.nanos).sum::<u64>() as f64 / 1e9;
-                eprintln!(
-                    "[sdsc-stage-time]   {name:<28} {:>3} items {:>8.1} MiB {:>7.3}s {:>6.2} GB/s",
-                    rs.len(),
-                    b as f64 / (1 << 20) as f64,
-                    s,
-                    if s > 0.0 { b as f64 / s / 1e9 } else { 0.0 },
-                );
-            }
-            // The slowest weights by name and walk shape — the rows that name the fix.
-            let mut rows = rows;
-            rows.sort_by_key(|r| std::cmp::Reverse(r.nanos));
-            for r in rows.iter().take(10) {
-                let Some(it) = named
-                    .iter()
-                    .find(|i| i.slot == r.slot && i.offset == r.offset)
-                else {
-                    continue;
-                };
-                let shape = match it.mode {
-                    StageMode::Retile(k, _) => {
-                        format!(" axes={:?} arm={:?}", k.axes, k.arm)
-                    }
-                    _ => String::new(),
-                };
-                eprintln!(
-                    "[sdsc-stage-time]   {:.3}s {:>7.1} MiB slot{}+{} '{}'{shape}",
-                    r.nanos as f64 / 1e9,
-                    r.bytes as f64 / (1 << 20) as f64,
-                    r.slot,
-                    r.offset,
-                    it.name,
+        for it in &items {
+            if !takes_items[it.slot] {
+                bail!(
+                    "stage: a weight would land in slot {}, which is DEVICE-ONLY — weights only \
+                     stage into host-owned slots (the weight segment, its banks, the spill \
+                     slot), so the placement and the bundle's own role statement disagree",
+                    it.slot
                 );
             }
         }
-
-        self.n_weights_staged = n_items;
+        // ⭐ THE SLOT SPACE IS THE SEGMENTS **THEN** THE EXTRA WEIGHT BANKS, in that order —
+        // `slot_of`'s space — and prepare's stream walks it in (slot, offset) order, which is the
+        // order its disjointness cursor ([`SlotStream::put`]) checks.
+        items.sort_by_key(|it| (it.slot, it.offset));
+        self.n_weights_staged = items.len();
+        self.boot_items = items;
         self.staged_host = true;
         Ok(())
     }
@@ -2869,10 +2780,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             } else {
                 scratchy_spyre_bundle::SegmentHold::Allocated
             };
-            // ⭐ THE DEVICE TWIN of `staging_extent`'s law — the segment's region is born
-            // at the same page-rounded extent its host shadow is, so the boot send's
-            // rounded prefix walks inside it (a raw-sized region stops the walk one page
-            // short; `DevAddr::alloc`'s own granularity is not this law). A segment that holds
+            // ⭐ BORN AT `staging_extent` — the page-rounded extent, so every boot window of
+            // the region is whole pages (`DevAddr::alloc`'s own granularity is not this law).
+            // A segment that holds
             // weights (`WeightTail::holds_weights`: the weight segment and a spilled tail's slot)
             // begins on an odd page ([`alloc_weight_region`]).
             let bytes = self.segment_bytes[i];
@@ -2898,7 +2808,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             // A HOST placeholder allowance, NOT the flit (see the host-buffer twin
             // of this loop above): a borrowed bank gets a minimal alloc so the
             // address exists — an owner's region replaces it. Either way the region is at the host
-            // page law (`staging_extent`), the extent the bank's shadow is mapped at.
+            // page law (`staging_extent`).
             let hold = if self.seg_borrowed[SEG_WEIGHT.get()] {
                 scratchy_spyre_bundle::SegmentHold::Borrowed
             } else {
@@ -2980,99 +2890,29 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         self.stage_weights()?;
         let reserve_only = !self.binds_resident();
         let n_weights = self.n_weights_staged;
-        lap("weight-convert", &mut t0);
+        lap("boot-items", &mut t0);
 
-        // ⭐ THE BOOT STAGING MOVES INTO THIS SCOPE — prepare IS the send, and the staging's
-        // scope is its send ([`Self::boot_staging`]). Declared BEFORE `pinned` on purpose:
-        // locals drop in reverse declaration order, so the pins retire (each guard's own
-        // Drop synchronizes before it unpins) before the scratch munmaps, and the borrow
-        // checker itself proves no pin can outlive the bytes it pins — a DMA reading a page
-        // after its munmap is UNREPRESENTABLE, not merely audited for. The staging dies at
-        // prepare's end on every exit path — early return, refusal, unwind, and success
-        // alike — by `HostBuf`'s own `Drop`, which is the whole fix: boot-staged pages
-        // cannot outlive the boot wave because the value holding them is gone.
-        let staging = std::mem::take(&mut self.boot_staging);
-        // ── SEND every tensor-segment region's content ONCE, ROUTED BY THE BUNDLE'S OWN ROLE
-        //    STATEMENT ([`Self::host_owned_seg`]): a host-staged slot (the weight segment, the
-        //    spill slot, the activation segment with its staged constants) goes out by the
-        //    PRE-MAPPED door ([`send_premapped`]) from its DYING SCRATCH — pinned once, ~59
-        //    GB/s, where the plain per-call door pays its DmaBuf setup for 6-7; every other
-        //    slot — the KV pool, the intermediates — holds only zeros at boot, and those go
-        //    out as a DEVICE-SIDE FILL ([`Stream::fill_zero`], ~62 GB/s measured), which for
-        //    the KV pool alone is ~10 GB of wire time on a 2b model. Activations refill per
-        //    step. ──
-        // The mapper is one per prepare (a page size and a table); `pinned` holds every
-        // guard the sends below take. Each guard owns its mapping and borrows the scratch
-        // slice it pinned, and its own Drop synchronizes before unpinning — so the guards
-        // are safe to drop on ANY exit from here on, not just the sync below.
-        let mapper = PfIommuMapper::new(self.card.card());
-        let mut pinned: Vec<H2dPin<'_, '_>> = Vec::new();
+        // ── EVERY REGION IS BORN ZEROS BY THE DEVICE'S OWN FILL ([`Stream::fill_zero`], ~62
+        //    GB/s measured): the KV pool and the intermediates hold nothing else at boot, and a
+        //    host-staged slot's staged bytes land on top of its zeros by the boot stream below.
+        //    BORROWED: the owner already sent this region and `alias_seg` is about to point us at
+        //    it — writing our zeros over the owner's live data would be WRONG. Nothing bound ⇒
+        //    the resident segments are about to be aliased. ──
         for i in 0..NUM_SEGMENTS {
-            // BORROWED: the owner already sent this region and `alias_seg` is about to point us at
-            // it. DMA'ing our placeholder would be waste — and once aliased, writing our stale
-            // shadow over the owner's live data would be WRONG.
-            if self.seg_borrowed[i] {
+            if self.seg_borrowed[i] || (reserve_only && is_resident_seg(i)) {
                 continue;
             }
-            // Nothing bound ⇒ the resident segments hold no content worth sending and are about to
-            // be aliased.
-            if reserve_only && is_resident_seg(i) {
-                continue;
-            }
-            let (stream, addr) = (&load, self.seg_addr[i].as_ref().unwrap());
-            let host_owned = self.host_owned_seg(i);
-            if !host_owned {
-                fill_zero_walk(stream, addr, &format!("prepare: seg{i} zero fill"))?;
-                continue;
-            }
-            // The staged prefix goes out by the pre-mapped door, the pad by the device's own
-            // fill (see `send_prefix_and_fill`). The staging slot is this segment's DYING
-            // SCRATCH: an empty one (nothing staged) simply sends nothing and fills the whole
-            // region — `staged_extent_of` is 0 exactly when the walk wrote nothing, which is
-            // exactly when the scratch is empty.
-            let shadow = &staging[i];
-            let staged = self.staged_extent_of(i);
-            if d.prep_time {
-                eprintln!(
-                    "[sdsc-prep-time] seg{i}: region {} B → pre-mapped H2D {} B + device fill {} B",
-                    addr.total_size().as_u64(),
-                    staged,
-                    addr.total_size().as_u64() as usize
-                        - staged.min(addr.total_size().as_u64() as usize),
-                );
-            }
-            send_prefix_and_fill(
-                stream,
-                shadow,
-                staged,
-                addr,
-                &mapper,
-                &mut pinned,
-                &format!("prepare: seg{i}"),
-            )?;
+            let addr = self.seg_addr[i].as_ref().unwrap();
+            fill_zero_walk(&load, addr, &format!("prepare: seg{i} zero fill"))?;
         }
         // ⭐ AND EVERY EXTRA WEIGHT BANK, under the weight segment's own session rule
-        // ([`Self::stages_weights`]) — a bank holds only weights by construction, so it
-        // always follows the host-owned route when this session stages any: staged prefix by
-        // the pre-mapped door, pad by the device fill, same law as the segments above.
+        // ([`Self::stages_weights`]) — a bank holds only weights by construction.
         if self.stages_weights() {
-            for b in 0..self.weight_bank_bytes.len() {
-                let (stream, addr) = (
-                    &load,
-                    self.weight_bank_addr[b]
-                        .as_ref()
-                        .ok_or_else(|| anyhow!("prepare: weight bank {} has no region", b + 1))?,
-                );
-                let shadow = &staging[NUM_SEGMENTS + b];
-                send_prefix_and_fill(
-                    stream,
-                    shadow,
-                    self.staged_extent_of(NUM_SEGMENTS + b),
-                    addr,
-                    &mapper,
-                    &mut pinned,
-                    &format!("prepare: weight bank {}", b + 1),
-                )?;
+            for (b, addr) in self.weight_bank_addr.iter().enumerate() {
+                let addr = addr
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("prepare: weight bank {} has no region", b + 1))?;
+                fill_zero_walk(&load, addr, &format!("prepare: weight bank {}", b + 1))?;
             }
         }
         // ⭐ AND EVERY LAYER'S KV REGION IS BORN ZEROS, like seg2 itself, by the device's own fill.
@@ -3087,16 +2927,73 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 )?;
             }
         }
-        lap("tensor-h2d", &mut t0);
+        // The fills land before any boot window overwrites them: a fill and an H2D ride
+        // different DMA pipelines, so nothing but this sync orders them.
         load.synchronize()
-            .map_err(|e| anyhow!("prepare: sync: {e}"))?;
-        lap("sync", &mut t0);
-        // ⭐ THE PINS RETIRE HERE — and would on any earlier exit too: the sync above waited
-        // out every pre-mapped window, and each guard's own Drop synchronizes before it
-        // unpins, so no DMA reads a shadow's iova after its pin is gone on this path, a
-        // refused one, or an unwind. Dropping here (rather than at scope end) simply unpins
-        // before the ladder runs on.
-        drop(pinned);
+            .map_err(|e| anyhow!("prepare: sync after the device fills: {e}"))?;
+        lap("device-fill", &mut t0);
+
+        // ── THE BOOT STREAM: every boot item, slot by slot in offset order, batch by batch —
+        //    a batch's items staged on parallel threads by the bake's own walkers
+        //    ([`stage_batch`]), then written window by window into the pinned ring and sent
+        //    ([`SlotStream`]), and dropped. The ring's own drop synchronizes before it unpins,
+        //    on every exit. ──
+        let items = std::mem::take(&mut self.boot_items);
+        if !items.is_empty() {
+            let mapper = PfIommuMapper::new(self.card.card());
+            let mut ring = BootRing::new(&load, &mapper)?;
+            let mut open: Option<(usize, SlotStream)> = None;
+            let (mut staged_bytes, mut windows) = (0usize, 0usize);
+            // `SCRATCHY_SDSC_STAGE_TIME`: the walk's share of the stream against the ring's.
+            let (mut t_walk, mut t_ring) = (Duration::ZERO, Duration::ZERO);
+            for (slot, batch) in boot_batches(items) {
+                let mut stream = match open.take() {
+                    Some((s, stream)) if s == slot => stream,
+                    held => {
+                        if let Some((_, stream)) = held {
+                            windows += stream.finish(&mut ring)?;
+                        }
+                        let addr = match slot.checked_sub(NUM_SEGMENTS) {
+                            None => self.seg_addr[slot].as_ref(),
+                            Some(b) => self.weight_bank_addr[b].as_ref(),
+                        }
+                        .ok_or_else(|| anyhow!("prepare: boot slot {slot} has no region"))?;
+                        SlotStream::new(addr, format!("prepare: slot {slot}"))
+                    }
+                };
+                let t = Instant::now();
+                let staged = stage_batch(batch)?;
+                t_walk += t.elapsed();
+                let t = Instant::now();
+                for (offset, staged) in staged {
+                    staged_bytes += staged.len();
+                    stream.put(&mut ring, offset, &staged)?;
+                }
+                t_ring += t.elapsed();
+                open = Some((slot, stream));
+            }
+            if let Some((_, stream)) = open.take() {
+                windows += stream.finish(&mut ring)?;
+            }
+            load.synchronize()
+                .map_err(|e| anyhow!("prepare: sync: {e}"))?;
+            drop(ring);
+            if d.stage_time {
+                eprintln!(
+                    "[sdsc-stage-time] {n_weights} item(s), {:.1} MiB: walks {:.3}s, ring {:.3}s",
+                    staged_bytes as f64 / (1 << 20) as f64,
+                    t_walk.as_secs_f64(),
+                    t_ring.as_secs_f64(),
+                );
+            }
+            if d.prep_time {
+                eprintln!(
+                    "[sdsc-prep-time] boot stream: {staged_bytes} B staged, {windows} window(s) of \
+                     {BOOT_WINDOW} B sent"
+                );
+            }
+        }
+        lap("tensor-h2d", &mut t0);
         // The load stream goes with them: drained above, so its destroy waits on nothing, and
         // every step of this session rides the card's launch stream from here on.
         drop(load);
@@ -6532,19 +6429,13 @@ mod tests {
         assert!(e.is_empty());
     }
 
-    /// ⭐ THE STAGING SLOT'S OWN LAW, ON BOTH TWINS — the boot send's page round-up is
-    /// structural against the shadow AND its walk covers it in the region. A bake may
-    /// declare a segment of any byte size (the gemma-4 12b bf16 build's seg1 held
-    /// 17,035,401,216 B — a whole 2 KiB page count, half a 4 KiB one), and its staged
-    /// extent may reach the brim; `send_prefix_and_fill` rounds that prefix UP to a whole
-    /// page, which must land inside the shadow (the first refusal: "cannot cover a … B
-    /// prefix") and inside the region the walk covers (the second: the walk's
-    /// cover-each-chunk-once law stopped at the raw extent). Pinned here without a card:
-    /// BOTH twins are born at `staging_extent` — the shadow's length and the region the
-    /// alloc requests are the same page-rounded extent — and for every staged extent up
-    /// to and including the slot, the rounded send never passes either twin.
+    /// ⭐ THE STAGING SLOT'S OWN LAW — a bake may declare a segment of any byte size (the
+    /// gemma-4 12b bf16 build's seg1 held 17,035,401,216 B — a whole 2 KiB page count, half a
+    /// 4 KiB one), and the region it is born at must end on a whole page, so the boot ring's
+    /// last window is whole pages. Pinned here without a card: `staging_extent` covers the
+    /// slot, ends on a page, adds less than one, and leaves a whole-page slot as it is.
     #[test]
-    fn a_staging_shadow_admits_the_page_rounded_boot_send() {
+    fn a_staging_slot_is_born_at_whole_pages() {
         // The bake's own number, half a page past the last whole one.
         let seg = 17_035_401_216usize;
         assert_eq!(
@@ -6553,38 +6444,13 @@ mod tests {
             "the fixture's premise: 2 KiB-aligned"
         );
         assert_eq!(seg % HOST_PAGE, HOST_PAGE / 2, "…but not 4 KiB-aligned");
-        // The host twin as `stage_weights` births it.
-        let shadow = HostBuf::zeroed(staging_extent(seg as u64) as usize).expect("mmap");
-        assert_eq!(
-            shadow.len(),
-            scratchy_spyre_bundle::page_cover(seg as u64) as usize
-        );
-        // The region the alloc requests is the SAME page-rounded extent — the device
-        // twin. (The allocator may hand back more; `total_size` only grows past this,
-        // which only grows the walk's coverage.)
         let region = staging_extent(seg as u64) as usize;
-        assert_eq!(region, shadow.len(), "the twins are one extent");
-        // The send's own arithmetic, restated as the property it must now always have:
-        // staged at the brim (and one byte either side of it), the rounded send — the
-        // slice `send_prefix_and_fill` takes — exists in the shadow, and the walk that
-        // covers the region reaches past it.
-        for staged in [seg - 1, seg, shadow.len()] {
-            let send = staged.min(shadow.len()).min(region).div_ceil(HOST_PAGE) * HOST_PAGE;
-            assert!(
-                shadow.get(..send).is_some(),
-                "a {staged} B staged prefix of a {} B shadow must cover its {send} B page-rounded send",
-                shadow.len()
-            );
-            assert!(
-                region >= send,
-                "the {} B region's window walk must cover the {send} B page-rounded send",
-                region
-            );
-        }
-        // And the pad the rounding adds is born zeros — byte-identical on the device to
-        // the fill it replaces.
-        assert!(shadow[seg..].iter().all(|&x| x == 0));
-        // A whole-page segment states the same extent as before the law (no growth).
+        assert_eq!(region, scratchy_spyre_bundle::page_cover(seg as u64) as usize);
+        assert_eq!(region % HOST_PAGE, 0, "a {region} B region ends on a whole page");
+        assert!(
+            (seg..seg + HOST_PAGE).contains(&region),
+            "a {region} B region covers the {seg} B slot and adds less than a page"
+        );
         assert_eq!(staging_extent(4 * HOST_PAGE as u64) as usize, 4 * HOST_PAGE);
     }
 

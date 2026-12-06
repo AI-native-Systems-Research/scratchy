@@ -212,13 +212,6 @@ impl RowRun {
     pub fn range(&self) -> std::ops::Range<usize> {
         self.offset..self.offset + self.len
     }
-
-    /// The run's real length — the local row's width in its share, the count a padded
-    /// slab clips the row's real prefix to (the range's own end is an offset in the
-    /// whole tensor, never a column count).
-    pub fn width(&self) -> usize {
-        self.len
-    }
 }
 
 impl SourceShard {
@@ -1509,21 +1502,34 @@ pub fn slice_source<E: SliceElement, T: World>(
     shard: SourceShard,
     rank: Rank<T>,
 ) -> Vec<E> {
+    match slice_source_into::<E, T, Vec<E>>(full, shape, shard, rank) {
+        Ok(out) => out,
+        // `Vec::zeroed` cannot fail: its error type has no value.
+        Err(e) => match e {},
+    }
+}
+
+/// [`slice_source`] over any [`SliceSink`] — the share BORN at its full extent, each row's
+/// real run written at its own row offset, the block laws' zero tails the birth's own.
+pub fn slice_source_into<E: SliceElement, T: World, B: SliceSink<E>>(
+    full: &[E],
+    shape: SourceShape,
+    shard: SourceShard,
+    rank: Rank<T>,
+) -> Result<B, B::Error> {
     debug_assert_eq!(
         full.len(),
         (shape.rows.len() as usize) * (shape.cols.len() as usize),
         "source buffer vs its shape"
     );
     let (local_rows, local_cols) = shard.local_extents::<T>(shape);
-    let mut out = vec![E::ZERO; local_rows * local_cols];
+    let mut out = B::zeroed(local_rows * local_cols)?;
     for i in 0..local_rows {
         if let Some(run) = shard.row_run(shape, rank, i) {
-            let at = i * local_cols;
-            let run = run.range();
-            out[at..at + run.len()].copy_from_slice(&full[run]);
+            out.write(i * local_cols, &full[run.range()]);
         }
     }
-    out
+    Ok(out)
 }
 
 /// ⭐ THE SLICE LAW FOR EVERY RANK AT ONCE, cut in ONE pass over `full` in SOURCE

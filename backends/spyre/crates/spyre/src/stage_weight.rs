@@ -15,8 +15,6 @@
 //! row is one contiguous source run — the offset is computed once per ROW and the row is a
 //! `memcpy`/row-convert, so the odometer turns over `total/inner` times instead of `total`.
 
-use std::ops::Range;
-
 use crate::sen_convert::{IeeeF16, ieee_to_sen};
 
 /// The element width of one staged weight, decoded ONCE at the FFI boundary.
@@ -39,15 +37,6 @@ impl Element {
             1 => Some(Element::Fp8),
             2 => Some(Element::F16),
             _ => None,
-        }
-    }
-
-    /// The element's staged width in bytes — the one statement of the word length's arithmetic,
-    /// shared by every caller that turns elements into bytes (a boot stream's window split).
-    pub const fn bytes(self) -> usize {
-        match self {
-            Element::Fp8 => 1,
-            Element::F16 => 2,
         }
     }
 }
@@ -209,44 +198,73 @@ pub fn stage_weight_tiled(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, ele
 /// excluding the innermost axis) and copies/converts the whole row — an odometer step per row,
 /// not per element.
 pub fn stage_weight_rows(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
-    let mut st = WalkState::born(walk.axes);
-    rows_from(
-        BoxIn {
-            bytes: host,
-            base: 0,
-        },
-        BoxOut {
-            bytes: dev,
-            base: 0,
-        },
-        walk,
-        elem,
-        1,
-        &mut st,
-        walk.total_elems(),
-    );
+    let total = walk.total_elems();
+    let inner = walk.inner();
+    let mut coord = vec![0u64; walk.axes.len()];
+    match elem {
+        Element::Fp8 => {
+            let mut lin = 0;
+            while lin < total {
+                let hoff = walk.host_off(&coord, 1);
+                dev[lin..lin + inner].copy_from_slice(&host[hoff..hoff + inner]);
+                walk.advance(&mut coord, 1);
+                lin += inner;
+            }
+        }
+        Element::F16 => {
+            // Reinterpret both buffers as 16-bit elements (the FFI hands byte pointers; the safe
+            // callers hand properly-sized slices).
+            let h: Vec<u16> = host
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
+            let mut lin = 0;
+            while lin < total {
+                let hoff = walk.host_off(&coord, 1);
+                for j in 0..inner {
+                    let v = conv(h[hoff + j]).to_le_bytes();
+                    dev[(lin + j) * 2..(lin + j) * 2 + 2].copy_from_slice(&v);
+                }
+                walk.advance(&mut coord, 1);
+                lin += inner;
+            }
+        }
+    }
 }
 
 /// The per-element arm — the reference walk: a dot product and an odometer step per element.
 /// What every walk reduces to when no faster law holds (gather/broadcast structure, gapped or
 /// repeated strides).
 pub fn stage_weight_per_element(host: &[u8], dev: &mut [u8], walk: RetileWalk<'_>, elem: Element) {
-    let mut st = WalkState::born(walk.axes);
-    rows_from(
-        BoxIn {
-            bytes: host,
-            base: 0,
-        },
-        BoxOut {
-            bytes: dev,
-            base: 0,
-        },
-        walk,
-        elem,
-        0,
-        &mut st,
-        walk.total_elems(),
-    );
+    let total = walk.total_elems();
+    let mut coord = vec![0u64; walk.axes.len()];
+    match elem {
+        Element::Fp8 => {
+            for d in dev.iter_mut().take(total) {
+                let hoff = walk.host_off(&coord, 0);
+                *d = host[hoff];
+                walk.advance(&mut coord, 0);
+            }
+        }
+        Element::F16 => {
+            let h: Vec<u16> = host
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
+            let conv = |x: u16| ieee_to_sen(IeeeF16(x)).0;
+            for lin in 0..total {
+                let hoff = walk.host_off(&coord, 0);
+                let v = conv(h[hoff]).to_le_bytes();
+                dev[lin * 2..lin * 2 + 2].copy_from_slice(&v);
+                walk.advance(&mut coord, 0);
+            }
+        }
+    }
 }
 
 /// The permutation walk ([`RetileWalk::permutation`]): the host is ONE linear scan (offsets
@@ -266,538 +284,54 @@ pub fn stage_weight_permuted(
     order: &[u8],
     elem: Element,
 ) {
-    let mut st = WalkState::born(axes);
-    let scan = PermutedScan::new(axes, order);
-    permuted_from(
-        BoxIn {
-            bytes: host,
-            base: 0,
-        },
-        BoxOut {
-            bytes: dev,
-            base: 0,
-        },
-        &scan,
-        elem,
-        &mut st,
-        axes.iter().map(|&(e, _)| e).product::<u64>() as usize,
-    );
-}
-
-/// One side of a box-scoped walk: the caller's slice, whose element 0 is the full buffer's
-/// element `base` — the positioning law every box-scoped walk indexes by.
-struct BoxIn<'a> {
-    bytes: &'a [u8],
-    base: usize,
-}
-
-/// The write side of a box-scoped walk — [`BoxIn`]'s law, mutable.
-struct BoxOut<'a> {
-    bytes: &'a mut [u8],
-    base: usize,
-}
-
-/// ⭐ THE PERMUTATION ARM'S SCAN LAW, DERIVED ONCE — the host-scan axis order over `axes`
-/// with everything it implies: the device row-major stride per axis, the host scan place
-/// value per digit, and the inner run's extent and step. One type, minted by one
-/// constructor, consumed by the walk ([`permuted_from`]) and the splitter
-/// ([`permuted_block`]) alike — neither re-derives the other's arithmetic.
-struct PermutedScan<'a> {
-    /// The walked axes: extent with host stride.
-    axes: &'a [(u64, u64)],
-    /// The host-scan axis order (u8 axis indices, innermost first).
-    order: Vec<u8>,
-    /// Device row-major stride per axis: the last axis is 1, each earlier axis the product
-    /// of the extents after it.
-    strides: Vec<u64>,
-    /// The scan place value of digit `order[k]`: the product of the extents of every
-    /// smaller-stride axis.
-    place: Vec<u64>,
-    /// The inner run's element count.
-    run: usize,
-    /// The inner run's device step.
-    dstep: usize,
-}
-
-impl<'a> PermutedScan<'a> {
-    fn new(axes: &'a [(u64, u64)], order: &[u8]) -> Self {
-        let rank = axes.len();
-        let mut strides = vec![1u64; rank];
-        for i in (0..rank.saturating_sub(1)).rev() {
-            strides[i] = strides[i + 1] * axes[i + 1].0;
-        }
-        let mut place = vec![1u64; rank];
-        for k in 1..rank {
-            place[k] = place[k - 1] * axes[order[k - 1] as usize].0;
-        }
-        let inner = order[0] as usize;
-        let dstep = strides[inner] as usize;
-        Self {
-            axes,
-            order: order.to_vec(),
-            strides,
-            place,
-            run: axes[inner].0 as usize,
-            dstep,
-        }
+    let rank = axes.len();
+    // Device row-major stride per axis: the last axis is 1, each earlier axis the product of
+    // the extents after it.
+    let mut dev_stride = vec![1u64; rank];
+    for i in (0..rank.saturating_sub(1)).rev() {
+        dev_stride[i] = dev_stride[i + 1] * axes[i + 1].0;
     }
-}
-
-/// ⭐ THE PERMUTATION ARM'S WALK LAW, ONCE — the loop of [`stage_weight_permuted`] with its
-/// entry state and element count as parameters, so a box ([`WalkBox`], minted by
-/// [`RetileWalk::boxes`]) enters the SAME walk mid-scan: from `st`'s odometer coordinate,
-/// host scan position and device offset, for `elems` elements. `host`'s element 0 is the
-/// walk's full host buffer's element `host.base`; `dev`'s element 0 is the full device
-/// buffer's element `dev.base`; every element the state walks lies in both slices by the
-/// box's own construction.
-fn permuted_from(
-    host: BoxIn<'_>,
-    dev: BoxOut<'_>,
-    scan: &PermutedScan<'_>,
-    elem: Element,
-    st: &mut WalkState,
-    mut elems: usize,
-) {
-    let wl = elem.bytes();
-    let block = scan.dstep == 1;
-    while elems > 0 {
-        let take = (scan.run - st.j).min(elems);
-        // Host elements [st.h + st.j, st.h + st.j + take); device elements
-        // st.d + (st.j .. st.j + take)·dstep — contiguous when `block`.
-        let hs = (st.h + st.j - host.base) * wl;
+    let inner = order[0] as usize;
+    let run = axes[inner].0 as usize;
+    let block = dev_stride[inner] == 1;
+    let dstep = dev_stride[inner] as usize;
+    let mut coord = vec![0u64; rank];
+    let mut h = 0usize; // host ELEMENT offset — linear
+    let mut d = 0usize; // device ELEMENT offset — incremental, base of the inner run
+    loop {
         if block {
-            let ds = (st.d + st.j - dev.base) * wl;
             match elem {
-                Element::Fp8 => {
-                    dev.bytes[ds..ds + take].copy_from_slice(&host.bytes[hs..hs + take])
-                }
+                Element::Fp8 => dev[d..d + run].copy_from_slice(&host[h..h + run]),
                 Element::F16 => {
-                    for t in 0..take {
-                        let x = u16::from_le_bytes([
-                            host.bytes[hs + t * 2],
-                            host.bytes[hs + t * 2 + 1],
-                        ]);
+                    for j in 0..run {
+                        let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
                         let v = ieee_to_sen(IeeeF16(x)).0;
-                        dev.bytes[ds + t * 2..ds + t * 2 + 2].copy_from_slice(&v.to_le_bytes());
+                        dev[(d + j) * 2..(d + j) * 2 + 2].copy_from_slice(&v.to_le_bytes());
                     }
                 }
             }
         } else {
-            for t in 0..take {
-                let ds = (st.d + (st.j + t) * scan.dstep - dev.base) * wl;
-                match elem {
-                    Element::Fp8 => dev.bytes[ds] = host.bytes[hs + t],
-                    Element::F16 => {
-                        let x = u16::from_le_bytes([
-                            host.bytes[hs + t * 2],
-                            host.bytes[hs + t * 2 + 1],
-                        ]);
+            match elem {
+                Element::Fp8 => {
+                    for j in 0..run {
+                        dev[d + j * dstep] = host[h + j];
+                    }
+                }
+                Element::F16 => {
+                    for j in 0..run {
+                        let x = u16::from_le_bytes([host[(h + j) * 2], host[(h + j) * 2 + 1]]);
                         let v = ieee_to_sen(IeeeF16(x)).0;
-                        dev.bytes[ds..ds + 2].copy_from_slice(&v.to_le_bytes());
+                        let at = (d + j * dstep) * 2;
+                        dev[at..at + 2].copy_from_slice(&v.to_le_bytes());
                     }
                 }
             }
         }
-        elems -= take;
-        st.j += take;
-        if st.j == scan.run {
-            st.j = 0;
-            st.h += scan.run;
-            if !advance_outer(
-                &mut st.coord,
-                &mut st.d,
-                &scan.order,
-                &scan.strides,
-                scan.axes,
-            ) {
-                break;
-            }
+        h += run;
+        if !advance_outer(&mut coord, &mut d, order, &dev_stride, axes) {
+            break;
         }
     }
-}
-
-/// ⭐ THE ROW ARMS' WALK LAW, ONCE — the loop of [`stage_weight_rows`] (and, with
-/// `skip == 0`, [`stage_weight_per_element`], whose rows are single elements) with its
-/// entry state and element count as parameters, so a box enters the SAME walk mid-walk.
-/// The device side is CONTIGUOUS across rows (`st.d` is the current row's device
-/// start, `+ inner` per row); the host side computes one offset per row (dot product
-/// excluding the `skip` innermost axes). Slice positioning as [`permuted_from`].
-fn rows_from(
-    host: BoxIn<'_>,
-    dev: BoxOut<'_>,
-    walk: RetileWalk<'_>,
-    elem: Element,
-    skip: usize,
-    st: &mut WalkState,
-    mut elems: usize,
-) {
-    let wl = elem.bytes();
-    let inner = if skip == 1 { walk.inner() } else { 1 };
-    while elems > 0 {
-        let take = (inner - st.j).min(elems);
-        let hoff = walk.host_off(&st.coord, skip);
-        let hs = (hoff + st.j - host.base) * wl;
-        let ds = (st.d + st.j - dev.base) * wl;
-        match elem {
-            Element::Fp8 => dev.bytes[ds..ds + take].copy_from_slice(&host.bytes[hs..hs + take]),
-            Element::F16 => {
-                for t in 0..take {
-                    let x =
-                        u16::from_le_bytes([host.bytes[hs + t * 2], host.bytes[hs + t * 2 + 1]]);
-                    let v = ieee_to_sen(IeeeF16(x)).0;
-                    dev.bytes[ds + t * 2..ds + t * 2 + 2].copy_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        elems -= take;
-        st.j += take;
-        if st.j == inner {
-            st.j = 0;
-            st.d += inner;
-            walk.advance(&mut st.coord, skip);
-        }
-    }
-}
-
-/// The walk's odometer state at one element: the coordinate, the host scan position (the
-/// permutation arm carries it; the row arms compute per row) and the device position, plus
-/// `j`, the position within the current inner run/row — a box split at a window boundary
-/// starts or ends mid-run. Born at the walk's first element; minted mid-walk only by
-/// [`RetileWalk::boxes`].
-#[derive(Clone, Debug)]
-struct WalkState {
-    coord: Vec<u64>,
-    /// Host ELEMENT offset of the current inner run's start (permutation arm).
-    h: usize,
-    /// Device ELEMENT offset of the current inner run/row's start.
-    d: usize,
-    /// Position within the current inner run/row.
-    j: usize,
-}
-
-impl WalkState {
-    fn born(axes: &[(u64, u64)]) -> Self {
-        Self {
-            coord: vec![0u64; axes.len()],
-            h: 0,
-            d: 0,
-            j: 0,
-        }
-    }
-}
-
-/// ⭐ ONE WALK BOX — the walk's own split of a device element range at odometer
-/// boundaries, the unit a boot stream fetches and fills. `host` is the ONE host range to
-/// fetch (the permutation arm's linear scan makes it contiguous; the row arms' rows may
-/// GAP inside it — the fetch covers the gaps, the walker reads only its own rows), never
-/// longer than the `max_span` the splitter was given. `dev` is the device range the box's
-/// positions lie within (contiguous in the row arms; a strided permutation run's
-/// bounding range — its positions include both ends). `elems` is how many elements the
-/// box writes, and `state` is the walk's own state at its first element — only
-/// [`stage_weight_box`] consumes it. Minted only by [`RetileWalk::boxes`].
-#[derive(Clone, Debug)]
-pub struct WalkBox {
-    /// Host element range to fetch, in the walk's full host buffer's coordinates.
-    pub host: Range<usize>,
-    /// Device element range the box fills, in the walk's full device buffer's
-    /// coordinates.
-    pub dev: Range<usize>,
-    /// The asked device range's first element, in the walk's full device buffer's
-    /// coordinates — the write slice's element 0. Every position the box writes lies in
-    /// the asked range (the splitter's own law), so a caller that places the range's
-    /// first element addresses every box through one offset that cannot be negative.
-    pub range_start: usize,
-    /// Elements the box writes.
-    pub elems: usize,
-    state: WalkState,
-}
-
-/// Fill one box: the arm's own walk law ([`permuted_from`] / [`rows_from`]), entered at
-/// the box's state for its own element count. `host`'s element 0 is the walk's full host
-/// buffer's element `b.host.start`; `dev`'s element 0 is the asked device range's first
-/// element (`b.range_start`) — the slice spans from there, and the box writes only its
-/// own positions within it.
-pub fn stage_weight_box(
-    host: &[u8],
-    dev: &mut [u8],
-    walk: RetileWalk<'_>,
-    elem: Element,
-    b: &WalkBox,
-) {
-    let mut st = b.state.clone();
-    match walk.arm() {
-        WalkArm::Permutation { order } => {
-            let scan = PermutedScan::new(walk.axes, &order);
-            permuted_from(
-                BoxIn {
-                    bytes: host,
-                    base: b.host.start,
-                },
-                BoxOut {
-                    bytes: dev,
-                    base: b.range_start,
-                },
-                &scan,
-                elem,
-                &mut st,
-                b.elems,
-            );
-        }
-        WalkArm::InnerContig => rows_from(
-            BoxIn {
-                bytes: host,
-                base: b.host.start,
-            },
-            BoxOut {
-                bytes: dev,
-                base: b.range_start,
-            },
-            walk,
-            elem,
-            1,
-            &mut st,
-            b.elems,
-        ),
-        WalkArm::PerElement => rows_from(
-            BoxIn {
-                bytes: host,
-                base: b.host.start,
-            },
-            BoxOut {
-                bytes: dev,
-                base: b.range_start,
-            },
-            walk,
-            elem,
-            0,
-            &mut st,
-            b.elems,
-        ),
-    }
-}
-
-impl<'a> RetileWalk<'a> {
-    /// ⭐ THE WALK'S OWN BOXES — the device element range `dev` split at odometer
-    /// boundaries into boxes whose host fetch ([`WalkBox::host`]) spans at most
-    /// `max_span` host ELEMENTS. A window of a boot stream fetches each box's host range,
-    /// runs [`stage_weight_box`], and the device range is filled with no walk law
-    /// restated. Together the boxes cover EXACTLY the elements whose device positions
-    /// lie in `dev` — no more (a box fits only when its whole device extent is inside)
-    /// and no fewer (a block straddling the range descends to its runs, whose positions
-    /// are an arithmetic progression cut at the range's edges).
-    pub fn boxes(&self, dev: Range<usize>, max_span: usize) -> Vec<WalkBox> {
-        match self.arm() {
-            WalkArm::Permutation { order } => self.permuted_boxes(&order, dev, max_span),
-            WalkArm::InnerContig => self.row_boxes(dev, max_span, 1),
-            WalkArm::PerElement => self.row_boxes(dev, max_span, 0),
-        }
-    }
-
-    /// The row arms' boxes: the device side is CONTIGUOUS in odometer order (one row per
-    /// step, `+ inner` per row), so `dev` names a contiguous run of STEPS, each row
-    /// partially covered at the range's edges. Consecutive rows merge into one box while
-    /// the host span stays within `max_span`.
-    fn row_boxes(&self, dev: Range<usize>, max_span: usize, skip: usize) -> Vec<WalkBox> {
-        let inner = if skip == 1 { self.inner() } else { 1 };
-        if dev.start >= dev.end {
-            return Vec::new();
-        }
-        // Row `s` covers device elements [s·inner, (s+1)·inner).
-        let first_row = dev.start / inner;
-        let last_row = dev.end.div_ceil(inner);
-        let mut coord = vec![0u64; self.axes.len()];
-        // Unravel `first_row` into the odometer over the non-skipped axes (its last axis
-        // is the fastest, the same order `advance` walks).
-        let mut s = first_row;
-        for ax in (0..self.axes.len() - skip).rev() {
-            coord[ax] = (s % self.axes[ax].0 as usize) as u64;
-            s /= self.axes[ax].0 as usize;
-        }
-        // The box under construction: its first row's state, the host span covered so far,
-        // and the element count.
-        struct Open {
-            coord: Vec<u64>,
-            /// The box's first device element.
-            dev: usize,
-            /// The first row's in-row start (a box split at the range's edge begins
-            /// mid-row).
-            j0: usize,
-            host: Range<usize>,
-            elems: usize,
-        }
-        let mut open: Option<Open> = None;
-        let mut out: Vec<WalkBox> = Vec::new();
-        for row in first_row..last_row {
-            let lin = row * inner;
-            // The row's overlap with the range — every row in [first_row, last_row)
-            // overlaps by construction; the edge rows partially.
-            let lo = dev.start.max(lin);
-            let hi = dev.end.min(lin + inner);
-            // The walker reads host elements [hoff + j0, hoff + j0 + take).
-            let hoff = self.host_off(&coord, skip);
-            let j0 = lo - lin;
-            let row_host = (hoff + j0)..(hoff + j0 + (hi - lo));
-            let merged = match open.as_ref() {
-                // Consecutive rows merge while the host span they COVER TOGETHER stays
-                // within `max_span` — gaps included, the fetch covers them.
-                Some(o) => {
-                    let (lo, hi) = (
-                        o.host.start.min(row_host.start),
-                        o.host.end.max(row_host.end),
-                    );
-                    hi.saturating_sub(lo) <= max_span
-                }
-                None => false,
-            };
-            if merged {
-                if let Some(o) = open.as_mut() {
-                    o.host.start = o.host.start.min(row_host.start);
-                    o.host.end = o.host.end.max(row_host.end);
-                    o.elems += hi - lo;
-                }
-            } else {
-                if let Some(o) = open.take() {
-                    out.push(WalkBox {
-                        host: o.host,
-                        dev: o.dev..o.dev + o.elems,
-                        range_start: dev.start,
-                        elems: o.elems,
-                        state: WalkState {
-                            coord: o.coord,
-                            h: 0,
-                            // The ROW's device start (`+ inner` per row the walker
-                            // walks), not the box's first element: a partial first row
-                            // begins mid-row.
-                            d: o.dev - o.j0,
-                            j: o.j0,
-                        },
-                    });
-                }
-                open = Some(Open {
-                    coord: coord.clone(),
-                    dev: lo,
-                    j0,
-                    host: row_host,
-                    elems: hi - lo,
-                });
-            }
-            self.advance(&mut coord, skip);
-        }
-        if let Some(o) = open.take() {
-            out.push(WalkBox {
-                host: o.host,
-                dev: o.dev..o.dev + o.elems,
-                range_start: dev.start,
-                elems: o.elems,
-                state: WalkState {
-                    coord: o.coord,
-                    h: 0,
-                    d: o.dev - o.j0,
-                    j: o.j0,
-                },
-            });
-        }
-        out
-    }
-
-    /// The permutation arm's boxes: an odometer block (the scan digits `order[m..]` fixed,
-    /// `order[..m]` free) is one contiguous host range whose device positions lie in a
-    /// known extent — emit it when the extent sits inside `dev` and the host span fits
-    /// `max_span`; descend one digit when it does not, down to the single run, whose
-    /// positions are an arithmetic progression cut at `dev`'s edges.
-    fn permuted_boxes(&self, order: &[u8], dev: Range<usize>, max_span: usize) -> Vec<WalkBox> {
-        let rank = self.axes.len();
-        let scan = PermutedScan::new(self.axes, order);
-        let mut out: Vec<WalkBox> = Vec::new();
-        let mut coord = vec![0u64; rank];
-        permuted_block(&scan, &dev, max_span, rank, &mut coord, &mut out);
-        out
-    }
-}
-
-/// One odometer block of the permutation arm's scan: the scan digits `order[m..]` fixed at
-/// `coord`'s values, `order[..m]` free. Emits, descends, or prunes per
-/// [`RetileWalk::permuted_boxes`]'s law.
-fn permuted_block(
-    scan: &PermutedScan<'_>,
-    dev: &Range<usize>,
-    max_span: usize,
-    m: usize,
-    coord: &mut Vec<u64>,
-    out: &mut Vec<WalkBox>,
-) {
-    let (axes, order, strides, place) = (scan.axes, &scan.order, &scan.strides, &scan.place);
-    // The block's device extent [d0, d0 + Σ (extent-1)·stride over the free axes] and its
-    // element count, with every free digit at 0.
-    let d0: usize = coord
-        .iter()
-        .zip(strides.iter())
-        .map(|(&c, &s)| c * s)
-        .sum::<u64>() as usize;
-    let mut d_hi = d0;
-    let mut elems = 1usize;
-    for &k in order.iter().take(m) {
-        let k = k as usize;
-        d_hi += ((axes[k].0 - 1) * strides[k]) as usize;
-        elems *= axes[k].0 as usize;
-    }
-    if d_hi < dev.start || d0 >= dev.end {
-        return; // disjoint: no position of this block lies in the range
-    }
-    if d0 >= dev.start && d_hi < dev.end && elems <= max_span {
-        // The block's host range is one contiguous scan run [h0, h0 + elems).
-        let h0: usize = (0..order.len())
-            .map(|k| coord[order[k] as usize] * place[k])
-            .sum::<u64>() as usize;
-        out.push(WalkBox {
-            host: h0..h0 + elems,
-            dev: d0..d_hi + 1,
-            range_start: dev.start,
-            elems,
-            state: WalkState {
-                coord: coord.clone(),
-                h: h0,
-                d: d0,
-                j: 0,
-            },
-        });
-        return;
-    }
-    if m == 1 {
-        // A single run: its positions are the progression d0 + j·dstep, j ∈ [0, run) —
-        // cut at the range's edges, then into spans of at most `max_span`.
-        let j_lo = dev.start.saturating_sub(d0).div_ceil(scan.dstep);
-        let j_hi = dev.end.saturating_sub(d0).div_ceil(scan.dstep);
-        let h0: usize = (0..order.len())
-            .map(|k| coord[order[k] as usize] * place[k])
-            .sum::<u64>() as usize;
-        let mut a = j_lo.min(scan.run);
-        while a < j_hi.min(scan.run) {
-            let b = (a + max_span).min(j_hi.min(scan.run));
-            out.push(WalkBox {
-                host: h0 + a..h0 + b,
-                dev: d0 + a * scan.dstep..d0 + (b - 1) * scan.dstep + 1,
-                range_start: dev.start,
-                elems: b - a,
-                state: WalkState {
-                    coord: coord.clone(),
-                    h: h0,
-                    d: d0,
-                    j: a,
-                },
-            });
-            a = b;
-        }
-        return;
-    }
-    // Descend one scan digit — the slowest free one, `order[m-1]`: its values cut the
-    // block into consecutive sub-blocks.
-    let ax = order[m - 1] as usize;
-    for v in 0..axes[ax].0 {
-        coord[ax] = v;
-        permuted_block(scan, dev, max_span, m - 1, coord, out);
-    }
-    coord[ax] = 0;
 }
 
 // ── Kani proofs: the walk over SYMBOLIC shapes/strides, which the fixed-shape unit tests below
@@ -809,7 +343,10 @@ mod kani_proofs {
 
     /// Reference walk: per-element dot-product offset, no fast path — definitionally the layout.
     fn naive(host: &[u8], walk: RetileWalk<'_>, elem: Element) -> Vec<u8> {
-        let wl = elem.bytes();
+        let wl = match elem {
+            Element::Fp8 => 1,
+            Element::F16 => 2,
+        };
         let total = walk.total_elems();
         let mut dev = vec![0u8; total * wl];
         let rank = walk.device_size.len();
@@ -902,7 +439,10 @@ mod tests {
 
     /// The reference walk: per-element, no fast path — what the C++ non-contig branch does.
     fn naive(host: &[u8], walk: RetileWalk<'_>, elem: Element) -> Vec<u8> {
-        let wl = elem.bytes();
+        let wl = match elem {
+            Element::Fp8 => 1,
+            Element::F16 => 2,
+        };
         let total = walk.total_elems();
         let mut dev = vec![0u8; total * wl];
         let rank = walk.axes.len();
@@ -1552,143 +1092,5 @@ mod tests {
             ((row * inn + i_real) % 251) as u8,
             "the real lane is the disk row's own byte at the same law"
         );
-    }
-
-    /// ⭐ THE BOX LAW, PINNED — the boxes of a device range, filled through
-    /// [`stage_weight_box`], are EXACTLY the tiled walk's bytes for that range: every
-    /// element inside written (an unwritten byte keeps its flipped sentinel and fails),
-    /// nothing outside touched (the runner's slice ends at the range), every box's host
-    /// fetch within the span budget. Run over ranges that cut runs mid-flight and span
-    /// budgets that force chunking, on every arm.
-    fn boxes_match_tiled(
-        walk: RetileWalk<'_>,
-        elem: Element,
-        host: &[u8],
-        dev: Range<usize>,
-        max_span: usize,
-    ) {
-        let wl = elem.bytes();
-        let want = naive(host, walk, elem);
-        // The window starts as the range's own bytes FLIPPED, so a byte the boxes do not
-        // write differs from the tiled walk's and fails the comparison. Its element 0 is
-        // the asked range's first element — the box's own write base.
-        let mut win: Vec<u8> = want[dev.start * wl..dev.end * wl]
-            .iter()
-            .map(|b| !*b)
-            .collect();
-        for b in &walk.boxes(dev.clone(), max_span) {
-            assert!(
-                b.host.len() <= max_span,
-                "a box's host fetch ({}) fits the span budget ({max_span})",
-                b.host.len()
-            );
-            assert!(
-                dev.contains(&b.dev.start) && b.dev.end <= dev.end && b.dev.end > b.dev.start,
-                "a box's device range sits inside the asked range"
-            );
-            let slab = &host[b.host.start * wl..b.host.end * wl];
-            stage_weight_box(slab, &mut win, walk, elem, b);
-        }
-        assert_eq!(
-            win,
-            want[dev.start * wl..dev.end * wl],
-            "the boxes fill the range exactly, at {dev:?} / span {max_span}"
-        );
-    }
-
-    /// Ranges that cut runs mid-flight, span budgets that force chunking, and the whole
-    /// walk: the box law over the CONTIGUOUS-BLOCK permutation arm — the fp8 packed-tile
-    /// walk's shape, scaled.
-    #[test]
-    fn boxes_fill_their_ranges_block_permutation() {
-        let ds = [4u64, 8, 4, 2];
-        let sm = [64u64, 2, 16, 1];
-        let walk_axes = axes_of(&ds, &sm);
-        let walk = RetileWalk { axes: &walk_axes };
-        let host: Vec<u8> = (0..ds.iter().product::<u64>() as usize)
-            .map(|x| (x % 251) as u8)
-            .collect();
-        let total = walk.total_elems();
-        for (dev, span) in [
-            (0..total, total),
-            (0..total, 7),
-            (3..17, total),
-            (5..6, total),
-            (5..6, 1),
-            (31..100, 9),
-            (129..256, total),
-            (total - 2..total, total),
-        ] {
-            boxes_match_tiled(walk, Element::Fp8, &host, dev, span);
-        }
-    }
-
-    /// The box law over the STRIDED permutation arm — the f16 embedding's shape, scaled,
-    /// both element widths: a run's device positions step by `dstep`, so the ranges cut
-    /// progressions mid-flight.
-    #[test]
-    fn boxes_fill_their_ranges_strided_permutation() {
-        let ds = [3u64, 4, 2];
-        let sm = [8u64, 1, 4];
-        let walk_axes = axes_of(&ds, &sm);
-        let walk = RetileWalk { axes: &walk_axes };
-        let total = walk.total_elems();
-        let host8: Vec<u8> = (0..total as u8).collect();
-        let host16: Vec<u8> = (0..total as u16)
-            .flat_map(|i| (0x4000 + i).to_le_bytes())
-            .collect();
-        for (dev, span) in [
-            (0..total, total),
-            (0..total, 5),
-            (2..13, total),
-            (7..8, total),
-            (4..21, 3),
-        ] {
-            boxes_match_tiled(walk, Element::Fp8, &host8, dev.clone(), span);
-            boxes_match_tiled(walk, Element::F16, &host16, dev, span);
-        }
-    }
-
-    /// The box law over the ROW arm (inner-contiguous, NOT a permutation — the strides
-    /// are gapped): the device side is contiguous across rows, the host rows gap inside a
-    /// box's fetch range.
-    #[test]
-    fn boxes_fill_their_ranges_rows() {
-        let ds = [2u64, 4, 4];
-        let sm = [9u64, 2, 1];
-        let walk_axes = axes_of(&ds, &sm);
-        let walk = RetileWalk { axes: &walk_axes };
-        assert_eq!(walk.arm(), WalkArm::InnerContig);
-        // The host must cover Σ (extent-1)·stride + 1 = 19 elements.
-        let host: Vec<u8> = (0..19u8).collect();
-        let total = walk.total_elems();
-        for (dev, span) in [
-            (0..total, total),
-            (0..total, 5),
-            (3..17, total),
-            (6..10, 2),
-            (30..32, total),
-        ] {
-            boxes_match_tiled(walk, Element::Fp8, &host, dev.clone(), span);
-            let host16: Vec<u8> = (0..19u16)
-                .flat_map(|i| (0x3C00 + i).to_le_bytes())
-                .collect();
-            boxes_match_tiled(walk, Element::F16, &host16, dev, span);
-        }
-    }
-
-    /// The box law over the PER-ELEMENT arm — the reference walk every other arm is a
-    /// fast path over: gather/broadcast strides, one element per step.
-    #[test]
-    fn boxes_fill_their_ranges_per_element() {
-        let ds = [2u64, 3];
-        let sm = [3u64, 2];
-        let walk_axes = axes_of(&ds, &sm);
-        let walk = RetileWalk { axes: &walk_axes };
-        assert_eq!(walk.arm(), WalkArm::PerElement);
-        let host: Vec<u8> = (0..8u8).collect();
-        for (dev, span) in [(0..6, 6), (0..6, 2), (1..5, 6), (2..3, 6), (3..6, 1)] {
-            boxes_match_tiled(walk, Element::Fp8, &host, dev, span);
-        }
     }
 }

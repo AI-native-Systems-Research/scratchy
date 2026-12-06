@@ -115,9 +115,6 @@ mimalloc = { workspace = true }
 
 [dev-dependencies]
 scratchy-subtile = { path = "../../../../crates/compiler/subtile" }
-# The `boot_stream_identity` test's reference re-derives the narrow-then-fold pass over a
-# materialized share — the same `half` conversion the spyre crate's stream states.
-half = { workspace = true }
 # The `bake_artifacts` test's digests (already the spyre crate's, for its dxp cache keys).
 sha2 = "0.11"
 # The `bake_artifacts` test's content check decompresses each baked image (the bake packs them

@@ -61,10 +61,6 @@ pub mod tile_op {
 pub mod subtile_tape_to_tile_ir {
     pub use crate::ir::bridge::subtile_tape_tile_op::*;
 }
-/// The world boot stream's host half — one weight's source laws and the per-slot window walk
-/// that stages a slot a window at a time, so a boot never materializes a rank's whole staged
-/// shadow. Pure host law: no SDK dependency, no feature gate; the card's ring consumes it.
-pub mod boot_stream;
 /// ⭐ A LOAD-TIME CONSTANT'S BYTES AS THE BAKE DERIVED THEM — interned rows and their runs, a
 /// `static` a session copies instead of deriving the bytes at boot.
 pub mod const_image;
