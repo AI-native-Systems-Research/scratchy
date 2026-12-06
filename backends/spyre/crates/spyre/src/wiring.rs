@@ -2540,10 +2540,7 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
 /// rank's share is cut from the bytes' own `shape` by `shard` (the disk-order law applied).
 enum CutLaw {
     Whole,
-    Cut(
-        scratchy_subtile::subtile_ir::SourceShape,
-        SourceShard,
-    ),
+    Cut(scratchy_subtile::subtile_ir::SourceShape, SourceShard),
 }
 
 /// ⭐ THE CUT'S REFUSALS, STATED ONCE for every form of the cut: the bytes are the one-rank
@@ -3601,9 +3598,8 @@ mod tp_slice_tests {
                     let full = crate::allocator::HostBytes::Owned(bytes.to_vec());
                     for r in ranks::<$t>() {
                         let per = cut_source_bytes::<$t>(shard, r, 7, bytes, elem, whole, order);
-                        let got =
-                            cut_source_host::<$t>(shard, r, 7, &full, elem, whole, order)
-                                .map(|h| h.as_slice().to_vec());
+                        let got = cut_source_host::<$t>(shard, r, 7, &full, elem, whole, order)
+                            .map(|h| h.as_slice().to_vec());
                         assert_eq!(
                             got,
                             per,
