@@ -485,6 +485,16 @@ fn compiler_buffer_tokens(
         FloatElem::F32 => quote! { #ir::FloatElem::F32 },
     };
     let made = quote! { panic!("a compiler buffer record its own constructor refuses") };
+    let square = |id: scratchy_target_spyre::triton_ktir::ir::Square| {
+        let n = proc_macro2::Literal::i64_unsuffixed(i64::from(id.n().get()));
+        let e = elem(id.elem());
+        quote! {
+            match #ir::Square::new(#n, #e) {
+                Some(i) => i,
+                None => #made,
+            }
+        }
+    };
     match contents {
         BufferContents::Index(n) => {
             let n = proc_macro2::Literal::i64_unsuffixed(i64::from(n.get()));
@@ -521,14 +531,12 @@ fn compiler_buffer_tokens(
             quote! { #ir::BufferContents::Lanes(#ramp) }
         }
         BufferContents::Identity(id) => {
-            let n = proc_macro2::Literal::i64_unsuffixed(i64::from(id.n().get()));
-            let e = elem(id.elem());
-            quote! {
-                #ir::BufferContents::Identity(match #ir::Identity::new(#n, #e) {
-                    Some(i) => i,
-                    None => #made,
-                })
-            }
+            let id = square(id);
+            quote! { #ir::BufferContents::Identity(#id) }
+        }
+        BufferContents::DiagonalClamp(id) => {
+            let id = square(id);
+            quote! { #ir::BufferContents::DiagonalClamp(#id) }
         }
     }
 }

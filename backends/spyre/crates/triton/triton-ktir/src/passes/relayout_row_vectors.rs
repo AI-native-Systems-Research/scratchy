@@ -49,7 +49,7 @@ pub fn run(module: &mut Module) -> Result<()> {
                 .is_some_and(|o| o.kind == OpKind::TtReshape && row_to_column(&index, o).is_some())
         })
         .collect();
-    let mut buffers: HashMap<Identity, Ssa> = HashMap::new();
+    let mut buffers: HashMap<Square, Ssa> = HashMap::new();
     let mut appended = Vec::new();
     let mut edits = Vec::new();
     for path in paths {
@@ -171,14 +171,14 @@ pub fn run(module: &mut Module) -> Result<()> {
     Ok(())
 }
 
-/// The relayout `op` states: `Some(identity)` when it reshapes a `[1, N]` float row (`N > 1`) to
-/// the `[N, 1]` column.
-fn row_to_column(index: &DefIndex, op: &Op) -> Option<Identity> {
+/// The relayout `op` states: `Some(square)` — the `[N, N]` identity's — when it reshapes a `[1, N]`
+/// float row (`N > 1`) to the `[N, 1]` column.
+fn row_to_column(index: &DefIndex, op: &Op) -> Option<Square> {
     let src = index.type_of(*op.operands.first()?)?;
     let res = op.result_type()?;
     let elem = FloatElem::of(src.elem()?)?;
     match (src.dims()?, res.dims()?) {
-        ([1, n], [m, 1]) if n == m && *n > 1 => Identity::new(*n, elem),
+        ([1, n], [m, 1]) if n == m && *n > 1 => Square::new(*n, elem),
         _ => None,
     }
 }

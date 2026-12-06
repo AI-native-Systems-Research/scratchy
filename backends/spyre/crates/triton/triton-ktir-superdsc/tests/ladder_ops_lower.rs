@@ -158,11 +158,11 @@ fn a_ramp_read_at_two_types_is_staged_at_each() {
     );
 }
 
-/// The relayout a row reduction read as a vector takes: the identity multiply, then the fold of
-/// its rows (a sum walks, one add a row past the first).
+/// The relayout a row reduction read as a vector takes: the diagonal clamp's minimum, then the
+/// fold of its rows (a maximum reassociates, so the fold halves: `log₂ rows` combines).
 fn relaid(rows: usize) -> Vec<&'static str> {
-    let mut want = vec!["mul"];
-    want.extend(std::iter::repeat_n("add", rows - 1));
+    let mut want = vec!["minimum"];
+    want.extend(std::iter::repeat_n("maximum", rows.ilog2() as usize));
     want
 }
 
@@ -189,12 +189,17 @@ fn a_row_reduction_indexes_a_gather() {
     want.extend(relaid(8));
     want.extend(["fp32toint32", "identity", "add"]);
     assert_eq!(funcs(&ops), want);
-    let identities = m
+    let clamps = m
         .compiler_buffers
         .iter()
-        .filter(|b| matches!(b.contents(), triton_ktir::ir::BufferContents::Identity(_)))
+        .filter(|b| {
+            matches!(
+                b.contents(),
+                triton_ktir::ir::BufferContents::DiagonalClamp(_)
+            )
+        })
         .count();
-    assert_eq!(identities, 1, "one identity relays the reduced vector");
+    assert_eq!(clamps, 1, "one diagonal clamp relays the reduced vector");
 }
 
 /// A row top-k's ops on the device pair member `member`: the rows copied to whole sticks,

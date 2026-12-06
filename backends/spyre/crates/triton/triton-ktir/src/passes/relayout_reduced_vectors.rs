@@ -9,13 +9,20 @@
 //! device has everything that needs:
 //!
 //! ```text
-//!   row[j] = Σ_i I[i, j] · col[i]          I the [R, R] identity
+//!   row[j] = max_i min(C[i, j], col[i])      C the [R, R] diagonal clamp: the type's largest
+//!                                            finite value on the diagonal, its lowest off it
 //! ```
 //!
-//! — the column broadcast across `R` columns, multiplied by the identity, reduced along the rows: a
-//! reduction over the leading axis writes its result as a row. Exact: each output is one product by
-//! 1.0 plus products by 0.0. The identity is the same compile-time constant buffer the row→column
-//! relayout appends (`BufferContents::Identity`).
+//! — the column broadcast across `R` columns, kept on the diagonal and clamped to the lowest value
+//! off it, reduced along the rows: a reduction over the leading axis writes its result as a row.
+//! Exact for every finite value: the diagonal term is `min(MAX, col[j]) = col[j]`, every other is
+//! `min(lowest, col[i]) = lowest`, and the maximum of `col[j]` and the type's lowest is `col[j]`.
+//! A non-finite value comes out clamped to the finite range: an infinity as the largest or lowest
+//! value, a NaN as the largest (`minnum` keeps the number). A MAXIMUM because it reassociates exactly, so the leading fold halves (`log₂ R` combines, not
+//! `R − 1`); an identity product summed would be as exact but folds as a walk, whose order the
+//! card's sums depend on. The clamp is a compile-time constant buffer appended to the kernel
+//! (`BufferContents::DiagonalClamp`), its values the type's own finite range
+//! ([`FloatElem::largest`]).
 //!
 //! ```text
 //!   %r = "tt.reduce"(%x) <{axis = 1}> : tensor<RxNxT> -> tensor<RxT>
@@ -28,9 +35,9 @@
 //!   %c   = "tt.reduce"(%x) <{axis = 1}> : tensor<RxNxT> -> tensor<RxT>
 //!   %col = tt.expand_dims %c {axis = 1} : tensor<RxT> -> tensor<Rx1xT>
 //!   %b   = tt.broadcast %col : tensor<Rx1xT> -> tensor<RxRxT>
-//!   %I   = tt.descriptor_load (tt.make_tensor_descriptor %identity_buffer, [R, R], [R, 1]), [0, 0]
-//!   %m   = arith.mulf %I, %b
-//!   %r   = "tt.reduce"(%m) <{axis = 0}> ({ addf }) : tensor<RxRxT> -> tensor<RxT>
+//!   %C   = tt.descriptor_load (tt.make_tensor_descriptor %clamp_buffer, [R, R], [R, 1]), [0, 0]
+//!   %m   = arith.minnumf %C, %b
+//!   %r   = "tt.reduce"(%m) <{axis = 0}> ({ maxnumf }) : tensor<RxRxT> -> tensor<RxT>
 //! ```
 //!
 //! so every reader of `%r` reads the row. Any other reduction keeps its column: one read per row
@@ -46,7 +53,8 @@ use crate::{Refusal, Result};
 
 const PASS: &str = "RelayoutReducedVectors";
 
-/// Lower every float row reduction whose result is read as a vector to the identity contraction.
+/// Lower every float row reduction whose result is read as a vector to the clamped column's
+/// leading maximum.
 pub fn run(module: &mut Module) -> Result<()> {
     let index = module.def_index();
     let all = walk::paths(module);
@@ -99,7 +107,7 @@ pub fn run(module: &mut Module) -> Result<()> {
         }
         sunk
     };
-    let targets: Vec<(walk::OpPath, Op, Identity)> = all
+    let targets: Vec<(walk::OpPath, Op, Square)> = all
         .iter()
         .filter_map(|p| {
             let op = walk::at(module, p)?;
@@ -107,14 +115,14 @@ pub fn run(module: &mut Module) -> Result<()> {
             read_as_vector(op.results[0]).then(|| (p.clone(), op.clone(), id))
         })
         .collect();
-    let mut buffers: HashMap<Identity, Ssa> = HashMap::new();
+    let mut buffers: HashMap<Square, Ssa> = HashMap::new();
     let mut appended = Vec::new();
     let mut edits = Vec::new();
     for (path, op, id) in targets {
         let (n, elem) = (i64::from(id.n().get()), id.elem().dtype());
         let result = op.results[0];
         let buffer = *buffers.entry(id).or_insert_with(|| {
-            let b = module.fresh_named("identity_buffer");
+            let b = module.fresh_named("clamp_buffer");
             appended.push((b, id));
             b
         });
@@ -124,21 +132,21 @@ pub fn run(module: &mut Module) -> Result<()> {
             c_n64,
             c1,
             desc,
-            eye,
+            clamp,
             cols,
             col,
             bcast,
-            prod,
+            masked,
             acc_a,
             acc_b,
-            sum_s,
+            max_s,
         ] = [
             "c0",
             "n",
             "n64",
             "c1",
-            "identity_desc",
-            "identity",
+            "clamp_desc",
+            "clamp",
             "cols",
             "col",
             "spread",
@@ -181,22 +189,22 @@ pub fn run(module: &mut Module) -> Result<()> {
                     .with_result(desc, IrType::TensorDesc { dims: square, elem })
                     .with_operands([buffer, c_n, c_n, c_n64, c1]),
                 Op::new(OpKind::TtDescriptorLoad)
-                    .with_result(eye, tensor(vec![n, n]))
+                    .with_result(clamp, tensor(vec![n, n]))
                     .with_operands([desc, c0, c0]),
-                Op::new(OpKind::ArithMulf)
-                    .with_result(prod, tensor(vec![n, n]))
-                    .with_operands([eye, bcast]),
+                Op::new(OpKind::ArithMinnumf)
+                    .with_result(masked, tensor(vec![n, n]))
+                    .with_operands([clamp, bcast]),
                 Op::new(OpKind::TtReduce)
                     .with_result(result, tensor(vec![n]))
-                    .with_operands([prod])
+                    .with_operands([masked])
                     .with_attr(AttrKey::Axis, Attr::Int(0))
                     .with_region(Region {
                         args: vec![(acc_a, IrType::Scalar(elem)), (acc_b, IrType::Scalar(elem))],
                         ops: vec![
-                            Op::new(OpKind::ArithAddf)
-                                .with_result(sum_s, IrType::Scalar(elem))
+                            Op::new(OpKind::ArithMaxnumf)
+                                .with_result(max_s, IrType::Scalar(elem))
                                 .with_operands([acc_a, acc_b]),
-                            Op::new(OpKind::TtReduceReturn).with_operands([sum_s]),
+                            Op::new(OpKind::TtReduceReturn).with_operands([max_s]),
                         ],
                     }),
             ],
@@ -209,7 +217,7 @@ pub fn run(module: &mut Module) -> Result<()> {
     let (Some(func), None) = (funcs.next(), funcs.next()) else {
         return Err(Refusal::new(
             PASS,
-            "a reduced-vector relayout in a module that is not exactly one `tt.func`: the identity \
+            "a reduced-vector relayout in a module that is not exactly one `tt.func`: the clamp \
              buffer is a parameter of the kernel, and there must be one kernel to append it to",
         ));
     };
@@ -226,14 +234,14 @@ pub fn run(module: &mut Module) -> Result<()> {
     module.compiler_buffers.extend(
         appended
             .into_iter()
-            .map(|(param, id)| CompilerBuffer::identity(param, id)),
+            .map(|(param, id)| CompilerBuffer::diagonal_clamp(param, id)),
     );
     Ok(())
 }
 
-/// The relayout `op` needs: `Some(identity)` when it reduces a `[R, N]` float tile along its last
-/// axis (`R > 1`) to the `[R]` values.
-fn row_reduction(index: &DefIndex, op: &Op) -> Option<Identity> {
+/// The relayout `op` needs: `Some(square)` — the `[R, R]` clamp's — when it reduces a `[R, N]`
+/// float tile along its last axis (`R > 1`) to the `[R]` values.
+fn row_reduction(index: &DefIndex, op: &Op) -> Option<Square> {
     if op.kind != OpKind::TtReduce || op.attr(&AttrKey::Axis) != Some(&Attr::Int(1)) {
         return None;
     }
@@ -241,7 +249,7 @@ fn row_reduction(index: &DefIndex, op: &Op) -> Option<Identity> {
     let res = op.result_type()?;
     let elem = FloatElem::of(res.elem()?)?;
     match (src.dims()?, res.dims()?) {
-        ([r, _], [m]) if r == m && *r > 1 => Identity::new(*r, elem),
+        ([r, _], [m]) if r == m && *r > 1 => Square::new(*r, elem),
         _ => None,
     }
 }

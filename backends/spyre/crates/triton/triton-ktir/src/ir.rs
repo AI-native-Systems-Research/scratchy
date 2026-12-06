@@ -1247,7 +1247,12 @@ pub enum BufferContents {
     Lanes(LaneRamp),
     /// The `[n, n]` identity of a float element type ([`crate::passes::relayout_row_vectors`]): a
     /// compile-time constant the kernel only reads.
-    Identity(Identity),
+    Identity(Square),
+    /// The `[n, n]` diagonal clamp of a float element type
+    /// ([`crate::passes::relayout_reduced_vectors`]): the type's largest finite value on the
+    /// diagonal, its lowest off it, so `min(x, clamp)` keeps every finite `x` on the diagonal and
+    /// is the lowest value everywhere else. A compile-time constant the kernel only reads.
+    DiagonalClamp(Square),
 }
 
 /// A float element type a compiler constant holds.
@@ -1273,17 +1278,27 @@ impl FloatElem {
             FloatElem::F32 => DType::F32,
         }
     }
+
+    /// The type's largest finite value — `65504` in f16, `f32::MAX` — as the f32 that holds it
+    /// exactly. Its lowest finite value is its negation.
+    pub const fn largest(self) -> f32 {
+        match self {
+            FloatElem::F16 => 65504.0,
+            FloatElem::F32 => f32::MAX,
+        }
+    }
 }
 
-/// The `[n, n]` identity matrix of a float element type.
+/// The `[n, n]` square of a float element type a compiler matrix constant fills (an identity, a
+/// diagonal clamp).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Identity {
+pub struct Square {
     n: std::num::NonZeroU32,
     elem: FloatElem,
 }
 
-impl Identity {
-    /// The `[n, n]` identity of `elem`, when `n` is a positive `u32`. `const`, so a compile-time
+impl Square {
+    /// The `[n, n]` square of `elem`, when `n` is a positive `u32`. `const`, so a compile-time
     /// record of one (a generated load-constant list) is minted through this same law.
     pub const fn new(n: i64, elem: FloatElem) -> Option<Self> {
         if n <= 0 || n > u32::MAX as i64 {
@@ -1332,10 +1347,17 @@ impl CompilerBuffer {
         }
     }
 
-    pub(crate) fn identity(param: Ssa, id: Identity) -> Self {
+    pub(crate) fn identity(param: Ssa, id: Square) -> Self {
         Self {
             param,
             contents: BufferContents::Identity(id),
+        }
+    }
+
+    pub(crate) fn diagonal_clamp(param: Ssa, id: Square) -> Self {
+        Self {
+            param,
+            contents: BufferContents::DiagonalClamp(id),
         }
     }
 
@@ -1352,8 +1374,9 @@ impl CompilerBuffer {
 
 impl BufferContents {
     /// What the buffer is bound holding: an index buffer empty (zeros — the kernel writes it before
-    /// it reads it), a lane ramp its values, an identity its ones on the diagonal. The one statement
-    /// every binder reads.
+    /// it reads it), a lane ramp its values, an identity its ones on the diagonal, a diagonal clamp
+    /// its type's largest finite value on the diagonal and lowest off it. The one statement every
+    /// binder reads.
     pub fn initial(self) -> Initial {
         match self {
             BufferContents::Index(n) => {
@@ -1377,17 +1400,25 @@ impl BufferContents {
                     },
                 }
             }
-            BufferContents::Identity(id) => {
-                let n = id.n().get() as usize;
-                let values = (0..n * n)
-                    .map(|k| if k / n == k % n { 1.0 } else { 0.0 })
-                    .collect();
-                Initial::Float {
-                    shape: vec![n, n],
-                    elem: id.elem(),
-                    values,
-                }
+            BufferContents::Identity(id) => id.diagonal(1.0, 0.0),
+            BufferContents::DiagonalClamp(id) => {
+                let m = id.elem().largest();
+                id.diagonal(m, -m)
             }
+        }
+    }
+}
+
+impl Square {
+    /// The square's `[n, n]` matrix holding `on` on the diagonal and `off` everywhere else.
+    fn diagonal(self, on: f32, off: f32) -> Initial {
+        let n = self.n().get() as usize;
+        Initial::Float {
+            shape: vec![n, n],
+            elem: self.elem(),
+            values: (0..n * n)
+                .map(|k| if k / n == k % n { on } else { off })
+                .collect(),
         }
     }
 }
