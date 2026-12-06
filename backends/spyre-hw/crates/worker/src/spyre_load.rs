@@ -514,6 +514,11 @@ fn scatter_cut_all_ranks(
                     bw.is_gemm,
                 )
                 .map_err(|e| werr(format!("the scatter cut: {e}")))?;
+            // The cut was this source's one pass: its checkpoint pages leave the process here,
+            // one tensor at a time, instead of all 8 GB at once when the store drops. A share
+            // that still views them (`Whole`, `Partial`'s rank 0) faults its pages back when
+            // the walk reads it.
+            bytes.release_resident();
             let ranks =
                 <World as scratchy_target_spyre::bundle_code::collective::World>::RANKS as usize;
             Ok(match cut {

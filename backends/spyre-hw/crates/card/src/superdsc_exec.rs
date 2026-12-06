@@ -2696,7 +2696,9 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                     });
                 }
                 // The walk was this source's last reader: its pages return here, one weight
-                // at a time, while the rest of the bucket is still staging.
+                // at a time, while the rest of the bucket is still staging — a view's
+                // checkpoint pages included.
+                bytes.release_resident();
                 drop(bytes);
             }
         };
