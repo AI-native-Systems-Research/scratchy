@@ -106,7 +106,10 @@ pub fn run(module: &mut Module) -> Result<()> {
     let dims = |v: Ssa| ty.get(&v).and_then(|t| t.dims()).map(<[i64]>::to_vec);
     let mut edits: Vec<(walk::OpPath, Vec<Op>)> = Vec::new();
     for path in &paths {
-        let Some(dot) = walk::at(module, path).filter(|o| o.kind == OpKind::TtDot).cloned() else {
+        let Some(dot) = walk::at(module, path)
+            .filter(|o| o.kind == OpKind::TtDot)
+            .cloned()
+        else {
             continue;
         };
         let (Some(&res), [a, t, c]) = (dot.results.first(), &dot.operands[..]) else {
@@ -125,7 +128,10 @@ pub fn run(module: &mut Module) -> Result<()> {
             continue;
         };
         let g_v = rs.operands[0];
-        let Some(g) = def.get(&g_v).filter(|o| o.kind == OpKind::TtDescriptorGather) else {
+        let Some(g) = def
+            .get(&g_v)
+            .filter(|o| o.kind == OpKind::TtDescriptorGather)
+        else {
             continue;
         };
         if !(sole(t) && sole(rs_v) && sole(g_v)) {
@@ -135,14 +141,17 @@ pub fn run(module: &mut Module) -> Result<()> {
         else {
             continue;
         };
-        let (&[b, n, k], &[ab, 1, ak], &[rb, 1, rn]) = (bnk.as_slice(), ad.as_slice(), rd.as_slice())
+        let (&[b, n, k], &[ab, 1, ak], &[rb, 1, rn]) =
+            (bnk.as_slice(), ad.as_slice(), rd.as_slice())
         else {
             continue;
         };
         if ab != b || ak != k || rb != b || rn != n || gd != [b, n * k] {
             continue;
         }
-        let Some(desc) = def.get(&g.operands[0]).filter(|o| o.kind == OpKind::TtMakeTensorDescriptor)
+        let Some(desc) = def
+            .get(&g.operands[0])
+            .filter(|o| o.kind == OpKind::TtMakeTensorDescriptor)
         else {
             continue;
         };
@@ -151,8 +160,12 @@ pub fn run(module: &mut Module) -> Result<()> {
             continue;
         };
         let (Some(e_rows), Some(w)) = (
-            def.get(&e_op).and_then(|o| o.attr(&AttrKey::Value)).and_then(Attr::as_int),
-            def.get(&w_op).and_then(|o| o.attr(&AttrKey::Value)).and_then(Attr::as_int),
+            def.get(&e_op)
+                .and_then(|o| o.attr(&AttrKey::Value))
+                .and_then(Attr::as_int),
+            def.get(&w_op)
+                .and_then(|o| o.attr(&AttrKey::Value))
+                .and_then(Attr::as_int),
         ) else {
             continue;
         };
@@ -180,7 +193,10 @@ pub fn run(module: &mut Module) -> Result<()> {
         // stick, max-reduced to the `[b]` vector (the max of equal values is the value), converted.
         // The widened index is the same idiom over `idx[e] · s + q`, row `e · s + q`.
         let idx = g.operands[1];
-        let Some(fpto) = def.get(&idx).filter(|o| o.kind.spelling() == "arith.fptosi") else {
+        let Some(fpto) = def
+            .get(&idx)
+            .filter(|o| o.kind.spelling() == "arith.fptosi")
+        else {
             continue;
         };
         let Some(red) = def.get(&fpto.operands[0]).filter(|o| {
@@ -188,7 +204,10 @@ pub fn run(module: &mut Module) -> Result<()> {
         }) else {
             continue;
         };
-        let Some(spread) = def.get(&red.operands[0]).filter(|o| o.kind == OpKind::TtBroadcast) else {
+        let Some(spread) = def
+            .get(&red.operands[0])
+            .filter(|o| o.kind == OpKind::TtBroadcast)
+        else {
             continue;
         };
         let col = spread.operands[0];
@@ -243,7 +262,12 @@ pub fn run(module: &mut Module) -> Result<()> {
             run.push(op.with_result(v, tensor(d, DType::F16)));
             v
         };
-        let h0 = half(&mut run, module, Op::new(OpKind::ArithTruncf).with_operands([e0]), &[b]);
+        let h0 = half(
+            &mut run,
+            module,
+            Op::new(OpKind::ArithTruncf).with_operands([e0]),
+            &[b],
+        );
         let e1 = half(
             &mut run,
             module,
@@ -255,11 +279,18 @@ pub fn run(module: &mut Module) -> Result<()> {
         let cs = half(
             &mut run,
             module,
-            Op::new(OpKind::ArithConstant)
-                .with_attr(AttrKey::Value, Attr::SplatFloat(FloatBits::f16_from_f32(s as f32))),
+            Op::new(OpKind::ArithConstant).with_attr(
+                AttrKey::Value,
+                Attr::SplatFloat(FloatBits::f16_from_f32(s as f32)),
+            ),
             &[b, 1],
         );
-        let h1 = half(&mut run, module, Op::new(OpKind::ArithMulf).with_operands([e1, cs]), &[b, 1]);
+        let h1 = half(
+            &mut run,
+            module,
+            Op::new(OpKind::ArithMulf).with_operands([e1, cs]),
+            &[b, 1],
+        );
         let c2 = half(
             &mut run,
             module,
@@ -274,7 +305,12 @@ pub fn run(module: &mut Module) -> Result<()> {
             Op::new(OpKind::TtBroadcast).with_operands([c2]),
             &[b, s, stick],
         );
-        let c3 = push(&mut run, module, Op::new(OpKind::ArithExtf).with_operands([h3]), &[b, s, stick]);
+        let c3 = push(
+            &mut run,
+            module,
+            Op::new(OpKind::ArithExtf).with_operands([h3]),
+            &[b, s, stick],
+        );
         let r0 = module.fresh();
         run.push(
             Op::new(OpKind::TtMakeRange)
@@ -290,7 +326,12 @@ pub fn run(module: &mut Module) -> Result<()> {
                 .with_result(r1, tensor(&[1, s, 1], DType::I32))
                 .with_operands([r0]),
         );
-        let r2 = push(&mut run, module, Op::new(OpKind::ArithSitofp).with_operands([r1]), &[1, s, 1]);
+        let r2 = push(
+            &mut run,
+            module,
+            Op::new(OpKind::ArithSitofp).with_operands([r1]),
+            &[1, s, 1],
+        );
         let r3 = push(
             &mut run,
             module,
@@ -303,7 +344,12 @@ pub fn run(module: &mut Module) -> Result<()> {
             Op::new(OpKind::ArithAddf).with_operands([c3, r3]),
             &[b, s, stick],
         );
-        let w2 = push(&mut run, module, Op::new(OpKind::TtReshape).with_operands([w1]), &[bs, stick]);
+        let w2 = push(
+            &mut run,
+            module,
+            Op::new(OpKind::TtReshape).with_operands([w1]),
+            &[bs, stick],
+        );
         let w3 = module.fresh();
         let mut nr = red.clone();
         nr.operands = vec![w2];
@@ -386,10 +432,10 @@ pub fn run(module: &mut Module) -> Result<()> {
             }
         };
         // The accumulator: the dot's own splat, at the column blocks' shape.
-        let Some(acc) = def
-            .get(&c)
-            .filter(|o| o.kind == OpKind::ArithConstant && matches!(o.attr(&AttrKey::Value), Some(Attr::SplatFloat(_))))
-        else {
+        let Some(acc) = def.get(&c).filter(|o| {
+            o.kind == OpKind::ArithConstant
+                && matches!(o.attr(&AttrKey::Value), Some(Attr::SplatFloat(_)))
+        }) else {
             continue;
         };
         let c2 = module.fresh();

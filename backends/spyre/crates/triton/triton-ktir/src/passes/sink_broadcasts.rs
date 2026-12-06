@@ -127,7 +127,10 @@ pub fn run(module: &mut Module) -> Result<()> {
                 _ => None,
             }
         } else if op.kind == OpKind::TtReduce {
-            match (&op.operands[..], op.attr(&AttrKey::Axis).and_then(Attr::as_int)) {
+            match (
+                &op.operands[..],
+                op.attr(&AttrKey::Axis).and_then(Attr::as_int),
+            ) {
                 ([x], Some(axis)) if op.results.len() == 1 => sunk
                     .get(x)
                     .filter(|s| !s.axes.contains(&(axis as usize)))

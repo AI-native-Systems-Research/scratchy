@@ -6725,7 +6725,10 @@ fn lower_function_folded<T: crate::collective::Tp>(
                                 t_res,
                                 Region::whole(
                                     g.value_tid,
-                                    lit_frame([entries.get() * block.rows as u32, block.cols as u32]),
+                                    lit_frame([
+                                        entries.get() * block.rows as u32,
+                                        block.cols as u32,
+                                    ]),
                                     false,
                                 ),
                             );
@@ -6810,7 +6813,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     continue;
                 }
                 None => {
-                    let held = region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied());
+                    let held =
+                        region_for_operand(k, src, layout)?.or_else(|| inter.get(&src).copied());
                     // ⭐ A SPRAY A RE-FRAME READS IS MATERIALIZED. A re-frame names bytes, and a
                     // spray is addressing — its source read in the spray's mode — so it is written
                     // once as the dense tile it states ([`sprayed_value_materializes`], the byte
@@ -7175,7 +7179,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // A fold over the axis its operand is broadcast along reads the broadcast's source
             // ([`reduces_its_broadcast_axis`]): one block, whose bytes the result names below.
             let data = match bcasts.get(&data) {
-                Some(b) if reduces_its_broadcast_axis(Some(kind), Folded::Leading, Some(b.axis)) => {
+                Some(b)
+                    if reduces_its_broadcast_axis(Some(kind), Folded::Leading, Some(b.axis)) =>
+                {
                     b.src
                 }
                 _ => data,
@@ -7214,7 +7220,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         out.extend(super::lower_ktir_to_superdsc::elementwise_df(
                             f.name,
                             Elementwise::Identity,
-                            &[Region { is_out: false, ..src }, o],
+                            &[
+                                Region {
+                                    is_out: false,
+                                    ..src
+                                },
+                                o,
+                            ],
                             &[],
                             super::lower_ktir_to_superdsc::EwTile { df },
                             sym_id_base,
@@ -7500,13 +7512,15 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         f.name
                     ));
                 };
-                Some(match op.operands.get(1).and_then(|w| gathered_kernels.get(w)) {
-                    Some(&kernel) => Lowering::GatheredMatmul(kernel),
-                    None => Lowering::BatchMatmul {
-                        batch: rank3_batch_extent(k, op, batch),
-                        activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                Some(
+                    match op.operands.get(1).and_then(|w| gathered_kernels.get(w)) {
+                        Some(&kernel) => Lowering::GatheredMatmul(kernel),
+                        None => Lowering::BatchMatmul {
+                            batch: rank3_batch_extent(k, op, batch),
+                            activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+                        },
                     },
-                })
+                )
             }
             OpKind::LinalgTranspose if rank3_batch().is_some() => {
                 let perm = op.attributes.iter().find_map(|(k, v)| match (k, v) {
