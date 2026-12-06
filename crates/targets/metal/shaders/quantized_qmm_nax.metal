@@ -359,69 +359,90 @@ METAL_FUNC void qmm_t_nax_impl(
             // stores.
             static_assert(BK == 2 * SK, "a W row's BK step is two SK halves");
             static_assert(!fp4 || SK % group_size == 0, "an FP4 half row is whole groups");
-            auto dequantize_half_row = [&](int k0, int row, int col, threadgroup T_act* tile) {
+            // A half row as read: its `bits` words, and its groups' scales (an FP4 half row is
+            // whole groups) or its group's scale and bias. A row past N reads as zeros, which
+            // convert to zeros in every format.
+            constexpr int HALF_GROUPS = fp4 ? SK / group_size : 1;
+            struct HalfRow {
+                uint words[bits];
+                float scale[HALF_GROUPS];
+                float bias;
+            };
+            auto read_half_row = [&](int k0, int row, int col) {
                 constexpr int WVEC = bits < 4 ? bits : 4;
                 using wvec_t = metal::conditional_t<bits == 3, packed_uint3, vec<uint, WVEC>>;
                 constexpr uint flip = offset8 ? 0x88888888u : 0u;
-                constexpr uint mask = (1u << bits) - 1u;
-                threadgroup vec<T_act, 8>* dst =
-                    (threadgroup vec<T_act, 8>*)(tile + row * BK_padded + col);
+                HalfRow h;
                 if (!kAlignedN.value && row >= tgp_bn) {
                     STEEL_PRAGMA_UNROLL
-                    for (int c = 0; c < SK / 8; ++c) {
-                        dst[c] = vec<T_act, 8>(0);
+                    for (int i = 0; i < bits; ++i) {
+                        h.words[i] = 0u;
                     }
-                    return;
+                    STEEL_PRAGMA_UNROLL
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
+                        h.scale[g] = 0.0f;
+                    }
+                    h.bias = 0.0f;
+                    return h;
                 }
                 const device wvec_t* src = (const device wvec_t*)(
                     (AFFINE_CODES_PLANES && bits == 4 && !fp4)
                         ? affine_codes_at(wl_base, y_col + row, k0 + col, N, K)
                         : w_block + row * K_w + (k0 + col) * bits / 8);
-                uint words[bits];
                 STEEL_PRAGMA_UNROLL
                 for (int i = 0; i < bits / WVEC; ++i) {
                     const wvec_t v = src[i];
                     STEEL_PRAGMA_UNROLL
                     for (int j = 0; j < WVEC; ++j) {
-                        words[i * WVEC + j] = v[j] ^ flip;
+                        h.words[i * WVEC + j] = v[j] ^ flip;
                     }
                 }
+                if constexpr (fp4) {
+                    // Each group's scale carries E2M1_HALF_SCALE, so a code is one multiply.
+                    STEEL_PRAGMA_UNROLL
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
+                        h.scale[g] =
+                            group_scale<float>(s_block[row * K_g + (k0 + col) / group_size + g]) *
+                            E2M1_HALF_SCALE;
+                    }
+                    h.bias = 0.0f;
+                } else {
+                    h.scale[0] = float(s_block[row * K_g + k0 / group_size]);
+                    h.bias = float(b_block[row * K_g + k0 / group_size]);
+                }
+                return h;
+            };
+            auto write_half_row = [&](thread const HalfRow& h, int row, int col,
+                                      threadgroup T_act* tile) {
+                constexpr uint mask = (1u << bits) - 1u;
                 T_act vals[SK];
                 if constexpr (fp4) {
                     // A word's eight codes, low nibble first: `e2m1_halves` of the word
-                    // shifted by 4p reads codes p and p + 4. Each group's scale carries
-                    // E2M1_HALF_SCALE, so a code is one multiply.
+                    // shifted by 4p reads codes p and p + 4.
                     constexpr int GROUP_WORDS = group_size / 8;
                     STEEL_PRAGMA_UNROLL
-                    for (int g = 0; g < SK / group_size; ++g) {
-                        const float scale =
-                            group_scale<float>(s_block[row * K_g + (k0 + col) / group_size + g]) *
-                            E2M1_HALF_SCALE;
+                    for (int g = 0; g < HALF_GROUPS; ++g) {
                         STEEL_PRAGMA_UNROLL
                         for (int i = g * GROUP_WORDS; i < (g + 1) * GROUP_WORDS; ++i) {
                             STEEL_PRAGMA_UNROLL
                             for (int p = 0; p < 4; ++p) {
-                                const float2 f = float2(e2m1_halves(words[i] >> (4 * p))) * scale;
+                                const float2 f = float2(e2m1_halves(h.words[i] >> (4 * p))) * h.scale[g];
                                 vals[i * 8 + p] = T_act(f.x);
                                 vals[i * 8 + p + 4] = T_act(f.y);
                             }
                         }
                     }
                 } else if constexpr (bits == 3) {
-                    const float scale = float(s_block[row * K_g + k0 / group_size]);
-                    const float bias = float(b_block[row * K_g + k0 / group_size]);
                     STEEL_PRAGMA_UNROLL
                     for (int e = 0; e < SK; ++e) {
                         const int bit = e * bits;
                         const int at = bit % 32;
                         const uint code = at + bits <= 32
-                            ? extract_bits(words[bit / 32], at, bits)
-                            : ((words[bit / 32] >> at) | (words[bit / 32 + 1] << (32 - at))) & mask;
-                        vals[e] = T_act(fma(float(code), scale, bias));
+                            ? extract_bits(h.words[bit / 32], at, bits)
+                            : ((h.words[bit / 32] >> at) | (h.words[bit / 32 + 1] << (32 - at))) & mask;
+                        vals[e] = T_act(fma(float(code), h.scale[0], h.bias));
                     }
                 } else {
-                    const float scale = float(s_block[row * K_g + k0 / group_size]);
-                    const float bias = float(b_block[row * K_g + k0 / group_size]);
                     // Codes never straddle a byte: one shift and mask leaves code p
                     // of each of a word's four bytes in that byte, converted four at
                     // a time. Byte j's code p is the word's code j * (8/bits) + p.
@@ -431,8 +452,8 @@ METAL_FUNC void qmm_t_nax_impl(
                     for (int i = 0; i < bits; ++i) {
                         STEEL_PRAGMA_UNROLL
                         for (int p = 0; p < PER_BYTE; ++p) {
-                            const uchar4 codes = as_type<uchar4>((words[i] >> (bits * p)) & byte_mask);
-                            const float4 f = fma(float4(codes), scale, bias);
+                            const uchar4 codes = as_type<uchar4>((h.words[i] >> (bits * p)) & byte_mask);
+                            const float4 f = fma(float4(codes), h.scale[0], h.bias);
                             STEEL_PRAGMA_UNROLL
                             for (int j = 0; j < 4; ++j) {
                                 vals[i * 4 * PER_BYTE + j * PER_BYTE + p] = T_act(f[j]);
@@ -440,6 +461,8 @@ METAL_FUNC void qmm_t_nax_impl(
                         }
                     }
                 }
+                threadgroup vec<T_act, 8>* dst =
+                    (threadgroup vec<T_act, 8>*)(tile + row * BK_padded + col);
                 STEEL_PRAGMA_UNROLL
                 for (int c = 0; c < SK / 8; ++c) {
                     vec<T_act, 8> out;
@@ -451,20 +474,39 @@ METAL_FUNC void qmm_t_nax_impl(
                 }
             };
             constexpr int WS_TILE = BN * BK_padded;
-            auto produce = [&](int k0, threadgroup T_act* tile, int lane, int lanes) {
-                for (int item = lane; item < 2 * BN; item += lanes) {
-                    dequantize_half_row(k0, item / 2, item % 2 * SK, tile);
-                }
-            };
             // The first tile has nothing to overlap: all five simdgroups
             // dequantize it together.
-            produce(0, Ws, int(thread_idx), (WM * WN + 1) * NAX_SIMD_SIZE);
+            for (int item = int(thread_idx); item < 2 * BN; item += (WM * WN + 1) * NAX_SIMD_SIZE) {
+                write_half_row(read_half_row(0, item / 2, item % 2 * SK), item / 2, item % 2 * SK, Ws);
+            }
+            // The producer reads a step's half rows one step ahead of converting them, so a
+            // step's reads are in flight while it converts the step before.
+            constexpr int ITEMS = 2 * BN / NAX_SIMD_SIZE;
+            HalfRow ahead[ITEMS];
+            auto read_step = [&](int k0) {
+                STEEL_PRAGMA_UNROLL
+                for (int i = 0; i < ITEMS; ++i) {
+                    const int item = int(simd_lid) + i * NAX_SIMD_SIZE;
+                    ahead[i] = read_half_row(k0, item / 2, item % 2 * SK);
+                }
+            };
+            if (is_producer && BK < K) {
+                read_step(BK);
+            }
             for (int k = 0; k < K; k += BK) {
                 threadgroup_barrier(mem_flags::mem_threadgroup);
                 if (is_producer) {
                     if (k + BK < K) {
-                        produce(k + BK, Ws + ((k / BK + 1) % 2) * WS_TILE,
-                                int(simd_lid), NAX_SIMD_SIZE);
+                        // Each half row converts, then its slot reads the step after's.
+                        threadgroup T_act* tile = Ws + ((k / BK + 1) % 2) * WS_TILE;
+                        STEEL_PRAGMA_UNROLL
+                        for (int i = 0; i < ITEMS; ++i) {
+                            const int item = int(simd_lid) + i * NAX_SIMD_SIZE;
+                            write_half_row(ahead[i], item / 2, item % 2 * SK, tile);
+                            if (k + 2 * BK < K) {
+                                ahead[i] = read_half_row(k + 2 * BK, item / 2, item % 2 * SK);
+                            }
+                        }
                     }
                     continue;
                 }
