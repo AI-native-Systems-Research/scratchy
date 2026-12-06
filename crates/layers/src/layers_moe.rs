@@ -598,12 +598,25 @@ impl scratchy_tensors::typed::RoleExtents for GemmaRouterLayer {
 /// Gemma 4's router-less SwitchGLU bank.
 impl scratchy_tensors::typed::RoleExtents for SwitchGluExpertsLayer {
     fn role_extents(&self, role: BundleRole) -> Option<Vec<usize>> {
-        let gs = self.group_size;
-        match role {
-            BundleRole::Gate => affine_bank(&self.expert_gate_scales, gs),
-            BundleRole::Up => affine_bank(&self.expert_up_scales, gs),
-            BundleRole::Down => affine_bank(&self.expert_down_scales, gs),
-            _ => None,
+        let (w, s) = match role {
+            BundleRole::Gate => (&self.expert_gate_w, &self.expert_gate_scales),
+            BundleRole::Up => (&self.expert_up_w, &self.expert_up_scales),
+            BundleRole::Down => (&self.expert_down_w, &self.expert_down_scales),
+            _ => return None,
+        };
+        affine_bank(s, self.group_size).or_else(|| expert_major_bank(w, self.num_experts))
+    }
+}
+
+/// An expert bank held at its weights' own extents — a 16-bit or fp8 bank, whose scales (none,
+/// or one per output row) carry no `[experts, out, in / group]` grid: `[experts, in, out]` read
+/// off the weight, stacked `[experts, out, in]` or expert-major `[experts · out, in]`.
+fn expert_major_bank(w: &GpuTensor, experts: usize) -> Option<Vec<usize>> {
+    match *w.shape() {
+        [e, out, input] => Some(vec![e as usize, input as usize, out as usize]),
+        [rows, input] if experts > 0 && (rows as usize).is_multiple_of(experts) => {
+            Some(vec![experts, input as usize, rows as usize / experts])
         }
+        _ => None,
     }
 }

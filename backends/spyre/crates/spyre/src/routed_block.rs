@@ -127,11 +127,10 @@ pub struct FoldedGraph<'a, F: RopeForm> {
     pub blocks: &'a RoutedBlocks,
 }
 
-/// A block's kernel buffers the graph holds as sources: the persistent form's route scratch, and its
-/// compiler's buffers in the kernel's parameter order.
+/// A block's kernel buffers the graph holds as sources: its compiler's buffers in the kernel's
+/// parameter order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MintedBuffers {
-    pub route_buf: Option<TensorId>,
     pub compiler_buffers: Vec<TensorId>,
 }
 
@@ -288,7 +287,7 @@ impl RoutedBlocks {
         }
         let mut shapes: Vec<TensorShape> = Vec::new();
         let mut kinds: Vec<LoadConst> = Vec::new();
-        let mut layout: Vec<(bool, usize)> = Vec::new();
+        let mut layout: Vec<usize> = Vec::new();
         for &g in &geometries {
             let node = scratchy_triton_splice::routed_block_kernel(g)
                 .and_then(|k| k.program())
@@ -307,32 +306,21 @@ impl RoutedBlocks {
                     .ok_or_else(|| format!("the routed block's parameter {param} states no region"))
             };
             let buffers = scratchy_triton_splice::routed_block_compiler_buffers(g)?;
-            let stated = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
-            let scratch = g.takes_route_scratch();
-            let first = stated + usize::from(scratch);
-            if scratch {
-                let (rows, cols) = frame(stated)?;
-                shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
-                kinds.push(LoadConst::KernelScratch { rows, cols });
-            }
+            let first = scratchy_triton_splice::ROUTED_BLOCK_OPERANDS.len();
             for (i, b) in buffers.iter().enumerate() {
                 let (rows, cols) = frame(first + i)?;
                 shapes.push(TensorShape { rows: Extent::lit(rows), cols: Extent::lit(cols) });
                 kinds.push(LoadConst::CompilerBuffer { contents: b.contents(), rows, cols });
             }
-            layout.push((scratch, buffers.len()));
+            layout.push(buffers.len());
         }
         let tids = insert_sources(ir, shapes);
         let mut next = 0usize;
         let mut sets: Vec<MintedBuffers> = Vec::new();
-        for &(scratch, n) in &layout {
-            let route_buf = scratch.then(|| {
-                next += 1;
-                tids[next - 1]
-            });
+        for &n in &layout {
             let compiler_buffers = tids[next..next + n].to_vec();
             next += n;
-            sets.push(MintedBuffers { route_buf, compiler_buffers });
+            sets.push(MintedBuffers { compiler_buffers });
         }
         for (driver, at) in of_driver {
             self.minted.insert(driver, sets[at].clone());
@@ -398,6 +386,19 @@ impl RoutedBlocks {
             )?;
         }
         Ok(())
+    }
+
+    /// The tensors every folded block allocates as rows of kernel blocks
+    /// ([`Self::allocate_banks`]) — the same operands, read the same way.
+    pub fn bank_tensors<F: RopeForm>(&self, ir: &SubtileIR<F>) -> Result<BTreeSet<u32>, String> {
+        let mut banks = BTreeSet::new();
+        for (&driver, nodes) in &self.by_driver {
+            let tensors = Self::operands(ir, driver, nodes)?;
+            for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
+                banks.insert(tensors.get(op).tensor.index() as u32);
+            }
+        }
+        Ok(banks)
     }
 
     /// Each minted source's load constant ([`Self::mint`]): the entries `load_consts_of_ir` lists

@@ -27,8 +27,9 @@ gathered kernel runs at one token, `_gathered_tokens`):
 * `moe_gathered` — one token: the reference's gathered form (R:394-431): the selected experts'
   blocks gathered, one batched contraction per projection.
 * `moe_persistent` — a batch: a dense route, then every expert over every token (R:483-534).
-  The route is stored expert-major, `route_buf [E, TOKENS]` (R:497), and the expert loop reads
-  expert e's row as its `[TOKENS, 1]` tile (R:506-511).
+  The reference's trips over the experts (`for_each_tile`, `tile_size=1`) are the batch axis of
+  one batched contraction per projection, and the dense route, expert-major (R:433-448, R:497),
+  weights each expert's rows.
 """
 
 import triton
@@ -132,7 +133,7 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
 
 
 @triton.jit
-def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, route_buf,  #
+def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                    E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
                    STICK: tl.constexpr):
@@ -144,48 +145,63 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out, rout
                                        block_shape=[TOKENS, H])
     p_desc = tl.make_tensor_descriptor(per_expert_scale, shape=[1, E], strides=[E, 1],
                                        block_shape=[1, E])
-    # Expert e's tiles: its rows `e·I ..` of the `gate` and `up` banks `[E·I, H]`, and its rows
-    # `e·H ..` of the `down` bank `[E·H, I]`.
-    g_tiles = tl.make_tensor_descriptor(gate, shape=[E * I, H], strides=[H, 1],
-                                        block_shape=[I, H])
-    u_tiles = tl.make_tensor_descriptor(up, shape=[E * I, H], strides=[H, 1],
-                                        block_shape=[I, H])
-    d_tiles = tl.make_tensor_descriptor(down, shape=[E * H, I], strides=[I, 1],
-                                        block_shape=[H, I])
-    r_all = tl.make_tensor_descriptor(route_buf, shape=[E, TOKENS], strides=[TOKENS, 1],
-                                      block_shape=[E, TOKENS])
-    r_row = tl.make_tensor_descriptor(route_buf, shape=[E, TOKENS], strides=[TOKENS, 1],
-                                      block_shape=[1, TOKENS])
+    # Every expert's whole block, one row per expert — the gathered form's rows (`g_rows`), all
+    # `E` of them: expert e's `[I, H]` gate and up blocks and its `[H, I]` down block.
+    g_all = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                      block_shape=[E, I * H])
+    u_all = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                      block_shape=[E, I * H])
+    d_all = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                      block_shape=[E, H * I])
     tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
+    slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
     xv = x_desc.load([0, 0])
     logits = l_desc.load([0, 0])
-    # `RouteArgsort` + `RouteTopK` (R:296-302, `torch.topk`): the `TOP_K` rounds, each taking the
-    # largest logit among the experts not yet taken, and the lowest expert holding it.
+    # `RouteArgsort` + `RouteTopK` (R:296-302, `torch.topk`): round `s` takes each row's largest
+    # logit among the experts not yet taken, and the lowest expert holding it, into slot `s` — the
+    # gathered form's rounds, every token's row at once.
     taken = tl.zeros([TOKENS, E], dtype=tl.float16)
+    top_v = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
+    indices = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
     for s in tl.static_range(TOP_K):
         free = taken == 0.0
         # In the logits' dtype, as `torch.topk` returns them: exact, each is one of the row's own
         # values or lanes.
         m = tl.max(tl.where(free, logits, float("-inf")), 1).to(logits.dtype)
         i = tl.min(tl.where(free, tl.where(logits == m[:, None], lanes, E), E), 1).to(logits.dtype)
+        top_v = tl.where(slots == s, m[:, None], top_v)
+        indices = tl.where(slots == s, i[:, None], indices)
         taken = tl.where(lanes == i[:, None], 1.0, taken)
-    # R:642-655 `_topk_probs`: the softmax over the row with the unselected experts at `-inf` IS
-    # the softmax over the selected ones (`RouteGatherScores`, `RouteScale` at the 16-bit scores,
-    # `RouteSoftmax`), in dense expert order; then `RouteExpertScale`, each expert's own scale.
-    scaled = tl.where(taken == 1.0, logits * ROUTE_SCALE, float("-inf")).to(tl.float32)
-    ex = tl.exp(scaled - tl.max(scaled, 1)[:, None])
-    route = (ex / tl.sum(ex, 1)[:, None]).to(xv.dtype) * p_desc.load([0, 0])
-    # R:497 `route.permute(1, 0, 2).contiguous()`: the route, expert-major.
-    r_all.store([0, 0], tl.trans(route))
-    # R:483-513: every expert over every token, accumulated in the activations' dtype.
-    acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
-    for e in tl.range(0, E, 1):
-        # R:526-534 `_expert_tile`, against the out-major tiles.
-        gate_out = tl.dot(xv, tl.trans(g_tiles.load([e * I, 0])), out_dtype=tl.float16)
-        up_out = tl.dot(xv, tl.trans(u_tiles.load([e * I, 0])), out_dtype=tl.float16)
-        expert_out = tl.dot(_gelu_tanh(gate_out) * up_out, tl.trans(d_tiles.load([e * H, 0])),
-                            out_dtype=tl.float16)
-        # R:504 `acc + (expert_out * route_tile)`.
-        acc = acc + expert_out * tl.reshape(r_row.load([e, 0]), [TOKENS, 1])
-    o_desc.store([0, 0], acc)
+    # `RouteGatherScores` is the values the rounds took; `RouteScale` scales the 16-bit scores;
+    # `RouteSoftmax` runs over the `TOP_K` picks.
+    scores = (top_v.to(tl.float16) * ROUTE_SCALE).to(tl.float32)
+    ex = tl.exp(scores - tl.max(scores, 1)[:, None])
+    probs = ex / tl.sum(ex, 1)[:, None]
+    # R:433-448 `_moe_persistent_routing`: the dense route, expert-major — each expert's weight
+    # for each token, the token's pick of it or 0 (R:497 `route.permute(1, 0, 2)`).
+    # The expert lanes and the per-expert scale as columns, one value per expert: the reference's
+    # own relayout of a row against the identity (R:447-448, `packed @ route_identity`).
+    expert_rows = tl.reshape(tl.reshape(lanes, [E, 1]), [E, 1, 1])
+    pes = tl.reshape(tl.reshape(p_desc.load([0, 0]), [E, 1]), [E, 1, 1])
+    chosen = tl.reshape(indices, [1, TOKENS, TOP_K]) == expert_rows
+    # `RouteExpertScale`: each pick's 16-bit weight times its expert's own scale.
+    picked = tl.reshape(probs.to(xv.dtype), [1, TOKENS, TOP_K]) * pes.to(xv.dtype)
+    route = tl.sum(tl.where(chosen, picked, 0.0), 2)  # [E, TOKENS]
+    # R:483-513: every expert over every token. The reference walks the experts one trip each
+    # (`for_each_tile`, `tile_size=1`); every trip is one batch entry of the same contraction, so
+    # each projection is ONE batched contraction over the expert axis — the device's
+    # `batchmatmul` — the token rows shared by every entry.
+    xs = tl.broadcast_to(tl.reshape(xv, [1, TOKENS, H]), [E, TOKENS, H])
+    g = tl.reshape(g_all.load([0, 0]), [E, I, H])
+    u = tl.reshape(u_all.load([0, 0]), [E, I, H])
+    dn = tl.reshape(d_all.load([0, 0]), [E, H, I])
+    # R:526-534 `_expert_tile`, against the out-major blocks.
+    gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
+    up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
+    activated = _gelu_tanh(gate_out) * up_out
+    expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
+    # R:504 `acc + expert_out * route_tile`: each expert's rows weighted by its route, summed over
+    # the experts.
+    weighted = expert_out * tl.reshape(route, [E, TOKENS, 1])
+    o_desc.store([0, 0], tl.sum(weighted, 0).to(xv.dtype))

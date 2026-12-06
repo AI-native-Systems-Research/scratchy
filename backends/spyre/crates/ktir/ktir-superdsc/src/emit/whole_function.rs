@@ -1313,6 +1313,32 @@ fn sole_reader_in<'f>(deep: &[&'f Operation<'static>], v: Ssa) -> Option<&'f Ope
     readers.next().is_none().then_some(first)
 }
 
+/// ⭐ ROWS OF KERNEL BLOCKS ARE A BATCHED CONTRACTION'S KERNEL WHERE THEY LIE — the one statement
+/// every reader of a buffer allocated as rows of `[k, n]` kernel blocks takes
+/// ([`crate::placement::RowOrder::KernelBlock`]; a gather of its rows, a load of it whole): `res`,
+/// a reshape of `b` such rows into `[b, n, k]`, read only by the `[0, 2, 1]` transpose into
+/// `[b, k, n]`. Each row's bytes ARE batch `i`'s f16 `[k, n]` kernel block, so the two shape ops
+/// move no byte. The transpose's result where `res` is that pair; `None` otherwise.
+fn kernel_block_pair(
+    f: &IRFunction<'static>,
+    res: Ssa,
+    to: &[i64],
+    block: &crate::sdsc_abstract::StickLayout,
+    b: i64,
+) -> Option<Ssa> {
+    let (bk, bn) = (block.rows as i64, block.cols as i64);
+    let deep = f.ops_deep();
+    let transpose = sole_reader_in(&deep, res).filter(|o| {
+        o.op_type == OpKind::LinalgTranspose
+            && o.attributes.iter().any(|(key, v)| {
+                matches!((key, v), (AttrKey::Permutation, Attr::IntList(p)) if *p == [0, 2, 1])
+            })
+    })?;
+    (to == [b, bn, bk] && block.df == Df::Fp16)
+        .then_some(transpose.result)
+        .flatten()
+}
+
 /// ⭐ BATCH BLOCKS SIDE BY SIDE — a reshape of `B·J` stick-major `[R, C]` blocks one after another
 /// (a batched transpose's output, `C` whole sticks, `c` the blocks' registered width) into
 /// `[B, J, R, C]`, read only by the `[0, 2, 1, 3]` transpose into `[B, R, J, C]`, read only by the
@@ -5713,6 +5739,51 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // moves-bytes gate below and claim the reframe preserved bytes nobody proved.
             let (mut from, to) = (stated_dims(f, src)?, stated_dims(f, res)?);
             let (mut from_e, to_e) = (stated_exts(k, src)?, stated_exts(k, res)?);
+            // ⭐ A KERNEL-BLOCK BANK READ WHOLE — a load of every row of a buffer allocated as rows
+            // of kernel blocks, read as the pair [`kernel_block_pair`] states: the batched
+            // contraction reads the bank's rows where they lie, as it reads a gather's landed rows
+            // (below), and the load and both shape ops move no byte.
+            if !gathered_loads.contains_key(&src)
+                && let Some(r) = region_for_operand(k, src, layout)?
+                && let Some(crate::placement::RowOrder::KernelBlock(block)) =
+                    layout.and_then(|l| l.row_order(r.tid))
+            {
+                let block_elems = (block.rows * block.cols) as i64;
+                let numel: i64 = from.iter().product();
+                let whole = (r.r_start, r.c_start) == (0, 0)
+                    && (r.r_len.get(), r.c_len.get()) == (r.v_rows.get(), r.v_cols.get())
+                    && i64::from(r.v_rows.get()) * i64::from(r.v_cols.get()) == numel;
+                let b = numel / block_elems;
+                let pair = (whole && numel % block_elems == 0)
+                    .then(|| kernel_block_pair(f, res, &to, &block, b))
+                    .flatten();
+                let (Some(t_res), Ok(rows)) = (pair, u32::try_from(b * block.rows as i64)) else {
+                    return err(format!(
+                        "{}: t{}'s rows of `[{}, {}]` kernel blocks are read as {to:?} through a \
+                         `[{}, {}]` window of its `[{}, {}]` — a bank of kernel blocks is read whole, \
+                         as the `[b, {}, {}]` f16 reshape the `[0, 2, 1]` transpose alone reads, the \
+                         batched contraction's kernel",
+                        f.name,
+                        r.tid,
+                        block.rows,
+                        block.cols,
+                        r.r_len.get(),
+                        r.c_len.get(),
+                        r.v_rows.get(),
+                        r.v_cols.get(),
+                        block.cols,
+                        block.rows
+                    ));
+                };
+                let blocks = reframed(
+                    Region { is_out: false, ..r },
+                    lit_frame([rows, block.cols as u32]),
+                );
+                batch_blocks.insert(blocks.tid, block.cols as u32);
+                inter.insert(t_res, blocks);
+                head_major_skip.insert(t_res);
+                continue;
+            }
             // A rank-1 value the frame solve holds as a COLUMN — one value per row, a reduction's
             // result — is its `[n, 1]` frame on the card, so its expand to `[n, 1]` moves no byte.
             if let (&[n], &[m, 1]) = (&from[..], &to[..])
@@ -6465,32 +6536,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     // at its own entry base and landing offset: no entry count or size is
                     // refused.
                     // ⭐ ROWS OF KERNEL BLOCKS ARE THE BATCHED CONTRACTION'S KERNEL WHERE THEY LAND —
-                    // a table allocated as rows of `[k, n]` kernel blocks
-                    // ([`crate::placement::RowOrder::KernelBlock`]), its gathered rows reshaped
-                    // `[b, n, k]` and read only by the `[0, 2, 1]` transpose into `[b, k, n]`: each
-                    // gathered row's bytes ARE batch `i`'s `[k, n]` kernel block, so the rows land
-                    // as they lie (one-stick rows, the plane's sticks in order) and the two shape
-                    // ops move no byte — the blocks a batched contraction reads ([`batch_blocks`]).
+                    // a gather of a table allocated as rows of `[k, n]` kernel blocks, read as the
+                    // pair [`kernel_block_pair`] states: the rows land as they lie (one-stick rows,
+                    // the plane's sticks in order) — the blocks a batched contraction reads
+                    // ([`batch_blocks`]).
                     if let Some(crate::placement::RowOrder::KernelBlock(block)) =
                         layout.row_order(gathers[gi].value_tid)
                     {
                         let (bk, bn) = (block.rows as i64, block.cols as i64);
-                        let deep = f.ops_deep();
-                        let transpose = sole_reader_in(&deep, res).filter(|o| {
-                            o.op_type == OpKind::LinalgTranspose
-                                && o.attributes.iter().any(|(key, v)| {
-                                    matches!(
-                                        (key, v),
-                                        (AttrKey::Permutation, Attr::IntList(p)) if *p == [0, 2, 1]
-                                    )
-                                })
-                        });
                         let b = i64::from(entries.get());
-                        let (Some(t_res), true, Some(DType::F16)) = (
-                            transpose.and_then(|t| t.result),
-                            to == [b, bn, bk],
-                            super::lower_ktir_to_superdsc::indirect_view_elem(f, g.tile),
-                        ) else {
+                        let Some(t_res) = kernel_block_pair(f, res, &to, &block, b) else {
                             return err(format!(
                                 "{}: a gather of t{}'s rows of `[{bk}, {bn}]` f16 kernel blocks is \
                                  read as {to:?} — rows of kernel blocks are read as the `[{b}, \
@@ -7755,6 +7810,28 @@ fn lower_function_folded<T: crate::collective::Tp>(
                 per_op[i] = r;
             }
         }
+        // ⭐ A SPRAY DOWN A BATCHED CONTRACTION'S BATCH AXIS IS EVERY BATCH'S ACTIVATION, READ IN
+        // PLACE — the source's whole rows sprayed `b` times down the leading axis of a `b`-batch
+        // contraction's activation: batch `i`'s `[m, k]` block IS the source, so every batch reads
+        // the source at its base ([`super::lower_ktir_to_superdsc::BatchFrame::Shared`]) and the
+        // spray is never written (the reference's expert trips each reading the same `x` rows).
+        let program = match program {
+            Lowering::BatchMatmul {
+                batch,
+                activation: super::lower_ktir_to_superdsc::BatchFrame::Flat,
+            } if bcast_axes.first().copied().flatten()
+                == Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::outer(
+                    batch.get(),
+                ))) =>
+            {
+                bcast_axes[0] = None;
+                Lowering::BatchMatmul {
+                    batch,
+                    activation: super::lower_ktir_to_superdsc::BatchFrame::Shared,
+                }
+            }
+            other => other,
+        };
         // ⭐ A SPRAY A CONTRACTION READS IS MATERIALIZED. A spray is addressing — a pointwise op
         // reads its source in the spray's mode — and a contraction has no such mode: its operand
         // is a dense tile. So the spray is written once as that tile, by the device's byte move

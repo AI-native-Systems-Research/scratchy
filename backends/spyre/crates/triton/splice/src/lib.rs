@@ -703,9 +703,9 @@ pub fn lower_all<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
     query_rows: GraphExtent,
 ) -> Result<Vec<EmittedOp<T>>, String> {
     // ── THE HEAD-NORM SANDWICH'S THREE SEATS — the split (head) is where the fused
-    // program is emitted; the flatten-back (tail) and the middle (norm) self-identify
-    // as fused-away and emit NOTHING. The match is dataflow-based
-    // ([`sandwich_at_split`]), so it is a pure function of the graph — every walk
+    // programs (one per norm reading the view) are emitted; the flatten-backs (tails) and
+    // the middles (norms) self-identify as fused-away and emit NOTHING. The match is
+    // dataflow-based ([`sandwiches_at_split`]), so it is a pure function of the graph — every walk
     // reaches the same answer at the same nodes, and any failed check falls back to
     // the byte-identical un-fused lowering (the ordinary reshape/norm rows below).
     // ⛔ THE MATCHER ACCEPTS GAINED (`Scale`/`OnePlusScale`) AND `RmsNormUnit`
@@ -718,8 +718,12 @@ pub fn lower_all<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile_
         if is_sandwich_flatten(node, ir) {
             return Ok(Vec::new());
         }
-        if let Some(sandwich) = sandwich_at_split(node, ir) {
-            return lower_sandwich_node(&sandwich);
+        if let Some(sandwiches) = sandwiches_at_split(node, ir) {
+            let mut programs = Vec::new();
+            for sandwich in &sandwiches {
+                programs.extend(lower_sandwich_node(sandwich)?);
+            }
+            return Ok(programs);
         }
     }
     if matches!(&node.op, SubOp::RmsNorm { .. } | SubOp::RmsNormUnit { .. })
@@ -835,9 +839,13 @@ fn tail_requests(query_rows: GraphExtent) -> u32 {
 //  flatten restores exactly the arrangement the split left and head window `h` of the
 //  output is the split input's columns `h·D..(h+1)·D`.
 //
-//  ⛔ EVERY CHECK IS A REFUSAL BACK TO THE UN-FUSED PATH. Any extra consumer of the
-//  split's output (a skip connection reading the flat q), any op between norm and
-//  flatten, an in-place alias (split output == flatten output), a windowed region (the
+//  A view read by SEVERAL such norms (a shared per-head K view, normalized gained for K
+//  and unit for V) folds to one windowed program per norm, every one over the original
+//  tensor: the view is bytes nobody needs once every reader of it is fused.
+//
+//  ⛔ EVERY CHECK IS A REFUSAL BACK TO THE UN-FUSED PATH. Any reader of the split's
+//  output that is not such a norm (a skip connection reading the per-head rows), any op
+//  between norm and flatten, an in-place alias (split output == flatten output), a windowed region (the
 //  splice's own addition: the kernel addresses the TENSOR BASES where the builder's
 //  `load_region` honored a region's corner) — the matcher returns `None` and all three
 //  nodes lower exactly as they did before this existed, through their ordinary rows.
@@ -905,15 +913,25 @@ fn producer_of<F: scratchy_subtile::subtile_ir::RopeForm>(
     it.next().is_none().then_some(p)
 }
 
-/// Match the sandwich AT THE SPLIT — the one position the fused program is emitted
-/// from. Both gained conventions and the unit form match: the gained forms are two
-/// entries of the same windowed body, and the door resolves the OnePlusScale form's
-/// offset off the program's own addf (the plain rmsnorm row's law), so the matcher
-/// stays a pure function of the graph for every convention.
-fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
+/// Match the sandwiches AT THE SPLIT — the one position their fused programs are
+/// emitted from. The split is a pure view (the Reshape law: the same bytes, re-read as
+/// `H` rows of `D` per row), so a per-head norm reading the WHOLE view reads exactly
+/// the split source's head windows. The view folds away when EVERY reader of it is a
+/// per-head norm whose only reader is a flatten-back restoring the source's extents —
+/// one sandwich per such norm, each its own windowed program over the split's SOURCE.
+/// One reader is the q/k norm; two are a shared per-head K view normalized twice
+/// (gained for K, unit for V). Any other reader of the view (a skip connection reading
+/// the per-head rows) means the view's bytes are needed: nothing folds, and every node
+/// lowers through its ordinary row.
+///
+/// Both gained conventions and the unit form match: the gained forms are two entries
+/// of the same windowed body, and the door resolves the OnePlusScale form's offset off
+/// the program's own addf (the plain rmsnorm row's law), so the matcher stays a pure
+/// function of the graph for every convention.
+fn sandwiches_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     node: &'a SubtileNode<F>,
     ir: &'a SubtileIR<F>,
-) -> Option<HeadNormSandwich<'a, F>> {
+) -> Option<Vec<HeadNormSandwich<'a, F>>> {
     use scratchy_subtile::subtile_ir::RowScale;
     let SubOp::Reshape {
         rows: RowScale::Times(heads),
@@ -930,11 +948,49 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
         return None;
     }
     let src = &node.inputs[0];
-    let split_out = node.output.tensor;
-    // The split's single consumer must be the per-head norm, reading the whole view.
-    let [norm] = consumers_of(ir, split_out)[..] else {
+    // ⭐ THE SPLICE'S OWN LAW, the one the builder did not need: the kernel addresses
+    // the TENSOR BASES (its descriptors bind the split's source and the flatten's
+    // output directly), where the builder's `load_region` honored a region's corner.
+    // A windowed sandwich stays un-fused — the ordinary reshape + norm + reshape rows
+    // spell it.
+    if !whole_region(ir, src) {
         return None;
-    };
+    }
+    let readers = consumers_of(ir, node.output.tensor);
+    if readers.is_empty() {
+        return None;
+    }
+    readers
+        .into_iter()
+        .map(|norm| sandwich_at_norm(node, norm, *head_dim, ir))
+        .collect()
+}
+
+/// Whether `tr` is the WHOLE of its tensor — the corner at the base and every row and
+/// column read, the one region the windowed kernel's base-bound descriptors address.
+fn whole_region<F: scratchy_subtile::subtile_ir::RopeForm>(
+    ir: &SubtileIR<F>,
+    tr: &scratchy_subtile::subtile_ir::TensorRegion,
+) -> bool {
+    let s = &ir.tensors[tr.tensor.index()];
+    tr.region.rows.start == 0
+        && tr.region.rows.len() == s.rows.len()
+        && tr.region.cols.start == 0
+        && tr.region.cols.len() == s.cols.len()
+}
+
+/// The one sandwich `norm` closes over the per-head view `split` writes: `norm` reads
+/// the whole view, and its only reader is the flatten-back restoring the split source's
+/// extents. `None` for any other reader of the view — which refuses the view's fold.
+fn sandwich_at_norm<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
+    split: &'a SubtileNode<F>,
+    norm: &'a SubtileNode<F>,
+    head_dim: u32,
+    ir: &'a SubtileIR<F>,
+) -> Option<HeadNormSandwich<'a, F>> {
+    use scratchy_subtile::subtile_ir::RowScale;
+    let src = &split.inputs[0];
+    let split_out = split.output.tensor;
     let (eps, gained, oneplus) = match &norm.op {
         SubOp::RmsNorm {
             eps,
@@ -980,26 +1036,15 @@ fn sandwich_at_split<'a, F: scratchy_subtile::subtile_ir::RopeForm>(
     {
         return None;
     }
-    // ⭐ THE SPLICE'S OWN LAW, the one the builder did not need: the kernel addresses
-    // the TENSOR BASES (its descriptors bind the split's source and the flatten's
-    // output directly), where the builder's `load_region` honored a region's corner.
-    // A windowed sandwich stays un-fused — the ordinary reshape + norm + reshape rows
-    // spell it.
-    let whole = |tr: &scratchy_subtile::subtile_ir::TensorRegion| {
-        let s = &ir.tensors[tr.tensor.index()];
-        tr.region.rows.start == 0
-            && tr.region.rows.len() == s.rows.len()
-            && tr.region.cols.start == 0
-            && tr.region.cols.len() == s.cols.len()
-    };
-    if !whole(src) || !whole(&flatten.output) || gained && !whole(&norm.inputs[1]) {
+    // The splice's base-bound law (above, for the source) for the output and gamma.
+    if !whole_region(ir, &flatten.output) || gained && !whole_region(ir, &norm.inputs[1]) {
         return None;
     }
     Some(HeadNormSandwich {
-        split: node,
+        split,
         norm,
         flatten,
-        head_dim: *head_dim,
+        head_dim,
         eps,
         gained,
         oneplus,
@@ -1015,8 +1060,9 @@ fn is_sandwich_norm<F: scratchy_subtile::subtile_ir::RopeForm>(
     let Some(x) = node.inputs.first() else {
         return false;
     };
-    producer_of(ir, x.tensor)
-        .is_some_and(|split| sandwich_at_split(split, ir).is_some_and(|s| s.norm.id == node.id))
+    producer_of(ir, x.tensor).is_some_and(|split| {
+        sandwiches_at_split(split, ir).is_some_and(|ss| ss.iter().any(|s| s.norm.id == node.id))
+    })
 }
 
 /// Whether `node` is the TAIL (flatten-back) of a sandwich — same derivation, one hop up.
@@ -1112,24 +1158,22 @@ fn lower_sandwich_node<
         constexprs,
     };
     let module = compile_kernel(src, &spec, &[1])?;
-    // The synthetic node: the NORM's op (so `mint`'s `program_stem` answers the
-    // sandwich's own `rmsnorm` stem), the SPLIT's id (the naming law), and the
-    // bindings in the kernel's parameter order — the split's source, the gamma row
-    // (gained form only), the flatten's output.
+    // The synthetic node: the NORM's op and id (so `mint` names it `rmsnorm_s{norm.id}`,
+    // the norm whose program it is — one name per sandwich, however many norms read the
+    // view), and the bindings in the kernel's parameter order — the split's source, the
+    // gamma row (gained form only), the flatten's output.
     let mut inputs = vec![*x_r];
     if *gained {
         inputs.push(norm.inputs[1]);
     }
     let synth = SubtileNode {
-        id: split.id,
+        id: norm.id,
         op: norm.op,
         inputs,
         output: *out_r,
     };
     let program = Program::WindowedRmsNorm { unit: !*gained };
     let k = mint(&synth, &module, &program, default_bindings(&synth))?;
-    // `mint` already named the node `rmsnorm_s{split.id}` (the program stem + the
-    // split's id, main's own naming law for the fused form).
     let name = k.func.name.to_string();
     let mut e = EmittedOp::bare(name);
     e.ktir = Some(k);
@@ -3017,8 +3061,8 @@ impl RoutedOperand {
     }
 }
 
-/// The block's kernel parameters the graph states, in the kernel's order; the persistent form's
-/// route scratch follows them, then the compiler's buffers.
+/// The block's kernel parameters the graph states, in the kernel's order; the compiler's buffers
+/// follow them.
 pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
     use RoutedOperand as O;
     [O::X, O::RouterLogits, O::Gate, O::Up, O::Down, O::PerExpertScale, O::Out]
@@ -3034,11 +3078,6 @@ pub const ROUTED_BLOCK_ROW_GATHERED: [RoutedOperand; 3] =
 impl RoutedBlockGeometry {
     fn gathered(&self) -> bool {
         self.tokens <= GATHERED_TOKENS
-    }
-
-    /// Whether the block's kernel takes a route scratch (the persistent form does).
-    pub fn takes_route_scratch(&self) -> bool {
-        !self.gathered()
     }
 
     /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
@@ -3079,9 +3118,6 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
     let mut pointers = Vec::new();
     for p in ROUTED_BLOCK_OPERANDS {
         pointers.push((p.name(), fixed("*fp16")?));
-    }
-    if g.takes_route_scratch() {
-        pointers.push(("route_buf", fixed("*fp16")?));
     }
     paged_kernel(
         row,
@@ -3146,12 +3182,10 @@ pub fn routed_block_compiler_buffers(
 
 /// The folded block's operands, each the graph tensor its step states — the block's input (the
 /// sort's), the router logits (the argsort's), the three expert banks (the projections' weights),
-/// the per-expert scale (`RouteExpertScale`'s), the combine's output — the persistent form's
-/// expert-major route scratch (`[experts, tokens]`, written and read by the kernel alone), and the
-/// compiler's buffers, in the kernel's parameter order.
+/// the per-expert scale (`RouteExpertScale`'s), the combine's output — and the compiler's
+/// buffers, in the kernel's parameter order.
 pub struct RoutedBlockOperands<'a> {
     pub tensors: RoutedBlockTensors<'a>,
-    pub route_buf: Option<BufferId>,
     pub compiler_buffers: &'a [BufferId],
 }
 
@@ -3184,28 +3218,17 @@ impl<'a> RoutedBlockTensors<'a> {
 
 /// ⭐ THE BLOCK SPLICED — the one program `moe.py` is, bound to the graph's tensors. The only
 /// routed-experts knowledge past the fold: which kernel entry, its constexprs, and which tensor is
-/// which parameter. A route scratch where the entry takes none, or none where it takes one, is
-/// refused by name: the entry's parameter list states which.
+/// which parameter.
 pub fn lower_routed_block<T: ktir_superdsc::collective::Tp>(
     name: String,
     g: RoutedBlockGeometry,
     o: RoutedBlockOperands<'_>,
 ) -> Result<Vec<EmittedOp<T>>, String> {
-    if g.takes_route_scratch() != o.route_buf.is_some() {
-        return Err(format!(
-            "triton splice: {name}: a {}-token routed block runs moe.py's {} form, which takes {} \
-             route scratch",
-            g.tokens,
-            if g.gathered() { "gathered" } else { "persistent" },
-            if g.gathered() { "no" } else { "a" }
-        ));
-    }
     let positional = routed_block_kernel(g)?.program()?;
     let mut bindings: Vec<BufferId> = ROUTED_BLOCK_OPERANDS
         .iter()
         .map(|&op| BufferId::new(o.tensors.get(op).tensor.index() as u32))
         .collect();
-    bindings.extend(o.route_buf);
     bindings.extend_from_slice(o.compiler_buffers);
     let k = rebind(positional, name.clone(), bindings, None)?;
     let mut e = EmittedOp::bare(name);
@@ -5733,8 +5756,8 @@ fn program_stem<F: scratchy_subtile::subtile_ir::RopeForm>(
         Program::Matmul => "matmul",
         Program::Rope => "rope",
         Program::ScalarMul => "scalarmul",
-        // ⭐ THE SANDWICH'S OWN STEM — `rmsnorm_s{split.id}` (the split's id, not the
-        // middle norm's), main's naming law for the fused per-head norm.
+        // ⭐ THE SANDWICH'S OWN STEM — `rmsnorm_s{norm.id}`, the fused per-head norm named
+        // by the norm it is.
         Program::WindowedRmsNorm { .. } => "rmsnorm",
         Program::RmsNormUnit => "rmsnormunit",
         Program::TanhSoftCap => "tanhsoftcap",

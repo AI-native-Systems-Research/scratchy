@@ -34,18 +34,9 @@ const PTRS: [&str; 7] = ["x", "router_logits", "gate", "up", "down", "per_expert
 /// `RouteScale`'s constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
 
-/// Each entry point's pointer parameters, in order: the persistent one adds its route buffer.
-fn ptrs(kernel: &str) -> Vec<&'static str> {
-    let mut p = PTRS.to_vec();
-    if kernel == "moe_persistent" {
-        p.push("route_buf");
-    }
-    p
-}
-
 fn spec(kernel: &str, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
-    for p in ptrs(kernel) {
+    for p in PTRS {
         signature.insert(p.to_string(), ArgSpec::parse("*fp16").expect("pointer spec"));
     }
     let mut constexprs = HashMap::new();
@@ -208,9 +199,6 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
         (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
         (f16b(&vec![0.0; g.tokens * g.h]), vec![g.tokens, g.h], DType::F16),
     ];
-    if kernel == "moe_persistent" {
-        bound.push((f16b(&vec![0.0; g.e * g.tokens]), vec![g.e, g.tokens], DType::F16));
-    }
     // The compiler's own index buffers (`spill_gather_indices`), from its list.
     bound.extend(compiler_buffers.iter().map(triton_numeric::bound_compiler_buffer));
     assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
@@ -281,8 +269,7 @@ fn gathered_multi_stick() {
     check("moe_gathered", Geometry { tokens: 1, h: 192, i: 128, e: 16, k: 8 }, 3);
 }
 
-/// The persistent form's fewest tokens: its expert-major route row is `TOKENS * 2` bytes against
-/// Triton's 16-byte descriptor floor (it runs only past the gathered form's 8 tokens).
+/// The persistent form at eight tokens.
 #[test]
 fn persistent_eight_tokens() {
     check("moe_persistent", Geometry { tokens: 8, ..SMALL }, 4);

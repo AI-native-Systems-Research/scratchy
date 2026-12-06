@@ -888,6 +888,11 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             _ => None,
         }
     };
+    // ⭐ A BANK ALLOCATED AS ROWS OF KERNEL BLOCKS RESERVES ITS TRUE ROW BYTES — its rows sit one
+    // after another and are never core-split ([`row_stick_bytes`]' flat-buffer law, the KV page's),
+    // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
+    // count of elements no whole number of its blocks fills.
+    let bank_tids = blocks.bank_tensors(ir).map_err(SuperDscError)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -927,6 +932,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             return rows as u64
                 * DeviceWidth::for_convert(s.cols.len()).get() as u64
                 * df.word_length() as u64;
+        }
+        if bank_tids.contains(&tid) {
+            return rows as u64 * row_stick_bytes(s.cols.len(), df);
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };

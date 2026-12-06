@@ -234,8 +234,8 @@ pub fn expert_slab() -> Case {
     )
 }
 
-/// `kernels/moe.py`'s `moe_gathered` signature: the token rows and router logits, the three staged
-/// expert pools, the output, then the geometry.
+/// `kernels/moe.py`'s signature, both entries: the token rows and router logits, the three staged
+/// expert pools, the per-expert scale, the output, then the geometry.
 const MOE: &[(&str, &str)] = &[
     ("x", "*fp16"),
     ("router_logits", "*fp16"),
@@ -244,25 +244,6 @@ const MOE: &[(&str, &str)] = &[
     ("down", "*fp16"),
     ("per_expert_scale", "*fp16"),
     ("out", "*fp16"),
-    ("TOKENS", "constexpr"),
-    ("H", "constexpr"),
-    ("I", "constexpr"),
-    ("E", "constexpr"),
-    ("TOP_K", "constexpr"),
-    ("ROUTE_SCALE", "constexpr"),
-    ("STICK", "constexpr"),
-];
-
-/// `moe_persistent`'s signature: `MOE`'s pointers, its route buffer, then the geometry.
-const MOE_PERSISTENT: &[(&str, &str)] = &[
-    ("x", "*fp16"),
-    ("router_logits", "*fp16"),
-    ("gate", "*fp16"),
-    ("up", "*fp16"),
-    ("down", "*fp16"),
-    ("per_expert_scale", "*fp16"),
-    ("out", "*fp16"),
-    ("route_buf", "*fp16"),
     ("TOKENS", "constexpr"),
     ("H", "constexpr"),
     ("I", "constexpr"),
@@ -303,10 +284,9 @@ pub fn moe_gathered_top2() -> Case {
     moe_case("moe_gathered_top2", "moe_gathered", MOE, 1, 2)
 }
 
-/// The persistent entry point at eight tokens, its fewest (its expert-major route row must be 16
-/// bytes, Triton's descriptor floor).
+/// The persistent entry point at eight tokens.
 pub fn moe_persistent() -> Case {
-    moe_case("moe_persistent", "moe_persistent", MOE_PERSISTENT, 8, 8)
+    moe_case("moe_persistent", "moe_persistent", MOE, 8, 8)
 }
 
 /// `kernels/moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route.

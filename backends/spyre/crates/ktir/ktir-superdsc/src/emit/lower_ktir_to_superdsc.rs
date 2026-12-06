@@ -4077,7 +4077,10 @@ fn sprays_outermost(bcast: &[Option<BcastAxis>]) -> bool {
 /// * a `Tile` source of `mb` rows: per spray `j`, the dense operands and the output at rows
 ///   `j · mb..(j + 1) · mb`, the source's own rows read as a dense operand ([`In::sliced`]);
 /// * a `RowScalars` source: per spray `j`, its one stick per row read as a per-row scalar
-///   ([`In::col_at`], main's per-head-block reduced scalar).
+///   ([`In::col_at`], main's per-head-block reduced scalar);
+/// * a `Col` operand — one value per OUTPUT row, every row of the op's: per spray `j`, its own
+///   rows `j · mb..(j + 1) · mb`, one stick a row, read as that op's per-row scalars
+///   ([`In::col_at`]).
 fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     req: BcastReq<'_>,
     (y, rows_e): (u32, Extent),
@@ -4120,6 +4123,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                 of: SprayOf::RowScalars,
                 count,
             })) if *count == y => (mb, 1),
+            Some(BcastAxis::Col) => (rows, 1),
             Some(other) => {
                 return err(format!(
                     "{what} {name}: input {i} t{} is a {other:?} operand beside an outer spray of \
@@ -4160,7 +4164,8 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             Some(BcastAxis::Y(Spray {
                 of: SprayOf::RowScalars,
                 ..
-            })) => rb(&x.name(), x.v_rows.get(), stick),
+            }))
+            | Some(BcastAxis::Col) => rb(&x.name(), x.v_rows.get(), stick),
             _ => rb(
                 &x.name(),
                 x.v_rows.get(),
@@ -4176,9 +4181,10 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
     };
     let mut ops = Vec::new();
     let row_vector = mb == 1
-        && bcast
-            .iter()
-            .all(|b| !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars));
+        && bcast.iter().all(|b| {
+            !matches!(b, Some(BcastAxis::Y(sp)) if sp.of == SprayOf::RowScalars)
+                && *b != Some(BcastAxis::Col)
+        });
     if row_vector {
         let tile_op = pointwise_tile_op_df(rows_e, Extent::lit(stick), Extent::lit(1), n_in, df);
         for c in 0..columns {
@@ -4227,6 +4233,7 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
                         of: SprayOf::RowScalars,
                         ..
                     })) => In::col_at(h, at(x, 0, 0)).ew(),
+                    Some(BcastAxis::Col) => In::col_at(h, at(x, 0, j * mb)).ew(),
                     _ => In::sliced(h, at(x, c, j * mb)).ew(),
                 })
                 .collect();
@@ -6742,10 +6749,13 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // one per batch.
     let kernel_batches = match activation {
         BatchFrame::HeadsInner { fold } => fold.kv_heads(),
-        BatchFrame::Flat | BatchFrame::Blocks => batch,
+        BatchFrame::Flat | BatchFrame::Blocks | BatchFrame::Shared => batch,
     };
+    // The activation's own block count: a shared activation is one block every batch reads.
+    let shared = activation == BatchFrame::Shared;
+    let a_batches = if shared { 1 } else { batch };
     if batch == 0
-        || !a.v_rows.get().is_multiple_of(batch)
+        || !a.v_rows.get().is_multiple_of(a_batches)
         || !w.v_rows.get().is_multiple_of(kernel_batches)
     {
         return err(format!(
@@ -6759,7 +6769,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             w.v_cols.get()
         ));
     }
-    let (m, k, n) = (a.v_rows.get() / batch, a.v_cols.get(), w.v_cols.get());
+    let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
     if w.v_rows.get() / kernel_batches != k
         || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
@@ -6786,7 +6796,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // `[b, m, k] × [b, k, n] → [b, m, n]`, each extent the region's it is read from.
     let dims = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::BatchDims {
         batch: batch_e,
-        m: a.v_rows.per(batch_e),
+        m: if shared { a.v_rows } else { a.v_rows.per(batch_e) },
         n: out.v_cols,
         k: a.v_cols,
     };
@@ -6857,23 +6867,26 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         )?]);
     }
     let (a_h, w_h, o_h) = (
-        rb(&a.name(), rows, k),
+        rb(&a.name(), if shared { m } else { rows }, k),
         Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
         rb(&out.name(), rows, n),
     );
-    // One contraction per batch, its activation the flat frame's rows or its own block.
-    let flat = match activation {
-        BatchFrame::Flat => true,
-        BatchFrame::Blocks => false,
+    // One contraction per batch, its activation the flat frame's rows, its own block, or the one
+    // block every batch shares: the activation's rows and batch `i`'s offset into them.
+    let a_at = |i: u32| match activation {
+        BatchFrame::Flat => Ok((rows, i * m * stick)),
+        BatchFrame::Blocks => Ok((m, i * m * k)),
+        BatchFrame::Shared => Ok((m, 0)),
         BatchFrame::HeadsInner { .. } => {
             return err(format!(
                 "{name}: a query-row-major activation has no per-batch rows of its own"
-            ));
+            ))
         }
     };
     let mut ops = Vec::with_capacity(batch as usize);
     for i in 0..batch {
         use crate::ir::bridge::tiled_op_sdsc_op::{RowsOperand, RowsShape, assemble_matmul_rows};
+        let (a_rows, a_off) = a_at(i)?;
         ops.push(
             assemble_matmul_rows(
                 &format!("bmm{i}_o{}", out.tid),
@@ -6882,11 +6895,11 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                     n: MatN::of_declared_features(dims.n),
                     k: MatK::of_declared_features(dims.k),
                     rows,
-                    a_rows: if flat { rows } else { m },
+                    a_rows,
                 },
                 RowsOperand {
                     h: &a_h,
-                    off: if flat { i * m * stick } else { i * m * k },
+                    off: a_off,
                 },
                 RowsOperand {
                     h: &w_h,
@@ -6916,6 +6929,10 @@ pub enum BatchFrame {
     /// The blocks one after another: block `i` the stick-major `[r, c]` run at `i·r·c` (a page read
     /// `[kv, block, 128]`, permuted per kv head).
     Blocks,
+    /// ONE stick-major `[r, c]` block every batch reads: a source sprayed down the batch axis
+    /// (`[r, c] → [b, r, c]`, [`BcastAxis::Y`] of [`Spray::outer`]`(b)`) — batch `i`'s rows ARE the
+    /// source's rows, so each batch reads the source at its base and the spray is never written.
+    Shared,
     /// The query-row-major frame of the prompt trip ([`crate::placement::WalkDivision::HeadsInner`]):
     /// the stick-major flat frame `[r·b, c]` with batch `i`'s row `p` at flat row `p·b + i`, every
     /// batch's row `p` together — read and written by the row-split contraction

@@ -1098,7 +1098,6 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             g,
             scratchy_triton_splice::RoutedBlockOperands {
                 tensors,
-                route_buf: minted.route_buf.map(buffer),
                 compiler_buffers: &compiler_buffers,
             },
         )
