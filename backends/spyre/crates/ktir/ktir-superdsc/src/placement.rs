@@ -373,11 +373,11 @@ pub struct BundleLayout {
     pub lx_planned: std::cell::RefCell<std::collections::BTreeMap<PlaceId, LxPin>>,
     /// ⭐ THE PLANNER'S PROBE — `Some` while [`crate::emit::lx_plan`] lowers a function on a copy of
     /// this layout to learn how every op slices every tensor: each op's per-core slices land in the
-    /// log ([`LxTouch`]), and a pointwise op divides as it will once an operand of it is core-local
-    /// ([`Self::pointwise_core_local`]), so the slices the plan reads are the ones the real lowering
-    /// emits. `None` on every real lowering.
+    /// log ([`LxTouch`]), and a pointwise op divides as it will once an operand of it is a pin binding
+    /// the probe's division ([`LxProbe::binds`], [`Self::pointwise_core_local`]), so the slices the
+    /// plan reads are the ones the real lowering emits. `None` on every real lowering.
     #[serde(skip)]
-    pub lx_probe: std::cell::RefCell<Option<Vec<LxTouch>>>,
+    pub lx_probe: std::cell::RefCell<Option<LxProbe>>,
     /// ⭐ THE SCRATCHPAD PLAN'S DIVISION — `Some` while a program is lowered under a plan
     /// that divides its elementwise and reduce ops into row groups, one a core
     /// ([`crate::work::EwDivision::Groups`]); `None` otherwise. [`Self::ew_law`] and
@@ -592,8 +592,9 @@ pub struct LxAlloc {
     /// CORE-LOCAL tensor this is ONE core's slice, not the tensor.
     pub sizes: std::collections::BTreeMap<String, u64>,
     /// The names declared CORE-LOCAL ([`BundleLayout::synth_lx_core_local`]): each core holds only its
-    /// own work slice at the pin, so they are readable only under the work division that wrote them.
-    pub core_local: std::collections::BTreeSet<String>,
+    /// own work slice at the pin, so they are readable only under the work division that wrote them —
+    /// the one each binds ([`PinDivision`]).
+    pub core_local: std::collections::BTreeMap<String, PinDivision>,
     /// The work division the first op to touch each core-local tensor used, as a comparable
     /// signature ([`BundleLayout::record_lx_division`]). Every later op must match it.
     pub divisions: std::collections::BTreeMap<String, String>,
@@ -614,7 +615,7 @@ impl Default for LxAlloc {
             op_local: std::collections::BTreeSet::new(),
             map: std::collections::BTreeMap::new(),
             sizes: std::collections::BTreeMap::new(),
-            core_local: std::collections::BTreeSet::new(),
+            core_local: std::collections::BTreeMap::new(),
             divisions: std::collections::BTreeMap::new(),
             full_sizes: std::collections::BTreeMap::new(),
         }
@@ -718,6 +719,21 @@ impl LxScope {
 pub struct LxPin {
     pub per_core: u64,
     pub at: u64,
+    pub binds: PinDivision,
+}
+
+/// ⭐ THE DIVISION A CORE-LOCAL PIN BINDS — what touching it does to an elementwise op under the law
+/// ([`crate::work::EwDivision::resolve`]). Core `c`'s slice is whatever core `c`'s producer wrote, so
+/// every op touching a pin divides as the pin was laid out ([`BundleLayout::record_lx_division`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinDivision {
+    /// Laid out rows first: every elementwise op under the law that touches it divides rows first, as
+    /// the row reductions beside it do — a form's pin, a program plan's, and a bundle value whose ops
+    /// agree on no other division.
+    RowsFirst,
+    /// Laid out under the division its ops' law takes without it: touching it changes no op's
+    /// division, so keeping it only removes its HBM round trip.
+    Own,
 }
 
 /// The bytes one scratchpad plan holds in the core-local pin window, `[base, end)`: reserved before
@@ -796,6 +812,24 @@ fn core_local_window(layout: StickLayout, off_elems: u64, rows: u32, cols: u32) 
         && (layout.rows as u64).is_multiple_of(u64::from(rows))
         && off_elems.is_multiple_of(block);
     off_elems == 0 || plane_window || row_block
+}
+
+/// One probe of the scratchpad planner ([`BundleLayout::lx_probe`]): the lowering it runs takes every
+/// candidate as a pin binding `binds`, and `log` is how each op then slices each tensor.
+#[derive(Clone, Debug)]
+pub struct LxProbe {
+    pub binds: PinDivision,
+    pub log: Vec<LxTouch>,
+}
+
+impl LxProbe {
+    /// A probe whose candidates bind `binds`, with nothing logged yet.
+    pub fn binding(binds: PinDivision) -> LxProbe {
+        LxProbe {
+            binds,
+            log: Vec::new(),
+        }
+    }
 }
 
 /// One op's touch of one tensor, as the planner's probe records it ([`BundleLayout::lx_probe`]): how
@@ -1289,10 +1323,15 @@ impl BundleLayout {
     }
 
     /// Whether a pointwise op over `names` (its output and inputs) divides as a core-local op does:
-    /// when one of them is core-local in LX, or while the planner's probe runs
-    /// ([`Self::lx_probe`]), which must see the division the op takes once one is.
+    /// when one of them is a pin binding rows first ([`PinDivision::RowsFirst`]), or while a probe
+    /// for such pins runs ([`Self::lx_probe`]), which must see the division the op takes once one is.
+    /// A pin binding its ops' own division ([`PinDivision::Own`]) leaves the op's division as it is.
     pub fn pointwise_core_local<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> bool {
-        self.lx_probe.borrow().is_some() || names.into_iter().any(|n| self.lx_core_local(n))
+        let rows_first = Some(PinDivision::RowsFirst);
+        self.lx_probe.borrow().as_ref().map(|p| p.binds) == rows_first
+            || names
+                .into_iter()
+                .any(|n| self.lx.borrow().core_local.get(n).copied() == rows_first)
     }
 
     /// The division an elementwise op under the law takes: the scratchpad plan's row groups while it
@@ -1315,8 +1354,8 @@ impl BundleLayout {
 
     /// Log one op's touch of one tensor while the planner's probe runs; a no-op otherwise.
     pub fn note_lx_touch(&self, op: &str, tensor: &str, share: LxShare) {
-        if let Some(log) = self.lx_probe.borrow_mut().as_mut() {
-            log.push(LxTouch {
+        if let Some(probe) = self.lx_probe.borrow_mut().as_mut() {
+            probe.log.push(LxTouch {
                 op: op.to_string(),
                 tensor: tensor.to_string(),
                 share,
@@ -1472,7 +1511,7 @@ impl BundleLayout {
         a.peak = a.peak.max(a.next);
         a.map.insert(name.clone(), o);
         a.sizes.insert(name.clone(), fp);
-        a.core_local.insert(name);
+        a.core_local.insert(name, PinDivision::RowsFirst);
     }
 
     /// Reserve `bytes` of the core-local pin window for one scratchpad plan and return them: the
@@ -1575,7 +1614,7 @@ impl BundleLayout {
         );
         a.map.insert(name.clone(), pin.at);
         a.sizes.insert(name.clone(), fp);
-        a.core_local.insert(name);
+        a.core_local.insert(name, pin.binds);
     }
 
     /// The op-local slot bytes reserved so far — one slot per footprint class
@@ -1633,7 +1672,7 @@ impl BundleLayout {
 
     /// Whether `name` is LX-resident CORE-LOCALLY ([`Self::synth_lx_core_local`]).
     pub fn lx_core_local(&self, name: &str) -> bool {
-        self.lx.borrow().core_local.contains(name)
+        self.lx.borrow().core_local.contains_key(name)
     }
 
     /// ⭐ THE OP-LOCAL PIN TABLE — one row per shared-slot pin, `(name, class bytes, slot address)`,

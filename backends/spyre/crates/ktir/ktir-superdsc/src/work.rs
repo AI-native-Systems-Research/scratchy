@@ -649,11 +649,14 @@ impl EwDivision {
     /// The concrete division. [`Self::Law`] resolves on the operands: `stick_major` is the builder's own
     /// rank-2 stick-major presentation decision — the SAME value that picks the operands' layout, so the
     /// layout and the division cannot disagree — and `core_local` is whether any operand is a core-local
-    /// LX pin. Such a tensor's division is its PRODUCER's, held by `emit_sdsc_tiled`'s read law and sized
-    /// by [`crate::emit::pointwise_untiled_slice_bytes`], so an op touching one under the law keeps the
-    /// rows-first division those were laid out under. A pin laid out under a stated division is sized
-    /// under that division instead ([`crate::emit::pointwise_untiled_slice_bytes_divided`]), and its ops
-    /// state it. The two concrete divisions resolve to themselves.
+    /// LX pin laid out rows first ([`crate::placement::PinDivision::RowsFirst`]). Such a tensor's
+    /// division is its PRODUCER's, held by `emit_sdsc_tiled`'s read law and sized by
+    /// [`crate::emit::pointwise_untiled_slice_bytes`], so an op touching one under the law keeps the
+    /// rows-first division those were laid out under. A pin laid out under its ops' own division
+    /// ([`crate::placement::PinDivision::Own`]) leaves this resolution as it is. A pin laid out
+    /// under a stated division is sized under that division instead
+    /// ([`crate::emit::pointwise_untiled_slice_bytes_divided`]), and its ops state it. The two
+    /// concrete divisions resolve to themselves.
     pub const fn resolve(self, stick_major: bool, core_local: bool) -> EwDivision {
         match self {
             EwDivision::Law if stick_major && !core_local => EwDivision::SticksFirst,
