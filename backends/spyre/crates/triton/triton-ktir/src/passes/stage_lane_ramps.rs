@@ -58,13 +58,18 @@ fn split_shared_ramps(module: &mut Module) {
             let mut at = path.clone();
             loop {
                 let last = shape_ops.last().unwrap_or(&head);
-                let Some(&v) = last.results.first() else { break };
+                let Some(&v) = last.results.first() else {
+                    break;
+                };
                 let readers = readers_of(module, v);
                 if readers.len() > 1 {
                     found = Some((head.clone(), shape_ops.clone(), at.clone(), v, readers));
                     break;
                 }
-                match readers.first().and_then(|p| walk::at(module, p).map(|o| (p, o))) {
+                match readers
+                    .first()
+                    .and_then(|p| walk::at(module, p).map(|o| (p, o)))
+                {
                     Some((p, o)) if matches!(o.kind, OpKind::TtExpandDims | OpKind::TtReshape) => {
                         shape_ops.push(o.clone());
                         at = p.clone();
@@ -76,8 +81,12 @@ fn split_shared_ramps(module: &mut Module) {
                 break;
             }
         }
-        let Some((head, shape_ops, at, shared, readers)) = found else { return };
-        let chain: Vec<Op> = std::iter::once(head.clone()).chain(shape_ops.iter().cloned()).collect();
+        let Some((head, shape_ops, at, shared, readers)) = found else {
+            return;
+        };
+        let chain: Vec<Op> = std::iter::once(head.clone())
+            .chain(shape_ops.iter().cloned())
+            .collect();
         let mut inserted = vec![shape_ops.last().unwrap_or(&head).clone()];
         for reader in readers.iter().skip(1) {
             // A fresh copy of the whole chain, each op reading the previous copy's result.
@@ -113,7 +122,9 @@ pub fn run(module: &mut Module) -> Result<()> {
     let ramps: Vec<(walk::OpPath, Op)> = walk::paths(module)
         .into_iter()
         .filter_map(|p| {
-            let o = walk::at(module, &p).filter(|o| o.kind == OpKind::TtMakeRange)?.clone();
+            let o = walk::at(module, &p)
+                .filter(|o| o.kind == OpKind::TtMakeRange)?
+                .clone();
             Some((p, o))
         })
         .collect();
@@ -125,9 +136,13 @@ pub fn run(module: &mut Module) -> Result<()> {
             Some(Attr::Int(i)) => Some(*i),
             _ => None,
         };
-        let (Some(start), Some(end), Some(&result)) = (bound("start"), bound("end"), op.results.first())
+        let (Some(start), Some(end), Some(&result)) =
+            (bound("start"), bound("end"), op.results.first())
         else {
-            return Err(Refusal::new(PASS, "tt.make_range states no `start`, `end` or result"));
+            return Err(Refusal::new(
+                PASS,
+                "tt.make_range states no `start`, `end` or result",
+            ));
         };
         let Some(int_ramp) = LaneRamp::new(start, end) else {
             return Err(Refusal::new(
@@ -143,7 +158,9 @@ pub fn run(module: &mut Module) -> Result<()> {
         // is exact, the buffer holds the float values and the load IS the convert's result.
         let sole_reader = |v: Ssa| -> Option<(walk::OpPath, Op)> {
             let mut r = walk::paths(module).into_iter().filter_map(|p| {
-                let o = walk::at(module, &p).filter(|o| o.operands.contains(&v))?.clone();
+                let o = walk::at(module, &p)
+                    .filter(|o| o.operands.contains(&v))?
+                    .clone();
                 Some((p, o))
             });
             match (r.next(), r.next()) {
@@ -191,7 +208,9 @@ pub fn run(module: &mut Module) -> Result<()> {
         };
         // The buffer is the ramp's lanes, row-major under `dims`: each extent and its
         // row-major stride, one zero offset per axis.
-        let strides: Vec<i64> = (0..dims.len()).map(|i| dims[i + 1..].iter().product()).collect();
+        let strides: Vec<i64> = (0..dims.len())
+            .map(|i| dims[i + 1..].iter().product())
+            .collect();
         let c0 = module.fresh_named("c0");
         let mut staged = vec![constant(c0, DType::I32, 0)];
         let mut extent_ssas = Vec::new();
@@ -210,12 +229,28 @@ pub fn run(module: &mut Module) -> Result<()> {
         module.described.insert(desc, Shape::from(dims.clone()));
         staged.push(
             Op::new(OpKind::TtMakeTensorDescriptor)
-                .with_result(desc, IrType::TensorDesc { dims: Shape::from(dims.clone()), elem: desc_elem })
-                .with_operands(std::iter::once(buffer).chain(extent_ssas).chain(stride_ssas)),
+                .with_result(
+                    desc,
+                    IrType::TensorDesc {
+                        dims: Shape::from(dims.clone()),
+                        elem: desc_elem,
+                    },
+                )
+                .with_operands(
+                    std::iter::once(buffer)
+                        .chain(extent_ssas)
+                        .chain(stride_ssas),
+                ),
         );
         staged.push(
             Op::new(OpKind::TtDescriptorLoad)
-                .with_result(read_as, IrType::Tensor { dims: Shape::from(dims.clone()), elem })
+                .with_result(
+                    read_as,
+                    IrType::Tensor {
+                        dims: Shape::from(dims.clone()),
+                        elem,
+                    },
+                )
                 .with_operands(std::iter::once(desc).chain(dims.iter().map(|_| c0))),
         );
         edits.push((path, staged));
@@ -233,11 +268,18 @@ pub fn run(module: &mut Module) -> Result<()> {
     };
     let args = &mut func.regions[0].args;
     for &(param, ramp) in &appended {
-        args.push((param, IrType::Ptr { elem: ramp.elem().map_or(DType::I32, FloatElem::dtype) }));
+        args.push((
+            param,
+            IrType::Ptr {
+                elem: ramp.elem().map_or(DType::I32, FloatElem::dtype),
+            },
+        ));
     }
     walk::splice_many(module, edits);
-    module
-        .compiler_buffers
-        .extend(appended.into_iter().map(|(param, ramp)| CompilerBuffer::lanes(param, ramp)));
+    module.compiler_buffers.extend(
+        appended
+            .into_iter()
+            .map(|(param, ramp)| CompilerBuffer::lanes(param, ramp)),
+    );
     Ok(())
 }

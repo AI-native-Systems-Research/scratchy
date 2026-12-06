@@ -42,7 +42,12 @@ pub fn run(module: &mut Module) -> Result<()> {
         .into_iter()
         .filter_map(|p| {
             let o = walk::at(module, &p)
-                .filter(|o| matches!(o.kind, OpKind::TtDescriptorGather | OpKind::TtDescriptorScatter))?
+                .filter(|o| {
+                    matches!(
+                        o.kind,
+                        OpKind::TtDescriptorGather | OpKind::TtDescriptorScatter
+                    )
+                })?
                 .clone();
             Some((p, o))
         })
@@ -53,12 +58,19 @@ pub fn run(module: &mut Module) -> Result<()> {
     // and its load, and every later gather of the SAME value reads those ids — a value is written
     // once, wherever many gathers read it (one id selecting the rows of several tables alike).
     // Keyed by the value, where the first placement was made and the ids it loaded.
-    let mut homes: std::collections::HashMap<Ssa, (walk::OpPath, Ssa)> = std::collections::HashMap::new();
+    let mut homes: std::collections::HashMap<Ssa, (walk::OpPath, Ssa)> =
+        std::collections::HashMap::new();
     for (path, op) in indexed {
         let Some(&x) = op.operands.get(1) else {
-            return Err(Refusal::new(PASS, format!("{} with no x_offsets operand", op.kind.spelling())));
+            return Err(Refusal::new(
+                PASS,
+                format!("{} with no x_offsets operand", op.kind.spelling()),
+            ));
         };
-        if module.def_of(x).is_some_and(|d| d.kind == OpKind::TtDescriptorLoad) {
+        if module
+            .def_of(x)
+            .is_some_and(|d| d.kind == OpKind::TtDescriptorLoad)
+        {
             continue;
         }
         if let Some((first, ids)) = homes.get(&x) {
@@ -128,12 +140,21 @@ pub fn run(module: &mut Module) -> Result<()> {
                 Op::new(OpKind::TtMakeTensorDescriptor)
                     .with_result(
                         desc,
-                        IrType::TensorDesc { dims: Shape::from(vec![entries]), elem: DType::SI32 },
+                        IrType::TensorDesc {
+                            dims: Shape::from(vec![entries]),
+                            elem: DType::SI32,
+                        },
                     )
                     .with_operands([buffer, c_n, c1]),
                 Op::new(OpKind::TtDescriptorStore).with_operands([desc, c0, x]),
                 Op::new(OpKind::TtDescriptorLoad)
-                    .with_result(ids, IrType::Tensor { dims: Shape::from(vec![entries]), elem: DType::I32 })
+                    .with_result(
+                        ids,
+                        IrType::Tensor {
+                            dims: Shape::from(vec![entries]),
+                            elem: DType::I32,
+                        },
+                    )
                     .with_operands([desc, c0]),
                 rewritten,
             ],

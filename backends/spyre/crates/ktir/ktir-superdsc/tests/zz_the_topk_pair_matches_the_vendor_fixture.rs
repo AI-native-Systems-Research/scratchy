@@ -258,8 +258,24 @@ fn the_generic_op_keeps_the_truthy_string_and_the_omitted_row() {
 fn the_split_is_the_ring_first_then_token_sticks() {
     // (candidates, slots, tokens, expect ring, expect y split, expect cores, label)
     const SWEEP: &[(u32, u32, u32, u64, u64, u64, &str)] = &[
-        (64, 8, 64, 8, 1, 8, "the fixtures' own geometry — the ring verbatim, one stick"),
-        (128, 32, 64, 32, 1, 32, "the most slots a ring of the cores holds"),
+        (
+            64,
+            8,
+            64,
+            8,
+            1,
+            8,
+            "the fixtures' own geometry — the ring verbatim, one stick",
+        ),
+        (
+            128,
+            32,
+            64,
+            32,
+            1,
+            32,
+            "the most slots a ring of the cores holds",
+        ),
         (128, 8, 128, 8, 2, 16, "two sticks split — 16 cores"),
         (
             128,

@@ -29,7 +29,15 @@ struct Geometry {
     k: usize,
 }
 
-const PTRS: [&str; 7] = ["x", "router_logits", "gate", "up", "down", "per_expert_scale", "out"];
+const PTRS: [&str; 7] = [
+    "x",
+    "router_logits",
+    "gate",
+    "up",
+    "down",
+    "per_expert_scale",
+    "out",
+];
 
 /// `RouteScale`'s constant (a softmax temperature), as the op states it.
 const ROUTE_SCALE: f64 = 0.25;
@@ -37,7 +45,10 @@ const ROUTE_SCALE: f64 = 0.25;
 fn spec(kernel: &str, g: Geometry) -> KernelSpec {
     let mut signature = HashMap::new();
     for p in PTRS {
-        signature.insert(p.to_string(), ArgSpec::parse("*fp16").expect("pointer spec"));
+        signature.insert(
+            p.to_string(),
+            ArgSpec::parse("*fp16").expect("pointer spec"),
+        );
     }
     let mut constexprs = HashMap::new();
     for (k, v) in [
@@ -47,29 +58,47 @@ fn spec(kernel: &str, g: Geometry) -> KernelSpec {
         ("E", g.e),
         ("TOP_K", g.k),
     ] {
-        signature.insert(k.to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+        signature.insert(
+            k.to_string(),
+            ArgSpec::parse("constexpr").expect("constexpr"),
+        );
         constexprs.insert(k.to_string(), Val::Int(v as i128));
     }
-    signature.insert("ROUTE_SCALE".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+    signature.insert(
+        "ROUTE_SCALE".to_string(),
+        ArgSpec::parse("constexpr").expect("constexpr"),
+    );
     constexprs.insert("ROUTE_SCALE".to_string(), Val::Float(ROUTE_SCALE));
     // The device's fp16 stick, as the splice binds it.
-    signature.insert("STICK".to_string(), ArgSpec::parse("constexpr").expect("constexpr"));
+    signature.insert(
+        "STICK".to_string(),
+        ArgSpec::parse("constexpr").expect("constexpr"),
+    );
     constexprs.insert(
         "STICK".to_string(),
         Val::Int(i128::from(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK)),
     );
-    KernelSpec { kernel: kernel.to_string(), signature, constexprs, file: "moe.py".to_string() }
+    KernelSpec {
+        kernel: kernel.to_string(),
+        signature,
+        constexprs,
+        file: "moe.py".to_string(),
+    }
 }
 
 /// The lowered kernel and the buffers the compiler appended to its parameters.
-fn lowered(kernel: &str, g: Geometry) -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
+fn lowered(
+    kernel: &str,
+    g: Geometry,
+) -> (IRFunction<'static>, Vec<triton_ktir::ir::CompilerBuffer>) {
     let mut tt = codegen::compile(SRC, &spec(kernel, g), Target::spyre())
         .unwrap_or_else(|e| panic!("codegen refused the kernel: {e}"));
     opt::make_ttir(&mut tt).unwrap_or_else(|e| panic!("make_ttir refused: {e}"));
     let mut m =
         triton_ktir::from_ttir::convert(&tt).unwrap_or_else(|e| panic!("from_ttir refused: {e}"));
     triton_ktir::make_ktir(&mut m, &[1]).unwrap_or_else(|e| panic!("make_ktir refused: {e}"));
-    triton_ktir::passes::to_ktir::run(&mut m, &[1]).unwrap_or_else(|e| panic!("to_ktir refused: {e}"));
+    triton_ktir::passes::to_ktir::run(&mut m, &[1])
+        .unwrap_or_else(|e| panic!("to_ktir refused: {e}"));
     let f = triton_ktir::passes::to_ktir_emit::lower(&m, Arena::global())
         .unwrap_or_else(|e| panic!("to_ktir_emit refused: {e}"));
     (f, m.compiler_buffers.clone())
@@ -84,7 +113,10 @@ fn f16(v: f64) -> f64 {
 struct Lcg(u64);
 impl Lcg {
     fn next(&mut self, scale: f64) -> f64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let u = ((self.0 >> 11) as f64) / ((1u64 << 53) as f64);
         f16((2.0 * u - 1.0) * scale)
     }
@@ -144,7 +176,10 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
     let mut out = vec![0.0; tokens * h];
     for t in 0..tokens {
         let l: Vec<f64> = ktir_core::codec::f16_units_to_f32(&ktir_core::codec::f32_to_f16_units(
-            &c.logits[t * e..(t + 1) * e].iter().map(|&v| v as f32).collect::<Vec<_>>(),
+            &c.logits[t * e..(t + 1) * e]
+                .iter()
+                .map(|&v| v as f32)
+                .collect::<Vec<_>>(),
         ))
         .into_iter()
         .map(f64::from)
@@ -188,8 +223,9 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
     let g = c.g;
     let (f, compiler_buffers) = lowered(kernel, g);
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
-    let f16b =
-        |v: &[f64]| ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16);
+    let f16b = |v: &[f64]| {
+        ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
+    };
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
         (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
@@ -197,25 +233,48 @@ fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
         (f16b(&c.bank(g.i)), vec![g.e, g.i * g.h], DType::F16),
         (f16b(&c.down_proj), vec![g.e, g.h * g.i], DType::F16),
         (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
-        (f16b(&vec![0.0; g.tokens * g.h]), vec![g.tokens, g.h], DType::F16),
+        (
+            f16b(&vec![0.0; g.tokens * g.h]),
+            vec![g.tokens, g.h],
+            DType::F16,
+        ),
     ];
     // The compiler's own index buffers (`spill_gather_indices`), from its list.
-    bound.extend(compiler_buffers.iter().map(triton_numeric::bound_compiler_buffer));
-    assert_eq!(bound.len(), params.len(), "every parameter is bound, each exactly once");
+    bound.extend(
+        compiler_buffers
+            .iter()
+            .map(triton_numeric::bound_compiler_buffer),
+    );
+    assert_eq!(
+        bound.len(),
+        params.len(),
+        "every parameter is bound, each exactly once"
+    );
     let args: Vec<(ktir_core::ir::Ssa, Arg)> = params
         .iter()
         .zip(bound)
         .map(|(&ssa, (data, shape, dtype))| (ssa, Arg::TensorBytes { data, shape, dtype }))
         .collect();
-    let (raw, _latency) =
-        ktir_emulator::interpreter::execute_function_with_latency(&f, &args, HardwareConfig::default())
-            .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
-    raw.get(&params[6]).expect("`out` is written").data.iter().map(|&v| v as f64).collect()
+    let (raw, _latency) = ktir_emulator::interpreter::execute_function_with_latency(
+        &f,
+        &args,
+        HardwareConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("the emulator refused the kernel: {e}"));
+    raw.get(&params[6])
+        .expect("`out` is written")
+        .data
+        .iter()
+        .map(|&v| v as f64)
+        .collect()
 }
 
 fn worst(got: &[f64], want: &[f64]) -> f64 {
     let scale = want.iter().fold(0.0f64, |a, v| a.max(v.abs())).max(1e-3);
-    got.iter().zip(want).map(|(g, w)| (g - w).abs() / scale).fold(0.0, f64::max)
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| (g - w).abs() / scale)
+        .fold(0.0, f64::max)
 }
 
 /// THE TOLERANCE, from the kernel's arithmetic: products, contraction results and the gelu are
@@ -233,12 +292,24 @@ fn check(kernel: &str, g: Geometry, seed: u64) {
         "{kernel} T={} H={} I={} E={} K={}: worst {err:.3e}, control {control:.3e}",
         g.tokens, g.h, g.i, g.e, g.k
     );
-    assert!(err < TOLERANCE, "differs from the reference by {err:.3e} of the output scale");
-    assert!(control > 10.0 * TOLERANCE, "the control is only {control:.3e} away");
+    assert!(
+        err < TOLERANCE,
+        "differs from the reference by {err:.3e} of the output scale"
+    );
+    assert!(
+        control > 10.0 * TOLERANCE,
+        "the control is only {control:.3e} away"
+    );
 }
 
 /// The small geometry: TOP_K = 8 is Triton's gather floor.
-const SMALL: Geometry = Geometry { tokens: 1, h: 128, i: 64, e: 16, k: 8 };
+const SMALL: Geometry = Geometry {
+    tokens: 1,
+    h: 128,
+    i: 64,
+    e: 16,
+    k: 8,
+};
 
 #[test]
 fn gathered_one_token() {
@@ -254,7 +325,15 @@ fn gathered_top2() {
 /// Top-2 past the gathered form's tokens: the persistent form's route needs no gather.
 #[test]
 fn persistent_top2() {
-    check("moe_persistent", Geometry { tokens: 8, k: 2, ..SMALL }, 8);
+    check(
+        "moe_persistent",
+        Geometry {
+            tokens: 8,
+            k: 2,
+            ..SMALL
+        },
+        8,
+    );
 }
 
 #[test]
@@ -266,7 +345,17 @@ fn gathered_two_tokens() {
 /// op's whole tile on one core, and the three gathered `[8, H, I]` blocks are resident together.
 #[test]
 fn gathered_multi_stick() {
-    check("moe_gathered", Geometry { tokens: 1, h: 192, i: 128, e: 16, k: 8 }, 3);
+    check(
+        "moe_gathered",
+        Geometry {
+            tokens: 1,
+            h: 192,
+            i: 128,
+            e: 16,
+            k: 8,
+        },
+        3,
+    );
 }
 
 /// The persistent form at eight tokens.
@@ -277,10 +366,27 @@ fn persistent_eight_tokens() {
 
 #[test]
 fn persistent_sixteen_tokens() {
-    check("moe_persistent", Geometry { tokens: 16, ..SMALL }, 5);
+    check(
+        "moe_persistent",
+        Geometry {
+            tokens: 16,
+            ..SMALL
+        },
+        5,
+    );
 }
 
 #[test]
 fn persistent_multi_stick() {
-    check("moe_persistent", Geometry { tokens: 8, h: 192, i: 128, e: 16, k: 8 }, 6);
+    check(
+        "moe_persistent",
+        Geometry {
+            tokens: 8,
+            h: 192,
+            i: 128,
+            e: 16,
+            k: 8,
+        },
+        6,
+    );
 }

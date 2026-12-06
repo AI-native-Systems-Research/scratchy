@@ -873,7 +873,13 @@ impl<F: RopeForm, S: OpStage> SubOp<F, S> {
     /// ([`SharedExpertBound`]), whose term the target owns — so the op is not linear in its
     /// operands alone.
     pub const fn adds_an_unstated_term(&self) -> bool {
-        matches!(self, SubOp::ExpertCombine { shared: SharedExpertBound(Some(_)), .. })
+        matches!(
+            self,
+            SubOp::ExpertCombine {
+                shared: SharedExpertBound(Some(_)),
+                ..
+            }
+        )
     }
 
     /// The layer this node belongs to, when it carries one.

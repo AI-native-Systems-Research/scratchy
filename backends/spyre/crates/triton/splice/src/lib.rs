@@ -3065,7 +3065,15 @@ impl RoutedOperand {
 /// follow them.
 pub const ROUTED_BLOCK_OPERANDS: [RoutedOperand; 7] = {
     use RoutedOperand as O;
-    [O::X, O::RouterLogits, O::Gate, O::Up, O::Down, O::PerExpertScale, O::Out]
+    [
+        O::X,
+        O::RouterLogits,
+        O::Gate,
+        O::Up,
+        O::Down,
+        O::PerExpertScale,
+        O::Out,
+    ]
 };
 
 /// The operands the block's kernel reads by whole-row gathers — each expert's block one row of
@@ -3095,10 +3103,7 @@ impl RoutedBlockGeometry {
             | RoutedOperand::PerExpertScale
             | RoutedOperand::Out => return None,
         };
-        Some((
-            std::num::NonZeroU32::new(k)?,
-            std::num::NonZeroU32::new(n)?,
-        ))
+        Some((std::num::NonZeroU32::new(k)?, std::num::NonZeroU32::new(n)?))
     }
 }
 
@@ -3177,7 +3182,9 @@ pub fn routed_block_compiler_buffers(
     g: RoutedBlockGeometry,
 ) -> Result<Vec<triton_ktir::ir::CompilerBuffer>, String> {
     let k = routed_block_kernel(g)?;
-    Ok(compile_kernel(k.src, &k.spec, &[1])?.compiler_buffers.clone())
+    Ok(compile_kernel(k.src, &k.spec, &[1])?
+        .compiler_buffers
+        .clone())
 }
 
 /// The folded block's operands, each the graph tensor its step states — the block's input (the
@@ -6409,9 +6416,12 @@ mod production_ktir_dump {
         // emulator tests' small geometry — one token runs the gathered form, a whole-stick 64 the
         // persistent.
         for (name, tokens) in MOE_FORMS {
-            let k = routed_block_kernel(moe_geometry(tokens))
-                .unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(k.spec.kernel, name, "the splice picks the entry by token count");
+            let k =
+                routed_block_kernel(moe_geometry(tokens)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                k.spec.kernel, name,
+                "the splice picks the entry by token count"
+            );
             v.push((name, k.src, k.spec, vec![1]));
         }
         // `moe_prefill.py`'s signature: `moe.py`'s first twelve, then the dense route

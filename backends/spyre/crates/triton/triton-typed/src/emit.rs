@@ -46,7 +46,9 @@ fn element_type(sig: &str) -> Result<&'static str, String> {
     match sig {
         "*fp16" => Ok("tl::F16"),
         "*fp32" => Ok("tl::F32"),
-        other => Err(format!("pointer signature `{other}` has no element type rule")),
+        other => Err(format!(
+            "pointer signature `{other}` has no element type rule"
+        )),
     }
 }
 
@@ -155,25 +157,40 @@ impl Emitter<'_> {
                 if !orelse.is_empty() {
                     return self.refuse(line, "a `for ... else` has no rule");
                 }
-                let Expr::Call { func, args, keywords, .. } = iter else {
+                let Expr::Call {
+                    func,
+                    args,
+                    keywords,
+                    ..
+                } = iter
+                else {
                     return self.refuse(line, "a loop over something other than `tl.range`");
                 };
                 if func.dotted().as_deref() != Some("tl.range") || !keywords.is_empty() {
-                    return self.refuse(line, "a loop over something other than `tl.range(a, b, c)`");
+                    return self
+                        .refuse(line, "a loop over something other than `tl.range(a, b, c)`");
                 }
-                let a: Vec<String> = args.iter().map(|x| self.expr(x)).collect::<Result<_, _>>()?;
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Result<_, _>>()?;
                 if a.len() != 3 {
                     return self.refuse(line, "`tl.range` with other than three arguments");
                 }
                 self.line(
                     depth,
-                    &format!("for v_{target} in tl::range({}, {}, {}) {{", a[0], a[1], a[2]),
+                    &format!(
+                        "for v_{target} in tl::range({}, {}, {}) {{",
+                        a[0], a[1], a[2]
+                    ),
                     line,
                 );
                 self.block(body, depth + 1)?;
                 self.line(depth, "}", line);
             }
-            Stmt::If { test, body, orelse, .. } => {
+            Stmt::If {
+                test, body, orelse, ..
+            } => {
                 let c = self.expr(test)?;
                 self.line(depth, &format!("if {c} {{"), line);
                 self.block(body, depth + 1)?;
@@ -183,7 +200,12 @@ impl Emitter<'_> {
                 }
                 self.line(depth, "}", line);
             }
-            other => return self.refuse(line, format!("statement `{}` has no rule", other.kind_name())),
+            other => {
+                return self.refuse(
+                    line,
+                    format!("statement `{}` has no rule", other.kind_name()),
+                );
+            }
         }
         Ok(())
     }
@@ -196,7 +218,10 @@ impl Emitter<'_> {
         elts.iter()
             .map(|x| match x {
                 Expr::Name { id, .. } if self.constexprs.contains(id) => Ok(marker(id)),
-                Expr::Constant { value: Literal::Int(1), .. } => Ok("tl::U1".to_string()),
+                Expr::Constant {
+                    value: Literal::Int(1),
+                    ..
+                } => Ok("tl::U1".to_string()),
                 other => self.refuse(
                     other.pos().line,
                     "an extent that is neither a constexpr nor the literal 1",
@@ -225,20 +250,29 @@ impl Emitter<'_> {
         let line = e.pos().line;
         let wrap = |(s, p): (String, u8), min: u8| if p < min { format!("({s})") } else { s };
         Ok(match e {
-            Expr::BinOp { left, op, right, .. } => {
+            Expr::BinOp {
+                left, op, right, ..
+            } => {
                 let (sym, p) = match op {
                     BinOpKind::Add => ("+", 1),
                     BinOpKind::Sub => ("-", 1),
                     BinOpKind::Mult => ("*", 2),
-                    other => return self.refuse(line, format!("operator `{}` has no rule", other.py_symbol())),
+                    other => {
+                        return self.refuse(
+                            line,
+                            format!("operator `{}` has no rule", other.py_symbol()),
+                        );
+                    }
                 };
                 let l = wrap(self.ranked(left)?, p);
                 let r = wrap(self.ranked(right)?, p + 1);
                 (format!("{l} {sym} {r}"), p)
             }
-            Expr::UnaryOp { op: UnaryOpKind::USub, operand, .. } => {
-                (format!("-{}", wrap(self.ranked(operand)?, 3)), 3)
-            }
+            Expr::UnaryOp {
+                op: UnaryOpKind::USub,
+                operand,
+                ..
+            } => (format!("-{}", wrap(self.ranked(operand)?, 3)), 3),
             other => (self.atom(other)?, 4),
         })
     }
@@ -251,17 +285,41 @@ impl Emitter<'_> {
             }
             Expr::Name { id, .. } if self.pointers.contains_key(id) => format!("p_{id}"),
             Expr::Name { id, .. } => format!("v_{id}"),
-            Expr::Constant { value: Literal::Int(n), .. } => format!("tl::Idx::lit({n})"),
-            Expr::Constant { value: Literal::Float(x), .. } => format!("tl::Float({x:?})"),
-            Expr::Compare { left, op: CmpKind::Gt, right, .. } => {
+            Expr::Constant {
+                value: Literal::Int(n),
+                ..
+            } => format!("tl::Idx::lit({n})"),
+            Expr::Constant {
+                value: Literal::Float(x),
+                ..
+            } => format!("tl::Float({x:?})"),
+            Expr::Compare {
+                left,
+                op: CmpKind::Gt,
+                right,
+                ..
+            } => {
                 format!("tl::gt({}, {})", self.expr(left)?, self.expr(right)?)
             }
             Expr::List { elts, .. } => {
-                let v: Vec<String> = elts.iter().map(|x| self.expr(x)).collect::<Result<_, _>>()?;
+                let v: Vec<String> = elts
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Result<_, _>>()?;
                 format!("[{}]", v.join(", "))
             }
-            Expr::Call { func, args, keywords, .. } => self.call(func, args, keywords, line)?,
-            other => return self.refuse(line, format!("expression `{}` has no rule", other.kind_name())),
+            Expr::Call {
+                func,
+                args,
+                keywords,
+                ..
+            } => self.call(func, args, keywords, line)?,
+            other => {
+                return self.refuse(
+                    line,
+                    format!("expression `{}` has no rule", other.kind_name()),
+                );
+            }
         })
     }
 
@@ -277,24 +335,43 @@ impl Emitter<'_> {
             return match name.as_str() {
                 "tl.make_tensor_descriptor" => {
                     let [ptr] = args else {
-                        return self.refuse(line, "`make_tensor_descriptor` takes one positional pointer");
+                        return self.refuse(
+                            line,
+                            "`make_tensor_descriptor` takes one positional pointer",
+                        );
                     };
                     let (Some(shape), Some(strides), Some(block)) =
                         (kw("shape"), kw("strides"), kw("block_shape"))
                     else {
-                        return self.refuse(line, "`make_tensor_descriptor` needs shape, strides and block_shape");
+                        return self.refuse(
+                            line,
+                            "`make_tensor_descriptor` needs shape, strides and block_shape",
+                        );
                     };
-                    let (s, st, b) = (self.extents(shape)?, self.extents(strides)?, self.extents(block)?);
+                    let (s, st, b) = (
+                        self.extents(shape)?,
+                        self.extents(strides)?,
+                        self.extents(block)?,
+                    );
                     if s.len() != 2 || st.len() != 2 || b.len() != 2 {
                         return self.refuse(line, "a descriptor of rank other than 2 has no rule");
                     }
                     Ok(format!(
                         "tl::make_tensor_descriptor({}, tl::Shape2::<{}, {}>::new(), tl::Strides2::<{}, {}>::new(), tl::Shape2::<{}, {}>::new())",
-                        self.expr(ptr)?, s[0], s[1], st[0], st[1], b[0], b[1]
+                        self.expr(ptr)?,
+                        s[0],
+                        s[1],
+                        st[0],
+                        st[1],
+                        b[0],
+                        b[1]
                     ))
                 }
                 "tl.exp" | "tl.fdiv" if keywords.is_empty() => {
-                    let a: Vec<String> = args.iter().map(|x| self.expr(x)).collect::<Result<_, _>>()?;
+                    let a: Vec<String> = args
+                        .iter()
+                        .map(|x| self.expr(x))
+                        .collect::<Result<_, _>>()?;
                     Ok(format!("tl::{}({})", &name[3..], a.join(", ")))
                 }
                 other => self.refuse(line, format!("`{other}` has no rule")),
@@ -309,10 +386,14 @@ impl Emitter<'_> {
             (s, _) => format!("({s})"),
         };
         match (attr.as_str(), args) {
-            ("load", [offsets]) if keywords.is_empty() => Ok(format!("{recv}.load({})", self.expr(offsets)?)),
-            ("store", [offsets, v]) if keywords.is_empty() => {
-                Ok(format!("{recv}.store({}, {})", self.expr(offsets)?, self.expr(v)?))
+            ("load", [offsets]) if keywords.is_empty() => {
+                Ok(format!("{recv}.load({})", self.expr(offsets)?))
             }
+            ("store", [offsets, v]) if keywords.is_empty() => Ok(format!(
+                "{recv}.store({}, {})",
+                self.expr(offsets)?,
+                self.expr(v)?
+            )),
             ("to", [d]) if keywords.is_empty() => Ok(format!("{recv}.to::<{}>()", self.dtype(d)?)),
             (other, _) => self.refuse(line, format!("method `.{other}` has no rule at this arity")),
         }

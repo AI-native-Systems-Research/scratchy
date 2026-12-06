@@ -1955,7 +1955,11 @@ impl BundleLayout {
     }
 
     /// The one statement of a row-outermost allocation: the arrangement, and the order of each row.
-    fn allocate_rows<DF: DataFormat>(&self, tid: u32, order: RowOrder) -> Result<(), SuperDscError> {
+    fn allocate_rows<DF: DataFormat>(
+        &self,
+        tid: u32,
+        order: RowOrder,
+    ) -> Result<(), SuperDscError> {
         let want = self.row_outermost_layout(tid, DF::DF)?;
         self.declare_arrangement(&crate::place::act_name(tid), want)?;
         let mut orders = self.row_orders.0.borrow_mut();
@@ -1981,10 +1985,9 @@ impl BundleLayout {
                 continue;
             };
             let held = self.row_outermost_layout(tid, block.df)?;
-            let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols))
-                .map_err(|_| {
-                    SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts"))
-                })?;
+            let rows = u32::try_from((held.rows * held.cols) / (block.rows * block.cols)).map_err(
+                |_| SuperDscError(format!("t{tid}: more `{block:?}` rows than a u32 counts")),
+            )?;
             banks.push((tid, *block, rows));
         }
         Ok(banks)

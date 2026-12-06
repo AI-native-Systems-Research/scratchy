@@ -56,7 +56,9 @@ fn layout(tensors: &[Tensor]) -> BundleLayout {
     let mut off = 0u64;
     for t in tensors {
         let size = u64::from(ROWS * COLS) * u64::from(t.df.word_length());
-        l.ids.borrow_mut().insert(act_name(t.tid), PlaceId::Act(t.tid));
+        l.ids
+            .borrow_mut()
+            .insert(act_name(t.tid), PlaceId::Act(t.tid));
         l.placements.insert(
             t.tid,
             TensorPlacement {
@@ -185,8 +187,14 @@ fn stagger(position: u32) -> u32 {
 }
 
 fn verdict(name: &str, held: &[u32]) -> &'static str {
-    let identity = held.iter().enumerate().all(|(p, &l)| standard(p as u32) == l);
-    let staggered = held.iter().enumerate().all(|(p, &l)| stagger(p as u32) == l);
+    let identity = held
+        .iter()
+        .enumerate()
+        .all(|(p, &l)| standard(p as u32) == l);
+    let staggered = held
+        .iter()
+        .enumerate()
+        .all(|(p, &l)| stagger(p as u32) == l);
     println!("{name}: buffer → logical lane {held:?}");
     match (identity, staggered) {
         (true, _) => "standard",
@@ -226,7 +234,10 @@ fn main() -> Result<()> {
     let l = layout(&[src, dst]);
     let mut sym = 0i64;
     let ops = vec![convert("dl16tofp32", &src, &dst, &mut sym, &l)?];
-    let widen = lanes_held(&run_bundle(&root.join("widen"), &ops, &l, &src, &f16_pattern, &dst)?, dst.df)?;
+    let widen = lanes_held(
+        &run_bundle(&root.join("widen"), &ops, &l, &src, &f16_pattern, &dst)?,
+        dst.df,
+    )?;
     let w = verdict("widen", &widen);
 
     // ── widen_int ──
@@ -249,8 +260,10 @@ fn main() -> Result<()> {
         convert("dl16tofp32", &src, &mid, &mut sym, &l)?,
         convert("fp32toint32", &mid, &dst, &mut sym, &l)?,
     ];
-    let widen_int =
-        lanes_held(&run_bundle(&root.join("widen_int"), &ops, &l, &src, &f16_pattern, &dst)?, dst.df)?;
+    let widen_int = lanes_held(
+        &run_bundle(&root.join("widen_int"), &ops, &l, &src, &f16_pattern, &dst)?,
+        dst.df,
+    )?;
     let wi = verdict("widen_int", &widen_int);
 
     // ── int ──
@@ -269,7 +282,10 @@ fn main() -> Result<()> {
     let l = layout(&[src, dst]);
     let mut sym = 0i64;
     let ops = vec![convert("fp32toint32", &src, &dst, &mut sym, &l)?];
-    let int = lanes_held(&run_bundle(&root.join("int"), &ops, &l, &src, &f32_pattern, &dst)?, dst.df)?;
+    let int = lanes_held(
+        &run_bundle(&root.join("int"), &ops, &l, &src, &f32_pattern, &dst)?,
+        dst.df,
+    )?;
     let i = verdict("int", &int);
 
     println!("convert_lanes_probe: widen {w}; widen_int {wi}; int {i}");

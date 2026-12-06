@@ -336,7 +336,10 @@ fn step_2_collapse_island(module: &mut Module, protected: &HashSet<Ssa>) {
             // the DOOR reads that type to pick the convert -- an f16-typed extf cannot
             // be lowered as the f32 widen it is. The head keeps its widen type.
             if op.operands.iter().any(|v| protected.contains(v))
-                || op.results.iter().any(|r| protected.contains(r) || read_by_pinned.contains(r))
+                || op
+                    .results
+                    .iter()
+                    .any(|r| protected.contains(r) || read_by_pinned.contains(r))
             {
                 continue;
             }
@@ -1241,8 +1244,15 @@ module {
 ";
         let mut m = parse::parse(src).unwrap();
         run::<ddl_binds::Baked>(&mut m).expect("every f32 op here is fp32-admitted");
-        let extfs = m.ops_deep().iter().filter(|o| o.kind == OpKind::ArithExtf).count();
-        assert_eq!(extfs, 2, "both widens stand: the island's head and the pinned select's operand");
+        let extfs = m
+            .ops_deep()
+            .iter()
+            .filter(|o| o.kind == OpKind::ArithExtf)
+            .count();
+        assert_eq!(
+            extfs, 2,
+            "both widens stand: the island's head and the pinned select's operand"
+        );
     }
 
     /// An f32 reduction whose combiner is one `maxnumf` is the card's fp32 `max` reduce, so its f32

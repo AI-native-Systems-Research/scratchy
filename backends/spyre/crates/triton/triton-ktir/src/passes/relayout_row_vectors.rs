@@ -45,9 +45,8 @@ pub fn run(module: &mut Module) -> Result<()> {
     let paths: Vec<walk::OpPath> = walk::paths(module)
         .into_iter()
         .filter(|p| {
-            walk::at(module, p).is_some_and(|o| {
-                o.kind == OpKind::TtReshape && row_to_column(&index, o).is_some()
-            })
+            walk::at(module, p)
+                .is_some_and(|o| o.kind == OpKind::TtReshape && row_to_column(&index, o).is_some())
         })
         .collect();
     let mut buffers: HashMap<Identity, Ssa> = HashMap::new();
@@ -65,12 +64,40 @@ pub fn run(module: &mut Module) -> Result<()> {
             appended.push((b, id));
             b
         });
-        let [c0, c_n, c_n64, c1, desc, eye, bcast, prod, acc_a, acc_b, sum_s, sum] =
-            ["c0", "n", "n64", "c1", "identity_desc", "identity", "rows", "masked", "a", "b", "ab", "col"]
-                .map(|h| module.fresh_named(h));
+        let [
+            c0,
+            c_n,
+            c_n64,
+            c1,
+            desc,
+            eye,
+            bcast,
+            prod,
+            acc_a,
+            acc_b,
+            sum_s,
+            sum,
+        ] = [
+            "c0",
+            "n",
+            "n64",
+            "c1",
+            "identity_desc",
+            "identity",
+            "rows",
+            "masked",
+            "a",
+            "b",
+            "ab",
+            "col",
+        ]
+        .map(|h| module.fresh_named(h));
         let square = Shape::from(vec![n, n]);
         module.described.insert(desc, square.clone());
-        let tensor = |dims: Vec<i64>| IrType::Tensor { dims: Shape::from(dims), elem };
+        let tensor = |dims: Vec<i64>| IrType::Tensor {
+            dims: Shape::from(dims),
+            elem,
+        };
         let constant = |v: Ssa, ty: DType, x: i64| {
             Op::new(OpKind::ArithConstant)
                 .with_result(v, IrType::Scalar(ty))
@@ -89,8 +116,12 @@ pub fn run(module: &mut Module) -> Result<()> {
                 Op::new(OpKind::TtDescriptorLoad)
                     .with_result(eye, tensor(vec![n, n]))
                     .with_operands([desc, c0, c0]),
-                Op::new(OpKind::TtBroadcast).with_result(bcast, tensor(vec![n, n])).with_operands([src]),
-                Op::new(OpKind::ArithMulf).with_result(prod, tensor(vec![n, n])).with_operands([eye, bcast]),
+                Op::new(OpKind::TtBroadcast)
+                    .with_result(bcast, tensor(vec![n, n]))
+                    .with_operands([src]),
+                Op::new(OpKind::ArithMulf)
+                    .with_result(prod, tensor(vec![n, n]))
+                    .with_operands([eye, bcast]),
                 Op::new(OpKind::TtReduce)
                     .with_result(sum, tensor(vec![n]))
                     .with_operands([prod])
@@ -124,12 +155,19 @@ pub fn run(module: &mut Module) -> Result<()> {
     };
     let args = &mut func.regions[0].args;
     for &(param, id) in &appended {
-        args.push((param, IrType::Ptr { elem: id.elem().dtype() }));
+        args.push((
+            param,
+            IrType::Ptr {
+                elem: id.elem().dtype(),
+            },
+        ));
     }
     walk::splice_many(module, edits);
-    module
-        .compiler_buffers
-        .extend(appended.into_iter().map(|(param, id)| CompilerBuffer::identity(param, id)));
+    module.compiler_buffers.extend(
+        appended
+            .into_iter()
+            .map(|(param, id)| CompilerBuffer::identity(param, id)),
+    );
     Ok(())
 }
 

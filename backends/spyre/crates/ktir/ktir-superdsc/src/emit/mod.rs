@@ -6493,7 +6493,11 @@ fn topk_template_plan(
 /// top-k pair's own indices: the values `[in, y]` and the pair's indices `[out, y]` in, the kept
 /// values `[in, y]` out, every operand sticked on the tokens `y`, at the template's plan
 /// ([`topk_template_plan`]). Every element the indices do not name is `maskval`.
-fn keepbyindex_opspec(geom: TopKGeom, t: KeepByIndexTensors<'_>, maskval: f32) -> Result<OpSpec, String> {
+fn keepbyindex_opspec(
+    geom: TopKGeom,
+    t: KeepByIndexTensors<'_>,
+    maskval: f32,
+) -> Result<OpSpec, String> {
     let KeepByIndexTensors {
         values,
         indices,

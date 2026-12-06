@@ -396,7 +396,13 @@ fn regenerate_sampler_fixture() {
     }
 
     let head = git(&["rev-parse", "HEAD"]);
-    let sampler_sha = git(&["log", "-1", "--format=%H", "--", "../../kernels/sample_fwd.py"]);
+    let sampler_sha = git(&[
+        "log",
+        "-1",
+        "--format=%H",
+        "--",
+        "../../kernels/sample_fwd.py",
+    ]);
     let splice_sha = git(&["log", "-1", "--format=%H", "--", "../triton/splice"]);
     let text = format!(
         "// SPDX-License-Identifier: Apache-2.0\n\

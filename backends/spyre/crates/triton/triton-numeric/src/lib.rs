@@ -129,10 +129,16 @@ pub fn bound_compiler_buffer(
     use ktir_core::dtypes::DType;
     use triton_ktir::ir::{FloatElem, Initial};
     match b.contents().initial() {
-        Initial::I32 { shape, values } => {
-            (values.iter().flat_map(|v| v.to_le_bytes()).collect(), shape, DType::I32)
-        }
-        Initial::Float { shape, elem, values } => {
+        Initial::I32 { shape, values } => (
+            values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            shape,
+            DType::I32,
+        ),
+        Initial::Float {
+            shape,
+            elem,
+            values,
+        } => {
             let dtype = match elem {
                 FloatElem::F16 => DType::F16,
                 FloatElem::F32 => DType::F32,
@@ -450,7 +456,10 @@ pub fn execute(l: &Lowered, bindings: &[Binding]) -> Result<Run> {
             },
         ));
     }
-    for (ssa, b) in all[n_params..n_before_clones].iter().zip(&l.compiler_buffers) {
+    for (ssa, b) in all[n_params..n_before_clones]
+        .iter()
+        .zip(&l.compiler_buffers)
+    {
         let (data, shape, dtype) = bound_compiler_buffer(b);
         args.push((*ssa, Arg::TensorBytes { data, shape, dtype }));
     }

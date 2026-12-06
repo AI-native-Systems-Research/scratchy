@@ -1748,9 +1748,13 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             tids.extend(
                 // The ARRANGEMENT is irrelevant here — this stamp is the tid SET alone — so the
                 // empty map states no arrangement fact and changes no tid.
-                crate::lower_subtile_tape_to_ktir::load_consts_of_ir(ir, &Default::default(), blocks)?
-                    .into_iter()
-                    .map(|(tid, _)| tid),
+                crate::lower_subtile_tape_to_ktir::load_consts_of_ir(
+                    ir,
+                    &Default::default(),
+                    blocks,
+                )?
+                .into_iter()
+                .map(|(tid, _)| tid),
             );
             // ⭐ THE CHAIN'S REPLACED ROW — the same `replaces` id `chain_of_ir` reads off the
             // gather's own payload (the one derivation: the wiring's chain fact, the binding
@@ -10236,16 +10240,15 @@ mod tests {
         // ⭐ THE ONE-DERIVATION LAW: the stamp's list is `load_consts_of_ir`'s — the same
         // derivation `graph_wiring` reads for the wiring's `load_consts` — so a layout that
         // disagrees with the wiring is a build error here, not a card incident later.
-        let wiring_tids: Vec<u32> =
-            crate::lower_subtile_tape_to_ktir::load_consts_of_ir(
-                &minted,
-                &Default::default(),
-                &crate::routed_block::RoutedBlocks::default(),
-            )
-                .expect("the minted graph's load-const list derives")
-                .into_iter()
-                .map(|(tid, _)| tid)
-                .collect();
+        let wiring_tids: Vec<u32> = crate::lower_subtile_tape_to_ktir::load_consts_of_ir(
+            &minted,
+            &Default::default(),
+            &crate::routed_block::RoutedBlocks::default(),
+        )
+        .expect("the minted graph's load-const list derives")
+        .into_iter()
+        .map(|(tid, _)| tid)
+        .collect();
         assert_eq!(
             l_minted.resident_source_tids, wiring_tids,
             "the layout's resident stamp and the wiring's load-const list are one derivation"

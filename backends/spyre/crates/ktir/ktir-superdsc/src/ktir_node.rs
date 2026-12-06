@@ -959,5 +959,4 @@ impl ReduceKind {
             ReduceKind::Min => "min",
         }
     }
-
 }
