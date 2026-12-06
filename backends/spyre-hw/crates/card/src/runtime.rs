@@ -605,9 +605,8 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
     /// card. The claim's open IS the world's open ([`open_card`]: every chosen card at once, each
     /// on a thread of its own pinned to its card's NUMA node, so the host buffers `Card::open`
     /// touches first land there) and the claim hands back the cards it opened, so nothing opens
-    /// a claimed card twice — opened, closed and opened again, tp/8's cards spent ~0.9 s of every
-    /// boot on the round trip, tp/4's 0.8 s (nickm4, 2026-12-05). A card whose open refuses is
-    /// refused by the claim, by name, and the claim picks again.
+    /// a claimed card twice. A card whose open refuses is refused by the claim, by name, and the
+    /// claim picks again.
     ///
     /// # Errors
     /// The claim's refusal, by name — every refused card named with its reason — or the first
@@ -2146,9 +2145,8 @@ impl<T: ktir_superdsc::collective::Tp> PeerLink<T> {
 /// `create_iommu_mapping_for_cross_port_p2p_rdma`) for exactly the cross-root peers, at link,
 /// before the entry that names the address is installed. Same-root pairs take the direct route
 /// they have always taken; nothing about their path changes. A route pins only the peer's sid
-/// regions this card's messages land through: the kernel walks a pin page by page, serially
-/// across cards however many threads ask (linked from eight threads, tp/8's link took 13.7–15.3
-/// s against 7.8 s from one), and the peer's whole aperture was ~0.2 s a pair.
+/// regions this card's messages land through, because the kernel walks a pin page by page,
+/// serially across cards however many threads ask: the pin's cost is the bytes it names.
 ///
 /// # Errors
 /// [`AttachRefusal`], by name.
