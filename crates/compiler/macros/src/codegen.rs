@@ -3907,9 +3907,15 @@ fn emit_weights_struct(
                         mscale,
                         mscale_all_dim,
                         original_max_position_embeddings,
+                        truncate,
                     }),
                 ) => {
                     let orig = original_max_position_embeddings as usize;
+                    let edges = if truncate {
+                        quote! { crate::__gpu::rotary::YarnEdges::Whole }
+                    } else {
+                        quote! { crate::__gpu::rotary::YarnEdges::Exact }
+                    };
                     let rope_hd = yarn_rope_head_dim.unwrap_or(head_dim);
                     let mscale_all_dim = match mscale_all_dim {
                         Some(m) => quote! { ::core::option::Option::Some(#m) },
@@ -3929,6 +3935,7 @@ fn emit_weights_struct(
                                 mscale: #mscale,
                                 mscale_all_dim: #mscale_all_dim,
                                 original_max_position_embeddings: #orig,
+                                edges: #edges,
                             },
                             crate::__gpu::dtype::DType::BF16,  // bf16 cos/sin (HEAD-original)
                         )?;
