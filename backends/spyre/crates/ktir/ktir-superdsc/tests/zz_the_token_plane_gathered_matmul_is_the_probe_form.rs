@@ -22,7 +22,9 @@
 //! lane-granular transpose of the router's `[m, w_pad]` table — see the ExpertMatmul door's m>1
 //! refusal); this file pins the descriptor the mint will feed.
 //!
-//! ## The pinned spelling (gate26 geometry: m=96 tokens, in=2816, out=64, 32 cores)
+//! ## The pinned spelling (gate26 geometry: m=32 tokens, in=2816, out=64, 32 cores)
+//! One entry a core — `OneEntryACore`'s card table: two or more entries a core compute the wrong
+//! planes, so the largest token count the form holds is the machine's cores.
 //! ```text
 //! labeledDs_ (array position == ldsIdx_):
 //!   0 INPUT      Tensor0  SEN143_FP8   wl 1  scale [1,1]     memOrg hbm+lx
@@ -34,7 +36,7 @@
 //!   KERNEL_IDX layoutDimOrder_ ["mb"]             stickDimOrder_ ["mb"]        stickSize_ [32]
 //! scheduleTree_:
 //!   allocate-Tensor1_hbm  ldo ["mb","in","out"]  mds [1,-1,-1]  value_tensor  sym 0  -> Tensor2
-//!   allocate-Tensor2_hbm  ldo ["mb"]             mds [96]       index_tensor  "index"     -> Tensor1
+//!   allocate-Tensor2_hbm  ldo ["mb"]             mds [32]       index_tensor  "index"     -> Tensor1
 //! computeOp_: inputs [Tensor0, Tensor1] (the index is NOT an input), output [Tensor3-idx3],
 //!   indirectAccessIndexLabeledDs [Tensor2-idx2], opFuncName batchmatmulfp8.
 //! ```
@@ -56,7 +58,7 @@ use ktir_superdsc::superdsc_opspec::{
 /// first non-output operand's df).
 fn probe_matmul(gather: Option<GatherIndex>) -> ktir_superdsc::superdsc_opspec::OpSpec {
     let mut op = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(96),
+        MatM::of_token_rows(32),
         MatN::of_out_features(64),
         MatK::of_in_features(2816),
         MatY::unbatched(),
@@ -136,9 +138,9 @@ fn the_token_plane_form_emits_the_probe_spelling() {
     let j = emit(&probe_matmul(Some(token_plane())));
     let d = dsc(&j);
 
-    // The op is the probe's: 32 cores over 96 token rows, batchmatmulfp8 on the pt.
+    // The op is the probe's: 32 cores over 32 token rows, one a core, batchmatmulfp8 on the pt.
     assert_eq!(d["numCoresUsed_"], 32, "the probe's core count");
-    assert_eq!(d["N_"]["mb_"], 96, "the probe's token count");
+    assert_eq!(d["N_"]["mb_"], 32, "the probe's token count");
     assert_eq!(d["N_"]["in_"], 2816, "the 26b gate projection's K");
     assert_eq!(d["N_"]["out_"], 64, "the chunk's N");
     assert_eq!(d["computeOp_"][0]["opFuncName"], "batchmatmulfp8");
@@ -237,13 +239,13 @@ fn the_token_plane_form_emits_the_probe_spelling() {
         "a concrete per-core start — symbolic is the VariableDefinition.cpp:303 symbol-id refusal"
     );
 
-    // The index side: the WHOLE 96-entry table (positive mds marks mb paged for
+    // The index side: the WHOLE 32-entry table (positive mds marks mb paged for
     // getPagedDimensions), and the spelling the probe proved LOAD-BEARING.
     let idx_alloc = alloc(d, "allocate-Tensor2_hbm");
     assert_eq!(idx_alloc["layoutDimOrder_"], serde_json::json!(["mb"]));
     assert_eq!(
         idx_alloc["maxDimSizes_"],
-        serde_json::json!([96]),
+        serde_json::json!([32]),
         "the whole table — of_index_entries divides by the pin (1) and removes the mb split"
     );
     assert_eq!(idx_alloc["indirectAllocType_"], "index_tensor");
@@ -377,7 +379,7 @@ fn the_ungathered_form_is_unchanged() {
 }
 
 /// ⭐ THE INDEX'S OWN PLAN: `of_index_entries` divides by the pin and REMOVES the mb split — the
-/// whole table per core, which is what the probe's `[96]` mds states and what dxp's
+/// whole table per core, which is what the probe's `[32]` mds states and what dxp's
 /// `createIdx2AddrSdsc` conversion count is derived from.
 #[test]
 fn the_index_plan_is_the_whole_table_per_core() {
@@ -385,10 +387,10 @@ fn the_index_plan_is_the_whole_table_per_core() {
     let plan = op
         .iter
         .of_index_entries(&[("mb", PageExtent::single_position())])
-        .expect("96 tokens divide by a pin of 1");
+        .expect("32 tokens divide by a pin of 1");
     assert_eq!(
         plan.extent(ktir_superdsc::wire::Dim::Mb),
-        96,
+        32,
         "the whole table"
     );
     assert_eq!(
@@ -399,7 +401,35 @@ fn the_index_plan_is_the_whole_table_per_core() {
     assert_eq!(
         op.iter.split_of(ktir_superdsc::wire::Dim::Mb),
         32,
-        "the OP still divides mb 32 ways (3 rows/core)"
+        "the OP still divides mb 32 ways (one row a core)"
+    );
+}
+
+/// ⛔ PAST THE CORES THE FORM HAS NO DIVISION — 33 entries would put three on each of 11 cores, a
+/// division the card computes wrong (`OneEntryACore`'s table), so the builder refuses it by its
+/// numbers at the bake.
+#[test]
+fn a_token_plane_past_the_cores_does_not_build() {
+    let err = matmul_opspec_off_operands_phys_gathered::<Fp16>(
+        MatM::of_token_rows(33),
+        MatN::of_out_features(64),
+        MatK::of_in_features(2816),
+        MatY::unbatched(),
+        SharedKernelBmmForm::of_attn_rows(false, QueryRowCount::of_mq(1)),
+        "Tensor0",
+        "Tensor1",
+        "Tensor3",
+        0,
+        0,
+        0,
+        <Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::DF,
+        None,
+        Some(token_plane()),
+    )
+    .expect_err("33 entries on 32 cores built a token-plane gathered contraction");
+    assert!(
+        err.contains("one entry a core") && err.contains("33 entries on 32 cores"),
+        "names the law and its numbers: {err}"
     );
 }
 

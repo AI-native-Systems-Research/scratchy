@@ -48,7 +48,7 @@ fn dense_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
 /// operand but the output and the index painted fp8, gathered through `of_expert_planes`.
 fn gathered_expert_matmul() -> emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>> {
     let mut spec = matmul_opspec_off_operands_phys_gathered::<Fp16>(
-        MatM::of_token_rows(96),
+        MatM::of_token_rows(32),
         MatN::of_out_features(64),
         MatK::of_in_features(2816),
         MatY::unbatched(),
