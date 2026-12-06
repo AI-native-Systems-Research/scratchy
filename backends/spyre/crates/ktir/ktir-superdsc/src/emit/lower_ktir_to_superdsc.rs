@@ -7366,13 +7366,14 @@ fn off_token_stick<T: crate::collective::Tp>(
 pub fn topk<T: crate::collective::Tp>(
     name: &str,
     member: crate::superdsc_opspec::OpFunc,
-    r: &[Region],
+    // The rows `x` and the slots `out`, as the windowed split ([`split_regions`]) hands them: they
+    // are read and written only by the copies onto and off the token stick — the windowed
+    // pointwise arm, which places a row corner (an unrolled loop's row of a batch).
+    (x, out): (Region, Region),
     s: TopkScratch,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let (ins, out) = split_out(name, r, layout, 1)?;
-    let x = ins[0];
     let k = out.c_len.get();
     let lit = Extent::lit;
     let mut ops = onto_token_stick(name, x, s.rows_in, s.scan, sym_id_base, layout)?;
@@ -7452,14 +7453,14 @@ pub struct KeepScratch {
 /// ```
 pub fn keep_by_index<T: crate::collective::Tp>(
     name: &str,
-    r: &[Region],
+    // The values `v`, the lanes `i` and the result `out`, as the windowed split hands them, as
+    // [`topk`]'s: they move only by the copies onto and off the token stick.
+    (v, i, out): (Region, Region, Region),
     fill: f32,
     s: KeepScratch,
     sym_id_base: &mut i64,
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
-    let (ins, out) = split_out(name, r, layout, 2)?;
-    let (v, i) = (ins[0], ins[1]);
     let (rows, k) = (i.r_len.get(), i.c_len.get());
     let lit = Extent::lit;
     let mut ops = onto_token_stick(name, v, s.rows_in, s.scan, sym_id_base, layout)?;
@@ -8514,7 +8515,7 @@ pub fn split_out_excluding(
 /// addressing guard. The door the windowed pointwise arm needs: its operands carry row corners the
 /// per-operand window emission places, so which operands are inputs is a fact about the parameter
 /// list, not about how any one body addresses them.
-fn split_regions(
+pub(crate) fn split_regions(
     name: &str,
     r: &[Region],
     layout: Option<&BundleLayout>,
@@ -9353,31 +9354,51 @@ mod elementwise_tests {
         }
     }
 
-    /// ⛔ THE COLUMN-WISE SPRAY STATES DENSE AND `Y` OPERANDS ONLY — a per-row `Col` operand beside
-    /// a multi-stick row split is a mode the per-column form does not address, refused by name.
+    /// ⭐ A PER-ROW `Col` OPERAND BESIDE A MULTI-STICK OUTER SPRAY — one value per OUTPUT row,
+    /// stored one stick a row — is read by spray `j` at its own rows `j·64..(j + 1)·64`, the
+    /// stick at `j·64·64` in, as that op's per-row scalars, on every stick column of `out`; the
+    /// `[64, 128]` source and the output go one stick column at a time as in the dense case. The
+    /// offsets are the whole claim, so they are what is pinned.
     #[test]
-    fn a_col_operand_beside_a_multi_stick_row_split_is_refused() {
+    fn a_col_operand_beside_a_multi_stick_outer_spray_reads_each_sprays_own_rows() {
         let r = node(
             reg(5, 256, 1, false),
             reg(6, 64, 128, false),
             reg(7, 256, 128, true),
         );
         let mut sym = 0i64;
-        let Err(e) = elementwise::<crate::collective::TpWorld<1>>(
+        let ops = elementwise::<crate::collective::TpWorld<1>>(
             "sub_s3",
             Elementwise::Sub,
             &r,
             &[Some(BcastAxis::Col), Some(BcastAxis::Y(Spray::outer(4)))],
             &mut sym,
             None,
-        ) else {
-            panic!("a Col operand beside a multi-stick row split must not emit");
-        };
-        assert!(
-            e.message.contains("dense and `Y` operands only"),
-            "names the column-wise spray's operand law: {}",
-            e.message
+        )
+        .unwrap_or_else(|e| panic!("the outer spray lowers a Col operand: {}", e.message));
+        assert_eq!(
+            ops.len(),
+            4 * 2,
+            "one descriptor per spray and stick column of `out`"
         );
+        for (k, op) in ops.iter().enumerate() {
+            let (j, c) = (k as u32 / 2, k as u32 % 2);
+            assert_eq!(
+                bound_at(op, "t7"),
+                c * 256 * 64 + j * 64 * 64,
+                "spray {j} column {c}: the output's rows"
+            );
+            assert_eq!(
+                bound_at(op, "t5"),
+                j * 64 * 64,
+                "spray {j} column {c}: the Col operand's own rows, one stick a row"
+            );
+            assert_eq!(
+                bound_at(op, "t6"),
+                c * 64 * 64,
+                "spray {j} column {c}: the source's column, read whole"
+            );
+        }
     }
 
     /// ⛔⛔⛔ THE AXIS AND THE EXTENT MUST AGREE, and this is the refusal that makes the flag a

@@ -539,6 +539,7 @@ fn opkind(k: &OpKind) -> Result<KOpKind> {
         O::ArithMaxnumf => KOpKind::ArithMaxnumf,
         O::ArithMinnumf => KOpKind::ArithMinnumf,
         O::ArithCmpi => KOpKind::ArithCmpi,
+        O::ArithCmpf => KOpKind::ArithCmpf,
         O::ArithAndi => KOpKind::ArithAndi,
         O::ArithExtf => KOpKind::ArithExtf,
         O::ArithTruncf => KOpKind::ArithTruncf,
@@ -614,7 +615,6 @@ fn opkind(k: &OpKind) -> Result<KOpKind> {
         // short because step 2 of the retype collapses our interior onto a generic
         // name-based IR, after which this whole arm becomes the only op lookup there is.
         O::Other(s) => match s.as_str() {
-            "arith.cmpf" => KOpKind::ArithCmpf,
             "arith.fptosi" => KOpKind::ArithFptosi,
             "arith.uitofp" => KOpKind::ArithUitofp,
             // ⭐ RESTORED (#813 review). ab6f7ccc2d cut this arm with the v5 integer-combine

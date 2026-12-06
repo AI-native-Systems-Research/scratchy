@@ -175,7 +175,6 @@ fn fptosi_island(module: &Module) -> HashSet<Ssa> {
         // The COMPARISON walk: an op with a protected result that READS an i1 takes
         // that i1's comparison's f32 operands into the island (and back into the
         // value walk above, so the sweep covers everything they in turn read).
-        // `arith.cmpf` rides `Other` for the same reason `fptosi` does.
         let mut grew = false;
         for op in module.ops_deep() {
             if !op.results.iter().any(|r| protected.contains(r)) {
@@ -188,7 +187,7 @@ fn fptosi_island(module: &Module) -> HashSet<Ssa> {
                 let Some(cmp) = index.def_of(*u) else {
                     continue;
                 };
-                if !matches!(&cmp.kind, OpKind::Other(s) if s == "arith.cmpf") {
+                if cmp.kind != OpKind::ArithCmpf {
                     continue;
                 }
                 for c in &cmp.operands {
@@ -661,10 +660,9 @@ fn device_form(op: &Op, index: &DefIndex) -> Option<DeviceForm> {
         // A broadcast and a shape op move data, dtype-free: the same values under another shape.
         OpKind::TtBroadcast | OpKind::TtExpandDims | OpKind::TtReshape => DeviceForm::MovesData,
         // The compare at `oeq` is the device's `equal`; no other predicate has a device op, so
-        // it mints no form. (`arith.cmpf` rides `Other`, as the island sweep reads it.)
-        OpKind::Other(ref s)
-            if s == "arith.cmpf"
-                && matches!(op.attr(&AttrKey::Predicate), Some(Attr::Str(p)) if p == "oeq") =>
+        // it mints no form.
+        OpKind::ArithCmpf
+            if matches!(op.attr(&AttrKey::Predicate), Some(Attr::Str(p)) if p == "oeq") =>
         {
             DeviceForm::Op(ddl_binds::DeviceOp::Equal)
         }

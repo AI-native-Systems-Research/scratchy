@@ -235,6 +235,32 @@ fn a_one_row_topk_is_the_devices_topk_pair() {
     assert_eq!(funcs(&ops), want);
 }
 
+/// One row per trip of an unrolled walk: every trip's rounds are the device pair over its own row,
+/// though the trips share the ramps and the slot compares — the chain's constants, not its
+/// interiors — and no round lowers op by op.
+#[test]
+fn a_row_topk_per_trip_is_the_devices_topk_pair_per_trip() {
+    let trips = 4;
+    let f = funcs(
+        &lowered(
+            "row_topk_per_trip",
+            &["x", "vals", "idxs"],
+            &[("T", trips), ("N", 128), ("K", 8)],
+        )
+        .1,
+    );
+    let count = |g: &str| f.iter().filter(|h| *h == g).count();
+    assert_eq!(
+        (count("topkvalue"), count("topkindex")),
+        (trips as usize, trips as usize),
+        "one pair a trip: {f:?}"
+    );
+    assert!(
+        f.iter().all(|g| g != "max" && g != "min" && g != "equal"),
+        "no round lowers op by op: {f:?}"
+    );
+}
+
 /// The near misses lower op by op: rounds that take the highest lane among equals (another tie
 /// rule), and rounds whose lanes taken are read outside them (an interior the pair would destroy).
 #[test]
@@ -469,5 +495,22 @@ fn a_stored_leading_fold_writes_the_parameter_it_is_stored_to() {
         funcs(&ops),
         ["maximum", "maximum"],
         "J = 4 halves in two levels"
+    );
+}
+
+/// One fold a trip, each stored at its own row of the output: the store's window is the trip's
+/// row, never the hull of every trip's stores, so each trip squares its block and halves it in two
+/// levels.
+#[test]
+fn a_stored_leading_fold_per_trip_writes_its_own_row() {
+    let (_, ops) = lowered(
+        "fold_to_store_per_trip",
+        &["x", "out"],
+        &[("T", 4), ("J", 4), ("N", 64)],
+    );
+    assert_eq!(
+        funcs(&ops),
+        ["mul", "maximum", "maximum"].repeat(4),
+        "4 trips of the square and 2 levels"
     );
 }
