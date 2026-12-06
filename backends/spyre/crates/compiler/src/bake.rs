@@ -460,6 +460,52 @@ pub(crate) fn load_const_kind_tokens(
     }
 }
 
+/// ⭐ EVERY SOURCE'S ROW-PAD ENTRY, as [`scratchy_target_spyre::wiring::RowPad::mint`] takes it:
+/// the share's own inner extent, and a gemm weight's fp8 K-pad when it widens the share. The
+/// wiring states each as its `row_pads` row, and the bake's boot traversal mints the same rows.
+fn row_pad_entries(
+    gk: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
+    lwd: &BakeTape,
+) -> Vec<(u32, Option<std::num::NonZeroU32>)> {
+    use scratchy_subtile::lower::InputRef;
+    use scratchy_subtile::subtile_ir::SubOp;
+    let mut gemm_ids: Vec<u32> = Vec::new();
+    for od in &lwd.input.ops {
+        let SubOp::MatmulTile { .. } = od.op else {
+            continue;
+        };
+        if od.inputs.len() != 3 {
+            continue;
+        }
+        let Some(InputRef::Ext(e)) = od.inputs.get(1) else {
+            continue;
+        };
+        if (*e as u32) < gk.num_sources {
+            gemm_ids.push(*e as u32);
+        }
+    }
+    gemm_ids.sort();
+    gemm_ids.dedup();
+    gk.tensor_shapes
+        .iter()
+        .take(gk.num_sources as usize)
+        .enumerate()
+        .map(
+            |(id, &(rows, cols))| match gemm_ids.binary_search(&(id as u32)) {
+                Ok(_) => {
+                    let k_pad =
+                        scratchy_target_spyre::lower_subtile_tape_to_superdsc::fp8_k_pad(rows);
+                    (
+                        rows,
+                        std::num::NonZeroU32::new(k_pad).filter(|_| k_pad > rows),
+                    )
+                }
+                Err(_) => (cols, None),
+            },
+        )
+        .collect()
+}
+
 fn emit_superdsc_wiring(
     gk: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
     lwd: &BakeTape,
@@ -1247,60 +1293,26 @@ fn emit_superdsc_wiring(
     // The K-pad rides the same row for a dense fp8 GEMM whose k is not a whole 128-elem
     // SEN143_FP8 stick; every 128-aligned model mints its own inner extent and stages
     // byte-identically.
-    let row_pad_toks: Vec<proc_macro2::TokenStream> = {
-        use scratchy_subtile::lower::InputRef;
-        use scratchy_subtile::subtile_ir::SubOp;
-        let mut gemm_ids: Vec<u32> = Vec::new();
-        for od in &lwd.input.ops {
-            let SubOp::MatmulTile { .. } = od.op else {
-                continue;
-            };
-            if od.inputs.len() != 3 {
-                continue;
-            }
-            let Some(InputRef::Ext(e)) = od.inputs.get(1) else {
-                continue;
-            };
-            if (*e as u32) < gk.num_sources {
-                gemm_ids.push(*e as u32);
-            }
-        }
-        gemm_ids.sort();
-        gemm_ids.dedup();
-        gk.tensor_shapes
-            .iter()
-            .take(gk.num_sources as usize)
-            .enumerate()
-            .map(
-                |(id, &(rows, cols))| match gemm_ids.binary_search(&(id as u32)) {
-                    Ok(_) => {
-                        let share = u32l(rows);
-                        let k_pad =
-                            scratchy_target_spyre::lower_subtile_tape_to_superdsc::fp8_k_pad(rows);
-                        if k_pad > rows {
-                            let k = u32l(k_pad);
-                            quote! {
-                                ::scratchy_target_spyre::wiring::RowPad::mint(
-                                    #share,
-                                    ::core::num::NonZeroU32::new(#k),
-                                )
-                            }
-                        } else {
-                            quote! {
-                                ::scratchy_target_spyre::wiring::RowPad::mint(#share, None)
-                            }
-                        }
+    let row_pad_toks: Vec<proc_macro2::TokenStream> = row_pad_entries(gk, lwd)
+        .into_iter()
+        .map(|(share, k)| {
+            let share = u32l(share);
+            match k {
+                Some(k) => {
+                    let k = u32l(k.get());
+                    quote! {
+                        ::scratchy_target_spyre::wiring::RowPad::mint(
+                            #share,
+                            ::core::num::NonZeroU32::new(#k),
+                        )
                     }
-                    Err(_) => {
-                        let cols = u32l(cols);
-                        quote! {
-                            ::scratchy_target_spyre::wiring::RowPad::mint(#cols, None)
-                        }
-                    }
+                }
+                None => quote! {
+                    ::scratchy_target_spyre::wiring::RowPad::mint(#share, None)
                 },
-            )
-            .collect()
-    };
+            }
+        })
+        .collect();
     // ⭐ THE LOAD-TIME CONSTANTS — straight off the bake's own one derivation
     // (`load_consts_of_ir`, the same list the numeric gate stages), never
     // recomputed here: each entry is `(tid, kind)` and the KIND names the
@@ -1430,12 +1442,462 @@ fn emit_superdsc_wiring(
     }
 }
 
+/// One world's decode facts its boot traversal composes: the decode wiring's own values.
+struct BootFacts {
+    /// Per source: its rank-local `[rows, cols]`, as the wiring's `tensor_shapes` states it.
+    shapes: Vec<(u32, u32)>,
+    /// Per source: its row pad, as the wiring's `row_pads` mints it.
+    pads: Vec<scratchy_target_spyre::wiring::RowPad>,
+    /// The ScalarMul weight folds, as the wiring's `weight_scale_folds` states them.
+    folds: Vec<(u32, f32)>,
+    /// Per source: `Some(is_gemm)` for a weight the binding stages
+    /// ([`crate::weights::weight_sources`]).
+    weights: Vec<Option<bool>>,
+}
+
+impl BootFacts {
+    fn of(
+        gk: &scratchy_target_spyre::lower_subtile_tape_to_superdsc::BundleWiring,
+        lwd: &BakeTape,
+    ) -> Self {
+        Self {
+            shapes: gk.tensor_shapes.clone(),
+            pads: row_pad_entries(gk, lwd)
+                .into_iter()
+                .map(|(share, k)| scratchy_target_spyre::wiring::RowPad::mint(share as usize, k))
+                .collect(),
+            folds: gk.weight_scale_folds.clone(),
+            weights: crate::weights::weight_sources(lwd)
+                .into_iter()
+                .map(|s| s.map(|s| s.is_gemm))
+                .collect(),
+        }
+    }
+}
+
+/// One staged weight's boot, as the bake states it: the source, its whole checkpoint elements,
+/// and what every rank's walk composes of — the slice law over the bytes' own order and the
+/// shape they sit in, the padded share, the retile and the device step.
+struct BootInputs {
+    id: u32,
+    elems: usize,
+    shard: scratchy_target_spyre::wiring::SourceShard,
+    shape: (u32, u32),
+    padded: (usize, std::num::NonZeroUsize),
+    axes: Vec<(u64, u64)>,
+    step: scratchy_target_spyre::boot_walk::DeviceStep,
+}
+
+impl BootInputs {
+    /// Rank `r`'s walk, composed by the walk's own law.
+    fn walk<T: scratchy_target_spyre::bundle_code::collective::World>(
+        &self,
+        r: scratchy_target_spyre::bundle_code::collective::Rank<T>,
+    ) -> Result<
+        scratchy_target_spyre::boot_walk::BootWalk,
+        scratchy_target_spyre::boot_walk::WalkRefusal,
+    > {
+        use scratchy_target_spyre::boot_walk::{BootWalk, PaddedShare};
+        BootWalk::compose(
+            self.shard.share_box(
+                scratchy_target_spyre::wiring::SourceShape::lit(self.shape.0, self.shape.1),
+                r,
+            ),
+            PaddedShare::new(self.padded.0, self.padded.1),
+            scratchy_target_spyre::stage_weight::RetileWalk { axes: &self.axes },
+            self.step,
+        )
+    }
+
+    /// Rank `rank`'s walk as the static states it: the same composition, const-evaluated in the
+    /// crate that bakes it.
+    fn walk_tokens(&self, rank: u32) -> proc_macro2::TokenStream {
+        use scratchy_target_spyre::boot_walk::DeviceStep;
+        let u32l = proc_macro2::Literal::u32_unsuffixed;
+        let usizel = proc_macro2::Literal::usize_unsuffixed;
+        let shard = source_shard_tokens(&self.shard);
+        let (r, c, rank) = (u32l(self.shape.0), u32l(self.shape.1), u32l(rank));
+        let (rows, width) = (usizel(self.padded.0), usizel(self.padded.1.get()));
+        let axes = self.axes.iter().map(|&(e, s)| {
+            let (e, s) = (
+                proc_macro2::Literal::u64_unsuffixed(e),
+                proc_macro2::Literal::u64_unsuffixed(s),
+            );
+            quote! { (#e, #s) }
+        });
+        let step = match self.step {
+            DeviceStep::Fp8 => quote! { ::scratchy_target_spyre::boot_walk::DeviceStep::Fp8 },
+            DeviceStep::Sen16 { fold } => {
+                let fold = match fold {
+                    Some(f) => {
+                        let bits = proc_macro2::Literal::u32_suffixed(f.get().to_bits());
+                        quote! {
+                            ::core::option::Option::Some(
+                                ::scratchy_target_spyre::boot_walk::FoldScale::new(
+                                    f32::from_bits(#bits),
+                                ),
+                            )
+                        }
+                    }
+                    None => quote! { ::core::option::Option::None },
+                };
+                quote! { ::scratchy_target_spyre::boot_walk::DeviceStep::Sen16 { fold: #fold } }
+            }
+        };
+        quote! {
+            match ::scratchy_target_spyre::boot_walk::BootWalk::compose(
+                #shard.share_box(
+                    ::scratchy_target_spyre::wiring::SourceShape::lit(#r, #c),
+                    ::scratchy_target_spyre::bundle_code::collective::Rank::<
+                        ::scratchy_target_spyre::bundle_code::collective::Build,
+                    >::baked(#rank),
+                ),
+                ::scratchy_target_spyre::boot_walk::PaddedShare::new(
+                    #rows,
+                    match ::core::num::NonZeroUsize::new(#width) {
+                        ::core::option::Option::Some(w) => w,
+                        ::core::option::Option::None => panic!("a boot walk of no columns"),
+                    },
+                ),
+                ::scratchy_target_spyre::stage_weight::RetileWalk { axes: &[#(#axes),*] },
+                #step,
+            ) {
+                ::core::result::Result::Ok(w) => w,
+                ::core::result::Result::Err(_) => panic!("a baked boot walk does not compose"),
+            }
+        }
+    }
+}
+
+/// A boot traversal the bake cannot compose: this model's build fails, naming why.
+fn refuse(stem: &str, what: String) -> ! {
+    panic!("[spyre-boot] {stem}: {what}")
+}
+
+/// One slice law, as the statics spell it.
+fn source_shard_tokens(s: &scratchy_target_spyre::wiring::SourceShard) -> proc_macro2::TokenStream {
+    use scratchy_target_spyre::wiring::SourceShard as S;
+    let nonzero = |n: u32, what: &str| {
+        let n = proc_macro2::Literal::u32_unsuffixed(n);
+        quote! {
+            match ::core::num::NonZeroU32::new(#n) {
+                ::core::option::Option::Some(n) => n,
+                ::core::option::Option::None => panic!(#what),
+            }
+        }
+    };
+    match *s {
+        S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
+        S::Rows => quote! { ::scratchy_target_spyre::wiring::SourceShard::Rows },
+        S::Cols => quote! { ::scratchy_target_spyre::wiring::SourceShard::Cols },
+        S::Partial => quote! { ::scratchy_target_spyre::wiring::SourceShard::Partial },
+        S::ColBlocks { block } => {
+            let block = nonzero(block.get(), "an empty block");
+            quote! { ::scratchy_target_spyre::wiring::SourceShard::ColBlocks { block: #block } }
+        }
+        S::RowBlocks { block } => {
+            let block = nonzero(block.get(), "an empty block");
+            quote! { ::scratchy_target_spyre::wiring::SourceShard::RowBlocks { block: #block } }
+        }
+        S::HeadRows { heads } => {
+            let heads = nonzero(heads.get(), "zero heads");
+            quote! { ::scratchy_target_spyre::wiring::SourceShard::HeadRows { heads: #heads } }
+        }
+    }
+}
+
+/// A sharded world's cut of its sources: each source's slice law, and the one-rank shape it cuts,
+/// both indexed by source id.
+#[derive(Clone, Copy)]
+struct BootCut<'a> {
+    laws: &'a [scratchy_target_spyre::wiring::SourceShard],
+    whole: &'a [(u32, u32)],
+}
+
+/// ⭐ THE WORLD'S BOOT TRAVERSAL, COMPOSED AT THE BAKE — every weight the binding stages
+/// (`staged`, the one-rank binding's sources), in the order the decode bundle `code` stages them
+/// ([`scratchy_target_spyre::bundle_code::Placement::boot_order`]), each rank's walk composed from
+/// the world's decode facts: its share by the slice law the analysis derived for the source
+/// (`cut`: the laws and the one-rank shapes they cut; a world of one takes each source whole), a
+/// gemm weight's device-width N-pad and fp8 K-pad, a float payload's narrowing and its ScalarMul
+/// fold, and the tile walk the bundle states for the weight (a weight with none streams linear).
+/// Every refusal is this build's, by the weight it names.
+fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
+    stem: &str,
+    staged: &[Option<bool>],
+    facts: &BootFacts,
+    code: &scratchy_target_spyre::bundle_code::BundleCode<'static, T>,
+    cut: Option<BootCut<'_>>,
+) -> (
+    scratchy_target_spyre::boot_plan::BootTraversal<T>,
+    Vec<BootInputs>,
+) {
+    use scratchy_target_spyre::boot_plan::{BootTraversal, BootWeight};
+    use scratchy_target_spyre::boot_walk::{DeviceStep, FoldScale};
+    use scratchy_target_spyre::bundle_code::PlaceId;
+    use scratchy_target_spyre::bundle_code::collective::PerRank;
+    use scratchy_target_spyre::lower_subtile_tape_to_superdsc::DeviceWidth;
+    use scratchy_target_spyre::wiring::{DiskOrder, RowPad, SourceShard};
+    use std::collections::BTreeMap;
+    let order: BTreeMap<PlaceId, (usize, u64)> = code
+        .layout
+        .places
+        .iter()
+        .map(|p| (p.id, p.boot_order()))
+        .collect();
+    let tiles: BTreeMap<PlaceId, &scratchy_target_spyre::bundle_code::KernelWeight<'static>> = code
+        .layout
+        .kernel_weights
+        .iter()
+        .map(|k| (k.id, k))
+        .collect();
+    let mut boot: Vec<((usize, u64), u32, bool)> = staged
+        .iter()
+        .enumerate()
+        .filter_map(|(id, s)| s.map(|gemm| (id as u32, gemm)))
+        .map(|(id, gemm)| {
+            let key = *order.get(&PlaceId::Act(id)).unwrap_or_else(|| {
+                refuse(
+                    stem,
+                    format!("weight t{id} has no placement in bundle {}", code.fp),
+                )
+            });
+            (key, id, gemm)
+        })
+        .collect();
+    boot.sort_by_key(|&(key, ..)| key);
+    for &(tid, _) in &facts.folds {
+        if !boot.iter().any(|&(_, id, _)| id == tid) {
+            refuse(
+                stem,
+                format!(
+                    "a ScalarMul weight fold names t{tid}, which the weight binding does not stage"
+                ),
+            );
+        }
+    }
+    let mut weights = Vec::with_capacity(boot.len());
+    let mut inputs = Vec::with_capacity(boot.len());
+    for (_, id, gemm) in boot {
+        let place = PlaceId::Act(id);
+        let at = id as usize;
+        // ⭐⭐⭐ `[rows, cols]` IS THE WIRING'S LOGICAL `[rows = k, cols = n]`, the bundle's
+        // convention. A gemm weight sits on disk as `[n, k]`, the same two numbers in the other
+        // order, and stays there: the tile walk reads it in disk order.
+        let &(rows, cols) = facts
+            .shapes
+            .get(at)
+            .unwrap_or_else(|| refuse(stem, format!("weight {place} has no shape in the wiring")));
+        let (rows, cols) = (rows as usize, cols as usize);
+        let disk = if gemm {
+            DiskOrder::GemmTransposed
+        } else {
+            DiskOrder::Logical
+        };
+        // The share in its bytes' own order, and the padded share the device rows walk: a gemm
+        // weight's `[n, k]` widened to the device width on `n` (`DeviceWidth::for_pointwise`,
+        // the emitter's own law) and to its fp8 stick on `k` when the wiring pads it; any other
+        // weight's `[rows, cols]` as it is. The pad is zero, which the contraction makes inert.
+        let (local, padded_rows, width) = match disk {
+            DiskOrder::GemmTransposed => (
+                (cols, rows),
+                DeviceWidth::for_pointwise(cols as u32).get() as usize,
+                match facts.pads.get(at) {
+                    Some(RowPad::KPad(pad)) => *pad,
+                    Some(RowPad::Own) => rows,
+                    None => refuse(stem, format!("weight {place} has no row pad in the wiring")),
+                },
+            ),
+            DiskOrder::Logical => ((rows, cols), rows, cols),
+        };
+        let width = std::num::NonZeroUsize::new(width)
+            .unwrap_or_else(|| refuse(stem, format!("weight {place} has no columns")));
+        // The device element is the bundle's: a kernel weight's word length (1 byte SEN143_FP8,
+        // 2 bytes SEN169), any other weight's SEN169.
+        let kernel = tiles.get(&place).copied();
+        let fold = facts
+            .folds
+            .iter()
+            .find(|&&(tid, _)| tid == id)
+            .map(|&(_, s)| FoldScale::new(s));
+        let step = match (kernel.map(|k| k.word_length), fold) {
+            (Some(1), None) => DeviceStep::Fp8,
+            (Some(2) | None, fold) => DeviceStep::Sen16 { fold },
+            (Some(1), Some(_)) => refuse(
+                stem,
+                format!(
+                    "weight {place} is an fp8 kernel weight with a ScalarMul fold, which no fp8 \
+                 code carries"
+                ),
+            ),
+            (Some(word), _) => refuse(
+                stem,
+                format!(
+                    "weight {place}'s kernel element is {word} bytes, which no boot step makes"
+                ),
+            ),
+        };
+        let axes: Vec<(u64, u64)> = match kernel {
+            Some(k) => k.axes.to_vec(),
+            None => vec![((padded_rows * width.get()) as u64, 1)],
+        };
+        let (shard, whole) = match cut {
+            Some(BootCut { laws, whole }) => (
+                *laws
+                    .get(at)
+                    .unwrap_or_else(|| refuse(stem, format!("weight {place} has no slice law"))),
+                *whole.get(at).unwrap_or_else(|| {
+                    refuse(stem, format!("weight {place} has no one-rank shape"))
+                }),
+            ),
+            None => (SourceShard::Whole, (rows as u32, cols as u32)),
+        };
+        let (shape, shard) = scratchy_target_spyre::wiring::share_law::<T>(shard, id, whole, disk)
+            .unwrap_or_else(|e| refuse(stem, format!("weight {place}: {e}")));
+        let extents = shard.local_extents::<T>(shape);
+        if extents != local {
+            refuse(
+                stem,
+                format!(
+                    "weight {place}: a rank's share is {extents:?} in disk order, the wiring stages \
+                 {local:?}"
+                ),
+            );
+        }
+        let input = BootInputs {
+            id,
+            elems: whole.0 as usize * whole.1 as usize,
+            shard,
+            shape: (shape.rows.len(), shape.cols.len()),
+            padded: (padded_rows, width),
+            axes,
+            step,
+        };
+        let walks = PerRank::<T, _>::try_from_fn(|r| input.walk(r))
+            .unwrap_or_else(|e| refuse(stem, format!("weight {place}: {e}")));
+        weights.push(BootWeight::new(id, input.elems, walks));
+        inputs.push(input);
+    }
+    let traversal = BootTraversal::new(weights)
+        .unwrap_or_else(|e| refuse(stem, format!("the boot's read plan: {e}")));
+    (traversal, inputs)
+}
+
+/// The world's boot traversal as the `static` states it ([`boot_traversal`]): each weight's
+/// walks re-composed in the crate that bakes them, and the plan the bake played re-minted.
+fn boot_traversal_tokens<T: scratchy_target_spyre::bundle_code::collective::World>(
+    traversal: &scratchy_target_spyre::boot_plan::BootTraversal<T>,
+    inputs: &[BootInputs],
+) -> proc_macro2::TokenStream {
+    let usizel = proc_macro2::Literal::usize_unsuffixed;
+    let walks = inputs.iter().map(|w| {
+        let walks = (0..T::RANKS).map(|r| w.walk_tokens(r));
+        quote! { [#(#walks),*] }
+    });
+    let weights = inputs.iter().enumerate().map(|(at, w)| {
+        let (id, elems) = (proc_macro2::Literal::u32_unsuffixed(w.id), usizel(w.elems));
+        let at = usizel(at);
+        quote! {
+            ::scratchy_target_spyre::boot_plan::BootWeight::baked(#id, #elems, &WALKS[#at])
+        }
+    });
+    let plan = traversal.plan();
+    let windows = plan.windows().iter().map(|w| {
+        let (weight, readers) = (
+            usizel(w.weight()),
+            proc_macro2::Literal::u32_unsuffixed(w.readers()),
+        );
+        let (s, e) = (usizel(w.elems().start), usizel(w.elems().end));
+        quote! { ::scratchy_target_spyre::boot_plan::PlanWindow::baked(#weight, #s..#e, #readers) }
+    });
+    let pieces = plan.all_pieces().iter().map(|p| {
+        let (s, e) = (usizel(p.rows().start), usizel(p.rows().end));
+        let window = match p.window() {
+            Some(k) => {
+                let k = usizel(k);
+                quote! { ::core::option::Option::Some(#k) }
+            }
+            None => quote! { ::core::option::Option::None },
+        };
+        quote! { ::scratchy_target_spyre::boot_plan::Piece::baked(#s..#e, #window) }
+    });
+    let starts = plan.starts().iter().map(|&s| usizel(s));
+    // Every table is a `static` of its own: a static's value borrows only other statics, never a
+    // temporary an argument would drop.
+    let (n, ranks) = (usizel(inputs.len()), usizel(T::RANKS as usize));
+    let (n_windows, n_pieces, n_starts) = (
+        usizel(plan.windows().len()),
+        usizel(plan.all_pieces().len()),
+        usizel(plan.starts().len()),
+    );
+    // Each weight's bound source, from the same list in the same order: its source's
+    // `StagedSource` impl, which the binding emits for every source it stages.
+    let sources = inputs.iter().map(|w| {
+        let id = proc_macro2::Literal::u32_unsuffixed(w.id);
+        quote! { <Weights as ::scratchy_target_spyre::StagedSource<#id>>::bound(w)? }
+    });
+    quote! {
+        /// The build's boot traversal, emitted by `#[forward]` — see
+        /// `scratchy_target_spyre::boot_plan::BootTraversal`.
+        pub static SUPERDSC_BOOT: ::scratchy_target_spyre::boot_plan::BootTraversal<
+            ::scratchy_target_spyre::bundle_code::collective::Build,
+        > = {
+            static WALKS: [[::scratchy_target_spyre::boot_walk::BootWalk; #ranks]; #n] =
+                [#(#walks),*];
+            static WEIGHTS: [
+                ::scratchy_target_spyre::boot_plan::BootWeight<
+                    ::scratchy_target_spyre::bundle_code::collective::Build,
+                >;
+                #n
+            ] = [#(#weights),*];
+            static WINDOWS: [::scratchy_target_spyre::boot_plan::PlanWindow; #n_windows] =
+                [#(#windows),*];
+            static PIECES: [::scratchy_target_spyre::boot_plan::Piece; #n_pieces] =
+                [#(#pieces),*];
+            static STARTS: [usize; #n_starts] = [#(#starts),*];
+            ::scratchy_target_spyre::boot_plan::BootTraversal::baked(
+                &WEIGHTS, &WINDOWS, &PIECES, &STARTS,
+            )
+        };
+
+        /// The boot traversal with each of its weights' bound source, in its order.
+        pub fn superdsc_boot(w: &Weights) -> ::core::option::Option<::scratchy_target_spyre::BootBinding> {
+            fn sources(
+                w: &Weights,
+            ) -> ::anyhow::Result<::std::vec::Vec<::scratchy_target_spyre::BoundWeight>> {
+                Ok(::std::vec![#(#sources),*])
+            }
+            ::core::option::Option::Some(::scratchy_target_spyre::BootBinding {
+                traversal: &SUPERDSC_BOOT,
+                sources: sources(w),
+            })
+        }
+    }
+}
+
+/// Every bundle the drain compiled, per world: the one-rank world's and the build's sharded
+/// world's.
+struct Drained {
+    alone: Vec<
+        scratchy_target_spyre::lower_subtile_tape_to_superdsc::TapedBundle<
+            scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
+        >,
+    >,
+    sharded: Vec<
+        scratchy_target_spyre::lower_subtile_tape_to_superdsc::TapedBundle<
+            scratchy_target_spyre::bundle_code::collective::Build,
+        >,
+    >,
+}
+
 /// ⭐⭐⭐⭐⭐ TURN THE EMITTED BUNDLES INTO RUST STRUCTS — the whole of getting a SuperDSC bundle into
 /// the binary.
 ///
 /// The emitter hands over a `Vec<BundleCode>` (`drain_emitted_bundles`) and this renders each as a
 /// `const`-constructed value inside `inventory::submit!`, which the runtime looks up by fingerprint.
 /// Every quantity stays in its own type from the lowering that computed it to the launch that reads it.
+/// The drained bundles come back beside the tokens ([`Drained`]), for the boot traversal to read
+/// the decode bundle's placements and tile walks from.
 ///
 /// ## The device image is `include_bytes!`, packed
 ///
@@ -1452,7 +1914,7 @@ fn emit_superdsc_wiring(
 /// ROW in the one `BakedImages` static; the card crate decompresses at the door that uploads it, so
 /// the card receives byte-identical bytes and nothing between here and there parses anything.
 #[cfg_attr(not(feature = "spyre-lower"), allow(unused_variables))]
-fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
+fn superdsc_bundle_tokens(model: &ModelParams) -> (proc_macro2::TokenStream, Drained) {
     // ⭐⭐⭐ WHAT IS INVENTORIED DEPENDS ON THE DEVICE, AND ONLY ON THE DEVICE.
     //
     // On a CARD the launch names a resident device image by VA, so that image is compiled from this
@@ -1490,13 +1952,13 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
         Vec::new()
     };
     if alone.is_empty() && sharded.is_empty() {
-        return proc_macro2::TokenStream::new();
+        return (proc_macro2::TokenStream::new(), Drained { alone, sharded });
     }
     let images = match std::env::var("OUT_DIR") {
         Ok(d) => std::path::PathBuf::from(d).join("superdsc-code"),
         // No OUT_DIR means we are not inside a build script's expansion, so there is nowhere to put
         // the images and nothing that could `include_bytes!` them.
-        Err(_) => return proc_macro2::TokenStream::new(),
+        Err(_) => return (proc_macro2::TokenStream::new(), Drained { alone, sharded }),
     };
     let mut out = proc_macro2::TokenStream::new();
     let mut n_bytes = 0usize;
@@ -1602,7 +2064,7 @@ fn superdsc_bundle_tokens(model: &ModelParams) -> proc_macro2::TokenStream {
         interner.items().len(),
         n_bytes as f64 / 1048576.0,
     );
-    out
+    (out, Drained { alone, sharded })
 }
 
 /// Render one world's drained bundles as `inventory` registrations — each `BundleCode::<'static, W>`
@@ -3664,6 +4126,8 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &'w std::cell::RefCell<Vec<DecodeRungEntry>>,
             wiring: &'w std::cell::RefCell<WiringCells>,
             fold_census: &'w std::cell::RefCell<WeightFoldCensus>,
+            /// The decode bake's facts this world's boot traversal composes.
+            boot: &'w std::cell::RefCell<Option<BootFacts>>,
             weight_seg_ledger: &'w std::cell::RefCell<Vec<(String, u64, Vec<u64>)>>,
             /// How this world's wirings and rungs render a `load_consts` entry — at this world's
             /// seats, naming this world's type.
@@ -3691,6 +4155,7 @@ pub(crate) fn dump_wavefront_mega(
             /// A prefix-capable rung (`ActiveCap::FULL`): every chunk past the first.
             Continuation,
         }
+        let one_rank_boot = std::cell::RefCell::new(None);
         let one_rank = WorldBake {
             fp: &superdsc_fp,
             prefill_fp: &superdsc_prefill_fp,
@@ -3699,6 +4164,7 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &superdsc_decode_rungs,
             wiring: &wiring_tokens,
             fold_census: &weight_fold_census,
+            boot: &one_rank_boot,
             weight_seg_ledger: &weight_seg_ledger,
             render_const: |e, entry| {
                 e.load_const::<scratchy_target_spyre::bundle_code::collective::TpWorld<1>>(
@@ -3722,6 +4188,7 @@ pub(crate) fn dump_wavefront_mega(
         });
         let tp_fold_census = std::cell::RefCell::new(None);
         let tp_weight_seg_ledger = std::cell::RefCell::new(Vec::new());
+        let tp_boot = std::cell::RefCell::new(None);
         let sharded_world = WorldBake {
             fp: &tp_fp,
             prefill_fp: &tp_prefill_fp,
@@ -3730,6 +4197,7 @@ pub(crate) fn dump_wavefront_mega(
             decode_rungs: &tp_decode_rungs,
             wiring: &tp_wiring,
             fold_census: &tp_fold_census,
+            boot: &tp_boot,
             weight_seg_ledger: &tp_weight_seg_ledger,
             render_const: |e, entry| {
                 e.load_const::<scratchy_target_spyre::bundle_code::collective::Build>(
@@ -5416,6 +5884,7 @@ pub(crate) fn dump_wavefront_mega(
                             Some(WiringSlot::Decode) => {
                                 s.decode = Some(w);
                                 bound.0 = Some(gk.scalarmul_scales.clone());
+                                world.boot.replace(Some(BootFacts::of(&gk, lwd)));
                             }
                             // ⭐ THE PAIR'S CELL, JOINED — a second bake of the same pair must be
                             // the SAME wiring (the pair names one graph), never a silent
@@ -6595,7 +7064,8 @@ pub(crate) fn dump_wavefront_mega(
         // ⭐ THE COMPILED DEVICE CODE GOES INTO THE BINARY. This drains the bounded bake queue and
         // renders every bundle it compiled as an `inventory::submit!`ed value the runtime looks up by
         // fingerprint.
-        ktir_bundle_out.extend(superdsc_bundle_tokens(model));
+        let (code_tokens, drained) = superdsc_bundle_tokens(model);
+        ktir_bundle_out.extend(code_tokens);
         // The typed launch wiring, spliced into the SAME per-model module that
         // holds `Weights` — so the binding of a source to a weight can be
         // generated code naming a real field, the way the GPU target's forward names
@@ -6623,7 +7093,6 @@ pub(crate) fn dump_wavefront_mega(
         // ⭐ THE SHARDED WORLDS this model baked — one `TpForward` per world whose bake committed a
         // decode bundle and its wiring.
         {
-            use scratchy_subtile::tensor_parallel::SourceShard as S;
             let tp_ranks = proc_macro2::Literal::u32_unsuffixed(TP_WORLD);
             let tp_forwards: Vec<proc_macro2::TokenStream> = match (
                 tp_fp.borrow().clone(),
@@ -6676,47 +7145,7 @@ pub(crate) fn dump_wavefront_mega(
                             render: sharded_world.render_const,
                         },
                     );
-                    let sources = sources.iter().map(|s| match s {
-                        S::Whole => quote! { ::scratchy_target_spyre::wiring::SourceShard::Whole },
-                        S::Rows => quote! { ::scratchy_target_spyre::wiring::SourceShard::Rows },
-                        S::Cols => quote! { ::scratchy_target_spyre::wiring::SourceShard::Cols },
-                        S::Partial => {
-                            quote! { ::scratchy_target_spyre::wiring::SourceShard::Partial }
-                        }
-                        S::ColBlocks { block } | S::RowBlocks { block } => {
-                            let b = proc_macro2::Literal::u32_unsuffixed(block.get());
-                            let block = quote! {
-                                match ::core::num::NonZeroU32::new(#b) {
-                                    ::core::option::Option::Some(n) => n,
-                                    ::core::option::Option::None => panic!("an empty block"),
-                                }
-                            };
-                            if matches!(s, S::ColBlocks { .. }) {
-                                quote! {
-                                    ::scratchy_target_spyre::wiring::SourceShard::ColBlocks {
-                                        block: #block,
-                                    }
-                                }
-                            } else {
-                                quote! {
-                                    ::scratchy_target_spyre::wiring::SourceShard::RowBlocks {
-                                        block: #block,
-                                    }
-                                }
-                            }
-                        }
-                        S::HeadRows { heads } => {
-                            let h = proc_macro2::Literal::u32_unsuffixed(heads.get());
-                            quote! {
-                                ::scratchy_target_spyre::wiring::SourceShard::HeadRows {
-                                    heads: match ::core::num::NonZeroU32::new(#h) {
-                                        ::core::option::Option::Some(n) => n,
-                                        ::core::option::Option::None => panic!("zero heads"),
-                                    },
-                                }
-                            }
-                        }
-                    });
+                    let sources = sources.iter().map(source_shard_tokens);
                     let tp_pool_lit = baked_pool_tokens(tp_pool);
                     vec![quote! {
                         ::scratchy_target_spyre::wiring::TpForward::<
@@ -6755,6 +7184,60 @@ pub(crate) fn dump_wavefront_mega(
                     ::scratchy_target_spyre::bundle_code::collective::Build,
                 >] = &[#(#tp_forwards),*];
             });
+        }
+        // ⭐ THE BUILD'S BOOT TRAVERSAL — every weight the binding stages, walked onto every card of
+        // the binary's world from one read of the checkpoint, composed and planned HERE over the
+        // decode bundle that stages them and its world's decode facts ([`boot_traversal`]). A
+        // sharded build cuts each source by its slice law; a world of one stages each whole. A
+        // traversal the laws refuse fails this build; a bake that compiled no decode bundle (a
+        // cardless one) has none to state.
+        {
+            use scratchy_target_spyre::bundle_code::collective::{Build, World};
+            let stem = model.source_stem.as_str();
+            let one = one_rank_boot.borrow();
+            let boot = match one.as_ref() {
+                None => None,
+                Some(one) if <Build as World>::SHARDED => {
+                    let (fp, facts) = (tp_fp.borrow().clone(), tp_boot.borrow());
+                    match (fp, facts.as_ref(), tp_sources.as_deref()) {
+                        (Some(fp), Some(facts), Some(laws)) => {
+                            drained.sharded.iter().find(|b| b.code.fp == fp).map(|b| {
+                                let (t, inputs) = boot_traversal::<Build>(
+                                    stem,
+                                    &one.weights,
+                                    facts,
+                                    &b.code,
+                                    Some(BootCut {
+                                        laws,
+                                        whole: &one.shapes,
+                                    }),
+                                );
+                                boot_traversal_tokens(&t, &inputs)
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                Some(one) => superdsc_fp.borrow().clone().and_then(|fp| {
+                    drained.alone.iter().find(|b| b.code.fp == fp).map(|b| {
+                        let (t, inputs) =
+                            boot_traversal::<
+                                scratchy_target_spyre::bundle_code::collective::TpWorld<1>,
+                            >(stem, &one.weights, one, &b.code, None);
+                        boot_traversal_tokens(&t, &inputs)
+                    })
+                }),
+            };
+            ktir_bundle_out.extend(boot.unwrap_or_else(|| {
+                quote! {
+                    /// No boot traversal: the bake compiled no decode bundle to stage from.
+                    pub fn superdsc_boot(
+                        _w: &Weights,
+                    ) -> ::core::option::Option<::scratchy_target_spyre::BootBinding> {
+                        ::core::option::Option::None
+                    }
+                }
+            }));
         }
         // ⭐ THE LOAD-TIME CONSTANTS' IMAGES — every `static` the wirings and rungs above name.
         ktir_bundle_out

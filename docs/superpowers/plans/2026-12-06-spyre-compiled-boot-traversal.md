@@ -64,14 +64,72 @@ So each rank's device bytes are one affine map plus a clip box over the checkpoi
    build time), each naming the (rank, device range, walk piece) list that reads it. Windows follow
    the weights' device order, which every rank shares; the bake proves each source byte lies in
    exactly one window.
-3. **The runtime plays it**: one reader reads each window once (`O_DIRECT`, 8 in flight, the tensor's
-   file offset from the header door, aligned out to 4 KiB) into a pool of pinned windows shared by
+3. **The runtime plays it**: one reader reads each window once (buffered, several in flight, at the
+   tensor's file offset from the header door) into a pool of pinned windows shared by
    every card; each card's stream walks its pieces of the window into its ring and sends them; a
    `Whole` piece is walked once and sent to every card from the same pinned bytes; a window returns
    to the pool when its last piece is sent. No feed, no share, no cut, no page cache, no meeting.
 4. **Deleted**: the per-rank weight feeds (`weight_feeds`, `BootFeed`'s weight use), the host cut
    (`slice_source_host` / `cut_source_host`), the worker's pad / narrow / fold pass over a share
    (`stage_weight` in `spyre_load.rs`), and `release_resident` for weights.
+
+## Learned on the card
+
+- **A window closes at every rank seam.** A contiguous N-split share larger than a window
+  (lm_head's, ≈ 50 MB a rank) put one rank's last rows and the next rank's first rows in one
+  window, so a rank met that window ahead of its own earlier ones. A window now joins a span past
+  its end only while the span's rank already reads it. granite-3.1-8b at tp/8: 3776 windows, every
+  one of the checkpoint's 8 172 445 696 elements read once.
+- **The two budgets are ordered.** The cards' staging budget is one FIFO line across every card;
+  the read pool's windows return only when every card that reads them is past them. A card whose
+  stagers held grants for items past a walk, while its `put` waited on a window, deadlocked the
+  boot against cards waiting for grants with windows in hand. A stream takes no ticket past a walk
+  its `put` has not finished, so every grant is held by a card that waits only on itself.
+- **A load error after bring-up no longer hangs.** The bring-up's span joined the cards before
+  their runtimes dropped; `SpanBuild` is a struct whose fields drop in declaration order, runtimes
+  first.
+- **The page-cache prefetch is gone.** `prefetch_shard` read the whole checkpoint ahead
+  (8.4 GB at 9Gi); no shard is read but by the boot reader.
+- **Buffered reads are the one read path.** The reader reads its windows buffered, with no
+  `O_DIRECT` second path. At a 512Mi limit, that path reads the 8.1 GB checkpoint once and holds
+  VmHWM under 500 MiB.
+- **The traversal is the bake's.** `BootWalk::compose` is a `const fn` over the bake's inputs: the
+  share box (`SourceShard::share_box`, also `const`), the padded share, the tile walk and the
+  device half of the element step (`DeviceStep`). The bake emits every rank's walk of every staged
+  weight as a call to it, plus the read plan over them, as one static, `SUPERDSC_BOOT`. A walk the
+  law refuses fails the build. At load, the loader composes nothing. It binds each walk to its
+  checkpoint tensor at the header door (`BootTraversal::bind`), where the tensor's bytes must be
+  the walk's elements and its element must pair with the walk's device step. Then the reader plays
+  the plan.
+
+## Measured
+
+granite-3.1-8b FP8, tp/8, one serve boot. Every run's greedy chat reply was identical to main's.
+
+The bake-emitted traversal: 16 boots at 512Mi and 8 at 9Gi, over two builds of it. Main: 2
+boots at 9Gi, and its 512Mi figure from an earlier run.
+
+| limit | boot | this branch | main | read from the mount | VmHWM |
+|---|---|---|---|---|---|
+| 512Mi | cold | 7.71–8.29 s | 27.8 s | 8.1 GB | 426–434 MiB |
+| 512Mi | warm | 7.75–8.33 s (one boot 9.76 s) | — | 8.1 GB (that boot 16.9 GB) | 419–438 MiB |
+| 9Gi | cold | 7.55–8.28 s | 9.32 s | 8.0 GB | 427–434 MiB |
+| 9Gi | warm | 5.04–5.38 s | 5.53 s | 0 | 415–433 MiB |
+
+- The plan is the runtime composition's, unchanged: 3776 windows over 642 weights, every one of
+  the checkpoint's 8 172 445 696 elements read once. Boots interleaved with the runtime-composed
+  form (the previous commit, 4 boots at 9Gi and 6 at 512Mi) are indistinguishable from it at
+  both limits.
+- **Met:** VmHWM under 500 MiB at every limit; the checkpoint read once at 9Gi, and at 512Mi in
+  21 of the 22 boots of both forms.
+- **Not met:**
+  - One 512Mi boot of the bake-emitted form read the checkpoint twice. The plan reads each
+    window once, so something under the buffered reads re-read it at the 512Mi limit.
+  - The weight phase is not yet as fast as the read at 512Mi (7.7–8.3 s against a 4 s read).
+  - Only tp/8 was run on the card; the tp/4 and tp/1 replies against main's are not yet checked.
+- **A known gap:** in earlier interleaved runs, a warm boot at 9Gi was about 0.18 s slower than
+  main's (5.09–5.16 s against 4.90–4.99 s). This branch ends its tuning here and leaves that gap
+  open.
 
 ## Proof, before any card run
 

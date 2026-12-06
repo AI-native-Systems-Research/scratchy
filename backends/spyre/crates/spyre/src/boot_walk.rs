@@ -24,7 +24,18 @@ use std::ops::Range;
 use scratchy_subtile::tensor_parallel::ShareBox;
 
 use crate::sen_convert::{IeeeF16, ieee_to_sen};
-use crate::stage_weight::{RetileWalk, WALK_PIECE_BYTES};
+use crate::stage_weight::RetileWalk;
+
+/// The device bytes one parallel piece of a fill writes, at most — a hand-tuned constant: a boot
+/// stream fills one ring window (1 MiB) at a time, so a window spreads over sixteen pieces and
+/// every card's fill over the cores. A piece is whole device rows; a row wider than this is a
+/// piece of its own.
+const FILL_PIECE_BYTES: usize = 64 << 10;
+
+/// The source bytes one transpose block reads from each share row, at most — a hand-tuned
+/// constant: one cache line, so a block reads each line it touches once
+/// ([`BootWalk::fill_rows`]).
+const TRANSPOSE_LINE: usize = 64;
 
 /// A float checkpoint element, which the walk narrows to IEEE f16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,7 +93,61 @@ impl std::hash::Hash for FoldScale {
     }
 }
 
-/// ⭐ HOW ONE DEVICE ELEMENT IS MADE OF ONE SOURCE ELEMENT.
+/// ⭐ THE BAKE'S HALF OF AN ELEMENT STEP — the device element a weight is made of, and its fold.
+/// The checkpoint's half, the element the bytes on disk are, is its header's ([`SourceElement`]);
+/// the two pair into the whole step at the door ([`Self::of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeviceStep {
+    /// The device's SEN143_FP8 code, made of an fp8 checkpoint code.
+    Fp8,
+    /// The device's SEN169, made of a float payload scaled by the weight's fold when it has one.
+    Sen16 { fold: Option<FoldScale> },
+}
+
+impl DeviceStep {
+    /// The bytes one device element occupies.
+    pub const fn device_bytes(self) -> usize {
+        match self {
+            Self::Fp8 => 1,
+            Self::Sen16 { .. } => 2,
+        }
+    }
+
+    /// ⭐ THE PAIRING: the whole step that makes this device element of checkpoint element `src`
+    /// — an fp8 code of an fp8 code, a SEN169 of a float — or none, when no step makes one of
+    /// the other.
+    pub const fn of(self, src: SourceElement) -> Option<ElementStep> {
+        match (self, src) {
+            (Self::Fp8, SourceElement::Fp8) => Some(ElementStep::Fp8),
+            (Self::Sen16 { fold }, SourceElement::Float(src)) => {
+                Some(ElementStep::Sen16 { src, fold })
+            }
+            (Self::Fp8, SourceElement::Float(_)) | (Self::Sen16 { .. }, SourceElement::Fp8) => None,
+        }
+    }
+}
+
+/// The element a checkpoint tensor's bytes are, as its header states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceElement {
+    /// An fp8 E4M3 code.
+    Fp8,
+    /// A float payload.
+    Float(FloatSource),
+}
+
+impl SourceElement {
+    /// The bytes one element occupies in the checkpoint.
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Fp8 => 1,
+            Self::Float(f) => f.bytes(),
+        }
+    }
+}
+
+/// ⭐ HOW ONE DEVICE ELEMENT IS MADE OF ONE SOURCE ELEMENT — both halves, paired
+/// ([`DeviceStep::of`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ElementStep {
     /// The checkpoint's fp8 E4M3 code IS the device's SEN143_FP8 code: the byte, verbatim. An fp8
@@ -97,6 +162,22 @@ pub enum ElementStep {
 }
 
 impl ElementStep {
+    /// The bake's half of the step.
+    pub const fn device(self) -> DeviceStep {
+        match self {
+            Self::Fp8 => DeviceStep::Fp8,
+            Self::Sen16 { fold, .. } => DeviceStep::Sen16 { fold },
+        }
+    }
+
+    /// The checkpoint's half of the step.
+    pub const fn source(self) -> SourceElement {
+        match self {
+            Self::Fp8 => SourceElement::Fp8,
+            Self::Sen16 { src, .. } => SourceElement::Float(src),
+        }
+    }
+
     /// The bytes one source element occupies in the checkpoint.
     pub const fn source_bytes(self) -> usize {
         match self {
@@ -135,6 +216,19 @@ impl ElementStep {
         let mut d = [0u8; 2];
         self.put(&[0u8; 4], &mut d);
         d
+    }
+}
+
+/// `out` laid with the device element `pad`, element after element, as one run.
+fn pad_run(out: &mut [u8], pad: &[u8]) {
+    match *pad {
+        [b] => out.fill(b),
+        [a, b] => out.as_chunks_mut::<2>().0.fill([a, b]),
+        _ => {
+            for p in out.chunks_exact_mut(pad.len()) {
+                p.copy_from_slice(pad);
+            }
+        }
     }
 }
 
@@ -181,6 +275,8 @@ pub enum WalkRefusal {
     ColSpan { reach: usize, width: usize },
     /// The row steps together reach past the padded share.
     RowSpan { reach: usize, rows: usize },
+    /// The retile's axes compose into more share axes than a walk holds ([`MAX_AXES`]).
+    TooManyAxes { axes: usize },
 }
 
 impl std::fmt::Display for WalkRefusal {
@@ -215,6 +311,11 @@ impl std::fmt::Display for WalkRefusal {
             Self::RowSpan { reach, rows } => write!(
                 f,
                 "the retile's row steps reach row {reach} of a {rows}-row padded share"
+            ),
+            Self::TooManyAxes { axes } => write!(
+                f,
+                "the retile's {axes} axes compose into more than the {MAX_AXES} share axes a walk \
+                 holds"
             ),
         }
     }
@@ -269,14 +370,126 @@ impl<'a> Window<'a> {
     }
 }
 
+/// The share axes a walk holds, at most — a capacity, not a law of any layout: each retile axis
+/// composes into one share axis or two ([`BootWalk::compose`]), so every retile of up to four
+/// axes fits, and one that composes into more is refused by name ([`WalkRefusal::TooManyAxes`]).
+pub const MAX_AXES: usize = 8;
+
+/// A walk's share axes, outermost first, held inline so a walk is a constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Axes {
+    items: [Axis; MAX_AXES],
+    len: usize,
+}
+
+impl Axes {
+    /// The axis an unused slot holds: every slot past `len` is this one, so two lists of the same
+    /// axes are equal.
+    const UNUSED: Axis = Axis {
+        extent: 1,
+        step: Step::Row(0),
+    };
+
+    const EMPTY: Self = Self {
+        items: [Self::UNUSED; MAX_AXES],
+        len: 0,
+    };
+
+    /// `a` after the last axis, or `false` when every slot is taken.
+    const fn push(&mut self, a: Axis) -> bool {
+        if self.len == MAX_AXES {
+            return false;
+        }
+        self.items[self.len] = a;
+        self.len += 1;
+        true
+    }
+
+    /// The last axis, taken off.
+    const fn pop(&mut self) -> Option<Axis> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let a = self.items[self.len];
+        self.items[self.len] = Self::UNUSED;
+        Some(a)
+    }
+
+    const fn as_slice(&self) -> &[Axis] {
+        self.items.split_at(self.len).0
+    }
+}
+
 /// ⭐ ONE RANK'S WALK OF ONE WEIGHT — its share's box over the source, the device axes as share
-/// row and column steps (the innermost apart: a device ROW is one run of it), and the element step.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// row and column steps (the innermost apart: a device ROW is one run of it), and the bake's half
+/// of the element step. A constant: the bake states its inputs, and its composition
+/// ([`Self::compose`]) runs in the crate that bakes it. It is played with the checkpoint's half
+/// of the step ([`Self::play`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BootWalk {
     share: ShareBox,
-    outer: Vec<Axis>,
+    outer: Axes,
     inner: Axis,
+    step: DeviceStep,
+    /// The innermost axes as a transpose, when they are one ([`Transpose::of`]).
+    transpose: Option<Transpose>,
+}
+
+/// ⭐ A WALK AND ITS WHOLE ELEMENT STEP — minted only by [`BootWalk::play`], so the step's
+/// device half is the walk's own.
+#[derive(Clone, Copy, Debug)]
+pub struct PlayedWalk<'a> {
+    walk: &'a BootWalk,
     step: ElementStep,
+}
+
+/// ⭐ THE WALK'S INNERMOST AXES AS A TRANSPOSE — `runs` runs of `run` consecutive share elements,
+/// one `rows`-row step apart down the share (a SUPER-ROW, `per` device rows), the axis `col`
+/// outside them one run's width on along the share row. Consecutive super-rows then read the
+/// same share rows a run further on each, so a block of them reads each share row's columns
+/// once, as the run of bytes they are ([`BootWalk::fill_rows`]). Derived once, from the axes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Transpose {
+    col: usize,
+    runs: usize,
+    rows: usize,
+    run: usize,
+    per: usize,
+}
+
+impl Transpose {
+    /// The transpose `outer` and `inner` make, if any: a device row down the share's rows with
+    /// the axis outside it one column on (a run of one element), or a device row of one run
+    /// along a share row, the axis outside it down the share's rows and the one outside that a
+    /// run on. The column axis is never the outermost, so a block stays inside one group.
+    const fn of(outer: &[Axis], inner: Axis) -> Option<Self> {
+        let n = outer.len();
+        match (outer, inner.step) {
+            ([_, .., c], Step::Row(rows)) if rows > 0 && matches!(c.step, Step::Col(1)) => {
+                Some(Self {
+                    col: n - 1,
+                    runs: inner.extent,
+                    rows,
+                    run: 1,
+                    per: 1,
+                })
+            }
+            ([_, .., c, x], Step::Col(1)) => match (x.step, c.step) {
+                (Step::Row(rows), Step::Col(run)) if rows > 0 && run == inner.extent => {
+                    Some(Self {
+                        col: n - 2,
+                        runs: x.extent,
+                        rows,
+                        run: inner.extent,
+                        per: x.extent,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 /// The walk at one device row: the outer axes' coordinate and the padded-share element its first
@@ -290,15 +503,17 @@ impl BootWalk {
     /// ⭐ THE COMPOSITION: the retile `walk` of the `padded` share whose box over the source is
     /// `share`, each device element made by `step`. An axis whose stride is whole share rows steps
     /// rows; one that steps inside a row steps columns; one that runs through whole rows a stride
-    /// at a time (a flat walk over a 2-D share) is its rows and its run of one row.
+    /// at a time (a flat walk over a 2-D share) is its rows and its run of one row. A `const fn`:
+    /// the bake states the share, the pads, the retile and the step, and a walk the law refuses
+    /// fails the build of the crate that bakes it.
     ///
     /// # Errors
     /// [`WalkRefusal`], by name.
-    pub fn compose(
+    pub const fn compose(
         share: ShareBox,
         padded: PaddedShare,
         walk: RetileWalk<'_>,
-        step: ElementStep,
+        step: DeviceStep,
     ) -> Result<Self, WalkRefusal> {
         let (rows, width) = (padded.rows, padded.width.get());
         if share.rows() > rows || share.cols() > width {
@@ -316,49 +531,51 @@ impl BootWalk {
                 share: padded.elems(),
             });
         }
-        let mut axes = Vec::with_capacity(walk.axes.len() + 1);
-        for (axis, &(e, s)) in walk.axes.iter().enumerate() {
-            let (e, s) = (e as usize, s as usize);
-            if s.is_multiple_of(width) {
+        let mut axes = Axes::EMPTY;
+        let mut axis = 0;
+        while axis < walk.axes.len() {
+            let (e, s) = (walk.axes[axis].0 as usize, walk.axes[axis].1 as usize);
+            let fits = if s.is_multiple_of(width) {
                 axes.push(Axis {
                     extent: e,
                     step: Step::Row(s / width),
-                });
+                })
             } else if s < width && e * s <= width {
                 axes.push(Axis {
                     extent: e,
                     step: Step::Col(s),
-                });
+                })
             } else if s < width && width.is_multiple_of(s) && (e * s).is_multiple_of(width) {
                 axes.push(Axis {
                     extent: e * s / width,
                     step: Step::Row(1),
-                });
-                axes.push(Axis {
+                }) && axes.push(Axis {
                     extent: width / s,
                     step: Step::Col(s),
-                });
+                })
             } else {
                 return Err(WalkRefusal::Mixed {
                     axis,
                     stride: s as u64,
                     width,
                 });
+            };
+            if !fits {
+                return Err(WalkRefusal::TooManyAxes {
+                    axes: walk.axes.len(),
+                });
             }
+            axis += 1;
         }
-        let reach = |rows_or_cols: fn(Step) -> usize| -> usize {
-            axes.iter()
-                .map(|a| a.extent.saturating_sub(1) * rows_or_cols(a.step))
-                .sum()
-        };
-        let row_reach = reach(|s| match s {
-            Step::Row(r) => r,
-            Step::Col(_) => 0,
-        });
-        let col_reach = reach(|s| match s {
-            Step::Row(_) => 0,
-            Step::Col(k) => k,
-        });
+        let (mut row_reach, mut col_reach, mut i) = (0, 0, 0);
+        while i < axes.len {
+            let a = axes.items[i];
+            match a.step {
+                Step::Row(r) => row_reach += a.extent.saturating_sub(1) * r,
+                Step::Col(k) => col_reach += a.extent.saturating_sub(1) * k,
+            }
+            i += 1;
+        }
         if col_reach >= width {
             return Err(WalkRefusal::ColSpan {
                 reach: col_reach,
@@ -371,11 +588,15 @@ impl BootWalk {
                 rows,
             });
         }
-        let inner = axes.pop().unwrap_or(Axis {
-            extent: 1,
-            step: Step::Row(0),
-        });
+        let inner = match axes.pop() {
+            Some(a) => a,
+            None => Axis {
+                extent: 1,
+                step: Step::Row(0),
+            },
+        };
         Ok(Self {
+            transpose: Transpose::of(axes.as_slice(), inner),
             share,
             outer: axes,
             inner,
@@ -383,14 +604,28 @@ impl BootWalk {
         })
     }
 
-    /// How each device element is made.
-    pub const fn step(&self) -> ElementStep {
+    /// The bake's half of the element step.
+    pub const fn step(&self) -> DeviceStep {
         self.step
+    }
+
+    /// ⭐ THE WALK PLAYED OVER A CHECKPOINT ELEMENT `src` — the walk with its whole step
+    /// ([`DeviceStep::of`]), or none when no step makes the walk's device element of `src`.
+    pub const fn play(&self, src: SourceElement) -> Option<PlayedWalk<'_>> {
+        match self.step.of(src) {
+            Some(step) => Some(PlayedWalk { walk: self, step }),
+            None => None,
+        }
+    }
+
+    /// The outer axes, outermost first.
+    const fn outer(&self) -> &[Axis] {
+        self.outer.as_slice()
     }
 
     /// The device rows the walk writes (a row is one run of its innermost axis).
     pub fn device_rows(&self) -> usize {
-        self.outer.iter().map(|a| a.extent).product()
+        self.outer().iter().map(|a| a.extent).product()
     }
 
     /// The device bytes of one device row.
@@ -403,12 +638,24 @@ impl BootWalk {
         self.device_rows() * self.row_bytes()
     }
 
+    /// ⭐ THE DEVICE ROWS OF ONE GROUP — the rows one coordinate of the outermost axis lays out
+    /// (a gemm weight's device tile, a plain weight's share row): the unit the boot's read plan
+    /// cuts the source between ([`crate::boot_plan`]). Every row is its own group in a walk of
+    /// one axis.
+    pub fn group_rows(&self) -> NonZeroUsize {
+        let rows = self
+            .outer()
+            .get(1..)
+            .map_or(1, |inner| inner.iter().map(|a| a.extent).product());
+        NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN)
+    }
+
     /// The cursor at device row `row`: its outer coordinate in their mixed radix.
     fn cursor(&self, row: usize) -> Cursor {
-        let mut coord = vec![0; self.outer.len()];
+        let mut coord = vec![0; self.outer().len()];
         let mut at = (0, 0);
         let mut rest = row;
-        for (c, a) in coord.iter_mut().zip(&self.outer).rev() {
+        for (c, a) in coord.iter_mut().zip(self.outer()).rev() {
             let extent = a.extent.max(1);
             *c = rest % extent;
             rest /= extent;
@@ -419,14 +666,27 @@ impl BootWalk {
 
     /// The cursor moved to the next device row, the outer axes carried.
     fn advance(&self, cur: &mut Cursor) {
-        for (c, a) in cur.coord.iter_mut().zip(&self.outer).rev() {
-            *c += 1;
-            a.add(&mut cur.at, 1);
-            if *c < a.extent {
+        self.skip(cur, 1);
+    }
+
+    /// The cursor moved `rows` device rows on: each outer axis, innermost first, takes the rows
+    /// its mixed radix holds and carries the rest outward.
+    fn skip(&self, cur: &mut Cursor, rows: usize) {
+        let mut carry = rows;
+        for (c, a) in cur.coord.iter_mut().zip(self.outer()).rev() {
+            if carry == 0 {
                 return;
             }
-            a.sub(&mut cur.at, *c);
-            *c = 0;
+            let extent = a.extent.max(1);
+            let to = *c + carry;
+            let (now, out) = (to % extent, to / extent);
+            if now >= *c {
+                a.add(&mut cur.at, now - *c);
+            } else {
+                a.sub(&mut cur.at, *c - now);
+            }
+            *c = now;
+            carry = out;
         }
     }
 
@@ -481,9 +741,36 @@ impl BootWalk {
         }
     }
 
+    /// The walk's groups ([`Self::group_rows`] device rows each): the outermost axis's coordinates,
+    /// or one for a walk of a single row.
+    pub fn groups(&self) -> usize {
+        self.outer().first().map_or(1, |a| a.extent)
+    }
+
+    /// ⭐ THE SOURCE ELEMENTS GROUP `g` READS — the window that must be in hand to walk its rows
+    /// ([`Self::fill`]), or none when every element of them is pad. A share's offsets rise with
+    /// its row and its column ([`ShareBox`]) and every axis steps one of them up, so the group's
+    /// first element is its lowest — pad when the group holds no real element — and no real
+    /// element lies past the box's row and column the group's axes reach. The span runs from the
+    /// one to the other, stated in the walk's axes, never in its rows.
+    pub fn group_span(&self, g: usize) -> Option<Range<usize>> {
+        let lo = self.cursor(g * self.group_rows().get()).at;
+        let b = &self.share;
+        if lo.0 >= b.rows() || lo.1 >= b.cols() {
+            return None;
+        }
+        let mut hi = lo;
+        for &a in self.outer().iter().skip(1).chain([&self.inner]) {
+            a.add(&mut hi, a.extent.saturating_sub(1));
+        }
+        let (row, col) = (hi.0.min(b.rows() - 1), hi.1.min(b.cols() - 1));
+        Some(b.row_offset(lo.0) + lo.1..b.row_offset(row) + col + 1)
+    }
+
     /// The source elements the device row at `at` reads: its first real element's through its
     /// last's, or none. A share's rows ascend through the source ([`ShareBox`]), so the first
     /// and last real elements bound the row's reads.
+    #[cfg(test)]
     fn row_span(&self, at: (usize, usize)) -> Option<Range<usize>> {
         let n = self.real(at);
         if n == 0 {
@@ -498,9 +785,10 @@ impl BootWalk {
         Some(b.row_offset(row) + col..last + 1)
     }
 
-    /// ⭐ THE SOURCE ELEMENTS DEVICE ROWS `rows` READ — the window that must be in hand to walk
-    /// them ([`Self::fill`]), or none when every element of them is pad.
-    pub fn source_span(&self, rows: Range<usize>) -> Option<Range<usize>> {
+    /// The source elements device rows `rows` read, their every real element visited: the
+    /// oracle [`Self::group_span`] is held to.
+    #[cfg(test)]
+    fn source_span(&self, rows: Range<usize>) -> Option<Range<usize>> {
         let mut cur = self.cursor(rows.start);
         let mut span: Option<Range<usize>> = None;
         for _ in rows {
@@ -515,32 +803,70 @@ impl BootWalk {
         span
     }
 
-    /// ⭐ THE WALK: device rows from `first_row` on into `out` (exactly the rows it holds), their
-    /// source elements read from `win`, which holds every element [`Self::source_span`] names for
-    /// them. The rows are cut into pieces that run in parallel; each piece is a contiguous run of
-    /// `out`, so their writes are disjoint by construction.
-    pub fn fill(&self, win: Window<'_>, first_row: usize, out: &mut [u8]) {
-        use rayon::prelude::*;
-        let row = self.row_bytes();
-        if row == 0 {
-            return;
+    /// ⭐ THE FP8 TRANSPOSE BLOCK — the super-rows from `cur` on, of at most `rows` device rows,
+    /// that one block transpose walks ([`Self::fill_rows`]): `cur` at a super-row's first device
+    /// row, and every element of the block real — its share rows inside one of the share's
+    /// groups (one source stride apart), its columns inside the box. The transpose and the
+    /// block's super-rows, or none.
+    fn transpose_block(&self, cur: &Cursor, rows: usize) -> Option<(Transpose, usize)> {
+        let t = self.transpose.filter(|_| self.step == DeviceStep::Fp8)?;
+        let ((row, col), b) = (cur.at, &self.share);
+        let (g, last) = (b.group_rows().get(), (t.runs - 1) * t.rows);
+        if cur.coord[t.col + 1..].iter().any(|&c| c != 0)
+            || row + last >= b.rows()
+            || row % g + last >= g
+        {
+            return None;
         }
-        let piece = (WALK_PIECE_BYTES / row).max(1);
-        out.par_chunks_mut(piece * row)
-            .enumerate()
-            .for_each(|(i, o)| self.fill_rows(win, first_row + i * piece, o));
+        let block = (TRANSPOSE_LINE / t.run)
+            .max(1)
+            .min(rows / t.per)
+            .min(self.outer()[t.col].extent - cur.coord[t.col])
+            .min(b.cols().saturating_sub(col) / t.run);
+        (block > 0).then_some((t, block))
     }
 
-    /// [`Self::fill`]'s rows, walked in order with the cursor carried.
-    fn fill_rows(&self, win: Window<'_>, first_row: usize, out: &mut [u8]) {
-        let (sb, db) = (self.step.source_bytes(), self.step.device_bytes());
-        let pad = self.step.pad();
+    /// [`PlayedWalk::fill`]'s rows, walked in order with the cursor carried, each element made by
+    /// `step` — the walk's own step played over the checkpoint's element.
+    fn fill_rows(&self, step: ElementStep, win: Window<'_>, first_row: usize, out: &mut [u8]) {
+        let (sb, db) = (step.source_bytes(), step.device_bytes());
+        let pad = step.pad();
         let pad = &pad[..db];
         let at = |src: usize| (src - win.first) * sb;
+        let rb = self.row_bytes();
         let mut cur = self.cursor(first_row);
-        for dst in out.chunks_exact_mut(self.row_bytes()) {
+        let mut out = out;
+        // A transpose block's source bytes, one share row's columns a line.
+        let mut tile: Vec<u8> = Vec::new();
+        while !out.is_empty() {
+            if let Some((t, block)) = self.transpose_block(&cur, out.len() / rb) {
+                // ⭐ The block transpose: each share row's columns for the block's `block`
+                // super-rows read once, as the run of bytes they are, into a tile in hand; each
+                // super-row then written as its runs, one from each of the tile's lines. Share
+                // rows one source stride apart share their cache sets; the tile's lines do not.
+                let line = block * t.run;
+                let (dst, rest) = std::mem::take(&mut out).split_at_mut(block * t.per * rb);
+                let s = at(self.share.row_offset(cur.at.0) + cur.at.1);
+                let stride = t.rows * self.share.row_stride() * sb;
+                tile.resize(t.runs * line, 0);
+                for (k, l) in tile.chunks_exact_mut(line).enumerate() {
+                    l.copy_from_slice(&win.bytes[s + k * stride..][..line]);
+                }
+                for (j, sup) in dst.chunks_exact_mut(t.runs * t.run).enumerate() {
+                    for (o, l) in sup.chunks_exact_mut(t.run).zip(tile.chunks_exact(line)) {
+                        for (d, b) in o.iter_mut().zip(&l[j * t.run..]) {
+                            *d = *b;
+                        }
+                    }
+                }
+                self.skip(&mut cur, block * t.per);
+                out = rest;
+                continue;
+            }
             let n = self.real(cur.at);
-            match (self.step, self.inner.step) {
+            let (dst, rest) = std::mem::take(&mut out).split_at_mut(rb);
+            out = rest;
+            match (step, self.inner.step) {
                 // A run of consecutive fp8 source elements is the device row's bytes as they are.
                 (ElementStep::Fp8, Step::Col(1)) if n > 0 => {
                     let s = at(self.share.row_offset(cur.at.0) + cur.at.1);
@@ -548,15 +874,43 @@ impl BootWalk {
                 }
                 _ => self.sources(cur.at, n, |j, src| {
                     let s = at(src);
-                    self.step
-                        .put(&win.bytes[s..s + sb], &mut dst[j * db..(j + 1) * db]);
+                    step.put(&win.bytes[s..s + sb], &mut dst[j * db..(j + 1) * db]);
                 }),
             }
-            for p in dst[n * db..].chunks_exact_mut(db) {
-                p.copy_from_slice(pad);
-            }
+            pad_run(&mut dst[n * db..], pad);
             self.advance(&mut cur);
         }
+    }
+}
+
+impl PlayedWalk<'_> {
+    /// The walk played.
+    pub const fn walk(&self) -> &BootWalk {
+        self.walk
+    }
+
+    /// The bytes one source element occupies in the checkpoint.
+    pub const fn source_bytes(&self) -> usize {
+        self.step.source_bytes()
+    }
+
+    /// ⭐ THE WALK: device rows from `first_row` on into `out` (exactly the rows it holds), their
+    /// source elements read from `win`, which holds every element they read (each group's
+    /// [`BootWalk::group_span`]). The rows are cut into pieces that run in parallel; each piece
+    /// is a contiguous run of `out`, so their writes are disjoint by construction.
+    pub fn fill(&self, win: Window<'_>, first_row: usize, out: &mut [u8]) {
+        use rayon::prelude::*;
+        let row = self.walk.row_bytes();
+        if row == 0 {
+            return;
+        }
+        let piece = (FILL_PIECE_BYTES / row).max(1);
+        out.par_chunks_mut(piece * row)
+            .enumerate()
+            .for_each(|(i, o)| {
+                self.walk
+                    .fill_rows(self.step, win, first_row + i * piece, o)
+            });
     }
 }
 
@@ -664,14 +1018,18 @@ mod tests {
     }
 
     /// The retiles the tests compose, over a padded share of `rows × width`, each where its
-    /// layout applies: the gemm's disk-order tile map (`[rows/STK, width, STK]`), the logical
-    /// kernel map (`[width/STK, rows, STK]`), a flat `[n/STK, STK]` map and the plain row-major
-    /// walk of a weight staged untiled.
+    /// layout applies: the gemm's disk-order tile map (`[rows/STK, width, STK]`), its pair map
+    /// (`[rows/STK, width/2, STK, 2]`: two consecutive elements of each of a stick's rows), the
+    /// logical kernel map (`[width/STK, rows, STK]`), a flat `[n/STK, STK]` map and the plain
+    /// row-major walk of a weight staged untiled.
     fn walks(rows: usize, width: usize) -> Vec<Vec<(u64, u64)>> {
         let (r, w, s) = (rows as u64, width as u64, STK as u64);
         let mut out = vec![vec![(r * w, 1)]];
         if rows.is_multiple_of(STK) {
             out.push(vec![(r / s, s * w), (w, 1), (s, w)]);
+            if width.is_multiple_of(2) {
+                out.push(vec![(r / s, s * w), (w / 2, 2), (s, w), (2, 1)]);
+            }
         }
         if width.is_multiple_of(STK) {
             out.push(vec![(w / s, s), (r, w), (s, 1)]);
@@ -736,18 +1094,20 @@ mod tests {
                         for width in [lc, lc.next_multiple_of(STK) + STK] {
                             for axes in walks(rows_p, width) {
                                 let want = staged(&share, (lr, lc), (rows_p, width), &axes, step);
-                                let walk = BootWalk::compose(
+                                let composed = BootWalk::compose(
                                     b,
                                     PaddedShare::new(rows_p, NonZeroUsize::new(width).unwrap()),
                                     RetileWalk { axes: &axes },
-                                    step,
+                                    step.device(),
                                 )
                                 .unwrap_or_else(|e| {
                                     panic!("{shard:?} rank {} {axes:?}: {e}", rank.get())
                                 });
+                                let played = composed.play(step.source()).unwrap();
+                                let walk = played.walk();
                                 assert_eq!(walk.device_bytes(), want.len());
                                 let mut got = vec![0xA5u8; want.len()];
-                                walk.fill(Window::new(0, &src), 0, &mut got);
+                                played.fill(Window::new(0, &src), 0, &mut got);
                                 assert_eq!(
                                     got,
                                     want,
@@ -768,9 +1128,32 @@ mod tests {
                                         ),
                                         None => Window::new(0, &[]),
                                     };
-                                    walk.fill(win, first, &mut part[first * rb..last * rb]);
+                                    played.fill(win, first, &mut part[first * rb..last * rb]);
                                 }
                                 assert_eq!(part, want, "{shard:?} windowed, {axes:?}, {step:?}");
+                                // Group by group, from only the span each states: the span is
+                                // the one every element of the group's rows reads.
+                                let (dev, per) = (walk.device_rows(), walk.group_rows().get());
+                                let mut part = vec![0x5Au8; want.len()];
+                                for (g, first) in (0..dev).step_by(per).enumerate() {
+                                    let last = (first + per).min(dev);
+                                    let span = walk.group_span(g);
+                                    assert_eq!(
+                                        span,
+                                        walk.source_span(first..last),
+                                        "{shard:?} rank {} group {g}, {axes:?}",
+                                        rank.get()
+                                    );
+                                    let win = match span {
+                                        Some(span) => Window::new(
+                                            span.start,
+                                            &src[span.start * sb..span.end * sb],
+                                        ),
+                                        None => Window::new(0, &[]),
+                                    };
+                                    played.fill(win, first, &mut part[first * rb..last * rb]);
+                                }
+                                assert_eq!(part, want, "{shard:?} by group, {axes:?}, {step:?}");
                                 checked += 1;
                             }
                         }
@@ -790,6 +1173,50 @@ mod tests {
         // A source whose width the world does not divide: the block laws' zero tails.
         checked += every_law::<TpWorld<4>>(16, 9, 4);
         assert!(checked > 1000, "{checked} cases");
+    }
+
+    /// The gemm tile maps walk as transposes: the disk-order map one element down a stick's rows
+    /// a device row, the pair map two consecutive elements of each of them — a block of either
+    /// reads each share row's columns once. A plain row-major walk is no transpose.
+    #[test]
+    fn a_gemm_tile_map_walks_as_a_transpose() {
+        let (rows, width) = (4 * STK, 6);
+        let share = SourceShard::Whole.share_box::<TpWorld<1>>(
+            SourceShape::lit(rows as u32, width as u32),
+            ranks::<TpWorld<1>>().next().unwrap(),
+        );
+        let padded = PaddedShare::new(rows, NonZeroUsize::new(width).unwrap());
+        let of = |axes: &[(u64, u64)]| {
+            BootWalk::compose(share, padded, RetileWalk { axes }, DeviceStep::Fp8)
+                .unwrap()
+                .transpose
+        };
+        let all = walks(rows, width);
+        let [plain, tile, pair, ..] = &all[..] else {
+            panic!("the tests' walks over a {rows}×{width} share")
+        };
+        assert_eq!(of(plain), None);
+        let (r, s) = (1, STK);
+        assert_eq!(
+            of(tile),
+            Some(Transpose {
+                col: 1,
+                runs: s,
+                rows: r,
+                run: 1,
+                per: 1
+            })
+        );
+        assert_eq!(
+            of(pair),
+            Some(Transpose {
+                col: 1,
+                runs: s,
+                rows: r,
+                run: 2,
+                per: s
+            })
+        );
     }
 
     /// The row-parallel weight the boot reads most: every rank's tile of a K-split gemm weight
@@ -813,11 +1240,12 @@ mod tests {
                     shard.share_box(shape, r),
                     PaddedShare::new(lr, NonZeroUsize::new(lc).unwrap()),
                     RetileWalk { axes: &axes },
-                    ElementStep::Fp8,
+                    DeviceStep::Fp8,
                 )
                 .unwrap();
-                // Device tile 0 is its first `lc` device rows.
-                walk.source_span(0..lc).unwrap()
+                // Device tile 0 is its first group, `lc` device rows.
+                assert_eq!(walk.group_rows().get(), lc);
+                walk.group_span(0).unwrap()
             })
             .collect();
         for (r, s) in spans.iter().enumerate() {
@@ -830,6 +1258,41 @@ mod tests {
         }
     }
 
+    /// ⭐ A WALK THE BAKE STATES IS A CONSTANT: its share minted by the slice law and its
+    /// composition run in const evaluation, so a walk the law refuses fails this build.
+    const BAKED: BootWalk = match BootWalk::compose(
+        SourceShard::Rows.share_box(SourceShape::lit(8, 4), Rank::<TpWorld<2>>::baked(1)),
+        PaddedShare::new(4, NonZeroUsize::new(4).unwrap()),
+        RetileWalk {
+            axes: &[(1, 16), (4, 4), (4, 1)],
+        },
+        DeviceStep::Fp8,
+    ) {
+        Ok(w) => w,
+        Err(_) => panic!("the baked walk composes"),
+    };
+
+    #[test]
+    fn a_baked_walk_is_the_composed_one() {
+        let walk = BootWalk::compose(
+            SourceShard::Rows.share_box(SourceShape::lit(8, 4), Rank::<TpWorld<2>>::of::<1>()),
+            PaddedShare::new(4, NonZeroUsize::new(4).unwrap()),
+            RetileWalk {
+                axes: &[(1, 16), (4, 4), (4, 1)],
+            },
+            DeviceStep::Fp8,
+        )
+        .unwrap();
+        assert_eq!(BAKED, walk);
+        let mut dev = [0u8; 16];
+        let src: Vec<u8> = (0..32).collect();
+        BAKED
+            .play(SourceElement::Fp8)
+            .unwrap()
+            .fill(Window::new(0, &src), 0, &mut dev);
+        assert_eq!(dev.to_vec(), (16..32).collect::<Vec<u8>>());
+    }
+
     /// A stride that is neither whole share rows nor inside one is refused by name.
     #[test]
     fn a_stride_across_rows_is_refused() {
@@ -840,7 +1303,7 @@ mod tests {
             RetileWalk {
                 axes: &[(3, 8), (8, 1)],
             },
-            ElementStep::Fp8,
+            DeviceStep::Fp8,
         );
         assert_eq!(
             got,

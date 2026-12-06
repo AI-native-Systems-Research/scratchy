@@ -2367,6 +2367,7 @@ pub struct Wirings {
 /// `scratchy_subtile::tensor_parallel::slice_source`, the one implementation of it.
 /// [`DiskOrder`] rides it: where a weight's bytes sit on disk, the fact every reader that
 /// walks the bytes takes instead of a gemm flag.
+pub use scratchy_subtile::subtile_ir::SourceShape;
 pub use scratchy_subtile::tensor_parallel::{DiskOrder, SourceShard};
 
 /// ⭐ ONE SHARDED WORLD'S FORWARD, AS `#[forward]` BAKED IT — what a session spanning the cards of
@@ -2421,14 +2422,6 @@ pub enum SliceRefusal {
     },
     /// A head-block split of a gemm weight — a law the analysis gives caches, not weights.
     HeadSplitGemm { id: u32 },
-    /// The kernel refused the mapping a share is born on. NOT a decision about the
-    /// model or its shapes — the errno of an `mmap`, an operational failure like an
-    /// I/O error, carried in the cut's own channel because the share's birth is the
-    /// cut's.
-    Backing {
-        id: u32,
-        source: crate::host_buf::HostBufError,
-    },
 }
 
 impl std::fmt::Display for SliceRefusal {
@@ -2456,9 +2449,6 @@ impl std::fmt::Display for SliceRefusal {
             ),
             Self::HeadSplitGemm { id } => {
                 write!(f, "source {id} is a gemm weight with a head-block split")
-            }
-            Self::Backing { id, source } => {
-                write!(f, "source {id}'s share could not be mapped: {source}")
             }
         }
     }
@@ -2499,33 +2489,6 @@ impl<T: crate::bundle_code::collective::World> TpForward<T> {
             })?;
         cut_source_bytes::<T>(shard, me, id, full, elem, whole, order)
     }
-
-    /// ⭐ RANK `me`'S SHARE OF SOURCE `id`, BORN AS A HOST HANDLE — [`Self::slice_source_bytes`]'s
-    /// law, the same refusals, cut when the rank's boot stream reaches the source: a `Whole`
-    /// source is the SAME handle (a view's keepalive, free), every other law's share is born on
-    /// a mapping whose drop returns its pages (the slice law's [`crate::host_buf::HostBuf`]
-    /// sink), so a share lives only from its cut to its staging walk.
-    ///
-    /// # Errors
-    /// [`SliceRefusal`], by name.
-    pub fn slice_source_host(
-        &self,
-        me: crate::bundle_code::collective::Rank<T>,
-        id: u32,
-        full: &crate::allocator::HostBytes,
-        elem: usize,
-        whole: (u32, u32),
-        order: DiskOrder,
-    ) -> Result<crate::allocator::HostBytes, SliceRefusal> {
-        let shard = *self
-            .sources
-            .get(id as usize)
-            .ok_or(SliceRefusal::NotASource {
-                id,
-                sources: self.sources.len(),
-            })?;
-        cut_source_host::<T>(shard, me, id, full, elem, whole, order)
-    }
 }
 
 /// A source's slice law, checked against its bytes: every rank holds all of it, or each
@@ -2536,7 +2499,7 @@ enum CutLaw {
 }
 
 /// ⭐ THE CUT'S REFUSALS, STATED ONCE for every form of the cut: the bytes are the one-rank
-/// shape's, the split axis divides by the world, and a gemm weight carries no head split.
+/// shape's, and the law holds over that shape ([`share_law`]).
 fn cut_law<T: crate::bundle_code::collective::World>(
     shard: SourceShard,
     id: u32,
@@ -2545,14 +2508,33 @@ fn cut_law<T: crate::bundle_code::collective::World>(
     whole: (u32, u32),
     order: DiskOrder,
 ) -> Result<CutLaw, SliceRefusal> {
-    if shard == SourceShard::Whole {
-        return Ok(CutLaw::Whole);
-    }
     let (rows, cols) = whole;
     let want = rows as usize * cols as usize * elem;
     if bytes != want {
         return Err(SliceRefusal::Size { id, bytes, want });
     }
+    if shard == SourceShard::Whole {
+        return Ok(CutLaw::Whole);
+    }
+    let (shape, shard) = share_law::<T>(shard, id, whole, order)?;
+    Ok(CutLaw::Cut(shape, shard))
+}
+
+/// ⭐ THE SLICE LAW OVER A SOURCE'S OWN BYTE ORDER — source `id`'s law `shard` over its logical
+/// one-rank shape `whole`, as the shape its bytes sit in and the law restated over it
+/// ([`SourceShard::disk_order`]), each rank's share a box of that shape
+/// ([`SourceShard::share_box`]). Its refusals, stated once: the split axis divides by the world,
+/// and a gemm weight carries no head split.
+///
+/// # Errors
+/// [`SliceRefusal`], by name.
+pub fn share_law<T: crate::bundle_code::collective::World>(
+    shard: SourceShard,
+    id: u32,
+    whole: (u32, u32),
+    order: DiskOrder,
+) -> Result<(scratchy_subtile::subtile_ir::SourceShape, SourceShard), SliceRefusal> {
+    let (rows, cols) = whole;
     let w = T::RANKS;
     let divides = match shard {
         SourceShard::Whole
@@ -2575,10 +2557,9 @@ fn cut_law<T: crate::bundle_code::collective::World>(
     }
     // The bytes' own layout: the source's disk order, one law
     // ([`SourceShard::disk_order`]) for every reader that walks the bytes.
-    let (shape, shard) = shard
+    shard
         .disk_order(rows, cols, order)
-        .map_err(|_| SliceRefusal::HeadSplitGemm { id })?;
-    Ok(CutLaw::Cut(shape, shard))
+        .map_err(|_| SliceRefusal::HeadSplitGemm { id })
 }
 
 /// [`TpForward::slice_source_bytes`] once the source's law is known.
@@ -2610,43 +2591,6 @@ fn cut_source_bytes<T: crate::bundle_code::collective::World>(
         1 => Ok(cut::<1, T>(full, shape, shard, me)),
         2 => Ok(cut::<2, T>(full, shape, shard, me)),
         4 => Ok(cut::<4, T>(full, shape, shard, me)),
-        bytes => Err(SliceRefusal::Element { id, bytes }),
-    }
-}
-
-/// [`TpForward::slice_source_host`] once the source's law is known.
-fn cut_source_host<T: crate::bundle_code::collective::World>(
-    shard: SourceShard,
-    me: crate::bundle_code::collective::Rank<T>,
-    id: u32,
-    full: &crate::allocator::HostBytes,
-    elem: usize,
-    whole: (u32, u32),
-    order: DiskOrder,
-) -> Result<crate::allocator::HostBytes, SliceRefusal> {
-    use scratchy_subtile::subtile_ir::SourceShape;
-    use scratchy_subtile::tensor_parallel::slice_source_into;
-    let (shape, shard) = match cut_law::<T>(shard, id, full.len(), elem, whole, order)? {
-        CutLaw::Whole => return Ok(full.shared_clone()),
-        CutLaw::Cut(shape, shard) => (shape, shard),
-    };
-    fn cut<const N: usize, T: crate::bundle_code::collective::World>(
-        id: u32,
-        full: &[u8],
-        shape: SourceShape,
-        shard: SourceShard,
-        rank: crate::bundle_code::collective::Rank<T>,
-    ) -> Result<crate::allocator::HostBytes, SliceRefusal> {
-        let (elems, _) = full.as_chunks::<N>();
-        slice_source_into::<[u8; N], T, crate::host_buf::HostBuf>(elems, shape, shard, rank)
-            .map(crate::allocator::HostBytes::Mapped)
-            .map_err(|source| SliceRefusal::Backing { id, source })
-    }
-    let src = full.as_slice();
-    match elem {
-        1 => cut::<1, T>(id, src, shape, shard, me),
-        2 => cut::<2, T>(id, src, shape, shard, me),
-        4 => cut::<4, T>(id, src, shape, shard, me),
         bytes => Err(SliceRefusal::Element { id, bytes }),
     }
 }
@@ -3465,12 +3409,13 @@ mod tp_slice_tests {
         ));
     }
 
-    /// ⭐ THE HOST-HANDLE CUT IS THE PER-RANK CUT, at the bytes, over the same fixtures the
+    /// ⭐ THE SHARE BOX READS THE PER-RANK CUT, at the bytes, over the same fixtures the
     /// per-rank law is pinned on — every law, both orientations, both element widths,
-    /// every world under test. The boot stream's cut may change WHERE a share is born,
-    /// never WHICH bytes a rank holds.
+    /// every world under test. The bake composes each boot walk from a share's box under its
+    /// law ([`share_law`]), so the box may change HOW a share is read, never WHICH bytes a
+    /// rank holds.
     #[test]
-    fn the_host_handle_cut_is_the_per_rank_cut_at_the_bytes() {
+    fn the_share_box_reads_the_per_rank_cut_at_the_bytes() {
         /// One law over one source: its bytes, element width, one-rank shape, the disk
         /// order its bytes sit in ([`DiskOrder`]), and the law itself.
         struct Case<'a> {
@@ -3587,11 +3532,23 @@ mod tp_slice_tests {
         {
             macro_rules! pin {
                 ($t:ty) => {{
-                    let full = crate::allocator::HostBytes::Owned(bytes.to_vec());
                     for r in ranks::<$t>() {
                         let per = cut_source_bytes::<$t>(shard, r, 7, bytes, elem, whole, order);
-                        let got = cut_source_host::<$t>(shard, r, 7, &full, elem, whole, order)
-                            .map(|h| h.as_slice().to_vec());
+                        let got = share_law::<$t>(shard, 7, whole, order)
+                            .map(|(shape, law)| {
+                                (law.share_box(shape, r), law.local_extents::<$t>(shape))
+                            })
+                            .map(|(b, (rows, cols))| {
+                                // The share at its extents, its box's rows read from the source
+                                // and the rest zero.
+                                let mut share = vec![0u8; rows * cols * elem];
+                                for i in 0..b.rows() {
+                                    let at = b.row_offset(i) * elem;
+                                    share[i * cols * elem..][..b.cols() * elem]
+                                        .copy_from_slice(&bytes[at..at + b.cols() * elem]);
+                                }
+                                share
+                            });
                         assert_eq!(
                             got,
                             per,

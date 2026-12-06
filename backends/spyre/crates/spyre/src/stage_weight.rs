@@ -60,8 +60,13 @@ pub struct RetileWalk<'a> {
 
 impl<'a> RetileWalk<'a> {
     /// Total device elements = prod(extents).
-    pub fn total_elems(&self) -> usize {
-        self.axes.iter().map(|&(e, _)| e).product::<u64>() as usize
+    pub const fn total_elems(&self) -> usize {
+        let (mut n, mut i) = (1u64, 0);
+        while i < self.axes.len() {
+            n *= self.axes[i].0;
+            i += 1;
+        }
+        n as usize
     }
 
     /// The walk as rows: the innermost device axis's (extent, host stride) — a row — and the

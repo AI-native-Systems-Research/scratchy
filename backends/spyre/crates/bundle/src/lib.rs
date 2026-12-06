@@ -313,6 +313,23 @@ pub struct Placement {
     pub is_logits: bool,
 }
 
+impl Placement {
+    /// ⭐ THE SLOT this placement's bytes land in — the slot space is the segments first, then the
+    /// weight segment's extra banks, so staging treats both as one flat list.
+    pub const fn boot_slot(&self) -> usize {
+        match self.bank {
+            0 => self.segment as usize,
+            b => NUM_SEGMENTS + b as usize - 1,
+        }
+    }
+
+    /// ⭐ THE ORDER EVERY CARD'S BOOT STREAM STAGES ITS VALUES IN — slot by slot, offset by offset
+    /// in each — so the order the boot's read plan reads the checkpoint in.
+    pub const fn boot_order(&self) -> (usize, u64) {
+        (self.boot_slot(), self.offset.get())
+    }
+}
+
 /// A row of a placement-row list: which [`Placement`] an entry of a bundle's [`Places`] is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PlaceRow(pub u32);

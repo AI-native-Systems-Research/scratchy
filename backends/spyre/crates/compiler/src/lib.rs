@@ -176,6 +176,7 @@ impl TargetEmitter for Spyre {
         // These arms BIND the inner weights: the point is to reach real fields, which is why
         // this cannot be a lookup table in the worker.
         let superdsc_weight_arms = arms(&|model| quote! { #model::superdsc_weights(w) }, true);
+        let superdsc_boot_arms = arms(&|model| quote! { #model::superdsc_boot(w) }, true);
         let superdsc_embed_arms = arms(&|model| quote! { #model::superdsc_embed(w) }, true);
         let rows = (cx.arch_rows)(quote! { ::scratchy_target_spyre::SpyreWeights });
         quote! {
@@ -213,6 +214,12 @@ impl TargetEmitter for Spyre {
                     Some(match self {
                         #(#superdsc_tp_arms)*
                     })
+                }
+
+                fn superdsc_boot(&self) -> Option<::scratchy_target_spyre::BootBinding> {
+                    match self {
+                        #(#superdsc_boot_arms)*
+                    }
                 }
 
                 fn superdsc_embed(

@@ -704,14 +704,14 @@ impl<T: ktir_superdsc::collective::Tp> WorldCards<T> {
             "the serve-span host returns the build result before it parks, or dies with \
                      the worker — neither leaves the channel silently empty",
         );
-        (
-            ServeSpan {
+        SpanBuild {
+            built,
+            span: ServeSpan {
                 release: Some(release_tx),
                 host: Some(host),
                 runtimes: None,
             },
-            built,
-        )
+        }
     }
 
     /// One line naming every rank's card — the world's card set, for the log.
@@ -759,12 +759,18 @@ fn open_card(index: u32, pci: &str) -> Result<OpenCard, BringUpError> {
     Ok(OpenCard { index, card })
 }
 
-/// The pair [`WorldCards::build_on_serve_span`] returns: the span hosting every card's
-/// completion threads, and the world's runtimes (or the first rank's build failure, named).
-pub type SpanBuild<T> = (
-    ServeSpan<T>,
-    Result<PerRank<T, CardRuntime<'static, T>>, String>,
-);
+/// What [`WorldCards::build_on_serve_span`] returns: the world's runtimes (or the first rank's
+/// build failure, named), and the span hosting every card's completion threads.
+///
+/// ⭐ THE RUNTIMES DROP BEFORE THE SPAN — a struct drops its fields in declaration order, so a
+/// `SpanBuild` dropped whole (a load step failing before its owner takes it apart) drops the
+/// runtimes first, their completion threads see their scheduler references go and exit, and
+/// only then does the span's [`Drop`] join the hosting thread. Span first, the join would wait
+/// on completion threads whose runtimes were still alive behind it: a hang, never an error.
+pub struct SpanBuild<T: ktir_superdsc::collective::Tp> {
+    pub built: Result<PerRank<T, CardRuntime<'static, T>>, String>,
+    pub span: ServeSpan<T>,
+}
 
 /// ⭐ THE WORKER'S SERVE SPAN — the one `thread::scope` that hosts every card's completion
 /// threads. A worker driven by the shared engine (`Box<dyn Worker>`, held for the process) has

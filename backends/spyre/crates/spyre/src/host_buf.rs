@@ -283,19 +283,6 @@ impl Drop for HostBuf {
     }
 }
 
-impl<const N: usize> scratchy_subtile::tensor_parallel::SliceSink<[u8; N]> for HostBuf {
-    type Error = HostBufError;
-    fn zeroed(len: usize) -> Result<Self, Self::Error> {
-        Self::zeroed(len * N)
-    }
-    fn write(&mut self, at: usize, run: &[[u8; N]]) {
-        // The elements are the bytes, little-endian and unaligned-safe by the
-        // trait's own contract: `run` is a range of the source's `[u8; N]` chunks.
-        let bytes = run.as_flattened();
-        self[at * N..at * N + bytes.len()].copy_from_slice(bytes);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,42 +315,5 @@ mod tests {
         assert_eq!(b[HOST_PAGE], 0, "the grown tail is born zero");
         b.resize(HOST_PAGE / 2).expect("shrink");
         assert_eq!(b.len(), HOST_PAGE / 2);
-    }
-
-    /// The sink form: the same shares a `Vec` cut produces, on mappings.
-    #[test]
-    fn the_sink_writes_the_same_shares_a_vec_cut_does() {
-        use scratchy_subtile::tensor_parallel::{SourceShard, slice_source, slice_source_into};
-        type W = scratchy_tp_world::TpWorld<4>;
-        let rows = 8;
-        let cols = 12;
-        let full: Vec<[u8; 2]> = (0..rows * cols)
-            .map(|i| [(i % 251) as u8, (i / 251) as u8])
-            .collect();
-        let shape = scratchy_subtile::subtile_ir::SourceShape::lit(rows as u32, cols as u32);
-        for shard in [
-            SourceShard::Whole,
-            SourceShard::Partial,
-            SourceShard::Rows,
-            SourceShard::Cols,
-            SourceShard::ColBlocks {
-                block: std::num::NonZero::new(4).unwrap(),
-            },
-            SourceShard::RowBlocks {
-                block: std::num::NonZero::new(3).unwrap(),
-            },
-        ] {
-            for r in scratchy_tp_world::ranks::<W>() {
-                let w = slice_source::<[u8; 2], W>(&full, shape, shard, r);
-                let g = slice_source_into::<[u8; 2], W, HostBuf>(&full, shape, shard, r)
-                    .expect("mmap of a share");
-                assert_eq!(
-                    g.len(),
-                    w.len() * 2,
-                    "rank {r:?}: the mapping holds the share's whole extent"
-                );
-                assert_eq!(&g[..], w.as_flattened(), "rank {r:?}, {shard:?}");
-            }
-        }
     }
 }

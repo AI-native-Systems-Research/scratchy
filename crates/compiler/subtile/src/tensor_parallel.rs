@@ -200,8 +200,9 @@ pub enum DiskOrder {
 /// `i < rows`; the share's rows and columns past the box are zeros (a block law's tail, the
 /// ranks of a `Partial` past rank 0, which hold an empty box) — never a read past the source.
 /// The rows ascend through the source: [`Self::row_offset`] grows with `i` (a group's rows end
-/// before the next group's begin, `group_rows · row_stride ≤ group_stride`). Minted only by [`SourceShard::share_box`]; the cut ([`slice_source_into`]) reads it a row at
-/// a time, and a reader that walks the source directly composes it into its own stride map.
+/// before the next group's begin, `group_rows · row_stride ≤ group_stride`). Minted only by
+/// [`SourceShard::share_box`]; the cut ([`slice_source`]) reads it a row at a time, and a
+/// reader that walks the source directly composes it into its own stride map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShareBox {
     base: usize,
@@ -337,31 +338,26 @@ impl SourceShard {
 
     /// ⭐ THE SLICE LAW, STATED ONCE: rank `rank`'s share of a source of shape `s` as a box of
     /// the source ([`ShareBox`]). Every cut, share and stream form of the law reads it — a row
-    /// at a time ([`slice_source_into`]) or composed into a walk over the source itself.
-    pub fn share_box<T: World>(self, s: SourceShape, rank: Rank<T>) -> ShareBox {
+    /// at a time ([`slice_source`]) or composed into a walk over the source itself. A `const fn`,
+    /// so a share the bake states is minted by this law in the crate that bakes it.
+    pub const fn share_box<T: World>(self, s: SourceShape, rank: Rank<T>) -> ShareBox {
         let (rows, cols) = (s.rows.len() as usize, s.cols.len() as usize);
         let (w, r) = (T::RANKS as usize, rank.get() as usize);
-        // A box of `rows` share rows, `cols` elements each, one source row apart.
-        let plain = |base: usize, rows: usize, cols_real: usize| ShareBox {
-            base,
-            row_stride: cols,
-            group_rows: NonZeroUsize::new(rows).unwrap_or(NonZeroUsize::MIN),
-            group_stride: 0,
-            rows,
-            cols: cols_real,
-        };
         match self {
-            Self::Whole => plain(0, rows, cols),
-            Self::Partial if r > 0 => plain(0, 0, 0),
-            Self::Partial => plain(0, rows, cols),
-            Self::Rows => plain(r * (rows / w) * cols, rows / w, cols),
-            Self::Cols => plain(r * (cols / w), rows, cols / w),
+            Self::Whole => ShareBox::plain(0, rows, cols, cols),
+            Self::Partial if r > 0 => ShareBox::plain(0, 0, cols, 0),
+            Self::Partial => ShareBox::plain(0, rows, cols, cols),
+            Self::Rows => ShareBox::plain(r * (rows / w) * cols, rows / w, cols, cols),
+            Self::Cols => ShareBox::plain(r * (cols / w), rows, cols, cols / w),
             Self::HeadRows { heads } => {
                 let (h, lh) = (heads.get() as usize, heads.get() as usize / w);
                 ShareBox {
                     base: r * lh * cols,
                     row_stride: cols,
-                    group_rows: NonZeroUsize::new(lh).unwrap_or(NonZeroUsize::MIN),
+                    group_rows: match NonZeroUsize::new(lh) {
+                        Some(g) => g,
+                        None => NonZeroUsize::MIN,
+                    },
                     group_stride: h * cols,
                     rows: rows / h * lh,
                     cols,
@@ -369,14 +365,37 @@ impl SourceShard {
             }
             Self::ColBlocks { block } => {
                 let start = r * block.get() as usize;
-                let real = cols.saturating_sub(start).min(block.get() as usize);
-                plain(start, if real == 0 { 0 } else { rows }, real)
+                let real = block_real(cols, start, block.get() as usize);
+                ShareBox::plain(start, if real == 0 { 0 } else { rows }, cols, real)
             }
             Self::RowBlocks { block } => {
                 let first = r * block.get() as usize;
-                let real = rows.saturating_sub(first).min(block.get() as usize);
-                plain(first * cols, real, cols)
+                let real = block_real(rows, first, block.get() as usize);
+                ShareBox::plain(first * cols, real, cols, cols)
             }
+        }
+    }
+}
+
+/// The elements of a `block`-element block from `start` that lie inside `extent`.
+const fn block_real(extent: usize, start: usize, block: usize) -> usize {
+    let left = extent.saturating_sub(start);
+    if left < block { left } else { block }
+}
+
+impl ShareBox {
+    /// A box of `rows` share rows, `cols` elements each, one `stride`-element source row apart.
+    const fn plain(base: usize, rows: usize, stride: usize, cols: usize) -> Self {
+        Self {
+            base,
+            row_stride: stride,
+            group_rows: match NonZeroUsize::new(rows) {
+                Some(g) => g,
+                None => NonZeroUsize::MIN,
+            },
+            group_stride: 0,
+            rows,
+            cols,
         }
     }
 }
@@ -1514,70 +1533,27 @@ impl<const N: usize> SliceElement for [u8; N] {
 /// THE SLICE LAW: rank `rank`'s share of a source of `shape` under `shard`. One function, read
 /// by the loader that stages a rank's weights and by [`eval_ranks`]' reference alike. The law
 /// itself is [`SourceShard::share_box`], stated once; this is its share form — a buffer born
-/// zeros, each of the box's rows written at its own row offset.
+/// zeros at the share's full extent, each of the box's rows written at its own row offset (the
+/// block laws' zero tails are the birth's own).
 pub fn slice_source<E: SliceElement, T: World>(
     full: &[E],
     shape: SourceShape,
     shard: SourceShard,
     rank: Rank<T>,
 ) -> Vec<E> {
-    match slice_source_into::<E, T, Vec<E>>(full, shape, shard, rank) {
-        Ok(out) => out,
-        // `Vec::zeroed` cannot fail: its error type has no value.
-        Err(e) => match e {},
-    }
-}
-
-/// [`slice_source`] over any [`SliceSink`] — the share BORN at its full extent, each row's
-/// real run written at its own row offset, the block laws' zero tails the birth's own.
-pub fn slice_source_into<E: SliceElement, T: World, B: SliceSink<E>>(
-    full: &[E],
-    shape: SourceShape,
-    shard: SourceShard,
-    rank: Rank<T>,
-) -> Result<B, B::Error> {
     debug_assert_eq!(
         full.len(),
         (shape.rows.len() as usize) * (shape.cols.len() as usize),
         "source buffer vs its shape"
     );
     let (local_rows, local_cols) = shard.local_extents::<T>(shape);
-    let mut out = B::zeroed(local_rows * local_cols)?;
+    let mut out = vec![E::ZERO; local_rows * local_cols];
     let b = shard.share_box(shape, rank);
     for i in 0..b.rows {
         let at = b.row_offset(i);
-        out.write(i * local_cols, &full[at..at + b.cols]);
+        out[i * local_cols..][..b.cols].copy_from_slice(&full[at..at + b.cols]);
     }
-    Ok(out)
-}
-
-/// ⭐ WHERE A CUT'S SHARES LAND — the slice law's destination, as the two operations
-/// every share needs: a buffer of a known element count born zeros, and the copy of a
-/// run of the source's elements into it at an offset. `Vec<E>` is the sink the
-/// reference reads; a loader whose weight carriers must not die into an allocator's
-/// arenas supplies its own — a mapping whose drop returns its pages — and the cut
-/// LAW (one walk, source order, every element read once) stays this function's
-/// alone, never the sink's: a sink states where bytes land, nothing about how they
-/// are chosen.
-pub trait SliceSink<E: SliceElement>: Sized {
-    /// Why a share could not be born: the sink's own allocation refusal.
-    type Error;
-    /// A buffer of `len` elements reading as `E::ZERO` until written.
-    fn zeroed(len: usize) -> Result<Self, Self::Error>;
-    /// Copy `run` — a range of the source — to `at`, its offset in elements. The
-    /// law that issues the write computed the share's extent, so every write stays
-    /// inside the buffer `zeroed` made.
-    fn write(&mut self, at: usize, run: &[E]);
-}
-
-impl<E: SliceElement> SliceSink<E> for Vec<E> {
-    type Error = std::convert::Infallible;
-    fn zeroed(len: usize) -> Result<Self, Self::Error> {
-        Ok(vec![E::ZERO; len])
-    }
-    fn write(&mut self, at: usize, run: &[E]) {
-        self[at..at + run.len()].copy_from_slice(run);
-    }
+    out
 }
 
 /// ⭐ THE PAIRWISE TREE — an all-reduce's own sums. In round `i` every rank adds its partner's
