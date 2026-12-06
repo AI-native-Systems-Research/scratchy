@@ -9931,9 +9931,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "reserved tid region overflow")]
     fn an_index_past_its_region_refuses_instead_of_aliasing_the_next_one() {
-        // The 101st scale is past scalarmul's floor. Asked BY NAME — see
-        // `the_declared_bases_are_the_regions_bases` for what a positional index cost here.
-        let _ = scalarmul_scale_tid(Region::ScalarmulScale.tids().slots as usize);
+        // The scale past the registry's last slot is past the wide region's floor. Asked BY NAME —
+        // see `the_declared_bases_are_the_regions_bases` for what a positional index cost here.
+        let _ = scalarmul_scale_tid(
+            (Region::ScalarmulScale.tids().slots + Region::ScalarmulScaleWide.tids().slots)
+                as usize,
+        );
     }
 
     /// ⛔⛔⛔ EVERY DECLARED BASE IS ITS OWN **NAMED** REGION'S BASE — and this test previously

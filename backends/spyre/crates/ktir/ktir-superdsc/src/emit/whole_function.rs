@@ -2199,6 +2199,19 @@ enum Lowering {
     KeepByIndex(f32),
 }
 
+impl Lowering {
+    /// The operand a contraction reads as its kernel — operand 1, the `[k, n]` side it sweeps `k`
+    /// over — or `None` for a lowering that contracts nothing.
+    const fn kernel_operand(&self) -> Option<usize> {
+        match self {
+            Lowering::BatchMatmul { .. }
+            | Lowering::GatheredMatmul(_)
+            | Lowering::Node(Program::Matmul) => Some(1),
+            _ => None,
+        }
+    }
+}
+
 /// The fill a `ktdp.keep_by_index` op states, where `op` is one.
 fn keep_of(op: &ktir_core::ir::Operation<'_>) -> Option<f32> {
     match (op.op_type, op.attr(AttrKey::Value)) {
@@ -5877,10 +5890,13 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // moves-bytes gate below and claim the reframe preserved bytes nobody proved.
             let (mut from, to) = (stated_dims(f, src)?, stated_dims(f, res)?);
             let (mut from_e, to_e) = (stated_exts(k, src)?, stated_exts(k, res)?);
-            // ⭐ A KERNEL-BLOCK BANK READ WHOLE — a load of every row of a buffer allocated as rows
-            // of kernel blocks, read as the pair [`kernel_block_pair`] states: the batched
-            // contraction reads the bank's rows where they lie, as it reads a gather's landed rows
-            // (below), and the load and both shape ops move no byte.
+            // ⭐ A KERNEL-BLOCK BANK READ BY WHOLE ROWS — a load of a run of rows of a buffer
+            // allocated as rows of kernel blocks (every row: the bank whole; one row: a walk's trip
+            // over the bank, unrolled), read as the pair [`kernel_block_pair`] states: the batched
+            // contraction reads the run's blocks where they lie, as it reads a gather's landed rows
+            // (below), and the load and both shape ops move no byte. The run is the bank's own
+            // frame windowed at its first block, so the contraction addresses each block from the
+            // bank's base.
             if !gathered_loads.contains_key(&src)
                 && let Some(r) = region_for_operand(k, src, layout)?
                 && let Some(crate::placement::RowOrder::KernelBlock(block)) =
@@ -5888,19 +5904,28 @@ fn lower_function_folded<T: crate::collective::Tp>(
             {
                 let block_elems = (block.rows * block.cols) as i64;
                 let numel: i64 = from.iter().product();
-                let whole = (r.r_start, r.c_start) == (0, 0)
-                    && (r.r_len.get(), r.c_len.get()) == (r.v_rows.get(), r.v_cols.get())
-                    && i64::from(r.v_rows.get()) * i64::from(r.v_cols.get()) == numel;
+                let row_elems = i64::from(r.v_cols.get());
+                let whole_rows = r.c_start == 0
+                    && r.c_len.get() == r.v_cols.get()
+                    && i64::from(r.r_len.get()) * row_elems == numel
+                    && row_elems % block_elems == 0;
                 let b = numel / block_elems;
-                let pair = (whole && numel % block_elems == 0)
+                let pair = (whole_rows && numel % block_elems == 0)
                     .then(|| kernel_block_pair(f, res, &to, &block, b))
                     .flatten();
-                let (Some(t_res), Ok(rows)) = (pair, u32::try_from(b * block.rows as i64)) else {
+                let row_blocks = row_elems / block_elems;
+                let frame_rows = |bank_rows: i64| u32::try_from(bank_rows * row_blocks * block.rows as i64);
+                let (Some(t_res), Ok(rows), Ok(first), Ok(bank_rows)) = (
+                    pair,
+                    u32::try_from(b * block.rows as i64),
+                    frame_rows(i64::from(r.r_start)),
+                    frame_rows(i64::from(r.v_rows.get())),
+                ) else {
                     return err(format!(
                         "{}: t{}'s rows of `[{}, {}]` kernel blocks are read as {to:?} through a \
-                         `[{}, {}]` window of its `[{}, {}]` — a bank of kernel blocks is read whole, \
-                         as the `[b, {}, {}]` f16 reshape the `[0, 2, 1]` transpose alone reads, the \
-                         batched contraction's kernel",
+                         `[{}, {}]` window of its `[{}, {}]` — a bank of kernel blocks is read by \
+                         whole rows, as the `[b, {}, {}]` f16 reshape the `[0, 2, 1]` transpose \
+                         alone reads, the batched contraction's kernel",
                         f.name,
                         r.tid,
                         block.rows,
@@ -5913,10 +5938,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
                         block.rows
                     ));
                 };
-                let blocks = reframed(
+                let bank = reframed(
                     Region { is_out: false, ..r },
-                    lit_frame([rows, block.cols as u32]),
+                    lit_frame([bank_rows, block.cols as u32]),
                 );
+                let blocks = Region {
+                    r_start: first,
+                    r_len: crate::extent::Extent::lit(rows),
+                    r_cover: (first, first + rows),
+                    ..bank
+                };
                 batch_blocks.insert(blocks.tid, block.cols as u32);
                 inter.insert(t_res, blocks);
                 head_major_skip.insert(t_res);
@@ -8569,9 +8600,14 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // mask tile, `[ROWS, BLOCK]` of the stack, sprayed over every kv head's rows) — unless
             // its window is the launch's own flush band, which IS the sweep (the batched sampler's
             // `pid`-cornered per-row seed, `[B, 1]` sprayed along the `[B, V]` rows it banks).
+            // A CONTRACTION'S ROWS ARE ITS ACTIVATION'S: its kernel (operand 1) sweeps `k`, never
+            // the product's rows, so a kernel read as a window of its bank (a walk's trip over the
+            // bank's blocks, unrolled) states no row of the result.
+            let kernel = program.kernel_operand();
             let swept: Vec<Region> = per_op
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| Some(*i) != kernel)
                 .filter(|(i, r)| bcast_axes.get(*i).is_none_or(Option::is_none) || r.band.is_some())
                 .map(|(_, r)| *r)
                 .collect();

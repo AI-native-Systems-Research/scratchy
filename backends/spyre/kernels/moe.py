@@ -30,10 +30,11 @@ block read once where the bank holds it (`3 · tokens · TOP_K <= E`, the splice
 * `moe_gathered` — few tokens: the reference's gathered form (R:394-431), one token after another
   in one program as `_gathered_tokens` runs it (R:622-631): the selected experts' blocks gathered,
   one batched contraction per projection.
-* `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534).
-  The reference's trips over the experts (`for_each_tile`, `tile_size=1`) are the batch axis of
-  one batched contraction per projection, and the dense route, expert-major (R:433-448, R:497),
-  weights each expert's rows.
+* `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534),
+  one expert a trip as the reference's `for_each_tile` (`tile_size=1`) walks them: each trip one
+  batch entry of a batched contraction per projection, against that expert's blocks where its bank
+  holds them, its rows weighted by the expert's row of the dense route (R:433-448, R:497) and
+  added to the running sum.
 """
 
 import triton
@@ -149,25 +150,28 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
                                        block_shape=[TOKENS, H])
     p_desc = tl.make_tensor_descriptor(per_expert_scale, shape=[1, E], strides=[E, 1],
                                        block_shape=[1, E])
-    # Every expert's whole block, one row per expert — the gathered form's rows (`g_rows`), all
-    # `E` of them: expert e's `[I, H]` gate and up blocks and its `[H, I]` down block.
-    g_all = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
-                                      block_shape=[E, I * H])
-    u_all = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
-                                      block_shape=[E, I * H])
-    d_all = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
-                                      block_shape=[E, H * I])
+    # One expert's whole block a row — the gathered form's rows (`g_rows`): expert e's `[I, H]`
+    # gate and up blocks and its `[H, I]` down block, row e, read one row a trip.
+    g_rows = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    u_rows = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                       block_shape=[1, I * H])
+    d_rows = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                       block_shape=[1, H * I])
     tl.static_assert(E <= 2048, "the expert lanes are fp16 values, exact below 2048")
     lanes = tl.arange(0, E)[None, :].to(tl.float16)
     slots = tl.arange(0, TOP_K)[None, :].to(tl.float16)
     xv = x_desc.load([0, 0])
     logits = l_desc.load([0, 0])
+    pes = p_desc.load([0, 0])
     # `RouteArgsort` + `RouteTopK` (R:296-302, `torch.topk`): round `s` takes each row's largest
     # logit among the experts not yet taken, and the lowest expert holding it, into slot `s` — the
     # gathered form's rounds, every token's row at once.
     taken = tl.zeros([TOKENS, E], dtype=tl.float16)
     top_v = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
     indices = tl.zeros([TOKENS, TOP_K], dtype=tl.float16)
+    # `RouteExpertScale`'s scale of each pick's expert, taken in the round that picks it.
+    pick_scale = tl.zeros([TOKENS, TOP_K], dtype=pes.dtype)
     for s in tl.static_range(TOP_K):
         free = taken == 0.0
         # In the logits' dtype, as `torch.topk` returns them: exact, each is one of the row's own
@@ -176,36 +180,35 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
         i = tl.min(tl.where(free, tl.where(logits == m[:, None], lanes, E), E), 1).to(logits.dtype)
         top_v = tl.where(slots == s, m[:, None], top_v)
         indices = tl.where(slots == s, i[:, None], indices)
+        # The one lane the pick names holds its expert's scale; every other lane adds an exact 0.
+        pick_scale = tl.where(slots == s, tl.sum(tl.where(lanes == i[:, None], pes, 0.0), 1)[:, None],
+                              pick_scale)
         taken = tl.where(lanes == i[:, None], 1.0, taken)
     # `RouteGatherScores` is the values the rounds took; `RouteScale` scales the 16-bit scores;
     # `RouteSoftmax` runs over the `TOP_K` picks.
     scores = (top_v.to(tl.float16) * ROUTE_SCALE).to(tl.float32)
     ex = tl.exp(scores - tl.max(scores, 1)[:, None])
     probs = ex / tl.sum(ex, 1)[:, None]
-    # R:433-448 `_moe_persistent_routing`: the dense route, expert-major — each expert's weight
-    # for each token, the token's pick of it or 0 (R:497 `route.permute(1, 0, 2)`).
-    # The expert lanes and the per-expert scale as columns, one value per expert: the reference's
-    # own relayout of a row against the identity (R:447-448, `packed @ route_identity`).
-    expert_rows = tl.reshape(tl.reshape(lanes, [E, 1]), [E, 1, 1])
-    pes = tl.reshape(tl.reshape(p_desc.load([0, 0]), [E, 1]), [E, 1, 1])
-    chosen = tl.reshape(indices, [1, TOKENS, TOP_K]) == expert_rows
     # `RouteExpertScale`: each pick's 16-bit weight times its expert's own scale.
-    picked = tl.reshape(probs.to(xv.dtype), [1, TOKENS, TOP_K]) * pes.to(xv.dtype)
-    route = tl.sum(tl.where(chosen, picked, 0.0), 2)  # [E, TOKENS]
-    # R:483-513: every expert over every token. The reference walks the experts one trip each
-    # (`for_each_tile`, `tile_size=1`); every trip is one batch entry of the same contraction, so
-    # each projection is ONE batched contraction over the expert axis — the device's
-    # `batchmatmul` — the token rows shared by every entry.
-    xs = tl.broadcast_to(tl.reshape(xv, [1, TOKENS, H]), [E, TOKENS, H])
-    g = tl.reshape(g_all.load([0, 0]), [E, I, H])
-    u = tl.reshape(u_all.load([0, 0]), [E, I, H])
-    dn = tl.reshape(d_all.load([0, 0]), [E, H, I])
-    # R:526-534 `_expert_tile`, against the out-major blocks.
-    gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
-    up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
-    activated = _gelu_tanh(gate_out) * up_out
-    expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
-    # R:504 `acc + expert_out * route_tile`: each expert's rows weighted by its route, summed over
-    # the experts.
-    weighted = expert_out * tl.reshape(route, [E, TOKENS, 1])
-    o_desc.store([0, 0], tl.sum(weighted, 0).to(xv.dtype))
+    weights = probs.to(xv.dtype) * pick_scale.to(xv.dtype)
+    # R:483-513: every expert over every token, one expert a trip (`for_each_tile`, `tile_size=1`),
+    # each trip's output weighted by its route row (R:504 `acc + expert_out * route_tile`) and added
+    # to the running sum from zeros (R:509 `init=torch.zeros_like(x)`).
+    # Each trip's tiles at `[1, T, C]` (R:577-578): the token rows, one batch entry.
+    xs = tl.reshape(xv, [1, TOKENS, H])
+    acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
+    for e in tl.static_range(E):
+        # R:433-448 `_moe_persistent_routing`, expert e's row of the dense route (R:497, tile e):
+        # each token's pick of e — its one slot whose index is e, or none. One slot at most holds
+        # e, so the sum is that one weight or an exact 0.
+        route_e = tl.sum(tl.where(indices == e, weights, 0.0), 1)[:, None]
+        # R:526-534 `_expert_tile`, against expert e's out-major blocks.
+        g = tl.reshape(g_rows.load([e, 0]), [1, I, H])
+        u = tl.reshape(u_rows.load([e, 0]), [1, I, H])
+        dn = tl.reshape(d_rows.load([e, 0]), [1, H, I])
+        gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
+        up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
+        activated = _gelu_tanh(gate_out) * up_out
+        expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
+        acc = acc + tl.reshape(expert_out, [TOKENS, H]) * route_e
+    o_desc.store([0, 0], acc)

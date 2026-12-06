@@ -6730,9 +6730,12 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     layout: Option<&BundleLayout>,
 ) -> Result<Vec<EmittedOp<T>>, Error> {
     let batch = batch_e.get();
-    let (ins, out) = split_out(name, r, layout, 2)?;
+    // The kernel may sit at a row corner — the run of its bank's blocks a walk's trip reads
+    // ([`kernel_run`]) — so the operands split with no base-address guard, and each states its
+    // own: the activation and the output are whole views, the kernel a run of whole blocks.
+    let (ins, out) = split_regions(name, r, layout, 2, &[])?;
     let (a, w) = (ins[0], ins[1]);
-    for (x, role) in [(&a, "activation"), (&w, "kernel"), (&out, "output")] {
+    for (x, role) in [(&a, "activation"), (&out, "output")] {
         whole_view(name, role, x)?;
     }
     let stick = Fp16::ELEMS_PER_STICK;
@@ -6748,7 +6751,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     let a_batches = if shared { 1 } else { batch };
     if batch == 0
         || !a.v_rows.get().is_multiple_of(a_batches)
-        || !w.v_rows.get().is_multiple_of(kernel_batches)
+        || !w.r_len.get().is_multiple_of(kernel_batches)
     {
         return err(format!(
             "{name}: a {batch}-batch contraction over t{} `[{}, {}]` and t{} `[{}, {}]` — each \
@@ -6757,25 +6760,29 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             a.v_rows.get(),
             a.v_cols.get(),
             w.tid,
-            w.v_rows.get(),
+            w.r_len.get(),
             w.v_cols.get()
         ));
     }
     let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
-    if w.v_rows.get() / kernel_batches != k
+    if w.r_len.get() / kernel_batches != k
         || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
         return err(format!(
             "{name}: the batched contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` in \
-             its flat frames: A `[{}, {}]`, W `[{}, {}]`, O `[{}, {}]` at batch {batch}",
+             its flat frames: A t{} `[{}, {}]`, W t{} `[{}, {}]`, O t{} `[{}, {}]` at batch {batch}",
+            a.tid,
             a.v_rows.get(),
             a.v_cols.get(),
-            w.v_rows.get(),
+            w.tid,
+            w.r_len.get(),
             w.v_cols.get(),
+            out.tid,
             out.v_rows.get(),
             out.v_cols.get()
         ));
     }
+    let run = kernel_run(name, &w, k)?;
     if !k.is_multiple_of(stick) || !n.is_multiple_of(stick) {
         return err(format!(
             "{name}: the batched contraction's k = {k} and n = {n} must be whole {stick}-element sticks"
@@ -6801,6 +6808,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     // own block read from HBM at one start — the group of query heads that share a kv head folded
     // into the contraction's own flat row (torch-spyre's prompt QKᵀ and P·V, unexpanded).
     if let BatchFrame::HeadsInner { fold } = activation {
+        whole_view(name, "kernel", &w)?;
         let Some(crate::placement::WalkDivision::HeadsInner { chunks }) =
             layout.and_then(|l| l.lx_division.get())
         else {
@@ -6835,6 +6843,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         && l.lx_division.get() == Some(crate::placement::WalkDivision::Batches(batch))
         && activation == BatchFrame::Flat
     {
+        whole_view(name, "kernel", &w)?;
         let w_name = w.name();
         if l.lx_probe.borrow().is_some() {
             l.note_lx_touch(name, &w_name, crate::placement::LxShare::Required);
@@ -6864,7 +6873,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
     }
     let (a_h, w_h, o_h) = (
         rb(&a.name(), if shared { m } else { rows }, k),
-        Stk::<KernelTag>::kernel(k as usize, (batch * n) as usize, w.name()),
+        Stk::<KernelTag>::kernel(k as usize, (run.view_blocks * n) as usize, w.name()),
         rb(&out.name(), rows, n),
     );
     // One contraction per batch, its activation the flat frame's rows, its own block, or the one
@@ -6897,7 +6906,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
                 },
                 RowsOperand {
                     h: &w_h,
-                    off: i * k * n,
+                    off: (run.first + i) * k * n,
                 },
                 RowsOperand {
                     h: &o_h,
@@ -6912,6 +6921,47 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         );
     }
     Ok(ops)
+}
+
+/// ⭐ THE RUN OF KERNEL BLOCKS A BATCHED CONTRACTION READS — whole `[k, n]` blocks of its kernel's
+/// one-stick-wide `[blocks·k, n]` view, one after another: every block of the view (a bank read
+/// whole), or the run a window of its rows names (a walk over the bank's blocks, unrolled, reading one
+/// trip's). Each block is addressed from the buffer base, block `j` at `j·k·n` elements, so the run is
+/// stated by the view's block count and its first block — and a window that cuts a block, or any
+/// column window, names no run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KernelRun {
+    /// The blocks the kernel's view holds — the extent its handle states.
+    view_blocks: u32,
+    /// The run's first block.
+    first: u32,
+}
+
+fn kernel_run(name: &str, w: &Region, k: u32) -> Result<KernelRun, Error> {
+    let whole_cols = w.c_start == 0 && w.c_len.get() == w.v_cols.get();
+    if !whole_cols
+        || k == 0
+        || !w.r_start.is_multiple_of(k)
+        || !w.r_len.get().is_multiple_of(k)
+        || !w.v_rows.get().is_multiple_of(k)
+    {
+        return err(format!(
+            "{name}: the batched contraction's kernel t{} is the `[{}, {}]` window at ({}, {}) of its \
+             `[{}, {}]` view — a kernel is a run of whole `[{k}, {}]` blocks of its view",
+            w.tid,
+            w.r_len.get(),
+            w.c_len.get(),
+            w.r_start,
+            w.c_start,
+            w.v_rows.get(),
+            w.v_cols.get(),
+            w.v_cols.get()
+        ));
+    }
+    Ok(KernelRun {
+        view_blocks: w.v_rows.get() / k,
+        first: w.r_start / k,
+    })
 }
 
 /// A batched contraction's operand is its whole view: its per-batch slices are addressed from the
