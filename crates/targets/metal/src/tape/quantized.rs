@@ -457,10 +457,12 @@ impl NaxDequant {
     /// overlaps: K = 1024 (16 steps) −0..−3% in every run; K = 704 (11 steps) swung
     /// between −3% and +1.2% across runs, so the loader keeps it.
     pub const PRODUCER_MIN_K_STEPS: u32 = 16;
-    /// Rows from which the producer is measured to win: below, the kernels run tens of
-    /// microseconds and no ordering of the two separates from the noise, so the loader
-    /// runs there.
-    pub const PRODUCER_MIN_M: u32 = 2048;
+    /// The bucket from which the producer runs: the one whose every request has more than
+    /// 64 rows. Base M5, µs loader / producer at 128, 512 and 1024 rows: gpt-oss q
+    /// 4096 x 2880 289 / 245, 927 / 840, 1829 / 1646; GLM-4.7-Flash o 2048 x 5120
+    /// 261 / 255, 903 / 805, 1747 / 1569. At 64 rows it loses on the narrow shapes (GLM
+    /// q_a 768 x 2048 53 / 81), and the 64-row bucket keeps the loader.
+    pub const PRODUCER_MIN_M: u32 = 512;
 
     /// The schedule for an `m × k` by `k × n` matmul: `Producer` only where it is
     /// measured to beat MLX's loader, which runs everywhere else.
