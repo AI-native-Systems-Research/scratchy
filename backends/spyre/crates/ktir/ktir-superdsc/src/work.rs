@@ -15,6 +15,7 @@ use crate::device_gen::DeviceGen;
 use crate::superdsc_opspec::{CoreBudget, DataFormat, Df, Fp16, ItDim, WorkPlan};
 use crate::wire::Dim;
 use crate::work_split::Splits;
+use std::num::NonZeroU32;
 
 /// Corelets per compute tile — READ from the baked generation's table
 /// (`<Baked as DeviceGen>::CORELETS`, the vendor's own default, under its
@@ -636,6 +637,99 @@ pub enum EwDivision {
     /// statement: the op takes it only while its program is lowered under a plan that takes the
     /// offers ([`crate::placement::BundleLayout::ew_writer`]), and the law's division otherwise.
     Writer(WriterSplit),
+    /// ⭐ A GROUPED TRIP'S DIVISION — the scratchpad plan's [`crate::placement::WalkDivision::Batches`]
+    /// past one run a batch: an op over the trip's `batches` batches of `rows` rows states them
+    /// ([`batch_fold`]), split by batch and each batch's rows into `chunks` runs ([`batch_rows`]),
+    /// numbered as the walk's batched contractions number them
+    /// ([`crate::work_split::WorkSplit::slice_of`] over the same `{x, mb}`), so a core holds the same
+    /// rows of every value of the trip.
+    Batches {
+        batches: u32,
+        rows: u32,
+        chunks: NonZeroU32,
+    },
+}
+
+/// ⭐ AN OP'S ROWS STATED AS A TRIP'S BATCHES — `tile_op`'s `mb` rows restated as `batches` batches
+/// of `rows` rows, `x` ahead of `mb`: the `[x, mb]` frame a batched contraction iterates over the
+/// flat `[b·m, stick]` value a walk's rank-3 values live in
+/// ([`crate::superdsc_opspec::ViewFrame::FoldedRows`]), stated by an elementwise op over the same
+/// bytes so that one [`crate::work_split::WorkSplit::slice_of`] numbers both ops' cores. `None` where
+/// its rows are not the trip's batches: `mb` other than `batches · rows`, or an op that already states
+/// an `x` or a `y` past one (its rows are not one flat run of rows).
+pub fn batch_fold(
+    batches: u32,
+    rows: u32,
+    tile_op: &crate::ir::island::tile_op::TileOp,
+) -> Option<crate::ir::island::tile_op::TileOp> {
+    let dims = tile_op.dims.as_slice();
+    if dims
+        .iter()
+        .any(|d| d.dim == Dim::X || (d.dim == Dim::Y && d.size.get() > 1))
+    {
+        return None;
+    }
+    let mb = dims.iter().find(|d| d.dim == Dim::Mb)?;
+    if batches < 2 || mb.size.get() != batches * rows {
+        return None;
+    }
+    let mut folded: Vec<ItDim> = Vec::with_capacity(dims.len() + 1);
+    for d in dims {
+        if d.dim == Dim::Mb {
+            folded.push(ItDim {
+                dim: Dim::X,
+                size: crate::extent::Extent::lit(batches),
+                is_reduction: false,
+                is_stick: false,
+                df: d.df,
+            });
+            folded.push(ItDim {
+                size: crate::extent::Extent::lit(rows),
+                ..*d
+            });
+        } else {
+            folded.push(*d);
+        }
+    }
+    Some(crate::ir::island::tile_op::TileOp {
+        dims: crate::superdsc_opspec::OpDims::of(&folded),
+        ..*tile_op
+    })
+}
+
+/// ⭐ A GROUPED TRIP'S SPLIT — the one law every op of the trip divides by: `x` by batch, as many
+/// core groups as divide the batches over the cores the runs leave ([`core_split`]), and each
+/// batch's `mb` rows into `chunks` runs. The batched contraction (`matmul_opspec_x_batched`) and the
+/// elementwise ops ([`batch_rows`]) both take their split from here, so one
+/// [`crate::work_split::WorkSplit::slice_of`] numbers every op's cores.
+pub const fn batch_splits(batches: u32, chunks: NonZeroU32, max_cores: u32) -> Splits {
+    Splits::NONE
+        .with(Dim::X, core_split(batches, max_cores / chunks.get()))
+        .with(Dim::Mb, chunks.get())
+}
+
+/// The row runs a batch's rows take when `batches` batches divide over `max_cores` cores one batch a
+/// core group ([`batch_splits`]): the cores each batch's group holds — `None` over no cores.
+pub const fn batch_row_runs(batches: u32, max_cores: u32) -> Option<NonZeroU32> {
+    NonZeroU32::new(max_cores / core_split(batches, max_cores))
+}
+
+/// [`EwDivision::Batches`]: an op stating the trip's batches ([`batch_fold`]) splits by
+/// [`batch_splits`]; an op whose rows are not the trip's batches divides into the same count of row
+/// groups ([`row_groups`]).
+pub const fn batch_rows(
+    dims: &[ItDim],
+    max_cores: u32,
+    batches: u32,
+    rows: u32,
+    chunks: NonZeroU32,
+) -> Splits {
+    match (row_dim(dims, Dim::X), row_dim(dims, Dim::Mb)) {
+        (Some(x), Some(mb)) if x.size.get() == batches && mb.size.get() == rows => {
+            batch_splits(batches, chunks, max_cores)
+        }
+        _ => row_groups(dims, max_cores, batches * chunks.get()),
+    }
 }
 
 /// ⭐ A WRITER'S SPLIT A READER CAN TAKE — the cuts of an op's [`WorkPlan`] when they cut none of its
@@ -729,7 +823,7 @@ impl EwDivision {
             | EwDivision::RowsFirst
             | EwDivision::SticksFirst
             | EwDivision::Writer(_) => CoreBudget::for_bytes(op.operand_bytes()),
-            EwDivision::Groups(_) => CoreBudget::whole(),
+            EwDivision::Groups(_) | EwDivision::Batches { .. } => CoreBudget::whole(),
         }
     }
 
@@ -766,6 +860,11 @@ impl EwDivision {
             EwDivision::SticksFirst => distribute_cores_sticks_first(dims, max_cores),
             EwDivision::Groups(n) => row_groups(dims, max_cores, n),
             EwDivision::Writer(w) => w.splits(),
+            EwDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            } => batch_rows(dims, max_cores, batches, rows, chunks),
         }
     }
 }

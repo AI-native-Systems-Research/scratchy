@@ -3011,9 +3011,10 @@ pub fn lower_attn<T: ktir_superdsc::collective::Tp, F: scratchy_subtile::subtile
     Ok(out)
 }
 
-/// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes, each the fact the
-/// folded block's own steps state: its rows (`tokens`), the combine's `hidden`, the gate projection's
-/// width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant.
+/// ⭐ A ROUTED-EXPERTS BLOCK'S GEOMETRY — every constexpr `kernels/moe.py` takes: each the fact the
+/// folded block's own steps state — its rows (`tokens`), the combine's `hidden`, the gate
+/// projection's width (`inter`), the sort's `experts` and `top_k`, and `RouteScale`'s constant —
+/// and the experts the persistent form walks a trip (`group`, [`RoutedBlockGeometry::grouped`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RoutedBlockGeometry {
     pub tokens: u32,
@@ -3022,6 +3023,38 @@ pub struct RoutedBlockGeometry {
     pub experts: u32,
     pub top_k: u32,
     pub route_scale: f32,
+    pub group: ExpertGroup,
+}
+
+/// ⭐ THE EXPERTS ONE TRIP OF THE PERSISTENT WALK TAKES — `moe_persistent`'s `GROUP`, the
+/// reference's `tile_size=group` (R:574), each expert of the trip on its own group of cores with the
+/// rows over the cores the group leaves (`work_div {G, T}`, R:561-578). Minted only where the
+/// reference's own fit holds (`_expert_group_fits`, R:191-202): the group is at most the cores and
+/// divides them and the experts (R:200, no short last trip). How a trip's rows divide over the cores
+/// the group leaves is the ladder's to state, over the batched contraction the trip lowers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpertGroup(std::num::NonZeroU32);
+
+impl ExpertGroup {
+    /// One expert a trip (R:582-590): every geometry admits it.
+    pub const ONE: ExpertGroup = ExpertGroup(std::num::NonZeroU32::MIN);
+
+    /// `group` experts a trip of `experts` on `cores` cores — `None` where the group exceeds the
+    /// cores or does not divide them or the experts.
+    pub const fn new(group: u32, experts: u32, cores: u32) -> Option<ExpertGroup> {
+        let Some(g) = std::num::NonZeroU32::new(group) else {
+            return None;
+        };
+        if group > cores || !cores.is_multiple_of(group) || !experts.is_multiple_of(group) {
+            return None;
+        }
+        Some(ExpertGroup(g))
+    }
+
+    /// The experts a trip.
+    pub const fn get(self) -> u32 {
+        self.0.get()
+    }
 }
 
 /// One of the block's kernel parameters the graph states.
@@ -3084,6 +3117,41 @@ impl RoutedBlockGeometry {
     /// top_k` blocks, each read once. The block takes the gathered form while it moves no more.
     fn gathered(&self) -> bool {
         u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
+    }
+
+    /// ⭐ THE TRIP WIDTH, BY THE BLOCK'S DEVICE TIME — of every group the reference's fit admits
+    /// ([`ExpertGroup`]: one expert a trip, and each divisor of the cores that divides the experts),
+    /// the persistent walk takes the one whose whole block, lowered as the bake lowers it, the device
+    /// runs soonest ([`Self::device_time`]); on a tie, the fewest trips. A cost that is the same at
+    /// every group drops out of the comparison by itself. The gathered form walks no experts: one.
+    pub fn grouped(self) -> Result<RoutedBlockGeometry, String> {
+        let one = RoutedBlockGeometry {
+            group: ExpertGroup::ONE,
+            ..self
+        };
+        if self.gathered() {
+            return Ok(one);
+        }
+        let cores = ktir_superdsc::device_gen::BUILD_CORES;
+        let mut best: Option<((ktir_core::ddl_binds::DeviceTime, u32), RoutedBlockGeometry)> = None;
+        for group in std::iter::once(ExpertGroup::ONE).chain(
+            (2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)),
+        ) {
+            let at = RoutedBlockGeometry { group, ..self };
+            let trips = self.experts / group.get();
+            let score = (at.device_time()?, trips);
+            if best.as_ref().is_none_or(|(b, _)| score < *b) {
+                best = Some((score, at));
+            }
+        }
+        Ok(best.map_or(one, |(_, at)| at))
+    }
+
+    /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
+    /// lowered on its own as the bake lowers it ([`lower_routed_block_alone`]).
+    pub fn device_time(self) -> Result<ktir_core::ddl_binds::DeviceTime, String> {
+        let (ops, layout) = lower_routed_block_alone(self)?;
+        Ok(ktir_superdsc::emit::device_time(&ops, &layout))
     }
 
     /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a
@@ -3296,23 +3364,24 @@ fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKer
     for p in ROUTED_BLOCK_OPERANDS {
         pointers.push((p.name(), fixed("*fp16")?));
     }
-    paged_kernel(
-        row,
-        pointers,
-        vec![
-            ("TOKENS", int(g.tokens)),
-            ("H", int(g.hidden)),
-            ("I", int(inter)),
-            ("E", int(g.experts)),
-            ("TOP_K", int(g.top_k)),
-            ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
-            // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
-            (
-                "STICK",
-                int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
-            ),
-        ],
-    )
+    let mut constexprs = vec![
+        ("TOKENS", int(g.tokens)),
+        ("H", int(g.hidden)),
+        ("I", int(inter)),
+        ("E", int(g.experts)),
+        ("TOP_K", int(g.top_k)),
+        ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
+        // The device's fp16 stick — the reference's `spyre_moe_stick` (`get_elem_in_stick`).
+        (
+            "STICK",
+            int(<ktir_superdsc::superdsc_opspec::Fp16 as ktir_superdsc::superdsc_opspec::DataFormat>::ELEMS_PER_STICK),
+        ),
+    ];
+    // The walk's trip width, the persistent entry's alone: the gathered form walks no experts.
+    if !g.gathered() {
+        constexprs.push(("GROUP", int(g.group.get())));
+    }
+    paged_kernel(row, pointers, constexprs)
 }
 
 /// ⭐ THE BLOCK'S BANKS ALLOCATED AS ROWS OF KERNEL BLOCKS — each operand the kernel `node` gathers
@@ -3326,10 +3395,21 @@ pub fn allocate_routed_block_banks(
     tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
     layout: &ktir_superdsc::placement::BundleLayout,
 ) -> Result<(), String> {
+    allocate_routed_block_banks_at(node, g, g.bound_inter()?, tid_of, layout)
+}
+
+/// [`allocate_routed_block_banks`] with the intermediate bound at `inter`.
+fn allocate_routed_block_banks_at(
+    node: &KtirNode,
+    g: RoutedBlockGeometry,
+    inter: u32,
+    tid_of: impl Fn(RoutedOperand) -> Result<u32, String>,
+    layout: &ktir_superdsc::placement::BundleLayout,
+) -> Result<(), String> {
     for op in ROUTED_BLOCK_ROW_GATHERED {
         let (Some(at), Some((k, n))) = (
             ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op),
-            g.bank_block(op)?,
+            g.block_at(op, inter),
         ) else {
             return Err(format!(
                 "{}: `{}` is not a stated bank of the block at {g:?}",
@@ -3346,6 +3426,52 @@ pub fn allocate_routed_block_banks(
         )?;
     }
     Ok(())
+}
+
+/// ⭐ THE BLOCK LOWERED ON ITS OWN — `g`'s kernel from Triton source to SuperDSC as the bake lowers
+/// every program, under the scratchpad plan
+/// ([`ktir_superdsc::emit::whole_function::lower_planned`]), into a layout of its own regions with
+/// its banks allocated as the bake allocates them ([`allocate_routed_block_banks`]), after the
+/// bake's arrangement propagation over the same program. The block's program states no collective,
+/// so it lowers in a world of one.
+pub fn lower_routed_block_alone(
+    g: RoutedBlockGeometry,
+) -> Result<
+    (
+        Vec<EmittedOp<ktir_superdsc::collective::TpWorld<1>>>,
+        ktir_superdsc::placement::BundleLayout,
+    ),
+    String,
+> {
+    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
+    let inter = g.bound_inter()?;
+    let node = routed_block_kernel_at(g, inter)?.program()?;
+    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
+        .map_err(|e| format!("arrangement: {}", e.message))?;
+    let flat =
+        ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
+    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
+    let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
+    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
+        .map_err(|e| format!("layout: {e}"))?;
+    let tid_of = |op: RoutedOperand| {
+        ROUTED_BLOCK_OPERANDS
+            .iter()
+            .position(|&o| o == op)
+            .and_then(|i| node.bindings.get(i))
+            .map(|b| b.get())
+            .ok_or_else(|| format!("no binding for `{}`", op.name()))
+    };
+    allocate_routed_block_banks_at(&node, g, inter, tid_of, &layout)?;
+    let mut sym = 0i64;
+    let ops = ktir_superdsc::emit::whole_function::lower_planned(
+        &node,
+        Some(&layout),
+        &mut sym,
+        &mut ktir_superdsc::emit::ktir_matmul_fp8::QuantizedActivations::default(),
+    )
+    .map_err(|e| format!("door: {}", e.message))?;
+    Ok((ops, layout))
 }
 
 /// The buffers the block's kernel's compiler appended to its parameters, in their order — the
@@ -5962,6 +6088,7 @@ mod production_ktir_dump {
             experts: 64,
             top_k: 8,
             route_scale: 0.25,
+            group: ExpertGroup::ONE,
         }
     }
     const RESHAPE: &str = include_str!("../../../../kernels/reshape.py");

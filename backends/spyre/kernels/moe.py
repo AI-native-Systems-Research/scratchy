@@ -31,10 +31,12 @@ block read once where the bank holds it (`3 · tokens · TOP_K <= E`, the splice
   in one program as `_gathered_tokens` runs it (R:622-631): the selected experts' blocks gathered,
   one batched contraction per projection.
 * `moe_persistent` — many tokens: a dense route, then every expert over every token (R:483-534),
-  one expert a trip as the reference's `for_each_tile` (`tile_size=1`) walks them: each trip one
-  batch entry of a batched contraction per projection, against that expert's blocks where its bank
-  holds them, its rows weighted by the expert's row of the dense route (R:433-448, R:497) and
-  added to the running sum.
+  `GROUP` experts a trip as the reference's `for_each_tile` (`tile_size=group`) walks them: each
+  trip `GROUP` batch entries of a batched contraction per projection, against those experts' blocks
+  where their bank holds them, each expert's rows weighted by its row of the dense route
+  (R:433-448, R:497) and added to its running sum; at one expert a trip (R:582-590) the one sum is
+  the output, and past one the group's sums are added after the walk (R:578). The splice binds
+  `GROUP`.
 """
 
 import triton
@@ -141,7 +143,7 @@ def moe_gathered(x, router_logits, gate, up, down, per_expert_scale, out,  #
 def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
                    TOKENS: tl.constexpr, H: tl.constexpr, I: tl.constexpr,  #
                    E: tl.constexpr, TOP_K: tl.constexpr, ROUTE_SCALE: tl.constexpr,  #
-                   STICK: tl.constexpr):
+                   STICK: tl.constexpr, GROUP: tl.constexpr):
     x_desc = tl.make_tensor_descriptor(x, shape=[TOKENS, H], strides=[H, 1],
                                        block_shape=[TOKENS, H])
     l_desc = tl.make_tensor_descriptor(router_logits, shape=[TOKENS, E], strides=[E, 1],
@@ -191,24 +193,59 @@ def moe_persistent(x, router_logits, gate, up, down, per_expert_scale, out,  #
     probs = ex / tl.sum(ex, 1)[:, None]
     # `RouteExpertScale`: each pick's 16-bit weight times its expert's own scale.
     weights = probs.to(xv.dtype) * pick_scale.to(xv.dtype)
-    # R:483-513: every expert over every token, one expert a trip (`for_each_tile`, `tile_size=1`),
-    # each trip's output weighted by its route row (R:504 `acc + expert_out * route_tile`) and added
-    # to the running sum from zeros (R:509 `init=torch.zeros_like(x)`).
-    # Each trip's tiles at `[1, T, C]` (R:577-578): the token rows, one batch entry.
-    xs = tl.reshape(xv, [1, TOKENS, H])
-    acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
-    for e in tl.static_range(E):
-        # R:433-448 `_moe_persistent_routing`, expert e's row of the dense route (R:497, tile e):
-        # each token's pick of e — its one slot whose index is e, or none. One slot at most holds
-        # e, so the sum is that one weight or an exact 0.
-        route_e = tl.sum(tl.where(indices == e, weights, 0.0), 1)[:, None]
-        # R:526-534 `_expert_tile`, against expert e's out-major blocks.
-        g = tl.reshape(g_rows.load([e, 0]), [1, I, H])
-        u = tl.reshape(u_rows.load([e, 0]), [1, I, H])
-        dn = tl.reshape(d_rows.load([e, 0]), [1, H, I])
-        gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
-        up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
-        activated = _gelu_tanh(gate_out) * up_out
-        expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
-        acc = acc + tl.reshape(expert_out, [TOKENS, H]) * route_e
-    o_desc.store([0, 0], acc)
+    if GROUP > 1:
+        # R:561-578: `GROUP` experts a trip on a leading axis (R:574 `tile_size=group`), which the
+        # body's ops broadcast over, from x's per-group copy (R:569 `x.expand(group, *x.shape)`)
+        # into `GROUP` accumulators from zeros (R:575 `init=x.new_zeros(group, *x.shape)`), summed
+        # after the walk (R:578 `result.sum(0)`). The group divides the experts (R:200
+        # `local_num_experts % group`).
+        tl.static_assert(E % GROUP == 0, "the walk's trips cover every expert")
+        g_grp = tl.make_tensor_descriptor(gate, shape=[E, I * H], strides=[I * H, 1],
+                                          block_shape=[GROUP, I * H])
+        u_grp = tl.make_tensor_descriptor(up, shape=[E, I * H], strides=[I * H, 1],
+                                          block_shape=[GROUP, I * H])
+        d_grp = tl.make_tensor_descriptor(down, shape=[E, H * I], strides=[H * I, 1],
+                                          block_shape=[GROUP, H * I])
+        # The group's lanes once, a column; each trip compares them against the picks shifted down
+        # by the trip's first expert (exact: both are integers below 2048 in fp16).
+        lane3 = tl.arange(0, GROUP)[:, None].to(tl.float32).to(tl.float16)[:, :, None]
+        xg = tl.broadcast_to(tl.reshape(xv, [1, TOKENS, H]), [GROUP, TOKENS, H])
+        acc_g = tl.zeros([GROUP, TOKENS, H], dtype=xv.dtype)
+        for t in tl.static_range(E // GROUP):
+            # R:433-448, the trip's `GROUP` rows of the dense route (R:497, tile t): expert
+            # `t·GROUP + g`'s weight in each token's slots, or an exact 0.
+            shifted = indices - t * GROUP
+            route_gt = tl.sum(tl.where(shifted[None, :, :] == lane3, weights[None, :, :], 0.0), 2)
+            # R:526-534 `_expert_tile`, against the trip's experts' out-major blocks.
+            g = tl.reshape(g_grp.load([t * GROUP, 0]), [GROUP, I, H])
+            u = tl.reshape(u_grp.load([t * GROUP, 0]), [GROUP, I, H])
+            dn = tl.reshape(d_grp.load([t * GROUP, 0]), [GROUP, H, I])
+            gate_out = tl.dot(xg, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
+            up_out = tl.dot(xg, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
+            activated = _gelu_tanh(gate_out) * up_out
+            expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
+            acc_g = acc_g + expert_out * route_gt[:, :, None]
+        o_desc.store([0, 0], tl.sum(acc_g, 0))
+    else:
+        # R:483-513: every expert over every token, one expert a trip (`for_each_tile`,
+        # `tile_size=1`), each trip's output weighted by its route row (R:504
+        # `acc + expert_out * route_tile`) and added to the running sum from zeros (R:509
+        # `init=torch.zeros_like(x)`).
+        # Each trip's tiles at `[1, T, C]` (R:577-578): the token rows, one batch entry.
+        xs = tl.reshape(xv, [1, TOKENS, H])
+        acc = tl.zeros([TOKENS, H], dtype=xv.dtype)
+        for e in tl.static_range(E):
+            # R:433-448 `_moe_persistent_routing`, expert e's row of the dense route (R:497, tile
+            # e): each token's pick of e — its one slot whose index is e, or none. One slot at most
+            # holds e, so the sum is that one weight or an exact 0.
+            route_e = tl.sum(tl.where(indices == e, weights, 0.0), 1)[:, None]
+            # R:526-534 `_expert_tile`, against expert e's out-major blocks.
+            g = tl.reshape(g_rows.load([e, 0]), [1, I, H])
+            u = tl.reshape(u_rows.load([e, 0]), [1, I, H])
+            dn = tl.reshape(d_rows.load([e, 0]), [1, H, I])
+            gate_out = tl.dot(xs, tl.trans(g, (0, 2, 1)), out_dtype=tl.float16)
+            up_out = tl.dot(xs, tl.trans(u, (0, 2, 1)), out_dtype=tl.float16)
+            activated = _gelu_tanh(gate_out) * up_out
+            expert_out = tl.dot(activated, tl.trans(dn, (0, 2, 1)), out_dtype=tl.float16)
+            acc = acc + tl.reshape(expert_out, [TOKENS, H]) * route_e
+        o_desc.store([0, 0], acc)

@@ -6835,28 +6835,37 @@ pub fn batch_matmul<T: crate::collective::Tp>(
             layout,
         )?]);
     }
-    // ⭐ THE ALL-HEADS FORM, under the scratchpad plan that divides the walk one batch a core
-    // ([`crate::emit::lx_plan`]): ONE contraction, core `x` on batch `x`, its kernel in that core's
-    // LX — torch-spyre's own decode trip. The plan takes the division only if it keeps the kernel
-    // core-local; the probe says the form needs it, and the real lowering refuses it otherwise.
+    // ⭐ THE BATCH-DIVIDED FORM, under the scratchpad plan that divides the walk one batch a core
+    // group ([`crate::emit::lx_plan`]): ONE contraction, core `(x, mb)` on row run `mb` of batch `x`.
+    // - One run a batch is torch-spyre's own decode trip, its kernel in that core's LX. The plan takes
+    //   the division only if it keeps the kernel core-local; the probe says the form needs it, and the
+    //   real lowering holds the plan to it.
+    // - More runs is its grouped expert trip, each batch's kernel the bank's block, read from HBM by
+    //   the cores of its rows at the run's own first block.
+    // - Its activation is the flat frame, a block of rows a batch: the device's batched contraction
+    //   has no operand without the batch, so a Shared activation runs one contraction a batch below,
+    //   each reading it in place.
     if let Some(l) = layout
-        && l.lx_division.get() == Some(crate::placement::WalkDivision::Batches(batch))
+        && let Some(chunks) = l.lx_division.get().and_then(|d| d.batch_runs(batch))
         && activation == BatchFrame::Flat
     {
-        whole_view(name, "kernel", &w)?;
         let w_name = w.name();
-        if l.lx_probe.borrow().is_some() {
-            l.note_lx_touch(name, &w_name, crate::placement::LxShare::Required);
-        } else if !l.lx_core_local(&w_name) {
-            return err(format!(
-                "{name}: the all-heads contraction's kernel t{} is not core-local in LX — the plan \
-                 that divides this walk one batch a core keeps it there, and a per-core kernel read \
-                 from HBM faulted on the card",
-                w.tid
-            ));
+        if chunks.get() == 1 {
+            whole_view(name, "kernel", &w)?;
+            if l.lx_probe.borrow().is_some() {
+                l.note_lx_touch(name, &w_name, crate::placement::LxShare::Required);
+            } else if !l.lx_core_local(&w_name) {
+                return err(format!(
+                    "{name}: the all-heads contraction's kernel t{} is not core-local in LX — the \
+                     plan that divides this walk one batch a core keeps it there",
+                    w.tid
+                ));
+            }
         }
         let op = crate::ir::bridge::tiled_op_sdsc_op::matmul::opspec::matmul_opspec_x_batched(
             dims,
+            chunks,
+            run.first,
             (&a.name(), &w_name, &out.name()),
         )
         .map_err(|message| Error {

@@ -2596,6 +2596,36 @@ pub fn touched_blocks(v: &crate::superdsc_opspec::ArgView, iter: &WorkPlan) -> T
     }
 }
 
+/// ⭐ A LOWERING'S DEVICE TIME, BY THE DEVICE'S TWO MEASURED RATES — the time of `ops`, lowered
+/// into `layout`: every launch an op states (`time` trips, relaunched `walk` times) costs an op's
+/// fixed cost ([`crate::device_gen::DeviceGen::OP_FIXED`]), and each byte an operand of it binds
+/// outside the scratchpad ([`BundleLayout::lx_pin`] is `None`) costs the HBM byte rate
+/// ([`crate::device_gen::DeviceGen::HBM_BYTE`]), read or written alike: a value left in HBM pays
+/// its bytes once for its write and once for each read, and over an op's trips once a pass
+/// ([`EmittedOp::footprint_passes`]) — an operand each trip takes its own window of crosses once,
+/// one every trip binds whole crosses once a trip. The one count the expert group's verdict reads.
+pub fn device_time<T: crate::collective::Tp>(
+    ops: &[EmittedOp<T>],
+    layout: &BundleLayout,
+) -> ktir_core::ddl_binds::DeviceTime {
+    use crate::device_gen::{Baked, DeviceGen};
+    ops.iter()
+        .map(|o| {
+            let relaunches = u64::from(o.walk.map_or(1, |w| w.trips));
+            let hbm_bytes: u64 = o
+                .arg_bindings
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| layout.lx_pin(&a.buffer).is_none())
+                .map(|(ti, a)| a.footprint_bytes * o.footprint_passes(ti))
+                .sum();
+            (<Baked as DeviceGen>::OP_FIXED * u64::from(o.time)
+                + <Baked as DeviceGen>::HBM_BYTE * hbm_bytes)
+                * relaunches
+        })
+        .sum()
+}
+
 #[derive(Clone)]
 pub struct EmittedOp<T: crate::collective::Tp> {
     pub op_name: String,
@@ -2673,12 +2703,10 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
             .map(|t| {
                 let mut op = self.dsc().clone();
                 for mut node in op.edit() {
-                    let ti = node.operand();
-                    let Some(stride) = self.affine_strides.get(ti).and_then(|m| m.get("out"))
-                    else {
+                    let Some(stride) = self.trip_stride(node.operand()) else {
                         continue; // non-tiled tensor — base address unchanged.
                     };
-                    let bump = t as i64 * *stride;
+                    let bump = t as i64 * stride;
                     let base = node.start_base();
                     *base = base
                         .checked_add_signed(bump)
@@ -2687,6 +2715,26 @@ impl<T: crate::collective::Tp> EmittedOp<T> {
                 op
             })
             .collect()
+    }
+
+    /// The bytes operand `ti`'s address advances by from one of this op's `time` trips to the
+    /// next — the bump [`Self::concrete_trips`] applies — or `None` when every trip binds it at
+    /// the same address (a matmul's input, a broadcast, an LX tensor).
+    pub fn trip_stride(&self, ti: usize) -> Option<i64> {
+        self.affine_strides
+            .get(ti)
+            .and_then(|m| m.get("out"))
+            .copied()
+    }
+
+    /// How many times operand `ti`'s footprint crosses the bus over this op's `time` trips: once
+    /// when each trip advances to its own window of it ([`Self::trip_stride`]), and once a trip
+    /// when every trip binds the same bytes.
+    pub fn footprint_passes(&self, ti: usize) -> u64 {
+        match self.trip_stride(ti) {
+            Some(_) => 1,
+            None => u64::from(self.time),
+        }
     }
 
     /// This op with every HBM tensor it places in `segment` read `bytes` further in — the shift a
@@ -8195,6 +8243,37 @@ mod time_tiled_broadcast_operand_is_address_stable {
         assert!(
             e.affine_strides.iter().any(|m| !m.is_empty()),
             "control: at least one operand (x and/or out) IS tiled and carries a stride"
+        );
+    }
+
+    /// The device time pays a windowed operand's bytes once over the op's trips and the broadcast's
+    /// once a trip: x and out each advance a window a trip, the cap is bound whole by every trip.
+    #[test]
+    fn a_windowed_operand_crosses_the_bus_once_and_a_whole_one_once_a_trip() {
+        use crate::device_gen::{Baked, DeviceGen};
+        let e = tscdiv();
+        let time = u64::from(e.time);
+        assert!(time > 1, "the softcap time-tiles");
+        assert_eq!(
+            e.footprint_passes(0),
+            1,
+            "x: each trip reads its own window"
+        );
+        assert_eq!(
+            e.footprint_passes(1),
+            time,
+            "the cap: every trip reads it whole"
+        );
+        assert_eq!(
+            e.footprint_passes(2),
+            1,
+            "out: each trip writes its own window"
+        );
+        let bytes = |ti: usize| e.arg_bindings[ti].footprint_bytes;
+        assert_eq!(
+            device_time(std::slice::from_ref(&e), &BundleLayout::default()),
+            <Baked as DeviceGen>::OP_FIXED * time
+                + <Baked as DeviceGen>::HBM_BYTE * (bytes(0) + bytes(1) * time + bytes(2)),
         );
     }
 

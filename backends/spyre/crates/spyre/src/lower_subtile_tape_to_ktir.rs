@@ -1150,15 +1150,15 @@ pub(crate) fn lower_walked_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     if blocks.absorbs(node.id) {
         return NodeLowering::Ops(Vec::new());
     }
-    let Some(nodes) = blocks.driven_by(node.id) else {
+    let Some(block) = blocks.driven_by(node.id) else {
         return lower_one_node(node, ir, folds, active_cap, rows_are_requests, query_rows);
     };
     let lowered = (|| -> Result<Vec<EmittedOp<T>>, String> {
-        let g = crate::routed_block::RoutedBlocks::geometry(ir, node.id, nodes)?;
+        let g = block.geometry;
         let minted = blocks
             .minted(node.id)
             .ok_or_else(|| "a routed block lowered before its buffers were minted".to_string())?;
-        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, nodes)?;
+        let tensors = crate::routed_block::RoutedBlocks::operands(ir, node.id, &block.nodes)?;
         let buffer = |t: scratchy_subtile::subtile_ir::TensorId| {
             ktir_superdsc::ktir_node::BufferId::new(t.index() as u32)
         };

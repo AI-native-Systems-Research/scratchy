@@ -832,9 +832,15 @@ impl LxPlanWindow {
 /// divisions torch-spyre's compiled walks take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkDivision {
-    /// One batch of the walk's batched contractions a core, `n` of them: its decode trip (all-heads
-    /// contractions split by batch, each core's kernel in its LX).
-    Batches(u32),
+    /// The walk's batched contractions split by batch, `batches` of them of `rows` rows each, each
+    /// batch's rows into `chunks` contiguous runs, one run a core.
+    /// - One chunk is the decode trip: all-heads contractions, each core's kernel in its LX.
+    /// - More is the grouped expert trip: each batch's kernel read from HBM by the cores of its rows.
+    Batches {
+        batches: u32,
+        rows: u32,
+        chunks: std::num::NonZeroU32,
+    },
     /// The walk's per-head rows held query-row-major (row `p·heads + h`) and split into `chunks`
     /// contiguous runs, one a core: its prompt trip (contractions split by rows, every core reading
     /// one shared kernel per query head from HBM).
@@ -845,8 +851,20 @@ impl WalkDivision {
     /// The row groups the walk's elementwise and reduce ops divide into.
     pub const fn row_groups(self) -> u32 {
         match self {
-            WalkDivision::Batches(n) => n,
+            WalkDivision::Batches { batches, chunks, .. } => batches * chunks.get(),
             WalkDivision::HeadsInner { chunks } => chunks,
+        }
+    }
+
+    /// The row runs each batch's rows split into when this divides the walk by a batched
+    /// contraction's own `batch` batches, one batch a core group ([`WalkDivision::Batches`]); `None`
+    /// otherwise.
+    pub const fn batch_runs(self, batch: u32) -> Option<std::num::NonZeroU32> {
+        match self {
+            WalkDivision::Batches {
+                batches, chunks, ..
+            } if batches == batch => Some(chunks),
+            WalkDivision::Batches { .. } | WalkDivision::HeadsInner { .. } => None,
         }
     }
 
@@ -854,7 +872,7 @@ impl WalkDivision {
     /// op: the decode trip's, one batch a core, and the prompt trip's, every batch on every core.
     pub const fn one_op_over(self, batch: u32) -> bool {
         match self {
-            WalkDivision::Batches(n) => n == batch,
+            WalkDivision::Batches { .. } => self.batch_runs(batch).is_some(),
             WalkDivision::HeadsInner { .. } => true,
         }
     }
@@ -1445,9 +1463,20 @@ impl BundleLayout {
     }
 
     /// The division an elementwise op under the law takes: the scratchpad plan's row groups while it
-    /// is in force ([`Self::lx_division`]), else the law's own resolution.
+    /// is in force ([`Self::lx_division`]) — its batches, where the plan divides a grouped trip's
+    /// batches into row runs, so an op over the trip's batches numbers its cores as the trip's
+    /// contractions do — else the law's own resolution.
     pub fn ew_law(&self, stick_major: bool, core_local: bool) -> crate::work::EwDivision {
         match self.lx_division.get() {
+            Some(WalkDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            }) if chunks.get() > 1 => crate::work::EwDivision::Batches {
+                batches,
+                rows,
+                chunks,
+            },
             Some(d) => crate::work::EwDivision::Groups(d.row_groups()),
             None => crate::work::EwDivision::Law.resolve(stick_major, core_local),
         }

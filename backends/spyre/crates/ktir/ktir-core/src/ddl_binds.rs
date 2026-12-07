@@ -349,6 +349,54 @@ impl TensorMemoryBytes {
     }
 }
 
+/// A span of device time — the unit a generation's two rates are stated in
+/// ([`DeviceGen::HBM_BYTE`], [`DeviceGen::OP_FIXED`]) and a lowering's time is summed in. A
+/// newtype, not a bare count: a rate enters through the constructor of the unit it was measured in,
+/// and only a [`DeviceGen`] impl states one, so the constructors are private to this crate; every
+/// other crate builds a time from the rates alone, by scaling and summing them. The value leaves
+/// through `femtos()`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct DeviceTime(u64);
+
+impl DeviceTime {
+    /// A rate measured in femtoseconds.
+    const fn from_femtos(femtos: u64) -> Self {
+        Self(femtos)
+    }
+
+    /// A rate measured in nanoseconds.
+    const fn from_nanos(nanos: u64) -> Self {
+        Self(nanos * 1_000_000)
+    }
+
+    /// The time, in femtoseconds.
+    pub const fn femtos(self) -> u64 {
+        self.0
+    }
+}
+
+impl core::ops::Add for DeviceTime {
+    type Output = DeviceTime;
+    fn add(self, other: DeviceTime) -> DeviceTime {
+        DeviceTime(self.0 + other.0)
+    }
+}
+
+/// A time taken `n` times over: a rate times the bytes it is paid on, or an op's time times its
+/// launches.
+impl core::ops::Mul<u64> for DeviceTime {
+    type Output = DeviceTime;
+    fn mul(self, n: u64) -> DeviceTime {
+        DeviceTime(self.0 * n)
+    }
+}
+
+impl core::iter::Sum for DeviceTime {
+    fn sum<I: Iterator<Item = DeviceTime>>(times: I) -> DeviceTime {
+        times.fold(DeviceTime::default(), core::ops::Add::add)
+    }
+}
+
 /// A chip's core generation as dxp names it (`IsaCoreGen`, `sys-arch-spec/isa/isa.hpp`): the
 /// generations of the chips scratchy builds for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -509,6 +557,13 @@ pub trait DeviceGen {
     /// is flat for a few KiB a core, so a free elementwise division spends one core per this many of
     /// the bytes the op moves (`ktir-superdsc`'s `CoreBudget::for_bytes`).
     const BYTES_PER_CORE: u64;
+    /// The time one byte of HBM costs an op over the whole machine, read or written alike — the
+    /// slope of a plain op's time over the bytes it moves. One of the two device rates a lowering's
+    /// time is priced by (`ktir-superdsc`'s `device_time`).
+    const HBM_BYTE: DeviceTime;
+    /// The time an op costs the card beside its bytes, over the whole machine — the intercept of the
+    /// same line. The other of the two device rates (`device_time`).
+    const OP_FIXED: DeviceTime;
     /// The fewest cores a FLOP-heavy matmul (`macs ≥ 2^20`) may be split onto — the floor the
     /// windowed drop test, guard #11 and the bridge's floor test share.
     const UTIL_FLOOR_CORES: u32;
@@ -1207,6 +1262,17 @@ impl DeviceGen for Gen1 {
     /// at 24 KiB, 16–19% at 32 KiB). A binary op moves three times its output, so 32 KiB of output
     /// is 96 KiB = 32 cores at 3 KiB a core.
     const BYTES_PER_CORE: u64 = 3 * 1024;
+
+    /// HBM_BYTE = 6.6 ps and OP_FIXED = 1.6 µs: measured on the card (2026-12-07, scratchy
+    /// #1583 7481418908), the response blocks' exec cycles at 1.012 GHz over 8 and 24 chained
+    /// copies, two runs each agreeing within 5.2%. One fp16 `identity` op over 32 cores at 64 to 2048
+    /// rows of 2048 and of 2816, in three placements: HBM into a core-local pin, a pin out to HBM,
+    /// and HBM to HBM. The line `OP_FIXED + bytes moved · HBM_BYTE` fitted over all 36 points by
+    /// relative error is 1.6 µs and 6.6 ps a byte, off by 16% RMS and at most 38% (at the smallest
+    /// ops). A byte written costs what a byte read costs: from 2 MiB up, 6.8–6.9 ps written against
+    /// 7.7–7.9 read.
+    const HBM_BYTE: DeviceTime = DeviceTime::from_femtos(6_600);
+    const OP_FIXED: DeviceTime = DeviceTime::from_nanos(1_600);
 
     /// UTIL_FLOOR_CORES = 8: the fewest cores a FLOP-heavy matmul may land on — below it the gemm
     /// streams its weight through a quarter of the machine (the 1.45× sengraph regression the

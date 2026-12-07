@@ -4,8 +4,7 @@
 //! allocates them ([`allocate_routed_block_banks`]).
 
 use scratchy_triton_splice::{
-    ROUTED_BLOCK_OPERANDS, RoutedBlockGeometry, RoutedOperand, allocate_routed_block_banks,
-    routed_block_kernel,
+    ExpertGroup, RoutedBlockGeometry, lower_routed_block_alone, routed_block_kernel,
 };
 
 type Op = ktir_superdsc::emit::EmittedOp<ktir_superdsc::collective::TpWorld<1>>;
@@ -19,6 +18,7 @@ fn small(tokens: u32) -> RoutedBlockGeometry {
         experts: 64,
         top_k: 8,
         route_scale: 0.25,
+        group: ExpertGroup::ONE,
     }
 }
 
@@ -32,31 +32,12 @@ fn gemma_4_26b(tokens: u32) -> RoutedBlockGeometry {
         experts: 128,
         top_k: 8,
         route_scale: 0.25,
+        group: ExpertGroup::ONE,
     }
 }
 
 fn lowered(g: RoutedBlockGeometry) -> Result<Vec<Op>, String> {
-    let node = routed_block_kernel(g)?.program()?;
-    // The bake's arrangement propagation over the same program (`graph_wiring`).
-    ktir_superdsc::emit::whole_function::staggered_sources::<ktir_core::ddl_binds::Baked>(&node)
-        .map_err(|e| format!("arrangement: {}", e.message))?;
-    use ktir_superdsc::emit::lower_ktir_to_superdsc as lk;
-    let flat =
-        ktir_superdsc::emit::loop_fold::flatten(&node).map_err(|e| format!("flatten: {e:?}"))?;
-    let at_trip0 = flat.as_ref().map_or(&node, |f| &f.node);
-    let regions = lk::regions(at_trip0).map_err(|e| format!("regions: {e:?}"))?;
-    let layout = triton_ktir_superdsc::layout::for_regions(&node, &regions)
-        .map_err(|e| format!("layout: {e}"))?;
-    let tid_of = |op: RoutedOperand| {
-        ROUTED_BLOCK_OPERANDS
-            .iter()
-            .position(|&o| o == op)
-            .and_then(|i| node.bindings.get(i))
-            .map(|b| b.get())
-            .ok_or_else(|| format!("no binding for `{}`", op.name()))
-    };
-    allocate_routed_block_banks(&node, g, tid_of, &layout)?;
-    triton_ktir_superdsc::emit_whole(&node, Some(&layout)).map_err(|e| format!("door: {e:?}"))
+    lower_routed_block_alone(g).map(|(ops, _)| ops)
 }
 
 /// Each device op's descriptor count, the price's first term.
@@ -68,6 +49,29 @@ fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
         }
     }
     h
+}
+
+/// gemma-4-26b's expert group at each persistent row count its prefill rungs bake: of the groups
+/// that divide the cores and the experts, the one whose whole block the device runs soonest, the
+/// fewer trips on a tie ([`RoutedBlockGeometry::grouped`]). The picks below 512 rows win by under 1%
+/// (16 over 8 at 64 rows, 8 over 16 at 128, 8 over 4 at 256), inside the device rates' own fit
+/// error: this test moves with a firmer measurement of those rates, never the rates with it.
+#[test]
+fn gemma_4_26b_groups_its_experts_by_the_blocks_device_time() {
+    let grouped: Vec<(u32, u32)> = [64, 128, 256, 512]
+        .into_iter()
+        .map(|tokens| {
+            let g = gemma_4_26b(tokens)
+                .grouped()
+                .unwrap_or_else(|e| panic!("gemma-4-26b at {tokens} rows: {e}"));
+            (tokens, g.group.get())
+        })
+        .collect();
+    assert_eq!(
+        grouped,
+        [(64, 16), (128, 8), (256, 8), (512, 2)],
+        "gemma-4-26b's (rows, experts a trip)"
+    );
 }
 
 #[test]

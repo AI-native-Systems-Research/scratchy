@@ -109,11 +109,20 @@ pub struct RoutedBlockNodes {
     pub unsort: SubtileId,
 }
 
+/// One folded block: its steps by role, and its kernel's geometry — read off those steps and its
+/// expert group chosen ([`scratchy_triton_splice::RoutedBlockGeometry::grouped`]) once, when the
+/// fold took it.
+#[derive(Clone, Copy, Debug)]
+pub struct RoutedBlock {
+    pub nodes: RoutedBlockNodes,
+    pub geometry: RoutedBlockGeometry,
+}
+
 /// Every folded block of a graph: by its driving combine, and the set of the steps it absorbed —
 /// and, once [`RoutedBlocks::mint`] ran, each block's minted buffers.
 #[derive(Clone, Debug, Default)]
 pub struct RoutedBlocks {
-    by_driver: BTreeMap<SubtileId, RoutedBlockNodes>,
+    by_driver: BTreeMap<SubtileId, RoutedBlock>,
     absorbed: BTreeSet<SubtileId>,
     minted: BTreeMap<SubtileId, MintedBuffers>,
     load_consts: Vec<(u32, crate::wiring::LoadConst)>,
@@ -167,6 +176,9 @@ impl RoutedBlocks {
             }
         };
         let mut blocks = RoutedBlocks::default();
+        // Each geometry's group, searched once: a block's verdict is its geometry's alone (its rows
+        // and its shape), never its layer's, so every block of one geometry takes the first's.
+        let mut verdicts: Vec<(RoutedBlockGeometry, RoutedBlockGeometry)> = Vec::new();
         for (driver, fusion) in folds.fusions() {
             let FusedShape::RoutedBlock {
                 argsort,
@@ -218,15 +230,27 @@ impl RoutedBlocks {
             ];
             inner.extend(nodes.scores.iter().flatten());
             blocks.absorbed.extend(inner);
-            blocks.by_driver.insert(node(driver)?, nodes);
+            let driver = node(driver)?;
+            let stated = Self::geometry(ir, driver, &nodes)?;
+            let geometry = match verdicts.iter().find(|(s, _)| *s == stated) {
+                Some(&(_, grouped)) => grouped,
+                None => {
+                    let grouped = stated.grouped()?;
+                    verdicts.push((stated, grouped));
+                    grouped
+                }
+            };
+            blocks
+                .by_driver
+                .insert(driver, RoutedBlock { nodes, geometry });
         }
         Ok(blocks)
     }
 
     /// The geometry of the block `nodes` drives at `driver`: each constexpr off the step that states
     /// it — the combine's rows and width, the gate projection's width, the sort's experts and top-k,
-    /// `RouteScale`'s constant.
-    pub fn geometry<F: RopeForm>(
+    /// `RouteScale`'s constant — at one expert a trip, before [`RoutedBlocks::of`] chooses its group.
+    fn geometry<F: RopeForm>(
         ir: &SubtileIR<F>,
         driver: SubtileId,
         nodes: &RoutedBlockNodes,
@@ -258,6 +282,7 @@ impl RoutedBlocks {
             experts: experts.get(),
             top_k: k.get(),
             route_scale,
+            group: scratchy_triton_splice::ExpertGroup::ONE,
         })
     }
 
@@ -272,8 +297,8 @@ impl RoutedBlocks {
         // The kernel's own parameters past the seven the graph states: their frames and kinds.
         let mut geometries: Vec<RoutedBlockGeometry> = Vec::new();
         let mut of_driver: Vec<(SubtileId, usize)> = Vec::new();
-        for (&driver, nodes) in &self.by_driver {
-            let g = Self::geometry(ir, driver, nodes)?;
+        for (&driver, block) in &self.by_driver {
+            let g = block.geometry;
             let at = match geometries.iter().position(|x| *x == g) {
                 Some(i) => i,
                 None => {
@@ -379,12 +404,12 @@ impl RoutedBlocks {
         ir: &SubtileIR<F>,
         layout: &ktir_superdsc::placement::BundleLayout,
     ) -> Result<(), String> {
-        for (&driver, nodes) in &self.by_driver {
-            let g = Self::geometry(ir, driver, nodes)?;
+        for (&driver, block) in &self.by_driver {
+            let g = block.geometry;
             let node = scratchy_triton_splice::routed_block_kernel(g)
                 .and_then(|k| k.program())
                 .map_err(|e| format!("the routed block at {g:?}: {e}"))?;
-            let tensors = Self::operands(ir, driver, nodes)?;
+            let tensors = Self::operands(ir, driver, &block.nodes)?;
             scratchy_triton_splice::allocate_routed_block_banks(
                 &node,
                 g,
@@ -405,9 +430,9 @@ impl RoutedBlocks {
         ir: &SubtileIR<F>,
     ) -> Result<BTreeMap<u32, scratchy_triton_splice::BankRows>, String> {
         let mut banks = BTreeMap::new();
-        for (&driver, nodes) in &self.by_driver {
-            let g = Self::geometry(ir, driver, nodes)?;
-            let tensors = Self::operands(ir, driver, nodes)?;
+        for (&driver, block) in &self.by_driver {
+            let g = block.geometry;
+            let tensors = Self::operands(ir, driver, &block.nodes)?;
             for op in scratchy_triton_splice::ROUTED_BLOCK_ROW_GATHERED {
                 let tid = tensors.get(op).tensor.index() as u32;
                 let rows = g.bank_rows(op)?.ok_or_else(|| {
@@ -453,6 +478,11 @@ impl RoutedBlocks {
         self.by_driver.len()
     }
 
+    /// Each block's geometry, its expert group chosen, in driver order.
+    pub fn geometries(&self) -> impl Iterator<Item = RoutedBlockGeometry> + '_ {
+        self.by_driver.values().map(|b| b.geometry)
+    }
+
     /// How many steps the fold's blocks absorbed.
     pub fn absorbed_count(&self) -> usize {
         self.absorbed.len()
@@ -464,7 +494,7 @@ impl RoutedBlocks {
     }
 
     /// The block `node` drives, when it is a folded block's combine.
-    pub fn driven_by(&self, node: SubtileId) -> Option<&RoutedBlockNodes> {
+    pub fn driven_by(&self, node: SubtileId) -> Option<&RoutedBlock> {
         self.by_driver.get(&node)
     }
 }

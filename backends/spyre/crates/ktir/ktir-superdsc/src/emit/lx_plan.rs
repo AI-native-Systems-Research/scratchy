@@ -75,7 +75,8 @@ struct Choice {
 ///
 /// ⭐ THE DIVISION IS PLANNED WITH THE RESIDENCY, as torch-spyre co-optimises them
 /// (`co_optimizing_lx_planning`): each candidate — the ops' own divisions, one row group per batch of
-/// the program's batched contractions (torch-spyre's decode trip, one kv head a core), and the
+/// the program's batched contractions (torch-spyre's decode trip, one kv head a core), each batch's
+/// rows over the cores the batches leave (its grouped expert trip, `work_div {G, T}`), and the
 /// program's per-head rows held query-row-major and split into chunks (its prompt trip,
 /// [`crate::placement::WalkDivision::HeadsInner`]) — is probed, and the one that leaves the fewest of
 /// its minted bytes in HBM wins (torch-spyre's `score_leaf`, `exhaustive_search.py`: the whole
@@ -140,13 +141,24 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .unwrap_or(0)
     };
     // The ops' own division first, so a tie keeps it; taking the writers' offers joins once the
-    // ops' own probe has seen one.
+    // ops' own probe has seen one. Each batch count is one batch a core group: its rows whole, and
+    // its rows over the cores the batches leave.
     let own = Choice::default();
     let mut candidates: Vec<Choice> = std::iter::once(None)
         .chain(
             batch_groups(node)
                 .into_iter()
-                .map(WalkDivision::Batches)
+                .flat_map(|(batches, rows)| {
+                    let runs = crate::work::batch_row_runs(batches, crate::device_gen::BUILD_CORES)
+                        .filter(|runs| runs.get() > 1);
+                    std::iter::once(std::num::NonZeroU32::MIN)
+                        .chain(runs)
+                        .map(move |chunks| WalkDivision::Batches {
+                            batches,
+                            rows,
+                            chunks,
+                        })
+                })
                 .chain(heads_inner(node))
                 .map(Some),
         )
@@ -249,24 +261,24 @@ pub(crate) fn plan<T: crate::collective::Tp>(
     Ok(Some(window))
 }
 
-/// The batches of `node`'s batched contractions — `linalg.batch_matmul`'s `[b, m, n]` leading extent,
-/// distinct and in order: the row-group counts the plan probes.
-fn batch_groups(node: &KtirNode) -> Vec<u32> {
-    let mut groups: Vec<u32> = Vec::new();
+/// The batches of `node`'s batched contractions and each batch's rows — `linalg.batch_matmul`'s
+/// `[b, m, n]` leading two extents, distinct and in order: the row-group counts the plan probes.
+fn batch_groups(node: &KtirNode) -> Vec<(u32, u32)> {
+    let mut groups: Vec<(u32, u32)> = Vec::new();
     for op in node.func.ops_deep() {
         if op.op_type != ktir_core::opkind::OpKind::LinalgBatchMatmul {
             continue;
         }
-        if let Some([b, _, _]) = op
+        if let Some([b, m, _]) = op
             .result_type
             .and_then(|t| t.dims())
             .map(<[i64]>::to_vec)
             .as_deref()
-            && let Ok(b) = u32::try_from(*b)
+            && let (Ok(b), Ok(m)) = (u32::try_from(*b), u32::try_from(*m))
             && b > 1
-            && !groups.contains(&b)
+            && !groups.contains(&(b, m))
         {
-            groups.push(b);
+            groups.push((b, m));
         }
     }
     groups

@@ -4707,10 +4707,21 @@ pub(crate) fn dump_wavefront_mega(
                 blocks
                     .mint(&mut krg)
                     .unwrap_or_else(|e| panic!("[spyre] {base}: {e}"));
+                let mut groups: Vec<(u32, u32, u32)> = blocks
+                    .geometries()
+                    .map(|g| (g.group.get(), g.experts, g.tokens))
+                    .collect();
+                groups.dedup();
+                let groups: Vec<String> = groups
+                    .iter()
+                    .map(|(g, e, t)| format!("{g} expert(s) a trip of {e} over {t} row(s)"))
+                    .collect();
                 eprintln!(
-                    "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed",
+                    "[spyre-superdsc] {base}: {} routed block(s) folded, {} step(s) absorbed, \
+                     group [{}]",
                     blocks.count(),
                     blocks.absorbed_count(),
+                    groups.join("; "),
                 );
                 if let Err(e) = scratchy_subtile::subtile_ir::ValidatedGraph::new(&krg) {
                     eprintln!("[spyre-ktir] {stem}: SubtileIR rejected by validate() — {e:?}");
