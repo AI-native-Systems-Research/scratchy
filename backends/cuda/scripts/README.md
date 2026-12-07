@@ -40,6 +40,7 @@ NAMESPACE=… REPO_URL=… SHA=… BASE=… ./drive.sh scratchy-cuda-k kernels.s
 NAMESPACE=… REPO_URL=… SHA_A=… SHA_B=… ./chain.sh
 NAMESPACE=… SHA=… SCRATCHY_IMAGE_REPO=… ./start.sh s1 scratchy 27b 1    # and vllm, s2, s3 (REPO_URL)
 SHA=… SCRATCHY_IMAGE_REPO=… ./images.sh
+NAMESPACE=… REPO_URL=… SHA=… MODEL=gemma ./drive.sh scratchy-cuda-nsys-gemma nsys.sh pins/gemma-4-26b-a4b-it.txt [IN OUT [host]]
 ```
 
 1. `kernels.sh`, the GPU suite at `SHA`: the build, the ThunderKittens source check, ptxas over
@@ -86,6 +87,17 @@ SHA=… SCRATCHY_IMAGE_REPO=… ./images.sh
    at one pull state only: the site pairs a cold pull with a cold one and a cached with a cached,
    so a run whose pull state the other engine lacks needs that engine run again until it has it.
 
+`nsys.sh [IN OUT]`, one model's server profiled with Nsight Systems at `SHA`, for finding where a
+latency goes: it builds the `cuda` CLI with `nvcc`, serves the pinned checkpoint under `nsys launch`
+(each kernel a CUDA graph replays traced as its own node), sends 2 warm-up requests, and captures
+exactly one request of `IN` prompt and `OUT` output tokens (default 2048 1, one prefill) between
+`nsys start` and `nsys stop`. It writes `nsys-<model>-<IN>x<OUT>.nsys-rep` (open it in the Nsight
+Systems GUI), its per-kernel summary and GPU trace as CSV (`nsys stats`), and the bench client's JSON
+for the captured request, and the SQLite export of every event. `host` as a third argument also traces the
+OS runtime and samples the CPU, for what the server does on the host around the GPU work. The bench client sends its own test request first, so the capture holds two
+identical requests, split at the idle gap in the GPU trace. Its numbers are under the profiler, so its
+TTFT is not the page's.
+
 `Dockerfile` builds the scratchy runtime image from that binary: `nvidia/cuda:12.9.1-base-ubuntu22.04`
 plus `COPY cuda`, amd64, one image per model (the model is fixed when the binary is compiled).
 Each is pushed as `$SCRATCHY_IMAGE_REPO:<sha8>-<stem>`, the tag `start.sh` pulls for that commit.
@@ -107,12 +119,13 @@ Every step appends to the pod's `/logs/exits.txt`, copied to `logs/<pod>/exits.t
 - `EXIT <step> <code> WALL=<s>`: one step, its exit code and wall time (`/logs/<step>.log` holds
   its output);
 - `STOP: <why>`: a step the run cannot go on without failed; the script ends there;
-- `K_DONE` (`kernels.sh`), `MODEL_DONE` (`e2e.sh`): the script's last line, which `drive.sh` waits
+- `K_DONE` (`kernels.sh`), `MODEL_DONE` (`e2e.sh`), `NSYS_DONE` (`nsys.sh`): the script's last line, which `drive.sh` waits
   for;
 - `TAPE <side> <sha256>|missing` and `TAPES A vs B: equal|differ|not compared` (`e2e.sh`): each
   side's `TAPE_DUMP_ALL` hash from `tape_dump` (`/logs/tape-<side>.log`), and whether they match;
   `CUDA SOURCE A vs B: same|changed`: whether `backends/cuda` outside `scripts/` (the kernels and
   the runtime, which no tape holds) differs between the SHAs;
+- `TTFT_MS <ms>` and `KERNEL <share>% total_ns=<ns> n=<count> <name>` (`nsys.sh`): the captured request's TTFT under the profiler, and its 15 kernels with the most GPU time;
 - `GATE A vs B tokens identical: <n>/<m> prompts PASS|FAIL` (`e2e.sh`): whether A's and B's
   coherence tokens match, which must PASS when the tapes are equal and the CUDA source the same;
 - `FRANCE <tag> mean_ttft_ms=<ms> all_paris=<bool>` (`e2e.sh`): one server's France cell;
