@@ -455,7 +455,6 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                     ),
                 ),
                 wp.num_tokens as u32,
-                scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
             ) {
                 Ok(l) => {
                     let m = wp.num_tokens as u32;
@@ -745,12 +744,11 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
             &bridge_model,
             prefix,
             m as u32,
-            scratchy_forward_compiler_macro::to_wavefront::DenseExperts::Refuse,
         ) {
             Ok(l) => l,
-            // METAL HAS NO KERNEL (dense MoE) is not a front-end gap: the canonical gets no steps,
-            // so the bake bakes NO variants and the pool refuses at load. Anything else has no
-            // fallback.
+            // METAL HAS NO KERNEL (a gpt-oss bank without MLX storage) is not a front-end gap: the
+            // canonical gets no steps, so the bake bakes NO variants and the pool refuses at load.
+            // Anything else has no fallback.
             Err(e) => {
                 assert!(
                     e.is_no_kernel(),
@@ -849,8 +847,17 @@ pub(crate) fn emit(cx: &ModelCx<'_>) -> ModelEmission {
                 BackboneLayout::Encoder => scratchy_subtile::sample_rows::ResultRows::Every,
             },
         };
-        let lowered = mc3::lower_canonical_classed(&l, &facts, mc, at, &mut metal_sources)
-            .unwrap_or_else(|e| panic!("[m2-flip] {stem} m={m}: {e}"));
+        let lowered = match mc3::lower_canonical_classed(&l, &facts, mc, at, &mut metal_sources) {
+            Ok(lowered) => lowered,
+            // METAL HAS NO KERNEL for an expert bank (a dense or fp8 one): as a shared refusal
+            // above, the canonical gets no steps, so the bake bakes NO variants. The step
+            // lowering refuses before it interns any source, so nothing is left half-written.
+            Err(e) if e.is_no_kernel() => {
+                eprintln!("[m2-eq] {stem} m={m} steps REFUSED: {e}");
+                continue;
+            }
+            Err(e) => panic!("[m2-flip] {stem} m={m}: {e}"),
+        };
         // The narrow band's shared bucket facts — the classed lowering proved the wide band
         // keeps every one of them (only the step tapes may differ).
         *ns_field = lowered.narrow.colours.get();

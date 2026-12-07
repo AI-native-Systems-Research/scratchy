@@ -417,6 +417,14 @@ pub enum CanonicalRefusal {
     },
 }
 
+impl CanonicalRefusal {
+    /// Whether metal has no kernel for the canonical ([`StepRefusal::is_no_kernel`]): it then gets
+    /// no steps, so the bake bakes no variants and the pool refuses at load.
+    pub fn is_no_kernel(&self) -> bool {
+        matches!(self, Self::Steps(s) if s.is_no_kernel())
+    }
+}
+
 impl std::fmt::Display for CanonicalRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
