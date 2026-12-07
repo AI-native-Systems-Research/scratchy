@@ -3148,10 +3148,15 @@ impl RoutedBlockGeometry {
     }
 
     /// The device time of the whole block at this geometry ([`ktir_superdsc::emit::device_time`]),
-    /// lowered on its own as the bake lowers it ([`lower_routed_block_alone`]).
+    /// lowered on its own as the bake lowers it ([`lower_routed_block_alone`]): its scratchpad plan
+    /// has pinned what it keeps, so the plan adds nothing on top.
     pub fn device_time(self) -> Result<ktir_core::ddl_binds::DeviceTime, String> {
         let (ops, layout) = lower_routed_block_alone(self)?;
-        Ok(ktir_superdsc::emit::device_time(&ops, &layout))
+        Ok(ktir_superdsc::emit::device_time(
+            &ops,
+            &layout,
+            &std::collections::BTreeSet::new(),
+        ))
     }
 
     /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a

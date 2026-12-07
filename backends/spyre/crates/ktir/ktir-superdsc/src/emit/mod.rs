@@ -2599,14 +2599,27 @@ pub fn touched_blocks(v: &crate::superdsc_opspec::ArgView, iter: &WorkPlan) -> T
 /// ⭐ A LOWERING'S DEVICE TIME, BY THE DEVICE'S TWO MEASURED RATES — the time of `ops`, lowered
 /// into `layout`: every launch an op states (`time` trips, relaunched `walk` times) costs an op's
 /// fixed cost ([`crate::device_gen::DeviceGen::OP_FIXED`]), and each byte an operand of it binds
-/// outside the scratchpad ([`BundleLayout::lx_pin`] is `None`) costs the HBM byte rate
-/// ([`crate::device_gen::DeviceGen::HBM_BYTE`]), read or written alike: a value left in HBM pays
-/// its bytes once for its write and once for each read, and over an op's trips once a pass
-/// ([`EmittedOp::footprint_passes`]) — an operand each trip takes its own window of crosses once,
-/// one every trip binds whole crosses once a trip. The one count the expert group's verdict reads.
+/// outside the scratchpad costs the HBM byte rate ([`crate::device_gen::DeviceGen::HBM_BYTE`]),
+/// read or written alike: a value left in HBM pays its bytes once for its write and once for each
+/// read, and over an op's trips once a pass ([`EmittedOp::footprint_passes`]) — an operand each trip
+/// takes its own window of crosses once, one every trip binds whole crosses once a trip.
+///
+/// ⛔ ONE PASS IS ALL THIS COUNT SEES OF A TRIP. The device compiler cuts each core's work of a
+/// trip into chunks and reloads an operand once per chunk of a dim the operand does not range —
+/// a contraction's input once per column chunk. That schedule is searched in the device compiler,
+/// outside this crate, so an HBM operand here is priced at one pass: measured on the card, a
+/// `[64, 768] × [768, 2816]` core's input is reloaded 11 times (11 column chunks of 256) and a
+/// `[64, 2816] × [2816, 768]` core's 1.5 times. An operand the scratchpad keeps pays nothing
+/// either way.
+///
+/// An operand is inside the scratchpad when the layout pins it ([`BundleLayout::lx_pin`]) or
+/// it is one of `planned`, the values a scratchpad plan keeps there — the plan's probe lowers
+/// before its own pins exist. The one count the expert group's verdict and the scratchpad plan
+/// read.
 pub fn device_time<T: crate::collective::Tp>(
     ops: &[EmittedOp<T>],
     layout: &BundleLayout,
+    planned: &std::collections::BTreeSet<String>,
 ) -> ktir_core::ddl_binds::DeviceTime {
     use crate::device_gen::{Baked, DeviceGen};
     ops.iter()
@@ -2616,7 +2629,7 @@ pub fn device_time<T: crate::collective::Tp>(
                 .arg_bindings
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| layout.lx_pin(&a.buffer).is_none())
+                .filter(|(_, a)| layout.lx_pin(&a.buffer).is_none() && !planned.contains(&a.buffer))
                 .map(|(ti, a)| a.footprint_bytes * o.footprint_passes(ti))
                 .sum();
             (<Baked as DeviceGen>::OP_FIXED * u64::from(o.time)
@@ -8271,7 +8284,11 @@ mod time_tiled_broadcast_operand_is_address_stable {
         );
         let bytes = |ti: usize| e.arg_bindings[ti].footprint_bytes;
         assert_eq!(
-            device_time(std::slice::from_ref(&e), &BundleLayout::default()),
+            device_time(
+                std::slice::from_ref(&e),
+                &BundleLayout::default(),
+                &Default::default()
+            ),
             <Baked as DeviceGen>::OP_FIXED * time
                 + <Baked as DeviceGen>::HBM_BYTE * (bytes(0) + bytes(1) * time + bytes(2)),
         );

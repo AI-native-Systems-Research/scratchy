@@ -78,9 +78,10 @@ struct Choice {
 /// the program's batched contractions (torch-spyre's decode trip, one kv head a core), each batch's
 /// rows over the cores the batches leave (its grouped expert trip, `work_div {G, T}`), and the
 /// program's per-head rows held query-row-major and split into chunks (its prompt trip,
-/// [`crate::placement::WalkDivision::HeadsInner`]) — is probed, and the one that leaves the fewest of
-/// its minted bytes in HBM wins (torch-spyre's `score_leaf`, `exhaustive_search.py`: the whole
-/// footprint of every buffer the placement does not pin); a tie keeps the ops' own.
+/// [`crate::placement::WalkDivision::HeadsInner`]) — is probed, and the one the device runs soonest
+/// wins: its probe's device time with the tensors it keeps in LX ([`super::device_time`], the one
+/// count the expert group's verdict reads), so a value left in HBM costs its bytes at its write and
+/// at each of its reads, not once as its size. A tie keeps the ops' own.
 ///
 /// ⭐ AND THE OPS' WRITERS' DIVISIONS ([`crate::work::EwDivision::Writer`]): an op reading what the op
 /// before it wrote may offer that op's split, which hands each core back what its own core wrote — the
@@ -131,15 +132,12 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
-    let mut best: Option<(u64, Choice, Vec<Candidate>, MintRecord)> = None;
-    // A minted tensor's whole footprint, wherever the probe declared it.
-    let footprint = |l: &BundleLayout, name: &str| -> u64 {
-        l.synth
-            .borrow()
-            .size(name)
-            .or(l.lx.borrow().full_sizes.get(name).copied())
-            .unwrap_or(0)
-    };
+    let mut best: Option<(
+        ktir_core::ddl_binds::DeviceTime,
+        Choice,
+        Vec<Candidate>,
+        MintRecord,
+    )> = None;
     // The ops' own division first, so a tie keeps it; taking the writers' offers joins once the
     // ops' own probe has seen one. Each batch count is one batch a core group: its rows whole, and
     // its rows over the cores the batches leave.
@@ -216,14 +214,9 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         {
             continue;
         }
-        let in_hbm: u64 = minted()
-            .into_iter()
-            .map(crate::place::act_name)
-            .filter(|name| !kept_names.contains(name))
-            .map(|name| footprint(&copy, &name))
-            .sum();
-        if best.as_ref().is_none_or(|(b, ..)| in_hbm < *b) {
-            best = Some((in_hbm, choice, chosen, record()));
+        let time = super::device_time(&ops, &copy, &kept_names);
+        if best.as_ref().is_none_or(|(b, ..)| time < *b) {
+            best = Some((time, choice, chosen, record()));
         }
     }
     let (_, choice, chosen, minted_under) = best.unwrap_or_default();
