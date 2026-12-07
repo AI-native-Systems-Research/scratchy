@@ -163,7 +163,9 @@ scratchy-ir = { path = "../../../../crates/compiler/ir" }
 # The emulator's matmuls on Linux: the distro's OpenBLAS (`libopenblas-dev`), as macOS links
 # Accelerate. Its naive sgemm is the parity oracle, not an execution path: the bake's numeric gate
 # runs every rung's programs through it, and on Linux the naive loops made that the bulk of CI's
-# emulator bake.
+# emulator bake (#1439). No TLS downloader rides the edge: ktir-emulator's `openblas-system`
+# links the system library from its own build.rs (its Cargo.toml's feature comment) — no
+# openblas-src, no openblas-build, no ureq.
 [target.'cfg(target_os = "linux")'.dependencies]
 ktir-emulator = { path = "../ktir/ktir-emulator", optional = true, features = ["openblas-system"] }
 

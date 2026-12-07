@@ -14,14 +14,12 @@
 //! comm seam lives in `comm` (only the top-level driver suspends).
 
 // Links the BLAS backend — Accelerate on macOS (default), or the feature-chosen
-// provider elsewhere. `blas-src` must be referenced once at the crate root for
-// its linker directives to take effect. See blas.rs.
-#[cfg(any(
-    target_os = "macos",
-    feature = "openblas",
-    feature = "mkl",
-    feature = "blis"
-))]
+// provider elsewhere. The provider crate must be referenced once at the crate
+// root for its linker directives to take effect. See blas.rs. OpenBLAS needs no
+// provider crate: `openblas-system` links the distro's library from this crate's
+// own build.rs (the Cargo.toml feature comment) — no openblas-src, whose
+// downloader drags a TLS stack through every lockfile that resolves it.
+#[cfg(any(target_os = "macos", feature = "mkl", feature = "blis"))]
 extern crate blas_src;
 
 // Re-export the core IR/parse/codec layer at this crate's root.
