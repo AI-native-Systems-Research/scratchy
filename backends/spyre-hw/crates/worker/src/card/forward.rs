@@ -612,9 +612,9 @@ pub(crate) fn run_unread(
         StoppedEnd::SkipsSuffix => run_card_launch::<Forwards<BeforeSuffix>>(
             rows_in, sh, pf, step_stage, b, width, sampler,
         ),
-        StoppedEnd::RunsSuffix => run_card_launch::<Forwards<AfterSuffix>>(
-            rows_in, sh, pf, step_stage, b, width, sampler,
-        ),
+        StoppedEnd::RunsSuffix => {
+            run_card_launch::<Forwards<AfterSuffix>>(rows_in, sh, pf, step_stage, b, width, sampler)
+        }
     }
 }
 
