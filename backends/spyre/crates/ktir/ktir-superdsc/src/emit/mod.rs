@@ -656,6 +656,14 @@ impl<'a> EwOperand<'a> {
         }
     }
 
+    /// The SAME scales in a trip-batched op's `[x, mb, out]` frame (the batched contraction's): over
+    /// the batches (`x`) a sprayed operand is its source read at its base for every batch, and any
+    /// other operand repeats over the batches as it does over its rows.
+    pub(crate) fn scale_batched(&self) -> [Scale; 3] {
+        let s = self.scale();
+        [if self.y_broadcast > 0 { s[2] } else { s[0] }, s[0], s[1]]
+    }
+
     // Read-only accessors, `pub(crate)` so the TileIR→SdscOp bridge functions that read these
     // fields (`ir::bridge::tiled_op_sdsc_op`) can do so from outside this module WITHOUT making
     // the fields themselves `pub(crate)` — which would let crate-internal code brace-construct

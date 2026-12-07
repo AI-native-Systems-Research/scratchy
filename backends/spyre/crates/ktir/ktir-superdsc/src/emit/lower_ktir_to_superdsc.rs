@@ -4149,6 +4149,59 @@ fn elementwise_by_outer_spray<T: crate::collective::Tp>(
             ));
         }
     }
+    // ⭐ UNDER A TRIP'S BATCHES, A SPRAY'S MATERIALIZATION IS ONE OP. Where the scratchpad plan
+    // divides the program by a trip's batches ([`crate::work::EwDivision::Batches`]) and the spray's
+    // copies are those batches — `y` of them, `mb` rows each — an op that reads nothing but `Tile`
+    // sprays writes the spray itself (the copy a batch-divided contraction reads, one batch a copy)
+    // in the batched contraction's own frame: `[x, mb, out]` over the flat rows, each source read at
+    // its base for every batch, its cores the trip's. An op that also reads a dense, `RowScalars` or
+    // `Col` operand takes the flat ops below. (The law's two flags name the default it resolves
+    // where no plan divides the program; under a plan's division neither is read.)
+    let trip_batches = layout.is_some_and(|l| {
+        matches!(
+            l.ew_law(true, false),
+            crate::work::EwDivision::Batches { batches, rows, .. } if batches == y && rows == mb
+        )
+    });
+    let tile_sprays: Option<Vec<Spray>> = bcast
+        .iter()
+        .map(|b| match b {
+            Some(BcastAxis::Y(sp)) if sp.of == SprayOf::Tile => Some(*sp),
+            _ => None,
+        })
+        .collect();
+    if let (true, Some(sprays)) = (trip_batches, tile_sprays) {
+        // At the stored width, as the flat ops below run: the pad lanes compute into the pad.
+        let tile_op = pointwise_tile_op_df(
+            rows_e,
+            Extent::lit(width),
+            Extent::lit(1),
+            ins.len() as u32 + 1,
+            df,
+        );
+        let out_h = rb(&out.name(), out.v_rows.get(), width);
+        let handles: Vec<_> = ins
+            .iter()
+            .map(|x| rb(&x.name(), x.v_rows.get(), width))
+            .collect();
+        let ew: Vec<_> = handles
+            .iter()
+            .zip(&sprays)
+            .map(|(h, sp)| In::y_broadcast(h, *sp).ew())
+            .collect();
+        return Ok(vec![assemble_pointwise_broadcast_off_from_tile(
+            &format!("{op_func}_o{}", out.tid),
+            &tile_op,
+            op_func,
+            rows,
+            width,
+            &ew,
+            &out_h,
+            crate::addr::DevOff::ZERO,
+            sym_id_base,
+            layout,
+        )?]);
+    }
     // A stick-major `[v_rows, v_cols]` tensor's stick column `c` is the contiguous block
     // `c · v_rows · stick` in, its row `r` one stick into that.
     let at = |x: &Region, c: u32, row: u32| -> crate::addr::DevOff {
