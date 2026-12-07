@@ -456,6 +456,10 @@ pub struct BundleLayout {
     /// cleared with [`Self::lx_division`]; [`WriterDivision::Declined`] outside a planned program.
     #[serde(skip)]
     pub lx_writers: std::cell::Cell<WriterDivision>,
+    /// ⭐ THE SCRATCHPAD PLAN'S RESULT PLACEMENT — where a program's lane-for-lane results go while it
+    /// is lowered under a plan ([`ResultPlacement`]); [`ResultPlacement::Minted`] otherwise.
+    #[serde(skip)]
+    pub result_placement: std::cell::Cell<ResultPlacement>,
     /// THE arrangement authority: `tensor name → its ONE device [`StickLayout`]`. The FIRST op to
     /// address a tensor declares its layout; every later op must address it EQUIVALENTLY
     /// ([`StickLayout::addr_eq`]) or `declare_arrangement` returns a build `Err` naming the tensor. A
@@ -851,7 +855,9 @@ impl WalkDivision {
     /// The row groups the walk's elementwise and reduce ops divide into.
     pub const fn row_groups(self) -> u32 {
         match self {
-            WalkDivision::Batches { batches, chunks, .. } => batches * chunks.get(),
+            WalkDivision::Batches {
+                batches, chunks, ..
+            } => batches * chunks.get(),
             WalkDivision::HeadsInner { chunks } => chunks,
         }
     }
@@ -876,6 +882,19 @@ impl WalkDivision {
             WalkDivision::HeadsInner { .. } => true,
         }
     }
+}
+
+/// Where a lane-for-lane op's result is placed ([`BundleLayout::result_placement`]) — a placement,
+/// so the scratchpad plan's to choose ([`crate::emit::lx_plan`]), never a law of the op.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResultPlacement {
+    /// Every result in a buffer of its own: the tree's placement.
+    #[default]
+    Minted,
+    /// A result written over a lane operand it reads for the last time, where the two share one
+    /// frame: the operand's bytes are dead once the op has read each lane, so the result takes its
+    /// buffer and no further value is placed.
+    OverDyingOperand,
 }
 
 /// ⭐ WHETHER A CORE-LOCAL TENSOR TAKES THIS WINDOW. Each core's slice sits at the pin, so the views
@@ -1143,6 +1162,7 @@ impl std::hash::Hash for BundleLayout {
             lx_probe: _,
             lx_division: _,
             lx_writers: _,
+            result_placement: _,
             arrangements: _,
             row_orders: _,
             kv_request_stride_bytes,

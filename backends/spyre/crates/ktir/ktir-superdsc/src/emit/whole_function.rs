@@ -5379,12 +5379,15 @@ pub fn lower_planned<T: crate::collective::Tp>(
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     let ops = lower_function_folded(node, Some(layout), sym_id_base, None, fold, quantized);
-    // The plan's division is this program's alone: every other function of the bundle divides as
-    // its own ops do.
+    // The plan's division and placement are this program's alone: every other function of the
+    // bundle divides as its own ops do and places as the tree does.
     layout.lx_division.set(None);
     layout
         .lx_writers
         .set(crate::placement::WriterDivision::Declined);
+    layout
+        .result_placement
+        .set(crate::placement::ResultPlacement::Minted);
     let ops = ops?;
     if *node.minted.lock().unwrap_or_else(|p| p.into_inner()) != probed {
         return err(format!(
@@ -5410,6 +5413,49 @@ pub fn lower_planned<T: crate::collective::Tp>(
         layout.release_lx_plan(window);
     }
     Ok(ops)
+}
+
+/// ⭐ A CARRY — one buffer holding a value across more than one writer. It ends after its last
+/// writer, and from there the buffer holds [`Carry::value`] for every reader after the end.
+#[derive(Clone, Copy, Debug)]
+struct Carry {
+    /// The value the buffer holds once the last writer has run.
+    value: Ssa,
+    /// The first op past the last writer.
+    end: usize,
+    /// The value's format.
+    df: crate::superdsc_opspec::Df,
+}
+
+impl Carry {
+    /// A walk's carried value: every trip writes it, so it ends at the walk's end.
+    fn of_walk(
+        c: &super::loop_fold::Carried,
+        walk_end: usize,
+        df: crate::superdsc_opspec::Df,
+    ) -> Carry {
+        Carry {
+            value: c.result,
+            end: walk_end,
+            df,
+        }
+    }
+
+    /// A run: a lane-for-lane result written over the buffer of the operand it reads for the last
+    /// time ([`crate::placement::ResultPlacement::OverDyingOperand`]), so the buffer holds the
+    /// operand and then `value`, and `value`'s writer is the run's last writer up to it.
+    ///
+    /// ⛔ This constructor exists only because the expert walk is unrolled in the lowering (#1586):
+    /// its running sum is a chain of adds over one buffer instead of a walk's carried value. When the
+    /// walk is stated as one trip body, the sum is a walk's carried value ([`Carry::of_walk`]) and
+    /// this constructor goes. Build nothing else on it.
+    fn of_run(value: Ssa, writer: usize, df: crate::superdsc_opspec::Df) -> Carry {
+        Carry {
+            value,
+            end: writer + 1,
+            df,
+        }
+    }
 }
 
 fn lower_function_folded<T: crate::collective::Tp>(
@@ -5591,6 +5637,9 @@ fn lower_function_folded<T: crate::collective::Tp>(
     // writes; anything else is its flat frame.
     let mut yield_target: std::collections::HashMap<Ssa, (Ssa, Region)> =
         std::collections::HashMap::new();
+    // Each carried value with the format its buffer holds, for its [`Carry`] once the walk's end is
+    // known.
+    let mut walk_carried: Vec<(super::loop_fold::Carried, crate::superdsc_opspec::Df)> = Vec::new();
     if let Some(fold) = fold {
         let Some(layout) = layout else {
             return err(format!(
@@ -5623,6 +5672,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             inter.insert(c.arg, r);
             inter.insert(c.result, r);
             yield_target.insert(c.yielded, (c.arg, r));
+            walk_carried.push((*c, df));
             out.extend(super::lower_ktir_to_superdsc::fill(
                 f.name,
                 c.seed,
@@ -5645,6 +5695,16 @@ fn lower_function_folded<T: crate::collective::Tp>(
             .collect();
         Some((*at.first()?, *at.last()? + 1))
     });
+    // Every carry of the program: the walk's carried values from the start, each run as its writer
+    // lowers.
+    let mut carries: Vec<Carry> = body_at
+        .map(|(_, end)| {
+            walk_carried
+                .iter()
+                .map(|(c, df)| Carry::of_walk(c, end, *df))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut body_out: (usize, Option<usize>) = (0, None);
     // The int32 zero every chained index's run is copied against ([`int_zero_run`]).
     let mut int_zero: Option<u32> = None;
@@ -5695,50 +5755,52 @@ fn lower_function_folded<T: crate::collective::Tp>(
             }
             if oi == end {
                 body_out.1 = Some(out.len());
-                // ⭐ A CARRIED VALUE THE CODE AFTER THE WALK READS ACROSS CORES IS HANDED BACK ONCE.
-                // The scratchpad plan keeps a tensor core-local only where every op slices it alike
-                // ([`super::lx_plan`]). The trips do, but a decode batch's merge after the walk
-                // folds the carried max over its block slots, which lie on different cores of the
-                // walk's split — so that one read cost the max its LX residency on every trip
-                // (#1026: the sum and output stayed, the max went to HBM). The merge reads a copy
-                // instead, made once after the last trip; `max(x, x)` is `x` exactly.
-                if let (Some(layout), Some(fold)) = (layout, fold) {
-                    let after = &f.operations[end..];
-                    for c in &fold.carried {
-                        let folded_after = after.iter().any(|o| {
-                            o.operands.first() == Some(&c.result)
-                                && o.attributes.iter().any(|(k, v)| {
-                                    matches!((k, v), (AttrKey::Dimensions, Attr::IntList(d)) if *d == [0])
-                                })
-                        });
-                        let Some(&r) = inter.get(&c.result).filter(|_| folded_after) else {
-                            continue;
-                        };
-                        let tid =
-                            mint_scratch(k, layout, floor, c.result, Scratch::CarriedHandback);
-                        layout.synth(
-                            crate::place::SynthId::Act(tid),
-                            &[r.v_rows.get(), r.v_cols.get()],
-                        );
-                        let copy = Region { tid, ..r };
-                        out.extend(super::lower_ktir_to_superdsc::elementwise(
-                            f.name,
-                            Elementwise::Maximum,
-                            &[
-                                r,
-                                r,
-                                Region {
-                                    is_out: true,
-                                    ..copy
-                                },
-                            ],
-                            &[],
-                            sym_id_base,
-                            Some(layout),
-                        )?);
-                        inter.insert(c.result, copy);
-                    }
-                }
+            }
+        }
+        // ⭐ A CARRY THE CODE AFTER ITS END FOLDS ACROSS CORES IS HANDED BACK ONCE, AT ITS END. The
+        // scratchpad plan keeps a tensor core-local only where every op slices it alike
+        // ([`super::lx_plan`]). The carry's writers do, but a leading-axis fold after it reads it
+        // in a slice no writer hands a core — a decode batch's merge folds the carried max over its
+        // block slots, which lie on different cores of the walk's split — so that one read cost the
+        // buffer its LX residency on every write (#1026: the sum and output stayed, the max went to
+        // HBM). Every reader after the end reads a copy instead (the merge's fold and its weight's
+        // subtract alike), made once at the end; `max(x, x)` is `x` exactly.
+        if let Some(layout) = layout {
+            for c in carries.iter().filter(|c| c.end == oi) {
+                let folded_after = f.operations[c.end..].iter().any(|o| {
+                    o.operands.first() == Some(&c.value)
+                        && o.attributes.iter().any(|(k, v)| {
+                            matches!((k, v), (AttrKey::Dimensions, Attr::IntList(d)) if *d == [0])
+                        })
+                });
+                let Some(&r) = inter.get(&c.value).filter(|_| folded_after) else {
+                    continue;
+                };
+                let tid = mint_scratch(k, layout, floor, c.value, Scratch::CarriedHandback);
+                layout.synth_df(
+                    crate::place::SynthId::Act(tid),
+                    &[r.v_rows.get(), r.v_cols.get()],
+                    c.df,
+                );
+                let copy = Region { tid, ..r };
+                let held = Region { is_out: false, ..r };
+                out.extend(super::lower_ktir_to_superdsc::elementwise_df(
+                    f.name,
+                    Elementwise::Maximum,
+                    &[
+                        held,
+                        held,
+                        Region {
+                            is_out: true,
+                            ..copy
+                        },
+                    ],
+                    &[],
+                    super::lower_ktir_to_superdsc::EwTile { df: c.df },
+                    sym_id_base,
+                    Some(layout),
+                )?);
+                inter.insert(c.value, copy);
             }
         }
         let in_body = body_at.is_some_and(|(start, end)| (start..end).contains(&oi));
@@ -5914,7 +5976,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     .then(|| kernel_block_pair(f, res, &to, &block, b))
                     .flatten();
                 let row_blocks = row_elems / block_elems;
-                let frame_rows = |bank_rows: i64| u32::try_from(bank_rows * row_blocks * block.rows as i64);
+                let frame_rows =
+                    |bank_rows: i64| u32::try_from(bank_rows * row_blocks * block.rows as i64);
                 let (Some(t_res), Ok(rows), Ok(first), Ok(bank_rows)) = (
                     pair,
                     u32::try_from(b * block.rows as i64),
@@ -8089,7 +8152,19 @@ fn lower_function_folded<T: crate::collective::Tp>(
         // PLACE — the source's whole rows sprayed `b` times down the leading axis of a `b`-batch
         // contraction's activation: batch `i`'s `[m, k]` block IS the source, so every batch reads
         // the source at its base ([`super::lower_ktir_to_superdsc::BatchFrame::Shared`]) and the
-        // spray is never written (the reference's expert trips each reading the same `x` rows).
+        // spray is never written (the reference's expert trips each reading the same `x` rows) —
+        // one contraction a batch, each writing its batch's rows of the output.
+        // Under the scratchpad plan's batch division the contraction is ONE op over the batch,
+        // whose activation is the flat frame (the device's batched contraction has no operand
+        // without the batch), so there the spray is a spray a contraction reads, materialized
+        // once per value as one op over the batches, and the output is written whole. The plan's
+        // own score weighs the two: the spray's tile against the batches' output written in parts.
+        let batch_divided = |batch: crate::extent::Extent| {
+            layout
+                .and_then(|l| l.lx_division.get())
+                .and_then(|d| d.batch_runs(batch.get()))
+                .is_some()
+        };
         let program = match program {
             Lowering::BatchMatmul {
                 batch,
@@ -8097,7 +8172,8 @@ fn lower_function_folded<T: crate::collective::Tp>(
             } if bcast_axes.first().copied().flatten()
                 == Some(BcastAxis::Y(super::lower_ktir_to_superdsc::Spray::outer(
                     batch.get(),
-                ))) =>
+                )))
+                && !batch_divided(batch) =>
             {
                 bcast_axes[0] = None;
                 Lowering::BatchMatmul {
@@ -8684,9 +8760,48 @@ fn lower_function_folded<T: crate::collective::Tp>(
                     ));
                 }
             }
-            let tid = match carried {
-                Some((_, target)) => target.tid,
-                None => mint_inter(k, layout, floor, res),
+            // ⭐ A LANE-FOR-LANE RESULT OVER ITS DYING OPERAND, WHERE THE PLAN PLACES IT SO
+            // ([`crate::placement::ResultPlacement::OverDyingOperand`]). The result's flat frame IS
+            // the operand's ([`FrameLaw::Pointwise`]), each lane is read before it is written, and
+            // once this op is the operand's last reader the bytes it holds are dead, so the result
+            // takes the operand's buffer. The operand is a value this function minted (never a
+            // parameter, a carried buffer or a yielded value), dense (no spray), of the result's
+            // extent and format, and minted on the same side of the walk as the op: a value from
+            // outside a walk's body is read again on every trip. The buffer then holds a run
+            // ([`Carry::of_run`]).
+            let in_walk_body = |at: usize| body_at.is_some_and(|(s, e)| (s..e).contains(&at));
+            let over = (layout.result_placement.get()
+                == crate::placement::ResultPlacement::OverDyingOperand
+                && carried.is_none()
+                && frame_law == FrameLaw::Pointwise
+                && per_op.iter().all(|r| r.band.is_none()))
+            .then(|| {
+                in_values.iter().enumerate().find_map(|(i, v)| {
+                    let r = per_op.get(i)?;
+                    let minted = inter.get(v)?;
+                    let producer = f.operations.iter().position(|o| o.result == Some(*v))?;
+                    (minted.tid == r.tid
+                        && !from_parameter.get(i).copied().unwrap_or(true)
+                        && bcast_axes.get(i).is_none_or(Option::is_none)
+                        && [r.v_rows.get(), r.v_cols.get()] == dims
+                        && [r.r_len.get(), r.c_len.get()] == dims
+                        && stated_df(f, *v).ok() == Some(op_df)
+                        && last_read(*v) == Some(oi)
+                        && in_walk_body(producer) == in_walk_body(oi)
+                        && !yield_target
+                            .iter()
+                            .any(|(y, (a, t))| y == v || a == v || t.tid == r.tid))
+                    .then_some(r.tid)
+                })
+            })
+            .flatten();
+            let tid = match (carried, over) {
+                (Some((_, target)), _) => target.tid,
+                (None, Some(tid)) => {
+                    carries.push(Carry::of_run(res, oi, op_df));
+                    tid
+                }
+                (None, None) => mint_inter(k, layout, floor, res),
             };
             // ⛔⛔⛔ A MATMUL'S INTERMEDIATE IS RESERVED AT ITS **DEVICE** WIDTH, NOT THE LOGICAL
             // SHAPE — everything else keeps the logical dims.
@@ -8758,7 +8873,7 @@ fn lower_function_folded<T: crate::collective::Tp>(
             // refuse the first over-run, or without it the next intermediate would be aliased.
             // `synth_df` reserves the true width, the same fact `pointwise_broadcast_opspec_df`
             // threads into the descriptors.
-            if carried.is_none() {
+            if carried.is_none() && over.is_none() {
                 layout.synth_df(crate::place::SynthId::Act(tid), &dev_dims, op_df);
             }
             // ⭐⭐⭐ THE BAND PROPAGATES THROUGH THE MINT — a banded op's intermediate is a

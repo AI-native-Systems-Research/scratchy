@@ -53,9 +53,11 @@ fn histogram(ops: &[Op]) -> std::collections::BTreeMap<String, usize> {
 
 /// gemma-4-26b's expert group at each persistent row count its prefill rungs bake: of the groups
 /// that divide the cores and the experts, the one whose whole block the device runs soonest, the
-/// fewer trips on a tie ([`RoutedBlockGeometry::grouped`]). The picks below 512 rows win by under 1%
-/// (16 over 8 at 64 rows, 8 over 16 at 128, 8 over 4 at 256), inside the device rates' own fit
-/// error: this test moves with a firmer measurement of those rates, never the rates with it.
+/// fewer trips on a tie ([`RoutedBlockGeometry::grouped`]). The picks below 512 rows win by under
+/// 1.5% (16 over 8 at 64 rows, 8 over 16 at 128, 8 over 4 at 256), inside the device rates' own fit
+/// error: this test moves with a firmer measurement of those rates, never the rates with it. At 512
+/// rows four experts a trip hold every value of the trip on-chip once each result is written over
+/// the operand it reads last ([`ktir_superdsc::placement::ResultPlacement`]), and win over two by 3%.
 #[test]
 fn gemma_4_26b_groups_its_experts_by_the_blocks_device_time() {
     let grouped: Vec<(u32, u32)> = [64, 128, 256, 512]
@@ -69,7 +71,7 @@ fn gemma_4_26b_groups_its_experts_by_the_blocks_device_time() {
         .collect();
     assert_eq!(
         grouped,
-        [(64, 16), (128, 8), (256, 8), (512, 2)],
+        [(64, 16), (128, 8), (256, 8), (512, 4)],
         "gemma-4-26b's (rows, experts a trip)"
     );
 }

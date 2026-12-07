@@ -1739,6 +1739,7 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         lx_probe: Default::default(),
         lx_division: Default::default(),
         lx_writers: Default::default(),
+        result_placement: Default::default(),
         arrangements: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         row_orders: Default::default(),
         kv_request_stride_bytes,
@@ -8077,11 +8078,13 @@ fn bake_layout(l: &BundleLayout) -> bundle::BundleLayout<'static> {
         // carries the minted RESULTS (the synth placements above), not the minter.
         inter_cursor: _,
         // EMIT-ONLY: the scratchpad plan's effect is the core-local pins it declared (in `lx` above,
-        // and in the compiled allocates); the plan itself and its probe log are spent at lowering.
+        // and in the compiled allocates); the plan itself, its probe log and its division and
+        // placement are spent at lowering.
         lx_planned: _,
         lx_probe: _,
         lx_division: _,
         lx_writers: _,
+        result_placement: _,
     } = l;
 
     let mut places: Vec<bundle::Placement> = placements

@@ -768,14 +768,15 @@ impl KtirNode {
 }
 
 /// The scratchpad plan a program was lowered under ([`crate::emit::lx_plan`]): the division
-/// it chose, whether its ops took their writers' offers, and the tensors it pinned. A card bake
-/// lowers each program twice into one layout — the pass that declares the bundle's synthetics,
-/// then the real one — and the second lowers under the first's plan, with the first's tensors,
-/// rather than planning again around the first's own pins.
+/// it chose, whether its ops took their writers' offers, where its lane-for-lane results go, and
+/// the tensors it pinned. A card bake lowers each program twice into one layout — the pass that
+/// declares the bundle's synthetics, then the real one — and the second lowers under the first's
+/// plan, with the first's tensors, rather than planning again around the first's own pins.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkPlan {
     pub division: Option<crate::placement::WalkDivision>,
     pub writers: crate::placement::WriterDivision,
+    pub placement: crate::placement::ResultPlacement,
     pub pinned: Vec<crate::place::PlaceId>,
 }
 
@@ -831,8 +832,9 @@ pub enum Scratch {
     BatchActivationBlocks,
     /// The wide levels of a leading-axis fold that halves (`emit::whole_function`'s reduce arm).
     FoldTreeWide,
-    /// A walk's carried value, copied once after the last trip for a reader that slices it across
-    /// cores, so the carried buffer itself stays core-local (`emit::whole_function`, #1026).
+    /// A carry's value (a walk's carried value, or a run's), copied once at the carry's end for a
+    /// reader after it that slices it across cores, so the carry's buffer itself stays core-local
+    /// (`emit::whole_function`'s `Carry`, #1026).
     CarriedHandback,
     /// ⭐ THE RANK-2 PAGE GATHER'S ROW-MAJOR LANDING — the `[T, w]` frame's entries gathered as
     /// one-row blocks before the one whole stick permute restickifies them

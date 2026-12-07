@@ -29,8 +29,8 @@ use super::lower_ktir_to_superdsc::{Error, err};
 use crate::ktir_node::KtirNode;
 use crate::place::{PlaceId, SynthId};
 use crate::placement::{
-    BundleLayout, LxPin, LxPlanWindow, LxProbe, LxShare, LxTouch, PinDivision, WalkDivision,
-    WriterDivision, WriterOffers,
+    BundleLayout, LxPin, LxPlanWindow, LxProbe, LxShare, LxTouch, PinDivision, ResultPlacement,
+    WalkDivision, WriterDivision, WriterOffers,
 };
 
 /// The 128-byte pin granularity [`BundleLayout::synth_lx_core_local`] reserves at.
@@ -48,6 +48,16 @@ struct Candidate {
     at: u64,
 }
 
+/// The best candidate the plan has scored: its device time, its choice, what it keeps in LX, and
+/// the mint record its probe left (the real lowering replays that record).
+#[derive(Default)]
+struct Scored {
+    time: ktir_core::ddl_binds::DeviceTime,
+    choice: Choice,
+    kept: Vec<Candidate>,
+    minted: MintRecord,
+}
+
 /// A tensor's lifetime over the function's ops in program order: from its first use to one past its
 /// last (torch-spyre's `LifetimeBoundBuffer::start_time` / `end_time`, `plan_solver.py`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,12 +70,14 @@ struct Lifetime {
 /// whether it reads it.
 type OpUses<'a> = (bool, Vec<(&'a str, bool)>);
 
-/// One candidate the plan probes: its row groups ([`BundleLayout::lx_division`]) and whether the
-/// ops take their writers' offers ([`BundleLayout::lx_writers`]). The default is the ops' own.
+/// One candidate the plan probes: its row groups ([`BundleLayout::lx_division`]), whether the ops
+/// take their writers' offers ([`BundleLayout::lx_writers`]), and where its lane-for-lane results
+/// go ([`BundleLayout::result_placement`]). The default is the ops' own, with the tree's placement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Choice {
     groups: Option<WalkDivision>,
     writers: WriterDivision,
+    placement: ResultPlacement,
 }
 
 /// Plan `node`'s function into `layout` ([`BundleLayout::lx_planned`], [`BundleLayout::lx_division`]).
@@ -88,6 +100,15 @@ struct Choice {
 /// value can then stay in LX. Taking the offers is one more candidate, scored the same way, probed only
 /// when the ops' own probe saw an offer ([`LxProbe::offers`]), so a program that makes none pays no
 /// second probe.
+///
+/// ⭐ A RESULT WRITTEN OVER ITS DYING OPERAND IS A PLACEMENT, AND THE PLAN CHOOSES IT AS IT CHOOSES A
+/// DIVISION ([`ResultPlacement`]). Each division is probed with every result in a buffer of its own;
+/// only where that probe leaves a value the residency law accepts in HBM for want of room
+/// ([`Residency::crowded`]) is it probed again with each lane-for-lane result over the operand it
+/// reads for the last time, and that placement is kept only where its device time comes out
+/// strictly lower. Where every value fits, the second placement can free no room a value needs, so
+/// it is never probed and the tree's placement stays; a value left out for its slice is left out
+/// under either.
 ///
 /// ⭐ ONCE PER PROGRAM. A program already planned into this layout ([`KtirNode::lx_plan`], its
 /// pinned tensors still planned here) lowers under that plan again, with the tensors it minted: a card
@@ -115,6 +136,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
     {
         layout.lx_division.set(done.division);
         layout.lx_writers.set(done.writers);
+        layout.result_placement.set(done.placement);
         return Ok(None);
     }
     let minted = || -> BTreeSet<u32> {
@@ -132,15 +154,11 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     };
-    let mut best: Option<(
-        ktir_core::ddl_binds::DeviceTime,
-        Choice,
-        Vec<Candidate>,
-        MintRecord,
-    )> = None;
+    let mut best: Option<Scored> = None;
     // The ops' own division first, so a tie keeps it; taking the writers' offers joins once the
-    // ops' own probe has seen one. Each batch count is one batch a core group: its rows whole, and
-    // its rows over the cores the batches leave.
+    // ops' own probe has seen one, and the second placement right after a probe that crowded the
+    // window. Each batch count is one batch a core group: its rows whole, and its rows over the
+    // cores the batches leave.
     let own = Choice::default();
     let mut candidates: Vec<Choice> = std::iter::once(None)
         .chain(
@@ -173,10 +191,11 @@ pub(crate) fn plan<T: crate::collective::Tp>(
         let copy = layout.clone();
         copy.lx_division.set(choice.groups);
         copy.lx_writers.set(choice.writers);
+        copy.result_placement.set(choice.placement);
         *copy.lx_probe.borrow_mut() = Some(LxProbe::binding(PinDivision::RowsFirst));
-        // A division the program cannot take — a form that refuses its shape, a writer's split the
-        // reader's bytes do not pay for — is no candidate, as torch-spyre's search drops an illegal
-        // split; the ops' own division must lower.
+        // A division or placement the program cannot take — a form that refuses its shape, a
+        // writer's split the reader's bytes do not pay for — is no candidate, as torch-spyre's search
+        // drops an illegal split; the ops' own division, with the tree's placement, must lower.
         let ops = match probe(&copy) {
             Ok(ops) => ops,
             Err(_) if choice != own => continue,
@@ -202,9 +221,21 @@ pub(crate) fn plan<T: crate::collective::Tp>(
                     .collect(),
             )
         }));
-        let chosen = choose(&touches, &minted(), &life, free);
+        let residency = choose(&touches, &minted(), &life, free);
+        // A probe that left a value out for want of room is probed next with each lane-for-lane
+        // result over the operand it reads for the last time.
+        if residency.crowded && choice.placement == ResultPlacement::Minted {
+            candidates.insert(
+                next,
+                Choice {
+                    placement: ResultPlacement::OverDyingOperand,
+                    ..choice
+                },
+            );
+        }
         // A form that needs a tensor core-local takes this division only if the plan keeps it there.
-        let kept_names: BTreeSet<String> = chosen
+        let kept_names: BTreeSet<String> = residency
+            .kept
             .iter()
             .map(|c| crate::place::act_name(c.tid))
             .collect();
@@ -215,16 +246,27 @@ pub(crate) fn plan<T: crate::collective::Tp>(
             continue;
         }
         let time = super::device_time(&ops, &copy, &kept_names);
-        if best.as_ref().is_none_or(|(b, ..)| time < *b) {
-            best = Some((time, choice, chosen, record()));
+        if best.as_ref().is_none_or(|b| time < b.time) {
+            best = Some(Scored {
+                time,
+                choice,
+                kept: residency.kept,
+                minted: record(),
+            });
         }
     }
-    let (_, choice, chosen, minted_under) = best.unwrap_or_default();
-    // The real lowering mints as the chosen division's probe did, so the record it replays is that
+    let Scored {
+        choice,
+        kept: chosen,
+        minted: minted_under,
+        ..
+    } = best.unwrap_or_default();
+    // The real lowering mints as the chosen candidate's probe did, so the record it replays is that
     // probe's, whichever candidate ran last.
     *node.minted.lock().unwrap_or_else(|p| p.into_inner()) = minted_under;
     layout.lx_division.set(choice.groups);
     layout.lx_writers.set(choice.writers);
+    layout.result_placement.set(choice.placement);
     let pinned: Vec<PlaceId> = chosen.iter().map(|c| PlaceId::Act(c.tid)).collect();
     let reach = chosen
         .iter()
@@ -249,6 +291,7 @@ pub(crate) fn plan<T: crate::collective::Tp>(
     *node.lx_plan.lock().unwrap_or_else(|p| p.into_inner()) = Some(crate::ktir_node::WalkPlan {
         division: choice.groups,
         writers: choice.writers,
+        placement: choice.placement,
         pinned,
     });
     Ok(Some(window))
@@ -365,6 +408,14 @@ fn lifetimes<'a>(ops: impl IntoIterator<Item = OpUses<'a>>) -> BTreeMap<&'a str,
     life
 }
 
+/// What [`choose`] keeps in LX of one probe, and whether it left out a value for want of room.
+struct Residency {
+    kept: Vec<Candidate>,
+    /// Some value the residency law accepts found no room in the window ([`place`]) — as against
+    /// one left out for its slice, which no placement of the bytes can help.
+    crowded: bool,
+}
+
 /// torch-spyre's residency verdict and placement over the probe's log: a minted tensor every op
 /// hands out identically is a candidate, its slice as far as any op reads it; and the candidates are
 /// placed by [`place`] in `free` bytes of the pin window.
@@ -373,7 +424,7 @@ fn choose(
     minted: &BTreeSet<u32>,
     life: &BTreeMap<&str, Lifetime>,
     free: u64,
-) -> Vec<Candidate> {
+) -> Residency {
     let mut by_tensor: BTreeMap<&str, Vec<&LxShare>> = BTreeMap::new();
     for t in touches.iter().filter(|t| t.share != LxShare::Required) {
         by_tensor
@@ -390,7 +441,11 @@ fn choose(
             Some((tid, per_core, lifetime))
         })
         .collect();
-    place(&candidates, free)
+    let kept = place(&candidates, free);
+    Residency {
+        crowded: kept.len() < candidates.len(),
+        kept,
+    }
 }
 
 /// ⭐ THE RESIDENCY LAW — the slice of a tensor every op touching it hands each core, when they all
@@ -762,13 +817,44 @@ mod tests {
         ];
         let minted: BTreeSet<u32> = [10, 11, 12, 13, 15].into();
         let life = all_live(&["t10", "t11", "t12", "t13", "t14", "t15"]);
-        let kept = choose(&log, &minted, &life, 1 << 20);
+        let choice = choose(&log, &minted, &life, 1 << 20);
         assert_eq!(
-            kept.iter().map(|c| (c.tid, c.per_core)).collect::<Vec<_>>(),
+            choice
+                .kept
+                .iter()
+                .map(|c| (c.tid, c.per_core))
+                .collect::<Vec<_>>(),
             [(10, 128)],
             "t10 at its furthest reach; t11 mismatched, t12 indirect, t13 tiled, t14 not minted \
              here, t15 viewed with a pitch"
         );
+        assert!(
+            !choice.crowded,
+            "every tensor left out is left out for its slice, none for want of room"
+        );
+    }
+
+    /// ⭐ A value the residency law accepts that finds no room is told apart from one left out for
+    /// its slice: the plan probes the second placement only for the first ([`Residency::crowded`]).
+    #[test]
+    fn a_value_left_out_for_want_of_room_crowds_the_window() {
+        let even = slices(128, &[0, 64, 128, 192]);
+        let log = [
+            touch("mul", "t10", even.clone()),
+            touch("add", "t11", even.clone()),
+        ];
+        let minted: BTreeSet<u32> = [10, 11].into();
+        let life = all_live(&["t10", "t11"]);
+        let roomy = choose(&log, &minted, &life, 256);
+        assert_eq!(roomy.kept.len(), 2, "room for both slices");
+        assert!(!roomy.crowded, "nothing left out");
+        let tight = choose(&log, &minted, &life, 128);
+        assert_eq!(
+            tight.kept.iter().map(|c| c.tid).collect::<Vec<_>>(),
+            [10],
+            "room for one slice: t10 placed first, t11 finds the window full"
+        );
+        assert!(tight.crowded, "t11 is left out for want of room");
     }
 
     /// ⭐ torch-spyre's greedy placement: tensors live at disjoint times share bytes — t3 arrives as t1
