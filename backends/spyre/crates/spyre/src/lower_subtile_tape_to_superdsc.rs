@@ -957,11 +957,16 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ScalarMul folds AND the attention-scale folds — and it is what the census skips and the
     // layout carries. The ScalarMul folds ALONE leave the tape: their node is host-routed and
     // their output placement aliases the producer's bytes, which is why the liveness extension
-    // and the placement alias below key on `scalarmul_folds` and never on the union — an
-    // attention fold's node STAYS (at scale 1.0), its output is a real intermediate, and
-    // aliasing it to the query's bytes would hand every attention consumer the query buffer.
+    // and the placement alias below key on `scalarmul_folds` (through `read_through`) and never
+    // on the union — an attention fold's node STAYS (at scale 1.0), its output is a real
+    // intermediate, and aliasing it to the query's bytes would hand every attention consumer the
+    // query buffer.
     let weight_scale_folds = crate::lower_subtile_tape_to_ktir::weight_scale_folds(ir);
     let scalarmul_folds = crate::lower_subtile_tape_to_ktir::scalar_mul_weight_folds(ir);
+    // The nodes that leave the tape as their operand's bytes: the folded ScalarMuls and every
+    // reshape that changes no extent, one list for the liveness extension, the scan's skip and
+    // the placement alias below.
+    let read_through = crate::lower_subtile_tape_to_ktir::read_through_nodes(ir, &scalarmul_folds);
     let n_nodes = ir.nodes.len();
     let mut first_def: std::collections::BTreeMap<u32, usize> = Default::default();
     let mut last_use: std::collections::BTreeMap<u32, usize> = Default::default();
@@ -978,7 +983,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     //    the scan would otherwise reclaim those bytes the moment the (now op-less) ScalarMul
     //    "consumes" the product, and the alias would surface as silent corruption: the fold's
     //    readers would read a later intermediate that the scan moved into the reclaimed range.
-    for (fold_id, _, _) in &scalarmul_folds {
+    //    Last node first, so a run of them carries its last output's readers back to the bytes
+    //    the run began on.
+    for fold_id in read_through.iter().rev() {
         let node = &ir.nodes[fold_id.index()];
         let producer_out = node.inputs[0].tensor.index() as u32;
         let fold_out = node.output.tensor.index() as u32;
@@ -1474,13 +1481,13 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // Collect every produced tensor that is NOT a source and NOT the logits, sorted
     // by first_def (def order == node order). Maintain `live` = currently-assigned
     // (offset, size, expiry=last_use) and `free` = reclaimed (offset, size) holes.
-    // A FOLDED ScalarMul's output is placed by the ALIAS below, not by this pool — a colored
-    // slot of its own would be a dead hole beside the producer's bytes its readers are
-    // re-pointed at. (An attention-scale fold's node keeps running, so its output is an
-    // ordinary intermediate and colors normally.)
-    let folded_out: std::collections::HashSet<u32> = scalarmul_folds
+    // A FOLDED ScalarMul's output, and a no-extent reshape's, is placed by the ALIAS below, not by
+    // this pool — a colored slot of its own would be a dead hole beside the producer's bytes its
+    // readers are re-pointed at. (An attention-scale fold's node keeps running, so its output is
+    // an ordinary intermediate and colors normally.)
+    let folded_out: std::collections::HashSet<u32> = read_through
         .iter()
-        .map(|(id, _, _)| ir.nodes[id.index()].output.tensor.index() as u32)
+        .map(|id| ir.nodes[id.index()].output.tensor.index() as u32)
         .collect();
     let is_intermediate = |t: u32| t >= ir.num_sources && t != result;
     let mut inter: Vec<u32> = first_def
@@ -1535,30 +1542,13 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         );
     }
 
-    // ⭐ THE FOLD'S PLACEMENT ALIAS. A folded ScalarMul writes nothing, so its output tensor's
-    //    readers are pointed at the PRODUCER's bytes: same segment, same offset, same size — the
-    //    recognition required the folded node's output region to MIRROR its input, and its input
-    //    IS the producer's whole output, so the window is byte-for-byte the window the matmul
-    //    wrote (which now holds `x·(W·s)` once the worker scales the staged weight). The scan
-    //    above skipped these tids; this is their single placement. Same mechanism as the on-card
-    //    residual threading (`hidden_out` ← `hidden_in`), and safe for the same reason the
-    //    liveness extension above is: the producer's range is not reclaimable while the fold's
-    //    readers live.
-    for (fold_id, _, _) in &scalarmul_folds {
-        let node = &ir.nodes[fold_id.index()];
-        let producer_out = node.inputs[0].tensor.index() as u32;
-        let fold_out = node.output.tensor.index() as u32;
-        let p = placements[&producer_out];
-        placements.insert(fold_out, TensorPlacement { tid: fold_out, ..p });
-    }
-
     // ⭐ A ROLLED BODY'S PER-LAYER TWINS ARE THEIR REPRESENTATIVE'S BYTES ([`per_layer_output_twins`]):
     //    no launch addresses a twin — every launch of a body reads and writes its representative's
     //    placements, which no launch shifts — so a twin's placement is its representative's, at its
-    //    own size, which is the representative's (the same op in every layer). A twin a fold places
-    //    (its node a folded ScalarMul, as its representative's is) keeps the fold's placement.
-    //    A twin that is a source (a per-layer weight or cache) or the result keeps its own
-    //    placement: only intermediates are the body's to share.
+    //    own size, which is the representative's (the same op in every layer). A twin the alias
+    //    below places (its node a read-through node, as its representative's is) takes the
+    //    alias's placement. A twin that is a source (a per-layer weight or cache) or the result
+    //    keeps its own placement: only intermediates are the body's to share.
     for (&twin, &rep) in twins {
         if !is_intermediate(twin) || folded_out.contains(&twin) {
             continue;
@@ -1577,6 +1567,27 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
             )));
         }
         placements.insert(twin, TensorPlacement { tid: twin, ..p });
+    }
+
+    // ⭐ THE READ-THROUGH PLACEMENT ALIAS. A read-through node ([`read_through_nodes`]) writes
+    //    nothing, so its output tensor's readers are pointed at its OPERAND's bytes: same
+    //    segment, same offset, same size. A folded ScalarMul's output region MIRRORS its input,
+    //    and its input IS the producer's whole output, so the window is byte-for-byte the window
+    //    the matmul wrote (which holds `x·(W·s)` once the worker scales the staged weight); a
+    //    reshape that changes no extent has its operand's rows, cols and layout. The scan above
+    //    skipped these tids; this is their single placement, after every operand's own (a twin's
+    //    included), in node order so a run of them lands on the bytes it began on. Same mechanism
+    //    as the on-card residual threading (`hidden_out` ← `hidden_in`), and safe for the same
+    //    reason the liveness extension above is: the operand's range is not reclaimable while the
+    //    output's readers live.
+    //
+    //    [`read_through_nodes`]: crate::lower_subtile_tape_to_ktir::read_through_nodes
+    for fold_id in &read_through {
+        let node = &ir.nodes[fold_id.index()];
+        let producer_out = node.inputs[0].tensor.index() as u32;
+        let fold_out = node.output.tensor.index() as u32;
+        let p = placements[&producer_out];
+        placements.insert(fold_out, TensorPlacement { tid: fold_out, ..p });
     }
 
     // ⛔ BUILD GUARD (guard-every-crash-at-build-time, structural class): every RESERVED
@@ -3497,6 +3508,38 @@ fn eval_attn_packed<F: RopeForm>(
     out
 }
 
+/// ⭐⭐ THE READ-THROUGH NODES, STATED FOR THE GOLDEN — the walk the bundle runs, both halves. A
+/// read-through node ([`read_through_nodes`]) has no device op, so the golden SKIPS it (what
+/// `lower_one_node`'s HostRouted arm does to the tape); and a reader of its output reads its
+/// operand's bytes (the alias the card door's layout states and the bundle's programs bind
+/// directly, through the consumer rewrite in `lower_one_node`), so every writer of the bytes a
+/// run of them began on scatters its product into each of their output tids too, at the region it
+/// wrote. Skipping the node alone leaves its output buffer at the zero-init, and every comparison
+/// at its readers diverges — a golden that models the bundle's bug as its contract.
+///
+/// The returned map is keyed by that writer's tensor, and lists the read-through outputs it holds.
+///
+/// [`read_through_nodes`]: crate::lower_subtile_tape_to_ktir::read_through_nodes
+fn read_through_golden<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    scalarmul_folds: &[(scratchy_subtile::subtile_ir::SubtileId, u32, f32)],
+) -> (
+    impl Fn(scratchy_subtile::subtile_ir::SubtileId) -> bool,
+    std::collections::HashMap<
+        scratchy_subtile::subtile_ir::TensorId,
+        Vec<scratchy_subtile::subtile_ir::TensorId>,
+    >,
+) {
+    use scratchy_subtile::subtile_ir::TensorId;
+    let read_through = crate::lower_subtile_tape_to_ktir::read_through_nodes(ir, scalarmul_folds);
+    let mut alias: std::collections::HashMap<TensorId, Vec<TensorId>> = Default::default();
+    for (out, root) in crate::lower_subtile_tape_to_ktir::read_through_sources(ir, &read_through) {
+        alias.entry(root).or_default().push(out);
+    }
+    let skipped: std::collections::BTreeSet<_> = read_through.into_iter().collect();
+    (move |id| skipped.contains(&id), alias)
+}
+
 pub(crate) fn eval_golden_buffers<F: RopeForm>(
     ir: &SubtileIR<F>,
     staged_rope: &std::collections::HashMap<u32, Vec<f32>>,
@@ -3535,27 +3578,9 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
     // (in the staged bytes), which is bit-for-bit the folded bundle's contract.
     let scalarmul_folds = crate::lower_subtile_tape_to_ktir::scalar_mul_weight_folds(ir);
     let attn_folds = crate::lower_subtile_tape_to_ktir::attn_scale_weight_folds(ir);
-    let folded_node = |id: scratchy_subtile::subtile_ir::SubtileId| {
-        scalarmul_folds.iter().any(|(fold_id, _, _)| *fold_id == id)
-    };
-    // ⭐⭐ THE FOLD'S READER HALF — the alias the card door's layout states and the bundle's
-    // programs bind directly (the consumer rewrite in `lower_one_node`): a reader of the
-    // folded node's output reads the PRODUCER'S bytes. Skipping the folded node alone leaves
-    // its output buffer at the zero-init, and every comparison at the fold's consumers
-    // diverges by exactly the folded term — a golden that models the bundle's bug as its
-    // contract. The producer's product is scattered into the folded tid too (below), so the
-    // golden states the fold's WHOLE contract, both halves.
-    let fold_alias: Vec<_> = scalarmul_folds
-        .iter()
-        .map(|(id, _, _)| {
-            let folded = &ir.nodes[id.index()];
-            (
-                folded.inputs[0].tensor.index() as u32,
-                folded.output.tensor,
-                folded.output.region,
-            )
-        })
-        .collect();
+    // Every node that leaves the tape as its operand's bytes is skipped alike: a folded ScalarMul,
+    // and a reshape that changes no extent.
+    let (folded_node, fold_alias) = read_through_golden(ir, &scalarmul_folds);
     // The rope cos/sin sources stage at their runtime contract: a PREFILL
     // rung gets the REAL per-position rows (`staged_rope` — the same product
     // the probe binds, so the two legs cannot drift; see that fn's doc), and
@@ -3867,20 +3892,16 @@ pub(crate) fn eval_golden_buffers<F: RopeForm>(
             &out,
             shape,
         );
-        // The producer of a folded ScalarMul: its product ALSO lands in the folded node's
-        // output tid, the reader half of the fold's contract (`fold_alias` above). The fold
-        // refuses a shared producer output, so at most one alias matches here.
-        if let Some((_, folded_tid, folded_region)) = fold_alias
-            .iter()
-            .find(|(producer, _, _)| *producer == node.output.tensor.index() as u32)
-        {
+        // The writer of a read-through node's operand: its product ALSO lands in that node's
+        // output tid, at the region it wrote, the reader half of the alias (`fold_alias` above).
+        for folded_tid in fold_alias.get(&node.output.tensor).into_iter().flatten() {
             // Verbatim: the producer's product already carries the fold (the dense
             // pre-scale on its weight, the quant model's `ws_eff` mulf on its output),
             // so the folded tid holds exactly the value the rewritten consumer binds.
             scratchy_subtile::subtile_ir::scatter(
                 &mut bufs,
                 *folded_tid,
-                *folded_region,
+                node.output.region,
                 &out,
                 shape,
             );
@@ -4036,20 +4057,7 @@ fn teacher_forced_walk<F: RopeForm>(
     let nsrc = ir.num_sources as usize;
     let scalarmul_folds = crate::lower_subtile_tape_to_ktir::scalar_mul_weight_folds(ir);
     let attn_folds = crate::lower_subtile_tape_to_ktir::attn_scale_weight_folds(ir);
-    let folded_node = |id: scratchy_subtile::subtile_ir::SubtileId| {
-        scalarmul_folds.iter().any(|(fold_id, _, _)| *fold_id == id)
-    };
-    let fold_alias: Vec<_> = scalarmul_folds
-        .iter()
-        .map(|(id, _, _)| {
-            let folded = &ir.nodes[id.index()];
-            (
-                folded.inputs[0].tensor.index() as u32,
-                folded.output.tensor,
-                folded.output.region,
-            )
-        })
-        .collect();
+    let (folded_node, fold_alias) = read_through_golden(ir, &scalarmul_folds);
     let ws_fold = |tid: u32| -> f32 {
         scalarmul_folds
             .iter()
@@ -4389,26 +4397,24 @@ fn teacher_forced_walk<F: RopeForm>(
                 }
             }
         }
-        if let Some((_, folded_tid, folded_region)) = fold_alias
-            .iter()
-            .find(|(producer, _, _)| *producer == node.output.tensor.index() as u32)
-        {
+        for &folded_tid in fold_alias.get(&node.output.tensor).into_iter().flatten() {
+            let folded_region = node.output.region;
             scratchy_subtile::subtile_ir::scatter(
                 &mut tf,
-                *folded_tid,
-                *folded_region,
+                folded_tid,
+                folded_region,
                 &tf_out,
                 shape,
             );
             if let Some(e) = emu.get(&(folded_tid.index() as u64))
                 && e.len() == full_len
             {
-                let e_region = region_slice(e, *folded_region, shape);
+                let e_region = region_slice(e, folded_region, shape);
                 if e_region.len() == tf_out.len() {
                     scratchy_subtile::subtile_ir::scatter(
                         &mut tf,
-                        *folded_tid,
-                        *folded_region,
+                        folded_tid,
+                        folded_region,
                         &e_region,
                         shape,
                     );
@@ -11391,6 +11397,131 @@ mod tests {
             op_output: Vec::new(),
         };
         (ir, [1u32, 2u32].into_iter().collect())
+    }
+
+    /// A projection into a per-head view of `heads` heads, read by a pointwise op as a per-head
+    /// norm reads it: `t4 = silu(view(t0·t1))`, the view `[2, 256] → [2·heads, 256/heads]`, the
+    /// weight a source. With `view` false, the same program with the view deleted: the pointwise
+    /// op reads the projection, into a result of the projection's own extents, and t3 is declared
+    /// and never written.
+    fn per_head_view_fixture(
+        heads: u32,
+        view: bool,
+    ) -> (
+        scratchy_subtile::subtile_ir::SubtileIR,
+        std::collections::HashSet<u32>,
+    ) {
+        use scratchy_subtile::lower::GemmWeight;
+        use scratchy_subtile::subtile_ir::{
+            EwKind, RowScale, SubOp, SubtileId, SubtileNode, TensorId, TensorRegion, TensorShape,
+        };
+        let (m, k, n) = (2u32, 256u32, 256u32);
+        let hd = n / heads;
+        let tensors = vec![
+            TensorShape::lit(m, k),          // t0 = x
+            TensorShape::lit(k, n),          // t1 = W
+            TensorShape::lit(m, n),          // t2 = x·W
+            TensorShape::lit(m * heads, hd), // t3 = the per-head view of t2
+            TensorShape::lit(m * heads, hd), // t4 = silu of the view
+        ];
+        let whole = |t: usize| TensorRegion {
+            tensor: TensorId::from_index(t),
+            region: tensors[t].whole(),
+        };
+        let projection = SubtileNode {
+            id: SubtileId::from_index(0),
+            op: SubOp::MatmulTile {
+                n,
+                weight: GemmWeight::Dense,
+            },
+            inputs: vec![whole(0), whole(1)],
+            output: whole(2),
+        };
+        let reader = |id: usize, operand: usize| SubtileNode {
+            id: SubtileId::from_index(id),
+            op: SubOp::Elementwise(EwKind::Silu),
+            inputs: vec![whole(operand)],
+            output: whole(4),
+        };
+        let nodes = match view {
+            true => vec![
+                projection,
+                SubtileNode {
+                    id: SubtileId::from_index(1),
+                    op: SubOp::Reshape {
+                        rows: RowScale::Times(std::num::NonZeroU32::new(heads).expect("a head")),
+                        cols: hd,
+                    },
+                    inputs: vec![whole(2)],
+                    output: whole(3),
+                },
+                reader(2, 3),
+            ],
+            false => vec![projection, reader(1, 2)],
+        };
+        let ir = scratchy_subtile::subtile_ir::SubtileIR {
+            dims: Dims::default(),
+            tensors,
+            num_sources: 2,
+            nodes,
+            result: TensorId::from_index(4),
+            // Hand-authored fixture: there is no source op list to be the provenance of.
+            op_output: Vec::new(),
+        };
+        (ir, [1u32].into_iter().collect())
+    }
+
+    /// ⭐ A RESHAPE THAT CHANGES NO EXTENT EMITS NO COPY, through the real walk. A per-head view
+    /// of ONE head keeps its operand's rows and cols, so it is no program: the walk emits exactly
+    /// the programs of the same IR with the view deleted, and the view's output placement IS the
+    /// projection's bytes, which the pointwise op reads. Its neighbour, the same view of TWO
+    /// heads, changes the rows: it stays the RESTICKIFY program, over a placement of its own.
+    #[test]
+    fn a_reshape_that_changes_no_extent_is_no_program_and_its_operands_bytes() {
+        let lower = |heads: u32, view: bool| {
+            let (ir, weight_ids) = per_head_view_fixture(heads, view);
+            lower_graph_to_superdsc::<ktir_superdsc::collective::TpWorld<1>, _>(
+                &ir,
+                &weight_ids,
+                ActiveCap::FULL,
+                false,
+                one_request_of(&ir, 2),
+                crate::superdsc_bake::ModelName("fixture"),
+            )
+            .expect("a per-head view lowers")
+        };
+        let names = |ops: &[EmittedOp<ktir_superdsc::collective::TpWorld<1>>]| {
+            ops.iter().map(|o| o.op_name.clone()).collect::<Vec<_>>()
+        };
+        let bytes = |layout: &BundleLayout, t: u32| {
+            let p = &layout.placements[&t];
+            (p.segment, p.offset, p.size)
+        };
+
+        let (ops, layout) = lower(1, true);
+        let (deleted, _) = lower(1, false);
+        assert_eq!(
+            names(&ops),
+            names(&deleted),
+            "one head: the view is no program, so the walk is the walk without it"
+        );
+        assert_eq!(
+            bytes(&layout, 3),
+            bytes(&layout, 2),
+            "one head: the view's output (t3) is the projection's bytes (t2)"
+        );
+
+        let (ops, layout) = lower(2, true);
+        assert!(
+            ops.len() > deleted.len(),
+            "two heads: the view re-lays its rows, so it is programs of its own: {:?}",
+            names(&ops)
+        );
+        let at = |t: u32| {
+            let (segment, offset, _) = bytes(&layout, t);
+            (segment, offset)
+        };
+        assert_ne!(at(3), at(2), "two heads: the view writes bytes of its own");
     }
 
     #[test]

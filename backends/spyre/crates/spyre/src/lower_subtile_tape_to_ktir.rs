@@ -1053,15 +1053,86 @@ fn reduce_scatter_consumes<T: ktir_superdsc::collective::Tp, F: RopeForm>(
 pub(crate) struct WeightFolds {
     scalar_mul: Vec<(SubtileId, u32, f32)>,
     attn: Vec<(SubtileId, u32, u32, f32)>,
+    /// The IR's [`read_through_nodes`], over the `scalar_mul` folds above.
+    read_through: Vec<SubtileId>,
+    /// Their [`read_through_sources`].
+    read_through_source: std::collections::BTreeMap<TensorId, TensorId>,
 }
 
 impl WeightFolds {
     pub(crate) fn of<F: RopeForm>(ir: &SubtileIR<F>) -> Self {
+        let scalar_mul = scalar_mul_weight_folds(ir);
+        let read_through = read_through_nodes(ir, &scalar_mul);
         WeightFolds {
-            scalar_mul: scalar_mul_weight_folds(ir),
+            read_through_source: read_through_sources(ir, &read_through),
+            read_through,
+            scalar_mul,
             attn: attn_scale_weight_folds(ir),
         }
     }
+}
+
+/// ⭐ A RESHAPE THAT CHANGES NO EXTENT EMITS NO COPY. A reshape is a copy on this target only
+/// because a tensor's stick layout is a function of its rows and cols: `dev_off_stk` places
+/// element `(i, j)` by the ROW COUNT, so a view with other rows re-lays every element, and the
+/// reshape's lowering is that RESTICKIFY (`reshape.py`'s stick walk). A reshape whose output has
+/// its operand's rows and cols has its operand's layout, element for element: its output IS its
+/// operand's bytes. A per-head view of one head (`[m, hd] → [m·1, hd]`, and its flatten back) is
+/// one, whether the config states one head or a sharded world leaves each rank one. (A reshape
+/// node reads its operand whole and writes its output whole: `lower_region` tiles only the
+/// elementwise ops.) The graph's result is the one tensor whose placement is not the layout's to
+/// alias: it is the worker's readback window.
+fn reshape_changes_no_extent<F: RopeForm>(node: &SubtileNode<F>, ir: &SubtileIR<F>) -> bool {
+    let SubOp::Reshape { .. } = node.op else {
+        return false;
+    };
+    let (from, to) = (node.inputs[0].tensor, node.output.tensor);
+    let extents = |t: TensorId| {
+        let s = ir.shape(t);
+        (s.rows.len(), s.cols.len())
+    };
+    extents(from) == extents(to) && to != ir.result
+}
+
+/// ⭐ THE NODES WHOSE OUTPUT IS THEIR OPERAND'S BYTES, in node order: each writes nothing, every
+/// reader of its output binds its operand 0 instead, the layout places its output at its operand's
+/// placement, and its operand's bytes live as long as its output's readers do.
+///   * a folded `ScalarMul` (`scalar_mul`, the IR's [`scalar_mul_weight_folds`]): its multiplier
+///     rides the staged weight bytes, and its operand holds the folded product;
+///   * a reshape that changes no extent ([`reshape_changes_no_extent`]).
+///
+/// Every site that treats such a node as gone (the walk, the liveness, the layout's alias, the
+/// golden's skip) reads this list, and only this list.
+pub(crate) fn read_through_nodes<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    scalar_mul: &[(SubtileId, u32, f32)],
+) -> Vec<SubtileId> {
+    let mut ids: Vec<SubtileId> = ir
+        .nodes
+        .iter()
+        .filter(|n| reshape_changes_no_extent(n, ir))
+        .map(|n| n.id)
+        .chain(scalar_mul.iter().map(|&(id, _, _)| id))
+        .collect();
+    ids.sort_by_key(|id| id.index());
+    ids
+}
+
+/// Each [`read_through_nodes`] output tid, mapped to the operand its readers bind: the operand of
+/// the first node of a run of them, so a reader of a run's last output binds the bytes the run
+/// began on.
+pub(crate) fn read_through_sources<F: RopeForm>(
+    ir: &SubtileIR<F>,
+    read_through: &[SubtileId],
+) -> std::collections::BTreeMap<TensorId, TensorId> {
+    let mut source = std::collections::BTreeMap::new();
+    for id in read_through {
+        let node = &ir.nodes[id.index()];
+        let operand = node.inputs[0].tensor;
+        let root = source.get(&operand).copied().unwrap_or(operand);
+        source.insert(node.output.tensor, root);
+    }
+    source
 }
 
 /// ⭐ ONE NODE OF THE WALK, UNDER THE ROUTED-BLOCK FOLD: a step the fold absorbed lowers nothing of
@@ -1151,24 +1222,19 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // tid the producer's own op writes, holding exactly the folded product the reader wanted),
     // and on the card the producer's placement IS the bytes the layout alias pointed the folded
     // tid at, so the descriptor half does not move.
-    let fold_sources: std::collections::BTreeMap<u32, _> = folds
-        .scalar_mul
-        .iter()
-        .map(|&(id, _, _)| {
-            let folded = &ir.nodes[id.index()];
-            (folded.output.tensor.index() as u32, folded.inputs[0])
-        })
-        .collect();
+    // A reshape that changes no extent is the same case ([`read_through_nodes`]): its output is its
+    // operand's bytes, in its operand's layout, so a reader keeps its region and binds the operand.
+    let fold_sources = &folds.read_through_source;
     let rewritten;
     let node: &SubtileNode<F> = if node
         .inputs
         .iter()
-        .any(|r| fold_sources.contains_key(&(r.tensor.index() as u32)))
+        .any(|r| fold_sources.contains_key(&r.tensor))
     {
         let mut owned = node.clone();
         for r in &mut owned.inputs {
-            if let Some(src) = fold_sources.get(&(r.tensor.index() as u32)) {
-                *r = *src;
+            if let Some(&src) = fold_sources.get(&r.tensor) {
+                r.tensor = src;
             }
         }
         rewritten = owned;
@@ -1301,6 +1367,13 @@ pub(crate) fn lower_one_node<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // replaces used to refuse the RESTICKIFY by name — the stick-walk kernel
         // (`reshape.py`, one `[1, 64]` identity per flat stick through the door's own
         // `lmlast` mechanism) IS that re-laying copy now. ──
+        //
+        // A reshape that changes no extent re-lays nothing, so it is no copy: its output is its
+        // operand's bytes ([`reshape_changes_no_extent`]), its readers bind the operand (above),
+        // and the layout places its output at the operand's placement.
+        SubOp::Reshape { .. } if folds.read_through.contains(&node.id) => {
+            HostRouted("ReshapeChangesNoExtent")
+        }
         SubOp::TanhSoftCap { .. }
         | SubOp::RmsNormUnit { .. }
         | SubOp::ScalarWeightMul
