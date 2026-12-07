@@ -6818,8 +6818,7 @@ pub fn batch_matmul<T: crate::collective::Tp>(
         ));
     }
     let (m, k, n) = (a.v_rows.get() / a_batches, a.v_cols.get(), w.v_cols.get());
-    if w.r_len.get() / kernel_batches != k
-        || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
+    if w.r_len.get() / kernel_batches != k || (out.v_rows.get(), out.v_cols.get()) != (batch * m, n)
     {
         return err(format!(
             "{name}: the batched contraction does not state `[b, m, k] × [b, k, n] → [b, m, n]` in \

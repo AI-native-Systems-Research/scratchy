@@ -790,10 +790,9 @@ pub const RESERVED_ID_HALF: u32 = 1 << 31;
 /// The class region's whole class strides — as many as fit from [`PAGED_STEP_CLASS_BASE`] down to
 /// the wide scale region's top. Every attention class a model states takes one stride, so the region
 /// holds the model's own class count, whatever it is: there is no class cap to size to any checkpoint.
-const PAGED_STEP_CLASS_STRIDES: u32 = (PAGED_STEP_CLASS_BASE
-    - (RESERVED_ID_HALF + SCALARMUL_SCALE_WIDE_SLOTS)
-    + 1)
-    / PAGED_STEP_CLASS_STRIDE;
+const PAGED_STEP_CLASS_STRIDES: u32 =
+    (PAGED_STEP_CLASS_BASE - (RESERVED_ID_HALF + SCALARMUL_SCALE_WIDE_SLOTS) + 1)
+        / PAGED_STEP_CLASS_STRIDE;
 
 /// Does a graph of `tensors` real tensors fit below [`RESERVED_ID_HALF`]? Its ids are `0..tensors`,
 /// so it fits exactly while the count does. The bake asks this where it places the graph's tensors,

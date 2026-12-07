@@ -442,7 +442,10 @@ fn a_short_last_chunk_maps_no_page_past_its_real_rows() {
 #[test]
 fn a_chunk_form_ladder_baked_short_of_the_window_refuses() {
     let chunk_form = NewBlockForm::of(WINDOW, false) == NewBlockForm::Chunk;
-    assert!(chunk_form, "a prompt chunk's causal block is chunk-formed at the window");
+    assert!(
+        chunk_form,
+        "a prompt chunk's causal block is chunk-formed at the window"
+    );
     let to_256 = [7u32, 63, 128, 192, 256];
 
     let capped = PagedKvPool::prefill_ladder_reaches_the_window(true, 256, &to_256, &[])

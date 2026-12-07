@@ -1091,7 +1091,7 @@ pub fn matmul_opspec_x_batched(
         return Err(format!(
             "matmul_opspec_x_batched('{o_name}'): a batch of {batch} by {m} rows divides over no \
              {chunks} row runs of {cores} core groups",
-            cores = crate::device_gen::BUILD_CORES / chunks.get()
+            cores = crate::device_gen::BUILD_CORES / chunks
         ));
     }
     let dim =
@@ -1481,7 +1481,7 @@ mod x_batched_tests {
             16,
             ("x", "g", "o"),
         )
-            .expect("the grouped gate builds");
+        .expect("the grouped gate builds");
         assert_eq!(op.iter.split_of(crate::wire::Dim::X), 8);
         assert_eq!(op.iter.split_of(crate::wire::Dim::Mb), 4);
         assert_eq!(op.iter.cores_used().get(), 32);
@@ -1508,7 +1508,7 @@ mod x_batched_tests {
             0,
             ("x", "g", "o"),
         )
-            .expect("the grouped gate builds");
+        .expect("the grouped gate builds");
         let ops = operands(&op);
         assert_eq!(
             ops[0].1,
@@ -1531,7 +1531,7 @@ mod x_batched_tests {
             0,
             ("a", "d", "o"),
         )
-            .expect("the grouped down builds");
+        .expect("the grouped down builds");
         let (r, c) = (4 * 512, 2816);
         let (o, acc) = (crate::emit::rb("o", r, c), crate::emit::rb("acc", r, c));
         let add = crate::emit::pointwise_broadcast_opspec_df(
@@ -1570,8 +1570,13 @@ mod x_batched_tests {
     /// states its order to dxp innermost-first, as the reference's compiled program does.
     #[test]
     fn the_all_heads_contraction_hands_each_core_its_kv_head() {
-        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 128, 64)), runs(1), 0, ("q", "kt", "sc"))
-            .expect("the 2b score leg builds");
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(8, (4, 128, 64)),
+            runs(1),
+            0,
+            ("q", "kt", "sc"),
+        )
+        .expect("the 2b score leg builds");
         assert_eq!(
             op.iter.split_of(crate::wire::Dim::X),
             8,
@@ -1604,8 +1609,13 @@ mod x_batched_tests {
     /// the second a plane on) against kv head `x`'s `[128, 64]` V block, into its 4 rows of `[32, 64]`.
     #[test]
     fn the_value_contraction_reads_the_flat_probabilities() {
-        let op = matmul_opspec_x_batched(BatchDims::lit(8, (4, 64, 128)), runs(1), 0, ("p", "v", "pv"))
-            .expect("the 2b value leg builds");
+        let op = matmul_opspec_x_batched(
+            BatchDims::lit(8, (4, 64, 128)),
+            runs(1),
+            0,
+            ("p", "v", "pv"),
+        )
+        .expect("the 2b value leg builds");
         let ops = operands(&op);
         let step = |bytes: u64| (0..8).map(|c| c * bytes).collect::<Vec<u64>>();
         assert_eq!(ops[0].1, step(4 * 64 * 2), "row x·4 of the first plane");

@@ -3134,9 +3134,9 @@ impl RoutedBlockGeometry {
         }
         let cores = ktir_superdsc::device_gen::BUILD_CORES;
         let mut best: Option<((ktir_core::ddl_binds::DeviceTime, u32), RoutedBlockGeometry)> = None;
-        for group in std::iter::once(ExpertGroup::ONE).chain(
-            (2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)),
-        ) {
+        for group in std::iter::once(ExpertGroup::ONE)
+            .chain((2..=cores).filter_map(|w| ExpertGroup::new(w, self.experts, cores)))
+        {
             let at = RoutedBlockGeometry { group, ..self };
             let trips = self.experts / group.get();
             let score = (at.device_time()?, trips);

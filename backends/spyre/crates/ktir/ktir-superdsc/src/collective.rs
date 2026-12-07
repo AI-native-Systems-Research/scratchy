@@ -908,7 +908,11 @@ mod tests {
             None,
             "one short of a cycle, and a suffix of a whole cycle leaves it one short"
         );
-        assert_eq!(StoppedEnd::of(cycle * 3 - 1, 0), None, "no suffix collective to close it");
+        assert_eq!(
+            StoppedEnd::of(cycle * 3 - 1, 0),
+            None,
+            "no suffix collective to close it"
+        );
     }
 
     /// A world's ranks are its own, in order, and each rank's peers are every other rank.

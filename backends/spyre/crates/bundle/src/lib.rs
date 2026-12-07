@@ -188,11 +188,8 @@ pub const SCRATCH_SEGMENT: ktir_superdsc::placement::SegRole =
 /// ⭐ THE SEGMENTS A BORROWER HOLDS AS A PLACEHOLDER AND TAKES FROM THE OWNER — the resident ones
 /// ([`RESIDENT_SEGMENTS`], placed identically in every bundle) and the scratch
 /// ([`SCRATCH_SEGMENT`], which fits inside the owner's arena).
-pub const BORROWED_SEGMENTS: [ktir_superdsc::placement::SegRole; 3] = [
-    RESIDENT_SEGMENTS[0],
-    RESIDENT_SEGMENTS[1],
-    SCRATCH_SEGMENT,
-];
+pub const BORROWED_SEGMENTS: [ktir_superdsc::placement::SegRole; 3] =
+    [RESIDENT_SEGMENTS[0], RESIDENT_SEGMENTS[1], SCRATCH_SEGMENT];
 
 /// ⭐ HOW A SESSION HOLDS ONE SEGMENT ON THE CARD — its own allocation, or the owner's, aliased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
