@@ -22,6 +22,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
+use flex_rs::iommu::PfIommuMapper;
 use flex_rs::memory_region::MemoryType;
 use flex_rs::stream::RuntimeStreamError;
 use tracing::{debug, info};
@@ -836,14 +837,7 @@ impl<T: ktir_superdsc::collective::Tp> OpProg<T> {
 
     /// How the timing modes name this program: its bundle's fingerprint and its launch order.
     pub(crate) fn label(&self) -> String {
-        self.name().to_string()
-    }
-
-    fn name(&self) -> OpName {
-        OpName {
-            fp: self.fp,
-            index: self.index,
-        }
+        format!("{}/group_{}", self.fp, self.index)
     }
 
     /// What [`cb_plan::site_cbs`] needs to stage this group's control blocks.
@@ -858,35 +852,6 @@ impl<T: ktir_superdsc::collective::Tp> OpProg<T> {
 
 /// A launch sequence — a body rung, the prefix, the suffix, or a fold-fused twin.
 pub(crate) type Ops<T> = Vec<OpProg<T>>;
-
-/// A program's name: its bundle's fingerprint and its launch order ([`OpProg::label`]).
-#[derive(Clone, Copy)]
-struct OpName {
-    fp: &'static str,
-    index: usize,
-}
-
-impl std::fmt::Display for OpName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}/group_{}", self.fp, self.index)
-    }
-}
-
-/// ⭐ ONE PROGRAM IMAGE'S UPLOAD — the image, and the window of its program allocation it lands
-/// in: at dxp's declared prologue ([`bundle::ProgImage::bootstrap`]), exactly the image's bytes.
-/// Minted beside the allocation ([`Executor::alloc_ops_at`]) and streamed through the session's
-/// boot ring by [`Executor::prepare`].
-struct ProgUpload {
-    image: &'static bundle::BakedImage<'static>,
-    at: DevAddr,
-    name: OpName,
-}
-
-impl std::fmt::Display for ProgUpload {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "prepare: program {}", self.name)
-    }
-}
 
 /// ⭐ ONE RUNG OF A ROLLED BODY'S LADDER, AS THE EXECUTOR BINDS IT — the columns its body sweeps,
 /// one launch sequence per attention class, and the rung's per-class body records (each class's
@@ -935,8 +900,8 @@ fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()>
 }
 
 /// [`fill_zero_walk`] at `step`, one window at a time: each `next` submits the next window's
-/// fill, so the boot ring can pace a region's fills by the bytes it sends ([`BootRing::send`]),
-/// one share ([`pace_step`]) per [`BOOT_WINDOW`] of them.
+/// fill, so the boot ring can pace a region's fills by its own sends ([`BootRing::send`]) at the
+/// share each send carries ([`pace_step`]).
 fn fill_zero_windows<'s>(
     stream: &'s Stream<'_>,
     addr: &'s DevAddr,
@@ -947,15 +912,12 @@ fn fill_zero_windows<'s>(
         .map(move |w| stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}")))
 }
 
-/// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits per [`BOOT_WINDOW`] of bytes it
-/// sends: the paced regions' bytes spread evenly over the boot's sent bytes (its staged bytes in
+/// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits after each boot window it sends:
+/// the paced regions' bytes spread evenly over the boot's windows (its staged bytes in
 /// [`BOOT_WINDOW`]s, rounded up), in whole boot windows, at least one and at most
 /// [`FILL_WINDOW`]. The card takes its streams' work in submission order, so a fill bigger
 /// than what the host writes in one window holds the next window's send behind it; an even
 /// share rides the host's walk, and what the walk cannot hide is the device's own fill time.
-/// The share is per byte, not per send: a boot of many small sends (program images) would
-/// otherwise submit every fill before its first window of weights, and queue them all ahead
-/// of its sends.
 fn pace_step(fill_bytes: u64, staged_bytes: u64) -> NonZeroU64 {
     const W: NonZeroU64 = NonZeroU64::new(BOOT_WINDOW.get() as u64).unwrap();
     let sends = staged_bytes.div_ceil(W.get()).max(1);
@@ -966,13 +928,12 @@ fn pace_step(fill_bytes: u64, staged_bytes: u64) -> NonZeroU64 {
 
 // ── THE BOOT RING ──────────────────────────────────────────────────────────────────────────
 //
-// Every host byte a session's prepare sends (its program images, its weights, its staged
-// constants, its pool tables) goes to the card through ONE small pinned ring: each tensor
-// region is first born zeros by the device's own fill, then each window of it that holds staged
-// bytes is written into the ring and sent pre-mapped; each program image is written into the
-// ring a window at a time and sent into its own window of its program allocation. No session
-// ever holds a host image of a whole region; the host bytes alive at once are the ring and the
-// staged items the process's boot budget admits ([`BootBudget`]).
+// Every host-staged byte a session's prepare sends (its weights, its staged constants, its
+// pool tables) goes to the card through ONE small pinned ring: each region is first born
+// zeros by the device's own fill, then each window of it that holds staged bytes is written
+// into a ring buffer and sent pre-mapped. No session ever holds a host image of a whole
+// region; the host bytes alive at once are the ring and the staged items the process's boot
+// budget admits ([`BootBudget`]).
 
 /// The bytes one boot H2D carries — measured on the card (8 cards at once, pre-mapped from a
 /// two-window ring synchronized each cycle): 1 MiB windows land at the link's full 14.8 GB/s
@@ -984,97 +945,6 @@ const RING_WINDOWS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// The ring's pinned bytes: its windows end to end, non-zero because both factors are.
 const RING_BYTES: NonZeroUsize = BOOT_WINDOW.checked_mul(RING_WINDOWS).unwrap();
-
-/// ⭐ THE PROCESS'S BOOT STREAMS — the prepares, over every card of the world, that stream their
-/// boot at once, each through a ring of its own ([`BootRings`]). A hand-tuned constant, measured
-/// on the card (granite-3.1-8b FP8, 20 host CPUs). A holder's host work (a program frame's
-/// decode, the ring's copies) runs on its own thread, so too few holders leave it serial: at tp/1
-/// one ring a card made the ladder half 306 → 371 ms, and four rings 306 → 285 ms. Too many bring
-/// back the card-side contention the turns remove: at tp/8 one ring a card took it 2312 → 1422
-/// ms, and four rings a card left it at 2332 ms.
-const BOOT_STREAMS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-
-/// ⭐ ONE CARD'S BOOT RINGS — [`BOOT_STREAMS`] split evenly over world `T`'s cards, at least one.
-const fn rings_per_card<T: ktir_superdsc::collective::Tp>() -> NonZeroUsize {
-    match NonZeroUsize::new(BOOT_STREAMS.get() / T::RANKS as usize) {
-        Some(n) => n,
-        None => NonZeroUsize::MIN,
-    }
-}
-
-/// ⭐ ONE CARD'S BOOT RINGS ([`rings_per_card`]), pinned once at bring-up through the card's
-/// mapper ([`CardRuntime::boot_rings`]) — the turns its prepares stream their boot in. A prepare
-/// holds a ring for its whole boot stream ([`BootRings::take`]), so no more prepares stream on a
-/// card at once than it has rings, and a ring is written by one holder at a time.
-pub(crate) struct BootRings<'a> {
-    rings: Box<[std::sync::Mutex<CardPinned<'a>>]>,
-    /// Held by a taker while it looks for a free ring and waits, and by a returning holder while
-    /// it wakes the takers ([`Returned`]), so no return slips between a taker's look and its wait.
-    gate: std::sync::Mutex<()>,
-    returned: std::sync::Condvar,
-}
-
-impl<'a> BootRings<'a> {
-    pub(crate) fn pin<T: ktir_superdsc::collective::Tp>(
-        mapper: &std::sync::Arc<flex_rs::iommu::PfIommuMapper<'a>>,
-    ) -> Result<Self, HwError> {
-        Ok(Self {
-            rings: (0..const { rings_per_card::<T>().get() })
-                .map(|_| card_pinned(RING_BYTES, mapper).map(std::sync::Mutex::new))
-                .collect::<Result<_, _>>()?,
-            gate: std::sync::Mutex::new(()),
-            returned: std::sync::Condvar::new(),
-        })
-    }
-
-    /// A free ring, held — waiting for a holder to return one when every ring is held. A holder
-    /// that panicked left nothing to repair: the ring writes every byte it sends, and its stream
-    /// is synchronized before the hold drops.
-    fn take(&self) -> RingHold<'_, 'a> {
-        let mut gate = self
-            .gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        loop {
-            for ring in &self.rings {
-                let pin = match ring.try_lock() {
-                    Ok(pin) => pin,
-                    Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => continue,
-                };
-                return RingHold {
-                    pin,
-                    _returned: Returned(self),
-                };
-            }
-            gate = self
-                .returned
-                .wait(gate)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-    }
-}
-
-/// One held ring of a card's [`BootRings`]. Its fields drop in order: the ring is released, then
-/// the takers waiting for one are woken.
-struct RingHold<'r, 'a> {
-    pin: std::sync::MutexGuard<'r, CardPinned<'a>>,
-    _returned: Returned<'r, 'a>,
-}
-
-/// The wake a [`RingHold`] gives as it drops, after its ring is released.
-struct Returned<'r, 'a>(&'r BootRings<'a>);
-
-impl Drop for Returned<'_, '_> {
-    fn drop(&mut self) {
-        let _gate = self
-            .0
-            .gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.0.returned.notify_one();
-    }
-}
 
 /// ⭐ THE PROCESS'S BOOT BUDGET — the staged bytes every session's boot stream, on every card of
 /// the world, may hold at once ([`BootBudget`]): an item's staged bytes from its walk until the
@@ -1095,51 +965,39 @@ struct RingWindow {
     len: usize,
 }
 
-/// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes: one of the card's boot
-/// rings ([`BootRings`]), pinned once at bring-up and held for this boot stream, so the prepares
-/// on one card stream in turns of its rings. A window takes a span of the buffer in hand, from
-/// its cursor (each span starting on a flit, the host grid every pre-mapped send rides), or the
-/// next buffer when it does not fit there; a span is handed out as its last window left it and
-/// sent pre-mapped ([`Stream::h2d_pinned`]) once the slot stream has written or zeroed every
-/// byte of it. The cursor only moves forward inside a buffer, and a buffer whose sends may still
-/// be in flight is never entered again until the stream is synchronized — the ring is the only
-/// writer of its buffers, so no span is written while a send reads it, by construction. Small
-/// windows (a program image, a region's tail) share a buffer; a whole [`BOOT_WINDOW`] takes one.
-/// Its own [`Drop`] synchronizes before the hold drops, on every exit, so the next holder never
-/// writes a byte a send still reads.
+/// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes, pinned on this card
+/// once. A buffer is handed out as its last window left it and sent pre-mapped
+/// ([`Stream::h2d_pinned`]) once the slot stream has written or zeroed every byte of it; a
+/// buffer whose send may still be in flight is never handed out again until the stream is
+/// synchronized — the ring is the only writer of its buffers, so that law holds by
+/// construction. Its own [`Drop`] synchronizes before the pin unmaps, on every exit.
 ///
-/// ⭐ THE RING PACES THE REGIONS' FILLS: for each [`BOOT_WINDOW`] of bytes it sends, it submits
-/// one window of `pace` (the fills of the regions no boot window writes, on a stream of their
-/// own, each window the share [`pace_step`] spreads over the boot's bytes). The card takes its
-/// streams' work in the order it is submitted, so a boot window never waits behind more than
-/// one share.
+/// ⭐ THE RING PACES THE REGIONS' FILLS: after each window it sends, it submits one window of
+/// `pace` (the fills of the regions no boot window writes, on a stream of their own, each
+/// window the share [`pace_step`] spreads over the boot's sends). The card takes its streams'
+/// work in the order it is submitted, so a boot window never waits behind more than one share.
 struct BootRing<'s, 'ctx> {
     stream: &'s Stream<'ctx>,
-    pin: RingHold<'s, 'ctx>,
+    pin: CardPinned<'ctx>,
     in_flight: [bool; RING_WINDOWS.get()],
-    /// The buffer in hand, and its cursor: the first byte of it no span holds.
-    buf: usize,
-    at: usize,
+    next: usize,
     pace: &'s mut dyn Iterator<Item = Result<()>>,
-    /// The bytes sent since the last fill share was submitted, fewer than one [`BOOT_WINDOW`].
-    unpaced: usize,
 }
 
 impl<'s, 'ctx> BootRing<'s, 'ctx> {
     fn new(
         stream: &'s Stream<'ctx>,
-        pin: RingHold<'s, 'ctx>,
+        mapper: &std::sync::Arc<PfIommuMapper<'ctx>>,
         pace: &'s mut dyn Iterator<Item = Result<()>>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let pin = card_pinned(RING_BYTES, mapper).map_err(|e| anyhow!("the boot ring: {e}"))?;
+        Ok(Self {
             stream,
             pace,
             pin,
             in_flight: [false; RING_WINDOWS.get()],
-            buf: 0,
-            at: 0,
-            unpaced: 0,
-        }
+            next: 0,
+        })
     }
 
     /// A region's windows, in region-byte order: [`DevAddr::windows`] at [`BOOT_WINDOW`], each
@@ -1162,64 +1020,45 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             .into_iter()
     }
 
-    /// `w`'s span: its offset in the ring — at the cursor of the buffer in hand when `w` fits
-    /// there, else at the start of the next buffer, synchronizing first when that buffer's last
-    /// send may be in flight. Its bytes are the last window's: the slot stream writes or zeroes
-    /// every byte it sends ([`SlotStream`]).
-    fn acquire(&mut self, w: &RingWindow) -> Result<usize> {
-        if self.at + w.len > BOOT_WINDOW.get() {
-            self.buf = (self.buf + 1) % RING_WINDOWS;
-            self.at = 0;
-            if self.in_flight[self.buf] {
-                self.stream
-                    .synchronize()
-                    .map_err(|e| anyhow!("the boot ring: sync before reuse: {e}"))?;
-                self.in_flight = [false; RING_WINDOWS.get()];
-            }
+    /// The next buffer — synchronizing first when its last send may be in flight. Its bytes are
+    /// the last window's: the slot stream writes or zeroes every byte it sends ([`SlotStream`]).
+    fn acquire(&mut self) -> Result<usize> {
+        let k = self.next;
+        if self.in_flight[k] {
+            self.stream
+                .synchronize()
+                .map_err(|e| anyhow!("the boot ring: sync before reuse: {e}"))?;
+            self.in_flight = [false; RING_WINDOWS.get()];
         }
-        let k = self.buf * BOOT_WINDOW.get() + self.at;
-        self.at = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(
-            (self.at + w.len) as u64,
-        ) as usize;
+        self.next = (k + 1) % RING_WINDOWS;
         Ok(k)
     }
 
-    /// The span at `k`'s bytes for `w` — `w.len` of them.
+    /// Buffer `k`'s bytes for `w` — its first `w.len` bytes.
     fn bytes_mut(&mut self, k: usize, w: &RingWindow) -> &mut [u8] {
-        &mut self.pin.pin.bytes_mut()[k..k + w.len]
+        &mut self.pin.bytes_mut()[k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len]
     }
 
-    /// Send the span at `k` into `w`'s device window, its bytes from `written` on zeroed first:
-    /// the window's bytes no put wrote are the region's zeros.
-    fn send(
-        &mut self,
-        k: usize,
-        w: &RingWindow,
-        written: usize,
-        what: &dyn std::fmt::Display,
-    ) -> Result<()> {
+    /// Send buffer `k` into `w`'s device window, its bytes from `written` on zeroed first: the
+    /// window's bytes no put wrote are the region's zeros.
+    fn send(&mut self, k: usize, w: &RingWindow, written: usize, what: &str) -> Result<()> {
         self.bytes_mut(k, w)[written..].fill(0);
+        let range = k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len;
         self.stream
-            .h2d_pinned(self.pin.pin.lend(k..k + w.len), &w.addr)
+            .h2d_pinned(self.pin.lend(range), &w.addr)
             .map_err(|e| anyhow!("{what}: the boot window at byte {}: {e}", w.start))?;
-        self.in_flight[k / BOOT_WINDOW] = true;
-        self.unpaced += w.len;
-        while self.unpaced >= BOOT_WINDOW.get() {
-            self.unpaced -= BOOT_WINDOW.get();
-            self.pace.next().transpose()?;
-        }
-        Ok(())
+        self.in_flight[k] = true;
+        self.pace.next().transpose().map(|_| ())
     }
 }
 
 impl Drop for BootRing<'_, '_> {
     fn drop(&mut self) {
-        // ⭐ THE HOLD OUTLIVES ITS DMA, ON EVERY EXIT: synchronize BEFORE the hold drops (the
-        // guard is a field, so it drops after this), so the next holder never writes a byte an
-        // in-flight window still reads. Best-effort by necessity: a stream that took a device
-        // error rethrows instead of waiting, and the refusal is logged.
+        // ⭐ THE PIN OUTLIVES ITS DMA, ON EVERY EXIT: synchronize BEFORE the pin unmaps, so an
+        // in-flight window never reads an iova that is already unpinned. Best-effort by
+        // necessity, as `H2dPin`'s own drop.
         if let Err(e) = self.stream.synchronize() {
-            debug!("the boot ring: sync before release refused: {e}");
+            debug!("the boot ring: sync before unpin refused: {e}");
         }
     }
 }
@@ -1230,18 +1069,18 @@ impl Drop for BootRing<'_, '_> {
 /// zeros). The cursor is the placements' disjointness law: a `put` that begins before the
 /// previous one ended would land on bytes already written, so it is refused. The same order
 /// writes each byte of a sent window once: a put's bytes, or the zeros of the gap before it
-/// and of the window's tail ([`BootRing::send`]). `what` names the region in its errors.
-struct SlotStream<W: std::fmt::Display> {
+/// and of the window's tail ([`BootRing::send`]).
+struct SlotStream {
     windows: std::vec::IntoIter<RingWindow>,
-    /// The window in hand: its span in the ring, and the bytes of it written so far.
+    /// The window in hand: its buffer, and the bytes of it written so far.
     cur: Option<(RingWindow, usize, usize)>,
     cursor: usize,
     sent: usize,
-    what: W,
+    what: String,
 }
 
-impl<W: std::fmt::Display> SlotStream<W> {
-    fn new(addr: &DevAddr, what: W) -> Self {
+impl SlotStream {
+    fn new(addr: &DevAddr, what: String) -> Self {
         Self {
             windows: BootRing::windows(addr),
             cur: None,
@@ -1292,8 +1131,7 @@ impl<W: std::fmt::Display> SlotStream<W> {
                             break w;
                         }
                     };
-                    let k = ring.acquire(&w)?;
-                    (w, k, 0)
+                    (w, ring.acquire()?, 0)
                 }
             };
             let at = p - w.start;
@@ -3088,23 +2926,21 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             .map_err(|e| anyhow!("prepare: could not create the load stream: {e}"))?;
         lap("stream-create", &mut t0);
 
-        // ── Programs. Each op's device binary gets its OWN Program-segment alloc ONCE, here, in
-        //    list order (the allocations' order is their placement); they all SHARE the resident
-        //    tensor segments below. Their images ride the boot stream below. ──
-        let mut uploads = Vec::new();
+        // ── Programs. Each op's device binary gets its OWN Program-segment alloc + H2D ONCE; they
+        //    all SHARE the resident tensor segments below. ──
         {
-            self.alloc_ops_at(ListSel::Prefix, &mut uploads)?;
+            self.alloc_ops_at(ListSel::Prefix, &load)?;
             for c in 0..self.body_ops.len() {
-                self.alloc_ops_at(ListSel::Body(c), &mut uploads)?;
+                self.alloc_ops_at(ListSel::Body(c), &load)?;
             }
             for i in 0..self.body_rungs.len() {
                 for c in 0..self.body_rungs[i].classes.len() {
-                    self.alloc_ops_at(ListSel::Rung(i, c), &mut uploads)?;
+                    self.alloc_ops_at(ListSel::Rung(i, c), &load)?;
                 }
             }
-            self.alloc_ops_at(ListSel::Suffix, &mut uploads)?;
+            self.alloc_ops_at(ListSel::Suffix, &load)?;
         }
-        lap("program-alloc", &mut t0);
+        lap("program-h2d", &mut t0);
 
         // ── ONE device region per tensor segment, sized from the manifest. Even an empty segment
         //    gets a 128 B placeholder so `tensor_allocs` stays POSITIONAL (entry i backs the
@@ -3314,63 +3150,22 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                 .iter()
                 .map(|(addr, _)| addr.total_size().as_u64())
                 .sum(),
-            uploads
-                .iter()
-                .map(|up| up.image.len() as u64)
-                .chain(items.iter().map(|it| it.fit.place))
-                .sum(),
+            items.iter().map(|it| it.fit.place).sum(),
         );
         let mut pace = later
             .iter()
             .flat_map(|(addr, what)| fill_zero_windows(&fills, addr, step, what));
 
-        // ── THE BOOT STREAM: first every program image, written window by window into the pinned
-        //    ring and sent into its own window of its program allocation ([`ProgUpload`]); then
-        //    every boot item, staged by the bake's own walkers on the stream's stagers within the
-        //    process's boot budget ([`stream_boot_items`]), then, slot by slot in offset order,
-        //    written window by window into the ring and sent ([`SlotStream`]), and dropped. The
-        //    ring's own drop synchronizes before it releases the card's ring, on every exit. ──
-        //
-        // ⛔⛔⛔ DMA A PROGRAM OUT OF ANONYMOUS MEMORY, NEVER OUT OF THE EXECUTABLE.
-        //
-        // A BAKED program is `Cow::Borrowed(&'static [u8])`, which lives in the executable's
-        // read-only FILE-BACKED mapping — the failing pin's `hmva` sat inside
-        // `r--p 00000000 … /target/release/scr`. Pinning THAT for DMA returned `EFAULT`, which
-        // senlib reports as RAS `0xad15` "Unable to map DMA to the device address" — a message
-        // about the DEVICE address for a fault on the HOST side. The stream was poisoned, the rest
-        // of that rung's programs were rejected, `destroy_stream` swallowed the residue while
-        // draining, and granite-3.1-8b lost prefill rung m=11 out of its ladder.
-        //
-        // ⚠️ WHAT IS *NOT* ESTABLISHED: that pinning `.rodata` always fails. It plainly does not —
-        // hundreds of programs were once DMA'd out of the executable and exactly one pin failed,
-        // deterministically, on the 8b and never on the 2b. Why that one is open. What is certain
-        // is that the whole class is avoidable for the price of a load-time copy, so the fix does
-        // not depend on the answer.
-        //
-        // So EVERY image reaches the card out of the ring: the executable's raw bytes copied in, a
-        // baked frame decoded straight into it through the prepare's one decoder.
-        {
-            let mut ring = BootRing::new(&load, self.card.boot_rings().take(), &mut pace);
-            let mut decoder = crate::baked_image::FrameDecoder::new();
-            let (mut program_bytes, mut windows) = (0usize, 0usize);
-            for up in &uploads {
-                let mut stream = SlotStream::new(&up.at, up);
-                match up.image {
-                    bundle::BakedImage::Raw(raw) => stream.put(&mut ring, 0, raw)?,
-                    bundle::BakedImage::Baked { images, row } => {
-                        let mut frame = decoder
-                            .frame(images, *row)
-                            .map_err(|e| anyhow!("{up}: {e}"))?;
-                        stream.put_fill(&mut ring, 0, up.image.len(), |_, out| {
-                            frame.fill(out).map_err(|e| anyhow!("{up}: {e}"))
-                        })?
-                    }
-                }
-                windows += stream.finish(&mut ring)?;
-                program_bytes += up.image.len();
-            }
-            let mut open: Option<(usize, SlotStream<String>)> = None;
-            let mut staged_bytes = 0usize;
+        // ── THE BOOT STREAM: every boot item, staged by the bake's own walkers on the stream's
+        //    stagers within the process's boot budget ([`stream_boot_items`]), then, slot by slot
+        //    in offset order, written window by window into the pinned ring and sent
+        //    ([`SlotStream`]), and dropped. The ring's
+        //    own drop synchronizes before it unpins, on every exit. ──
+        if !items.is_empty() {
+            let mapper = PfIommuMapper::new(self.card.card());
+            let mut ring = BootRing::new(&load, &mapper, &mut pace)?;
+            let mut open: Option<(usize, SlotStream)> = None;
+            let (mut staged_bytes, mut windows) = (0usize, 0usize);
             // `SCRATCHY_SDSC_STAGE_TIME`: the ring's share of the stream against its waits for
             // the stagers.
             let mut t_ring = Duration::ZERO;
@@ -3422,14 +3217,13 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
             }
             if d.prep_time {
                 eprintln!(
-                    "[sdsc-prep-time] boot stream: {} program image(s), {program_bytes} B; \
-                     {staged_bytes} B staged; {windows} window(s) of at most {BOOT_WINDOW} B sent",
-                    uploads.len()
+                    "[sdsc-prep-time] boot stream: {staged_bytes} B staged, {windows} window(s) of \
+                     {BOOT_WINDOW} B sent"
                 );
             }
         }
-        // The fills the ring did not pace; then every window and fill lands before the session
-        // is prepared.
+        // The fills the ring did not pace (every one, for a session that streams nothing); then
+        // every window and fill lands before the session is prepared.
         for step in pace {
             step?;
         }
@@ -3473,11 +3267,24 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         self.card.steps()
     }
 
-    /// Give every op in one list its own Program-segment allocation, and hand each image's upload
-    /// to [`Self::prepare`]'s boot stream ([`ProgUpload`]).
-    fn alloc_ops_at(&mut self, sel: ListSel, uploads: &mut Vec<ProgUpload>) -> Result<()> {
-        // The list is taken out so the card (also `&self`) can be borrowed alongside it.
+    /// Give every op in one list its own Program-segment allocation and upload its device binary
+    /// on `load`, [`Self::prepare`]'s load stream.
+    fn alloc_ops_at(&mut self, sel: ListSel, load: &Stream<'a>) -> Result<()> {
+        // The list is taken out so the stream (also `&self`) can be borrowed alongside it.
         let mut ops = std::mem::take(self.list_mut(sel));
+        // The list's images, staged end to end in one anonymous mapping and kept until their
+        // pre-mapped sends have been synchronized at the end of the loop (see the copy below for
+        // why every image is staged), and each image's send: its bytes there, and its window.
+        let mut staged = HostBuf::empty();
+        let mut sends: Vec<(std::ops::Range<usize>, DevAddr)> = Vec::new();
+        // ⭐ THE PROGRAM PATH'S CROSSINGS, TIMED SEPARATELY (`SCRATCHY_SDSC_PREP_TIME`, the same
+        //    flag as the prepare laps): the device alloc, the staging copy, the H2D send, and the
+        //    list's closing sync — each summed over the list's ops, printed per list. The
+        //    undivided `program-h2d` lap can say that a boot wave queues somewhere inside it
+        //    (tp/8: a 3.7 s wave against 0.0 ms tensor-segment allocs beside it) but not WHICH
+        //    crossing holds the queue, and the fix is a different batch for each answer.
+        let d = Diag::get();
+        let mut crossings = [Duration::ZERO; 4];
         let r = (|| -> Result<()> {
             for op in &mut ops {
                 // ⛔⛔⛔ THE IMAGE IS NOT ALWAYS AT THE HEAD OF ITS ALLOCATION. dxp's
@@ -3511,6 +3318,7 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         )
                     })?;
                 let head = img.bootstrap();
+                let t = Instant::now();
                 let addr = DevAddr::alloc(
                     self.card,
                     ByteSize(img.alloc_bytes()),
@@ -3523,22 +3331,96 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
                         img.image_bytes()
                     )
                 })?;
-                // ⛔ THE PROGRAM'S OWN BYTES, NOT THE REGION'S PADDED EXTENT. `DevAddr::alloc`
-                // rounds up, so `addr.total_size()` can exceed the binary. The pad needs no
-                // content: nothing executes past the program. A group dxp compiled to a job plan
-                // alone carries no image, and has nothing to send.
+                crossings[0] += t.elapsed();
+                // ⛔⛔⛔ DMA A PROGRAM OUT OF ANONYMOUS MEMORY, NEVER OUT OF THE EXECUTABLE.
+                //
+                // A BAKED program is `Cow::Borrowed(&'static [u8])`, which lives in the executable's
+                // read-only FILE-BACKED mapping — the failing pin's `hmva` sat inside
+                // `r--p 00000000 … /target/release/scr`. Pinning THAT for DMA returned `EFAULT`,
+                // which senlib reports as RAS `0xad15` "Unable to map DMA to the device address" — a
+                // message about the DEVICE address for a fault on the HOST side. The stream was
+                // poisoned, the rest of that rung's programs were rejected, `destroy_stream`
+                // swallowed the residue while draining, and granite-3.1-8b lost prefill rung m=11
+                // out of its ladder.
+                //
+                // ⚠️ WHAT IS *NOT* ESTABLISHED: that pinning `.rodata` always fails. It plainly does
+                // not — hundreds of programs were once DMA'd out of the executable and exactly one
+                // pin failed, deterministically, on the 8b and never on the 2b. Why that one is
+                // open. What is certain is that the whole class is avoidable for the price of a
+                // load-time copy, so the fix does not depend on the answer.
+                //
+                // So EVERY image is copied — the executable's raw bytes, an owned image, or a
+                // frame decoded in place — into the list's one staging mapping (`staged`,
+                // anonymous and page-aligned), each image starting on a flit, the host grid
+                // every pre-mapped send rides (a step's slot packs its runs on it too); the
+                // list's sends go out of it below, pinned once.
+                let t = Instant::now();
                 let len = op.code.init_binary.len();
+                let from = scratchy_target_spyre::lower_subtile_tape_to_superdsc::align128(
+                    staged.len() as u64,
+                ) as usize;
+                staged
+                    .resize(from + len)
+                    .map_err(|e| anyhow!("op {}: staging its {len} B image: {e}", op.label()))?;
+                match &op.code.init_binary {
+                    bundle::BakedImage::Raw(raw) => staged[from..].copy_from_slice(raw),
+                    bundle::BakedImage::Baked { images, row } => {
+                        crate::baked_image::decompress_into(images, *row, &mut staged[from..])
+                            .map_err(|e| anyhow!("op {}: {e}", op.label()))?
+                    }
+                }
+                // ⛔ THE PROGRAM'S OWN BYTES, NOT THE REGION'S PADDED EXTENT. `DevAddr::alloc`
+                // rounds up, so `addr.total_size()` can exceed the binary — sending that many bytes
+                // reads past its end. The pad needs no content: nothing executes past the program.
+                let dst = addr
+                    .window(ByteOffset(head), ByteSize(len as u64))
+                    .ok_or_else(|| anyhow!("program window at {head} B unaddressable"))?;
+                crossings[1] += t.elapsed();
+                // A group dxp compiled to a job plan alone carries no image, and has nothing to send.
                 if len > 0 {
-                    uploads.push(ProgUpload {
-                        image: &op.code.init_binary,
-                        at: addr
-                            .window(ByteOffset(head), ByteSize(len as u64))
-                            .ok_or_else(|| anyhow!("program window at {head} B unaddressable"))?,
-                        name: op.name(),
-                    });
+                    sends.push((from..from + len, dst));
                 }
                 op.addr = Some(addr);
             }
+            // ⭐ THE LIST'S IMAGES, PRE-MAPPED: the staging mapping pinned once, each image sent
+            // from the pin by its own window ([`H2dPin::send_window`]) — DMA'd where it lies, with
+            // no per-image pin and no shadow copy. The pin's guard synchronizes the stream before
+            // it unpins, and the sync below retires the sends before `staged` drops. Programs are
+            // uploaded once per list at load, so the sync costs nothing per step.
+            if !sends.is_empty() {
+                let t = Instant::now();
+                let pin = load
+                    .pin_h2d(self.card.mapper(), staged.mapped())
+                    .map_err(|e| anyhow!("program H2D: pinning the list's images: {e}"))?;
+                for (range, dst) in &sends {
+                    pin.send_window(dst, range.clone())
+                        .map_err(|e| anyhow!("program H2D: {e}"))?;
+                }
+                crossings[2] += t.elapsed();
+                let t = Instant::now();
+                load.synchronize()
+                    .map_err(|e| anyhow!("program H2D sync: {e}"))?;
+                crossings[3] += t.elapsed();
+            }
+            if d.prep_time {
+                for (name, secs) in [
+                    ("prog-alloc", crossings[0]),
+                    ("prog-stage", crossings[1]),
+                    ("prog-send", crossings[2]),
+                    ("prog-sync", crossings[3]),
+                ] {
+                    eprintln!(
+                        "[sdsc-prep-time] {name:<16} {sel:?} {:.3}s",
+                        secs.as_secs_f64()
+                    );
+                }
+            }
+            debug!(
+                "[sdsc-superdsc] program H2D {sel:?}: {} of {} op(s) sent, {} B staged",
+                sends.len(),
+                ops.len(),
+                staged.len(),
+            );
             Ok(())
         })();
         *self.list_mut(sel) = ops;
