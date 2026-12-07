@@ -463,10 +463,13 @@ impl NaxDequant {
     /// 261 / 255, 903 / 805, 1747 / 1569. At 64 rows it loses on the narrow shapes (GLM
     /// q_a 768 x 2048 53 / 81), so a bucket a 65-row request runs in keeps the loader.
     pub const PRODUCER_MIN_ROWS: u32 = 2 * NAX_QMM_TILE + 1;
-    /// Token x expert pairs of a bucket from which an expert GEMM's producer is measured to
-    /// win: below, the kernels run tens of microseconds and no ordering of the two separates
-    /// from the noise, so the loader runs there.
-    pub const PRODUCER_MIN_PAIRS: u32 = 2048;
+    /// Token x expert pairs of a bucket's smallest request from which an expert GEMM's
+    /// producer runs: the 65-token request of a top-4 router. Below, the kernels run tens of
+    /// microseconds and no ordering of the two separates from the noise, so the loader runs
+    /// there. GLM-4.7-Flash's 138 expert GEMMs of a 128-token prefill, ms loader / producer:
+    /// base M5 145.2 / 146.4, even; an M5 Max reads the whole prefill 3 ms of 70 slower on
+    /// the loader.
+    pub const PRODUCER_MIN_PAIRS: u32 = 4 * (NAX_QMM_TILE + 1);
 
     /// Whether an `n`-column, `k`-deep matmul is wide and deep enough for the producer.
     const fn tiles(n: u32, k: u32) -> bool {
@@ -484,9 +487,10 @@ impl NaxDequant {
         }
     }
 
-    /// The schedule for an expert GEMM over a bucket's `pairs` token x expert rows.
-    pub const fn for_pairs(pairs: u32, n: u32, k: u32) -> Self {
-        if pairs >= Self::PRODUCER_MIN_PAIRS && Self::tiles(n, k) {
+    /// The schedule for an expert GEMM in a bucket whose smallest request holds
+    /// `fewest_pairs` token x expert rows.
+    pub const fn for_pairs(fewest_pairs: u32, n: u32, k: u32) -> Self {
+        if fewest_pairs >= Self::PRODUCER_MIN_PAIRS && Self::tiles(n, k) {
             Self::Producer
         } else {
             Self::Loader
@@ -2123,7 +2127,7 @@ mod tests {
         );
         let pairs = NaxDequant::PRODUCER_MIN_PAIRS;
         assert_eq!(NaxDequant::for_pairs(pairs, n, k), NaxDequant::Producer);
-        assert_eq!(NaxDequant::for_pairs(pairs - 64, n, k), NaxDequant::Loader);
+        assert_eq!(NaxDequant::for_pairs(pairs - 1, n, k), NaxDequant::Loader);
         // The 512-row bucket: the producer's where its smallest request is past two tiles.
         let pick = |fewest| {
             pick_qmm_t_kernel(

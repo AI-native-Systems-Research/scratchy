@@ -9963,7 +9963,7 @@ fn lower_moe_step(
                 let codes = (b.quant.codes.format(), gs, bits);
                 let dequant = MetalCodes::of(b.quant.codes.format())
                     .nax
-                    .dequant(pairs, n_out, k_in);
+                    .dequant(at.fewest_rows.get() * b.top_k.0, n_out, k_in);
                 let nax = (at.is_nax && n_out.is_multiple_of(64))
                     .then(|| gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, codes))
                     .flatten();
