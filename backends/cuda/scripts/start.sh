@@ -19,7 +19,7 @@
 #   SHA             the full commit every scratchy run times: s3 builds it, and s1 and s2 pull its
 #                   image, models.sh's scratchy_image (SCRATCHY_IMAGE_REPO:<sha8>-<stem>)
 #   SCRATCHY_IMAGE_REPO  where that image was pushed (s1, s2 scratchy), e.g. quay.io/<you>/scratchy-cuda
-#   VLLM_VERSION (s3), VLLM_IMAGE (s1, s2)  default models.sh's
+#   VLLM_VERSION, VLLM_PIP (s3), VLLM_IMAGE (s1, s2)  default models.sh's
 #   DOWNLOADER_IMAGE (s1, s2) default python:3.12-slim;   CUDA_DEVEL_IMAGE (s3) default
 #                   nvidia/cuda:12.9.1-devel-ubuntu22.04
 #   REPO_URL        the repository s3 clones scratchy from
@@ -182,7 +182,7 @@ stamp weights_done' ;;
 stamp install_start
 export DEBIAN_FRONTEND=noninteractive
 { apt-get update -qq && apt-get install -y -qq python3-venv python3-pip &&
-  python3 -m venv /opt/vllm && /opt/vllm/bin/pip install "vllm==$VLLM_VERSION"; } > /results/install.log 2>&1 || fail install
+  python3 -m venv /opt/vllm && /opt/vllm/bin/pip install $VLLM_PIP; } > /results/install.log 2>&1 || fail install
 export PATH=/opt/vllm/bin:$PATH
 stamp install_done
 stamp weights_start
@@ -229,6 +229,8 @@ $1- name: SHA
 $1  value: "$SHA"
 $1- name: VLLM_VERSION
 $1  value: "$VLLM_VERSION"
+$1- name: VLLM_PIP
+$1  value: "$VLLM_PIP"
 $1- name: FEATURES
 $1  value: "$(scratchy_features)"
 EOF
