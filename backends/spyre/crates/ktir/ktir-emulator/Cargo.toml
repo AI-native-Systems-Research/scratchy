@@ -47,15 +47,21 @@ mkl = [
     "dep:blas-src",
     "blas-src/intel-mkl-dynamic-sequential",
 ]
-openblas = [
-    "dep:cblas-sys",
-    "dep:blas-src",
-    "blas-src/openblas",
-]
+# ⛔ OPENBLAS LINKS FROM THIS CRATE'S OWN build.rs — NO `openblas-src`, EVER. Both of
+# the crate-graph routes drag a TLS stack into every lockfile that resolves the edge:
+# `blas-src`'s `openblas` feature pulls `openblas-src` with its DEFAULT features
+# (`rustls`), and even naming features directly can't shed it — `openblas-build`
+# (openblas-src's build-dep) carries an unconditional `compile_error!` without a TLS
+# feature, and which provider `ureq/rustls` resolves is ureq's choice (ring at 3.5,
+# aws-lc-rs from 3.6), not ours. So `openblas-system` links the distro's OpenBLAS the
+# way `openblas-src`'s own `system` path does on Linux (its build.rs): a pkg-config
+# probe, falling back to a plain `cargo:rustc-link-lib=dylib=openblas` — cblas-sys is
+# pure FFI (`build = false`), so nothing else is needed. The from-source `openblas`
+# feature is gone with it: nothing builds OpenBLAS from source (CI's own comment —
+# minutes slower, needs gfortran), and it was the one feature that kept the
+# downloader chain reachable.
 openblas-system = [
-    "openblas",
-    "dep:openblas-src",
-    "openblas-src/system",
+    "dep:cblas-sys",
 ]
 optimizer = ["dep:ktir-optimizer"]
 
@@ -163,10 +169,13 @@ features = [
     "MTLResidencySet",
 ]
 
-[dependencies.openblas-src]
-version = "0.10"
-optional = true
-default-features = false
+# The system-OpenBLAS link probe (`openblas-system`): openblas-src's own `system`
+# path, in this crate's build.rs — see the feature comment above. Not optional:
+# build scripts can't cfg-gate an optional build-dep (features reach build.rs as
+# env vars only), and this is the same unconditional build-dep openblas-src
+# itself carried.
+[build-dependencies.pkg-config]
+version = "0.3"
 
 [dev-dependencies]
 serde_json = "1"

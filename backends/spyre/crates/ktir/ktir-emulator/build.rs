@@ -33,6 +33,21 @@ fn main() {
     if is_macos || feature_on {
         try_build_aot();
     }
+
+    link_system_openblas();
+}
+
+/// The `openblas-system` link — openblas-src's own `system` path on Linux, done
+/// here so no openblas-src/openblas-build edge (and its TLS downloader) exists
+/// in any lockfile: a pkg-config probe, falling back to a plain dylib link.
+/// `cblas-sys` is pure FFI (`build = false`), so these flags are all the link
+/// needs. On pkg-config success the probe has already emitted the flags.
+fn link_system_openblas() {
+    if std::env::var("CARGO_FEATURE_OPENBLAS_SYSTEM").is_ok()
+        && pkg_config::Config::new().probe("openblas").is_err()
+    {
+        println!("cargo:rustc-link-lib=dylib=openblas");
+    }
 }
 
 /// The shader sources (relative to the crate root). `include_str!` in metal.rs

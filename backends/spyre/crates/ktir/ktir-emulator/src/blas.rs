@@ -10,7 +10,7 @@
 //! - **macOS:** dispatches to Apple's `cblas_sgemm` (Accelerate, AMX-backed) by
 //!   default — Accelerate ships with the OS, so it's on with no feature flag.
 //! - **Linux / other:** a portable naive triple loop by default; enable a
-//!   provider feature (`openblas-system` / `mkl` / `blis` / `openblas`) to route
+//!   provider feature (`openblas-system` / `mkl` / `blis`) to route
 //!   through that library's `cblas_sgemm` instead.
 //!
 //! BLAS is deterministic and — since NumPy's matmul is itself BLAS-backed —
@@ -21,7 +21,7 @@
 /// the cross-platform default (and the parity oracle for the BLAS path).
 #[cfg(not(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 )))]
@@ -33,7 +33,7 @@ pub fn sgemm_rowmajor(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec
 /// macOS, or the selected provider — the cblas ABI is identical across them).
 #[cfg(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 ))]
@@ -87,7 +87,7 @@ pub fn naive_sgemm(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f3
 /// with `transB` (native, free) where available, else a naive loop.
 #[cfg(not(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 )))]
@@ -98,7 +98,7 @@ pub fn sgemm_rowmajor_bt(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> 
 /// `C(m×n) = A(m×k) · B(n×k)ᵀ` via `cblas_sgemm` with `transB = CblasTrans`.
 #[cfg(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 ))]
@@ -162,7 +162,7 @@ pub fn naive_sgemm_bt(m: usize, k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec
 /// BLAS path).
 #[cfg(not(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 )))]
@@ -175,7 +175,7 @@ pub fn sgemv_rowmajor(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
 /// `cblas_sgemv(RowMajor, CblasTrans, k, n, 1, B, lda=n, a, 1, 0, y, 1)`.
 #[cfg(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 ))]
@@ -223,7 +223,7 @@ pub fn naive_sgemv(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
 /// `aWᵀ` read directly, no weight transpose. Naive loop — portable default.
 #[cfg(not(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 )))]
@@ -236,7 +236,7 @@ pub fn sgemv_rowmajor_bt(k: usize, n: usize, a: &[f32], b: &[f32]) -> Vec<f32> {
 /// `cblas_sgemv(RowMajor, CblasNoTrans, n, k, 1, B, lda=k, a, 1, 0, y, 1)`.
 #[cfg(any(
     target_os = "macos",
-    feature = "openblas",
+    feature = "openblas-system",
     feature = "mkl",
     feature = "blis"
 ))]
@@ -328,7 +328,7 @@ mod tests {
     /// With a BLAS backend active, `cblas_sgemm` must agree with the naive oracle.
     #[cfg(any(
         target_os = "macos",
-        feature = "openblas",
+        feature = "openblas-system",
         feature = "mkl",
         feature = "blis"
     ))]
@@ -395,7 +395,7 @@ mod tests {
     /// naive GEMV oracle.
     #[cfg(any(
         target_os = "macos",
-        feature = "openblas",
+        feature = "openblas-system",
         feature = "mkl",
         feature = "blis"
     ))]
