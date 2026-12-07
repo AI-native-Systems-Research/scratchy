@@ -193,6 +193,12 @@ impl SeatWidth {
     pub(crate) fn slots(self) -> impl Iterator<Item = SeatSlot> {
         (0..self.get()).map(|i| SeatSlot { slot: i })
     }
+
+    /// The first of [`Self::slots`] — TOTAL: the width is non-zero by type. The slot a lone
+    /// tail on a packed rung picks in, its rows being the rung's first window.
+    pub(crate) fn first(self) -> SeatSlot {
+        SeatSlot { slot: 0 }
+    }
 }
 
 impl<'p> LaunchPicks<'p> {
@@ -235,9 +241,11 @@ pub(crate) enum Owed {
     /// A DECODE BATCH: per live row, in submit order, `(request id, launch slot)`
     /// — the drain owns each row's pick.
     Decode { rows: Vec<(RequestId, SeatSlot)> },
-    /// A PROMPT-FINAL PICK: one request's first generated token. The prompt's pool count
-    /// was set at submit (the chunk loop's KV-history law); the drain owns only the pick.
-    Prompt { id: RequestId },
+    /// A PROMPT-FINAL PICK: one request's first generated token, at `pick` — the launch's
+    /// own answer for a chunk on its own rung ([`OwedPick::One`]), its window's slot for a
+    /// lone tail on a packed rung ([`OwedPick::Slot`]). The prompt's pool count was set at
+    /// submit (the chunk loop's KV-history law); the drain owns only the pick.
+    Prompt { id: RequestId, pick: OwedPick },
     /// A WAVE'S TAILS: per tail, its request and its window's pick (a mid-prompt
     /// tail's is computed and never read — `None`). The tail's pool count was set
     /// at submit, with the wave's.
@@ -253,13 +261,13 @@ pub(crate) struct OwedTail {
 
 /// Which pick of its piece's launch an owed row's token is.
 #[derive(Clone, Copy)]
-enum PickOf {
+pub(crate) enum OwedPick {
     /// A launch slot the request's token comes back in — minted by the launch's
     /// own width (a decode batch's row, a wave's window).
     Slot(SeatSlot),
     /// The piece's one token, a prompt's first generated one
     /// ([`LaunchPicks::prompt_final`], the one rule — never restated here).
-    PromptFinal,
+    One,
 }
 
 impl Owed {
@@ -268,22 +276,22 @@ impl Owed {
     /// where the row owes a token, which pick of the launch it is. The one statement of the
     /// piece's rows: [`owe_piece`] lays them, and the landing reads them back
     /// ([`Self::owed_rows`]).
-    fn laid_rows(&self) -> impl Iterator<Item = (RequestId, Option<PickOf>)> + '_ {
+    fn laid_rows(&self) -> impl Iterator<Item = (RequestId, Option<OwedPick>)> + '_ {
         let (batch, prompt, wave): (&[(RequestId, SeatSlot)], _, &[OwedTail]) = match self {
             Owed::Decode { rows } => (rows, None, &[]),
-            Owed::Prompt { id } => (&[], Some(*id), &[]),
+            Owed::Prompt { id, pick } => (&[], Some((*id, *pick)), &[]),
             Owed::Wave { rows } => (&[], None, rows),
         };
         batch
             .iter()
-            .map(|&(id, slot)| (id, Some(PickOf::Slot(slot))))
-            .chain(prompt.map(|id| (id, Some(PickOf::PromptFinal))))
-            .chain(wave.iter().map(|t| (t.id, t.pick.map(PickOf::Slot))))
+            .map(|&(id, slot)| (id, Some(OwedPick::Slot(slot))))
+            .chain(prompt.map(|(id, pick)| (id, Some(pick))))
+            .chain(wave.iter().map(|t| (t.id, t.pick.map(OwedPick::Slot))))
     }
 
     /// Every laid row that owes a token: its row within the piece, its request, and which
     /// pick of the launch is its token.
-    fn owed_rows(&self) -> impl Iterator<Item = (usize, RequestId, PickOf)> + '_ {
+    fn owed_rows(&self) -> impl Iterator<Item = (usize, RequestId, OwedPick)> + '_ {
         self.laid_rows()
             .enumerate()
             .filter_map(|(row, (id, of))| of.map(|of| (row, id, of)))
@@ -297,8 +305,8 @@ impl Owed {
         picks: &'s LaunchPicks<'_>,
     ) -> impl Iterator<Item = (usize, RequestId, u32)> + 's {
         self.owed_rows().map(move |(row, id, of)| match of {
-            PickOf::Slot(slot) => (row, id, picks.pick(slot)),
-            PickOf::PromptFinal => (row, id, picks.prompt_final()),
+            OwedPick::Slot(slot) => (row, id, picks.pick(slot)),
+            OwedPick::One => (row, id, picks.prompt_final()),
         })
     }
 }

@@ -28,7 +28,7 @@
 //!
 //! ⭐ THE PROMPT-CHUNK TABLE, the same instrument over the prefill's own
 //! launches: every prompt chunk the card runs — a middle chunk (no suffix),
-//! the prompt-final chunk (its pick is read), a wave of tails on a packed
+//! the prompt-final chunk (its pick is read), continuation tails on a packed
 //! rung — clocks its own submit half and flushes it through
 //! [`record_chunk`], printed by [`chunk_segment_table`] as one table per
 //! chunk kind beside the decode table. The depth row counts CHUNK
@@ -130,8 +130,8 @@ pub struct CollectSegs {
 
 /// ⭐ THE PROMPT-CHUNK TABLE'S KIND — keyed by the launch's own facts, never by a
 /// model or a geometry: a chunk that runs no suffix and reads nothing back, the
-/// chunk that finishes its prompt (the suffix runs and its pick is read), and a
-/// wave of tails on a packed rung. The table prints one block per kind, so a
+/// chunk that finishes its prompt (the suffix runs and its pick is read), and
+/// continuation tails on a packed rung. The table prints one block per kind, so a
 /// kind that never ran is absent from the output by type, never as a zero row.
 ///
 /// `pub` for the same reason [`SubmitSegs`] states: the only caller is a
@@ -142,7 +142,8 @@ pub enum ChunkKind {
     Middle,
     /// The prompt-final chunk: the suffix runs and its pick is read in-call.
     Final,
-    /// A wave of continuation tails on a packed rung: one launch, `s` windows.
+    /// Continuation tails on a packed rung — a wave, or a lone tail the rung seats in fewer
+    /// baked rows: one launch, `s` windows.
     Packed,
 }
 
@@ -171,7 +172,7 @@ impl ChunkKind {
         match self {
             ChunkKind::Middle => "middle — no suffix runs, nothing read",
             ChunkKind::Final => "prompt-final — the suffix runs, its pick read",
-            ChunkKind::Packed => "a wave of tails on a packed rung",
+            ChunkKind::Packed => "continuation tails on a packed rung",
         }
     }
 

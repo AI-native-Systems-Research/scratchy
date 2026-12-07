@@ -506,9 +506,9 @@ impl Worker for SpyreWorker {
         // the whole wave when one rung holds it). One weight stream per launch, one readback
         // of `s` picks — request `r`'s own answer from window `r`. The wave runs WIDEST TAILS
         // FIRST so each group's rung is chosen by the widest tail it carries and the narrow
-        // leftovers pack on narrower rungs at higher counts. A wave of fewer than two is not
-        // a wave: a lone tail would pay `s − 1` empty windows for nothing, so it and every
-        // tail wider than every window run the solo chunk loop.
+        // leftovers pack on narrower rungs at higher counts. A lone tail, and every tail wider
+        // than every window, runs the chunk loop, whose one choice (`ChunkLadder::seat_for`)
+        // ranks the solo and the packed rungs by the same rule.
         #[cfg(feature = "spyre-hw")]
         {
             wave.sort_by_key(|t| std::cmp::Reverse(t.toks.len()));
@@ -516,7 +516,7 @@ impl Worker for SpyreWorker {
             while rest.len() >= 2 {
                 let widest = rest[0].toks.len();
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
-                let Some((rung, seats)) = sb.packed.packed_fill(widest, rest.len()) else {
+                let Some((rung, seats)) = sb.chunks.packed.packed_fill(widest, rest.len()) else {
                     break;
                 };
                 let sh = Shared {
@@ -526,8 +526,13 @@ impl Worker for SpyreWorker {
                 };
                 let SendnnSession::SuperDsc(sb) = &mut model.session;
                 let (group, tail) = rest.split_at(seats);
-                let piece =
-                    superdsc_forward_packed(&sh, &mut sb.packed, &mut sb.stage, rung, group)?;
+                let piece = superdsc_forward_packed(
+                    &sh,
+                    &mut sb.chunks.packed,
+                    &mut sb.stage,
+                    rung,
+                    group,
+                )?;
                 // ⭐ THE KV HISTORY AT SUBMIT (c4b) — one rule for every kind of step: each
                 // tail's forward reaches `start + toks.len()` positions, written here for
                 // the whole group whether the wave picks or only forwards (a readless wave
@@ -558,7 +563,7 @@ impl Worker for SpyreWorker {
                 rest = tail;
             }
             // Fewer than two left, or a tail wider than every window: every remaining tail
-            // runs the solo chunk loop, exactly as before — a selection, never a refusal.
+            // runs the chunk loop — a selection, never a refusal.
             for t in rest {
                 let req = requests
                     .get_mut(&t.id)

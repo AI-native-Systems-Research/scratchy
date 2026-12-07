@@ -73,7 +73,8 @@ pub(crate) enum StepSeat {
     Decode(RungId),
     /// The prompt-chunk ladder's rung — a prompt's first chunk, or a lone continuation.
     Chunk(ChunkSeat),
-    /// The packed ladder's rung — a wave of continuation tails.
+    /// The packed ladder's rung — a wave of continuation tails, or a lone one a packed rung
+    /// seats in fewer baked rows ([`ChunkLadder::seat_for`]).
     Prefix(PrefixRung),
 }
 
@@ -151,7 +152,8 @@ pub(crate) struct SuperDscBundle {
     /// the pool's statics, `paged_step::card_statics`), which every other session aliases.
     pub(crate) decode: SuperDscSession,
     /// ⭐ THE PROMPT-CHUNK LADDER — every rung a prompt chunk can run on, each its session and the
-    /// meta of the wiring cell that session was built from ([`ChunkLadder`]).
+    /// meta of the wiring cell that session was built from ([`ChunkLadder`]), the packed rungs a
+    /// wave of continuation tails runs on among them.
     pub(crate) chunks: ChunkLadder,
     /// DECODE BATCH LADDER `(seqs, session)`, ascending — one session per baked request count.
     ///
@@ -164,9 +166,6 @@ pub(crate) struct SuperDscBundle {
     /// programs and activations, not another copy of the model — exactly as the prefill ladder does.
     /// EMPTY ⇒ no ladder; every request runs its own forward, as before.
     pub(crate) decode_rungs: Vec<DecodeRung>,
-    /// ⭐ THE PACKED CONTINUATION RUNGS — a wave of continuation tails batched into one launch
-    /// ([`PrefixLadder`]). A lone chunk never runs here: its rung is [`Self::chunks`]'s.
-    pub(crate) packed: PrefixLadder,
     /// ⭐ THE WORLD'S STEP STAGE — the one place every session's step inputs live, for the step
     /// that sends them. Held here because this bundle is the world's one submitter: every
     /// session's submit borrows it by `&mut`, so no two steps pack at once. It lives as long as
@@ -289,6 +288,14 @@ impl ChunkFamily {
         }
     }
 
+    /// The baked rows of the rung `seat` names.
+    fn width_at(&self, seat: FamilySeat) -> usize {
+        match seat {
+            FamilySeat::Narrower(i) => self.narrower[i].width.count(),
+            FamilySeat::Widest => self.widest.width.count(),
+        }
+    }
+
     /// The baked widths, ascending.
     pub(crate) fn widths(&self) -> Vec<usize> {
         self.narrower
@@ -300,11 +307,40 @@ impl ChunkFamily {
 }
 
 /// ⭐ THE PROMPT-CHUNK LADDER — both families, each never empty: the rungs a prompt's first chunk
-/// runs on, and the prefix-capable rungs every later chunk runs on. [`Self::rung_for`] is the ONE
-/// place a chunk's rung is chosen: by its reach, then its rows.
+/// runs on, and the prefix-capable rungs every later chunk runs on, beside the packed
+/// prefix-capable rungs a wave of continuation tails runs on. [`Self::seat_for`] is the ONE place
+/// a lone chunk's rung is chosen: by its reach, then its rows.
 pub(crate) struct ChunkLadder {
     pub(crate) first: ChunkFamily,
     pub(crate) continuation: ChunkFamily,
+    pub(crate) packed: PrefixLadder,
+}
+
+/// ⭐ WHERE A LONE CHUNK RUNS — a rung of its reach's family, or a packed rung that seats it as
+/// its one tail ([`ChunkLadder::seat_for`], the one choice).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum LoneSeat {
+    Family(ChunkSeat),
+    Packed(PrefixRung),
+}
+
+/// ⭐ THE ONE SEAT RULE — how a prefix-capable rung of per-request `width` and `seqs` requests
+/// ranks for `live` continuation tails whose widest is `widest` rows: `None` when its window
+/// does not hold the widest tail, else by the tails it seats (more first), then its baked rows
+/// (fewer first), then its windows (fewer first). A wave's group ([`PrefixLadder::packed_fill`])
+/// and a lone chunk's rung ([`ChunkLadder::seat_for`]) both rank by this, so one rule seats a
+/// tail whether it arrives alone or with others.
+fn seat_rank(
+    width: usize,
+    seqs: usize,
+    widest: usize,
+    live: usize,
+) -> Option<(usize, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>)> {
+    (width >= widest).then_some((
+        seqs.min(live),
+        std::cmp::Reverse(width * seqs),
+        std::cmp::Reverse(seqs),
+    ))
 }
 
 /// Which rung of a [`ChunkFamily`] — a narrower one by its place, or the widest.
@@ -324,14 +360,27 @@ pub(crate) struct ChunkSeat {
 }
 
 impl ChunkLadder {
-    /// The rung a chunk starting at `start` with `left` rows still to run takes.
-    pub(crate) fn seat_for(&self, start: usize, left: usize) -> ChunkSeat {
+    /// The rung a chunk starting at `start` with `left` rows still to run takes: its reach's
+    /// family's ([`ChunkFamily::seat_for`]), unless it is a continuation a packed rung seats in
+    /// fewer baked rows by the one seat rule ([`seat_rank`]) — a lone tail is a wave of one. A
+    /// continuation family's narrowest rung can be far wider than a short tail; a packed rung whose
+    /// window holds the tail pads it to fewer rows.
+    pub(crate) fn seat_for(&self, start: usize, left: usize) -> LoneSeat {
         let reach = ChunkReach::of_start(start);
-        let seat = match reach {
-            ChunkReach::First => self.first.seat_for(left),
-            ChunkReach::Continuation => self.continuation.seat_for(left),
+        let family = match reach {
+            ChunkReach::First => &self.first,
+            ChunkReach::Continuation => &self.continuation,
         };
-        ChunkSeat { reach, seat }
+        let seat = family.seat_for(left);
+        let solo = ChunkSeat { reach, seat };
+        if reach == ChunkReach::Continuation
+            && let Some((packed, _)) = self.packed.packed_fill(left, 1)
+            && seat_rank(packed.width, packed.seqs, left, 1)
+                > seat_rank(family.width_at(seat), 1, left, 1)
+        {
+            return LoneSeat::Packed(packed);
+        }
+        LoneSeat::Family(solo)
     }
 
     /// The rung `seat` names.
@@ -344,8 +393,8 @@ impl ChunkLadder {
 }
 
 /// ⭐ THE PACKED CONTINUATION LADDER — the rungs a WAVE of continuation tails runs on, ascending by
-/// (width, seqs), every one packing at least two tails into one launch. A lone chunk is never one
-/// of these: its rung is [`ChunkLadder`]'s.
+/// (width, seqs), every one packing at least two tails into one launch. A lone chunk rides one
+/// only where [`ChunkLadder::seat_for`] seats it there.
 ///
 /// The field is private and [`Self::of_built`] is its only mint, so the entries are exactly the
 /// sessions that were BUILT from baked bundles; [`Self::packed_fill`] returns a [`PrefixRung`] naming
@@ -400,33 +449,28 @@ impl PrefixLadder {
         self.0.iter().map(|r| (r.width, r.seqs)).collect()
     }
 
-    /// ⭐ THE RUNG AND GROUP SIZE A WAVE'S NEXT GROUP RUNS ON — the packed rung that seats the
-    /// MOST tails of the `live` the wave still holds (capped at the rung's own `seqs`), at
-    /// `width` at least the widest tail's rows (every window pads its own tail to its rung's
-    /// width). Product ties break toward the smaller rung, then the smaller count — the fewest
-    /// padded windows — so when ONE rung holds the whole wave this is that rung exactly (the
-    /// smallest product holding both halves). A wave larger than every rung FILLS RUNGS: the
-    /// caller launches group after group, widest tails first, and no tail waits on the whole
-    /// wave fitting one rung. `None` when no packed rung seats even two tails at the widest
-    /// tail's width (a tail wider than every window); the caller then runs the tails as solo
-    /// chunks (a selection, never a refusal).
+    /// ⭐ THE RUNG AND GROUP SIZE A WAVE'S NEXT GROUP RUNS ON — the packed rung the one seat rule
+    /// ([`seat_rank`]) ranks first: the one that seats the MOST tails of the `live` the wave still
+    /// holds (capped at the rung's own `seqs`), at `width` at least the widest tail's rows (every
+    /// window pads its own tail to its rung's width), product ties toward the smaller rung, then
+    /// the smaller count — the fewest padded windows — so when ONE rung holds the whole wave this
+    /// is that rung exactly (the smallest product holding both halves). A wave larger than every
+    /// rung FILLS RUNGS: the caller launches group after group, widest tails first, and no tail
+    /// waits on the whole wave fitting one rung. `None` when no packed window holds the widest
+    /// tail; the caller then runs the tails as lone chunks (a selection, never a refusal).
     pub(crate) fn packed_fill(
         &self,
         max_tail_width: usize,
         live: usize,
     ) -> Option<(PrefixRung, usize)> {
-        let (index, rung) = self
+        let (_, index, rung) = self
             .0
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.seqs > 1 && r.width >= max_tail_width)
-            .max_by_key(|(_, r)| {
-                (
-                    r.seqs.min(live),
-                    std::cmp::Reverse(r.width * r.seqs),
-                    std::cmp::Reverse(r.seqs),
-                )
-            })?;
+            .filter_map(|(i, r)| {
+                seat_rank(r.width, r.seqs, max_tail_width, live).map(|rank| (rank, i, r))
+            })
+            .max_by_key(|(rank, ..)| *rank)?;
         Some((
             PrefixRung {
                 index,
@@ -458,7 +502,7 @@ impl SuperDscBundle {
         match seat {
             StepSeat::Decode(r) => self.decode_seat(r).sess,
             StepSeat::Chunk(c) => &mut self.chunks.rung(c).sess,
-            StepSeat::Prefix(r) => self.packed.packed_parts(r).1,
+            StepSeat::Prefix(r) => self.chunks.packed.packed_parts(r).1,
         }
     }
 
@@ -506,5 +550,37 @@ impl SuperDscBundle {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod seat_rank_tests {
+    use super::seat_rank;
+
+    /// A lone 50-row tail: the packed `(64, 2)` rung bakes 128 rows, the solo 256 rung 256, so the
+    /// one rule seats it packed.
+    #[test]
+    fn a_short_lone_tail_takes_the_packed_rung_of_fewer_rows() {
+        assert!(seat_rank(64, 2, 50, 1) > seat_rank(256, 1, 50, 1));
+    }
+
+    /// A lone 107-row tail: the smallest packed window that holds it is `(128, 2)`, 256 rows, the
+    /// solo 256 rung's own count; the tie breaks toward the fewer windows, the solo rung.
+    #[test]
+    fn a_tie_in_rows_keeps_the_fewer_windows() {
+        assert!(seat_rank(256, 1, 107, 1) > seat_rank(128, 2, 107, 1));
+    }
+
+    /// A window narrower than the widest tail seats nothing.
+    #[test]
+    fn a_window_narrower_than_the_tail_ranks_none() {
+        assert_eq!(seat_rank(64, 2, 65, 1), None);
+    }
+
+    /// A wave ranks by the tails a rung seats before its rows: two tails take `(64, 2)` over the
+    /// solo 64 rung's one.
+    #[test]
+    fn a_wave_seats_the_most_tails_first() {
+        assert!(seat_rank(64, 2, 50, 2) > seat_rank(64, 1, 50, 2));
     }
 }

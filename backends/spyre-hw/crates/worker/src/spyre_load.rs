@@ -2627,9 +2627,8 @@ impl SpyreWorker {
                     let ps = adopted.unwrap_or_else(|m| panic!("{m}"));
                     info!(
                         "[spyre-worker] sendnn: prefix-capable prefill session ready (w={}, s={}, \
-                         bundle {}) — a lone continuation chunk runs on the smallest solo rung \
-                         that holds it, a wave of tails on the smallest packed product that holds \
-                         them",
+                         bundle {}) — continuation tails, alone or a wave, run on the rung that \
+                         seats the most of them in the fewest baked rows, solo and packed alike",
                         job.pmq, job.seqs, job.rcode.fp
                     );
                     ps
@@ -2659,7 +2658,6 @@ impl SpyreWorker {
                         });
                     }
                 }
-                let packed = PrefixLadder::of_built(prefix_built);
                 // ⭐ BOTH FAMILIES, NEVER EMPTY BY TYPE — the first-chunk family is the anchor and the
                 // ladder's wider rungs, the continuation family its narrowest and its wider ones.
                 let chunks = ChunkLadder {
@@ -2678,15 +2676,17 @@ impl SpyreWorker {
                         )?,
                         rest: continuation_wider,
                     }),
+                    packed: PrefixLadder::of_built(prefix_built),
                 };
                 info!(
                     "[spyre-worker] sendnn: CHUNK ladder — first {:?}, continuation {:?}, packed {:?} \
                      (a chunk runs on the smallest rung of its reach that holds the rows it has \
-                     left; a wave of k tails on the smallest packed product holding its widest \
-                     tail and k)",
+                     left, a continuation tail on a packed rung where that holds it in fewer \
+                     baked rows; a wave of k tails on the smallest packed product holding its \
+                     widest tail and k)",
                     chunks.first.widths(),
                     chunks.continuation.widths(),
-                    packed.pairs(),
+                    chunks.packed.pairs(),
                 );
                 // ── DECODE BATCH LADDER: one session per baked request count ──
                 // Same construction as the prefill ladder: each rung aliases the decode session's
@@ -2768,7 +2768,6 @@ impl SpyreWorker {
                     decode: ss,
                     decode_rungs: decode_ladder,
                     chunks,
-                    packed,
                     stage,
                 };
                 SendnnSession::SuperDsc(sb)
