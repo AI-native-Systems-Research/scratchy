@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 
-@forward
+@forward(workloads=[1, 2, 4, 8, 64, 256, 512, 1024, 2048, 4096])
 def glm4_moe_lite_mtp():
     embeds = rmsnorm(embed(input_ids, embed_tokens), enorm)
     hidden = rmsnorm(target_hidden, hnorm)

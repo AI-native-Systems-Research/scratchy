@@ -822,10 +822,11 @@ impl NaxLoader {
         }
     }
 
-    /// The W dequant schedule of an `m × k` by `k × n` expert GEMM.
-    pub const fn dequant(self, m: u32, n: u32, k: u32) -> NaxDequant {
+    /// The W dequant schedule of an expert GEMM in a bucket whose smallest request holds
+    /// `fewest_pairs` token x expert rows.
+    pub const fn dequant(self, fewest_pairs: u32, n: u32, k: u32) -> NaxDequant {
         match self {
-            Self::Block => NaxDequant::for_shape(m, n, k),
+            Self::Block => NaxDequant::for_pairs(fewest_pairs, n, k),
             Self::Producer => NaxDequant::Producer,
         }
     }

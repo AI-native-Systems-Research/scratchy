@@ -326,6 +326,7 @@ fn affine_qmm_t_aligned_b4_bf16_matches_cpu_reference() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -382,6 +383,7 @@ fn affine_qmm_t_unaligned_b4_bf16_matches_cpu_reference() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -439,6 +441,7 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_q_proj_prefill_shape() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -489,6 +492,7 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_kv_proj_prefill_shape() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -539,6 +543,7 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_gate_up_prefill_shape() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -588,6 +593,7 @@ fn affine_qmm_t_b4_bf16_llama_3_2_1b_down_proj_prefill_shape() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -642,6 +648,7 @@ fn affine_qmm_t_splitk_b4_bf16_matches_cpu_reference() {
 
     let expected_kernel = pick_qmm_t_kernel(
         m as u32,
+        std::num::NonZeroU32::new(m as u32).expect("rows"),
         n as u32,
         k as u32,
         1,
@@ -880,6 +887,7 @@ fn affine_qmm_t_b4_offset8_codes_match_cpu_reference() {
         QmmTKernel::Standard,
         pick_qmm_t_kernel(
             m as u32,
+            std::num::NonZeroU32::new(m as u32).expect("rows"),
             n as u32,
             k as u32,
             1,

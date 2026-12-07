@@ -1132,7 +1132,7 @@ fn mla_own_rows(
         super::kernel_constants::MlaCacheConstants,
     ),
     (values, keys): (SourceIx, SourceIx),
-    bucket_m: u32,
+    (bucket_m, fewest_rows): (u32, std::num::NonZeroU32),
     layer_offset: u32,
     lse_at: u32,
     moe_scratch_bytes: &mut u32,
@@ -1256,7 +1256,12 @@ fn mla_own_rows(
     let (bits, group_size) = f.values.format();
     let v_kernel = match nax {
         Some(_) => QmmTKernel::from(pick_qmm_t_batch_kernel(
-            bucket_m, head, latent, group_size, true,
+            bucket_m,
+            fewest_rows,
+            head,
+            latent,
+            group_size,
+            true,
         )),
         None => QmmTKernel::Standard,
     };
@@ -3847,8 +3852,16 @@ fn lower_one(
                 // metal_nax.h's dequantize), and 2-bit likewise
                 // (`_b_2_`: 4 codes per byte, none straddling).
                 // SplitK stays b4-only: the picker takes it only for an int4 width.
-                let kernel =
-                    pick_qmm_t_kernel(bucket_m, n_v, k_v, /*B=*/ 1, group, width_bits, is_nax);
+                let kernel = pick_qmm_t_kernel(
+                    bucket_m,
+                    fewest_rows,
+                    n_v,
+                    k_v,
+                    /*B=*/ 1,
+                    group,
+                    width_bits,
+                    is_nax,
+                );
                 let (library, function) = qmm_t_symbol(p, profile, kernel, width_bits, group, n_v);
                 // The matrix unit's int8 lane: a pre-pass quantizes the activations per
                 // (row, 64-chunk) into the shared scratch, then the GEMM multiplies them against
@@ -3873,7 +3886,15 @@ fn lower_one(
                             kernel.simdgroups(),
                         )
                     }),
-                    8 if int8_lane
+                    // W8A8 takes the loader's shapes only: its multiply is ~1.5x bf16's, but each
+                    // 64-deep chunk's scales cost a float rescale of every output, which the
+                    // loader's dequant between barriers matches and the producer's overlapped one
+                    // does not. Base M5, µs W8A8 / loader / producer: gpt-oss q 4096 x 2880, 512 rows 924 /
+                    // 939 / 845, 2048 rows 3691 / 3563 / 3284; o 2880 x 4096, 512 rows 908 / 960 /
+                    // 853, 2048 rows 3718 / 3622 / 3340; GLM-4.7-Flash q_b 5120 x 768 (12 K steps,
+                    // the loader's) 2048 rows 1121 / 1161 / 1085.
+                    8 if kernel == QmmTKernel::Nax(NaxDequant::Loader)
+                        && int8_lane
                         && codes == super::kernel_constants::AffineCodes::AsWritten
                         && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
                     {
@@ -6171,7 +6192,15 @@ fn lower_one(
         I::SliceCols(input, out, offset, in_width, width) => {
             slice_cols_command(p, *input, *out, *offset, *in_width, *width, eff_m, bucket_m)
         }
-        I::HeadMatmul(hm) => lower_head_matmul(p, profile, hm, w, eff_m, bucket_m, layer_offset)?,
+        I::HeadMatmul(hm) => lower_head_matmul(
+            p,
+            profile,
+            hm,
+            w,
+            eff_m,
+            (bucket_m, fewest_rows),
+            layer_offset,
+        )?,
         I::MlaRopeQ(Slot(q), Slot(out), mla) => {
             let threads = mla_row_threads(mla.q_head());
             LoweredCommand {
@@ -6300,8 +6329,15 @@ fn lower_one(
                 splitk_scratch_bytes,
             )?;
             let unembedding = f.unembedding();
-            let unembed =
-                lower_head_matmul(p, profile, &unembedding, w, eff_m, bucket_m, layer_offset)?;
+            let unembed = lower_head_matmul(
+                p,
+                profile,
+                &unembedding,
+                w,
+                eff_m,
+                (bucket_m, fewest_rows),
+                layer_offset,
+            )?;
             let cache = mla_cache(p, attention_blocks_per_chunk(chunked))?;
             let own = mla_own_rows(
                 p,
@@ -6310,7 +6346,7 @@ fn lower_one(
                 (latent, k_pe, q, f.unembed.output.0),
                 (*mla, kv_layer, cache),
                 (values, keys),
-                bucket_m,
+                (bucket_m, fewest_rows),
                 layer_offset,
                 lse_at,
                 moe_scratch_bytes,
@@ -7519,7 +7555,7 @@ fn lower_head_matmul(
     hm: &crate::tape::step::HeadMatmul,
     w: RowSources<'_>,
     eff_m: u32,
-    bucket_m: u32,
+    (bucket_m, fewest_rows): (u32, std::num::NonZeroU32),
     layer_offset: u32,
 ) -> Result<LoweredCommand, LoweringError> {
     use crate::tape::step::HeadWeight;
@@ -7539,7 +7575,12 @@ fn lower_head_matmul(
         // one.
         let is_nax = crate::targets::is_nax_capable(profile.generation);
         let kernel = QmmTKernel::from(pick_qmm_t_batch_kernel(
-            bucket_m, n_head, k, group_size, is_nax,
+            bucket_m,
+            fewest_rows,
+            n_head,
+            k,
+            group_size,
+            is_nax,
         ));
         let (tg, tpg) = qmm_t_dispatch_shape(kernel, bucket_m, n_head, heads);
         let (library, function) = qmm_t_symbol(p, Some(profile), kernel, bits, group_size, n_head);
@@ -9917,12 +9958,12 @@ fn lower_moe_step(
                 // bits=3 rides NAX like 4/8: the loader's index math is
                 // bits=3-exact and metal_nax.h carries the dequantize
                 // branch; bits=2 likewise (4 codes per byte).
-                // Rows the experts multiply: the bucket's token × expert pairs.
-                let pairs = at.bucket_m * b.top_k.0;
                 let codes = (b.quant.codes.format(), gs, bits);
-                let dequant = MetalCodes::of(b.quant.codes.format())
-                    .nax
-                    .dequant(pairs, n_out, k_in);
+                let dequant = MetalCodes::of(b.quant.codes.format()).nax.dequant(
+                    at.fewest_rows.get() * b.top_k.0,
+                    n_out,
+                    k_in,
+                );
                 let nax = (at.is_nax && n_out.is_multiple_of(64))
                     .then(|| gather_qmm_t_nax_symbol(dequant, dtype, scale_dtype, codes))
                     .flatten();
