@@ -1384,6 +1384,29 @@ fn emit_superdsc_wiring(
             }
         })
         .collect();
+    // ⭐ THE BANK PADS — the wiring's own list (`BundleWiring::bank_pads`, the placement's reading of
+    // each bank), each extent a `NonZeroU32` literal the constant evaluation mints.
+    let bank_pad_toks = gk
+        .bank_pads
+        .iter()
+        .map(|(id, rows)| {
+            let nz = |v: std::num::NonZeroU32| {
+                let v = u32l(v.get());
+                quote! { ::core::num::NonZeroU32::new(#v).unwrap() }
+            };
+            let id = u32l(*id);
+            let experts = nz(rows.experts());
+            let [s0, s1] = rows.stated().map(nz);
+            let [t0, t1] = rows.staged().map(nz);
+            quote! {
+                (#id, ::scratchy_target_spyre::wiring::BankRows::new(
+                    #experts,
+                    [#s0, #s1],
+                    [#t0, #t1],
+                ).unwrap())
+            }
+        })
+        .collect::<Vec<_>>();
     // ⭐ THE LOAD-TIME CONSTANTS — straight off the bake's own one derivation
     // (`load_consts_of_ir`, the same list the numeric gate stages), never
     // recomputed here: each entry is `(tid, kind)` and the KIND names the
@@ -1506,6 +1529,7 @@ fn emit_superdsc_wiring(
                 );
                 PADS
             },
+            bank_pads: &[#(#bank_pad_toks),*],
             load_consts: &[#(#load_const_toks),*],
             sample_seat: #sample_seat_tok,
             phase: #phase_tok,
@@ -1525,6 +1549,8 @@ struct BootFacts {
     /// Per source: `Some(is_gemm)` for a weight the binding stages
     /// ([`crate::weights::weight_sources`]).
     weights: Vec<Option<bool>>,
+    /// The banks staged wider than their checkpoint, as the wiring's `bank_pads` states them.
+    banks: Vec<(u32, scratchy_target_spyre::wiring::BankRows)>,
 }
 
 impl BootFacts {
@@ -1543,42 +1569,51 @@ impl BootFacts {
                 .into_iter()
                 .map(|s| s.map(|s| s.is_gemm))
                 .collect(),
+            banks: gk.bank_pads.clone(),
         }
     }
 }
 
 /// One staged weight's boot, as the bake states it: the source, its whole checkpoint elements,
 /// and what every rank's walk composes of — the slice law over the bytes' own order and the
-/// shape they sit in, the padded share, the retile and the device step.
+/// shape they sit in, a bank's staging of that share, the padded share, the retile and the
+/// device step.
 struct BootInputs {
     id: u32,
     elems: usize,
     shard: scratchy_target_spyre::wiring::SourceShard,
     shape: (u32, u32),
+    /// A bank staged wider than its checkpoint: its share box stepped as its kernel binds it
+    /// ([`scratchy_target_spyre::wiring::bank_box`]).
+    bank: Option<scratchy_target_spyre::wiring::BankRows>,
     padded: (usize, std::num::NonZeroUsize),
     axes: Vec<(u64, u64)>,
     step: scratchy_target_spyre::boot_walk::DeviceStep,
 }
 
 impl BootInputs {
-    /// Rank `r`'s walk, composed by the walk's own law.
+    /// Rank `r`'s walk, composed by the walk's own law, over its share box as the kernel binds it.
     fn walk<T: scratchy_target_spyre::bundle_code::collective::World>(
         &self,
         r: scratchy_target_spyre::bundle_code::collective::Rank<T>,
-    ) -> Result<
-        scratchy_target_spyre::boot_walk::BootWalk,
-        scratchy_target_spyre::boot_walk::WalkRefusal,
-    > {
+    ) -> Result<scratchy_target_spyre::boot_walk::BootWalk, String> {
         use scratchy_target_spyre::boot_walk::{BootWalk, PaddedShare};
+        let share = self.shard.share_box(
+            scratchy_target_spyre::wiring::SourceShape::lit(self.shape.0, self.shape.1),
+            r,
+        );
+        let share = match &self.bank {
+            Some(bank) => scratchy_target_spyre::wiring::bank_box(bank, share)
+                .map_err(|e| format!("its bank does not stage: {e:?}"))?,
+            None => share,
+        };
         BootWalk::compose(
-            self.shard.share_box(
-                scratchy_target_spyre::wiring::SourceShape::lit(self.shape.0, self.shape.1),
-                r,
-            ),
+            share,
             PaddedShare::new(self.padded.0, self.padded.1),
             scratchy_target_spyre::stage_weight::RetileWalk { axes: &self.axes },
             self.step,
         )
+        .map_err(|e| e.to_string())
     }
 
     /// Rank `rank`'s walk as the static states it: the same composition, const-evaluated in the
@@ -1616,14 +1651,34 @@ impl BootInputs {
                 quote! { ::scratchy_target_spyre::boot_walk::DeviceStep::Sen16 { fold: #fold } }
             }
         };
+        let share = quote! {
+            #shard.share_box(
+                ::scratchy_target_spyre::wiring::SourceShape::lit(#r, #c),
+                ::scratchy_target_spyre::bundle_code::collective::Rank::<
+                    ::scratchy_target_spyre::bundle_code::collective::Build,
+                >::baked(#rank),
+            )
+        };
+        // A bank's share stepped as its kernel binds it: the step `wiring::bank_box` takes, over
+        // the bank's row groups.
+        let share = match &self.bank {
+            Some(bank) => {
+                let [e, s, t] = bank.row_groups().map(|v| {
+                    let v = u32l(v.get());
+                    quote! { ::core::num::NonZeroU32::new(#v).unwrap() }
+                });
+                quote! {
+                    match #share.staged(#e, #s, #t) {
+                        ::core::result::Result::Ok(b) => b,
+                        ::core::result::Result::Err(_) => panic!("a baked bank does not stage"),
+                    }
+                }
+            }
+            None => share,
+        };
         quote! {
             match ::scratchy_target_spyre::boot_walk::BootWalk::compose(
-                #shard.share_box(
-                    ::scratchy_target_spyre::wiring::SourceShape::lit(#r, #c),
-                    ::scratchy_target_spyre::bundle_code::collective::Rank::<
-                        ::scratchy_target_spyre::bundle_code::collective::Build,
-                    >::baked(#rank),
-                ),
+                #share,
                 ::scratchy_target_spyre::boot_walk::PaddedShare::new(
                     #rows,
                     match ::core::num::NonZeroUsize::new(#width) {
@@ -1778,9 +1833,27 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
         // The share in its bytes' own order, and the padded share the device rows walk: a gemm
         // weight's `[n, k]` widened to the device width on `n` (`DeviceWidth::for_pointwise`,
         // the emitter's own law) and to its fp8 stick on `k` when the wiring pads it; any other
-        // weight's `[rows, cols]` as it is. The pad is zero, which the contraction makes inert.
-        let (local, padded_rows, width) = match disk {
-            DiskOrder::GemmTransposed => (
+        // weight's `[rows, cols]` as it is, a bank staged wider than its checkpoint at the
+        // `[rows, cols]` its kernel binds (its share stepped to the same, `BootInputs::walk`). The
+        // pad is zero, which the contraction makes inert.
+        let bank = facts
+            .banks
+            .iter()
+            .find(|&&(tid, _)| tid == id)
+            .map(|&(_, b)| b);
+        let (local, padded_rows, width) = match (disk, bank) {
+            (DiskOrder::GemmTransposed, Some(_)) => refuse(
+                stem,
+                format!(
+                    "weight {place} is a bank staged wider than its checkpoint and a gemm weight, \
+                     whose transposed bytes no bank staging reads"
+                ),
+            ),
+            (DiskOrder::Logical, Some(b)) => {
+                let (r, c) = b.staged_shape();
+                ((rows, cols), r as usize, c.get() as usize)
+            }
+            (DiskOrder::GemmTransposed, None) => (
                 (cols, rows),
                 DeviceWidth::for_pointwise(cols as u32).get() as usize,
                 match facts.pads.get(at) {
@@ -1789,7 +1862,7 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
                     None => refuse(stem, format!("weight {place} has no row pad in the wiring")),
                 },
             ),
-            DiskOrder::Logical => ((rows, cols), rows, cols),
+            (DiskOrder::Logical, None) => ((rows, cols), rows, cols),
         };
         let width = std::num::NonZeroUsize::new(width)
             .unwrap_or_else(|| refuse(stem, format!("weight {place} has no columns")));
@@ -1850,6 +1923,7 @@ fn boot_traversal<T: scratchy_target_spyre::bundle_code::collective::Tp>(
             elems: whole.0 as usize * whole.1 as usize,
             shard,
             shape: (shape.rows.len(), shape.cols.len()),
+            bank,
             padded: (padded_rows, width),
             axes,
             step,

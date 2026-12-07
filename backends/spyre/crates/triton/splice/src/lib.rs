@@ -3089,28 +3089,202 @@ impl RoutedBlockGeometry {
         u64::from(self.tokens) * u64::from(self.top_k) <= u64::from(self.experts)
     }
 
+    /// ⭐ THE INTERMEDIATE THE BLOCK IS BOUND AT — the model's `inter`, or the wider width a
+    /// gathered contraction of the gate bank splits over the cores at
+    /// ([`ktir_core::ddl_binds::gathered_column_width`]) when the gathered kernel bound there reads
+    /// its gate in more entries than at `inter` (its column blocks: the split pass's own claim,
+    /// never restated here). The entries are the rows the gathered kernel's own gathers of the gate
+    /// bank state. Both forms bind it, for both read the one bank: the gate and up blocks' columns
+    /// past `inter` and the down blocks' rows past it are zero weights, inert to every contraction
+    /// they enter (a pad column's gate and up are 0, `gelu(0) · 0 = 0`, and `0 · w` adds 0 to the
+    /// down).
+    pub fn bound_inter(&self) -> Result<u32, String> {
+        let gate_rows = |inter: u32| {
+            let gathered = RoutedBlockGeometry { tokens: 1, ..*self };
+            let k = routed_block_kernel_at(gathered, inter)?;
+            let module = compile_kernel(k.src, &k.spec, &[1])?;
+            let at = ROUTED_BLOCK_OPERANDS
+                .iter()
+                .position(|&o| o == RoutedOperand::Gate)
+                .ok_or("the block states no gate operand")?;
+            gathered_rows(&module, at)
+        };
+        let (entries, word) = gate_rows(self.inter)?;
+        let width = ktir_core::ddl_binds::gathered_column_width(entries, self.inter, word)
+            .ok_or_else(|| {
+                format!(
+                    "the block at {self:?}: a gathered contraction of {entries} entries over a \
+                     {}-wide gate binds at no whole-stick width",
+                    self.inter
+                )
+            })?;
+        if width == self.inter || gate_rows(width)?.0 <= entries {
+            return Ok(self.inter);
+        }
+        Ok(width)
+    }
+
     /// The `[k, n]` kernel block one expert's row of the bank at `op` holds — its projection's
-    /// contraction, `x · Wᵀ` over `W [n, k]`: the gate and up `[inter, hidden]`, the down
-    /// `[hidden, inter]`. `None` for an operand that is no bank.
+    /// contraction, `x · Wᵀ` over `W [n, k]` at the bound intermediate ([`Self::bound_inter`]).
+    /// `None` for an operand that is no bank.
     pub fn bank_block(
         &self,
         op: RoutedOperand,
+    ) -> Result<Option<(std::num::NonZeroU32, std::num::NonZeroU32)>, String> {
+        Ok(self.block_at(op, self.bound_inter()?))
+    }
+
+    /// ⭐ EACH BANK'S ROWS, AS THE CHECKPOINT STATES THEM AND AS THE KERNEL BINDS THEM — one
+    /// expert's `[n, k]` disk rows at the stated intermediate and at the bound one
+    /// ([`Self::bank_block`]), `experts` of them. `None` for an operand that is no bank.
+    pub fn bank_rows(&self, op: RoutedOperand) -> Result<Option<BankRows>, String> {
+        let bound = self.bound_inter()?;
+        let disk = |b: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>| b.map(|(k, n)| [n, k]);
+        let experts = std::num::NonZeroU32::new(self.experts);
+        let (Some(experts), Some(stated), Some(staged)) = (
+            experts,
+            disk(self.block_at(op, self.inter)),
+            disk(self.block_at(op, bound)),
+        ) else {
+            return Ok(None);
+        };
+        BankRows::new(experts, stated, staged).map(Some).ok_or_else(|| {
+            format!(
+                "the block at {self:?}: `{}` binds {staged:?} rows an expert, narrower than its \
+                 stated {stated:?}",
+                op.name()
+            )
+        })
+    }
+
+    /// The one block law: the gate and up `[hidden, inter]`, the down `[inter, hidden]`, as `[k, n]`
+    /// at the intermediate `inter`.
+    fn block_at(
+        &self,
+        op: RoutedOperand,
+        inter: u32,
     ) -> Option<(std::num::NonZeroU32, std::num::NonZeroU32)> {
         let (k, n) = match op {
-            RoutedOperand::Gate | RoutedOperand::Up => (self.hidden, self.inter),
-            RoutedOperand::Down => (self.inter, self.hidden),
+            RoutedOperand::Gate | RoutedOperand::Up => (self.hidden, inter),
+            RoutedOperand::Down => (inter, self.hidden),
             RoutedOperand::X
             | RoutedOperand::RouterLogits
             | RoutedOperand::PerExpertScale
             | RoutedOperand::Out => return None,
         };
-        Some((std::num::NonZeroU32::new(k)?, std::num::NonZeroU32::new(n)?))
+        std::num::NonZeroU32::new(k).zip(std::num::NonZeroU32::new(n))
+    }
+}
+
+/// ⭐ A BANK'S ROWS: `experts` groups of one expert's `[rows, cols]` disk rows, `stated` as the
+/// checkpoint holds them and `staged` as the kernel binds them ([`RoutedBlockGeometry::bank_rows`]).
+/// The staged rows widen the stated ones with zeros — the zero pad the bound intermediate takes, inert
+/// through the block's activation and its down contraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BankRows {
+    experts: std::num::NonZeroU32,
+    stated: [std::num::NonZeroU32; 2],
+    staged: [std::num::NonZeroU32; 2],
+}
+
+impl BankRows {
+    /// The bank of `experts` experts' `stated` rows staged as `staged` — `None` where a staged
+    /// extent is narrower than its stated one: the staged rows HOLD the stated ones, so every copy
+    /// of a stated row lands inside its staged one.
+    pub const fn new(
+        experts: std::num::NonZeroU32,
+        stated: [std::num::NonZeroU32; 2],
+        staged: [std::num::NonZeroU32; 2],
+    ) -> Option<BankRows> {
+        if staged[0].get() < stated[0].get() || staged[1].get() < stated[1].get() {
+            return None;
+        }
+        Some(BankRows {
+            experts,
+            stated,
+            staged,
+        })
+    }
+
+    /// How many experts' rows the bank holds.
+    pub fn experts(&self) -> std::num::NonZeroU32 {
+        self.experts
+    }
+
+    /// One expert's `[rows, cols]` disk rows, as the checkpoint states them.
+    pub fn stated(&self) -> [std::num::NonZeroU32; 2] {
+        self.stated
+    }
+
+    /// One expert's `[rows, cols]` disk rows, as the kernel binds them — at least the stated ones.
+    pub fn staged(&self) -> [std::num::NonZeroU32; 2] {
+        self.staged
+    }
+
+    /// The bank's rows as groups: `[experts, stated rows, staged rows]`, one group an expert — the
+    /// numbers a share box is staged by.
+    pub fn row_groups(&self) -> [std::num::NonZeroU32; 3] {
+        [self.experts, self.stated[0], self.staged[0]]
+    }
+
+    /// The whole bank's `(rows, cols)` over one expert's `[rows, cols]`: `experts` blocks of them,
+    /// stacked, over one expert's columns.
+    fn stacked(&self, [rows, cols]: [std::num::NonZeroU32; 2]) -> (u64, std::num::NonZeroU32) {
+        (u64::from(self.experts.get()) * u64::from(rows.get()), cols)
+    }
+
+    /// The whole bank's `(rows, cols)` as the checkpoint states it.
+    pub fn stated_shape(&self) -> (u64, std::num::NonZeroU32) {
+        self.stacked(self.stated)
+    }
+
+    /// The whole bank's `(rows, cols)` as the kernel binds it.
+    pub fn staged_shape(&self) -> (u64, std::num::NonZeroU32) {
+        self.stacked(self.staged)
+    }
+
+    /// The bank's staged elements: its [`BankRows::staged_shape`]'s rows times its columns.
+    pub fn staged_elems(&self) -> u64 {
+        let (rows, cols) = self.staged_shape();
+        rows * u64::from(cols.get())
+    }
+}
+
+/// The rows every gather of the kernel parameter at `at` reads and its elements' bytes
+/// ([`triton_ktir::ir::Module::gathered_tables`]) — the one count each gather of that table
+/// states. A kernel that gathers it nowhere, or at two counts, or at a format with no device word,
+/// states no such count.
+fn gathered_rows(module: &triton_ktir::ir::Module, at: usize) -> Result<(u32, u64), String> {
+    use triton_ktir::ir::DType;
+    let mut counts = std::collections::BTreeSet::new();
+    for g in module.gathered_tables.iter().filter(|g| g.param == at) {
+        let word = match g.elem {
+            DType::F16 => ktir_core::dtypes::DType::F16.bytes_per_elem() as u64,
+            other => {
+                return Err(format!(
+                    "a gather of parameter {at} reads {other:?} rows, no device word"
+                ));
+            }
+        };
+        counts.insert((g.rows, word));
+    }
+    match counts.into_iter().collect::<Vec<_>>()[..] {
+        [one] => Ok(one),
+        ref other => Err(format!(
+            "the kernel's gathers of parameter {at} state {} row counts ({other:?}), not one",
+            other.len()
+        )),
     }
 }
 
 /// The block's kernel at its geometry: `moe.py`'s gathered or persistent entry, by token count, its
 /// pointers in the kernel's order and its constexprs off the geometry.
 pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String> {
+    routed_block_kernel_at(g, g.bound_inter()?)
+}
+
+/// [`routed_block_kernel`] with its intermediate bound at `inter`.
+fn routed_block_kernel_at(g: RoutedBlockGeometry, inter: u32) -> Result<PagedKernel, String> {
     let row = TritonKernelRow::Spliced {
         src: include_str!("../../../../kernels/moe.py"),
         file: "moe.py",
@@ -3131,7 +3305,7 @@ pub fn routed_block_kernel(g: RoutedBlockGeometry) -> Result<PagedKernel, String
         vec![
             ("TOKENS", int(g.tokens)),
             ("H", int(g.hidden)),
-            ("I", int(g.inter)),
+            ("I", int(inter)),
             ("E", int(g.experts)),
             ("TOP_K", int(g.top_k)),
             ("ROUTE_SCALE", Bound::Float(f64::from(g.route_scale))),
@@ -3158,7 +3332,7 @@ pub fn allocate_routed_block_banks(
     for op in ROUTED_BLOCK_ROW_GATHERED {
         let (Some(at), Some((k, n))) = (
             ROUTED_BLOCK_OPERANDS.iter().position(|&o| o == op),
-            g.bank_block(op),
+            g.bank_block(op)?,
         ) else {
             return Err(format!(
                 "{}: `{}` is not a stated bank of the block at {g:?}",

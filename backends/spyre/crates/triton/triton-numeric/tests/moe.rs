@@ -217,21 +217,49 @@ fn reference(c: &Checkpoint, shift: usize) -> Vec<f64> {
     out
 }
 
+/// Each of `groups` groups of `[rows, cols]` row-major elements at the head of a `[rows_to,
+/// cols_to]` group, the rest zero.
+fn padded(
+    v: &[f64],
+    groups: usize,
+    [rows, cols]: [usize; 2],
+    [rows_to, cols_to]: [usize; 2],
+) -> Vec<f64> {
+    let mut out = vec![0.0; groups * rows_to * cols_to];
+    for gr in 0..groups {
+        for r in 0..rows {
+            let src = (gr * rows + r) * cols;
+            let dst = (gr * rows_to + r) * cols_to;
+            out[dst..dst + cols].copy_from_slice(&v[src..src + cols]);
+        }
+    }
+    out
+}
+
 fn executed(kernel: &str, c: &Checkpoint) -> Vec<f64> {
+    executed_at(kernel, c, c.g.i)
+}
+
+/// The kernel bound at the intermediate `inter` (at least the checkpoint's), over the checkpoint's
+/// banks with each expert's rows widened to it by zeros: the gate and up rows, the down columns.
+fn executed_at(kernel: &str, c: &Checkpoint, inter: usize) -> Vec<f64> {
     use ktir_emulator::interpreter::Arg;
     use ktir_emulator::latency::HardwareConfig;
-    let g = c.g;
+    let g = Geometry { i: inter, ..c.g };
     let (f, compiler_buffers) = lowered(kernel, g);
     let params: Vec<ktir_core::ir::Ssa> = f.arguments.iter().map(|(s, _)| *s).collect();
     let f16b = |v: &[f64]| {
         ktir_core::codec::encode(&v.iter().map(|&a| a as f32).collect::<Vec<_>>(), DType::F16)
     };
+    let i = c.g.i;
+    let gate_up = |first| padded(&c.bank(first), g.e, [i, g.h], [inter, g.h]);
+    let down = padded(&c.down_proj, g.e, [g.h, i], [g.h, inter]);
     let mut bound: Vec<(Vec<u8>, Vec<usize>, DType)> = vec![
         (f16b(&c.x), vec![g.tokens, g.h], DType::F16),
         (f16b(&c.logits), vec![g.tokens, g.e], DType::F16),
-        (f16b(&c.bank(0)), vec![g.e, g.i * g.h], DType::F16),
-        (f16b(&c.bank(g.i)), vec![g.e, g.i * g.h], DType::F16),
-        (f16b(&c.down_proj), vec![g.e, g.h * g.i], DType::F16),
+        (f16b(&gate_up(0)), vec![g.e, g.i * g.h], DType::F16),
+        (f16b(&gate_up(i)), vec![g.e, g.i * g.h], DType::F16),
+        (f16b(&down), vec![g.e, g.h * g.i], DType::F16),
         (f16b(&c.per_expert_scale), vec![1, g.e], DType::F16),
         (
             f16b(&vec![0.0; g.tokens * g.h]),
@@ -284,12 +312,18 @@ fn worst(got: &[f64], want: &[f64]) -> f64 {
 const TOLERANCE: f64 = 2e-2;
 
 fn check(kernel: &str, g: Geometry, seed: u64) {
+    check_at(kernel, g, g.i, seed);
+}
+
+/// [`check`] with the kernel bound at the intermediate `inter` over zero-widened banks
+/// ([`executed_at`]), against the reference at the checkpoint's own.
+fn check_at(kernel: &str, g: Geometry, inter: usize, seed: u64) {
     let c = Checkpoint::draw(g, seed);
-    let got = executed(kernel, &c);
+    let got = executed_at(kernel, &c, inter);
     let err = worst(&got, &reference(&c, 0));
     let control = worst(&got, &reference(&c, 1));
     println!(
-        "{kernel} T={} H={} I={} E={} K={}: worst {err:.3e}, control {control:.3e}",
+        "{kernel} T={} H={} I={} (bound {inter}) E={} K={}: worst {err:.3e}, control {control:.3e}",
         g.tokens, g.h, g.i, g.e, g.k
     );
     assert!(
@@ -333,6 +367,31 @@ fn persistent_top2() {
             ..SMALL
         },
         8,
+    );
+}
+
+/// An intermediate bound wider than the checkpoint's, over banks widened by zeros: the pad lanes'
+/// gate and up are 0, so their activation is gelu(0)·0 = 0, and the down's pad columns meet only
+/// those zeros — the block's output is the checkpoint's.
+#[test]
+fn gathered_padded_intermediate() {
+    check_at("moe_gathered", SMALL, 2 * SMALL.i, 9);
+}
+
+/// The persistent form over the same widened banks — at eight experts, top-2, so its three whole
+/// `[E, H, I]` banks fit the emulator's per-core LX at the doubled intermediate.
+#[test]
+fn persistent_padded_intermediate() {
+    check_at(
+        "moe_persistent",
+        Geometry {
+            tokens: 8,
+            e: 8,
+            k: 2,
+            ..SMALL
+        },
+        2 * SMALL.i,
+        10,
     );
 }
 

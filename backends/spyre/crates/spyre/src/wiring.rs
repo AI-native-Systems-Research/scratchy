@@ -30,6 +30,7 @@ pub use ktir_superdsc::element_arrangement::{
 use ktir_superdsc::sdsc_abstract::SchedulerBlockTokens;
 use ktir_superdsc::superdsc_opspec::Df;
 use scratchy_tensors::GpuTensor;
+pub use scratchy_triton_splice::BankRows;
 
 // The query's extent pair and its two halves, re-exported for the wiring's own emission: the
 // models crate (where `#[forward]` expands) names every wiring type through this crate's root,
@@ -220,6 +221,71 @@ pub fn session_constants(
         attn_class_hds: w.attn_class_hds,
         rms_invcols: w.rms_invcols,
     })
+}
+
+/// ⭐ A BANK'S SHARE, STAGED AS ITS KERNEL BINDS IT ([`Wiring::bank_pads`]) — the share box
+/// [`SourceShard::share_box`] minted, stepped once ([`ShareBox::staged`]) to `rows.experts` groups
+/// of each expert's stated disk rows at the head of its staged ones. The one reading of a
+/// [`BankRows`] into the box: the boot walk and the emulator's staging both take it.
+///
+/// [`ShareBox`]: scratchy_subtile::tensor_parallel::ShareBox
+/// [`ShareBox::staged`]: scratchy_subtile::tensor_parallel::ShareBox::staged
+///
+/// # Errors
+/// [`UnstagedRows`] when the share is not the bank's experts' groups of stated rows.
+pub fn bank_box(
+    rows: &BankRows,
+    share: scratchy_subtile::tensor_parallel::ShareBox,
+) -> Result<scratchy_subtile::tensor_parallel::ShareBox, UnstagedRows> {
+    let [experts, stated, staged] = rows.row_groups();
+    share.staged(experts, stated, staged)
+}
+
+/// Why a bank's checkpoint bytes could not be staged as its kernel binds them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BankStaging {
+    /// The element width has no byte-exact cut here.
+    Element { bytes: usize },
+    /// The bank's box does not stage ([`bank_box`]).
+    Rows(UnstagedRows),
+}
+
+/// ⭐ A WHOLE BANK'S CHECKPOINT BYTES, STAGED AS ITS KERNEL BINDS THEM — the cut ([`cut_box`])
+/// of the whole bank's box stepped by [`bank_box`]: each of `rows.experts` experts' stated
+/// `[rows, cols]` disk rows (`elem` bytes an element) at the head of its staged `[rows, cols]`,
+/// every other byte zero, the staged bank's `[experts · staged rows, staged cols]`.
+///
+/// [`cut_box`]: scratchy_subtile::tensor_parallel::cut_box
+///
+/// # Errors
+/// [`BankStaging`], by name.
+pub fn stage_bank_rows(
+    rows: &BankRows,
+    stated: &[u8],
+    elem: usize,
+) -> Result<Vec<u8>, BankStaging> {
+    use crate::bundle_code::collective::{Rank, TpWorld};
+    use scratchy_subtile::subtile_ir::SourceShape;
+    let (r, c) = rows.stated_shape();
+    let one = Rank::<TpWorld<1>>::of::<0>();
+    let whole = SourceShard::Whole.share_box(SourceShape::lit(r as u32, c.get()), one);
+    let b = bank_box(rows, whole).map_err(BankStaging::Rows)?;
+    let (sr, sc) = rows.staged_shape();
+    let extents = (sr as usize, sc.get() as usize);
+    fn cut<const N: usize>(
+        stated: &[u8],
+        b: scratchy_subtile::tensor_parallel::ShareBox,
+        extents: (usize, usize),
+    ) -> Vec<u8> {
+        scratchy_subtile::tensor_parallel::cut_box(stated.as_chunks::<N>().0, b, extents)
+            .into_flattened()
+    }
+    match elem {
+        1 => Ok(cut::<1>(stated, b, extents)),
+        2 => Ok(cut::<2>(stated, b, extents)),
+        4 => Ok(cut::<4>(stated, b, extents)),
+        bytes => Err(BankStaging::Element { bytes }),
+    }
 }
 
 impl Wiring {
@@ -1297,6 +1363,12 @@ pub struct Wiring {
     /// (the consuming op's orientation, the same evidence the retile reads), stated here
     /// once for the worker's staging, which cannot re-derive it from `tensor_shapes` alone.
     pub row_pads: &'static [RowPad],
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(source id, rows)` for every expert bank
+    /// whose kernel binds more rows than its checkpoint states
+    /// ([`crate::lower_subtile_tape_to_ktir::BundleWiring::bank_pads`]): each expert's stated
+    /// `[rows, cols]` disk rows sit at the head of its staged ones, the rest zero. Empty for every
+    /// model whose banks bind as stated.
+    pub bank_pads: &'static [(u32, BankRows)],
     /// ⭐ THE LOAD-TIME CONSTANTS — `(tid, kind)` for every resident buffer the
     /// graph's own producer minted below the `SourceBinding` layer, staged ONCE
     /// at load, never a per-step source. Each entry carries the card bytes the
@@ -2450,7 +2522,7 @@ pub struct Wirings {
 /// [`DiskOrder`] rides it: where a weight's bytes sit on disk, the fact every reader that
 /// walks the bytes takes instead of a gemm flag.
 pub use scratchy_subtile::subtile_ir::SourceShape;
-pub use scratchy_subtile::tensor_parallel::{DiskOrder, GroupSplitGemm, SourceShard};
+pub use scratchy_subtile::tensor_parallel::{DiskOrder, GroupSplitGemm, SourceShard, UnstagedRows};
 
 /// ⭐ ONE SHARDED WORLD'S FORWARD, AS `#[forward]` BAKED IT — what a session spanning the cards of
 /// world `T` loads instead of the one-rank wiring.
@@ -3182,6 +3254,57 @@ mod constant_tests {
                 "vocab {vocab}: the chain's tables reach the sentinel's row"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod bank_pad_tests {
+    use super::*;
+    use std::num::NonZeroU32;
+
+    fn nz(v: u32) -> NonZeroU32 {
+        NonZeroU32::new(v).unwrap()
+    }
+
+    /// Each expert's stated rows land at the head of its staged ones, in their order, and every
+    /// other element is zero — both pads at once: rows within an expert, columns within a row.
+    #[test]
+    fn a_banks_stated_rows_lead_their_staged_ones_and_the_rest_is_zero() {
+        let rows = BankRows::new(nz(2), [nz(2), nz(3)], [nz(3), nz(4)]).unwrap();
+        let stated: Vec<u8> = (1..=12).collect();
+        let staged = stage_bank_rows(&rows, &stated, 1).unwrap();
+        assert_eq!(
+            &staged[..],
+            &[
+                1, 2, 3, 0, 4, 5, 6, 0, 0, 0, 0, 0, //
+                7, 8, 9, 0, 10, 11, 12, 0, 0, 0, 0, 0,
+            ]
+        );
+    }
+
+    /// A two-byte element is copied whole.
+    #[test]
+    fn a_banks_elements_are_copied_whole() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
+        let staged = stage_bank_rows(&rows, &[1, 2, 3, 4], 2).unwrap();
+        assert_eq!(&staged[..], &[1, 2, 3, 4, 0, 0, 0, 0]);
+    }
+
+    /// An element width with no byte-exact cut is refused by name.
+    #[test]
+    fn a_bank_of_an_uncut_element_width_is_refused() {
+        let rows = BankRows::new(nz(1), [nz(1), nz(2)], [nz(2), nz(2)]).unwrap();
+        assert_eq!(
+            stage_bank_rows(&rows, &[0; 6], 3),
+            Err(BankStaging::Element { bytes: 3 })
+        );
+    }
+
+    /// Staged rows narrower than the stated ones are no bank.
+    #[test]
+    fn a_staged_extent_narrower_than_its_stated_one_is_no_bank() {
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(1), nz(2)]), None);
+        assert_eq!(BankRows::new(nz(1), [nz(2), nz(2)], [nz(2), nz(1)]), None);
     }
 }
 

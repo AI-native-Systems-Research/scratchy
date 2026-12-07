@@ -657,8 +657,33 @@ pub fn gathered_column_blocks(entries: u32, n: u32, word_bytes: u64) -> Option<u
     }
     let sticks = n / stick;
     (2..=sticks)
-        .filter(|d| sticks.is_multiple_of(*d) && entries.checked_mul(*d).is_some_and(|c| c <= cores))
+        .filter(|d| {
+            sticks.is_multiple_of(*d) && entries.checked_mul(*d).is_some_and(|c| c <= cores)
+        })
         .max()
+}
+
+/// ⭐ THE WIDTH A GATHERED CONTRACTION'S `n` IS BOUND AT — of the whole-stick widths at or past
+/// `n`, the one whose [`gathered_column_blocks`] leave the fewest sticks a core (a width with no
+/// blocks is one block), and of those the narrowest. A core streams its block's sticks, so the
+/// slowest core's sticks are the contraction's time; columns past `n` are zero weights, which a
+/// contraction makes inert. An `n` of a prime count of sticks (eleven) that its entries leave cores
+/// idle at binds one stick past it (twelve, in four blocks of three at eight entries).
+///
+/// The search ends at twice `n`'s sticks: the narrowest width of `s` blocks of `p` sticks covering
+/// `n`'s `t` sticks is `s · ⌈t / s⌉ < t + s`, and `s ≤ t` (`s` divides the width's sticks, and
+/// more blocks than `t` would leave a core one stick, which `t` sticks in `t` blocks already does).
+/// `None` for an empty axis or no entries.
+pub fn gathered_column_width(entries: u32, n: u32, word_bytes: u64) -> Option<u32> {
+    let stick = stick_elems(word_bytes);
+    if entries == 0 || n == 0 {
+        return None;
+    }
+    let sticks = n.div_ceil(stick);
+    let per_core = |w: u32| w / gathered_column_blocks(entries, w * stick, word_bytes).unwrap_or(1);
+    (sticks..=2 * sticks)
+        .min_by_key(|&w| (per_core(w), w))
+        .map(|w| w * stick)
 }
 
 /// `logical` elements of `word_bytes` each at whole sticks — the storage an axis occupies.
@@ -1373,6 +1398,27 @@ pub fn output_arrangement_over<G: DeviceGen>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A gathered contraction's `n` binds at the width its column blocks split over the cores at,
+    /// and that width's split is the one [`gathered_column_blocks`] reads: eleven sticks (704) at
+    /// eight entries bind at 768 in four 3-stick blocks, 44 sticks (2816) as they are in four
+    /// 11-stick blocks; entries that already hold the cores bind at whole sticks alone.
+    #[test]
+    fn a_gathered_width_splits_over_the_cores_at_the_fewest_sticks_a_core() {
+        let w = |entries, n| gathered_column_width(entries, n, 2);
+        assert_eq!(w(8, 704), Some(768));
+        assert_eq!(gathered_column_blocks(8, 768, 2), Some(4));
+        assert_eq!(w(8, 2816), Some(2816));
+        assert_eq!(gathered_column_blocks(8, 2816, 2), Some(4));
+        assert_eq!(w(8, 768), Some(768));
+        assert_eq!(w(32, 704), Some(704));
+        assert_eq!(w(64, 700), Some(704));
+        assert_eq!(w(16, 704), Some(768));
+        assert_eq!(gathered_column_blocks(16, 768, 2), Some(2));
+        assert_eq!(w(8, 64), Some(64));
+        assert_eq!(w(0, 704), None);
+        assert_eq!(w(8, 0), None);
+    }
 
     /// THE LAW THIS TABLE EXISTS FOR: exp is bound fp32 alone in the
     /// pointwise family — the fact the RED-stop has always consulted (and

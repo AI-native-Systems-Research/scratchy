@@ -232,10 +232,11 @@ pub enum DiskOrder {
 /// statement of which rows are). Every other row, and the share's columns past `cols`, are
 /// zeros (a block law's tail, a row group's block past its group, the ranks of a `Partial` past
 /// rank 0, which hold an empty box) — never a read past the source. The real rows ascend
-/// through the source: [`Self::row_offset`] grows with `i` (a group's rows end before the next
-/// group's begin, `group_rows · row_stride ≤ group_stride`). Minted only by
-/// [`SourceShard::share_box`]; the cut ([`slice_source`]) reads it a run of rows at a time, and
-/// a reader that walks the source directly composes it into its own stride map.
+/// through the source: [`Self::row_offset`] grows with `i` (a group's real rows end before the
+/// next group's begin, `group_real · row_stride ≤ group_stride`). Minted only by
+/// [`SourceShard::share_box`], and staged as a kernel binds it only by [`Self::staged`], the one
+/// step over a minted box; the cut ([`cut_box`]) reads it a run of rows at a time, and a reader
+/// that walks the source directly composes it into its own stride map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShareBox {
     base: usize,
@@ -246,6 +247,17 @@ pub struct ShareBox {
     group_stride: usize,
     rows: usize,
     cols: usize,
+}
+
+/// A box [`ShareBox::staged`] cannot stage, with its numbers: its rows are not `experts` groups
+/// of `stated` rows, or `staged` holds fewer rows than `stated`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnstagedRows {
+    pub box_rows: usize,
+    pub group_rows: usize,
+    pub experts: usize,
+    pub stated: usize,
+    pub staged: usize,
 }
 
 /// A run of a share's rows from one row on, all read alike ([`ShareBox::rows_from`]).
@@ -279,6 +291,64 @@ impl ShareBox {
         } else {
             ShareRows::Zeros(Some(next - i))
         }
+    }
+
+    /// ⭐ THE SHARE AS ITS KERNEL BINDS IT — the one step over a box [`SourceShard::share_box`]
+    /// minted: a bank of `experts` groups of `stated` rows, each group staged at `staged` rows,
+    /// the rows past a group's stated ones zeros. The box's rows are those groups already (a
+    /// row-group law, `group_rows = stated`, its real rows kept) or one group of all of them (a
+    /// plain box, regrouped one `stated` rows apart). The pad and a padded block are one fact at
+    /// different widths: a group's rows staged at the width the kernel binds, some of them real.
+    /// An empty box stays empty: no row of it is real at any width.
+    ///
+    /// # Errors
+    /// [`UnstagedRows`], naming the box's rows and the staging's numbers, when the box is not
+    /// `experts` groups of `stated` rows or `staged` holds fewer rows than `stated`.
+    pub const fn staged(
+        self,
+        experts: NonZeroU32,
+        stated: NonZeroU32,
+        staged: NonZeroU32,
+    ) -> Result<Self, UnstagedRows> {
+        let (e, s, t) = (
+            experts.get() as usize,
+            stated.get() as usize,
+            staged.get() as usize,
+        );
+        let refusal = UnstagedRows {
+            box_rows: self.rows,
+            group_rows: self.group_rows.get(),
+            experts: e,
+            stated: s,
+            staged: t,
+        };
+        if self.rows == 0 {
+            return Ok(self);
+        }
+        if t < s || self.rows != e * s {
+            return Err(refusal);
+        }
+        let g = self.group_rows.get();
+        let (group_real, group_stride) = if g == s {
+            (self.group_real, self.group_stride)
+        } else if g == self.rows && self.group_real == g {
+            (s, s * self.row_stride)
+        } else {
+            return Err(refusal);
+        };
+        let group_rows = match NonZeroUsize::new(t) {
+            Some(t) => t,
+            None => return Err(refusal),
+        };
+        Ok(Self {
+            base: self.base,
+            row_stride: self.row_stride,
+            group_rows,
+            group_real,
+            group_stride,
+            rows: e * t,
+            cols: self.cols,
+        })
     }
 
     /// The source element offset of the share's local row `i`'s first element, inside the box.
@@ -1745,16 +1815,26 @@ pub fn slice_source<E: SliceElement, T: World>(
         (shape.rows.len() as usize) * (shape.cols.len() as usize),
         "source buffer vs its shape"
     );
-    let (local_rows, local_cols) = shard.local_extents::<T>(shape);
-    let mut out = vec![E::ZERO; local_rows * local_cols];
-    let b = shard.share_box(shape, rank);
+    cut_box(
+        full,
+        shard.share_box(shape, rank),
+        shard.local_extents::<T>(shape),
+    )
+}
+
+/// THE CUT BY A BOX: the `(rows, cols)` share box `b` holds of `full` — a buffer born zeros at
+/// those extents, each of the box's real rows ([`ShareBox::rows_from`]) written at its own row
+/// offset. The extents hold the box: the slice law's local extents for a box
+/// [`SourceShard::share_box`] minted, the staged bank's for one [`ShareBox::staged`] stepped.
+pub fn cut_box<E: SliceElement>(full: &[E], b: ShareBox, (rows, cols): (usize, usize)) -> Vec<E> {
+    let mut out = vec![E::ZERO; rows * cols];
     let mut i = 0;
     while i < b.rows {
         match b.rows_from(i) {
             ShareRows::Real(n) => {
                 for row in i..i + n {
                     let at = b.row_offset(row);
-                    out[row * local_cols..][..b.cols].copy_from_slice(&full[at..at + b.cols]);
+                    out[row * cols..][..b.cols].copy_from_slice(&full[at..at + b.cols]);
                 }
                 i += n;
             }
@@ -3160,6 +3240,71 @@ mod tests {
                 rank.get()
             );
         }
+    }
+
+    /// ⭐ A BANK STAGED AS ITS KERNEL BINDS IT: a whole bank of 3 experts' 5 rows, staged at 8
+    /// rows an expert, holds each expert's 5 rows at the head of its 8, the rest zero; a padded
+    /// block's share (rank 1 of 2 holds 2 of each expert's 3-row block) staged at 4 rows keeps its
+    /// real rows. A box that is not those groups is refused, naming its numbers.
+    #[test]
+    fn a_staged_box_holds_each_groups_rows_at_the_head_of_its_staged_ones() {
+        let nz = |v: u32| NonZeroU32::new(v).expect("nonzero");
+        let shape = SourceShape::lit(15, 2);
+        let full: Vec<f32> = (1..=30).map(|v| v as f32).collect();
+        let whole = SourceShard::Whole.share_box(shape, Rank::<TpWorld<1>>::of::<0>());
+        let b = whole
+            .staged(nz(3), nz(5), nz(8))
+            .expect("a whole bank stages");
+        let got = cut_box(&full, b, (24, 2));
+        for e in 0..3 {
+            for j in 0..8 {
+                let want = if j < 5 {
+                    let row = e * 5 + j;
+                    [full[row * 2], full[row * 2 + 1]]
+                } else {
+                    [0.0, 0.0]
+                };
+                assert_eq!(got[(e * 8 + j) * 2..][..2], want, "expert {e} row {j}");
+            }
+        }
+        // Rank 1 of 2 of a [3·5, 2] bank in blocks of 3: 2 real rows an expert, staged at 4.
+        let law = SourceShard::GroupRows {
+            group: NonZeroU32::new(5).expect("nonzero"),
+            block: NonZeroU32::new(3).expect("nonzero"),
+        };
+        let r1 = Rank::<TpWorld<2>>::of::<1>();
+        let share = law.share_box(shape, r1);
+        let b = share
+            .staged(nz(3), nz(3), nz(4))
+            .expect("a padded block stages");
+        let got = cut_box(&full, b, (12, 2));
+        let cut = slice_source(&full, shape, law, r1);
+        for e in 0..3 {
+            assert_eq!(
+                got[e * 8..][..6],
+                cut[e * 6..][..6],
+                "expert {e}: the share's rows"
+            );
+            assert_eq!(
+                got[e * 8 + 6..][..2],
+                [0.0, 0.0],
+                "expert {e}: the staged row"
+            );
+        }
+        assert_eq!(
+            whole.staged(nz(2), nz(5), nz(8)),
+            Err(UnstagedRows {
+                box_rows: 15,
+                group_rows: 15,
+                experts: 2,
+                stated: 5,
+                staged: 8
+            })
+        );
+        assert!(
+            whole.staged(nz(3), nz(5), nz(4)).is_err(),
+            "staged rows below the stated"
+        );
     }
 
     /// A gemm weight's bytes are its stated shape's transpose, where a row-group law has no box:

@@ -647,6 +647,25 @@ pub(crate) fn stage_bound_weights(
         // and nothing else.
         let bytes = share_from_store(gpu_tensor_bytes(&bw.tensor), alloc.as_deref_mut());
         let dt = bw.tensor.dtype();
+        // ⭐ A BANK STAGED WIDER THAN ITS CHECKPOINT ([`Wiring::bank_pads`]) is staged at the rows its
+        // kernel binds — the cut of the bank's box stepped as its kernel binds it, the one law the
+        // card's boot walk reads too — and every step below reads it at those rows.
+        //
+        // [`Wiring::bank_pads`]: scratchy_target_spyre::wiring::Wiring::bank_pads
+        let (bytes, rows, cols) = match wiring.bank_pads.iter().find(|(id, _)| *id as usize == s_id)
+        {
+            Some((_, bank)) => {
+                let staged = scratchy_target_spyre::wiring::stage_bank_rows(
+                    bank,
+                    bytes.as_slice(),
+                    dt.size_bytes(),
+                )
+                .map_err(|e| werr(format!("the bank pad of source {s_id}: {e:?}")))?;
+                let (r, c) = bank.staged_shape();
+                (HostBytes::Owned(staged), r as usize, c.get() as usize)
+            }
+            None => (bytes, rows, cols),
+        };
         // The KTIR emulator keeps every buffer VERBATIM — a gemm weight as its on-disk
         // `[n, k]`, read with a transpose-B `indexing_maps` (Arg shape `[cols=n, rows=k]`).
         // ⭐ EMU-BLINDNESS (W29, on-card 2026-10-13): that read is layout-preserving, so the

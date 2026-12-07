@@ -1745,6 +1745,11 @@ pub struct BundleWiring {
     /// device's own ChainStage writes) and once per block in the block
     /// path; `Unchained` is every graph the mint did not touch.
     pub chain: crate::wiring::ChainFact,
+    /// ⭐ THE BANKS STAGED WIDER THAN THEIR CHECKPOINT — `(tid, rows)` for every folded block's bank
+    /// whose kernel binds rows its checkpoint does not state
+    /// ([`crate::routed_block::RoutedBlocks::banks`], the placement's reading): the worker stages
+    /// each expert's stated rows inside its staged ones, the rest zero.
+    pub bank_pads: Vec<(u32, scratchy_triton_splice::BankRows)>,
 }
 
 /// One program's parameter order: `args[i]` is the tensor the i-th parameter addresses.
@@ -2311,6 +2316,13 @@ pub fn graph_wiring<T: ktir_superdsc::collective::Tp, F: RopeForm>(
         // reads — the one derivation, so the wiring's seeds and the mint's
         // facts cannot disagree (the `weight_copies` one-mint law).
         chain,
+        // ⭐ THE BANK PADS, off the same reading the placement reserves the banks by.
+        bank_pads: blocks
+            .banks(ir)
+            .map_err(SuperDscError)?
+            .into_iter()
+            .filter(|(_, rows)| rows.stated() != rows.staged())
+            .collect(),
     })
 }
 
@@ -3955,7 +3967,21 @@ pub fn lower_subtile_tape_to_ktir<T: ktir_superdsc::collective::Tp, F: RopeForm>
                 continue;
             };
             if p0.segment == w_seg && matches!(p0.role, SegRole::Weight) {
-                let entry = (pj.bank as u8, pj.offset.get().wrapping_sub(p0.offset.get()));
+                // ⛔ A SHIFT IS NON-NEGATIVE: the launch hands the slot its bank's base advanced by
+                // it, a window that must begin inside the bank's region — a layer seated below its
+                // class's layer 0 has no shift (`bank_weight_segment`'s seating law).
+                let shift = pj.offset.get().checked_sub(p0.offset.get()).ok_or_else(|| {
+                    SuperDscError(format!(
+                        "reroll-superdsc: body {body}'s layer {iter} weight t{} sits at bank {} \
+                         offset {}, below its class's layer-0 t{t0} at offset {} — a launch \
+                         window begins inside its bank, so no non-negative shift addresses it",
+                        tids[iter as usize],
+                        pj.bank,
+                        pj.offset.get(),
+                        p0.offset.get()
+                    ))
+                })?;
+                let entry = (pj.bank as u8, shift);
                 if let Some(prev) = w_entry
                     && prev != entry
                 {

@@ -1211,6 +1211,22 @@ pub struct Module {
     /// by its [`BufferContents`], never by counting parameters. Written by
     /// [`crate::passes::stage_lane_ramps`] and [`crate::passes::spill_gather_indices`].
     pub compiler_buffers: Vec<CompilerBuffer>,
+    /// ⭐ EACH GATHER OF A KERNEL PARAMETER'S ROWS — the parameter every `tt.descriptor_gather`
+    /// reads rows of, at the rows and element type it reads them, in program order. Written once
+    /// by [`crate::passes::record_gathered_tables`], after every pass that reshapes a gather:
+    /// whoever binds the kernel reads how its tables are gathered from here.
+    pub gathered_tables: Vec<GatheredTable>,
+}
+
+/// One gather of a kernel parameter's rows ([`Module::gathered_tables`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatheredTable {
+    /// The parameter's position in the kernel's signature.
+    pub param: usize,
+    /// The rows the gather reads.
+    pub rows: u32,
+    /// Their element type.
+    pub elem: DType,
 }
 
 /// One parameter the compiler appended to a kernel, and what its buffer holds.

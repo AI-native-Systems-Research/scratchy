@@ -197,7 +197,7 @@ pub type Pass = fn(&mut Module, &[i64]) -> Result<()>;
 /// without a verify line following it and none can be quietly skipped. A row's
 /// comment says why the pass sits where it sits.
 pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
-    let pipeline: [(&'static str, Pass); 15] = [
+    let pipeline: [(&'static str, Pass); 16] = [
         // FIRST, while the lane ramps are still `tt.make_range`: a row top-k's rounds are proven
         // over the ramps they read, and the selection leaves none of them behind.
         ("make_ktir:select_topk", |m, _| passes::select_topk::run(m)),
@@ -235,6 +235,11 @@ pub fn make_ktir(module: &mut Module, grid: &[i64]) -> Result<()> {
         // index buffer before any of them runs.
         ("make_ktir:spill_gather_indices", |m, _| {
             passes::spill_gather_indices::run(m)
+        }),
+        // Every pass that reshapes a gather has run, and the descriptors are not yet lowered:
+        // each gather of a parameter's rows is recorded for whoever binds the kernel.
+        ("make_ktir:record_gathered_tables", |m, _| {
+            passes::record_gathered_tables::run(m)
         }),
         ("make_ktir:dot_to_linalg", |m, _| {
             passes::dot_to_linalg::run(m)

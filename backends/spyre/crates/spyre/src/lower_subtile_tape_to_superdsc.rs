@@ -891,8 +891,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
     // ⭐ A BANK ALLOCATED AS ROWS OF KERNEL BLOCKS RESERVES ITS TRUE ROW BYTES — its rows sit one
     // after another and are never core-split ([`row_stick_bytes`]' flat-buffer law, the KV page's),
     // so the streamed-width occupancy pad of [`row_footprint_bytes`] would only make the buffer a
-    // count of elements no whole number of its blocks fills.
-    let bank_tids = blocks.bank_tensors(ir).map_err(SuperDscError)?;
+    // count of elements no whole number of its blocks fills. The rows are the STAGED ones
+    // ([`scratchy_triton_splice::BankRows`]): the blocks its kernel binds, every expert's.
+    let banks = blocks.banks(ir).map_err(SuperDscError)?;
     let nbytes = |tid: u32| -> u64 {
         let s = ir.tensors[tid as usize];
         // Reserve the DEVICE footprint: a stick-last tensor pads its innermost stick dim up to a whole
@@ -933,8 +934,9 @@ pub fn compute_bundle_layout<T: ktir_superdsc::collective::Tp, F: RopeForm>(
                 * DeviceWidth::for_convert(s.cols.len()).get() as u64
                 * df.word_length() as u64;
         }
-        if bank_tids.contains(&tid) {
-            return rows as u64 * row_stick_bytes(s.cols.len(), df);
+        if let Some(bank) = banks.get(&tid) {
+            let (rows, cols) = bank.staged_shape();
+            return rows * row_stick_bytes(cols.get(), df);
         }
         rows as u64 * row_footprint_bytes(s.cols.len(), df)
     };
@@ -2066,6 +2068,113 @@ mod weight_tail_tests {
     }
 }
 
+#[cfg(test)]
+mod bank_seat_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const GIB: u64 = 1 << 30;
+
+    /// A packed weight segment and its two classes' launches, as `bank_weight_segment` takes them.
+    struct Packed {
+        placements: BTreeMap<u32, TensorPlacement>,
+        seg_bytes: [u64; 7],
+        classes: Vec<BTreeMap<u32, Vec<u32>>>,
+    }
+
+    /// A weight segment packed in tid order: class A's `a` layers of `a_size`, class B's `b` layers
+    /// of `b_size`, then one non-per-layer `tail` weight.
+    fn packed(a: u32, a_size: u64, b: u32, b_size: u64, tail: u64) -> Packed {
+        let w = SegRole::Weight.segment();
+        let mut placements = BTreeMap::new();
+        let mut seg_bytes = [0u64; 7];
+        let sizes = (0..a)
+            .map(|t| (t, a_size))
+            .chain((0..b).map(|t| (100 + t, b_size)))
+            .chain([(200, tail)]);
+        for (tid, size) in sizes {
+            let offset = align128(seg_bytes[w]);
+            placements.insert(
+                tid,
+                TensorPlacement {
+                    tid,
+                    role: SegRole::Weight,
+                    segment: w,
+                    bank: 0,
+                    offset: FlitOffset::mint(offset),
+                    size,
+                },
+            );
+            seg_bytes[w] = align128(offset + size);
+        }
+        let classes = vec![
+            BTreeMap::from([(0, (0..a).collect())]),
+            BTreeMap::from([(100, (100..100 + b).collect())]),
+        ];
+        Packed {
+            placements,
+            seg_bytes,
+            classes,
+        }
+    }
+
+    fn seat(p: &BTreeMap<u32, TensorPlacement>, t: u32) -> (u32, u64) {
+        (p[&t].bank, p[&t].offset.get())
+    }
+
+    /// A class that does not fit the rest of the bank its predecessor leaves begins a fresh bank:
+    /// seated greedily, B's third layer would open bank 1 at 0, below B's layer 0 at 6 GiB in bank
+    /// 0, where no launch shift reaches.
+    #[test]
+    fn a_class_past_the_rest_of_its_bank_begins_a_fresh_one() {
+        let Packed {
+            mut placements,
+            mut seg_bytes,
+            classes,
+        } = packed(2, 3 * GIB, 3, 4 * GIB, GIB);
+        let banks = bank_weight_segment(&mut placements, &mut seg_bytes, &classes).unwrap();
+        assert_eq!(seat(&placements, 0), (0, 0));
+        assert_eq!(seat(&placements, 1), (0, 3 * GIB));
+        assert_eq!(seat(&placements, 100), (1, 0));
+        assert_eq!(seat(&placements, 101), (1, 4 * GIB));
+        assert_eq!(seat(&placements, 102), (1, 8 * GIB));
+        assert_eq!(seg_bytes[SegRole::Weight.segment()], 6 * GIB);
+        assert_eq!(banks, vec![13 * GIB]);
+    }
+
+    /// A class that fits the rest of its bank is seated where greedy packing puts it.
+    #[test]
+    fn a_class_that_fits_the_rest_of_its_bank_follows_its_predecessor() {
+        let Packed {
+            mut placements,
+            mut seg_bytes,
+            classes,
+        } = packed(2, 3 * GIB, 2, 4 * GIB, 4 * GIB);
+        let banks = bank_weight_segment(&mut placements, &mut seg_bytes, &classes).unwrap();
+        assert_eq!(seat(&placements, 100), (0, 6 * GIB));
+        assert_eq!(seat(&placements, 101), (0, 10 * GIB));
+        assert_eq!(seat(&placements, 200), (1, 0));
+        assert_eq!(banks, vec![4 * GIB]);
+    }
+
+    /// A class past one whole bank begins a fresh one and fills the banks after it from 0, every
+    /// seat at or above its layer 0's.
+    #[test]
+    fn a_class_past_a_whole_bank_fills_fresh_banks_from_0() {
+        let Packed {
+            mut placements,
+            mut seg_bytes,
+            classes,
+        } = packed(1, 2 * GIB, 5, 5 * GIB, GIB);
+        let banks = bank_weight_segment(&mut placements, &mut seg_bytes, &classes).unwrap();
+        assert_eq!(seat(&placements, 100), (1, 0));
+        assert_eq!(seat(&placements, 102), (1, 10 * GIB));
+        assert_eq!(seat(&placements, 103), (2, 0));
+        assert_eq!(seat(&placements, 104), (2, 5 * GIB));
+        assert_eq!(banks, vec![15 * GIB, 11 * GIB]);
+    }
+}
+
 /// ⭐⭐ THE KV POOLS, ONE DEVICE REGION PER LAYER — every (class, iteration) launch block's pools
 /// are their own bank of the KV segment ([`KvBank`]), at the SAME intra-block offsets for every
 /// iteration of the class: each table of the class, in the map's own order, at the running sum of
@@ -2498,8 +2607,8 @@ fn bank_weight_segment(
         m.get(t).map(|p| p.offset.get())
     };
     // Every launch, as the tid list it must keep together: one per (class, iteration), in the
-    // class's own iteration order.
-    let mut launches: Vec<Vec<u32>> = Vec::new();
+    // class's own iteration order — each class's launches together.
+    let mut class_launches: Vec<Vec<Vec<u32>>> = Vec::new();
     for class in &classes {
         let iters = class.iter().map(|c| c.len()).max().unwrap_or(0);
         if class.iter().any(|c| c.len() != iters) {
@@ -2509,10 +2618,13 @@ fn bank_weight_segment(
                     .into(),
             ));
         }
-        for v in 0..iters {
-            launches.push(class.iter().map(|c| c[v]).collect());
-        }
+        class_launches.push(
+            (0..iters)
+                .map(|v| class.iter().map(|c| c[v]).collect())
+                .collect(),
+        );
     }
+    let launches: Vec<&[u32]> = class_launches.iter().flatten().map(Vec::as_slice).collect();
     // ⭐ THE REAL PRECONDITION IS *SHIFT AGREEMENT*, NOT A UNIFORM STRIDE. The baked body bakes
     // iteration-0 addresses and the launch table carries ONE `(bank, offset)` per launch, so what
     // must hold is: within a class, `placement_i(t) − placement_0(t)` is the SAME number for every
@@ -2563,54 +2675,53 @@ fn bank_weight_segment(
     // addresses are those relatives plus the launch entry's base) and is re-seated at `cur_end` of
     // the current bank, contiguously with the launches before it — no holes, so a bank's byte total
     // is just where `cur_end` stops.
+    //
+    // ⭐ A LAUNCH SHIFT IS A NON-NEGATIVE OFFSET INTO ITS BANK. The baked body addresses iteration 0's
+    // seats and a launch hands the slot its bank's base advanced by `seat_j − seat_0`
+    // (`lower_subtile_tape_to_ktir`'s launch table), a window that must begin inside the bank's own
+    // region — so every launch of a class sits at or above the class's iteration-0 seat. A class
+    // that fits the rest of the current bank does, seated in order; one that does not begins a
+    // fresh bank at 0, so its iteration 0 is the lowest seat of every bank it fills. A bank's bytes
+    // are what it holds, so the fresh bank costs no device memory.
+    //
+    // Read every offset BEFORE any mutation: the reads borrow the map immutably and the
+    // re-placement below needs it mutably.
     let mut bank_bytes: Vec<u64> = vec![0u64];
     let mut cur_bank = 0usize;
     let mut cur_end = 0u64;
-    for launch in &launches {
-        // Read every offset BEFORE any mutation: the reads borrow the map immutably and the
-        // re-placement below needs it mutably.
-        let offs: Vec<(u32, u64, u64)> = launch
+    for class in &class_launches {
+        let class_seats = class
             .iter()
-            .map(|&t| {
-                let p = placements.get(&t).expect("tid came from this map");
-                (t, p.offset.get(), p.size)
-            })
-            .collect();
-        let lo = offs.iter().map(|(_, o, _)| *o).min().unwrap_or(0);
-        let hi = offs
-            .iter()
-            .map(|(_, o, s)| align128(o + s))
-            .max()
-            .unwrap_or(0);
-        let span = align128(hi.saturating_sub(lo));
-        if span > bundle::MAX_SEGMENT_BYTES {
-            return Err(SuperDscError(format!(
-                "bank_weight_segment: ONE layer's weights span {span} B, past the {} B a single \
-                 device region can hold. A bank boundary can only fall on a layer boundary, so \
-                 this model cannot be addressed by advancing a per-layer base — it needs the layer \
-                 itself split, which the rolled body cannot express.",
-                bundle::MAX_SEGMENT_BYTES,
-            )));
-        }
-        if cur_end + span > bundle::MAX_SEGMENT_BYTES {
-            // Open the next bank at 0 — a launch never straddles.
+            .map(|launch| LaunchSeats::of(placements, launch))
+            .collect::<Result<Vec<_>, _>>()?;
+        let class_span: u64 = class_seats.iter().map(|s| s.span).sum();
+        if cur_end > 0 && cur_end + class_span > bundle::MAX_SEGMENT_BYTES {
             bank_bytes.push(0);
             cur_bank += 1;
             cur_end = 0;
         }
-        for (t, o, _sz) in &offs {
-            let p = placements.get_mut(t).expect("tid came from this map");
-            p.bank = cur_bank as u32;
-            p.offset = FlitOffset::mint(*o - lo + cur_end);
+        for LaunchSeats { offs, lo, span } in class_seats {
+            if cur_end + span > bundle::MAX_SEGMENT_BYTES {
+                // Open the next bank at 0 — a launch never straddles.
+                bank_bytes.push(0);
+                cur_bank += 1;
+                cur_end = 0;
+            }
+            for (t, o) in &offs {
+                let p = placements.get_mut(t).expect("tid came from this map");
+                p.bank = cur_bank as u32;
+                p.offset = FlitOffset::mint(*o - lo + cur_end);
+            }
+            cur_end += span;
+            bank_bytes[cur_bank] = cur_end;
         }
-        cur_end += span;
-        bank_bytes[cur_bank] = cur_end;
     }
     // The non-per-layer weights (the head that sorted before layer 0, the final norm, the lm_head /
     // tied embedding) share ONE bank: the last layer bank if they fit in it, else a bank of their
     // own. Sharing costs nothing and saves a region; what matters is that they are TOGETHER, so the
     // suffix — which reads the norm and the lm_head in one launch — needs exactly one base.
-    let launched: std::collections::BTreeSet<u32> = launches.iter().flatten().copied().collect();
+    let launched: std::collections::BTreeSet<u32> =
+        launches.iter().flat_map(|l| l.iter()).copied().collect();
     let mut tail: Vec<u32> = placements
         .values()
         .filter(|p| {
@@ -2655,6 +2766,50 @@ fn bank_weight_segment(
     }
     seg_bytes[w_seg] = bank_bytes[0];
     Ok(bank_bytes[1..].to_vec())
+}
+
+/// One launch's weights as packed before it is re-seated: each tid's offset, the lowest of them and
+/// the flit-aligned span from it to the end of the highest.
+struct LaunchSeats {
+    offs: Vec<(u32, u64)>,
+    lo: u64,
+    span: u64,
+}
+
+impl LaunchSeats {
+    fn of(
+        m: &std::collections::BTreeMap<u32, TensorPlacement>,
+        launch: &[u32],
+    ) -> Result<LaunchSeats, SuperDscError> {
+        let offs: Vec<(u32, u64, u64)> = launch
+            .iter()
+            .map(|&t| {
+                let p = m.get(&t).expect("tid came from this map");
+                (t, p.offset.get(), p.size)
+            })
+            .collect();
+        let lo = offs.iter().map(|(_, o, _)| *o).min().unwrap_or(0);
+        let hi = offs
+            .iter()
+            .map(|(_, o, s)| align128(o + s))
+            .max()
+            .unwrap_or(0);
+        let span = align128(hi.saturating_sub(lo));
+        if span > bundle::MAX_SEGMENT_BYTES {
+            return Err(SuperDscError(format!(
+                "bank_weight_segment: ONE layer's weights span {span} B, past the {} B a single \
+                 device region can hold. A bank boundary can only fall on a layer boundary, so \
+                 this model cannot be addressed by advancing a per-layer base — it needs the layer \
+                 itself split, which the rolled body cannot express.",
+                bundle::MAX_SEGMENT_BYTES,
+            )));
+        }
+        Ok(LaunchSeats {
+            offs: offs.iter().map(|&(t, o, _)| (t, o)).collect(),
+            lo,
+            span,
+        })
+    }
 }
 
 /// The deterministic synthetic source value for BOTH legs of the numeric gate — the golden
