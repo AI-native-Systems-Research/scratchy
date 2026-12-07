@@ -604,18 +604,42 @@ pub enum EwDivision {
     Groups(u32),
 }
 
-/// [`EwDivision::Groups`]: `mb` split into `n` groups of `mb / n` rows, one a core — or, past the core
-/// budget, as many cores as divide `n` evenly ([`core_split`]), each holding that many consecutive
-/// groups (a decode batch's `J · B · KV` blocks over 32 cores, 8 blocks a core). [`distribute_cores`]
-/// for an op whose rows the groups do not divide.
+/// [`EwDivision::Groups`]: `mb` split, and `mb` ALONE, into the most cores that divide both the rows
+/// and the `n` groups ([`core_split`] of their common divisor) — `n` groups of `mb / n` rows a core
+/// where the groups divide the rows (past the core budget, that many consecutive groups a core: a
+/// decode batch's `J · B · KV` blocks over 32 cores, 8 blocks a core), and one row a core where the
+/// rows divide the groups (the `B · KV · G` query rows a decode batch's slot merge leaves, fewer
+/// than its `J · B · KV` blocks). [`distribute_cores`] for rows that share no divisor with the
+/// groups.
+///
+/// ⭐ A ROW NEVER SPANS CORES UNDER A GROUP DIVISION. The ops beside a grouped elementwise op cannot
+/// split a row: a row reduction folds along the stick, and the slot merge's combines read one row
+/// window of the slots' buffer at a time, so each hands a core whole rows. The scratchpad plan keeps a
+/// tensor in LX only where every op touching it hands each core the same slice
+/// ([`crate::emit::lx_plan`]), so an elementwise reader that also split the columns would keep the
+/// merge's result in HBM, where every one of its `J - 1` combines reads and rewrites it.
 pub const fn row_groups(dims: &[ItDim], max_cores: u32, n: u32) -> Splits {
-    let cores = core_split(n, max_cores);
     match row_dim(dims, Dim::Mb) {
-        Some(mb) if cores > 1 && mb.size.get().is_multiple_of(n) => {
-            Splits::NONE.with(mb.dim, cores)
+        Some(mb) => {
+            let cores = core_split(gcd(mb.size.get(), n), max_cores);
+            if cores > 1 {
+                Splits::NONE.with(mb.dim, cores)
+            } else {
+                distribute_cores(dims, max_cores)
+            }
         }
-        _ => distribute_cores(dims, max_cores),
+        None => distribute_cores(dims, max_cores),
     }
+}
+
+/// The greatest common divisor of `a` and `b`, in `const` context.
+const fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
 impl EwDivision {
@@ -1822,6 +1846,42 @@ mod byte_law_tests {
         assert_eq!(
             EwDivision::Groups(8).budget(&op(1, 512)).get(),
             CoreBudget::whole().get()
+        );
+    }
+
+    /// The split `Groups(n)` makes of a `[rows, cols]` op over 32 cores, as `(mb, out)` slices.
+    fn grouped(rows: u32, cols: u32, n: u32) -> (u32, u32) {
+        let s = EwDivision::Groups(n).split(op(rows, cols).dims.as_slice(), 32);
+        (
+            s.of_dim(crate::wire::Dim::Mb),
+            s.of_dim(crate::wire::Dim::Out),
+        )
+    }
+
+    /// ⭐ A GROUP DIVISION SPLITS ROWS ALONE, into the most cores that divide both the rows and the
+    /// groups: `n` groups a core's worth of rows where the groups divide the rows, one row a core
+    /// where the rows divide the groups, the common divisor between — and never a row's columns,
+    /// which the row reductions and the slot merge's combines beside it cannot split.
+    #[test]
+    fn a_group_division_never_splits_a_row() {
+        assert_eq!(grouped(64, 512, 32), (32, 1), "groups divide the rows");
+        assert_eq!(
+            grouped(256, 512, 64),
+            (32, 1),
+            "past the budget, groups a core"
+        );
+        assert_eq!(grouped(16, 512, 32), (16, 1), "rows divide the groups");
+        assert_eq!(grouped(24, 512, 32), (8, 1), "their common divisor");
+    }
+
+    /// Rows that share no divisor with the groups have no grouped split, and divide by the law
+    /// ([`super::distribute_cores`]).
+    #[test]
+    fn rows_coprime_to_the_groups_divide_by_the_law() {
+        let op = op(1, 2048);
+        assert_eq!(
+            EwDivision::Groups(32).split(op.dims.as_slice(), 32),
+            super::distribute_cores(op.dims.as_slice(), 32)
         );
     }
 }
