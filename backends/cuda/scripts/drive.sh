@@ -1,6 +1,6 @@
 #!/bin/bash
 # usage: drive.sh POD SCRIPT PIN|- [script args...]
-# Runs SCRIPT (kernels.sh or e2e.sh) in a fresh H100 pod named POD, waits for its last line, copies
+# Runs SCRIPT (kernels.sh, e2e.sh or nsys.sh) in a fresh H100 pod named POD, waits for its last line, copies
 # its logs and results to $WORKDIR/logs/POD, and deletes the pod, always. One pod per call.
 #
 # Environment (README.md): NAMESPACE (required), KUBE_CONTEXT (default: kubectl's current one),
@@ -46,14 +46,15 @@ k cp $env_sh $POD:/work/env.sh
 k cp "$SCR" $POD:/work/run.sh
 for f in ab.py coh.py cmp.py report.py pids.py models.sh; do k cp "$SD/$f" $POD:/work/$f; done
 k exec $POD -- sh -c "nohup bash /work/run.sh $* >/work/run.out 2>&1 &"
-until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
+until k exec $POD -- grep -q -E "MODEL_DONE|K_DONE|NSYS_DONE|STOP" /logs/exits.txt 2>/dev/null; do alive || { echo "POD GONE: $POD"; k get events --field-selector involvedObject.name=$POD 2>&1 | tail -5; exit 1; }; /bin/sleep 45; done
 k exec $POD -- sh -c 'cat /logs/exits.txt' > logs/$POD/exits.txt
 for f in $(k exec $POD -- sh -c 'ls /logs'); do k exec $POD -- cat /logs/$f > logs/$POD/$f 2>/dev/null; done
-# The results come out in two parts: one tar of everything but the built binaries, then each binary
-# on its own. A single stream that carried the ~55 MB binaries arrived cut short (2026-12-02).
+# The results come out in two parts: one tar of everything but the built binaries and Nsight files,
+# then each of those on its own. A single stream that carried the ~55 MB binaries arrived cut short
+# (2026-12-02).
 mkdir -p logs/$POD/results/results
-k exec $POD -- tar cf - -C /results --exclude='./cuda-*' --exclude='./scr-*' . 2>/dev/null | tar xf - -C logs/$POD/results/results
-for b in $(k exec $POD -- sh -c 'cd /results && ls -d cuda-* scr-* 2>/dev/null'); do
+k exec $POD -- tar cf - -C /results --exclude='./cuda-*' --exclude='./scr-*' --exclude='./*.nsys-rep' --exclude='./*.sqlite' . 2>/dev/null | tar xf - -C logs/$POD/results/results
+for b in $(k exec $POD -- sh -c 'cd /results && ls -d cuda-* scr-* *.nsys-rep *.sqlite 2>/dev/null'); do
     k exec $POD -- cat /results/$b > logs/$POD/results/results/$b
 done
 want=$(k exec $POD -- sh -c 'ls /results | wc -l')
