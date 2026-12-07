@@ -3873,7 +3873,16 @@ fn lower_one(
                             kernel.simdgroups(),
                         )
                     }),
-                    8 if int8_lane
+                    // W8A8 takes the loader's shapes only: its multiply is ~1.5x bf16's, but each
+                    // 64-deep chunk's scales cost a float rescale of every output, which the
+                    // loader's dequant between barriers matches and the producer's overlapped one
+                    // does not. Base M5, µs W8A8 / loader / producer (`NaxDequant::for_shape`
+                    // picks the producer at 2048 rows here): gpt-oss q 4096 x 2880, 512 rows 924 /
+                    // 939 / 845, 2048 rows 3691 / 3563 / 3284; o 2880 x 4096, 512 rows 908 / 960 /
+                    // 853, 2048 rows 3718 / 3622 / 3340; GLM-4.7-Flash q_b 5120 x 768 (12 K steps,
+                    // the loader's) 2048 rows 1121 / 1161 / 1085.
+                    8 if kernel == QmmTKernel::Nax(NaxDequant::Loader)
+                        && int8_lane
                         && codes == super::kernel_constants::AffineCodes::AsWritten
                         && n_v.is_multiple_of(crate::quantized::W4A8_SPLIT_K_COLS) =>
                     {
