@@ -5,7 +5,7 @@ report.
 
 | harness | question | scenarios |
 |---|---|---|
-| [`scripts/bench_serve_compare.sh`](../scripts/bench_serve_compare.sh) | steady-state serving throughput and latency under load | input × output × concurrency sweep |
+| [`backends/metal/scripts/bench_serve_compare.sh`](../backends/metal/scripts/bench_serve_compare.sh) | steady-state serving throughput and latency under load | input × output × concurrency sweep |
 | `bench_serve_compare.sh --multi-turn-cells` | how much prefix reuse cuts TTFT on a conversation's later turns | system prompt × turns × concurrency ([multi-turn cells](#multi-turn-prefix-reuse-cells)) |
 | `scr bench startup --exec` | how long from `exec` until the user sees a word | frozen / cold / warm cache ladder |
 | `scr bench startup` (no `--exec`) | in-process engine construction cost | cold / warm iterations |
@@ -129,7 +129,7 @@ nothing is self-reported.
 - **`evicted`** — KiB that left the page cache when a FROZEN repetition's
   eviction ran, from `/proc/meminfo` `Cached` sampled either side of it.
 - **`power`** — whole-run energy, from the workspace's own
-  [`scratchy-power-sampler`](../crates/targets/metal/power-sampler) binary: Apple's
+  [`scratchy-power-sampler`](../backends/metal/crates/power-sampler) binary: Apple's
   IOReport energy counters (no root, no third-party tool),
   sampled at 10 Hz (every 100 ms) from before the first build to after the last
   server is down, so the number covers everything the run cost — the same window
@@ -139,7 +139,7 @@ nothing is self-reported.
   request's prefill and decode each last about a second: a 1 s sample straddles
   them, and a 10 ms one often reads zero on an idle GPU (one counter step).
 - **`task_joules`, `task_prefill_joules`, `task_decode_joules`** — a task cell's
-  energy request by request (`scripts/cell_energy.py`): each 100 ms sample's
+  energy request by request (`backends/metal/scripts/cell_energy.py`): each 100 ms sample's
   joules shared among the requests in flight over it, by the time each was in
   flight in it. Where no two requests were in flight at once (a 1-user cell),
   each request's joules also split at its first token into prefill and decode
@@ -225,14 +225,14 @@ bimodal ITL distribution in this repo for a week
    gate enforces exact agreement on short high-confidence prompts and does not
    gate on drift deep inside open-ended generations: greedy argmax legitimately
    splits at near-ties between two kernel stacks. For real numerical fidelity
-   work use the golden-reference tooling (`scripts/generate_mlx_goldens.py`,
+   work use the golden-reference tooling (`backends/metal/scripts/generate_mlx_goldens.py`,
    `tools/vision_parity/`) instead. The gate only means "same load path" if
    both sides render the *same* prompt: `scr chat` follows the checkpoint
    template's declared defaults, while `mlx_lm.generate` forces
    `enable_thinking` on for any vocab with think tokens — gemma-4's template
    defaults it off and prefills an empty thought channel — so the matrix gives
    the mlx-lm side a per-model `--chat-template-config`
-   (`mlx_parity_config` in `scripts/bench_metal_matrix.sh`) wherever the two
+   (`mlx_parity_config` in `backends/metal/scripts/bench_metal_matrix.sh`) wherever the two
    disagree. The two sides also run **different KV caches by design** on
    metal: scratchy's build carries TurboQuant 4-bit KV, the reference fp16.
    That difference is real quantization noise, not a load-path error — on
@@ -255,7 +255,7 @@ bimodal ITL distribution in this repo for a week
    answer, and their thought opens on near-ties of 0.0–0.75 logits whatever
    the question. For them no prompt choice helps, so where the two answers'
    text differs the gate asks the reference to judge (`--parity-score-cmd`,
-   `scripts/parity_ties.py`): mlx-lm runs one forward over the prompt and
+   `backends/metal/scripts/parity_ties.py`): mlx-lm runs one forward over the prompt and
    scratchy's own answer token ids, teacher-forced, and scores the whole
    answer as its mean log-probability per token, next to mlx-lm's own greedy
    answer of the same length. A prompt passes when scratchy's answer scores
@@ -398,12 +398,12 @@ scr bench startup --exec -m "$MODEL" \
     --scenarios frozen,cold --reps 3 \
     --evict fadvise \
     --evict-path "$HF_HOME/hub/models--org--name/snapshots" \
-    --evict-path target/release/scr
+    --evict-path backends/metal/target/release/scr
 
 # FROZEN on macOS: `sudo -v` first, or the up-front check refuses to start
 sudo -v
 scr bench startup --exec -m "$MODEL" \
-    --child-cmd "target/release/scr serve $MODEL --port 8731 --no-prefix-caching" \
+    --child-cmd "backends/metal/target/release/scr serve $MODEL --port 8731 --no-prefix-caching" \
     --scenarios frozen,cold --reps 2 --evict purge
 
 # CLI mode needs {prompt}; add a blocking parity gate against mlx-lm.
@@ -412,7 +412,7 @@ scr bench startup --exec -m "$MODEL" \
 # needs --chat-template-config '{"enable_thinking":false}'.
 sudo -v
 scr bench startup --exec -m "$MODEL" --mode cli \
-    --child-cmd "target/release/scr chat -m $MODEL -q {prompt} --max-tokens {output_len}" \
+    --child-cmd "backends/metal/target/release/scr chat -m $MODEL -q {prompt} --max-tokens {output_len}" \
     --parity-cmd "python -m mlx_lm.generate --model $MODEL --prompt {prompt} --max-tokens {output_len}" \
     --scenarios frozen,cold --evict purge
 ```
@@ -480,7 +480,7 @@ Engines' answers do run different lengths on the same model, by 10 to 60% in the
 accuracy says what it bought.
 
 **Joules per correct answer:** each request's joules is its share of the power log while it ran
-(`scripts/cell_energy.py` `per_request`): every one-second sample's joules within the cell are
+(`backends/metal/scripts/cell_energy.py` `per_request`): every one-second sample's joules within the cell are
 split among the requests in flight during it, by how long each was in flight in it, so a cell's
 requests sum to its joules. A failed request has no timing, so no joules of its own: its seconds go
 to the requests in flight beside it, or to none where it ran alone. In a prompt-length bucket,
@@ -611,7 +611,7 @@ user k. The server renders its own chat template; the client never does.
 # scratchy against itself without reuse, and against mlx-lm. Qwen3.5/3.6: pin
 # thinking off so both servers render the same prompt (mlx_lm.server reads a
 # request's chat_template_kwargs; scr serve merges them over its defaults).
-scripts/bench_serve_compare.sh --model mlx-community/Qwen3.5-9B-4bit \
+backends/metal/scripts/bench_serve_compare.sh --model mlx-community/Qwen3.5-9B-4bit \
     --backends scratchy,scratchy-nocache,mlx-lm \
     --multi-turn-cells 2048x3x1,2048x3x4 \
     --chat-template-kwargs '{"enable_thinking":false}'
@@ -635,8 +635,8 @@ Linux or macOS box, and so does the common CLI core carrying `bench startup
 ```bash
 cargo test -p scratchy-bench --features datasets   # the whole suite; no GPU
 cargo build -p scratchy-cli --no-default-features --features bench
-cargo build -p scratchy-target-metal-cli --no-default-features --features bench,model/smollm2-135m
-./target/debug/scr bench startup --help   # renders the `--exec` section
+(cd backends/metal && cargo build -p scratchy-target-metal-cli --no-default-features --features bench,model/smollm2-135m)
+./backends/metal/target/debug/scr bench startup --help   # renders the `--exec` section
 ```
 
 `datasets` is the optional feature behind the parquet-backed

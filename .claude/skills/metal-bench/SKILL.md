@@ -1,6 +1,6 @@
 ---
 name: metal-bench
-description: Metal benchmark matrix runs on a Mac. Use to run scripts/bench_metal_matrix.sh against mlx-lm, ollama, llama.cpp, vllm-metal, oMLX, mistral.rs and Splash on this Mac (a full run, or a quick smoke run to check the setup), or to add a finished run's JSON, gzipped, to the site's Metal page (data/metal on the site branch).
+description: Metal benchmark matrix runs on a Mac. Use to run backends/metal/scripts/bench_metal_matrix.sh against mlx-lm, ollama, llama.cpp, vllm-metal, oMLX, mistral.rs and Splash on this Mac (a full run, or a quick smoke run to check the setup), or to add a finished run's JSON, gzipped, to the site's Metal page (data/metal on the site branch).
 ---
 
 # Metal benchmark run (one Mac → one JSON → the site)
@@ -75,7 +75,7 @@ Then, without `--fail-fast`, so one model's build failure does not stop the
 models after it. A quick run is scratchy alone, so it skips the mlx-lm parity
 gate and needs no mlx venv: each model records `parity_skipped` instead.
 ```bash
-./scripts/bench_metal_matrix.sh --unpinned
+./backends/metal/scripts/bench_metal_matrix.sh --unpinned
 ```
 and go on to step 4. In the closing summary say: the commit benchmarked and
 where it is against upstream `main`, whether the tree was dirty (the JSON
@@ -230,7 +230,7 @@ its version. llama.cpp's is its build number:
 
 ```bash
 source ~/.venvs/mlx/bin/activate
-./scripts/bench_metal_matrix.sh --full --fail-fast [--models full] \
+./backends/metal/scripts/bench_metal_matrix.sh --full --fail-fast [--models full] \
   --pin scratchy=<sha> 2>&1 | tee ~/metal-matrix-run.log
 echo "exit ${PIPESTATUS[0]}"
 ```
@@ -264,7 +264,7 @@ Smoke run (a few minutes when the builds are cached):
 
 ```bash
 source ~/.venvs/mlx/bin/activate
-./scripts/bench_metal_matrix.sh --fail-fast --unpinned --models gpt-oss-20b \
+./backends/metal/scripts/bench_metal_matrix.sh --fail-fast --unpinned --models gpt-oss-20b \
   --reps 1 --prime 1 --no-scaling --parity --out-dir /tmp/metal-smoke 2>&1 | tee /tmp/metal-smoke.log
 echo "exit ${PIPESTATUS[0]}"
 ```
@@ -277,7 +277,7 @@ model.
 Before timing each model, the script runs a blocking **parity gate**: `scr
 chat` and `mlx_lm.generate`, both greedy, must give the same answer to a few
 short prompts that have one right answer. Where the text differs,
-`scripts/parity_ties.py` runs mlx-lm over scratchy's own answer and judges
+`backends/metal/scripts/parity_ties.py` runs mlx-lm over scratchy's own answer and judges
 each token scratchy picked: one within a logit of mlx-lm's top is a near-tie
 (reasoning models' thoughts open on them), and the prompt passes as `TIE`.
 A token further behind, or more than a few near-ties, fails. A model that fails the
@@ -336,7 +336,7 @@ act on each one as it appears:
 problem on this Mac. Rebuild the same features at the commit of the newest
 run on the site. The features are on the log's `--- build -F <features>`
 line. `scr` is the metal CLI crate's binary; a commit from before
-`crates/targets/metal/cli` existed builds it from `scratchy-cli` under `metal`.
+`backends/metal/crates/cli` existed builds it from `scratchy-cli` under `metal`.
 
 The runs are on the repo's `site` branch, gzipped; read them from there:
 
@@ -345,7 +345,9 @@ up=$(git remote -v | awk '/AI-native-Systems-Research\/scratchy(\.git)? \(fetch\
 git fetch -q "$up" site
 sha=$(git ls-tree -r --name-only "$up/site" data/metal/ | grep '\.json\.gz$' | while read -r p; do git show "$up/site:$p" | gunzip | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["generated_utc"], d["repo"]["sha"])'; done | sort | tail -1 | cut -d' ' -f2)
 git worktree add /tmp/scratchy-known-good "$sha"
-(cd /tmp/scratchy-known-good && if [ -d crates/targets/metal/cli ]; then
+(cd /tmp/scratchy-known-good && if [ -d backends/metal/crates/cli ]; then
+   cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features <features>
+ elif [ -d crates/targets/metal/cli ]; then
    cargo build --release -p scratchy-target-metal-cli --features <features>
  else
    cargo build --release -p scratchy-cli --features metal,<features>
@@ -374,7 +376,7 @@ the `FAIL` lines to the user, and say which of these the outputs look like:
   checkpoint's chat template with its declared defaults, while
   `mlx_lm.generate` forces `enable_thinking` on for any vocab with think
   tokens. That was #314 (gemma-4). The fix is a new entry in
-  `mlx_parity_config` in `scripts/bench_metal_matrix.sh`, not a change to
+  `mlx_parity_config` in `backends/metal/scripts/bench_metal_matrix.sh`, not a change to
   scratchy.
 - **A real disagreement.** Both sides answer, and the answers differ, or
   scratchy's output is garbage. That points at the load path: wrong quant
@@ -382,7 +384,7 @@ the `FAIL` lines to the user, and say which of these the outputs look like:
   regression on `main` the same way as **On a build failure**: build the
   same features at the known-good commit. Then rerun the gate on its own
   with that binary. The command is the `bench startup ... --parity-cmd`
-  call in `scripts/bench_metal_matrix.sh`, run with `--child-cmd` pointing
+  call in `backends/metal/scripts/bench_metal_matrix.sh`, run with `--child-cmd` pointing
   at the known-good build's `scr`.
 
 Either way, the user decides what to file. Point them to the parity log and
@@ -564,7 +566,7 @@ defaults, one of the four Macs, a clean tree, and a commit on upstream `main`:
 
 ```bash
 git fetch -q "$up" main
-python3 scripts/metal_round.py check "$f" --main-ref "$up/main"
+python3 backends/metal/scripts/metal_round.py check "$f" --main-ref "$up/main"
 ```
 
 If it says `not for a round`, tell the user why and stop: nothing is
@@ -587,7 +589,7 @@ number, and close the other.
 
 Post the run as a comment: one line, then the JSON gzipped and base64'd in a
 `json+gzip+base64` block, collapsed. A run keeps every request (50 a cell),
-and packed it is about a third of its compact size (`scripts/metal_round.py`
+and packed it is about a third of its compact size (`backends/metal/scripts/metal_round.py`
 unpacks it):
 
 ```bash

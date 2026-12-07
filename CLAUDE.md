@@ -26,7 +26,7 @@
 Every model architecture — its DSL carrier and configs — and the model scope
 a build selects live in ONE crate, **`scratchy-models`** (`crates/models/arch/`);
 each target compiles that selection in its own models crate
-(`crates/targets/<target>/models`). Quant presets live on a separate crate,
+(`backends/<target>/crates/models`). Quant presets live on a separate crate,
 **`scratchy-quantizations`** (`crates/models/quantization/`) — two crates
 because Cargo won't alias one crate under two names, and each target's CLI
 needs both `model` and `quant` as short CLI aliases. Speculative-decoding
@@ -46,10 +46,11 @@ every quant preset gets its own `<preset>` feature (`quant/<preset>`,
 
 ## Build
 ```bash
-# The CLI you run: each target is its own binary — `scr` on metal (macOS), `spyre` on IBM Spyre
-# (its own workspace, below) — over the common CLI core (`scratchy-cli`). Add serve for HTTP.
+# The CLI you run: each target is its own binary, built in its own workspace — `scr` on metal
+# (macOS) in `backends/metal`, `spyre` on IBM Spyre (below) — over the common CLI core
+# (`scratchy-cli`). Add serve for HTTP.
 # Name at least one model — this fails loudly (build-time panic) otherwise.
-cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
+cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 ```
 - No default model/quant scope, so every build names its own — no
   `--no-default-features` dance needed to narrow to one specific model, just
@@ -149,9 +150,7 @@ cargo build --release -p scratchy-target-metal-cli --features model/llama-3.2-3b
 ## Verify like CI before opening a build / deps / codegen PR
 `.github/workflows/rust.yml`: the **linux-workspace** job runs
 `cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct
---exclude scratchy-target-metal --exclude scratchy-target-metal-cli --exclude scratchy-target-metal-compiler
---exclude scratchy-target-metal-models --exclude scratchy-target-metal-worker
--- -D warnings` at the root, then the same `--workspace` clippy in `backends/spyre`
+-- -D warnings` at the root (the shared crates: every backend is a workspace of its own), then the same `--workspace` clippy in `backends/spyre`
 (excluding only the bake, `scratchy-target-spyre-bake`, which links the device compiler), and in `backends/spyre-hw` the resolvable surface (the `spyre`
 binary's targets, the worker's emu clippy and unit tests) against the senlib-rs
 stub; the card workspace's flex-rs-compiling checks
@@ -160,11 +159,8 @@ stub; the card workspace's flex-rs-compiling checks
 its host tests, its ThunderKittens source check and the three FP8 models' tape tests;
 a PR skips them only when every changed file is in a crate outside the CUDA workspace's
 graph (`scripts/ci-cuda-scope.sh`, read from `backends/cuda/Cargo.lock`), and a push to
-main always runs them. All five metal crates are excluded because
-they depend unconditionally on Apple-only `objc2` — the
-CLI, compiler, models and worker crates via their own edges to scratchy-target-metal — and `--workspace`
-builds every member as a root regardless of `--features`, so excluding only
-some of them still drags `objc2` onto Linux); the **macOS** job
+main always runs them. The **macOS** job, in `backends/metal` (the Metal workspace, whose
+crates depend on Apple-only `objc2`),
 runs `cargo clippy -p scratchy-target-metal-models --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings`
 + kernel tests (`mtp` adds the multi-token-prediction head of every model whose
 checkpoint carries one: heads have no configs of their own, so `all` alone
@@ -180,12 +176,7 @@ docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work \
   -e SCRATCHY_SKIP_SENDNN_CXX=1 rust:1-bookworm bash -c '
     rustup component add clippy >/dev/null 2>&1
     scripts/ci-senlib-stub.sh &&
-    cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
-      --exclude scratchy-target-metal \
-      --exclude scratchy-target-metal-cli \
-      --exclude scratchy-target-metal-compiler \
-      --exclude scratchy-target-metal-models \
-      --exclude scratchy-target-metal-worker -- -D warnings &&
+    cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings &&
     cd backends/spyre &&
     cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
       --exclude scratchy-target-spyre-bake -- -D warnings &&

@@ -12,10 +12,14 @@ exists, not adding to it.
 ## Quickstart
 
 ```bash
-cargo build -p scratchy-target-metal-cli --release --features model/llama-3.2-3b      # scr
+(cd backends/metal && cargo build -p scratchy-target-metal-cli --release --features model/llama-3.2-3b)  # scr
 cargo build -p scratchy-target-spyre-cli --release --features spyre-emu,model/granite-3.1-2b-instruct,snt1p0  # spyre
 (cd backends/cuda && cargo build --release --features nvcc,model/qwen3.8-27b-text-only,quant/fp8-dynamic-per-channel)  # cuda
 ```
+
+`scr` builds from its own workspace, `backends/metal`: every `scr` build and
+metal crate command below runs there, and the binary lands in
+`backends/metal/target/`.
 
 `cuda` builds from its own workspace, `backends/cuda`, and FP8 models only:
 `quant/fp8-dynamic-per-channel` with `model/qwen3.8-27b-text-only`,

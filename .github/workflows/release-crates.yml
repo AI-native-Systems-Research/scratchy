@@ -3,7 +3,7 @@ name: Release (crates.io)
 # Publishing a GitHub Release publishes the core crates to crates.io: every
 # member of the root workspace without `publish = false`, which is the serving
 # and compiler crates and the core crates they depend on. The target crates
-# (metal, and spyre's own workspaces) are not published. `cargo publish
+# (each backend's own workspace under backends/) are not published. `cargo publish
 # --workspace` uploads them in dependency order and verifies that each builds
 # from its own package first.
 #

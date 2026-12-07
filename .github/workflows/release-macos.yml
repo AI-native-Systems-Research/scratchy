@@ -52,6 +52,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-macos
+          workspaces: backends/metal -> target
 
       # A release is the distributable, so it carries every model; a dispatch
       # run uses the input scope. Naming zero models is a build-time panic, so
@@ -64,6 +65,7 @@ jobs:
       - name: Build
         env:
           MODEL_SCOPE: ${{ github.event_name == 'release' && 'model/all' || inputs.model-scope }}
+        working-directory: backends/metal
         run: cargo build --release -p scratchy-target-metal-cli --features fetch,bench,serve,multimodal,quant/mlx,"$MODEL_SCOPE"
 
       # Import the Developer ID Application certificate into an ephemeral
@@ -95,9 +97,9 @@ jobs:
         run: |
           set -euo pipefail
           codesign --force --timestamp --options runtime \
-            -s "$MACOS_SIGNING_IDENTITY" target/release/scr
-          codesign --verify --strict --verbose=2 target/release/scr
-          codesign -dv --verbose=2 target/release/scr
+            -s "$MACOS_SIGNING_IDENTITY" backends/metal/target/release/scr
+          codesign --verify --strict --verbose=2 backends/metal/target/release/scr
+          codesign -dv --verbose=2 backends/metal/target/release/scr
 
       - name: Clean up keychain
         if: always()
@@ -120,7 +122,7 @@ jobs:
         run: |
           set -euo pipefail
           STAGE="$(mktemp -d)"
-          ditto -c -k --keepParent target/release/scr "$STAGE/scr.zip"
+          ditto -c -k --keepParent backends/metal/target/release/scr "$STAGE/scr.zip"
           if ! xcrun notarytool submit "$STAGE/scr.zip" \
                 --apple-id "$APPLE_ID" \
                 --password "$APPLE_APP_SPECIFIC_PASSWD" \
@@ -140,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -czf "dist/scr-${TAG}-macos-arm64.tar.gz" -C target/release scr
+          tar -czf "dist/scr-${TAG}-macos-arm64.tar.gz" -C backends/metal/target/release scr
           shasum -a 256 "dist/scr-${TAG}-macos-arm64.tar.gz" | tee "dist/scr-${TAG}-macos-arm64.tar.gz.sha256"
 
       - name: Upload to the release

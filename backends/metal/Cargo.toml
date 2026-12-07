@@ -1,0 +1,103 @@
+# The Metal backend: its own workspace, as backends/cuda and backends/spyre are, with its own
+# Cargo.lock and target/. It reaches the shared crates by path into the root's crates/, and nothing
+# there depends on it. Build `scr` from here:
+# `cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features model/<stem>`.
+[workspace]
+resolver = "2"
+default-members = ["crates/cli"]
+members = [
+    "crates/metal",
+    "crates/cli",
+    "crates/compiler",
+    "crates/models",
+    "crates/worker",
+    "crates/e2e",
+    "crates/power-sampler",
+]
+# scratchy-tui pulls goose from git (not published to crates.io) and stands
+# entirely on its own as the `scr-tui` binary — excluded so its resolution
+# (and goose's git fetch) never touches this workspace's Cargo.lock, and a
+# plain `cargo build`/`cargo update` here never needs network access to the
+# goose fork. Build/run it via `cargo run -p scratchy-tui` from
+# crates/tui, which has its own Cargo.lock.
+exclude = ["crates/tui"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/AI-native-Systems-Research/scratchy"
+
+# The versions and features are the root workspace's, row for row (the root's Cargo.toml says why
+# each is set as it is).
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+dotenvy = "0.15"
+half = "2.7"
+inventory = "0.3"
+rand = "0.9"
+rayon = "1"
+reqwest = { version = "0.13", default-features = false, features = ["charset", "http2", "json", "stream", "rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+safetensors = { version = "0.8", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+spnl-core = { version = "0.22", default-features = false }
+tempfile = "3"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokio = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+hf-hub-downloader = { package = "scratchy-hf-hub-downloader", path = "../../crates/core/hf-hub-downloader" }
+scratchy-cli = { path = "../../crates/cli/scr", default-features = false }
+scratchy-core-common = { path = "../../crates/core/common" }
+scratchy-core-config = { path = "../../crates/core/config" }
+scratchy-core-model = { path = "../../crates/core/model" }
+scratchy-forward-compiler = { path = "../../crates/compiler" }
+scratchy-forward-compiler-frontend = { path = "../../crates/compiler/frontend" }
+scratchy-ir = { path = "../../crates/compiler/ir" }
+scratchy-layers = { path = "../../crates/layers" }
+scratchy-quantizations = { path = "../../crates/models/quantization" }
+scratchy-serving-api = { path = "../../crates/serving/api" }
+scratchy-serving-engine = { path = "../../crates/serving/engine" }
+scratchy-serving-scheduler = { path = "../../crates/serving/scheduler" }
+scratchy-serving-worker = { path = "../../crates/serving/worker" }
+scratchy-state-decoder-gdn = { path = "../../crates/state/decoder/gdn" }
+scratchy-subtile = { path = "../../crates/compiler/subtile" }
+scratchy-target-metal-worker = { path = "crates/worker" }
+scratchy-tensors = { path = "../../crates/tensors" }
+scratchy-vision = { path = "../../crates/models/vision" }
+
+# Dev/test builds: line tables only, as the root's (its Cargo.toml says why).
+[profile.dev]
+debug = "line-tables-only"
+
+# A target's models crate (`scratchy-target-<target>-models`) is the
+# fan-out site: its build expands each arch DSL `scratchy-models`
+# selects into 10-20 dense-size specializations plus
+# shim variants per quant overlay. Cross-variant forward-fn +
+# load-body dedup collapses most bodies to one canonical per
+# equivalence class (same Impl-family, same bounds, same SFUF), but
+# debug info for the remaining per-variant code (tie-breaking
+# wrappers + fingerprint fns + type aliases) still pushes rustc
+# past 60GB RSS on a full rebuild. `debug = 0` here halves the RSS
+# without affecting optimization or the crate's debuggability at
+# the forward-fn / kernel boundary — gdb backtraces still resolve
+# in the target crates where the actual kernel calls live.
+[profile.dev.package.scratchy-target-metal-models]
+debug = 0
+
+# The forward pipeline runs in build scripts and proc-macros at build time: optimize them, as the
+# root does.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.release.build-override]
+opt-level = 3
+
+[profile.release-dist]
+inherits = "release"
+strip = true
+lto = "fat"
+codegen-units = 1

@@ -8,7 +8,7 @@ description = "CUDA's compile-time lowering: SubtileTape -> CUDA step tape"
 # ⭐ WHY THIS CRATE EXISTS.
 #
 # CUDA's expansion-time lowering cannot live in `scratchy-target-cuda` itself, for the same reason
-# metal's could not (`crates/targets/metal/compiler/Cargo.toml`): it plugs into the shared pipeline
+# metal's could not (`backends/metal/crates/compiler/Cargo.toml`): it plugs into the shared pipeline
 # (`scratchy-forward-compiler-macro`'s `TargetEmitter`), and the runtime target crate depends UP on
 # `scratchy-forward-compiler` ("the inverted edge"), so lowering inside the runtime crate would tie
 # the runtime to the pipeline.

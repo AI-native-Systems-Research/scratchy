@@ -1,9 +1,9 @@
 name: Metal round
 
 # A metal quick round is one open issue, labelled metal-round, whose comments carry each Mac's
-# quick run of scripts/bench_metal_matrix.sh (the metal-bench skill, step 7). On every comment
+# quick run of backends/metal/scripts/bench_metal_matrix.sh (the metal-bench skill, step 7). On every comment
 # this reads them all again, keeps the newest accepted run per Mac, and keeps one status comment
-# up to date. Once every Mac in scripts/metal_round.py's MACHINES is in, it makes a branch from
+# up to date. Once every Mac in backends/metal/scripts/metal_round.py's MACHINES is in, it makes a branch from
 # the site branch, adds those runs, gzipped, each at data/metal/<machine>/<name>.json.gz there, in
 # one commit that moves nothing, opens a PR to the site branch for an admin to merge, and closes the
 # issue: a closed issue is a finished round.
@@ -68,7 +68,7 @@ jobs:
           fi
           mkdir -p round
           gh api --paginate "repos/$REPO/issues/$ISSUE/comments" --jq '.[]' | jq -s . > comments.json
-          python3 scripts/metal_round.py collect --comments comments.json --out-dir round \
+          python3 backends/metal/scripts/metal_round.py collect --comments comments.json --out-dir round \
             --main-ref origin/main > summary.json
           jq '{complete, files, replies: [.replies[].id]}' summary.json
 
@@ -145,7 +145,7 @@ jobs:
           branch="metal-round/$ISSUE"
           site=$(gh api "repos/$REPO/git/ref/heads/site" --jq .object.sha)
           gh api "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$site" > /dev/null
-          python3 scripts/metal_round.py commit-input --repo "$REPO" --branch "$branch" \
+          python3 backends/metal/scripts/metal_round.py commit-input --repo "$REPO" --branch "$branch" \
             --head "$site" --dir round \
             --headline "data(site): Metal quick round, #$ISSUE" \
             $(jq -r '.[]' <<<"$FILES") > commit.json

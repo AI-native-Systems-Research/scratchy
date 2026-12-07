@@ -230,12 +230,12 @@ target's verify steps carry exactly that many rows per sequence, and both
 models' kernels bake it. To serve without it, `--num-speculative-tokens 0`:
 
 ```bash
-cargo build --release -p scratchy-target-metal-cli --features serve,model/qwen3.6-35b-a3b,\
+cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features serve,model/qwen3.6-35b-a3b,\
 quant/mlx-affine-b4-g64-qembed
 scr serve mlx-community/Qwen3.6-35B-A3B-4bit   # head from mlx-community/Qwen3.6-35B-A3B-MTP-4bit
 scr serve mlx-community/Qwen3.6-35B-A3B-4bit --num-speculative-tokens 0   # no drafting
 
-cargo build --release -p scratchy-target-metal-cli --features serve,model/qwen3.5-122b-a10b,\
+cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features serve,model/qwen3.5-122b-a10b,\
 quant/mlx-affine-b4-g64-qembed
 scr serve scratchery/Qwen3.5-122B-A10B-OptiQ-2bit-mtp   # head inside the checkpoint
 ```
@@ -260,7 +260,7 @@ architecture) drafts with it, downloading it on first use. The others compile
 under `spec/mtp` and draft when `--speculative-model` names them:
 
 ```bash
-cargo build --release -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-it,quant/mlx
+cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features serve,model/gemma-4-26b-a4b-it,quant/mlx
 scr serve mlx-community/gemma-4-26b-a4b-it-4bit   # drafter: guardiangate1775/gemma-4-26B-A4B-it-assistant-4bit
 ```
 
@@ -392,16 +392,16 @@ reference.
 Add `testdata/<arch>_<size>.json` generated from Python vLLM on the
 same prompts the existing goldens use. Add a
 `test_metal_correctness_<arch>_<size>` in
-`crates/targets/metal/e2e/tests/e_correctness.rs`. Verify the test passes on
+`backends/metal/crates/e2e/tests/e_correctness.rs`. Verify the test passes on
 Metal before claiming the arch is landed:
 
 ```
-cargo test -p scratchy-e2e --features e2e,metal --release \
+cd backends/metal && cargo test -p scratchy-e2e --features e2e,metal --release \
     --test e_correctness test_metal_correctness_<arch>_<size> \
     -- --ignored --test-threads=1
 ```
 
-No edits to `crates/targets/metal/worker/src/gpu_worker.rs` are needed — the
+No edits to `backends/metal/crates/worker/src/gpu_worker.rs` are needed — the
 arch auto-registers via `inventory::submit!` from the umbrella.
 
 ## Building (which models/quants actually compile in)
@@ -428,6 +428,6 @@ builds each under `fp8-dynamic-per-channel` only.
   `crates/compiler/frontend/src/weights_manifest.rs`. It's reserved for
   truly universal conventions (e.g. `embed_tokens`, `lm_head`) —
   everything arch-specific lives in the arch's `weights.json`.
-- **Don't** edit `crates/targets/metal/worker/src/gpu_worker.rs` for a new arch.
+- **Don't** edit `backends/metal/crates/worker/src/gpu_worker.rs` for a new arch.
   Auto-registration covers it; arch-specific state lives on the
   emitted `Weights` type.

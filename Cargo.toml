@@ -1,6 +1,5 @@
 [workspace]
 resolver = "2"
-default-members = ["crates/targets/metal/cli"]
 members = [
     "crates/core/common",
     "crates/core/config",
@@ -16,9 +15,7 @@ members = [
     "crates/core/tls",
     "crates/serving/transport",
     "crates/benches",
-    "crates/targets/metal/power-sampler",
     "crates/cli/scr",
-    "crates/targets/metal/e2e",
     "crates/tensors",
     "crates/layers",
     "crates/state/decoder/gdn",
@@ -33,24 +30,12 @@ members = [
     "crates/compiler/frontend",
     "crates/compiler/subtile",
     "crates/compiler/const-tokens",
-    "crates/targets/metal",
-    "crates/targets/metal/cli",
-    "crates/targets/metal/compiler",
-    "crates/targets/metal/models",
-    "crates/targets/metal/worker",
 ]
-# scratchy-tui pulls goose from git (not published to crates.io) and stands
-# entirely on its own as the `scr-tui` binary — excluded so its resolution
-# (and goose's git fetch) never touches this workspace's Cargo.lock, and a
-# plain `cargo build`/`cargo update` here never needs network access to the
-# goose fork. Build/run it via `cargo run -p scratchy-tui` from
-# crates/targets/metal/tui, which has its own Cargo.lock.
-#
 # backends/spyre-hw is its own workspace by design (the card side, compiled
 # against the senlib-rs checkout that sits beside this tree — a path CI
 # cannot reach): excluded STATED, not accidental, so this root workspace's
 # resolution never grows an edge into it.
-exclude = ["crates/targets/metal/tui", "backends/spyre-hw"]
+exclude = ["backends/spyre-hw"]
 
 [workspace.package]
 version = "0.1.0"
@@ -231,7 +216,6 @@ scratchy-serving-scheduler = { version = "0.1.0", path = "crates/serving/schedul
 scratchy-serving-engine = { version = "0.1.0", path = "crates/serving/engine" }
 scratchy-serving-api = { version = "0.1.0", path = "crates/serving/api" }
 scratchy-serving-worker = { version = "0.1.0", path = "crates/serving/worker" }
-scratchy-target-metal-worker = { path = "crates/targets/metal/worker" }
 scratchy-core-model = { version = "0.1.0", path = "crates/core/model" }
 scratchy-core-hub = { version = "0.1.0", path = "crates/core/hub" }
 # We own Hub downloads (that crate's manifest says why). Do not reach for the
@@ -267,21 +251,6 @@ scratchy-cli = { path = "crates/cli/scr", default-features = false }
 # The profile-level value leaves cargo's no-debuginfo host default intact.
 [profile.dev]
 debug = "line-tables-only"
-
-# A target's models crate (`scratchy-target-<target>-models`) is the
-# fan-out site: its build expands each arch DSL `scratchy-models`
-# selects into 10-20 dense-size specializations plus
-# shim variants per quant overlay. Cross-variant forward-fn +
-# load-body dedup collapses most bodies to one canonical per
-# equivalence class (same Impl-family, same bounds, same SFUF), but
-# debug info for the remaining per-variant code (tie-breaking
-# wrappers + fingerprint fns + type aliases) still pushes rustc
-# past 60GB RSS on a full rebuild. `debug = 0` here halves the RSS
-# without affecting optimization or the crate's debuggability at
-# the forward-fn / kernel boundary — gdb backtraces still resolve
-# in the target crates where the actual kernel calls live.
-[profile.dev.package.scratchy-target-metal-models]
-debug = 0
 
 # Proc-macros (and their dependencies) execute AT COMPILE TIME. The wavefront
 # codegen pipeline (solver, region tiling, per-model×variant emit) runs on

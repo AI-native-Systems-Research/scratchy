@@ -61,8 +61,8 @@ easier case.
 ## Getting Started
 
 Install a recent [Rust toolchain](https://rustup.rs/). Then, pick your
-target by its CLI: `scr` (Apple Silicon, the workspace's default
-package) requires macOS 26.2 or newer (and its Xcode SDK); `spyre`
+target by its CLI: `scr` (Apple Silicon) builds from its own workspace, `backends/metal`, and
+requires macOS 26.2 or newer (and its Xcode SDK); `spyre`
 builds from its own workspace, `backends/spyre-hw` (`-Fspyre-hw` there
 requires the Spyre build toolkit and a senlib-rs checkout beside the tree; see
 [Building spyre for a card](docs/BUILD.md#building-spyre-for-a-card)); `cuda` (NVIDIA H100, FP8 models only)
@@ -74,12 +74,13 @@ MLX 4-bit quant
 ([feature flags](https://doc.rust-lang.org/cargo/reference/features.html)):
 
 ```bash
+cd backends/metal
 cargo build -F model/llama-3.2-3b,quant/mlx --release
 ```
 
 By default, only the simple `scr chat` CLI command is compiled
 in. Provide `-Fserve` or `-Fbench` to bring more features into the
-binary. To run a quick test of the build:
+binary. To run a quick test of the build (from `backends/metal`):
 
 ```bash
 ./target/release/scr chat mlx-community/Llama-3.2-3B-Instruct-4bit -q "why is the sky blue?"

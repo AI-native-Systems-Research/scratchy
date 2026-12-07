@@ -142,14 +142,15 @@ sent back regardless of how well it works:
 - **No instruction selection** for spyre or metal — the tape comes straight
   from the fused forward.
 - **Metal 4 only.** Classic MTL3 command buffers are banned — enforced by
-  `crates/targets/metal/build.rs` (`guard_no_classic_mtl3`) and by
+  `backends/metal/crates/metal/build.rs` (`guard_no_classic_mtl3`) and by
   `disallowed-methods` in `clippy.toml`.
 - No new env-var behavior toggles; no `#[allow]`; no weakening tests
   ([`docs/TESTING.md`](docs/TESTING.md)).
 
 #### Build — scope to one model
 
-Pick your target's CLI (`scr` on metal: `-p scratchy-target-metal-cli`; `spyre`: built in
+Pick your target's CLI (`scr` on metal: built in its own workspace, `cd backends/metal && cargo
+build -p scratchy-target-metal-cli`; `spyre`: built in
 its own workspace, `cd backends/spyre-hw && cargo build`, a card build with senlib-rs checked
 out inside the tree — "Building spyre for a card" in [docs/BUILD.md](docs/BUILD.md); `cuda`: built in its own workspace,
 `cd backends/cuda && cargo build`, FP8 models only) and
@@ -157,7 +158,7 @@ name at least one model. Naming zero models is a **build-time panic**, not a
 silent empty binary.
 
 ```bash
-cargo build --release -p scratchy-target-metal-cli --features model/smollm2-135m
+cd backends/metal && cargo build --release -p scratchy-target-metal-cli --features model/smollm2-135m
 ```
 
 **When iterating, scope to the single smallest model that exercises your
@@ -203,10 +204,11 @@ cargo fmt --all -- --check
 cargo fmt --manifest-path backends/spyre/Cargo.toml -- --check
 rustfmt --check --edition 2024 $(git ls-files 'backends/spyre-hw/*.rs')
 cargo fmt --manifest-path backends/cuda/Cargo.toml --all -- --check
+cargo fmt --manifest-path backends/metal/Cargo.toml --all -- --check
 
-# macOS / metal job
-cargo clippy -p scratchy-target-metal-models \
-  --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings
+# macOS / metal job, in the metal workspace (backends/metal)
+(cd backends/metal && cargo clippy -p scratchy-target-metal-models \
+  --features scratchy-models/all,scratchy-models/mtp,vision -- -D warnings)
 
 # macOS / metal job, the hf-completions path (`all` doesn't enable it, so this
 # is the only lint coverage the build-time HF query gets). Needs network.
@@ -216,12 +218,7 @@ cargo clippy -p scratchy-models --features smollm2-135m,hf-completions -- -D war
 # Both spyre workspaces resolve senlib-rs (and deeptools-rs in it) at the tree's `senlib-rs/`:
 # with no real checkout there, write CI's manifest-only stub first.
 scripts/ci-senlib-stub.sh
-cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
-  --exclude scratchy-target-metal \
-  --exclude scratchy-target-metal-cli \
-  --exclude scratchy-target-metal-compiler \
-  --exclude scratchy-target-metal-models \
-  --exclude scratchy-target-metal-worker -- -D warnings
+cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct -- -D warnings
 (cd backends/spyre && \
   cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct,scratchy-target-spyre-models/snt1p0 \
     --exclude scratchy-target-spyre-bake -- -D warnings)
@@ -235,9 +232,9 @@ cargo clippy --workspace --features scratchy-models/granite-3.1-8b-instruct \
   -- -D warnings)
 
 # e2e smoke, as CI runs it
-cargo test -p scratchy-e2e -p scratchy-target-metal-models \
+(cd backends/metal && cargo test -p scratchy-e2e -p scratchy-target-metal-models \
   --features e2e,metal,scratchy-models/smollm2-135m \
-  --test e1_basic_serving test_t1_smollm -- --ignored --test-threads=1
+  --test e1_basic_serving test_t1_smollm -- --ignored --test-threads=1)
 ```
 
 Both `all`-scoped clippy runs are the full-scope case: every config, every arch.

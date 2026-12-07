@@ -35,7 +35,7 @@ Options: --prompts FILE (testdata/accuracy_prompts.txt, beside this script), --t
       token vLLM gives scratchy's answer and its own (`--answers`, re-tokenized by vLLM's
       tokenizer, the same for both). A correct stack that broke near-ties differently writes text
       vLLM finds about as likely as its own; a wrong computation, text it finds far less likely
-      (`scripts/parity_ties.py`'s rule against mlx-lm);
+      (`backends/metal/scripts/parity_ties.py`'s rule against mlx-lm);
    d. scratchy's own log-probabilities, when its server returns `prompt_logprobs`: the mean
       |delta log-prob| against vLLM's at every text token, and scratchy's perplexity. A server that
       refuses them (the CUDA worker at #978's head: `crates/targets/cuda/worker/src/plan.rs`,

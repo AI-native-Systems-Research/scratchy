@@ -189,7 +189,7 @@ pub struct ExecArgs {
     pub parity_backend: Backend,
 
     /// Where the two answers' text differs, a command that judges each token they disagree on
-    /// (scripts/parity_ties.py): `{prompt}` is the prompt and `{tokens}` a JSON file of the
+    /// (backends/metal/scripts/parity_ties.py): `{prompt}` is the prompt and `{tokens}` a JSON file of the
     /// `--child-cmd` side's answer token ids. Without it, any difference fails the gate.
     #[arg(long, value_parser = ChildCommand::parse, requires = "parity_cmd")]
     pub parity_score_cmd: Option<ChildCommand>,

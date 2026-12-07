@@ -43,7 +43,7 @@ All three print nothing.
   hermetic and fail offline, and the pin would live in code instead of in reviewed files.
 - Not a git submodule: the repo has none, and one would need extra steps in every checkout,
   worktree, Docker context and GKE pod.
-- Metal does the same with MLX's headers (`crates/targets/metal/shaders/mlx_steel_gemm/` and
+- Metal does the same with MLX's headers (`backends/metal/crates/metal/shaders/mlx_steel_gemm/` and
   friends).
 
 ## Re-pinning

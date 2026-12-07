@@ -1,7 +1,7 @@
 # 🛑 METAL 4 ONLY — FOR ALL TIME.
 #
 # Classic-MTL3 command buffers are banned in the metal backend. The hard,
-# build-failing enforcement lives in `crates/targets/metal/build.rs`
+# build-failing enforcement lives in `backends/metal/crates/metal/build.rs`
 # (`guard_no_classic_mtl3` scans for `.commandBuffer()` and panics the build on
 # EVERY host). This clippy ban is the semantic / editor-surfaced twin: it flags
 # the classic `MTLCommandQueue::commandBuffer` call site directly, and CI runs

@@ -127,7 +127,7 @@ run ckpt fetch /opt/hf/bin/hf /logs/hf-download.log || stop "checkpoint download
 # ── 1. build both SHAs, one clone, two worktrees (each its own target dir) ─
 run clone sh -c "git clone $REPO_URL /root/pr && cd /root/pr && git fetch origin ${FETCH_REFS:-} && for s in $SHA_A $SHA_B; do git cat-file -e \$s^{commit} 2>/dev/null || git fetch origin \$s; done && git worktree add --detach /root/a $SHA_A && git worktree add --detach /root/b $SHA_B && git -C /root/a submodule update --init --recursive && git -C /root/b submodule update --init --recursive" || stop clone
 [ "$(git -C /root/a rev-parse HEAD)" = $SHA_A ] && [ "$(git -C /root/b rev-parse HEAD)" = $SHA_B ] || stop "worktree SHAs"
-for p in crates/targets/metal/e2e/testdata/prompts.txt crates/e2e/testdata/prompts.txt; do
+for p in backends/metal/crates/e2e/testdata/prompts.txt crates/targets/metal/e2e/testdata/prompts.txt crates/e2e/testdata/prompts.txt; do
   [ -f /root/b/$p ] && { cp /root/b/$p /work/prompts.txt; break; }
 done
 [ -s /work/prompts.txt ] || stop "no e2e prompts file at B"

@@ -11,7 +11,7 @@ default = []
 guided-decoding = ["scratchy-serving-engine/guided-decoding"]
 
 # Target-neutral: the `Worker` trait, the executors, and the `WorkerFactory` registry. Every
-# concrete worker lives in its target (`crates/targets/<target>/worker`) and registers itself.
+# concrete worker lives in its target (`backends/<target>/crates/worker`) and registers itself.
 [dependencies]
 scratchy-core-common = { workspace = true }
 scratchy-core-config = { workspace = true }
