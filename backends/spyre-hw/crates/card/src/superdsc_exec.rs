@@ -881,9 +881,10 @@ pub(crate) fn flit_run(offset: bundle::FlitOffset, len: u64) -> (u64, u64) {
     )
 }
 
-/// The fill window step — the walk step of EVERY device-side zero fill, so `zero_seg` and
-/// `prepare`'s fills submit the same single-chunk window shapes (the window size only
-/// sets how many fill control blocks the walk submits; no host buffer rides the fill).
+/// The fill window step — the walk step of every device-side zero fill the host waits on, so
+/// `zero_seg` and `prepare`'s fills submit the same single-chunk window shapes (the window size
+/// only sets how many fill control blocks the walk submits; no host buffer rides the fill), and
+/// the bound of the boot ring's paced share ([`pace_step`]).
 const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
     Some(w) => w,
     None => unreachable!(),
@@ -892,21 +893,37 @@ const FILL_WINDOW: NonZeroU64 = match NonZeroU64::new(64 << 20) {
 /// ⭐ THE ONE ZERO-FILL WALK: [`DevAddr::windows`] at [`FILL_WINDOW`], so a multi-chunk
 /// (interleaved) region is filled chunk by chunk — every byte the region owns, none it does
 /// not — and each window is the single-chunk shape the fill control block resolves. Every
-/// device-side fill goes through here (`zero_seg`, `prepare`'s segment and bank fills); a
-/// second copy would drift from this one's window shape.
+/// device-side fill goes through here or its window-at-a-time form ([`fill_zero_windows`]);
+/// a second copy would drift from this one's window shape.
 fn fill_zero_walk(stream: &Stream<'_>, addr: &DevAddr, what: &str) -> Result<()> {
-    fill_zero_windows(stream, addr, what).collect()
+    fill_zero_windows(stream, addr, FILL_WINDOW, what).collect()
 }
 
-/// [`fill_zero_walk`], one window at a time: each `next` submits the next window's fill, so the
-/// boot ring can pace a region's fills by its own sends ([`BootRing::send`]).
+/// [`fill_zero_walk`] at `step`, one window at a time: each `next` submits the next window's
+/// fill, so the boot ring can pace a region's fills by its own sends ([`BootRing::send`]) at the
+/// share each send carries ([`pace_step`]).
 fn fill_zero_windows<'s>(
     stream: &'s Stream<'_>,
     addr: &'s DevAddr,
+    step: NonZeroU64,
     what: &'s str,
 ) -> impl Iterator<Item = Result<()>> + 's {
-    addr.windows(FILL_WINDOW)
+    addr.windows(step)
         .map(move |w| stream.fill_zero(&w).map_err(|e| anyhow!("{what}: {e}")))
+}
+
+/// ⭐ THE PACED FILL'S SHARE — the fill bytes the ring submits after each boot window it sends:
+/// the paced regions' bytes spread evenly over the boot's windows (its staged bytes in
+/// [`BOOT_WINDOW`]s, rounded up), in whole boot windows, at least one and at most
+/// [`FILL_WINDOW`]. The card takes its streams' work in submission order, so a fill bigger
+/// than what the host writes in one window holds the next window's send behind it; an even
+/// share rides the host's walk, and what the walk cannot hide is the device's own fill time.
+fn pace_step(fill_bytes: u64, staged_bytes: u64) -> NonZeroU64 {
+    const W: NonZeroU64 = NonZeroU64::new(BOOT_WINDOW.get() as u64).unwrap();
+    let sends = staged_bytes.div_ceil(W.get()).max(1);
+    let windows =
+        NonZeroU64::new(fill_bytes.div_ceil(sends).div_ceil(W.get())).unwrap_or(NonZeroU64::MIN);
+    windows.saturating_mul(W).min(FILL_WINDOW)
 }
 
 // ── THE BOOT RING ──────────────────────────────────────────────────────────────────────────
@@ -949,15 +966,16 @@ struct RingWindow {
 }
 
 /// ⭐ THE PINNED RING — [`RING_WINDOWS`] buffers of [`BOOT_WINDOW`] bytes, pinned on this card
-/// once. A buffer is handed out born zero and sent pre-mapped ([`Stream::h2d_pinned`]); a
+/// once. A buffer is handed out as its last window left it and sent pre-mapped
+/// ([`Stream::h2d_pinned`]) once the slot stream has written or zeroed every byte of it; a
 /// buffer whose send may still be in flight is never handed out again until the stream is
 /// synchronized — the ring is the only writer of its buffers, so that law holds by
 /// construction. Its own [`Drop`] synchronizes before the pin unmaps, on every exit.
 ///
 /// ⭐ THE RING PACES THE REGIONS' FILLS: after each window it sends, it submits one window of
-/// `pace` (the fills of the regions no boot window writes, on a stream of their own). The card
-/// takes its streams' work in the order it is submitted, so a boot window never waits behind
-/// more than one fill window, and the host never waits on a fill.
+/// `pace` (the fills of the regions no boot window writes, on a stream of their own, each
+/// window the share [`pace_step`] spreads over the boot's sends). The card takes its streams'
+/// work in the order it is submitted, so a boot window never waits behind more than one share.
 struct BootRing<'s, 'ctx> {
     stream: &'s Stream<'ctx>,
     pin: CardPinned<'ctx>,
@@ -1002,7 +1020,8 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             .into_iter()
     }
 
-    /// The next buffer, born zero — synchronizing first when its last send may be in flight.
+    /// The next buffer — synchronizing first when its last send may be in flight. Its bytes are
+    /// the last window's: the slot stream writes or zeroes every byte it sends ([`SlotStream`]).
     fn acquire(&mut self) -> Result<usize> {
         let k = self.next;
         if self.in_flight[k] {
@@ -1012,7 +1031,6 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
             self.in_flight = [false; RING_WINDOWS.get()];
         }
         self.next = (k + 1) % RING_WINDOWS;
-        self.pin.bytes_mut()[k * BOOT_WINDOW.get()..(k + 1) * BOOT_WINDOW.get()].fill(0);
         Ok(k)
     }
 
@@ -1021,8 +1039,10 @@ impl<'s, 'ctx> BootRing<'s, 'ctx> {
         &mut self.pin.bytes_mut()[k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len]
     }
 
-    /// Send buffer `k` into `w`'s device window.
-    fn send(&mut self, k: usize, w: &RingWindow, what: &str) -> Result<()> {
+    /// Send buffer `k` into `w`'s device window, its bytes from `written` on zeroed first: the
+    /// window's bytes no put wrote are the region's zeros.
+    fn send(&mut self, k: usize, w: &RingWindow, written: usize, what: &str) -> Result<()> {
+        self.bytes_mut(k, w)[written..].fill(0);
         let range = k * BOOT_WINDOW.get()..k * BOOT_WINDOW.get() + w.len;
         self.stream
             .h2d_pinned(self.pin.lend(range), &w.addr)
@@ -1047,10 +1067,13 @@ impl Drop for BootRing<'_, '_> {
 /// copied into the ring window that holds them; a window is sent when the stream moves past
 /// it, and a window no staged byte lands in is never sent (the device fill already made it
 /// zeros). The cursor is the placements' disjointness law: a `put` that begins before the
-/// previous one ended would land on bytes already written, so it is refused.
+/// previous one ended would land on bytes already written, so it is refused. The same order
+/// writes each byte of a sent window once: a put's bytes, or the zeros of the gap before it
+/// and of the window's tail ([`BootRing::send`]).
 struct SlotStream {
     windows: std::vec::IntoIter<RingWindow>,
-    cur: Option<(RingWindow, usize)>,
+    /// The window in hand: its buffer, and the bytes of it written so far.
+    cur: Option<(RingWindow, usize, usize)>,
     cursor: usize,
     sent: usize,
     what: String,
@@ -1093,11 +1116,11 @@ impl SlotStream {
         }
         let mut p = offset;
         while p < offset + len {
-            let (w, k) = match self.cur.take() {
-                Some((w, k)) if p < w.start + w.len => (w, k),
+            let (w, k, written) = match self.cur.take() {
+                Some((w, k, written)) if p < w.start + w.len => (w, k, written),
                 held => {
-                    if let Some((w, k)) = held {
-                        ring.send(k, &w, &self.what)?;
+                    if let Some((w, k, written)) = held {
+                        ring.send(k, &w, written, &self.what)?;
                         self.sent += 1;
                     }
                     let w = loop {
@@ -1108,17 +1131,17 @@ impl SlotStream {
                             break w;
                         }
                     };
-                    (w, ring.acquire()?)
+                    (w, ring.acquire()?, 0)
                 }
             };
             let at = p - w.start;
             let n = (offset + len - p).min(w.len - at);
-            fill(
-                p - offset..p - offset + n,
-                &mut ring.bytes_mut(k, &w)[at..at + n],
-            )?;
+            let out = &mut ring.bytes_mut(k, &w)[written..at + n];
+            let (gap, out) = out.split_at_mut(at - written);
+            gap.fill(0);
+            fill(p - offset..p - offset + n, out)?;
             p += n;
-            self.cur = Some((w, k));
+            self.cur = Some((w, k, at + n));
         }
         self.cursor = p;
         Ok(())
@@ -1126,8 +1149,8 @@ impl SlotStream {
 
     /// Send the window in hand; the count of windows this region sent.
     fn finish(mut self, ring: &mut BootRing<'_, '_>) -> Result<usize> {
-        if let Some((w, k)) = self.cur.take() {
-            ring.send(k, &w, &self.what)?;
+        if let Some((w, k, written)) = self.cur.take() {
+            ring.send(k, &w, written, &self.what)?;
             self.sent += 1;
         }
         Ok(self.sent)
@@ -3122,9 +3145,16 @@ impl<'a, 'c, T: ktir_superdsc::collective::Tp> Executor<'a, 'c, T> {
         // leaves is submitted once the boot stream is done.
         let fills = Stream::create(self.card)
             .map_err(|e| anyhow!("prepare: could not create the fill stream: {e}"))?;
+        let step = pace_step(
+            later
+                .iter()
+                .map(|(addr, _)| addr.total_size().as_u64())
+                .sum(),
+            items.iter().map(|it| it.fit.place).sum(),
+        );
         let mut pace = later
             .iter()
-            .flat_map(|(addr, what)| fill_zero_windows(&fills, addr, what));
+            .flat_map(|(addr, what)| fill_zero_windows(&fills, addr, step, what));
 
         // ── THE BOOT STREAM: every boot item, staged by the bake's own walkers on the stream's
         //    stagers within the process's boot budget ([`stream_boot_items`]), then, slot by slot
