@@ -3367,8 +3367,9 @@ struct EmuReadback<'a> {
     packed: Option<(u32, u32)>,
 }
 
-/// Whether `op` reads across ranks — the nodes a rank's reference evaluates against its peer.
-fn is_collective<F: RopeForm>(op: &SubOp<F>) -> bool {
+/// Whether `op` reads across ranks — the nodes a rank's reference evaluates against its peer, and
+/// the nodes the window's cuts number and a stopped forward's cut law counts ([`LaunchEnds`]).
+pub(crate) fn is_collective<F: RopeForm>(op: &SubOp<F>) -> bool {
     collective_kind(op).is_some()
 }
 
@@ -9084,6 +9085,21 @@ pub struct RolledSuperDsc<T: ktir_superdsc::collective::Tp> {
     /// `suffix_in_tid`, so the placement aliases them — the body→suffix seam threads
     /// in place like the per-iter residual. `u32::MAX` if there is no suffix.
     pub suffix_in_tid: u32,
+    /// How the program's launches end, minted where the walk numbers its collectives.
+    pub ends: LaunchEnds,
+}
+
+/// ⭐ HOW A PROGRAM'S LAUNCHES END. A program whose rows are requests picks at every launch; a prompt
+/// chunk's program has launches that do not finish their prompt, and the cut law
+/// ([`ktir_superdsc::collective::StoppedEnd::of`]) over its own collective counts says how those
+/// end. The wiring carries it on its phase (`ForwardPhase::Prefill`), and the worker launches such
+/// a chunk by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LaunchEnds {
+    /// Every launch picks: its rows are requests (a decode step, a decode batch).
+    Pick,
+    /// A prompt chunk's: a launch that does not finish its prompt ends as the law minted.
+    Chunk(ktir_superdsc::collective::StoppedEnd),
 }
 
 impl<T: ktir_superdsc::collective::Tp> RolledSuperDsc<T> {

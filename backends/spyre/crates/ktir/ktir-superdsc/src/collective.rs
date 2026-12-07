@@ -339,6 +339,37 @@ impl WindowCut {
     }
 }
 
+/// ⭐ HOW A PROMPT CHUNK WHOSE PICK NOBODY READS ENDS — the cut law ([`WindowCut`]) across the
+/// boundary such a chunk leaves. The card runs the next forward behind it with no collect between
+/// them, and that forward's first collective takes [`WindowCut::of_collective`]`(0)`; the law holds
+/// across the boundary only if the cut after the chunk's last collective IS that cut, so the chunk
+/// ends on a whole number of cut cycles. Minted by [`Self::of`] alone, from the program's own
+/// collective counts: a program whose collectives fit neither end does not build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedEnd {
+    /// The collectives before the suffix are whole cycles: the chunk stops before its suffix, and
+    /// nothing past its bodies runs.
+    SkipsSuffix,
+    /// They are not, and the whole forward's are (an odd count ahead of a suffix whose one
+    /// collective is the logits' gather): the chunk runs its suffix, and its pick is never read.
+    RunsSuffix,
+}
+
+impl StoppedEnd {
+    /// The end a stopped forward of `before_suffix` collectives ahead of its suffix and `suffix` in
+    /// it takes — the shorter one that ends on a whole cut cycle, or `None` when neither does.
+    pub const fn of(before_suffix: usize, suffix: usize) -> Option<Self> {
+        let first = WindowCut::of_collective(0).index();
+        if WindowCut::of_collective(before_suffix).index() == first {
+            Some(Self::SkipsSuffix)
+        } else if WindowCut::of_collective(before_suffix + suffix).index() == first {
+            Some(Self::RunsSuffix)
+        } else {
+            None
+        }
+    }
+}
+
 /// ⭐ ONE MESSAGE'S FIXED PLACE IN A SENDER'S BLOCK OF THE RECEIVE WINDOW: message `message` of a
 /// send into cut `cut`, at the sender's block of that cut plus `message` whole messages
 /// ([`RecvWindow::slot_offset`]). The slot is the SENDER'S budget: which rank sent it is the sid
@@ -858,6 +889,27 @@ impl<T: Tp> TpConsume<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ⭐ A STOPPED FORWARD TAKES THE SHORTER END THAT CLOSES A CUT CYCLE: before its suffix when
+    /// the collectives there do, after it when only the whole forward's do — and a forward whose
+    /// count closes neither has no end. Stated over the window's own cut count.
+    #[test]
+    fn a_stopped_forward_ends_on_a_whole_cut_cycle() {
+        let cycle = WINDOW_CUTS;
+        assert_eq!(StoppedEnd::of(0, 0), Some(StoppedEnd::SkipsSuffix));
+        assert_eq!(StoppedEnd::of(cycle * 3, 1), Some(StoppedEnd::SkipsSuffix));
+        assert_eq!(
+            StoppedEnd::of(cycle * 3 - 1, 1),
+            Some(StoppedEnd::RunsSuffix),
+            "one short of a cycle, closed by the suffix's one collective"
+        );
+        assert_eq!(
+            StoppedEnd::of(cycle * 3 - 1, cycle),
+            None,
+            "one short of a cycle, and a suffix of a whole cycle leaves it one short"
+        );
+        assert_eq!(StoppedEnd::of(cycle * 3 - 1, 0), None, "no suffix collective to close it");
+    }
 
     /// A world's ranks are its own, in order, and each rank's peers are every other rank.
     #[test]

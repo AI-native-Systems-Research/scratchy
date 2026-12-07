@@ -235,14 +235,37 @@ pub(crate) trait LaunchEnd {
     ) -> ExecutorResult<(Self::Out, Option<std::time::Duration>)>;
 }
 
-/// A launch whose pick nobody reads — a prompt chunk that does not finish its prompt, a wave none
-/// of whose tails finishes. Its suffix never runs and nothing is read back: the launch is
-/// submitted and the host moves on.
-pub(crate) struct Forwards;
+/// Where a launch whose pick nobody reads stops, as a type — the program's baked
+/// [`StoppedEnd`](scratchy_target_spyre::forward_tape::StoppedEnd), which [`run_unread`] reads.
+pub(crate) trait Stop {
+    /// The suffix a launch stopping here launches.
+    const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch;
+}
 
-impl LaunchEnd for Forwards {
+/// Before the suffix: the collectives ahead of it end on a whole cut cycle.
+pub(crate) struct BeforeSuffix;
+
+impl Stop for BeforeSuffix {
     const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch =
         scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Skipped;
+}
+
+/// After it: only the whole forward's collectives end on one, so the suffix runs and its pick is
+/// left where the sampler wrote it.
+pub(crate) struct AfterSuffix;
+
+impl Stop for AfterSuffix {
+    const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch =
+        scratchy_target_spyre_card::sdsc_runner::SuffixLaunch::Launched;
+}
+
+/// A launch whose pick nobody reads — a prompt chunk that does not finish its prompt, a wave none
+/// of whose tails finishes. It stops where `S` says and nothing is read back: the launch is
+/// submitted and the host moves on.
+pub(crate) struct Forwards<S: Stop>(std::marker::PhantomData<S>);
+
+impl<S: Stop> LaunchEnd for Forwards<S> {
+    const SUFFIX: scratchy_target_spyre_card::sdsc_runner::SuffixLaunch = S::SUFFIX;
     type Seat<'s> = ();
     type Out = ();
 
@@ -530,7 +553,7 @@ pub(crate) struct SamplerLaws<'a> {
     // A prompt chunk's rows are the prompt's own tokens, always `Host`.
     pub(crate) seeds: ktir_superdsc::sdsc_abstract::SeedSource<'a>,
     // ⭐ THE SEAT LAWS THIS LAUNCH'S ROWS RUN UNDER — one law per row the suffix's sampler picks
-    // for, staged before anything runs. A [`Forwards`] launch's suffix never runs, so the value it
+    // for, staged before anything runs. A [`Forwards`] launch's pick is never read, so the value it
     // passes is inert — but it is still that request's own.
     pub(crate) laws: SeatLaws<'a>,
 }
@@ -569,6 +592,30 @@ pub(crate) struct LaunchScratch {
     )>,
     card_owned_sticks: Vec<scratchy_target_spyre::bundle_code::PlaceId>,
     laws: Vec<RowLaw<'static>>,
+}
+
+/// ⭐ A LAUNCH WHOSE PICK NOBODY READS, STOPPED WHERE ITS PROGRAM'S CUT LAW SAYS — the bundle's
+/// baked end ([`scratchy_target_spyre::forward_tape::ForwardPhase::stopped_end`]) read, never
+/// re-derived: before the suffix ([`BeforeSuffix`]) when the collectives ahead of it end on a whole
+/// cut cycle, after it ([`AfterSuffix`]) when only the whole forward's do.
+pub(crate) fn run_unread(
+    rows_in: LaunchRows<'_>,
+    sh: &Shared<'_>,
+    pf: &mut SuperDscSession,
+    step_stage: &mut crate::card::types::StepStage,
+    b: &BundleMeta,
+    width: ktir_superdsc::sdsc_abstract::RungWidth,
+    sampler: SamplerLaws<'_>,
+) -> ExecutorResult<()> {
+    use scratchy_target_spyre::forward_tape::StoppedEnd;
+    match b.wiring.phase.stopped_end() {
+        StoppedEnd::SkipsSuffix => run_card_launch::<Forwards<BeforeSuffix>>(
+            rows_in, sh, pf, step_stage, b, width, sampler,
+        ),
+        StoppedEnd::RunsSuffix => run_card_launch::<Forwards<AfterSuffix>>(
+            rows_in, sh, pf, step_stage, b, width, sampler,
+        ),
+    }
 }
 
 /// ⭐ ONE CARD LAUNCH ON THE PAGED STEP — the forward tape at the rung's `width` rows, the step's
@@ -723,7 +770,7 @@ pub(crate) fn run_card_launch<E: LaunchEnd>(
         ktir_superdsc::sdsc_abstract::SeedSource::OnCard => {
             if matches!(
                 b.wiring.phase,
-                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill
+                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill { .. }
             ) {
                 return Err(werr(
                     "card launch: a prompt chunk cannot seed from the card — every prompt row's \
@@ -1090,7 +1137,7 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
                         ));
                     }
                 }
-                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill => {}
+                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill { .. } => {}
             }
             self.staged = None;
             return Ok(());
@@ -1113,7 +1160,7 @@ impl scratchy_subtile::host_tape::Launcher for ForwardLauncher<'_> {
                 scratchy_target_spyre::forward_tape::ForwardPhase::Decode { chain } => {
                     self.inputs.chain_seeds.is_none() && (t.0 == chain.s_src || t.0 == chain.l_src)
                 }
-                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill => false,
+                scratchy_target_spyre::forward_tape::ForwardPhase::Prefill { .. } => false,
             };
             return if chain_skip {
                 Ok(())
@@ -1795,7 +1842,7 @@ pub(crate) fn superdsc_forward_chunk(
                 },
             });
         } else {
-            run_card_launch::<Forwards>(rows_in, sh, sess, stage, meta, rung, laws)?;
+            run_unread(rows_in, sh, sess, stage, meta, rung, laws)?;
         }
         tracing::debug!(
             "PREFILL_PATH=batched rung={width} rows={real} pos={pos} end={end} reach={:?}",
@@ -1935,7 +1982,7 @@ fn packed_launch(
             },
         )?)
     } else {
-        run_card_launch::<Forwards>(
+        run_unread(
             LaunchRows::Packed {
                 steps: &steps,
                 width: w,

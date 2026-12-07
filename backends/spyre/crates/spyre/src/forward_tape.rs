@@ -694,6 +694,9 @@ pub struct ForwardShape {
     pub phase: ForwardPhase,
 }
 
+/// The type [`ForwardPhase::Prefill`] carries, at the path the baked wirings name it by.
+pub use ktir_superdsc::collective::StoppedEnd;
+
 /// The forward's phase — the head its tape opens with, BY TYPE. See
 /// [`ForwardShape::phase`]. `Copy` like its payload ([`ChainWiring`]): the
 /// wiring projects it into shapes by plain field copy, never a clone site.
@@ -702,8 +705,22 @@ pub enum ForwardPhase {
     /// DECODE — the chained head's own device gather: the host's one
     /// contribution is the sticks' seed, and the chain names the sticks.
     Decode { chain: crate::wiring::ChainWiring },
-    /// PREFILL — the host's own embed-row gather; there is no chain to carry.
-    Prefill,
+    /// PREFILL — the host's own embed-row gather; there is no chain to carry. `stopped` is how a
+    /// chunk of it that does not finish its prompt ends — the cut law's mint over the program's own
+    /// collectives ([`ktir_superdsc::collective::StoppedEnd::of`]), which the worker launches such a
+    /// chunk by.
+    Prefill { stopped: StoppedEnd },
+}
+
+impl ForwardPhase {
+    /// How a launch of this program whose pick nobody reads ends: a prompt program's own mint, and
+    /// for a decode program, whose every launch runs its suffix, after the suffix.
+    pub const fn stopped_end(self) -> StoppedEnd {
+        match self {
+            Self::Decode { .. } => StoppedEnd::RunsSuffix,
+            Self::Prefill { stopped } => stopped,
+        }
+    }
 }
 
 impl ForwardShape {
@@ -729,7 +746,9 @@ impl ForwardShape {
             ],
             // ⭐ PREFILL'S OWN HEAD — the chunk's token rows, gathered on the
             // host: prefill's input staging is this gather and nothing else.
-            ForwardPhase::Prefill => [Some(step(ForwardKernel::EmbedRow, self.embed_src)), None],
+            ForwardPhase::Prefill { .. } => {
+                [Some(step(ForwardKernel::EmbedRow, self.embed_src)), None]
+            }
         };
         let cos = (self.cos_srcs.iter().enumerate())
             .map(move |(i, &(t, ..))| step(ForwardKernel::Cos(i), t));
@@ -877,7 +896,9 @@ mod tests {
                 (8, 64, KIND, crate::wiring::SinTable::Plain),
             ],
             paged: vec![STEP],
-            phase: ForwardPhase::Prefill,
+            phase: ForwardPhase::Prefill {
+                stopped: StoppedEnd::SkipsSuffix,
+            },
         }
     }
 
