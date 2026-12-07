@@ -2458,7 +2458,7 @@ pub struct Wirings {
 /// [`DiskOrder`] rides it: where a weight's bytes sit on disk, the fact every reader that
 /// walks the bytes takes instead of a gemm flag.
 pub use scratchy_subtile::subtile_ir::SourceShape;
-pub use scratchy_subtile::tensor_parallel::{DiskOrder, SourceShard};
+pub use scratchy_subtile::tensor_parallel::{DiskOrder, GroupSplitGemm, SourceShard};
 
 /// ⭐ ONE SHARDED WORLD'S FORWARD, AS `#[forward]` BAKED IT — what a session spanning the cards of
 /// world `T` loads instead of the one-rank wiring.
@@ -2510,8 +2510,9 @@ pub enum SliceRefusal {
         rows: u32,
         cols: u32,
     },
-    /// A head-block split of a gemm weight — a law the analysis gives caches, not weights.
-    HeadSplitGemm { id: u32 },
+    /// A row-group split of a gemm weight — a law the analysis gives caches and expert banks,
+    /// not gemm weights ([`GroupSplitGemm`]).
+    GroupSplitGemm { id: u32, split: GroupSplitGemm },
 }
 
 impl std::fmt::Display for SliceRefusal {
@@ -2537,8 +2538,11 @@ impl std::fmt::Display for SliceRefusal {
                 f,
                 "source {id} [{rows}, {cols}] does not split {shard:?} across the world"
             ),
-            Self::HeadSplitGemm { id } => {
-                write!(f, "source {id} is a gemm weight with a head-block split")
+            Self::GroupSplitGemm { id, split } => {
+                write!(
+                    f,
+                    "source {id} is a gemm weight with a row-group split ({split:?})"
+                )
             }
         }
     }
@@ -2636,6 +2640,7 @@ pub fn share_law<T: crate::bundle_code::collective::World>(
         SourceShard::HeadRows { heads } => {
             heads.get().is_multiple_of(w) && rows.is_multiple_of(heads.get())
         }
+        SourceShard::GroupRows { group, .. } => rows.is_multiple_of(group.get()),
     };
     if !divides {
         return Err(SliceRefusal::Indivisible {
@@ -2649,7 +2654,7 @@ pub fn share_law<T: crate::bundle_code::collective::World>(
     // ([`SourceShard::disk_order`]) for every reader that walks the bytes.
     shard
         .disk_order(rows, cols, order)
-        .map_err(|_| SliceRefusal::HeadSplitGemm { id })
+        .map_err(|split| SliceRefusal::GroupSplitGemm { id, split })
 }
 
 /// [`TpForward::slice_source_bytes`] once the source's law is known.
@@ -3319,12 +3324,14 @@ mod tp_slice_tests {
             ),
             Err(SliceRefusal::Element { id: 1, bytes: 3 })
         );
-        let heads = SourceShard::HeadRows {
-            heads: std::num::NonZeroU32::new(2).unwrap(),
-        };
+        let two = std::num::NonZeroU32::new(2).unwrap();
+        let heads = SourceShard::HeadRows { heads: two };
         assert_eq!(
             cut_source_bytes::<W2>(heads, r0, 1, &[0; 8], 1, (2, 4), DiskOrder::GemmTransposed),
-            Err(SliceRefusal::HeadSplitGemm { id: 1 })
+            Err(SliceRefusal::GroupSplitGemm {
+                id: 1,
+                split: GroupSplitGemm::Heads { heads: two }
+            })
         );
     }
 

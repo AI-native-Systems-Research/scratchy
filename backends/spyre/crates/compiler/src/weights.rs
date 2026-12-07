@@ -136,12 +136,11 @@ pub(crate) struct WeightSource {
 /// A source's gemm-ness decides its staged orientation, and is read here, from the tape: a
 /// per-channel fp8 `weight_scale` is 2-D on disk and is NOT a gemm operand, so a rank test would
 /// mis-orient it. A plain source is a gemm's when a `MatmulTile` reads it as operand 1. A bundle
-/// tensor's gemm-ness is the tensor's own fact: an expansion op never sits at those positions
-/// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere), and a gemm
-/// bundle tensor (the router's `[E,hidden]` projection, the experts' `[E·out,in]` codes) is
-/// staged by the same on-disk-`[n,k]`-verbatim + device-width contract every other gemm weight
-/// is — the flag its own `BundleTensor::is_gemm_operand()` states, the same fact the JSON
-/// manifest emits for the same source.
+/// tensor's orientation is the tensor's own fact: an expansion op never sits at those positions
+/// (its matmuls are `ExpertMatmul`/`RouterLogits`, their weight operands elsewhere). The router's
+/// projection is stated as its disk transpose, as every `MatmulTile` weight is, so it is staged by
+/// the same on-disk-`[n,k]`-verbatim + device-width contract; an expert bank is stated in its disk
+/// order and is staged and cut as the rows it is (`BundleTensor::stated_transposed`).
 pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
     lowered: &scratchy_subtile::handoff::LoweredDecode<E>,
 ) -> Vec<Option<WeightSource>> {
@@ -174,7 +173,7 @@ pub(crate) fn weight_sources<E: scratchy_subtile::handoff::EmbedState>(
                 is_scale,
                 bundle_tensor,
                 is_gemm: match bundle_tensor {
-                    Some(t) => t.is_gemm_operand(),
+                    Some(t) => t.stated_transposed(),
                     None => gemm_operands.contains(&i),
                 },
             })

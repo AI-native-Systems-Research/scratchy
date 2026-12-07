@@ -7,8 +7,9 @@
 //! [`PaddedShare`] the share sits in), the narrowing of a float payload to f16 and its ScalarMul
 //! fold ([`ElementStep`]), and the retile into the device tile layout ([`RetileWalk`]). A
 //! [`BootWalk`] composes them into one map: the device element that lays out padded-share element
-//! `(row, col)` reads source element `box.row_offset(row) + col` when `(row, col)` lies in the box,
-//! and is the step of a zero otherwise. No share, padded copy or narrowed copy is ever made: the
+//! `(row, col)` reads source element `box.row_offset(row) + col` when `row` is one of the box's
+//! real rows ([`ShareBox::rows_from`]) and `col` lies inside its columns, and is the step of a zero
+//! otherwise. No share, padded copy or narrowed copy is ever made: the
 //! walk reads whichever source bytes are in hand ([`Window`]) and writes the device's.
 //!
 //! The composition is exact. The retile's host strides address the padded share, `rows × width`
@@ -21,7 +22,7 @@
 use std::num::NonZeroUsize;
 use std::ops::Range;
 
-use scratchy_subtile::tensor_parallel::ShareBox;
+use scratchy_subtile::tensor_parallel::{ShareBox, ShareRows};
 
 use crate::sen_convert::{IeeeF16, ieee_to_sen};
 use crate::stage_weight::RetileWalk;
@@ -684,54 +685,44 @@ impl BootWalk {
         }
     }
 
-    /// How many of the device row's leading elements lie in the box. The rest of the row is pad:
-    /// along one row the walk moves one way through the share, so the box ends a row once.
-    fn real(&self, at: (usize, usize)) -> usize {
+    /// A run of a device row's elements from share element `at` on, at most `left` of them, that
+    /// read alike: `(true, n)` real elements, read from the box's real rows ([`ShareBox::rows_from`])
+    /// inside its columns, or `(false, n)` pad. Along a step down the share's rows the run ends
+    /// where its share rows do (a group's last real row, or its zero tail); along a share row the
+    /// box's columns end the row's real elements once.
+    fn run(&self, at: (usize, usize), left: usize) -> (bool, usize) {
         let b = &self.share;
         let (row, col) = at;
-        if row >= b.rows() || col >= b.cols() {
-            return 0;
-        }
-        let run = self.inner.extent;
-        let left = |have: usize, step: usize| {
+        let steps = |have: usize, step: usize| {
             if step == 0 {
-                run
+                left
             } else {
-                run.min(have.div_ceil(step))
+                left.min(have.div_ceil(step))
             }
         };
-        match self.inner.step {
-            Step::Row(r) => left(b.rows() - row, r),
-            Step::Col(k) => left(b.cols() - col, k),
+        if col >= b.cols() {
+            return (false, left);
+        }
+        match (b.rows_from(row), self.inner.step) {
+            (ShareRows::Real(_), Step::Col(k)) => (true, steps(b.cols() - col, k)),
+            (ShareRows::Real(n), Step::Row(r)) => (true, steps(n, r)),
+            (ShareRows::Zeros(Some(n)), Step::Row(r)) => (false, steps(n, r)),
+            (ShareRows::Zeros(_), _) => (false, left),
         }
     }
 
-    /// The source elements of the device row's `n` leading (real) elements, in order: `f(j, src)`.
+    /// The source elements of a real run's `n` elements from share element `at` ([`Self::run`]),
+    /// in order: `f(j, src)`. The run's share rows lie in one group, one `row_stride` apart.
     fn sources(&self, at: (usize, usize), n: usize, mut f: impl FnMut(usize, usize)) {
         let b = &self.share;
         let (row, col) = at;
-        match self.inner.step {
-            Step::Col(k) => {
-                let first = b.row_offset(row) + col;
-                for j in 0..n {
-                    f(j, first + j * k);
-                }
-            }
-            Step::Row(r) => {
-                // Share row `i` reads from `base + (i / g)·group_stride + (i % g)·row_stride`:
-                // the row carried a step at a time, a group crossed when the row passes its end.
-                let g = b.group_rows().get();
-                let (mut q, mut off) = (row % g, b.row_offset(row) + col);
-                for j in 0..n {
-                    f(j, off);
-                    q += r;
-                    off += r * b.row_stride();
-                    while q >= g {
-                        q -= g;
-                        off = off + b.group_stride() - g * b.row_stride();
-                    }
-                }
-            }
+        let first = b.row_offset(row) + col;
+        let step = match self.inner.step {
+            Step::Col(k) => k,
+            Step::Row(r) => r * b.row_stride(),
+        };
+        for j in 0..n {
+            f(j, first + j * step);
         }
     }
 
@@ -750,15 +741,29 @@ impl BootWalk {
     pub fn group_span(&self, g: usize) -> Option<Range<usize>> {
         let lo = self.cursor(g * self.group_rows().get()).at;
         let b = &self.share;
-        if lo.0 >= b.rows() || lo.1 >= b.cols() {
+        if lo.1 >= b.cols() {
             return None;
         }
         let mut hi = lo;
         for &a in self.outer().iter().skip(1).chain([&self.inner]) {
             a.add(&mut hi, a.extent.saturating_sub(1));
         }
-        let (row, col) = (hi.0.min(b.rows() - 1), hi.1.min(b.cols() - 1));
-        Some(b.row_offset(lo.0) + lo.1..b.row_offset(row) + col + 1)
+        // The first and last real share rows the group's rows reach ([`ShareBox::rows_from`]).
+        let (mut row, mut real) = (lo.0, None::<(usize, usize)>);
+        while row <= hi.0 {
+            match b.rows_from(row) {
+                ShareRows::Real(n) => {
+                    let last = (row + n - 1).min(hi.0);
+                    real = Some((real.map_or(row, |(first, _)| first), last));
+                    row += n;
+                }
+                ShareRows::Zeros(Some(n)) => row += n,
+                ShareRows::Zeros(None) => break,
+            }
+        }
+        let (first, last) = real?;
+        let col = hi.1.min(b.cols() - 1);
+        Some(b.row_offset(first) + lo.1..b.row_offset(last) + col + 1)
     }
 
     /// The source elements the device row at `at` reads: its first real element's through its
@@ -766,17 +771,22 @@ impl BootWalk {
     /// and last real elements bound the row's reads.
     #[cfg(test)]
     fn row_span(&self, at: (usize, usize)) -> Option<Range<usize>> {
-        let n = self.real(at);
-        if n == 0 {
-            return None;
+        let (mut at, mut j, mut span) = (at, 0, None::<Range<usize>>);
+        while j < self.inner.extent {
+            let (real, n) = self.run(at, self.inner.extent - j);
+            if real {
+                let mut lo_hi = None::<(usize, usize)>;
+                self.sources(at, n, |_, src| {
+                    lo_hi = Some(lo_hi.map_or((src, src), |(lo, _)| (lo, src)));
+                });
+                if let Some((lo, hi)) = lo_hi {
+                    span = Some(span.map_or(lo..hi + 1, |s| s.start..hi + 1));
+                }
+            }
+            self.inner.add(&mut at, n);
+            j += n;
         }
-        let b = &self.share;
-        let (row, col) = at;
-        let last = match self.inner.step {
-            Step::Col(k) => b.row_offset(row) + col + (n - 1) * k,
-            Step::Row(r) => b.row_offset(row + (n - 1) * r) + col,
-        };
-        Some(b.row_offset(row) + col..last + 1)
+        span
     }
 
     /// The source elements device rows `rows` read, their every real element visited: the
@@ -805,11 +815,12 @@ impl BootWalk {
     fn transpose_block(&self, cur: &Cursor, rows: usize) -> Option<(Transpose, usize)> {
         let t = self.transpose.filter(|_| self.step == DeviceStep::Fp8)?;
         let ((row, col), b) = (cur.at, &self.share);
-        let (g, last) = (b.group_rows().get(), (t.runs - 1) * t.rows);
-        if cur.coord[t.col + 1..].iter().any(|&c| c != 0)
-            || row + last >= b.rows()
-            || row % g + last >= g
-        {
+        let last = (t.runs - 1) * t.rows;
+        let real = match b.rows_from(row) {
+            ShareRows::Real(n) => n,
+            ShareRows::Zeros(_) => 0,
+        };
+        if cur.coord[t.col + 1..].iter().any(|&c| c != 0) || last >= real {
             return None;
         }
         let block = (TRANSPOSE_LINE / t.run)
@@ -857,21 +868,30 @@ impl BootWalk {
                 out = rest;
                 continue;
             }
-            let n = self.real(cur.at);
             let (dst, rest) = std::mem::take(&mut out).split_at_mut(rb);
             out = rest;
-            match (step, self.inner.step) {
-                // A run of consecutive fp8 source elements is the device row's bytes as they are.
-                (ElementStep::Fp8, Step::Col(1)) if n > 0 => {
-                    let s = at(self.share.row_offset(cur.at.0) + cur.at.1);
-                    dst[..n].copy_from_slice(&win.bytes[s..s + n]);
+            // The device row as its runs ([`Self::run`]): each real run's elements read from the
+            // source, each pad run written as pad.
+            let (mut e, mut j) = (cur.at, 0);
+            while j < self.inner.extent {
+                let (real, n) = self.run(e, self.inner.extent - j);
+                let run = &mut dst[j * db..(j + n) * db];
+                match (real, step, self.inner.step) {
+                    (false, ..) => pad_run(run, pad),
+                    // A run of consecutive fp8 source elements is the device row's bytes as they
+                    // are.
+                    (true, ElementStep::Fp8, Step::Col(1)) => {
+                        let s = at(self.share.row_offset(e.0) + e.1);
+                        run.copy_from_slice(&win.bytes[s..s + n]);
+                    }
+                    (true, ..) => self.sources(e, n, |i, src| {
+                        let s = at(src);
+                        step.put(&win.bytes[s..s + sb], &mut run[i * db..(i + 1) * db]);
+                    }),
                 }
-                _ => self.sources(cur.at, n, |j, src| {
-                    let s = at(src);
-                    step.put(&win.bytes[s..s + sb], &mut dst[j * db..(j + 1) * db]);
-                }),
+                self.inner.add(&mut e, n);
+                j += n;
             }
-            pad_run(&mut dst[n * db..], pad);
             self.advance(&mut cur);
         }
     }
@@ -1074,6 +1094,16 @@ mod tests {
         }
         if cols.is_multiple_of(w) {
             shards.push(SourceShard::Cols);
+        }
+        // A padded row-group block: rank `r`'s rows `[r·b, (r+1)·b)` of each half of the rows,
+        // a block past `half / W` so the last real rank's is short and, at four ranks, the last
+        // rank's has no real row.
+        if w > 1 && rows.is_multiple_of(2) {
+            let half = rows / 2;
+            shards.push(SourceShard::GroupRows {
+                group: NonZeroU32::new(half as u32).unwrap(),
+                block: block(half),
+            });
         }
         let mut checked = 0;
         for (s, step) in STEPS.into_iter().enumerate() {

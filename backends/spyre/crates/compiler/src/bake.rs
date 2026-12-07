@@ -1691,6 +1691,15 @@ fn source_shard_tokens(s: &scratchy_target_spyre::wiring::SourceShard) -> proc_m
             let heads = nonzero(heads.get(), "zero heads");
             quote! { ::scratchy_target_spyre::wiring::SourceShard::HeadRows { heads: #heads } }
         }
+        S::GroupRows { group, block } => {
+            let (group, block) = (
+                nonzero(group.get(), "an empty group"),
+                nonzero(block.get(), "an empty block"),
+            );
+            quote! {
+                ::scratchy_target_spyre::wiring::SourceShard::GroupRows { group: #group, block: #block }
+            }
+        }
     }
 }
 
