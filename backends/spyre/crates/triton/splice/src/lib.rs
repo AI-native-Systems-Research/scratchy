@@ -7386,7 +7386,7 @@ mod walk_on_the_card {
             assert!(!merged.is_empty(), "{at}: the slots merge by combines");
             let spilled: Vec<&str> = merged
                 .into_iter()
-                .filter(|b| !layout.lx_core_local(*b))
+                .filter(|b| !layout.lx_core_local(b))
                 .collect();
             assert!(
                 spilled.is_empty(),
