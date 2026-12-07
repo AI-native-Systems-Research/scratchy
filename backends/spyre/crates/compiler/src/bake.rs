@@ -3444,13 +3444,12 @@ const PREFILL_LX_SAFE: u32 = 31;
 /// at pod load), so a rung added here must be proven to lower on every spyre model first.
 ///
 /// ⭐ ABOVE [`SUB_BLOCKED_PREFILL_CEILING`] A RUNG IS BAKED ONLY WHERE ITS CAUSAL BLOCK IS CHUNK-FORMED
-/// (`NewBlockForm::of(rung, head_dim, false) == Chunk`: whole sticks at head dim 64 or 128). A wider chunk
-/// re-streams the weights half as often, but sub-blocked per query head its causal block grows with
-/// the width and gives that back. MEASURED, granite-3.1-2b fp16, one card, ABAB:
+/// (`NewBlockForm::of(rung, false) == Chunk`: a whole number of sticks, at every head width). A wider
+/// chunk re-streams the weights half as often, but sub-blocked per query head its causal block grows
+/// with the width and gives that back. MEASURED, granite-3.1-2b fp16, one card, ABAB:
 ///   10k TTFT  sub-blocked: 13.6 s at 128 rows → 13.0 s at 256 (and ~1k got SLOWER, 0.90 → 0.94 s)
 ///             chunk-formed: 12.8 s at 128 → **11.3 s at 256**; ~1k 0.73 s, ~400 tokens 0.27 s
-/// So granite-2b and granite-8b (hd=128, cut per query head) get 192 through 512, and a model whose
-/// causal block stays sub-blocked (the gemma bakes, hd ≥ 256) keeps its 128-row ladder byte for byte.
+/// Every rung above the ceiling is whole sticks, so every model gets 192 through 512.
 ///
 /// ⭐ 384 AND 512 SPAN TWO PAGES. Their cache write is cut into page parts at emission (each part
 /// aimed at its own page through the block table — `EmittedOp::kv_slot_offset`), which is what
@@ -6448,16 +6447,10 @@ pub(crate) fn dump_wavefront_mega(
             }
         };
 
-        // ⭐ THE HEAD WIDTH IS MINTED AS A TYPE at the bake's one door: whole sticks or a BUILD
-        // ERROR that names the model and its head_dim (the config's, typed at load).
-        let prefill_head_width = ktir_superdsc::sdsc_abstract::HeadWidth::of_whole_sticks_at_bake(
-            u64::from(model.text.head_dim.get()),
-            &model.name,
-        );
         // The rungs THIS model bakes, by the same law the emitter forms the causal block with.
         let rung_admitted = |r: u32| {
             r <= SUB_BLOCKED_PREFILL_CEILING
-                || ktir_superdsc::sdsc_abstract::NewBlockForm::of(r, prefill_head_width, false)
+                || ktir_superdsc::sdsc_abstract::NewBlockForm::of(r, false)
                     == ktir_superdsc::sdsc_abstract::NewBlockForm::Chunk
         };
         let admitted_ceiling = PREFILL_RUNGS
