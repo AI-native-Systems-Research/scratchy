@@ -86,6 +86,32 @@ pub fn fill_rotary_rows_with_freq_dim(
     }
 }
 
+/// `positions`' rows taken from `built`, the rows of positions `0, 1, …` that
+/// [`rotary_rows_with_freq_dim`] built once at the same `rot_dim`, `freq_dim` and `theta`, when
+/// the positions are consecutive and inside it: no angle is computed. Otherwise they are filled
+/// into the front of `out` as [`fill_rotary_rows_with_freq_dim`] fills them; `out` must hold at
+/// least `positions.len() · rot_dim` elements.
+pub fn prebuilt_rotary_rows<'h>(
+    built: &'h [u16],
+    positions: &[u32],
+    rot_dim: u32,
+    freq_dim: u32,
+    theta: f64,
+    out: &'h mut [u16],
+) -> &'h [u16] {
+    let width = rot_dim as usize;
+    let first = positions.first().map_or(0, |&p| p as usize);
+    let consecutive = (positions.iter().enumerate()).all(|(i, &p)| p as usize == first + i);
+    match built.get(first * width..(first + positions.len()) * width) {
+        Some(rows) if consecutive => rows,
+        _ => {
+            let rows = &mut out[..positions.len() * width];
+            fill_rotary_rows_with_freq_dim(positions, rot_dim, freq_dim, theta, rows);
+            rows
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +309,37 @@ mod tests {
             rotary_rows(&[0], 2, THETA)[0],
             half::f16::from_f32(1.0).to_bits()
         );
+    }
+
+    /// The rows a forward uploads from the prebuilt table are [`fill_rotary_rows_with_freq_dim`]'s
+    /// bit for bit, for a half-rotated table and Gemma 4's proportional one: taken from the table
+    /// (no math) for consecutive positions inside it, up to its last row; filled for positions
+    /// running past it, out of order, or with no table at all.
+    #[test]
+    fn prebuilt_rows_are_the_filled_rows_bit_for_bit_inside_and_past_the_table() {
+        const N: u32 = 300;
+        for (rot_dim, freq_dim, theta) in [(R, R, THETA), (G_ROT, G_HD, G_THETA)] {
+            let all: Vec<u32> = (0..N).collect();
+            let built = rotary_rows_with_freq_dim(&all, rot_dim, freq_dim, theta);
+            let mut out = vec![0; 32 * rot_dim as usize];
+            let cases: [(Vec<u32>, &[u16], bool); 6] = [
+                ((0..16).collect(), &built, true),
+                ((100..132).collect(), &built, true),
+                ((N - 16..N).collect(), &built, true),
+                ((N - 8..N + 8).collect(), &built, false),
+                (vec![5, 3, 7], &built, false),
+                ((0..16).collect(), &[], false),
+            ];
+            for (positions, table, from_table) in cases {
+                let want = rotary_rows_with_freq_dim(&positions, rot_dim, freq_dim, theta);
+                out.fill(0xFFFF);
+                let rows =
+                    prebuilt_rotary_rows(table, &positions, rot_dim, freq_dim, theta, &mut out);
+                let label = format!("rot_dim {rot_dim} freq_dim {freq_dim} {positions:?}");
+                assert_eq!(rows, &want[..], "{label}");
+                let in_table = built.as_ptr_range().contains(&rows.as_ptr());
+                assert_eq!(in_table, from_table, "{label}");
+            }
+        }
     }
 }

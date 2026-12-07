@@ -34,12 +34,13 @@ use super::ffi;
 use super::{CudaError, check};
 use scratchy_state_decoder_gdn::layout::GdnStateLayout;
 use scratchy_subtile::paged_kv_layout::PagedKvLayout;
+use scratchy_tensors::RopeTheta;
 
 use crate::kernel_consts::{
     NO_SLOT, NORM_ROW_FORM_ADD_NORM, NORM_ROW_FORM_NORM, NORM_ROW_FORM_NORM_ADD,
 };
 use crate::kernels::{self, DecodeSplit, KernelError};
-use crate::rotary::fill_rotary_rows_with_freq_dim;
+use crate::rotary::{prebuilt_rotary_rows, rotary_rows_with_freq_dim};
 use crate::step::{
     ARGMAX_CHUNK, ATTN_D512_BF16_HEAD_DIM, ATTN_PREFILL_BF16_HEAD_DIM, AddBf16, AttnDecodeBf16,
     AttnDecodeSplit, AttnPrefillBf16, CudaStep, EmbedBf16, ExpertCombineBf16, ExpertGateUpActBf16,
@@ -715,10 +716,14 @@ pub struct CudaWorker<'a, W: AsRef<[DeviceBuffer]> = &'a [DeviceBuffer]> {
     graphs: Vec<Option<Graph>>,
     stream: Stream,
     arena: DeviceBuffer,
-    /// The host side of the rotary tables, sized once for the largest tape's two: each forward
-    /// fills each of its tables' rows from the positions (the global table first, then the local
-    /// one after it) and uploads them, so a forward allocates nothing.
+    /// The host side of the rotary tables, sized once for the largest tape's two: a forward whose
+    /// positions are not all in [`Self::rotary_built`] fills each of its tables' rows from them
+    /// (the global table first, then the local one after it) and uploads them, so a forward
+    /// allocates nothing.
     rotary_host: Vec<u16>,
+    /// Per distinct `(rot_dim, freq_dim, theta)` of a KV tape's tables, its rows for every
+    /// position a forward can reach, built once: a forward uploads its consecutive rows from here.
+    rotary_built: Vec<BuiltRotary>,
     /// The KV pool, when a tape has a KV cache.
     kv: Option<KvPool>,
     /// The GDN state pool, when a tape has GDN layers.
@@ -902,6 +907,28 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             })
             .max()
             .unwrap_or(0);
+        // A KV forward's rows sit at `prefix_len ..`, padding rows included, and `fill_sequence`
+        // refuses `prefix_len + q_len` above the block table's tokens, so every position is below
+        // those tokens plus `bucket_m`. Tables alike across buckets are built once.
+        let mut rotary_reach: Vec<((u32, u32, RopeTheta), u32)> = Vec::new();
+        for t in tapes {
+            let Some(kv) = t.kv else { continue };
+            let reach = kv.max_blocks_per_seq * kv.block_size + t.bucket_m;
+            for r in t.rotary.iter().chain(&t.rotary_local) {
+                let key = (r.rot_dim, r.freq_dim, r.theta);
+                match rotary_reach.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, n)) => *n = (*n).max(reach),
+                    None => rotary_reach.push((key, reach)),
+                }
+            }
+        }
+        let rotary_built = (rotary_reach.into_iter())
+            .map(|(key @ (rot_dim, freq_dim, theta), n)| {
+                let positions: Vec<u32> = (0..n).collect();
+                let rows = rotary_rows_with_freq_dim(&positions, rot_dim, freq_dim, theta.get());
+                (key, rows)
+            })
+            .collect();
         let stream = Stream::new().map_err(WorkerError::Cuda)?;
         let arena = DeviceBuffer::alloc(device, arena_bytes).map_err(WorkerError::Cuda)?;
         let kv = match pool {
@@ -966,6 +993,7 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             stream,
             arena,
             rotary_host: vec![0; rotary_elements],
+            rotary_built,
             kv,
             gdn,
             greedy,
@@ -1306,9 +1334,10 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             tape.rotary
                 .map_or(0, |r| positions.len() * r.rot_dim as usize),
         );
+        let built = &self.rotary_built;
         let tables = [
-            fill_table(tape.rotary, positions, global_host),
-            fill_table(tape.rotary_local, positions, local_host),
+            fill_table(tape.rotary, positions, built, global_host),
+            fill_table(tape.rotary_local, positions, built, local_host),
         ];
         let kv_upload = match (&sequence, &self.kv) {
             (Some((kv_tape, data)), Some(pool)) => Some(KvUpload {
@@ -2652,7 +2681,8 @@ impl<'a, W: AsRef<[DeviceBuffer]>> CudaWorker<'a, W> {
             // SAFETY: the rotary span lies inside the tape's arena (`new` validated it), which is
             // at most `arena_bytes`; `rows` is `bucket_m · rot_dim` elements (`forward` checked
             // `positions.len() == bucket_m`), exactly the span's bytes, and it is the worker's own
-            // buffer, which no forward touches until the caller's stream wait has returned.
+            // buffer (`rotary_built`, which nothing writes after `new`, or `rotary_host`, which no
+            // forward touches until the caller's stream wait has returned).
             check(
                 unsafe {
                     ffi::cudaMemcpyAsync(
@@ -3574,17 +3604,23 @@ struct Uploads<'h> {
     gdn: Option<(ArenaSpan, &'h [u32; 4])>,
 }
 
-/// `table`'s rows for `positions` filled into the front of `host`, with its span: what the forward
-/// uploads for it. `None` for a tape without that table.
+/// A rotary table's `(rot_dim, freq_dim, theta)` and its rows for positions `0, 1, …`, built once.
+type BuiltRotary = ((u32, u32, RopeTheta), Vec<u16>);
+
+/// `table`'s rows for `positions`, taken from its rows in `built` or else filled into the front of
+/// `host`, with its span: what the forward uploads for it. `None` for a tape without that table.
 fn fill_table<'h>(
     table: Option<RotaryTable>,
     positions: &[u32],
+    built: &'h [BuiltRotary],
     host: &'h mut [u16],
 ) -> Option<(ArenaSpan, &'h [u16])> {
     table.map(|r| {
-        let rows = &mut host[..positions.len() * r.rot_dim as usize];
-        fill_rotary_rows_with_freq_dim(positions, r.rot_dim, r.freq_dim, r.theta.get(), rows);
-        (r.span, &*rows)
+        let key = (r.rot_dim, r.freq_dim, r.theta);
+        let rows = (built.iter().find(|(k, _)| *k == key)).map_or(&[][..], |(_, rows)| rows);
+        let theta = r.theta.get();
+        let rows = prebuilt_rotary_rows(rows, positions, r.rot_dim, r.freq_dim, theta, host);
+        (r.span, rows)
     })
 }
 
